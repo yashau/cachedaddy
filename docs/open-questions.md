@@ -9,6 +9,11 @@ into [design.md](design.md). Numbers stay with their question once settled.
 3. **Hashing on the request path.** Envoy's header hash policy and Envoy Gateway's header-based
    consistent hash are not documented to accept `:path`. To check on a test VM. Affinity is an
    optimisation only, so the answer changes the example deployment, not the design.
+4. **Spool throughput.** The fetcher writes and reads its spool through the blocking pool, one
+   `pwrite` per upstream chunk and one `pread` of up to 64 KiB per reader step. In process, a
+   256 MiB body misses and hits in a few seconds in a debug build; whether that keeps a 10 Gb/s
+   link full with many readers is to measure on a test VM. If not, chunks are batched before
+   writing and readers read larger steps; the design does not change.
 
 ## Settled
 

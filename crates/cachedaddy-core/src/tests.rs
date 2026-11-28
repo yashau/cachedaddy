@@ -999,8 +999,9 @@ async fn inherited_sockets_are_used_for_their_address() {
         501
     );
 }
-/// The handler until the fetcher arrives: `501 Not Implemented`, with the plan as text, so the
-/// routing and classification can be seen end to end. Nothing is fetched.
+
+/// The router tests' handler: `501 Not Implemented`, with the plan as text, so routing and
+/// classification can be checked end to end without the fetcher.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct PlanStub;
 

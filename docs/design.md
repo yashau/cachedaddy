@@ -52,9 +52,9 @@ registry line. Nothing in the core changes.
 
 | Trait | Plugins | The core guarantees | A plugin must |
 |---|---|---|---|
-| Protocol | oci, apt, npm, pypi, maven, go, crates, composer, http, git, actions, tuf | routing, access, storage, coalescing, freshness bookkeeping, revalidation, stale-on-failure, ranges, eviction, stats, metrics; every response streamed | map a request to a cache key, a class (immutable, mutable with TTL, synthesised, pass-through, write) and an upstream request; give expected digests where known; rewrite or synthesise documents (pure, bounded by the memory cap); name its stats group; never touch storage or the network directly |
+| Protocol | oci, apt, npm, pypi, maven, go, crates, composer, http, git, actions, tuf | routing, access, storage, coalescing, freshness bookkeeping, revalidation, stale-on-failure, ranges, eviction, stats, metrics; every response streamed | map a request to a cache key, a class (immutable, mutable with TTL, synthesised, pass-through, write) and an upstream request; give expected digests where known; rewrite or synthesise documents (pure, bounded by the memory cap); name its stats group; optionally set its negative TTL and answer an upstream's token challenge (`token_request`, `token`); never touch storage or the network directly |
 | Blob store | fs, s3 | calls `put` only with a verified hash and the exact bytes; never reads an object it has not committed | the five operations in *Blob store*; idempotent `put`; check each body against its digest and size; never show a partial object; ranged reads; durable once `put` returns |
-| Metadata store | redb, pg | reference-changing writes go through one call each; touches arrive in batches | atomic transactions over entries, blobs and counts; the eviction queries (stats, Actions, ACME and export queries join with those features); safe for concurrent callers |
+| Metadata store | redb, pg | reference-changing writes go through one call each; touches arrive in batches | atomic transactions over entries, blobs and counts; the eviction queries (stats, Actions, ACME and export queries join with those features); safe for concurrent callers; report the memory it keeps (`memory`), counted in the cap |
 | Coordination | in-process, pg | asks for a lease before an upstream fetch and renews it while fetching | grant at most one live lease per key; expire leases of a dead owner; report the owner's address |
 | Auth scheme | static bearer, basic; protocol schemes registered by their protocol plugin | runs it after the address allowlist, before the protocol; logs no secret | turn request credentials into allow or deny (and a principal) without upstream calls on the hot path |
 | Job-token validator | GitHub Actions | runs it on every Actions cache request | verify the token's signature against cached published keys and return its repository and branch scope |
@@ -115,8 +115,8 @@ a loader would add factories without changing a trait.
    (built by the module, e.g. crates' `config.json`), *pass-through* (forwarded uncached, e.g.
    `npm audit`, Actions artifacts) or *write* (Actions cache uploads). A path no rule allows is 404
    (R13). The admitted request and its plan then go to the core's `Handler`
-   (`cachedaddy_core::Handler::serve(route, request, plan)`), which does steps 5 to 9; until the
-   fetcher exists, a stub answers 501 with the plan.
+   (`cachedaddy_core::Handler::serve(route, request, plan)`), which does steps 5 to 9: the
+   `Fetcher` (see *The fetcher*).
 5. **Look up.** The hot index maps the key to an entry: blob hash, size, headers to replay,
    validators (ETag, Last-Modified), fetched-at. A fresh entry is served from the blob store,
    honouring `Range` (R20). The entry's last-used time is marked in memory (see *Touches*).
@@ -126,7 +126,8 @@ a loader would add factories without changing a trait.
    upstream TLS, applies per-upstream timeouts, follows redirects itself and keys the result by
    the client's URL (R13, R22). A stale entry is revalidated with its validators; a 304 just
    renews the entry. Upstream failure with a stale copy present serves the copy, marked stale
-   (R19). Huge objects are fetched in parts (default 16 MiB), each coalesced on its own (R20).
+   (R19). Huge objects are fetched in parts (default 16 MiB), each coalesced on its own (R20);
+   not built yet: the fetcher fetches every object whole.
 8. **Tee.** The body goes, chunk by chunk, to a SHA-256 hasher, a local spool file and every
    waiter. Nothing is buffered whole (R24). Rewritten documents (npm, PyPI pages, Composer) are
    parsed and rewritten on a blocking-task pool, never on the request's async thread (R23).
@@ -137,6 +138,113 @@ a loader would add factories without changing a trait.
 10. **Record.** When the response body ends (or the client leaves), the access log line and the
     request's metric point are written; trace spans and the stats accumulator are updated off
     the request path (R35-R38).
+
+## The fetcher
+
+`cachedaddy_core::Fetcher` is the `Handler` behind the router (`crates/cachedaddy-core/src/fetch`).
+What it settles:
+
+**By class.** *Immutable* is fresh until evicted; an entry whose digest differs from the plan's
+expected digest is fetched again. *Mutable { ttl }* is fresh while `now < fetched_at + ttl`, then
+revalidated. *Synthesised* is `Protocol::synthesise`, served whole with its length. *Pass-through*
+is forwarded with the client's (already bounded) body and streamed back with upstream's status,
+never stored or coalesced. *Write* answers 501 until the Actions cache exists.
+
+**Look up.** The hot index, then `MetadataStore::get_entry` (the entry then joins the index). A
+fresh entry whose blob is gone from the blob store is fetched again. A hit is touched in memory.
+
+**Coalescing and cancellation.** One fetch per (cache, key) at a time, in a map of in-flight
+fetches. The first request starts it on its own task; it asks the `Coordinator` for a lease first
+(the in-process `InProcessCoordinator`: 30 s leases, renewed every third of what is left,
+released when the fetch ends). A lease another replica holds answers 503 for now; streaming from
+the owner joins with replicas. Every later request joins until the entry is committed and the
+fetch leaves the map, and reads the spool from byte 0. No client leaving cancels the fetch, and
+when the last one leaves it still runs to completion and commits, so a retry hits and a shutdown
+drain finishes it. A failure reaches every waiter: before the response head as a status (502,
+504 for a timeout), after it as an aborted body. Waiters are not retried for them: the failure is
+the client's (R17), and the next request starts a fresh fetch.
+
+**Spool, verification, commit.** Each fetch spools to a file in `[spool] path`, created and
+unlinked at once (`tempfile::tempfile_in`), so it lives as long as someone has it open and a
+crash leaves nothing. Chunks are written with `pwrite` and hashed as they land; readers `pread`
+by offset, following a watermark on a watch channel, 64 KiB at a time. **A reader never sends
+the last byte of what it serves (the body or a range) until the body is verified**, and without
+an upstream length it never ends the body before then: a body that fails reaches every client
+as an aborted stream (HTTP/1 closes without the last byte or the final chunk), never as a
+complete one. Verified means: as long as upstream's `Content-Length`, and hashing to the plan's
+expected digest when there is one. A mismatch commits nothing, is logged, and counts in
+`cachedaddy.verification_failures`. Then the blob is put from the spool, then `put_entry`, then
+the index; clients do not wait for the commit, and a commit that fails is logged (they already
+have verified bytes; the next request fetches again).
+
+**Rewritten documents.** Spooled and verified, then read whole within the memory cap (three
+times the document's size is reserved; past it, 503), rewritten on the blocking pool, stored
+under the result's digest and served from the blob store. The rewrite names the cache as the
+client reached it, so the entry's key is the plan's key plus `#base=` and the request's
+`base_url`: each alias has its own entry.
+
+**Upstream client.** hyper-util's pooled client over hyper-rustls (`ring`, Mozilla's roots built
+in through webpki-roots, so a minimal image needs no CA bundle), HTTP/1.1 and HTTP/2 by ALPN; a
+pool per distinct connect timeout; idle connections closed after 90 s. Per cache, `fetch`:
+`connect_timeout` (10 s), `response_timeout` (30 s, to the response head), `read_timeout` (60 s
+without a body byte). The plan's upstreams are tried in order on a connect error, a timeout or a
+5xx; the last answer stands. Redirects (301, 302, 303, 307, 308) are followed up to
+`max_redirects` (5; one more is 502), each hop to the upstream's own host or one of
+`redirect_hosts` (exact names, or `*.example.com` for names below it), never from HTTPS to plain
+HTTP; a 303, and a 301 or 302 of a POST, continue as GET. The result is keyed by the client's
+URL.
+
+**Hygiene (R22).** From a protocol's fields, whatever it copied, the core strips `authorization`,
+`proxy-authorization`, `cookie`, `forwarded`, `via`, `x-forwarded-*`, `x-real-ip`,
+`true-client-ip`, `x-client-ip`, `cf-connecting-ip`, hop-by-hop and framing fields, and the
+fields it sets itself: `user-agent` (`cachedaddy/<version>`), `accept-encoding` (`identity`, so
+the stored bytes are upstream's bytes), `range` (never sent, R20) and the conditionals. The
+cache's `fetch.headers` (secrets, printed redacted) and the validators go only to the origin
+(scheme, host, port) of the plan's upstream URL, never to a redirect's other origin.
+
+**Bearer tokens.** A `401` with a `WWW-Authenticate` challenge from the upstream's own origin is
+parsed (`Challenge`: scheme and parameters) and handed to `Protocol::token_request`; if the
+protocol answers, the core sends that request (with the cache's credentials when the protocol
+asks), reads at most 64 KiB of the answer, gets the token from `Protocol::token`, and retries the
+request once with `Authorization: Bearer`. A token with an `expires_in` is reused for the same
+challenge until a tenth of its life (at most a minute) before it lapses. A request still pays one
+401 round trip before a cached token is used, since the challenge names the scope.
+
+**Negative and stale caching.** An upstream 404 or 410 is remembered in the hot index for the
+cache's `fetch.negative_ttl`, else `Protocol::negative_ttl()` (default 1 min; `0ms` turns it off),
+and answered with the same status. Memory only: a restart forgets them. A mutable entry whose
+revalidation fails (every upstream unreachable, timed out or 5xx) is served stale, with `Warning:
+110 cachedaddy "Response is Stale", 111 cachedaddy "Revalidation Failed"`, while `now <=
+fetched_at + ttl + fetch.stale_if_error` (default `1d`; `0ms` never serves stale). A 404 on
+revalidation is not a failure: it is answered and remembered. Immutable entries are never stale.
+
+**Responses.** Stored with an entry and replayed: `content-type`, `content-encoding`,
+`content-language`, `content-disposition`, `docker-content-digest`,
+`docker-distribution-api-version`. Served: `Content-Length`, `ETag` (upstream's for bytes stored
+unchanged; `"sha256-<hex>"` when upstream gave none or the document was rewritten),
+`Last-Modified`, `Accept-Ranges: bytes`. A client's `If-None-Match` matching the ETag gets 304.
+One `bytes=` range gets 206 with `Content-Range`, or 416 with `bytes */<size>`; several ranges,
+another unit, bad syntax or an `If-Range` that does not match get the whole object (RFC 9110
+allows it). **A range of an object still arriving:** with upstream's length known, it is served
+from the spool as the bytes land (its last byte after verification); without one, it waits for
+the whole body. HEAD answers the same head without a body; a HEAD that misses starts (or joins)
+the full fetch and answers at its head, so it fills the cache.
+
+**Memory cap.** Set aside first: the metadata store's own cache (`MetadataStore::memory`, redb's
+`cache_size`) and, per listener, `max_connections` times (`max_header_size` + 128 KiB) for
+connection buffers; the server refuses to start if that is not below `[limits] memory`. A fetch
+reserves 512 KiB while its body arrives (waiting while none is free, so the cap is
+backpressure, never an allocation past it); a rewrite reserves three times its document; pending
+touches count too. The hot index (entries and remembered 404s, about 200 bytes plus key and
+fields each) gets the rest, least recently used out first, and is evicted whenever a
+reservation or a touch needs the room.
+
+**Touches.** Kept in memory, the latest per entry; written with `MetadataStore::touch` every
+`[touches] interval` (default `60s`), early when they pass an eighth of the budget, and once more
+at shutdown after the drain.
+
+**Not built yet:** fetching huge objects in parts (R20), W3C trace context upstream, streaming
+from another replica's fetch, per-upstream (rather than per-cache) timeouts.
 
 ## Blob store
 
@@ -247,21 +355,24 @@ dump's types move to `cachedaddy-api` when the PostgreSQL backend writes the sam
 `meta` subcommands wiring them to the command line are a follow-up.
 
 **Hot index.** An in-memory, bounded map of recently used entries answers most hits without
-touching the store. The store mostly sees misses and periodic flushes.
+touching the store. The store mostly sees misses and periodic flushes. It is an LRU map sized
+by the memory cap (see *The fetcher*); an entry evicted from it is still in the store.
 
 **Touches.** Last-used times are collected in memory and flushed in one batch every 60 s
-(configurable). A crash loses at most one interval of touches, which only makes eviction a little
-early (R33).
+(`[touches] interval`), and at shutdown. A crash loses at most one interval of touches, which
+only makes eviction a little early (R33).
 
 **Memory cap.** One budget (default about 1 GiB, R28) is shared by the hot index, metadata caches,
-rewrite buffers and in-flight buffers. Over budget, the hot index shrinks first; a document too
-large to rewrite inside the budget is an error, never an OOM.
+rewrite buffers, in-flight buffers and connection buffers. Over budget, the hot index shrinks
+first; a document too large to rewrite inside the budget is an error, never an OOM. The
+accounting is in *The fetcher*.
 
 ## Coalescing
 
 - **In-process, always.** A map from key to the in-flight fetch. The first request starts it;
   others subscribe and read the spool from the start, following a watermark of bytes written.
-  A failed fetch fails its waiters, who may retry once.
+  A failed fetch fails its waiters; none is retried behind the client's back (R17). The
+  cancellation rules are in *The fetcher*.
 - **Across replicas.** The first replica to miss inserts a lease row (key, owner, internal
   address, expiry of about 30 s) and renews it while fetching. A replica that finds a live lease
   streams the object from the owner's internal endpoint while it is in flight, or from the blob
@@ -363,8 +474,15 @@ Exporters sit behind bounded queues and drop with a counter when full.
 `http.server.request.duration` and, for upstream calls, `http.client.request.duration`
 (histograms in seconds, with `http.request.method`, `http.response.status_code`, `url.scheme`,
 `server.address`, `error.type` as the conventions require). Everything cache-specific is
-`cachedaddy.*` (hits, misses, coalesced, stale, bytes served, upstream bytes, evictions,
-storage used), with `cache` and `ecosystem` attributes. `/metrics` uses the standard
+`cachedaddy.*`, with `cache` and `ecosystem` attributes: so far `cachedaddy.hits`,
+`cachedaddy.misses`, `cachedaddy.revalidations`, `cachedaddy.not_modified` (304s),
+`cachedaddy.stale` (stale copies served), `cachedaddy.coalesced`, `cachedaddy.negative_hits`,
+`cachedaddy.bytes_served` and `cachedaddy.upstream_bytes` (in `By`) and
+`cachedaddy.verification_failures`; evictions and storage used join with eviction.
+`http.client.request.duration` is recorded per upstream hop, to the response head, or for a
+fetched 200 to the end of its body, with `server.port`, `cache` and `ecosystem` besides the
+conventions' attributes, and `error.type` `connect`, `request`, `timeout`, `body`, `cancelled`
+or the 5xx status. `/metrics` uses the standard
 OpenTelemetry-to-Prometheus translation: dots become underscores, the unit is suffixed and
 counters end in `_total`, e.g. `http_server_request_duration_seconds`.
 
@@ -387,8 +505,11 @@ cannot mint series with made-up hosts.
 
 The access line (target `cachedaddy::access`) has `method`, `host`, `path` (without the query,
 which may hold tokens), `status`, `bytes` sent, `complete` (false when the body failed or the
-client left), `duration_ms`, `cache`, `client` (the resolved address) and `trace_id`: the
-incoming W3C `traceparent`'s trace id when valid, else a fresh one.
+client left), `duration_ms`, `cache`, `result` (the handler's `Outcome`: `hit`, `miss`,
+`revalidated`, `stale`, `coalesced`, `negative`, `pass`, `synthesised` or `error`),
+`upstream_ms` (to the upstream response head, absent when upstream was not asked), `client` (the
+resolved address) and `trace_id`: the incoming W3C `traceparent`'s trace id when valid, else a
+fresh one.
 
 **Stats history** (R38). Each request adds to an in-memory accumulator keyed by hour, cache,
 group and named client prefix. It is flushed every minute as upserts through the metadata trait;
@@ -408,7 +529,9 @@ secrets as `"<redacted>"`.
 | `[admin]` | `address` (default `127.0.0.1:9464`, local only); `allow`. Serves `/livez`, `/readyz`, `/startupz`, `/metrics`; never a client listener's address |
 | `[shutdown]` | `grace`: how long in-flight requests may run after SIGTERM (default `30s`) |
 | `[[listener]]` | `address`; `allow` and `trusted_proxies`: address prefixes; `tls = { cert, key }`: PEM files, plain HTTP without. `tls.acme` joins with ACME. `max_connections` (default 1024), `max_header_size` (default `64KiB`, 1 KiB to 1 MiB), `header_timeout` (default `30s`), `body_timeout` (default `60s`), `idle_timeout` (default `2m`) |
-| `[[cache]]` | `name`; `type`: the protocol plugin; `hosts`: at least one, the rest aliases; `path_prefix` (default `/`); `allow`; `max_size`; `max_idle`; `max_request_body` (default `1MiB`). Every other key is the plugin's |
+| `[spool]` | `path`: a directory on local disk for bodies in flight (default `/var/lib/cachedaddy/spool`) |
+| `[touches]` | `interval`: how often last-used times are written (default `60s`) |
+| `[[cache]]` | `name`; `type`: the protocol plugin; `hosts`: at least one, the rest aliases; `path_prefix` (default `/`); `allow`; `max_size`; `max_idle`; `max_request_body` (default `1MiB`); `fetch`, a table: `connect_timeout` (`10s`), `response_timeout` (`30s`), `read_timeout` (`60s`), `max_redirects` (`5`, at most 20), `redirect_hosts` (none), `negative_ttl` (the protocol's), `stale_if_error` (`1d`), `headers` (upstream credentials, secrets). Every other key is the plugin's |
 | `[blob]`, `[metadata]` | `type`, then the plugin's keys. Both required. `type = "fs"`: `path`. `type = "redb"`: `path`; `cache_size` (default `64MiB`) |
 | `[[exporter]]` | `name` (default: the `type`); `type`; then the plugin's keys |
 
@@ -519,7 +642,7 @@ path = "/var/lib/cachedaddy/metadata.redb"
 | `cachedaddy` | the binary and its library: configuration loading, the plugin registry (one feature-gated line per plugin), logging, signals |
 | `cachedaddy-api` | every plugin trait and the owned types they exchange |
 | `cachedaddy-conformance` | the shared test suite for each trait |
-| `cachedaddy-core` | listeners, router, request pipeline, admin endpoints and metrics (so far); then coalescer, fetcher, freshness, hot index, memory budget, eviction engine and built-in policies, in-process coordinator, stats accumulator, ACME |
+| `cachedaddy-core` | listeners, router, request pipeline, admin endpoints, metrics, the fetcher (coalescer, upstream client, spool, freshness, hot index, memory budget, touches) and the in-process coordinator (so far); then the eviction engine and built-in policies, stats accumulator, ACME |
 | `cachedaddy-proto-{http,oci,apt,npm,pypi,maven,go,crates,composer,git,actions,tuf}` | protocol plugins, one per ecosystem |
 | `cachedaddy-blob-{fs,s3}` | blob stores |
 | `cachedaddy-meta-{redb,pg}` | metadata stores |
@@ -569,8 +692,10 @@ docs.rs page or repository. Only what is listed here was verified.
 | serde_path_to_error | 0.1.20 (2025-09-15) | the key path of a deserialisation error (`hosts[0]`); toml 1.2.3 keeps its own error's key path private | configuration errors that name the key |
 | thiserror | 2.0.21 (2026-09-23) | `derive(Error)` | error types |
 | clap | 4.6.10 (2026-11-24) | `derive`; subcommands, value enums | command line |
-| hyper | 1.13.0 (2026-11-23) | features `server`, `client`, `http1`, `http2`; HTTP/1 `header_read_timeout` restarts for every request head, keep-alive included; `max_header_size` answers 431; both connection types have `graceful_shutdown` | HTTP servers (client feature only in tests) |
-| hyper-util | 0.1.21 (2026-09-24) | `tokio` feature: `TokioIo`, `TokioTimer`, `TokioExecutor`. Its auto builder reads the HTTP/2 preface with no timeout and does not expose HTTP/1's `max_header_size`, so the listener chooses the protocol itself; its `server-graceful` is not needed, since hyper's own `graceful_shutdown` is used | tokio glue |
+| hyper | 1.13.0 (2026-11-23) | features `server`, `client`, `http1`, `http2`; HTTP/1 `header_read_timeout` restarts for every request head, keep-alive included; `max_header_size` answers 431; both connection types have `graceful_shutdown` | HTTP servers; the upstream client's connections |
+| hyper-util | 0.1.21 (2026-09-24) | `tokio` feature: `TokioIo`, `TokioTimer`, `TokioExecutor`. Its auto builder reads the HTTP/2 preface with no timeout and does not expose HTTP/1's `max_header_size`, so the listener chooses the protocol itself; its `server-graceful` is not needed, since hyper's own `graceful_shutdown` is used. `client-legacy`: the pooled `Client` with `HttpConnector` (`set_connect_timeout`, `enforce_http(false)`), `pool_idle_timeout` with a `pool_timer` | tokio glue; the upstream connection pool |
+| hyper-rustls | 0.27.10 (2026-09-20) | `HttpsConnectorBuilder::with_tls_config`, `https_or_http`, `enable_all_versions` (ALPN `h2`, `http/1.1`); features `ring`, `http1`, `http2`, `tls12`, default features (aws-lc-rs) off | upstream TLS |
+| webpki-roots | 1.0.12 (2026-11-10) | Mozilla's root certificates as `TLS_SERVER_ROOTS` | upstream trust, built in |
 | http, http-body, http-body-util | 1.5.0 (2026-07-29), 1.1.0 (2026-07-13), 0.1.5 (2026-08-12) | `Limited` (a body size cap with `LengthLimitError`), `collect` | request and response types, the bounded request body |
 | listenfd | 1.0.2 (2025-01-19) | reads `LISTEN_FDS` (and `LISTEN_PID`), validates each descriptor as a TCP socket, marks it close-on-exec; the `unsafe` stays in that crate (cachedaddy forbids its own) | systemd socket activation |
 | tower, tower-http | 0.5.3 (2026-01-12), 0.7.1 (2026-08-31) | `timeout`, `limit`, `trace`, `sensitive-headers` features | not used: the few layers needed are written directly |
@@ -588,7 +713,7 @@ docs.rs page or repository. Only what is listed here was verified.
 | sha2 | 0.11.2 (2026-11-25) | RustCrypto, maintained | SHA-256; built with `opt-level = 3` in test builds too, where unoptimised hashing is slow |
 | tokio-util | 0.7.20 (2026-10-09) | `io::ReaderStream::with_capacity` turns an `AsyncRead` into a stream of `Bytes` | ranged reads of the filesystem store |
 | serde_json | 1.0.154 (2026-10-11) | serde's JSON, one value per call (`to_writer`, `from_str`) | the metadata dump |
-| tempfile | 3.27.0 (2026-03-11) | `tempdir()` under `TMPDIR`, removed on drop | test directories |
+| tempfile | 3.27.0 (2026-03-11) | `tempdir()` under `TMPDIR`, removed on drop; `tempfile_in(dir)`, a file unlinked at once (`O_TMPFILE` on Linux) | test directories; spool files |
 | tracing, tracing-subscriber | 0.1.44 (2025-12-18), 0.3.23 (2026-03-13) | `json`, `env-filter`, `fmt` features | logs |
 | opentelemetry, opentelemetry-otlp, tracing-opentelemetry | 0.33.1, 0.33.1 (2026-10-09), 0.34.0 (2026-09-23) | OTLP over gRPC (`grpc-tonic`) and HTTP (`http-proto`, `http-json`); traces, metrics, logs | OTLP |
 | opentelemetry_sdk | 0.33.1 (2026-10-09) | `SdkMeterProvider` with several readers; histogram `with_boundaries` | the instruments |
