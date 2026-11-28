@@ -1,0 +1,398 @@
+//! Tests of configuration loading, against the dummy plugins.
+
+use std::ffi::OsString;
+use std::time::Duration;
+
+use cachedaddy_api::{ByteSize, HumanDuration};
+
+use crate::config::{LoadError, Loaded, LogFormat, Problem, load, parse, render};
+use crate::dummy;
+
+/// Every section, every core key.
+const FULL: &str = r#"
+[log]
+format = "pretty"
+level = "info,cachedaddy=debug"
+
+[limits]
+memory = "2GiB"
+max_size = "500GiB"
+
+[[listener]]
+address = "[::]:443"
+allow = ["10.0.0.0/8", "2001:db8::/32"]
+tls = { cert = "/etc/cachedaddy/cert.pem", key = "/etc/cachedaddy/key.pem" }
+
+[[listener]]
+address = "0.0.0.0:80"
+trusted_proxies = ["192.0.2.1"]
+
+[[cache]]
+name = "npm"
+type = "dummy"
+hosts = ["npm.cache.example.org", "NPM.old.example.org"]
+upstream = "https://registry.npmjs.org/"
+token = "s3cret"
+
+[[cache]]
+name = "pypi-torch"
+type = "dummy"
+hosts = ["cache.example.org"]
+path_prefix = "/pypi-torch"
+allow = ["192.168.0.0/16"]
+max_size = "60GiB"
+max_idle = "30d"
+upstream = "https://download.pytorch.org/whl/"
+
+[blob]
+type = "dummy"
+path = "/var/lib/cachedaddy/blobs"
+
+[metadata]
+type = "dummy"
+path = "/var/lib/cachedaddy/metadata.redb"
+
+[[exporter]]
+type = "dummy"
+token = "exporter-secret"
+"#;
+
+/// Just the required sections.
+const MINIMAL: &str = r#"
+[blob]
+type = "dummy"
+
+[metadata]
+type = "dummy"
+"#;
+
+fn vars(pairs: &[(&str, &str)]) -> Vec<(OsString, OsString)> {
+    pairs
+        .iter()
+        .map(|(name, value)| (OsString::from(name), OsString::from(value)))
+        .collect()
+}
+
+fn loaded(text: &str, env: &[(&str, &str)]) -> Loaded {
+    match parse(text, vars(env), &dummy::registry()) {
+        Ok(loaded) => loaded,
+        Err(problems) => panic!("{problems:#?}"),
+    }
+}
+
+fn problems(text: &str, env: &[(&str, &str)]) -> Vec<String> {
+    match parse(text, vars(env), &dummy::registry()) {
+        Ok(_) => panic!("the configuration was accepted"),
+        Err(problems) => problems.iter().map(ToString::to_string).collect(),
+    }
+}
+
+#[test]
+fn parses_every_section() {
+    let config = loaded(FULL, &[]).config;
+    assert_eq!(config.log.format, LogFormat::Pretty);
+    assert_eq!(config.log.level, "info,cachedaddy=debug");
+    assert_eq!(config.limits.memory, ByteSize(2 << 30));
+    assert_eq!(config.limits.max_size, Some(ByteSize(500 << 30)));
+
+    assert_eq!(config.listener.len(), 2);
+    assert_eq!(config.listener[0].address.port(), 443);
+    assert_eq!(String::from(config.listener[0].allow[1]), "2001:db8::/32");
+    assert!(config.listener[0].tls.is_some());
+    assert_eq!(
+        String::from(config.listener[1].trusted_proxies[0]),
+        "192.0.2.1/32"
+    );
+
+    let [npm, torch] = &config.cache[..] else {
+        panic!("{:?}", config.cache);
+    };
+    assert_eq!(npm.common.name.as_str(), "npm");
+    assert_eq!(npm.common.type_name, "dummy");
+    let hosts: Vec<String> = npm.common.hosts.iter().map(ToString::to_string).collect();
+    assert_eq!(hosts, ["npm.cache.example.org", "npm.old.example.org"]);
+    assert_eq!(npm.common.path_prefix.to_string(), "/");
+    assert_eq!(
+        npm.settings["upstream"].as_str(),
+        Some("https://registry.npmjs.org/")
+    );
+    assert_eq!(torch.common.path_prefix.to_string(), "/pypi-torch");
+    assert_eq!(torch.common.max_size, Some(ByteSize(60 << 30)));
+    assert_eq!(
+        torch.common.max_idle,
+        Some(HumanDuration(Duration::from_hours(720)))
+    );
+
+    assert_eq!(config.blob.type_name, "dummy");
+    assert_eq!(
+        config.metadata.settings["path"].as_str(),
+        Some("/var/lib/cachedaddy/metadata.redb")
+    );
+    assert_eq!(config.exporter[0].name.as_str(), "dummy");
+}
+
+#[test]
+fn fills_in_defaults() {
+    let config = loaded(MINIMAL, &[]).config;
+    assert_eq!(config.log.format, LogFormat::Json);
+    assert_eq!(config.log.level, "info");
+    assert_eq!(config.limits.memory, ByteSize(1 << 30));
+    assert_eq!(config.limits.max_size, None);
+    assert!(config.listener.is_empty() && config.cache.is_empty() && config.exporter.is_empty());
+}
+
+#[test]
+fn builders_follow_the_configuration() {
+    let plugins = loaded(FULL, &[]).plugins;
+    let names: Vec<&str> = plugins
+        .caches
+        .iter()
+        .map(|(name, _)| name.as_str())
+        .collect();
+    assert_eq!(names, ["npm", "pypi-torch"]);
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let instances = runtime.block_on(plugins.build()).unwrap();
+    assert_eq!(instances.caches.len(), 2);
+    assert!(format!("{:?}", instances.blob).contains("/var/lib/cachedaddy/blobs"));
+    assert_eq!(instances.exporters[0].0.as_str(), "dummy");
+}
+
+#[test]
+fn environment_overrides_reach_core_and_plugin_keys() {
+    let config = loaded(
+        FULL,
+        &[
+            ("CACHEDADDY_LOG__FORMAT", "json"),
+            ("CACHEDADDY_LIMITS__MEMORY", "512MiB"),
+            ("CACHEDADDY_CACHE__PYPI_TORCH__MAX_IDLE", "7d"),
+            (
+                "CACHEDADDY_CACHE__NPM__UPSTREAM",
+                "https://npm.example.org/",
+            ),
+            ("CACHEDADDY_LISTENER__1__ADDRESS", "0.0.0.0:8080"),
+        ],
+    )
+    .config;
+    assert_eq!(config.log.format, LogFormat::Json);
+    assert_eq!(config.limits.memory, ByteSize(512 << 20));
+    assert_eq!(
+        config.cache[1].common.max_idle,
+        Some(HumanDuration(Duration::from_hours(168)))
+    );
+    assert_eq!(
+        config.cache[0].settings["upstream"].as_str(),
+        Some("https://npm.example.org/")
+    );
+    assert_eq!(config.listener[1].address.port(), 8080);
+}
+
+#[test]
+fn rendering_redacts_secrets_and_reads_back() {
+    let rendered = render(&loaded(FULL, &[]).config).unwrap();
+    assert!(
+        !rendered.contains("s3cret") && !rendered.contains("exporter-secret"),
+        "{rendered}"
+    );
+    assert_eq!(
+        rendered.matches("token = \"<redacted>\"").count(),
+        2,
+        "{rendered}"
+    );
+    assert!(rendered.contains("max_idle = \"30d\""), "{rendered}");
+    let again = render(&loaded(&rendered, &[]).config).unwrap();
+    assert_eq!(again, rendered);
+}
+
+#[test]
+fn a_syntax_error_says_where() {
+    let found = problems("[log\nlevel = 1", &[]);
+    assert_eq!(found.len(), 1);
+    assert!(
+        found[0].starts_with("TOML parse error at line 1"),
+        "{found:?}"
+    );
+}
+
+#[test]
+fn missing_storage_is_named() {
+    assert_eq!(
+        problems("", &[]),
+        [
+            "blob: missing: every configuration names its blob store, as `[blob]` with a `type`",
+            "metadata: missing: every configuration names its metadata store, as `[metadata]` with a `type`",
+        ]
+    );
+}
+
+#[test]
+fn errors_name_the_key_including_inside_plugin_settings() {
+    let text = format!(
+        "{MINIMAL}\n{}",
+        r#"
+        [logs]
+
+        [limits]
+        memory = "lots"
+
+        [[listener]]
+        address = "[::]:443"
+        tls = { cert = "/c.pem" }
+
+        [[cache]]
+        name = "npm"
+        type = "dummy"
+        hosts = ["npm.example.org"]
+        max_size = "60XB"
+        upstreem = "https://registry.npmjs.org/"
+
+        [[cache]]
+        name = "go"
+        type = "go"
+        hosts = ["go.example.org"]
+
+        [[cache]]
+        type = "dummy"
+        hosts = ["bad host"]
+
+        [[cache]]
+        type = "dummy"
+        hosts = ["ok.example.org"]
+
+        [[cache]]
+        name = "prefix"
+        type = "dummy"
+        hosts = ["ok.example.org"]
+        path_prefix = "/x/"
+        "#
+    );
+    let found = problems(&text, &[]);
+    let expected = [
+        "cache.npm.upstreem: unknown field `upstreem`, expected one of `upstream`, `path`, `token`, `ttl`",
+        "cache.npm.max_size: invalid size \"60XB\"",
+        "cache.go.type: unknown cache type \"go\"; this build has: dummy",
+        "cache[2].hosts[0]: invalid host \"bad host\"",
+        "cache[3]: missing field `name`",
+        "cache.prefix.path_prefix: invalid path prefix \"/x/\"",
+        "limits.memory: invalid size \"lots\"",
+        "listener[0].tls: missing field `key`",
+        "logs: unknown section; the sections are log, limits, listener, cache, blob, metadata, exporter",
+    ];
+    assert_eq!(found.len(), expected.len(), "{found:#?}");
+    for (found, want) in found.iter().zip(expected) {
+        assert!(found.starts_with(want), "{found:?} is not {want:?}");
+    }
+}
+
+#[test]
+fn clashes_between_sections_are_caught() {
+    let text = format!(
+        "{MINIMAL}\n{}",
+        r#"
+        [log]
+        level = "info,=nonsense="
+
+        [[listener]]
+        address = "[::]:80"
+        [[listener]]
+        address = "[::]:80"
+
+        [[cache]]
+        name = "a"
+        type = "dummy"
+        hosts = ["x.example.org"]
+        [[cache]]
+        name = "a"
+        type = "dummy"
+        hosts = ["X.example.org"]
+        [[cache]]
+        name = "b"
+        type = "dummy"
+        hosts = []
+
+        [[exporter]]
+        type = "dummy"
+        [[exporter]]
+        type = "dummy"
+        "#
+    );
+    let found = problems(&text, &[]);
+    let expected = [
+        "log.level: not a level or filter",
+        "listener[1].address: [::]:80 is used by an earlier listener",
+        "cache.a.name: another cache is named \"a\"",
+        "cache.a.hosts: x.example.org/ is also cache \"a\"",
+        "cache.b.hosts: list at least one host",
+        "exporter.dummy.name: another exporter is named \"dummy\"",
+    ];
+    for want in expected {
+        assert!(
+            found.iter().any(|f| f.starts_with(want)),
+            "no {want:?} in {found:#?}"
+        );
+    }
+    assert_eq!(found.len(), expected.len(), "{found:#?}");
+}
+
+#[test]
+fn address_prefixes_must_be_networks() {
+    let found = problems(
+        &format!(
+            "{MINIMAL}\n{}",
+            r#"
+            [[listener]]
+            address = "[::]:80"
+            allow = ["10.0.0.1/8", "10.0.0.0/33", "fe80::/10", "fe80::1/10"]
+            "#
+        ),
+        &[],
+    );
+    assert_eq!(
+        found,
+        ["listener[0].allow[0]: address prefix \"10.0.0.1/8\" has host bits set after /8",]
+    );
+}
+
+#[test]
+fn override_problems_name_the_variable() {
+    let found = problems(
+        MINIMAL,
+        &[
+            ("CACHEDADDY_BLOB__TYPE__X", "x"),
+            ("CACHEDADDY_LIMITS__MEMORY", "huge"),
+        ],
+    );
+    assert_eq!(
+        found,
+        [
+            "CACHEDADDY_BLOB__TYPE__X: `blob.type` is not a table",
+            "limits.memory: invalid size \"huge\": write bytes, or a whole number with a unit (B, KiB, MiB, GiB, TiB, KB, MB, GB, TB)",
+        ]
+    );
+}
+
+#[test]
+fn load_names_the_file() {
+    let registry = dummy::registry();
+    let missing = std::path::Path::new("/nonexistent/cachedaddy.toml");
+    let error = load(missing, vars(&[]), &registry).unwrap_err();
+    assert!(matches!(error, LoadError::Read { .. }), "{error:?}");
+    assert!(
+        error
+            .to_string()
+            .starts_with("cannot read the configuration /nonexistent/cachedaddy.toml: ")
+    );
+
+    let invalid = LoadError::Invalid {
+        path: missing.to_owned(),
+        problems: vec![Problem {
+            key: "log.level".to_owned(),
+            message: "bad".to_owned(),
+        }],
+    };
+    assert_eq!(
+        invalid.to_string(),
+        "the configuration /nonexistent/cachedaddy.toml is invalid:\n  log.level: bad"
+    );
+}

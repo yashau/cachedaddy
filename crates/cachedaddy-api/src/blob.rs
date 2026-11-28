@@ -1,0 +1,72 @@
+//! The blob store trait: content-addressed object storage.
+
+use std::fmt::Debug;
+
+use crate::{BoxFuture, BoxStream, ByteStream, Digest, Result};
+
+/// Where object bytes live (a filesystem, an S3-compatible bucket), each stored once under its
+/// SHA-256 at [`Digest::object_key`] (R30).
+///
+/// **The core guarantees:** it calls [`BlobStore::put`] only after hashing the bytes, with the
+/// verified digest and the exact size and bytes; it never reads an object it has not committed;
+/// it calls [`BlobStore::list`] only for the orphan sweep.
+///
+/// **A plugin must:** make `put` idempotent (same digest, same bytes, so concurrent puts are safe
+/// without conditional writes); serve byte ranges; be durable once `put` returns; be safe for
+/// concurrent callers.
+pub trait BlobStore: Send + Sync + Debug {
+    /// Stores `size` bytes from `body` under `digest`. A no-op success if the object already
+    /// exists.
+    ///
+    /// # Errors
+    ///
+    /// [`crate::Error::Invalid`] if the body is not `size` bytes; otherwise the backend's error.
+    /// After an error nothing is stored under `digest`.
+    fn put(&self, digest: Digest, size: u64, body: ByteStream) -> BoxFuture<'_, Result<()>>;
+
+    /// Streams the object, or the part of it in `range`.
+    ///
+    /// # Errors
+    ///
+    /// [`crate::Error::NotFound`] if it does not exist; [`crate::Error::Invalid`] if the range
+    /// starts past its end.
+    fn get(&self, digest: Digest, range: ByteRange) -> BoxFuture<'_, Result<ByteStream>>;
+
+    /// The object's size, or `None` if it does not exist.
+    ///
+    /// # Errors
+    ///
+    /// The backend's error.
+    fn head(&self, digest: Digest) -> BoxFuture<'_, Result<Option<u64>>>;
+
+    /// Removes the object. Success if it does not exist.
+    ///
+    /// # Errors
+    ///
+    /// The backend's error.
+    fn delete(&self, digest: Digest) -> BoxFuture<'_, Result<()>>;
+
+    /// Every stored digest whose lowercase hex starts with `prefix` (empty for all), in any
+    /// order. For the orphan sweep only; a backend error ends the stream with an error item.
+    fn list(&self, prefix: String) -> BoxStream<'_, Result<Digest>>;
+}
+
+/// A byte range of an object: from `start` to `end` (exclusive), or to the object's end.
+///
+/// The core turns a client's `Range` header (including suffix ranges) into this form.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ByteRange {
+    /// The first byte's offset.
+    pub start: u64,
+    /// One past the last byte, or `None` for the rest of the object. Clamped to the object's
+    /// size.
+    pub end: Option<u64>,
+}
+
+impl ByteRange {
+    /// The whole object.
+    pub const FULL: Self = Self {
+        start: 0,
+        end: None,
+    };
+}

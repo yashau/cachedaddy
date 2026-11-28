@@ -30,12 +30,15 @@ client ─► listener (TCP, rustls) ─► router (Host, path prefix) ─► ac
 Pluggable throughout (R48). Every major part is a trait in `cachedaddy-api`; the core depends only
 on those traits.
 
-**Registry.** Each plugin crate exports a factory: a type name (the `type` in configuration), a
-configuration struct it deserialises from its own TOML table, and a constructor returning the
-trait object. The binary's registry lists every compiled-in factory, one line each. At startup it
-reads the configuration, looks up each section's `type` and builds as many instances as are
+**Registry.** Each plugin crate exports a factory (`cachedaddy_api::Factory`): a type name
+(`TYPE`, the `type` in configuration), a configuration struct (`Config`) it deserialises from its
+section's own keys, and an async constructor (`build`) returning the trait object. The binary's
+registry has a slot per plugin kind and lists every compiled-in factory, one line each. Loading
+the configuration looks up each section's `type` and deserialises its settings, so validation
+covers every plugin without starting one; `serve` then builds as many instances as are
 configured: two `npm` caches with different upstreams, several `http` caches, one blob store
-shared by all.
+shared by all. The slots so far are the kinds the configuration instantiates (protocols, blob and
+metadata stores, exporters); the others join with the sections that name them.
 
 **Two levels.**
 - *Compile time:* every plugin crate sits behind a Cargo feature of the binary, and its registry
@@ -51,16 +54,21 @@ registry line. Nothing in the core changes.
 |---|---|---|---|
 | Protocol | oci, apt, npm, pypi, maven, go, crates, composer, http, git, actions, tuf | routing, access, storage, coalescing, freshness bookkeeping, revalidation, stale-on-failure, ranges, eviction, stats, metrics; every response streamed | map a request to a cache key, a class (immutable, mutable with TTL, synthesised, pass-through, write) and an upstream request; give expected digests where known; rewrite or synthesise documents (pure, bounded by the memory cap); name its stats group; never touch storage or the network directly |
 | Blob store | fs, s3 | calls `put` only with a verified hash and the exact bytes; never reads an object it has not committed | the five operations in *Blob store*; idempotent `put`; ranged reads; durable once `put` returns |
-| Metadata store | redb, pg | reference-changing writes go through one call each; touches arrive in batches | atomic transactions over entries, blobs and counts; the eviction, stats and Actions queries; safe for concurrent callers |
+| Metadata store | redb, pg | reference-changing writes go through one call each; touches arrive in batches | atomic transactions over entries, blobs and counts; the eviction queries (stats, Actions, ACME and export queries join with those features); safe for concurrent callers |
 | Coordination | in-process, pg | asks for a lease before an upstream fetch and renews it while fetching | grant at most one live lease per key; expire leases of a dead owner; report the owner's address |
 | Auth scheme | static bearer, basic; protocol schemes registered by their protocol plugin | runs it after the address allowlist, before the protocol; logs no secret | turn request credentials into allow or deny (and a principal) without upstream calls on the hot path |
 | Job-token validator | GitHub Actions | runs it on every Actions cache request | verify the token's signature against cached published keys and return its repository and branch scope |
-| DNS-01 provider | cloudflare, rfc2136 | asks for one TXT record per challenge and removes it after | create and delete the record; say when it is visible |
-| Exporter | prometheus, otlp, loki, sentry | feeds it through a bounded queue off the request path | never block; drop and count when its endpoint is down |
+| DNS-01 provider | cloudflare, rfc2136 | asks for one TXT record per challenge and removes it after | create the record, returning once it is visible; delete it |
+| Exporter | prometheus, otlp, loki, sentry | feeds it through a bounded queue off the request path | never block; drop and count when its endpoint is down (logs so far; metric points and spans join with the metrics and OTLP exporters) |
 | Eviction policy | global LRU, per-cache max size, per-cache idle age | runs every configured policy, combines their choices, applies reference counts and the orphan grace | choose entries or blobs to drop from the metadata store's view; delete nothing itself |
 
 The in-process coordinator and the three eviction policies are built into the core, since every
 build needs them; they still register like any plugin.
+
+The doc comments in `cachedaddy-api` are each trait's full contract. Methods that do I/O return a
+boxed future (`BoxFuture`), since an `async fn` in a trait is not object-safe; pure ones
+(classifying, rewriting, an auth check) are plain functions. Bodies are a `ByteStream` of `Bytes`
+chunks; the only whole buffers are the small rewritten or synthesised documents.
 
 **Conformance.** Each trait ships a shared test suite in `cachedaddy-conformance`; every plugin
 must pass it. Blob and metadata suites run against real servers (see *Testing*); the protocol
@@ -266,14 +274,51 @@ these roll-ups and the storage counters, so history needs no other service.
 
 ## Configuration
 
-TOML, one file, with environment overrides (`CACHEDADDY_` plus the key path, `__` between levels)
-for secrets and containers. Validated in full before use; a bad reload is rejected and the old
-configuration keeps running. Reload on SIGHUP, without restarting the process.
+TOML, one file, with environment overrides for secrets and containers. `cachedaddy check-config
+--config <path>` validates it and prints it resolved: defaults filled in, overrides applied,
+secrets as `"<redacted>"`.
+
+| Section | Keys |
+|---|---|
+| `[log]` | `format`: `json` (default) or `pretty`, overridden by `serve --log-format`; `level`: `info` (default) or `tracing` filter directives |
+| `[limits]` | `memory`: the memory cap (default `1GiB`); `max_size`: the global storage budget (optional) |
+| `[[listener]]` | `address`; `allow` and `trusted_proxies`: address prefixes; `tls = { cert, key }`: PEM files, plain HTTP without. `tls.acme` joins with ACME |
+| `[[cache]]` | `name`; `type`: the protocol plugin; `hosts`: at least one, the rest aliases; `path_prefix` (default `/`); `allow`; `max_size`; `max_idle`. Every other key is the plugin's |
+| `[blob]`, `[metadata]` | `type`, then the plugin's keys. Both required |
+| `[[exporter]]` | `name` (default: the `type`); `type`; then the plugin's keys |
+
+Sizes are bytes or a whole number with a unit (`B`, `KiB` to `TiB`, `KB` to `TB`); durations a
+whole number with `ms`, `s`, `m`, `h` or `d`. Names are 1 to 63 of `a-z`, `0-9` and `-`, starting
+with a letter. Unknown keys are errors, in the core's sections and (by each plugin's choice) in
+its settings.
+
+**Environment overrides:** `CACHEDADDY_` plus the key path, `__` between levels:
+`CACHEDADDY_LOG__LEVEL=debug`. After an array of tables the next segment picks an element by
+index or by name (an unnamed exporter's `type`), `_` standing for `-`:
+`CACHEDADDY_CACHE__PYPI_TORCH__TOKEN`. The value is read as one TOML value, or as a string if it
+is not one; where the file has a string at that key it is always a string, so a numeric token
+stays text.
+
+**Validated in full before use:** every section is checked and every problem reported, named by
+its key (`cache.npm.max_size`, `listener[0].tls`, `cache.npm.type` for a type this build lacks,
+with the types it has) or by the variable that caused it.
+
+**Reload on SIGHUP**, without restarting the process; a bad reload is rejected and the old
+configuration keeps running. Loading has no side effects, so a reload is a second load beside the
+running configuration. So far SIGHUP loads, validates and logs the result; applying it (swapping
+caches and listeners) arrives with the listeners and router.
 
 ```toml
+[log]
+format = "json"
+
+[limits]
+memory = "1GiB"
+max_size = "500GiB"
+
 [[listener]]
 address = "[::]:443"
-tls = { acme = { domains = ["*.cache.example.org"], dns01 = "cloudflare" } }
+tls = { cert = "/etc/cachedaddy/cert.pem", key = "/etc/cachedaddy/key.pem" }
 
 [[cache]]
 name = "npm"
@@ -289,6 +334,14 @@ path_prefix = "/pypi"                   # ... or one hostname with path prefixes
 upstream = "https://pypi.org/simple/"
 max_size = "60GiB"
 max_idle = "30d"
+
+[blob]
+type = "fs"
+path = "/var/lib/cachedaddy/blobs"
+
+[metadata]
+type = "redb"
+path = "/var/lib/cachedaddy/metadata.redb"
 ```
 
 ## Shutdown, restart and health
@@ -323,7 +376,7 @@ max_idle = "30d"
 
 | Crate | Holds |
 |---|---|
-| `cachedaddy` | the binary: configuration loading, the plugin registry (one feature-gated line per plugin), signals |
+| `cachedaddy` | the binary and its library: configuration loading, the plugin registry (one feature-gated line per plugin), logging, signals |
 | `cachedaddy-api` | every plugin trait and the owned types they exchange |
 | `cachedaddy-conformance` | the shared test suite for each trait |
 | `cachedaddy-core` | router, request pipeline, coalescer, fetcher, freshness, hot index, memory budget, eviction engine and built-in policies, in-process coordinator, stats accumulator, rustls and ACME |
@@ -370,6 +423,12 @@ docs.rs page or repository. Only what is listed here was verified.
 | Crate | Version (released) | Verified | Role |
 |---|---|---|---|
 | tokio | 1.54.1 (2026-10-21) | features `rt-multi-thread`, `net`, `fs`, `signal`, `sync` | runtime |
+| bytes | 1.12.2 (2026-11-17) | `Bytes`, the chunk type hyper and tokio use | body chunks in `cachedaddy-api` |
+| futures-core | 0.3.34 (2026-08-11) | the `Stream` trait alone, no executor | `ByteStream` and listings in `cachedaddy-api` |
+| serde | 1.0.229 (2026-07-18) | `derive` | configuration types |
+| serde_path_to_error | 0.1.20 (2025-09-15) | the key path of a deserialisation error (`hosts[0]`); toml 1.2.3 keeps its own error's key path private | configuration errors that name the key |
+| thiserror | 2.0.21 (2026-09-23) | `derive(Error)` | error types |
+| clap | 4.6.10 (2026-11-24) | `derive`; subcommands, value enums | command line |
 | hyper | 1.13.0 (2026-11-23) | features `server`, `client`, `http1`, `http2` | HTTP |
 | hyper-util | 0.1.21 (2026-09-24) | `server-graceful` feature; `server::graceful::GracefulShutdown` | server glue, graceful drain |
 | tower, tower-http | 0.5.3 (2026-01-12), 0.7.1 (2026-08-31) | `timeout`, `limit`, `trace`, `sensitive-headers` features | middleware |

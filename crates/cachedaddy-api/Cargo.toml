@@ -1,0 +1,18 @@
+[package]
+name = "cachedaddy-api"
+description = "The plugin traits of cachedaddy and the owned types they exchange"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+bytes.workspace = true
+futures-core.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true
