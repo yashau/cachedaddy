@@ -46,4 +46,13 @@ jobs:
           # Only main writes the cache; PRs read it. Otherwise concurrent PRs overwrite each
           # other's entries and nobody gets a hit.
           save-if: ${{ github.ref == 'refs/heads/main' }}
+      # The online audits (impostor commits, known-vulnerable actions) need a GitHub token. It
+      # goes to this one step, read-only, and not to `mise run ci` below: that runs cargo and
+      # build scripts, which must never see a token. With no token the gate's own lint:zizmor
+      # stays offline, so the audits are not run twice.
+      - run: mise run lint:zizmor
+        env:
+          GH_TOKEN: ${{ github.token }}
+          # Debug level makes the log show which audits ran, or were skipped for want of a token.
+          RUST_LOG: zizmor=debug
       - run: mise run ci
