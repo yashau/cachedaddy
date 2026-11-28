@@ -1304,3 +1304,55 @@ async fn large_body_child() {
     assert_eq!(h.upstream.count(&format!("/data/{LEN}")), 1);
     h.stop().await;
 }
+
+#[tokio::test]
+async fn the_access_line_names_the_cache_result_and_the_upstream_time() {
+    let captured = crate::tests::Captured::default();
+    let writer = captured.clone();
+    // As in the router's access-line test: a second dispatcher keeps callsite interest from
+    // being decided by a parallel test with no subscriber.
+    let _second = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+    let _logging = tracing::subscriber::set_default(
+        tracing_subscriber::fmt()
+            .json()
+            .with_writer(move || writer.clone())
+            .finish(),
+    );
+    let h = Harness::new().await;
+    h.get("/i/hello").await;
+    h.get("/i/hello").await;
+    h.get("/i/missing").await;
+    h.get("/i/missing").await;
+    let mut lines = Vec::new();
+    for _ in 0..50 {
+        let text = String::from_utf8(captured.0.lock().unwrap().clone()).unwrap();
+        lines = text
+            .lines()
+            .filter(|l| l.contains("\"target\":\"cachedaddy::access\""))
+            .map(str::to_owned)
+            .collect();
+        if lines.len() == 4 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(lines.len(), 4, "{lines:#?}");
+    let results: Vec<bool> = [
+        "\"result\":\"miss\"",
+        "\"result\":\"hit\"",
+        "\"result\":\"miss\"",
+        "\"result\":\"negative\"",
+    ]
+    .iter()
+    .zip(&lines)
+    .map(|(want, line)| line.contains(want))
+    .collect();
+    assert_eq!(results, [true; 4], "{lines:#?}");
+    assert!(lines[0].contains("\"upstream_ms\":"), "{}", lines[0]);
+    assert!(
+        !lines[1].contains("upstream_ms"),
+        "a hit asks nobody: {}",
+        lines[1]
+    );
+    h.stop().await;
+}
