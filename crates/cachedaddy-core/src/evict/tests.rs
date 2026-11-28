@@ -644,6 +644,8 @@ struct Gate {
     at_listing: AtomicBool,
     /// `forget_orphan` forgets, then stops before answering `true`.
     at_forget: AtomicBool,
+    /// `get_entry` reads, then stops before answering.
+    at_get: AtomicBool,
     arrived: Notify,
     release: Semaphore,
     put_entries: AtomicUsize,
@@ -654,6 +656,7 @@ impl Gate {
         Self {
             at_listing: AtomicBool::new(false),
             at_forget: AtomicBool::new(false),
+            at_get: AtomicBool::new(false),
             arrived: Notify::new(),
             release: Semaphore::new(0),
             put_entries: AtomicUsize::new(0),
@@ -715,7 +718,13 @@ impl EvictionView for Gated {
 
 impl MetadataStore for Gated {
     fn get_entry(&self, key: EntryKey) -> BoxFuture<'_, Result<Option<Entry>>> {
-        self.inner.get_entry(key)
+        Box::pin(async move {
+            let entry = self.inner.get_entry(key).await;
+            if self.gate.at_get.swap(false, Ordering::SeqCst) {
+                self.gate.stop().await;
+            }
+            entry
+        })
     }
     fn put_entry(&self, key: EntryKey, entry: Entry) -> BoxFuture<'_, Result<()>> {
         Box::pin(async move {
@@ -768,9 +777,49 @@ impl MetadataStore for Gated {
     }
 }
 
-/// A harness whose metadata store is gated, `/i/hello` committed and then evicted, so its blob
-/// is an orphan; and an evictor that deletes orphans at once.
-async fn orphaned_hello() -> (Harness, Arc<Gate>, Arc<Evictor>, Digest) {
+#[tokio::test]
+async fn an_entry_read_just_before_its_eviction_stays_out_of_the_hot_index() {
+    let (h, gate) = gated().await;
+    assert_eq!(h.get("/i/hello").await.text(), "hello world");
+    let k = Harness::key("/i/hello");
+    // Out of the index (squeezed out by the memory cap, say), so the next request reads the
+    // store; it stops there with the entry read.
+    h.fetcher.eviction_parts().memory.remove(&k);
+    gate.at_get.store(true, Ordering::SeqCst);
+    let reading = {
+        let h_address = h.address;
+        tokio::spawn(async move {
+            let stream = tokio::net::TcpStream::connect(h_address).await.unwrap();
+            let (mut sender, connection) =
+                hyper::client::conn::http1::handshake(TokioIo::new(stream))
+                    .await
+                    .unwrap();
+            tokio::spawn(connection);
+            let request = http::Request::get("/i/hello")
+                .header("host", "cache.test")
+                .body(Empty::<Bytes>::new())
+                .unwrap();
+            Reply::read(sender.send_request(request).await.unwrap()).await
+        })
+    };
+    gate.arrived.notified().await;
+    // Evicted meanwhile; then the lookup answers.
+    let budget = limits(test_cache(None, None), Some(1), 100);
+    let evictor = harness_evictor(&h, &budget, mins(10)).await;
+    assert_eq!(evictor.pass().await.unwrap().evicted, 1);
+    gate.release.add_permits(1);
+    let reply = reading.await.unwrap();
+    assert_eq!(reply.status, 200, "served from the bytes the grace keeps");
+    assert!(
+        !h.fetcher.indexed(&k),
+        "an evicted entry is not put back in the index"
+    );
+    assert!(h.metadata.get_entry(k).await.unwrap().is_none());
+    h.stop().await;
+}
+
+/// A harness whose metadata store is gated.
+async fn gated() -> (Harness, Arc<Gate>) {
     let gate = Arc::new(Gate::new());
     let shared = Arc::clone(&gate);
     let setup = Setup {
@@ -783,7 +832,13 @@ async fn orphaned_hello() -> (Harness, Arc<Gate>, Arc<Evictor>, Digest) {
         })),
         ..Setup::default()
     };
-    let h = Harness::with(setup).await;
+    (Harness::with(setup).await, gate)
+}
+
+/// A gated harness with `/i/hello` committed and then evicted, so its blob is an orphan; and an
+/// evictor that deletes orphans at once.
+async fn orphaned_hello() -> (Harness, Arc<Gate>, Arc<Evictor>, Digest) {
+    let (h, gate) = gated().await;
     assert_eq!(h.get("/i/hello").await.text(), "hello world");
     let digest = sha256(b"hello world");
     let idle = limits(test_cache(None, Some(Duration::ZERO)), None, 95);
