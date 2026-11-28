@@ -72,6 +72,8 @@ macro_rules! metadata_store_tests {
             eviction_views,
             long_listings_stay_in_order,
             evict_entries_and_blobs,
+            orphaned_size_follows_the_orphans,
+            strays_are_adopted_as_orphans,
             shared_blob_kept_while_referenced,
             orphans_are_forgotten_in_two_steps,
             concurrent_writers_keep_counts,

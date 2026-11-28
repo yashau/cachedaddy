@@ -12,8 +12,9 @@ use std::time::Duration;
 use cachedaddy::config::{self, Loaded, LogFormat};
 use cachedaddy::registry::Registry;
 use cachedaddy::{banner, logging, serve};
+use cachedaddy_core::evict::{Limits, built_in};
 use cachedaddy_core::{
-    Fetcher, InProcessCoordinator, Inherited, Metrics, Options, Server, connection_memory,
+    Evictor, Fetcher, InProcessCoordinator, Inherited, Metrics, Options, Server, connection_memory,
 };
 use clap::{Parser, Subcommand};
 use tokio::signal::unix::{SignalKind, signal};
@@ -237,6 +238,9 @@ async fn run(path: &Path, registry: &Registry, loaded: Loaded, inherited: Inheri
             return ExitCode::FAILURE;
         }
     };
+    let Some((evictor, limits)) = evictor(&config, &fetcher, &metrics).await else {
+        return ExitCode::FAILURE;
+    };
     let server = match Server::start(spec, Arc::clone(&fetcher) as _, metrics, inherited).await {
         Ok(server) => server,
         Err(error) => {
@@ -248,12 +252,20 @@ async fn run(path: &Path, registry: &Registry, loaded: Loaded, inherited: Inheri
         info!(%address, "listening");
     }
     info!(address = %server.admin_address(), "admin listener serving /livez, /readyz, /startupz, /metrics");
+    // Both in the background: serving starts at once (R39).
+    evictor.spawn();
+    evictor.spawn_reconcile();
     info!(
         caches = instances.caches.len(),
         "running; waiting for SIGTERM or SIGINT"
     );
     let mut grace = config.shutdown.grace.0;
-    let signal = match wait(path, registry, &server, &mut grace).await {
+    let running = Running {
+        server: &server,
+        evictor: &evictor,
+        limits: &limits,
+    };
+    let signal = match wait(path, registry, &running, &mut grace).await {
         Ok(signal) => signal,
         Err(error) => {
             error!(%error, "cannot watch signals");
@@ -265,6 +277,8 @@ async fn run(path: &Path, registry: &Registry, loaded: Loaded, inherited: Inheri
     if drained.cut > 0 {
         warn!(cut = drained.cut, "connections cut after the grace period");
     }
+    evictor.shutdown().await;
+    drop(evictor);
     // The last touches go to the metadata store before it closes.
     fetcher.shutdown().await;
     drop(fetcher);
@@ -278,7 +292,7 @@ async fn run(path: &Path, registry: &Registry, loaded: Loaded, inherited: Inheri
 async fn wait(
     path: &Path,
     registry: &Registry,
-    server: &Server,
+    running: &Running<'_>,
     grace: &mut Duration,
 ) -> std::io::Result<&'static str> {
     let mut terminate = signal(SignalKind::terminate())?;
@@ -301,7 +315,7 @@ async fn wait(
             return Ok(received);
         }
         match load(path, registry) {
-            Ok(loaded) => reload(server, loaded, grace).await,
+            Ok(loaded) => reload(running, loaded, grace).await,
             Err(error) => {
                 error!(%error, "SIGHUP: reload rejected; the running configuration stays");
             }
@@ -309,10 +323,45 @@ async fn wait(
     }
 }
 
+/// The evictor for `config`, not started yet, and the limits it enforces; `None` (logged) if
+/// its policies cannot be built.
+async fn evictor(
+    config: &config::Config,
+    fetcher: &Fetcher,
+    metrics: &Metrics,
+) -> Option<(Evictor, Limits)> {
+    let limits = serve::eviction_limits(config);
+    let policies = match built_in(&limits).await {
+        Ok(policies) => policies,
+        Err(error) => {
+            error!(%error, "cannot start eviction");
+            return None;
+        }
+    };
+    let evictor = Evictor::new(
+        fetcher,
+        metrics,
+        config.eviction,
+        policies,
+        serve::eviction_caches(config),
+    );
+    Some((evictor, limits))
+}
+
+/// What a reload changes.
+struct Running<'a> {
+    server: &'a Server,
+    evictor: &'a Evictor,
+    /// The eviction limits started with: `[limits]` and `[eviction]` need a restart.
+    limits: &'a Limits,
+}
+
 /// Applies a reloaded configuration: the caches' protocols are built anew and the route table
-/// swapped; listeners follow (see [`Server::reload`]); the shutdown grace period is taken. The
-/// rest (logging, limits, storage, exporters, `[admin]`) needs a restart.
-async fn reload(server: &Server, loaded: Loaded, grace: &mut Duration) {
+/// swapped; listeners follow (see [`Server::reload`]); the shutdown grace period is taken; the
+/// caches' own eviction limits (`max_size`, `max_idle`) apply. The rest (logging, `[limits]`,
+/// `[eviction]`, storage, exporters, `[admin]`) needs a restart.
+async fn reload(running: &Running<'_>, loaded: Loaded, grace: &mut Duration) {
+    let server = running.server;
     let Loaded { config, plugins } = loaded;
     let protocols = match config::build_caches(plugins.caches).await {
         Ok(protocols) => protocols,
@@ -335,6 +384,19 @@ async fn reload(server: &Server, loaded: Loaded, grace: &mut Duration) {
     {
         Ok(reloaded) => {
             *grace = config.shutdown.grace.0;
+            let limits = Limits {
+                max_size: running.limits.max_size,
+                low_water: running.limits.low_water,
+                ..serve::eviction_limits(&config)
+            };
+            match built_in(&limits).await {
+                Ok(policies) => running
+                    .evictor
+                    .reconfigure(policies, serve::eviction_caches(&config)),
+                Err(error) => {
+                    error!(%error, "SIGHUP: the caches' eviction limits stay as they were");
+                }
+            }
             info!(
                 caches,
                 added = ?reloaded.added,
@@ -346,7 +408,7 @@ async fn reload(server: &Server, loaded: Loaded, grace: &mut Duration) {
                 warn!(change, "SIGHUP: this change needs a restart");
             }
             warn!(
-                "SIGHUP: log, limits, spool, touches, blob, metadata and exporter sections apply only after a restart"
+                "SIGHUP: log, limits, spool, touches, eviction, blob, metadata and exporter sections apply only after a restart"
             );
         }
         Err(error) => error!(%error, "SIGHUP: reload rejected; the running configuration stays"),

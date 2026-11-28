@@ -2,7 +2,7 @@
 //!
 //! | Table | Key | Value |
 //! |---|---|---|
-//! | `meta` | name | `schema`, `format` (the redb major that wrote the file), `total_size` |
+//! | `meta` | name | `schema`, `format` (the redb major that wrote the file), `total_size`, `orphaned_size` |
 //! | `entries` | (cache, key) | digest, size, fetched-at, last-used, `ETag`, `Last-Modified`, headers |
 //! | `entries_by_last_used` | (cache, last-used, key) | none: the per-cache LRU index |
 //! | `blobs` | digest | size, reference count, last-used, orphaned-at |
@@ -22,7 +22,7 @@ use redb::{ReadableTable, Table, TableDefinition, WriteTransaction};
 
 /// This build's table layout. Raised with every change to a table or its encoding; a store with
 /// another version is refused at open, and moved across by export and import.
-pub(crate) const SCHEMA_VERSION: u64 = 1;
+pub(crate) const SCHEMA_VERSION: u64 = 2;
 
 /// The redb major version, which is its file format: redb promises no compatibility across
 /// majors. Kept equal to the major of the `redb` dependency.
@@ -60,6 +60,7 @@ pub(crate) const ORPHANS: TableDefinition<(u64, [u8; 32]), ()> = TableDefinition
 pub(crate) const SCHEMA_KEY: &str = "schema";
 pub(crate) const FORMAT_KEY: &str = "format";
 pub(crate) const TOTAL_SIZE_KEY: &str = "total_size";
+pub(crate) const ORPHANED_SIZE_KEY: &str = "orphaned_size";
 
 /// Any redb error, as the plugin error.
 pub(crate) fn backend(error: impl Into<redb::Error>) -> Error {
@@ -227,14 +228,23 @@ impl<'t> Tables<'t> {
     }
 
     fn add_total(&mut self, delta: u64, add: bool) -> Result<()> {
-        let total = self.meta(TOTAL_SIZE_KEY)?.unwrap_or(0);
-        let total = if add {
-            total.checked_add(delta)
+        self.add_counter(TOTAL_SIZE_KEY, delta, add)
+    }
+
+    /// Moves the bytes of orphaned blobs not yet forgotten by `delta`.
+    fn add_orphaned(&mut self, delta: u64, add: bool) -> Result<()> {
+        self.add_counter(ORPHANED_SIZE_KEY, delta, add)
+    }
+
+    fn add_counter(&mut self, name: &'static str, delta: u64, add: bool) -> Result<()> {
+        let value = self.meta(name)?.unwrap_or(0);
+        let value = if add {
+            value.checked_add(delta)
         } else {
-            total.checked_sub(delta)
+            value.checked_sub(delta)
         }
-        .ok_or_else(|| corrupt("the total size"))?;
-        self.set_meta(TOTAL_SIZE_KEY, total)
+        .ok_or_else(|| corrupt(name))?;
+        self.set_meta(name, value)
     }
 
     /// Records `entry` under (`cache`, `key`), replacing any entry there, with every count and
@@ -288,20 +298,26 @@ impl<'t> Tables<'t> {
         self.raise_blob(entry.digest, at)
     }
 
-    /// Drops the entry, if any, orphaning its blob at `now` if that was its last reference.
-    pub(crate) fn remove_entry(&mut self, cache: &str, key: &str, now: u64) -> Result<()> {
+    /// Drops the entry, if any, orphaning its blob at `now` if that was its last reference;
+    /// says whether there was one.
+    pub(crate) fn remove_entry(&mut self, cache: &str, key: &str, now: u64) -> Result<bool> {
         let Some(entry) = self.entry(cache, key)? else {
-            return Ok(());
+            return Ok(false);
         };
         self.entries.remove((cache, key)).map_err(backend)?;
         self.entries_by_last_used
             .remove((cache, entry.last_used, key))
             .map_err(backend)?;
-        self.remove_ref(entry.digest, cache, key, now)
+        self.remove_ref(entry.digest, cache, key, now)?;
+        Ok(true)
     }
 
-    /// Drops every entry referring to the blob.
-    pub(crate) fn remove_blob_entries(&mut self, digest: [u8; 32], now: u64) -> Result<()> {
+    /// Drops every entry referring to the blob, and returns them as (cache, key).
+    pub(crate) fn remove_blob_entries(
+        &mut self,
+        digest: [u8; 32],
+        now: u64,
+    ) -> Result<Vec<(String, String)>> {
         let mut referring = Vec::new();
         for row in self
             .blob_entries
@@ -315,10 +331,10 @@ impl<'t> Tables<'t> {
             }
             referring.push((cache.to_owned(), key.to_owned()));
         }
-        for (cache, key) in referring {
-            self.remove_entry(&cache, &key, now)?;
+        for (cache, key) in &referring {
+            self.remove_entry(cache, key, now)?;
         }
-        Ok(())
+        Ok(referring)
     }
 
     /// Drops the record of an unreferenced blob; says whether it did.
@@ -333,9 +349,31 @@ impl<'t> Tables<'t> {
             self.orphans
                 .remove((orphaned_at, digest))
                 .map_err(backend)?;
+            self.add_orphaned(blob.size, false)?;
         }
         self.blobs.remove(digest).map_err(backend)?;
         self.add_total(blob.size, false)?;
+        Ok(true)
+    }
+
+    /// Records a blob that has no record as an orphan of `size` bytes at `now`; says whether it
+    /// did.
+    pub(crate) fn adopt_orphan(&mut self, digest: [u8; 32], size: u64, now: u64) -> Result<bool> {
+        if self.blob(digest)?.is_some() {
+            return Ok(false);
+        }
+        self.set_blob(
+            digest,
+            StoredBlob {
+                size,
+                refs: 0,
+                last_used: now,
+                orphaned_at: Some(now),
+            },
+        )?;
+        self.orphans.insert((now, digest), ()).map_err(backend)?;
+        self.add_total(size, true)?;
+        self.add_orphaned(size, true)?;
         Ok(true)
     }
 
@@ -353,6 +391,7 @@ impl<'t> Tables<'t> {
             self.orphans
                 .insert((orphaned_at, digest), ())
                 .map_err(backend)?;
+            self.add_orphaned(blob.size, true)?;
         }
         self.add_total(blob.size, true)
     }
@@ -377,6 +416,7 @@ impl<'t> Tables<'t> {
                 },
             )?;
             self.orphans.insert((now, *digest), ()).map_err(backend)?;
+            self.add_orphaned(blob.size, true)?;
         }
         Ok(u64::try_from(unmarked.len()).expect("a count fits in u64"))
     }
@@ -426,6 +466,7 @@ impl<'t> Tables<'t> {
             self.orphans
                 .remove((orphaned_at, digest))
                 .map_err(backend)?;
+            self.add_orphaned(blob.size, false)?;
         }
         if blob.refs > 0 {
             self.blobs_by_last_used
@@ -470,6 +511,7 @@ impl<'t> Tables<'t> {
         if blob.refs == 0 {
             blob.orphaned_at = Some(now);
             self.orphans.insert((now, digest), ()).map_err(backend)?;
+            self.add_orphaned(blob.size, true)?;
         } else {
             self.blobs_by_last_used
                 .insert((blob.last_used, digest), ())

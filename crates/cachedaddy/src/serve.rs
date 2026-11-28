@@ -3,6 +3,7 @@
 use std::sync::Arc;
 
 use cachedaddy_api::{CacheName, Protocol};
+use cachedaddy_core::evict::{CacheLimits, Limits};
 use cachedaddy_core::{Route, RouteTable, Spec};
 
 use crate::config::Config;
@@ -39,6 +40,36 @@ pub fn routes(
         });
     }
     RouteTable::new(routes)
+}
+
+/// The limits the evictor's built-in policies enforce for `config`: each cache's `max_size` and
+/// `max_idle`, `[limits] max_size` and `[eviction] low_water`.
+#[must_use]
+pub fn eviction_limits(config: &Config) -> Limits {
+    Limits {
+        caches: config
+            .cache
+            .iter()
+            .map(|cache| CacheLimits {
+                name: cache.common.name.clone(),
+                ecosystem: cache.common.type_name.clone(),
+                max_size: cache.common.max_size.map(|size| size.0),
+                max_idle: cache.common.max_idle.map(|idle| idle.0),
+            })
+            .collect(),
+        max_size: config.limits.max_size.map(|size| size.0),
+        low_water: config.eviction.low_water,
+    }
+}
+
+/// Each cache and its ecosystem, whose storage the evictor reports.
+#[must_use]
+pub fn eviction_caches(config: &Config) -> Vec<(CacheName, String)> {
+    config
+        .cache
+        .iter()
+        .map(|cache| (cache.common.name.clone(), cache.common.type_name.clone()))
+        .collect()
 }
 
 /// What the core serves for `config`.
@@ -101,6 +132,72 @@ mod tests {
         assert_eq!((pypi.name.as_str(), rest), ("pypi", "/simple/"));
         assert_eq!(pypi.max_request_body, 1 << 20);
         assert!(table.route("cache.example.org", "/npm").is_none());
+    }
+
+    #[test]
+    fn eviction_limits_follow_the_configuration() {
+        let text = r#"
+            [limits]
+            max_size = "1GiB"
+
+            [eviction]
+            low_water = 80
+
+            [[cache]]
+            name = "npm"
+            type = "dummy"
+            hosts = ["npm.example.org"]
+            max_size = "100MiB"
+
+            [[cache]]
+            name = "pypi"
+            type = "dummy"
+            hosts = ["pypi.example.org"]
+            max_idle = "7d"
+
+            [blob]
+            type = "dummy"
+
+            [metadata]
+            type = "dummy"
+        "#;
+        let loaded =
+            config::parse(text, Vec::<(OsString, OsString)>::new(), &dummy::registry()).unwrap();
+        let limits = super::eviction_limits(&loaded.config);
+        assert_eq!((limits.max_size, limits.low_water), (Some(1 << 30), 80));
+        let caches: Vec<_> = limits
+            .caches
+            .iter()
+            .map(|c| {
+                (
+                    c.name.as_str(),
+                    c.ecosystem.as_str(),
+                    c.max_size,
+                    c.max_idle,
+                )
+            })
+            .collect();
+        assert_eq!(
+            caches,
+            [
+                ("npm", "dummy", Some(100 << 20), None),
+                (
+                    "pypi",
+                    "dummy",
+                    None,
+                    Some(std::time::Duration::from_hours(168))
+                ),
+            ]
+        );
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let policies = runtime
+            .block_on(cachedaddy_core::evict::built_in(&limits))
+            .unwrap();
+        let reasons: Vec<_> = policies.iter().map(|p| p.reason).collect();
+        assert_eq!(reasons, ["idle-age", "max-size", "budget"]);
+        assert_eq!(super::eviction_caches(&loaded.config).len(), 2);
     }
 
     /// The whole `serve` path with the compiled-in storage: configuration, every plugin built

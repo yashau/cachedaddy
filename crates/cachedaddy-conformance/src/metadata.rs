@@ -139,8 +139,14 @@ async fn cache_size(store: &dyn MetadataStore, cache_name: &str) -> u64 {
     store.cache_size(cache(cache_name)).await.unwrap()
 }
 
-async fn evict(store: &dyn MetadataStore, entries: &[EntryKey], blobs: &[Digest], secs: u64) {
-    store
+/// Evicts, and returns the entries dropped, sorted.
+async fn evict(
+    store: &dyn MetadataStore,
+    entries: &[EntryKey],
+    blobs: &[Digest],
+    secs: u64,
+) -> Vec<EntryKey> {
+    let mut dropped = store
         .evict(
             Victims {
                 entries: entries.to_vec(),
@@ -150,6 +156,12 @@ async fn evict(store: &dyn MetadataStore, entries: &[EntryKey], blobs: &[Digest]
         )
         .await
         .unwrap();
+    dropped.sort();
+    dropped
+}
+
+async fn orphaned_size(store: &dyn MetadataStore) -> u64 {
+    store.orphaned_size().await.unwrap()
 }
 
 /// `get_entry` of a missing key is `None`; a put entry comes back exactly (headers in order,
@@ -389,8 +401,9 @@ pub async fn long_listings_stay_in_order<H: MetadataHarness>() {
     assert_eq!(cache_size(&*store, "bulk").await, total);
 }
 
-/// `evict` drops the chosen entries, and every entry of any cache referring to a chosen blob;
-/// blobs at zero are orphaned at its `now`; evicting what is already gone changes nothing.
+/// `evict` drops the chosen entries, and every entry of any cache referring to a chosen blob,
+/// and returns each entry it dropped once; blobs at zero are orphaned at its `now`; evicting
+/// what is already gone changes nothing and returns nothing.
 pub async fn evict_entries_and_blobs<H: MetadataHarness>() {
     let harness = H::new().await;
     let store = open(&harness).await;
@@ -402,7 +415,8 @@ pub async fn evict_entries_and_blobs<H: MetadataHarness>() {
     put(&*store, &pypi1, entry(b, 200, 1)).await;
     put(&*store, &pypi2, entry(c, 400, 1)).await;
 
-    evict(&*store, std::slice::from_ref(&npm1), &[b], 50).await;
+    let dropped = evict(&*store, std::slice::from_ref(&npm1), &[b], 50).await;
+    assert_eq!(dropped, [npm1.clone(), npm2.clone(), pypi1.clone()]);
     for gone in [&npm1, &npm2, &pypi1] {
         assert_eq!(get(&*store, gone).await, None, "{gone:?} was not evicted");
     }
@@ -417,10 +431,115 @@ pub async fn evict_entries_and_blobs<H: MetadataHarness>() {
     assert_eq!(store.total_size().await.unwrap(), 700);
 
     // Again, and with victims that never existed: no error, and nothing moves.
-    evict(&*store, &[npm1, key("npm", "never")], &[b, blob(9)], 60).await;
+    let dropped = evict(&*store, &[npm1, key("npm", "never")], &[b, blob(9)], 60).await;
+    assert_eq!(dropped, Vec::<EntryKey>::new());
     assert_eq!(orphans(&*store, at(51)).await, BTreeSet::from([a, b]));
     assert_eq!(blob_digests(&*store).await, [c]);
-    evict(&*store, &[], &[], 70).await;
+    assert_eq!(evict(&*store, &[], &[], 70).await, Vec::<EntryKey>::new());
+
+    // An entry named both itself and through its blob is dropped, and returned, once.
+    let dropped = evict(&*store, std::slice::from_ref(&pypi2), &[c], 80).await;
+    assert_eq!(dropped, [pypi2]);
+}
+
+/// `orphaned_size` is the part of `total_size` no entry refers to: it grows when a blob's last
+/// reference goes, shrinks when the blob is referred to again or forgotten, and counts a shared
+/// blob only once no cache refers to it.
+pub async fn orphaned_size_follows_the_orphans<H: MetadataHarness>() {
+    let harness = H::new().await;
+    let store = open(&harness).await;
+    let (a, b) = (blob(1), blob(2));
+    put(&*store, &key("npm", "k1"), entry(a, 100, 1)).await;
+    put(&*store, &key("pypi", "k1"), entry(a, 100, 1)).await;
+    put(&*store, &key("npm", "k2"), entry(b, 200, 1)).await;
+    assert_eq!(orphaned_size(&*store).await, 0);
+
+    evict(&*store, &[key("npm", "k1")], &[], 10).await;
+    assert_eq!(orphaned_size(&*store).await, 0, "pypi still refers to it");
+    evict(&*store, &[key("pypi", "k1"), key("npm", "k2")], &[], 20).await;
+    assert_eq!(orphaned_size(&*store).await, 300);
+    assert_eq!(store.total_size().await.unwrap(), 300);
+
+    // Referred to again: no longer orphaned.
+    put(&*store, &key("npm", "again"), entry(b, 200, 30)).await;
+    assert_eq!(orphaned_size(&*store).await, 100);
+    // A replaced entry's blob is orphaned by the put.
+    put(&*store, &key("npm", "again"), entry(blob(3), 50, 40)).await;
+    assert_eq!(orphaned_size(&*store).await, 300);
+
+    assert!(store.forget_orphan(a).await.unwrap());
+    assert_eq!(orphaned_size(&*store).await, 200);
+    assert!(store.forget_orphan(b).await.unwrap());
+    assert_eq!(orphaned_size(&*store).await, 0);
+    assert_eq!(store.total_size().await.unwrap(), 50);
+}
+
+/// Startup reconciliation's two calls: `known_blobs` says which digests have a record,
+/// referenced or orphaned; `adopt_orphans` records only the unknown ones, as orphans at its
+/// `now` counted in both sizes, which the orphan two-step then forgets; a blob referred to
+/// before or after its adoption keeps its reference.
+pub async fn strays_are_adopted_as_orphans<H: MetadataHarness>() {
+    let harness = H::new().await;
+    let store = open(&harness).await;
+    let (referenced, orphaned, stray, raced) = (blob(1), blob(2), blob(3), blob(4));
+    put(&*store, &key("npm", "k1"), entry(referenced, 100, 1)).await;
+    put(&*store, &key("npm", "k2"), entry(orphaned, 200, 1)).await;
+    evict(&*store, &[key("npm", "k2")], &[], 10).await;
+
+    let known = store
+        .known_blobs(vec![stray, referenced, orphaned, raced])
+        .await
+        .unwrap();
+    assert_eq!(known, [false, true, true, false]);
+    assert_eq!(
+        store.known_blobs(Vec::new()).await.unwrap(),
+        Vec::<bool>::new()
+    );
+
+    // A commit wins the race for `raced` between the two calls.
+    put(&*store, &key("pypi", "k"), entry(raced, 400, 15)).await;
+    let adopted = store
+        .adopt_orphans(
+            vec![
+                (stray, 800),
+                (referenced, 100),
+                (orphaned, 200),
+                (raced, 400),
+            ],
+            at(20),
+        )
+        .await
+        .unwrap();
+    assert_eq!(adopted, 1, "only the stray had no record");
+    assert_eq!(store.total_size().await.unwrap(), 1500);
+    assert_eq!(orphaned_size(&*store).await, 1000);
+    assert_eq!(orphans(&*store, at(20)).await, BTreeSet::from([orphaned]));
+    assert_eq!(
+        orphans(&*store, at(21)).await,
+        BTreeSet::from([orphaned, stray])
+    );
+    assert_eq!(blob_digests(&*store).await, [referenced, raced]);
+    assert_eq!(cache_size(&*store, "pypi").await, 400);
+    assert_eq!(
+        store
+            .adopt_orphans(vec![(stray, 800)], at(30))
+            .await
+            .unwrap(),
+        0,
+        "adopted once"
+    );
+    assert_eq!(
+        orphans(&*store, at(21)).await,
+        BTreeSet::from([orphaned, stray])
+    );
+
+    // Referred to after its adoption, the stray is a blob like any other.
+    put(&*store, &key("npm", "late"), entry(stray, 800, 40)).await;
+    assert!(!store.forget_orphan(stray).await.unwrap());
+    assert_eq!(orphaned_size(&*store).await, 200);
+    assert_eq!(store.total_size().await.unwrap(), 1500);
+    assert!(store.forget_orphan(orphaned).await.unwrap());
+    assert_eq!(orphaned_size(&*store).await, 0);
 }
 
 /// A blob two caches share stays referenced, and is not forgotten, until neither refers to it.

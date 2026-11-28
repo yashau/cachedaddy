@@ -12,7 +12,9 @@ use cachedaddy_api::{
     BlobStore, ByteSize, CacheName, Exporter, HumanDuration, InstanceName, MetadataStore, Protocol,
 };
 pub use cachedaddy_core::net::{AddrPrefix, Host, PathPrefix};
-pub use cachedaddy_core::settings::{Admin, Fetch, Listener, Shutdown, Spool, Tls, Touches};
+pub use cachedaddy_core::settings::{
+    Admin, Eviction, Fetch, Listener, Shutdown, Spool, Tls, Touches,
+};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use toml::{Table, Value};
@@ -22,9 +24,9 @@ use crate::overrides;
 use crate::registry::{Builder, PrepareError, Registry, Slot};
 
 /// The top-level sections.
-const SECTIONS: [&str; 11] = [
-    "log", "limits", "admin", "shutdown", "spool", "touches", "listener", "cache", "blob",
-    "metadata", "exporter",
+const SECTIONS: [&str; 12] = [
+    "log", "limits", "admin", "shutdown", "spool", "touches", "eviction", "listener", "cache",
+    "blob", "metadata", "exporter",
 ];
 
 /// The keys of a `[[cache]]` table the core reads; every other key is the protocol plugin's.
@@ -58,6 +60,8 @@ pub struct Config {
     pub spool: Spool,
     /// `[touches]`.
     pub touches: Touches,
+    /// `[eviction]`.
+    pub eviction: Eviction,
     /// `[[listener]]`.
     pub listener: Vec<Listener>,
     /// `[[cache]]`.
@@ -413,6 +417,7 @@ fn sections(table: Table, registry: &Registry, p: &mut Problems) -> Option<Loade
     let mut shutdown = Shutdown::default();
     let mut spool = Spool::default();
     let mut touches = Touches::default();
+    let mut eviction = Eviction::default();
     let mut listeners = Vec::new();
     let mut caches = Vec::new();
     let mut blob = None;
@@ -426,6 +431,7 @@ fn sections(table: Table, registry: &Registry, p: &mut Problems) -> Option<Loade
             "shutdown" => shutdown = p.parse(value, "shutdown").unwrap_or_default(),
             "spool" => spool = p.parse(value, "spool").unwrap_or_default(),
             "touches" => touches = p.parse(value, "touches").unwrap_or_default(),
+            "eviction" => eviction = p.parse(value, "eviction").unwrap_or_default(),
             "listener" => {
                 for (label, item) in p.elements(value, "listener", Naming::Index) {
                     if let Some(listener) = p.parse(Value::Table(item), &label) {
@@ -466,6 +472,9 @@ fn sections(table: Table, registry: &Registry, p: &mut Problems) -> Option<Loade
     if touches.interval.0.is_zero() {
         p.push("touches.interval", "must be longer than 0ms");
     }
+    for (key, message) in eviction.problems() {
+        p.push(&format!("eviction.{key}"), message);
+    }
     check(&log, &admin, &listeners, &caches, &exporters, p);
     let (blob, blob_builder) = blob?;
     let (metadata, metadata_builder) = metadata?;
@@ -491,6 +500,7 @@ fn sections(table: Table, registry: &Registry, p: &mut Problems) -> Option<Loade
             shutdown,
             spool,
             touches,
+            eviction,
             listener: listeners
                 .into_iter()
                 .map(|(_, listener)| listener)
