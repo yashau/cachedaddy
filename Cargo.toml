@@ -19,6 +19,7 @@ cachedaddy-blob-fs = { path = "crates/cachedaddy-blob-fs" }
 cachedaddy-conformance = { path = "crates/cachedaddy-conformance" }
 cachedaddy-core = { path = "crates/cachedaddy-core" }
 cachedaddy-meta-redb = { path = "crates/cachedaddy-meta-redb" }
+cachedaddy-proto-http = { path = "crates/cachedaddy-proto-http" }
 bytes = "1.12.2"
 clap = { version = "4.6.10", features = ["derive"] }
 futures-core = "0.3.34"

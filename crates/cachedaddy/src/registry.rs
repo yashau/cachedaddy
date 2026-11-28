@@ -49,6 +49,8 @@ impl Registry {
         registry.blob.add(cachedaddy_blob_fs::Factory);
         #[cfg(feature = "meta-redb")]
         registry.metadata.add(cachedaddy_meta_redb::Factory);
+        #[cfg(feature = "proto-http")]
+        registry.protocol.add(cachedaddy_proto_http::Factory);
         registry
     }
 }
