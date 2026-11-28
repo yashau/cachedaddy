@@ -41,10 +41,15 @@ impl Registry {
     /// registry.protocol.add(cachedaddy_proto_npm::Factory);
     /// ```
     ///
-    /// No plugin crate exists yet, so this build has none.
     #[must_use]
     pub fn compiled_in() -> Self {
-        Self::empty()
+        #[allow(unused_mut, reason = "a build with no plugin features adds nothing")]
+        let mut registry = Self::empty();
+        #[cfg(feature = "blob-fs")]
+        registry.blob.add(cachedaddy_blob_fs::Factory);
+        #[cfg(feature = "meta-redb")]
+        registry.metadata.add(cachedaddy_meta_redb::Factory);
+        registry
     }
 }
 
@@ -239,7 +244,7 @@ mod tests {
 
     #[test]
     fn an_empty_build_says_it_has_none() {
-        let error = Registry::compiled_in()
+        let error = Registry::empty()
             .blob
             .prepare("fs", Table::new())
             .err()
@@ -264,6 +269,31 @@ mod tests {
         };
         assert_eq!(path, "upstream");
         assert!(message.contains("expected a string"), "{message}");
+    }
+
+    #[test]
+    #[cfg(all(feature = "blob-fs", feature = "meta-redb"))]
+    fn the_default_build_has_the_storage_plugins() {
+        let registry = Registry::compiled_in();
+        assert_eq!(registry.blob.types(), ["fs"]);
+        assert_eq!(registry.metadata.types(), ["redb"]);
+        let (resolved, _) = registry
+            .metadata
+            .prepare(
+                "redb",
+                settings("path = '/var/lib/cachedaddy/metadata.redb'"),
+            )
+            .unwrap();
+        assert_eq!(
+            resolved,
+            settings("path = '/var/lib/cachedaddy/metadata.redb'\ncache_size = '64MiB'")
+        );
+        let error = registry
+            .blob
+            .prepare("fs", settings("path = '/x'\nsize = 1"))
+            .err()
+            .unwrap();
+        assert!(matches!(error, PrepareError::Settings { .. }), "{error:?}");
     }
 
     #[test]

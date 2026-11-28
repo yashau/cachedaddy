@@ -87,6 +87,8 @@ name = "cachedaddy"
 version = "0.0.0"
 dependencies = [
  "cachedaddy-api",
+ "cachedaddy-blob-fs",
+ "cachedaddy-meta-redb",
  "clap",
  "serde",
  "serde_path_to_error",

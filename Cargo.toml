@@ -15,7 +15,9 @@ publish = false
 # design.md's "Crates considered" table.
 [workspace.dependencies]
 cachedaddy-api = { path = "crates/cachedaddy-api" }
+cachedaddy-blob-fs = { path = "crates/cachedaddy-blob-fs" }
 cachedaddy-conformance = { path = "crates/cachedaddy-conformance" }
+cachedaddy-meta-redb = { path = "crates/cachedaddy-meta-redb" }
 bytes = "1.12.2"
 clap = { version = "4.6.10", features = ["derive"] }
 futures-core = "0.3.34"

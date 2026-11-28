@@ -8,8 +8,16 @@ license.workspace = true
 repository.workspace = true
 publish.workspace = true
 
+# One feature per plugin crate, each gating its registry line; the default build has them all.
+[features]
+default = ["blob-fs", "meta-redb"]
+blob-fs = ["dep:cachedaddy-blob-fs"]
+meta-redb = ["dep:cachedaddy-meta-redb"]
+
 [dependencies]
 cachedaddy-api.workspace = true
+cachedaddy-blob-fs = { workspace = true, optional = true }
+cachedaddy-meta-redb = { workspace = true, optional = true }
 clap.workspace = true
 serde.workspace = true
 serde_path_to_error.workspace = true
