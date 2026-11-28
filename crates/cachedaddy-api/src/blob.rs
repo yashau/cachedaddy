@@ -9,7 +9,7 @@ use crate::{BoxFuture, BoxStream, ByteStream, Digest, Result};
 ///
 /// **The core guarantees:** it calls [`BlobStore::put`] only after hashing the bytes, with the
 /// verified digest and the exact size and bytes; it never reads an object it has not committed;
-/// it calls [`BlobStore::list`] only for the orphan sweep.
+/// it calls [`BlobStore::list`] only for startup reconciliation.
 ///
 /// **A plugin must:** make `put` idempotent (same digest, same bytes, so concurrent puts are safe
 /// without conditional writes); check the body against its digest and size; never make a partial
@@ -50,8 +50,9 @@ pub trait BlobStore: Send + Sync + Debug {
     fn delete(&self, digest: Digest) -> BoxFuture<'_, Result<()>>;
 
     /// Every stored digest whose lowercase hex starts with `prefix` (empty for all), in any
-    /// order. For the orphan sweep only; a backend error ends the stream with an error item, as
-    /// does a prefix that is not up to 64 lowercase hex digits ([`crate::Error::Invalid`]).
+    /// order. For startup reconciliation only; a backend error ends the stream with an error
+    /// item, as does a prefix that is not up to 64 lowercase hex digits
+    /// ([`crate::Error::Invalid`]).
     fn list(&self, prefix: String) -> BoxStream<'_, Result<Digest>>;
 }
 

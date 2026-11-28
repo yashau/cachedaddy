@@ -14,6 +14,17 @@ into [design.md](design.md). Numbers stay with their question once settled.
    256 MiB body misses and hits in a few seconds in a debug build; whether that keeps a 10 Gb/s
    link full with many readers is to measure on a test VM. If not, chunks are batched before
    writing and readers read larger steps; the design does not change.
+5. **Eviction across replicas.** Within one process, pins keep the orphan sweep from deleting a
+   blob that a commit is about to refer to again or a client is reading (design.md, *Eviction*).
+   Replicas sharing an S3 bucket and PostgreSQL do not see each other's pins: replica B's `put`
+   can find an object already there (a no-op) just before replica A's sweep forgets and deletes
+   it, and B's `put_entry` then refers to bytes that are gone; and a read on B outlasting the
+   grace can fail mid-stream. Options to weigh when replicas are built: one sweeper (a lease),
+   a `put` that always rewrites, or a per-blob "committing" mark in PostgreSQL that
+   `forget_orphan` honours; and a grace longer than the longest read. A lost object is
+   repaired by the next request for it (the blob store answers not found, so it is fetched
+   again) and by startup reconciliation, so this costs refetches, never wrong bytes; still to
+   settle before replicas ship.
 
 ## Settled
 
