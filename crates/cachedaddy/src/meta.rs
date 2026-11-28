@@ -24,6 +24,8 @@ pub struct Counts {
 pub enum Error {
     #[error("export/import not implemented for {0}")]
     NotImplemented(String),
+    // Only the redb backend parses settings today, so the variant exists with it.
+    #[cfg(feature = "meta-redb")]
     #[error("cannot read the [metadata] settings: {0}")]
     Settings(String),
     #[error("{0}")]
