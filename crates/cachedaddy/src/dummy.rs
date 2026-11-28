@@ -1,0 +1,152 @@
+//! A test-only plugin of every kind the configuration instantiates, to exercise the registry and
+//! configuration without real plugins.
+
+use std::pin::Pin;
+use std::sync::Arc;
+use std::task::{Context, Poll};
+use std::time::SystemTime;
+
+use cachedaddy_api::{
+    self as api, BlobSummary, BoxFuture, BoxStream, ByteRange, ByteStream, CacheName, Digest,
+    Entry, EntryKey, EntrySummary, Error, EvictionView, Factory, HumanDuration, Plan, Request,
+    Result, Secret, Signal, Stream, Touch, Victims,
+};
+use serde::{Deserialize, Serialize};
+
+use crate::registry::Registry;
+
+/// A registry holding the dummy plugin in every slot, as type `dummy`.
+pub(crate) fn registry() -> Registry {
+    let mut registry = Registry::empty();
+    registry.protocol.add(Protocol);
+    registry.blob.add(Blob);
+    registry.metadata.add(Metadata);
+    registry.exporter.add(Exporter);
+    registry
+}
+
+/// Its settings, all optional; unknown keys are refused.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Settings {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    upstream: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    token: Option<Secret>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ttl: Option<HumanDuration>,
+}
+
+/// The plugin: it does nothing.
+#[derive(Debug)]
+pub(crate) struct Dummy(#[expect(dead_code, reason = "read only through Debug")] Settings);
+
+fn fail<T: Send + 'static>() -> BoxFuture<'static, Result<T>> {
+    Box::pin(async { Err(Error::Unavailable("dummy".to_owned())) })
+}
+
+fn nothing<T: Send + 'static>() -> BoxStream<'static, Result<T>> {
+    struct Empty<T>(std::marker::PhantomData<T>);
+    impl<T> Stream for Empty<T> {
+        type Item = Result<T>;
+        fn poll_next(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Option<Result<T>>> {
+            Poll::Ready(None)
+        }
+    }
+    Box::pin(Empty(std::marker::PhantomData))
+}
+
+impl api::Protocol for Dummy {
+    fn classify(&self, _: &Request) -> Result<Plan> {
+        Err(Error::NotFound)
+    }
+}
+
+impl api::BlobStore for Dummy {
+    fn put(&self, _: Digest, _: u64, _: ByteStream) -> BoxFuture<'_, Result<()>> {
+        fail()
+    }
+    fn get(&self, _: Digest, _: ByteRange) -> BoxFuture<'_, Result<ByteStream>> {
+        fail()
+    }
+    fn head(&self, _: Digest) -> BoxFuture<'_, Result<Option<u64>>> {
+        fail()
+    }
+    fn delete(&self, _: Digest) -> BoxFuture<'_, Result<()>> {
+        fail()
+    }
+    fn list(&self, _: String) -> BoxStream<'_, Result<Digest>> {
+        nothing()
+    }
+}
+
+impl EvictionView for Dummy {
+    fn cache_size(&self, _: CacheName) -> BoxFuture<'_, Result<u64>> {
+        fail()
+    }
+    fn total_size(&self) -> BoxFuture<'_, Result<u64>> {
+        fail()
+    }
+    fn entries_by_last_used(&self, _: CacheName) -> BoxStream<'_, Result<EntrySummary>> {
+        nothing()
+    }
+    fn blobs_by_last_used(&self) -> BoxStream<'_, Result<BlobSummary>> {
+        nothing()
+    }
+}
+
+impl api::MetadataStore for Dummy {
+    fn get_entry(&self, _: EntryKey) -> BoxFuture<'_, Result<Option<Entry>>> {
+        fail()
+    }
+    fn put_entry(&self, _: EntryKey, _: Entry) -> BoxFuture<'_, Result<()>> {
+        fail()
+    }
+    fn touch(&self, _: Vec<Touch>) -> BoxFuture<'_, Result<()>> {
+        fail()
+    }
+    fn evict(&self, _: Victims, _: SystemTime) -> BoxFuture<'_, Result<()>> {
+        fail()
+    }
+    fn orphans(&self, _: SystemTime) -> BoxStream<'_, Result<Digest>> {
+        nothing()
+    }
+    fn forget_orphan(&self, _: Digest) -> BoxFuture<'_, Result<bool>> {
+        fail()
+    }
+}
+
+impl api::Exporter for Dummy {
+    fn export(&self, _: Vec<Signal>) -> BoxFuture<'_, ()> {
+        Box::pin(async {})
+    }
+    fn dropped(&self) -> u64 {
+        0
+    }
+}
+
+/// Declares a factory building [`Dummy`] as `dyn $trait`, under `$type`.
+macro_rules! factory {
+    ($name:ident, $trait:ident, $type:literal) => {
+        #[derive(Debug)]
+        pub(crate) struct $name;
+
+        impl Factory for $name {
+            type Plugin = dyn api::$trait;
+            type Config = Settings;
+            const TYPE: &'static str = $type;
+
+            fn build(&self, config: Settings) -> BoxFuture<'static, Result<Arc<Self::Plugin>>> {
+                Box::pin(async move { Ok(Arc::new(Dummy(config)) as Arc<Self::Plugin>) })
+            }
+        }
+    };
+}
+
+factory!(Protocol, Protocol, "dummy");
+factory!(Other, Protocol, "other");
+factory!(Blob, BlobStore, "dummy");
+factory!(Metadata, MetadataStore, "dummy");
+factory!(Exporter, Exporter, "dummy");
