@@ -193,10 +193,10 @@ impl Cache {
             upstream = "http://{upstream_address}"
             paths = ["/files/**", "/lists/**"]
             deny_paths = ["/files/private/**"]
-            ttl = "200ms"
-            negative_ttl = "300ms"
+            ttl = "1s"
+            negative_ttl = "1s"
             rules = [
-                {{ path = "/files/latest/**", class = "mutable" }},
+                {{ path = "/files/latest/**", class = "mutable", ttl = "1h" }},
                 {{ path = "/files/**", class = "immutable" }},
             ]
             fetch = {{ redirect_hosts = ["localhost"], connect_timeout = "2s", response_timeout = "5s" }}
@@ -366,8 +366,8 @@ async fn a_mutable_file_is_revalidated_with_its_etag() {
     // Fresh: no upstream call.
     assert_eq!(cache.get("/lists/index.json").await.text(), "index");
     assert_eq!(cache.upstream.count("/lists/index.json"), 1);
-    // Past the cache's 200 ms ttl: revalidated, answered 304, served from storage.
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    // Past the cache's 1 s ttl: revalidated, answered 304, served from storage.
+    tokio::time::sleep(Duration::from_millis(1300)).await;
     let again = cache.get("/lists/index.json").await;
     assert_eq!((again.status, again.text().as_str()), (200, "index"));
     let requests = cache.upstream.requests("/lists/index.json");
@@ -382,7 +382,7 @@ async fn an_immutable_file_is_never_revalidated() {
     cache.get("/files/v1/tool.tar.gz").await;
     cache.committed("/files/v1/tool.tar.gz").await;
     // Well past the ttl mutable paths get.
-    tokio::time::sleep(Duration::from_millis(400)).await;
+    tokio::time::sleep(Duration::from_millis(1300)).await;
     let later = cache.get("/files/v1/tool.tar.gz").await;
     assert_eq!((later.status, later.text().as_str()), (200, "tool v1"));
     assert_eq!(cache.upstream.count("/files/v1/tool.tar.gz"), 1);
@@ -461,8 +461,8 @@ async fn a_404_is_remembered_for_the_negative_ttl() {
     assert_eq!(cache.get("/files/v1/missing.tar.gz").await.status, 404);
     assert_eq!(cache.get("/files/v1/missing.tar.gz").await.status, 404);
     assert_eq!(cache.upstream.count("/files/v1/missing.tar.gz"), 1);
-    // The cache's negative_ttl is 300 ms.
-    tokio::time::sleep(Duration::from_millis(400)).await;
+    // The cache's negative_ttl is 1 s.
+    tokio::time::sleep(Duration::from_millis(1300)).await;
     assert_eq!(cache.get("/files/v1/missing.tar.gz").await.status, 404);
     assert_eq!(cache.upstream.count("/files/v1/missing.tar.gz"), 2);
     cache.stop().await;
@@ -476,7 +476,7 @@ async fn a_stale_copy_is_served_when_the_upstream_fails() {
         "flaky but fine"
     );
     cache.committed("/lists/flaky.json").await;
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    tokio::time::sleep(Duration::from_millis(1300)).await;
     let stale = cache.get("/lists/flaky.json").await;
     assert_eq!(
         (stale.status, stale.text().as_str()),
