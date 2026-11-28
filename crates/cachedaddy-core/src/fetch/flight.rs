@@ -267,3 +267,91 @@ async fn step(mut reader: Reader) -> Option<(io::Result<Bytes>, Reader)> {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use bytes::Bytes;
+    use http::HeaderMap;
+
+    use super::{End, Flight, Head, State, Streaming};
+    use crate::fetch::spool::Spool;
+    use crate::fetch::stream::next;
+
+    /// A flight streaming ten bytes, all written, not yet verified.
+    async fn streaming(dir: &std::path::Path, length: Option<u64>) -> (Arc<Flight>, Spool) {
+        let spool = Spool::create(dir).unwrap();
+        spool
+            .write_at(0, Bytes::from_static(b"0123456789"))
+            .await
+            .unwrap();
+        let flight = Flight::new();
+        flight.state.send_replace(State::Streaming(Streaming {
+            head: Arc::new(Head {
+                headers: HeaderMap::new(),
+                length,
+            }),
+            spool: spool.clone(),
+            written: 0,
+            end: End::Open,
+        }));
+        flight.wrote(10);
+        (flight, spool)
+    }
+
+    async fn stalls(reader: &mut cachedaddy_api::ByteStream) -> bool {
+        tokio::time::timeout(Duration::from_millis(50), next(reader))
+            .await
+            .is_err()
+    }
+
+    #[tokio::test]
+    async fn the_last_byte_waits_for_verification() {
+        let dir = tempfile::tempdir().unwrap();
+        let (flight, spool) = streaming(dir.path(), Some(10)).await;
+        let mut reader = flight.reader(spool, 0, None);
+        let first = next(&mut reader).await.unwrap().unwrap();
+        assert_eq!(&first[..], b"012345678", "all but the last byte");
+        assert!(stalls(&mut reader).await, "the last byte waits");
+        flight.end(End::Verified);
+        assert_eq!(&next(&mut reader).await.unwrap().unwrap()[..], b"9");
+        assert!(next(&mut reader).await.is_none());
+
+        let (flight, spool) = streaming(dir.path(), Some(10)).await;
+        let mut reader = flight.reader(spool, 0, None);
+        next(&mut reader).await.unwrap().unwrap();
+        flight.end(End::Failed("no".into()));
+        assert!(next(&mut reader).await.unwrap().is_err(), "aborted");
+    }
+
+    #[tokio::test]
+    async fn without_a_length_the_end_waits_for_verification() {
+        let dir = tempfile::tempdir().unwrap();
+        let (flight, spool) = streaming(dir.path(), None).await;
+        let mut reader = flight.reader(spool, 0, None);
+        assert_eq!(
+            &next(&mut reader).await.unwrap().unwrap()[..],
+            b"0123456789"
+        );
+        assert!(stalls(&mut reader).await, "no end yet");
+        flight.end(End::Failed("no".into()));
+        assert!(
+            next(&mut reader).await.unwrap().is_err(),
+            "aborted, not ended"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_range_ends_at_its_stop_once_verified() {
+        let dir = tempfile::tempdir().unwrap();
+        let (flight, spool) = streaming(dir.path(), Some(10)).await;
+        let mut reader = flight.reader(spool, 2, Some(5));
+        assert_eq!(&next(&mut reader).await.unwrap().unwrap()[..], b"23");
+        assert!(stalls(&mut reader).await);
+        flight.end(End::Verified);
+        assert_eq!(&next(&mut reader).await.unwrap().unwrap()[..], b"4");
+        assert!(next(&mut reader).await.is_none());
+    }
+}
