@@ -1,0 +1,43 @@
+# Every text file is LF, in the repository and in every working tree. `eol=lf` overrides
+# core.autocrlf and core.eol, so no machine's git config can get it wrong.
+*                 text=auto eol=lf
+
+# Explicit text (guards against a bad content guess).
+*.rs              text eol=lf
+*.toml            text eol=lf
+*.lock            text eol=lf
+*.md              text eol=lf
+*.yml             text eol=lf
+*.yaml            text eol=lf
+*.json            text eol=lf
+*.sh              text eol=lf
+*.sql             text eol=lf
+*.proto           text eol=lf
+*.txt             text eol=lf
+*.svg             text eol=lf
+.gitignore        text eol=lf
+.gitattributes    text eol=lf
+.editorconfig     text eol=lf
+LICENSE*          text eol=lf
+
+# Binary (`binary` = `-text -diff`).
+*.png             binary
+*.jpg             binary
+*.ico             binary
+*.gz              binary
+*.tgz             binary
+*.xz              binary
+*.zst             binary
+*.zip             binary
+*.tar             binary
+*.deb             binary
+*.whl             binary
+*.der             binary
+*.p12             binary
+*.db              binary
+*.sqlite          binary
+*.bin             binary
+
+# Lockfiles: collapsed in diffs, and a conflict is resolved by regenerating, never by hand.
+Cargo.lock        text eol=lf -diff linguist-generated=true merge=binary
+mise.lock         text eol=lf -diff linguist-generated=true merge=binary

@@ -1,0 +1,5 @@
+[toolchain]
+# Kept in lockstep with the `rust` pin in mise.toml; both move together.
+channel = "1.100.0"
+components = ["clippy", "rustfmt"]
+profile = "minimal"

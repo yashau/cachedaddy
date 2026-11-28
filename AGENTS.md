@@ -1,0 +1,36 @@
+# Working on cachedaddy
+
+A personal open-source project (private until it is nearly done). Rust, one binary.
+
+## Where things run
+
+- **On a development machine:** editing, git, the gate (`mise run ci`) and small in-process
+  tests. On a shared or small machine, limit the build's jobs (`CARGO_BUILD_JOBS`) and run one
+  heavy build or test suite at a time.
+- **Never on a development machine:** running the server, Docker or any container, VMs, and
+  integration, end-to-end, download or load tests. Those run on disposable test machines that
+  nothing else depends on.
+- **CI** runs on GitHub-hosted runners. Keep workflows lean (one Linux job for the gate, caching
+  on, superseded runs cancelled).
+- Scratch files stay out of the repository and out of a RAM-backed `/tmp`. Never `rm -rf`;
+  delete by exact path.
+
+## Tools and the gate
+
+Every tool is pinned by mise: exact versions in `mise.toml`, resolved in the committed
+`mise.lock` (`mise lock` after any change). The Rust toolchain is pinned in both `mise.toml` and
+`rust-toolchain.toml`; they move together. CI installs tools with `jdx/mise-action` pinned to a
+commit SHA, with mise's own version pinned. Never use a tool that isn't in `mise.toml`.
+
+The gate is `mise run ci` (`fmt:check`, `lint`, `test`); every commit passes it and CI runs it.
+Warnings fail the gate. Every new test is seen to fail first (break the behaviour on a
+throwaway `<branch>-failfirst` branch, watch it fail, delete the branch).
+
+Line endings are LF everywhere, enforced by `.gitattributes`.
+
+## Changes
+
+- Branch from the latest `origin/main`, open a PR, merge with a merge commit only when CI is
+  green. Never push to `main`; never `--no-verify`.
+- Greenfield: no compatibility shims or deprecation windows until the first release.
+- No model identifiers in commits, PRs or code.
