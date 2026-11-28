@@ -7,10 +7,10 @@ are in [decisions.md](decisions.md); what is still open is in
 ## Shape
 
 One binary. A shared core does everything that is the same for every ecosystem: listening, TLS,
-routing, access, coalescing, storage, freshness, eviction, metrics. Each ecosystem is a protocol
-module: it parses its requests, decides what is immutable and what expires, and rewrites the few
-documents that must name the cache. Two traits hide storage: a blob store for bytes and a
-metadata store for everything else. A backend is a configuration choice, not a build.
+routing, access, coalescing, storage, freshness, eviction, metrics. Every other part is a plugin
+behind a trait (see *Plugins*): each ecosystem is a protocol plugin that maps its requests to
+cache keys and upstream fetches and rewrites the few documents that must name the cache; storage,
+coordination, auth, DNS providers, exporters and eviction policies are plugins too.
 
 ```
 client ─► listener (TCP, rustls) ─► router (Host, path prefix) ─► access check
@@ -24,6 +24,54 @@ client ─► listener (TCP, rustls) ─► router (Host, path prefix) ─► ac
                         ▼
                      blob store (filesystem or S3) + metadata commit
 ```
+
+## Plugins
+
+Pluggable throughout (R48). Every major part is a trait in `cachedaddy-api`; the core depends only
+on those traits.
+
+**Registry.** Each plugin crate exports a factory: a type name (the `type` in configuration), a
+configuration struct it deserialises from its own TOML table, and a constructor returning the
+trait object. The binary's registry lists every compiled-in factory, one line each. At startup it
+reads the configuration, looks up each section's `type` and builds as many instances as are
+configured: two `npm` caches with different upstreams, several `http` caches, one blob store
+shared by all.
+
+**Two levels.**
+- *Compile time:* every plugin crate sits behind a Cargo feature of the binary, and its registry
+  line behind the same feature. The default build enables all of them; a build can drop any
+  ecosystem or backend it doesn't need. A configuration naming a type not compiled in fails at
+  startup with the list of available types.
+- *Run time:* configuration enables, configures and instantiates any number of instances.
+
+**Adding an ecosystem** is a new crate implementing the protocol trait, one feature and one
+registry line. Nothing in the core changes.
+
+| Trait | Plugins | The core guarantees | A plugin must |
+|---|---|---|---|
+| Protocol | oci, apt, npm, pypi, maven, go, crates, composer, http, git, actions, tuf | routing, access, storage, coalescing, freshness bookkeeping, revalidation, stale-on-failure, ranges, eviction, stats, metrics; every response streamed | map a request to a cache key, a class (immutable, mutable with TTL, synthesised, pass-through, write) and an upstream request; give expected digests where known; rewrite or synthesise documents (pure, bounded by the memory cap); name its stats group; never touch storage or the network directly |
+| Blob store | fs, s3 | calls `put` only with a verified hash and the exact bytes; never reads an object it has not committed | the five operations in *Blob store*; idempotent `put`; ranged reads; durable once `put` returns |
+| Metadata store | redb, pg | reference-changing writes go through one call each; touches arrive in batches | atomic transactions over entries, blobs and counts; the eviction, stats and Actions queries; safe for concurrent callers |
+| Coordination | in-process, pg | asks for a lease before an upstream fetch and renews it while fetching | grant at most one live lease per key; expire leases of a dead owner; report the owner's address |
+| Auth scheme | static bearer, basic; protocol schemes registered by their protocol plugin | runs it after the address allowlist, before the protocol; logs no secret | turn request credentials into allow or deny (and a principal) without upstream calls on the hot path |
+| Job-token validator | GitHub Actions | runs it on every Actions cache request | verify the token's signature against cached published keys and return its repository and branch scope |
+| DNS-01 provider | cloudflare, rfc2136 | asks for one TXT record per challenge and removes it after | create and delete the record; say when it is visible |
+| Exporter | prometheus, otlp, loki, sentry | feeds it through a bounded queue off the request path | never block; drop and count when its endpoint is down |
+| Eviction policy | global LRU, per-cache max size, per-cache idle age | runs every configured policy, combines their choices, applies reference counts and the orphan grace | choose entries or blobs to drop from the metadata store's view; delete nothing itself |
+
+The in-process coordinator and the three eviction policies are built into the core, since every
+build needs them; they still register like any plugin.
+
+**Conformance.** Each trait ships a shared test suite in `cachedaddy-conformance`; every plugin
+must pass it. Blob and metadata suites run against real servers (see *Testing*); the protocol
+suite runs each protocol plugin against a recorded upstream in process (keys stable, classes
+correct, rewrites leave artefact bytes alone, no direct I/O).
+
+**In-tree only.** Plugins are Rust crates compiled in, chosen by Cargo features and
+configuration; there is no dynamic or WASM loading. To keep a later out-of-tree loader (for
+example WASM components) possible without breaking anything: the traits are object-safe and used as trait objects, take and return owned types
+defined in `cachedaddy-api` (no core types), and factories are registered by name at run time, so
+a loader would add factories without changing a trait.
 
 ## A request, end to end
 
@@ -101,6 +149,12 @@ adjusts reference counts, so a count cannot drift.
 PostgreSQL cannot drift: transactions and reference counts, eviction queries, leases, stats
 roll-ups and retention, Actions cache records.
 
+**Format upgrades** (R49). redb promises no stable file format, so its major version is pinned
+and each store records a schema and format version, checked at open. `cachedaddy meta export`
+and `cachedaddy meta import` write and read a portable dump (any backend to any backend), so a
+redb major upgrade is offline: export, upgrade, import. Schema changes within a backend are
+migrations run at startup.
+
 **Hot index.** An in-memory, bounded map of recently used entries answers most hits without
 touching the store. The store mostly sees misses and periodic flushes.
 
@@ -122,6 +176,9 @@ large to rewrite inside the budget is an error, never an OOM.
   streams the object from the owner's internal endpoint while it is in flight, or from the blob
   store once committed. An expired lease is taken over. A lease table is used rather than
   advisory locks, because an advisory lock is tied to one pooled connection.
+- **The replica endpoint** listens on its own internal listener, never on a client listener.
+  Requests carry an HMAC signature over method, path and time made with a shared cluster
+  secret, valid for a short window (default 60 s); mTLS can be added.
 - **Consistent-hash routing** at the load balancer is an optional optimisation: when it sends one
   key to one replica, the lease is uncontended. Nothing depends on it.
 
@@ -169,8 +226,9 @@ upstream offers before committing it.
 
 - **TLS** with rustls via tokio-rustls, from certificate files or ACME. ACME uses instant-acme,
   whose challenge types include HTTP-01, DNS-01 and TLS-ALPN-01. DNS-01 providers first:
-  Cloudflare (its HTTP API) and RFC 2136 dynamic update. HTTP-01 is answered on the port-80
-  listener. A renewed certificate is swapped in without a restart.
+  Cloudflare (its HTTP API) and RFC 2136 dynamic update, built with hickory-proto's update
+  messages and signed with its TSIG signer (RFC 8945, HMAC-SHA256 by default); unsigned updates
+  only when configured explicitly. HTTP-01 is answered on the port-80 listener. A renewed certificate is swapped in without a restart.
 - **Behind a proxy**, listeners run plain HTTP; forwarded headers are trusted only from
   configured proxy addresses.
 - **Access**: anonymous by default; allowlists of address prefixes per listener and per cache;
@@ -238,6 +296,11 @@ max_idle = "30d"
 - SIGTERM: readiness goes false, listeners stop accepting, in-flight downloads run to completion
   within the grace period (hyper-util's graceful shutdown), touches and stats are flushed, then
   the process exits (R39).
+- Binary upgrade: under systemd, sockets come from socket activation (`LISTEN_FDS`); the new
+  process takes over the listening sockets and the old one stops accepting and drains within
+  the grace period, so no connection is refused. Without systemd, `SO_REUSEPORT` handover: the
+  new process binds, becomes ready, then the old one drains. On Kubernetes, rolling updates gated
+  by readiness.
 - Startup serves at once: the hot index fills lazily; no storage scan blocks serving.
 - `/livez`, `/readyz` and `/startupz` on an admin listener; readiness also requires the blob and
   metadata backends to answer (R40).
@@ -251,46 +314,52 @@ max_idle = "30d"
   one example front: its ring hash and Maglev load balancers are consistent hashing, keyed by a
   route hash policy (header, cookie, connection properties, query parameter or filter state); a
   header key can be regex-rewritten. Envoy Gateway's BackendTrafficPolicy offers consistent hash
-  (Maglev) on source IP, headers or cookie.
+  (Maglev) on source IP, headers or cookie. Whether either can hash on the request path is not
+  documented (Envoy's header hash looks the name up in the request header map, which also holds
+  pseudo-headers, but no doc or test shows `:path`); it is a fact to check on a test VM, not a
+  dependency, since the lease makes affinity optional.
 
 ## Workspace layout
 
 | Crate | Holds |
 |---|---|
-| `cachedaddy` | the binary: configuration loading, wiring, signals |
-| `cachedaddy-core` | router, request pipeline, protocol module trait, coalescer, fetcher, freshness, hot index, memory budget, eviction, stats accumulator |
-| `cachedaddy-blob` | blob-store trait and its conformance suite |
-| `cachedaddy-blob-fs`, `cachedaddy-blob-s3` | blob backends |
-| `cachedaddy-meta` | metadata trait and its conformance suite |
-| `cachedaddy-meta-redb`, `cachedaddy-meta-pg` | metadata backends |
-| `cachedaddy-tls` | rustls setup, ACME, DNS-01 providers |
-| `cachedaddy-telemetry` | logs, metrics, traces, Loki, Sentry, stats API |
-| `cachedaddy-proto-{http,oci,apt,npm,pypi,maven,go,crates,composer,git,actions,tuf}` | one per protocol |
+| `cachedaddy` | the binary: configuration loading, the plugin registry (one feature-gated line per plugin), signals |
+| `cachedaddy-api` | every plugin trait and the owned types they exchange |
+| `cachedaddy-conformance` | the shared test suite for each trait |
+| `cachedaddy-core` | router, request pipeline, coalescer, fetcher, freshness, hot index, memory budget, eviction engine and built-in policies, in-process coordinator, stats accumulator, rustls and ACME |
+| `cachedaddy-proto-{http,oci,apt,npm,pypi,maven,go,crates,composer,git,actions,tuf}` | protocol plugins, one per ecosystem |
+| `cachedaddy-blob-{fs,s3}` | blob stores |
+| `cachedaddy-meta-{redb,pg}` | metadata stores |
+| `cachedaddy-coord-pg` | PostgreSQL leases |
+| `cachedaddy-auth-{basic,bearer,github-jwt}` | auth schemes and the Actions job-token validator |
+| `cachedaddy-dns-{cloudflare,rfc2136}` | DNS-01 providers |
+| `cachedaddy-export-{prometheus,otlp,loki,sentry}` | exporters |
 
-Why: each backend and protocol depends only on the traits in `core`, `blob` and `meta`, so
-protocols are built in parallel without touching each other; a backend's heavy dependencies
-(the S3 client, the PostgreSQL driver) stay out of crates that don't need them and can sit behind
-cargo features; conformance suites ship with the trait, so every backend runs the same tests.
+Why: plugins depend only on `cachedaddy-api`, a small crate, so they are built in parallel
+without touching each other or the core, and a later loader has one stable surface; heavy
+dependencies (the S3 client, the PostgreSQL driver, Sentry) stay in the crates that need them,
+behind features; conformance suites are one crate every plugin's tests use.
 
 ## Testing
 
 - **Unit and in-process tests** in every crate, in the gate (`mise run ci`).
-- **Conformance suites** against every backend on every PR: filesystem and S3; redb and
-  PostgreSQL. CI starts a pinned RustFS (local S3-compatible server) and a pinned PostgreSQL on
-  GitHub's runners. Before a release the S3 suite also runs against a Ceph RGW.
+- **Conformance suites** against every plugin on every PR: every protocol plugin in process;
+  blob stores filesystem and S3; metadata stores redb and PostgreSQL; the PostgreSQL
+  coordinator. CI starts RustFS (local S3-compatible server), pinned through mise's `github:`
+  backend with a locked checksum, and a pinned PostgreSQL on GitHub's runners. Before a release the S3 suite also runs against a Ceph RGW.
 - **Integration and end-to-end tests** (real clients: docker, apt, npm, pip, mvn, go, cargo,
   composer, git, the Actions runner) run on dedicated test VMs, never on the development machine.
 
 ## Build order
 
-1. **Core**, in sequence: configuration schema, listeners, router, blob trait + filesystem, meta
-   trait + redb, both conformance suites, fetcher, coalescer, freshness, eviction, logs and
-   `/metrics`.
+1. **Core**, in sequence: `cachedaddy-api` traits and the registry, conformance suites,
+   configuration schema, listeners, router, filesystem blob store, redb, fetcher, coalescer,
+   freshness, eviction, logs and the Prometheus exporter.
 2. **Generic HTTP**, the first protocol: it exercises every core path (allowlists, redirects,
    ranges and parts, stale on failure).
 3. **In parallel**, one crate each, so they do not collide: oci, apt, npm, pypi, maven, go,
-   crates, composer, git, tuf, actions; and beside them ACME, the S3 and PostgreSQL backends,
-   OTLP/Loki/Sentry, the stats API.
+   crates, composer, git, tuf, actions; and beside them ACME and the DNS providers, the S3 and
+   PostgreSQL backends, auth schemes, OTLP/Loki/Sentry, the stats API.
 4. **Replicas:** leases, inter-replica streaming, the container image and a chart.
 
 ## Crates considered
@@ -308,7 +377,7 @@ docs.rs page or repository. Only what is listed here was verified.
 | rustls, tokio-rustls | 0.23.46 (2026-10-14), 0.26.6 (2026-09-28) | `aws-lc-rs` and `ring` providers, `tls12` | TLS |
 | instant-acme | 0.8.5 (2026-02-24) | async RFC 8555 client on tokio; challenge types Http01, Dns01, TlsAlpn01; ARI renewal info | ACME |
 | rustls-acme | 0.15.4 (2026-08-11) | TLS-ALPN-01 or HTTP-01 only, no DNS-01 | rejected: no wildcards |
-| hickory-proto | 0.26.4 (2026-11-24) | `op::update_message`: create, append, delete; TSIG **not** found | RFC 2136 (TSIG open) |
+| hickory-proto | 0.26.4 (2026-11-24) | `op::update_message`: create, append, delete; `rr::TSigner` (RFC 8945) with `sign_message`, behind `dnssec-ring` or `dnssec-aws-lc-rs`; HMAC-SHA256, -384, -512 usable | RFC 2136 with TSIG |
 | redb | 5.0.0 (2026-11-18) | pure Rust, ACID, MVCC readers beside a writer, crash-safe; no file-format stability promise | single-node metadata |
 | sqlx | 0.9.1 (2026-11-18) | PostgreSQL, `runtime-tokio`, `tls-rustls`, `PgPool`, `migrate!` | shared metadata |
 | tokio-postgres | 0.7.18 (2026-06-12) | maintained; lower level | alternative to sqlx |
@@ -330,9 +399,9 @@ Also checked on 2026-11-29:
 
 | Subject | Verified |
 |---|---|
-| RustFS (local S3 for CI) | Apache-2.0; releases 1.0.0 (2026-09-16) to 1.0.7 (2026-11-26), every one to three weeks; versioned linux x86_64 gnu and musl zips with a SHA-256 digest on GitHub; not in the aqua registry. Its S3 compatibility matrix lists ListObjectsV2, multipart create/upload/complete/abort, range and conditional reads, conditional writes as supported; its tests cover `If-None-Match: *` on PutObject and CompleteMultipartUpload. Uploads slower than 64 KiB per 60 s are refused. |
+| RustFS (local S3 for CI) | Apache-2.0; releases 1.0.0 (2026-09-16) to 1.0.7 (2026-11-26), every one to three weeks; versioned linux x86_64 gnu and musl zips with a SHA-256 digest on GitHub; not in the aqua registry. mise 2026.11.12's `github:rustfs/rustfs` lists 1.0.0-1.0.7, and `mise lock` for linux-x64 resolves the gnu zip with a checksum equal to GitHub's digest. Its S3 compatibility matrix lists ListObjectsV2, multipart create/upload/complete/abort, range and conditional reads, conditional writes as supported; its tests cover `If-None-Match: *` on PutObject and CompleteMultipartUpload. Uploads slower than 64 KiB per 60 s are refused. |
 | OpenTelemetry HTTP metrics | `http.server.request.duration` and `http.client.request.duration` are stable histograms in `s`; the other HTTP metrics are in development |
 | OTel to Prometheus | unit suffix added (`s` -> `seconds`), `_total` on monotonic sums, invalid characters to `_` |
 | Maven | repository layout (`groupId` as path, `artifactId/baseVersion/artifactId-version[-classifier].ext`); `maven-metadata.xml` at group (plugins), artifact (versions) and SNAPSHOT version level, deployed with checksums; MD5, SHA-1, SHA-256, SHA-512 checksum files beside each file; `settings.xml` `<mirror>`/`<mirrorOf>`; Gradle `repositories { maven { url = ... } }` |
-| Envoy | ring hash and Maglev are consistent hashing; route hash policy sources and header `regex_rewrite`. The cache filter page states no stability status. |
+| Envoy | ring hash and Maglev are consistent hashing; route hash policy sources and header `regex_rewrite`. The cache filter page states no stability status. `:path` as a hash key: not documented or tested. |
 | Envoy Gateway | BackendTrafficPolicy `ConsistentHash` (Maglev) on SourceIP, Headers or Cookie; path not listed |

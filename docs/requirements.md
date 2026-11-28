@@ -126,6 +126,9 @@ artefact's bytes.
   draining or while a storage backend is unreachable.
 - **R41. One configuration file** defines listeners and every cache (type, names, upstreams, path
   rules, freshness, limits, access), with environment overrides for secrets and containers.
+- **R49. Metadata survives upgrades:** each metadata store records its schema and format
+  version; a portable export and import moves metadata between versions and backends, so an
+  embedded store's incompatible format change is an offline export, upgrade, import.
 
 ## Security and access
 
@@ -151,3 +154,13 @@ artefact's bytes.
 - **R47. Container contract** (for replicas): a small, signed, non-root OCI image with a read-only
   root filesystem; configuration from file and environment; SIGTERM stops accepting, drains in
   the grace period, then exits; resource limits honoured.
+
+## Pluggability
+
+- **R48. Pluggable throughout.** Protocols, blob stores, metadata stores, coordination, auth
+  schemes and the Actions job-token validator, ACME DNS-01 providers, telemetry exporters and
+  eviction policies each sit behind a trait. At compile time every plugin is a Cargo feature
+  (the default build has all); at run time configuration instantiates any number of instances
+  (two npm caches with different upstreams, several generic HTTP caches). A new ecosystem is a
+  new crate and one registry line, with no core change. Every plugin passes its trait's shared
+  conformance suite.
