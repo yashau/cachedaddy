@@ -224,6 +224,15 @@ version is refused with what to do. `cachedaddy meta export` and `cachedaddy met
 and read a portable dump (any backend to any backend), so a redb major upgrade is offline:
 export, upgrade, import. Schema changes within a backend are migrations run at startup.
 
+The commands are offline, with the server stopped (a running server holds the store's file
+lock, and the command says so): `cachedaddy meta export --config <path> [--output <file>|-]`
+writes the store `[metadata]` names (standard output by default; a file is never overwritten),
+and `cachedaddy meta import --config <path> --input <file>|-` builds a new store at that path
+and refuses if one exists. They are generic over the backend, but only redb implements the dump
+today; another `type` fails with "export/import not implemented for <type>". The
+`MetadataStore` trait does not carry the dump: each backend crate provides `export` and `import`
+beside its store, and the binary dispatches on `type`.
+
 The dump is JSON Lines: a header `{"dump":{"version":1}}`; every blob record
 (`{"blob":{"digest","size","last_used_ns","orphaned_at_ns"}}`); every entry
 (`{"entry":{"cache","key","digest","size","headers","etag","last_modified","fetched_at_ns","last_used_ns"}}`,
