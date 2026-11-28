@@ -237,13 +237,17 @@ mod tests {
 
     #[test]
     fn a_spoofed_leftmost_address_is_not_believed() {
-        // The client sent `X-Forwarded-For: 10.9.9.9` itself; the trusted proxy appended the real
-        // peer. The walk stops at the first untrusted address from the right.
-        let claims = headers(&[("x-forwarded-for", "10.9.9.9, 192.0.2.60")]);
-        assert_eq!(
-            resolve(ip("10.0.0.2"), false, &claims, &proxies()).client,
-            ip("192.0.2.60")
-        );
+        // The client sent an `X-Forwarded-For` of its own; the trusted proxy appended the real
+        // peer. The walk stops at the first untrusted address from the right, whatever the
+        // client claimed: another address, or one of the trusted proxies'.
+        for spoofed in ["198.51.100.66", "10.9.9.9"] {
+            let claims = headers(&[("x-forwarded-for", &format!("{spoofed}, 192.0.2.60"))]);
+            assert_eq!(
+                resolve(ip("10.0.0.2"), false, &claims, &proxies()).client,
+                ip("192.0.2.60"),
+                "{spoofed}"
+            );
+        }
     }
 
     #[test]
