@@ -1,5 +1,7 @@
 //! The `cachedaddy` command line.
 
+mod meta;
+
 use std::future::poll_fn;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -44,15 +46,85 @@ enum Command {
     },
     /// Print the version.
     Version,
+    /// Move the metadata store through the portable dump (offline: stop the server first).
+    Meta {
+        #[command(subcommand)]
+        command: MetaCommand,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum MetaCommand {
+    /// Write the metadata store named by `[metadata]` as a dump. Never overwrites a file.
+    Export {
+        /// The configuration file.
+        #[arg(long)]
+        config: PathBuf,
+        /// The dump to write; `-` or absent is standard output.
+        #[arg(long)]
+        output: Option<PathBuf>,
+    },
+    /// Read a dump into a new metadata store at the path `[metadata]` names. Never overwrites a
+    /// store.
+    Import {
+        /// The configuration file.
+        #[arg(long)]
+        config: PathBuf,
+        /// The dump to read; `-` is standard input.
+        #[arg(long)]
+        input: PathBuf,
+    },
 }
 
 fn main() -> ExitCode {
     match Cli::parse().command {
         Command::Serve { config, log_format } => serve(&config, log_format),
         Command::CheckConfig { config } => check_config(&config),
+        Command::Meta { command } => meta_command(command),
         Command::Version => {
             println!("{}", banner());
             ExitCode::SUCCESS
+        }
+    }
+}
+
+fn meta_command(command: MetaCommand) -> ExitCode {
+    let (config, import, target) = match command {
+        MetaCommand::Export { config, output } => {
+            (config, false, meta::Target::from_arg(output.as_deref()))
+        }
+        MetaCommand::Import { config, input } => {
+            (config, true, meta::Target::from_arg(Some(&input)))
+        }
+    };
+    let loaded = match load(&config, &Registry::compiled_in()) {
+        Ok(loaded) => loaded,
+        Err(error) => {
+            eprintln!("{error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let backend = &loaded.config.metadata;
+    let (done, result) = if import {
+        ("imported", meta::import_from(backend, &target))
+    } else {
+        ("exported", meta::export_to(backend, &target))
+    };
+    match result {
+        Ok(counts) => {
+            // Standard error: an export's standard output is the dump.
+            eprintln!(
+                "{done} {} blobs and {} entries",
+                counts.blobs, counts.entries
+            );
+            ExitCode::SUCCESS
+        }
+        Err(error) => {
+            eprintln!(
+                "cannot {}: {error}",
+                if import { "import" } else { "export" }
+            );
+            ExitCode::FAILURE
         }
     }
 }

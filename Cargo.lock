@@ -160,6 +160,7 @@ version = "0.0.0"
 dependencies = [
  "cachedaddy-api",
  "cachedaddy-blob-fs",
+ "cachedaddy-conformance",
  "cachedaddy-core",
  "cachedaddy-meta-redb",
  "clap",
