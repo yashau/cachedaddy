@@ -15,11 +15,15 @@ fn request(method: Method, target: &str) -> Request {
         Some((path, query)) => (path, Some(query.to_owned())),
         None => (target, None),
     };
+    // Fields a client may send; none of them may shape what is fetched for everyone.
+    let mut headers = Headers::new();
+    headers.append("accept", "application/json");
+    headers.append("cookie", "session=1");
     Request {
         method,
         path: path.to_owned(),
         query,
-        headers: Headers::new(),
+        headers,
         base_url: "https://cache.example.org".to_owned(),
         body: Bytes::new(),
     }
