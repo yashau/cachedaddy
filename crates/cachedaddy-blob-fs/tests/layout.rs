@@ -51,6 +51,25 @@ async fn objects_live_at_their_object_key() {
     assert_eq!(left, [digest.object_key()]);
 }
 
+/// A read already open when its object is deleted keeps reading the whole object: the file is
+/// open, and on Linux an open file outlives its unlink. (The core keeps the orphan sweep away
+/// from objects being read anyway; this is what makes a read from another process safe too.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_read_open_when_its_object_is_deleted_reads_it_whole() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = FsBlobStore::open(dir.path().to_owned()).await.unwrap();
+    let object = data(1 << 20, 7);
+    let digest = sha256(&object);
+    store
+        .put(digest, 1 << 20, body_of(&object, 64 << 10))
+        .await
+        .unwrap();
+    let reading = store.get(digest, ByteRange::FULL).await.unwrap();
+    store.delete(digest).await.unwrap();
+    assert_eq!(store.head(digest).await.unwrap(), None, "deleted");
+    assert_eq!(read_all(reading).await.unwrap(), object);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_put_in_progress_writes_only_under_tmp() {
     let dir = tempfile::tempdir().unwrap();

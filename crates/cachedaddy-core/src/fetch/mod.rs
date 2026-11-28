@@ -12,17 +12,21 @@
 //! - **Tee and commit.** The body goes to a spool file, hashed as it lands, and every waiter
 //!   reads it from there. Complete, it is checked against its length and expected digest; then
 //!   put in the blob store from the spool, then recorded with `put_entry`.
+//! - **Pins.** A fetch pins its key (and the entry it may renew), a client streaming from the
+//!   blob store pins the entry and its blob, and a commit pins its digest from before the put to
+//!   the hot index, so the evictor leaves them alone ([`crate::pins`]). A write that finds the
+//!   disk full fails that fetch's commit, is counted, and wakes the evictor.
 
 mod flight;
 pub(crate) mod hygiene;
-mod memory;
+pub(crate) mod memory;
 mod range;
 mod spool;
 mod stream;
 mod upstream;
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 use std::collections::HashMap;
 use std::fmt;
@@ -52,6 +56,7 @@ use self::upstream::{Answer, Client, Failure};
 use crate::body::Body;
 use crate::handler::{Handler, Outcome, Response};
 use crate::metrics::{CacheMetrics, Metrics};
+use crate::pins::{Pin, Pins};
 use crate::route::Route;
 use crate::settings;
 
@@ -103,6 +108,14 @@ pub struct Options {
     pub upstream_roots: Option<rustls::RootCertStore>,
 }
 
+/// What the evictor shares with a [`Fetcher`].
+pub(crate) struct EvictionParts {
+    pub(crate) blob: Arc<dyn BlobStore>,
+    pub(crate) metadata: Arc<dyn MetadataStore>,
+    pub(crate) pins: Arc<Pins>,
+    pub(crate) memory: Arc<Memory>,
+}
+
 /// The request pipeline behind the router: hot index, coalescing, fetching, spooling, commit.
 pub struct Fetcher {
     inner: Arc<Inner>,
@@ -124,9 +137,13 @@ struct Inner {
     client: Client,
     memory: Arc<Memory>,
     flights: Mutex<HashMap<EntryKey, Arc<Flight>>>,
+    pins: Arc<Pins>,
     spool: PathBuf,
     metrics: CacheMetrics,
     stop: tokio::sync::Notify,
+    /// Makes every spool write fail with this error, to test a full disk.
+    #[cfg(test)]
+    spool_fault: Mutex<Option<std::io::ErrorKind>>,
 }
 
 impl Fetcher {
@@ -158,9 +175,12 @@ impl Fetcher {
             client: Client::new(metrics.cache.clone(), options.upstream_roots),
             memory,
             flights: Mutex::new(HashMap::new()),
+            pins: Pins::new(),
             spool: options.spool,
             metrics: metrics.cache.clone(),
             stop: tokio::sync::Notify::new(),
+            #[cfg(test)]
+            spool_fault: Mutex::new(None),
         });
         let flusher = tokio::spawn(Arc::clone(&inner).flush_every(options.touch_interval));
         Ok(Self {
@@ -212,6 +232,32 @@ impl Fetcher {
     #[cfg(test)]
     pub(crate) fn index_stats(&self) -> (usize, u64, u64) {
         self.inner.memory.index_stats()
+    }
+
+    /// What the evictor shares with the fetcher: the stores, the pins and the hot index.
+    pub(crate) fn eviction_parts(&self) -> EvictionParts {
+        EvictionParts {
+            blob: Arc::clone(&self.inner.blob),
+            metadata: Arc::clone(&self.inner.metadata),
+            pins: Arc::clone(&self.inner.pins),
+            memory: Arc::clone(&self.inner.memory),
+        }
+    }
+
+    /// Whether the hot index holds `key`.
+    #[cfg(test)]
+    pub(crate) fn indexed(&self, key: &EntryKey) -> bool {
+        self.inner.memory.get(key).is_some()
+    }
+
+    /// Makes every spool write fail with `fault` from now on, or none again.
+    #[cfg(test)]
+    pub(crate) fn fail_spool_writes(&self, fault: Option<std::io::ErrorKind>) {
+        *self
+            .inner
+            .spool_fault
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = fault;
     }
 }
 
@@ -327,6 +373,50 @@ fn header_map(headers: &Headers) -> HeaderMap {
     map
 }
 
+/// Whether an error is, or was caused by, a full disk or an exhausted quota (`ENOSPC`,
+/// `EDQUOT`).
+fn disk_full(error: &Error) -> bool {
+    match error {
+        Error::Io(error) => io_full(error),
+        Error::Other(error) => io_full(&**error),
+        _ => false,
+    }
+}
+
+/// [`disk_full`] for any error and its causes.
+fn io_full(error: &(dyn std::error::Error + 'static)) -> bool {
+    let mut cause = Some(error);
+    while let Some(error) = cause {
+        if let Some(io) = error.downcast_ref::<std::io::Error>()
+            && matches!(
+                io.kind(),
+                std::io::ErrorKind::StorageFull | std::io::ErrorKind::QuotaExceeded
+            )
+        {
+            return true;
+        }
+        cause = error.source();
+    }
+    false
+}
+
+/// A body that holds a pin until it ends or is dropped (the client left).
+struct Held {
+    stream: ByteStream,
+    _pin: Pin,
+}
+
+impl cachedaddy_api::Stream for Held {
+    type Item = std::io::Result<Bytes>;
+
+    fn poll_next(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
+        std::pin::Pin::new(&mut self.stream).poll_next(cx)
+    }
+}
+
 /// A body of one chunk.
 fn once(bytes: Bytes) -> ByteStream {
     unfold(Some(bytes), |chunk: Option<Bytes>| async move {
@@ -353,6 +443,8 @@ struct Job {
     plan: Plan,
     key: EntryKey,
     stale: Option<Entry>,
+    /// The key, and the stale entry's blob, pinned while the fetch runs.
+    _pin: Pin,
 }
 
 impl Inner {
@@ -431,15 +523,20 @@ impl Inner {
         with_outcome(response, "pass", upstream)
     }
 
-    /// The index's value for `key`, falling through to the metadata store.
+    /// The index's value for `key`, falling through to the metadata store. An entry read from
+    /// the store joins the index only if no eviction ran meanwhile, so an entry read just before
+    /// its eviction never outlives it in the index.
     async fn lookup(&self, key: &EntryKey) -> Result<Option<Cached>> {
         if let Some(cached) = self.memory.get(key) {
             return Ok(Some(cached));
         }
+        let epoch = self.pins.epoch();
         let entry = self.metadata.get_entry(key.clone()).await?;
         Ok(entry.map(|entry| {
             let cached = Cached::Entry(entry);
-            self.memory.insert(key.clone(), cached.clone());
+            self.pins.unchanged(epoch, || {
+                self.memory.insert(key.clone(), cached.clone());
+            });
             cached
         }))
     }
@@ -461,46 +558,65 @@ impl Inner {
             },
         };
         let attributes = attributes(&route);
-        let now = SystemTime::now();
-        let mut stale = None;
-        match self.lookup(&key).await? {
-            Some(Cached::Negative { status, .. }) => {
-                self.metrics.negative_hits.add(1, &attributes);
-                let status = StatusCode::from_u16(status).unwrap_or(StatusCode::NOT_FOUND);
-                return Ok(with_outcome(
-                    plain(status, "not found upstream (remembered)"),
-                    "negative",
-                    None,
-                ));
-            }
-            Some(Cached::Entry(entry))
-                if plan
-                    .expected_digest
-                    .is_none_or(|digest| digest == entry.digest) =>
-            {
-                let fresh = match plan.class {
-                    Class::Mutable { ttl } => entry
-                        .fetched_at
-                        .checked_add(ttl)
-                        .is_some_and(|until| now < until),
-                    _ => true,
-                };
-                if fresh {
-                    if let Some(response) = self
-                        .serve_entry(&route, &request, &plan, &key, &entry, None)
-                        .await?
-                    {
-                        self.metrics.hits.add(1, &attributes);
-                        return Ok(with_outcome(response, "hit", None));
-                    }
-                    // Its blob is gone (evicted under it): fetch again.
-                    self.memory.remove(&key);
-                } else {
-                    stale = Some(entry);
+        // Whatever is found is pinned before it is used; a pin that had to wait for an eviction
+        // of it looks again, since what was found may be gone.
+        let (stale, pin) = loop {
+            let now = SystemTime::now();
+            let found = self.lookup(&key).await?;
+            let mut stale = None;
+            let mut current = None;
+            match found {
+                Some(Cached::Negative { status, .. }) => {
+                    self.metrics.negative_hits.add(1, &attributes);
+                    let status = StatusCode::from_u16(status).unwrap_or(StatusCode::NOT_FOUND);
+                    return Ok(with_outcome(
+                        plain(status, "not found upstream (remembered)"),
+                        "negative",
+                        None,
+                    ));
                 }
+                Some(Cached::Entry(entry))
+                    if plan
+                        .expected_digest
+                        .is_none_or(|digest| digest == entry.digest) =>
+                {
+                    let fresh = match plan.class {
+                        Class::Mutable { ttl } => entry
+                            .fetched_at
+                            .checked_add(ttl)
+                            .is_some_and(|until| now < until),
+                        _ => true,
+                    };
+                    if fresh {
+                        let (pin, waited) = self.pins.pin(Some(&key), Some(entry.digest)).await;
+                        if waited {
+                            continue;
+                        }
+                        if let Some(response) = self
+                            .serve_entry(&route, &request, &plan, &key, &entry, None, pin)
+                            .await?
+                        {
+                            self.metrics.hits.add(1, &attributes);
+                            return Ok(with_outcome(response, "hit", None));
+                        }
+                        // Its blob is gone: fetch again.
+                        self.memory.remove(&key);
+                    } else {
+                        current = Some(entry.digest);
+                        stale = Some(entry);
+                    }
+                }
+                // An entry of another digest than the plan expects: replaced by the fetch.
+                Some(Cached::Entry(entry)) => current = Some(entry.digest),
+                None => {}
             }
-            Some(Cached::Entry(_)) | None => {}
-        }
+            // The fetch, if this request leads it, holds this pin for its life: its key, and the
+            // stale entry it may renew.
+            let (pin, waited) = self.pins.pin(Some(&key), current).await;
+            if !waited {
+                break (stale, pin);
+            }
+        };
 
         let (flight, leader) = {
             let mut flights = self.flights.lock().unwrap_or_else(PoisonError::into_inner);
@@ -519,6 +635,7 @@ impl Inner {
                 plan: plan.clone(),
                 key: key.clone(),
                 stale,
+                _pin: pin,
             };
             tokio::spawn(Arc::clone(&self).run(Arc::clone(&flight), job));
         } else {
@@ -551,8 +668,9 @@ impl Inner {
                 ));
             }
             State::Settled(Settled::Entry { entry, result: own }) => {
+                let (pin, _) = self.pins.pin(Some(key), Some(entry.digest)).await;
                 match self
-                    .serve_entry(route, request, plan, key, &entry, None)
+                    .serve_entry(route, request, plan, key, &entry, None, pin)
                     .await?
                 {
                     Some(response) => return Ok(with_outcome(response, result(own), upstream)),
@@ -564,6 +682,7 @@ impl Inner {
             }
             State::Settled(Settled::Stale(entry)) => {
                 self.metrics.stale.add(1, &attributes(route));
+                let (pin, _) = self.pins.pin(Some(key), Some(entry.digest)).await;
                 match self
                     .serve_entry(
                         route,
@@ -572,6 +691,7 @@ impl Inner {
                         key,
                         &entry,
                         Some("110 cachedaddy \"Response is Stale\", 111 cachedaddy \"Revalidation Failed\""),
+                        pin,
                     )
                     .await?
                 {
@@ -653,7 +773,12 @@ impl Inner {
         }
     }
 
-    /// A response for a stored entry, from the blob store; `None` if its blob is gone.
+    /// A response for a stored entry, from the blob store; `None` if its blob is gone. `pin`
+    /// (the entry and its blob) is held until the body is sent or the client leaves.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the request, its plan and the entry, each needed"
+    )]
     async fn serve_entry(
         &self,
         route: &Route,
@@ -662,6 +787,7 @@ impl Inner {
         key: &EntryKey,
         entry: &Entry,
         warning: Option<&'static str>,
+        pin: Pin,
     ) -> Result<Option<Response>> {
         let etag = served_etag(entry, plan.rewrite);
         let mut headers = header_map(&entry.headers);
@@ -736,7 +862,7 @@ impl Inner {
             }
         } else {
             match self.blob.get(entry.digest, byte_range).await {
-                Ok(stream) => Body::stream(stream),
+                Ok(stream) => Body::stream(ByteStream::new(Held { stream, _pin: pin })),
                 Err(Error::NotFound) => return Ok(None),
                 Err(error) => return Err(error),
             }
@@ -977,7 +1103,7 @@ impl Inner {
         let spool = match Spool::create(&self.spool) {
             Ok(spool) => spool,
             Err(error) => {
-                error!(cache = %route.name, %error, "cannot create a spool file");
+                self.spool_failed(route, &error, "cannot create a spool file");
                 flight.settle(Settled::Status(
                     StatusCode::INTERNAL_SERVER_ERROR,
                     "internal server error: no spool".into(),
@@ -1035,8 +1161,8 @@ impl Inner {
             };
             hasher.update(&chunk);
             let len = chunk.len() as u64;
-            if let Err(error) = spool.write_at(written, chunk).await {
-                error!(cache = %route.name, %error, "cannot write the spool");
+            if let Err(error) = self.spool_write(&spool, written, chunk).await {
+                self.spool_failed(route, &error, "cannot write the spool");
                 fail(format!("cannot spool: {error}"));
                 return None;
             }
@@ -1071,6 +1197,28 @@ impl Inner {
         Some((spool, digest, written, upstream_headers))
     }
 
+    /// Logs a spool error, or handles it as a full disk.
+    fn spool_failed(&self, route: &Route, error: &std::io::Error, message: &'static str) {
+        if io_full(error) {
+            self.disk_full(route, "spool", error);
+        } else {
+            error!(cache = %route.name, %error, message);
+        }
+    }
+
+    /// Writes a chunk to a spool, or fails as a test asked.
+    async fn spool_write(&self, spool: &Spool, offset: u64, chunk: Bytes) -> std::io::Result<()> {
+        #[cfg(test)]
+        if let Some(kind) = *self
+            .spool_fault
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+        {
+            return Err(std::io::Error::from(kind));
+        }
+        spool.write_at(offset, chunk).await
+    }
+
     /// Streams a body to every waiter through the spool, then commits it.
     async fn stream(&self, flight: &Arc<Flight>, job: &Job, answer: Answer) {
         let Some((spool, digest, size, headers)) = self.download(flight, job, answer, true).await
@@ -1091,10 +1239,20 @@ impl Inner {
 
     /// Stores the blob, then the entry; the index learns it. A failure is logged: the clients
     /// already have verified bytes, and the next request fetches again.
+    ///
+    /// The digest is pinned from before the put until the entry is in the index, so the orphan
+    /// sweep cannot delete the bytes between a put that found them already stored and the
+    /// `put_entry` that refers to them again; if the sweep is deleting them right now, the pin
+    /// waits for it and the put writes them anew.
     async fn commit(&self, job: &Job, entry: Entry, body: ByteStream) -> bool {
         let route = &job.route;
+        let (_pin, _) = self.pins.pin(None, Some(entry.digest)).await;
         if let Err(error) = self.blob.put(entry.digest, entry.size, body).await {
-            error!(cache = %route.name, key = %job.key.key, %error, "cannot store the blob");
+            if disk_full(&error) {
+                self.disk_full(route, "blob", &error);
+            } else {
+                error!(cache = %route.name, key = %job.key.key, %error, "cannot store the blob");
+            }
             return false;
         }
         if let Err(error) = self
@@ -1106,7 +1264,19 @@ impl Inner {
             return false;
         }
         self.memory.insert(job.key.clone(), Cached::Entry(entry));
+        self.pins.committed();
         true
+    }
+
+    /// A write found the disk full: logged, counted, and the evictor woken to make room. The
+    /// fetch fails; nothing else does.
+    fn disk_full(&self, route: &Route, stage: &'static str, error: &dyn std::fmt::Display) {
+        error!(cache = %route.name, stage, %error, "the disk is full; this fetch is not stored, and eviction runs now");
+        let [cache, ecosystem] = attributes(route);
+        self.metrics
+            .disk_full
+            .add(1, &[cache, ecosystem, KeyValue::new("stage", stage)]);
+        self.pins.disk_full();
     }
 
     /// Downloads a document, rewrites it on the blocking pool within the memory cap, commits the

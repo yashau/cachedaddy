@@ -1,0 +1,1020 @@
+//! The evictor, in process. First the policies alone and combined, the sweep and
+//! reconciliation, over a real redb store and filesystem blobs; then, through the fetcher's
+//! harness, that what is in use is kept, the orphan race, a full disk and the hot index.
+
+use std::collections::VecDeque;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::task::{Context, Poll};
+use std::time::{Duration, SystemTime};
+
+use bytes::Bytes;
+use cachedaddy_api::{
+    BlobStore, BlobSummary, BoxFuture, BoxStream, ByteRange, ByteSize, ByteStream, CacheKey,
+    CacheName, Digest, Entry, EntryKey, EntrySummary, Error, EvictionView, Headers, MetadataStore,
+    Result, Stream, Touch, Validators, Victims,
+};
+use cachedaddy_blob_fs::FsBlobStore;
+use cachedaddy_conformance::support::{body_of, data, sha256};
+use cachedaddy_meta_redb::RedbMetadataStore;
+use http_body_util::{BodyExt as _, Empty};
+use hyper_util::rt::TokioIo;
+use tokio::sync::{Notify, Semaphore};
+
+use super::{CacheLimits, Evictor, Limits, Pass, Reconciled, built_in, next};
+use crate::fetch::tests::{Harness, Reply, Setup, read_some};
+use crate::fetch::{Fetcher, Options};
+use crate::{InProcessCoordinator, Metrics, settings};
+
+// ---------------------------------------------------------------------------------------------
+// Helpers.
+
+fn name(cache: &str) -> CacheName {
+    CacheName::new(cache).unwrap()
+}
+
+fn key(cache: &str, k: &str) -> EntryKey {
+    EntryKey {
+        cache: name(cache),
+        key: CacheKey::new(k),
+    }
+}
+
+fn limits(caches: Vec<CacheLimits>, max_size: Option<u64>, low_water: u8) -> Limits {
+    Limits {
+        caches,
+        max_size,
+        low_water,
+    }
+}
+
+fn cache(cache: &str, max_size: Option<u64>, max_idle: Option<Duration>) -> CacheLimits {
+    CacheLimits {
+        name: name(cache),
+        ecosystem: "proto".to_owned(),
+        max_size,
+        max_idle,
+    }
+}
+
+fn mins(n: u64) -> Duration {
+    Duration::from_secs(60 * n)
+}
+
+/// An evictor over `fetcher` for `limits`, with `grace` as the orphan grace.
+async fn evictor(
+    fetcher: &Fetcher,
+    metrics: &Metrics,
+    limits: &Limits,
+    grace: Duration,
+) -> Evictor {
+    let settings = settings::Eviction {
+        interval: settings::Eviction::default().interval,
+        low_water: limits.low_water,
+        orphan_grace: cachedaddy_api::HumanDuration(grace),
+    };
+    let caches = limits
+        .caches
+        .iter()
+        .map(|c| (c.name.clone(), c.ecosystem.clone()))
+        .collect();
+    Evictor::new(
+        fetcher,
+        metrics,
+        settings,
+        built_in(limits).await.unwrap(),
+        caches,
+    )
+}
+
+/// The sum of a metric's series whose labels include every one of `labels`.
+fn metric(metrics: &Metrics, name: &str, labels: &[(&str, &str)]) -> u64 {
+    metrics
+        .render()
+        .unwrap()
+        .lines()
+        .filter(|line| line.starts_with(name) && !line.starts_with('#'))
+        .filter(|line| {
+            labels
+                .iter()
+                .all(|(label, value)| line.contains(&format!("{label}=\"{value}\"")))
+        })
+        .filter_map(|line| line.rsplit(' ').next()?.parse::<u64>().ok())
+        .sum()
+}
+
+/// Waits up to five seconds for `done`.
+async fn eventually(mut done: impl AsyncFnMut() -> bool) {
+    for _ in 0..500 {
+        if done().await {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("not within five seconds");
+}
+
+// ---------------------------------------------------------------------------------------------
+// The store fixture: redb and filesystem blobs, and a fetcher for the pins and the hot index.
+
+struct Store {
+    _dir: tempfile::TempDir,
+    blob: Arc<dyn BlobStore>,
+    metadata: Arc<dyn MetadataStore>,
+    fetcher: Fetcher,
+    metrics: Arc<Metrics>,
+}
+
+impl Store {
+    async fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let blob: Arc<dyn BlobStore> =
+            Arc::new(FsBlobStore::open(dir.path().join("blobs")).await.unwrap());
+        let metadata: Arc<dyn MetadataStore> = Arc::new(
+            RedbMetadataStore::open(dir.path().join("meta.redb"), ByteSize(1 << 20))
+                .await
+                .unwrap(),
+        );
+        let metrics = Arc::new(Metrics::new().unwrap());
+        let fetcher = Fetcher::new(
+            Arc::clone(&blob),
+            Arc::clone(&metadata),
+            Arc::new(InProcessCoordinator::new()),
+            &metrics,
+            Options {
+                spool: dir.path().join("spool"),
+                memory: 64 << 20,
+                set_aside: 0,
+                touch_interval: Duration::from_hours(1),
+                upstream_roots: None,
+            },
+        )
+        .unwrap();
+        Self {
+            _dir: dir,
+            blob,
+            metadata,
+            fetcher,
+            metrics,
+        }
+    }
+
+    /// Stores `size` bytes made from `seed`, and an entry for them last used `idle` ago.
+    async fn put(&self, cache: &str, k: &str, seed: u64, size: u64, idle: Duration) -> Digest {
+        let bytes = data(usize::try_from(size).unwrap(), seed);
+        let digest = sha256(&bytes);
+        self.blob
+            .put(digest, size, body_of(&bytes, 64 << 10))
+            .await
+            .unwrap();
+        self.entry(cache, k, digest, size, idle).await;
+        digest
+    }
+
+    /// An entry for `digest`, last used `idle` ago; its bytes are not stored.
+    async fn entry(&self, cache: &str, k: &str, digest: Digest, size: u64, idle: Duration) {
+        let at = SystemTime::now() - idle;
+        let entry = Entry {
+            digest,
+            size,
+            headers: Headers::new(),
+            validators: Validators::default(),
+            fetched_at: at,
+            last_used: at,
+        };
+        self.metadata.put_entry(key(cache, k), entry).await.unwrap();
+    }
+
+    async fn keys(&self, cache: &str) -> Vec<String> {
+        let mut keys = Vec::new();
+        let mut entries = self.metadata.entries_by_last_used(name(cache));
+        while let Some(entry) = next(&mut entries).await {
+            keys.push(entry.unwrap().key.key.as_str().to_owned());
+        }
+        keys
+    }
+
+    async fn size(&self, cache: &str) -> u64 {
+        self.metadata.cache_size(name(cache)).await.unwrap()
+    }
+
+    async fn evictor(&self, limits: &Limits, grace: Duration) -> Evictor {
+        evictor(&self.fetcher, &self.metrics, limits, grace).await
+    }
+
+    fn evictions(&self, cache: &str, reason: &str) -> u64 {
+        metric(
+            &self.metrics,
+            "cachedaddy_evictions_total",
+            &[("cache", cache), ("reason", reason)],
+        )
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The policies.
+
+#[tokio::test]
+async fn idle_age_drops_only_entries_unused_for_longer() {
+    let s = Store::new().await;
+    s.put("a", "old", 1, 100, mins(120)).await;
+    s.put("a", "new", 2, 100, mins(1)).await;
+    s.put("b", "old", 3, 100, mins(120)).await;
+    let evictor = s
+        .evictor(
+            &limits(vec![cache("a", None, Some(mins(60)))], None, 95),
+            mins(10),
+        )
+        .await;
+    assert_eq!(evictor.pass().await.unwrap().evicted, 1);
+    assert_eq!(s.keys("a").await, ["new"]);
+    assert_eq!(
+        s.keys("b").await,
+        ["old"],
+        "another cache's limits are its own"
+    );
+    assert_eq!(s.evictions("a", "idle-age"), 1);
+    assert_eq!(
+        evictor.pass().await.unwrap().evicted,
+        0,
+        "nothing more is idle"
+    );
+}
+
+#[tokio::test]
+async fn max_size_drops_the_least_recently_used_down_to_the_low_water_mark() {
+    let s = Store::new().await;
+    for i in 0..11 {
+        s.put("a", &format!("k{i:02}"), i, 100, mins(20 - i)).await;
+    }
+    s.put("b", "big", 99, 5000, mins(60)).await;
+    assert_eq!(s.size("a").await, 1100);
+    // Past 1000: down to 95% of it, 950, so two entries go.
+    let evictor = s
+        .evictor(
+            &limits(vec![cache("a", Some(1000), None)], None, 95),
+            mins(10),
+        )
+        .await;
+    assert_eq!(evictor.pass().await.unwrap().evicted, 2);
+    assert_eq!(s.size("a").await, 900);
+    let rest: Vec<String> = (2..11).map(|i| format!("k{i:02}")).collect();
+    assert_eq!(s.keys("a").await, rest, "the least recently used went");
+    assert_eq!(s.keys("b").await, ["big"]);
+    assert_eq!(s.evictions("a", "max-size"), 2);
+}
+
+#[tokio::test]
+async fn size_limits_drain_to_the_low_water_mark_not_just_under_the_limit() {
+    let s = Store::new().await;
+    let pins = s.fetcher.eviction_parts().pins;
+    for i in 0..10 {
+        s.put("a", &format!("k{i:02}"), i, 100, mins(60 - i)).await;
+    }
+    // Limit 1000, low water 80%: 800.
+    let evictor = s
+        .evictor(
+            &limits(vec![cache("a", Some(1000), None)], None, 80),
+            mins(10),
+        )
+        .await;
+    assert_eq!(
+        evictor.pass().await.unwrap().evicted,
+        0,
+        "at the limit is within it"
+    );
+
+    s.put("a", "k10", 10, 100, mins(50)).await;
+    assert_eq!(evictor.pass().await.unwrap().evicted, 3, "1100 down to 800");
+    assert_eq!(s.size("a").await, 800);
+
+    // Back near the limit but not past it: no eviction on every commit.
+    s.put("a", "k11", 11, 100, mins(49)).await;
+    s.put("a", "k12", 12, 100, mins(48)).await;
+    assert_eq!(s.size("a").await, 1000);
+    assert_eq!(evictor.pass().await.unwrap().evicted, 0);
+
+    // Past it again, with the least recently used entry in use: the pass gets to 900, under the
+    // limit but above the mark, and the next pass keeps draining to the mark.
+    s.put("a", "k13", 13, 100, mins(47)).await;
+    let (held, _) = pins.pin(Some(&key("a", "k03")), None).await;
+    assert_eq!(evictor.pass().await.unwrap().evicted, 2);
+    assert_eq!(s.size("a").await, 900);
+    assert!(
+        s.keys("a").await.contains(&"k03".to_owned()),
+        "in use, kept"
+    );
+    drop(held);
+    assert_eq!(evictor.pass().await.unwrap().evicted, 1);
+    assert_eq!(s.size("a").await, 800);
+    assert_eq!(evictor.pass().await.unwrap().evicted, 0);
+}
+
+#[tokio::test]
+async fn a_shared_blob_counts_in_full_toward_each_cache() {
+    let s = Store::new().await;
+    let shared = s.put("a", "shared", 1, 600, mins(30)).await;
+    s.entry("b", "shared", shared, 600, mins(30)).await;
+    s.put("a", "own", 2, 100, mins(1)).await;
+    assert_eq!(s.size("a").await, 700);
+    assert_eq!(s.size("b").await, 600);
+    assert_eq!(s.metadata.total_size().await.unwrap(), 700, "stored once");
+
+    // a's limit sees the shared blob in full and drops a's entry; b keeps it, so the blob stays.
+    let evictor = s
+        .evictor(
+            &limits(vec![cache("a", Some(500), None)], None, 95),
+            Duration::ZERO,
+        )
+        .await;
+    assert_eq!(
+        evictor.pass().await.unwrap(),
+        Pass {
+            evicted: 1,
+            deleted: 0
+        }
+    );
+    assert_eq!(s.keys("a").await, ["own"]);
+    assert_eq!(s.size("a").await, 100);
+    assert_eq!(s.keys("b").await, ["shared"]);
+    assert_eq!(s.size("b").await, 600);
+    assert_eq!(s.metadata.orphaned_size().await.unwrap(), 0);
+    assert_eq!(evictor.pass().await.unwrap().deleted, 0);
+    assert_eq!(s.blob.head(shared).await.unwrap(), Some(600));
+}
+
+#[tokio::test]
+async fn the_budget_drops_the_least_recently_used_blobs_with_every_entry() {
+    let s = Store::new().await;
+    let x = s.put("a", "x", 1, 300, mins(180)).await;
+    s.entry("b", "x", x, 300, mins(200)).await;
+    s.put("a", "y", 2, 300, mins(120)).await;
+    s.put("b", "z", 3, 300, mins(60)).await;
+    let caches = vec![cache("a", None, None), cache("b", None, None)];
+    let evictor = s.evictor(&limits(caches, Some(800), 100), mins(60)).await;
+    assert_eq!(
+        evictor.pass().await.unwrap().evicted,
+        2,
+        "x, from both caches"
+    );
+    assert_eq!(s.keys("a").await, ["y"]);
+    assert_eq!(s.keys("b").await, ["z"]);
+    assert_eq!(
+        (s.evictions("a", "budget"), s.evictions("b", "budget")),
+        (1, 1)
+    );
+    // x waits out its grace, still on disk and in the total, but it is not counted against
+    // the budget: nothing more goes.
+    assert_eq!(s.metadata.total_size().await.unwrap(), 900);
+    assert_eq!(evictor.pass().await.unwrap().evicted, 0);
+    assert_eq!(s.blob.head(x).await.unwrap(), Some(300));
+}
+
+#[tokio::test]
+async fn policies_combine_each_seeing_what_the_one_before_freed() {
+    let s = Store::new().await;
+    s.put("a", "old1", 1, 200, mins(180)).await;
+    s.put("a", "old2", 2, 200, mins(120)).await;
+    for i in 0..3 {
+        s.put("a", &format!("n{i}"), 10 + i, 100, mins(5 - i)).await;
+    }
+    s.put("b", "b1", 20, 300, mins(10)).await;
+    let caches = vec![
+        cache("a", Some(500), Some(mins(60))),
+        cache("b", None, None),
+    ];
+    let evictor = s.evictor(&limits(caches, Some(700), 95), mins(60)).await;
+    // Idle age frees a's two old entries; then a is within its 500 and the 600 referred to is
+    // within the budget, so neither of the others evicts.
+    assert_eq!(evictor.pass().await.unwrap().evicted, 2);
+    assert_eq!(s.keys("a").await, ["n0", "n1", "n2"]);
+    assert_eq!(s.evictions("a", "idle-age"), 2);
+    assert_eq!(s.evictions("a", "max-size"), 0);
+
+    // 400 more in b: 1000 referred to, past 700, down to 665: b1 and then n0, the least
+    // recently used blobs.
+    s.put("b", "b2", 21, 400, mins(0)).await;
+    assert_eq!(evictor.pass().await.unwrap().evicted, 2);
+    assert_eq!(s.keys("a").await, ["n1", "n2"]);
+    assert_eq!(s.keys("b").await, ["b2"]);
+    assert_eq!(
+        (s.evictions("a", "budget"), s.evictions("b", "budget")),
+        (1, 1)
+    );
+}
+
+// ---------------------------------------------------------------------------------------------
+// The sweep and reconciliation.
+
+#[tokio::test]
+async fn orphans_are_deleted_after_the_grace_only_while_unreferenced() {
+    let s = Store::new().await;
+    let old = s.put("a", "old", 1, 100, mins(1)).await;
+    let recent = s.put("a", "recent", 2, 100, mins(1)).await;
+    let back = s.put("a", "back", 3, 100, mins(1)).await;
+    let now = SystemTime::now();
+    let evict = |k: &str, at: SystemTime| {
+        s.metadata.evict(
+            Victims {
+                entries: vec![key("a", k)],
+                blobs: Vec::new(),
+            },
+            at,
+        )
+    };
+    evict("old", now - mins(120)).await.unwrap();
+    evict("recent", now - mins(10)).await.unwrap();
+    evict("back", now - mins(120)).await.unwrap();
+    s.entry("b", "back", back, 100, mins(0)).await;
+
+    let evictor = s.evictor(&limits(Vec::new(), None, 95), mins(60)).await;
+    assert_eq!(evictor.pass().await.unwrap().deleted, 1);
+    assert_eq!(s.blob.head(old).await.unwrap(), None, "past the grace");
+    assert_eq!(s.metadata.known_blobs(vec![old]).await.unwrap(), [false]);
+    assert_eq!(s.blob.head(recent).await.unwrap(), Some(100), "within it");
+    assert_eq!(
+        s.blob.head(back).await.unwrap(),
+        Some(100),
+        "referred to again"
+    );
+    assert_eq!(s.metadata.orphaned_size().await.unwrap(), 100);
+    assert_eq!(
+        metric(&s.metrics, "cachedaddy_orphans_deleted_total", &[]),
+        1
+    );
+    assert_eq!(
+        metric(&s.metrics, "cachedaddy_orphans_pending_bytes", &[]),
+        100
+    );
+}
+
+#[tokio::test]
+async fn reconciliation_adopts_stray_blobs_and_drops_entries_whose_blob_is_gone() {
+    let s = Store::new().await;
+    let kept = s.put("a", "kept", 1, 100, mins(1)).await;
+    // A crash between put and put_entry left this object with no record.
+    let bytes = data(300, 2);
+    let stray = sha256(&bytes);
+    s.blob.put(stray, 300, body_of(&bytes, 1024)).await.unwrap();
+    // And this entry's object is gone.
+    let missing = sha256(b"gone");
+    s.entry("a", "lost", missing, 4, mins(1)).await;
+    s.entry("b", "lost", missing, 4, mins(1)).await;
+
+    let evictor = s
+        .evictor(&limits(Vec::new(), None, 95), Duration::ZERO)
+        .await;
+    assert_eq!(
+        evictor.reconcile().await.unwrap(),
+        Reconciled {
+            strays: 1,
+            missing: 1
+        }
+    );
+    assert_eq!(s.keys("a").await, ["kept"]);
+    assert_eq!(s.keys("b").await, Vec::<String>::new());
+    assert_eq!(
+        s.metadata.known_blobs(vec![stray, kept]).await.unwrap(),
+        [true, true]
+    );
+    assert_eq!(s.metadata.orphaned_size().await.unwrap(), 300 + 4);
+    assert_eq!(
+        s.evictions("a", "missing-blob") + s.evictions("b", "missing-blob"),
+        2
+    );
+    for result in ["stray-blob", "missing-blob"] {
+        assert_eq!(
+            metric(
+                &s.metrics,
+                "cachedaddy_reconciled_total",
+                &[("result", result)]
+            ),
+            1,
+            "{result}"
+        );
+    }
+    assert_eq!(
+        evictor.reconcile().await.unwrap(),
+        Reconciled::default(),
+        "nothing more to find"
+    );
+
+    // The stray is an orphan now: the sweep deletes it once its grace is over.
+    tokio::time::sleep(Duration::from_millis(2)).await;
+    assert_eq!(evictor.pass().await.unwrap().deleted, 2);
+    assert_eq!(s.blob.head(stray).await.unwrap(), None);
+    assert_eq!(s.blob.head(kept).await.unwrap(), Some(100));
+}
+
+// ---------------------------------------------------------------------------------------------
+// Through the fetcher.
+
+/// An evictor for the harness's cache `test`.
+async fn harness_evictor(h: &Harness, limits: &Limits, grace: Duration) -> Evictor {
+    evictor(&h.fetcher, &h.metrics, limits, grace).await
+}
+
+fn test_cache(max_size: Option<u64>, max_idle: Option<Duration>) -> Vec<CacheLimits> {
+    vec![cache("test", max_size, max_idle)]
+}
+
+#[tokio::test]
+async fn an_evicted_entry_leaves_the_hot_index() {
+    let h = Harness::new().await;
+    assert_eq!(h.get("/i/hello").await.text(), "hello world");
+    assert_eq!(h.get("/i/hello").await.text(), "hello world");
+    let k = Harness::key("/i/hello");
+    assert!(h.fetcher.indexed(&k));
+    let evictor =
+        harness_evictor(&h, &limits(test_cache(None, None), Some(1), 100), mins(10)).await;
+    assert_eq!(evictor.pass().await.unwrap().evicted, 1);
+    assert!(
+        !h.fetcher.indexed(&k),
+        "no index entry outlives its eviction"
+    );
+    assert_eq!(h.get("/i/hello").await.text(), "hello world");
+    assert_eq!(h.upstream.count("/hello"), 2, "fetched again");
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn an_entry_whose_fetch_is_in_flight_is_kept() {
+    let h = Harness::new().await;
+    let len: u64 = 1 << 20;
+    let path = format!("/m/gated/{len}/inflight");
+    h.upstream.gate.add_permits(1);
+    assert_eq!(h.get(&path).await.body.unwrap(), data_of(len));
+    // Stale at once (a TTL of zero): this request revalidates, and its fetch waits upstream.
+    let revalidating = h.send("GET", &path, &[]).await;
+    let mut body = revalidating.into_body();
+    read_some(&mut body, 1).await;
+
+    let idle = limits(test_cache(None, Some(Duration::ZERO)), None, 95);
+    let evictor = harness_evictor(&h, &idle, Duration::ZERO).await;
+    assert_eq!(
+        evictor.pass().await.unwrap().evicted,
+        0,
+        "its fetch is in flight"
+    );
+    let k = Harness::key(&path);
+    assert!(h.metadata.get_entry(k.clone()).await.unwrap().is_some());
+
+    h.upstream.gate.add_permits(1);
+    while let Some(frame) = body.frame().await {
+        frame.unwrap();
+    }
+    h.fetcher.idle().await;
+    assert_eq!(evictor.pass().await.unwrap().evicted, 1, "then it goes");
+    assert!(h.metadata.get_entry(k).await.unwrap().is_none());
+    h.stop().await;
+}
+
+/// Whether a GET of `path` fails, before its head (the connection closed) or in its body.
+async fn aborted(h: &Harness, path: &str) -> bool {
+    let stream = tokio::net::TcpStream::connect(h.address).await.unwrap();
+    let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+        .await
+        .unwrap();
+    tokio::spawn(connection);
+    let request = http::Request::get(path)
+        .header("host", "cache.test")
+        .body(Empty::<Bytes>::new())
+        .unwrap();
+    match sender.send_request(request).await {
+        Err(_) => true,
+        Ok(response) => response.into_body().collect().await.is_err(),
+    }
+}
+
+/// `/data/<len>`'s body.
+fn data_of(len: u64) -> Vec<u8> {
+    crate::fetch::tests::data(len)
+}
+
+#[tokio::test]
+async fn a_client_streaming_an_entry_keeps_it_and_its_blob() {
+    let h = Harness::new().await;
+    let len: u64 = 16 << 20;
+    let path = format!("/i/data/{len}");
+    assert_eq!(h.get(&path).await.body.unwrap().len() as u64, len);
+    let digest = crate::fetch::tests::data_digest(len);
+
+    // A client with a small receive buffer, so most of the body is still to send while it
+    // waits.
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    socket.set_recv_buffer_size(64 << 10).unwrap();
+    let stream = socket.connect(h.address).await.unwrap();
+    let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+        .await
+        .unwrap();
+    tokio::spawn(connection);
+    let request = http::Request::get(&path)
+        .header("host", "cache.test")
+        .body(Empty::<Bytes>::new())
+        .unwrap();
+    let response = sender.send_request(request).await.unwrap();
+    assert_eq!(response.status(), 200);
+    let mut body = response.into_body();
+    let mut received = read_some(&mut body, 1).await;
+
+    let budget = limits(test_cache(None, None), Some(1), 100);
+    let evictor = harness_evictor(&h, &budget, Duration::ZERO).await;
+    assert_eq!(evictor.pass().await.unwrap(), Pass::default(), "in use");
+    assert_eq!(h.blob.head(digest).await.unwrap(), Some(len));
+
+    while let Some(frame) = body.frame().await {
+        received += frame.unwrap().into_data().map_or(0, |d| d.len());
+    }
+    assert_eq!(received as u64, len, "the whole body");
+    eventually(async || evictor.pass().await.unwrap().evicted == 1).await;
+    tokio::time::sleep(Duration::from_millis(2)).await;
+    assert_eq!(evictor.pass().await.unwrap().deleted, 1);
+    assert_eq!(h.blob.head(digest).await.unwrap(), None);
+    h.stop().await;
+}
+
+// ---------------------------------------------------------------------------------------------
+// The orphan race.
+
+/// Where the gated store stops, once each when armed.
+#[derive(Debug)]
+struct Gate {
+    /// `orphans` collects its listing, then stops before handing it over.
+    at_listing: AtomicBool,
+    /// `forget_orphan` forgets, then stops before answering `true`.
+    at_forget: AtomicBool,
+    arrived: Notify,
+    release: Semaphore,
+    put_entries: AtomicUsize,
+}
+
+impl Gate {
+    fn new() -> Self {
+        Self {
+            at_listing: AtomicBool::new(false),
+            at_forget: AtomicBool::new(false),
+            arrived: Notify::new(),
+            release: Semaphore::new(0),
+            put_entries: AtomicUsize::new(0),
+        }
+    }
+
+    async fn stop(&self) {
+        self.arrived.notify_one();
+        self.release.acquire().await.unwrap().forget();
+    }
+}
+
+/// The redb store with a gate in the orphan sweep's two steps.
+#[derive(Debug)]
+struct Gated {
+    inner: Arc<dyn MetadataStore>,
+    gate: Arc<Gate>,
+}
+
+/// A listing handed over only after a future resolves.
+struct Later<'a> {
+    pending: Option<BoxFuture<'a, Result<Vec<Digest>>>>,
+    items: VecDeque<Digest>,
+}
+
+impl Stream for Later<'_> {
+    type Item = Result<Digest>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        if let Some(pending) = self.pending.as_mut() {
+            let listed = std::task::ready!(pending.as_mut().poll(cx));
+            self.pending = None;
+            match listed {
+                Ok(items) => self.items = items.into(),
+                Err(error) => return Poll::Ready(Some(Err(error))),
+            }
+        }
+        Poll::Ready(self.items.pop_front().map(Ok))
+    }
+}
+
+impl EvictionView for Gated {
+    fn cache_size(&self, cache: CacheName) -> BoxFuture<'_, Result<u64>> {
+        self.inner.cache_size(cache)
+    }
+    fn total_size(&self) -> BoxFuture<'_, Result<u64>> {
+        self.inner.total_size()
+    }
+    fn orphaned_size(&self) -> BoxFuture<'_, Result<u64>> {
+        self.inner.orphaned_size()
+    }
+    fn entries_by_last_used(&self, cache: CacheName) -> BoxStream<'_, Result<EntrySummary>> {
+        self.inner.entries_by_last_used(cache)
+    }
+    fn blobs_by_last_used(&self) -> BoxStream<'_, Result<BlobSummary>> {
+        self.inner.blobs_by_last_used()
+    }
+}
+
+impl MetadataStore for Gated {
+    fn get_entry(&self, key: EntryKey) -> BoxFuture<'_, Result<Option<Entry>>> {
+        self.inner.get_entry(key)
+    }
+    fn put_entry(&self, key: EntryKey, entry: Entry) -> BoxFuture<'_, Result<()>> {
+        Box::pin(async move {
+            let result = self.inner.put_entry(key, entry).await;
+            self.gate.put_entries.fetch_add(1, Ordering::SeqCst);
+            result
+        })
+    }
+    fn touch(&self, touches: Vec<Touch>) -> BoxFuture<'_, Result<()>> {
+        self.inner.touch(touches)
+    }
+    fn evict(&self, victims: Victims, now: SystemTime) -> BoxFuture<'_, Result<Vec<EntryKey>>> {
+        self.inner.evict(victims, now)
+    }
+    fn orphans(&self, before: SystemTime) -> BoxStream<'_, Result<Digest>> {
+        if !self.gate.at_listing.swap(false, Ordering::SeqCst) {
+            return self.inner.orphans(before);
+        }
+        Box::pin(Later {
+            pending: Some(Box::pin(async move {
+                let mut listed = Vec::new();
+                let mut orphans = self.inner.orphans(before);
+                while let Some(digest) = next(&mut orphans).await {
+                    listed.push(digest?);
+                }
+                self.gate.stop().await;
+                Ok(listed)
+            })),
+            items: VecDeque::new(),
+        })
+    }
+    fn forget_orphan(&self, digest: Digest) -> BoxFuture<'_, Result<bool>> {
+        Box::pin(async move {
+            let forgot = self.inner.forget_orphan(digest).await?;
+            if forgot && self.gate.at_forget.swap(false, Ordering::SeqCst) {
+                self.gate.stop().await;
+            }
+            Ok(forgot)
+        })
+    }
+    fn known_blobs(&self, digests: Vec<Digest>) -> BoxFuture<'_, Result<Vec<bool>>> {
+        self.inner.known_blobs(digests)
+    }
+    fn adopt_orphans(
+        &self,
+        blobs: Vec<(Digest, u64)>,
+        now: SystemTime,
+    ) -> BoxFuture<'_, Result<u64>> {
+        self.inner.adopt_orphans(blobs, now)
+    }
+}
+
+/// A harness whose metadata store is gated, `/i/hello` committed and then evicted, so its blob
+/// is an orphan; and an evictor that deletes orphans at once.
+async fn orphaned_hello() -> (Harness, Arc<Gate>, Arc<Evictor>, Digest) {
+    let gate = Arc::new(Gate::new());
+    let shared = Arc::clone(&gate);
+    let setup = Setup {
+        wrap: Some(Box::new(move |blob, metadata| {
+            let gated: Arc<dyn MetadataStore> = Arc::new(Gated {
+                inner: metadata,
+                gate: shared,
+            });
+            (blob, gated)
+        })),
+        ..Setup::default()
+    };
+    let h = Harness::with(setup).await;
+    assert_eq!(h.get("/i/hello").await.text(), "hello world");
+    let digest = sha256(b"hello world");
+    let idle = limits(test_cache(None, Some(Duration::ZERO)), None, 95);
+    let evictor = Arc::new(harness_evictor(&h, &idle, Duration::ZERO).await);
+    // Evicted, and orphaned at this pass's time, so this pass's sweep does not list it yet.
+    assert_eq!(
+        evictor.pass().await.unwrap(),
+        Pass {
+            evicted: 1,
+            deleted: 0
+        }
+    );
+    tokio::time::sleep(Duration::from_millis(2)).await;
+    (h, gate, evictor, digest)
+}
+
+#[tokio::test]
+async fn a_commit_between_the_listing_and_forget_keeps_the_blob() {
+    let (h, gate, evictor, digest) = orphaned_hello().await;
+    gate.at_listing.store(true, Ordering::SeqCst);
+    let sweeping = tokio::spawn({
+        let evictor = Arc::clone(&evictor);
+        async move { evictor.pass().await.unwrap() }
+    });
+    gate.arrived.notified().await;
+    // Listed as an orphan; now fetched again and committed in full before forget_orphan.
+    assert_eq!(h.get("/i/hello").await.text(), "hello world");
+    assert_eq!(gate.put_entries.load(Ordering::SeqCst), 2);
+    gate.release.add_permits(1);
+    assert_eq!(sweeping.await.unwrap().deleted, 0);
+    assert_eq!(h.blob.head(digest).await.unwrap(), Some(11));
+    assert_eq!(h.get("/i/hello").await.text(), "hello world");
+    assert_eq!(h.upstream.count("/hello"), 2, "a hit, from the bytes kept");
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn a_commit_during_the_delete_writes_the_bytes_again() {
+    let (h, gate, evictor, digest) = orphaned_hello().await;
+    let pins = h.fetcher.eviction_parts().pins;
+    gate.at_forget.store(true, Ordering::SeqCst);
+    let sweeping = tokio::spawn({
+        let evictor = Arc::clone(&evictor);
+        async move { evictor.pass().await.unwrap() }
+    });
+    // The sweep has forgotten the blob and is about to delete it; the same bytes are fetched
+    // again, and the commit comes to the blob store now.
+    gate.arrived.notified().await;
+    // Not `get`, which waits for the commit: the commit waits for the delete.
+    let reply = Reply::read(h.send("GET", "/i/hello", &[]).await).await;
+    assert_eq!(reply.text(), "hello world");
+    eventually(async || pins.waiting() > 0 || gate.put_entries.load(Ordering::SeqCst) == 2).await;
+    gate.release.add_permits(1);
+    assert_eq!(sweeping.await.unwrap().deleted, 1);
+    h.fetcher.idle().await;
+    let entry = h
+        .metadata
+        .get_entry(Harness::key("/i/hello"))
+        .await
+        .unwrap();
+    assert_eq!(entry.map(|e| e.digest), Some(digest));
+    assert_eq!(
+        h.blob.head(digest).await.unwrap(),
+        Some(11),
+        "the entry's bytes are there"
+    );
+    assert_eq!(h.get("/i/hello").await.text(), "hello world");
+    assert_eq!(h.upstream.count("/hello"), 2, "a hit");
+    h.stop().await;
+}
+
+// ---------------------------------------------------------------------------------------------
+// A full disk, and a commit past a limit.
+
+/// The filesystem store, with every put failing as a full disk does while `full` is set.
+#[derive(Debug)]
+struct FullDisk {
+    inner: Arc<dyn BlobStore>,
+    full: Arc<AtomicBool>,
+}
+
+impl BlobStore for FullDisk {
+    fn put(&self, digest: Digest, size: u64, body: ByteStream) -> BoxFuture<'_, Result<()>> {
+        if self.full.load(Ordering::SeqCst) {
+            return Box::pin(async {
+                Err(Error::Io(std::io::Error::from(
+                    std::io::ErrorKind::StorageFull,
+                )))
+            });
+        }
+        self.inner.put(digest, size, body)
+    }
+    fn get(&self, digest: Digest, range: ByteRange) -> BoxFuture<'_, Result<ByteStream>> {
+        self.inner.get(digest, range)
+    }
+    fn head(&self, digest: Digest) -> BoxFuture<'_, Result<Option<u64>>> {
+        self.inner.head(digest)
+    }
+    fn delete(&self, digest: Digest) -> BoxFuture<'_, Result<()>> {
+        self.inner.delete(digest)
+    }
+    fn list(&self, prefix: String) -> BoxStream<'_, Result<Digest>> {
+        self.inner.list(prefix)
+    }
+}
+
+#[tokio::test]
+async fn a_full_disk_fails_the_fetch_runs_eviction_and_stops_nothing() {
+    let full = Arc::new(AtomicBool::new(false));
+    let flag = Arc::clone(&full);
+    let setup = Setup {
+        wrap: Some(Box::new(move |blob, metadata| {
+            let blob: Arc<dyn BlobStore> = Arc::new(FullDisk {
+                inner: blob,
+                full: flag,
+            });
+            (blob, metadata)
+        })),
+        ..Setup::default()
+    };
+    let h = Harness::with(setup).await;
+    for n in 1..=3 {
+        assert_eq!(h.get(&format!("/i/n/{n}")).await.text(), n.to_string());
+    }
+    // No limits at all: only the full disk evicts.
+    let evictor = harness_evictor(&h, &limits(test_cache(None, None), None, 50), mins(10)).await;
+    evictor.spawn();
+
+    full.store(true, Ordering::SeqCst);
+    let reply = h.get("/i/hello").await;
+    assert_eq!(
+        reply.text(),
+        "hello world",
+        "the client had its verified bytes"
+    );
+    let hello = Harness::key("/i/hello");
+    assert!(
+        h.metadata.get_entry(hello.clone()).await.unwrap().is_none(),
+        "not stored"
+    );
+    assert_eq!(
+        metric(
+            &h.metrics,
+            "cachedaddy_disk_full_total",
+            &[("stage", "blob")]
+        ),
+        1
+    );
+    // The evictor ran at once: half of what entries refer to, least recently used first.
+    eventually(async || {
+        metric(
+            &h.metrics,
+            "cachedaddy_evictions_total",
+            &[("reason", "disk-full")],
+        ) == 2
+    })
+    .await;
+    assert!(
+        h.metadata
+            .get_entry(Harness::key("/i/n/1"))
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        h.metadata
+            .get_entry(Harness::key("/i/n/3"))
+            .await
+            .unwrap()
+            .is_some()
+    );
+
+    full.store(false, Ordering::SeqCst);
+    assert_eq!(h.get("/i/hello").await.text(), "hello world");
+    assert!(
+        h.metadata.get_entry(hello).await.unwrap().is_some(),
+        "stored now"
+    );
+
+    // A full spool aborts the body for every waiter, and the server goes on.
+    h.fetcher
+        .fail_spool_writes(Some(std::io::ErrorKind::StorageFull));
+    assert!(aborted(&h, "/i/data/100000").await, "aborted, not complete");
+    h.fetcher.idle().await;
+    assert_eq!(
+        metric(
+            &h.metrics,
+            "cachedaddy_disk_full_total",
+            &[("stage", "spool")]
+        ),
+        1
+    );
+    h.fetcher.fail_spool_writes(None);
+    assert_eq!(h.get("/i/n/3").await.text(), "3");
+    assert_eq!(
+        Reply::read(h.send("GET", "/i/data/100000", &[]).await)
+            .await
+            .body
+            .unwrap(),
+        data_of(100_000)
+    );
+    evictor.shutdown().await;
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn a_commit_past_a_limit_wakes_the_evictor() {
+    let h = Harness::new().await;
+    let budget = limits(test_cache(None, None), Some(15), 100);
+    let evictor = harness_evictor(&h, &budget, mins(10)).await;
+    evictor.spawn();
+    assert_eq!(h.get("/i/hello").await.text(), "hello world");
+    assert_eq!(h.get("/i/n/12345").await.text(), "12345");
+    // 16 bytes past 15: the least recently used goes without waiting for the interval.
+    let hello = Harness::key("/i/hello");
+    eventually(async || h.metadata.get_entry(hello.clone()).await.unwrap().is_none()).await;
+    assert!(
+        h.metadata
+            .get_entry(Harness::key("/i/n/12345"))
+            .await
+            .unwrap()
+            .is_some()
+    );
+    eventually(async || {
+        metric(
+            &h.metrics,
+            "cachedaddy_storage_used_bytes",
+            &[("cache", "test")],
+        ) == 5
+    })
+    .await;
+    evictor.shutdown().await;
+    h.stop().await;
+}

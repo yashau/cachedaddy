@@ -10,7 +10,7 @@
 use std::fmt;
 
 use opentelemetry::KeyValue;
-use opentelemetry::metrics::{Counter, Histogram, Meter, MeterProvider as _};
+use opentelemetry::metrics::{Counter, Gauge, Histogram, Meter, MeterProvider as _};
 use opentelemetry_sdk::Resource;
 use opentelemetry_sdk::metrics::SdkMeterProvider;
 use prometheus::{Encoder as _, TextEncoder};
@@ -29,6 +29,7 @@ pub struct Metrics {
     meter: Meter,
     request_duration: Histogram<f64>,
     pub(crate) cache: CacheMetrics,
+    pub(crate) eviction: EvictionMetrics,
 }
 
 /// The fetcher's instruments: upstream call durations and the `cachedaddy.*` counters, each
@@ -58,6 +59,59 @@ pub(crate) struct CacheMetrics {
     pub(crate) upstream_bytes: Counter<u64>,
     /// `cachedaddy.verification_failures`: fetched bodies refused for a wrong digest or size.
     pub(crate) verification_failures: Counter<u64>,
+    /// `cachedaddy.disk_full`: writes that found the disk full, by `stage` (`spool` or
+    /// `blob`); each failed its fetch's commit and woke the evictor.
+    pub(crate) disk_full: Counter<u64>,
+}
+
+/// The evictor's instruments.
+#[derive(Debug, Clone)]
+pub(crate) struct EvictionMetrics {
+    /// `cachedaddy.evictions`: entries dropped, by `cache`, `ecosystem` and `reason` (the
+    /// policy: `idle-age`, `max-size`, `budget`; or `disk-full`, `missing-blob`).
+    pub(crate) evictions: Counter<u64>,
+    /// `cachedaddy.storage.used`: bytes stored, per `cache` (each blob it refers to once, in
+    /// full even when shared) and, without a `cache` attribute, in total (each blob once,
+    /// orphans included until deleted).
+    pub(crate) storage_used: Gauge<u64>,
+    /// `cachedaddy.orphans.pending`: bytes of blobs no entry refers to, waiting out the grace
+    /// period before the sweep deletes them.
+    pub(crate) orphans_pending: Gauge<u64>,
+    /// `cachedaddy.orphans.deleted`: blobs the sweep deleted.
+    pub(crate) orphans_deleted: Counter<u64>,
+    /// `cachedaddy.reconciled`: what startup reconciliation found, by `result`:
+    /// `stray-blob` (an object no record names, adopted as an orphan) or `missing-blob` (a
+    /// record whose object is gone; its entries are dropped).
+    pub(crate) reconciled: Counter<u64>,
+}
+
+impl EvictionMetrics {
+    fn new(meter: &Meter) -> Self {
+        Self {
+            evictions: meter
+                .u64_counter("cachedaddy.evictions")
+                .with_description("Entries evicted.")
+                .build(),
+            storage_used: meter
+                .u64_gauge("cachedaddy.storage.used")
+                .with_unit("By")
+                .with_description("Bytes stored, per cache and in total.")
+                .build(),
+            orphans_pending: meter
+                .u64_gauge("cachedaddy.orphans.pending")
+                .with_unit("By")
+                .with_description("Bytes of unreferenced blobs waiting to be deleted.")
+                .build(),
+            orphans_deleted: meter
+                .u64_counter("cachedaddy.orphans.deleted")
+                .with_description("Unreferenced blobs deleted after the grace period.")
+                .build(),
+            reconciled: meter
+                .u64_counter("cachedaddy.reconciled")
+                .with_description("Blobs startup reconciliation adopted or found missing.")
+                .build(),
+        }
+    }
 }
 
 impl CacheMetrics {
@@ -122,6 +176,7 @@ impl CacheMetrics {
                 "cachedaddy.verification_failures",
                 "Fetched bodies refused for a wrong digest or size.",
             ),
+            disk_full: counter("cachedaddy.disk_full", "Writes that found the disk full."),
         }
     }
 }
@@ -167,12 +222,14 @@ impl Metrics {
             .with_boundaries(DURATION_BUCKETS.to_vec())
             .build();
         let cache = CacheMetrics::new(&meter);
+        let eviction = EvictionMetrics::new(&meter);
         Ok(Self {
             registry,
             provider,
             meter,
             request_duration,
             cache,
+            eviction,
         })
     }
 

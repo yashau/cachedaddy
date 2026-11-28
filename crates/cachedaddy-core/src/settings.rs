@@ -168,6 +168,51 @@ impl Default for Touches {
     }
 }
 
+/// `[eviction]`: how the evictor runs (R31). The limits themselves are `[limits] max_size` and
+/// each cache's `max_size` and `max_idle`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Eviction {
+    /// How often every policy runs and the orphan sweep deletes what is past its grace. A commit
+    /// that may push a size limit over, or a full disk, runs it sooner (at most once a second).
+    pub interval: HumanDuration,
+    /// Once a size limit is passed, usage is brought down to this percentage of it, so the next
+    /// commits do not each evict again. From 1 to 100 (100: just under the limit).
+    pub low_water: u8,
+    /// How long an unreferenced blob is kept before it is deleted, if nothing refers to it again
+    /// by then. Covers readers outside this process (other replicas streaming from a shared
+    /// store).
+    pub orphan_grace: HumanDuration,
+}
+
+impl Default for Eviction {
+    fn default() -> Self {
+        Self {
+            interval: HumanDuration(Duration::from_mins(5)),
+            low_water: 95,
+            orphan_grace: HumanDuration(Duration::from_mins(10)),
+        }
+    }
+}
+
+impl Eviction {
+    /// What is wrong with these settings, as (key within the table, message) pairs.
+    #[must_use]
+    pub fn problems(&self) -> Vec<(String, String)> {
+        let mut problems = Vec::new();
+        if self.interval.0 < Duration::from_secs(1) {
+            problems.push(("interval".to_owned(), "must be at least 1s".to_owned()));
+        }
+        if !(1..=100).contains(&self.low_water) {
+            problems.push((
+                "low_water".to_owned(),
+                "must be a percentage from 1 to 100".to_owned(),
+            ));
+        }
+        problems
+    }
+}
+
 /// A cache's `fetch` table: how it talks to its upstreams (R13, R19, R22).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]

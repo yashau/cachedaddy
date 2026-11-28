@@ -42,12 +42,12 @@ struct Seen {
 }
 
 #[derive(Debug)]
-struct UpstreamState {
+pub(crate) struct UpstreamState {
     seen: Mutex<Vec<Seen>>,
     port: Mutex<u16>,
     calls: AtomicUsize,
     /// `/gated` waits here halfway through its body.
-    gate: Semaphore,
+    pub(crate) gate: Semaphore,
 }
 
 impl Default for UpstreamState {
@@ -62,7 +62,7 @@ impl Default for UpstreamState {
 }
 
 impl UpstreamState {
-    fn count(&self, path: &str) -> usize {
+    pub(crate) fn count(&self, path: &str) -> usize {
         self.seen
             .lock()
             .unwrap()
@@ -104,7 +104,7 @@ fn data_chunk(index: u64, len: u64) -> Bytes {
 }
 
 /// The digest of `/data/<len>`'s body.
-fn data_digest(len: u64) -> Digest {
+pub(crate) fn data_digest(len: u64) -> Digest {
     let mut hasher = Sha256::new();
     let mut index = 0;
     while index * (BLOCK as u64) < len {
@@ -114,7 +114,7 @@ fn data_digest(len: u64) -> Digest {
     Digest::from_bytes(hasher.finalize().into())
 }
 
-fn data(len: u64) -> Vec<u8> {
+pub(crate) fn data(len: u64) -> Vec<u8> {
     let mut all = Vec::new();
     let mut index = 0;
     while index * (BLOCK as u64) < len {
@@ -448,23 +448,30 @@ impl Protocol for Proto {
 // ---------------------------------------------------------------------------------------------
 // The harness: upstream, stores, fetcher, server.
 
-struct Harness {
+pub(crate) struct Harness {
     _dir: tempfile::TempDir,
-    upstream: Arc<UpstreamState>,
+    pub(crate) upstream: Arc<UpstreamState>,
     upstream_port: u16,
     server: Option<Server>,
-    address: SocketAddr,
-    fetcher: Arc<Fetcher>,
-    blob: Arc<dyn BlobStore>,
-    metadata: Arc<dyn MetadataStore>,
-    metrics: Arc<Metrics>,
+    pub(crate) address: SocketAddr,
+    pub(crate) fetcher: Arc<Fetcher>,
+    pub(crate) blob: Arc<dyn BlobStore>,
+    pub(crate) metadata: Arc<dyn MetadataStore>,
+    pub(crate) metrics: Arc<Metrics>,
 }
 
+/// Wraps the stores the harness opens, as a test double does.
+pub(crate) type Wrap = Box<dyn FnOnce(Arc<dyn BlobStore>, Arc<dyn MetadataStore>) -> Stores + Send>;
+
+/// A blob store and a metadata store.
+pub(crate) type Stores = (Arc<dyn BlobStore>, Arc<dyn MetadataStore>);
+
 /// What a test may change.
-struct Setup {
-    fetch: Fetch,
-    memory: u64,
-    touch_interval: Duration,
+pub(crate) struct Setup {
+    pub(crate) fetch: Fetch,
+    pub(crate) memory: u64,
+    pub(crate) touch_interval: Duration,
+    pub(crate) wrap: Option<Wrap>,
 }
 
 impl Default for Setup {
@@ -483,6 +490,7 @@ impl Default for Setup {
             fetch,
             memory: 64 << 20,
             touch_interval: Duration::from_hours(1),
+            wrap: None,
         }
     }
 }
@@ -491,11 +499,11 @@ impl Default for Setup {
 const META_CACHE: u64 = 1 << 20;
 
 impl Harness {
-    async fn new() -> Self {
+    pub(crate) async fn new() -> Self {
         Self::with(Setup::default()).await
     }
 
-    async fn with(setup: Setup) -> Self {
+    pub(crate) async fn with(setup: Setup) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let (up, upstream) = start_upstream().await;
         // A port nothing listens on: bound, then closed.
@@ -510,6 +518,10 @@ impl Harness {
                 .await
                 .unwrap(),
         );
+        let (blob, metadata) = match setup.wrap {
+            Some(wrap) => wrap(blob, metadata),
+            None => (blob, metadata),
+        };
         let metrics = Arc::new(Metrics::new().unwrap());
         let fetcher = Arc::new(
             Fetcher::new(
@@ -571,7 +583,7 @@ impl Harness {
     }
 
     /// Sends a request and returns the response with its body unread.
-    async fn send(
+    pub(crate) async fn send(
         &self,
         method: &str,
         path: &str,
@@ -597,24 +609,24 @@ impl Harness {
 
     /// A whole response; then waits for the fetch it started, if any, to commit, so the next
     /// request sees the entry rather than joining the fetch.
-    async fn get_with(&self, path: &str, headers: &[(&str, &str)]) -> Reply {
+    pub(crate) async fn get_with(&self, path: &str, headers: &[(&str, &str)]) -> Reply {
         let reply = Reply::read(self.send("GET", path, headers).await).await;
         self.fetcher.idle().await;
         reply
     }
 
-    async fn get(&self, path: &str) -> Reply {
+    pub(crate) async fn get(&self, path: &str) -> Reply {
         self.get_with(path, &[]).await
     }
 
-    fn key(path: &str) -> EntryKey {
+    pub(crate) fn key(path: &str) -> EntryKey {
         EntryKey {
             cache: CacheName::new("test").unwrap(),
             key: CacheKey::new(path.trim_start_matches('/')),
         }
     }
 
-    fn metric(&self, name: &str) -> u64 {
+    pub(crate) fn metric(&self, name: &str) -> u64 {
         let text = self.metrics.render().unwrap();
         text.lines()
             .filter(|line| line.starts_with(name) && !line.starts_with('#'))
@@ -622,7 +634,7 @@ impl Harness {
             .sum()
     }
 
-    async fn stop(mut self) {
+    pub(crate) async fn stop(mut self) {
         if let Some(server) = self.server.take() {
             server.shutdown(Duration::from_secs(1)).await;
         }
@@ -631,14 +643,14 @@ impl Harness {
 }
 
 #[derive(Debug)]
-struct Reply {
-    status: u16,
+pub(crate) struct Reply {
+    pub(crate) status: u16,
     headers: HeaderMap,
-    body: std::result::Result<Vec<u8>, String>,
+    pub(crate) body: std::result::Result<Vec<u8>, String>,
 }
 
 impl Reply {
-    async fn read(response: http::Response<Incoming>) -> Self {
+    pub(crate) async fn read(response: http::Response<Incoming>) -> Self {
         let (parts, body) = response.into_parts();
         let body = match body.collect().await {
             Ok(collected) => Ok(collected.to_bytes().to_vec()),
@@ -657,7 +669,7 @@ impl Reply {
             .map_or("", |v| v.to_str().unwrap_or(""))
     }
 
-    fn text(&self) -> String {
+    pub(crate) fn text(&self) -> String {
         String::from_utf8_lossy(self.body.as_ref().expect("a complete body")).into_owned()
     }
 }
@@ -1022,7 +1034,7 @@ async fn sixty_four_clients_on_one_cold_key_make_one_upstream_request() {
 }
 
 /// Reads a response's body until at least `bytes` have arrived.
-async fn read_some(body: &mut Incoming, bytes: usize) -> usize {
+pub(crate) async fn read_some(body: &mut Incoming, bytes: usize) -> usize {
     let mut read = 0;
     while read < bytes {
         let frame = body.frame().await.unwrap().unwrap();

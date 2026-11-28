@@ -3,17 +3,21 @@
 //! allowlists, the router and its admission steps, the [`Handler`] seam and the [`Fetcher`]
 //! behind it (hot index, coalescing, the upstream client, spooling, verification, freshness,
 //! negative and stale caching, the memory cap and touches), the in-process coordinator, the
-//! admin listener (health probes and `/metrics`), reload and graceful shutdown.
+//! [`Evictor`] with the built-in eviction policies, the orphan sweep and startup
+//! reconciliation, the admin listener (health probes and `/metrics`), reload and graceful
+//! shutdown.
 
 mod admin;
 mod body;
 mod coordinator;
+pub mod evict;
 mod fetch;
 pub mod forwarded;
 mod handler;
 mod listener;
 mod metrics;
 pub mod net;
+mod pins;
 mod route;
 mod router;
 mod server;
@@ -25,6 +29,7 @@ mod tests;
 pub use admin::Health;
 pub use body::Body;
 pub use coordinator::InProcessCoordinator;
+pub use evict::Evictor;
 pub use fetch::{Fetcher, Options, connection_memory};
 pub use handler::{Handler, Outcome, Response};
 pub use metrics::Metrics;
