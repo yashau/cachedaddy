@@ -158,12 +158,18 @@ checksum = "776dfebd015e2d8732c684a2c71003674ccb49457b539b9e82151ba38e96dd7c"
 name = "cachedaddy"
 version = "0.0.0"
 dependencies = [
+ "bytes",
  "cachedaddy-api",
  "cachedaddy-blob-fs",
  "cachedaddy-conformance",
  "cachedaddy-core",
  "cachedaddy-meta-redb",
+ "cachedaddy-proto-http",
  "clap",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
  "serde",
  "serde_path_to_error",
  "tempfile",
@@ -252,6 +258,16 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tokio",
+]
+
+[[package]]
+name = "cachedaddy-proto-http"
+version = "0.0.0"
+dependencies = [
+ "cachedaddy-api",
+ "http",
+ "serde",
+ "toml",
 ]
 
 [[package]]

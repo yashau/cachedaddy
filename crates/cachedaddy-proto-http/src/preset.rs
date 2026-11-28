@@ -1,0 +1,114 @@
+//! Named presets: a ready set of `http` settings for a well-known upstream.
+//!
+//! A preset fills every key the cache leaves out; a key the cache sets replaces the preset's
+//! value for that key whole (a list is not merged). `check-config` prints the expansion. Each
+//! preset's URLs and redirects were checked against the upstream's documentation and its
+//! answers on 2026-11-29 (design.md, *Generic HTTP*).
+
+use std::time::Duration;
+
+use cachedaddy_api::HumanDuration;
+use serde::{Deserialize, Serialize};
+
+use crate::config::{ClassName, Rule, Written};
+use crate::pattern::Pattern;
+
+/// A preset's name, the cache's `preset` key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Preset {
+    /// GitHub's source archives, `codeload.github.com/<owner>/<repo>/<format>/<ref>` with format
+    /// `tar.gz`, `zip`, `legacy.tar.gz` or `legacy.zip`: immutable when the ref is a full commit
+    /// id, mutable (10 minutes) for a branch or tag. Answered directly, no redirect.
+    Codeload,
+    /// mise's version lists, `mise-versions.jdx.dev/data/...` (per-tool `<tool>.toml`, the
+    /// `index.v1.json` index, `github/<owner>/<repo>/releases.json` and `tags.json`) and the older
+    /// `/api/github/...` listings: mutable for 5 minutes. The host answers with an `ETag`.
+    MiseVersions,
+    /// GitHub release downloads, `github.com/<owner>/<repo>/releases/download/<tag>/<file>`:
+    /// immutable; `.../releases/latest/download/<file>` mutable (10 minutes). Each answers with a
+    /// redirect to `release-assets.githubusercontent.com` (signed URLs that change every time,
+    /// keyed by the client's URL), which the cache follows only if its `fetch.redirect_hosts`
+    /// names that host.
+    GithubReleases,
+}
+
+fn patterns(texts: &[&str]) -> Vec<Pattern> {
+    texts
+        .iter()
+        .map(|text| Pattern::new(text).expect("a preset's pattern is valid"))
+        .collect()
+}
+
+fn rule(path: &str, class: ClassName, ttl: Option<Duration>) -> Rule {
+    Rule {
+        path: Pattern::new(path).expect("a preset's pattern is valid"),
+        class,
+        ttl: ttl.map(HumanDuration),
+    }
+}
+
+/// codeload's archive formats.
+const CODELOAD_FORMATS: [&str; 4] = ["tar.gz", "zip", "legacy.tar.gz", "legacy.zip"];
+
+impl Preset {
+    /// The settings it stands for.
+    pub(crate) fn settings(self) -> Written {
+        match self {
+            Self::Codeload => {
+                let paths: Vec<String> = CODELOAD_FORMATS
+                    .iter()
+                    .map(|format| format!("/*/*/{format}/**"))
+                    .collect();
+                let paths: Vec<&str> = paths.iter().map(String::as_str).collect();
+                Written {
+                    paths: Some(patterns(&paths)),
+                    rules: Some(
+                        CODELOAD_FORMATS
+                            .iter()
+                            .map(|format| {
+                                rule(
+                                    &format!("/*/*/{format}/{{sha}}"),
+                                    ClassName::Immutable,
+                                    None,
+                                )
+                            })
+                            .collect(),
+                    ),
+                    class: Some(ClassName::Mutable),
+                    ttl: Some(HumanDuration(Duration::from_mins(10))),
+                    group: Some(2),
+                    ..Written::default()
+                }
+                .upstream(&["https://codeload.github.com"])
+            }
+            Self::MiseVersions => Written {
+                paths: Some(patterns(&["/data/**", "/api/github/**"])),
+                class: Some(ClassName::Mutable),
+                ttl: Some(HumanDuration(Duration::from_mins(5))),
+                group: Some(2),
+                ..Written::default()
+            }
+            .upstream(&["https://mise-versions.jdx.dev"]),
+            Self::GithubReleases => Written {
+                paths: Some(patterns(&[
+                    "/*/*/releases/download/**",
+                    "/*/*/releases/latest/download/**",
+                ])),
+                rules: Some(vec![
+                    rule("/*/*/releases/download/**", ClassName::Immutable, None),
+                    rule(
+                        "/*/*/releases/latest/download/**",
+                        ClassName::Mutable,
+                        Some(Duration::from_mins(10)),
+                    ),
+                ]),
+                class: Some(ClassName::Mutable),
+                ttl: Some(HumanDuration(Duration::from_mins(10))),
+                group: Some(2),
+                ..Written::default()
+            }
+            .upstream(&["https://github.com"]),
+        }
+    }
+}
