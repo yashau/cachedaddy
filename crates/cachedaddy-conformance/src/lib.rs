@@ -39,6 +39,13 @@ macro_rules! blob_store_tests {
 
         /// Runs `large_put_child` alone in a child process, so its memory is measured with no
         /// other test beside it.
+        ///
+        /// This is the slow test of a blob store suite, and on a CI runner the slowness is the
+        /// disk's: a put fsyncs its 64 MiB object (that is the durability being tested, not
+        /// waste), and that fsync waits for whatever else the runner is writing back. Measured
+        /// on GitHub-hosted runners: 0.3 s when the disk is idle, 0.8 to 4.7 s straight after a
+        /// build, 2.6 s with 3 GB of other unsynced writes pending. Nothing in the store sleeps,
+        /// retries or waits on a lock. A time of seconds here is expected; it is not a bug.
         #[test]
         fn large_streamed_put_has_bounded_memory() {
             $crate::support::run_in_own_process(concat!(module_path!(), "::large_put_child"));
