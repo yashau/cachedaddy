@@ -287,7 +287,7 @@ async fn upstream_answer(
         }
         ["broken"] => reply(
             200,
-            &[("content-length", "1000000")],
+            &[],
             Body::stream(unfold(0u32, |n| async move {
                 match n {
                     0 => Some((Ok(Bytes::from(vec![7u8; 100_000])), 1)),
@@ -973,7 +973,8 @@ async fn a_failed_upstream_body_reaches_every_waiter() {
     let second = h.send("GET", "/i/broken", &[]).await;
     for reply in [Reply::read(first).await, Reply::read(second).await] {
         assert_eq!(reply.status, 200);
-        assert!(reply.body.is_err(), "{reply:?}");
+        assert!(reply.body.is_err(), "an aborted stream, not a truncated success");
+        assert_eq!(reply.header("content-length"), "", "chunked, as upstream sent it");
     }
     assert_eq!(h.upstream.count("/broken"), 1);
     assert!(
