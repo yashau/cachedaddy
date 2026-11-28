@@ -236,7 +236,6 @@ async fn upstream_answer(
             &[("location", &format!("http://localhost:{port}/hello"))],
             Body::empty(),
         ),
-        ["downgrade"] => reply(302, &[("location", "https://localhost/x")], Body::empty()),
         ["echo"] => text(200, &[], "echoed"),
         ["protected", _] => {
             if headers
@@ -830,8 +829,6 @@ async fn redirects_are_followed_within_the_hop_limit_and_the_allowlist() {
     let away = h.get("/i/away").await;
     assert_eq!(away.status, 502);
     assert!(away.text().contains("elsewhere.invalid"), "{away:?}");
-    let downgrade = h.get("/i/downgrade").await;
-    assert_eq!(downgrade.status, 502, "{downgrade:?}");
 
     // An allowed host of another origin: followed, without the cache's credentials.
     let allowed = h.get("/i/away-allowed").await;
@@ -973,8 +970,15 @@ async fn a_failed_upstream_body_reaches_every_waiter() {
     let second = h.send("GET", "/i/broken", &[]).await;
     for reply in [Reply::read(first).await, Reply::read(second).await] {
         assert_eq!(reply.status, 200);
-        assert!(reply.body.is_err(), "an aborted stream, not a truncated success");
-        assert_eq!(reply.header("content-length"), "", "chunked, as upstream sent it");
+        assert!(
+            reply.body.is_err(),
+            "an aborted stream, not a truncated success"
+        );
+        assert_eq!(
+            reply.header("content-length"),
+            "",
+            "chunked, as upstream sent it"
+        );
     }
     assert_eq!(h.upstream.count("/broken"), 1);
     assert!(

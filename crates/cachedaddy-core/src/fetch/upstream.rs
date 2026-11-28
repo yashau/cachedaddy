@@ -261,6 +261,35 @@ fn outgoing_headers(route: &Route, request: &UpstreamRequest, extra: &Extra<'_>)
     headers
 }
 
+/// Where a redirect from `uri` (of origin `here`, on a request to `home`) to `location` leads,
+/// if it may be followed: an HTTP or HTTPS URL, never from HTTPS to plain HTTP, on the upstream's
+/// own host or one of `fetch.redirect_hosts`.
+fn follow(
+    uri: &Uri,
+    here: &Origin,
+    home: &Origin,
+    location: &str,
+    fetch: &crate::settings::Fetch,
+) -> Result<Uri, Failure> {
+    let next = resolve(uri, location).ok_or_else(|| {
+        Failure::Refused(format!("a redirect to an unreadable location {location:?}"))
+    })?;
+    let target = origin(&next)
+        .ok_or_else(|| Failure::Refused(format!("a redirect to a non-HTTP URL {location:?}")))?;
+    if here.scheme == "https" && target.scheme != "https" {
+        return Err(Failure::Refused(format!(
+            "a redirect from HTTPS to plain HTTP ({next})"
+        )));
+    }
+    if target.host != home.host && !fetch.redirect_allowed(&target.host) {
+        return Err(Failure::Refused(format!(
+            "a redirect to {}, which is not in this cache's fetch.redirect_hosts",
+            target.host
+        )));
+    }
+    Ok(next)
+}
+
 /// What a hop sends besides the protocol's fields.
 struct Extra<'a> {
     /// Send the cache's configured credentials.
@@ -392,23 +421,7 @@ impl Client {
                         fetch.max_redirects, call.request.url
                     )));
                 }
-                let next = resolve(&uri, location).ok_or_else(|| {
-                    Failure::Refused(format!("a redirect to an unreadable location {location:?}"))
-                })?;
-                let target = origin(&next).ok_or_else(|| {
-                    Failure::Refused(format!("a redirect to a non-HTTP URL {location:?}"))
-                })?;
-                if here.scheme == "https" && target.scheme != "https" {
-                    return Err(Failure::Refused(format!(
-                        "a redirect from HTTPS to plain HTTP ({next})"
-                    )));
-                }
-                if target.host != home.host && !fetch.redirect_allowed(&target.host) {
-                    return Err(Failure::Refused(format!(
-                        "a redirect to {}, which is not in this cache's fetch.redirect_hosts",
-                        target.host
-                    )));
-                }
+                let next = follow(&uri, &here, &home, location, fetch)?;
                 let status = answer.status.as_u16();
                 if status == 303 || (matches!(status, 301 | 302) && verb == http::Method::POST) {
                     verb = http::Method::GET;
@@ -748,7 +761,38 @@ impl Stream for Upstream {
 mod tests {
     use http::Uri;
 
-    use super::{parse_challenge, resolve};
+    use super::{follow, origin, parse_challenge, resolve};
+    use crate::settings::Fetch;
+
+    #[test]
+    fn redirects_stay_on_https_and_on_allowed_hosts() {
+        let fetch = Fetch {
+            redirect_hosts: vec!["*.cdn.example".to_owned()],
+            ..Fetch::default()
+        };
+        let base: Uri = "https://registry.example/a".parse().unwrap();
+        let home = origin(&base).unwrap();
+        let check =
+            |location: &str| follow(&base, &home, &home, location, &fetch).map(|u| u.to_string());
+        assert_eq!(check("/b").unwrap(), "https://registry.example/b");
+        assert_eq!(
+            check("https://x.cdn.example/blob").unwrap(),
+            "https://x.cdn.example/blob"
+        );
+        assert!(check("http://registry.example/b").is_err(), "a downgrade");
+        assert!(
+            check("https://cdn.example/blob").is_err(),
+            "the apex is not below itself"
+        );
+        assert!(check("https://elsewhere.example/").is_err());
+        assert!(check("ftp://registry.example/b").is_err());
+        let plain: Uri = "http://registry.example/a".parse().unwrap();
+        let here = origin(&plain).unwrap();
+        assert!(
+            follow(&plain, &here, &home, "https://registry.example/b", &fetch).is_ok(),
+            "an upgrade"
+        );
+    }
 
     #[test]
     fn redirect_locations_resolve() {
