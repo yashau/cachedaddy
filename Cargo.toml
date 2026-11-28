@@ -19,7 +19,11 @@ cachedaddy-conformance = { path = "crates/cachedaddy-conformance" }
 bytes = "1.12.2"
 clap = { version = "4.6.10", features = ["derive"] }
 futures-core = "0.3.34"
+# The major version is the file format: redb promises none across majors, so a new major is an
+# offline export, upgrade, import (design.md, "Format upgrades").
+redb = "5.0.0"
 serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
 serde_path_to_error = "0.1.20"
 sha2 = "0.11.2"
 tempfile = "3.27.0"
