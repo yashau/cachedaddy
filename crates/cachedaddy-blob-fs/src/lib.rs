@@ -1,0 +1,458 @@
+//! The content-addressed filesystem blob store: `type = "fs"`.
+//!
+//! Under its `path`:
+//!
+//! - `sha256/<2 hex>/<2 hex>/<64 hex>`: one file per object, named by its digest
+//!   ([`Digest::object_key`]).
+//! - `tmp/`: puts in progress. Each open store has its own directory there, `tmp/<id>/`, held
+//!   by an exclusive lock on `tmp/<id>.lock` for as long as the store is open.
+//!
+//! A put streams its body into a new file in the store's own temporary directory, hashing as it
+//! goes; checks the size and digest; fsyncs the file; renames it into place, atomic because both
+//! are on one filesystem; and fsyncs the directory, so the object is durable once `put` returns.
+//! A failed, short or mismatched body, or a cancelled put, removes its temporary file, and a
+//! reader never sees a partial object, since objects appear only by rename.
+//!
+//! Opening a store removes what crashed processes left in `tmp/`: every directory whose lock no
+//! process holds. A directory whose lock is held belongs to a running process (the old process
+//! during a binary upgrade's handover, say) and is left alone.
+
+use std::fmt;
+use std::fs::{self, File, TryLockError};
+use std::io::{self, SeekFrom};
+use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::task::{Context, Poll};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use cachedaddy_api::{
+    self as api, BlobStore, BoxFuture, BoxStream, ByteRange, ByteStream, Digest, Error, Result,
+    Stream,
+};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest as _, Sha256};
+use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
+use tokio::sync::mpsc;
+use tokio_util::io::ReaderStream;
+
+/// The chunk size of a read.
+const READ_CHUNK: usize = 64 * 1024;
+
+/// The configuration of `[blob] type = "fs"`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Config {
+    /// The directory holding the store; created if absent.
+    pub path: PathBuf,
+}
+
+/// The factory of `type = "fs"`.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Factory;
+
+impl api::Factory for Factory {
+    type Plugin = dyn BlobStore;
+    type Config = Config;
+    const TYPE: &'static str = "fs";
+
+    fn build(&self, config: Config) -> BoxFuture<'static, Result<Arc<dyn BlobStore>>> {
+        Box::pin(async move { Ok(Arc::new(FsBlobStore::open(config.path).await?) as Arc<_>) })
+    }
+}
+
+/// A blob store in a directory of the local filesystem.
+pub struct FsBlobStore {
+    /// `<path>/sha256`.
+    objects: PathBuf,
+    /// This store's own temporary directory, `<path>/tmp/<id>`.
+    tmp: PathBuf,
+    /// The lock on `<path>/tmp/<id>.lock`, held while the store is open.
+    lock: (PathBuf, File),
+    /// Numbers this store's temporary files.
+    next_temp: AtomicU64,
+}
+
+impl fmt::Debug for FsBlobStore {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FsBlobStore")
+            .field("objects", &self.objects)
+            .field("tmp", &self.tmp)
+            .finish_non_exhaustive()
+    }
+}
+
+impl FsBlobStore {
+    /// Opens the store at `root`, creating its directories, and removes temporary files that
+    /// crashed processes left behind.
+    ///
+    /// # Errors
+    ///
+    /// If the directories cannot be created or read.
+    pub async fn open(root: PathBuf) -> Result<Self> {
+        blocking(move || {
+            let objects = root.join("sha256");
+            let tmp_root = root.join("tmp");
+            fs::create_dir_all(&objects)?;
+            fs::create_dir_all(&tmp_root)?;
+            sweep(&tmp_root)?;
+            let (tmp, lock) = claim_tmp(&tmp_root)?;
+            Ok(Self {
+                objects,
+                tmp,
+                lock,
+                next_temp: AtomicU64::new(0),
+            })
+        })
+        .await
+    }
+
+    fn path_of(&self, digest: Digest) -> PathBuf {
+        let hex = digest.to_string();
+        self.objects.join(&hex[..2]).join(&hex[2..4]).join(hex)
+    }
+
+    async fn put_inner(&self, digest: Digest, size: u64, mut body: ByteStream) -> Result<()> {
+        let path = self.path_of(digest);
+        if let Some(existing) = size_of(&path).await? {
+            return if existing == size {
+                Ok(())
+            } else {
+                Err(Error::Invalid(format!(
+                    "{digest:?} is stored with {existing} bytes, not {size}"
+                )))
+            };
+        }
+
+        let temp = TempFile(Some(self.tmp.join(format!(
+            "{digest}.{}",
+            self.next_temp.fetch_add(1, Ordering::Relaxed)
+        ))));
+        let mut file = tokio::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(temp.path())
+            .await?;
+        let mut hasher = Sha256::new();
+        let mut received = 0u64;
+        while let Some(chunk) = next(&mut body).await {
+            let chunk = chunk?;
+            received += u64::try_from(chunk.len()).expect("a chunk's length fits in u64");
+            if received > size {
+                return Err(Error::Invalid(format!(
+                    "the body of {digest:?} is longer than its size, {size} bytes"
+                )));
+            }
+            hasher.update(&chunk);
+            file.write_all(&chunk).await?;
+        }
+        if received < size {
+            return Err(Error::Invalid(format!(
+                "the body of {digest:?} ended after {received} of {size} bytes"
+            )));
+        }
+        let actual = Digest::from_bytes(hasher.finalize().into());
+        if actual != digest {
+            return Err(Error::Invalid(format!(
+                "the body hashes to {actual:?}, not {digest:?}"
+            )));
+        }
+        file.flush().await?;
+        file.sync_all().await?;
+        drop(file);
+
+        let from = temp.path().to_owned();
+        let objects = self.objects.clone();
+        blocking(move || commit(&from, &path, &objects)).await?;
+        temp.keep();
+        Ok(())
+    }
+
+    async fn get_inner(&self, digest: Digest, range: ByteRange) -> Result<ByteStream> {
+        let mut file = match tokio::fs::File::open(self.path_of(digest)).await {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Err(Error::NotFound),
+            Err(error) => return Err(error.into()),
+        };
+        let size = file.metadata().await?.len();
+        let end = range.end.map_or(size, |end| end.min(size));
+        if range.start > size || range.end.is_some_and(|end| end < range.start) {
+            return Err(Error::Invalid(format!(
+                "range {range:?} of {digest:?}, which has {size} bytes"
+            )));
+        }
+        let length = end.saturating_sub(range.start);
+        if range.start > 0 {
+            file.seek(SeekFrom::Start(range.start)).await?;
+        }
+        Ok(ByteStream::new(ReaderStream::with_capacity(
+            file.take(length),
+            READ_CHUNK,
+        )))
+    }
+}
+
+impl Drop for FsBlobStore {
+    fn drop(&mut self) {
+        // Every put has finished (each borrows the store), so the directory is empty. Best
+        // effort: whatever is left is swept by the next open.
+        let _ = fs::remove_dir(&self.tmp);
+        let _ = fs::remove_file(&self.lock.0);
+    }
+}
+
+impl BlobStore for FsBlobStore {
+    fn put(&self, digest: Digest, size: u64, body: ByteStream) -> BoxFuture<'_, Result<()>> {
+        Box::pin(self.put_inner(digest, size, body))
+    }
+
+    fn get(&self, digest: Digest, range: ByteRange) -> BoxFuture<'_, Result<ByteStream>> {
+        Box::pin(self.get_inner(digest, range))
+    }
+
+    fn head(&self, digest: Digest) -> BoxFuture<'_, Result<Option<u64>>> {
+        Box::pin(async move { size_of(&self.path_of(digest)).await })
+    }
+
+    fn delete(&self, digest: Digest) -> BoxFuture<'_, Result<()>> {
+        Box::pin(async move {
+            match tokio::fs::remove_file(self.path_of(digest)).await {
+                Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error.into()),
+                _ => Ok(()),
+            }
+        })
+    }
+
+    fn list(&self, prefix: String) -> BoxStream<'_, Result<Digest>> {
+        let (sender, receiver) = mpsc::channel(256);
+        let objects = self.objects.clone();
+        tokio::task::spawn_blocking(move || {
+            if let Err(error) = walk(&objects, &prefix, &sender) {
+                // The receiver may be gone; then nobody is listening.
+                let _ = sender.blocking_send(Err(error));
+            }
+        });
+        Box::pin(Listing(receiver))
+    }
+}
+
+/// The size of the object file at `path`, or `None` if there is none.
+async fn size_of(path: &Path) -> Result<Option<u64>> {
+    match tokio::fs::metadata(path).await {
+        Ok(metadata) if metadata.is_file() => Ok(Some(metadata.len())),
+        Ok(_) => Err(Error::Invalid(format!("{} is not a file", path.display()))),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// Moves the complete, synced temporary file `from` to the object path `to`, creating its
+/// directories, and syncs every directory whose entries changed so the object survives a crash.
+fn commit(from: &Path, to: &Path, objects: &Path) -> io::Result<()> {
+    let parent = to.parent().expect("an object path has a parent");
+    let grandparent = parent.parent().expect("an object path has two parents");
+    let created = !parent.exists();
+    if created {
+        fs::create_dir_all(parent)?;
+    }
+    fs::rename(from, to)?;
+    sync_dir(parent)?;
+    if created {
+        sync_dir(grandparent)?;
+        sync_dir(objects)?;
+    }
+    Ok(())
+}
+
+fn sync_dir(dir: &Path) -> io::Result<()> {
+    File::open(dir)?.sync_all()
+}
+
+/// A temporary file removed when dropped, unless kept: a failed or cancelled put leaves nothing.
+struct TempFile(Option<PathBuf>);
+
+impl TempFile {
+    fn path(&self) -> &Path {
+        self.0
+            .as_deref()
+            .expect("a temporary file is kept only once")
+    }
+
+    /// It has been renamed into place: nothing to remove.
+    fn keep(mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for TempFile {
+    fn drop(&mut self) {
+        if let Some(path) = &self.0 {
+            // Best effort; a file left here is swept when the store next opens.
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+/// Removes every temporary directory under `tmp_root` that no open store holds: those whose
+/// `<id>.lock` can be locked, and those with no lock file at all (a sweep that crashed half way).
+fn sweep(tmp_root: &Path) -> io::Result<()> {
+    for dir_entry in fs::read_dir(tmp_root)? {
+        let dir_entry = dir_entry?;
+        let path = dir_entry.path();
+        if path.extension().is_some_and(|ext| ext == "lock") {
+            let lock = match File::options().write(true).open(&path) {
+                Ok(lock) => lock,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error),
+            };
+            match lock.try_lock() {
+                Ok(()) => {
+                    remove_dir_files(&path.with_extension(""))?;
+                    fs::remove_file(&path)?;
+                }
+                Err(TryLockError::WouldBlock) => {}
+                Err(TryLockError::Error(error)) => return Err(error),
+            }
+        } else if dir_entry.file_type()?.is_dir() && !path.with_extension("lock").exists() {
+            remove_dir_files(&path)?;
+        }
+    }
+    Ok(())
+}
+
+/// Removes a temporary directory: its files, then the directory. Absent is fine.
+fn remove_dir_files(dir: &Path) -> io::Result<()> {
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    for entry in entries {
+        fs::remove_file(entry?.path())?;
+    }
+    fs::remove_dir(dir)
+}
+
+/// Creates this store's temporary directory under `tmp_root`, locked against sweeps.
+///
+/// The lock file comes first and the directory only once it is locked, so a concurrent sweep
+/// either finds the lock held or removes the lock file before the directory exists; in that case
+/// the lock just taken is on a removed file, and a new id is tried.
+fn claim_tmp(tmp_root: &Path) -> io::Result<(PathBuf, (PathBuf, File))> {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let started = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    loop {
+        let id = format!(
+            "{}-{started}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        );
+        let lock_path = tmp_root.join(format!("{id}.lock"));
+        let lock = match File::options()
+            .write(true)
+            .create_new(true)
+            .open(&lock_path)
+        {
+            Ok(lock) => lock,
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        };
+        match lock.try_lock() {
+            Ok(()) if lock_path.exists() => {
+                let dir = tmp_root.join(&id);
+                fs::create_dir(&dir)?;
+                return Ok((dir, (lock_path, lock)));
+            }
+            Ok(()) | Err(TryLockError::WouldBlock) => {}
+            Err(TryLockError::Error(error)) => return Err(error),
+        }
+    }
+}
+
+/// Sends every object digest under `objects` whose hex starts with `prefix`, fanning out only
+/// into the directories the prefix allows. Files that are not named by a digest in the right
+/// directory are not objects, and are skipped.
+fn walk(objects: &Path, prefix: &str, sender: &mpsc::Sender<Result<Digest>>) -> Result<()> {
+    if prefix.len() > 64
+        || !prefix
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        return Err(Error::Invalid(format!(
+            "a listing prefix is up to 64 lowercase hex digits, not {prefix:?}"
+        )));
+    }
+    let allows = |name: &str, from: usize| {
+        let part = prefix.get(from..prefix.len().min(from + 2)).unwrap_or("");
+        name.len() == 2 && name.starts_with(part)
+    };
+    for first in sorted_names(objects)? {
+        if !allows(&first, 0) {
+            continue;
+        }
+        for second in sorted_names(&objects.join(&first))? {
+            if !allows(&second, 2) {
+                continue;
+            }
+            for name in sorted_names(&objects.join(&first).join(&second))? {
+                let Ok(digest) = name.parse::<Digest>() else {
+                    continue;
+                };
+                let hex = digest.to_string();
+                if hex != name || hex[..2] != first || hex[2..4] != second {
+                    continue;
+                }
+                if hex.starts_with(prefix) && sender.blocking_send(Ok(digest)).is_err() {
+                    // The listing was dropped.
+                    return Ok(());
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The UTF-8 names in a directory; none if it has gone (a concurrent delete).
+fn sorted_names(dir: &Path) -> io::Result<Vec<String>> {
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error),
+    };
+    let mut names = Vec::new();
+    for entry in entries {
+        if let Ok(name) = entry?.file_name().into_string() {
+            names.push(name);
+        }
+    }
+    names.sort_unstable();
+    Ok(names)
+}
+
+struct Listing(mpsc::Receiver<Result<Digest>>);
+
+impl Stream for Listing {
+    type Item = Result<Digest>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        self.0.poll_recv(cx)
+    }
+}
+
+async fn next(body: &mut ByteStream) -> Option<io::Result<api::Bytes>> {
+    std::future::poll_fn(|cx| Pin::new(&mut *body).poll_next(cx)).await
+}
+
+/// Runs blocking filesystem work off the async threads.
+async fn blocking<T: Send + 'static>(
+    work: impl FnOnce() -> io::Result<T> + Send + 'static,
+) -> Result<T> {
+    tokio::task::spawn_blocking(work)
+        .await
+        .map_err(|error| Error::Other(Box::new(error)))?
+        .map_err(Error::from)
+}

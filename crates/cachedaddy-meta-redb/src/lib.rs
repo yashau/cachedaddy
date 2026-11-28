@@ -1,0 +1,441 @@
+//! The redb metadata store, for a single node: `type = "redb"`.
+//!
+//! One redb file holds the tables (laid out in `src/tables.rs` and docs/design.md): entries,
+//! blob records with their reference counts, the last-used indexes the eviction views read, the
+//! per-cache counts behind `cache_size`, and orphans by the time they were orphaned. Each
+//! [`MetadataStore`] call is one redb transaction, so every count and index changes with the rows
+//! it describes or not at all.
+//!
+//! **Versions (R49).** The `meta` table records the schema version (this crate's table layout)
+//! and the format version (the redb major that wrote the file); opening a store of any other
+//! version is refused with what to do: [`export`] it with the build that wrote it and [`import`]
+//! the dump with this one.
+//!
+//! **One writer.** redb runs one write transaction at a time; readers run beside it on their own
+//! snapshots, on the blocking pool. Every write goes to one writer thread, which commits the
+//! calls queued behind a commit together, in one transaction and one fsync, while each call
+//! keeps its own result (see `src/writer.rs`).
+
+mod dump;
+mod paged;
+mod tables;
+mod writer;
+
+use std::collections::BTreeMap;
+use std::fmt;
+use std::fs;
+use std::ops::Bound;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::SystemTime;
+
+use cachedaddy_api::{
+    self as api, BlobSummary, BoxFuture, BoxStream, ByteSize, CacheKey, CacheName, Digest, Entry,
+    EntryKey, EntrySummary, Error, EvictionView, Headers, MetadataStore, Result, Touch, Validators,
+    Victims,
+};
+use redb::{Database, DatabaseError, ReadableDatabase, ReadableTable};
+use serde::{Deserialize, Serialize};
+
+pub use dump::{Counts, DUMP_VERSION, export, import};
+
+use paged::{PAGE, Paged, ReadPage};
+use tables::{
+    BLOBS, BLOBS_BY_LAST_USED, CACHE_SIZES, ENTRIES, ENTRIES_BY_LAST_USED, FORMAT_KEY,
+    FORMAT_VERSION, META, ORPHANS, SCHEMA_KEY, SCHEMA_VERSION, StoredEntry, TOTAL_SIZE_KEY, Tables,
+    backend, corrupt, nanos, time,
+};
+use writer::{Op, Writer};
+
+/// The configuration of `[metadata] type = "redb"`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Config {
+    /// The database file; it and its directory are created if absent.
+    pub path: PathBuf,
+    /// redb's page cache. redb's own default is 1 GiB, the whole default memory cap (R28), so
+    /// it is set here.
+    #[serde(default = "Config::default_cache_size")]
+    pub cache_size: ByteSize,
+}
+
+impl Config {
+    /// 64 MiB.
+    #[must_use]
+    pub const fn default_cache_size() -> ByteSize {
+        ByteSize(64 << 20)
+    }
+}
+
+/// The factory of `type = "redb"`.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Factory;
+
+impl api::Factory for Factory {
+    type Plugin = dyn MetadataStore;
+    type Config = Config;
+    const TYPE: &'static str = "redb";
+
+    fn build(&self, config: Config) -> BoxFuture<'static, Result<Arc<dyn MetadataStore>>> {
+        Box::pin(async move {
+            Ok(Arc::new(RedbMetadataStore::open(config.path, config.cache_size).await?) as Arc<_>)
+        })
+    }
+}
+
+/// The metadata store in one redb file.
+pub struct RedbMetadataStore {
+    db: Arc<Database>,
+    writer: Writer,
+    path: PathBuf,
+}
+
+impl fmt::Debug for RedbMetadataStore {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RedbMetadataStore")
+            .field("path", &self.path)
+            .finish_non_exhaustive()
+    }
+}
+
+impl RedbMetadataStore {
+    /// Opens the store at `path`, creating it if absent, and checks its versions.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Invalid`] if the file has another schema or format version, saying how to move
+    /// it across; [`Error::Unavailable`] if another process has it open; otherwise the file's
+    /// error.
+    pub async fn open(path: PathBuf, cache_size: ByteSize) -> Result<Self> {
+        let cache_size = usize::try_from(cache_size.0)
+            .map_err(|_| Error::Invalid(format!("a cache size of {cache_size} is too large")))?;
+        let opened = path.clone();
+        let db = tokio::task::spawn_blocking(move || open_database(&opened, cache_size, true))
+            .await
+            .map_err(|error| Error::Other(Box::new(error)))??;
+        let db = Arc::new(db);
+        Ok(Self {
+            writer: Writer::start(Arc::clone(&db))?,
+            db,
+            path,
+        })
+    }
+
+    /// Runs `op` in a write transaction, committed by the time this returns.
+    async fn write(
+        &self,
+        op: impl Fn(&mut Tables<'_>) -> Result<bool> + Send + 'static,
+    ) -> Result<bool> {
+        self.writer.write(Box::new(op) as Op).await
+    }
+
+    /// Runs `work` on a read snapshot on the blocking pool.
+    async fn read<T: Send + 'static>(
+        &self,
+        work: impl FnOnce(&redb::ReadTransaction) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        let db = Arc::clone(&self.db);
+        tokio::task::spawn_blocking(move || work(&db.begin_read().map_err(backend)?))
+            .await
+            .map_err(|error| Error::Other(Box::new(error)))?
+    }
+
+    fn paged<T, C>(&self, read: Arc<ReadPage<T, C>>) -> BoxStream<'_, Result<T>>
+    where
+        T: Send + Unpin + 'static,
+        C: Clone + Send + Unpin + 'static,
+    {
+        Box::pin(Paged::new(Arc::clone(&self.db), read))
+    }
+}
+
+/// Opens (or, when `create`, creates) the database and checks the versions it records; a new
+/// store gets this build's versions and every table.
+fn open_database(path: &Path, cache_size: usize, create: bool) -> Result<Database> {
+    let mut builder = Database::builder();
+    builder.set_cache_size(cache_size);
+    let opened = if create {
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            fs::create_dir_all(parent)?;
+        }
+        builder.create(path)
+    } else {
+        builder.open(path)
+    };
+    let db = opened.map_err(|error| match error {
+        DatabaseError::UpgradeRequired(format) => {
+            version_error(path, None, Some(u64::from(format)))
+        }
+        DatabaseError::DatabaseAlreadyOpen => {
+            Error::Unavailable(format!("{} is open in another process", path.display()))
+        }
+        error => backend(error),
+    })?;
+
+    let txn = db.begin_write().map_err(backend)?;
+    let new = {
+        // Only `meta`, whose layout never changes, is opened before the versions are known: a
+        // table of another schema could fail to open with a less helpful error.
+        let mut meta = txn.open_table(META).map_err(backend)?;
+        let get = |name| -> Result<Option<u64>> {
+            Ok(meta.get(name).map_err(backend)?.map(|v| v.value()))
+        };
+        let (schema, format) = (get(SCHEMA_KEY)?, get(FORMAT_KEY)?);
+        match (schema, format) {
+            (None, None) => {
+                meta.insert(SCHEMA_KEY, SCHEMA_VERSION).map_err(backend)?;
+                meta.insert(FORMAT_KEY, FORMAT_VERSION).map_err(backend)?;
+                meta.insert(TOTAL_SIZE_KEY, 0).map_err(backend)?;
+                true
+            }
+            (Some(SCHEMA_VERSION), Some(FORMAT_VERSION)) => false,
+            (schema, format) => return Err(version_error(path, schema, format)),
+        }
+    };
+    if new {
+        Tables::open(&txn)?;
+        txn.commit().map_err(backend)?;
+    } else {
+        txn.abort().map_err(backend)?;
+    }
+    Ok(db)
+}
+
+fn version_error(path: &Path, schema: Option<u64>, format: Option<u64>) -> Error {
+    let found =
+        |version: Option<u64>| version.map_or_else(|| "unknown".to_owned(), |v| v.to_string());
+    Error::Invalid(format!(
+        "{} has metadata schema version {} and redb format version {}, and this build reads \
+         schema version {SCHEMA_VERSION} and format version {FORMAT_VERSION}: export it with \
+         the build that wrote it (`cachedaddy meta export`), then import the dump with this \
+         one (`cachedaddy meta import`)",
+        path.display(),
+        found(schema),
+        found(format),
+    ))
+}
+
+fn stored(entry: &Entry) -> Result<StoredEntry> {
+    Ok(StoredEntry {
+        digest: *entry.digest.as_bytes(),
+        size: entry.size,
+        fetched_at: nanos(entry.fetched_at)?,
+        last_used: nanos(entry.last_used)?,
+        etag: entry.validators.etag.clone(),
+        last_modified: entry.validators.last_modified.clone(),
+        headers: entry
+            .headers
+            .iter()
+            .map(|(name, value)| (name.to_owned(), value.to_owned()))
+            .collect(),
+    })
+}
+
+fn entry_of(stored: StoredEntry) -> Entry {
+    let mut headers = Headers::new();
+    for (name, value) in &stored.headers {
+        headers.append(name, value.as_str());
+    }
+    Entry {
+        digest: Digest::from_bytes(stored.digest),
+        size: stored.size,
+        headers,
+        validators: Validators {
+            etag: stored.etag,
+            last_modified: stored.last_modified,
+        },
+        fetched_at: time(stored.fetched_at),
+        last_used: time(stored.last_used),
+    }
+}
+
+/// A cache name read back from the store.
+fn cache_name(name: &str) -> Result<CacheName> {
+    CacheName::new(name).map_err(|_| corrupt("a stored cache name is invalid"))
+}
+
+impl MetadataStore for RedbMetadataStore {
+    fn get_entry(&self, key: EntryKey) -> BoxFuture<'_, Result<Option<Entry>>> {
+        Box::pin(self.read(move |txn| {
+            let entries = txn.open_table(ENTRIES).map_err(backend)?;
+            let row = entries
+                .get((key.cache.as_str(), key.key.as_str()))
+                .map_err(backend)?;
+            Ok(row.map(|row| entry_of(StoredEntry::from_row(row.value()))))
+        }))
+    }
+
+    fn put_entry(&self, key: EntryKey, entry: Entry) -> BoxFuture<'_, Result<()>> {
+        Box::pin(async move {
+            let entry = stored(&entry)?;
+            self.write(move |tables| {
+                tables.put_entry(key.cache.as_str(), key.key.as_str(), &entry)?;
+                Ok(false)
+            })
+            .await?;
+            Ok(())
+        })
+    }
+
+    fn touch(&self, touches: Vec<Touch>) -> BoxFuture<'_, Result<()>> {
+        Box::pin(async move {
+            // The latest time per entry: one update each, however many times it was touched.
+            let mut latest: BTreeMap<EntryKey, u64> = BTreeMap::new();
+            for touch in touches {
+                let at = nanos(touch.at)?;
+                let slot = latest.entry(touch.key).or_insert(at);
+                *slot = (*slot).max(at);
+            }
+            if latest.is_empty() {
+                return Ok(());
+            }
+            self.write(move |tables| {
+                for (key, at) in &latest {
+                    tables.touch(key.cache.as_str(), key.key.as_str(), *at)?;
+                }
+                Ok(false)
+            })
+            .await?;
+            Ok(())
+        })
+    }
+
+    fn evict(&self, victims: Victims, now: SystemTime) -> BoxFuture<'_, Result<()>> {
+        Box::pin(async move {
+            let now = nanos(now)?;
+            self.write(move |tables| {
+                for key in &victims.entries {
+                    tables.remove_entry(key.cache.as_str(), key.key.as_str(), now)?;
+                }
+                for digest in &victims.blobs {
+                    tables.remove_blob_entries(*digest.as_bytes(), now)?;
+                }
+                Ok(false)
+            })
+            .await?;
+            Ok(())
+        })
+    }
+
+    fn orphans(&self, before: SystemTime) -> BoxStream<'_, Result<Digest>> {
+        let before = match nanos(before) {
+            Ok(before) => before,
+            // Before the epoch nothing was orphaned; past 2554 everything was.
+            Err(_) if before < SystemTime::UNIX_EPOCH => 0,
+            Err(_) => u64::MAX,
+        };
+        self.paged(Arc::new(
+            move |db: &Database, cursor: Option<(u64, [u8; 32])>| {
+                let txn = db.begin_read().map_err(backend)?;
+                let orphans = txn.open_table(ORPHANS).map_err(backend)?;
+                let start = cursor.map_or(Bound::Unbounded, Bound::Excluded);
+                let mut items = Vec::new();
+                let range = orphans
+                    .range((start, Bound::Excluded((before, [0; 32]))))
+                    .map_err(backend)?;
+                for row in range {
+                    let (orphan, _) = row.map_err(backend)?;
+                    let (at, digest) = orphan.value();
+                    items.push(Digest::from_bytes(digest));
+                    if items.len() == PAGE {
+                        return Ok((items, Some((at, digest))));
+                    }
+                }
+                Ok((items, None))
+            },
+        ))
+    }
+
+    fn forget_orphan(&self, digest: Digest) -> BoxFuture<'_, Result<bool>> {
+        Box::pin(self.write(move |tables| tables.forget_orphan(*digest.as_bytes())))
+    }
+}
+
+impl EvictionView for RedbMetadataStore {
+    fn cache_size(&self, cache: CacheName) -> BoxFuture<'_, Result<u64>> {
+        Box::pin(self.read(move |txn| {
+            let sizes = txn.open_table(CACHE_SIZES).map_err(backend)?;
+            let size = sizes.get(cache.as_str()).map_err(backend)?;
+            Ok(size.map_or(0, |size| size.value()))
+        }))
+    }
+
+    fn total_size(&self) -> BoxFuture<'_, Result<u64>> {
+        Box::pin(self.read(|txn| {
+            let meta = txn.open_table(META).map_err(backend)?;
+            let total = meta.get(TOTAL_SIZE_KEY).map_err(backend)?;
+            Ok(total.map_or(0, |total| total.value()))
+        }))
+    }
+
+    fn entries_by_last_used(&self, cache: CacheName) -> BoxStream<'_, Result<EntrySummary>> {
+        self.paged(Arc::new(
+            move |db: &Database, cursor: Option<(u64, String)>| {
+                let txn = db.begin_read().map_err(backend)?;
+                let index = txn.open_table(ENTRIES_BY_LAST_USED).map_err(backend)?;
+                let entries = txn.open_table(ENTRIES).map_err(backend)?;
+                let name = cache.as_str();
+                let start = match &cursor {
+                    None => Bound::Included((name, 0, "")),
+                    Some((last_used, key)) => Bound::Excluded((name, *last_used, key.as_str())),
+                };
+                let mut items = Vec::new();
+                for row in index.range((start, Bound::Unbounded)).map_err(backend)? {
+                    let (row, _) = row.map_err(backend)?;
+                    let (row_cache, last_used, key) = row.value();
+                    if row_cache != name {
+                        break;
+                    }
+                    let entry = entries
+                        .get((name, key))
+                        .map_err(backend)?
+                        .ok_or_else(|| corrupt("the last-used index names a missing entry"))?;
+                    let (digest, size, ..) = entry.value();
+                    items.push(EntrySummary {
+                        key: EntryKey {
+                            cache: cache.clone(),
+                            key: CacheKey::new(key),
+                        },
+                        digest: Digest::from_bytes(digest),
+                        size,
+                        last_used: time(last_used),
+                    });
+                    if items.len() == PAGE {
+                        return Ok((items, Some((last_used, key.to_owned()))));
+                    }
+                }
+                Ok((items, None))
+            },
+        ))
+    }
+
+    fn blobs_by_last_used(&self) -> BoxStream<'_, Result<BlobSummary>> {
+        self.paged(Arc::new(
+            |db: &Database, cursor: Option<(u64, [u8; 32])>| {
+                let txn = db.begin_read().map_err(backend)?;
+                let index = txn.open_table(BLOBS_BY_LAST_USED).map_err(backend)?;
+                let blobs = txn.open_table(BLOBS).map_err(backend)?;
+                let start = cursor.map_or(Bound::Unbounded, Bound::Excluded);
+                let mut items = Vec::new();
+                for row in index.range((start, Bound::Unbounded)).map_err(backend)? {
+                    let (row, _) = row.map_err(backend)?;
+                    let (last_used, digest) = row.value();
+                    let blob = blobs
+                        .get(digest)
+                        .map_err(backend)?
+                        .ok_or_else(|| corrupt("the last-used index names a missing blob"))?;
+                    let (size, ..) = blob.value();
+                    items.push(BlobSummary {
+                        digest: Digest::from_bytes(digest),
+                        size,
+                        last_used: time(last_used),
+                    });
+                    if items.len() == PAGE {
+                        return Ok((items, Some((last_used, digest))));
+                    }
+                }
+                Ok((items, None))
+            },
+        ))
+    }
+}

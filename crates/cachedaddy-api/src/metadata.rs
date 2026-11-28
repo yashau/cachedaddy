@@ -52,7 +52,8 @@ pub trait MetadataStore: EvictionView {
     /// The backend's error; then nothing changed.
     fn evict(&self, victims: Victims, now: SystemTime) -> BoxFuture<'_, Result<()>>;
 
-    /// Blobs with no references, marked orphaned before `before` (now minus the grace period).
+    /// Blobs with no references, marked orphaned strictly before `before` (now minus the grace
+    /// period).
     fn orphans(&self, before: SystemTime) -> BoxStream<'_, Result<Digest>>;
 
     /// Deletes the record of an orphaned blob if it still has no references, and says whether it
@@ -67,14 +68,15 @@ pub trait MetadataStore: EvictionView {
 /// The read-only queries eviction policies choose from. A [`MetadataStore`] provides them; a
 /// policy sees only this view, so it cannot delete.
 pub trait EvictionView: Send + Sync + Debug {
-    /// The bytes `cache` refers to; a blob shared with other caches counts in full (R31).
+    /// The bytes `cache` refers to: each blob once, however many of its entries refer to it, and
+    /// in full even when other caches share it (R31).
     ///
     /// # Errors
     ///
     /// The backend's error.
     fn cache_size(&self, cache: CacheName) -> BoxFuture<'_, Result<u64>>;
 
-    /// The bytes of every blob with a record.
+    /// The bytes of every blob with a record, orphans included until they are forgotten.
     ///
     /// # Errors
     ///

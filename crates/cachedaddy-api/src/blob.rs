@@ -12,24 +12,27 @@ use crate::{BoxFuture, BoxStream, ByteStream, Digest, Result};
 /// it calls [`BlobStore::list`] only for the orphan sweep.
 ///
 /// **A plugin must:** make `put` idempotent (same digest, same bytes, so concurrent puts are safe
-/// without conditional writes); serve byte ranges; be durable once `put` returns; be safe for
-/// concurrent callers.
+/// without conditional writes); check the body against its digest and size; never make a partial
+/// object visible, during a put or after one fails or is cancelled; serve byte ranges; be durable
+/// once `put` returns; be safe for concurrent callers. `cachedaddy-conformance` checks each.
 pub trait BlobStore: Send + Sync + Debug {
     /// Stores `size` bytes from `body` under `digest`. A no-op success if the object already
-    /// exists.
+    /// exists. The object appears whole, once its bytes are verified, or not at all.
     ///
     /// # Errors
     ///
-    /// [`crate::Error::Invalid`] if the body is not `size` bytes; otherwise the backend's error.
-    /// After an error nothing is stored under `digest`.
+    /// [`crate::Error::Invalid`] if the body is not `size` bytes or does not hash to `digest`;
+    /// the body's error if it fails; otherwise the backend's error. After an error, or if the
+    /// future is dropped before it completes, nothing is stored under `digest`.
     fn put(&self, digest: Digest, size: u64, body: ByteStream) -> BoxFuture<'_, Result<()>>;
 
-    /// Streams the object, or the part of it in `range`.
+    /// Streams the object, or the part of it in `range`. A range starting at the object's end is
+    /// empty.
     ///
     /// # Errors
     ///
     /// [`crate::Error::NotFound`] if it does not exist; [`crate::Error::Invalid`] if the range
-    /// starts past its end.
+    /// starts past its end or ends before it starts.
     fn get(&self, digest: Digest, range: ByteRange) -> BoxFuture<'_, Result<ByteStream>>;
 
     /// The object's size, or `None` if it does not exist.
@@ -47,7 +50,8 @@ pub trait BlobStore: Send + Sync + Debug {
     fn delete(&self, digest: Digest) -> BoxFuture<'_, Result<()>>;
 
     /// Every stored digest whose lowercase hex starts with `prefix` (empty for all), in any
-    /// order. For the orphan sweep only; a backend error ends the stream with an error item.
+    /// order. For the orphan sweep only; a backend error ends the stream with an error item, as
+    /// does a prefix that is not up to 64 lowercase hex digits ([`crate::Error::Invalid`]).
     fn list(&self, prefix: String) -> BoxStream<'_, Result<Digest>>;
 }
 
