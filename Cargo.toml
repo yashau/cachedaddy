@@ -15,13 +15,23 @@ publish = false
 # design.md's "Crates considered" table.
 [workspace.dependencies]
 cachedaddy-api = { path = "crates/cachedaddy-api" }
+cachedaddy-blob-fs = { path = "crates/cachedaddy-blob-fs" }
+cachedaddy-conformance = { path = "crates/cachedaddy-conformance" }
+cachedaddy-meta-redb = { path = "crates/cachedaddy-meta-redb" }
 bytes = "1.12.2"
 clap = { version = "4.6.10", features = ["derive"] }
 futures-core = "0.3.34"
+# The major version is the file format: redb promises none across majors, so a new major is an
+# offline export, upgrade, import (design.md, "Format upgrades").
+redb = "5.0.0"
 serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
 serde_path_to_error = "0.1.20"
+sha2 = "0.11.2"
+tempfile = "3.27.0"
 thiserror = "2.0.21"
 tokio = { version = "1.54.1", default-features = false }
+tokio-util = { version = "0.7.20", default-features = false }
 toml = "1.2.3"
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", default-features = false }
@@ -35,3 +45,8 @@ missing_debug_implementations = "warn"
 [workspace.lints.clippy]
 all = { level = "warn", priority = -1 }
 pedantic = { level = "warn", priority = -1 }
+
+# SHA-256 runs over every stored byte, and unoptimised it is slow enough to stretch the tests'
+# large streamed puts from milliseconds into seconds.
+[profile.dev.package.sha2]
+opt-level = 3

@@ -53,7 +53,7 @@ registry line. Nothing in the core changes.
 | Trait | Plugins | The core guarantees | A plugin must |
 |---|---|---|---|
 | Protocol | oci, apt, npm, pypi, maven, go, crates, composer, http, git, actions, tuf | routing, access, storage, coalescing, freshness bookkeeping, revalidation, stale-on-failure, ranges, eviction, stats, metrics; every response streamed | map a request to a cache key, a class (immutable, mutable with TTL, synthesised, pass-through, write) and an upstream request; give expected digests where known; rewrite or synthesise documents (pure, bounded by the memory cap); name its stats group; never touch storage or the network directly |
-| Blob store | fs, s3 | calls `put` only with a verified hash and the exact bytes; never reads an object it has not committed | the five operations in *Blob store*; idempotent `put`; ranged reads; durable once `put` returns |
+| Blob store | fs, s3 | calls `put` only with a verified hash and the exact bytes; never reads an object it has not committed | the five operations in *Blob store*; idempotent `put`; check each body against its digest and size; never show a partial object; ranged reads; durable once `put` returns |
 | Metadata store | redb, pg | reference-changing writes go through one call each; touches arrive in batches | atomic transactions over entries, blobs and counts; the eviction queries (stats, Actions, ACME and export queries join with those features); safe for concurrent callers |
 | Coordination | in-process, pg | asks for a lease before an upstream fetch and renews it while fetching | grant at most one live lease per key; expire leases of a dead owner; report the owner's address |
 | Auth scheme | static bearer, basic; protocol schemes registered by their protocol plugin | runs it after the address allowlist, before the protocol; logs no secret | turn request credentials into allow or deny (and a principal) without upstream calls on the hot path |
@@ -74,6 +74,17 @@ chunks; the only whole buffers are the small rewritten or synthesised documents.
 must pass it. Blob and metadata suites run against real servers (see *Testing*); the protocol
 suite runs each protocol plugin against a recorded upstream in process (keys stable, classes
 correct, rewrites leave artefact bytes alone, no direct I/O).
+
+A suite is a set of async cases generic over a *harness*, the one backend-specific part: it makes
+a fresh, empty instance (a temporary directory, a bucket, a database schema) and, for metadata,
+reopens it and records a newer schema version. A backend's tests implement the harness and invoke
+the suite's macro (`blob_store_tests!`, `metadata_store_tests!`), which declares one test per
+case, so the S3 and PostgreSQL backends run the same cases against RustFS and PostgreSQL.
+
+| Suite | Cases |
+|---|---|
+| Blob store | put, get, head, delete; absent objects; list by every prefix length; ranges at every edge (first and last byte, across chunk boundaries, end clamped, empty, start at the end; start past the end or end before start refused); put idempotent; a body of another digest, or shorter or longer than its size, refused with nothing stored; eight concurrent puts of one digest; no partial object visible during a put, after its body fails, after it is cancelled, or after a short body; a 64 MiB streamed put and read growing resident memory by under a quarter of the object, measured in a child process so no other test disturbs it |
+| Metadata store | entries put, get and replace (exact to the nanosecond, headers in order); renewal keeps one reference; touches in one batch (latest wins in any order, never lowered, missing keys skipped, a blob's last use the latest of its entries'); the eviction views (cache size counts each blob once and in full, total, both LRU orders); listings longer than a page after a burst of concurrent puts and a large touch batch, and one dropped early; evicting entries and blobs (every referring entry, in any cache), idempotently; a shared blob kept while any cache refers to it; the orphan two-step (`orphans` strictly before a time, then `forget_orphan` only if still unreferenced; a blob referred to again in between is kept); 64 concurrent writers keeping counts; data kept across a reopen, and a newer schema version refused, naming the version |
 
 **In-tree only.** Plugins are Rust crates compiled in, chosen by Cargo features and
 configuration; there is no dynamic or WASM loading. To keep a later out-of-tree loader (for
@@ -121,16 +132,26 @@ Content-addressed: every object is stored once under its SHA-256, whichever cach
 | Operation | Contract |
 |---|---|
 | `put(hash, size, stream)` | Writes the object under its hash. Idempotent: same hash, same bytes, so concurrent puts are safe without conditional writes. |
-| `get(hash, range)` | Streams the object or a byte range. |
+| `get(hash, range)` | Streams the object or a byte range; a range starting at the end is empty, one starting past it or ending before its start is invalid. |
 | `head(hash)` | Size, or absent. |
 | `delete(hash)` | Removes it; absent is success. |
-| `list(prefix)` | For the orphan sweep only. |
+| `list(prefix)` | Digests starting with a prefix of lowercase hex; for the orphan sweep only. |
+
+A store checks every body against its digest and size, and an object appears whole or not at all:
+never during a put, nor after one fails or is cancelled.
 
 The hash is known only at the end of a download, so every fetch spools to local disk first (the
 spool is also what waiting clients read). Then:
 
-- **Filesystem** (first): the spool file is fsynced and renamed into place, atomic on one
-  filesystem.
+- **Filesystem** (first, `cachedaddy-blob-fs`): objects at `<path>/sha256/ab/cd/<hex>`. A put
+  streams into a file in the store's own temporary directory, `<path>/tmp/<id>/`, hashing as it
+  goes; checks size and digest; fsyncs the file; renames it into place, atomic on one
+  filesystem; and fsyncs the directories whose entries changed. A failed, mismatched or
+  cancelled put removes its temporary file. Each open store holds an exclusive lock on
+  `<path>/tmp/<id>.lock`; opening a store removes every temporary directory whose lock no process
+  holds, so a crash leaves nothing for long, while a running process's puts (the old process
+  during a binary upgrade) are left alone. Reads seek to the range's start and stream 64 KiB
+  chunks.
 - **S3-compatible** (second): uploaded from the spool by multipart upload once the hash is known;
   when the digest is known in advance (OCI, PyPI, Maven), the upload streams alongside the
   download. The spool is a bounded scratch directory.
@@ -151,17 +172,56 @@ One trait, two backends: **redb** for a single node, **PostgreSQL** for replicas
 | ACME state | account key and certificates, so replicas share one certificate |
 
 Each write that changes references (add an entry, replace it, evict it) is one transaction that
-adjusts reference counts, so a count cannot drift.
+adjusts reference counts, so a count cannot drift. A cache's size counts each blob it refers to
+once, however many of its entries share it; the total counts orphans until they are forgotten.
+
+**redb** (`cachedaddy-meta-redb`), one file:
+
+| Table | Key | Value |
+|---|---|---|
+| `meta` | name | `schema`, `format` (the redb major that wrote the file), `total_size` |
+| `entries` | (cache, key) | digest, size, fetched-at, last-used, ETag, Last-Modified, headers |
+| `entries_by_last_used` | (cache, last-used, key) | none: each cache's LRU order |
+| `blobs` | digest | size, reference count, last-used, orphaned-at |
+| `blobs_by_last_used` | (last-used, digest) | none: referenced blobs in LRU order |
+| `blob_entries` | (digest, cache, key) | none: who refers to a blob, to evict it whole |
+| `cache_blobs` | (cache, digest) | how many of the cache's entries refer to the blob |
+| `cache_sizes` | cache | bytes of the distinct blobs the cache refers to |
+| `orphans` | (orphaned-at, digest) | none: unreferenced blobs, oldest first |
+
+Times are nanoseconds since the Unix epoch. Every index changes in the transaction that changes
+its rows. Listings read 256 rows a page, each page its own snapshot, so a policy that stops early
+reads no further. Every write goes to one writer thread, which commits the calls queued behind a
+commit together, in one transaction and one fsync: a durable commit costs about 5 ms on an
+ordinary disk, so a transaction per call would cap a node at about 200 metadata writes a second
+however many requests miss at once (700 concurrent puts take 0.28 s instead of 3.5 s). Each call
+keeps its own result: when one call in a group fails, the group's transaction is abandoned and
+each call runs again alone. Readers run beside the writer on their own snapshots. redb's page
+cache is set by `cache_size` (default 64 MiB), since redb's own default is 1 GiB, the whole
+memory cap.
 
 **One conformance test suite** lives with the trait and runs against every backend, so redb and
 PostgreSQL cannot drift: transactions and reference counts, eviction queries, leases, stats
 roll-ups and retention, Actions cache records.
 
 **Format upgrades** (R49). redb promises no stable file format, so its major version is pinned
-and each store records a schema and format version, checked at open. `cachedaddy meta export`
-and `cachedaddy meta import` write and read a portable dump (any backend to any backend), so a
-redb major upgrade is offline: export, upgrade, import. Schema changes within a backend are
-migrations run at startup.
+and each store records a schema and format version, checked at open: a store of any other
+version is refused with what to do. `cachedaddy meta export` and `cachedaddy meta import` write
+and read a portable dump (any backend to any backend), so a redb major upgrade is offline:
+export, upgrade, import. Schema changes within a backend are migrations run at startup.
+
+The dump is JSON Lines: a header `{"dump":{"version":1}}`; every blob record
+(`{"blob":{"digest","size","last_used_ns","orphaned_at_ns"}}`); every entry
+(`{"entry":{"cache","key","digest","size","headers","etag","last_modified","fetched_at_ns","last_used_ns"}}`,
+headers as `[name, value]` pairs in order); and `{"end":{"blobs":n,"entries":n}}`, so a truncated
+dump is an error, not a smaller store. Times are nanoseconds since the Unix epoch. Reference
+counts, cache sizes and indexes are not in it: an import derives them from the entries, so they
+cannot disagree, and a blob the dump calls referenced that no entry refers to is orphaned by the
+import. An export reads one snapshot of a store no server has open; an import builds the new
+store beside its path and renames it into place only once the whole dump has been read and
+checked, and never replaces a store. `cachedaddy-meta-redb` provides `export` and `import`; the
+dump's types move to `cachedaddy-api` when the PostgreSQL backend writes the same dump, and the
+`meta` subcommands wiring them to the command line are a follow-up.
 
 **Hot index.** An in-memory, bounded map of recently used entries answers most hits without
 touching the store. The store mostly sees misses and periodic flushes.
@@ -284,7 +344,7 @@ secrets as `"<redacted>"`.
 | `[limits]` | `memory`: the memory cap (default `1GiB`); `max_size`: the global storage budget (optional) |
 | `[[listener]]` | `address`; `allow` and `trusted_proxies`: address prefixes; `tls = { cert, key }`: PEM files, plain HTTP without. `tls.acme` joins with ACME |
 | `[[cache]]` | `name`; `type`: the protocol plugin; `hosts`: at least one, the rest aliases; `path_prefix` (default `/`); `allow`; `max_size`; `max_idle`. Every other key is the plugin's |
-| `[blob]`, `[metadata]` | `type`, then the plugin's keys. Both required |
+| `[blob]`, `[metadata]` | `type`, then the plugin's keys. Both required. `type = "fs"`: `path`. `type = "redb"`: `path`; `cache_size` (default `64MiB`) |
 | `[[exporter]]` | `name` (default: the `type`); `type`; then the plugin's keys |
 
 Sizes are bytes or a whole number with a unit (`B`, `KiB` to `TiB`, `KB` to `TB`); durations a
@@ -437,12 +497,15 @@ docs.rs page or repository. Only what is listed here was verified.
 | instant-acme | 0.8.5 (2026-02-24) | async RFC 8555 client on tokio; challenge types Http01, Dns01, TlsAlpn01; ARI renewal info | ACME |
 | rustls-acme | 0.15.4 (2026-08-11) | TLS-ALPN-01 or HTTP-01 only, no DNS-01 | rejected: no wildcards |
 | hickory-proto | 0.26.4 (2026-11-24) | `op::update_message`: create, append, delete; `rr::TSigner` (RFC 8945) with `sign_message`, behind `dnssec-ring` or `dnssec-aws-lc-rs`; HMAC-SHA256, -384, -512 usable | RFC 2136 with TSIG |
-| redb | 5.0.0 (2026-11-18) | pure Rust, ACID, MVCC readers beside a writer, crash-safe; no file-format stability promise | single-node metadata |
+| redb | 5.0.0 (2026-11-18) | pure Rust, ACID, MVCC readers beside a writer, crash-safe; no file-format stability promise; one write transaction at a time; tuple, array and `Option` keys and values; `Durability::None` commits made durable by the next `Immediate` one; the default `ExclusiveWriter` mode locks the file against every other process (`DatabaseAlreadyOpen`); page cache 1 GiB unless `set_cache_size` | single-node metadata; major pinned (`5.0.0`, so below 6) |
 | sqlx | 0.9.1 (2026-11-18) | PostgreSQL, `runtime-tokio`, `tls-rustls`, `PgPool`, `migrate!` | shared metadata |
 | tokio-postgres | 0.7.18 (2026-06-12) | maintained; lower level | alternative to sqlx |
 | object_store | 0.14.2 (2026-09-15) | local filesystem and S3 (`with_endpoint`, `with_allow_http`, path style), range reads (`GetOptions::with_range`), `WriteMultipart` streaming upload, `PutMode` conditional puts | S3 blob backend |
 | opendal | 0.59.5 (2026-10-18) | fs and s3 services, `read_with().range()`, chunked concurrent writers; docs.rs build of 0.59.5 failed | alternative |
-| sha2 | 0.11.2 (2026-11-25) | RustCrypto, maintained | SHA-256 |
+| sha2 | 0.11.2 (2026-11-25) | RustCrypto, maintained | SHA-256; built with `opt-level = 3` in test builds too, where unoptimised hashing is slow |
+| tokio-util | 0.7.20 (2026-10-09) | `io::ReaderStream::with_capacity` turns an `AsyncRead` into a stream of `Bytes` | ranged reads of the filesystem store |
+| serde_json | 1.0.154 (2026-10-11) | serde's JSON, one value per call (`to_writer`, `from_str`) | the metadata dump |
+| tempfile | 3.27.0 (2026-03-11) | `tempdir()` under `TMPDIR`, removed on drop | test directories |
 | tracing, tracing-subscriber | 0.1.44 (2025-12-18), 0.3.23 (2026-03-13) | `json`, `env-filter`, `fmt` features | logs |
 | opentelemetry, opentelemetry-otlp, tracing-opentelemetry | 0.33.1, 0.33.1 (2026-10-09), 0.34.0 (2026-09-23) | OTLP over gRPC (`grpc-tonic`) and HTTP (`http-proto`, `http-json`); traces, metrics, logs | OTLP |
 | opentelemetry-prometheus | 0.33.1 (2026-10-09) | exports OTel instruments to a Prometheus registry; dots to underscores and `_total` shown; unit suffixes not documented | `/metrics` (to test) |
