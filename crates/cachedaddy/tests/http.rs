@@ -15,8 +15,9 @@ use bytes::Bytes;
 use cachedaddy::config::{self, Instances};
 use cachedaddy::registry::Registry;
 use cachedaddy_api::{CacheKey, CacheName, EntryKey};
+use cachedaddy_core::evict::built_in;
 use cachedaddy_core::{
-    Fetcher, InProcessCoordinator, Inherited, Metrics, Options, Server, connection_memory,
+    Evictor, Fetcher, InProcessCoordinator, Inherited, Metrics, Options, Server, connection_memory,
 };
 use http::{HeaderMap, StatusCode};
 use http_body_util::{BodyExt as _, Empty, Full};
@@ -165,6 +166,7 @@ struct Cache {
     upstream: Arc<Upstream>,
     address: SocketAddr,
     server: Option<Server>,
+    evictor: Option<Evictor>,
     fetcher: Arc<Fetcher>,
     instances: Instances,
     _scratch: tempfile::TempDir,
@@ -181,6 +183,11 @@ impl Cache {
 
             [limits]
             memory = "64MiB"
+            max_size = "1GiB"
+
+            # Eviction runs every second throughout, under limits these tests never reach.
+            [eviction]
+            interval = "1s"
 
             [[listener]]
             address = "127.0.0.1:0"
@@ -190,6 +197,8 @@ impl Cache {
             name = "files"
             type = "http"
             hosts = ["files.test"]
+            max_size = "100MiB"
+            max_idle = "1d"
             upstream = "http://{upstream_address}"
             paths = ["/files/**", "/lists/**"]
             deny_paths = ["/files/private/**"]
@@ -243,6 +252,15 @@ impl Cache {
             )
             .unwrap(),
         );
+        // As `serve` builds and starts it.
+        let limits = cachedaddy::serve::eviction_limits(config);
+        let evictor = Evictor::new(
+            &fetcher,
+            &metrics,
+            config.eviction,
+            built_in(&limits).await.unwrap(),
+            cachedaddy::serve::eviction_caches(config),
+        );
         let server = Server::start(
             spec,
             Arc::clone(&fetcher) as _,
@@ -252,10 +270,13 @@ impl Cache {
         .await
         .unwrap();
         let address = server.addresses().await[0];
+        evictor.spawn();
+        evictor.spawn_reconcile();
         Self {
             upstream,
             address,
             server: Some(server),
+            evictor: Some(evictor),
             fetcher,
             instances,
             _scratch: scratch,
@@ -317,6 +338,9 @@ impl Cache {
     async fn stop(mut self) {
         if let Some(server) = self.server.take() {
             server.shutdown(Duration::from_secs(1)).await;
+        }
+        if let Some(evictor) = self.evictor.take() {
+            evictor.shutdown().await;
         }
         self.fetcher.shutdown().await;
     }
