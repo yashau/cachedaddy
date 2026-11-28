@@ -758,8 +758,10 @@ async fn shutdown_drains_in_flight_requests() {
     waiting.recv().await.unwrap();
     let shutdown = tokio::spawn(server.shutdown(Duration::from_secs(10)));
     assert!(refused(address).await, "still accepting while draining");
+    // Time for a cut connection to reach the client, if it were cut.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(!in_flight.is_finished(), "the in-flight request was cut");
     assert_eq!(send(admin, &get("localhost", "/readyz")).await.status, 503);
-    assert!(!in_flight.is_finished());
     open.add_permits(1);
     assert_eq!(in_flight.await.unwrap().status, 501);
     assert_eq!(shutdown.await.unwrap().cut, 0);
