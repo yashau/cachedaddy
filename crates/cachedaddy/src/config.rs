@@ -511,7 +511,8 @@ fn check(
                 format!("{} is used by an earlier listener", listener.address),
             );
         }
-        if listener.address == admin.address {
+        // Port 0 is a fresh port for each, so it never clashes.
+        if listener.address == admin.address && admin.address.port() != 0 {
             p.push(
                 &format!("{label}.address"),
                 format!("{} is the admin listener's", listener.address),

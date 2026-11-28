@@ -101,4 +101,73 @@ mod tests {
         assert_eq!(pypi.max_request_body, 1 << 20);
         assert!(table.route("cache.example.org", "/npm").is_none());
     }
+
+    /// The whole `serve` path with the compiled-in storage: configuration, every plugin built
+    /// (fs and redb on a scratch directory, the dummy protocol), the server, one request.
+    #[cfg(all(feature = "blob-fs", feature = "meta-redb"))]
+    #[tokio::test]
+    async fn serves_with_real_storage() {
+        use std::sync::Arc;
+
+        use cachedaddy_core::{Inherited, Metrics, PlanStub, Server};
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let scratch = tempfile::tempdir().unwrap();
+        let text = format!(
+            r#"
+            [admin]
+            address = "127.0.0.1:0"
+
+            [[listener]]
+            address = "127.0.0.1:0"
+
+            [[cache]]
+            name = "npm"
+            type = "dummy"
+            hosts = ["npm.example.org"]
+
+            [blob]
+            type = "fs"
+            path = "{blobs}"
+
+            [metadata]
+            type = "redb"
+            path = "{metadata}"
+            "#,
+            blobs = scratch.path().join("blobs").display(),
+            metadata = scratch.path().join("metadata.redb").display(),
+        );
+        let mut registry = crate::registry::Registry::compiled_in();
+        registry.protocol.add(dummy::Protocol);
+        let loaded = config::parse(&text, Vec::<(OsString, OsString)>::new(), &registry).unwrap();
+        let instances = loaded.plugins.build().await.unwrap();
+        let spec = super::spec(&loaded.config, &instances.caches).unwrap();
+        let server = Server::start(
+            spec,
+            Arc::new(PlanStub),
+            Arc::new(Metrics::new().unwrap()),
+            Inherited::default(),
+        )
+        .await
+        .unwrap();
+        let mut stream = tokio::net::TcpStream::connect(server.addresses().await[0])
+            .await
+            .unwrap();
+        stream
+            .write_all(
+                b"GET /lodash HTTP/1.1\r\nHost: npm.example.org\r\nConnection: close\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        let mut reply = String::new();
+        stream.read_to_string(&mut reply).await.unwrap();
+        // The dummy protocol has no rules, so the request is classified as not found.
+        assert!(reply.starts_with("HTTP/1.1 404 "), "{reply}");
+        assert!(reply.ends_with("\r\n\r\nnot found\n"), "{reply}");
+        assert_eq!(
+            server.shutdown(std::time::Duration::from_secs(1)).await.cut,
+            0
+        );
+        drop(instances);
+    }
 }
