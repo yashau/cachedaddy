@@ -10,7 +10,9 @@ use std::time::Duration;
 use cachedaddy::config::{self, Loaded, LogFormat};
 use cachedaddy::registry::Registry;
 use cachedaddy::{banner, logging, serve};
-use cachedaddy_core::{Inherited, Metrics, PlanStub, Server};
+use cachedaddy_core::{
+    Fetcher, InProcessCoordinator, Inherited, Metrics, Options, Server, connection_memory,
+};
 use clap::{Parser, Subcommand};
 use tokio::signal::unix::{SignalKind, signal};
 use tracing::{error, info, warn};
@@ -144,8 +146,26 @@ async fn run(path: &Path, registry: &Registry, loaded: Loaded, inherited: Inheri
             return ExitCode::FAILURE;
         }
     };
-    // The fetcher is not built yet: every routed request is answered with its plan.
-    let server = match Server::start(spec, Arc::new(PlanStub), metrics, inherited).await {
+    let fetcher = match Fetcher::new(
+        Arc::clone(&instances.blob),
+        Arc::clone(&instances.metadata),
+        Arc::new(InProcessCoordinator::new()),
+        &metrics,
+        Options {
+            spool: config.spool.path.clone(),
+            memory: config.limits.memory.0,
+            set_aside: connection_memory(&config.listener),
+            touch_interval: config.touches.interval.0,
+            upstream_roots: None,
+        },
+    ) {
+        Ok(fetcher) => Arc::new(fetcher),
+        Err(error) => {
+            error!(%error, "cannot start");
+            return ExitCode::FAILURE;
+        }
+    };
+    let server = match Server::start(spec, Arc::clone(&fetcher) as _, metrics, inherited).await {
         Ok(server) => server,
         Err(error) => {
             error!(%error, "cannot start");
@@ -173,6 +193,9 @@ async fn run(path: &Path, registry: &Registry, loaded: Loaded, inherited: Inheri
     if drained.cut > 0 {
         warn!(cut = drained.cut, "connections cut after the grace period");
     }
+    // The last touches go to the metadata store before it closes.
+    fetcher.shutdown().await;
+    drop(fetcher);
     drop(instances);
     info!("stopped");
     ExitCode::SUCCESS
@@ -251,7 +274,7 @@ async fn reload(server: &Server, loaded: Loaded, grace: &mut Duration) {
                 warn!(change, "SIGHUP: this change needs a restart");
             }
             warn!(
-                "SIGHUP: log, limits, blob, metadata and exporter sections apply only after a restart"
+                "SIGHUP: log, limits, spool, touches, blob, metadata and exporter sections apply only after a restart"
             );
         }
         Err(error) => error!(%error, "SIGHUP: reload rejected; the running configuration stays"),

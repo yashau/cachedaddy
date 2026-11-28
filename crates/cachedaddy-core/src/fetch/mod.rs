@@ -1,0 +1,1213 @@
+//! The fetcher: the core's [`Handler`]. Given a request and its plan it serves from storage,
+//! revalidates, or fetches upstream, coalescing concurrent misses into one fetch (design.md, *A
+//! request, end to end*, steps 5 to 9).
+//!
+//! - **Look up.** The hot index, then the metadata store. A fresh entry is served from the blob
+//!   store, with ranges, HEAD and client conditionals, and touched in memory.
+//! - **Miss or stale.** One fetch per key ([`flight`]): the first request starts it on its own
+//!   task, so no client leaving cancels it; everyone else joins and reads the spool from byte 0.
+//! - **Fetch.** The plan's upstreams in order ([`upstream`]), with the stale entry's validators.
+//!   A 304 renews the entry; a 404 or 410 is remembered for the negative TTL; failure with a stale
+//!   copy serves the copy, marked stale.
+//! - **Tee and commit.** The body goes to a spool file, hashed as it lands, and every waiter
+//!   reads it from there. Complete, it is checked against its length and expected digest; then
+//!   put in the blob store from the spool, then recorded with `put_entry`.
+
+mod flight;
+pub(crate) mod hygiene;
+mod memory;
+mod range;
+mod spool;
+mod stream;
+mod upstream;
+
+#[cfg(test)]
+mod tests;
+
+use std::collections::HashMap;
+use std::fmt;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, SystemTime};
+
+use bytes::{Bytes, BytesMut};
+use cachedaddy_api::{
+    Acquired, BlobStore, BoxFuture, ByteRange, ByteStream, CacheKey, Class, Coordinator, Digest,
+    Document, Entry, EntryKey, Error, Headers, LeaseKey, MetadataStore, Method, Plan, Request,
+    Result, Validators,
+};
+use http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header};
+use opentelemetry::KeyValue;
+use sha2::{Digest as _, Sha256};
+use tokio::task::JoinHandle;
+use tokio::time::Instant;
+use tracing::{error, warn};
+
+use self::flight::{End, Flight, Guard, Head, Settled, State, Streaming};
+use self::memory::{Cached, Memory};
+use self::range::Wanted;
+use self::spool::Spool;
+use self::stream::{next, unfold};
+use self::upstream::{Answer, Client, Failure};
+use crate::body::Body;
+use crate::handler::{Handler, Outcome, Response};
+use crate::metrics::{CacheMetrics, Metrics};
+use crate::route::Route;
+use crate::settings;
+
+/// Memory each fetch reserves while its body arrives: the client connection's read buffer and
+/// the chunk on its way to the spool.
+const FETCH_BUFFER: u64 = 512 * 1024;
+
+/// Memory each client connection may hold, set aside for every listener's connection cap: its
+/// request head, and a chunk of response body read and another queued to send.
+const CONNECTION_BUFFER: u64 = 128 * 1024;
+
+/// A rewrite holds the document, its parse and its result at once: this many times its size.
+const REWRITE_FACTOR: u64 = 3;
+
+/// Upstream fields stored with an entry and replayed to clients. Validators are kept apart, and
+/// lengths and ranges are the core's.
+const STORED: [&str; 6] = [
+    "content-type",
+    "content-encoding",
+    "content-language",
+    "content-disposition",
+    "docker-content-digest",
+    "docker-distribution-api-version",
+];
+
+/// The memory set aside for listeners' connection buffers: each listener's connection cap times
+/// its largest request head and two body chunks.
+#[must_use]
+pub fn connection_memory(listeners: &[settings::Listener]) -> u64 {
+    listeners
+        .iter()
+        .map(|l| l.max_connections as u64 * (l.max_header_size.0 + CONNECTION_BUFFER))
+        .sum()
+}
+
+/// How a [`Fetcher`] is set up.
+#[derive(Debug)]
+pub struct Options {
+    /// The spool directory (`[spool] path`).
+    pub spool: PathBuf,
+    /// The memory cap (`[limits] memory`).
+    pub memory: u64,
+    /// Memory set aside out of the cap before the index and buffers get any: the listeners'
+    /// connection buffers ([`connection_memory`]). The metadata store's own is added.
+    pub set_aside: u64,
+    /// How often touches are flushed (`[touches] interval`).
+    pub touch_interval: Duration,
+    /// Roots to verify upstream TLS against; `None` for the Mozilla roots built in.
+    pub upstream_roots: Option<rustls::RootCertStore>,
+}
+
+/// The request pipeline behind the router: hot index, coalescing, fetching, spooling, commit.
+pub struct Fetcher {
+    inner: Arc<Inner>,
+    flusher: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl fmt::Debug for Fetcher {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Fetcher")
+            .field("spool", &self.inner.spool)
+            .finish_non_exhaustive()
+    }
+}
+
+struct Inner {
+    blob: Arc<dyn BlobStore>,
+    metadata: Arc<dyn MetadataStore>,
+    coordinator: Arc<dyn Coordinator>,
+    client: Client,
+    memory: Arc<Memory>,
+    flights: Mutex<HashMap<EntryKey, Arc<Flight>>>,
+    spool: PathBuf,
+    metrics: CacheMetrics,
+    stop: tokio::sync::Notify,
+}
+
+impl Fetcher {
+    /// A fetcher over these stores. Creates the spool directory and starts the task that
+    /// flushes touches; call it within a Tokio runtime.
+    ///
+    /// # Errors
+    ///
+    /// If the spool directory cannot be created, or the memory cap leaves nothing once the set
+    /// aside memory and the metadata store's cache are counted.
+    pub fn new(
+        blob: Arc<dyn BlobStore>,
+        metadata: Arc<dyn MetadataStore>,
+        coordinator: Arc<dyn Coordinator>,
+        metrics: &Metrics,
+        options: Options,
+    ) -> std::result::Result<Self, String> {
+        std::fs::create_dir_all(&options.spool).map_err(|error| {
+            format!(
+                "cannot create the spool directory {}: {error}",
+                options.spool.display()
+            )
+        })?;
+        let memory = Memory::new(options.memory, options.set_aside + metadata.memory())?;
+        let inner = Arc::new(Inner {
+            blob,
+            metadata,
+            coordinator,
+            client: Client::new(metrics.cache.clone(), options.upstream_roots),
+            memory,
+            flights: Mutex::new(HashMap::new()),
+            spool: options.spool,
+            metrics: metrics.cache.clone(),
+            stop: tokio::sync::Notify::new(),
+        });
+        let flusher = tokio::spawn(Arc::clone(&inner).flush_every(options.touch_interval));
+        Ok(Self {
+            inner,
+            flusher: Mutex::new(Some(flusher)),
+        })
+    }
+
+    /// Writes the touches collected so far to the metadata store, and says how many.
+    ///
+    /// # Errors
+    ///
+    /// The metadata store's; those touches are lost, which only makes eviction a little early.
+    pub async fn flush(&self) -> Result<usize> {
+        self.inner.flush().await
+    }
+
+    /// Stops the periodic flush and flushes once more: call it once the server has drained.
+    pub async fn shutdown(&self) {
+        self.inner.stop.notify_one();
+        let flusher = self
+            .flusher
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        if let Some(flusher) = flusher {
+            let _ = flusher.await;
+        }
+        if let Err(error) = self.inner.flush().await {
+            warn!(%error, "the last touches could not be written");
+        }
+    }
+
+    /// Waits until no fetch is in flight: every body committed or refused.
+    #[cfg(test)]
+    pub(crate) async fn idle(&self) {
+        while !self
+            .inner
+            .flights
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_empty()
+        {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    }
+
+    /// The hot index's size: entries, bytes, and entries evicted so far.
+    #[cfg(test)]
+    pub(crate) fn index_stats(&self) -> (usize, u64, u64) {
+        self.inner.memory.index_stats()
+    }
+}
+
+impl Drop for Fetcher {
+    fn drop(&mut self) {
+        if let Some(flusher) = self
+            .flusher
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+        {
+            flusher.abort();
+        }
+    }
+}
+
+impl Handler for Fetcher {
+    fn serve(
+        &self,
+        route: Arc<Route>,
+        request: Request,
+        plan: Plan,
+    ) -> BoxFuture<'static, Result<Response>> {
+        let inner = Arc::clone(&self.inner);
+        Box::pin(async move { inner.serve(route, request, plan).await })
+    }
+}
+
+/// A plain-text response.
+fn plain(status: StatusCode, message: &str) -> Response {
+    let mut response = Response::new(Body::full(format!("{message}\n")));
+    *response.status_mut() = status;
+    response.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/plain; charset=utf-8"),
+    );
+    response
+}
+
+fn with_outcome(
+    mut response: Response,
+    result: &'static str,
+    upstream: Option<Duration>,
+) -> Response {
+    response
+        .extensions_mut()
+        .insert(Outcome { result, upstream });
+    response
+}
+
+fn length(value: u64) -> HeaderValue {
+    HeaderValue::from(value)
+}
+
+fn attributes(route: &Route) -> [KeyValue; 2] {
+    [
+        KeyValue::new("cache", route.name.as_str().to_owned()),
+        KeyValue::new("ecosystem", route.ecosystem.clone()),
+    ]
+}
+
+/// The upstream fields an entry keeps.
+fn stored_headers(headers: &HeaderMap) -> Headers {
+    let mut stored = Headers::new();
+    for name in STORED {
+        for value in headers.get_all(name) {
+            if let Ok(value) = value.to_str() {
+                stored.append(name, value);
+            }
+        }
+    }
+    stored
+}
+
+fn validators(headers: &HeaderMap) -> Validators {
+    let text = |name| {
+        headers
+            .get(name)
+            .and_then(|v: &HeaderValue| v.to_str().ok())
+            .map(str::to_owned)
+    };
+    Validators {
+        etag: text(header::ETAG),
+        last_modified: text(header::LAST_MODIFIED),
+    }
+}
+
+/// The `ETag` served for an entry: upstream's, for its bytes unchanged; else one made of the
+/// digest, which names the bytes exactly.
+fn served_etag(entry: &Entry, rewritten: bool) -> String {
+    match &entry.validators.etag {
+        Some(etag) if !rewritten => etag.clone(),
+        _ => format!("\"sha256-{}\"", entry.digest),
+    }
+}
+
+/// Whether a client's `If-None-Match` matches `etag` (weak comparison, RFC 9110 13.1.2).
+fn none_match(value: &str, etag: &str) -> bool {
+    let bare = |tag: &str| tag.trim().trim_start_matches("W/").to_owned();
+    value.trim() == "*" || value.split(',').any(|tag| bare(tag) == bare(etag))
+}
+
+fn header_map(headers: &Headers) -> HeaderMap {
+    let mut map = HeaderMap::new();
+    for (name, value) in headers.iter() {
+        if let (Ok(name), Ok(value)) = (
+            HeaderName::from_bytes(name.as_bytes()),
+            HeaderValue::from_str(value),
+        ) {
+            map.append(name, value);
+        }
+    }
+    map
+}
+
+/// A body of one chunk.
+fn once(bytes: Bytes) -> ByteStream {
+    unfold(Some(bytes), |chunk: Option<Bytes>| async move {
+        chunk.map(|bytes| (Ok(bytes), None))
+    })
+}
+
+/// The whole spool, `size` bytes, as a body.
+fn spool_body(spool: Spool, size: u64) -> ByteStream {
+    unfold((spool, 0u64), move |(spool, offset)| async move {
+        if offset >= size {
+            return None;
+        }
+        let read = spool.read_at(offset, size - offset).await;
+        let offset = offset + read.as_ref().map_or(size, |chunk| chunk.len() as u64);
+        Some((read, (spool, offset)))
+    })
+}
+
+/// What the fetch task needs.
+struct Job {
+    route: Arc<Route>,
+    request: Request,
+    plan: Plan,
+    key: EntryKey,
+    stale: Option<Entry>,
+}
+
+impl Inner {
+    async fn serve(
+        self: Arc<Self>,
+        route: Arc<Route>,
+        request: Request,
+        plan: Plan,
+    ) -> Result<Response> {
+        match plan.class {
+            Class::Synthesised => Self::synthesised(&route, &request),
+            Class::PassThrough => Ok(self.pass_through(&route, &request, &plan).await),
+            Class::Write => Ok(with_outcome(
+                plain(
+                    StatusCode::NOT_IMPLEMENTED,
+                    "not implemented: this cache does not take writes yet",
+                ),
+                "error",
+                None,
+            )),
+            Class::Immutable | Class::Mutable { .. } => self.cached(route, request, plan).await,
+        }
+    }
+
+    fn synthesised(route: &Route, request: &Request) -> Result<Response> {
+        let document = route.protocol.synthesise(request)?;
+        let mut headers = header_map(&document.headers);
+        headers.insert(header::CONTENT_LENGTH, length(document.body.len() as u64));
+        let body = if request.method == Method::Head {
+            Body::empty()
+        } else {
+            Body::full(document.body)
+        };
+        let mut response = Response::new(body);
+        *response.headers_mut() = headers;
+        Ok(with_outcome(response, "synthesised", None))
+    }
+
+    /// Forwards a request upstream and streams the answer back, storing nothing.
+    async fn pass_through(&self, route: &Route, request: &Request, plan: &Plan) -> Response {
+        let answer = self
+            .client
+            .first(route, &plan.upstreams, None, &request.body)
+            .await;
+        let answer = match answer {
+            Ok(answer) => answer,
+            Err(failure) => {
+                return with_outcome(
+                    plain(
+                        StatusCode::BAD_GATEWAY,
+                        &format!("bad gateway: {}", failure.message()),
+                    ),
+                    "pass",
+                    None,
+                );
+            }
+        };
+        let upstream = Some(answer.elapsed);
+        let status = answer.status;
+        let mut headers = header_map(&stored_headers(&answer.headers));
+        for name in [header::CONTENT_LENGTH, header::ETAG, header::LAST_MODIFIED] {
+            if let Some(value) = answer.headers.get(&name) {
+                headers.insert(name, value.clone());
+            }
+        }
+        let body = if request.method == Method::Head {
+            Body::empty()
+        } else {
+            Body::stream(ByteStream::new(
+                answer.into_stream(route.fetch.read_timeout.0, &self.metrics),
+            ))
+        };
+        let mut response = Response::new(body);
+        *response.status_mut() = status;
+        *response.headers_mut() = headers;
+        with_outcome(response, "pass", upstream)
+    }
+
+    /// The index's value for `key`, falling through to the metadata store.
+    async fn lookup(&self, key: &EntryKey) -> Result<Option<Cached>> {
+        if let Some(cached) = self.memory.get(key) {
+            return Ok(Some(cached));
+        }
+        let entry = self.metadata.get_entry(key.clone()).await?;
+        Ok(entry.map(|entry| {
+            let cached = Cached::Entry(entry);
+            self.memory.insert(key.clone(), cached.clone());
+            cached
+        }))
+    }
+
+    async fn cached(
+        self: Arc<Self>,
+        route: Arc<Route>,
+        request: Request,
+        plan: Plan,
+    ) -> Result<Response> {
+        // A rewritten document names the cache as the client reached it, so each base URL (each
+        // alias) has its own entry.
+        let key = EntryKey {
+            cache: route.name.clone(),
+            key: if plan.rewrite {
+                CacheKey::new(format!("{}#base={}", plan.key, request.base_url))
+            } else {
+                plan.key.clone()
+            },
+        };
+        let attributes = attributes(&route);
+        let now = SystemTime::now();
+        let mut stale = None;
+        match self.lookup(&key).await? {
+            Some(Cached::Negative { status, .. }) => {
+                self.metrics.negative_hits.add(1, &attributes);
+                let status = StatusCode::from_u16(status).unwrap_or(StatusCode::NOT_FOUND);
+                return Ok(with_outcome(
+                    plain(status, "not found upstream (remembered)"),
+                    "negative",
+                    None,
+                ));
+            }
+            Some(Cached::Entry(entry))
+                if plan
+                    .expected_digest
+                    .is_none_or(|digest| digest == entry.digest) =>
+            {
+                let fresh = match plan.class {
+                    Class::Mutable { ttl } => entry
+                        .fetched_at
+                        .checked_add(ttl)
+                        .is_some_and(|until| now < until),
+                    _ => true,
+                };
+                if fresh {
+                    if let Some(response) = self
+                        .serve_entry(&route, &request, &plan, &key, &entry, None)
+                        .await?
+                    {
+                        self.metrics.hits.add(1, &attributes);
+                        return Ok(with_outcome(response, "hit", None));
+                    }
+                    // Its blob is gone (evicted under it): fetch again.
+                    self.memory.remove(&key);
+                } else {
+                    stale = Some(entry);
+                }
+            }
+            Some(Cached::Entry(_)) | None => {}
+        }
+
+        let (flight, leader) = {
+            let mut flights = self.flights.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(flight) = flights.get(&key) {
+                (Arc::clone(flight), false)
+            } else {
+                let flight = Flight::new();
+                flights.insert(key.clone(), Arc::clone(&flight));
+                (flight, true)
+            }
+        };
+        if leader {
+            let job = Job {
+                route: Arc::clone(&route),
+                request: request.clone(),
+                plan: plan.clone(),
+                key: key.clone(),
+                stale,
+            };
+            tokio::spawn(Arc::clone(&self).run(Arc::clone(&flight), job));
+        } else {
+            self.metrics.coalesced.add(1, &attributes);
+        }
+        self.serve_flight(&route, &request, &plan, &key, &flight, leader)
+            .await
+    }
+
+    /// Serves a request from the fetch it started or joined.
+    async fn serve_flight(
+        &self,
+        route: &Route,
+        request: &Request,
+        plan: &Plan,
+        key: &EntryKey,
+        flight: &Arc<Flight>,
+        leader: bool,
+    ) -> Result<Response> {
+        let state = flight.started().await;
+        let upstream = flight.upstream.get().copied();
+        let result = |own: &'static str| if leader { own } else { "coalesced" };
+        let response = match state {
+            State::Pending => plain(StatusCode::BAD_GATEWAY, "bad gateway: the fetch stopped"),
+            State::Streaming(streaming) => {
+                return Ok(with_outcome(
+                    Self::spool_response(request, flight, streaming).await,
+                    result("miss"),
+                    upstream,
+                ));
+            }
+            State::Settled(Settled::Entry { entry, result: own }) => {
+                match self
+                    .serve_entry(route, request, plan, key, &entry, None)
+                    .await?
+                {
+                    Some(response) => return Ok(with_outcome(response, result(own), upstream)),
+                    None => plain(
+                        StatusCode::BAD_GATEWAY,
+                        "bad gateway: the fetched object is gone from storage",
+                    ),
+                }
+            }
+            State::Settled(Settled::Stale(entry)) => {
+                self.metrics.stale.add(1, &attributes(route));
+                match self
+                    .serve_entry(
+                        route,
+                        request,
+                        plan,
+                        key,
+                        &entry,
+                        Some("110 cachedaddy \"Response is Stale\", 111 cachedaddy \"Revalidation Failed\""),
+                    )
+                    .await?
+                {
+                    Some(response) => return Ok(with_outcome(response, "stale", upstream)),
+                    None => plain(
+                        StatusCode::BAD_GATEWAY,
+                        "bad gateway: upstream failed and the stale copy is gone from storage",
+                    ),
+                }
+            }
+            State::Settled(Settled::Status(status, message)) => plain(status, &message),
+        };
+        Ok(with_outcome(response, result("miss"), upstream))
+    }
+
+    /// A response streamed from a fetch's spool, for the whole body or one range of it.
+    async fn spool_response(
+        request: &Request,
+        flight: &Arc<Flight>,
+        streaming: Streaming,
+    ) -> Response {
+        let head = Arc::clone(&streaming.head);
+        let mut headers = head.headers.clone();
+        let if_range_holds = request.headers.get("if-range").is_none_or(|value| {
+            [header::ETAG, header::LAST_MODIFIED]
+                .iter()
+                .any(|name| headers.get(name).is_some_and(|v| v == value))
+        });
+        let range = (request.method == Method::Get && if_range_holds)
+            .then(|| request.headers.get("range").and_then(range::parse))
+            .flatten();
+        let Some(spec) = range else {
+            if let Some(len) = head.length {
+                headers.insert(header::CONTENT_LENGTH, length(len));
+            }
+            let body = if request.method == Method::Head {
+                Body::empty()
+            } else {
+                Body::stream(flight.reader(streaming.spool, 0, None))
+            };
+            let mut response = Response::new(body);
+            *response.headers_mut() = headers;
+            return response;
+        };
+        // A range needs the total: upstream's length, or the whole body once it has arrived.
+        let total = match head.length {
+            Some(len) => len,
+            None => match flight.finished().await {
+                Ok(len) => len,
+                Err(reason) => {
+                    return plain(StatusCode::BAD_GATEWAY, &format!("bad gateway: {reason}"));
+                }
+            },
+        };
+        match spec.resolve(total) {
+            Wanted::Unsatisfiable | Wanted::Full => {
+                let mut response =
+                    plain(StatusCode::RANGE_NOT_SATISFIABLE, "range not satisfiable");
+                if let Ok(value) = HeaderValue::from_str(&format!("bytes */{total}")) {
+                    response.headers_mut().insert(header::CONTENT_RANGE, value);
+                }
+                response
+            }
+            Wanted::Part { start, end } => {
+                headers.insert(header::CONTENT_LENGTH, length(end - start + 1));
+                if let Ok(value) = HeaderValue::from_str(&format!("bytes {start}-{end}/{total}")) {
+                    headers.insert(header::CONTENT_RANGE, value);
+                }
+                headers.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+                let mut response = Response::new(Body::stream(flight.reader(
+                    streaming.spool,
+                    start,
+                    Some(end + 1),
+                )));
+                *response.status_mut() = StatusCode::PARTIAL_CONTENT;
+                *response.headers_mut() = headers;
+                response
+            }
+        }
+    }
+
+    /// A response for a stored entry, from the blob store; `None` if its blob is gone.
+    async fn serve_entry(
+        &self,
+        route: &Route,
+        request: &Request,
+        plan: &Plan,
+        key: &EntryKey,
+        entry: &Entry,
+        warning: Option<&'static str>,
+    ) -> Result<Option<Response>> {
+        let etag = served_etag(entry, plan.rewrite);
+        let mut headers = header_map(&entry.headers);
+        if let Ok(value) = HeaderValue::from_str(&etag) {
+            headers.insert(header::ETAG, value);
+        }
+        if let Some(value) = entry
+            .validators
+            .last_modified
+            .as_deref()
+            .and_then(|v| HeaderValue::from_str(v).ok())
+        {
+            headers.insert(header::LAST_MODIFIED, value);
+        }
+        headers.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+        if let Some(warning) = warning {
+            headers.insert(header::WARNING, HeaderValue::from_static(warning));
+        }
+        self.memory.touch(key, SystemTime::now());
+
+        if request
+            .headers
+            .get("if-none-match")
+            .is_some_and(|value| none_match(value, &etag))
+        {
+            let mut response = Response::new(Body::empty());
+            *response.status_mut() = StatusCode::NOT_MODIFIED;
+            headers.remove(header::ACCEPT_RANGES);
+            *response.headers_mut() = headers;
+            return Ok(Some(response));
+        }
+
+        let size = entry.size;
+        let if_range_holds = request.headers.get("if-range").is_none_or(|value| {
+            value == etag || entry.validators.last_modified.as_deref() == Some(value)
+        });
+        let wanted = match request.headers.get("range").and_then(range::parse) {
+            Some(spec) if request.method == Method::Get && if_range_holds => spec.resolve(size),
+            _ => Wanted::Full,
+        };
+        let (status, byte_range) = match wanted {
+            Wanted::Full => {
+                headers.insert(header::CONTENT_LENGTH, length(size));
+                (StatusCode::OK, ByteRange::FULL)
+            }
+            Wanted::Part { start, end } => {
+                headers.insert(header::CONTENT_LENGTH, length(end - start + 1));
+                if let Ok(value) = HeaderValue::from_str(&format!("bytes {start}-{end}/{size}")) {
+                    headers.insert(header::CONTENT_RANGE, value);
+                }
+                (
+                    StatusCode::PARTIAL_CONTENT,
+                    ByteRange {
+                        start,
+                        end: Some(end + 1),
+                    },
+                )
+            }
+            Wanted::Unsatisfiable => {
+                let mut response =
+                    plain(StatusCode::RANGE_NOT_SATISFIABLE, "range not satisfiable");
+                if let Ok(value) = HeaderValue::from_str(&format!("bytes */{size}")) {
+                    response.headers_mut().insert(header::CONTENT_RANGE, value);
+                }
+                return Ok(Some(response));
+            }
+        };
+        let body = if request.method == Method::Head {
+            match self.blob.head(entry.digest).await? {
+                Some(_) => Body::empty(),
+                None => return Ok(None),
+            }
+        } else {
+            match self.blob.get(entry.digest, byte_range).await {
+                Ok(stream) => Body::stream(stream),
+                Err(Error::NotFound) => return Ok(None),
+                Err(error) => return Err(error),
+            }
+        };
+        let _ = route;
+        let mut response = Response::new(body);
+        *response.status_mut() = status;
+        *response.headers_mut() = headers;
+        Ok(Some(response))
+    }
+
+    /// The fetch task: lease, fetch, settle, release, and leave the in-flight map.
+    async fn run(self: Arc<Self>, flight: Arc<Flight>, job: Job) {
+        let guard = Guard(Arc::clone(&flight));
+        let lease_key = LeaseKey {
+            entry: job.key.clone(),
+            part: None,
+        };
+        match self.coordinator.acquire(lease_key).await {
+            Ok(Acquired::Granted(lease)) => {
+                let renewing = tokio::spawn({
+                    let inner = Arc::clone(&self);
+                    let lease = lease.clone();
+                    async move { inner.renew(lease).await }
+                });
+                self.fetch(&flight, &job).await;
+                renewing.abort();
+                let current = renewing.await.ok().flatten().unwrap_or(lease);
+                if let Err(error) = self.coordinator.release(current).await {
+                    warn!(cache = %job.route.name, %error, "cannot release the fetch's lease");
+                }
+            }
+            Ok(Acquired::Held { owner }) => flight.settle(Settled::Status(
+                StatusCode::SERVICE_UNAVAILABLE,
+                format!("service unavailable: {owner} is fetching this already; try again").into(),
+            )),
+            Err(error) => flight.settle(Settled::Status(
+                StatusCode::SERVICE_UNAVAILABLE,
+                format!("service unavailable: no lease: {error}").into(),
+            )),
+        }
+        drop(guard);
+        let mut flights = self.flights.lock().unwrap_or_else(PoisonError::into_inner);
+        if flights
+            .get(&job.key)
+            .is_some_and(|f| Arc::ptr_eq(f, &flight))
+        {
+            flights.remove(&job.key);
+        }
+    }
+
+    /// Renews a lease well before it lapses, until aborted; returns the latest lease.
+    async fn renew(&self, mut lease: cachedaddy_api::Lease) -> Option<cachedaddy_api::Lease> {
+        loop {
+            let left = lease
+                .expires_at
+                .duration_since(SystemTime::now())
+                .unwrap_or_default();
+            tokio::time::sleep(left / 3).await;
+            match self.coordinator.renew(lease.clone()).await {
+                Ok(Some(renewed)) => lease = renewed,
+                Ok(None) => return None,
+                Err(error) => warn!(%error, "cannot renew a fetch's lease"),
+            }
+        }
+    }
+
+    /// Fetches and settles.
+    async fn fetch(&self, flight: &Arc<Flight>, job: &Job) {
+        let route = &job.route;
+        let attributes = attributes(route);
+        let Some(_buffers) = self.memory.reserve(FETCH_BUFFER).await else {
+            flight.settle(Settled::Status(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "service unavailable: the memory cap leaves no room for a fetch".into(),
+            ));
+            return;
+        };
+        let stale = job.stale.as_ref();
+        if stale.is_some() {
+            self.metrics.revalidations.add(1, &attributes);
+        }
+        let answer = self
+            .client
+            .first(
+                route,
+                &job.plan.upstreams,
+                stale.map(|entry| &entry.validators),
+                &Bytes::new(),
+            )
+            .await;
+        if let Ok(answer) = &answer {
+            let _ = flight.upstream.set(answer.elapsed);
+        }
+        match answer {
+            Ok(answer) if answer.status == StatusCode::OK => {
+                self.metrics.misses.add(1, &attributes);
+                if job.plan.rewrite {
+                    self.rewrite(flight, job, answer).await;
+                } else {
+                    self.stream(flight, job, answer).await;
+                }
+            }
+            Ok(answer) if answer.status == StatusCode::NOT_MODIFIED && stale.is_some() => {
+                self.metrics.not_modified.add(1, &attributes);
+                if let Some(old) = stale {
+                    self.renew_entry(flight, job, old, &answer.headers).await;
+                }
+            }
+            Ok(answer) if matches!(answer.status, StatusCode::NOT_FOUND | StatusCode::GONE) => {
+                self.remember_missing(flight, job, answer.status);
+            }
+            Ok(answer) if answer.status.is_server_error() => {
+                let failure = format!("upstream answered {}", answer.status);
+                Self::failed(flight, job, &failure, StatusCode::BAD_GATEWAY);
+            }
+            Ok(answer) => {
+                let failure = format!("upstream answered {}", answer.status);
+                flight.settle(Settled::Status(
+                    StatusCode::BAD_GATEWAY,
+                    format!("bad gateway: {failure}").into(),
+                ));
+            }
+            Err(Failure::Unreachable(message)) => {
+                let status = if message.contains("no response within") {
+                    StatusCode::GATEWAY_TIMEOUT
+                } else {
+                    StatusCode::BAD_GATEWAY
+                };
+                Self::failed(flight, job, &message, status);
+            }
+            Err(Failure::Refused(message)) => {
+                flight.settle(Settled::Status(
+                    StatusCode::BAD_GATEWAY,
+                    format!("bad gateway: {message}").into(),
+                ));
+            }
+        }
+    }
+
+    /// A 304: the stale entry is fresh again, with any validators the answer brought.
+    async fn renew_entry(&self, flight: &Flight, job: &Job, old: &Entry, headers: &HeaderMap) {
+        let fresh = validators(headers);
+        let now = SystemTime::now();
+        let entry = Entry {
+            validators: Validators {
+                etag: fresh.etag.or_else(|| old.validators.etag.clone()),
+                last_modified: fresh
+                    .last_modified
+                    .or_else(|| old.validators.last_modified.clone()),
+            },
+            fetched_at: now,
+            last_used: now,
+            ..old.clone()
+        };
+        if let Err(error) = self
+            .metadata
+            .put_entry(job.key.clone(), entry.clone())
+            .await
+        {
+            error!(cache = %job.route.name, key = %job.key.key, %error, "cannot renew an entry");
+        }
+        self.memory
+            .insert(job.key.clone(), Cached::Entry(entry.clone()));
+        flight.settle(Settled::Entry {
+            entry,
+            result: "revalidated",
+        });
+    }
+
+    /// A 404 or 410: remembered for the negative TTL (R5), and answered.
+    fn remember_missing(&self, flight: &Flight, job: &Job, status: StatusCode) {
+        let route = &job.route;
+        let ttl = route
+            .fetch
+            .negative_ttl
+            .map_or_else(|| route.protocol.negative_ttl(), |ttl| ttl.0);
+        if !ttl.is_zero()
+            && let Some(until) = Instant::now().checked_add(ttl)
+        {
+            self.memory.insert(
+                job.key.clone(),
+                Cached::Negative {
+                    status: status.as_u16(),
+                    until,
+                },
+            );
+        }
+        let message = format!(
+            "{}: upstream has no such object",
+            status.canonical_reason().unwrap_or("not found")
+        )
+        .to_lowercase();
+        flight.settle(Settled::Status(status, message.into()));
+    }
+
+    /// Every upstream failed: serve the stale copy if there is one still allowed (R19), else
+    /// `status`.
+    fn failed(flight: &Flight, job: &Job, failure: &str, status: StatusCode) {
+        let allowed = match (&job.stale, job.plan.class) {
+            (Some(entry), Class::Mutable { ttl }) => {
+                let limit = job.route.fetch.stale_if_error.0;
+                !limit.is_zero()
+                    && entry
+                        .fetched_at
+                        .checked_add(ttl + limit)
+                        .is_some_and(|until| SystemTime::now() <= until)
+            }
+            _ => false,
+        };
+        if allowed && let Some(entry) = &job.stale {
+            warn!(cache = %job.route.name, key = %job.key.key, error = failure, "upstream failed; serving the stale copy");
+            flight.settle(Settled::Stale(entry.clone()));
+        } else {
+            flight.settle(Settled::Status(
+                status,
+                format!(
+                    "{}: {failure}",
+                    status.canonical_reason().unwrap_or("error")
+                )
+                .to_lowercase()
+                .into(),
+            ));
+        }
+    }
+
+    /// Downloads a body into a new spool, hashing it; publishes it to waiters when `publish`.
+    /// The digest and size once complete and checked, or `None` after the flight was settled or
+    /// failed.
+    async fn download(
+        &self,
+        flight: &Arc<Flight>,
+        job: &Job,
+        answer: Answer,
+        publish: bool,
+    ) -> Option<(Spool, Digest, u64, HeaderMap)> {
+        let route = &job.route;
+        let spool = match Spool::create(&self.spool) {
+            Ok(spool) => spool,
+            Err(error) => {
+                error!(cache = %route.name, %error, "cannot create a spool file");
+                flight.settle(Settled::Status(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "internal server error: no spool".into(),
+                ));
+                return None;
+            }
+        };
+        let declared = answer
+            .headers
+            .get(header::CONTENT_LENGTH)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.parse::<u64>().ok());
+        let upstream_headers = answer.headers.clone();
+        if publish {
+            let mut headers = header_map(&stored_headers(&upstream_headers));
+            for name in [header::ETAG, header::LAST_MODIFIED] {
+                if let Some(value) = upstream_headers.get(&name) {
+                    headers.insert(name, value.clone());
+                }
+            }
+            if declared.is_some() {
+                headers.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+            }
+            flight.state.send_replace(State::Streaming(Streaming {
+                head: Arc::new(Head {
+                    headers,
+                    length: declared,
+                }),
+                spool: spool.clone(),
+                written: 0,
+                end: End::Open,
+            }));
+        }
+        let fail = |reason: String| {
+            if publish {
+                flight.end(End::Failed(reason.into()));
+            } else {
+                flight.settle(Settled::Status(
+                    StatusCode::BAD_GATEWAY,
+                    format!("bad gateway: {reason}").into(),
+                ));
+            }
+        };
+        let mut body = answer.into_stream(route.fetch.read_timeout.0, &self.metrics);
+        let mut hasher = Sha256::new();
+        let mut written = 0u64;
+        while let Some(chunk) = next(&mut body).await {
+            let chunk = match chunk {
+                Ok(chunk) => chunk,
+                Err(error) => {
+                    warn!(cache = %route.name, key = %job.key.key, %error, "upstream body failed");
+                    fail(error.to_string());
+                    return None;
+                }
+            };
+            hasher.update(&chunk);
+            let len = chunk.len() as u64;
+            if let Err(error) = spool.write_at(written, chunk).await {
+                error!(cache = %route.name, %error, "cannot write the spool");
+                fail(format!("cannot spool: {error}"));
+                return None;
+            }
+            written += len;
+            if publish {
+                flight.wrote(len);
+            }
+        }
+        let digest = Digest::from_bytes(hasher.finalize().into());
+        let mismatch = if declared.is_some_and(|declared| declared != written) {
+            Some(format!(
+                "{written} bytes arrived, not the {} upstream declared",
+                declared.unwrap_or_default()
+            ))
+        } else {
+            job.plan
+                .expected_digest
+                .filter(|expected| *expected != digest)
+                .map(|expected| format!("the body hashes to {digest:?}, not {expected:?}"))
+        };
+        if let Some(reason) = mismatch {
+            self.metrics
+                .verification_failures
+                .add(1, &attributes(route));
+            error!(cache = %route.name, key = %job.key.key, reason, "verification failed; nothing stored");
+            fail(format!("verification failed: {reason}"));
+            return None;
+        }
+        if publish {
+            flight.end(End::Verified);
+        }
+        Some((spool, digest, written, upstream_headers))
+    }
+
+    /// Streams a body to every waiter through the spool, then commits it.
+    async fn stream(&self, flight: &Arc<Flight>, job: &Job, answer: Answer) {
+        let Some((spool, digest, size, headers)) = self.download(flight, job, answer, true).await
+        else {
+            return;
+        };
+        let now = SystemTime::now();
+        let entry = Entry {
+            digest,
+            size,
+            headers: stored_headers(&headers),
+            validators: validators(&headers),
+            fetched_at: now,
+            last_used: now,
+        };
+        self.commit(job, entry, spool_body(spool, size)).await;
+    }
+
+    /// Stores the blob, then the entry; the index learns it. A failure is logged: the clients
+    /// already have verified bytes, and the next request fetches again.
+    async fn commit(&self, job: &Job, entry: Entry, body: ByteStream) -> bool {
+        let route = &job.route;
+        if let Err(error) = self.blob.put(entry.digest, entry.size, body).await {
+            error!(cache = %route.name, key = %job.key.key, %error, "cannot store the blob");
+            return false;
+        }
+        if let Err(error) = self
+            .metadata
+            .put_entry(job.key.clone(), entry.clone())
+            .await
+        {
+            error!(cache = %route.name, key = %job.key.key, %error, "cannot record the entry");
+            return false;
+        }
+        self.memory.insert(job.key.clone(), Cached::Entry(entry));
+        true
+    }
+
+    /// Downloads a document, rewrites it on the blocking pool within the memory cap, commits the
+    /// result and settles the waiters on it.
+    async fn rewrite(&self, flight: &Arc<Flight>, job: &Job, answer: Answer) {
+        let Some((spool, _, size, upstream_headers)) =
+            self.download(flight, job, answer, false).await
+        else {
+            return;
+        };
+        let Some(_held) = self.memory.try_reserve(size.saturating_mul(REWRITE_FACTOR)) else {
+            flight.settle(Settled::Status(
+                StatusCode::SERVICE_UNAVAILABLE,
+                format!("service unavailable: a {size}-byte document is too large to rewrite within the memory cap").into(),
+            ));
+            return;
+        };
+        let mut whole = BytesMut::with_capacity(usize::try_from(size).unwrap_or(0));
+        let mut body = spool_body(spool, size);
+        while let Some(chunk) = next(&mut body).await {
+            match chunk {
+                Ok(chunk) => whole.extend_from_slice(&chunk),
+                Err(error) => {
+                    flight.settle(Settled::Status(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        format!("internal server error: reading the spool: {error}").into(),
+                    ));
+                    return;
+                }
+            }
+        }
+        let document = Document {
+            headers: stored_headers(&upstream_headers),
+            body: whole.freeze(),
+        };
+        let protocol = Arc::clone(&job.route.protocol);
+        let request = job.request.clone();
+        let rewritten =
+            tokio::task::spawn_blocking(move || protocol.rewrite(&request, document)).await;
+        let document = match rewritten {
+            Ok(Ok(document)) => document,
+            Ok(Err(error)) => {
+                flight.settle(Settled::Status(
+                    StatusCode::BAD_GATEWAY,
+                    format!("bad gateway: the upstream document cannot be rewritten: {error}")
+                        .into(),
+                ));
+                return;
+            }
+            Err(error) => {
+                flight.settle(Settled::Status(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("internal server error: the rewrite failed: {error}").into(),
+                ));
+                return;
+            }
+        };
+        let now = SystemTime::now();
+        let entry = Entry {
+            digest: Digest::from_bytes(Sha256::digest(&document.body).into()),
+            size: document.body.len() as u64,
+            headers: document.headers,
+            validators: validators(&upstream_headers),
+            fetched_at: now,
+            last_used: now,
+        };
+        if self.commit(job, entry.clone(), once(document.body)).await {
+            flight.settle(Settled::Entry {
+                entry,
+                result: "miss",
+            });
+        } else {
+            flight.settle(Settled::Status(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "service unavailable: the rewritten document could not be stored".into(),
+            ));
+        }
+    }
+
+    /// Writes pending touches to the metadata store.
+    async fn flush(&self) -> Result<usize> {
+        let touches = self.memory.take_touches();
+        let count = touches.len();
+        if count > 0 {
+            self.metadata.touch(touches).await?;
+        }
+        Ok(count)
+    }
+
+    /// Flushes touches every `interval`, or sooner when they pass their share of the memory cap,
+    /// until stopped.
+    async fn flush_every(self: Arc<Self>, interval: Duration) {
+        loop {
+            tokio::select! {
+                () = tokio::time::sleep(interval) => {}
+                () = self.memory.flush_soon.notified() => {}
+                () = self.stop.notified() => return,
+            }
+            if let Err(error) = self.flush().await {
+                warn!(%error, "touches could not be written");
+            }
+        }
+    }
+}

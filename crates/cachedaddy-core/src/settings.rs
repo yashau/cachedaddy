@@ -1,11 +1,12 @@
-//! The configuration the core reads for listeners and the admin listener. The binary's
-//! configuration embeds these tables as they are.
+//! The configuration the core reads: listeners, the admin listener, the spool, touches and each
+//! cache's `fetch` table. The binary's configuration embeds these tables as they are.
 
+use std::collections::BTreeMap;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::time::Duration;
 
-use cachedaddy_api::{ByteSize, HumanDuration};
+use cachedaddy_api::{ByteSize, HumanDuration, Secret};
 use serde::{Deserialize, Serialize};
 
 use crate::net::AddrPrefix;
@@ -128,5 +129,166 @@ impl Default for Shutdown {
         Self {
             grace: HumanDuration(Duration::from_secs(30)),
         }
+    }
+}
+
+/// `[spool]`: where fetched bodies land while they arrive, before they are verified and
+/// committed. Each spool file is unlinked as soon as it is created, so a crash leaves nothing
+/// behind and no sweep is needed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Spool {
+    /// A directory on local disk (never a RAM-backed one); created if absent.
+    pub path: PathBuf,
+}
+
+impl Default for Spool {
+    fn default() -> Self {
+        Self {
+            path: PathBuf::from("/var/lib/cachedaddy/spool"),
+        }
+    }
+}
+
+/// `[touches]`: how last-used times reach the metadata store (R33).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Touches {
+    /// How often the touches collected in memory are written, in one batch; they are also
+    /// written at shutdown. A crash loses at most this much, which only makes eviction a little
+    /// early.
+    pub interval: HumanDuration,
+}
+
+impl Default for Touches {
+    fn default() -> Self {
+        Self {
+            interval: HumanDuration(Duration::from_secs(60)),
+        }
+    }
+}
+
+/// A cache's `fetch` table: how it talks to its upstreams (R13, R19, R22).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Fetch {
+    /// How long a TCP connection (and TLS handshake) to an upstream may take.
+    pub connect_timeout: HumanDuration,
+    /// How long an upstream may take to send its response head once asked.
+    pub response_timeout: HumanDuration,
+    /// How long an upstream body may go without a byte before the fetch fails.
+    pub read_timeout: HumanDuration,
+    /// Redirects followed per request at most; one more is an error.
+    pub max_redirects: u32,
+    /// Hosts a redirect may lead to besides the upstream's own: exact names, or `*.example.com`
+    /// for any name below `example.com`. A redirect anywhere else, or from HTTPS to HTTP, fails
+    /// the fetch.
+    pub redirect_hosts: Vec<String>,
+    /// How long an upstream 404 or 410 is remembered; `0ms` turns it off. Absent: the protocol's
+    /// default.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub negative_ttl: Option<HumanDuration>,
+    /// How long past its freshness a mutable entry may still be served, marked stale, while
+    /// every upstream fails (R19); `0ms` never serves a stale copy.
+    pub stale_if_error: HumanDuration,
+    /// Header fields sent to the upstream's own origin with every request, such as
+    /// `authorization`: the cache's upstream credentials. Never sent to a redirect's other
+    /// origin, never logged, printed redacted.
+    pub headers: BTreeMap<String, Secret>,
+}
+
+impl Default for Fetch {
+    fn default() -> Self {
+        Self {
+            connect_timeout: HumanDuration(Duration::from_secs(10)),
+            response_timeout: HumanDuration(Duration::from_secs(30)),
+            read_timeout: HumanDuration(Duration::from_secs(60)),
+            max_redirects: 5,
+            redirect_hosts: Vec::new(),
+            negative_ttl: None,
+            stale_if_error: HumanDuration(Duration::from_hours(24)),
+            headers: BTreeMap::new(),
+        }
+    }
+}
+
+/// The most redirects a cache may be configured to follow.
+pub const MAX_REDIRECTS: u32 = 20;
+
+impl Fetch {
+    /// What is wrong with these settings, as (key within the table, message) pairs.
+    #[must_use]
+    pub fn problems(&self) -> Vec<(String, String)> {
+        let mut problems = Vec::new();
+        for (key, value) in [
+            ("connect_timeout", self.connect_timeout),
+            ("response_timeout", self.response_timeout),
+            ("read_timeout", self.read_timeout),
+        ] {
+            if value.0.is_zero() {
+                problems.push((key.to_owned(), "must be longer than 0ms".to_owned()));
+            }
+        }
+        if self.max_redirects > MAX_REDIRECTS {
+            problems.push((
+                "max_redirects".to_owned(),
+                format!("must be at most {MAX_REDIRECTS}"),
+            ));
+        }
+        for (i, pattern) in self.redirect_hosts.iter().enumerate() {
+            let name = pattern.strip_prefix("*.").unwrap_or(pattern);
+            let valid = !name.is_empty()
+                && name.split('.').all(|label| {
+                    !label.is_empty()
+                        && label
+                            .bytes()
+                            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+                });
+            if !valid {
+                problems.push((
+                    format!("redirect_hosts[{i}]"),
+                    format!(
+                        "{pattern:?} is not a lowercase host name, or `*.` and one (`*.example.com`)"
+                    ),
+                ));
+            }
+        }
+        for name in self.headers.keys() {
+            if http::HeaderName::from_bytes(name.as_bytes()).is_err()
+                || name.bytes().any(|b| b.is_ascii_uppercase())
+            {
+                problems.push((
+                    format!("headers.{name}"),
+                    "not a lowercase header name".to_owned(),
+                ));
+            } else if crate::fetch::hygiene::never_sent(name) {
+                problems.push((
+                    format!("headers.{name}"),
+                    "the core sets or strips this field itself".to_owned(),
+                ));
+            }
+        }
+        for (name, value) in &self.headers {
+            if http::HeaderValue::from_str(value.expose()).is_err() {
+                problems.push((
+                    format!("headers.{name}"),
+                    "not a valid header value".to_owned(),
+                ));
+            }
+        }
+        problems
+    }
+
+    /// Whether a redirect may lead to `host` (lowercase, no port): one of `redirect_hosts`.
+    #[must_use]
+    pub fn redirect_allowed(&self, host: &str) -> bool {
+        self.redirect_hosts.iter().any(|pattern| {
+            pattern
+                .strip_prefix("*.")
+                .map_or(pattern == host, |suffix| {
+                    host.strip_suffix(suffix)
+                        .is_some_and(|label| label.ends_with('.') && label.len() > 1)
+                })
+        })
     }
 }

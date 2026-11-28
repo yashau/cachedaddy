@@ -1,0 +1,383 @@
+//! The memory cap (R28) and what lives under it: the hot index, remembered upstream 404s and
+//! 410s, pending touches, and reservations for buffers (spools, rewrites).
+//!
+//! One budget, `[limits] memory`. A fixed part is set aside when the fetcher starts: the metadata
+//! store's own cache and the connection buffers every listener may hold at its connection cap.
+//! Buffers reserve what they hold while they hold it. The hot index gets the rest: whenever a
+//! reservation or an insert would pass the cap, the least recently used index entries go first.
+//! A buffer that still does not fit is refused, never allocated, so the cap is never passed.
+
+use std::collections::{BTreeMap, HashMap};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::SystemTime;
+
+use cachedaddy_api::{Entry, EntryKey, Touch};
+use tokio::sync::Notify;
+use tokio::time::Instant;
+
+/// Bookkeeping per index entry and per pending touch, besides its key and fields: the maps'
+/// own slots and the ordering index.
+const ENTRY_OVERHEAD: u64 = 192;
+const TOUCH_OVERHEAD: u64 = 96;
+
+/// What the hot index holds for a key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Cached {
+    /// A stored entry, as the metadata store has it.
+    Entry(Entry),
+    /// Upstream answered this status (404 or 410); remembered until `until`.
+    Negative {
+        /// The status.
+        status: u16,
+        /// When it is forgotten.
+        until: Instant,
+    },
+}
+
+struct Slot {
+    cached: Cached,
+    tick: u64,
+    bytes: u64,
+}
+
+#[derive(Default)]
+struct Inner {
+    reserved: u64,
+    index: HashMap<EntryKey, Slot>,
+    order: BTreeMap<u64, EntryKey>,
+    tick: u64,
+    index_bytes: u64,
+    touches: HashMap<EntryKey, SystemTime>,
+    touch_bytes: u64,
+    evicted: u64,
+}
+
+/// The budget and the hot index.
+#[derive(Debug)]
+pub(crate) struct Memory {
+    limit: u64,
+    fixed: u64,
+    inner: Mutex<Inner>,
+    /// Woken when a reservation is released.
+    released: Notify,
+    /// Woken when pending touches pass their share and should be flushed early.
+    pub(crate) flush_soon: Notify,
+}
+
+impl std::fmt::Debug for Inner {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Inner")
+            .field("reserved", &self.reserved)
+            .field("index", &self.index.len())
+            .field("index_bytes", &self.index_bytes)
+            .field("touches", &self.touches.len())
+            .finish_non_exhaustive()
+    }
+}
+
+/// Memory held for a buffer, given back when dropped.
+#[derive(Debug)]
+pub(crate) struct Reservation {
+    memory: Arc<Memory>,
+    bytes: u64,
+}
+
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        self.memory.lock().reserved -= self.bytes;
+        self.memory.released.notify_waiters();
+    }
+}
+
+fn entry_bytes(key: &EntryKey, cached: &Cached) -> u64 {
+    let fields = match cached {
+        Cached::Entry(entry) => {
+            entry
+                .headers
+                .iter()
+                .map(|(name, value)| name.len() + value.len() + 16)
+                .sum::<usize>()
+                + entry.validators.etag.as_ref().map_or(0, String::len)
+                + entry
+                    .validators
+                    .last_modified
+                    .as_ref()
+                    .map_or(0, String::len)
+        }
+        Cached::Negative { .. } => 0,
+    };
+    ENTRY_OVERHEAD + (key.cache.as_str().len() + key.key.as_str().len() + fields) as u64
+}
+
+impl Memory {
+    /// A budget of `limit` bytes, `fixed` of them set aside.
+    ///
+    /// # Errors
+    ///
+    /// If `fixed` is not below `limit`: nothing would be left for the index and buffers.
+    pub(crate) fn new(limit: u64, fixed: u64) -> Result<Arc<Self>, String> {
+        if fixed >= limit {
+            return Err(format!(
+                "the memory cap of {limit} bytes is not above the {fixed} bytes set aside for the metadata store's cache and the listeners' connection buffers"
+            ));
+        }
+        Ok(Arc::new(Self {
+            limit,
+            fixed,
+            inner: Mutex::new(Inner::default()),
+            released: Notify::new(),
+            flush_soon: Notify::new(),
+        }))
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Inner> {
+        self.inner.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// What is left for the index once fixed, reserved and touch bytes are counted.
+    fn room(&self, inner: &Inner) -> u64 {
+        self.limit
+            .saturating_sub(self.fixed + inner.reserved + inner.touch_bytes)
+    }
+
+    /// Evicts least recently used index entries until it holds at most `room` bytes.
+    fn shrink(inner: &mut Inner, room: u64) {
+        while inner.index_bytes > room {
+            let Some((_, key)) = inner.order.pop_first() else {
+                break;
+            };
+            if let Some(slot) = inner.index.remove(&key) {
+                inner.index_bytes -= slot.bytes;
+                inner.evicted += 1;
+            }
+        }
+    }
+
+    /// The index's value for `key`, now the most recently used. A remembered status past its
+    /// time is forgotten.
+    pub(crate) fn get(&self, key: &EntryKey) -> Option<Cached> {
+        let mut inner = self.lock();
+        let inner = &mut *inner;
+        let slot = inner.index.get_mut(key)?;
+        if let Cached::Negative { until, .. } = slot.cached
+            && until <= Instant::now()
+        {
+            let slot = inner.index.remove(key)?;
+            inner.order.remove(&slot.tick);
+            inner.index_bytes -= slot.bytes;
+            return None;
+        }
+        inner.tick += 1;
+        inner.order.remove(&slot.tick);
+        slot.tick = inner.tick;
+        inner.order.insert(slot.tick, key.clone());
+        Some(slot.cached.clone())
+    }
+
+    /// Puts `cached` in the index under `key`, evicting the least recently used entries to make
+    /// room. One that cannot fit even alone is not kept.
+    pub(crate) fn insert(&self, key: EntryKey, cached: Cached) {
+        let bytes = entry_bytes(&key, &cached);
+        let mut inner = self.lock();
+        let inner = &mut *inner;
+        if let Some(old) = inner.index.remove(&key) {
+            inner.order.remove(&old.tick);
+            inner.index_bytes -= old.bytes;
+        }
+        let room = self.room(inner);
+        if bytes > room {
+            return;
+        }
+        Self::shrink(inner, room - bytes);
+        inner.tick += 1;
+        inner.order.insert(inner.tick, key.clone());
+        inner.index_bytes += bytes;
+        inner.index.insert(
+            key,
+            Slot {
+                cached,
+                tick: inner.tick,
+                bytes,
+            },
+        );
+    }
+
+    /// Drops `key` from the index.
+    pub(crate) fn remove(&self, key: &EntryKey) {
+        let mut inner = self.lock();
+        if let Some(slot) = inner.index.remove(key) {
+            inner.order.remove(&slot.tick);
+            inner.index_bytes -= slot.bytes;
+        }
+    }
+
+    /// Reserves `bytes` for a buffer, evicting index entries to make room; `None` if they do
+    /// not fit even with the index empty.
+    pub(crate) fn try_reserve(self: &Arc<Self>, bytes: u64) -> Option<Reservation> {
+        let mut inner = self.lock();
+        if self.fixed + inner.reserved + inner.touch_bytes + bytes > self.limit {
+            return None;
+        }
+        inner.reserved += bytes;
+        let room = self.room(&inner);
+        Self::shrink(&mut inner, room);
+        Some(Reservation {
+            memory: Arc::clone(self),
+            bytes,
+        })
+    }
+
+    /// Reserves `bytes`, waiting for other reservations to be released while they do not fit.
+    /// `None` if `bytes` cannot fit at all.
+    pub(crate) async fn reserve(self: &Arc<Self>, bytes: u64) -> Option<Reservation> {
+        if self.fixed + bytes > self.limit {
+            return None;
+        }
+        loop {
+            let released = self.released.notified();
+            if let Some(reservation) = self.try_reserve(bytes) {
+                return Some(reservation);
+            }
+            released.await;
+        }
+    }
+
+    /// Records that `key` was used at `at`, for the next flush.
+    pub(crate) fn touch(&self, key: &EntryKey, at: SystemTime) {
+        let mut inner = self.lock();
+        let inner = &mut *inner;
+        if let Some(last) = inner.touches.get_mut(key) {
+            *last = (*last).max(at);
+            return;
+        }
+        let bytes = TOUCH_OVERHEAD + (key.cache.as_str().len() + key.key.as_str().len()) as u64;
+        inner.touches.insert(key.clone(), at);
+        inner.touch_bytes += bytes;
+        let room = self.room(inner);
+        Self::shrink(inner, room);
+        // Touches past an eighth of the budget are flushed early, so they never crowd out the
+        // index for long.
+        if inner.touch_bytes > (self.limit - self.fixed) / 8 {
+            self.flush_soon.notify_one();
+        }
+    }
+
+    /// Every pending touch, taken.
+    pub(crate) fn take_touches(&self) -> Vec<Touch> {
+        let mut inner = self.lock();
+        inner.touch_bytes = 0;
+        std::mem::take(&mut inner.touches)
+            .into_iter()
+            .map(|(key, at)| Touch { key, at })
+            .collect()
+    }
+
+    /// The index's size: entries, bytes, and entries evicted so far.
+    #[cfg(test)]
+    pub(crate) fn index_stats(&self) -> (usize, u64, u64) {
+        let inner = self.lock();
+        (inner.index.len(), inner.index_bytes, inner.evicted)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, SystemTime};
+
+    use cachedaddy_api::{CacheKey, CacheName, Digest, Entry, EntryKey, Headers, Validators};
+    use tokio::time::Instant;
+
+    use super::{Cached, ENTRY_OVERHEAD, Memory};
+
+    fn key(n: usize) -> EntryKey {
+        EntryKey {
+            cache: CacheName::new("c").unwrap(),
+            key: CacheKey::new(format!("{n:07}")),
+        }
+    }
+
+    fn entry() -> Cached {
+        Cached::Entry(Entry {
+            digest: Digest::from_bytes([0; 32]),
+            size: 1,
+            headers: Headers::new(),
+            validators: Validators::default(),
+            fetched_at: SystemTime::UNIX_EPOCH,
+            last_used: SystemTime::UNIX_EPOCH,
+        })
+    }
+
+    /// Bytes one test entry takes.
+    const ONE: u64 = ENTRY_OVERHEAD + 8;
+
+    #[test]
+    fn the_index_evicts_least_recently_used_first() {
+        let memory = Memory::new(1000 + 3 * ONE, 1000).unwrap();
+        for n in 0..3 {
+            memory.insert(key(n), entry());
+        }
+        assert!(memory.get(&key(0)).is_some());
+        memory.insert(key(3), entry());
+        assert!(
+            memory.get(&key(1)).is_none(),
+            "the least recently used goes"
+        );
+        for n in [0, 2, 3] {
+            assert!(memory.get(&key(n)).is_some(), "{n} stays");
+        }
+        assert_eq!(memory.index_stats(), (3, 3 * ONE, 1));
+    }
+
+    #[test]
+    fn reservations_evict_the_index_and_never_pass_the_cap() {
+        let memory = Memory::new(1000 + 4 * ONE, 1000).unwrap();
+        for n in 0..4 {
+            memory.insert(key(n), entry());
+        }
+        let held = memory.try_reserve(2 * ONE).unwrap();
+        assert_eq!(memory.index_stats().0, 2);
+        assert!(memory.try_reserve(3 * ONE).is_none(), "past the cap");
+        drop(held);
+        assert!(memory.try_reserve(4 * ONE).is_some());
+        assert_eq!(memory.index_stats().0, 0);
+    }
+
+    #[tokio::test]
+    async fn a_waiting_reservation_gets_released_memory() {
+        let memory = Memory::new(2000, 1000).unwrap();
+        let held = memory.try_reserve(800).unwrap();
+        let waiting = {
+            let memory = std::sync::Arc::clone(&memory);
+            tokio::spawn(async move { memory.reserve(500).await.is_some() })
+        };
+        tokio::task::yield_now().await;
+        assert!(!waiting.is_finished());
+        drop(held);
+        assert!(waiting.await.unwrap());
+        assert!(memory.reserve(1001).await.is_none(), "never fits");
+    }
+
+    #[test]
+    fn remembered_statuses_expire() {
+        let memory = Memory::new(1 << 20, 0).unwrap();
+        let until = Instant::now()
+            .checked_sub(Duration::from_millis(1))
+            .unwrap();
+        memory.insert(key(0), Cached::Negative { status: 404, until });
+        assert!(memory.get(&key(0)).is_none());
+        assert_eq!(memory.index_stats().0, 0);
+    }
+
+    #[test]
+    fn touches_keep_the_latest_and_are_taken_once() {
+        let memory = Memory::new(1 << 20, 0).unwrap();
+        let early = SystemTime::UNIX_EPOCH + Duration::from_secs(1);
+        let late = SystemTime::UNIX_EPOCH + Duration::from_secs(2);
+        memory.touch(&key(0), late);
+        memory.touch(&key(0), early);
+        let touches = memory.take_touches();
+        assert_eq!(touches.len(), 1);
+        assert_eq!(touches[0].at, late);
+        assert_eq!(memory.take_touches(), Vec::new());
+    }
+}

@@ -7,6 +7,7 @@ use std::sync::Arc;
 use cachedaddy_api::{AuthScheme, CacheName, Protocol};
 
 use crate::net::{AddrPrefix, Host, PathPrefix};
+use crate::settings::Fetch;
 
 /// One cache as the router sees it: where it answers, who may use it, and its protocol.
 pub struct Route {
@@ -26,6 +27,8 @@ pub struct Route {
     pub protocol: Arc<dyn Protocol>,
     /// Its auth schemes; empty for anonymous access. A request passes when any allows it.
     pub auth: Vec<Arc<dyn AuthScheme>>,
+    /// How it talks to its upstreams.
+    pub fetch: Fetch,
 }
 
 impl fmt::Debug for Route {
@@ -38,6 +41,7 @@ impl fmt::Debug for Route {
             .field("allow", &self.allow)
             .field("max_request_body", &self.max_request_body)
             .field("auth", &self.auth.len())
+            .field("fetch", &self.fetch)
             .finish_non_exhaustive()
     }
 }
