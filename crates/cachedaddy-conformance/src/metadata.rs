@@ -1,0 +1,571 @@
+//! The suite for any [`MetadataStore`], and the [`EvictionView`] it provides.
+//!
+//! Reference counts are not part of the trait, so the cases read them through what they decide:
+//! a blob is in [`EvictionView::blobs_by_last_used`] while referenced, in
+//! [`MetadataStore::orphans`] once at zero, and [`MetadataStore::forget_orphan`] drops it only
+//! then.
+
+#![allow(
+    clippy::missing_panics_doc,
+    reason = "every case is a test: it panics, naming what failed, when the store breaks the contract"
+)]
+
+use std::collections::BTreeSet;
+use std::future::Future;
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use cachedaddy_api::{
+    BlobSummary, CacheKey, CacheName, Digest, Entry, EntryKey, EntrySummary, Headers,
+    MetadataStore, Result, Touch, Validators, Victims,
+};
+
+use crate::support::{collect, next, sha256};
+
+/// A fresh, empty metadata store for one case, which a case can close and open again.
+pub trait MetadataHarness: Send + Sync + Sized + 'static {
+    /// Makes the place the store lives (a file, a database schema), empty. Dropping the harness
+    /// may remove it.
+    fn new() -> impl Future<Output = Self> + Send;
+
+    /// Opens the store, creating it the first time. A case calls it again only after dropping
+    /// every handle the previous call returned.
+    fn open(&self) -> impl Future<Output = Result<Arc<dyn MetadataStore>>> + Send;
+
+    /// With the store closed, records in it a schema version newer than this build's, as a later
+    /// release would have written.
+    fn record_newer_version(&self) -> impl Future<Output = ()> + Send;
+}
+
+async fn open<H: MetadataHarness>(harness: &H) -> Arc<dyn MetadataStore> {
+    harness
+        .open()
+        .await
+        .unwrap_or_else(|error| panic!("opening the store: {error}"))
+}
+
+/// A fixed point in time, `secs` seconds after an arbitrary origin.
+fn at(secs: u64) -> SystemTime {
+    UNIX_EPOCH + Duration::from_secs(1_800_000_000 + secs)
+}
+
+/// Long after every time a case uses.
+fn later() -> SystemTime {
+    at(1_000_000)
+}
+
+fn cache(name: &str) -> CacheName {
+    CacheName::new(name).unwrap()
+}
+
+fn key(cache_name: &str, key: &str) -> EntryKey {
+    EntryKey {
+        cache: cache(cache_name),
+        key: CacheKey::new(key),
+    }
+}
+
+/// The blob named `n` (its digest only: metadata never sees bytes).
+fn blob(n: u32) -> Digest {
+    sha256(&n.to_be_bytes())
+}
+
+/// An entry for `digest`, fetched and last used at `secs`.
+fn entry(digest: Digest, size: u64, secs: u64) -> Entry {
+    let mut headers = Headers::new();
+    headers.append("Content-Type", "application/octet-stream");
+    headers.append("x-repeated", "one");
+    headers.append("x-repeated", "two");
+    Entry {
+        digest,
+        size,
+        headers,
+        validators: Validators {
+            etag: Some(format!("\"{secs}\"")),
+            last_modified: None,
+        },
+        fetched_at: at(secs),
+        last_used: at(secs),
+    }
+}
+
+fn used(mut entry: Entry, secs: u64) -> Entry {
+    entry.last_used = at(secs);
+    entry
+}
+
+async fn put(store: &dyn MetadataStore, key: &EntryKey, entry: Entry) {
+    store
+        .put_entry(key.clone(), entry)
+        .await
+        .unwrap_or_else(|error| panic!("put_entry {key:?}: {error}"));
+}
+
+async fn get(store: &dyn MetadataStore, key: &EntryKey) -> Option<Entry> {
+    store.get_entry(key.clone()).await.unwrap()
+}
+
+async fn orphans(store: &dyn MetadataStore, before: SystemTime) -> BTreeSet<Digest> {
+    collect(store.orphans(before))
+        .await
+        .unwrap()
+        .into_iter()
+        .collect()
+}
+
+async fn blobs(store: &dyn MetadataStore) -> Vec<BlobSummary> {
+    collect(store.blobs_by_last_used()).await.unwrap()
+}
+
+async fn blob_digests(store: &dyn MetadataStore) -> Vec<Digest> {
+    blobs(store).await.into_iter().map(|b| b.digest).collect()
+}
+
+async fn entries(store: &dyn MetadataStore, cache_name: &str) -> Vec<EntrySummary> {
+    collect(store.entries_by_last_used(cache(cache_name)))
+        .await
+        .unwrap()
+}
+
+async fn entry_keys(store: &dyn MetadataStore, cache_name: &str) -> Vec<String> {
+    entries(store, cache_name)
+        .await
+        .into_iter()
+        .map(|e| e.key.key.as_str().to_owned())
+        .collect()
+}
+
+async fn cache_size(store: &dyn MetadataStore, cache_name: &str) -> u64 {
+    store.cache_size(cache(cache_name)).await.unwrap()
+}
+
+async fn evict(store: &dyn MetadataStore, entries: &[EntryKey], blobs: &[Digest], secs: u64) {
+    store
+        .evict(
+            Victims {
+                entries: entries.to_vec(),
+                blobs: blobs.to_vec(),
+            },
+            at(secs),
+        )
+        .await
+        .unwrap();
+}
+
+/// `get_entry` of a missing key is `None`; a put entry comes back exactly (headers in order,
+/// repeated names, validators, times to the nanosecond); a replacing put returns the new entry,
+/// and the replaced blob is orphaned at the new entry's `fetched_at`.
+pub async fn entries_put_get_replace<H: MetadataHarness>() {
+    let harness = H::new().await;
+    let store = open(&harness).await;
+    let k = key("npm", "/left-pad/-/left-pad-1.3.0.tgz");
+    assert_eq!(get(&*store, &k).await, None);
+
+    let mut first = entry(blob(1), 100, 1);
+    first.fetched_at += Duration::from_nanos(123_456_789);
+    first.last_used += Duration::from_nanos(987_654_321);
+    first.validators.last_modified = Some("Wed, 21 Oct 2015 07:28:00 GMT".to_owned());
+    put(&*store, &k, first.clone()).await;
+    assert_eq!(get(&*store, &k).await, Some(first));
+    assert_eq!(get(&*store, &key("pypi", k.key.as_str())).await, None);
+
+    let second = entry(blob(2), 200, 5);
+    put(&*store, &k, second.clone()).await;
+    assert_eq!(get(&*store, &k).await, Some(second));
+    assert_eq!(blob_digests(&*store).await, [blob(2)]);
+    assert_eq!(
+        orphans(&*store, at(5)).await,
+        BTreeSet::new(),
+        "orphans lists only blobs orphaned strictly before its time"
+    );
+    assert_eq!(
+        orphans(&*store, at(5) + Duration::from_nanos(1)).await,
+        BTreeSet::from([blob(1)])
+    );
+    assert_eq!(cache_size(&*store, "npm").await, 200);
+    assert_eq!(
+        store.total_size().await.unwrap(),
+        300,
+        "an orphan's bytes count until forgotten"
+    );
+}
+
+/// Renewing an entry (a put with the same blob, as after a 304) replaces its fields but keeps
+/// one reference: evicting it once orphans the blob.
+pub async fn renewal_keeps_one_reference<H: MetadataHarness>() {
+    let harness = H::new().await;
+    let store = open(&harness).await;
+    let k = key("npm", "/left-pad");
+    put(&*store, &k, entry(blob(1), 100, 1)).await;
+    let mut renewed = entry(blob(1), 100, 9);
+    renewed.validators.etag = Some("\"v2\"".to_owned());
+    put(&*store, &k, renewed.clone()).await;
+    assert_eq!(get(&*store, &k).await, Some(renewed));
+    assert_eq!(orphans(&*store, later()).await, BTreeSet::new());
+    assert_eq!(blob_digests(&*store).await, [blob(1)]);
+    assert_eq!(cache_size(&*store, "npm").await, 100);
+
+    evict(&*store, std::slice::from_ref(&k), &[], 10).await;
+    assert_eq!(get(&*store, &k).await, None);
+    assert_eq!(orphans(&*store, later()).await, BTreeSet::from([blob(1)]));
+}
+
+/// One `touch` call takes a whole batch: each entry's last-used time becomes the latest in the
+/// batch, whatever the order, and never goes down; touches of missing keys are skipped; a blob's
+/// last-used time is the latest of its entries'.
+pub async fn touches_arrive_in_batches<H: MetadataHarness>() {
+    let harness = H::new().await;
+    let store = open(&harness).await;
+    let k1 = key("npm", "one");
+    let k2 = key("npm", "two");
+    let k3 = key("pypi", "one");
+    put(&*store, &k1, entry(blob(1), 10, 1)).await;
+    put(&*store, &k2, entry(blob(2), 20, 1)).await;
+    put(&*store, &k3, entry(blob(1), 10, 1)).await;
+
+    // 1000 touches of k1 out of order, latest 500; and one each of k2, k3 and a missing key.
+    let mut batch: Vec<Touch> = (0..1000u64)
+        .map(|i| Touch {
+            key: k1.clone(),
+            at: at((i * 7919) % 499 + 2),
+        })
+        .collect();
+    batch.insert(
+        500,
+        Touch {
+            key: k1.clone(),
+            at: at(500),
+        },
+    );
+    batch.push(Touch {
+        key: k2.clone(),
+        at: at(300),
+    });
+    batch.push(Touch {
+        key: k3.clone(),
+        at: at(400),
+    });
+    batch.push(Touch {
+        key: key("npm", "missing"),
+        at: at(900),
+    });
+    store.touch(batch).await.unwrap();
+    assert_eq!(get(&*store, &k1).await.unwrap().last_used, at(500));
+    assert_eq!(get(&*store, &k2).await.unwrap().last_used, at(300));
+    assert_eq!(get(&*store, &k3).await.unwrap().last_used, at(400));
+    assert_eq!(get(&*store, &key("npm", "missing")).await, None);
+
+    store
+        .touch(vec![Touch {
+            key: k1.clone(),
+            at: at(3),
+        }])
+        .await
+        .unwrap();
+    assert_eq!(
+        get(&*store, &k1).await.unwrap().last_used,
+        at(500),
+        "a touch never lowers a last-used time"
+    );
+    assert_eq!(entry_keys(&*store, "npm").await, ["two", "one"]);
+    let summaries = blobs(&*store).await;
+    assert_eq!(
+        summaries,
+        [
+            BlobSummary {
+                digest: blob(2),
+                size: 20,
+                last_used: at(300)
+            },
+            BlobSummary {
+                digest: blob(1),
+                size: 10,
+                last_used: at(500)
+            },
+        ]
+    );
+    store.touch(Vec::new()).await.expect("an empty batch");
+}
+
+/// The eviction view: a cache's size counts each blob it refers to once and in full, even when
+/// another cache shares it; the total counts each blob once; entries come least recently used
+/// first, only the cache's own; blobs least recently used first, by their latest entry.
+pub async fn eviction_views<H: MetadataHarness>() {
+    let harness = H::new().await;
+    let store = open(&harness).await;
+    let (a, b, c) = (blob(1), blob(2), blob(3));
+    put(&*store, &key("npm", "k1"), used(entry(a, 100, 1), 30)).await;
+    put(&*store, &key("npm", "k2"), used(entry(a, 100, 1), 10)).await;
+    put(&*store, &key("npm", "k3"), used(entry(b, 200, 1), 20)).await;
+    put(&*store, &key("pypi", "k1"), used(entry(a, 100, 1), 50)).await;
+    put(&*store, &key("pypi", "k2"), used(entry(c, 400, 1), 40)).await;
+
+    assert_eq!(cache_size(&*store, "npm").await, 300);
+    assert_eq!(cache_size(&*store, "pypi").await, 500);
+    assert_eq!(cache_size(&*store, "maven").await, 0);
+    assert_eq!(store.total_size().await.unwrap(), 700);
+
+    let summary = |cache_name: &str, k: &str, digest, size, secs| EntrySummary {
+        key: key(cache_name, k),
+        digest,
+        size,
+        last_used: at(secs),
+    };
+    assert_eq!(
+        entries(&*store, "npm").await,
+        [
+            summary("npm", "k2", a, 100, 10),
+            summary("npm", "k3", b, 200, 20),
+            summary("npm", "k1", a, 100, 30),
+        ]
+    );
+    assert_eq!(
+        entries(&*store, "pypi").await,
+        [
+            summary("pypi", "k2", c, 400, 40),
+            summary("pypi", "k1", a, 100, 50),
+        ]
+    );
+    assert_eq!(entries(&*store, "maven").await, Vec::<EntrySummary>::new());
+    let blob_summary = |digest, size, secs| BlobSummary {
+        digest,
+        size,
+        last_used: at(secs),
+    };
+    assert_eq!(
+        blobs(&*store).await,
+        [
+            blob_summary(b, 200, 20),
+            blob_summary(c, 400, 40),
+            blob_summary(a, 100, 50),
+        ]
+    );
+}
+
+/// Listings longer than any page a backend reads at a time stay complete and in order, after a
+/// burst of concurrent puts and after one large touch batch reorders them; a listing dropped
+/// early is harmless.
+pub async fn long_listings_stay_in_order<H: MetadataHarness>() {
+    const COUNT: u32 = 700;
+    let harness = H::new().await;
+    let store = open(&harness).await;
+    let name = |i: u32| format!("key-{i:04}");
+    // Put concurrently, as a burst of misses does.
+    let puts: Vec<_> = (0..COUNT)
+        .map(|i| {
+            let store = Arc::clone(&store);
+            let k = key("bulk", &name(i));
+            let e = entry(blob(i), u64::from(i) + 1, u64::from(COUNT - i));
+            tokio::spawn(async move { store.put_entry(k, e).await })
+        })
+        .collect();
+    for put in puts {
+        put.await.unwrap().unwrap();
+    }
+    let newest_first: Vec<String> = (0..COUNT).rev().map(name).collect();
+    assert_eq!(entry_keys(&*store, "bulk").await, newest_first);
+    let digests: Vec<Digest> = (0..COUNT).rev().map(blob).collect();
+    assert_eq!(blob_digests(&*store).await, digests);
+    let total: u64 = (1..=u64::from(COUNT)).sum();
+    assert_eq!(cache_size(&*store, "bulk").await, total);
+
+    let batch = (0..COUNT)
+        .map(|i| Touch {
+            key: key("bulk", &name(i)),
+            at: at(10_000 + u64::from(i)),
+        })
+        .collect();
+    store.touch(batch).await.unwrap();
+    let in_order: Vec<String> = (0..COUNT).map(name).collect();
+    assert_eq!(entry_keys(&*store, "bulk").await, in_order);
+    let digests: Vec<Digest> = (0..COUNT).map(blob).collect();
+    assert_eq!(blob_digests(&*store).await, digests);
+
+    // A policy reads only as far as it needs.
+    let mut partial = store.entries_by_last_used(cache("bulk"));
+    let first = next(&mut partial).await.unwrap().unwrap();
+    assert_eq!(first.key, key("bulk", &name(0)));
+    drop(partial);
+    assert_eq!(cache_size(&*store, "bulk").await, total);
+}
+
+/// `evict` drops the chosen entries, and every entry of any cache referring to a chosen blob;
+/// blobs at zero are orphaned at its `now`; evicting what is already gone changes nothing.
+pub async fn evict_entries_and_blobs<H: MetadataHarness>() {
+    let harness = H::new().await;
+    let store = open(&harness).await;
+    let (a, b, c) = (blob(1), blob(2), blob(3));
+    let (npm1, npm2) = (key("npm", "k1"), key("npm", "k2"));
+    let (pypi1, pypi2) = (key("pypi", "k1"), key("pypi", "k2"));
+    put(&*store, &npm1, entry(a, 100, 1)).await;
+    put(&*store, &npm2, entry(b, 200, 1)).await;
+    put(&*store, &pypi1, entry(b, 200, 1)).await;
+    put(&*store, &pypi2, entry(c, 400, 1)).await;
+
+    evict(&*store, std::slice::from_ref(&npm1), &[b], 50).await;
+    for gone in [&npm1, &npm2, &pypi1] {
+        assert_eq!(get(&*store, gone).await, None, "{gone:?} was not evicted");
+    }
+    assert!(get(&*store, &pypi2).await.is_some());
+    assert_eq!(orphans(&*store, at(50)).await, BTreeSet::new());
+    assert_eq!(orphans(&*store, at(51)).await, BTreeSet::from([a, b]));
+    assert_eq!(blob_digests(&*store).await, [c]);
+    assert_eq!(cache_size(&*store, "npm").await, 0);
+    assert_eq!(cache_size(&*store, "pypi").await, 400);
+    assert_eq!(entry_keys(&*store, "npm").await, Vec::<String>::new());
+    assert_eq!(entry_keys(&*store, "pypi").await, ["k2"]);
+    assert_eq!(store.total_size().await.unwrap(), 700);
+
+    // Again, and with victims that never existed: no error, and nothing moves.
+    evict(&*store, &[npm1, key("npm", "never")], &[b, blob(9)], 60).await;
+    assert_eq!(orphans(&*store, at(51)).await, BTreeSet::from([a, b]));
+    assert_eq!(blob_digests(&*store).await, [c]);
+    evict(&*store, &[], &[], 70).await;
+}
+
+/// A blob two caches share stays referenced, and is not forgotten, until neither refers to it.
+pub async fn shared_blob_kept_while_referenced<H: MetadataHarness>() {
+    let harness = H::new().await;
+    let store = open(&harness).await;
+    let shared = blob(1);
+    let (npm, pypi) = (key("npm", "k"), key("pypi", "k"));
+    put(&*store, &npm, entry(shared, 100, 1)).await;
+    put(&*store, &pypi, entry(shared, 100, 1)).await;
+
+    evict(&*store, std::slice::from_ref(&npm), &[], 10).await;
+    assert_eq!(orphans(&*store, later()).await, BTreeSet::new());
+    assert_eq!(blob_digests(&*store).await, [shared]);
+    assert!(get(&*store, &pypi).await.is_some());
+    assert_eq!(cache_size(&*store, "npm").await, 0);
+    assert_eq!(cache_size(&*store, "pypi").await, 100);
+    assert!(!store.forget_orphan(shared).await.unwrap());
+    assert_eq!(store.total_size().await.unwrap(), 100);
+
+    evict(&*store, &[pypi], &[], 20).await;
+    assert_eq!(orphans(&*store, at(21)).await, BTreeSet::from([shared]));
+    assert_eq!(blob_digests(&*store).await, Vec::<Digest>::new());
+}
+
+/// The orphan sweep's two steps: `orphans` lists blobs orphaned before its time; then
+/// `forget_orphan` drops each record only if still unreferenced, saying whether it did. A blob
+/// referred to again in between is kept; a forgotten blob can come back.
+pub async fn orphans_are_forgotten_in_two_steps<H: MetadataHarness>() {
+    let harness = H::new().await;
+    let store = open(&harness).await;
+    let (a, b) = (blob(1), blob(2));
+    put(&*store, &key("npm", "k1"), entry(a, 100, 1)).await;
+    put(&*store, &key("npm", "k2"), entry(b, 200, 1)).await;
+    evict(&*store, &[key("npm", "k1")], &[], 10).await;
+    evict(&*store, &[key("npm", "k2")], &[], 30).await;
+
+    assert_eq!(orphans(&*store, at(20)).await, BTreeSet::from([a]));
+    assert_eq!(orphans(&*store, at(31)).await, BTreeSet::from([a, b]));
+
+    assert!(store.forget_orphan(a).await.unwrap());
+    assert!(!store.forget_orphan(a).await.unwrap(), "forgotten twice");
+    assert_eq!(orphans(&*store, at(31)).await, BTreeSet::from([b]));
+    assert_eq!(store.total_size().await.unwrap(), 200);
+
+    // b is listed, then referred to again before the sweep forgets it.
+    put(&*store, &key("pypi", "k"), entry(b, 200, 40)).await;
+    assert!(!store.forget_orphan(b).await.unwrap());
+    assert_eq!(orphans(&*store, later()).await, BTreeSet::new());
+    assert_eq!(blob_digests(&*store).await, [b]);
+    assert!(
+        !store.forget_orphan(blob(9)).await.unwrap(),
+        "an unknown blob"
+    );
+
+    // A forgotten blob, fetched again, has a record and a reference again.
+    put(&*store, &key("npm", "again"), entry(a, 100, 50)).await;
+    assert_eq!(store.total_size().await.unwrap(), 300);
+    assert_eq!(blob_digests(&*store).await, [b, a]);
+}
+
+/// Concurrent callers cannot make a count drift: 64 concurrent puts referring to one blob from
+/// two caches, then 64 concurrent evictions, leave it orphaned exactly once.
+pub async fn concurrent_writers_keep_counts<H: MetadataHarness>() {
+    let harness = H::new().await;
+    let store = open(&harness).await;
+    let shared = blob(1);
+    let keys: Vec<EntryKey> = (0..64)
+        .map(|i| key(if i % 2 == 0 { "npm" } else { "pypi" }, &format!("k{i}")))
+        .collect();
+    let tasks: Vec<_> = keys
+        .iter()
+        .cloned()
+        .enumerate()
+        .map(|(i, k)| {
+            let store = Arc::clone(&store);
+            tokio::spawn(async move {
+                let secs = 1 + u64::try_from(i).unwrap();
+                store.put_entry(k.clone(), entry(shared, 100, secs)).await?;
+                store
+                    .touch(vec![Touch {
+                        key: k,
+                        at: at(secs + 100),
+                    }])
+                    .await
+            })
+        })
+        .collect();
+    for task in tasks {
+        task.await.unwrap().unwrap();
+    }
+    assert_eq!(blob_digests(&*store).await, [shared]);
+    assert_eq!(cache_size(&*store, "npm").await, 100);
+    assert_eq!(cache_size(&*store, "pypi").await, 100);
+    assert_eq!(store.total_size().await.unwrap(), 100);
+    assert_eq!(blobs(&*store).await[0].last_used, at(164));
+
+    let tasks: Vec<_> = keys
+        .into_iter()
+        .map(|k| {
+            let store = Arc::clone(&store);
+            tokio::spawn(async move {
+                store
+                    .evict(
+                        Victims {
+                            entries: vec![k],
+                            blobs: Vec::new(),
+                        },
+                        at(500),
+                    )
+                    .await
+            })
+        })
+        .collect();
+    for task in tasks {
+        task.await.unwrap().unwrap();
+    }
+    assert_eq!(orphans(&*store, later()).await, BTreeSet::from([shared]));
+    assert_eq!(cache_size(&*store, "npm").await, 0);
+    assert_eq!(cache_size(&*store, "pypi").await, 0);
+    assert!(store.forget_orphan(shared).await.unwrap());
+    assert_eq!(store.total_size().await.unwrap(), 0);
+}
+
+/// The store keeps its data across a close and an open, records its schema version, and refuses
+/// to open a store whose recorded version is newer than this build's, saying so (R49).
+pub async fn schema_version_checked_on_open<H: MetadataHarness>() {
+    let harness = H::new().await;
+    let k = key("npm", "k");
+    let kept = entry(blob(1), 100, 1);
+    let store = open(&harness).await;
+    put(&*store, &k, kept.clone()).await;
+    drop(store);
+
+    let store = open(&harness).await;
+    assert_eq!(get(&*store, &k).await, Some(kept));
+    assert_eq!(cache_size(&*store, "npm").await, 100);
+    drop(store);
+
+    harness.record_newer_version().await;
+    match harness.open().await {
+        Ok(store) => panic!("a store of a newer schema version opened: {store:?}"),
+        Err(error) => assert!(
+            error.to_string().contains("version"),
+            "the refusal does not name the version: {error}"
+        ),
+    }
+}

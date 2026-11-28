@@ -1,0 +1,24 @@
+[package]
+name = "cachedaddy-blob-fs"
+description = "The content-addressed filesystem blob store of cachedaddy"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+cachedaddy-api.workspace = true
+serde.workspace = true
+sha2.workspace = true
+tokio = { workspace = true, features = ["fs", "io-util", "rt", "sync"] }
+tokio-util = { workspace = true, features = ["io"] }
+
+[dev-dependencies]
+cachedaddy-conformance.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+
+[lints]
+workspace = true
