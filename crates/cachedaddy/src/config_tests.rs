@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use cachedaddy_api::{ByteSize, HumanDuration};
 
-use crate::config::{LoadError, Loaded, LogFormat, Problem, load, parse, render};
+use crate::config::{Eviction, LoadError, Loaded, LogFormat, Problem, load, parse, render};
 use crate::dummy;
 
 /// Every section, every core key.
@@ -30,6 +30,11 @@ path = "/srv/cachedaddy/spool"
 
 [touches]
 interval = "30s"
+
+[eviction]
+interval = "2m"
+low_water = 90
+orphan_grace = "20m"
 
 [[listener]]
 address = "[::]:443"
@@ -170,6 +175,14 @@ fn parses_every_section() {
         HumanDuration(Duration::from_secs(30))
     );
     assert_eq!(
+        config.eviction,
+        Eviction {
+            interval: HumanDuration(Duration::from_mins(2)),
+            low_water: 90,
+            orphan_grace: HumanDuration(Duration::from_mins(20)),
+        }
+    );
+    assert_eq!(
         npm.settings["upstream"].as_str(),
         Some("https://registry.npmjs.org/")
     );
@@ -210,6 +223,48 @@ fn fills_in_defaults() {
     assert_eq!(
         config.touches.interval,
         HumanDuration(Duration::from_secs(60))
+    );
+    assert_eq!(
+        config.eviction.interval,
+        HumanDuration(Duration::from_mins(5))
+    );
+    assert_eq!(config.eviction.low_water, 95);
+    assert_eq!(
+        config.eviction.orphan_grace,
+        HumanDuration(Duration::from_mins(10))
+    );
+}
+
+#[test]
+fn eviction_settings_are_checked() {
+    let text = format!(
+        "{MINIMAL}\n{}",
+        r#"
+        [eviction]
+        interval = "500ms"
+        low_water = 0
+        "#
+    );
+    assert_eq!(
+        problems(&text, &[]),
+        [
+            "eviction.interval: must be at least 1s",
+            "eviction.low_water: must be a percentage from 1 to 100",
+        ]
+    );
+    let text = format!("{MINIMAL}\n[eviction]\nlow_water = 101\n");
+    assert_eq!(
+        problems(&text, &[]),
+        ["eviction.low_water: must be a percentage from 1 to 100"]
+    );
+    let text = format!("{MINIMAL}\n[eviction]\nlow_water = 100\norphan_grace = \"0ms\"\n");
+    assert_eq!(loaded(&text, &[]).config.eviction.low_water, 100);
+    let text = format!("{MINIMAL}\n[eviction]\nmax_size = \"1GiB\"\n");
+    assert_eq!(
+        problems(&text, &[]),
+        [
+            "eviction.max_size: unknown field `max_size`, expected one of `interval`, `low_water`, `orphan_grace`"
+        ]
     );
 }
 
@@ -469,7 +524,7 @@ fn errors_name_the_key_including_inside_plugin_settings() {
         "cache.prefix.path_prefix: invalid path prefix \"/x/\"",
         "limits.memory: invalid size \"lots\"",
         "listener[0].tls: missing field `key`",
-        "logs: unknown section; the sections are log, limits, admin, shutdown, spool, touches, listener, cache, blob, metadata, exporter",
+        "logs: unknown section; the sections are log, limits, admin, shutdown, spool, touches, eviction, listener, cache, blob, metadata, exporter",
     ];
     assert_eq!(found.len(), expected.len(), "{found:#?}");
     for (found, want) in found.iter().zip(expected) {
