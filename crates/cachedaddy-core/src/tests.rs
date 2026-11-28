@@ -1,0 +1,1000 @@
+//! In-process tests of the listeners, router and admin endpoints, on 127.0.0.1 ephemeral ports.
+
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
+
+use bytes::Bytes;
+use cachedaddy_api::{
+    AuthDecision, AuthScheme, BoxFuture, ByteSize, CacheKey, CacheName, Class, Error,
+    HumanDuration, Plan, Principal, Protocol, Request, Result,
+};
+use http_body_util::{BodyExt as _, Empty};
+use hyper_util::rt::{TokioExecutor, TokioIo};
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use tokio::net::TcpStream;
+use tokio::sync::{Semaphore, mpsc};
+
+use crate::net::{AddrPrefix, Host, PathPrefix};
+use crate::settings::{Admin, Listener, Tls};
+use crate::{
+    Body, Handler, Inherited, Metrics, PlanStub, Response, Route, RouteTable, Server, Spec,
+};
+
+/// A protocol that keys every request by its path; `/missing` is no rule's, `/bad` malformed.
+#[derive(Debug)]
+struct Echo;
+
+impl Protocol for Echo {
+    fn classify(&self, request: &Request) -> Result<Plan> {
+        match request.path.as_str() {
+            "/missing" => Err(Error::NotFound),
+            "/bad" => Err(Error::Invalid("no such thing".to_owned())),
+            path => Ok(Plan {
+                key: CacheKey::new(path),
+                class: Class::Immutable,
+                upstreams: Vec::new(),
+                expected_digest: None,
+                rewrite: false,
+                group: None,
+            }),
+        }
+    }
+}
+
+/// Allows `Authorization: Bearer good`.
+#[derive(Debug)]
+struct Token;
+
+impl AuthScheme for Token {
+    fn authenticate(&self, request: &Request) -> AuthDecision {
+        if request.headers.get("authorization") == Some("Bearer good") {
+            AuthDecision::Allow(Principal("tester".to_owned()))
+        } else {
+            AuthDecision::Deny
+        }
+    }
+
+    fn challenge(&self) -> Option<String> {
+        Some("Bearer realm=\"test\"".to_owned())
+    }
+}
+
+/// Holds every request until a permit is released, and says when one arrives.
+#[derive(Debug)]
+struct Gate {
+    arrived: mpsc::UnboundedSender<()>,
+    open: Arc<Semaphore>,
+}
+
+impl Handler for Gate {
+    fn serve(
+        &self,
+        route: Arc<Route>,
+        request: Request,
+        plan: Plan,
+    ) -> BoxFuture<'static, Result<Response>> {
+        let _ = self.arrived.send(());
+        let open = Arc::clone(&self.open);
+        Box::pin(async move {
+            let _permit = open.acquire().await;
+            PlanStub.serve(route, request, plan).await
+        })
+    }
+}
+
+/// Answers with a body that streams in two chunks.
+#[derive(Debug)]
+struct Streams;
+
+impl Handler for Streams {
+    fn serve(&self, _: Arc<Route>, _: Request, _: Plan) -> BoxFuture<'static, Result<Response>> {
+        Box::pin(async {
+            let chunks = [
+                Ok(Bytes::from_static(b"one,")),
+                Ok(Bytes::from_static(b"two")),
+            ];
+            Ok(Response::new(Body::stream(
+                cachedaddy_api::ByteStream::new(Chunks(chunks.into_iter())),
+            )))
+        })
+    }
+}
+
+struct Chunks<I>(I);
+
+impl<I: Iterator<Item = std::io::Result<Bytes>> + Unpin> cachedaddy_api::Stream for Chunks<I> {
+    type Item = std::io::Result<Bytes>;
+    fn poll_next(
+        mut self: std::pin::Pin<&mut Self>,
+        _: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
+        std::task::Poll::Ready(self.0.next())
+    }
+}
+
+fn prefixes(texts: &[&str]) -> Vec<AddrPrefix> {
+    texts
+        .iter()
+        .map(|t| AddrPrefix::try_from((*t).to_owned()).unwrap())
+        .collect()
+}
+
+fn route(name: &str, hosts: &[&str], prefix: &str) -> Route {
+    Route {
+        name: CacheName::new(name).unwrap(),
+        ecosystem: "echo".to_owned(),
+        hosts: hosts
+            .iter()
+            .map(|h| Host::try_from((*h).to_owned()).unwrap())
+            .collect(),
+        path_prefix: PathPrefix::try_from(prefix.to_owned()).unwrap(),
+        allow: Vec::new(),
+        max_request_body: 1024,
+        protocol: Arc::new(Echo),
+        auth: Vec::new(),
+    }
+}
+
+/// The caches most tests use.
+fn caches() -> Vec<Route> {
+    let mut members = route("members", &["members.example.org"], "/");
+    members.allow = prefixes(&["192.0.2.0/24"]);
+    let mut private = route("private", &["private.example.org"], "/");
+    private.auth = vec![Arc::new(Token)];
+    vec![
+        route("npm", &["npm.example.org", "npm-old.example.org"], "/"),
+        route("pypi", &["cache.example.org"], "/pypi"),
+        route("torch", &["cache.example.org"], "/pypi/torch"),
+        route("root", &["cache.example.org"], "/"),
+        members,
+        private,
+    ]
+}
+
+fn local() -> SocketAddr {
+    SocketAddr::from(([127, 0, 0, 1], 0))
+}
+
+fn admin() -> Admin {
+    Admin {
+        address: local(),
+        allow: Vec::new(),
+    }
+}
+
+async fn start_with(listener: Listener, routes: Vec<Route>, handler: Arc<dyn Handler>) -> Server {
+    Server::start(
+        Spec {
+            listeners: vec![listener],
+            admin: admin(),
+            routes: RouteTable::new(routes).unwrap(),
+        },
+        handler,
+        Arc::new(Metrics::new().unwrap()),
+        Inherited::default(),
+    )
+    .await
+    .unwrap()
+}
+
+async fn start(listener: Listener) -> (Server, SocketAddr) {
+    let server = start_with(listener, caches(), Arc::new(PlanStub)).await;
+    let address = server.addresses().await[0];
+    (server, address)
+}
+
+/// A response read off the wire, the connection closed by the server.
+#[derive(Debug)]
+struct Reply {
+    /// 0 if the server closed without a response.
+    status: u16,
+    head: String,
+    body: String,
+}
+
+fn parse(raw: &[u8]) -> Reply {
+    let text = String::from_utf8_lossy(raw);
+    let (head, body) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));
+    let status = head
+        .split(' ')
+        .nth(1)
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    Reply {
+        status,
+        head: head.to_ascii_lowercase(),
+        body: body.to_owned(),
+    }
+}
+
+async fn send(address: SocketAddr, raw: impl AsRef<[u8]>) -> Reply {
+    let mut stream = TcpStream::connect(address).await.unwrap();
+    // The server may close before reading everything (a refused body); that is a reply too.
+    let _ = stream.write_all(raw.as_ref()).await;
+    let mut read = Vec::new();
+    let _ = tokio::time::timeout(Duration::from_secs(5), stream.read_to_end(&mut read))
+        .await
+        .expect("the server neither answered nor closed");
+    parse(&read)
+}
+
+fn get(host: &str, path: &str) -> Vec<u8> {
+    format!("GET {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n").into_bytes()
+}
+
+fn with_headers(host: &str, path: &str, headers: &str) -> Vec<u8> {
+    format!("GET {path} HTTP/1.1\r\nHost: {host}\r\n{headers}Connection: close\r\n\r\n")
+        .into_bytes()
+}
+
+#[tokio::test]
+async fn routes_by_host_and_alias() {
+    let (_server, address) = start(Listener::new(local())).await;
+    let reply = send(address, &get("npm.example.org", "/lodash")).await;
+    assert_eq!(reply.status, 501, "{reply:?}");
+    assert!(reply.body.contains("cache: npm\n"), "{reply:?}");
+    assert!(reply.body.contains("path: /lodash\n"), "{reply:?}");
+    assert!(reply.body.contains("key: /lodash\n"), "{reply:?}");
+    assert!(
+        reply.body.contains("base_url: http://npm.example.org\n"),
+        "{reply:?}"
+    );
+
+    let reply = send(address, &get("NPM-old.example.org:8080", "/lodash")).await;
+    assert!(reply.body.contains("cache: npm\n"), "{reply:?}");
+    assert!(
+        reply
+            .body
+            .contains("base_url: http://NPM-old.example.org:8080\n"),
+        "{reply:?}"
+    );
+}
+
+#[tokio::test]
+async fn routes_by_the_longest_path_prefix() {
+    let (_server, address) = start(Listener::new(local())).await;
+    for (path, cache, rest, base) in [
+        ("/pypi/simple/x/", "pypi", "/simple/x/", "/pypi"),
+        ("/pypi", "pypi", "/", "/pypi"),
+        (
+            "/pypi/torch/whl/cu121",
+            "torch",
+            "/whl/cu121",
+            "/pypi/torch",
+        ),
+        ("/pypix", "root", "/pypix", ""),
+        ("/other", "root", "/other", ""),
+    ] {
+        let reply = send(address, &get("cache.example.org", path)).await;
+        assert!(
+            reply.body.contains(&format!("cache: {cache}\n")),
+            "{path}: {reply:?}"
+        );
+        assert!(
+            reply.body.contains(&format!("path: {rest}\n")),
+            "{path}: {reply:?}"
+        );
+        assert!(
+            reply
+                .body
+                .contains(&format!("base_url: http://cache.example.org{base}\n")),
+            "{path}: {reply:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn http2_routes_by_authority() {
+    let (_server, address) = start(Listener::new(local())).await;
+    let stream = TcpStream::connect(address).await.unwrap();
+    let (mut sender, connection) =
+        hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(stream))
+            .await
+            .unwrap();
+    tokio::spawn(connection);
+    let request = http::Request::get("http://cache.example.org/pypi/simple/")
+        .body(Empty::<Bytes>::new())
+        .unwrap();
+    let response = sender.send_request(request).await.unwrap();
+    assert_eq!(response.status(), 501);
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    let body = String::from_utf8_lossy(&body);
+    assert!(body.contains("cache: pypi\n"), "{body}");
+    assert!(body.contains("path: /simple/\n"), "{body}");
+}
+
+#[tokio::test]
+async fn unknown_hosts_and_paths_are_404_and_other_methods_405() {
+    let (_server, address) = start(Listener::new(local())).await;
+    let reply = send(address, &get("unknown.example.org", "/x")).await;
+    assert_eq!(reply.status, 404, "{reply:?}");
+    assert_eq!(
+        reply.body,
+        "not found: no cache answers at unknown.example.org/x\n"
+    );
+
+    let reply = send(address, &get("npm.example.org", "/missing")).await;
+    assert_eq!(reply.status, 404, "{reply:?}");
+    let reply = send(address, &get("npm.example.org", "/bad")).await;
+    assert_eq!(reply.status, 400, "{reply:?}");
+    assert!(reply.body.contains("no such thing"), "{reply:?}");
+
+    for method in ["DELETE", "PATCH", "OPTIONS", "BREW"] {
+        let raw = format!(
+            "{method} /lodash HTTP/1.1\r\nHost: npm.example.org\r\nConnection: close\r\n\r\n"
+        );
+        let reply = send(address, raw.as_bytes()).await;
+        assert_eq!(reply.status, 405, "{method}: {reply:?}");
+        assert!(
+            reply.head.contains("allow: get, head, post, put"),
+            "{reply:?}"
+        );
+    }
+
+    let reply = send(address, b"GET / HTTP/1.0\r\n\r\n").await;
+    assert_eq!(reply.status, 400, "{reply:?}");
+}
+
+#[tokio::test]
+async fn the_listener_allowlist_closes_other_peers() {
+    let mut listener = Listener::new(local());
+    listener.allow = prefixes(&["192.0.2.0/24"]);
+    let (_server, address) = start(listener).await;
+    let reply = send(address, &get("npm.example.org", "/lodash")).await;
+    assert_eq!(reply.status, 0, "{reply:?}");
+
+    let mut listener = Listener::new(local());
+    listener.allow = prefixes(&["127.0.0.0/8"]);
+    let (_server, address) = start(listener).await;
+    assert_eq!(
+        send(address, &get("npm.example.org", "/lodash"))
+            .await
+            .status,
+        501
+    );
+}
+
+#[tokio::test]
+async fn the_cache_allowlist_answers_403() {
+    let (_server, address) = start(Listener::new(local())).await;
+    let reply = send(address, &get("members.example.org", "/x")).await;
+    assert_eq!(reply.status, 403, "{reply:?}");
+    assert!(reply.body.contains("cache members"), "{reply:?}");
+}
+
+#[tokio::test]
+async fn allowlists_see_the_client_behind_a_trusted_proxy() {
+    let mut listener = Listener::new(local());
+    listener.allow = prefixes(&["192.0.2.0/24"]);
+    listener.trusted_proxies = prefixes(&["127.0.0.1"]);
+    let (_server, address) = start(listener).await;
+    // The proxy itself is not an allowed client...
+    let reply = send(address, &get("npm.example.org", "/x")).await;
+    assert_eq!(reply.status, 403, "{reply:?}");
+    // ...the client it forwards for is, at the listener and at the cache.
+    let forwarded = with_headers(
+        "members.example.org",
+        "/x",
+        "X-Forwarded-For: 192.0.2.9\r\n",
+    );
+    assert_eq!(send(address, &forwarded).await.status, 501);
+    let forwarded = with_headers("npm.example.org", "/x", "Forwarded: for=198.51.100.1\r\n");
+    assert_eq!(send(address, &forwarded).await.status, 403);
+}
+
+#[tokio::test]
+async fn forwarded_headers_are_trusted_only_from_trusted_proxies() {
+    let claims = "X-Forwarded-For: 192.0.2.9\r\nX-Forwarded-Proto: https\r\nX-Forwarded-Host: npm.example.org\r\n";
+
+    let mut listener = Listener::new(local());
+    listener.trusted_proxies = prefixes(&["127.0.0.0/8"]);
+    let (_server, address) = start(listener).await;
+    let reply = send(address, &with_headers("internal", "/x", claims)).await;
+    assert!(reply.body.contains("cache: npm\n"), "{reply:?}");
+    assert!(
+        reply.body.contains("base_url: https://npm.example.org\n"),
+        "{reply:?}"
+    );
+    // Behind the proxy, the members cache admits the forwarded client.
+    let reply = send(address, &with_headers("members.example.org", "/x", claims)).await;
+    assert_eq!(reply.status, 501, "{reply:?}");
+
+    let (_server, address) = start(Listener::new(local())).await;
+    let reply = send(address, &with_headers("internal", "/x", claims)).await;
+    assert_eq!(reply.status, 404, "{reply:?}");
+    let reply = send(address, &with_headers("npm.example.org", "/x", claims)).await;
+    assert!(
+        reply.body.contains("base_url: http://npm.example.org\n"),
+        "{reply:?}"
+    );
+    let reply = send(address, &with_headers("members.example.org", "/x", claims)).await;
+    assert_eq!(reply.status, 403, "{reply:?}");
+}
+
+#[tokio::test]
+async fn auth_schemes_admit_or_challenge() {
+    let (_server, address) = start(Listener::new(local())).await;
+    let reply = send(address, &get("private.example.org", "/x")).await;
+    assert_eq!(reply.status, 401, "{reply:?}");
+    assert!(
+        reply
+            .head
+            .contains("www-authenticate: bearer realm=\"test\""),
+        "{reply:?}"
+    );
+    let wrong = with_headers("private.example.org", "/x", "Authorization: Bearer bad\r\n");
+    assert_eq!(send(address, &wrong).await.status, 401);
+    let good = with_headers(
+        "private.example.org",
+        "/x",
+        "Authorization: Bearer good\r\n",
+    );
+    assert_eq!(send(address, &good).await.status, 501);
+}
+
+fn post(host: &str, body: &[u8], chunked: bool) -> Vec<u8> {
+    let framing = if chunked {
+        format!("Transfer-Encoding: chunked\r\n\r\n{:x}\r\n", body.len())
+    } else {
+        format!("Content-Length: {}\r\n\r\n", body.len())
+    };
+    let mut raw =
+        format!("POST /git-upload-pack HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n{framing}")
+            .into_bytes();
+    raw.extend_from_slice(body);
+    if chunked {
+        raw.extend_from_slice(b"\r\n0\r\n\r\n");
+    }
+    raw
+}
+
+#[tokio::test]
+async fn request_bodies_are_read_up_to_the_cache_limit() {
+    let (_server, address) = start(Listener::new(local())).await;
+    for chunked in [false, true] {
+        let reply = send(address, &post("npm.example.org", &[b'x'; 1024], chunked)).await;
+        assert_eq!(reply.status, 501, "chunked {chunked}: {reply:?}");
+        assert!(reply.body.contains("body: 1024 bytes\n"), "{reply:?}");
+        let reply = send(address, &post("npm.example.org", &[b'x'; 1025], chunked)).await;
+        assert_eq!(reply.status, 413, "chunked {chunked}: {reply:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_slow_body_times_out() {
+    let mut listener = Listener::new(local());
+    listener.body_timeout = HumanDuration(Duration::from_millis(200));
+    let (_server, address) = start(listener).await;
+    let mut stream = TcpStream::connect(address).await.unwrap();
+    stream
+        .write_all(b"POST /x HTTP/1.1\r\nHost: npm.example.org\r\nContent-Length: 10\r\n\r\nabc")
+        .await
+        .unwrap();
+    let mut read = Vec::new();
+    tokio::time::timeout(Duration::from_secs(5), stream.read_to_end(&mut read))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(parse(&read).status, 408);
+}
+
+#[tokio::test]
+async fn heads_too_large_get_431() {
+    let mut listener = Listener::new(local());
+    listener.max_header_size = ByteSize(1024);
+    let (_server, address) = start(listener).await;
+    let big = format!("X-Big: {}\r\n", "y".repeat(2048));
+    let reply = send(address, &with_headers("npm.example.org", "/x", &big)).await;
+    assert_eq!(reply.status, 431, "{reply:?}");
+    assert_eq!(
+        send(address, &get("npm.example.org", "/x")).await.status,
+        501
+    );
+}
+
+/// Reads until the server closes the connection; panics if it does not within `limit`.
+async fn closed_within(stream: &mut TcpStream, limit: Duration) -> Vec<u8> {
+    let mut read = Vec::new();
+    let _ = tokio::time::timeout(limit, stream.read_to_end(&mut read))
+        .await
+        .expect("the server kept the connection open");
+    read
+}
+
+#[tokio::test]
+async fn slow_or_silent_clients_are_cut_off() {
+    let mut listener = Listener::new(local());
+    listener.header_timeout = HumanDuration(Duration::from_millis(200));
+    let (_server, address) = start(listener).await;
+    // Never sends a byte.
+    let mut silent = TcpStream::connect(address).await.unwrap();
+    // Sends half a head, then stalls.
+    let mut slow = TcpStream::connect(address).await.unwrap();
+    slow.write_all(b"GET /x HTTP/1.1\r\nHost: npm.example.org\r\n")
+        .await
+        .unwrap();
+    // Sends a prefix of HTTP/2's preface, then stalls.
+    let mut preface = TcpStream::connect(address).await.unwrap();
+    preface.write_all(b"PRI * HTTP/2.0\r\n").await.unwrap();
+    for stream in [&mut silent, &mut slow, &mut preface] {
+        let read = closed_within(stream, Duration::from_secs(3)).await;
+        let status = parse(&read).status;
+        assert!(status == 0 || status == 408, "{read:?}");
+    }
+}
+
+#[tokio::test]
+async fn an_idle_connection_is_closed() {
+    let mut listener = Listener::new(local());
+    listener.idle_timeout = HumanDuration(Duration::from_millis(200));
+    let (_server, address) = start(listener).await;
+    let stream = TcpStream::connect(address).await.unwrap();
+    let (_sender, connection) = hyper::client::conn::http2::handshake::<_, _, Empty<Bytes>>(
+        TokioExecutor::new(),
+        TokioIo::new(stream),
+    )
+    .await
+    .unwrap();
+    let ended = tokio::time::timeout(Duration::from_secs(3), connection).await;
+    assert!(ended.is_ok(), "an idle HTTP/2 connection was kept open");
+}
+
+#[tokio::test]
+async fn connections_past_the_cap_wait() {
+    let mut listener = Listener::new(local());
+    listener.max_connections = 1;
+    let (_server, address) = start(listener).await;
+    let mut first = TcpStream::connect(address).await.unwrap();
+    first
+        .write_all(b"GET /x HTTP/1.1\r\nHost: npm.example.org\r\n\r\n")
+        .await
+        .unwrap();
+    let mut head = [0; 12];
+    first.read_exact(&mut head).await.unwrap();
+    assert_eq!(&head, b"HTTP/1.1 501");
+    // The first connection is kept alive, so the second waits in the backlog.
+    let second = tokio::spawn(send(address, get("npm.example.org", "/x")));
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        !second.is_finished(),
+        "a second connection was served past the cap"
+    );
+    drop(first);
+    assert_eq!(second.await.unwrap().status, 501);
+}
+
+#[tokio::test]
+async fn streamed_bodies_pass_through() {
+    let server = start_with(Listener::new(local()), caches(), Arc::new(Streams)).await;
+    let address = server.addresses().await[0];
+    let reply = send(address, &get("npm.example.org", "/x")).await;
+    assert_eq!(reply.status, 200, "{reply:?}");
+    assert!(
+        reply.head.contains("transfer-encoding: chunked"),
+        "{reply:?}"
+    );
+    assert_eq!(reply.body, "4\r\none,\r\n3\r\ntwo\r\n0\r\n\r\n");
+}
+
+#[tokio::test]
+async fn health_endpoints() {
+    let (server, _) = start(Listener::new(local())).await;
+    let admin = server.admin_address();
+    for path in ["/livez", "/readyz", "/startupz"] {
+        let reply = send(admin, &get("localhost", path)).await;
+        assert_eq!(reply.status, 200, "{path}: {reply:?}");
+        assert_eq!(reply.body, "ok\n");
+    }
+    assert_eq!(send(admin, &get("localhost", "/nope")).await.status, 404);
+    let post = b"POST /livez HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+    assert_eq!(send(admin, post).await.status, 405);
+    server.health().set_draining();
+    assert_eq!(send(admin, &get("localhost", "/readyz")).await.status, 503);
+    assert_eq!(send(admin, &get("localhost", "/livez")).await.status, 200);
+}
+
+#[tokio::test]
+async fn metrics_use_the_prometheus_names() {
+    let (server, address) = start(Listener::new(local())).await;
+    assert_eq!(
+        send(address, &get("npm.example.org", "/x")).await.status,
+        501
+    );
+    assert_eq!(
+        send(address, &get("unknown.example.org", "/x"))
+            .await
+            .status,
+        404
+    );
+    let admin = server.admin_address();
+    let mut text = String::new();
+    // The point is recorded when the response body ends, just after the client has it.
+    for _ in 0..50 {
+        text = send(admin, &get("localhost", "/metrics")).await.body;
+        if text.contains("http_response_status_code=\"404\"") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        text.contains("# TYPE http_server_request_duration_seconds histogram"),
+        "{text}"
+    );
+    let routed = text
+        .lines()
+        .find(|line| {
+            line.starts_with("http_server_request_duration_seconds_count{")
+                && line.contains("http_response_status_code=\"501\"")
+        })
+        .unwrap_or_else(|| panic!("no routed request in {text}"));
+    for attribute in [
+        "cache=\"npm\"",
+        "ecosystem=\"echo\"",
+        "http_request_method=\"GET\"",
+        "network_protocol_version=\"1.1\"",
+        "server_address=\"npm.example.org\"",
+        "url_scheme=\"http\"",
+        "error_type=\"501\"",
+    ] {
+        assert!(
+            routed.contains(attribute),
+            "{attribute} missing from {routed}"
+        );
+    }
+    let unrouted = text
+        .lines()
+        .find(|line| {
+            line.starts_with("http_server_request_duration_seconds_count{")
+                && line.contains("http_response_status_code=\"404\"")
+        })
+        .unwrap_or_else(|| panic!("no 404 in {text}"));
+    assert!(!unrouted.contains("server_address"), "{unrouted}");
+    assert!(text.contains("le=\"0.005\""), "{text}");
+    #[cfg(target_os = "linux")]
+    assert!(text.contains("process_resident_memory_bytes"), "{text}");
+}
+
+/// Log output collected in memory.
+#[derive(Clone, Default)]
+struct Captured(Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for Captured {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn every_request_gets_one_access_line() {
+    let captured = Captured::default();
+    let writer = captured.clone();
+    // With exactly one dispatcher registered, tracing-core computes a new callsite's interest
+    // from the default of whichever thread reaches it first, and caches it for every thread: a
+    // parallel test reaching the access line first, with no subscriber, would disable it here
+    // too. A second dispatcher, kept alive for the test, makes it ask every dispatcher instead.
+    let _second = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+    // A current-thread runtime: the server's tasks run on this thread, under this subscriber.
+    let _logging = tracing::subscriber::set_default(
+        tracing_subscriber::fmt()
+            .json()
+            .with_writer(move || writer.clone())
+            .finish(),
+    );
+    let (_server, address) = start(Listener::new(local())).await;
+    let request = with_headers(
+        "npm.example.org",
+        "/lodash?token=secret",
+        "traceparent: 00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01\r\n",
+    );
+    let reply = send(address, &request).await;
+    assert_eq!(reply.status, 501);
+    let mut line = String::new();
+    for _ in 0..50 {
+        let text = String::from_utf8(captured.0.lock().unwrap().clone()).unwrap();
+        if let Some(found) = text
+            .lines()
+            .find(|l| l.contains("\"target\":\"cachedaddy::access\""))
+        {
+            line = found.to_owned();
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    for field in [
+        "\"method\":\"GET\"",
+        "\"host\":\"npm.example.org\"",
+        "\"path\":\"/lodash\"",
+        "\"status\":501",
+        &format!("\"bytes\":{}", reply.body.len()),
+        "\"complete\":true",
+        "\"duration_ms\":",
+        "\"cache\":\"npm\"",
+        "\"client\":\"127.0.0.1\"",
+        "\"trace_id\":\"4bf92f3577b34da6a3ce929d0e0e4736\"",
+    ] {
+        assert!(line.contains(field), "{field} missing from {line:?}");
+    }
+    assert!(
+        !line.contains("secret"),
+        "the query string was logged: {line}"
+    );
+}
+
+fn gate() -> (Arc<Gate>, mpsc::UnboundedReceiver<()>, Arc<Semaphore>) {
+    let (arrived, waiting) = mpsc::unbounded_channel();
+    let open = Arc::new(Semaphore::new(0));
+    let gate = Arc::new(Gate {
+        arrived,
+        open: Arc::clone(&open),
+    });
+    (gate, waiting, open)
+}
+
+async fn refused(address: SocketAddr) -> bool {
+    for _ in 0..100 {
+        if TcpStream::connect(address).await.is_err() {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    false
+}
+
+#[tokio::test]
+async fn shutdown_drains_in_flight_requests() {
+    let (gate, mut waiting, open) = gate();
+    let server = start_with(Listener::new(local()), caches(), gate).await;
+    let address = server.addresses().await[0];
+    let admin = server.admin_address();
+    let in_flight = tokio::spawn(send(address, get("npm.example.org", "/x")));
+    waiting.recv().await.unwrap();
+    let shutdown = tokio::spawn(server.shutdown(Duration::from_secs(10)));
+    assert!(refused(address).await, "still accepting while draining");
+    // Time for a cut connection to reach the client, if it were cut.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(!in_flight.is_finished(), "the in-flight request was cut");
+    assert_eq!(send(admin, &get("localhost", "/readyz")).await.status, 503);
+    open.add_permits(1);
+    assert_eq!(in_flight.await.unwrap().status, 501);
+    assert_eq!(shutdown.await.unwrap().cut, 0);
+    assert!(
+        refused(admin).await,
+        "the admin listener outlived the shutdown"
+    );
+}
+
+#[tokio::test]
+async fn shutdown_cuts_what_outlives_the_grace_period() {
+    let (gate, mut waiting, _open) = gate();
+    let server = start_with(Listener::new(local()), caches(), gate).await;
+    let address = server.addresses().await[0];
+    let in_flight = tokio::spawn(send(address, get("npm.example.org", "/x")));
+    waiting.recv().await.unwrap();
+    let drained = server.shutdown(Duration::from_millis(100)).await;
+    assert_eq!(drained.cut, 1);
+    assert_eq!(in_flight.await.unwrap().status, 0);
+}
+
+#[tokio::test]
+async fn reload_swaps_routes_and_keeps_unchanged_listeners() {
+    let server = start_with(Listener::new(local()), caches(), Arc::new(PlanStub)).await;
+    let address = server.addresses().await[0];
+    assert!(
+        send(address, &get("npm.example.org", "/x"))
+            .await
+            .body
+            .contains("cache: npm\n")
+    );
+    // A keep-alive connection opened before the reload.
+    let mut early = TcpStream::connect(address).await.unwrap();
+
+    let routes = RouteTable::new(vec![route("npm-two", &["npm.example.org"], "/")]).unwrap();
+    let reloaded = server
+        .reload(
+            vec![Listener::new(local())],
+            &admin(),
+            routes,
+            Duration::from_secs(1),
+        )
+        .await
+        .unwrap();
+    assert_eq!(reloaded.kept, [local()]);
+    assert!(reloaded.added.is_empty() && reloaded.removed.is_empty());
+    assert_eq!(server.addresses().await, [address]);
+
+    let reply = send(address, &get("npm.example.org", "/x")).await;
+    assert!(reply.body.contains("cache: npm-two\n"), "{reply:?}");
+    assert_eq!(
+        send(address, &get("cache.example.org", "/x")).await.status,
+        404
+    );
+    early
+        .write_all(&get("npm.example.org", "/x"))
+        .await
+        .unwrap();
+    let reply = parse(&closed_within(&mut early, Duration::from_secs(5)).await);
+    assert!(reply.body.contains("cache: npm-two\n"), "{reply:?}");
+}
+
+#[tokio::test]
+async fn reload_moves_listeners_and_refuses_a_bad_configuration() {
+    let server = start_with(Listener::new(local()), caches(), Arc::new(PlanStub)).await;
+    let old = server.addresses().await[0];
+
+    let mut broken = Listener::new(local());
+    broken.tls = Some(Tls {
+        cert: PathBuf::from("/nonexistent/cert.pem"),
+        key: PathBuf::from("/nonexistent/key.pem"),
+    });
+    let error = server
+        .reload(
+            vec![broken],
+            &admin(),
+            RouteTable::default(),
+            Duration::from_secs(1),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("/nonexistent/cert.pem"),
+        "{error}"
+    );
+    assert!(
+        send(old, &get("npm.example.org", "/x"))
+            .await
+            .body
+            .contains("cache: npm\n")
+    );
+
+    let moved = SocketAddr::from(([127, 0, 0, 2], 0));
+    let mut changed_admin = admin();
+    changed_admin.allow = prefixes(&["127.0.0.0/8"]);
+    let reloaded = server
+        .reload(
+            vec![Listener::new(moved)],
+            &changed_admin,
+            RouteTable::new(caches()).unwrap(),
+            Duration::from_secs(1),
+        )
+        .await
+        .unwrap();
+    assert_eq!(reloaded.added, [moved]);
+    assert_eq!(reloaded.removed, [local()]);
+    assert_eq!(reloaded.needs_restart.len(), 1, "{reloaded:?}");
+    let new = server.addresses().await[0];
+    assert_eq!(new.ip(), moved.ip());
+    assert!(refused(old).await, "the removed listener still accepts");
+    assert_eq!(send(new, &get("npm.example.org", "/x")).await.status, 501);
+}
+
+/// A temporary directory, removed (by exact paths) when dropped.
+struct Scratch(PathBuf, Vec<PathBuf>);
+
+impl Scratch {
+    fn new() -> Self {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "cachedaddy-core-test-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        Self(dir, Vec::new())
+    }
+
+    fn write(&mut self, name: &str, text: &str) -> PathBuf {
+        let path = self.0.join(name);
+        std::fs::write(&path, text).unwrap();
+        self.1.push(path.clone());
+        path
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        for file in &self.1 {
+            let _ = std::fs::remove_file(file);
+        }
+        let _ = std::fs::remove_dir(&self.0);
+    }
+}
+
+#[tokio::test]
+async fn tls_serves_both_protocols_by_alpn() {
+    let certified = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).unwrap();
+    let mut scratch = Scratch::new();
+    let mut listener = Listener::new(local());
+    listener.tls = Some(Tls {
+        cert: scratch.write("cert.pem", &certified.cert.pem()),
+        key: scratch.write("key.pem", &certified.signing_key.serialize_pem()),
+    });
+    let server = start_with(
+        listener,
+        vec![route("local", &["localhost"], "/")],
+        Arc::new(PlanStub),
+    )
+    .await;
+    let address = server.addresses().await[0];
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(certified.cert.der().clone()).unwrap();
+    for alpn in [&b"h2"[..], b"http/1.1"] {
+        let mut config = rustls::ClientConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(roots.clone())
+        .with_no_client_auth();
+        config.alpn_protocols = vec![alpn.to_vec()];
+        let connector = tokio_rustls::TlsConnector::from(Arc::new(config));
+        let tcp = TcpStream::connect(address).await.unwrap();
+        let name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
+        let tls = TokioIo::new(connector.connect(name, tcp).await.unwrap());
+        let uri = format!("https://localhost:{}/x", address.port());
+        let response = if alpn == b"h2" {
+            let (mut sender, connection) =
+                hyper::client::conn::http2::handshake(TokioExecutor::new(), tls)
+                    .await
+                    .unwrap();
+            tokio::spawn(connection);
+            let request = http::Request::get(&uri)
+                .body(Empty::<Bytes>::new())
+                .unwrap();
+            sender.send_request(request).await.unwrap()
+        } else {
+            let (mut sender, connection) =
+                hyper::client::conn::http1::handshake(tls).await.unwrap();
+            tokio::spawn(connection);
+            let request = http::Request::get("/x")
+                .header("host", format!("localhost:{}", address.port()))
+                .body(Empty::<Bytes>::new())
+                .unwrap();
+            sender.send_request(request).await.unwrap()
+        };
+        let version = response.version();
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        let body = String::from_utf8_lossy(&body);
+        assert!(body.contains("cache: local\n"), "{body}");
+        assert!(
+            body.contains(&format!("base_url: https://localhost:{}\n", address.port())),
+            "{body}"
+        );
+        let expected = if alpn == b"h2" {
+            http::Version::HTTP_2
+        } else {
+            http::Version::HTTP_11
+        };
+        assert_eq!(version, expected);
+    }
+}
+
+#[tokio::test]
+async fn inherited_sockets_are_used_for_their_address() {
+    let socket = std::net::TcpListener::bind(local()).unwrap();
+    let address = socket.local_addr().unwrap();
+    let server = Server::start(
+        Spec {
+            listeners: vec![Listener::new(address)],
+            admin: admin(),
+            routes: RouteTable::new(caches()).unwrap(),
+        },
+        Arc::new(PlanStub),
+        Arc::new(Metrics::new().unwrap()),
+        Inherited::from_sockets(vec![socket]),
+    )
+    .await
+    .unwrap();
+    assert_eq!(server.addresses().await, [address]);
+    assert_eq!(
+        send(address, &get("npm.example.org", "/x")).await.status,
+        501
+    );
+}

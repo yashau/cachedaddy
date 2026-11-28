@@ -1,0 +1,684 @@
+//! One listening socket: accepting under a connection cap, TLS, choosing HTTP/1.1 or HTTP/2,
+//! timeouts, and draining.
+//!
+//! Each accepted connection is served by hyper directly (not hyper-util's auto builder, whose
+//! protocol sniffing has no timeout and which hides HTTP/1's header size limit). The protocol
+//! comes from TLS ALPN, or from the first bytes (HTTP/2's preface) on plain connections; the TLS
+//! handshake and the sniffing must finish within `header_timeout`.
+
+use std::convert::Infallible;
+use std::future::Future;
+use std::io;
+use std::net::SocketAddr;
+use std::path::Path;
+use std::pin::{Pin, pin};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, RwLock};
+use std::task::{Context, Poll, ready};
+use std::time::Duration;
+
+use cachedaddy_api::BoxFuture;
+use hyper::body::Incoming;
+use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
+use rustls::ServerConfig;
+use rustls::pki_types::pem::PemObject as _;
+use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, ReadBuf};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{Notify, Semaphore, watch};
+use tokio::time::{Instant, Sleep};
+use tokio_rustls::TlsAcceptor;
+use tracing::{debug, warn};
+
+use crate::handler::Response;
+use crate::net::{AddrPrefix, allowed};
+use crate::settings;
+
+/// A listener's settings as connections use them. A reload swaps in new settings; connections
+/// accepted after that use them, earlier ones keep theirs.
+#[derive(Clone)]
+pub(crate) struct Settings {
+    pub(crate) allow: Vec<AddrPrefix>,
+    pub(crate) trusted_proxies: Vec<AddrPrefix>,
+    pub(crate) tls: Option<TlsAcceptor>,
+    pub(crate) max_header_size: usize,
+    pub(crate) header_timeout: Duration,
+    pub(crate) body_timeout: Duration,
+    pub(crate) idle_timeout: Duration,
+}
+
+impl std::fmt::Debug for Settings {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Settings")
+            .field("allow", &self.allow)
+            .field("trusted_proxies", &self.trusted_proxies)
+            .field("tls", &self.tls.is_some())
+            .field("max_header_size", &self.max_header_size)
+            .field("header_timeout", &self.header_timeout)
+            .field("body_timeout", &self.body_timeout)
+            .field("idle_timeout", &self.idle_timeout)
+            .finish()
+    }
+}
+
+impl Settings {
+    /// A client listener's settings; reads its certificate and key, if it has TLS.
+    pub(crate) fn client(listener: &settings::Listener) -> Result<Self, String> {
+        let tls = match &listener.tls {
+            Some(tls) => Some(
+                acceptor(&tls.cert, &tls.key)
+                    .map_err(|error| format!("listener {}: TLS: {error}", listener.address))?,
+            ),
+            None => None,
+        };
+        Ok(Self::with_tls(listener, tls))
+    }
+
+    /// The admin listener's settings: plain HTTP, default limits.
+    pub(crate) fn admin(admin: &settings::Admin) -> Self {
+        let mut listener = settings::Listener::new(admin.address);
+        listener.allow.clone_from(&admin.allow);
+        Self::with_tls(&listener, None)
+    }
+
+    fn with_tls(listener: &settings::Listener, tls: Option<TlsAcceptor>) -> Self {
+        Self {
+            allow: listener.allow.clone(),
+            trusted_proxies: listener.trusted_proxies.clone(),
+            tls,
+            max_header_size: usize::try_from(listener.max_header_size.0).unwrap_or(usize::MAX),
+            header_timeout: listener.header_timeout.0,
+            body_timeout: listener.body_timeout.0,
+            idle_timeout: listener.idle_timeout.0,
+        }
+    }
+}
+
+/// Builds a TLS acceptor from PEM files, offering HTTP/2 and HTTP/1.1 by ALPN.
+fn acceptor(cert: &Path, key: &Path) -> Result<TlsAcceptor, String> {
+    let certs = CertificateDer::pem_file_iter(cert)
+        .and_then(Iterator::collect::<Result<Vec<_>, _>>)
+        .map_err(|error| format!("cannot read the certificate {}: {error}", cert.display()))?;
+    if certs.is_empty() {
+        return Err(format!("no certificate in {}", cert.display()));
+    }
+    let key = PrivateKeyDer::from_pem_file(key)
+        .map_err(|error| format!("cannot read the key {}: {error}", key.display()))?;
+    let mut config =
+        ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+            .with_safe_default_protocol_versions()
+            .map_err(|error| error.to_string())?
+            .with_no_client_auth()
+            .with_single_cert(certs, key)
+            .map_err(|error| format!("the certificate and key do not fit: {error}"))?;
+    config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    Ok(TlsAcceptor::from(Arc::new(config)))
+}
+
+/// One accepted connection, as services see it.
+#[derive(Debug)]
+pub(crate) struct Conn {
+    /// The socket peer.
+    pub(crate) peer: SocketAddr,
+    /// Whether it arrived over TLS.
+    pub(crate) tls: bool,
+    /// The listener's settings when it was accepted.
+    pub(crate) settings: Arc<Settings>,
+}
+
+/// What answers the requests on a listener: the router, or the admin endpoints.
+pub(crate) trait Service: Send + Sync + 'static {
+    /// Answers one request. Every failure is a response; the connection never sees an error.
+    fn call(&self, conn: &Conn, request: http::Request<Incoming>) -> BoxFuture<'static, Response>;
+}
+
+/// Where a listener is in its life.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Phase {
+    /// Accepting and serving.
+    Running,
+    /// Not accepting; open connections finish their requests and close.
+    Draining,
+    /// Every connection is cut.
+    Abort,
+}
+
+/// Counts what is still running on a listener: its accept loop and each connection.
+#[derive(Debug, Default)]
+struct Tracker {
+    active: AtomicUsize,
+    idle: Notify,
+}
+
+struct Guard(Arc<Tracker>);
+
+impl Tracker {
+    fn enter(self: &Arc<Self>) -> Guard {
+        self.active.fetch_add(1, Ordering::AcqRel);
+        Guard(Arc::clone(self))
+    }
+
+    async fn wait_idle(&self) {
+        loop {
+            let mut notified = pin!(self.idle.notified());
+            notified.as_mut().enable();
+            if self.active.load(Ordering::Acquire) == 0 {
+                return;
+            }
+            notified.await;
+        }
+    }
+}
+
+impl Drop for Guard {
+    fn drop(&mut self) {
+        if self.0.active.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.0.idle.notify_waiters();
+        }
+    }
+}
+
+/// A listener that is serving.
+#[derive(Debug)]
+pub(crate) struct Running {
+    /// The address as configured (which may have port 0).
+    pub(crate) configured: SocketAddr,
+    /// The address it is bound to.
+    pub(crate) local: SocketAddr,
+    /// The cap it was started with; a change needs a restart.
+    pub(crate) max_connections: usize,
+    settings: Arc<RwLock<Arc<Settings>>>,
+    phase: watch::Sender<Phase>,
+    tracker: Arc<Tracker>,
+}
+
+impl Running {
+    /// Starts accepting on `listener`.
+    pub(crate) fn start(
+        listener: TcpListener,
+        configured: SocketAddr,
+        max_connections: usize,
+        settings: Settings,
+        service: Arc<dyn Service>,
+    ) -> io::Result<Self> {
+        let local = listener.local_addr()?;
+        let settings = Arc::new(RwLock::new(Arc::new(settings)));
+        let (phase, _) = watch::channel(Phase::Running);
+        let tracker = Arc::new(Tracker::default());
+        let accept = Accept {
+            listener,
+            settings: Arc::clone(&settings),
+            slots: Arc::new(Semaphore::new(max_connections)),
+            phase: phase.subscribe(),
+            tracker: Arc::clone(&tracker),
+            service,
+        };
+        let guard = tracker.enter();
+        tokio::spawn(async move {
+            accept.run().await;
+            drop(guard);
+        });
+        Ok(Self {
+            configured,
+            local,
+            max_connections,
+            settings,
+            phase,
+            tracker,
+        })
+    }
+
+    /// Uses `settings` for connections accepted from now on.
+    pub(crate) fn update(&self, settings: Settings) {
+        let mut current = self
+            .settings
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *current = Arc::new(settings);
+    }
+
+    /// Stops accepting (the socket closes) and asks every connection to finish its requests and
+    /// close.
+    pub(crate) fn drain(&self) {
+        self.phase.send_replace(Phase::Draining);
+    }
+
+    /// Cuts every connection.
+    pub(crate) fn abort(&self) {
+        self.phase.send_replace(Phase::Abort);
+    }
+
+    /// Open connections, and the accept loop if it is still running.
+    pub(crate) fn active(&self) -> usize {
+        self.tracker.active.load(Ordering::Acquire)
+    }
+
+    /// Waits until the accept loop and every connection have ended.
+    pub(crate) async fn idle(&self) {
+        self.tracker.wait_idle().await;
+    }
+
+    /// Drains, waits up to `grace`, then cuts what is left. Returns how many connections were
+    /// cut.
+    pub(crate) async fn stop(&self, grace: Duration) -> usize {
+        self.drain();
+        if tokio::time::timeout(grace, self.idle()).await.is_ok() {
+            return 0;
+        }
+        let cut = self.active();
+        self.abort();
+        // Cut connections end at their next poll; this only waits for that.
+        let _ = tokio::time::timeout(Duration::from_secs(5), self.idle()).await;
+        cut
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        self.phase.send_replace(Phase::Abort);
+    }
+}
+
+/// Waits until `phase` leaves [`Phase::Running`] (or its sender is gone).
+async fn stopping(phase: &mut watch::Receiver<Phase>) {
+    let _ = phase.wait_for(|phase| *phase != Phase::Running).await;
+}
+
+struct Accept {
+    listener: TcpListener,
+    settings: Arc<RwLock<Arc<Settings>>>,
+    slots: Arc<Semaphore>,
+    phase: watch::Receiver<Phase>,
+    tracker: Arc<Tracker>,
+    service: Arc<dyn Service>,
+}
+
+impl Accept {
+    async fn run(mut self) {
+        loop {
+            let slot = tokio::select! {
+                biased;
+                () = stopping(&mut self.phase) => return,
+                slot = Arc::clone(&self.slots).acquire_owned() => match slot {
+                    Ok(slot) => slot,
+                    Err(_) => return,
+                },
+            };
+            let (stream, peer) = tokio::select! {
+                biased;
+                () = stopping(&mut self.phase) => return,
+                accepted = self.listener.accept() => match accepted {
+                    Ok(accepted) => accepted,
+                    Err(error) => {
+                        // Out of file descriptors, most likely; wait rather than spin.
+                        warn!(%error, address = ?self.listener.local_addr().ok(), "cannot accept a connection");
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                        continue;
+                    }
+                },
+            };
+            let settings = Arc::clone(
+                &self
+                    .settings
+                    .read()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner),
+            );
+            // A proxy may carry clients the allowlist admits, so its own address is checked per
+            // request, against the forwarded client address.
+            let ip = peer.ip();
+            if !allowed(&settings.allow, ip)
+                && !settings.trusted_proxies.iter().any(|p| p.contains(ip))
+            {
+                debug!(%peer, "connection refused by the listener's allowlist");
+                continue;
+            }
+            let guard = self.tracker.enter();
+            let connection = Connection {
+                stream,
+                peer,
+                settings,
+                service: Arc::clone(&self.service),
+                phase: self.phase.clone(),
+            };
+            tokio::spawn(async move {
+                connection.run().await;
+                drop((slot, guard));
+            });
+        }
+    }
+}
+
+/// Any byte stream a connection can run over: TCP, or TLS over TCP.
+trait Io: AsyncRead + AsyncWrite + Send + Unpin {}
+
+impl<T: AsyncRead + AsyncWrite + Send + Unpin> Io for T {}
+
+const H2_PREFACE: &[u8; 24] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+
+struct Connection {
+    stream: TcpStream,
+    peer: SocketAddr,
+    settings: Arc<Settings>,
+    service: Arc<dyn Service>,
+    phase: watch::Receiver<Phase>,
+}
+
+impl Connection {
+    async fn run(mut self) {
+        let _ = self.stream.set_nodelay(true);
+        let settings = Arc::clone(&self.settings);
+        let stream = IdleIo::new(self.stream, settings.idle_timeout);
+        let setup = tokio::time::timeout(settings.header_timeout, setup(stream, &settings));
+        let setup = tokio::select! {
+            biased;
+            () = stopping(&mut self.phase) => return,
+            setup = setup => setup,
+        };
+        let (io, tls, http2) = match setup {
+            Ok(Ok(ready)) => ready,
+            Ok(Err(error)) => {
+                debug!(peer = %self.peer, %error, "connection closed before its first request");
+                return;
+            }
+            Err(_) => {
+                debug!(peer = %self.peer, "connection closed: no request head in time");
+                return;
+            }
+        };
+        let conn = Arc::new(Conn {
+            peer: self.peer,
+            tls,
+            settings: Arc::clone(&settings),
+        });
+        let service = self.service;
+        let service = hyper::service::service_fn(move |request| {
+            let response = service.call(&conn, request);
+            async move { Ok::<_, Infallible>(response.await) }
+        });
+        let io = TokioIo::new(io);
+        if http2 {
+            let mut builder = hyper::server::conn::http2::Builder::new(TokioExecutor::new());
+            builder
+                .timer(TokioTimer::new())
+                .max_header_list_size(u32::try_from(settings.max_header_size).unwrap_or(u32::MAX));
+            drive(
+                builder.serve_connection(io, service),
+                &mut self.phase,
+                self.peer,
+            )
+            .await;
+        } else {
+            let mut builder = hyper::server::conn::http1::Builder::new();
+            builder
+                .timer(TokioTimer::new())
+                .header_read_timeout(settings.header_timeout)
+                .max_header_size(settings.max_header_size);
+            drive(
+                builder.serve_connection(io, service),
+                &mut self.phase,
+                self.peer,
+            )
+            .await;
+        }
+    }
+}
+
+/// The TLS handshake, if any, and the protocol: by ALPN, or by the first bytes.
+async fn setup(
+    stream: IdleIo<TcpStream>,
+    settings: &Settings,
+) -> io::Result<(Prefixed<Box<dyn Io>>, bool, bool)> {
+    let (mut io, tls, alpn): (Box<dyn Io>, bool, Option<bool>) = match &settings.tls {
+        Some(acceptor) => {
+            let stream = acceptor.accept(stream).await?;
+            let alpn = stream.get_ref().1.alpn_protocol().map(|p| p == b"h2");
+            (Box::new(stream), true, alpn)
+        }
+        None => (Box::new(stream), false, None),
+    };
+    if let Some(http2) = alpn {
+        return Ok((Prefixed::new(Vec::new(), io), tls, http2));
+    }
+    let mut seen = vec![0; H2_PREFACE.len()];
+    let mut filled = 0;
+    while filled < seen.len() {
+        let read = io.read(&mut seen[filled..]).await?;
+        if read == 0 {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        filled += read;
+        if seen[..filled] != H2_PREFACE[..filled] {
+            seen.truncate(filled);
+            return Ok((Prefixed::new(seen, io), tls, false));
+        }
+    }
+    Ok((Prefixed::new(seen, io), tls, true))
+}
+
+/// A hyper connection that can be asked to finish gracefully.
+trait Graceful: Future<Output = hyper::Result<()>> {
+    fn graceful(self: Pin<&mut Self>);
+}
+
+impl<I, S> Graceful for hyper::server::conn::http1::Connection<I, S>
+where
+    S: hyper::service::HttpService<Incoming>,
+    S::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+    I: hyper::rt::Read + hyper::rt::Write + Unpin,
+    S::ResBody: http_body::Body + 'static,
+    <S::ResBody as http_body::Body>::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+{
+    fn graceful(self: Pin<&mut Self>) {
+        self.graceful_shutdown();
+    }
+}
+
+impl<I, S, E, B> Graceful for hyper::server::conn::http2::Connection<I, S, E>
+where
+    S: hyper::service::HttpService<Incoming, ResBody = B>,
+    S::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+    I: hyper::rt::Read + hyper::rt::Write + Unpin,
+    B: http_body::Body + 'static,
+    B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+    E: hyper::rt::bounds::Http2ServerConnExec<S::Future, B>,
+{
+    fn graceful(self: Pin<&mut Self>) {
+        self.graceful_shutdown();
+    }
+}
+
+/// Runs a connection to its end, finishing gracefully when the listener drains and dropping it
+/// when the listener aborts.
+async fn drive(conn: impl Graceful, phase: &mut watch::Receiver<Phase>, peer: SocketAddr) {
+    let mut conn = pin!(conn);
+    let mut draining = false;
+    loop {
+        let now = *phase.borrow_and_update();
+        match now {
+            Phase::Abort => return,
+            Phase::Draining if !draining => {
+                draining = true;
+                conn.as_mut().graceful();
+            }
+            _ => {}
+        }
+        tokio::select! {
+            ended = conn.as_mut() => {
+                if let Err(error) = ended {
+                    debug!(%peer, %error, "connection ended with an error");
+                }
+                return;
+            }
+            changed = phase.changed() => {
+                if changed.is_err() {
+                    return;
+                }
+            }
+        }
+    }
+}
+
+/// Closes a connection on which nothing moves either way for `timeout`.
+struct IdleIo<T> {
+    inner: T,
+    timeout: Duration,
+    deadline: Pin<Box<Sleep>>,
+}
+
+impl<T> IdleIo<T> {
+    fn new(inner: T, timeout: Duration) -> Self {
+        Self {
+            inner,
+            timeout,
+            deadline: Box::pin(tokio::time::sleep(timeout)),
+        }
+    }
+
+    fn moved(&mut self) {
+        let deadline = Instant::now() + self.timeout;
+        self.deadline.as_mut().reset(deadline);
+    }
+
+    fn expired<R>(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<R>> {
+        ready!(self.deadline.as_mut().poll(cx));
+        Poll::Ready(Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "the connection was idle too long",
+        )))
+    }
+}
+
+impl<T: AsyncRead + Unpin> AsyncRead for IdleIo<T> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let before = buf.filled().len();
+        match Pin::new(&mut self.inner).poll_read(cx, buf) {
+            Poll::Ready(Ok(())) => {
+                if buf.filled().len() > before {
+                    self.moved();
+                }
+                Poll::Ready(Ok(()))
+            }
+            Poll::Ready(Err(error)) => Poll::Ready(Err(error)),
+            Poll::Pending => self.expired(cx),
+        }
+    }
+}
+
+impl<T: AsyncWrite + Unpin> AsyncWrite for IdleIo<T> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        match Pin::new(&mut self.inner).poll_write(cx, buf) {
+            Poll::Ready(Ok(written)) => {
+                if written > 0 {
+                    self.moved();
+                }
+                Poll::Ready(Ok(written))
+            }
+            Poll::Ready(Err(error)) => Poll::Ready(Err(error)),
+            Poll::Pending => self.expired(cx),
+        }
+    }
+
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        match Pin::new(&mut self.inner).poll_write_vectored(cx, bufs) {
+            Poll::Ready(Ok(written)) => {
+                if written > 0 {
+                    self.moved();
+                }
+                Poll::Ready(Ok(written))
+            }
+            Poll::Ready(Err(error)) => Poll::Ready(Err(error)),
+            Poll::Pending => self.expired(cx),
+        }
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.inner.is_write_vectored()
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match Pin::new(&mut self.inner).poll_flush(cx) {
+            Poll::Pending => self.expired(cx),
+            done @ Poll::Ready(_) => done,
+        }
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+/// Replays the bytes read to choose the protocol, then reads on.
+struct Prefixed<T> {
+    prefix: Vec<u8>,
+    read: usize,
+    inner: T,
+}
+
+impl<T> Prefixed<T> {
+    fn new(prefix: Vec<u8>, inner: T) -> Self {
+        Self {
+            prefix,
+            read: 0,
+            inner,
+        }
+    }
+}
+
+impl<T: AsyncRead + Unpin> AsyncRead for Prefixed<T> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        if self.read < self.prefix.len() {
+            let rest = &self.prefix[self.read..];
+            let n = rest.len().min(buf.remaining());
+            buf.put_slice(&rest[..n]);
+            self.read += n;
+            return Poll::Ready(Ok(()));
+        }
+        Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl<T: AsyncWrite + Unpin> AsyncWrite for Prefixed<T> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.inner).poll_write_vectored(cx, bufs)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.inner.is_write_vectored()
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}

@@ -5,13 +5,14 @@
 
 use std::ffi::OsString;
 use std::fmt::{self, Write as _};
-use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use cachedaddy_api::{
     BlobStore, ByteSize, CacheName, Exporter, HumanDuration, InstanceName, MetadataStore, Protocol,
 };
+pub use cachedaddy_core::net::{AddrPrefix, Host, PathPrefix};
+pub use cachedaddy_core::settings::{Admin, Listener, Shutdown, Tls};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use toml::{Table, Value};
@@ -21,12 +22,12 @@ use crate::overrides;
 use crate::registry::{Builder, PrepareError, Registry, Slot};
 
 /// The top-level sections.
-const SECTIONS: [&str; 7] = [
-    "log", "limits", "listener", "cache", "blob", "metadata", "exporter",
+const SECTIONS: [&str; 9] = [
+    "log", "limits", "admin", "shutdown", "listener", "cache", "blob", "metadata", "exporter",
 ];
 
 /// The keys of a `[[cache]]` table the core reads; every other key is the protocol plugin's.
-const CACHE_KEYS: [&str; 7] = [
+const CACHE_KEYS: [&str; 8] = [
     "name",
     "type",
     "hosts",
@@ -34,7 +35,11 @@ const CACHE_KEYS: [&str; 7] = [
     "allow",
     "max_size",
     "max_idle",
+    "max_request_body",
 ];
+
+/// The range `max_header_size` must be in.
+const HEADER_SIZES: std::ops::RangeInclusive<u64> = (1 << 10)..=(1 << 20);
 
 /// A validated configuration, as `check-config` prints it.
 #[derive(Debug, Serialize)]
@@ -43,6 +48,10 @@ pub struct Config {
     pub log: Log,
     /// `[limits]`.
     pub limits: Limits,
+    /// `[admin]`.
+    pub admin: Admin,
+    /// `[shutdown]`.
+    pub shutdown: Shutdown,
     /// `[[listener]]`.
     pub listener: Vec<Listener>,
     /// `[[cache]]`.
@@ -105,33 +114,6 @@ impl Default for Limits {
     }
 }
 
-/// One `[[listener]]`: a socket clients connect to.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Listener {
-    /// Where it listens, such as `[::]:443`.
-    pub address: SocketAddr,
-    /// Client address prefixes allowed; empty allows all.
-    #[serde(default)]
-    pub allow: Vec<AddrPrefix>,
-    /// Proxies whose forwarded headers are trusted for the client address (R44).
-    #[serde(default)]
-    pub trusted_proxies: Vec<AddrPrefix>,
-    /// TLS from certificate files; plain HTTP if absent.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tls: Option<Tls>,
-}
-
-/// A listener's TLS certificate and key, PEM files.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Tls {
-    /// The certificate chain.
-    pub cert: PathBuf,
-    /// The private key.
-    pub key: PathBuf,
-}
-
 /// One `[[cache]]`: the core's keys and the protocol plugin's settings, side by side in one table.
 #[derive(Debug, Serialize)]
 pub struct Cache {
@@ -166,6 +148,14 @@ pub struct CacheCommon {
     /// Entries unused for longer are evicted (R31).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_idle: Option<HumanDuration>,
+    /// The largest request body the cache reads (git's `upload-pack` negotiation, the Actions
+    /// cache API); larger gets 413.
+    #[serde(default = "default_max_request_body")]
+    pub max_request_body: ByteSize,
+}
+
+const fn default_max_request_body() -> ByteSize {
+    ByteSize(1 << 20)
 }
 
 /// `[blob]` or `[metadata]`: the one backend of its kind.
@@ -249,14 +239,7 @@ impl Plugins {
                 .map_err(failed(format!("exporter.{name}")))?;
             exporters.push((name, built));
         }
-        let mut caches = Vec::new();
-        for (name, builder) in self.caches {
-            let built = builder
-                .build()
-                .await
-                .map_err(failed(format!("cache.{name}")))?;
-            caches.push((name, built));
-        }
+        let caches = build_caches(self.caches).await?;
         Ok(Instances {
             caches,
             blob,
@@ -264,6 +247,26 @@ impl Plugins {
             exporters,
         })
     }
+}
+
+/// Builds the caches' protocol instances alone, as a reload does: storage and exporters keep
+/// running.
+///
+/// # Errors
+///
+/// The first cache that fails to build.
+pub async fn build_caches(
+    caches: Vec<(CacheName, Builder<dyn Protocol>)>,
+) -> Result<Vec<(CacheName, Arc<dyn Protocol>)>, BuildError> {
+    let mut built = Vec::new();
+    for (name, builder) in caches {
+        let protocol = builder.build().await.map_err(|source| BuildError {
+            section: format!("cache.{name}"),
+            source,
+        })?;
+        built.push((name, protocol));
+    }
+    Ok(built)
 }
 
 /// A plugin instance that failed to start.
@@ -392,6 +395,8 @@ fn sections(table: Table, registry: &Registry, p: &mut Problems) -> Option<Loade
     }
     let mut log = Log::default();
     let mut limits = Limits::default();
+    let mut admin = Admin::default();
+    let mut shutdown = Shutdown::default();
     let mut listeners = Vec::new();
     let mut caches = Vec::new();
     let mut blob = None;
@@ -401,6 +406,8 @@ fn sections(table: Table, registry: &Registry, p: &mut Problems) -> Option<Loade
         match key.as_str() {
             "log" => log = p.parse(value, "log").unwrap_or_default(),
             "limits" => limits = p.parse(value, "limits").unwrap_or_default(),
+            "admin" => admin = p.parse(value, "admin").unwrap_or_default(),
+            "shutdown" => shutdown = p.parse(value, "shutdown").unwrap_or_default(),
             "listener" => {
                 for (label, item) in p.elements(value, "listener", Naming::Index) {
                     if let Some(listener) = p.parse(Value::Table(item), &label) {
@@ -438,7 +445,7 @@ fn sections(table: Table, registry: &Registry, p: &mut Problems) -> Option<Loade
             ),
         }
     }
-    check(&log, &listeners, &caches, &exporters, p);
+    check(&log, &admin, &listeners, &caches, &exporters, p);
     let (blob, blob_builder) = blob?;
     let (metadata, metadata_builder) = metadata?;
     let (cache, cache_builders): (Vec<_>, Vec<_>) = caches
@@ -459,6 +466,8 @@ fn sections(table: Table, registry: &Registry, p: &mut Problems) -> Option<Loade
         config: Config {
             log,
             limits,
+            admin,
+            shutdown,
             listener: listeners
                 .into_iter()
                 .map(|(_, listener)| listener)
@@ -483,6 +492,7 @@ type Labelled<T> = (String, T);
 /// Checks across sections, once each has parsed.
 fn check(
     log: &Log,
+    admin: &Admin,
     listeners: &[Labelled<Listener>],
     caches: &[Labelled<(Cache, Builder<dyn Protocol>)>],
     exporters: &[Labelled<(Named, Builder<dyn Exporter>)>],
@@ -500,6 +510,31 @@ fn check(
                 &format!("{label}.address"),
                 format!("{} is used by an earlier listener", listener.address),
             );
+        }
+        // Port 0 is a fresh port for each, so it never clashes.
+        if listener.address == admin.address && admin.address.port() != 0 {
+            p.push(
+                &format!("{label}.address"),
+                format!("{} is the admin listener's", listener.address),
+            );
+        }
+        if listener.max_connections == 0 {
+            p.push(&format!("{label}.max_connections"), "must be at least 1");
+        }
+        if !HEADER_SIZES.contains(&listener.max_header_size.0) {
+            p.push(
+                &format!("{label}.max_header_size"),
+                "must be from 1KiB to 1MiB",
+            );
+        }
+        for (key, value) in [
+            ("header_timeout", listener.header_timeout),
+            ("body_timeout", listener.body_timeout),
+            ("idle_timeout", listener.idle_timeout),
+        ] {
+            if value.0.is_zero() {
+                p.push(&format!("{label}.{key}"), "must be longer than 0ms");
+            }
         }
     }
     let mut routes: Vec<(&Host, &PathPrefix, &CacheName)> = Vec::new();
@@ -746,146 +781,5 @@ impl Problems {
             tables.push((label, table));
         }
         tables
-    }
-}
-
-/// A client address prefix, such as `10.0.0.0/8` or `2001:db8::/32`; a bare address is the
-/// prefix of that address alone.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(try_from = "String", into = "String")]
-pub struct AddrPrefix {
-    /// The network address, its host bits zero.
-    pub address: IpAddr,
-    /// The prefix length in bits.
-    pub len: u8,
-}
-
-impl TryFrom<String> for AddrPrefix {
-    type Error = String;
-
-    fn try_from(text: String) -> Result<Self, String> {
-        let invalid =
-            || format!("invalid address prefix {text:?}: write an address or address/length");
-        let (address, len) = match text.split_once('/') {
-            Some((address, len)) => (address, Some(len)),
-            None => (text.as_str(), None),
-        };
-        let address: IpAddr = address.parse().map_err(|_| invalid())?;
-        let (bits, max) = match address {
-            IpAddr::V4(v4) => (u128::from(u32::from(v4)), 32),
-            IpAddr::V6(v6) => (u128::from(v6), 128),
-        };
-        let len = match len {
-            Some(len) => len
-                .parse::<u8>()
-                .ok()
-                .filter(|len| *len <= max)
-                .ok_or_else(invalid)?,
-            None => max,
-        };
-        let host_bits = u128::MAX
-            .checked_shr(u32::from(len) + 128 - u32::from(max))
-            .unwrap_or(0);
-        if bits & host_bits != 0 {
-            return Err(format!(
-                "address prefix {text:?} has host bits set after /{len}"
-            ));
-        }
-        Ok(Self { address, len })
-    }
-}
-
-impl From<AddrPrefix> for String {
-    fn from(prefix: AddrPrefix) -> String {
-        format!("{}/{}", prefix.address, prefix.len)
-    }
-}
-
-/// A hostname a cache answers to, or an IP address; stored lowercase.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(try_from = "String", into = "String")]
-pub struct Host(String);
-
-impl TryFrom<String> for Host {
-    type Error = String;
-
-    fn try_from(text: String) -> Result<Self, String> {
-        let host = text.to_ascii_lowercase();
-        let label_ok = |label: &str| {
-            (1..=63).contains(&label.len())
-                && !label.starts_with('-')
-                && !label.ends_with('-')
-                && label
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
-        };
-        if host.parse::<IpAddr>().is_ok() || (host.len() <= 253 && host.split('.').all(label_ok)) {
-            Ok(Self(host))
-        } else {
-            Err(format!(
-                "invalid host {text:?}: write a hostname or an IP address, without a port"
-            ))
-        }
-    }
-}
-
-impl From<Host> for String {
-    fn from(host: Host) -> String {
-        host.0
-    }
-}
-
-impl fmt::Display for Host {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-
-/// The path a cache answers under: `/`, or `/` and segments with no trailing `/`.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(try_from = "String", into = "String")]
-pub struct PathPrefix(String);
-
-impl Default for PathPrefix {
-    fn default() -> Self {
-        Self("/".to_owned())
-    }
-}
-
-impl TryFrom<String> for PathPrefix {
-    type Error = String;
-
-    fn try_from(text: String) -> Result<Self, String> {
-        let segment_ok = |segment: &str| {
-            !segment.is_empty()
-                && segment != "."
-                && segment != ".."
-                && segment
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b"-._~".contains(&b))
-        };
-        let valid = text == "/"
-            || text
-                .strip_prefix('/')
-                .is_some_and(|rest| rest.split('/').all(segment_ok));
-        if valid {
-            Ok(Self(text))
-        } else {
-            Err(format!(
-                "invalid path prefix {text:?}: write `/` or `/` and segments of A-Z, a-z, 0-9, `-._~`, with no trailing `/`"
-            ))
-        }
-    }
-}
-
-impl From<PathPrefix> for String {
-    fn from(prefix: PathPrefix) -> String {
-        prefix.0
-    }
-}
-
-impl fmt::Display for PathPrefix {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
     }
 }

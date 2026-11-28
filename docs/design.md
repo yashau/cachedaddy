@@ -59,7 +59,7 @@ registry line. Nothing in the core changes.
 | Auth scheme | static bearer, basic; protocol schemes registered by their protocol plugin | runs it after the address allowlist, before the protocol; logs no secret | turn request credentials into allow or deny (and a principal) without upstream calls on the hot path |
 | Job-token validator | GitHub Actions | runs it on every Actions cache request | verify the token's signature against cached published keys and return its repository and branch scope |
 | DNS-01 provider | cloudflare, rfc2136 | asks for one TXT record per challenge and removes it after | create the record, returning once it is visible; delete it |
-| Exporter | prometheus, otlp, loki, sentry | feeds it through a bounded queue off the request path | never block; drop and count when its endpoint is down (logs so far; metric points and spans join with the metrics and OTLP exporters) |
+| Exporter | otlp, loki, sentry (Prometheus `/metrics` is not one: it is pulled from the core on each scrape, with no queue to bound, see *Observability*) | feeds it through a bounded queue off the request path | never block; drop and count when its endpoint is down (logs so far; metric points and spans join with the metrics and OTLP exporters) |
 | Eviction policy | global LRU, per-cache max size, per-cache idle age | runs every configured policy, combines their choices, applies reference counts and the orphan grace | choose entries or blobs to drop from the metadata store's view; delete nothing itself |
 
 The in-process coordinator and the three eviction policies are built into the core, since every
@@ -94,16 +94,29 @@ a loader would add factories without changing a trait.
 
 ## A request, end to end
 
-1. **Accept.** A listener accepts TCP, with TLS if configured. The client address is the socket
-   peer, or the forwarded header's value when the peer is a configured trusted proxy (R44).
-2. **Route.** The router picks one cache by Host and the longest matching path prefix. Unknown
-   names and paths get 404. Aliases are extra names on the same cache (R16).
-3. **Admit.** Source-address allowlists, then the cache's auth if it has any (R42).
+1. **Accept.** A listener accepts TCP, with TLS if configured, up to its connection cap. A peer
+   outside the listener's allowlist that is not a trusted proxy is closed at once. The client
+   address and scheme are the socket's, or the forwarded headers' when the peer is a configured
+   trusted proxy (R44, see *TLS and access*).
+2. **Route.** Methods other than GET, HEAD, POST and PUT get 405. The router picks one cache by
+   Host (HTTP/2's authority, or a trusted proxy's forwarded host) and the longest matching path
+   prefix, matched by whole segments (`/pypi` matches `/pypi/x`, not `/pypix`). Unknown names and
+   paths get 404 naming the host and path. Aliases are extra names on the same cache (R16); the
+   request's `base_url` is the scheme, the authority exactly as the client sent it and the
+   prefix, so rewritten documents follow the alias the client used.
+3. **Admit.** The listener's allowlist, then the cache's (both against the resolved client
+   address; 403), then the cache's auth schemes if it has any: any scheme allowing is enough,
+   otherwise 401 with every scheme's challenge (R42). Only then is the request body read whole,
+   up to the cache's `max_request_body` (413 past it, 408 if it is slower than `body_timeout`):
+   git's `upload-pack` negotiation and the Actions cache API classify by it. Response bodies are
+   never collected.
 4. **Classify.** The protocol module turns the request into a cache key and a class:
    *immutable* (kept until evicted), *mutable* (fresh for a TTL, then revalidated), *synthesised*
    (built by the module, e.g. crates' `config.json`), *pass-through* (forwarded uncached, e.g.
    `npm audit`, Actions artifacts) or *write* (Actions cache uploads). A path no rule allows is 404
-   (R13).
+   (R13). The admitted request and its plan then go to the core's `Handler`
+   (`cachedaddy_core::Handler::serve(route, request, plan)`), which does steps 5 to 9; until the
+   fetcher exists, a stub answers 501 with the plan.
 5. **Look up.** The hot index maps the key to an entry: blob hash, size, headers to replay,
    validators (ETag, Last-Modified), fetched-at. A fresh entry is served from the blob store,
    honouring `Range` (R20). The entry's last-used time is marked in memory (see *Touches*).
@@ -121,7 +134,8 @@ a loader would add factories without changing a trait.
    hash must match or the object is discarded and the client gets an error (R21). The blob is
    written under its hash, a no-op if it already exists, then one metadata transaction records
    the entry and the reference.
-10. **Record.** Access log line, metrics, trace spans and the stats accumulator are updated off
+10. **Record.** When the response body ends (or the client leaves), the access log line and the
+    request's metric point are written; trace spans and the stats accumulator are updated off
     the request path (R35-R38).
 
 ## Blob store
@@ -297,12 +311,30 @@ upstream offers before committing it.
   Cloudflare (its HTTP API) and RFC 2136 dynamic update, built with hickory-proto's update
   messages and signed with its TSIG signer (RFC 8945, HMAC-SHA256 by default); unsigned updates
   only when configured explicitly. HTTP-01 is answered on the port-80 listener. A renewed certificate is swapped in without a restart.
+  TLS uses rustls's `ring` provider (no C toolchain or CMake to build), with ALPN offering `h2`
+  and `http/1.1`.
+- **Listeners** are hyper 1 servers, HTTP/1.1 and HTTP/2 on every listener: by ALPN over TLS,
+  by HTTP/2's connection preface on plain TCP. Each connection is served by hyper's own
+  HTTP/1 or HTTP/2 builder rather than hyper-util's auto builder, whose protocol sniffing has no
+  timeout and which does not expose HTTP/1's header size limit. Per listener: `max_connections`
+  (past it the listener stops accepting, so clients wait in the kernel's backlog rather than
+  being refused); `max_header_size` (431 for HTTP/1, HTTP/2's header list limit);
+  `header_timeout` for the TLS handshake, the preface and every HTTP/1 request head, which is
+  also how long an idle HTTP/1 keep-alive connection lives (slow-loris protection);
+  `idle_timeout` closing a connection on which no byte moves either way (an idle HTTP/2
+  connection, a client that stopped reading); `body_timeout` for a request body.
 - **Behind a proxy**, listeners run plain HTTP; forwarded headers are trusted only from
-  configured proxy addresses.
-- **Access**: anonymous by default; allowlists of address prefixes per listener and per cache;
-  optional per-cache auth (static bearer or basic tokens, and the protocol's own scheme: registry
-  token login, npm `_authToken`, pip basic auth). Credentials are compared in constant time and
-  never logged.
+  configured proxy addresses. `Forwarded` (RFC 7239) wins over `X-Forwarded-*`. The address list
+  is walked from the right past every trusted proxy; the first untrusted address is the client
+  (an `unknown` or obfuscated one stops the walk at the last trusted hop). The scheme and host
+  are taken only from what trusted proxies added: in `Forwarded`, the walked element nearest the
+  client that has them; `X-Forwarded-Proto` and `X-Forwarded-Host`, the last value. They set
+  the request's `base_url` and, for the host, its route.
+- **Access**: anonymous by default; allowlists of address prefixes per listener and per cache
+  (an IPv4 client seen through a dual-stack socket matches its IPv4 prefix); optional per-cache
+  auth (static bearer or basic tokens, and the protocol's own scheme: registry token login, npm
+  `_authToken`, pip basic auth). Credentials are compared in constant time and never logged.
+  Auth schemes see the request without its body, since the body is read only once admitted.
 - **Actions cache**: every request's job token (a JWT) is verified against GitHub's published
   keys (fetched and cached), and its claims scope the request to repository and branch.
 
@@ -327,6 +359,28 @@ storage used), with `cache` and `ecosystem` attributes. `/metrics` uses the stan
 OpenTelemetry-to-Prometheus translation: dots become underscores, the unit is suffixed and
 counters end in `_total`, e.g. `http_server_request_duration_seconds`.
 
+`/metrics` is opentelemetry-prometheus reading the same OpenTelemetry instruments the OTLP
+exporter will read, into a Prometheus registry. Tested (open question 1, settled): its
+0.33.1 release names a histogram `http.server.request.duration` in `s`
+`http_server_request_duration_seconds` and a counter in `By` `…_bytes_total`; each series also
+carries `otel_scope_name="cachedaddy"`, and a `target_info` gauge holds the resource
+(`service_name="cachedaddy"`, its version). Its default histogram buckets are in milliseconds
+(0 to 10000), so `http.server.request.duration` sets OpenTelemetry's recommended boundaries in
+seconds (0.005 to 10) and adds 30, 60, 300 and 1800 for large downloads. Process metrics
+(`process_cpu_seconds_total`, `process_resident_memory_bytes`, open and max file descriptors,
+threads, start time) come from the Prometheus client's process collector in the same registry.
+
+`http.server.request.duration` is recorded when the response body ends, so it covers the whole
+transfer, with `http.request.method` (`_OTHER` for unknown methods), `http.response.status_code`,
+`url.scheme`, `network.protocol.version`, `error.type` (the status code, for 5xx) and, for a
+routed request only, `server.address` (the cache host), `cache` and `ecosystem`, so a client
+cannot mint series with made-up hosts.
+
+The access line (target `cachedaddy::access`) has `method`, `host`, `path` (without the query,
+which may hold tokens), `status`, `bytes` sent, `complete` (false when the body failed or the
+client left), `duration_ms`, `cache`, `client` (the resolved address) and `trace_id`: the
+incoming W3C `traceparent`'s trace id when valid, else a fresh one.
+
 **Stats history** (R38). Each request adds to an in-memory accumulator keyed by hour, cache,
 group and named client prefix. It is flushed every minute as upserts through the metadata trait;
 daily buckets are derived, and buckets past retention are pruned. The JSON stats API reads only
@@ -342,8 +396,10 @@ secrets as `"<redacted>"`.
 |---|---|
 | `[log]` | `format`: `json` (default) or `pretty`, overridden by `serve --log-format`; `level`: `info` (default) or `tracing` filter directives |
 | `[limits]` | `memory`: the memory cap (default `1GiB`); `max_size`: the global storage budget (optional) |
-| `[[listener]]` | `address`; `allow` and `trusted_proxies`: address prefixes; `tls = { cert, key }`: PEM files, plain HTTP without. `tls.acme` joins with ACME |
-| `[[cache]]` | `name`; `type`: the protocol plugin; `hosts`: at least one, the rest aliases; `path_prefix` (default `/`); `allow`; `max_size`; `max_idle`. Every other key is the plugin's |
+| `[admin]` | `address` (default `127.0.0.1:9464`, local only); `allow`. Serves `/livez`, `/readyz`, `/startupz`, `/metrics`; never a client listener's address |
+| `[shutdown]` | `grace`: how long in-flight requests may run after SIGTERM (default `30s`) |
+| `[[listener]]` | `address`; `allow` and `trusted_proxies`: address prefixes; `tls = { cert, key }`: PEM files, plain HTTP without. `tls.acme` joins with ACME. `max_connections` (default 1024), `max_header_size` (default `64KiB`, 1 KiB to 1 MiB), `header_timeout` (default `30s`), `body_timeout` (default `60s`), `idle_timeout` (default `2m`) |
+| `[[cache]]` | `name`; `type`: the protocol plugin; `hosts`: at least one, the rest aliases; `path_prefix` (default `/`); `allow`; `max_size`; `max_idle`; `max_request_body` (default `1MiB`). Every other key is the plugin's |
 | `[blob]`, `[metadata]` | `type`, then the plugin's keys. Both required. `type = "fs"`: `path`. `type = "redb"`: `path`; `cache_size` (default `64MiB`) |
 | `[[exporter]]` | `name` (default: the `type`); `type`; then the plugin's keys |
 
@@ -365,8 +421,16 @@ with the types it has) or by the variable that caused it.
 
 **Reload on SIGHUP**, without restarting the process; a bad reload is rejected and the old
 configuration keeps running. Loading has no side effects, so a reload is a second load beside the
-running configuration. So far SIGHUP loads, validates and logs the result; applying it (swapping
-caches and listeners) arrives with the listeners and router.
+running configuration. A valid one is then prepared in full (the caches' protocol instances
+built, certificates read, new listener addresses bound); if any step fails nothing changes.
+Then it is applied at once: the route table is swapped whole, so each request is routed by the
+old table or the new one, never a mix; a listener whose `address` is unchanged keeps its socket
+and open connections and applies its new settings (allowlists, trusted proxies, TLS files,
+header size, timeouts) to connections it accepts from then on; new addresses start serving;
+removed ones stop accepting and drain within the grace period in the background; the new
+`shutdown.grace` applies. A reload cannot change, and logs as needing a restart: a kept
+listener's `max_connections`, `[admin]`, `[log]`, `[limits]`, `[blob]`, `[metadata]` and the
+exporters.
 
 ```toml
 [log]
@@ -406,17 +470,24 @@ path = "/var/lib/cachedaddy/metadata.redb"
 
 ## Shutdown, restart and health
 
-- SIGTERM: readiness goes false, listeners stop accepting, in-flight downloads run to completion
-  within the grace period (hyper-util's graceful shutdown), touches and stats are flushed, then
-  the process exits (R39).
-- Binary upgrade: under systemd, sockets come from socket activation (`LISTEN_FDS`); the new
-  process takes over the listening sockets and the old one stops accepting and drains within
-  the grace period, so no connection is refused. Without systemd, `SO_REUSEPORT` handover: the
-  new process binds, becomes ready, then the old one drains. On Kubernetes, rolling updates gated
-  by readiness.
+- SIGTERM or SIGINT: readiness goes false, client listeners close their sockets, every open
+  connection is asked to finish (hyper's graceful shutdown: HTTP/1 closes after the response in
+  flight, HTTP/2 sends GOAWAY), in-flight downloads run to completion within `shutdown.grace`,
+  connections still open after it are cut, the admin listener stops last (so probes see the
+  drain), touches and stats are flushed, then the process exits (R39).
+- Binary upgrade: under systemd, sockets come from socket activation (`LISTEN_FDS`, with
+  `LISTEN_PID` checked): each passed TCP socket is matched to the listener (or `[admin]`) whose
+  configured address it is bound to; a listener with no passed socket binds its own, and a
+  passed socket no listener claims is closed with a warning. The new process takes over the
+  listening sockets and the old one stops accepting and drains within the grace period, so no
+  connection is refused. Without systemd, `SO_REUSEPORT` handover: the new process binds,
+  becomes ready, then the old one drains; not built yet (sockets are bound in one place,
+  `Server::start`'s `bind`, where it would go). On Kubernetes, rolling updates gated by
+  readiness.
 - Startup serves at once: the hot index fills lazily; no storage scan blocks serving.
-- `/livez`, `/readyz` and `/startupz` on an admin listener; readiness also requires the blob and
-  metadata backends to answer (R40).
+- `/livez`, `/readyz` and `/startupz` on an admin listener (R40). `/startupz` answers 200 once
+  every listener is bound; `/readyz` once started and until the drain begins, and it will also
+  require the blob and metadata backends to answer once their traits have a probe.
 
 ## Deployment
 
@@ -439,14 +510,14 @@ path = "/var/lib/cachedaddy/metadata.redb"
 | `cachedaddy` | the binary and its library: configuration loading, the plugin registry (one feature-gated line per plugin), logging, signals |
 | `cachedaddy-api` | every plugin trait and the owned types they exchange |
 | `cachedaddy-conformance` | the shared test suite for each trait |
-| `cachedaddy-core` | router, request pipeline, coalescer, fetcher, freshness, hot index, memory budget, eviction engine and built-in policies, in-process coordinator, stats accumulator, rustls and ACME |
+| `cachedaddy-core` | listeners, router, request pipeline, admin endpoints and metrics (so far); then coalescer, fetcher, freshness, hot index, memory budget, eviction engine and built-in policies, in-process coordinator, stats accumulator, ACME |
 | `cachedaddy-proto-{http,oci,apt,npm,pypi,maven,go,crates,composer,git,actions,tuf}` | protocol plugins, one per ecosystem |
 | `cachedaddy-blob-{fs,s3}` | blob stores |
 | `cachedaddy-meta-{redb,pg}` | metadata stores |
 | `cachedaddy-coord-pg` | PostgreSQL leases |
 | `cachedaddy-auth-{basic,bearer,github-jwt}` | auth schemes and the Actions job-token validator |
 | `cachedaddy-dns-{cloudflare,rfc2136}` | DNS-01 providers |
-| `cachedaddy-export-{prometheus,otlp,loki,sentry}` | exporters |
+| `cachedaddy-export-{otlp,loki,sentry}` | exporters (`/metrics` is in the core) |
 
 Why: plugins depend only on `cachedaddy-api`, a small crate, so they are built in parallel
 without touching each other or the core, and a later loader has one stable surface; heavy
@@ -489,11 +560,14 @@ docs.rs page or repository. Only what is listed here was verified.
 | serde_path_to_error | 0.1.20 (2025-09-15) | the key path of a deserialisation error (`hosts[0]`); toml 1.2.3 keeps its own error's key path private | configuration errors that name the key |
 | thiserror | 2.0.21 (2026-09-23) | `derive(Error)` | error types |
 | clap | 4.6.10 (2026-11-24) | `derive`; subcommands, value enums | command line |
-| hyper | 1.13.0 (2026-11-23) | features `server`, `client`, `http1`, `http2` | HTTP |
-| hyper-util | 0.1.21 (2026-09-24) | `server-graceful` feature; `server::graceful::GracefulShutdown` | server glue, graceful drain |
-| tower, tower-http | 0.5.3 (2026-01-12), 0.7.1 (2026-08-31) | `timeout`, `limit`, `trace`, `sensitive-headers` features | middleware |
-| axum | 0.8.9 (2026-04-14) | maintained (tokio-rs); `json`, `query` features | only for the stats and admin API, if it helps |
-| rustls, tokio-rustls | 0.23.46 (2026-10-14), 0.26.6 (2026-09-28) | `aws-lc-rs` and `ring` providers, `tls12` | TLS |
+| hyper | 1.13.0 (2026-11-23) | features `server`, `client`, `http1`, `http2`; HTTP/1 `header_read_timeout` restarts for every request head, keep-alive included; `max_header_size` answers 431; both connection types have `graceful_shutdown` | HTTP servers (client feature only in tests) |
+| hyper-util | 0.1.21 (2026-09-24) | `tokio` feature: `TokioIo`, `TokioTimer`, `TokioExecutor`. Its auto builder reads the HTTP/2 preface with no timeout and does not expose HTTP/1's `max_header_size`, so the listener chooses the protocol itself; its `server-graceful` is not needed, since hyper's own `graceful_shutdown` is used | tokio glue |
+| http, http-body, http-body-util | 1.5.0 (2026-07-29), 1.1.0 (2026-07-13), 0.1.5 (2026-08-12) | `Limited` (a body size cap with `LengthLimitError`), `collect` | request and response types, the bounded request body |
+| listenfd | 1.0.2 (2025-01-19) | reads `LISTEN_FDS` (and `LISTEN_PID`), validates each descriptor as a TCP socket, marks it close-on-exec; the `unsafe` stays in that crate (cachedaddy forbids its own) | systemd socket activation |
+| tower, tower-http | 0.5.3 (2026-01-12), 0.7.1 (2026-08-31) | `timeout`, `limit`, `trace`, `sensitive-headers` features | not used: the few layers needed are written directly |
+| axum | 0.8.9 (2026-04-14) | maintained (tokio-rs); `json`, `query` features | not used for the admin endpoints (four fixed paths); maybe for the stats API |
+| rustls, tokio-rustls | 0.23.46 (2026-10-14), 0.26.6 (2026-09-28) | `aws-lc-rs` and `ring` providers, `tls12`; `pki_types::pem::PemObject` reads PEM certificates and keys | TLS, `ring` provider |
+| rcgen | 0.14.10 (2026-08-28) | `generate_simple_self_signed`, `ring` feature | test certificates only |
 | instant-acme | 0.8.5 (2026-02-24) | async RFC 8555 client on tokio; challenge types Http01, Dns01, TlsAlpn01; ARI renewal info | ACME |
 | rustls-acme | 0.15.4 (2026-08-11) | TLS-ALPN-01 or HTTP-01 only, no DNS-01 | rejected: no wildcards |
 | hickory-proto | 0.26.4 (2026-11-24) | `op::update_message`: create, append, delete; `rr::TSigner` (RFC 8945) with `sign_message`, behind `dnssec-ring` or `dnssec-aws-lc-rs`; HMAC-SHA256, -384, -512 usable | RFC 2136 with TSIG |
@@ -508,8 +582,10 @@ docs.rs page or repository. Only what is listed here was verified.
 | tempfile | 3.27.0 (2026-03-11) | `tempdir()` under `TMPDIR`, removed on drop | test directories |
 | tracing, tracing-subscriber | 0.1.44 (2025-12-18), 0.3.23 (2026-03-13) | `json`, `env-filter`, `fmt` features | logs |
 | opentelemetry, opentelemetry-otlp, tracing-opentelemetry | 0.33.1, 0.33.1 (2026-10-09), 0.34.0 (2026-09-23) | OTLP over gRPC (`grpc-tonic`) and HTTP (`http-proto`, `http-json`); traces, metrics, logs | OTLP |
-| opentelemetry-prometheus | 0.33.1 (2026-10-09) | exports OTel instruments to a Prometheus registry; dots to underscores and `_total` shown; unit suffixes not documented | `/metrics` (to test) |
-| prometheus-client | 0.26.0 (2026-11-11) | official Prometheus client | fallback for `/metrics` |
+| opentelemetry_sdk | 0.33.1 (2026-10-09) | `SdkMeterProvider` with several readers; histogram `with_boundaries` | the instruments |
+| opentelemetry-prometheus | 0.33.1 (2026-10-09) | exports OTel instruments to a Prometheus registry; tested: dots to underscores, unit suffixes (`s` -> `_seconds`, `By` -> `_bytes`), `_total` on counters, an `otel_scope_name` label, a `target_info` gauge; its README suggests OTLP for new projects | `/metrics` |
+| prometheus | 0.14.0 (2025-03-27) | the registry opentelemetry-prometheus writes to; `process` feature: a Linux process collector (procfs) | `/metrics` encoding, process metrics |
+| prometheus-client | 0.26.0 (2026-11-11) | official Prometheus client | not needed: opentelemetry-prometheus names correctly |
 | tracing-loki | 0.2.7 (2026-05-04) | tracing layer shipping to Loki from a background task; batching and drop behaviour not documented | Loki (to test) |
 | sentry | 0.49.6 (2026-11-16) | `panic` (default), `tracing`, `tower` features; `rustls` transport | errors |
 | jsonwebtoken | 12.0.0 (2026-11-13) | `DecodingKey::from_jwk`, `from_rsa_components`; `jwk` module | Actions job tokens |
@@ -523,7 +599,7 @@ Also checked on 2026-11-29:
 |---|---|
 | RustFS (local S3 for CI) | Apache-2.0; releases 1.0.0 (2026-09-16) to 1.0.7 (2026-11-26), every one to three weeks; versioned linux x86_64 gnu and musl zips with a SHA-256 digest on GitHub; not in the aqua registry. mise 2026.11.12's `github:rustfs/rustfs` lists 1.0.0-1.0.7, and `mise lock` for linux-x64 resolves the gnu zip with a checksum equal to GitHub's digest. Its S3 compatibility matrix lists ListObjectsV2, multipart create/upload/complete/abort, range and conditional reads, conditional writes as supported; its tests cover `If-None-Match: *` on PutObject and CompleteMultipartUpload. Uploads slower than 64 KiB per 60 s are refused. |
 | OpenTelemetry HTTP metrics | `http.server.request.duration` and `http.client.request.duration` are stable histograms in `s`; the other HTTP metrics are in development |
-| OTel to Prometheus | unit suffix added (`s` -> `seconds`), `_total` on monotonic sums, invalid characters to `_` |
+| OTel to Prometheus | unit suffix added (`s` -> `seconds`), `_total` on monotonic sums, invalid characters to `_`; opentelemetry-prometheus 0.33.1 does all three (tested, see *Observability*) |
 | Maven | repository layout (`groupId` as path, `artifactId/baseVersion/artifactId-version[-classifier].ext`); `maven-metadata.xml` at group (plugins), artifact (versions) and SNAPSHOT version level, deployed with checksums; MD5, SHA-1, SHA-256, SHA-512 checksum files beside each file; `settings.xml` `<mirror>`/`<mirrorOf>`; Gradle `repositories { maven { url = ... } }` |
 | Envoy | ring hash and Maglev are consistent hashing; route hash policy sources and header `regex_rewrite`. The cache filter page states no stability status. `:path` as a hash key: not documented or tested. |
 | Envoy Gateway | BackendTrafficPolicy `ConsistentHash` (Maglev) on SourceIP, Headers or Cookie; path not listed |

@@ -1,0 +1,173 @@
+//! From a loaded configuration and its built plugins to what the core serves.
+
+use std::sync::Arc;
+
+use cachedaddy_api::{CacheName, Protocol};
+use cachedaddy_core::{Route, RouteTable, Spec};
+
+use crate::config::Config;
+
+/// The route table for `config`'s caches, each with its built protocol.
+///
+/// # Errors
+///
+/// If a cache has no built protocol, or two caches claim one host and prefix; loading
+/// validates both, so either is a bug.
+pub fn routes(
+    config: &Config,
+    protocols: &[(CacheName, Arc<dyn Protocol>)],
+) -> Result<RouteTable, String> {
+    let mut routes = Vec::new();
+    for cache in &config.cache {
+        let common = &cache.common;
+        let protocol = protocols
+            .iter()
+            .find(|(name, _)| *name == common.name)
+            .map(|(_, protocol)| Arc::clone(protocol))
+            .ok_or_else(|| format!("cache {} was not built", common.name))?;
+        routes.push(Route {
+            name: common.name.clone(),
+            ecosystem: common.type_name.clone(),
+            hosts: common.hosts.clone(),
+            path_prefix: common.path_prefix.clone(),
+            allow: common.allow.clone(),
+            max_request_body: common.max_request_body.0,
+            protocol,
+            // No auth scheme plugin exists yet, so the configuration names none.
+            auth: Vec::new(),
+        });
+    }
+    RouteTable::new(routes)
+}
+
+/// What the core serves for `config`.
+///
+/// # Errors
+///
+/// As [`routes`].
+pub fn spec(config: &Config, protocols: &[(CacheName, Arc<dyn Protocol>)]) -> Result<Spec, String> {
+    Ok(Spec {
+        listeners: config.listener.clone(),
+        admin: config.admin.clone(),
+        routes: routes(config, protocols)?,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::ffi::OsString;
+
+    use super::routes;
+    use crate::config::{self, build_caches};
+    use crate::dummy;
+
+    #[test]
+    fn every_cache_is_routed_by_each_of_its_hosts() {
+        let text = r#"
+            [[cache]]
+            name = "npm"
+            type = "dummy"
+            hosts = ["npm.example.org", "npm.old.example.org"]
+            max_request_body = "4KiB"
+
+            [[cache]]
+            name = "pypi"
+            type = "dummy"
+            hosts = ["cache.example.org"]
+            path_prefix = "/pypi"
+
+            [blob]
+            type = "dummy"
+
+            [metadata]
+            type = "dummy"
+        "#;
+        let loaded =
+            config::parse(text, Vec::<(OsString, OsString)>::new(), &dummy::registry()).unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let protocols = runtime
+            .block_on(build_caches(loaded.plugins.caches))
+            .unwrap();
+        let table = routes(&loaded.config, &protocols).unwrap();
+        assert_eq!(table.len(), 2);
+        let (npm, rest) = table.route("npm.old.example.org", "/lodash").unwrap();
+        assert_eq!((npm.name.as_str(), rest), ("npm", "/lodash"));
+        assert_eq!(npm.max_request_body, 4096);
+        assert_eq!(npm.ecosystem, "dummy");
+        let (pypi, rest) = table.route("cache.example.org", "/pypi/simple/").unwrap();
+        assert_eq!((pypi.name.as_str(), rest), ("pypi", "/simple/"));
+        assert_eq!(pypi.max_request_body, 1 << 20);
+        assert!(table.route("cache.example.org", "/npm").is_none());
+    }
+
+    /// The whole `serve` path with the compiled-in storage: configuration, every plugin built
+    /// (fs and redb on a scratch directory, the dummy protocol), the server, one request.
+    #[cfg(all(feature = "blob-fs", feature = "meta-redb"))]
+    #[tokio::test]
+    async fn serves_with_real_storage() {
+        use std::sync::Arc;
+
+        use cachedaddy_core::{Inherited, Metrics, PlanStub, Server};
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let scratch = tempfile::tempdir().unwrap();
+        let text = format!(
+            r#"
+            [admin]
+            address = "127.0.0.1:0"
+
+            [[listener]]
+            address = "127.0.0.1:0"
+
+            [[cache]]
+            name = "npm"
+            type = "dummy"
+            hosts = ["npm.example.org"]
+
+            [blob]
+            type = "fs"
+            path = "{blobs}"
+
+            [metadata]
+            type = "redb"
+            path = "{metadata}"
+            "#,
+            blobs = scratch.path().join("blobs").display(),
+            metadata = scratch.path().join("metadata.redb").display(),
+        );
+        let mut registry = crate::registry::Registry::compiled_in();
+        registry.protocol.add(dummy::Protocol);
+        let loaded = config::parse(&text, Vec::<(OsString, OsString)>::new(), &registry).unwrap();
+        let instances = loaded.plugins.build().await.unwrap();
+        let spec = super::spec(&loaded.config, &instances.caches).unwrap();
+        let server = Server::start(
+            spec,
+            Arc::new(PlanStub),
+            Arc::new(Metrics::new().unwrap()),
+            Inherited::default(),
+        )
+        .await
+        .unwrap();
+        let mut stream = tokio::net::TcpStream::connect(server.addresses().await[0])
+            .await
+            .unwrap();
+        stream
+            .write_all(
+                b"GET /lodash HTTP/1.1\r\nHost: npm.example.org\r\nConnection: close\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        let mut reply = String::new();
+        stream.read_to_string(&mut reply).await.unwrap();
+        // The dummy protocol has no rules, so the request is classified as not found.
+        assert!(reply.starts_with("HTTP/1.1 404 "), "{reply}");
+        assert!(reply.ends_with("\r\n\r\nnot found\n"), "{reply}");
+        assert_eq!(
+            server.shutdown(std::time::Duration::from_secs(1)).await.cut,
+            0
+        );
+        drop(instances);
+    }
+}

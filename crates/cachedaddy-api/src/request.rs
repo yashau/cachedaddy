@@ -1,5 +1,7 @@
 //! A client request as the core hands it to plugins.
 
+use bytes::Bytes;
+
 /// The request methods a cache serves. The core answers any other method with 405 before a
 /// plugin sees it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -63,6 +65,11 @@ pub struct Request {
     /// trailing `/`), for documents that must name the cache. It follows the alias the client
     /// used.
     pub base_url: String,
+    /// The request body, read whole: git's `upload-pack` negotiation and the Actions cache API
+    /// classify by it. The core reads at most the cache's `max_request_body` and answers 413 past
+    /// it, so this is always small. Empty when the request has none, and while auth schemes run:
+    /// the core reads the body only once the request is admitted.
+    pub body: Bytes,
 }
 
 #[cfg(test)]

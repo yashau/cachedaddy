@@ -1,0 +1,39 @@
+[package]
+name = "cachedaddy-core"
+description = "The core of cachedaddy: listeners, routing, access, the admin endpoints and metrics"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+bytes.workspace = true
+cachedaddy-api.workspace = true
+futures-core.workspace = true
+http.workspace = true
+http-body.workspace = true
+http-body-util.workspace = true
+hyper = { workspace = true, features = ["http1", "http2", "server"] }
+hyper-util = { workspace = true, features = ["tokio"] }
+listenfd.workspace = true
+opentelemetry = { workspace = true, features = ["metrics"] }
+opentelemetry-prometheus.workspace = true
+opentelemetry_sdk = { workspace = true, features = ["metrics"] }
+prometheus = { workspace = true, features = ["process"] }
+rustls = { workspace = true, features = ["ring", "std", "tls12"] }
+serde.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "sync", "time"] }
+tokio-rustls = { workspace = true, features = ["ring", "tls12"] }
+tracing.workspace = true
+
+[dev-dependencies]
+hyper = { workspace = true, features = ["client"] }
+rcgen = { workspace = true, features = ["crypto", "pem", "ring"] }
+tokio = { workspace = true, features = ["rt-multi-thread"] }
+tracing-subscriber = { workspace = true, features = ["fmt", "json"] }
+
+[lints]
+workspace = true

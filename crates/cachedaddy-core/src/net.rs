@@ -1,0 +1,241 @@
+//! Address prefixes, hostnames and path prefixes: what allowlists and routes are written in.
+
+use std::fmt;
+use std::net::IpAddr;
+
+use serde::{Deserialize, Serialize};
+
+/// A client address prefix, such as `10.0.0.0/8` or `2001:db8::/32`; a bare address is the
+/// prefix of that address alone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct AddrPrefix {
+    /// The network address, its host bits zero.
+    pub address: IpAddr,
+    /// The prefix length in bits.
+    pub len: u8,
+}
+
+impl AddrPrefix {
+    /// Whether `address` is inside the prefix. An IPv4 address seen through a dual-stack socket
+    /// (`::ffff:10.0.0.1`) counts as the IPv4 address.
+    #[must_use]
+    pub fn contains(&self, address: IpAddr) -> bool {
+        let (bits, network, max) = match (address.to_canonical(), self.address) {
+            (IpAddr::V4(a), IpAddr::V4(n)) => {
+                (u128::from(u32::from(a)), u128::from(u32::from(n)), 32u32)
+            }
+            (IpAddr::V6(a), IpAddr::V6(n)) => (u128::from(a), u128::from(n), 128u32),
+            _ => return false,
+        };
+        let shift = max - u32::from(self.len);
+        bits.checked_shr(shift).unwrap_or(0) == network.checked_shr(shift).unwrap_or(0)
+    }
+}
+
+/// Whether `address` is in any of `prefixes`; an empty list allows every address.
+#[must_use]
+pub fn allowed(prefixes: &[AddrPrefix], address: IpAddr) -> bool {
+    prefixes.is_empty() || prefixes.iter().any(|prefix| prefix.contains(address))
+}
+
+impl TryFrom<String> for AddrPrefix {
+    type Error = String;
+
+    fn try_from(text: String) -> Result<Self, String> {
+        let invalid =
+            || format!("invalid address prefix {text:?}: write an address or address/length");
+        let (address, len) = match text.split_once('/') {
+            Some((address, len)) => (address, Some(len)),
+            None => (text.as_str(), None),
+        };
+        let address: IpAddr = address.parse().map_err(|_| invalid())?;
+        let (bits, max) = match address {
+            IpAddr::V4(v4) => (u128::from(u32::from(v4)), 32),
+            IpAddr::V6(v6) => (u128::from(v6), 128),
+        };
+        let len = match len {
+            Some(len) => len
+                .parse::<u8>()
+                .ok()
+                .filter(|len| *len <= max)
+                .ok_or_else(invalid)?,
+            None => max,
+        };
+        let host_bits = u128::MAX
+            .checked_shr(u32::from(len) + 128 - u32::from(max))
+            .unwrap_or(0);
+        if bits & host_bits != 0 {
+            return Err(format!(
+                "address prefix {text:?} has host bits set after /{len}"
+            ));
+        }
+        Ok(Self { address, len })
+    }
+}
+
+impl From<AddrPrefix> for String {
+    fn from(prefix: AddrPrefix) -> String {
+        format!("{}/{}", prefix.address, prefix.len)
+    }
+}
+
+/// A hostname a cache answers to, or an IP address; stored lowercase.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct Host(String);
+
+impl Host {
+    /// The name, lowercase.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl TryFrom<String> for Host {
+    type Error = String;
+
+    fn try_from(text: String) -> Result<Self, String> {
+        let host = text.to_ascii_lowercase();
+        let label_ok = |label: &str| {
+            (1..=63).contains(&label.len())
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        };
+        if host.parse::<IpAddr>().is_ok() || (host.len() <= 253 && host.split('.').all(label_ok)) {
+            Ok(Self(host))
+        } else {
+            Err(format!(
+                "invalid host {text:?}: write a hostname or an IP address, without a port"
+            ))
+        }
+    }
+}
+
+impl From<Host> for String {
+    fn from(host: Host) -> String {
+        host.0
+    }
+}
+
+impl fmt::Display for Host {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// The path a cache answers under: `/`, or `/` and segments with no trailing `/`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct PathPrefix(String);
+
+impl PathPrefix {
+    /// The prefix as written.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// The rest of `path` below this prefix, starting with `/`, if `path` is under it. A prefix
+    /// matches whole segments: `/pypi` matches `/pypi` and `/pypi/x`, not `/pypix`.
+    #[must_use]
+    pub fn strip<'a>(&self, path: &'a str) -> Option<&'a str> {
+        if self.0 == "/" {
+            return Some(path);
+        }
+        match path.strip_prefix(self.0.as_str())? {
+            "" => Some("/"),
+            rest if rest.starts_with('/') => Some(rest),
+            _ => None,
+        }
+    }
+}
+
+impl Default for PathPrefix {
+    fn default() -> Self {
+        Self("/".to_owned())
+    }
+}
+
+impl TryFrom<String> for PathPrefix {
+    type Error = String;
+
+    fn try_from(text: String) -> Result<Self, String> {
+        let segment_ok = |segment: &str| {
+            !segment.is_empty()
+                && segment != "."
+                && segment != ".."
+                && segment
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"-._~".contains(&b))
+        };
+        let valid = text == "/"
+            || text
+                .strip_prefix('/')
+                .is_some_and(|rest| rest.split('/').all(segment_ok));
+        if valid {
+            Ok(Self(text))
+        } else {
+            Err(format!(
+                "invalid path prefix {text:?}: write `/` or `/` and segments of A-Z, a-z, 0-9, `-._~`, with no trailing `/`"
+            ))
+        }
+    }
+}
+
+impl From<PathPrefix> for String {
+    fn from(prefix: PathPrefix) -> String {
+        prefix.0
+    }
+}
+
+impl fmt::Display for PathPrefix {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::IpAddr;
+
+    use super::{AddrPrefix, PathPrefix, allowed};
+
+    fn prefix(text: &str) -> AddrPrefix {
+        AddrPrefix::try_from(text.to_owned()).unwrap()
+    }
+
+    fn ip(text: &str) -> IpAddr {
+        text.parse().unwrap()
+    }
+
+    #[test]
+    fn prefixes_contain_their_addresses_only() {
+        assert!(prefix("10.0.0.0/8").contains(ip("10.255.0.1")));
+        assert!(!prefix("10.0.0.0/8").contains(ip("11.0.0.1")));
+        assert!(prefix("10.0.0.0/8").contains(ip("::ffff:10.1.2.3")));
+        assert!(prefix("192.0.2.7").contains(ip("192.0.2.7")));
+        assert!(!prefix("192.0.2.7").contains(ip("192.0.2.8")));
+        assert!(prefix("0.0.0.0/0").contains(ip("203.0.113.9")));
+        assert!(!prefix("0.0.0.0/0").contains(ip("2001:db8::1")));
+        assert!(prefix("2001:db8::/32").contains(ip("2001:db8:1::1")));
+        assert!(!prefix("2001:db8::/32").contains(ip("2001:db9::1")));
+        assert!(prefix("::/0").contains(ip("::1")));
+        assert!(allowed(&[], ip("198.51.100.1")));
+        assert!(!allowed(&[prefix("10.0.0.0/8")], ip("198.51.100.1")));
+    }
+
+    #[test]
+    fn path_prefixes_match_whole_segments() {
+        let pypi = PathPrefix::try_from("/pypi".to_owned()).unwrap();
+        assert_eq!(pypi.strip("/pypi"), Some("/"));
+        assert_eq!(pypi.strip("/pypi/simple/"), Some("/simple/"));
+        assert_eq!(pypi.strip("/pypix"), None);
+        assert_eq!(pypi.strip("/npm"), None);
+        assert_eq!(PathPrefix::default().strip("/x"), Some("/x"));
+    }
+}

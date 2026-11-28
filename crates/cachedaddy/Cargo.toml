@@ -17,6 +17,7 @@ meta-redb = ["dep:cachedaddy-meta-redb"]
 [dependencies]
 cachedaddy-api.workspace = true
 cachedaddy-blob-fs = { workspace = true, optional = true }
+cachedaddy-core.workspace = true
 cachedaddy-meta-redb = { workspace = true, optional = true }
 clap.workspace = true
 serde.workspace = true
@@ -26,6 +27,10 @@ tokio = { workspace = true, features = ["rt-multi-thread", "signal"] }
 toml.workspace = true
 tracing.workspace = true
 tracing-subscriber = { workspace = true, features = ["ansi", "env-filter", "fmt", "json"] }
+
+[dev-dependencies]
+tempfile.workspace = true
+tokio = { workspace = true, features = ["io-util", "macros", "net"] }
 
 [lints]
 workspace = true
