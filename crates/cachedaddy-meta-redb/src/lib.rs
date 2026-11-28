@@ -26,7 +26,8 @@ use std::fmt;
 use std::fs;
 use std::ops::Bound;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::SystemTime;
 
 use cachedaddy_api::{
@@ -42,8 +43,8 @@ pub use dump::{Counts, DUMP_VERSION, export, import};
 use paged::{PAGE, Paged, ReadPage};
 use tables::{
     BLOBS, BLOBS_BY_LAST_USED, CACHE_SIZES, ENTRIES, ENTRIES_BY_LAST_USED, FORMAT_KEY,
-    FORMAT_VERSION, META, ORPHANS, SCHEMA_KEY, SCHEMA_VERSION, StoredEntry, TOTAL_SIZE_KEY, Tables,
-    backend, corrupt, nanos, time,
+    FORMAT_VERSION, META, ORPHANED_SIZE_KEY, ORPHANS, SCHEMA_KEY, SCHEMA_VERSION, StoredEntry,
+    TOTAL_SIZE_KEY, Tables, backend, corrupt, nanos, time,
 };
 use writer::{Op, Writer};
 
@@ -190,6 +191,7 @@ fn open_database(path: &Path, cache_size: usize, create: bool) -> Result<Databas
                 meta.insert(SCHEMA_KEY, SCHEMA_VERSION).map_err(backend)?;
                 meta.insert(FORMAT_KEY, FORMAT_VERSION).map_err(backend)?;
                 meta.insert(TOTAL_SIZE_KEY, 0).map_err(backend)?;
+                meta.insert(ORPHANED_SIZE_KEY, 0).map_err(backend)?;
                 true
             }
             (Some(SCHEMA_VERSION), Some(FORMAT_VERSION)) => false,
@@ -304,20 +306,37 @@ impl MetadataStore for RedbMetadataStore {
         })
     }
 
-    fn evict(&self, victims: Victims, now: SystemTime) -> BoxFuture<'_, Result<()>> {
+    fn evict(&self, victims: Victims, now: SystemTime) -> BoxFuture<'_, Result<Vec<EntryKey>>> {
         Box::pin(async move {
             let now = nanos(now)?;
+            // The op may run twice (alone again after its group failed), so it starts afresh.
+            let dropped = Arc::new(Mutex::new(Vec::new()));
+            let into = Arc::clone(&dropped);
             self.write(move |tables| {
+                let mut removed = Vec::new();
                 for key in &victims.entries {
-                    tables.remove_entry(key.cache.as_str(), key.key.as_str(), now)?;
+                    if tables.remove_entry(key.cache.as_str(), key.key.as_str(), now)? {
+                        removed.push(key.clone());
+                    }
                 }
                 for digest in &victims.blobs {
-                    tables.remove_blob_entries(*digest.as_bytes(), now)?;
+                    for (cache, key) in tables.remove_blob_entries(*digest.as_bytes(), now)? {
+                        removed.push(EntryKey {
+                            cache: cache_name(&cache)?,
+                            key: CacheKey::new(key),
+                        });
+                    }
                 }
+                *into.lock().unwrap_or_else(PoisonError::into_inner) = removed;
                 Ok(false)
             })
             .await?;
-            Ok(())
+            let mut dropped =
+                std::mem::take(&mut *dropped.lock().unwrap_or_else(PoisonError::into_inner));
+            // An entry named as a victim and also referring to a victim blob is dropped once.
+            dropped.sort();
+            dropped.dedup();
+            Ok(dropped)
         })
     }
 
@@ -354,6 +373,40 @@ impl MetadataStore for RedbMetadataStore {
         Box::pin(self.write(move |tables| tables.forget_orphan(*digest.as_bytes())))
     }
 
+    fn known_blobs(&self, digests: Vec<Digest>) -> BoxFuture<'_, Result<Vec<bool>>> {
+        Box::pin(self.read(move |txn| {
+            let blobs = txn.open_table(BLOBS).map_err(backend)?;
+            digests
+                .iter()
+                .map(|digest| Ok(blobs.get(*digest.as_bytes()).map_err(backend)?.is_some()))
+                .collect()
+        }))
+    }
+
+    fn adopt_orphans(
+        &self,
+        blobs: Vec<(Digest, u64)>,
+        now: SystemTime,
+    ) -> BoxFuture<'_, Result<u64>> {
+        Box::pin(async move {
+            let now = nanos(now)?;
+            let adopted = Arc::new(AtomicU64::new(0));
+            let count = Arc::clone(&adopted);
+            self.write(move |tables| {
+                let mut recorded = 0;
+                for (digest, size) in &blobs {
+                    if tables.adopt_orphan(*digest.as_bytes(), *size, now)? {
+                        recorded += 1;
+                    }
+                }
+                count.store(recorded, Ordering::Relaxed);
+                Ok(false)
+            })
+            .await?;
+            Ok(adopted.load(Ordering::Relaxed))
+        })
+    }
+
     fn memory(&self) -> u64 {
         self.cache_size
     }
@@ -373,6 +426,14 @@ impl EvictionView for RedbMetadataStore {
             let meta = txn.open_table(META).map_err(backend)?;
             let total = meta.get(TOTAL_SIZE_KEY).map_err(backend)?;
             Ok(total.map_or(0, |total| total.value()))
+        }))
+    }
+
+    fn orphaned_size(&self) -> BoxFuture<'_, Result<u64>> {
+        Box::pin(self.read(|txn| {
+            let meta = txn.open_table(META).map_err(backend)?;
+            let orphaned = meta.get(ORPHANED_SIZE_KEY).map_err(backend)?;
+            Ok(orphaned.map_or(0, |orphaned| orphaned.value()))
         }))
     }
 

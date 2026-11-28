@@ -89,6 +89,9 @@ impl EvictionView for Dummy {
     fn total_size(&self) -> BoxFuture<'_, Result<u64>> {
         fail()
     }
+    fn orphaned_size(&self) -> BoxFuture<'_, Result<u64>> {
+        fail()
+    }
     fn entries_by_last_used(&self, _: CacheName) -> BoxStream<'_, Result<EntrySummary>> {
         nothing()
     }
@@ -107,13 +110,19 @@ impl api::MetadataStore for Dummy {
     fn touch(&self, _: Vec<Touch>) -> BoxFuture<'_, Result<()>> {
         fail()
     }
-    fn evict(&self, _: Victims, _: SystemTime) -> BoxFuture<'_, Result<()>> {
+    fn evict(&self, _: Victims, _: SystemTime) -> BoxFuture<'_, Result<Vec<EntryKey>>> {
         fail()
     }
     fn orphans(&self, _: SystemTime) -> BoxStream<'_, Result<Digest>> {
         nothing()
     }
     fn forget_orphan(&self, _: Digest) -> BoxFuture<'_, Result<bool>> {
+        fail()
+    }
+    fn known_blobs(&self, _: Vec<Digest>) -> BoxFuture<'_, Result<Vec<bool>>> {
+        fail()
+    }
+    fn adopt_orphans(&self, _: Vec<(Digest, u64)>, _: SystemTime) -> BoxFuture<'_, Result<u64>> {
         fail()
     }
 }

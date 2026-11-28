@@ -102,7 +102,11 @@ async fn observe(store: &RedbMetadataStore) -> Vec<String> {
         let entries = collect(store.entries_by_last_used(name)).await.unwrap();
         seen.push(format!("{cache} {size} {entries:?}"));
     }
-    seen.push(format!("total {}", store.total_size().await.unwrap()));
+    seen.push(format!(
+        "total {} orphaned {}",
+        store.total_size().await.unwrap(),
+        store.orphaned_size().await.unwrap()
+    ));
     seen.push(format!(
         "{:?}",
         collect(store.blobs_by_last_used()).await.unwrap()
@@ -256,7 +260,9 @@ async fn an_orphan_without_its_mark_is_orphaned_by_the_import() {
         .await
         .unwrap();
     assert_eq!(orphans, [digest]);
+    assert_eq!(store.orphaned_size().await.unwrap(), 5);
     assert!(store.forget_orphan(digest).await.unwrap());
+    assert_eq!(store.orphaned_size().await.unwrap(), 0);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
