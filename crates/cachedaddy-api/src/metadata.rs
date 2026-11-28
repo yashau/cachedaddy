@@ -45,12 +45,13 @@ pub trait MetadataStore: EvictionView {
 
     /// Drops the chosen entries, and every entry referring to the chosen blobs, in one
     /// transaction; each blob whose count reaches zero is marked orphaned at `now`. Entries and
-    /// blobs already gone are skipped.
+    /// blobs already gone are skipped. Returns every entry it dropped, once each, so the core
+    /// can drop them from its hot index and count them by cache.
     ///
     /// # Errors
     ///
     /// The backend's error; then nothing changed.
-    fn evict(&self, victims: Victims, now: SystemTime) -> BoxFuture<'_, Result<()>>;
+    fn evict(&self, victims: Victims, now: SystemTime) -> BoxFuture<'_, Result<Vec<EntryKey>>>;
 
     /// Blobs with no references, marked orphaned strictly before `before` (now minus the grace
     /// period).
@@ -63,6 +64,29 @@ pub trait MetadataStore: EvictionView {
     ///
     /// The backend's error.
     fn forget_orphan(&self, digest: Digest) -> BoxFuture<'_, Result<bool>>;
+
+    /// For each digest, in order, whether the store has a record of that blob (referenced or
+    /// orphaned). For startup reconciliation: a stored object no record names was left by a
+    /// crash between `BlobStore::put` and `put_entry`.
+    ///
+    /// # Errors
+    ///
+    /// The backend's error.
+    fn known_blobs(&self, digests: Vec<Digest>) -> BoxFuture<'_, Result<Vec<bool>>>;
+
+    /// Records each `(digest, size)` that has no record as a blob with no references, orphaned
+    /// at `now`, in one transaction, and says how many it recorded; a digest that has a record
+    /// is left alone, so a commit racing with this keeps its reference. The orphan two-step then
+    /// deletes the bytes after the grace period, exactly as it does an evicted blob's.
+    ///
+    /// # Errors
+    ///
+    /// The backend's error; then nothing changed.
+    fn adopt_orphans(
+        &self,
+        blobs: Vec<(Digest, u64)>,
+        now: SystemTime,
+    ) -> BoxFuture<'_, Result<u64>>;
 
     /// The memory the store keeps for itself (a page cache), in bytes, which the core counts
     /// against the memory cap (R28). The default is none.
@@ -88,6 +112,14 @@ pub trait EvictionView: Send + Sync + Debug {
     ///
     /// The backend's error.
     fn total_size(&self) -> BoxFuture<'_, Result<u64>>;
+
+    /// The bytes of the orphaned blobs not yet forgotten: the part of [`Self::total_size`] no
+    /// entry refers to, which the orphan sweep deletes once its grace period is over.
+    ///
+    /// # Errors
+    ///
+    /// The backend's error.
+    fn orphaned_size(&self) -> BoxFuture<'_, Result<u64>>;
 
     /// The entries of `cache`, least recently used first. A policy reads only as far as it
     /// needs.

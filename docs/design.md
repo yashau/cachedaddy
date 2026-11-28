@@ -54,13 +54,13 @@ registry line. Nothing in the core changes.
 |---|---|---|---|
 | Protocol | oci, apt, npm, pypi, maven, go, crates, composer, http, git, actions, tuf | routing, access, storage, coalescing, freshness bookkeeping, revalidation, stale-on-failure, ranges, eviction, stats, metrics; every response streamed | map a request to a cache key, a class (immutable, mutable with TTL, synthesised, pass-through, write) and an upstream request; give expected digests where known; rewrite or synthesise documents (pure, bounded by the memory cap); name its stats group; optionally set its negative TTL and answer an upstream's token challenge (`token_request`, `token`); never touch storage or the network directly |
 | Blob store | fs, s3 | calls `put` only with a verified hash and the exact bytes; never reads an object it has not committed | the five operations in *Blob store*; idempotent `put`; check each body against its digest and size; never show a partial object; ranged reads; durable once `put` returns |
-| Metadata store | redb, pg | reference-changing writes go through one call each; touches arrive in batches | atomic transactions over entries, blobs and counts; the eviction queries (stats, Actions, ACME and export queries join with those features); safe for concurrent callers; report the memory it keeps (`memory`), counted in the cap |
+| Metadata store | redb, pg | reference-changing writes go through one call each; touches arrive in batches | atomic transactions over entries, blobs and counts; the eviction queries and `evict` returning what it dropped; reconciliation's `known_blobs` and `adopt_orphans` (stats, Actions, ACME and export queries join with those features); safe for concurrent callers; report the memory it keeps (`memory`), counted in the cap |
 | Coordination | in-process, pg | asks for a lease before an upstream fetch and renews it while fetching | grant at most one live lease per key; expire leases of a dead owner; report the owner's address |
 | Auth scheme | static bearer, basic; protocol schemes registered by their protocol plugin | runs it after the address allowlist, before the protocol; logs no secret | turn request credentials into allow or deny (and a principal) without upstream calls on the hot path |
 | Job-token validator | GitHub Actions | runs it on every Actions cache request | verify the token's signature against cached published keys and return its repository and branch scope |
 | DNS-01 provider | cloudflare, rfc2136 | asks for one TXT record per challenge and removes it after | create the record, returning once it is visible; delete it |
 | Exporter | otlp, loki, sentry (Prometheus `/metrics` is not one: it is pulled from the core on each scrape, with no queue to bound, see *Observability*) | feeds it through a bounded queue off the request path | never block; drop and count when its endpoint is down (logs so far; metric points and spans join with the metrics and OTLP exporters) |
-| Eviction policy | global LRU, per-cache max size, per-cache idle age | runs every configured policy, combines their choices, applies reference counts and the orphan grace | choose entries or blobs to drop from the metadata store's view; delete nothing itself |
+| Eviction policy | global budget (`budget`), per-cache max size (`max-size`), per-cache idle age (`idle-age`) | runs every configured policy in order, applying each one's choice before the next reads the view; calls it again until it chooses nothing; leaves out what is in use; applies reference counts and the orphan grace | choose at most `Victims::MAX` entries or blobs a call from the metadata store's view (`EvictionView`); delete nothing itself |
 
 The in-process coordinator and the three eviction policies are built into the core, since every
 build needs them; they still register like any plugin.
@@ -84,7 +84,7 @@ case, so the S3 and PostgreSQL backends run the same cases against RustFS and Po
 | Suite | Cases |
 |---|---|
 | Blob store | put, get, head, delete; absent objects; list by every prefix length; ranges at every edge (first and last byte, across chunk boundaries, end clamped, empty, start at the end; start past the end or end before start refused); put idempotent; a body of another digest, or shorter or longer than its size, refused with nothing stored; eight concurrent puts of one digest; no partial object visible during a put, after its body fails, after it is cancelled, or after a short body; a 64 MiB streamed put and read growing resident memory by under a quarter of the object, measured in a child process so no other test disturbs it |
-| Metadata store | entries put, get and replace (exact to the nanosecond, headers in order); renewal keeps one reference; touches in one batch (latest wins in any order, never lowered, missing keys skipped, a blob's last use the latest of its entries'); the eviction views (cache size counts each blob once and in full, total, both LRU orders); listings longer than a page after a burst of concurrent puts and a large touch batch, and one dropped early; evicting entries and blobs (every referring entry, in any cache), idempotently; a shared blob kept while any cache refers to it; the orphan two-step (`orphans` strictly before a time, then `forget_orphan` only if still unreferenced; a blob referred to again in between is kept); 64 concurrent writers keeping counts; data kept across a reopen, and a newer schema version refused, naming the version |
+| Metadata store | entries put, get and replace (exact to the nanosecond, headers in order); renewal keeps one reference; touches in one batch (latest wins in any order, never lowered, missing keys skipped, a blob's last use the latest of its entries'); the eviction views (cache size counts each blob once and in full, total, both LRU orders); listings longer than a page after a burst of concurrent puts and a large touch batch, and one dropped early; evicting entries and blobs (every referring entry, in any cache), idempotently, returning each entry dropped once; the orphaned size through evictions, re-references, replacements and forgets; reconciliation (`known_blobs` per digest, `adopt_orphans` recording only blobs with no record, as orphans counted in both sizes, a commit before or after keeping its reference); a shared blob kept while any cache refers to it; the orphan two-step (`orphans` strictly before a time, then `forget_orphan` only if still unreferenced; a blob referred to again in between is kept); 64 concurrent writers keeping counts; data kept across a reopen, and a newer schema version refused, naming the version |
 
 **In-tree only.** Plugins are Rust crates compiled in, chosen by Cargo features and
 configuration; there is no dynamic or WASM loading. To keep a later out-of-tree loader (for
@@ -150,8 +150,10 @@ revalidated. *Synthesised* is `Protocol::synthesise`, served whole with its leng
 is forwarded with the client's (already bounded) body and streamed back with upstream's status,
 never stored or coalesced. *Write* answers 501 until the Actions cache exists.
 
-**Look up.** The hot index, then `MetadataStore::get_entry` (the entry then joins the index). A
-fresh entry whose blob is gone from the blob store is fetched again. A hit is touched in memory.
+**Look up.** The hot index, then `MetadataStore::get_entry` (the entry then joins the index,
+unless an eviction ran meanwhile). A fresh entry whose blob is gone from the blob store is
+fetched again. A hit is touched in memory, and pinned while it streams, as a fetch pins its key
+and a commit its digest, so eviction leaves them alone (see *Eviction*).
 
 **Coalescing and cancellation.** One fetch per (cache, key) at a time, in a map of in-flight
 fetches. The first request starts it on its own task; it asks the `Coordinator` for a lease first
@@ -257,7 +259,7 @@ Content-addressed: every object is stored once under its SHA-256, whichever cach
 | `get(hash, range)` | Streams the object or a byte range; a range starting at the end is empty, one starting past it or ending before its start is invalid. |
 | `head(hash)` | Size, or absent. |
 | `delete(hash)` | Removes it; absent is success. |
-| `list(prefix)` | Digests starting with a prefix of lowercase hex; for the orphan sweep only. |
+| `list(prefix)` | Digests starting with a prefix of lowercase hex; for startup reconciliation only. |
 
 A store checks every body against its digest and size, and an object appears whole or not at all:
 never during a put, nor after one fails or is cancelled.
@@ -295,13 +297,14 @@ One trait, two backends: **redb** for a single node, **PostgreSQL** for replicas
 
 Each write that changes references (add an entry, replace it, evict it) is one transaction that
 adjusts reference counts, so a count cannot drift. A cache's size counts each blob it refers to
-once, however many of its entries share it; the total counts orphans until they are forgotten.
+once, however many of its entries share it; the total counts orphans until they are forgotten,
+and the orphaned size is that part of it.
 
 **redb** (`cachedaddy-meta-redb`), one file:
 
 | Table | Key | Value |
 |---|---|---|
-| `meta` | name | `schema`, `format` (the redb major that wrote the file), `total_size` |
+| `meta` | name | `schema` (2), `format` (the redb major that wrote the file), `total_size`, `orphaned_size` |
 | `entries` | (cache, key) | digest, size, fetched-at, last-used, ETag, Last-Modified, headers |
 | `entries_by_last_used` | (cache, last-used, key) | none: each cache's LRU order |
 | `blobs` | digest | size, reference count, last-used, orphaned-at |
@@ -386,18 +389,84 @@ accounting is in *The fetcher*.
 
 ## Eviction
 
-An evictor task runs every few minutes and when a budget is crossed. Every limit is optional and
-they combine freely (R31):
+`cachedaddy_core::Evictor` (`crates/cachedaddy-core/src/evict`). Every limit is optional and
+they combine freely (R31). Each is a built-in policy registered through a `Factory` like any
+plugin (its `TYPE` is the `reason` its evictions are counted under):
 
-| Limit | Scope | Action |
-|---|---|---|
-| Idle age | per cache | drop entries unused for longer |
-| Max size | per cache | drop the cache's least recently used entries until under; a shared blob counts in full toward each cache |
-| Global budget | everything | drop the least recently used blobs, with every entry referring to them |
+| Limit | Policy | Scope | Action |
+|---|---|---|---|
+| `max_idle` | `idle-age` | per cache | drop entries unused for longer |
+| `max_size` | `max-size` | per cache | past it, drop the cache's least recently used entries down to the low-water mark; a shared blob counts in full toward each cache, so dropping this cache's entries frees it here while another cache keeps the blob |
+| `[limits] max_size` | `budget` | everything | past it, drop the least recently used blobs, with every entry referring to them, down to the low-water mark |
 
-Dropping an entry decrements its blob's count. A blob at zero is marked orphaned and deleted
-after a grace period (default 10 min) if still at zero, so a commit racing with eviction cannot
-lose its bytes. The Actions cache follows its own age and size limits (R11).
+**The pass.** Every `[eviction] interval` (default `5m`), and soon after a commit (a limit may
+now be over) or a full disk, at most once a second: write the pending touches first, so the
+policies see current last-used times; run the policies in order (every idle age, then every max
+size, then the budget), each one's victims applied with one `MetadataStore::evict` before the
+next reads the view, and each called again until it chooses nothing (at most `Victims::MAX`,
+4096, a call, so one eviction is one bounded transaction); drop every entry `evict` returns from
+the hot index; after a full disk, one emergency round; then the orphan sweep; then the gauges.
+
+**Hysteresis.** A size limit starts draining when usage passes it and drains, across calls and
+passes, until usage is at the low-water mark, `[eviction] low_water` per cent of the limit
+(default 95): a cache at its limit is not evicted a little on every commit. At the limit is
+within it.
+
+**The budget counts what entries refer to** (`total_size - orphaned_size`): orphans waiting out
+their grace go anyway, and counting them would evict live blobs for space the sweep frees
+regardless. The disk can hold more than the budget by what was orphaned within the last grace.
+
+**What is in use is kept** (`crates/cachedaddy-core/src/pins.rs`). The fetcher pins:
+
+- while a fetch for a key is in flight, the key and the stale entry's blob it may renew;
+- while a client streams an entry from the blob store, the entry and its blob (the pin travels
+  in the response body and drops when it ends or the client leaves);
+- during a commit, its digest, from before `BlobStore::put` until the entry is in the hot index.
+
+Before an `evict` the evictor *blocks* its victims under the same lock, leaving out every pinned
+one (it is chosen again by a later pass); a pin of something blocked waits for the block to lift
+(one metadata write), and a request that waited looks the key up again. So no entry is evicted
+while its fetch runs or a client streams it, and an entry read from the store just before its
+eviction is not put back in the hot index (a block raises an epoch the lookup checks).
+
+**The orphan sweep.** Dropping an entry decrements its blob's count; a blob at zero is marked
+orphaned. The sweep lists `orphans(now - orphan_grace)` (default `10m`) and for each blob not
+pinned: blocks it, asks `forget_orphan`, and only on `true` deletes the bytes, then lifts the
+block. The race with a commit that refers to the blob again cannot lose bytes:
+
+- a commit that pinned the digest first keeps the sweep away from it;
+- a commit whose `put_entry` lands before `forget_orphan` makes it answer `false`, so nothing is
+  deleted;
+- a commit that comes while the blob is blocked waits for the delete, and its `put` then writes
+  the bytes anew (it is not the no-op it would have been), before `put_entry` refers to them.
+
+A delete that fails records the blob as an orphan again (`adopt_orphans`) for the next sweep.
+The grace is what covers readers outside this process; within it, pins do.
+
+**On the filesystem store** a client already reading a blob is safe even without its pin: the
+read holds the file open, and on Linux an open file outlives its unlink (tested in
+`cachedaddy-blob-fs`). **S3 will need** the pins (an object deleted mid-read fails a ranged or
+resumed GET), and across replicas more: another replica's reader or commit is not pinned here,
+so a shared store needs the grace to exceed the longest read and a commit to be safe against a
+delete on another replica (open question 5).
+
+**Startup reconciliation**, in the background so serving starts at once (R39): every referenced
+blob is looked up with `BlobStore::head`, and those whose object is gone are evicted with their
+entries (reason `missing-blob`); every one of the 256 two-hex-digit prefixes is listed with
+`BlobStore::list`, checked with `known_blobs`, and the objects no record names (a crash between
+`put` and `put_entry`) are recorded as orphans with `adopt_orphans`, so the sweep deletes them
+after the grace unless a commit refers to one first. It works in pages of 256 with a 10 ms pause
+after each, and holds at most one prefix's listing (about 1/256 of the store) in memory.
+
+**A full disk.** A spool or blob store write that fails with `ENOSPC` or `EDQUOT` fails that
+fetch's commit: for a streamed body its clients already have the verified bytes, unless the
+spool itself was full, when every waiter's body is aborted; a rewritten document answers 503. It
+is logged, counted in `cachedaddy.disk_full` (`stage` `spool` or `blob`), and wakes the evictor,
+which, at most once an interval, also evicts the least recently used blobs down to a low-water
+share of what entries refer to (reason `disk-full`), whatever the limits say. Nothing else
+stops.
+
+The Actions cache follows its own age and size limits (R11).
 
 ## Protocol modules
 
@@ -551,7 +620,13 @@ Exporters sit behind bounded queues and drop with a counter when full.
 `cachedaddy.misses`, `cachedaddy.revalidations`, `cachedaddy.not_modified` (304s),
 `cachedaddy.stale` (stale copies served), `cachedaddy.coalesced`, `cachedaddy.negative_hits`,
 `cachedaddy.bytes_served` and `cachedaddy.upstream_bytes` (in `By`) and
-`cachedaddy.verification_failures`; evictions and storage used join with eviction.
+`cachedaddy.verification_failures`, `cachedaddy.disk_full` (with `stage`). The evictor's:
+`cachedaddy.evictions` (entries, with `cache`, `ecosystem` and `reason`: `idle-age`,
+`max-size`, `budget`, `disk-full`, `missing-blob`), the gauges `cachedaddy.storage.used` (in
+`By`, per `cache`, and without `cache` the total, orphans included) and
+`cachedaddy.orphans.pending` (`By` of orphans waiting out the grace), and the counters
+`cachedaddy.orphans.deleted` and `cachedaddy.reconciled` (with `result`: `stray-blob` or
+`missing-blob`); the gauges are recorded at the end of every pass.
 `http.client.request.duration` is recorded per upstream hop, to the response head, or for a
 fetched 200 to the end of its body, with `server.port`, `cache` and `ecosystem` besides the
 conventions' attributes, and `error.type` `connect`, `request`, `timeout`, `body`, `cancelled`
@@ -604,6 +679,7 @@ secrets as `"<redacted>"`.
 | `[[listener]]` | `address`; `allow` and `trusted_proxies`: address prefixes; `tls = { cert, key }`: PEM files, plain HTTP without. `tls.acme` joins with ACME. `max_connections` (default 1024), `max_header_size` (default `64KiB`, 1 KiB to 1 MiB), `header_timeout` (default `30s`), `body_timeout` (default `60s`), `idle_timeout` (default `2m`) |
 | `[spool]` | `path`: a directory on local disk for bodies in flight (default `/var/lib/cachedaddy/spool`) |
 | `[touches]` | `interval`: how often last-used times are written (default `60s`) |
+| `[eviction]` | `interval`: how often the evictor runs (default `5m`, at least `1s`); `low_water`: the percentage of a size limit usage is brought down to once past it (default `95`, 1 to 100); `orphan_grace`: how long an unreferenced blob is kept before it is deleted (default `10m`). The limits are `[limits] max_size` and each cache's `max_size` and `max_idle` |
 | `[[cache]]` | `name`; `type`: the protocol plugin; `hosts`: at least one, the rest aliases; `path_prefix` (default `/`); `allow`; `max_size`; `max_idle`; `max_request_body` (default `1MiB`); `fetch`, a table: `connect_timeout` (`10s`), `response_timeout` (`30s`), `read_timeout` (`60s`), `max_redirects` (`5`, at most 20), `redirect_hosts` (none), `negative_ttl` (the protocol's), `stale_if_error` (`1d`), `headers` (upstream credentials, secrets). Every other key is the plugin's |
 | `[blob]`, `[metadata]` | `type`, then the plugin's keys. Both required. `type = "fs"`: `path`. `type = "redb"`: `path`; `cache_size` (default `64MiB`) |
 | `[[exporter]]` | `name` (default: the `type`); `type`; then the plugin's keys |
@@ -633,9 +709,10 @@ old table or the new one, never a mix; a listener whose `address` is unchanged k
 and open connections and applies its new settings (allowlists, trusted proxies, TLS files,
 header size, timeouts) to connections it accepts from then on; new addresses start serving;
 removed ones stop accepting and drain within the grace period in the background; the new
-`shutdown.grace` applies. A reload cannot change, and logs as needing a restart: a kept
-listener's `max_connections`, `[admin]`, `[log]`, `[limits]`, `[blob]`, `[metadata]` and the
-exporters.
+`shutdown.grace` applies; the caches' `max_size` and `max_idle` apply to the evictor's next pass
+(a size limit's hysteresis starts afresh). A reload cannot change, and logs as needing a
+restart: a kept listener's `max_connections`, `[admin]`, `[log]`, `[limits]`, `[eviction]`,
+`[blob]`, `[metadata]` and the exporters.
 
 ```toml
 [log]
@@ -679,7 +756,7 @@ path = "/var/lib/cachedaddy/metadata.redb"
   connection is asked to finish (hyper's graceful shutdown: HTTP/1 closes after the response in
   flight, HTTP/2 sends GOAWAY), in-flight downloads run to completion within `shutdown.grace`,
   connections still open after it are cut, the admin listener stops last (so probes see the
-  drain), touches and stats are flushed, then the process exits (R39).
+  drain), the evictor stops, touches and stats are flushed, then the process exits (R39).
 - Binary upgrade: under systemd, sockets come from socket activation (`LISTEN_FDS`, with
   `LISTEN_PID` checked): each passed TCP socket is matched to the listener (or `[admin]`) whose
   configured address it is bound to; a listener with no passed socket binds its own, and a
@@ -689,7 +766,8 @@ path = "/var/lib/cachedaddy/metadata.redb"
   becomes ready, then the old one drains; not built yet (sockets are bound in one place,
   `Server::start`'s `bind`, where it would go). On Kubernetes, rolling updates gated by
   readiness.
-- Startup serves at once: the hot index fills lazily; no storage scan blocks serving.
+- Startup serves at once: the hot index fills lazily; no storage scan blocks serving (startup
+  reconciliation runs in the background, see *Eviction*).
 - `/livez`, `/readyz` and `/startupz` on an admin listener (R40). `/startupz` answers 200 once
   every listener is bound; `/readyz` once started and until the drain begins, and it will also
   require the blob and metadata backends to answer once their traits have a probe.
@@ -715,7 +793,7 @@ path = "/var/lib/cachedaddy/metadata.redb"
 | `cachedaddy` | the binary and its library: configuration loading, the plugin registry (one feature-gated line per plugin), logging, signals |
 | `cachedaddy-api` | every plugin trait and the owned types they exchange |
 | `cachedaddy-conformance` | the shared test suite for each trait |
-| `cachedaddy-core` | listeners, router, request pipeline, admin endpoints, metrics, the fetcher (coalescer, upstream client, spool, freshness, hot index, memory budget, touches) and the in-process coordinator (so far); then the eviction engine and built-in policies, stats accumulator, ACME |
+| `cachedaddy-core` | listeners, router, request pipeline, admin endpoints, metrics, the fetcher (coalescer, upstream client, spool, freshness, hot index, memory budget, touches), the pins, the evictor with the built-in policies, the orphan sweep and startup reconciliation, and the in-process coordinator (so far); then the stats accumulator, ACME |
 | `cachedaddy-proto-{http,oci,apt,npm,pypi,maven,go,crates,composer,git,actions,tuf}` | protocol plugins, one per ecosystem |
 | `cachedaddy-blob-{fs,s3}` | blob stores |
 | `cachedaddy-meta-{redb,pg}` | metadata stores |
