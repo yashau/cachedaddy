@@ -370,6 +370,10 @@ docs.rs page or repository. Only what is listed here was verified.
 | Crate | Version (released) | Verified | Role |
 |---|---|---|---|
 | tokio | 1.54.1 (2026-10-21) | features `rt-multi-thread`, `net`, `fs`, `signal`, `sync` | runtime |
+| bytes | 1.12.2 (2026-11-17) | `Bytes`, the chunk type hyper and tokio use | body chunks in `cachedaddy-api` |
+| futures-core | 0.3.34 (2026-08-11) | the `Stream` trait alone, no executor | `ByteStream` and listings in `cachedaddy-api` |
+| serde | 1.0.229 (2026-07-18) | `derive` | configuration types |
+| thiserror | 2.0.21 (2026-09-23) | `derive(Error)` | error types |
 | hyper | 1.13.0 (2026-11-23) | features `server`, `client`, `http1`, `http2` | HTTP |
 | hyper-util | 0.1.21 (2026-09-24) | `server-graceful` feature; `server::graceful::GracefulShutdown` | server glue, graceful drain |
 | tower, tower-http | 0.5.3 (2026-01-12), 0.7.1 (2026-08-31) | `timeout`, `limit`, `trace`, `sensitive-headers` features | middleware |

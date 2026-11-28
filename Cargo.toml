@@ -11,6 +11,14 @@ license = "MIT"
 repository = "https://github.com/yashau/cachedaddy"
 publish = false
 
+# Every dependency's version, once; members name them with `workspace = true`. Each is in
+# design.md's "Crates considered" table.
+[workspace.dependencies]
+bytes = "1.12.2"
+futures-core = "0.3.34"
+serde = { version = "1.0.229", features = ["derive"] }
+thiserror = "2.0.21"
+
 # Every member inherits these with `[lints] workspace = true`. The gate runs clippy with
 # `-D warnings`, so each `warn` here fails CI.
 [workspace.lints.rust]

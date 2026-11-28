@@ -1,0 +1,158 @@
+//! The metadata store trait: entries, blob reference counts and the queries over them.
+
+use std::fmt::Debug;
+use std::time::SystemTime;
+
+use crate::{BoxFuture, BoxStream, CacheKey, CacheName, Digest, Headers, Result, Victims};
+
+/// What is cached: entries (a cache's key to a blob), blobs with their reference counts, and the
+/// queries eviction needs. redb on a single node, PostgreSQL for replicas.
+///
+/// **The core guarantees:** every write that changes references is one call
+/// ([`MetadataStore::put_entry`], [`MetadataStore::evict`]); last-used times arrive in batches
+/// ([`MetadataStore::touch`], about once a minute), not per request; a blob is committed to the
+/// blob store before the entry that refers to it.
+///
+/// **A plugin must:** run each call as one atomic transaction, so a reference count never drifts;
+/// be safe for concurrent callers, including other replicas on a shared backend; record its schema
+/// and format version and check it when opened (R49); answer the [`EvictionView`] queries.
+pub trait MetadataStore: EvictionView {
+    /// The entry for `key`, if any.
+    ///
+    /// # Errors
+    ///
+    /// The backend's error.
+    fn get_entry(&self, key: EntryKey) -> BoxFuture<'_, Result<Option<Entry>>>;
+
+    /// Records `entry` under `key`, replacing any entry there, in one transaction: the new blob's
+    /// count goes up (its record is created with the entry's size if absent, and its orphaned
+    /// mark cleared), the replaced entry's blob's count goes down and is marked orphaned at
+    /// `entry.fetched_at` if it reaches zero. Renewing an entry after a 304 is a put with the same
+    /// blob.
+    ///
+    /// # Errors
+    ///
+    /// The backend's error; then nothing changed.
+    fn put_entry(&self, key: EntryKey, entry: Entry) -> BoxFuture<'_, Result<()>>;
+
+    /// Raises the last-used times of entries, and of their blobs, to the times given (never
+    /// lowers them). Keys with no entry are skipped.
+    ///
+    /// # Errors
+    ///
+    /// The backend's error.
+    fn touch(&self, touches: Vec<Touch>) -> BoxFuture<'_, Result<()>>;
+
+    /// Drops the chosen entries, and every entry referring to the chosen blobs, in one
+    /// transaction; each blob whose count reaches zero is marked orphaned at `now`. Entries and
+    /// blobs already gone are skipped.
+    ///
+    /// # Errors
+    ///
+    /// The backend's error; then nothing changed.
+    fn evict(&self, victims: Victims, now: SystemTime) -> BoxFuture<'_, Result<()>>;
+
+    /// Blobs with no references, marked orphaned before `before` (now minus the grace period).
+    fn orphans(&self, before: SystemTime) -> BoxStream<'_, Result<Digest>>;
+
+    /// Deletes the record of an orphaned blob if it still has no references, and says whether it
+    /// did; only then does the core delete the bytes.
+    ///
+    /// # Errors
+    ///
+    /// The backend's error.
+    fn forget_orphan(&self, digest: Digest) -> BoxFuture<'_, Result<bool>>;
+}
+
+/// The read-only queries eviction policies choose from. A [`MetadataStore`] provides them; a
+/// policy sees only this view, so it cannot delete.
+pub trait EvictionView: Send + Sync + Debug {
+    /// The bytes `cache` refers to; a blob shared with other caches counts in full (R31).
+    ///
+    /// # Errors
+    ///
+    /// The backend's error.
+    fn cache_size(&self, cache: CacheName) -> BoxFuture<'_, Result<u64>>;
+
+    /// The bytes of every blob with a record.
+    ///
+    /// # Errors
+    ///
+    /// The backend's error.
+    fn total_size(&self) -> BoxFuture<'_, Result<u64>>;
+
+    /// The entries of `cache`, least recently used first. A policy reads only as far as it
+    /// needs.
+    fn entries_by_last_used(&self, cache: CacheName) -> BoxStream<'_, Result<EntrySummary>>;
+
+    /// Every referenced blob, least recently used first.
+    fn blobs_by_last_used(&self) -> BoxStream<'_, Result<BlobSummary>>;
+}
+
+/// Names one entry: a key within a cache.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct EntryKey {
+    /// The cache.
+    pub cache: CacheName,
+    /// The protocol's key within it.
+    pub key: CacheKey,
+}
+
+/// One cached object of one cache.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Entry {
+    /// The blob holding its bytes.
+    pub digest: Digest,
+    /// The blob's size in bytes.
+    pub size: u64,
+    /// Upstream header fields replayed to clients (such as `Content-Type`).
+    pub headers: Headers,
+    /// What revalidation sends upstream.
+    pub validators: Validators,
+    /// When it was fetched or last revalidated; freshness counts from here.
+    pub fetched_at: SystemTime,
+    /// When a client last used it, as of the last flush of touches.
+    pub last_used: SystemTime,
+}
+
+/// The upstream validators of an entry.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Validators {
+    /// The `ETag`, sent back as `If-None-Match`.
+    pub etag: Option<String>,
+    /// The `Last-Modified`, sent back as `If-Modified-Since`.
+    pub last_modified: Option<String>,
+}
+
+/// One last-used time to record.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Touch {
+    /// The entry used.
+    pub key: EntryKey,
+    /// When it was last used.
+    pub at: SystemTime,
+}
+
+/// An entry as eviction sees it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EntrySummary {
+    /// The entry.
+    pub key: EntryKey,
+    /// Its blob.
+    pub digest: Digest,
+    /// Its blob's size.
+    pub size: u64,
+    /// When it was last used.
+    pub last_used: SystemTime,
+}
+
+/// A blob as eviction sees it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BlobSummary {
+    /// The blob.
+    pub digest: Digest,
+    /// Its size.
+    pub size: u64,
+    /// The latest last-used time of any entry referring to it.
+    pub last_used: SystemTime,
+}
