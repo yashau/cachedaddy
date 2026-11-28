@@ -32,6 +32,23 @@ run = "cargo fmt --all --check"
 description = "Clippy over the workspace, warnings fail"
 run = "cargo clippy --workspace --all-targets --locked -- -D warnings"
 
+[tasks."lint:features"]
+description = "Clippy for every feature combination the design promises, warnings fail"
+# Every plugin is a Cargo feature and a build may drop any of them (docs/design.md, Plugins), but
+# `lint` only builds the default set. Only the cachedaddy crate has features: none, each plugin
+# alone, and the default set (which `lint` already covers, repeated so this task stands alone).
+# Add a line when a feature is added. cargo-hack would loop over these, but it is not in the aqua
+# registry, so there is no pinned way to install it.
+run = """
+set -eu
+clippy() { cargo clippy -p cachedaddy --all-targets --locked "$@" -- -D warnings; }
+clippy --no-default-features
+for feature in blob-fs meta-redb proto-http; do
+  clippy --no-default-features --features "$feature"
+done
+clippy
+"""
+
 [tasks."test"]
 description = "Unit and in-process tests"
 run = "cargo test --workspace --locked"
@@ -60,4 +77,4 @@ run = "pinact run --check"
 
 [tasks."ci"]
 description = "The gate: everything CI runs"
-depends = ["fmt:check", "lint", "lint:actions", "lint:zizmor", "lint:pinact", "test"]
+depends = ["fmt:check", "lint", "lint:features", "lint:actions", "lint:zizmor", "lint:pinact", "test"]

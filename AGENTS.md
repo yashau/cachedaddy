@@ -24,7 +24,8 @@ Every tool is pinned by mise: exact versions in `mise.toml`, resolved in the com
 commit SHA, with mise's own version pinned. Never use a tool that isn't in `mise.toml`.
 
 The gate is `mise run ci`; every commit passes it and CI runs it. It covers `fmt:check`
-(rustfmt), `lint` (clippy, workspace lints in `Cargo.toml`), `test` (cargo test), and the
+(rustfmt), `lint` (clippy, workspace lints in `Cargo.toml`), `lint:features` (clippy for no features,
+each plugin feature alone and the default set), `test` (cargo test), and the
 workflow linters `lint:actions` (actionlint, with shellcheck), `lint:zizmor` and `lint:pinact`
 (every action pinned to a commit SHA).
 Warnings fail the gate. Every new test is seen to fail first (break the behaviour on a
