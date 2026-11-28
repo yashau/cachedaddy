@@ -125,17 +125,31 @@ pub async fn absent_objects<H: BlobHarness>() {
 }
 
 /// `list` returns every digest whose hex starts with the prefix, for every prefix length from
-/// none to the whole digest.
+/// none to the whole digest, including two digests that differ only from the fifth digit.
 pub async fn list_by_prefix<H: BlobHarness>() {
     let harness = H::new().await;
     let store = harness.store();
+    // Two objects whose digests share their first four hex digits and differ in the fifth, so a
+    // store that fans out by the first four (as `object_key` does) must still filter past them.
+    let mut by_prefix = std::collections::HashMap::new();
+    let (first, second) = (0u64..)
+        .find_map(|seed| {
+            let hex = sha256(&data(100, seed)).to_string();
+            match by_prefix.insert(hex[..4].to_owned(), (seed, hex.clone())) {
+                Some((other, other_hex)) if other_hex.as_bytes()[4] != hex.as_bytes()[4] => {
+                    Some((other, seed))
+                }
+                _ => None,
+            }
+        })
+        .unwrap();
     let mut all = BTreeSet::new();
-    for seed in 0..24 {
+    for seed in (0..24).chain([first, second]) {
         all.insert(put(&*store, &data(100, seed)).await);
     }
     assert_eq!(listed(&*store, "").await, all);
-    let first = all.first().unwrap().to_string();
-    for length in [1, 2, 3, 4, 5, 64] {
+    let first = sha256(&data(100, first)).to_string();
+    for length in 1..=64 {
         let prefix = &first[..length];
         let expected: BTreeSet<Digest> = all
             .iter()
