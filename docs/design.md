@@ -418,11 +418,84 @@ grouping for stats (package, image, module...). Defaults below are configurable 
 | git | packs for a given want/have set | `info/refs` (1 min) | none |
 | actions | committed entries | n/a (written by CI) | none; JWT validation |
 | tuf | versioned metadata, targets | `timestamp.json` etc., never past `expires` | none |
-| http | per pattern | per pattern (10 min) | none |
+| http | per pattern; by preset (see *Generic HTTP*) | per pattern (10 min) | none |
 
-Codeload tarballs, mise's version lists and other plain downloads are presets of the generic
-`http` module. The Maven module verifies an artefact against the strongest checksum file the
-upstream offers before committing it.
+Codeload tarballs, mise's version lists and GitHub release downloads are presets of the generic
+`http` module (see *Generic HTTP*). The Maven module verifies an artefact against the strongest
+checksum file the upstream offers before committing it.
+
+## Generic HTTP
+
+`cachedaddy-proto-http`, `type = "http"`: a pull-through cache of any upstream, by path (R13).
+It is pure configuration: `classify` maps each request to a plan, and the core does the rest
+(redirects, ranges, revalidation, stale on failure, coalescing, negative caching). Meets R10
+(codeload by commit immutable, by branch or tag short-lived), R13 (any upstream, a path
+allowlist with 404 outside it, freshness per pattern, redirects followed and keyed by the
+client's URL) and, for these caches, the client side of R14 (`MISE_URL_REPLACEMENTS`, tool
+mirror URLs pointed at a cache); the core's fetcher meets R18 to R20, R22 and R25 for them.
+
+**A request.** Only GET and HEAD (anything else 400). The path below the cache's prefix is put
+in normal form, then matched:
+
+1. *Normal form.* Empty segments collapse (`/a//b` is `/a/b`; a trailing `/` stays);
+   percent-encoded unreserved characters (`A-Z a-z 0-9 - . _ ~`) are decoded and every other
+   escape is written in uppercase hex, so `/a%7eb` and `/a~b` are one object. Refused with 400:
+   a `.` or `..` segment, plain or encoded (`%2e%2E`); an encoded `/` or `\` (`%2F`, `%5C`),
+   which an upstream may decode into a separator; a raw `\`; `%00`; a `%` without two hex
+   digits.
+2. *Allowed?* The normal path must match one of `paths` and none of `deny_paths`, else 404 with
+   no upstream call.
+3. *Class.* The first rule whose `path` matches gives the class; else the cache's `class`.
+4. *Plan.* The key is the normal path, plus `?` and the query as sent when `query = "key"`.
+   Each `upstream`, in order, gets the base URL with the normal path (and the kept query)
+   appended, and no client field (the object must not depend on who asked first); the core adds
+   `fetch.headers`. A cached class is fetched with GET, so a HEAD that misses fills the cache;
+   a pass-through request goes as the client sent it. The stats group is the first `group`
+   segments, joined by `/`. No expected digest, no rewrite.
+
+**Patterns** match the normal path segment by segment, case-sensitively: `*` any run within a
+segment, `?` one character, `**` as a whole segment any number of segments (so `/dl/**` is the
+prefix `/dl`, matching `/dl`, `/dl/` and everything below), `{sha}` a full commit id (40 or 64
+hex digits); everything else literal, a trailing `/` matching only a path ending in `/`. A
+pattern with an empty segment, a `.` or `..` segment, `\`, or braces other than `{sha}` is
+refused when the configuration loads, since it could never match.
+
+| Key | Default | Meaning |
+|---|---|---|
+| `preset` | none | a named preset (below): it fills every key left out; a key set beside it replaces the preset's value whole (lists are not merged) |
+| `upstream` | required | a base URL (`http` or `https`, a host, an optional path; no query, fragment or credentials), or a list tried in order on a connect error, a timeout or a 5xx |
+| `paths` | required | patterns served; anything else is 404. `["/**"]` serves every path |
+| `deny_paths` | `[]` | patterns refused with 404 even inside `paths` |
+| `rules` | `[]` | `{ path, class, ttl }`, first match wins; `class` is `immutable`, `mutable` or `pass-through`; only a mutable rule has a `ttl`, the cache's when absent |
+| `class` | `mutable` | the class of a path no rule matches |
+| `ttl` | `10m` | the TTL of the default class when mutable, and of mutable rules without one |
+| `negative_ttl` | `1m` | how long an upstream 404 or 410 is remembered; the core's `fetch.negative_ttl` overrides it |
+| `query` | `key` | `key`: the query is part of the key and sent upstream; `strip`: dropped from both; `refuse`: 400 |
+| `group` | `1` | leading path segments naming the stats group; `0` for none |
+
+Upstream credentials and other extra fields go in the core's `fetch.headers` (sent only to the
+upstream's own origin); a host a redirect may lead to goes in `fetch.redirect_hosts`. Both are
+the core's keys, so a preset cannot set them. `check-config` prints the settings resolved, with
+the preset expanded and every mutable rule's TTL filled in; reading the printed form back gives
+the same settings. [examples/http.toml](examples/http.toml) is a complete configuration (fs
+and redb, every preset, one cache written out in full), checked by `check-config` in the tests.
+
+**Presets.** Checked on 2026-11-29 against each upstream's documentation and, with HEAD
+requests only, its answers:
+
+| Preset | Upstream | Paths | Classes | Checked |
+|---|---|---|---|---|
+| `codeload` | `https://codeload.github.com` | `/<owner>/<repo>/<format>/**`, format `tar.gz`, `zip`, `legacy.tar.gz` or `legacy.zip` | ref a full commit id (`{sha}`): immutable; any other ref (`main`, `refs/heads/main`, `refs/tags/v1`, a short id): mutable `10m`. Group `<owner>/<repo>` | GitHub's archive docs give `github.com/<o>/<r>/archive/{refs/heads/<b>,refs/tags/<t>,<sha>}.{tar.gz,zip}`; those answer 302 to `codeload.github.com/<o>/<r>/tar.gz/<ref>` (the ref as given). codeload answers `tar.gz/main`, `tar.gz/refs/heads/main` and `legacy.zip/main` with 200, no redirect. The docs promise the same *contents* for a commit but not the same compressed bytes; the cache keeps the first bytes it fetched, which is what a client pinning a checksum needs. A branch named like a full commit id is cached as immutable |
+| `mise-versions` | `https://mise-versions.jdx.dev` | `/data/**`, `/api/github/**` | mutable `5m`. Group: the first two segments | mise reads `data/<tool>.toml` (mise's `version_list_url`), `data/index.v1.json`, `data/github/<owner>/<repo>/{releases,tags}.json` and `data/<python index>.gz`; the mise-versions docs name `/api/github/...` as the older listings. Answers carry `Cache-Control: max-age=0, must-revalidate` and an `ETag` (revalidated with 304); the data is rebuilt every 15 minutes and mise keeps its own copy an hour; an unknown tool is 404. Its `/t` usage report is outside the paths (404) |
+| `github-releases` | `https://github.com` | `/<owner>/<repo>/releases/download/**`, `/<owner>/<repo>/releases/latest/download/**` | a tag's files immutable; `latest/download` mutable `10m`. Group `<owner>/<repo>` | GitHub's docs name `releases/latest` and `releases/latest/download/<asset>`; `latest/download/<f>` answers 302 to `releases/download/<tag>/<f>` on github.com, which answers 302 to a signed `release-assets.githubusercontent.com` URL (GitHub's runner docs name that host for release assets). The cache needs `fetch.redirect_hosts = ["release-assets.githubusercontent.com"]` (the example adds `objects.githubusercontent.com`, the older asset host): a preset cannot set the core's keys. A release's assets can be deleted and uploaded again under the same name; the cache keeps the first |
+
+**Choices.** POST and PUT are 400 (the read-only surface, R43; a 405 would need an error kind
+the protocol trait lacks). The query is kept in the key by default, since keying is never wrong
+and stripping can be. An empty query (`?` alone) is no query. `paths` is required rather than
+defaulting to everything, so a cache states what it serves. Patterns are globs, not regular
+expressions (no new dependency, no pathological matching), with `{sha}` for the one shape globs
+cannot write; prefixes are written `/prefix/**`. Matching backtracks, which is fine for patterns
+from configuration.
 
 ## TLS and access
 
