@@ -25,6 +25,12 @@ allow = ["::1"]
 [shutdown]
 grace = "2m"
 
+[spool]
+path = "/srv/cachedaddy/spool"
+
+[touches]
+interval = "30s"
+
 [[listener]]
 address = "[::]:443"
 allow = ["10.0.0.0/8", "2001:db8::/32"]
@@ -45,6 +51,7 @@ type = "dummy"
 hosts = ["npm.cache.example.org", "NPM.old.example.org"]
 upstream = "https://registry.npmjs.org/"
 token = "s3cret"
+fetch = { max_redirects = 3, redirect_hosts = ["*.cdn.example.org"], negative_ttl = "2m", headers = { authorization = "Bearer upstream-secret" } }
 
 [[cache]]
 name = "pypi-torch"
@@ -146,6 +153,22 @@ fn parses_every_section() {
     let hosts: Vec<String> = npm.common.hosts.iter().map(ToString::to_string).collect();
     assert_eq!(hosts, ["npm.cache.example.org", "npm.old.example.org"]);
     assert_eq!(npm.common.path_prefix.to_string(), "/");
+    assert_eq!(npm.common.fetch.max_redirects, 3);
+    assert!(npm.common.fetch.redirect_allowed("a.cdn.example.org"));
+    assert!(!npm.common.fetch.redirect_allowed("cdn.example.org"));
+    assert_eq!(
+        npm.common.fetch.negative_ttl,
+        Some(HumanDuration(Duration::from_mins(2)))
+    );
+    assert_eq!(
+        npm.common.fetch.headers["authorization"].expose(),
+        "Bearer upstream-secret"
+    );
+    assert_eq!(config.spool.path.to_str(), Some("/srv/cachedaddy/spool"));
+    assert_eq!(
+        config.touches.interval,
+        HumanDuration(Duration::from_secs(30))
+    );
     assert_eq!(
         npm.settings["upstream"].as_str(),
         Some("https://registry.npmjs.org/")
@@ -180,6 +203,14 @@ fn fills_in_defaults() {
         HumanDuration(Duration::from_secs(30))
     );
     assert!(config.listener.is_empty() && config.cache.is_empty() && config.exporter.is_empty());
+    assert_eq!(
+        config.spool.path.to_str(),
+        Some("/var/lib/cachedaddy/spool")
+    );
+    assert_eq!(
+        config.touches.interval,
+        HumanDuration(Duration::from_secs(60))
+    );
 }
 
 #[test]
@@ -213,6 +244,58 @@ fn listener_and_cache_limits_have_defaults() {
         HumanDuration(Duration::from_secs(120))
     );
     assert_eq!(config.cache[0].common.max_request_body, ByteSize(1 << 20));
+    let fetch = &config.cache[0].common.fetch;
+    assert_eq!(
+        fetch.connect_timeout,
+        HumanDuration(Duration::from_secs(10))
+    );
+    assert_eq!(
+        fetch.response_timeout,
+        HumanDuration(Duration::from_secs(30))
+    );
+    assert_eq!(fetch.read_timeout, HumanDuration(Duration::from_secs(60)));
+    assert_eq!(fetch.max_redirects, 5);
+    assert!(fetch.redirect_hosts.is_empty() && fetch.headers.is_empty());
+    assert_eq!(fetch.negative_ttl, None);
+    assert_eq!(
+        fetch.stale_if_error,
+        HumanDuration(Duration::from_hours(24))
+    );
+}
+
+#[test]
+fn fetch_settings_are_checked() {
+    let text = format!(
+        "{MINIMAL}\n{}",
+        r#"
+        [touches]
+        interval = "0s"
+
+        [[cache]]
+        name = "npm"
+        type = "dummy"
+        hosts = ["npm.example.org"]
+
+        [cache.fetch]
+        connect_timeout = "0ms"
+        max_redirects = 21
+        redirect_hosts = ["Upper.example.org", "*.", "ok.example.org"]
+        headers = { Authorization = "x", x-forwarded-for = "y", x-api-key = "bad\nvalue" }
+        "#
+    );
+    assert_eq!(
+        problems(&text, &[]),
+        [
+            "touches.interval: must be longer than 0ms",
+            "cache.npm.fetch.connect_timeout: must be longer than 0ms",
+            "cache.npm.fetch.max_redirects: must be at most 20",
+            "cache.npm.fetch.redirect_hosts[0]: \"Upper.example.org\" is not a lowercase host name, or `*.` and one (`*.example.com`)",
+            "cache.npm.fetch.redirect_hosts[1]: \"*.\" is not a lowercase host name, or `*.` and one (`*.example.com`)",
+            "cache.npm.fetch.headers.Authorization: not a lowercase header name",
+            "cache.npm.fetch.headers.x-forwarded-for: the core sets or strips this field itself",
+            "cache.npm.fetch.headers.x-api-key: not a valid header value",
+        ]
+    );
 }
 
 #[test]
@@ -304,6 +387,11 @@ fn rendering_redacts_secrets_and_reads_back() {
         2,
         "{rendered}"
     );
+    assert!(!rendered.contains("upstream-secret"), "{rendered}");
+    assert!(
+        rendered.contains("authorization = \"<redacted>\""),
+        "{rendered}"
+    );
     assert!(rendered.contains("max_idle = \"30d\""), "{rendered}");
     let again = render(&loaded(&rendered, &[]).config).unwrap();
     assert_eq!(again, rendered);
@@ -381,7 +469,7 @@ fn errors_name_the_key_including_inside_plugin_settings() {
         "cache.prefix.path_prefix: invalid path prefix \"/x/\"",
         "limits.memory: invalid size \"lots\"",
         "listener[0].tls: missing field `key`",
-        "logs: unknown section; the sections are log, limits, admin, shutdown, listener, cache, blob, metadata, exporter",
+        "logs: unknown section; the sections are log, limits, admin, shutdown, spool, touches, listener, cache, blob, metadata, exporter",
     ];
     assert_eq!(found.len(), expected.len(), "{found:#?}");
     for (found, want) in found.iter().zip(expected) {

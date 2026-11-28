@@ -55,7 +55,9 @@ pub use metadata::{
     BlobSummary, Entry, EntryKey, EntrySummary, EvictionView, MetadataStore, Touch, Validators,
 };
 pub use names::{CacheKey, CacheName, InstanceName, InvalidName};
-pub use protocol::{Class, Document, Plan, Protocol, UpstreamRequest};
+pub use protocol::{
+    Challenge, Class, Document, Plan, Protocol, Token, TokenRequest, UpstreamRequest,
+};
 pub use request::{Headers, Method, Request};
 pub use stream::ByteStream;
 

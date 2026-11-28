@@ -1,0 +1,1358 @@
+//! In-process tests of the fetcher: a fake upstream (hyper on 127.0.0.1), the real server,
+//! filesystem blobs and redb metadata in a temporary directory, and a hyper client.
+
+use std::collections::BTreeMap;
+use std::convert::Infallible;
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime};
+
+use bytes::Bytes;
+use cachedaddy_api::{
+    BlobStore, ByteSize, CacheKey, CacheName, Challenge, Class, Digest, Document, EntryKey, Error,
+    Headers, HumanDuration, MetadataStore, Method, Plan, Protocol, Request, Result, Secret, Token,
+    TokenRequest, UpstreamRequest,
+};
+use cachedaddy_blob_fs::FsBlobStore;
+use cachedaddy_meta_redb::RedbMetadataStore;
+use http::{HeaderMap, StatusCode};
+use http_body_util::{BodyExt as _, Empty};
+use hyper::body::Incoming;
+use hyper_util::rt::TokioIo;
+use sha2::{Digest as _, Sha256};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::Semaphore;
+
+use super::stream::unfold;
+use super::{FETCH_BUFFER, Fetcher, Options};
+use crate::body::Body;
+use crate::net::{Host, PathPrefix};
+use crate::settings::{Admin, Fetch, Listener};
+use crate::{InProcessCoordinator, Metrics, Route, RouteTable, Server, Spec};
+
+// ---------------------------------------------------------------------------------------------
+// The fake upstream.
+
+/// A request the upstream saw.
+#[derive(Debug, Clone)]
+struct Seen {
+    path: String,
+    headers: HeaderMap,
+}
+
+#[derive(Debug)]
+struct UpstreamState {
+    seen: Mutex<Vec<Seen>>,
+    port: Mutex<u16>,
+    calls: AtomicUsize,
+    /// `/gated` waits here halfway through its body.
+    gate: Semaphore,
+}
+
+impl Default for UpstreamState {
+    fn default() -> Self {
+        Self {
+            seen: Mutex::default(),
+            port: Mutex::default(),
+            calls: AtomicUsize::default(),
+            gate: Semaphore::new(0),
+        }
+    }
+}
+
+impl UpstreamState {
+    fn count(&self, path: &str) -> usize {
+        self.seen
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|s| s.path == path)
+            .count()
+    }
+
+    fn seen(&self, path: &str) -> Vec<Seen> {
+        self.seen
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|s| s.path == path)
+            .cloned()
+            .collect()
+    }
+}
+
+/// `len` deterministic bytes, chunk `i` of [`BLOCK`] bytes made from `i`, cheap to make again.
+const BLOCK: usize = 64 * 1024;
+
+fn block(index: u64) -> Bytes {
+    let mut state = index.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+    let mut bytes = Vec::with_capacity(BLOCK);
+    while bytes.len() < BLOCK {
+        state ^= state >> 12;
+        state ^= state << 25;
+        state ^= state >> 27;
+        bytes.extend_from_slice(&state.wrapping_mul(0x2545_f491_4f6c_dd1d).to_le_bytes());
+    }
+    Bytes::from(bytes)
+}
+
+fn data_chunk(index: u64, len: u64) -> Bytes {
+    let start = index * BLOCK as u64;
+    let take = (len - start).min(BLOCK as u64);
+    block(index).slice(..usize::try_from(take).unwrap())
+}
+
+/// The digest of `/data/<len>`'s body.
+fn data_digest(len: u64) -> Digest {
+    let mut hasher = Sha256::new();
+    let mut index = 0;
+    while index * (BLOCK as u64) < len {
+        hasher.update(data_chunk(index, len));
+        index += 1;
+    }
+    Digest::from_bytes(hasher.finalize().into())
+}
+
+fn data(len: u64) -> Vec<u8> {
+    let mut all = Vec::new();
+    let mut index = 0;
+    while index * (BLOCK as u64) < len {
+        all.extend_from_slice(&data_chunk(index, len));
+        index += 1;
+    }
+    all
+}
+
+/// A streamed body of `/data/<len>`; with `gate`, it waits for a permit halfway.
+fn data_body(len: u64, gate: Option<Arc<UpstreamState>>) -> Body {
+    let half = len / 2 / BLOCK as u64;
+    Body::stream(unfold(0u64, move |index| {
+        let gate = gate.clone();
+        async move {
+            if index * (BLOCK as u64) >= len {
+                return None;
+            }
+            if index == half.max(1)
+                && let Some(state) = gate
+            {
+                state.gate.acquire().await.unwrap().forget();
+            }
+            Some((Ok(data_chunk(index, len)), index + 1))
+        }
+    }))
+}
+
+fn reply(status: u16, headers: &[(&str, &str)], body: Body) -> http::Response<Body> {
+    let mut response = http::Response::new(body);
+    *response.status_mut() = StatusCode::from_u16(status).unwrap();
+    for (name, value) in headers {
+        response.headers_mut().append(
+            http::HeaderName::from_bytes(name.as_bytes()).unwrap(),
+            http::HeaderValue::from_str(value).unwrap(),
+        );
+    }
+    response
+}
+
+fn text(status: u16, headers: &[(&str, &str)], body: &str) -> http::Response<Body> {
+    let length = body.len().to_string();
+    let mut all = vec![("content-length", length.as_str())];
+    all.extend_from_slice(headers);
+    reply(status, &all, Body::full(body.to_owned()))
+}
+
+#[expect(clippy::too_many_lines, reason = "one arm per fake upstream path")]
+async fn upstream_answer(
+    state: Arc<UpstreamState>,
+    request: http::Request<Incoming>,
+) -> http::Response<Body> {
+    let path = request
+        .uri()
+        .path_and_query()
+        .map_or("/", |p| p.as_str())
+        .to_owned();
+    state.seen.lock().unwrap().push(Seen {
+        path: path.clone(),
+        headers: request.headers().clone(),
+    });
+    let headers = request.headers();
+    let port = *state.port.lock().unwrap();
+    let segments: Vec<&str> = path.trim_start_matches('/').split('/').collect();
+    match segments.as_slice() {
+        ["hello"] => text(
+            200,
+            &[
+                ("etag", "\"v1\""),
+                ("last-modified", "Sun, 29 Nov 2026 10:00:00 GMT"),
+                ("content-type", "text/plain"),
+                ("set-cookie", "upstream=1"),
+            ],
+            "hello world",
+        ),
+        ["revalidate"] => {
+            if headers.get("if-none-match").is_some_and(|v| v == "\"v1\"") {
+                reply(304, &[("etag", "\"v1\"")], Body::empty())
+            } else {
+                text(200, &[("etag", "\"v1\"")], "the same every time")
+            }
+        }
+        ["changing"] => {
+            let n = state.calls.fetch_add(1, Ordering::SeqCst) + 1;
+            text(
+                200,
+                &[("etag", &format!("\"v{n}\""))],
+                &format!("version {n}"),
+            )
+        }
+        ["flaky"] => {
+            if state.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                text(200, &[("etag", "\"f1\"")], "fresh copy")
+            } else {
+                text(503, &[], "down")
+            }
+        }
+        ["missing"] => text(404, &[], "no"),
+        ["gone"] => text(410, &[], "gone"),
+        ["redirect", n] => {
+            let n: u32 = n.parse().unwrap();
+            if n == 0 {
+                text(200, &[], "landed")
+            } else {
+                reply(
+                    302,
+                    &[("location", &format!("/redirect/{}", n - 1))],
+                    Body::empty(),
+                )
+            }
+        }
+        ["away"] => reply(
+            302,
+            &[("location", "http://elsewhere.invalid/x")],
+            Body::empty(),
+        ),
+        ["away-allowed"] => reply(
+            302,
+            &[("location", &format!("http://localhost:{port}/hello"))],
+            Body::empty(),
+        ),
+        ["echo"] => text(200, &[], "echoed"),
+        ["protected", _] => {
+            if headers
+                .get("authorization")
+                .is_some_and(|v| v == "Bearer tok123")
+            {
+                text(200, &[], "secret")
+            } else {
+                let challenge = format!(
+                    "Bearer realm=\"http://127.0.0.1:{port}/token\",service=\"test\",scope=\"repo:pull\""
+                );
+                reply(401, &[("www-authenticate", &challenge)], Body::empty())
+            }
+        }
+        [token] if token.starts_with("token") => {
+            if headers
+                .get("authorization")
+                .is_some_and(|v| v == "Basic dXNlcjpwYXNz")
+            {
+                text(200, &[], "tok123 300")
+            } else {
+                text(401, &[], "who are you")
+            }
+        }
+        ["data", len] => {
+            let len: u64 = len.parse().unwrap();
+            let length = len.to_string();
+            reply(200, &[("content-length", &length)], data_body(len, None))
+        }
+        ["delayed", len] => {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            let len: u64 = len.parse().unwrap();
+            let length = len.to_string();
+            reply(200, &[("content-length", &length)], data_body(len, None))
+        }
+        ["gated", len, ..] => {
+            let len: u64 = len.parse().unwrap();
+            let length = len.to_string();
+            reply(
+                200,
+                &[("content-length", &length)],
+                data_body(len, Some(Arc::clone(&state))),
+            )
+        }
+        ["chunked", len] => {
+            let len: u64 = len.parse().unwrap();
+            reply(200, &[], data_body(len, None))
+        }
+        ["broken"] => reply(
+            200,
+            &[],
+            Body::stream(unfold(0u32, |n| async move {
+                match n {
+                    0 => Some((Ok(Bytes::from(vec![7u8; 100_000])), 1)),
+                    1 => {
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                        Some((Err(std::io::Error::other("upstream broke")), 2))
+                    }
+                    _ => None,
+                }
+            })),
+        ),
+        ["doc"] => text(200, &[("content-type", "text/plain")], "see {{BASE}}/file"),
+        ["n", n] => text(200, &[], n),
+        _ => text(404, &[], "no such path"),
+    }
+}
+
+async fn start_upstream() -> (SocketAddr, Arc<UpstreamState>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let state = Arc::new(UpstreamState::default());
+    *state.port.lock().unwrap() = address.port();
+    let shared = Arc::clone(&state);
+    tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                return;
+            };
+            let state = Arc::clone(&shared);
+            tokio::spawn(async move {
+                let service = hyper::service::service_fn(move |request| {
+                    let state = Arc::clone(&state);
+                    async move { Ok::<_, Infallible>(upstream_answer(state, request).await) }
+                });
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(TokioIo::new(stream), service)
+                    .await;
+            });
+        }
+    });
+    (address, state)
+}
+
+// ---------------------------------------------------------------------------------------------
+// The test protocol: the first path segment picks the class.
+
+#[derive(Debug)]
+struct Proto {
+    upstream: String,
+    dead: String,
+}
+
+impl Protocol for Proto {
+    fn classify(&self, request: &Request) -> Result<Plan> {
+        let path = request.path.trim_start_matches('/');
+        let (kind, rest) = path.split_once('/').unwrap_or((path, ""));
+        let mut headers = Headers::new();
+        // The worst case for hygiene: every client field copied upstream.
+        for (name, value) in request.headers.iter() {
+            headers.append(name, value);
+        }
+        let upstream = |url: String| UpstreamRequest {
+            method: if request.method == Method::Post {
+                Method::Post
+            } else {
+                Method::Get
+            },
+            url,
+            headers: headers.clone(),
+        };
+        let mut plan = Plan {
+            key: CacheKey::new(path),
+            class: Class::Immutable,
+            upstreams: vec![upstream(format!("{}/{rest}", self.upstream))],
+            expected_digest: None,
+            rewrite: false,
+            group: None,
+        };
+        match kind {
+            "i" => {}
+            "m" => {
+                plan.class = Class::Mutable {
+                    ttl: Duration::ZERO,
+                }
+            }
+            "h" => {
+                plan.class = Class::Mutable {
+                    ttl: Duration::from_hours(1),
+                }
+            }
+            "d" => {
+                let (hex, rest) = rest.split_once('/').ok_or(Error::NotFound)?;
+                plan.expected_digest = Some(hex.parse()?);
+                plan.upstreams = vec![upstream(format!("{}/{rest}", self.upstream))];
+            }
+            "p" => plan.class = Class::PassThrough,
+            "s" => {
+                plan.class = Class::Synthesised;
+                plan.upstreams.clear();
+            }
+            "r" => {
+                plan.class = Class::Mutable {
+                    ttl: Duration::from_hours(1),
+                };
+                plan.rewrite = true;
+            }
+            "a" => {
+                plan.upstreams
+                    .insert(0, upstream(format!("{}/{rest}", self.dead)));
+            }
+            _ => return Err(Error::NotFound),
+        }
+        Ok(plan)
+    }
+
+    fn rewrite(&self, request: &Request, document: Document) -> Result<Document> {
+        let text = String::from_utf8(document.body.to_vec())
+            .map_err(|_| Error::Invalid("not text".to_owned()))?;
+        Ok(Document {
+            headers: document.headers,
+            body: Bytes::from(text.replace("{{BASE}}", &request.base_url)),
+        })
+    }
+
+    fn synthesise(&self, request: &Request) -> Result<Document> {
+        let mut headers = Headers::new();
+        headers.append("content-type", "text/plain");
+        Ok(Document {
+            headers,
+            body: Bytes::from(format!("made for {}", request.base_url)),
+        })
+    }
+
+    fn token_request(&self, challenge: &Challenge) -> Option<TokenRequest> {
+        let realm = challenge.param("realm")?;
+        let scope = challenge.param("scope")?;
+        Some(TokenRequest {
+            request: UpstreamRequest {
+                method: Method::Get,
+                url: format!("{realm}?scope={scope}"),
+                headers: Headers::new(),
+            },
+            credentials: true,
+        })
+    }
+
+    fn token(&self, answer: Document) -> Result<Token> {
+        let text = String::from_utf8_lossy(&answer.body).into_owned();
+        let (token, expires) = text
+            .split_once(' ')
+            .ok_or_else(|| Error::Invalid("no token".to_owned()))?;
+        Ok(Token {
+            value: Secret::new(token),
+            expires_in: expires.parse().ok().map(Duration::from_secs),
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The harness: upstream, stores, fetcher, server.
+
+struct Harness {
+    _dir: tempfile::TempDir,
+    upstream: Arc<UpstreamState>,
+    upstream_port: u16,
+    server: Option<Server>,
+    address: SocketAddr,
+    fetcher: Arc<Fetcher>,
+    blob: Arc<dyn BlobStore>,
+    metadata: Arc<dyn MetadataStore>,
+    metrics: Arc<Metrics>,
+}
+
+/// What a test may change.
+struct Setup {
+    fetch: Fetch,
+    memory: u64,
+    touch_interval: Duration,
+}
+
+impl Default for Setup {
+    fn default() -> Self {
+        let fetch = Fetch {
+            redirect_hosts: vec!["localhost".to_owned()],
+            headers: BTreeMap::from([(
+                "authorization".to_owned(),
+                Secret::new("Basic dXNlcjpwYXNz"),
+            )]),
+            connect_timeout: HumanDuration(Duration::from_secs(2)),
+            response_timeout: HumanDuration(Duration::from_secs(5)),
+            ..Fetch::default()
+        };
+        Self {
+            fetch,
+            memory: 64 << 20,
+            touch_interval: Duration::from_hours(1),
+        }
+    }
+}
+
+/// The redb page cache the tests open, counted in the memory cap.
+const META_CACHE: u64 = 1 << 20;
+
+impl Harness {
+    async fn new() -> Self {
+        Self::with(Setup::default()).await
+    }
+
+    async fn with(setup: Setup) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let (up, upstream) = start_upstream().await;
+        // A port nothing listens on: bound, then closed.
+        let dead = {
+            let socket = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            socket.local_addr().unwrap()
+        };
+        let blob: Arc<dyn BlobStore> =
+            Arc::new(FsBlobStore::open(dir.path().join("blobs")).await.unwrap());
+        let metadata: Arc<dyn MetadataStore> = Arc::new(
+            RedbMetadataStore::open(dir.path().join("meta.redb"), ByteSize(META_CACHE))
+                .await
+                .unwrap(),
+        );
+        let metrics = Arc::new(Metrics::new().unwrap());
+        let fetcher = Arc::new(
+            Fetcher::new(
+                Arc::clone(&blob),
+                Arc::clone(&metadata),
+                Arc::new(InProcessCoordinator::new()),
+                &metrics,
+                Options {
+                    spool: dir.path().join("spool"),
+                    memory: setup.memory,
+                    set_aside: 0,
+                    touch_interval: setup.touch_interval,
+                    upstream_roots: None,
+                },
+            )
+            .unwrap(),
+        );
+        let route = Route {
+            name: CacheName::new("test").unwrap(),
+            ecosystem: "proto".to_owned(),
+            hosts: vec![Host::try_from("cache.test".to_owned()).unwrap()],
+            path_prefix: PathPrefix::default(),
+            allow: Vec::new(),
+            max_request_body: 1024,
+            protocol: Arc::new(Proto {
+                upstream: format!("http://{up}"),
+                dead: format!("http://{dead}"),
+            }),
+            auth: Vec::new(),
+            fetch: setup.fetch,
+        };
+        let server = Server::start(
+            Spec {
+                listeners: vec![Listener::new(SocketAddr::from(([127, 0, 0, 1], 0)))],
+                admin: Admin {
+                    address: SocketAddr::from(([127, 0, 0, 1], 0)),
+                    allow: Vec::new(),
+                },
+                routes: RouteTable::new(vec![route]).unwrap(),
+            },
+            Arc::clone(&fetcher) as _,
+            Arc::clone(&metrics),
+            crate::Inherited::default(),
+        )
+        .await
+        .unwrap();
+        let address = server.addresses().await[0];
+        Self {
+            _dir: dir,
+            upstream,
+            upstream_port: up.port(),
+            server: Some(server),
+            address,
+            fetcher,
+            blob,
+            metadata,
+            metrics,
+        }
+    }
+
+    /// Sends a request and returns the response with its body unread.
+    async fn send(
+        &self,
+        method: &str,
+        path: &str,
+        headers: &[(&str, &str)],
+    ) -> http::Response<Incoming> {
+        let stream = TcpStream::connect(self.address).await.unwrap();
+        let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+            .await
+            .unwrap();
+        tokio::spawn(connection);
+        let mut request = http::Request::builder()
+            .method(method)
+            .uri(path)
+            .header("host", "cache.test");
+        for (name, value) in headers {
+            request = request.header(*name, *value);
+        }
+        sender
+            .send_request(request.body(Empty::<Bytes>::new()).unwrap())
+            .await
+            .unwrap()
+    }
+
+    /// A whole response; then waits for the fetch it started, if any, to commit, so the next
+    /// request sees the entry rather than joining the fetch.
+    async fn get_with(&self, path: &str, headers: &[(&str, &str)]) -> Reply {
+        let reply = Reply::read(self.send("GET", path, headers).await).await;
+        self.fetcher.idle().await;
+        reply
+    }
+
+    async fn get(&self, path: &str) -> Reply {
+        self.get_with(path, &[]).await
+    }
+
+    fn key(path: &str) -> EntryKey {
+        EntryKey {
+            cache: CacheName::new("test").unwrap(),
+            key: CacheKey::new(path.trim_start_matches('/')),
+        }
+    }
+
+    fn metric(&self, name: &str) -> u64 {
+        let text = self.metrics.render().unwrap();
+        text.lines()
+            .filter(|line| line.starts_with(name) && !line.starts_with('#'))
+            .filter_map(|line| line.rsplit(' ').next()?.parse::<u64>().ok())
+            .sum()
+    }
+
+    async fn stop(mut self) {
+        if let Some(server) = self.server.take() {
+            server.shutdown(Duration::from_secs(1)).await;
+        }
+        self.fetcher.shutdown().await;
+    }
+}
+
+#[derive(Debug)]
+struct Reply {
+    status: u16,
+    headers: HeaderMap,
+    body: std::result::Result<Vec<u8>, String>,
+}
+
+impl Reply {
+    async fn read(response: http::Response<Incoming>) -> Self {
+        let (parts, body) = response.into_parts();
+        let body = match body.collect().await {
+            Ok(collected) => Ok(collected.to_bytes().to_vec()),
+            Err(error) => Err(error.to_string()),
+        };
+        Self {
+            status: parts.status.as_u16(),
+            headers: parts.headers,
+            body,
+        }
+    }
+
+    fn header(&self, name: &str) -> &str {
+        self.headers
+            .get(name)
+            .map_or("", |v| v.to_str().unwrap_or(""))
+    }
+
+    fn text(&self) -> String {
+        String::from_utf8_lossy(self.body.as_ref().expect("a complete body")).into_owned()
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The tests.
+
+#[tokio::test]
+async fn a_miss_then_a_hit() {
+    let h = Harness::new().await;
+    let first = h.get("/i/hello").await;
+    assert_eq!(first.status, 200);
+    assert_eq!(first.text(), "hello world");
+    assert_eq!(first.header("content-length"), "11");
+    assert_eq!(first.header("etag"), "\"v1\"");
+    assert_eq!(first.header("content-type"), "text/plain");
+    assert_eq!(
+        first.header("last-modified"),
+        "Sun, 29 Nov 2026 10:00:00 GMT"
+    );
+    assert_eq!(
+        first.header("set-cookie"),
+        "",
+        "upstream cookies are not replayed"
+    );
+    let second = h.get("/i/hello").await;
+    assert_eq!(second.status, 200);
+    assert_eq!(second.text(), "hello world");
+    for name in ["content-length", "etag", "content-type", "last-modified"] {
+        assert_eq!(second.header(name), first.header(name), "{name}");
+    }
+    assert_eq!(second.header("accept-ranges"), "bytes");
+    assert_eq!(h.upstream.count("/hello"), 1, "the hit asks nobody");
+    assert_eq!(h.metric("cachedaddy_misses_total"), 1);
+    assert_eq!(h.metric("cachedaddy_hits_total"), 1);
+    assert!(h.metric("cachedaddy_bytes_served_bytes_total") >= 22);
+    assert!(h.metric("cachedaddy_upstream_bytes_bytes_total") >= 11);
+    assert!(h.metric("http_client_request_duration_seconds_count") >= 1);
+    // A client's conditional request on a hit.
+    let conditional = h.get_with("/i/hello", &[("if-none-match", "\"v1\"")]).await;
+    assert_eq!(conditional.status, 304);
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn a_fresh_mutable_entry_is_not_revalidated() {
+    let h = Harness::new().await;
+    assert_eq!(h.get("/h/changing").await.text(), "version 1");
+    assert_eq!(h.get("/h/changing").await.text(), "version 1");
+    assert_eq!(h.upstream.count("/changing"), 1);
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn a_304_renews_the_entry() {
+    let h = Harness::new().await;
+    assert_eq!(h.get("/m/revalidate").await.text(), "the same every time");
+    let before = h
+        .metadata
+        .get_entry(Harness::key("/m/revalidate"))
+        .await
+        .unwrap()
+        .unwrap();
+    let second = h.get("/m/revalidate").await;
+    assert_eq!(second.status, 200);
+    assert_eq!(second.text(), "the same every time");
+    let seen = h.upstream.seen("/revalidate");
+    assert_eq!(seen.len(), 2);
+    assert_eq!(seen[1].headers["if-none-match"], "\"v1\"");
+    let after = h
+        .metadata
+        .get_entry(Harness::key("/m/revalidate"))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(after.digest, before.digest);
+    assert!(after.fetched_at > before.fetched_at, "renewed");
+    assert_eq!(h.metric("cachedaddy_revalidations_total"), 1);
+    assert_eq!(h.metric("cachedaddy_not_modified_total"), 1);
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn a_200_on_revalidation_replaces_the_entry() {
+    let h = Harness::new().await;
+    assert_eq!(h.get("/m/changing").await.text(), "version 1");
+    let second = h.get("/m/changing").await;
+    assert_eq!(second.text(), "version 2");
+    assert_eq!(second.header("etag"), "\"v2\"");
+    let seen = h.upstream.seen("/changing");
+    assert_eq!(seen[1].headers["if-none-match"], "\"v1\"");
+    assert_eq!(h.get("/m/changing").await.text(), "version 3");
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn upstream_failure_serves_the_stale_copy_marked_stale() {
+    let h = Harness::new().await;
+    assert_eq!(h.get("/m/flaky").await.text(), "fresh copy");
+    let stale = h.get("/m/flaky").await;
+    assert_eq!(stale.status, 200);
+    assert_eq!(stale.text(), "fresh copy");
+    assert!(stale.header("warning").starts_with("110 "), "{stale:?}");
+    assert_eq!(h.metric("cachedaddy_stale_total"), 1);
+    h.stop().await;
+
+    // With no stale allowance, the failure is the client's.
+    let mut setup = Setup::default();
+    setup.fetch.stale_if_error = HumanDuration(Duration::ZERO);
+    let h = Harness::with(setup).await;
+    assert_eq!(h.get("/m/flaky").await.text(), "fresh copy");
+    let failed = h.get("/m/flaky").await;
+    assert_eq!(failed.status, 502, "{failed:?}");
+    assert_eq!(failed.header("warning"), "");
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn an_unreachable_upstream_fails_over_to_the_next() {
+    let h = Harness::new().await;
+    let reply = h.get("/a/hello").await;
+    assert_eq!(reply.status, 200, "{reply:?}");
+    assert_eq!(reply.text(), "hello world");
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn upstream_404s_and_410s_are_remembered() {
+    let h = Harness::new().await;
+    for _ in 0..3 {
+        assert_eq!(h.get("/i/missing").await.status, 404);
+        assert_eq!(h.get("/i/gone").await.status, 410);
+    }
+    assert_eq!(h.upstream.count("/missing"), 1);
+    assert_eq!(h.upstream.count("/gone"), 1);
+    assert_eq!(h.metric("cachedaddy_negative_hits_total"), 4);
+    h.stop().await;
+
+    let mut setup = Setup::default();
+    setup.fetch.negative_ttl = Some(HumanDuration(Duration::ZERO));
+    let h = Harness::with(setup).await;
+    assert_eq!(h.get("/i/missing").await.status, 404);
+    assert_eq!(h.get("/i/missing").await.status, 404);
+    assert_eq!(
+        h.upstream.count("/missing"),
+        2,
+        "a zero TTL remembers nothing"
+    );
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn redirects_are_followed_within_the_hop_limit_and_the_allowlist() {
+    let h = Harness::new().await;
+    assert_eq!(h.get("/i/redirect/5").await.text(), "landed");
+    assert_eq!(h.upstream.count("/redirect/0"), 1);
+    let too_many = h.get("/i/redirect/6").await;
+    assert_eq!(too_many.status, 502);
+    assert!(
+        too_many.text().contains("more than 5 redirects"),
+        "{too_many:?}"
+    );
+    assert_eq!(
+        h.upstream.count("/redirect/0"),
+        1,
+        "the sixth hop is never taken"
+    );
+
+    let away = h.get("/i/away").await;
+    assert_eq!(away.status, 502);
+    assert!(away.text().contains("elsewhere.invalid"), "{away:?}");
+
+    // An allowed host of another origin: followed, without the cache's credentials.
+    let allowed = h.get("/i/away-allowed").await;
+    assert_eq!(allowed.text(), "hello world");
+    let landed = h.upstream.seen("/hello");
+    assert_eq!(landed.len(), 1);
+    assert_eq!(
+        landed[0].headers["host"],
+        format!("localhost:{}", h.upstream_port)
+    );
+    assert!(!landed[0].headers.contains_key("authorization"));
+    // The result is keyed by the client's URL.
+    assert_eq!(h.get("/i/away-allowed").await.text(), "hello world");
+    assert_eq!(h.upstream.count("/away-allowed"), 1);
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn client_credentials_cookies_and_forwarding_never_go_upstream() {
+    let h = Harness::new().await;
+    let reply = h
+        .get_with(
+            "/i/echo",
+            &[
+                ("authorization", "Bearer client-secret"),
+                ("cookie", "session=client-cookie"),
+                ("proxy-authorization", "Basic client-proxy"),
+                ("x-forwarded-for", "198.51.100.7"),
+                ("x-forwarded-host", "client.example"),
+                ("forwarded", "for=198.51.100.7"),
+                ("via", "1.1 client-proxy"),
+                ("x-real-ip", "198.51.100.7"),
+                ("user-agent", "client-agent"),
+                ("accept-encoding", "gzip"),
+                ("range", "bytes=0-1"),
+                ("accept", "text/plain"),
+            ],
+        )
+        .await;
+    assert_eq!(
+        reply.status, 206,
+        "the client's range is served from the cache"
+    );
+    let seen = &h.upstream.seen("/echo")[0].headers;
+    let all = format!("{seen:?}");
+    for leaked in [
+        "client-secret",
+        "client-cookie",
+        "client-proxy",
+        "198.51.100.7",
+        "client.example",
+        "client-agent",
+    ] {
+        assert!(!all.contains(leaked), "{leaked} went upstream: {all}");
+    }
+    for name in [
+        "cookie",
+        "forwarded",
+        "via",
+        "x-forwarded-for",
+        "x-real-ip",
+        "range",
+    ] {
+        assert!(!seen.contains_key(name), "{name} went upstream");
+    }
+    assert_eq!(
+        seen["authorization"], "Basic dXNlcjpwYXNz",
+        "the cache's own credentials"
+    );
+    assert!(
+        seen["user-agent"]
+            .to_str()
+            .unwrap()
+            .starts_with("cachedaddy/")
+    );
+    assert_eq!(seen["accept-encoding"], "identity");
+    assert_eq!(seen["accept"], "text/plain", "other fields pass");
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn a_bearer_challenge_is_answered_with_the_protocols_token_flow() {
+    let h = Harness::new().await;
+    let reply = h.get("/i/protected/a").await;
+    assert_eq!(reply.status, 200, "{reply:?}");
+    assert_eq!(reply.text(), "secret");
+    let token = h.upstream.seen("/token?scope=repo:pull");
+    assert_eq!(token.len(), 1);
+    assert_eq!(token[0].headers["authorization"], "Basic dXNlcjpwYXNz");
+    let tries = h.upstream.seen("/protected/a");
+    assert_eq!(tries.len(), 2);
+    assert_eq!(tries[1].headers["authorization"], "Bearer tok123");
+    // Another object under the same challenge reuses the token.
+    assert_eq!(h.get("/i/protected/b").await.text(), "secret");
+    assert_eq!(h.upstream.count("/token?scope=repo:pull"), 1);
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn a_digest_mismatch_commits_nothing_and_aborts_every_waiter() {
+    let h = Harness::new().await;
+    let len = 1 << 20;
+    let wrong = Digest::from_bytes([7; 32]);
+    let path = format!("/d/{wrong}/delayed/{len}");
+    let h = Arc::new(h);
+    let mut clients = Vec::new();
+    for _ in 0..3 {
+        let h = Arc::clone(&h);
+        let path = path.clone();
+        clients.push(tokio::spawn(async move {
+            Reply::read(h.send("GET", &path, &[]).await).await
+        }));
+    }
+    for client in clients {
+        let reply = client.await.unwrap();
+        assert_eq!(reply.status, 200);
+        assert!(reply.body.is_err(), "an aborted stream, not a complete one");
+    }
+    let key = Harness::key(&path);
+    assert!(h.metadata.get_entry(key).await.unwrap().is_none());
+    assert_eq!(h.blob.head(data_digest(len)).await.unwrap(), None);
+    assert_eq!(h.metric("cachedaddy_verification_failures_total"), 1);
+    // Nothing was stored, so the next request fetches again.
+    let again = h.get(&path).await;
+    assert!(again.body.is_err());
+    assert_eq!(h.upstream.count(&format!("/delayed/{len}")), 2);
+
+    // The right digest is stored.
+    let right = format!("/d/{}/data/{len}", data_digest(len));
+    assert_eq!(h.get(&right).await.body.unwrap(), data(len));
+    assert_eq!(h.blob.head(data_digest(len)).await.unwrap(), Some(len));
+    Arc::into_inner(h).unwrap().stop().await;
+}
+
+#[tokio::test]
+async fn a_failed_upstream_body_reaches_every_waiter() {
+    let h = Harness::new().await;
+    let first = h.send("GET", "/i/broken", &[]).await;
+    let second = h.send("GET", "/i/broken", &[]).await;
+    for reply in [Reply::read(first).await, Reply::read(second).await] {
+        assert_eq!(reply.status, 200);
+        assert!(
+            reply.body.is_err(),
+            "an aborted stream, not a truncated success"
+        );
+        assert_eq!(
+            reply.header("content-length"),
+            "",
+            "chunked, as upstream sent it"
+        );
+    }
+    assert_eq!(h.upstream.count("/broken"), 1);
+    assert!(
+        h.metadata
+            .get_entry(Harness::key("/i/broken"))
+            .await
+            .unwrap()
+            .is_none()
+    );
+    h.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sixty_four_clients_on_one_cold_key_make_one_upstream_request() {
+    let h = Arc::new(Harness::new().await);
+    let len = 1 << 20;
+    let path = format!("/i/delayed/{len}");
+    let mut clients = Vec::new();
+    for _ in 0..64 {
+        let h = Arc::clone(&h);
+        let path = path.clone();
+        clients.push(tokio::spawn(async move { h.get(&path).await }));
+    }
+    let expected = data(len);
+    for client in clients {
+        let reply = client.await.unwrap();
+        assert_eq!(reply.status, 200);
+        assert_eq!(reply.header("content-length"), len.to_string());
+        assert!(
+            reply.body.as_ref().unwrap() == &expected,
+            "identical bodies"
+        );
+    }
+    assert_eq!(h.upstream.count(&format!("/delayed/{len}")), 1);
+    assert_eq!(
+        h.metric("cachedaddy_coalesced_total") + h.metric("cachedaddy_hits_total"),
+        63
+    );
+    assert!(h.metric("cachedaddy_coalesced_total") > 0);
+    Arc::into_inner(h).unwrap().stop().await;
+}
+
+/// Reads a response's body until at least `bytes` have arrived.
+async fn read_some(body: &mut Incoming, bytes: usize) -> usize {
+    let mut read = 0;
+    while read < bytes {
+        let frame = body.frame().await.unwrap().unwrap();
+        read += frame.into_data().map_or(0, |d| d.len());
+    }
+    read
+}
+
+#[tokio::test]
+async fn one_client_leaving_mid_stream_leaves_the_others_their_body() {
+    let h = Harness::new().await;
+    let len: u64 = 1 << 20;
+    let path = format!("/i/gated/{len}");
+    let leaver = h.send("GET", &path, &[]).await;
+    let stayer = h.send("GET", &path, &[]).await;
+    let mut leaving = leaver.into_body();
+    assert!(read_some(&mut leaving, 1).await > 0);
+    drop(leaving);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    h.upstream.gate.add_permits(1);
+    let reply = Reply::read(stayer).await;
+    assert_eq!(reply.body.unwrap(), data(len));
+    // Committed: the next request is a hit.
+    assert_eq!(h.get(&path).await.body.unwrap(), data(len));
+    assert_eq!(h.upstream.count(&format!("/gated/{len}")), 1);
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn the_fetch_completes_after_the_last_client_leaves() {
+    let h = Harness::new().await;
+    let len: u64 = 1 << 20;
+    let path = format!("/i/gated/{len}/alone");
+    let mut body = h.send("GET", &path, &[]).await.into_body();
+    read_some(&mut body, 1).await;
+    drop(body);
+    h.upstream.gate.add_permits(1);
+    let key = Harness::key(&path);
+    let mut stored = None;
+    for _ in 0..200 {
+        stored = h.metadata.get_entry(key.clone()).await.unwrap();
+        if stored.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(stored.expect("committed").size, len);
+    assert_eq!(h.get(&path).await.body.unwrap(), data(len));
+    assert_eq!(h.upstream.count(&format!("/gated/{len}/alone")), 1);
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn ranges_and_head_from_storage() {
+    let h = Harness::new().await;
+    assert_eq!(h.get("/i/hello").await.status, 200);
+    let part = h.get_with("/i/hello", &[("range", "bytes=0-4")]).await;
+    assert_eq!(part.status, 206);
+    assert_eq!(part.text(), "hello");
+    assert_eq!(part.header("content-range"), "bytes 0-4/11");
+    assert_eq!(part.header("content-length"), "5");
+    let suffix = h.get_with("/i/hello", &[("range", "bytes=-5")]).await;
+    assert_eq!(suffix.text(), "world");
+    let open = h.get_with("/i/hello", &[("range", "bytes=6-")]).await;
+    assert_eq!(open.text(), "world");
+    let beyond = h.get_with("/i/hello", &[("range", "bytes=11-")]).await;
+    assert_eq!(beyond.status, 416);
+    assert_eq!(beyond.header("content-range"), "bytes */11");
+    let several = h.get_with("/i/hello", &[("range", "bytes=0-1,3-4")]).await;
+    assert_eq!(several.status, 200, "several ranges get the whole object");
+    let stale_range = h
+        .get_with(
+            "/i/hello",
+            &[("range", "bytes=0-4"), ("if-range", "\"other\"")],
+        )
+        .await;
+    assert_eq!(stale_range.status, 200, "If-Range that does not match");
+
+    let head = Reply::read(h.send("HEAD", "/i/hello", &[]).await).await;
+    assert_eq!(head.status, 200);
+    assert_eq!(head.header("content-length"), "11");
+    assert_eq!(head.header("etag"), "\"v1\"");
+    assert_eq!(head.body.unwrap(), b"");
+
+    // HEAD on a miss starts the fetch and answers from its head.
+    let cold = Reply::read(h.send("HEAD", "/i/data/5000", &[]).await).await;
+    assert_eq!(cold.status, 200);
+    assert_eq!(cold.header("content-length"), "5000");
+    assert_eq!(cold.body.unwrap(), b"");
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn a_range_of_an_entry_still_arriving_follows_the_spool() {
+    let h = Harness::new().await;
+    let len: u64 = 1 << 20;
+    let path = format!("/i/gated/{len}/ranged");
+    let whole = h.send("GET", &path, &[]).await;
+    let early = h.send("GET", &path, &[("range", "bytes=10-19")]).await;
+    let tail = h.send("GET", &path, &[("range", "bytes=-10")]).await;
+    // The range streams from the spool while the body arrives; its last byte waits for the
+    // body to be verified.
+    assert_eq!(early.status(), 206);
+    assert_eq!(
+        early.headers()["content-range"],
+        format!("bytes 10-19/{len}")
+    );
+    let mut early = early.into_body();
+    let first = early.frame().await.unwrap().unwrap().into_data().unwrap();
+    assert_eq!(
+        first,
+        data(len)[10..19],
+        "all but the last byte, before completion"
+    );
+    h.upstream.gate.add_permits(1);
+    let rest = early.collect().await.unwrap().to_bytes();
+    assert_eq!(rest, data(len)[19..20]);
+    let tail = Reply::read(tail).await;
+    assert_eq!(tail.status, 206);
+    assert_eq!(
+        tail.header("content-range"),
+        format!("bytes {}-{}/{len}", len - 10, len - 1)
+    );
+    assert_eq!(tail.body.unwrap(), data(len)[(1 << 20) - 10..]);
+    assert_eq!(Reply::read(whole).await.body.unwrap(), data(len));
+
+    // Without a length, a range waits for the whole body.
+    let chunked = h
+        .get_with("/i/chunked/300000", &[("range", "bytes=-3")])
+        .await;
+    assert_eq!(chunked.status, 206);
+    assert_eq!(
+        chunked.header("content-range"),
+        "bytes 299997-299999/300000"
+    );
+    assert_eq!(chunked.body.unwrap(), data(300_000)[299_997..]);
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn synthesised_pass_through_and_rewritten_documents() {
+    let h = Harness::new().await;
+    let made = h.get("/s/config").await;
+    assert_eq!(made.text(), "made for http://cache.test");
+    assert_eq!(made.header("content-length"), "26");
+
+    assert_eq!(h.get("/p/echo").await.text(), "echoed");
+    assert_eq!(h.get("/p/echo").await.text(), "echoed");
+    assert_eq!(h.upstream.count("/echo"), 2, "pass-through stores nothing");
+    assert_eq!(
+        h.get("/p/missing").await.status,
+        404,
+        "statuses pass through"
+    );
+
+    let doc = h.get("/r/doc").await;
+    assert_eq!(doc.text(), "see http://cache.test/file");
+    assert_eq!(doc.header("content-type"), "text/plain");
+    assert_eq!(h.get("/r/doc").await.text(), "see http://cache.test/file");
+    assert_eq!(h.upstream.count("/doc"), 1);
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn touches_are_flushed_on_the_interval_and_at_shutdown() {
+    let setup = Setup {
+        touch_interval: Duration::from_millis(50),
+        ..Setup::default()
+    };
+    let h = Harness::with(setup).await;
+    h.get("/i/hello").await;
+    let key = Harness::key("/i/hello");
+    let fetched = h.metadata.get_entry(key.clone()).await.unwrap().unwrap();
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    let used = SystemTime::now();
+    h.get("/i/hello").await;
+    let mut last_used = fetched.last_used;
+    for _ in 0..100 {
+        last_used = h
+            .metadata
+            .get_entry(key.clone())
+            .await
+            .unwrap()
+            .unwrap()
+            .last_used;
+        if last_used >= used {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(last_used >= used, "flushed on the interval");
+    h.stop().await;
+
+    let h = Harness::new().await;
+    h.get("/i/hello").await;
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    let used = SystemTime::now();
+    h.get("/i/hello").await;
+    assert!(
+        h.metadata
+            .get_entry(key.clone())
+            .await
+            .unwrap()
+            .unwrap()
+            .last_used
+            < used
+    );
+    let metadata = Arc::clone(&h.metadata);
+    h.stop().await;
+    assert!(
+        metadata.get_entry(key).await.unwrap().unwrap().last_used >= used,
+        "flushed at shutdown"
+    );
+}
+
+#[tokio::test]
+async fn the_memory_cap_evicts_the_index_not_the_cache() {
+    // Room for the redb cache, one fetch's buffers and about a dozen index entries.
+    let setup = Setup {
+        memory: META_CACHE + FETCH_BUFFER + 4096,
+        ..Setup::default()
+    };
+    let h = Harness::with(setup).await;
+    for n in 0..40 {
+        assert_eq!(h.get(&format!("/i/n/{n}")).await.text(), n.to_string());
+    }
+    let (entries, bytes, evicted) = h.fetcher.index_stats();
+    assert!(bytes <= 4096, "{bytes} index bytes");
+    assert!(entries < 40, "{entries} entries");
+    assert!(evicted > 0);
+    // Evicted entries fall through to the metadata store: still hits.
+    for n in 0..40 {
+        assert_eq!(h.get(&format!("/i/n/{n}")).await.text(), n.to_string());
+        assert_eq!(h.upstream.count(&format!("/n/{n}")), 1);
+    }
+    h.stop().await;
+}
+
+/// A large body, streamed through the fetcher, the spool and the blob store, keeps resident
+/// memory bounded. Measured in a child process, alone.
+#[tokio::test]
+async fn a_large_streamed_body_keeps_memory_bounded() {
+    cachedaddy_conformance::support::run_in_own_process(concat!(
+        module_path!(),
+        "::large_body_child"
+    ));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "run by a_large_streamed_body_keeps_memory_bounded in its own process"]
+async fn large_body_child() {
+    const LEN: u64 = 256 << 20;
+    const BOUND: u64 = 32 << 20;
+    let h = Harness::new().await;
+    let (_, before) = cachedaddy_conformance::support::resident_memory().unwrap_or((0, 0));
+    for round in ["miss", "hit"] {
+        let response = h.send("GET", &format!("/i/data/{LEN}"), &[]).await;
+        assert_eq!(response.status(), 200);
+        let mut body = response.into_body();
+        let mut hasher = Sha256::new();
+        let mut read = 0u64;
+        while let Some(frame) = body.frame().await {
+            if let Ok(data) = frame.unwrap().into_data() {
+                read += data.len() as u64;
+                hasher.update(&data);
+            }
+        }
+        assert_eq!(read, LEN, "{round}");
+        assert_eq!(
+            Digest::from_bytes(hasher.finalize().into()),
+            data_digest(LEN),
+            "{round}"
+        );
+    }
+    let (peak, _) = cachedaddy_conformance::support::resident_memory().unwrap_or((0, 0));
+    let grown = peak.saturating_sub(before);
+    println!("a {LEN}-byte body, missed and hit, grew peak resident memory by {grown} bytes");
+    assert!(grown < BOUND, "peak resident memory grew by {grown} bytes");
+    assert_eq!(h.upstream.count(&format!("/data/{LEN}")), 1);
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn the_access_line_names_the_cache_result_and_the_upstream_time() {
+    let captured = crate::tests::Captured::default();
+    let writer = captured.clone();
+    // As in the router's access-line test: a second dispatcher keeps callsite interest from
+    // being decided by a parallel test with no subscriber.
+    let _second = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+    let _logging = tracing::subscriber::set_default(
+        tracing_subscriber::fmt()
+            .json()
+            .with_writer(move || writer.clone())
+            .finish(),
+    );
+    let h = Harness::new().await;
+    h.get("/i/hello").await;
+    h.get("/i/hello").await;
+    h.get("/i/missing").await;
+    h.get("/i/missing").await;
+    let mut lines = Vec::new();
+    for _ in 0..50 {
+        let text = String::from_utf8(captured.0.lock().unwrap().clone()).unwrap();
+        lines = text
+            .lines()
+            .filter(|l| l.contains("\"target\":\"cachedaddy::access\""))
+            .map(str::to_owned)
+            .collect();
+        if lines.len() == 4 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(lines.len(), 4, "{lines:#?}");
+    let results: Vec<bool> = [
+        "\"result\":\"miss\"",
+        "\"result\":\"hit\"",
+        "\"result\":\"miss\"",
+        "\"result\":\"negative\"",
+    ]
+    .iter()
+    .zip(&lines)
+    .map(|(want, line)| line.contains(want))
+    .collect();
+    assert_eq!(results, [true; 4], "{lines:#?}");
+    assert!(lines[0].contains("\"upstream_ms\":"), "{}", lines[0]);
+    assert!(
+        !lines[1].contains("upstream_ms"),
+        "a hit asks nobody: {}",
+        lines[1]
+    );
+    h.stop().await;
+}

@@ -10,7 +10,7 @@
 use std::fmt;
 
 use opentelemetry::KeyValue;
-use opentelemetry::metrics::{Histogram, Meter, MeterProvider as _};
+use opentelemetry::metrics::{Counter, Histogram, Meter, MeterProvider as _};
 use opentelemetry_sdk::Resource;
 use opentelemetry_sdk::metrics::SdkMeterProvider;
 use prometheus::{Encoder as _, TextEncoder};
@@ -28,6 +28,102 @@ pub struct Metrics {
     provider: SdkMeterProvider,
     meter: Meter,
     request_duration: Histogram<f64>,
+    pub(crate) cache: CacheMetrics,
+}
+
+/// The fetcher's instruments: upstream call durations and the `cachedaddy.*` counters, each
+/// recorded with `cache` and `ecosystem` attributes.
+#[derive(Debug, Clone)]
+pub(crate) struct CacheMetrics {
+    /// `http.client.request.duration`: each upstream call, to its response head, or for a body
+    /// that is fetched, to its end.
+    pub(crate) client_duration: Histogram<f64>,
+    /// `cachedaddy.hits`: served from storage while fresh.
+    pub(crate) hits: Counter<u64>,
+    /// `cachedaddy.misses`: fetched upstream with nothing usable stored.
+    pub(crate) misses: Counter<u64>,
+    /// `cachedaddy.revalidations`: a stale entry asked upstream again.
+    pub(crate) revalidations: Counter<u64>,
+    /// `cachedaddy.not_modified`: revalidations answered 304, the entry renewed.
+    pub(crate) not_modified: Counter<u64>,
+    /// `cachedaddy.stale`: a stale copy served because upstream failed (R19).
+    pub(crate) stale: Counter<u64>,
+    /// `cachedaddy.coalesced`: requests that joined another request's fetch (R25).
+    pub(crate) coalesced: Counter<u64>,
+    /// `cachedaddy.negative_hits`: answered from a remembered upstream 404 or 410.
+    pub(crate) negative_hits: Counter<u64>,
+    /// `cachedaddy.bytes_served`: response body bytes sent to a cache's clients.
+    pub(crate) bytes_served: Counter<u64>,
+    /// `cachedaddy.upstream_bytes`: body bytes received from upstreams.
+    pub(crate) upstream_bytes: Counter<u64>,
+    /// `cachedaddy.verification_failures`: fetched bodies refused for a wrong digest or size.
+    pub(crate) verification_failures: Counter<u64>,
+}
+
+impl CacheMetrics {
+    fn new(meter: &Meter) -> Self {
+        let counter = |name: &'static str, description: &'static str| {
+            meter
+                .u64_counter(name)
+                .with_description(description)
+                .build()
+        };
+        let bytes = |name: &'static str, description: &'static str| {
+            meter
+                .u64_counter(name)
+                .with_unit("By")
+                .with_description(description)
+                .build()
+        };
+        Self {
+            client_duration: meter
+                .f64_histogram("http.client.request.duration")
+                .with_unit("s")
+                .with_description("Duration of HTTP client requests.")
+                .with_boundaries(DURATION_BUCKETS.to_vec())
+                .build(),
+            hits: counter(
+                "cachedaddy.hits",
+                "Requests served from storage while fresh.",
+            ),
+            misses: counter(
+                "cachedaddy.misses",
+                "Requests fetched upstream with nothing usable stored.",
+            ),
+            revalidations: counter(
+                "cachedaddy.revalidations",
+                "Stale entries revalidated upstream.",
+            ),
+            not_modified: counter(
+                "cachedaddy.not_modified",
+                "Revalidations answered 304 Not Modified.",
+            ),
+            stale: counter(
+                "cachedaddy.stale",
+                "Stale copies served because upstream failed.",
+            ),
+            coalesced: counter(
+                "cachedaddy.coalesced",
+                "Requests that joined another request's fetch.",
+            ),
+            negative_hits: counter(
+                "cachedaddy.negative_hits",
+                "Requests answered from a remembered upstream 404 or 410.",
+            ),
+            bytes_served: bytes(
+                "cachedaddy.bytes_served",
+                "Response body bytes sent to clients.",
+            ),
+            upstream_bytes: bytes(
+                "cachedaddy.upstream_bytes",
+                "Body bytes received from upstreams.",
+            ),
+            verification_failures: counter(
+                "cachedaddy.verification_failures",
+                "Fetched bodies refused for a wrong digest or size.",
+            ),
+        }
+    }
 }
 
 impl fmt::Debug for Metrics {
@@ -70,11 +166,13 @@ impl Metrics {
             .with_description("Duration of HTTP server requests.")
             .with_boundaries(DURATION_BUCKETS.to_vec())
             .build();
+        let cache = CacheMetrics::new(&meter);
         Ok(Self {
             registry,
             provider,
             meter,
             request_duration,
+            cache,
         })
     }
 

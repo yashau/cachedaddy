@@ -26,6 +26,7 @@ http = "1.5.0"
 http-body = "1.1.0"
 http-body-util = "0.1.5"
 hyper = { version = "1.13.0", default-features = false }
+hyper-rustls = { version = "0.27.10", default-features = false }
 hyper-util = { version = "0.1.21", default-features = false }
 listenfd = "1.0.2"
 opentelemetry = { version = "0.33.1", default-features = false }
@@ -49,6 +50,7 @@ tokio-util = { version = "0.7.20", default-features = false }
 toml = "1.2.3"
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", default-features = false }
+webpki-roots = "1.0.12"
 
 # Every member inherits these with `[lints] workspace = true`. The gate runs clippy with
 # `-D warnings`, so each `warn` here fails CI.

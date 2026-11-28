@@ -12,7 +12,7 @@ use cachedaddy_api::{
     BlobStore, ByteSize, CacheName, Exporter, HumanDuration, InstanceName, MetadataStore, Protocol,
 };
 pub use cachedaddy_core::net::{AddrPrefix, Host, PathPrefix};
-pub use cachedaddy_core::settings::{Admin, Listener, Shutdown, Tls};
+pub use cachedaddy_core::settings::{Admin, Fetch, Listener, Shutdown, Spool, Tls, Touches};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use toml::{Table, Value};
@@ -22,12 +22,13 @@ use crate::overrides;
 use crate::registry::{Builder, PrepareError, Registry, Slot};
 
 /// The top-level sections.
-const SECTIONS: [&str; 9] = [
-    "log", "limits", "admin", "shutdown", "listener", "cache", "blob", "metadata", "exporter",
+const SECTIONS: [&str; 11] = [
+    "log", "limits", "admin", "shutdown", "spool", "touches", "listener", "cache", "blob",
+    "metadata", "exporter",
 ];
 
 /// The keys of a `[[cache]]` table the core reads; every other key is the protocol plugin's.
-const CACHE_KEYS: [&str; 8] = [
+const CACHE_KEYS: [&str; 9] = [
     "name",
     "type",
     "hosts",
@@ -36,6 +37,7 @@ const CACHE_KEYS: [&str; 8] = [
     "max_size",
     "max_idle",
     "max_request_body",
+    "fetch",
 ];
 
 /// The range `max_header_size` must be in.
@@ -52,6 +54,10 @@ pub struct Config {
     pub admin: Admin,
     /// `[shutdown]`.
     pub shutdown: Shutdown,
+    /// `[spool]`.
+    pub spool: Spool,
+    /// `[touches]`.
+    pub touches: Touches,
     /// `[[listener]]`.
     pub listener: Vec<Listener>,
     /// `[[cache]]`.
@@ -152,6 +158,10 @@ pub struct CacheCommon {
     /// cache API); larger gets 413.
     #[serde(default = "default_max_request_body")]
     pub max_request_body: ByteSize,
+    /// How it talks to its upstreams: timeouts, redirects, negative and stale caching, upstream
+    /// credentials.
+    #[serde(default)]
+    pub fetch: Fetch,
 }
 
 const fn default_max_request_body() -> ByteSize {
@@ -384,6 +394,10 @@ pub fn render(config: &Config) -> Result<String, toml::ser::Error> {
     toml::to_string(config)
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "one arm per section, read in one place"
+)]
 fn sections(table: Table, registry: &Registry, p: &mut Problems) -> Option<Loaded> {
     for required in ["blob", "metadata"] {
         if !table.contains_key(required) {
@@ -397,6 +411,8 @@ fn sections(table: Table, registry: &Registry, p: &mut Problems) -> Option<Loade
     let mut limits = Limits::default();
     let mut admin = Admin::default();
     let mut shutdown = Shutdown::default();
+    let mut spool = Spool::default();
+    let mut touches = Touches::default();
     let mut listeners = Vec::new();
     let mut caches = Vec::new();
     let mut blob = None;
@@ -408,6 +424,8 @@ fn sections(table: Table, registry: &Registry, p: &mut Problems) -> Option<Loade
             "limits" => limits = p.parse(value, "limits").unwrap_or_default(),
             "admin" => admin = p.parse(value, "admin").unwrap_or_default(),
             "shutdown" => shutdown = p.parse(value, "shutdown").unwrap_or_default(),
+            "spool" => spool = p.parse(value, "spool").unwrap_or_default(),
+            "touches" => touches = p.parse(value, "touches").unwrap_or_default(),
             "listener" => {
                 for (label, item) in p.elements(value, "listener", Naming::Index) {
                     if let Some(listener) = p.parse(Value::Table(item), &label) {
@@ -445,6 +463,9 @@ fn sections(table: Table, registry: &Registry, p: &mut Problems) -> Option<Loade
             ),
         }
     }
+    if touches.interval.0.is_zero() {
+        p.push("touches.interval", "must be longer than 0ms");
+    }
     check(&log, &admin, &listeners, &caches, &exporters, p);
     let (blob, blob_builder) = blob?;
     let (metadata, metadata_builder) = metadata?;
@@ -468,6 +489,8 @@ fn sections(table: Table, registry: &Registry, p: &mut Problems) -> Option<Loade
             limits,
             admin,
             shutdown,
+            spool,
+            touches,
             listener: listeners
                 .into_iter()
                 .map(|(_, listener)| listener)
@@ -551,6 +574,9 @@ fn check(
         }
         if common.hosts.is_empty() {
             p.push(&format!("{label}.hosts"), "list at least one host");
+        }
+        for (key, message) in common.fetch.problems() {
+            p.push(&format!("{label}.fetch.{key}"), message);
         }
         for host in &common.hosts {
             let taken = routes

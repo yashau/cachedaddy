@@ -88,6 +88,8 @@ pub struct RedbMetadataStore {
     db: Arc<Database>,
     writer: Writer,
     path: PathBuf,
+    /// redb's page cache, in bytes: the memory the store keeps.
+    cache_size: u64,
 }
 
 impl fmt::Debug for RedbMetadataStore {
@@ -107,6 +109,7 @@ impl RedbMetadataStore {
     /// it across; [`Error::Unavailable`] if another process has it open; otherwise the file's
     /// error.
     pub async fn open(path: PathBuf, cache_size: ByteSize) -> Result<Self> {
+        let memory = cache_size.0;
         let cache_size = usize::try_from(cache_size.0)
             .map_err(|_| Error::Invalid(format!("a cache size of {cache_size} is too large")))?;
         let opened = path.clone();
@@ -118,6 +121,7 @@ impl RedbMetadataStore {
             writer: Writer::start(Arc::clone(&db))?,
             db,
             path,
+            cache_size: memory,
         })
     }
 
@@ -348,6 +352,10 @@ impl MetadataStore for RedbMetadataStore {
 
     fn forget_orphan(&self, digest: Digest) -> BoxFuture<'_, Result<bool>> {
         Box::pin(self.write(move |tables| tables.forget_orphan(*digest.as_bytes())))
+    }
+
+    fn memory(&self) -> u64 {
+        self.cache_size
     }
 }
 

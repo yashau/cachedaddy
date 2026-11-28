@@ -15,8 +15,9 @@ futures-core.workspace = true
 http.workspace = true
 http-body.workspace = true
 http-body-util.workspace = true
-hyper = { workspace = true, features = ["http1", "http2", "server"] }
-hyper-util = { workspace = true, features = ["tokio"] }
+hyper = { workspace = true, features = ["client", "http1", "http2", "server"] }
+hyper-rustls = { workspace = true, features = ["http1", "http2", "ring", "tls12"] }
+hyper-util = { workspace = true, features = ["client-legacy", "http1", "http2", "tokio"] }
 listenfd.workspace = true
 opentelemetry = { workspace = true, features = ["metrics"] }
 opentelemetry-prometheus.workspace = true
@@ -24,13 +25,18 @@ opentelemetry_sdk = { workspace = true, features = ["metrics"] }
 prometheus = { workspace = true, features = ["process"] }
 rustls = { workspace = true, features = ["ring", "std", "tls12"] }
 serde.workspace = true
+sha2.workspace = true
+tempfile.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "sync", "time"] }
 tokio-rustls = { workspace = true, features = ["ring", "tls12"] }
 tracing.workspace = true
+webpki-roots.workspace = true
 
 [dev-dependencies]
-hyper = { workspace = true, features = ["client"] }
+cachedaddy-blob-fs.workspace = true
+cachedaddy-conformance.workspace = true
+cachedaddy-meta-redb.workspace = true
 rcgen = { workspace = true, features = ["crypto", "pem", "ring"] }
 tokio = { workspace = true, features = ["rt-multi-thread"] }
 tracing-subscriber = { workspace = true, features = ["fmt", "json"] }

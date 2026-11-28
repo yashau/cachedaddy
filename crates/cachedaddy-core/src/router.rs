@@ -20,7 +20,7 @@ use tracing::{error, info};
 
 use crate::body::{Body, Tap};
 use crate::forwarded;
-use crate::handler::{Handler, Response};
+use crate::handler::{Handler, Outcome, Response};
 use crate::listener::{Conn, Service};
 use crate::metrics::Metrics;
 use crate::net::allowed;
@@ -79,6 +79,7 @@ impl Service for Router {
             trace_id: trace_id(&parts.headers),
             started,
             metrics,
+            outcome: None,
         };
         let allow = conn.settings.allow.clone();
         let body_timeout = conn.settings.body_timeout;
@@ -93,6 +94,7 @@ impl Service for Router {
             };
             let response = serve(&routes, handler.as_ref(), request, &mut record).await;
             record.status = response.status().as_u16();
+            record.outcome = response.extensions().get::<Outcome>().copied();
             let (parts, body) = response.into_parts();
             http::Response::from_parts(parts, body.tapped(Box::new(record)))
         })
@@ -360,6 +362,8 @@ struct Record {
     trace_id: String,
     started: Instant,
     metrics: Arc<Metrics>,
+    /// What the handler did, if it said.
+    outcome: Option<Outcome>,
 }
 
 /// The `http.request.method` value: known methods by name, the rest `_OTHER`, as the semantic
@@ -382,6 +386,11 @@ impl Tap for Record {
     fn finished(&mut self, complete: bool) {
         let elapsed = self.started.elapsed();
         let cache = self.cache.as_ref().map(|route| route.name.as_str());
+        let result = self.outcome.map_or("", |outcome| outcome.result);
+        let upstream_ms = self
+            .outcome
+            .and_then(|outcome| outcome.upstream)
+            .map(|upstream| upstream.as_secs_f64() * 1000.0);
         info!(
             target: "cachedaddy::access",
             method = %self.method,
@@ -392,6 +401,8 @@ impl Tap for Record {
             complete,
             duration_ms = elapsed.as_secs_f64() * 1000.0,
             cache = cache.unwrap_or(""),
+            result,
+            upstream_ms,
             client = %self.client,
             trace_id = %self.trace_id,
             "request"
@@ -419,6 +430,8 @@ impl Tap for Record {
             }
             attributes.push(KeyValue::new("cache", route.name.as_str().to_owned()));
             attributes.push(KeyValue::new("ecosystem", route.ecosystem.clone()));
+            let cache = &attributes[attributes.len() - 2..];
+            self.metrics.cache.bytes_served.add(self.bytes, cache);
         }
         self.metrics.request(elapsed.as_secs_f64(), &attributes);
     }

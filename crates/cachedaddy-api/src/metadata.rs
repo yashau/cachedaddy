@@ -63,6 +63,12 @@ pub trait MetadataStore: EvictionView {
     ///
     /// The backend's error.
     fn forget_orphan(&self, digest: Digest) -> BoxFuture<'_, Result<bool>>;
+
+    /// The memory the store keeps for itself (a page cache), in bytes, which the core counts
+    /// against the memory cap (R28). The default is none.
+    fn memory(&self) -> u64 {
+        0
+    }
 }
 
 /// The read-only queries eviction policies choose from. A [`MetadataStore`] provides them; a

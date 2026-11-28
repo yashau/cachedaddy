@@ -1,5 +1,6 @@
 //! In-process tests of the listeners, router and admin endpoints, on 127.0.0.1 ephemeral ports.
 
+use std::fmt::Write as _;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -11,6 +12,7 @@ use cachedaddy_api::{
     AuthDecision, AuthScheme, BoxFuture, ByteSize, CacheKey, CacheName, Class, Error,
     HumanDuration, Plan, Principal, Protocol, Request, Result,
 };
+use http::{HeaderValue, StatusCode, header};
 use http_body_util::{BodyExt as _, Empty};
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
@@ -19,9 +21,7 @@ use tokio::sync::{Semaphore, mpsc};
 
 use crate::net::{AddrPrefix, Host, PathPrefix};
 use crate::settings::{Admin, Listener, Tls};
-use crate::{
-    Body, Handler, Inherited, Metrics, PlanStub, Response, Route, RouteTable, Server, Spec,
-};
+use crate::{Body, Handler, Inherited, Metrics, Response, Route, RouteTable, Server, Spec};
 
 /// A protocol that keys every request by its path; `/missing` is no rule's, `/bad` malformed.
 #[derive(Debug)]
@@ -135,6 +135,7 @@ fn route(name: &str, hosts: &[&str], prefix: &str) -> Route {
         max_request_body: 1024,
         protocol: Arc::new(Echo),
         auth: Vec::new(),
+        fetch: crate::settings::Fetch::default(),
     }
 }
 
@@ -659,7 +660,7 @@ async fn metrics_use_the_prometheus_names() {
 
 /// Log output collected in memory.
 #[derive(Clone, Default)]
-struct Captured(Arc<std::sync::Mutex<Vec<u8>>>);
+pub(crate) struct Captured(pub(crate) Arc<std::sync::Mutex<Vec<u8>>>);
 
 impl std::io::Write for Captured {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
@@ -997,4 +998,54 @@ async fn inherited_sockets_are_used_for_their_address() {
         send(address, &get("npm.example.org", "/x")).await.status,
         501
     );
+}
+
+/// The router tests' handler: `501 Not Implemented`, with the plan as text, so routing and
+/// classification can be checked end to end without the fetcher.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct PlanStub;
+
+impl Handler for PlanStub {
+    fn serve(
+        &self,
+        route: Arc<Route>,
+        request: Request,
+        plan: Plan,
+    ) -> BoxFuture<'static, Result<Response>> {
+        let text = describe(&route, &request, &plan);
+        Box::pin(async move {
+            let mut response = Response::new(Body::full(text));
+            *response.status_mut() = StatusCode::NOT_IMPLEMENTED;
+            response.headers_mut().insert(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("text/plain; charset=utf-8"),
+            );
+            Ok(response)
+        })
+    }
+}
+
+fn describe(route: &Route, request: &Request, plan: &Plan) -> String {
+    let class = match plan.class {
+        Class::Immutable => "immutable".to_owned(),
+        Class::Mutable { ttl } => format!("mutable, ttl {}s", ttl.as_secs()),
+        Class::Synthesised => "synthesised".to_owned(),
+        Class::PassThrough => "pass-through".to_owned(),
+        Class::Write => "write".to_owned(),
+    };
+    let mut text = String::from("not served yet: this build routes and classifies only\n");
+    let _ = writeln!(text, "cache: {}", route.name);
+    let _ = writeln!(text, "ecosystem: {}", route.ecosystem);
+    let _ = writeln!(text, "path: {}", request.path);
+    let _ = writeln!(text, "base_url: {}", request.base_url);
+    let _ = writeln!(text, "body: {} bytes", request.body.len());
+    let _ = writeln!(text, "key: {}", plan.key);
+    let _ = writeln!(text, "class: {class}");
+    for upstream in &plan.upstreams {
+        let _ = writeln!(text, "upstream: {:?} {}", upstream.method, upstream.url);
+    }
+    if let Some(digest) = &plan.expected_digest {
+        let _ = writeln!(text, "expected digest: {digest}");
+    }
+    text
 }

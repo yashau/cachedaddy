@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use bytes::Bytes;
 
-use crate::{CacheKey, Digest, Error, Headers, Method, Request, Result};
+use crate::{CacheKey, Digest, Error, Headers, Method, Request, Result, Secret};
 
 /// One ecosystem (npm, OCI, apt, generic HTTP...): it maps a client request to a cache key, a
 /// class and the upstream request that fills it, and rewrites or synthesises the few documents
@@ -56,6 +56,76 @@ pub trait Protocol: Send + Sync + Debug {
         let _ = request;
         Err(Error::NotFound)
     }
+
+    /// How long an upstream 404 or 410 is remembered, so clients probing many repositories (R5)
+    /// do not each ask upstream. The cache's `fetch.negative_ttl` overrides it; zero turns
+    /// negative caching off. The default is one minute.
+    fn negative_ttl(&self) -> Duration {
+        Duration::from_secs(60)
+    }
+
+    /// Answers an upstream's `401` carrying a `WWW-Authenticate` challenge (an OCI registry's
+    /// bearer token flow): the request that fetches a token for it, or `None` to give up, which
+    /// fails the fetch. The core sends it with the same hygiene as any upstream request, reads at
+    /// most 64 KiB of its answer, passes that to [`Protocol::token`] and retries the original
+    /// request once with `Authorization: Bearer <token>`. A token is reused for the same
+    /// challenge until shortly before it expires. The default gives up.
+    fn token_request(&self, challenge: &Challenge) -> Option<TokenRequest> {
+        let _ = challenge;
+        None
+    }
+
+    /// Reads the token out of the answer to a [`Protocol::token_request`].
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Invalid`] if the answer holds no token. The default refuses.
+    fn token(&self, answer: Document) -> Result<Token> {
+        let _ = answer;
+        Err(Error::Invalid(
+            "this protocol answers no token challenges".to_owned(),
+        ))
+    }
+}
+
+/// A `WWW-Authenticate` challenge from an upstream, parsed: the scheme and its parameters
+/// (`realm`, `service` and `scope` in a registry's bearer flow).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Challenge {
+    /// The scheme, lowercase, such as `bearer`.
+    pub scheme: String,
+    /// The parameters in order, names lowercase, values unquoted.
+    pub params: Vec<(String, String)>,
+}
+
+impl Challenge {
+    /// The value of the parameter `name`, compared without case.
+    #[must_use]
+    pub fn param(&self, name: &str) -> Option<&str> {
+        self.params
+            .iter()
+            .find(|(param, _)| param.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value.as_str())
+    }
+}
+
+/// How to fetch a token for a [`Challenge`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TokenRequest {
+    /// The request, its URL usually built from the challenge's `realm`.
+    pub request: UpstreamRequest,
+    /// Whether to send the cache's configured upstream credentials with it (a registry's token
+    /// endpoint takes the account's basic credentials); without them the token is anonymous.
+    pub credentials: bool,
+}
+
+/// A token from a token endpoint.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Token {
+    /// The bearer token.
+    pub value: Secret,
+    /// How long it is valid, if the endpoint said. Without it the token serves this one request.
+    pub expires_in: Option<Duration>,
 }
 
 /// What the core does with one request.

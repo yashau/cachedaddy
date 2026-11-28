@@ -35,6 +35,7 @@ pub fn routes(
             protocol,
             // No auth scheme plugin exists yet, so the configuration names none.
             auth: Vec::new(),
+            fetch: common.fetch.clone(),
         });
     }
     RouteTable::new(routes)
@@ -109,7 +110,9 @@ mod tests {
     async fn serves_with_real_storage() {
         use std::sync::Arc;
 
-        use cachedaddy_core::{Inherited, Metrics, PlanStub, Server};
+        use cachedaddy_core::{
+            Fetcher, InProcessCoordinator, Inherited, Metrics, Options, Server, connection_memory,
+        };
         use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
         let scratch = tempfile::tempdir().unwrap();
@@ -133,19 +136,41 @@ mod tests {
             [metadata]
             type = "redb"
             path = "{metadata}"
+
+            [spool]
+            path = "{spool}"
             "#,
             blobs = scratch.path().join("blobs").display(),
             metadata = scratch.path().join("metadata.redb").display(),
+            spool = scratch.path().join("spool").display(),
         );
         let mut registry = crate::registry::Registry::compiled_in();
         registry.protocol.add(dummy::Protocol);
         let loaded = config::parse(&text, Vec::<(OsString, OsString)>::new(), &registry).unwrap();
         let instances = loaded.plugins.build().await.unwrap();
         let spec = super::spec(&loaded.config, &instances.caches).unwrap();
+        let metrics = Arc::new(Metrics::new().unwrap());
+        let config = &loaded.config;
+        let fetcher = Arc::new(
+            Fetcher::new(
+                Arc::clone(&instances.blob),
+                Arc::clone(&instances.metadata),
+                Arc::new(InProcessCoordinator::new()),
+                &metrics,
+                Options {
+                    spool: config.spool.path.clone(),
+                    memory: config.limits.memory.0,
+                    set_aside: connection_memory(&config.listener),
+                    touch_interval: config.touches.interval.0,
+                    upstream_roots: None,
+                },
+            )
+            .unwrap(),
+        );
         let server = Server::start(
             spec,
-            Arc::new(PlanStub),
-            Arc::new(Metrics::new().unwrap()),
+            Arc::clone(&fetcher) as _,
+            metrics,
             Inherited::default(),
         )
         .await
@@ -168,6 +193,8 @@ mod tests {
             server.shutdown(std::time::Duration::from_secs(1)).await.cut,
             0
         );
+        fetcher.shutdown().await;
+        drop(fetcher);
         drop(instances);
     }
 }
