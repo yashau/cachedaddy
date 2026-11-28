@@ -12,6 +12,13 @@ output = "prefix"
 
 [tools]
 rust = { version = "1.100.0", components = "rustfmt,clippy", profile = "minimal" }
+# Workflow linters, run by the lint:actions, lint:zizmor and lint:pinact tasks.
+"aqua:rhysd/actionlint" = "1.7.12"
+"aqua:zizmorcore/zizmor" = "1.32.0"
+"aqua:suzuki-shunsuke/pinact" = "5.0.2"
+# actionlint runs shellcheck over every `run:` step when it finds one on PATH. Pinned here so
+# that is this version everywhere, not whatever the runner image or the machine happens to have.
+"aqua:koalaman/shellcheck" = "0.11.0"
 
 [tasks."fmt"]
 description = "Format all Rust code"
@@ -29,6 +36,21 @@ run = "cargo clippy --workspace --all-targets --locked -- -D warnings"
 description = "Unit and in-process tests"
 run = "cargo test --workspace --locked"
 
+[tasks."lint:actions"]
+description = "actionlint over .github/workflows"
+run = "actionlint"
+
+[tasks."lint:zizmor"]
+description = "zizmor static analysis of the workflows"
+# Offline, stated rather than defaulted: with no GitHub token zizmor is offline anyway and warns
+# about it on every run. The online audits (impostor commits, known-vulnerable actions) need a
+# token, and CI does not hand one to the gate.
+run = "zizmor --offline .github/workflows"
+
+[tasks."lint:pinact"]
+description = "Fail if any action is not pinned to a full commit SHA"
+run = "pinact run --check"
+
 [tasks."ci"]
 description = "The gate: everything CI runs"
-depends = ["fmt:check", "lint", "test"]
+depends = ["fmt:check", "lint", "lint:actions", "lint:zizmor", "lint:pinact", "test"]

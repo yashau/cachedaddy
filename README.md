@@ -6,3 +6,7 @@ embedded store or PostgreSQL for metadata) and built-in observability (Prometheu
 Loki, Sentry). Runs on a single node first, horizontally on Kubernetes later.
 
 Status: early development.
+
+## License
+
+MIT. See [LICENSE](LICENSE).
