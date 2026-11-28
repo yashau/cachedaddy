@@ -1,6 +1,7 @@
 # Working on cachedaddy
 
 A personal open-source project (private until it is nearly done). Rust, one binary.
+Read [docs/design.md](docs/design.md) before changing architecture.
 
 ## Where things run
 
