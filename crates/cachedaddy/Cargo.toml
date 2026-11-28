@@ -10,6 +10,7 @@ publish.workspace = true
 
 [dependencies]
 cachedaddy-api.workspace = true
+cachedaddy-core.workspace = true
 clap.workspace = true
 serde.workspace = true
 serde_path_to_error.workspace = true

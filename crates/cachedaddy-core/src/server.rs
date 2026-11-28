@@ -1,0 +1,362 @@
+//! The server: every client listener and the admin listener; reload and shutdown.
+
+use std::fmt;
+use std::net::SocketAddr;
+use std::sync::{Arc, RwLock};
+use std::time::Duration;
+
+use tokio::net::TcpListener;
+use tracing::{info, warn};
+
+use crate::admin::{Admin, Health};
+use crate::handler::Handler;
+use crate::listener::{Running, Settings};
+use crate::metrics::Metrics;
+use crate::route::RouteTable;
+use crate::router::{Router, SharedRoutes};
+use crate::settings;
+
+/// Listening sockets handed over by systemd socket activation (`LISTEN_FDS`), matched to
+/// listeners by address. A listener whose address has no inherited socket binds its own.
+#[derive(Debug, Default)]
+pub struct Inherited(Vec<std::net::TcpListener>);
+
+impl Inherited {
+    /// Takes the sockets systemd passed to this process, if it passed any, and clears the
+    /// variables so no child inherits them. Call it before starting threads: it changes the
+    /// environment.
+    ///
+    /// # Errors
+    ///
+    /// If a passed descriptor is not a listening TCP socket.
+    pub fn from_env() -> std::io::Result<Self> {
+        let mut fds = listenfd::ListenFd::from_env();
+        let mut sockets = Vec::new();
+        for index in 0..fds.len() {
+            if let Some(socket) = fds.take_tcp_listener(index)? {
+                sockets.push(socket);
+            }
+        }
+        Ok(Self(sockets))
+    }
+
+    /// The given sockets, as if inherited.
+    #[must_use]
+    pub fn from_sockets(sockets: Vec<std::net::TcpListener>) -> Self {
+        Self(sockets)
+    }
+
+    /// The inherited socket bound to `address`, if any.
+    fn take(&mut self, address: SocketAddr) -> Option<std::net::TcpListener> {
+        let index = self
+            .0
+            .iter()
+            .position(|socket| socket.local_addr().is_ok_and(|local| local == address))?;
+        Some(self.0.swap_remove(index))
+    }
+
+    /// The addresses of sockets no listener claimed.
+    fn unclaimed(&self) -> Vec<SocketAddr> {
+        self.0.iter().filter_map(|s| s.local_addr().ok()).collect()
+    }
+}
+
+/// Why the server could not start, or a reload was refused.
+#[derive(Debug, thiserror::Error)]
+pub enum StartError {
+    /// A listener's address could not be bound.
+    #[error("cannot listen on {address}: {source}")]
+    Bind {
+        /// The address.
+        address: SocketAddr,
+        /// Why.
+        source: std::io::Error,
+    },
+    /// A listener's TLS certificate or key could not be loaded.
+    #[error("{0}")]
+    Tls(String),
+}
+
+/// What a reload did.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Reloaded {
+    /// Listeners started, by configured address.
+    pub added: Vec<SocketAddr>,
+    /// Listeners stopped (draining in the background), by configured address.
+    pub removed: Vec<SocketAddr>,
+    /// Listeners kept, with their socket and open connections, by configured address.
+    pub kept: Vec<SocketAddr>,
+    /// Changes that need a restart to take effect.
+    pub needs_restart: Vec<String>,
+}
+
+/// How a shutdown ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Drained {
+    /// Connections still open when the grace period ran out, and cut.
+    pub cut: usize,
+}
+
+/// What the server serves.
+pub struct Spec {
+    /// The client listeners.
+    pub listeners: Vec<settings::Listener>,
+    /// The admin listener.
+    pub admin: settings::Admin,
+    /// The caches.
+    pub routes: RouteTable,
+}
+
+impl fmt::Debug for Spec {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Spec")
+            .field("listeners", &self.listeners)
+            .field("admin", &self.admin)
+            .field("caches", &self.routes.len())
+            .finish()
+    }
+}
+
+/// Every listener, serving.
+#[derive(Debug)]
+pub struct Server {
+    listeners: tokio::sync::Mutex<Vec<Running>>,
+    admin: Running,
+    admin_configured: settings::Admin,
+    routes: SharedRoutes,
+    router: Arc<Router>,
+    health: Arc<Health>,
+}
+
+async fn bind(address: SocketAddr, inherited: &mut Inherited) -> Result<TcpListener, StartError> {
+    let failed = |source| StartError::Bind { address, source };
+    match inherited.take(address) {
+        Some(socket) => {
+            socket.set_nonblocking(true).map_err(failed)?;
+            info!(%address, "using the socket passed by systemd");
+            TcpListener::from_std(socket).map_err(failed)
+        }
+        None => TcpListener::bind(address).await.map_err(failed),
+    }
+}
+
+impl Server {
+    /// Binds every listener (using inherited sockets where their address matches) and starts
+    /// serving. Startup is done (`/startupz` answers 200) when this returns.
+    ///
+    /// # Errors
+    ///
+    /// The first listener that cannot be bound or whose TLS files cannot be loaded; nothing is
+    /// left listening.
+    pub async fn start(
+        spec: Spec,
+        handler: Arc<dyn Handler>,
+        metrics: Arc<Metrics>,
+        mut inherited: Inherited,
+    ) -> Result<Self, StartError> {
+        let Spec {
+            listeners,
+            admin,
+            routes,
+        } = spec;
+        let health = Arc::new(Health::default());
+        let shared: SharedRoutes = Arc::new(RwLock::new(Arc::new(routes)));
+        let router = Arc::new(Router {
+            routes: Arc::clone(&shared),
+            handler,
+            metrics: Arc::clone(&metrics),
+        });
+        let mut prepared = Vec::new();
+        for listener in &listeners {
+            prepared.push((
+                listener,
+                Settings::client(listener).map_err(StartError::Tls)?,
+            ));
+        }
+        let admin_socket = bind(admin.address, &mut inherited).await?;
+        let admin_running = Running::start(
+            admin_socket,
+            admin.address,
+            settings::Listener::new(admin.address).max_connections,
+            Settings::admin(&admin),
+            Arc::new(Admin {
+                health: Arc::clone(&health),
+                metrics,
+            }),
+        )
+        .map_err(|source| StartError::Bind {
+            address: admin.address,
+            source,
+        })?;
+        let mut running = Vec::new();
+        for (listener, settings) in prepared {
+            let socket = bind(listener.address, &mut inherited).await?;
+            running.push(
+                Running::start(
+                    socket,
+                    listener.address,
+                    listener.max_connections,
+                    settings,
+                    Arc::clone(&router) as _,
+                )
+                .map_err(|source| StartError::Bind {
+                    address: listener.address,
+                    source,
+                })?,
+            );
+        }
+        for address in inherited.unclaimed() {
+            warn!(%address, "systemd passed a socket no listener is configured for; closing it");
+        }
+        health.set_started();
+        Ok(Self {
+            listeners: tokio::sync::Mutex::new(running),
+            admin: admin_running,
+            admin_configured: admin,
+            routes: shared,
+            router,
+            health,
+        })
+    }
+
+    /// The bound address of each client listener, in configuration order.
+    pub async fn addresses(&self) -> Vec<SocketAddr> {
+        self.listeners
+            .lock()
+            .await
+            .iter()
+            .map(|l| l.local)
+            .collect()
+    }
+
+    /// The admin listener's bound address.
+    #[must_use]
+    pub fn admin_address(&self) -> SocketAddr {
+        self.admin.local
+    }
+
+    /// The health the probes report.
+    #[must_use]
+    pub fn health(&self) -> &Arc<Health> {
+        &self.health
+    }
+
+    /// Applies a reloaded configuration. Everything new is prepared first (certificates read,
+    /// new addresses bound); if any of it fails, nothing changes. Then, at once: the route table
+    /// is swapped, so every request from then on is routed by the new one; listeners whose
+    /// address is unchanged keep their socket and open connections and take the new settings for
+    /// connections they accept from now on; new addresses start; removed ones stop accepting and
+    /// drain within `grace` in the background.
+    ///
+    /// A changed `max_connections` on a kept listener, and any change to `[admin]`, need a
+    /// restart; they are listed in [`Reloaded::needs_restart`].
+    ///
+    /// # Errors
+    ///
+    /// The first listener that cannot be bound or whose TLS files cannot be loaded.
+    pub async fn reload(
+        &self,
+        listeners: Vec<settings::Listener>,
+        admin: &settings::Admin,
+        routes: RouteTable,
+        grace: Duration,
+    ) -> Result<Reloaded, StartError> {
+        let mut running = self.listeners.lock().await;
+        let mut prepared = Vec::new();
+        for listener in &listeners {
+            prepared.push((
+                listener,
+                Settings::client(listener).map_err(StartError::Tls)?,
+            ));
+        }
+        let mut sockets = Vec::new();
+        for (listener, _) in &prepared {
+            if !running.iter().any(|r| r.configured == listener.address) {
+                let socket = bind(listener.address, &mut Inherited::default()).await?;
+                sockets.push((listener.address, socket));
+            }
+        }
+        let mut report = Reloaded::default();
+        if admin != &self.admin_configured {
+            report
+                .needs_restart
+                .push("[admin] changed: the admin listener keeps its old settings".to_owned());
+        }
+        *self
+            .routes
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::new(routes);
+        let mut next = Vec::new();
+        for (listener, settings) in prepared {
+            if let Some(index) = running
+                .iter()
+                .position(|r| r.configured == listener.address)
+            {
+                let kept = running.swap_remove(index);
+                kept.update(settings);
+                if kept.max_connections != listener.max_connections {
+                    report.needs_restart.push(format!(
+                        "listener {}: max_connections stays {}",
+                        listener.address, kept.max_connections
+                    ));
+                }
+                report.kept.push(listener.address);
+                next.push(kept);
+            } else if let Some(index) = sockets
+                .iter()
+                .position(|(address, _)| *address == listener.address)
+            {
+                let (_, socket) = sockets.swap_remove(index);
+                let started = Running::start(
+                    socket,
+                    listener.address,
+                    listener.max_connections,
+                    settings,
+                    Arc::clone(&self.router) as _,
+                )
+                .map_err(|source| StartError::Bind {
+                    address: listener.address,
+                    source,
+                })?;
+                report.added.push(listener.address);
+                next.push(started);
+            }
+        }
+        for removed in running.drain(..) {
+            report.removed.push(removed.configured);
+            tokio::spawn(async move {
+                let cut = removed.stop(grace).await;
+                if cut > 0 {
+                    warn!(address = %removed.configured, cut, "removed listener: connections cut after the grace period");
+                }
+            });
+        }
+        *running = next;
+        Ok(report)
+    }
+
+    /// Shuts down: readiness drops, every client listener stops accepting and its connections
+    /// finish their requests within `grace`; then whatever is left is cut, and the admin
+    /// listener stops last.
+    pub async fn shutdown(self, grace: Duration) -> Drained {
+        self.health.set_draining();
+        let running = std::mem::take(&mut *self.listeners.lock().await);
+        for listener in &running {
+            listener.drain();
+        }
+        let drained = tokio::time::timeout(grace, async {
+            for listener in &running {
+                listener.idle().await;
+            }
+        })
+        .await;
+        let mut cut = 0;
+        if drained.is_err() {
+            for listener in &running {
+                cut += listener.stop(Duration::ZERO).await;
+            }
+        }
+        self.admin.stop(Duration::from_secs(1)).await;
+        Drained { cut }
+    }
+}

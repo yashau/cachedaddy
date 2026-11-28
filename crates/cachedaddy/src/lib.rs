@@ -1,12 +1,14 @@
 //! cachedaddy: an all-in-one, modular download cache.
 //!
-//! The binary's library: configuration loading, the plugin registry and logging. The `cachedaddy`
-//! executable is a thin command line over it.
+//! The binary's library: configuration loading, the plugin registry, logging, and turning a
+//! configuration into what `cachedaddy-core` serves. The `cachedaddy` executable is a thin
+//! command line over it.
 
 pub mod config;
 pub mod logging;
 mod overrides;
 pub mod registry;
+pub mod serve;
 
 #[cfg(test)]
 mod config_tests;

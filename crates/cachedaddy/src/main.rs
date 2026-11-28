@@ -3,11 +3,14 @@
 use std::future::poll_fn;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::Arc;
 use std::task::Poll;
+use std::time::Duration;
 
 use cachedaddy::config::{self, Loaded, LogFormat};
 use cachedaddy::registry::Registry;
-use cachedaddy::{banner, logging};
+use cachedaddy::{banner, logging, serve};
+use cachedaddy_core::{Inherited, Metrics, PlanStub, Server};
 use clap::{Parser, Subcommand};
 use tokio::signal::unix::{SignalKind, signal};
 use tracing::{error, info, warn};
@@ -91,6 +94,14 @@ fn serve(path: &Path, log_format: Option<LogFormat>) -> ExitCode {
         eprintln!("cannot start logging: {error}");
         return ExitCode::FAILURE;
     }
+    // Socket activation changes the environment, so it is read before any thread starts.
+    let inherited = match Inherited::from_env() {
+        Ok(inherited) => inherited,
+        Err(error) => {
+            error!(%error, "cannot use the sockets systemd passed");
+            return ExitCode::FAILURE;
+        }
+    };
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -101,10 +112,10 @@ fn serve(path: &Path, log_format: Option<LogFormat>) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    runtime.block_on(run(path, &registry, loaded))
+    runtime.block_on(run(path, &registry, loaded, inherited))
 }
 
-async fn run(path: &Path, registry: &Registry, loaded: Loaded) -> ExitCode {
+async fn run(path: &Path, registry: &Registry, loaded: Loaded, inherited: Inherited) -> ExitCode {
     let Loaded { config, plugins } = loaded;
     info!(version = env!("CARGO_PKG_VERSION"), config = %path.display(), "starting");
     let instances = match plugins.build().await {
@@ -119,43 +130,62 @@ async fn run(path: &Path, registry: &Registry, loaded: Loaded) -> ExitCode {
     for exporter in &config.exporter {
         info!(name = %exporter.name, r#type = exporter.type_name, "exporter ready");
     }
-    for cache in &config.cache {
-        let common = &cache.common;
-        let hosts: Vec<String> = common.hosts.iter().map(ToString::to_string).collect();
-        info!(
-            name = %common.name,
-            r#type = common.type_name,
-            hosts = hosts.join(","),
-            path_prefix = %common.path_prefix,
-            "cache ready"
-        );
+    let metrics = match Metrics::new() {
+        Ok(metrics) => Arc::new(metrics),
+        Err(error) => {
+            error!(%error, "cannot start metrics");
+            return ExitCode::FAILURE;
+        }
+    };
+    let spec = match serve::spec(&config, &instances.caches) {
+        Ok(spec) => spec,
+        Err(error) => {
+            error!(%error, "cannot route the caches");
+            return ExitCode::FAILURE;
+        }
+    };
+    // The fetcher is not built yet: every routed request is answered with its plan.
+    let server = match Server::start(spec, Arc::new(PlanStub), metrics, inherited).await {
+        Ok(server) => server,
+        Err(error) => {
+            error!(%error, "cannot start");
+            return ExitCode::FAILURE;
+        }
+    };
+    for address in server.addresses().await {
+        info!(%address, "listening");
     }
-    for listener in &config.listener {
-        warn!(
-            address = %listener.address,
-            tls = listener.tls.is_some(),
-            "listener configured but not started: this build does not serve requests yet"
-        );
-    }
+    info!(address = %server.admin_address(), "admin listener serving /livez, /readyz, /startupz, /metrics");
     info!(
         caches = instances.caches.len(),
         "running; waiting for SIGTERM or SIGINT"
     );
-    match wait(path, registry).await {
-        Ok(signal) => info!(signal, "stopping"),
+    let mut grace = config.shutdown.grace.0;
+    let signal = match wait(path, registry, &server, &mut grace).await {
+        Ok(signal) => signal,
         Err(error) => {
             error!(%error, "cannot watch signals");
             return ExitCode::FAILURE;
         }
+    };
+    info!(signal, grace = ?grace, "stopping: draining in-flight requests");
+    let drained = server.shutdown(grace).await;
+    if drained.cut > 0 {
+        warn!(cut = drained.cut, "connections cut after the grace period");
     }
     drop(instances);
+    info!("stopped");
     ExitCode::SUCCESS
 }
 
-/// Waits for SIGTERM or SIGINT and names it. On SIGHUP, loads and validates the configuration
-/// again and logs the result; applying a valid one is not built yet, so the running configuration
-/// stays.
-async fn wait(path: &Path, registry: &Registry) -> std::io::Result<&'static str> {
+/// Waits for SIGTERM or SIGINT and names it. On SIGHUP, loads the configuration again and, if it
+/// is valid, applies it (see [`reload`]); a bad one is rejected and the running one stays.
+async fn wait(
+    path: &Path,
+    registry: &Registry,
+    server: &Server,
+    grace: &mut Duration,
+) -> std::io::Result<&'static str> {
     let mut terminate = signal(SignalKind::terminate())?;
     let mut interrupt = signal(SignalKind::interrupt())?;
     let mut hangup = signal(SignalKind::hangup())?;
@@ -176,12 +206,54 @@ async fn wait(path: &Path, registry: &Registry) -> std::io::Result<&'static str>
             return Ok(received);
         }
         match load(path, registry) {
-            Ok(_) => warn!(
-                "SIGHUP: the configuration is valid, but applying it without a restart is not built yet; the running configuration stays"
-            ),
+            Ok(loaded) => reload(server, loaded, grace).await,
             Err(error) => {
                 error!(%error, "SIGHUP: reload rejected; the running configuration stays");
             }
         }
+    }
+}
+
+/// Applies a reloaded configuration: the caches' protocols are built anew and the route table
+/// swapped; listeners follow (see [`Server::reload`]); the shutdown grace period is taken. The
+/// rest (logging, limits, storage, exporters, `[admin]`) needs a restart.
+async fn reload(server: &Server, loaded: Loaded, grace: &mut Duration) {
+    let Loaded { config, plugins } = loaded;
+    let protocols = match config::build_caches(plugins.caches).await {
+        Ok(protocols) => protocols,
+        Err(error) => {
+            error!(%error, "SIGHUP: reload rejected; the running configuration stays");
+            return;
+        }
+    };
+    let spec = match serve::spec(&config, &protocols) {
+        Ok(spec) => spec,
+        Err(error) => {
+            error!(%error, "SIGHUP: reload rejected; the running configuration stays");
+            return;
+        }
+    };
+    let caches = spec.routes.len();
+    match server
+        .reload(spec.listeners, &spec.admin, spec.routes, *grace)
+        .await
+    {
+        Ok(reloaded) => {
+            *grace = config.shutdown.grace.0;
+            info!(
+                caches,
+                added = ?reloaded.added,
+                removed = ?reloaded.removed,
+                kept = ?reloaded.kept,
+                "SIGHUP: configuration applied"
+            );
+            for change in reloaded.needs_restart {
+                warn!(change, "SIGHUP: this change needs a restart");
+            }
+            warn!(
+                "SIGHUP: log, limits, blob, metadata and exporter sections apply only after a restart"
+            );
+        }
+        Err(error) => error!(%error, "SIGHUP: reload rejected; the running configuration stays"),
     }
 }

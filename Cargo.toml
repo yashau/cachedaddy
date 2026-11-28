@@ -15,13 +15,27 @@ publish = false
 # design.md's "Crates considered" table.
 [workspace.dependencies]
 cachedaddy-api = { path = "crates/cachedaddy-api" }
+cachedaddy-core = { path = "crates/cachedaddy-core" }
 bytes = "1.12.2"
 clap = { version = "4.6.10", features = ["derive"] }
 futures-core = "0.3.34"
+http = "1.5.0"
+http-body = "1.1.0"
+http-body-util = "0.1.5"
+hyper = { version = "1.13.0", default-features = false }
+hyper-util = { version = "0.1.21", default-features = false }
+listenfd = "1.0.2"
+opentelemetry = { version = "0.33.1", default-features = false }
+opentelemetry-prometheus = { version = "0.33.1", default-features = false }
+opentelemetry_sdk = { version = "0.33.1", default-features = false }
+prometheus = { version = "0.14.0", default-features = false }
+rcgen = { version = "0.14.10", default-features = false }
+rustls = { version = "0.23.46", default-features = false }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_path_to_error = "0.1.20"
 thiserror = "2.0.21"
 tokio = { version = "1.54.1", default-features = false }
+tokio-rustls = { version = "0.26.6", default-features = false }
 toml = "1.2.3"
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", default-features = false }

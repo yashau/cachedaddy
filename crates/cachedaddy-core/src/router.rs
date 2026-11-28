@@ -1,0 +1,467 @@
+//! The request pipeline of a client listener: origin, method, route, admission, body,
+//! classification, then the [`Handler`]; and one access log line and one metric point per
+//! request, when its response body ends.
+
+use std::hash::{BuildHasher as _, RandomState};
+use std::net::IpAddr;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, RwLock};
+use std::time::Duration;
+
+use bytes::Bytes;
+use cachedaddy_api::{AuthDecision, BoxFuture, Error, Headers, Method, Request};
+use http::{HeaderMap, HeaderValue, StatusCode, Version, header};
+use http_body::Body as _;
+use http_body_util::{BodyExt as _, LengthLimitError, Limited};
+use hyper::body::Incoming;
+use opentelemetry::KeyValue;
+use tokio::time::Instant;
+use tracing::{error, info};
+
+use crate::body::{Body, Tap};
+use crate::forwarded;
+use crate::handler::{Handler, Response};
+use crate::listener::{Conn, Service};
+use crate::metrics::Metrics;
+use crate::net::allowed;
+use crate::route::{Route, RouteTable, host_name};
+
+/// The route table every client listener reads; a reload replaces it whole.
+pub(crate) type SharedRoutes = Arc<RwLock<Arc<RouteTable>>>;
+
+/// Routes and serves client requests.
+#[derive(Debug)]
+pub(crate) struct Router {
+    pub(crate) routes: SharedRoutes,
+    pub(crate) handler: Arc<dyn Handler>,
+    pub(crate) metrics: Arc<Metrics>,
+}
+
+impl Service for Router {
+    fn call(&self, conn: &Conn, request: http::Request<Incoming>) -> BoxFuture<'static, Response> {
+        let routes = Arc::clone(
+            &self
+                .routes
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
+        let handler = Arc::clone(&self.handler);
+        let metrics = Arc::clone(&self.metrics);
+        let started = Instant::now();
+        let origin = forwarded::resolve(
+            conn.peer.ip(),
+            conn.tls,
+            request.headers(),
+            &conn.settings.trusted_proxies,
+        );
+        let (parts, body) = request.into_parts();
+        let authority = origin
+            .host
+            .clone()
+            .or_else(|| parts.uri.authority().map(|a| a.as_str().to_owned()))
+            .or_else(|| {
+                parts
+                    .headers
+                    .get(header::HOST)
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_owned)
+            });
+        let mut record = Record {
+            method: parts.method.as_str().to_owned(),
+            host: authority.as_deref().and_then(host_name),
+            path: parts.uri.path().to_owned(),
+            status: 0,
+            bytes: 0,
+            cache: None,
+            client: origin.client,
+            scheme: origin.scheme,
+            version: parts.version,
+            trace_id: trace_id(&parts.headers),
+            started,
+            metrics,
+        };
+        let allow = conn.settings.allow.clone();
+        let body_timeout = conn.settings.body_timeout;
+        Box::pin(async move {
+            let request = Arrival {
+                parts,
+                body,
+                authority,
+                scheme: origin.scheme,
+                listener_allow: allow,
+                body_timeout,
+            };
+            let response = serve(&routes, handler.as_ref(), request, &mut record).await;
+            record.status = response.status().as_u16();
+            let (parts, body) = response.into_parts();
+            http::Response::from_parts(parts, body.tapped(Box::new(record)))
+        })
+    }
+}
+
+/// What [`serve`] needs of a request.
+struct Arrival {
+    parts: http::request::Parts,
+    body: hyper::body::Incoming,
+    authority: Option<String>,
+    scheme: &'static str,
+    listener_allow: Vec<crate::net::AddrPrefix>,
+    body_timeout: Duration,
+}
+
+fn plain(status: StatusCode, message: impl Into<String>) -> Response {
+    let mut message = message.into();
+    message.push('\n');
+    let mut response = Response::new(Body::full(message));
+    *response.status_mut() = status;
+    response.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/plain; charset=utf-8"),
+    );
+    response
+}
+
+async fn serve(
+    routes: &RouteTable,
+    handler: &dyn Handler,
+    arrival: Arrival,
+    record: &mut Record,
+) -> Response {
+    let Arrival {
+        parts,
+        body,
+        authority,
+        scheme,
+        listener_allow,
+        body_timeout,
+    } = arrival;
+    if !allowed(&listener_allow, record.client) {
+        return plain(
+            StatusCode::FORBIDDEN,
+            "forbidden: your address may not use this listener",
+        );
+    }
+    let method = match parts.method {
+        http::Method::GET => Method::Get,
+        http::Method::HEAD => Method::Head,
+        http::Method::POST => Method::Post,
+        http::Method::PUT => Method::Put,
+        _ => {
+            let mut response = plain(
+                StatusCode::METHOD_NOT_ALLOWED,
+                format!(
+                    "method {} not allowed: a cache serves GET, HEAD, POST and PUT",
+                    parts.method
+                ),
+            );
+            response.headers_mut().insert(
+                header::ALLOW,
+                HeaderValue::from_static("GET, HEAD, POST, PUT"),
+            );
+            return response;
+        }
+    };
+    let (Some(authority), Some(host)) = (authority, record.host.clone()) else {
+        return plain(StatusCode::BAD_REQUEST, "bad request: no Host");
+    };
+    let path = parts.uri.path();
+    let Some((route, rest)) = routes.route(&host, path) else {
+        return plain(
+            StatusCode::NOT_FOUND,
+            format!("not found: no cache answers at {host}{path}"),
+        );
+    };
+    record.cache = Some(Arc::clone(route));
+    if !allowed(&route.allow, record.client) {
+        return plain(
+            StatusCode::FORBIDDEN,
+            format!("forbidden: your address may not use cache {}", route.name),
+        );
+    }
+    let prefix = route.path_prefix.as_str();
+    let mut request = Request {
+        method,
+        path: rest.to_owned(),
+        query: parts.uri.query().map(str::to_owned),
+        headers: headers(&parts.headers),
+        base_url: format!(
+            "{scheme}://{authority}{}",
+            if prefix == "/" { "" } else { prefix }
+        ),
+        body: Bytes::new(),
+    };
+    if let Some(denied) = authenticate(route, &request) {
+        return denied;
+    }
+    request.body = match read_body(body, &parts.headers, route.max_request_body, body_timeout).await
+    {
+        Ok(body) => body,
+        Err((status, message)) => return plain(status, message),
+    };
+    let plan = match route.protocol.classify(&request) {
+        Ok(plan) => plan,
+        Err(error) => return failure(route, &error, record),
+    };
+    match handler.serve(Arc::clone(route), request, plan).await {
+        Ok(response) => response,
+        Err(error) => failure(route, &error, record),
+    }
+}
+
+/// Runs the cache's auth schemes: `None` if the request may go on, else the 401.
+fn authenticate(route: &Route, request: &Request) -> Option<Response> {
+    if route.auth.is_empty() {
+        return None;
+    }
+    if route
+        .auth
+        .iter()
+        .any(|scheme| matches!(scheme.authenticate(request), AuthDecision::Allow(_)))
+    {
+        return None;
+    }
+    let mut response = plain(
+        StatusCode::UNAUTHORIZED,
+        format!("unauthorized: cache {} needs credentials", route.name),
+    );
+    for challenge in route.auth.iter().filter_map(|scheme| scheme.challenge()) {
+        if let Ok(value) = HeaderValue::try_from(challenge) {
+            response
+                .headers_mut()
+                .append(header::WWW_AUTHENTICATE, value);
+        }
+    }
+    Some(response)
+}
+
+/// Reads the whole body, at most `limit` bytes, within `timeout`; or the status and message to
+/// refuse it with.
+async fn read_body(
+    body: hyper::body::Incoming,
+    headers: &HeaderMap,
+    limit: u64,
+    timeout: Duration,
+) -> Result<Bytes, (StatusCode, String)> {
+    let too_large = || {
+        (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            format!("payload too large: this cache reads request bodies of at most {limit} bytes"),
+        )
+    };
+    let declared = headers
+        .get(header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse::<u64>().ok());
+    if declared.is_some_and(|declared| declared > limit) {
+        return Err(too_large());
+    }
+    if body.is_end_stream() {
+        return Ok(Bytes::new());
+    }
+    let limited = Limited::new(body, usize::try_from(limit).unwrap_or(usize::MAX));
+    match tokio::time::timeout(timeout, limited.collect()).await {
+        Ok(Ok(collected)) => Ok(collected.to_bytes()),
+        Ok(Err(error)) if error.downcast_ref::<LengthLimitError>().is_some() => Err(too_large()),
+        Ok(Err(_)) => Err((
+            StatusCode::BAD_REQUEST,
+            "bad request: the request body could not be read".to_owned(),
+        )),
+        Err(_) => Err((
+            StatusCode::REQUEST_TIMEOUT,
+            "request timeout: the request body did not arrive in time".to_owned(),
+        )),
+    }
+}
+
+/// The response for a plugin's error.
+fn failure(route: &Route, error: &Error, record: &Record) -> Response {
+    match error {
+        Error::NotFound => plain(StatusCode::NOT_FOUND, "not found"),
+        Error::Invalid(message) => {
+            plain(StatusCode::BAD_REQUEST, format!("bad request: {message}"))
+        }
+        Error::Unauthenticated(message) => {
+            let mut response = plain(StatusCode::UNAUTHORIZED, format!("unauthorized: {message}"));
+            for challenge in route.auth.iter().filter_map(|scheme| scheme.challenge()) {
+                if let Ok(value) = HeaderValue::try_from(challenge) {
+                    response
+                        .headers_mut()
+                        .append(header::WWW_AUTHENTICATE, value);
+                }
+            }
+            response
+        }
+        Error::Unavailable(message) => plain(
+            StatusCode::SERVICE_UNAVAILABLE,
+            format!("service unavailable: {message}"),
+        ),
+        Error::Io(_) | Error::Other(_) => {
+            error!(cache = %route.name, trace_id = %record.trace_id, %error, "request failed");
+            plain(StatusCode::INTERNAL_SERVER_ERROR, "internal server error")
+        }
+    }
+}
+
+/// The client's header fields; a value that is not UTF-8 is dropped.
+fn headers(map: &HeaderMap) -> Headers {
+    let mut headers = Headers::new();
+    for (name, value) in map {
+        if let Ok(value) = std::str::from_utf8(value.as_bytes()) {
+            headers.append(name.as_str(), value);
+        }
+    }
+    headers
+}
+
+/// The request's trace id: the W3C `traceparent`'s when it has a valid one, so the access line
+/// joins the caller's trace, else a new random one.
+fn trace_id(headers: &HeaderMap) -> String {
+    let given = headers
+        .get("traceparent")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|value| {
+            let mut fields = value.split('-');
+            let version = fields.next()?;
+            let id = fields.next()?;
+            let parent = fields.next()?;
+            let flags = fields.next()?;
+            let hex = |s: &str, len: usize| {
+                s.len() == len && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+            };
+            (hex(version, 2)
+                && version != "ff"
+                && hex(id, 32)
+                && id.bytes().any(|b| b != b'0')
+                && hex(parent, 16)
+                && hex(flags, 2))
+            .then(|| id.to_owned())
+        });
+    given.unwrap_or_else(|| {
+        static SEQUENCE: AtomicU64 = AtomicU64::new(0);
+        let sequence = SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        // Each `RandomState` is freshly keyed, so these are unpredictable; trace ids need no more.
+        let high = RandomState::new().hash_one(sequence);
+        let low = RandomState::new().hash_one(sequence);
+        format!("{high:016x}{low:016x}")
+    })
+}
+
+/// One request's access line and metric point, written when its response body ends.
+struct Record {
+    method: String,
+    host: Option<String>,
+    path: String,
+    status: u16,
+    bytes: u64,
+    cache: Option<Arc<Route>>,
+    client: IpAddr,
+    scheme: &'static str,
+    version: Version,
+    trace_id: String,
+    started: Instant,
+    metrics: Arc<Metrics>,
+}
+
+/// The `http.request.method` value: known methods by name, the rest `_OTHER`, as the semantic
+/// conventions say, so a client cannot mint new series.
+fn method_attribute(method: &str) -> &'static str {
+    const KNOWN: [&str; 9] = [
+        "CONNECT", "DELETE", "GET", "HEAD", "OPTIONS", "PATCH", "POST", "PUT", "TRACE",
+    ];
+    KNOWN
+        .into_iter()
+        .find(|known| *known == method)
+        .unwrap_or("_OTHER")
+}
+
+impl Tap for Record {
+    fn sent(&mut self, len: usize) {
+        self.bytes += len as u64;
+    }
+
+    fn finished(&mut self, complete: bool) {
+        let elapsed = self.started.elapsed();
+        let cache = self.cache.as_ref().map(|route| route.name.as_str());
+        info!(
+            target: "cachedaddy::access",
+            method = %self.method,
+            host = self.host.as_deref().unwrap_or(""),
+            path = %self.path,
+            status = self.status,
+            bytes = self.bytes,
+            complete,
+            duration_ms = elapsed.as_secs_f64() * 1000.0,
+            cache = cache.unwrap_or(""),
+            client = %self.client,
+            trace_id = %self.trace_id,
+            "request"
+        );
+        let version = match self.version {
+            Version::HTTP_09 => "0.9",
+            Version::HTTP_10 => "1.0",
+            Version::HTTP_2 => "2",
+            Version::HTTP_3 => "3",
+            _ => "1.1",
+        };
+        let mut attributes = vec![
+            KeyValue::new("http.request.method", method_attribute(&self.method)),
+            KeyValue::new("http.response.status_code", i64::from(self.status)),
+            KeyValue::new("url.scheme", self.scheme),
+            KeyValue::new("network.protocol.version", version),
+        ];
+        if self.status >= 500 {
+            attributes.push(KeyValue::new("error.type", self.status.to_string()));
+        }
+        // Only routed requests name their host and cache: an unknown Host must not mint series.
+        if let Some(route) = &self.cache {
+            if let Some(host) = &self.host {
+                attributes.push(KeyValue::new("server.address", host.clone()));
+            }
+            attributes.push(KeyValue::new("cache", route.name.as_str().to_owned()));
+            attributes.push(KeyValue::new("ecosystem", route.ecosystem.clone()));
+        }
+        self.metrics.request(elapsed.as_secs_f64(), &attributes);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use http::HeaderMap;
+
+    use super::{method_attribute, trace_id};
+
+    #[test]
+    fn a_valid_traceparent_gives_the_trace_id() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "traceparent",
+            "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+                .parse()
+                .unwrap(),
+        );
+        assert_eq!(trace_id(&headers), "4bf92f3577b34da6a3ce929d0e0e4736");
+    }
+
+    #[test]
+    fn otherwise_a_fresh_id_each_time() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "traceparent",
+            "00-00000000000000000000000000000000-00f067aa0ba902b7-01"
+                .parse()
+                .unwrap(),
+        );
+        let first = trace_id(&headers);
+        let second = trace_id(&HeaderMap::new());
+        assert_eq!(first.len(), 32);
+        assert!(first.bytes().all(|b| b.is_ascii_hexdigit()));
+        assert_ne!(first, second);
+        assert_ne!(first, "0".repeat(32));
+    }
+
+    #[test]
+    fn unknown_methods_are_other() {
+        assert_eq!(method_attribute("GET"), "GET");
+        assert_eq!(method_attribute("BREW"), "_OTHER");
+    }
+}

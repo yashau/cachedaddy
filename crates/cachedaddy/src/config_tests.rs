@@ -18,10 +18,22 @@ level = "info,cachedaddy=debug"
 memory = "2GiB"
 max_size = "500GiB"
 
+[admin]
+address = "[::1]:9000"
+allow = ["::1"]
+
+[shutdown]
+grace = "2m"
+
 [[listener]]
 address = "[::]:443"
 allow = ["10.0.0.0/8", "2001:db8::/32"]
 tls = { cert = "/etc/cachedaddy/cert.pem", key = "/etc/cachedaddy/key.pem" }
+max_connections = 10000
+max_header_size = "32KiB"
+header_timeout = "10s"
+body_timeout = "30s"
+idle_timeout = "5m"
 
 [[listener]]
 address = "0.0.0.0:80"
@@ -42,6 +54,7 @@ path_prefix = "/pypi-torch"
 allow = ["192.168.0.0/16"]
 max_size = "60GiB"
 max_idle = "30d"
+max_request_body = "8MiB"
 upstream = "https://download.pytorch.org/whl/"
 
 [blob]
@@ -95,8 +108,29 @@ fn parses_every_section() {
     assert_eq!(config.limits.memory, ByteSize(2 << 30));
     assert_eq!(config.limits.max_size, Some(ByteSize(500 << 30)));
 
+    assert_eq!(config.admin.address, "[::1]:9000".parse().unwrap());
+    assert_eq!(String::from(config.admin.allow[0]), "::1/128");
+    assert_eq!(
+        config.shutdown.grace,
+        HumanDuration(Duration::from_secs(120))
+    );
+
     assert_eq!(config.listener.len(), 2);
     assert_eq!(config.listener[0].address.port(), 443);
+    assert_eq!(config.listener[0].max_connections, 10000);
+    assert_eq!(config.listener[0].max_header_size, ByteSize(32 << 10));
+    assert_eq!(
+        config.listener[0].header_timeout,
+        HumanDuration(Duration::from_secs(10))
+    );
+    assert_eq!(
+        config.listener[0].body_timeout,
+        HumanDuration(Duration::from_secs(30))
+    );
+    assert_eq!(
+        config.listener[0].idle_timeout,
+        HumanDuration(Duration::from_secs(300))
+    );
     assert_eq!(String::from(config.listener[0].allow[1]), "2001:db8::/32");
     assert!(config.listener[0].tls.is_some());
     assert_eq!(
@@ -117,6 +151,7 @@ fn parses_every_section() {
         Some("https://registry.npmjs.org/")
     );
     assert_eq!(torch.common.path_prefix.to_string(), "/pypi-torch");
+    assert_eq!(torch.common.max_request_body, ByteSize(8 << 20));
     assert_eq!(torch.common.max_size, Some(ByteSize(60 << 30)));
     assert_eq!(
         torch.common.max_idle,
@@ -138,7 +173,76 @@ fn fills_in_defaults() {
     assert_eq!(config.log.level, "info");
     assert_eq!(config.limits.memory, ByteSize(1 << 30));
     assert_eq!(config.limits.max_size, None);
+    assert_eq!(config.admin.address, "127.0.0.1:9464".parse().unwrap());
+    assert_eq!(config.admin.allow.len(), 0);
+    assert_eq!(
+        config.shutdown.grace,
+        HumanDuration(Duration::from_secs(30))
+    );
     assert!(config.listener.is_empty() && config.cache.is_empty() && config.exporter.is_empty());
+}
+
+#[test]
+fn listener_and_cache_limits_have_defaults() {
+    let text = format!(
+        "{MINIMAL}\n{}",
+        r#"
+        [[listener]]
+        address = "[::]:80"
+
+        [[cache]]
+        name = "npm"
+        type = "dummy"
+        hosts = ["npm.example.org"]
+        "#
+    );
+    let config = loaded(&text, &[]).config;
+    let listener = &config.listener[0];
+    assert_eq!(listener.max_connections, 1024);
+    assert_eq!(listener.max_header_size, ByteSize(64 << 10));
+    assert_eq!(
+        listener.header_timeout,
+        HumanDuration(Duration::from_secs(30))
+    );
+    assert_eq!(
+        listener.body_timeout,
+        HumanDuration(Duration::from_secs(60))
+    );
+    assert_eq!(
+        listener.idle_timeout,
+        HumanDuration(Duration::from_secs(120))
+    );
+    assert_eq!(config.cache[0].common.max_request_body, ByteSize(1 << 20));
+}
+
+#[test]
+fn listener_limits_are_checked() {
+    let text = format!(
+        "{MINIMAL}\n{}",
+        r#"
+        [[listener]]
+        address = "127.0.0.1:9464"
+        max_connections = 0
+        max_header_size = "512B"
+        header_timeout = "0s"
+
+        [[listener]]
+        address = "[::]:80"
+        max_header_size = "2MiB"
+        idle_timeout = "0ms"
+        "#
+    );
+    assert_eq!(
+        problems(&text, &[]),
+        [
+            "listener[0].address: 127.0.0.1:9464 is the admin listener's",
+            "listener[0].max_connections: must be at least 1",
+            "listener[0].max_header_size: must be from 1KiB to 1MiB",
+            "listener[0].header_timeout: must be longer than 0ms",
+            "listener[1].max_header_size: must be from 1KiB to 1MiB",
+            "listener[1].idle_timeout: must be longer than 0ms",
+        ]
+    );
 }
 
 #[test]
@@ -277,7 +381,7 @@ fn errors_name_the_key_including_inside_plugin_settings() {
         "cache.prefix.path_prefix: invalid path prefix \"/x/\"",
         "limits.memory: invalid size \"lots\"",
         "listener[0].tls: missing field `key`",
-        "logs: unknown section; the sections are log, limits, listener, cache, blob, metadata, exporter",
+        "logs: unknown section; the sections are log, limits, admin, shutdown, listener, cache, blob, metadata, exporter",
     ];
     assert_eq!(found.len(), expected.len(), "{found:#?}");
     for (found, want) in found.iter().zip(expected) {
