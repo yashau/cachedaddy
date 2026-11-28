@@ -42,10 +42,17 @@ run = "actionlint"
 
 [tasks."lint:zizmor"]
 description = "zizmor static analysis of the workflows"
-# Offline, stated rather than defaulted: with no GitHub token zizmor is offline anyway and warns
-# about it on every run. The online audits (impostor commits, known-vulnerable actions) need a
-# token, and CI does not hand one to the gate.
-run = "zizmor --offline .github/workflows"
+# Online when a GitHub token is in the environment (the impostor-commit and known-vulnerable
+# action audits need the API), offline otherwise, stated rather than defaulted: with no token
+# zizmor is offline anyway and warns about it on every run. CI sets the token on one step only,
+# so the gate's own run of this task, with no token, stays offline.
+run = """
+if [ -n "${GH_TOKEN:-}${GITHUB_TOKEN:-}${ZIZMOR_GITHUB_TOKEN:-}" ]; then
+  zizmor .github/workflows
+else
+  zizmor --offline .github/workflows
+fi
+"""
 
 [tasks."lint:pinact"]
 description = "Fail if any action is not pinned to a full commit SHA"
