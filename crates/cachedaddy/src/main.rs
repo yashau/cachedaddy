@@ -248,6 +248,7 @@ async fn run(path: &Path, registry: &Registry, loaded: Loaded, inherited: Inheri
             return ExitCode::FAILURE;
         }
     };
+    server.health().probe_blob(Arc::clone(&instances.blob));
     for address in server.addresses().await {
         info!(%address, "listening");
     }

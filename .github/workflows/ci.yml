@@ -56,3 +56,7 @@ jobs:
           # Debug level makes the log show which audits ran, or were skipped for want of a token.
           RUST_LOG: zizmor=debug
       - run: mise run ci
+      # The S3 blob store against a real S3-compatible server: one RustFS process (pinned in
+      # mise.toml) with a bucket that lasts as long as the job. After the gate, so it reuses the
+      # gate's build; the gate's own run of these tests skips them.
+      - run: mise run test:s3

@@ -601,6 +601,87 @@ async fn health_endpoints() {
     assert_eq!(send(admin, &get("localhost", "/livez")).await.status, 200);
 }
 
+/// A blob store whose probe answers as a test sets it: fine, failing, or never.
+#[derive(Debug, Default)]
+struct Probed {
+    /// 0: answers, 1: fails, 2: hangs.
+    state: AtomicUsize,
+}
+
+impl cachedaddy_api::BlobStore for Probed {
+    fn put(
+        &self,
+        _: cachedaddy_api::Digest,
+        _: u64,
+        _: cachedaddy_api::ByteStream,
+    ) -> BoxFuture<'_, Result<()>> {
+        unimplemented!("only the probe is used")
+    }
+
+    fn get(
+        &self,
+        _: cachedaddy_api::Digest,
+        _: cachedaddy_api::ByteRange,
+    ) -> BoxFuture<'_, Result<cachedaddy_api::ByteStream>> {
+        unimplemented!("only the probe is used")
+    }
+
+    fn head(&self, _: cachedaddy_api::Digest) -> BoxFuture<'_, Result<Option<u64>>> {
+        unimplemented!("only the probe is used")
+    }
+
+    fn delete(&self, _: cachedaddy_api::Digest) -> BoxFuture<'_, Result<()>> {
+        unimplemented!("only the probe is used")
+    }
+
+    fn list(&self, _: String) -> cachedaddy_api::BoxStream<'_, Result<cachedaddy_api::Digest>> {
+        unimplemented!("only the probe is used")
+    }
+
+    fn probe(&self) -> BoxFuture<'_, Result<()>> {
+        let state = self.state.load(Ordering::SeqCst);
+        Box::pin(async move {
+            match state {
+                0 => Ok(()),
+                1 => Err(Error::Unavailable("the bucket is gone".to_owned())),
+                _ => std::future::pending().await,
+            }
+        })
+    }
+}
+
+#[tokio::test]
+async fn readiness_needs_the_blob_store_to_answer_its_probe() {
+    let (server, _) = start(Listener::new(local())).await;
+    let admin = server.admin_address();
+    let blob = Arc::new(Probed::default());
+    server.health().probe_blob(Arc::clone(&blob) as _);
+    assert_eq!(send(admin, &get("localhost", "/readyz")).await.status, 200);
+
+    blob.state.store(1, Ordering::SeqCst);
+    let reply = send(admin, &get("localhost", "/readyz")).await;
+    assert_eq!(reply.status, 503, "{reply:?}");
+    assert_eq!(reply.body, "not ready\n");
+    // Liveness and startup are the process's own; the store does not change them.
+    assert_eq!(send(admin, &get("localhost", "/livez")).await.status, 200);
+    assert_eq!(
+        send(admin, &get("localhost", "/startupz")).await.status,
+        200
+    );
+
+    blob.state.store(2, Ordering::SeqCst);
+    let started = std::time::Instant::now();
+    assert_eq!(send(admin, &get("localhost", "/readyz")).await.status, 503);
+    let waited = started.elapsed();
+    assert!(
+        waited >= crate::admin::PROBE_TIMEOUT && waited < crate::admin::PROBE_TIMEOUT * 3,
+        "a hung probe answered after {waited:?}"
+    );
+
+    blob.state.store(0, Ordering::SeqCst);
+    assert_eq!(send(admin, &get("localhost", "/readyz")).await.status, 200);
+}
+
 #[tokio::test]
 async fn metrics_use_the_prometheus_names() {
     let (server, address) = start(Listener::new(local())).await;

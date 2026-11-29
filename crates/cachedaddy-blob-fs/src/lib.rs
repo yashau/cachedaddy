@@ -235,6 +235,20 @@ impl BlobStore for FsBlobStore {
         });
         Box::pin(Listing(receiver))
     }
+
+    /// The objects directory is there and is a directory.
+    fn probe(&self) -> BoxFuture<'_, Result<()>> {
+        Box::pin(async move {
+            if tokio::fs::metadata(&self.objects).await?.is_dir() {
+                Ok(())
+            } else {
+                Err(Error::Invalid(format!(
+                    "{} is not a directory",
+                    self.objects.display()
+                )))
+            }
+        })
+    }
 }
 
 /// The size of the object file at `path`, or `None` if there is none.

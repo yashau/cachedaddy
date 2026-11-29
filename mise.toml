@@ -19,6 +19,9 @@ rust = { version = "1.100.0", components = "rustfmt,clippy", profile = "minimal"
 # actionlint runs shellcheck over every `run:` step when it finds one on PATH. Pinned here so
 # that is this version everywhere, not whatever the runner image or the machine happens to have.
 "aqua:koalaman/shellcheck" = "0.11.0"
+# The S3-compatible server the S3 blob store's tests run against in CI (not in the aqua registry;
+# mise's github backend with the checksum locked). The same release as the test VMs' RustFS.
+"github:rustfs/rustfs" = "1.0.6"
 
 [tasks."fmt"]
 description = "Format all Rust code"
@@ -43,7 +46,7 @@ run = """
 set -eu
 clippy() { cargo clippy -p cachedaddy --all-targets --locked "$@" -- -D warnings; }
 clippy --no-default-features
-for feature in blob-fs meta-redb proto-http proto-pypi; do
+for feature in blob-fs blob-s3 meta-redb proto-http proto-pypi; do
   clippy --no-default-features --features "$feature"
 done
 clippy
@@ -52,6 +55,50 @@ clippy
 [tasks."test"]
 description = "Unit and in-process tests"
 run = "cargo test --workspace --locked"
+
+[tasks."test:s3"]
+description = "The S3 blob store's tests against a local RustFS (CI only: it starts a server)"
+# Not part of the gate: it starts a server, which never runs on the development machine. CI runs
+# it after the gate; elsewhere the S3 tests skip unless pointed at a server (see
+# crates/cachedaddy-blob-s3/tests/common/mod.rs). One RustFS process on a scratch directory with
+# throwaway keys, one bucket, both gone with the job.
+run = """
+set -eu
+if [ "${CI:-}" != "true" ]; then
+  echo "test:s3 starts a RustFS server, so it runs only in CI (CI=true)" >&2
+  exit 1
+fi
+started=$(date +%s)
+# An absolute path; RustFS refuses to start (VolumeNotFound) unless its volume exists.
+data=$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/var/tmp}}/rustfs.XXXXXX")
+mkdir "$data/data"
+export AWS_ACCESS_KEY_ID="ci-$(od -An -N8 -tx8 /dev/urandom | tr -d ' ')"
+export AWS_SECRET_ACCESS_KEY="$(od -An -N24 -tx8 /dev/urandom | tr -d ' \\n')"
+RUSTFS_VOLUMES="$data/data" RUSTFS_ADDRESS=127.0.0.1:9000 RUSTFS_CONSOLE_ENABLE=false \\
+  RUSTFS_REGION=us-east-1 RUSTFS_ACCESS_KEY="$AWS_ACCESS_KEY_ID" \\
+  RUSTFS_SECRET_KEY="$AWS_SECRET_ACCESS_KEY" rustfs server > "$data/rustfs.log" 2>&1 &
+rustfs=$!
+trap 'kill "$rustfs" 2>/dev/null || true; wait "$rustfs" 2>/dev/null || true; rm -r -- "$data"' EXIT
+# Ready when its health endpoint answers; a server that exited or never answers fails the task
+# with its log.
+for _ in $(seq 100); do
+  curl -sf http://127.0.0.1:9000/health > /dev/null && break
+  kill -0 "$rustfs" 2>/dev/null || break
+  sleep 0.1
+done
+if ! curl -sf http://127.0.0.1:9000/health > /dev/null; then
+  echo "RustFS did not start:" >&2; cat "$data/rustfs.log" >&2; exit 1
+fi
+curl -sfS -X PUT --aws-sigv4 "aws:amz:us-east-1:s3" \\
+  --user "$AWS_ACCESS_KEY_ID:$AWS_SECRET_ACCESS_KEY" http://127.0.0.1:9000/cachedaddy-ci
+echo "RustFS up with a bucket after $(( $(date +%s) - started ))s"
+# The S3 crate's integration tests (the conformance suite and its own), selected across the
+# workspace so cargo resolves features as the gate did and reuses its build. The fs and redb
+# conformance suites run again with them, in under a second.
+CACHEDADDY_TEST_S3=1 CACHEDADDY_TEST_S3_ENDPOINT=http://127.0.0.1:9000 \\
+  CACHEDADDY_TEST_S3_BUCKET=cachedaddy-ci cargo test --workspace --locked --test conformance --test s3
+echo "test:s3 took $(( $(date +%s) - started ))s"
+"""
 
 [tasks."lint:actions"]
 description = "actionlint over .github/workflows"
