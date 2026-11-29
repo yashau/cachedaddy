@@ -169,9 +169,9 @@ artefact's bytes.
   upstream fetch.
 - **R46. The Actions cache's data** lives in the shared backend when replicated; losing it on a
   single node is an accepted, documented loss.
-- **R47. Container contract** (for replicas): a small, signed, non-root OCI image with a read-only
-  root filesystem; configuration from file and environment; SIGTERM stops accepting, drains in
-  the grace period, then exits; resource limits honoured.
+- **R47. Container contract** (for replicas): a small, signed (GitHub artifact attestations),
+  non-root OCI image with a read-only root filesystem; configuration from file and environment;
+  SIGTERM stops accepting, drains in the grace period, then exits; resource limits honoured.
 
 ## Pluggability
 

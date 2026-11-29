@@ -2,9 +2,7 @@
 //! classification, then the [`Handler`]; and one access log line and one metric point per
 //! request, when its response body ends.
 
-use std::hash::{BuildHasher as _, RandomState};
 use std::net::IpAddr;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
@@ -16,17 +14,19 @@ use http_body_util::{BodyExt as _, LengthLimitError, Limited};
 use hyper::body::Incoming;
 use opentelemetry::KeyValue;
 use tokio::time::Instant;
-use tracing::{error, info};
+use tracing::field::Empty;
+use tracing::{Instrument as _, Span, error, info, info_span};
 
 use crate::auth::{self, Failures};
 use crate::body::{Body, Tap};
 use crate::forwarded;
 use crate::handler::{Handler, Outcome, Response, Verbatim};
-use crate::listener::{Conn, Service};
+use crate::listener::{Conn, Service, Settings};
 use crate::metrics::Metrics;
 use crate::net::allowed;
 use crate::route::{Route, RouteTable, host_name};
 use crate::settings::AuthFailures;
+use crate::telemetry::{self, SPANS};
 
 /// The route table every client listener reads; a reload replaces it whole.
 pub(crate) type SharedRoutes = Arc<RwLock<Arc<RouteTable>>>;
@@ -60,6 +60,7 @@ impl Service for Router {
             &conn.settings.trusted_proxies,
         );
         let (parts, body) = request.into_parts();
+        let trace = trace_context(&parts.headers);
         let authority = origin
             .host
             .clone()
@@ -71,9 +72,36 @@ impl Service for Router {
                     .and_then(|v| v.to_str().ok())
                     .map(str::to_owned)
             });
+        let host = authority.as_deref().and_then(host_name);
+        // The request's span (when an exporter takes spans), parent of the lookup, fetch and
+        // write spans; its trace is the client's when it sent a valid `traceparent`.
+        let span = info_span!(
+            target: SPANS,
+            "request",
+            otel.name = method_attribute(parts.method.as_str()),
+            otel.kind = "server",
+            otel.status_message = Empty,
+            trace.id = %trace.id,
+            trace.parent = trace.parent.as_deref(),
+            trace.sampled = trace.sampled,
+            http.request.method = method_attribute(parts.method.as_str()),
+            url.path = parts.uri.path(),
+            url.scheme = origin.scheme,
+            server.address = host.as_deref(),
+            client.address = %origin.client,
+            network.protocol.version = version_name(parts.version),
+            http.response.status_code = Empty,
+            http.response.body.size = Empty,
+            error.type = Empty,
+            cachedaddy.cache = Empty,
+            cachedaddy.ecosystem = Empty,
+            cachedaddy.class = Empty,
+            cachedaddy.result = Empty,
+            cachedaddy.complete = Empty,
+        );
         let mut record = Record {
             method: parts.method.as_str().to_owned(),
-            host: authority.as_deref().and_then(host_name),
+            host,
             path: parts.uri.path().to_owned(),
             status: None,
             length: None,
@@ -82,40 +110,41 @@ impl Service for Router {
             client: origin.client,
             scheme: origin.scheme,
             version: parts.version,
-            trace_id: trace_id(&parts.headers),
+            trace_id: trace.id,
+            span,
             started,
             metrics,
             outcome: None,
             principal: None,
             written: false,
         };
-        let allow = conn.settings.allow.clone();
-        let body_timeout = conn.settings.body_timeout;
-        let auth_failures = conn.settings.auth_failures;
-        Box::pin(async move {
-            let request = Arrival {
-                parts,
-                body,
-                authority,
-                scheme: origin.scheme,
-                listener_allow: allow,
-                body_timeout,
-                auth_failures,
-                failures,
-            };
-            // Dropped here (the client left before the response head), the record still writes
-            // its line and point.
-            let response = serve(&routes, handler.as_ref(), request, &mut record).await;
-            record.status = Some(response.status().as_u16());
-            record.outcome = response.extensions().get::<Outcome>().copied();
-            record.length = response
-                .headers()
-                .get(header::CONTENT_LENGTH)
-                .and_then(|v| v.to_str().ok())
-                .and_then(|v| v.parse().ok());
-            let (parts, body) = response.into_parts();
-            http::Response::from_parts(parts, body.tapped(Box::new(record)))
-        })
+        let settings = Arc::clone(&conn.settings);
+        let span = record.span.clone();
+        Box::pin(
+            async move {
+                let request = Arrival {
+                    parts,
+                    body,
+                    authority,
+                    scheme: origin.scheme,
+                    settings,
+                    failures,
+                };
+                // Dropped here (the client left before the response head), the record still writes
+                // its line and point.
+                let response = serve(&routes, handler.as_ref(), request, &mut record).await;
+                record.status = Some(response.status().as_u16());
+                record.outcome = response.extensions().get::<Outcome>().copied();
+                record.length = response
+                    .headers()
+                    .get(header::CONTENT_LENGTH)
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|v| v.parse().ok());
+                let (parts, body) = response.into_parts();
+                http::Response::from_parts(parts, body.tapped(Box::new(record)))
+            }
+            .instrument(span),
+        )
     }
 }
 
@@ -125,9 +154,9 @@ struct Arrival {
     body: hyper::body::Incoming,
     authority: Option<String>,
     scheme: &'static str,
-    listener_allow: Vec<crate::net::AddrPrefix>,
-    body_timeout: Duration,
-    auth_failures: AuthFailures,
+    /// The listener's settings when the connection was accepted: allowlist, body timeout,
+    /// the limit on refused credentials.
+    settings: Arc<Settings>,
     failures: Arc<Failures>,
 }
 
@@ -159,12 +188,11 @@ async fn serve(
         body,
         authority,
         scheme,
-        listener_allow,
-        body_timeout,
-        auth_failures,
+        settings,
         failures,
     } = arrival;
-    if !allowed(&listener_allow, record.client) {
+    let body_timeout = settings.body_timeout;
+    if !allowed(&settings.allow, record.client) {
         return plain(
             StatusCode::FORBIDDEN,
             "forbidden",
@@ -186,6 +214,10 @@ async fn serve(
         );
     };
     record.cache = Some(Arc::clone(route));
+    record.span.record("cachedaddy.cache", route.name.as_str());
+    record
+        .span
+        .record("cachedaddy.ecosystem", route.ecosystem.as_str());
     // Every answer from here on is this cache's: its errors are worded by its protocol.
     let response = async {
         if !allowed(&route.allow, record.client) {
@@ -207,18 +239,9 @@ async fn serve(
             ),
             body: Bytes::new(),
         };
-        let admitted = authenticate(
-            route,
-            &request,
-            record.client,
-            auth_failures,
-            &failures,
-            &record.metrics,
-        )
-        .await;
-        match admitted {
-            Ok(principal) => record.principal = principal.map(|principal| principal.0),
-            Err(denied) => return *denied,
+        let limit = (settings.auth_failures, failures.as_ref());
+        if let Err(denied) = admit(route, &request, record, limit).await {
+            return *denied;
         }
         let record = &*record;
         // An upload's body is streamed to the handler, any size, never read whole.
@@ -242,6 +265,9 @@ async fn serve(
             // A path no rule allows is the protocol's 404 (R13).
             Err(error) => return failure(route, &error, "not_allowed", record),
         };
+        record
+            .span
+            .record("cachedaddy.class", class_name(&plan.class));
         match handler.serve(Arc::clone(route), request, plan).await {
             Ok(response) => response,
             Err(error) => failure(route, &error, "not_found", record),
@@ -355,6 +381,26 @@ async fn authenticate(
     )))
 }
 
+/// [`authenticate`] for the request `record` describes, noting its principal there.
+async fn admit(
+    route: &Route,
+    request: &Request,
+    record: &mut Record,
+    (limit, failures): (AuthFailures, &Failures),
+) -> Result<(), Box<Response>> {
+    let principal = authenticate(
+        route,
+        request,
+        record.client,
+        limit,
+        failures,
+        &record.metrics,
+    )
+    .await?;
+    record.principal = principal.map(|principal| principal.0);
+    Ok(())
+}
+
 /// A 401 for `route`, with its challenge.
 fn unauthorized(route: &Route, message: String) -> Response {
     let mut response = plain(StatusCode::UNAUTHORIZED, "unauthorized", message);
@@ -451,6 +497,9 @@ async fn upload(
         Ok(plan) => plan,
         Err(error) => return failure(route, &error, "not_allowed", record),
     };
+    record
+        .span
+        .record("cachedaddy.class", class_name(&plan.class));
     match handler.upload(Arc::clone(route), request, plan, body).await {
         Ok(response) => response,
         Err(error) => failure(route, &error, "not_found", record),
@@ -543,9 +592,16 @@ fn headers(map: &HeaderMap) -> Headers {
     headers
 }
 
-/// The request's trace id: the W3C `traceparent`'s when it has a valid one, so the access line
-/// joins the caller's trace, else a new random one.
-fn trace_id(headers: &HeaderMap) -> String {
+/// The request's trace context: the W3C `traceparent`'s trace id, parent span and sampled flag
+/// when it has a valid one, so the access line and the spans join the caller's trace; else a
+/// new random trace id.
+struct TraceContext {
+    id: String,
+    parent: Option<String>,
+    sampled: Option<bool>,
+}
+
+fn trace_context(headers: &HeaderMap) -> TraceContext {
     let given = headers
         .get("traceparent")
         .and_then(|v| v.to_str().ok())
@@ -563,17 +619,49 @@ fn trace_id(headers: &HeaderMap) -> String {
                 && hex(id, 32)
                 && id.bytes().any(|b| b != b'0')
                 && hex(parent, 16)
+                && parent.bytes().any(|b| b != b'0')
                 && hex(flags, 2))
-            .then(|| id.to_owned())
+            .then(|| TraceContext {
+                id: id.to_owned(),
+                parent: Some(parent.to_owned()),
+                sampled: u8::from_str_radix(flags, 16).ok().map(|f| f & 1 == 1),
+            })
         });
-    given.unwrap_or_else(|| {
-        static SEQUENCE: AtomicU64 = AtomicU64::new(0);
-        let sequence = SEQUENCE.fetch_add(1, Ordering::Relaxed);
-        // Each `RandomState` is freshly keyed, so these are unpredictable; trace ids need no more.
-        let high = RandomState::new().hash_one(sequence);
-        let low = RandomState::new().hash_one(sequence);
-        format!("{high:016x}{low:016x}")
+    given.unwrap_or_else(|| TraceContext {
+        id: format!("{:016x}{:016x}", telemetry::random(), telemetry::random()),
+        parent: None,
+        sampled: None,
     })
+}
+
+/// The request's trace id (see [`trace_context`]).
+#[cfg(test)]
+fn trace_id(headers: &HeaderMap) -> String {
+    trace_context(headers).id
+}
+
+/// A plan's class, as the request span's `cachedaddy.class` names it.
+fn class_name(class: &cachedaddy_api::Class) -> &'static str {
+    use cachedaddy_api::Class;
+    match class {
+        Class::Immutable => "immutable",
+        Class::Mutable { .. } => "mutable",
+        Class::Synthesised => "synthesised",
+        Class::PassThrough => "pass-through",
+        Class::Write => "write",
+        Class::Dependent => "dependent",
+    }
+}
+
+/// The `network.protocol.version` value.
+fn version_name(version: Version) -> &'static str {
+    match version {
+        Version::HTTP_09 => "0.9",
+        Version::HTTP_10 => "1.0",
+        Version::HTTP_2 => "2",
+        Version::HTTP_3 => "3",
+        _ => "1.1",
+    }
 }
 
 /// One request's access line and metric point, written once: when its response body ends, or,
@@ -592,6 +680,8 @@ struct Record {
     scheme: &'static str,
     version: Version,
     trace_id: String,
+    /// The request's span, ended with the line.
+    span: Span,
     started: Instant,
     metrics: Arc<Metrics>,
     /// What the router or the handler did, if it said.
@@ -649,6 +739,30 @@ impl Tap for Record {
             .outcome
             .and_then(|outcome| outcome.upstream)
             .map(|upstream| upstream.as_secs_f64() * 1000.0);
+        let span = &self.span;
+        if !span.is_disabled() {
+            let method = method_attribute(&self.method);
+            match cache {
+                Some(cache) => span.record("otel.name", format!("{method} {cache}")),
+                None => span.record("otel.name", method),
+            };
+            span.record("http.response.status_code", self.status);
+            span.record("http.response.body.size", self.bytes);
+            span.record("cachedaddy.result", result);
+            span.record("cachedaddy.complete", complete);
+            match self.status {
+                Some(status) if status >= 500 => {
+                    span.record("error.type", status.to_string());
+                    span.record("otel.status_message", format!("answered {status}"));
+                }
+                Some(_) => {}
+                None => {
+                    span.record("error.type", CLIENT_GONE);
+                    span.record("otel.status_message", "the client left before the response");
+                }
+            }
+        }
+        let entered = span.enter();
         info!(
             target: "cachedaddy::access",
             method = %self.method,
@@ -666,13 +780,9 @@ impl Tap for Record {
             trace_id = %self.trace_id,
             "request"
         );
-        let version = match self.version {
-            Version::HTTP_09 => "0.9",
-            Version::HTTP_10 => "1.0",
-            Version::HTTP_2 => "2",
-            Version::HTTP_3 => "3",
-            _ => "1.1",
-        };
+        drop(entered);
+        telemetry::end(span);
+        let version = version_name(self.version);
         let mut attributes = vec![
             KeyValue::new("http.request.method", method_attribute(&self.method)),
             KeyValue::new("url.scheme", self.scheme),

@@ -36,6 +36,7 @@ tokio-rustls = { workspace = true, features = ["ring", "tls12"] }
 tokio-util = { workspace = true, features = ["io"] }
 tower-service.workspace = true
 tracing.workspace = true
+tracing-subscriber = { workspace = true, features = ["env-filter", "registry", "std"] }
 webpki-roots.workspace = true
 
 [dev-dependencies]

@@ -53,7 +53,11 @@ pub use digest::{Algorithm, Checksum, Digest};
 pub use dns01::{Dns01Provider, RecordId, TxtRecord};
 pub use error::{Error, Result};
 pub use eviction::{EvictionPolicy, Victims};
-pub use export::{Exporter, Level, LogRecord, Signal};
+pub use export::{
+    Answer, Attributes, Batch, Exporter, HistogramPoint, Level, LogRecord, Metric, MetricData,
+    Number, NumberPoint, Push, Sampler, SpanId, SpanKind, SpanRecord, SpanStatus, Takes, TraceId,
+    Value,
+};
 pub use factory::Factory;
 pub use metadata::{
     BlobSummary, Entry, EntryKey, EntrySummary, EvictionView, MetadataStore, Touch, Validators,

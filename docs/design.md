@@ -59,7 +59,7 @@ registry line. Nothing in the core changes.
 | Auth scheme | static bearer, basic; protocol schemes registered by their protocol plugin | runs it after the address allowlist, before the protocol; logs no secret | turn request credentials into allow or deny (and a principal) without upstream calls on the hot path |
 | Job-token validator | GitHub Actions | runs it on every Actions cache call that carries a token; a cache without one refuses every token | verify the token's signature against cached published keys and its expiry, and return its repository id and its refs, each readable, writable or both |
 | DNS-01 provider | cloudflare, rfc2136 | asks for one TXT record per challenge and removes it after | create the record, returning once it is visible; delete it |
-| Exporter | otlp, loki, sentry (Prometheus `/metrics` is not one: it is pulled from the core on each scrape, with no queue to bound, see *Observability*) | feeds it through a bounded queue off the request path | never block; drop and count when its endpoint is down (logs so far; metric points and spans join with the metrics and OTLP exporters) |
+| Exporter | otlp, loki, sentry (Prometheus `/metrics` is not one: it is pulled from the core on each scrape, with no queue to bound, see *Observability*) | collects the logs, spans and metric collections it `takes` into a bounded queue per signal, off the request path; batches them; sends each `Push` it encodes with its timeout and TLS settings; drops and counts (`cachedaddy.exporter.dropped`) on a full queue or a failed push, never retrying; sends what is queued at shutdown within the grace period | encode a batch into the HTTP requests that ship it, without I/O (`encode`); say which signals it takes (`takes`) and whether an answer means accepted (`accepted`); keep secrets out of errors |
 | Eviction policy | global budget (`budget`), per-cache max size (`max-size`), per-cache idle age (`idle-age`) | runs every configured policy in order, applying each one's choice before the next reads the view; calls it again until it chooses nothing; leaves out what is in use; applies reference counts and the orphan grace | choose at most `Victims::MAX` entries or blobs a call from the metadata store's view (`EvictionView`); delete nothing itself |
 
 The in-process coordinator and the three eviction policies are built into the core, since every
@@ -2838,8 +2838,9 @@ Composer's `auth.json` and apt's `auth.conf`; curl, pip and uv match the host na
 | Traces | off | OTLP, sampling configurable; W3C context sent upstream |
 | Errors | logged | Sentry, with module, upstream and trace id; panics caught |
 
-Nothing leaves the machine unless configured (R37); standard `OTEL_*` variables are honoured.
-Exporters sit behind bounded queues and drop with a counter when full.
+Nothing leaves the machine unless configured (R37); the OTLP exporter honours the standard
+`OTEL_*` variables (see *Exporters*). Exporters sit behind bounded queues and drop with a counter
+when full.
 
 **Metric names.** OpenTelemetry semantic conventions where they exist:
 `http.server.request.duration` and, for upstream calls, `http.client.request.duration`
@@ -2895,6 +2896,142 @@ the router answers itself `no_route`, `not_allowed` (a path no rule of the cache
 (who a cache's auth schemes allowed, absent otherwise), `client` (the resolved address) and `trace_id`: the incoming W3C `traceparent`'s trace id when valid, else a
 fresh one.
 
+### Exporters
+
+Each `[[exporter]]` is a plugin that only encodes; the core collects, queues, batches and sends,
+so every exporter runs on one bounded path (R37):
+
+- **Collection.** A `tracing` layer beside the stdout one turns events into log records and the
+  core's own spans (target `cachedaddy::span`) into span records; it sees what stdout sees, after
+  `[log] level`. Spans are never created unless an exporter is configured, and never reach
+  stdout, whose lines stay as they are. Metrics come from an OpenTelemetry periodic reader per
+  exporter that takes them, on the same instruments as `/metrics`, cumulative, at the exporter's
+  interval. The layer and the readers only `try_send` into the exporter's queue for that signal;
+  a full queue drops the record and counts it. Nothing on a request's path waits on an exporter.
+- **Sending.** One task per exporter and signal takes up to `batch_size` records, or what has
+  arrived after `batch_interval`, has the plugin encode them, and posts each push with the core's
+  own HTTP client (rustls, the Mozilla roots plus `ca_file`; HTTP/2 by prior knowledge or ALPN
+  when the push asks, as gRPC does), within `timeout`. A batch that fails to encode, cannot be
+  sent, or is not accepted is dropped and counted (`reason="failed"`); there are no retries, so a
+  dead endpoint costs one queue per signal at most (`queue_size` records; two metric collections,
+  since each is cumulative). The first failure is logged, and the recovery; not every batch.
+- **Never feeding itself.** The exporters' own logs (target `cachedaddy::export`) and, below
+  `WARN`, the HTTP and TLS stacks' (`hyper`, `h2`, `rustls`) are never exported.
+- **Counted.** `cachedaddy.exporter.exported` (by `exporter`, `signal`) and
+  `cachedaddy.exporter.dropped` (by `exporter`, `signal`, `reason`: `queue_full`, `failed`,
+  `shutdown`), on `/metrics` and to every metrics exporter.
+- **Shutdown.** After the drain and the last touches, the metrics are collected once more and
+  every queue is sent, until the end of `shutdown.grace` from SIGTERM (at least one second);
+  whatever is still queued then is dropped and counted (`reason="shutdown"`).
+
+**Traces.** A request's span (kind server) joins the client's trace when it sent a valid W3C
+`traceparent` (its trace id, its span as parent, its sampled flag), else starts one with the
+trace id the access line already logs. Its children are `lookup` (the hot index and metadata
+store), `fetch` (the coalesced fetch a leader starts, which may outlive the response), one span
+per upstream call (kind client, named by the method, as OpenTelemetry's HTTP conventions say) and
+`write` (the blob put and the entry's commit). Log lines in a span carry its trace and span ids,
+the access line among them. Sampling is per exporter: `sample_ratio` of traces by trace id (as
+OpenTelemetry's `TraceIdRatioBased`, so whole traces are kept), and with `parent_based` the
+client's sampled flag wins.
+
+| Span | Attributes |
+|---|---|
+| request (`GET npm`: the method and the cache) | `http.request.method`, `url.path` (no query), `url.scheme`, `server.address`, `client.address`, `network.protocol.version`, `http.response.status_code`, `http.response.body.size`, `error.type` (5xx, `client_gone`), `cachedaddy.cache`, `cachedaddy.ecosystem`, `cachedaddy.class` (`immutable`, `mutable`, `synthesised`, `pass-through`, `write`, `dependent`), `cachedaddy.result` (the access line's `result`: `hit`, `miss`, `stale`, `coalesced`...), `cachedaddy.complete` |
+| `lookup` | `cachedaddy.cache`, `cachedaddy.found` (`entry`, `negative`, `none`) |
+| `fetch` | `cachedaddy.cache`, `cachedaddy.key`, `cachedaddy.revalidation` |
+| upstream (`GET`) | `http.request.method`, `url.full` (no query: signed URLs carry signatures), `server.address`, `server.port`, `http.response.status_code`, `error.type`, `cachedaddy.cache` |
+| `write` | `cachedaddy.cache`, `cachedaddy.bytes`, `cachedaddy.digest` |
+
+Paths, keys and digests are span attributes only: metric attributes stay those of *Metric names*,
+so no request mints a series.
+
+**Trace context upstream** (R36) is opt-in per cache: `fetch.trace_context = true` sends the
+upstream span's `traceparent` to the upstream's own origin (never on a redirect to another, as
+with credentials). Off by default, because a cache's upstreams are mostly third parties
+(registry.npmjs.org, pypi.org, Docker Hub): the header would tell them the cache's trace ids and
+sampling decisions, and a client's own `traceparent` is a forwarding header R22 keeps from them;
+and a fetch coalesced from many clients belongs to the first client's trace alone. It is for an
+upstream the operator also traces (an internal mirror, a CI artefact store). It needs an exporter
+that takes spans.
+
+**OTLP** (`type = "otlp"`): traces, metrics and logs as OTLP protobuf, over HTTP (`http/protobuf`,
+to `<endpoint>/v1/traces`, `/v1/metrics`, `/v1/logs`) or gRPC (unary calls over HTTP/2 to the
+collector services, `grpc-status` read from the trailers); no tonic, only the message types of
+opentelemetry-proto. Settings left out fall back on `OTEL_EXPORTER_OTLP_ENDPOINT`,
+`OTEL_EXPORTER_OTLP_PROTOCOL` and `OTEL_EXPORTER_OTLP_HEADERS`, then OpenTelemetry's defaults
+(`http://localhost:4318`, `:4317` for gRPC). The resource is `service.name` (`cachedaddy`),
+`service.version` and `host.name`, then `OTEL_RESOURCE_ATTRIBUTES`, `OTEL_SERVICE_NAME` and the
+`resource` table over them. Log records are grouped by target, each target an instrumentation
+scope (as OpenTelemetry's `tracing` bridge does), with severity, body, fields and trace context.
+Process metrics stay on `/metrics` only: they come from the Prometheus client, not OpenTelemetry
+instruments.
+
+```toml
+[[exporter]]
+type = "otlp"
+endpoint = "https://otel.example.org:4318"   # or OTEL_EXPORTER_OTLP_ENDPOINT
+protocol = "http/protobuf"                    # or "grpc" (endpoint :4317)
+headers = { authorization_file = "/run/credentials/cachedaddy.service/otlp" }
+compression = "gzip"                          # default "none"
+signals = ["traces", "metrics", "logs"]       # the default
+log_level = "info"                            # the default; `[log] level` filters first
+sample_ratio = 0.1                            # default 1.0
+parent_based = true                           # the default
+metrics_interval = "60s"                      # the default
+resource = { "service.instance.id" = "cache-1", "deployment.environment.name" = "prod" }
+# The core's keys, every exporter:
+queue_size = 2048                             # per signal
+batch_size = 512
+batch_interval = "5s"
+timeout = "10s"
+# ca_file = "/etc/cachedaddy/collector-ca.pem"
+```
+
+**Loki** (`type = "loki"`): log lines pushed as JSON to `<url>/loki/api/v1/push` (gzip if
+asked), with `X-Scope-OrgID` for a tenant. Labels stay few, since every label set is a stream:
+`service_name` (`cachedaddy`), `level`, and the static `labels` of the configuration, nothing per
+request. The line is a JSON object of the message, the target and the fields, which LogQL's
+`| json` reads; each line's `trace_id` and `span_id` are structured metadata (Loki 3, and
+`allow_structured_metadata`, its default since 3.0), which Grafana links to the trace. Not
+tracing-loki: it drops silently on a full channel, holds an unbounded queue per level while it
+backs off (up to 30 s before dropping), and brings a second reqwest and snappy; the push API
+needs neither protobuf nor snappy with JSON.
+
+```toml
+[[exporter]]
+type = "loki"
+url = "https://logs.example.org"          # /loki/api/v1/push is appended
+tenant = "cache-team"                     # X-Scope-OrgID, for a multi-tenant Loki
+headers = { authorization_file = "/run/credentials/cachedaddy.service/loki" }
+labels = { env = "prod", instance = "cache-1" }
+level = "info"                            # the default
+compression = "gzip"                      # default "none"
+```
+
+**Sentry** (`type = "sentry"`): error lines (and warnings, with `level = "warn"`) as Sentry
+events, one envelope each, posted to the DSN's `/api/<project>/envelope/` with `X-Sentry-Auth`;
+any Sentry-compatible server takes them (sentry.io, self-hosted Sentry, GlitchTip, Bugsink). An
+event has the line's message, target (`logger`), level, `cache`, `ecosystem` and `stage` as tags,
+the other fields as extra data, the request's trace as its trace context, `release`
+(`cachedaddy@<version>`), `environment` and `server_name`. Panics are caught by a hook the
+binary installs with logging: each is logged as an error line (target `cachedaddy::panic`, with
+`location`, `thread` and the backtrace), which becomes an unhandled `panic` exception with its
+stack frames, oldest first, `in_app` for cachedaddy's own. `sample_rate` thins errors, never
+panics. A 429 is a failed push like any other (dropped, counted). Not the sentry crate: its
+transport queues 30 envelopes and drops silently past them, with a reqwest, ureq or curl client
+of its own; an envelope is a few lines of JSON.
+
+```toml
+[[exporter]]
+type = "sentry"
+dsn_file = "/run/credentials/cachedaddy.service/sentry-dsn"   # or dsn = "https://<key>@<host>/<project>"
+environment = "production"
+# release = "cachedaddy@0.0.0"      # the default
+# server_name = "cache-1"           # default: the host's name
+level = "error"                     # the default; or "warn"
+sample_rate = 1.0                   # the default; panics are always sent
+```
+
 **Stats history** (R38). Each request adds to an in-memory accumulator keyed by hour, cache,
 group and named client prefix. It is flushed every minute as upserts through the metadata trait;
 daily buckets are derived, and buckets past retention are pruned. The JSON stats API reads only
@@ -2916,11 +3053,11 @@ secrets as `"<redacted>"` (or `"<redacted, read from /path>"`, see *Secrets from
 | `[spool]` | `path`: a directory on local disk for bodies in flight (default `/var/lib/cachedaddy/spool`) |
 | `[touches]` | `interval`: how often last-used times are written (default `60s`) |
 | `[eviction]` | `interval`: how often the evictor runs (default `5m`, at least `1s`); `low_water`: the percentage of a size limit usage is brought down to once past it (default `95`, 1 to 100); `orphan_grace`: how long an unreferenced blob is kept before it is deleted (default `10m`). The limits are `[limits] max_size` and each cache's `max_size` and `max_idle` |
-| `[[cache]]` | `name`; `type`: the protocol plugin; `hosts`: at least one, the rest aliases; `path_prefix` (default `/`); `allow`; `max_size`; `max_idle`; `max_request_body` (default `1MiB`); `fetch`, a table: `connect_timeout` (`10s`), `response_timeout` (`30s`), `read_timeout` (`60s`), `max_redirects` (`5`, at most 20), `redirect_hosts` (none), `redirect_private` (none: address prefixes a redirect or token realm on another host may reach although not public, see *The fetcher*), `negative_ttl` (the protocol's), `stale_if_error` (`1d`), `headers` (upstream credentials, secrets); `job_token`, a table: the cache's job-token validator, `type` and its keys (see below); `auth`: the `[[auth]]` schemes whose principals may use it (none: anonymous). Every other key is the plugin's |
+| `[[cache]]` | `name`; `type`: the protocol plugin; `hosts`: at least one, the rest aliases; `path_prefix` (default `/`); `allow`; `max_size`; `max_idle`; `max_request_body` (default `1MiB`); `fetch`, a table: `connect_timeout` (`10s`), `response_timeout` (`30s`), `read_timeout` (`60s`), `max_redirects` (`5`, at most 20), `redirect_hosts` (none), `redirect_private` (none: address prefixes a redirect or token realm on another host may reach although not public, see *The fetcher*), `negative_ttl` (the protocol's), `stale_if_error` (`1d`), `headers` (upstream credentials, secrets), `trace_context` (`false`: send `traceparent` to the upstream's own origin, see *Exporters*); `job_token`, a table: the cache's job-token validator, `type` and its keys (see below); `auth`: the `[[auth]]` schemes whose principals may use it (none: anonymous). Every other key is the plugin's |
 | `[cache.job_token]`, `type = "github"` | the Actions cache's job-token validator (`cachedaddy-auth-github`): `issuer` (`https://token.actions.githubusercontent.com`, which a runtime token's `iss` must equal exactly); `jwks_url` (none: the issuer's discovery document names it); `jwks_file` (none: a pinned key set for a site without internet access, never fetched, valid until the issuer rotates its keys); `leeway` (`60s`, the clock skew allowed on `exp` and `nbf`); `refresh` (`1h`); `cooldown` (`30s`, the least time between fetches for tokens naming unknown keys); `timeout` (`10s`) |
 | `[blob]`, `[metadata]` | `type`, then the plugin's keys. Both required. `type = "fs"`: `path`. `type = "s3"`: see *Blob store*, *S3*. `type = "redb"`: `path`; `cache_size` (default `64MiB`). `type = "postgres"`: `url` (a secret) or `host`, `hostaddr`, `port`, `user`, `password` (a secret), `database`, each else from libpq's `PG*` variables; `schema` (default `cachedaddy`); `tls` (`verify-full`, `verify-ca`, `require`, `disable`; default `verify-full`); `ca_file`; `pool` (`max_connections` 16, `min_connections` 0, `acquire_timeout` `10s`, `idle_timeout` `10m`, `max_lifetime` `30m`, `statement_timeout` `30s`): see *Metadata store* |
 | `[coordination]` | `type`: `in-process` (the default when the section is left out; no keys) or `postgres`: `lease` (default `30s`, at least `1s`), `owner` (what other replicas are told holds a lease; default the host name and process id), and the connection keys of `[metadata] type = "postgres"`: see *Coalescing* |
-| `[[exporter]]` | `name` (default: the `type`); `type`; then the plugin's keys |
+| `[[exporter]]` | `name` (default: the `type`); `type`; `queue_size` (default 2048, per signal), `batch_size` (512), `batch_interval` (`5s`), `timeout` (`10s`, per push), `ca_file` (PEM certificates trusted besides the Mozilla roots); then the plugin's keys (see *Exporters*) |
 | `[[auth]]` | `name` (default: the `type`); `type`; then the plugin's keys. `type = "static"`: `principals`, each `name` and one or both of a token (`token` or `token_sha256`, secrets) and `password_hash` (a secret): see *Client authentication* |
 
 Sizes are bytes or a whole number with a unit (`B`, `KiB` to `TiB`, `KB` to `TB`); durations a
@@ -3336,15 +3473,28 @@ pod's group) and the override set, and was refused with the files at `0644`.
 
 - SIGTERM or SIGINT: readiness goes false, client listeners close their sockets, every open
   connection is asked to finish (hyper's graceful shutdown: HTTP/1 closes after the response in
-  flight, HTTP/2 sends GOAWAY). Then, once no connection is left to start one, every fetch still
-  in flight runs to its commit: those whose clients have left, and those whose clients have every
-  byte while the blob is put and the entry recorded (`Handler::idle`). All of it shares one
-  `shutdown.grace`. Past it, connections still open are cut and fetches still running are stopped
-  (`Handler::abort`, logged with their count): each stores nothing, since its spool file is
-  already unlinked and closes with it, and a blob put in progress removes its temporary file. The
-  admin listener stops last (so probes see the whole drain, `/readyz` 503 throughout), the
-  evictor stops, touches and stats are flushed after the last commit, then the stores close and
-  the process exits (R39).
+  flight, HTTP/2 sends GOAWAY). A connection ends only once its client has every byte: hyper shuts
+  the write side down as soon as the last bytes are in the socket, and the process could then exit
+  with them still in the kernel's send queue, which is lost if the network goes with the process
+  (a container's namespace, see *Container image*). So while draining, a connection's close sends
+  the FIN, then waits until the kernel holds nothing unacknowledged for it (the client has it all,
+  or has gone), or until the queue has not shrunk for the listener's `idle_timeout`; a connection
+  with nothing in flight (an idle keep-alive one) closes at once. The count is the socket's
+  `tx_queue` in `/proc/net/tcp`, the same number as `SIOCOUTQ` (an `ioctl`, which the workspace's
+  ban on unsafe code rules out), read once for all connections waiting at a time; elsewhere than
+  Linux, nothing is waited for (the loss is a Linux network namespace's). Reading until the client
+  closes, the portable alternative, cannot tell delivered bytes from bytes in flight, so it would
+  hold every idle keep-alive connection whose client does not react to the FIN; `SO_LINGER` blocks
+  a runtime thread in `close` for a fixed time per socket rather than what is left of the grace,
+  and is skipped for sockets the process's exit closes. Then, once no connection is left to start
+  one, every fetch still in flight runs to its commit: those whose clients have left, and those
+  whose clients have every byte while the blob is put and the entry recorded (`Handler::idle`).
+  All of it shares one `shutdown.grace`. Past it, connections still open are cut and fetches still
+  running are stopped (`Handler::abort`, logged with their count): each stores nothing, since its
+  spool file is already unlinked and closes with it, and a blob put in progress removes its
+  temporary file. The admin listener stops last (so probes see the whole drain, `/readyz` 503
+  throughout), the evictor stops, touches and stats are flushed after the last commit, then the
+  stores close and the process exits (R39).
 - Signals during startup. SIGTERM, SIGINT and SIGHUP are caught from the moment the async
   runtime exists, before the configuration is read and long before a store opens; only the
   first instant of the process (before the runtime has started, well under a millisecond) is left
@@ -3431,7 +3581,8 @@ pod's group) and the override set, and was refused with the files at `0644`.
 
 The `Dockerfile` at the repository's root builds `ghcr.io/yashau/cachedaddy` for amd64 and
 arm64; `.github/workflows/image.yml` pushes it, with BuildKit's provenance and SBOM
-attestations, on a `v*` tag or by hand, never on a pull request.
+attestations, on a `v*` tag or by hand, never on a pull request, and signs it with GitHub artifact
+attestations.
 
 - **Base: distroless `cc` (Debian 13), the binary linked dynamically against glibc.** The binary
   needs only glibc, libm and libgcc_s: TLS is rustls with `ring` (no OpenSSL), and the only C it
@@ -3458,19 +3609,46 @@ attestations, on a `v*` tag or by hand, never on a pull request.
   default command is `serve --config /etc/cachedaddy/config.toml`; ports 8080 (client) and 9464
   (admin) are the convention, and the configuration must move `[admin] address` off loopback for
   probes to reach it. No `HEALTHCHECK`: the binary has no check command and the image no HTTP
-  client; orchestrators probe `/livez`, `/readyz` and `/startupz`. Signing (cosign) is not done
-  yet.
+  client; orchestrators probe `/livez`, `/readyz` and `/startupz`.
+- **Signed with GitHub artifact attestations**, each signed with a short-lived Sigstore
+  certificate issued to the workflow and pushed to GHCR beside the image as an OCI referrer of the
+  image index: SLSA build provenance (`actions/attest-build-provenance`), and an SPDX SBOM of the
+  source's dependency tree (syft over the checkout, through `anchore/sbom-action`, attested with
+  `actions/attest`'s `sbom-path`), which BuildKit's SBOM of the image cannot list since the binary
+  carries no record of its crates. Both name the index's digest, and the index names each
+  platform's manifest and BuildKit's SBOM and provenance manifests by digest, so those are covered
+  too. A dispatched run attests as well: its `sha-<commit>` image is pushed and can be pulled.
+  Users verify with the GitHub CLI (`--repo yashau/cachedaddy` pins the repository rather than
+  the owner; add `--predicate-type https://spdx.dev/Document/v2.3` for the SBOM; for a private
+  image, `docker login ghcr.io` first):
+
+  ```sh
+  gh attestation verify oci://ghcr.io/yashau/cachedaddy:<tag> --owner yashau
+  ```
+
+  **Attestations work only once the repository is public.** On GitHub Free, Pro and Team they are
+  available for public repositories only; private ones need Enterprise Cloud. The owner's account
+  is Pro and the repository goes public before the first `v*` tag; until then a run of the
+  workflow is expected to fail at the attestation step, after the image is pushed (not tried:
+  the workflow has not run). A public repository's attestations are signed by Sigstore's
+  public-good instance and logged in its public transparency log (Rekor). The job also holds
+  `artifact-metadata: write` for storage records (the linked-artifacts page), as GitHub's example
+  does, though `actions/attest` creates them only for organisation-owned repositories and skips
+  them here.
 - **Run on the test VMs** (Docker 29, `--read-only --cap-drop ALL --security-opt
   no-new-privileges`, a named volume): the process is uid 65532 with no capabilities, seccomp on;
-  HashiCorp release files fetched from another VM matched their published SHA-256 and hit after
-  a restart. SIGTERM (`docker stop`) dropped `/readyz` to 503 at once and exited 0 when the
-  download in flight finished, or cut it at `shutdown.grace`. Two builds from scratch with the
-  same `SOURCE_DATE_EPOCH` gave identical image manifests for both platforms (only BuildKit's
-  provenance attestation differs). **A gap:** under Docker the client of a drained download lost
-  its last 3.5 MB (curl exit 56): cachedaddy exits once the body is written to the socket, and
-  Docker removes the container's network namespace, kernel send buffers with it. The same binary
-  under systemd, and the chart's pod on k3s, delivered every byte. The drain should wait for each
-  connection's send queue to empty (or for the client to close) before the process exits.
+  HashiCorp release files fetched from another VM matched their published SHA-256 and hit after a
+  restart. SIGTERM (`docker stop`) dropped `/readyz` to 503 at once and exited 0 when the download
+  in flight finished, or cut it at `shutdown.grace`. Two builds from scratch with the same
+  `SOURCE_DATE_EPOCH` gave identical image manifests for both platforms (only BuildKit's
+  provenance attestation differs). **Drained downloads under Docker:** the drain used to end once
+  a body was written into the socket, and Docker then removed the port mapping and the container's
+  interface, so the kernel could not send what was still queued: the socket was left in FIN-WAIT-1
+  with 1,289,001 bytes unacknowledged, the host reset the client 38 ms after the exit, and curl
+  came up short (exit 56; 6 of 15 drained downloads at 16 MiB/s; under systemd and on k3s nothing
+  was lost, since the network outlives the process there). The drain now waits for each
+  connection's send queue (see *Shutdown, restart and health*): 11 of 11 such downloads complete,
+  each close waiting 45 to 500 ms for up to 3.7 MB to be acknowledged.
 
 ### Helm chart
 
@@ -3598,13 +3776,15 @@ docs.rs page or repository. Only what is listed here was verified.
 | serde_json | 1.0.154 (2026-10-11) | serde's JSON, one value per call (`to_writer`, `from_str`) | the metadata dump |
 | tempfile | 3.27.0 (2026-03-11) | `tempdir()` under `TMPDIR`, removed on drop; `tempfile_in(dir)`, a file unlinked at once (`O_TMPFILE` on Linux) | test directories; spool files |
 | tracing, tracing-subscriber | 0.1.44 (2025-12-18), 0.3.23 (2026-03-13) | `json`, `env-filter`, `fmt` features | logs |
-| opentelemetry, opentelemetry-otlp, tracing-opentelemetry | 0.33.1, 0.33.1 (2026-10-09), 0.34.0 (2026-09-23) | OTLP over gRPC (`grpc-tonic`) and HTTP (`http-proto`, `http-json`); traces, metrics, logs | OTLP |
+| opentelemetry, opentelemetry-otlp, tracing-opentelemetry, opentelemetry-appender-tracing | 0.33.1, 0.33.1 (2026-10-09), 0.34.0 (2026-09-23), 0.33.1 | the SDK's own pipeline: batch processors with their own bounded queues and threads, whose drops are logged, not counted; exporters with their own HTTP clients (reqwest, or tonic for gRPC, a second HTTP/2 stack and its build time) | not used: the core's own queues count every drop, send through its hyper client, and keep plugins free of I/O |
+| opentelemetry-proto | 0.33.1 | the OTLP protobuf messages as prost structs (`gen-tonic-messages` without `gen-tonic`: no tonic) | OTLP's encoding |
+| prost | 0.14.6 | protobuf encoding of those messages | OTLP |
 | opentelemetry_sdk | 0.33.1 (2026-10-09) | `SdkMeterProvider` with several readers; histogram `with_boundaries` | the instruments |
 | opentelemetry-prometheus | 0.33.1 (2026-10-09) | exports OTel instruments to a Prometheus registry; tested: dots to underscores, unit suffixes (`s` -> `_seconds`, `By` -> `_bytes`), `_total` on counters, an `otel_scope_name` label, a `target_info` gauge; its README suggests OTLP for new projects | `/metrics` |
 | prometheus | 0.14.0 (2025-03-27) | the registry opentelemetry-prometheus writes to; `process` feature: a Linux process collector (procfs) | `/metrics` encoding, process metrics |
 | prometheus-client | 0.26.0 (2026-11-11) | official Prometheus client | not needed: opentelemetry-prometheus names correctly |
-| tracing-loki | 0.2.7 (2026-05-04) | tracing layer shipping to Loki from a background task; batching and drop behaviour not documented | Loki (to test) |
-| sentry | 0.49.6 (2026-11-16) | `panic` (default), `tracing`, `tower` features; `rustls` transport | errors |
+| tracing-loki | 0.2.7 (2026-05-04) | tracing layer shipping to Loki from a background task: a 512-event channel that drops silently when full, then an unbounded queue per level while it backs off (up to 30 s, then drops); reqwest below 0.13 (a second copy here), snap, protobuf | not used: the Loki exporter is JSON on the core's queues (open question 2, settled) |
+| sentry | 0.49.6 (2026-11-16) | `panic` (default), `tracing`, `tower` features; transports on reqwest, ureq or curl, each a thread with a 30-envelope channel that drops silently when full | not used: the Sentry exporter writes envelopes itself on the core's queues, which count every drop |
 | argon2 | 0.6.0 (2026-08-27), MIT or Apache-2.0, RustCrypto | `Argon2::default()` is Argon2id v19, m=19456 KiB, t=2, p=1; `hash_password` with a random salt (`getrandom` feature, default); `verify_password` against `password_hash::phc::PasswordHash`, using the hash's own parameters; `Params::try_from(&PasswordHash)` reads them | client password hashes (`static` auth) |
 | bcrypt | 0.19.3 (2026-07-27), MIT | `verify(password, hash)` takes `$2a$`, `$2b$` and `$2y$` (what `htpasswd -B` writes) | client password hashes carried over from htpasswd files |
 | subtle | 2.6.1 (2024-06-24), BSD-3-Clause, already in the build | `ConstantTimeEq` on byte arrays | comparing token digests |

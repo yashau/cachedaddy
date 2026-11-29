@@ -209,6 +209,16 @@ impl Metrics {
     ///
     /// If the Prometheus exporter or the process collector cannot be registered.
     pub fn new() -> Result<Self, String> {
+        Self::with_telemetry(&crate::Telemetry::new())
+    }
+
+    /// [`Metrics::new`], with the exporters of `telemetry` (started) reading the same instruments
+    /// too, each at its own interval, and counting what they export and drop.
+    ///
+    /// # Errors
+    ///
+    /// As [`Metrics::new`].
+    pub fn with_telemetry(telemetry: &crate::Telemetry) -> Result<Self, String> {
         let registry = prometheus::Registry::new();
         let exporter = opentelemetry_prometheus::exporter()
             .with_registry(registry.clone())
@@ -220,7 +230,11 @@ impl Metrics {
                 prometheus::process_collector::ProcessCollector::for_self(),
             ))
             .map_err(|error| format!("cannot collect process metrics: {error}"))?;
-        let provider = SdkMeterProvider::builder()
+        let mut builder = SdkMeterProvider::builder();
+        for reader in telemetry.readers() {
+            builder = builder.with_reader(reader);
+        }
+        let provider = builder
             .with_resource(
                 Resource::builder()
                     .with_service_name("cachedaddy")
@@ -236,6 +250,7 @@ impl Metrics {
             .with_description("Duration of HTTP server requests.")
             .with_boundaries(DURATION_BUCKETS.to_vec())
             .build();
+        telemetry.instrument(&meter);
         let cache = CacheMetrics::new(&meter);
         let eviction = EvictionMetrics::new(&meter);
         Ok(Self {
@@ -252,6 +267,13 @@ impl Metrics {
     #[must_use]
     pub fn meter(&self) -> &Meter {
         &self.meter
+    }
+
+    /// Collects every instrument for the exporters that take metrics now, as at shutdown, and
+    /// waits until each collection is queued (at most a few seconds).
+    pub async fn flush(&self) {
+        let provider = self.provider.clone();
+        let _ = tokio::task::spawn_blocking(move || provider.force_flush()).await;
     }
 
     /// Records one finished request.
@@ -275,7 +297,8 @@ impl Metrics {
 
 impl Drop for Metrics {
     fn drop(&mut self) {
-        // Nothing is pushed anywhere; shutting down only releases the reader.
+        // Releases the readers; an exporter's reader queues one last collection, which nothing
+        // sends once the exporters have stopped.
         let _ = self.provider.shutdown();
     }
 }

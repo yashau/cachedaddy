@@ -15,7 +15,9 @@ use cachedaddy::registry::Registry;
 use cachedaddy::{banner, logging, serve};
 use cachedaddy_api::{CacheName, Protocol};
 use cachedaddy_core::evict::{Limits, built_in};
-use cachedaddy_core::{Evictor, Fetcher, Inherited, Metrics, Options, Server, connection_memory};
+use cachedaddy_core::{
+    Evictor, Fetcher, Inherited, Metrics, Options, Server, Telemetry, connection_memory,
+};
 use clap::{Parser, Subcommand};
 use tokio::signal::unix::{Signal, SignalKind, signal};
 use tracing::{error, info, warn};
@@ -241,7 +243,14 @@ fn serve(path: &Path, log_format: Option<LogFormat>) -> ExitCode {
             }
         };
         let log = &loaded.config.log;
-        if let Err(error) = logging::init(log_format.unwrap_or(log.format), &log.level) {
+        let telemetry = Telemetry::new();
+        let exporters = !loaded.config.exporter.is_empty();
+        if let Err(error) = logging::init(
+            log_format.unwrap_or(log.format),
+            &log.level,
+            &telemetry,
+            exporters,
+        ) {
             eprintln!("cannot start logging: {error}");
             return ExitCode::FAILURE;
         }
@@ -256,7 +265,10 @@ fn serve(path: &Path, log_format: Option<LogFormat>) -> ExitCode {
             warn!(%error, "cannot tell systemd the service's state");
             Notifier::default()
         });
-        run(path, &registry, loaded, inherited, signals, notifier).await
+        run(
+            path, &registry, loaded, inherited, signals, notifier, telemetry,
+        )
+        .await
     })
 }
 
@@ -300,6 +312,7 @@ struct Started {
     evictor: Evictor,
     limits: Limits,
     server: Server,
+    metrics: Arc<Metrics>,
 }
 
 async fn run(
@@ -309,6 +322,7 @@ async fn run(
     inherited: Inherited,
     mut signals: Signals,
     notifier: Notifier,
+    telemetry: Telemetry,
 ) -> ExitCode {
     let Loaded { config, plugins } = loaded;
     info!(version = env!("CARGO_PKG_VERSION"), config = %path.display(), "starting");
@@ -327,7 +341,7 @@ async fn run(
     // SIGTERM or SIGINT stops the startup where it is: it is dropped, so what it has opened
     // closes. A SIGHUP is kept for once it has started, as the files it asks to read again may
     // have changed after the startup read them.
-    let mut startup = Box::pin(start(&config, plugins, inherited));
+    let mut startup = Box::pin(start(&config, plugins, inherited, &telemetry));
     let mut reload_pending = false;
     let started = loop {
         let signal = tokio::select! {
@@ -356,6 +370,7 @@ async fn run(
         evictor,
         limits,
         server,
+        metrics,
     } = started;
     // Both in the background: serving starts at once (R39).
     evictor.spawn();
@@ -383,6 +398,7 @@ async fn run(
     )
     .await;
     info!(signal, grace = ?grace, "stopping: draining in-flight requests");
+    let stopping = tokio::time::Instant::now();
     notifier.stopping(&format!(
         "{signal}: draining in-flight requests (grace {grace:?})"
     ));
@@ -393,6 +409,7 @@ async fn run(
     fetcher.shutdown().await;
     drop(fetcher);
     drop(instances);
+    serve::flush(&telemetry, &metrics, stopping + grace).await;
     info!("stopped");
     ExitCode::SUCCESS
 }
@@ -403,6 +420,7 @@ async fn start(
     config: &config::Config,
     plugins: config::Plugins,
     inherited: Inherited,
+    telemetry: &Telemetry,
 ) -> Option<Started> {
     let instances = match plugins.build().await {
         Ok(instances) => instances,
@@ -414,11 +432,8 @@ async fn start(
     info!(r#type = config.blob.type_name, "blob store ready");
     info!(r#type = config.metadata.type_name, "metadata store ready");
     info!(r#type = config.coordination.type_name, "coordinator ready");
-    for exporter in &config.exporter {
-        info!(name = %exporter.name, r#type = exporter.type_name, "exporter ready");
-    }
-    let metrics = match Metrics::new() {
-        Ok(metrics) => Arc::new(metrics),
+    let metrics = match serve::telemetry(telemetry, config, &instances.exporters) {
+        Ok(metrics) => metrics,
         Err(error) => {
             error!(%error, "cannot start metrics");
             return None;
@@ -456,7 +471,14 @@ async fn start(
         }
     };
     let (evictor, limits) = evictor(config, &instances.caches, &fetcher, &metrics).await?;
-    let server = match Server::start(spec, Arc::clone(&fetcher) as _, metrics, inherited).await {
+    let server = match Server::start(
+        spec,
+        Arc::clone(&fetcher) as _,
+        Arc::clone(&metrics),
+        inherited,
+    )
+    .await
+    {
         Ok(server) => server,
         Err(error) => {
             error!(%error, "cannot start");
@@ -474,6 +496,7 @@ async fn start(
         evictor,
         limits,
         server,
+        metrics,
     })
 }
 
