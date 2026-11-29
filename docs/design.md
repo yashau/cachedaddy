@@ -86,7 +86,7 @@ with no server to run against skips (`skip`), and each case passes after printin
 | Suite | Cases |
 |---|---|
 | Blob store | put, get, head, delete; absent objects; list by every prefix length; ranges at every edge (first and last byte, across chunk boundaries, end clamped, empty, start at the end; start past the end or end before start refused); put idempotent; a body of another digest, or shorter or longer than its size, refused with nothing stored; eight concurrent puts of one digest; no partial object visible during a put, after its body fails, after it is cancelled, or after a short body; a 64 MiB streamed put and read growing resident memory by under a quarter of the object, measured in a child process so no other test disturbs it |
-| Metadata store | entries put, get and replace (exact to the nanosecond, headers in order); renewal keeps one reference; touches in one batch (latest wins in any order, never lowered, missing keys skipped, a blob's last use the latest of its entries'); the eviction views (cache size counts each blob once and in full, total, both LRU orders); listings longer than a page after a burst of concurrent puts and a large touch batch, and one dropped early; evicting entries and blobs (every referring entry, in any cache), idempotently, returning each entry dropped once; the orphaned size through evictions, re-references, replacements and forgets; reconciliation (`known_blobs` per digest, `adopt_orphans` recording only blobs with no record, as orphans counted in both sizes, a commit before or after keeping its reference); a shared blob kept while any cache refers to it; the orphan two-step (`orphans` strictly before a time, then `forget_orphan` only if still unreferenced; a blob referred to again in between is kept); 64 concurrent writers keeping counts; `insert_entry` never replacing, and of 32 concurrent inserts of one key exactly one inserting, its blob alone counted; `entries_with_prefix` listing exactly a cache's keys with the prefix, in byte order, across pages; data kept across a reopen, and a newer schema version refused, naming the version |
+| Metadata store | entries put, get and replace (exact to the nanosecond, headers in order); renewal keeps one reference; touches in one batch (latest wins in any order, never lowered, missing keys skipped, a blob's last use the latest of its entries'); the eviction views (cache size counts each blob once and in full, total, both LRU orders); listings longer than a page after a burst of concurrent puts and a large touch batch, and one dropped early; evicting entries and blobs (every referring entry, in any cache), idempotently, returning each entry dropped once; the orphaned size through evictions, re-references, replacements and forgets; reconciliation (`known_blobs` per digest, `adopt_orphans` recording only blobs with no record, as orphans counted in both sizes, a commit before or after keeping its reference); a shared blob kept while any cache refers to it; the orphan two-step (`orphans` strictly before a time, then `forget_orphan` only if still unreferenced; a blob referred to again in between is kept); 64 concurrent writers keeping counts; `insert_entry` never replacing, and of 32 concurrent inserts of one key exactly one inserting, its blob alone counted; `entries_with_prefix` listing exactly a cache's keys with the prefix, in byte order, across pages; `blob_caches` naming each cache that refers to a blob once, through replacements and evictions; data kept across a reopen, and a newer schema version refused, naming the version |
 | Coordinator | 48 concurrent acquires of one key from three replicas grant exactly one, every other answer naming its owner; other keys, and other parts of one entry, are independent; a renewal keeps the key and token and moves the expiry on; a token never granted is neither renewed nor released; a lease that lapses is taken over with a larger token, after which its old holder can neither renew it nor release the new holder's; a lapsed lease nobody took over still renews; a release frees the key at once, every later grant's token is larger, and releasing twice or a key never held succeeds |
 
 **In-tree only.** Plugins are Rust crates compiled in, chosen by Cargo features and
@@ -183,7 +183,7 @@ key last so restore keys match by prefix:
 |---|---|
 | `e/<repository>/<version>/<scope>/<key>` | a committed entry, inserted only where absent (`insert_entry`): immutable, a second save is `Exists` |
 | `r/<repository>/<version>/<scope>/<key>` | its reservation while it uploads: an empty entry naming a random upload id, inserted only where absent; one older than an hour (an upload abandoned by a cancelled job) is taken over |
-| `p/<upload>/whole`, `p/<upload>/block/<id>` | the upload's bytes, whole or one block, each its own blob, so blocks may reach any replica |
+| `p/<repository>/<upload>/whole`, `p/<repository>/<upload>/block/<id>` | the upload's bytes, whole or one block, each its own blob, so blocks may reach any replica |
 
 Scopes come only from the job token the route's validator verified (`JobScope`: the repository
 id and its refs, each readable, writable or both); a route without a validator refuses every
@@ -984,12 +984,13 @@ plugin (its `TYPE` is the `reason` its evictions are counted under):
 |---|---|---|---|
 | `max_idle` | `idle-age` | per cache | drop entries unused for longer |
 | `max_size` | `max-size` | per cache | past it, drop the cache's least recently used entries down to the low-water mark; a shared blob counts in full toward each cache, so dropping this cache's entries frees it here while another cache keeps the blob |
-| `[limits] max_size` | `budget` | everything | past it, drop the least recently used blobs, with every entry referring to them, down to the low-water mark |
+| `Protocol::retention`'s size per repository | `repository-size` | per repository of a writing cache | past it, drop that repository's least recently used entries (committed, reserved and upload parts alike: each key names its repository) down to the low-water mark; other repositories keep theirs |
+| `[limits] max_size` | `budget` | everything but caches kept outside it | past it, drop the least recently used blobs, with every entry referring to them, down to the low-water mark; a writing cache kept outside the budget (the default) neither counts toward it nor loses a blob to it (`EvictionView::blob_caches`) |
 
 **The pass.** Every `[eviction] interval` (default `5m`), and soon after a commit (a limit may
 now be over) or a full disk, at most once a second: write the pending touches first, so the
 policies see current last-used times; run the policies in order (every idle age, then every max
-size, then the budget), each one's victims applied with one `MetadataStore::evict` before the
+size, then every size per repository, then the budget), each one's victims applied with one `MetadataStore::evict` before the
 next reads the view, and each called again until it chooses nothing (at most `Victims::MAX`,
 4096, a call, so one eviction is one bounded transaction); drop every entry `evict` returns from
 the hot index; after a full disk, one emergency round; then the orphan sweep; then the gauges.
@@ -1051,7 +1052,13 @@ which, at most once an interval, also evicts the least recently used blobs down 
 share of what entries refer to (reason `disk-full`), whatever the limits say. Nothing else
 stops.
 
-The Actions cache follows its own age and size limits (R11).
+The Actions cache follows its own age and size limits (R11), from its protocol's retention
+defaults (`Protocol::retention`), GitHub's by default: entries unused for 7 days go (the cache's
+`max_idle` overrides it), and a repository past 10 GB loses its least recently used entries.
+Its data cannot be refetched, so the global budget leaves it alone unless its protocol is
+configured to put it in. A full disk's emergency round is the exception: it frees space whatever
+the limits say, the Actions cache included; on a single node that is an accepted loss (R46),
+and a lost entry is only a cache miss for the next job.
 
 ## Protocol modules
 

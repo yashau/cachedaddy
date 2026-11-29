@@ -9,7 +9,8 @@
 //! - `r/<repository>/<version>/<scope>/<key>`: its reservation while it uploads, an empty entry
 //!   naming the upload's id; inserted only where absent, so a second reservation gets
 //!   [`WriteOutcome::Exists`], and taken over once older than [`RESERVATION_TTL`];
-//! - `p/<upload>/whole` and `p/<upload>/block/<block id>`: the upload's bytes, whole or a block
+//! - `p/<repository>/<upload>/whole` and `p/<repository>/<upload>/block/<block id>`: the
+//!   upload's bytes, whole or a block
 //!   of them, each its own blob, so blocks may arrive at any replica.
 //!
 //! Scopes come only from the job token the route's validator verified: a call without a valid
@@ -66,12 +67,27 @@ fn reserved_key(record: &Record) -> CacheKey {
     CacheKey::new(format!("{}{}", record_prefix('r', record), record.key))
 }
 
-fn whole_key(upload: &str) -> CacheKey {
-    CacheKey::new(format!("p/{}/whole", field(upload)))
+fn whole_key(repository: &str, upload: &str) -> CacheKey {
+    CacheKey::new(format!("p/{}/{}/whole", field(repository), field(upload)))
 }
 
-fn block_key(upload: &str, block: &str) -> CacheKey {
-    CacheKey::new(format!("p/{}/block/{}", field(upload), field(block)))
+fn block_key(repository: &str, upload: &str, block: &str) -> CacheKey {
+    CacheKey::new(format!(
+        "p/{}/{}/block/{}",
+        field(repository),
+        field(upload),
+        field(block)
+    ))
+}
+
+/// The repository a key of this module belongs to, percent-encoded as in the key: every kind
+/// (`e/`, `r/`, `p/`) has it second, so per-repository limits can count it.
+pub(crate) fn repository_of(key: &str) -> Option<&str> {
+    let mut fields = key.splitn(3, '/');
+    match (fields.next(), fields.next(), fields.next()) {
+        (Some("e" | "r" | "p"), Some(repository), Some(_)) => Some(repository),
+        _ => None,
+    }
 }
 
 /// The SHA-256 of nothing: the blob of a reservation, which holds no bytes.
@@ -304,8 +320,11 @@ impl Inner {
             if !expired {
                 return Ok(WriteOutcome::Exists);
             }
-            self.drop_entries(vec![reserved.clone(), Self::key(route, whole_key(&old))])
-                .await?;
+            self.drop_entries(vec![
+                reserved.clone(),
+                Self::key(route, whole_key(&record.repository, &old)),
+            ])
+            .await?;
         }
         Ok(WriteOutcome::Exists)
     }
@@ -359,7 +378,10 @@ impl Inner {
         }
         let at = Self::key(
             route,
-            block.map_or_else(|| whole_key(&upload.id), |b| block_key(&upload.id, b)),
+            block.map_or_else(
+                || whole_key(&upload.record.repository, &upload.id),
+                |b| block_key(&upload.record.repository, &upload.id, b),
+            ),
         );
         Ok(match self.store(route, &at, body, limit).await? {
             Some(_) => WriteOutcome::Stored,
@@ -381,7 +403,10 @@ impl Inner {
         let mut parts = Vec::with_capacity(blocks.len());
         let mut pins = Vec::with_capacity(blocks.len());
         for block in blocks {
-            let key = Self::key(route, block_key(&upload.id, block));
+            let key = Self::key(
+                route,
+                block_key(&upload.record.repository, &upload.id, block),
+            );
             let Some(entry) = self.metadata.get_entry(key.clone()).await? else {
                 return Ok(WriteOutcome::MissingBlock(block.clone()));
             };
@@ -389,7 +414,7 @@ impl Inner {
             pins.push(self.pins.pin(Some(&key), Some(entry.digest)).await.0);
             parts.push((key, entry));
         }
-        let whole = Self::key(route, whole_key(&upload.id));
+        let whole = Self::key(route, whole_key(&upload.record.repository, &upload.id));
         let entry = if let [(_, only)] = &parts[..] {
             let entry = new_entry(only.digest, only.size, Headers::new(), SystemTime::now());
             self.metadata
@@ -465,7 +490,7 @@ impl Inner {
         let Some((_, id)) = self.reservation(route, &record).await? else {
             return Ok(WriteOutcome::NoUpload);
         };
-        let whole = Self::key(route, whole_key(&id));
+        let whole = Self::key(route, whole_key(&record.repository, &id));
         let Some(uploaded) = self.metadata.get_entry(whole.clone()).await? else {
             return Ok(WriteOutcome::NoUpload);
         };

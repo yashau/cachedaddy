@@ -70,6 +70,12 @@ pub trait Protocol: Send + Sync + Debug {
         false
     }
 
+    /// Eviction defaults for a cache whose data cannot be refetched (the Actions cache, R46),
+    /// applied where its configuration sets none. The default is none: an ordinary cache.
+    fn retention(&self) -> Option<Retention> {
+        None
+    }
+
     /// What a request classified [`Class::Write`] asks the core to do. Pure, like
     /// [`Protocol::classify`]: it parses the call and checks the signature of a URL the cache
     /// issued, never trusting a scope the client names (the core takes scopes from the verified
@@ -445,6 +451,17 @@ pub struct Token {
     pub value: Secret,
     /// How long it is valid, if the endpoint said. Without it the token serves this one request.
     pub expires_in: Option<Duration>,
+}
+
+/// A writing cache's eviction defaults ([`Protocol::retention`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Retention {
+    /// Entries unused for longer go, unless the cache's `max_idle` says otherwise.
+    pub max_idle: Option<Duration>,
+    /// The most each repository's entries may hold, least recently used going first.
+    pub max_size_per_repository: Option<u64>,
+    /// Whether the global budget may evict it too; otherwise only its own limits do.
+    pub in_global_budget: bool,
 }
 
 /// What the core does with one request.
