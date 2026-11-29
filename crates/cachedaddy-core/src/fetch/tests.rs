@@ -1176,6 +1176,19 @@ async fn a_range_of_an_entry_still_arriving_follows_the_spool() {
 }
 
 #[tokio::test]
+async fn a_cold_body_advertises_ranges_with_or_without_a_length() {
+    let h = Harness::new().await;
+    // Ranges of either are served, from the spool or once the body is whole (above).
+    for path in ["/i/data/300000", "/i/chunked/300000"] {
+        let reply = h.get(path).await;
+        assert_eq!(reply.status, 200);
+        assert_eq!(reply.header("accept-ranges"), "bytes", "{path}");
+        assert_eq!(reply.body.unwrap(), data(300_000));
+    }
+    h.stop().await;
+}
+
+#[tokio::test]
 async fn synthesised_pass_through_and_rewritten_documents() {
     let h = Harness::new().await;
     let made = h.get("/s/config").await;

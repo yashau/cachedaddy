@@ -1136,9 +1136,9 @@ impl Inner {
                     headers.insert(name, value.clone());
                 }
             }
-            if declared.is_some() {
-                headers.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
-            }
+            // A range of this body is served with or without upstream's length: from the
+            // spool as it lands, or once the whole body has arrived.
+            headers.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
             flight.state.send_replace(State::Streaming(Streaming {
                 head: Arc::new(Head {
                     headers,
