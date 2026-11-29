@@ -46,6 +46,7 @@ pub(crate) struct Settings {
     pub(crate) header_timeout: Duration,
     pub(crate) body_timeout: Duration,
     pub(crate) idle_timeout: Duration,
+    pub(crate) auth_failures: settings::AuthFailures,
 }
 
 impl std::fmt::Debug for Settings {
@@ -58,6 +59,7 @@ impl std::fmt::Debug for Settings {
             .field("header_timeout", &self.header_timeout)
             .field("body_timeout", &self.body_timeout)
             .field("idle_timeout", &self.idle_timeout)
+            .field("auth_failures", &self.auth_failures)
             .finish()
     }
 }
@@ -91,6 +93,7 @@ impl Settings {
             header_timeout: listener.header_timeout.0,
             body_timeout: listener.body_timeout.0,
             idle_timeout: listener.idle_timeout.0,
+            auth_failures: listener.auth_failures,
         }
     }
 }

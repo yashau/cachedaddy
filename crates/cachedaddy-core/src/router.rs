@@ -7,7 +7,7 @@ use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use bytes::Bytes;
-use cachedaddy_api::{AuthDecision, BoxFuture, Error, Headers, Method, Request};
+use cachedaddy_api::{AuthDecision, BoxFuture, Error, Headers, Method, Principal, Request};
 use http::{HeaderMap, HeaderValue, StatusCode, Version, header};
 use http_body::Body as _;
 use http_body_util::{BodyExt as _, LengthLimitError, Limited};
@@ -17,13 +17,15 @@ use tokio::time::Instant;
 use tracing::field::Empty;
 use tracing::{Instrument as _, Span, error, info, info_span};
 
+use crate::auth::{self, Failures};
 use crate::body::{Body, Tap};
 use crate::forwarded;
 use crate::handler::{Handler, Outcome, Response, Verbatim};
-use crate::listener::{Conn, Service};
+use crate::listener::{Conn, Service, Settings};
 use crate::metrics::Metrics;
 use crate::net::allowed;
 use crate::route::{Route, RouteTable, host_name};
+use crate::settings::AuthFailures;
 use crate::telemetry::{self, SPANS};
 
 /// The route table every client listener reads; a reload replaces it whole.
@@ -35,6 +37,8 @@ pub(crate) struct Router {
     pub(crate) routes: SharedRoutes,
     pub(crate) handler: Arc<dyn Handler>,
     pub(crate) metrics: Arc<Metrics>,
+    /// Refused client credentials per address, across every listener and reload.
+    pub(crate) failures: Arc<Failures>,
 }
 
 impl Service for Router {
@@ -47,6 +51,7 @@ impl Service for Router {
         );
         let handler = Arc::clone(&self.handler);
         let metrics = Arc::clone(&self.metrics);
+        let failures = Arc::clone(&self.failures);
         let started = Instant::now();
         let origin = forwarded::resolve(
             conn.peer.ip(),
@@ -110,10 +115,10 @@ impl Service for Router {
             started,
             metrics,
             outcome: None,
+            principal: None,
             written: false,
         };
-        let allow = conn.settings.allow.clone();
-        let body_timeout = conn.settings.body_timeout;
+        let settings = Arc::clone(&conn.settings);
         let span = record.span.clone();
         Box::pin(
             async move {
@@ -122,8 +127,8 @@ impl Service for Router {
                     body,
                     authority,
                     scheme: origin.scheme,
-                    listener_allow: allow,
-                    body_timeout,
+                    settings,
+                    failures,
                 };
                 // Dropped here (the client left before the response head), the record still writes
                 // its line and point.
@@ -149,8 +154,10 @@ struct Arrival {
     body: hyper::body::Incoming,
     authority: Option<String>,
     scheme: &'static str,
-    listener_allow: Vec<crate::net::AddrPrefix>,
-    body_timeout: Duration,
+    /// The listener's settings when the connection was accepted: allowlist, body timeout,
+    /// the limit on refused credentials.
+    settings: Arc<Settings>,
+    failures: Arc<Failures>,
 }
 
 /// A plain-text response the router gives itself, with `result` for its access line.
@@ -181,10 +188,11 @@ async fn serve(
         body,
         authority,
         scheme,
-        listener_allow,
-        body_timeout,
+        settings,
+        failures,
     } = arrival;
-    if !allowed(&listener_allow, record.client) {
+    let body_timeout = settings.body_timeout;
+    if !allowed(&settings.allow, record.client) {
         return plain(
             StatusCode::FORBIDDEN,
             "forbidden",
@@ -210,7 +218,6 @@ async fn serve(
     record
         .span
         .record("cachedaddy.ecosystem", route.ecosystem.as_str());
-    let record = &*record;
     // Every answer from here on is this cache's: its errors are worded by its protocol.
     let response = async {
         if !allowed(&route.allow, record.client) {
@@ -232,9 +239,11 @@ async fn serve(
             ),
             body: Bytes::new(),
         };
-        if let Some(denied) = authenticate(route, &request) {
-            return denied;
+        let limit = (settings.auth_failures, failures.as_ref());
+        if let Err(denied) = admit(route, &request, record, limit).await {
+            return *denied;
         }
+        let record = &*record;
         // An upload's body is streamed to the handler, any size, never read whole.
         if route.protocol.streams_body(&request) {
             return upload(
@@ -306,31 +315,101 @@ fn dress(route: &Route, path: &str, response: Response) -> Response {
     http::Response::from_parts(parts, Body::full(document.body))
 }
 
-/// Runs the cache's auth schemes: `None` if the request may go on, else the 401.
-fn authenticate(route: &Route, request: &Request) -> Option<Response> {
+/// Runs the cache's auth schemes (R42): the principal the request was allowed as (`None` for a
+/// cache without schemes), or the refusal. A request without a credential gets 401 and the
+/// challenge; one from an address out of refusals gets 429 without its credential being
+/// checked; a credential any scheme allows admits the request, else it is refused (and counted)
+/// with 401. The credential is never logged, and never goes upstream: the fetcher strips
+/// `authorization` from every upstream request.
+async fn authenticate(
+    route: &Route,
+    request: &Request,
+    client: IpAddr,
+    limit: AuthFailures,
+    failures: &Failures,
+    metrics: &Metrics,
+) -> Result<Option<Principal>, Box<Response>> {
     if route.auth.is_empty() {
-        return None;
+        return Ok(None);
     }
-    if route
-        .auth
-        .iter()
-        .any(|scheme| matches!(scheme.authenticate(request), AuthDecision::Allow(_)))
-    {
-        return None;
+    let count = |result: &'static str, principal: Option<&Principal>| {
+        let mut attributes = vec![
+            KeyValue::new("cache", route.name.as_str().to_owned()),
+            KeyValue::new("ecosystem", route.ecosystem.clone()),
+            KeyValue::new("result", result),
+        ];
+        // Principals come from the configuration, so they are few; a name a client sent is
+        // never an attribute.
+        if let Some(principal) = principal {
+            attributes.push(KeyValue::new("principal", principal.0.clone()));
+        }
+        metrics.cache.auth.add(1, &attributes);
+    };
+    let Some(value) = request.headers.get("authorization") else {
+        count("missing", None);
+        return Err(Box::new(unauthorized(
+            route,
+            format!("unauthorized: cache {} needs credentials", route.name),
+        )));
+    };
+    if let Some(wait) = failures.retry_after(limit, client, Instant::now()) {
+        count("limited", None);
+        let mut response = plain(
+            StatusCode::TOO_MANY_REQUESTS,
+            "limited",
+            "too many requests: too many refused credentials from your address; try again later",
+        );
+        let seconds = wait.as_secs() + u64::from(wait.subsec_nanos() > 0);
+        response
+            .headers_mut()
+            .insert(header::RETRY_AFTER, HeaderValue::from(seconds));
+        return Err(Box::new(response));
     }
-    let mut response = plain(
-        StatusCode::UNAUTHORIZED,
-        "unauthorized",
-        format!("unauthorized: cache {} needs credentials", route.name),
-    );
-    for challenge in route.auth.iter().filter_map(|scheme| scheme.challenge()) {
-        if let Ok(value) = HeaderValue::try_from(challenge) {
-            response
-                .headers_mut()
-                .append(header::WWW_AUTHENTICATE, value);
+    if let Some(credential) = auth::credential(value) {
+        for scheme in &route.auth {
+            if let AuthDecision::Allow(principal) = scheme.authenticate(&credential).await {
+                count("allowed", Some(&principal));
+                return Ok(Some(principal));
+            }
         }
     }
-    Some(response)
+    failures.refused(limit, client, Instant::now());
+    count("refused", None);
+    Err(Box::new(unauthorized(
+        route,
+        format!("unauthorized: cache {} refused the credentials", route.name),
+    )))
+}
+
+/// [`authenticate`] for the request `record` describes, noting its principal there.
+async fn admit(
+    route: &Route,
+    request: &Request,
+    record: &mut Record,
+    (limit, failures): (AuthFailures, &Failures),
+) -> Result<(), Box<Response>> {
+    let principal = authenticate(
+        route,
+        request,
+        record.client,
+        limit,
+        failures,
+        &record.metrics,
+    )
+    .await?;
+    record.principal = principal.map(|principal| principal.0);
+    Ok(())
+}
+
+/// A 401 for `route`, with its challenge.
+fn unauthorized(route: &Route, message: String) -> Response {
+    let mut response = plain(StatusCode::UNAUTHORIZED, "unauthorized", message);
+    if let Ok(value) = HeaderValue::try_from(auth::challenge(route.name.as_str())) {
+        response
+            .headers_mut()
+            .insert(header::WWW_AUTHENTICATE, value);
+    }
+    response
 }
 
 /// Reads the whole body, at most `limit` bytes, within `timeout`; or the status and message to
@@ -467,21 +546,14 @@ fn failure(route: &Route, error: &Error, not_found: &'static str, record: &Recor
             "rejected",
             format!("bad request: {message}"),
         ),
-        Error::Unauthenticated(message) => {
-            let mut response = plain(
-                StatusCode::UNAUTHORIZED,
-                "unauthorized",
-                format!("unauthorized: {message}"),
-            );
-            for challenge in route.auth.iter().filter_map(|scheme| scheme.challenge()) {
-                if let Ok(value) = HeaderValue::try_from(challenge) {
-                    response
-                        .headers_mut()
-                        .append(header::WWW_AUTHENTICATE, value);
-                }
-            }
-            response
+        Error::Unauthenticated(message) if !route.auth.is_empty() => {
+            unauthorized(route, format!("unauthorized: {message}"))
         }
+        Error::Unauthenticated(message) => plain(
+            StatusCode::UNAUTHORIZED,
+            "unauthorized",
+            format!("unauthorized: {message}"),
+        ),
         Error::Unsupported(message) => {
             let mut response = plain(
                 StatusCode::METHOD_NOT_ALLOWED,
@@ -614,6 +686,8 @@ struct Record {
     metrics: Arc<Metrics>,
     /// What the router or the handler did, if it said.
     outcome: Option<Outcome>,
+    /// Who the cache's auth schemes allowed the request as, if it has schemes.
+    principal: Option<String>,
     /// The line and the point are written.
     written: bool,
 }
@@ -701,6 +775,7 @@ impl Tap for Record {
             cache = cache.unwrap_or(""),
             result,
             upstream_ms,
+            principal = self.principal.as_deref(),
             client = %self.client,
             trace_id = %self.trace_id,
             "request"
