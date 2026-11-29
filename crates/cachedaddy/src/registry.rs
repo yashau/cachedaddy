@@ -5,8 +5,8 @@ use std::fmt;
 use std::sync::Arc;
 
 use cachedaddy_api::{
-    BlobStore, BoxFuture, Coordinator, Dns01Provider, Exporter, Factory, JobTokenValidator,
-    MetadataStore, Protocol, Result, Secret,
+    AuthScheme, BlobStore, BoxFuture, Coordinator, Dns01Provider, Exporter, Factory,
+    JobTokenValidator, MetadataStore, Protocol, Result, Secret,
 };
 use toml::{Table, Value};
 
@@ -30,6 +30,8 @@ pub struct Registry {
     pub dns: Slot<dyn Dns01Provider>,
     /// Job-token validators, one per cache that names one (`[cache.job_token]`).
     pub validator: Slot<dyn JobTokenValidator>,
+    /// Client auth schemes, one per `[[auth]]`.
+    pub auth: Slot<dyn AuthScheme>,
 }
 
 impl Registry {
@@ -44,6 +46,7 @@ impl Registry {
             exporter: Slot::new("exporter"),
             dns: Slot::new("DNS provider"),
             validator: Slot::new("job-token validator"),
+            auth: Slot::new("auth scheme"),
         }
     }
 
@@ -62,6 +65,8 @@ impl Registry {
         registry.coordinator.add(cachedaddy_core::InProcessFactory);
         #[cfg(feature = "auth-github")]
         registry.validator.add(cachedaddy_auth_github::Factory);
+        #[cfg(feature = "auth-static")]
+        registry.auth.add(cachedaddy_auth_static::Factory);
         #[cfg(feature = "blob-fs")]
         registry.blob.add(cachedaddy_blob_fs::Factory);
         #[cfg(feature = "blob-s3")]

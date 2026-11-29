@@ -10,8 +10,8 @@ use std::sync::Arc;
 
 pub use cachedaddy_acme::config::{Acme, Certificate};
 use cachedaddy_api::{
-    BlobStore, ByteSize, CacheName, Coordinator, Dns01Provider, Exporter, HumanDuration,
-    InstanceName, JobTokenValidator, MetadataStore, Protocol, Secret,
+    AuthScheme, BlobStore, ByteSize, CacheName, Coordinator, Dns01Provider, Exporter,
+    HumanDuration, InstanceName, JobTokenValidator, MetadataStore, Protocol, Secret,
 };
 pub use cachedaddy_core::net::{AddrPrefix, Host, PathPrefix};
 pub use cachedaddy_core::settings::{
@@ -27,7 +27,7 @@ use crate::registry::{Builder, PrepareError, Registry, Slot};
 use crate::secrets::Files;
 
 /// The top-level sections.
-const SECTIONS: [&str; 16] = [
+const SECTIONS: [&str; 17] = [
     "log",
     "limits",
     "admin",
@@ -44,10 +44,11 @@ const SECTIONS: [&str; 16] = [
     "acme",
     "certificate",
     "dns",
+    "auth",
 ];
 
 /// The keys of a `[[cache]]` table the core reads; every other key is the protocol plugin's.
-const CACHE_KEYS: [&str; 10] = [
+const CACHE_KEYS: [&str; 11] = [
     "name",
     "type",
     "hosts",
@@ -58,6 +59,7 @@ const CACHE_KEYS: [&str; 10] = [
     "max_request_body",
     "fetch",
     "job_token",
+    "auth",
 ];
 
 /// The keys of an `[[exporter]]` table the core reads; every other key is the exporter plugin's.
@@ -115,6 +117,9 @@ pub struct Config {
     /// `[[dns]]`: the DNS-01 providers certificates name.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub dns: Vec<Named>,
+    /// `[[auth]]`: the auth schemes caches name in their `auth`.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub auth: Vec<Named>,
     /// `[blob]`, `[metadata]`, `[coordination]`, `[[exporter]]` and `[[dns]]` as written, after the
     /// environment overrides: their printed settings hide secrets, so a reload compares these
     /// too.
@@ -282,6 +287,10 @@ pub struct CacheCommon {
     /// credentials.
     #[serde(default)]
     pub fetch: Fetch,
+    /// The `[[auth]]` schemes whose principals may use it (R42); empty (the default) admits
+    /// anyone its allowlists do. Any one scheme allowing a request's credential is enough.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub auth: Vec<InstanceName>,
 }
 
 const fn default_max_request_body() -> ByteSize {
@@ -341,6 +350,8 @@ pub struct Plugins {
     pub dns: Vec<(InstanceName, Builder<dyn Dns01Provider>)>,
     /// One per cache that names a job-token validator.
     pub validators: Vec<(CacheName, Builder<dyn JobTokenValidator>)>,
+    /// One per `[[auth]]`, in configuration order.
+    pub auth: Vec<(InstanceName, Builder<dyn AuthScheme>)>,
 }
 
 /// Every configured plugin instance, built.
@@ -360,6 +371,8 @@ pub struct Instances {
     pub dns: Vec<(InstanceName, Arc<dyn Dns01Provider>)>,
     /// One per cache that names a job-token validator.
     pub validators: Vec<(CacheName, Arc<dyn JobTokenValidator>)>,
+    /// One per `[[auth]]`, in configuration order.
+    pub auth: Vec<(InstanceName, Arc<dyn AuthScheme>)>,
 }
 
 impl Plugins {
@@ -399,6 +412,7 @@ impl Plugins {
         }
         let caches = build_caches(self.caches).await?;
         let validators = build_validators(self.validators).await?;
+        let auth = build_auth(self.auth).await?;
         Ok(Instances {
             caches,
             blob,
@@ -407,6 +421,7 @@ impl Plugins {
             exporters,
             dns,
             validators,
+            auth,
         })
     }
 }
@@ -446,6 +461,25 @@ pub async fn build_validators(
             source,
         })?;
         built.push((name, validator));
+    }
+    Ok(built)
+}
+
+/// Builds the `[[auth]]` schemes, as a reload does too.
+///
+/// # Errors
+///
+/// The first scheme that fails to build.
+pub async fn build_auth(
+    schemes: Vec<(InstanceName, Builder<dyn AuthScheme>)>,
+) -> Result<Vec<(InstanceName, Arc<dyn AuthScheme>)>, BuildError> {
+    let mut built = Vec::new();
+    for (name, builder) in schemes {
+        let scheme = builder.build().await.map_err(|source| BuildError {
+            section: format!("auth.{name}"),
+            source,
+        })?;
+        built.push((name, scheme));
     }
     Ok(built)
 }
@@ -595,6 +629,10 @@ fn sections(table: Table, registry: &Registry, p: &mut Problems) -> Option<Loade
     let mut certificates = Vec::new();
     let mut providers = Vec::new();
     let mut validators = Vec::new();
+    let mut schemes = Vec::new();
+    // Every `[[auth]]` name written, valid or not, so a cache naming one whose settings are
+    // wrong is not told it does not exist.
+    let mut declared = Vec::new();
     let mut plugin_sections = Table::new();
     for (key, value) in table {
         let plugin_section = matches!(
@@ -668,6 +706,18 @@ fn sections(table: Table, registry: &Registry, p: &mut Problems) -> Option<Loade
                     }
                 }
             }
+            "auth" => {
+                for (label, item) in p.elements(value, "auth", Naming::NameOrType) {
+                    if let Some(name) = item.get("name").or_else(|| item.get("type"))
+                        && let Some(name) = name.as_str()
+                    {
+                        declared.push(name.to_owned());
+                    }
+                    if let Some(scheme) = named(item, &label, &registry.auth, p) {
+                        schemes.push((label, scheme));
+                    }
+                }
+            }
             _ => p.push(
                 &key,
                 format!("unknown section; the sections are {}", SECTIONS.join(", ")),
@@ -690,6 +740,7 @@ fn sections(table: Table, registry: &Registry, p: &mut Problems) -> Option<Loade
     }
     check(&log, &admin, &listeners, &caches, &exporters, p);
     check_tls(acme.as_ref(), &certificates, &providers, &listeners, p);
+    check_auth(&listeners, &caches, &schemes, &declared, p);
     let coordination = coordination.unwrap_or_else(|| {
         let mut table = Table::new();
         table.insert("type".to_owned(), Value::String(IN_PROCESS.to_owned()));
@@ -719,6 +770,13 @@ fn sections(table: Table, registry: &Registry, p: &mut Problems) -> Option<Loade
             (exporter, (name, builder))
         })
         .unzip();
+    let (auth, auth_builders): (Vec<_>, Vec<_>) = schemes
+        .into_iter()
+        .map(|(_, (scheme, builder))| {
+            let name = scheme.name.clone();
+            (scheme, (name, builder))
+        })
+        .unzip();
     Some(Loaded {
         config: Config {
             log,
@@ -743,6 +801,7 @@ fn sections(table: Table, registry: &Registry, p: &mut Problems) -> Option<Loade
                 .map(|(_, certificate)| certificate)
                 .collect(),
             dns,
+            auth,
             plugin_sections,
         },
         plugins: Plugins {
@@ -753,6 +812,7 @@ fn sections(table: Table, registry: &Registry, p: &mut Problems) -> Option<Loade
             exporters: exporter_builders,
             dns: dns_builders,
             validators,
+            auth: auth_builders,
         },
     })
 }
@@ -837,6 +897,49 @@ fn check_tls(
             "missing: a [[certificate]] is ordered with the ACME server and account [acme] names",
         ),
         None => {}
+    }
+}
+
+/// Checks client authentication across sections: `[[auth]]` names unique, every scheme a cache
+/// names configured, every listener's `auth_failures` usable.
+fn check_auth(
+    listeners: &[Labelled<Listener>],
+    caches: &[Labelled<(Cache, Builder<dyn Protocol>)>],
+    schemes: &[Labelled<(Named, Builder<dyn AuthScheme>)>],
+    declared: &[String],
+    p: &mut Problems,
+) {
+    for (label, listener) in listeners {
+        for (key, message) in listener.auth_failures.problems() {
+            p.push(&format!("{label}.auth_failures.{key}"), message);
+        }
+    }
+    for (i, (label, (scheme, _))) in schemes.iter().enumerate() {
+        if schemes[..i].iter().any(|(_, (s, _))| s.name == scheme.name) {
+            p.push(
+                &format!("{label}.name"),
+                format!("another auth scheme is named {:?}", scheme.name.as_str()),
+            );
+        }
+    }
+    for (label, (cache, _)) in caches {
+        for (j, name) in cache.common.auth.iter().enumerate() {
+            if !declared.iter().any(|declared| declared == name.as_str()) {
+                let known: Vec<_> = declared.iter().map(String::as_str).collect();
+                p.push(
+                    &format!("{label}.auth[{j}]"),
+                    if known.is_empty() {
+                        format!("no `[[auth]]` is named {:?}; there are none", name.as_str())
+                    } else {
+                        format!(
+                            "no `[[auth]]` is named {:?}; there are {}",
+                            name.as_str(),
+                            known.join(", ")
+                        )
+                    },
+                );
+            }
+        }
     }
 }
 

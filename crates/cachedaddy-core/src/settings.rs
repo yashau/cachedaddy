@@ -47,6 +47,45 @@ pub struct Listener {
     /// HTTP/2 connection with nothing to do, a client that stopped reading.
     #[serde(default = "default_idle_timeout")]
     pub idle_timeout: HumanDuration,
+    /// How many refused client credentials an address may send (R42): `max` at once, then one
+    /// more every `per / max`; past it, its requests with credentials get 429.
+    #[serde(default)]
+    pub auth_failures: AuthFailures,
+}
+
+/// A limit on refused client credentials per client address, as a token bucket: `max` refusals
+/// at once, refilled at `max` per `per`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct AuthFailures {
+    /// Refusals at once (at least 1; default 10).
+    pub max: u32,
+    /// The time in which `max` refusals refill (default `1m`).
+    pub per: HumanDuration,
+}
+
+impl Default for AuthFailures {
+    fn default() -> Self {
+        Self {
+            max: 10,
+            per: HumanDuration(Duration::from_mins(1)),
+        }
+    }
+}
+
+impl AuthFailures {
+    /// What is wrong with it, as (key, message).
+    #[must_use]
+    pub fn problems(&self) -> Vec<(&'static str, &'static str)> {
+        let mut problems = Vec::new();
+        if self.max == 0 {
+            problems.push(("max", "must be at least 1"));
+        }
+        if self.per.0.is_zero() {
+            problems.push(("per", "must be longer than 0ms"));
+        }
+        problems
+    }
 }
 
 /// A listener's TLS: a certificate and key in PEM files (`cert` and `key`), or a certificate
@@ -153,6 +192,7 @@ impl Listener {
             header_timeout: default_header_timeout(),
             body_timeout: default_body_timeout(),
             idle_timeout: default_idle_timeout(),
+            auth_failures: AuthFailures::default(),
         }
     }
 }

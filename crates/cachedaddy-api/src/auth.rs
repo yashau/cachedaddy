@@ -1,26 +1,55 @@
 //! Client authentication: per-cache auth schemes and the Actions job-token validator.
 
-use std::fmt::Debug;
+use std::fmt::{self, Debug};
 
-use crate::{BoxFuture, Request, Result};
+use crate::{BoxFuture, Result};
 
-/// One way a cache's clients prove who they are: static bearer or basic tokens, or a protocol's
-/// own scheme (registry token login, npm `_authToken`, pip basic auth), which its protocol plugin
-/// registers.
+/// One way a cache's clients prove who they are: principals with hashed secrets (`static`), and
+/// later others (a directory, an identity provider).
 ///
-/// **The core guarantees:** it runs the cache's schemes after the address allowlist and before
-/// the protocol; a request is allowed when any scheme allows it; a denied request gets 401 with
-/// every scheme's challenge; it logs the principal, never a credential.
+/// The core reads the credential from the request the way every ecosystem's clients send one
+/// (see [`Credential`]) and hands it to the cache's schemes, which only say whom it belongs to.
+/// The request parsing, the challenge and the refusal are the core's, one path for every scheme
+/// and protocol: each protocol's standard clients send `Authorization: Basic`, `Bearer` or, for
+/// cargo, a bare token, and all of them answer a `Basic` challenge or need none.
 ///
-/// **A plugin must:** decide from the request alone, without upstream calls on the hot path;
-/// compare credentials in constant time; never log them.
+/// **The core guarantees:** it runs the cache's schemes after the address allowlists and before
+/// the protocol, only for a request that carries a credential; a request is allowed when any
+/// scheme allows it, else refused with 401 and a `Basic` challenge; it limits the rate of
+/// refused credentials per client address before asking any scheme; it logs and counts the
+/// principal, never a credential; it never sends a client's credential upstream (R22).
+///
+/// **A plugin must:** decide from the credential alone, without upstream calls on the hot path;
+/// compare secrets in constant time; keep work that is slow by design (a password hash) off the
+/// async threads and bounded in memory; never log a credential.
 pub trait AuthScheme: Send + Sync + Debug {
-    /// Allows or denies one request.
-    fn authenticate(&self, request: &Request) -> AuthDecision;
+    /// Allows or denies one credential.
+    fn authenticate<'a>(&'a self, credential: &'a Credential) -> BoxFuture<'a, AuthDecision>;
+}
 
-    /// The `WWW-Authenticate` value sent with a 401, if the scheme has one (`Basic
-    /// realm="cache"`), so clients know to send credentials.
-    fn challenge(&self) -> Option<String>;
+/// A credential as a client sent it. Never printed.
+#[derive(Clone, PartialEq, Eq)]
+pub enum Credential {
+    /// `Authorization: Basic`: a user name and a password, which may be a token (pip, uv, Maven,
+    /// Gradle, apt, Go, git, Composer's `http-basic`, OCI clients, npm's `_auth`).
+    Password {
+        /// The user name, as sent.
+        user: String,
+        /// The password, as sent.
+        password: String,
+    },
+    /// `Authorization: Bearer <token>` (npm's `_authToken`, Composer's `bearer`), or a token
+    /// with no scheme word, as cargo sends a registry token (`Authorization: <token>`).
+    Token(String),
+}
+
+impl Debug for Credential {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Password { .. } => f.write_str("Password(<redacted>)"),
+            Self::Token(_) => f.write_str("Token(<redacted>)"),
+        }
+    }
 }
 
 /// The answer of an [`AuthScheme`].
@@ -28,12 +57,12 @@ pub trait AuthScheme: Send + Sync + Debug {
 pub enum AuthDecision {
     /// Allowed, as this principal.
     Allow(Principal),
-    /// Not allowed by this scheme: no credentials it recognises, or wrong ones.
+    /// Not allowed by this scheme: a credential it does not know, or a wrong secret.
     Deny,
 }
 
-/// Who a request was allowed as, for logs and stats: a token's name, a user name. Never a
-/// credential.
+/// Who a request was allowed as, for logs and metrics: a principal's name from the
+/// configuration, never a credential.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Principal(pub String);
 

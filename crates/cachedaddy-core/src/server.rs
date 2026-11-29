@@ -177,6 +177,7 @@ impl Server {
             routes: Arc::clone(&shared),
             handler,
             metrics: Arc::clone(&metrics),
+            failures: Arc::default(),
         });
         let mut prepared = Vec::new();
         for listener in &listeners {

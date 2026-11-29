@@ -8,6 +8,7 @@
 //! (logs, spans and metrics queued off the request path), reload and graceful shutdown.
 
 mod admin;
+mod auth;
 mod body;
 mod coordinator;
 pub mod evict;

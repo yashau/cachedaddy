@@ -25,6 +25,7 @@ pub(crate) fn registry() -> Registry {
     registry.exporter.add(Exporter);
     registry.dns.add(Dns);
     registry.validator.add(Validator);
+    registry.auth.add(Auth);
     registry
 }
 
@@ -164,6 +165,23 @@ impl api::JobTokenValidator for Dummy {
     }
 }
 
+/// Allows the token `dummy-token` as the principal `dummy`.
+impl api::AuthScheme for Dummy {
+    fn authenticate<'a>(
+        &'a self,
+        credential: &'a api::Credential,
+    ) -> BoxFuture<'a, api::AuthDecision> {
+        let allowed = *credential == api::Credential::Token("dummy-token".to_owned());
+        Box::pin(async move {
+            if allowed {
+                api::AuthDecision::Allow(api::Principal("dummy".to_owned()))
+            } else {
+                api::AuthDecision::Deny
+            }
+        })
+    }
+}
+
 impl api::Exporter for Dummy {
     fn takes(&self) -> api::Takes {
         api::Takes::default()
@@ -198,3 +216,4 @@ factory!(Metadata, MetadataStore, "dummy");
 factory!(Exporter, Exporter, "dummy");
 factory!(Dns, Dns01Provider, "dummy");
 factory!(Validator, JobTokenValidator, "dummy");
+factory!(Auth, AuthScheme, "dummy");
