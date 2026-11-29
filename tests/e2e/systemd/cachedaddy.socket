@@ -1,0 +1,12 @@
+[Unit]
+Description=cachedaddy listening sockets
+
+[Socket]
+# Each must be exactly a configured listener's address: cachedaddy matches them by address.
+ListenStream=0.0.0.0:80
+ListenStream=0.0.0.0:443
+NoDelay=yes
+Service=cachedaddy.service
+
+[Install]
+WantedBy=sockets.target

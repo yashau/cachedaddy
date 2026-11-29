@@ -1,0 +1,30 @@
+# The end-to-end tests' unit. 00-setup.sh fills in the user. TimeoutStopSec is above the
+# configuration's [shutdown] grace (30s), so systemd lets the drain finish.
+[Unit]
+Description=cachedaddy download cache
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=exec
+User=@USER@
+Group=@USER@
+ExecStart=/usr/local/bin/cachedaddy serve --config /etc/cachedaddy/config.toml
+ExecReload=/bin/kill -HUP $MAINPID
+KillSignal=SIGTERM
+TimeoutStopSec=45
+Restart=on-failure
+RestartSec=2
+LimitNOFILE=65536
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ReadWritePaths=/var/lib/cachedaddy
+StateDirectory=cachedaddy
+StateDirectoryMode=0750
+
+[Install]
+WantedBy=multi-user.target

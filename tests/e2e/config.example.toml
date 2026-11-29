@@ -1,0 +1,91 @@
+# cachedaddy end-to-end test configuration. 00-setup.sh installs it on the server with
+# cache.example.test replaced by E2E_DOMAIN. No size limits: 07-eviction.sh sets them.
+[log]
+format = "json"
+level = "info"
+
+[limits]
+memory = "512MiB"
+
+[admin]
+address = "127.0.0.1:9464"
+
+[shutdown]
+grace = "30s"
+
+[spool]
+path = "/var/lib/cachedaddy/spool"
+
+[eviction]
+interval = "5m"
+orphan_grace = "10m"
+
+[[listener]]
+address = "0.0.0.0:80"
+max_connections = 256
+
+[[listener]]
+address = "0.0.0.0:443"
+max_connections = 256
+tls = { cert = "/etc/cachedaddy/cert.pem", key = "/etc/cachedaddy/key.pem" }
+
+[[cache]]
+name = "github"
+type = "http"
+hosts = ["github.cache.example.test"]
+preset = "github-releases"
+fetch = { redirect_hosts = ["release-assets.githubusercontent.com", "objects.githubusercontent.com"] }
+
+[[cache]]
+name = "codeload"
+type = "http"
+hosts = ["codeload.cache.example.test"]
+preset = "codeload"
+
+[[cache]]
+name = "mise-versions"
+type = "http"
+hosts = ["mise-versions.cache.example.test"]
+preset = "mise-versions"
+
+# Playwright 1.65.1: Chrome for Testing builds are /builds/cft/<version>/linux64/<zip> on
+# cdn.playwright.dev, which answers 307 to storage.googleapis.com/chrome-for-testing-public/...;
+# ffmpeg and the other builds are /builds/<name>/<revision>/<zip>, served by cdn.playwright.dev
+# itself; the /dbazure/download/playwright mirror answers 307 to the ESRP CDN.
+[[cache]]
+name = "playwright"
+type = "http"
+hosts = ["playwright.cache.example.test"]
+upstream = "https://cdn.playwright.dev"
+paths = ["/builds/**", "/dbazure/download/playwright/builds/**"]
+class = "immutable"
+group = 3
+fetch = { redirect_hosts = ["storage.googleapis.com", "playwright.download.prss.microsoft.com"] }
+
+# HashiCorp releases under a path prefix of a shared name. Short TTLs for the freshness test.
+[[cache]]
+name = "hashicorp"
+type = "http"
+hosts = ["cache.example.test"]
+path_prefix = "/hashicorp"
+upstream = "https://releases.hashicorp.com"
+paths = ["/**"]
+deny_paths = ["/index.json"]
+class = "immutable"
+ttl = "1m"
+query = "strip"
+group = 1
+negative_ttl = "1m"
+rules = [
+    { path = "/", class = "mutable" },
+    { path = "/*/", class = "mutable" },
+    { path = "/*/index.json", class = "mutable" },
+]
+
+[blob]
+type = "fs"
+path = "/var/lib/cachedaddy/blobs"
+
+[metadata]
+type = "redb"
+path = "/var/lib/cachedaddy/metadata.redb"
