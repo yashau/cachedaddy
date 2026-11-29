@@ -1706,6 +1706,76 @@ impl BlobStore for SlowPut {
     }
 }
 
+/// A filesystem store that says it keeps `memory` bytes of upload buffers.
+#[derive(Debug)]
+struct Buffered {
+    inner: Arc<dyn BlobStore>,
+    memory: u64,
+}
+
+impl BlobStore for Buffered {
+    fn put(
+        &self,
+        digest: Digest,
+        size: u64,
+        body: cachedaddy_api::ByteStream,
+    ) -> cachedaddy_api::BoxFuture<'_, Result<()>> {
+        self.inner.put(digest, size, body)
+    }
+    fn get(
+        &self,
+        digest: Digest,
+        range: cachedaddy_api::ByteRange,
+    ) -> cachedaddy_api::BoxFuture<'_, Result<cachedaddy_api::ByteStream>> {
+        self.inner.get(digest, range)
+    }
+    fn head(&self, digest: Digest) -> cachedaddy_api::BoxFuture<'_, Result<Option<u64>>> {
+        self.inner.head(digest)
+    }
+    fn delete(&self, digest: Digest) -> cachedaddy_api::BoxFuture<'_, Result<()>> {
+        self.inner.delete(digest)
+    }
+    fn list(&self, prefix: String) -> cachedaddy_api::BoxStream<'_, Result<Digest>> {
+        self.inner.list(prefix)
+    }
+    fn memory(&self) -> u64 {
+        self.memory
+    }
+}
+
+#[tokio::test]
+async fn the_blob_stores_own_memory_is_set_aside_from_the_cap() {
+    let dir = tempfile::tempdir().unwrap();
+    let blob: Arc<dyn BlobStore> = Arc::new(Buffered {
+        inner: Arc::new(FsBlobStore::open(dir.path().join("blobs")).await.unwrap()),
+        memory: 64 << 20,
+    });
+    let metadata: Arc<dyn MetadataStore> = Arc::new(
+        RedbMetadataStore::open(dir.path().join("meta.redb"), ByteSize(META_CACHE))
+            .await
+            .unwrap(),
+    );
+    let metrics = Metrics::new().unwrap();
+    let fetcher = |memory: u64| {
+        Fetcher::new(
+            Arc::clone(&blob),
+            Arc::clone(&metadata),
+            Arc::new(InProcessCoordinator::new()),
+            &metrics,
+            Options {
+                spool: dir.path().join("spool"),
+                memory,
+                set_aside: 0,
+                touch_interval: Duration::from_secs(60),
+                upstream_roots: None,
+            },
+        )
+    };
+    let error = fetcher(META_CACHE + (64 << 20)).unwrap_err();
+    assert!(error.contains("upload buffers"), "{error}");
+    fetcher(META_CACHE + (64 << 20) + 1).expect("one byte above is enough");
+}
+
 fn slow_puts(gate: &Arc<Semaphore>) -> Setup {
     let gate = Arc::clone(gate);
     Setup {

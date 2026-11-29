@@ -87,6 +87,7 @@ upstreams low (the 64-client tests hit the cache, which makes one upstream fetch
 | `07-eviction.sh` | per-cache and global limits draining to the low-water mark, the orphan grace, a streamed entry kept while it streams, a reload |
 | `08-throughput.sh` | iperf3 as the ceiling; one and 32 parallel warm downloads over HTTP and HTTPS; server RSS and CPU |
 | `09-logs.sh` | every WARN and ERROR of the run, and the health endpoints through a drain |
+| `blob-s3.sh` | the S3 blob store, on its own unit (`cachedaddy-blob-s3`, port 18120) in front of an origin it starts on the client (no internet): a 1 GiB file cold, warm and 32 parallel, on S3 and on the filesystem for comparison; eviction and the orphan sweep deleting objects while a client reads a pinned one; a stray object adopted and swept; a deleted object fetched again. It names the S3 store by an environment file on the server (`E2E_S3_ENV`: `S3_ENDPOINT`, `S3_BUCKET`, `S3_REGION`, `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`), which only the unit and curl read, and uses the key prefix `E2E_S3_PREFIX` (default `blob-s3-test/`), emptied by its `clean` step. Its other variables are at its top. `blob-s3.sh origin s3 fs evict clean` |
 
 Each script prints what it measured and `PASS` or `FAIL` lines, and appends them to
 `$E2E_OUT/checks.txt`. A FAIL is a finding to chase, not something to rerun until it passes.

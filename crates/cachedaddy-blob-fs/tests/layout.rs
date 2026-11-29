@@ -182,3 +182,20 @@ async fn the_factory_creates_the_directory() {
     assert_eq!(store.head(sha256(b"x")).await.unwrap(), None);
     assert_eq!(<Factory as cachedaddy_api::Factory>::TYPE, "fs");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_probe_needs_the_objects_directory() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = FsBlobStore::open(dir.path().to_owned()).await.unwrap();
+    store
+        .probe()
+        .await
+        .expect("a fresh store answers its probe");
+    fs::rename(dir.path().join("sha256"), dir.path().join("moved")).unwrap();
+    assert!(
+        store.probe().await.is_err(),
+        "the objects directory is gone"
+    );
+    fs::write(dir.path().join("sha256"), b"not a directory").unwrap();
+    assert!(store.probe().await.is_err(), "the objects path is a file");
+}

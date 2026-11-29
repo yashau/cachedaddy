@@ -163,7 +163,7 @@ impl Fetcher {
     /// # Errors
     ///
     /// If the spool directory cannot be created, or the memory cap leaves nothing once the set
-    /// aside memory and the metadata store's cache are counted.
+    /// aside memory and the stores' own memory are counted.
     pub fn new(
         blob: Arc<dyn BlobStore>,
         metadata: Arc<dyn MetadataStore>,
@@ -177,7 +177,10 @@ impl Fetcher {
                 options.spool.display()
             )
         })?;
-        let memory = Memory::new(options.memory, options.set_aside + metadata.memory())?;
+        let memory = Memory::new(
+            options.memory,
+            options.set_aside + metadata.memory() + blob.memory(),
+        )?;
         let inner = Arc::new(Inner {
             blob,
             metadata,

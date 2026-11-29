@@ -190,6 +190,48 @@ url = "https://github.com/zizmorcore/zizmor/releases/download/v1.32.0/zizmor-x86
 url_api = "https://api.github.com/repos/zizmorcore/zizmor/releases/assets/703541929"
 provenance = "github-attestations"
 
+[[tools."github:rustfs/rustfs"]]
+version = "1.0.6"
+backend = "github:rustfs/rustfs"
+specifiers = ["1.0.6"]
+unsupported_platforms = ["macos-x64"]
+
+[tools."github:rustfs/rustfs"."platforms.linux-arm64"]
+checksum = "sha256:fde8485aa2580ad774ba8588b0b51b68790ff28677fb27024ea68d8ab2be8e00"
+checksum_source = "mise-versions"
+url = "https://github.com/rustfs/rustfs/releases/download/1.0.6/rustfs-linux-aarch64-gnu-v1.0.6.zip"
+url_api = "https://api.github.com/repos/rustfs/rustfs/releases/assets/752702354"
+
+[tools."github:rustfs/rustfs"."platforms.linux-arm64-musl"]
+checksum = "sha256:dcbe86dbb0c521cb6738f72bb36a2d056866667d3d137c2118ee7e2cc9475855"
+checksum_source = "mise-versions"
+url = "https://github.com/rustfs/rustfs/releases/download/1.0.6/rustfs-linux-aarch64-musl-v1.0.6.zip"
+url_api = "https://api.github.com/repos/rustfs/rustfs/releases/assets/752702685"
+
+[tools."github:rustfs/rustfs"."platforms.linux-x64"]
+checksum = "sha256:4f0bf3fecbe861467427ff506aee22c302cfd5ac8b7dcbde71714f8e5e680dea"
+checksum_source = "mise-versions"
+url = "https://github.com/rustfs/rustfs/releases/download/1.0.6/rustfs-linux-x86_64-gnu-v1.0.6.zip"
+url_api = "https://api.github.com/repos/rustfs/rustfs/releases/assets/752703064"
+
+[tools."github:rustfs/rustfs"."platforms.linux-x64-musl"]
+checksum = "sha256:a4d109a09857c04bf5d11b2cec0fbbf0887819b9392e5d46d7d153dae6a1398f"
+checksum_source = "mise-versions"
+url = "https://github.com/rustfs/rustfs/releases/download/1.0.6/rustfs-linux-x86_64-musl-v1.0.6.zip"
+url_api = "https://api.github.com/repos/rustfs/rustfs/releases/assets/752703492"
+
+[tools."github:rustfs/rustfs"."platforms.macos-arm64"]
+checksum = "sha256:e0bf7e8aeee45490034576fde6513377db81844d8c40e24c57269e9bb274882f"
+checksum_source = "mise-versions"
+url = "https://github.com/rustfs/rustfs/releases/download/1.0.6/rustfs-macos-aarch64-v1.0.6.zip"
+url_api = "https://api.github.com/repos/rustfs/rustfs/releases/assets/752703783"
+
+[tools."github:rustfs/rustfs"."platforms.windows-x64"]
+checksum = "sha256:d718157c08ffcbc32e667176f941d6d36b37c7d73335b9f82d4d30a2d5ea5393"
+checksum_source = "mise-versions"
+url = "https://github.com/rustfs/rustfs/releases/download/1.0.6/rustfs-windows-x86_64-v1.0.6.zip"
+url_api = "https://api.github.com/repos/rustfs/rustfs/releases/assets/752704095"
+
 [[tools.rust]]
 version = "1.100.0"
 backend = "core:rust"
