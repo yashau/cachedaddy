@@ -65,13 +65,29 @@ pub trait Protocol: Send + Sync + Debug {
     }
 
     /// Answers an upstream's `401` carrying a `WWW-Authenticate` challenge (an OCI registry's
-    /// bearer token flow): the request that fetches a token for it, or `None` to give up, which
-    /// fails the fetch. The core sends it with the same hygiene as any upstream request, reads at
-    /// most 64 KiB of its answer, passes that to [`Protocol::token`] and retries the original
-    /// request once with `Authorization: Bearer <token>`. A token is reused for the same
-    /// challenge until shortly before it expires. The default gives up.
-    fn token_request(&self, challenge: &Challenge) -> Option<TokenRequest> {
-        let _ = challenge;
+    /// bearer token flow) to `upstream`, the request it refused: the request that fetches a token
+    /// for it, or `None` to give up, which fails the fetch. The core sends it with the same
+    /// hygiene as any upstream request, reads at most 64 KiB of its answer, passes that to
+    /// [`Protocol::token`] and retries the original request once with `Authorization: Bearer
+    /// <token>`. A token is reused for the same challenge, and for requests of the same
+    /// [`Protocol::token_scope`], until shortly before it expires. The default gives up.
+    fn token_request(
+        &self,
+        upstream: &UpstreamRequest,
+        challenge: &Challenge,
+    ) -> Option<TokenRequest> {
+        let _ = (upstream, challenge);
+        None
+    }
+
+    /// The token scope `upstream` needs, named before it is sent, so a cached token is tried
+    /// first instead of paying a `401` round trip for its challenge: requests of one scope share
+    /// a token. It must name everything the token depends on besides the upstream's origin (for
+    /// an OCI registry, the repository, the action and the account). A cached token the upstream
+    /// rejects is dropped and the challenge answered as usual. The default names none, so every
+    /// request meets its challenge first.
+    fn token_scope(&self, upstream: &UpstreamRequest) -> Option<String> {
+        let _ = upstream;
         None
     }
 
@@ -85,6 +101,38 @@ pub trait Protocol: Send + Sync + Debug {
         Err(Error::Invalid(
             "this protocol answers no token challenges".to_owned(),
         ))
+    }
+
+    /// The response field a stale entry of `plan` is revalidated by with a `HEAD` first, for
+    /// upstreams that count each `GET` (Docker Hub's pull limit counts manifest `GET`s, not
+    /// `HEAD`s). The core sends the plan's upstream requests as `HEAD`, with the entry's
+    /// validators: a `304`, or a `200` whose field equals the stored entry's, renews the entry
+    /// without a `GET`; any other answer goes on to the usual `GET`. The field must be one the
+    /// core stores with an entry (such as `docker-content-digest`). The default, `None`,
+    /// revalidates with a conditional `GET` alone.
+    fn head_validator(&self, plan: &Plan) -> Option<&'static str> {
+        let _ = plan;
+        None
+    }
+
+    /// Another key an object fetched for `plan` is recorded under too, once committed with
+    /// `digest`: an OCI manifest fetched by tag is also the manifest of its digest, so a request
+    /// by that digest is a hit without asking upstream again. The core records the same entry
+    /// under it, in the same commit. The default, `None`, records none.
+    fn digest_key(&self, plan: &Plan, digest: &Digest) -> Option<CacheKey> {
+        let _ = (plan, digest);
+        None
+    }
+
+    /// The body of an error the core answers for this cache, for clients that read errors in
+    /// their ecosystem's own format (an OCI registry's `{"errors":[...]}`): given the request's
+    /// path below the cache's prefix, the status and the core's message. Applied to every 4xx
+    /// and 5xx the core answers itself once the request is routed to this cache (never to an
+    /// upstream's answer passed through); the status and the other fields stay. The default,
+    /// `None`, keeps the core's plain text.
+    fn error_document(&self, path: &str, status: u16, message: &str) -> Option<Document> {
+        let _ = (path, status, message);
+        None
     }
 }
 
@@ -117,6 +165,10 @@ pub struct TokenRequest {
     /// Whether to send the cache's configured upstream credentials with it (a registry's token
     /// endpoint takes the account's basic credentials); without them the token is anonymous.
     pub credentials: bool,
+    /// An `Authorization` value of the protocol's own to send with it, such as one account's
+    /// basic credentials when a cache fronts several registries. It goes only to the token
+    /// request's URL, never to a redirect; the core strips `authorization` from `headers`.
+    pub authorization: Option<Secret>,
 }
 
 /// A token from a token endpoint.
