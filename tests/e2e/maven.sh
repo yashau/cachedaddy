@@ -4,10 +4,11 @@
 # it can run beside the other e2e caches).
 #   setup     installs the binary as unit E2E_MAVEN_UNIT with its own user, configuration (two
 #             caches: maven-central at /maven2 and gradle-plugins at /gradle-plugins) and data
-#             directory; plain HTTP on E2E_MAVEN_PORT; starts it on an empty store.
+#             directory, and google and spring-milestone for `extras`; plain HTTP on
+#             E2E_MAVEN_PORT; starts it on an empty store.
 #   client    pins gradle with mise in a client directory and writes the two projects (a Maven
 #             pom and a Gradle build of the same dependencies) and the Maven settings.
-#   direct    resolves both projects straight from Central and the plugin portal: Maven's
+#   direct    (or direct-maven, direct-gradle for one) resolves both projects straight from Central and the plugin portal: Maven's
 #             `dependency:go-offline` into its own local repository (each file's sha1 listed),
 #             Gradle's `--write-verification-metadata sha256` (the sha256 of every file).
 #   fresh     restarts the unit on an empty store.
@@ -24,7 +25,9 @@
 #             each with its own local repository: upstream fetches counted against the objects
 #             fetched, and every run's files equal to the direct run's.
 #   extras    a release file's checksum fields against Central's, a 404 remembered, a path
-#             outside the layout and a deploy refused without asking upstream.
+#             outside the layout and a deploy refused without asking upstream; a jar of Google's
+#             repository verified against its .sha256 (two more caches: google, with
+#             sha256_files, and spring-milestone, an Artifactory sending x-checksum-sha256).
 #   stop      stops and disables the unit and deletes its data directory.
 # Needs sudo on the server; Maven, a JDK and mise on the client. Usage: maven.sh <step>...
 # Remote snippets are single-quoted on purpose: they expand on the server or the client.
@@ -42,6 +45,10 @@ HOST=${E2E_MAVEN_HOST:-$E2E_SERVER_ADDR}
 BASE="http://$HOST:$PORT"
 DIR=${E2E_MAVEN_CLIENT_DIR:-e2e-maven} # on the client, under its home
 GRADLE=${E2E_MAVEN_GRADLE:-9.8.2}
+# Apache's own Maven distribution, pinned with mise; empty for the system's `mvn`. Ubuntu's
+# package ships without Maven Resolver's HTTP transporter and falls back to Wagon, which reads
+# no checksum fields.
+MAVEN=${E2E_MAVEN_MAVEN:-3.9.12}
 SPRING_BOOT=${E2E_MAVEN_SPRING_BOOT:-4.0.10}
 DEPENDENCY_MANAGEMENT=${E2E_MAVEN_DEPENDENCY_MANAGEMENT:-1.1.7}
 DEPENDENCY_PLUGIN=${E2E_MAVEN_DEPENDENCY_PLUGIN:-3.9.0}
@@ -54,6 +61,10 @@ PARALLEL=${E2E_MAVEN_PARALLEL:-16}
 PARALLEL_OPTS=${E2E_MAVEN_PARALLEL_OPTS:--Xmx128m -XX:+UseSerialGC -XX:TieredStopAtLevel=1 -XX:ReservedCodeCacheSize=32m}
 DATA=/var/lib/$E2E_UNIT
 CENTRAL=https://repo.maven.apache.org/maven2
+# A file of Google's repository (which publishes .sha256 files) and of Spring's milestone
+# repository (Artifactory, which sends x-checksum-sha256).
+GOOGLE_FILE=${E2E_MAVEN_GOOGLE_FILE:-/androidx/annotation/annotation-jvm/1.9.1/annotation-jvm-1.9.1.jar}
+SPRING_FILE=${E2E_MAVEN_SPRING_FILE:-/org/springframework/spring-core/7.0.0-M9/spring-core-7.0.0-M9.pom}
 
 upstream_fetches() { # <cache>: upstream requests so far
   metrics | metric_sum http_client_request_duration_seconds_count "cache=\"$1\""
@@ -131,6 +142,21 @@ path_prefix = "/gradle-plugins"
 upstream = "https://plugins.gradle.org/m2"
 fetch = { redirect_hosts = ["plugins-artifacts.gradle.org", "repo.maven.apache.org"] }
 
+[[cache]]
+name = "google"
+type = "maven"
+hosts = ["$host"]
+path_prefix = "/google"
+upstream = "https://dl.google.com/dl/android/maven2"
+sha256_files = true
+
+[[cache]]
+name = "spring-milestone"
+type = "maven"
+hosts = ["$host"]
+path_prefix = "/spring-milestone"
+upstream = "https://repo.spring.io/milestone"
+
 [blob]
 type = "fs"
 path = "/var/lib/$unit/blobs"
@@ -176,16 +202,17 @@ EOF
 
   client)
     on_client "$DIR" "$BASE" "$GRADLE" "$SPRING_BOOT" "$DEPENDENCY_MANAGEMENT" \
-      "$DEPENDENCY_PLUGIN" "$STARTERS" <<'EOF'
+      "$DEPENDENCY_PLUGIN" "$STARTERS" "$MAVEN" <<'EOF'
 set -euo pipefail
-base=$HOME/$1 cache=$2 gradle=$3 boot=$4 management=$5 plugin=$6 starters=$7
+base=$HOME/$1 cache=$2 gradle=$3 boot=$4 management=$5 plugin=$6 starters=$7 maven=$8
 mkdir -p "$base"
 cd "$base"
 printf '[tools]\ngradle = "%s"\n' "$gradle" >mise.toml
+if [ -n "$maven" ]; then printf 'maven = "%s"\n' "$maven" >>mise.toml; fi
 mise trust -q mise.toml
 mise install -q >/dev/null
 mise exec -- gradle --version | grep -E '^(Gradle|Launcher JVM)'
-mvn -v | head -1
+echo "$(mise exec -- mvn -v | head -1) at $(mise exec -- which mvn)"
 # The Maven project.
 mkdir -p mvn
 {
@@ -258,6 +285,8 @@ KTS
     while read -r starter; do printf '  implementation("org.springframework.boot:%s")\n' "$starter"; done <<<"$starters"
     cat <<'KTS'
 }
+// The client may have a JRE alone: resolve without asking a compiler toolchain for its version.
+java { disableAutoTargetJvm() }
 // Downloads every resolvable configuration's files.
 tasks.register("resolveAll") {
   doLast { configurations.filter { it.isCanBeResolved }.forEach { it.files } }
@@ -270,14 +299,14 @@ EOF
     check $? "maven: gradle pinned, projects and settings written"
     ;;
 
-  direct)
+  direct | direct-maven)
     on_client "$DIR" <<'EOF'
 set -euo pipefail
 base=$HOME/$1
 cd "$base"
-for d in repo-direct gradle-home-direct; do if [ -d "$d" ]; then rm -r -- "$d"; fi; done
+if [ -d repo-direct ]; then rm -r -- repo-direct; fi
 start=$(date +%s.%N)
-(cd mvn && mvn -B -q -s ../settings-direct.xml -Dmaven.repo.local="$base/repo-direct" dependency:go-offline)
+(cd mvn && mise exec -- mvn -B -q -s ../settings-direct.xml -Dmaven.repo.local="$base/repo-direct" dependency:go-offline)
 end=$(date +%s.%N)
 # Every artefact (jars, poms and the rest) with its sha1: what each cached run must equal.
 (cd repo-direct && find . -type f ! -name '_remote.repositories' ! -name '*.lastUpdated' \
@@ -285,17 +314,29 @@ end=$(date +%s.%N)
   ! -name 'maven-metadata-*.xml' -exec sha1sum {} + | sort -k2) >direct.sha1
 printf '  maven direct: %.1f s, %s files, %s MB\n' "$(echo "$end - $start" | bc)" \
   "$(wc -l <direct.sha1)" "$(du -sm repo-direct | cut -f1)"
+EOF
+    check $? "maven: the Maven project resolved directly against Central"
+    ;;&
+
+  direct | direct-gradle)
+    on_client "$DIR" <<'EOF'
+set -euo pipefail
+base=$HOME/$1
+cd "$base"
+if [ -d gradle-home-direct ]; then rm -r -- gradle-home-direct; fi
+rm -f gradle-direct/gradle/verification-metadata.xml
 start=$(date +%s.%N)
 (cd gradle-direct && GRADLE_USER_HOME="$base/gradle-home-direct" mise exec -- gradle -q \
-  --no-configuration-cache --no-daemon --write-verification-metadata sha256 help)
+  --no-configuration-cache --no-daemon --write-verification-metadata sha256 help >/dev/null)
 (cd gradle-direct && GRADLE_USER_HOME="$base/gradle-home-direct" mise exec -- gradle -q \
   --no-configuration-cache --no-daemon resolveAll)
 end=$(date +%s.%N)
 cp gradle-direct/gradle/verification-metadata.xml verification-direct.xml
-printf '  gradle direct: %.1f s, %s components with sha256\n' "$(echo "$end - $start" | bc)" \
-  "$(grep -c '<component ' verification-direct.xml)"
+printf '  gradle direct: %.1f s, %s components with sha256, %s files\n' "$(echo "$end - $start" | bc)" \
+  "$(grep -c '<component ' verification-direct.xml)" \
+  "$(find gradle-home-direct/caches/modules-2/files-2.1 -type f | wc -l)"
 EOF
-    check $? "maven: both projects resolved directly against upstream"
+    check $? "maven: the Gradle build resolved directly against Central and the plugin portal"
     ;;
 
   fresh)
@@ -314,7 +355,7 @@ cd "$base"
 repo=$base/repo-$run
 if [ -d "$repo" ]; then rm -r -- "$repo"; fi
 start=$(date +%s.%N)
-(cd mvn && mvn -B -q -s ../settings-cache.xml -Dmaven.repo.local="$repo" dependency:go-offline)
+(cd mvn && mise exec -- mvn -B -q -s ../settings-cache.xml -Dmaven.repo.local="$repo" dependency:go-offline)
 end=$(date +%s.%N)
 (cd "$repo" && find . -type f ! -name '_remote.repositories' ! -name '*.lastUpdated' \
   ! -name '*.sha1' ! -name '*.md5' ! -name '*.sha256' ! -name '*.sha512' ! -name 'resolver-status.properties' \
@@ -358,7 +399,7 @@ start=$(date +%s.%N)
 if [ "$run" = cold ]; then
   rm -f gradle/verification-metadata.xml
   GRADLE_USER_HOME=$home mise exec -- gradle -q --no-configuration-cache --no-daemon \
-    --write-verification-metadata sha256 help
+    --write-verification-metadata sha256 help >/dev/null
   GRADLE_USER_HOME=$home mise exec -- gradle -q --no-configuration-cache --no-daemon resolveAll
   # Through the cache, the same components with the same sha256 as directly (the origin
   # comments aside).
@@ -411,7 +452,7 @@ for i in $(seq 1 "$n"); do if [ -d "$base/par-$i" ]; then rm -r -- "$base/par-$i
 start=$(date +%s.%N)
 pids=()
 for i in $(seq 1 "$n"); do
-  MAVEN_OPTS=$opts mvn -B -q -s ../settings-cache.xml -Dmaven.repo.local="$base/par-$i" \
+  MAVEN_OPTS=$opts mise exec -- mvn -B -q -s ../settings-cache.xml -Dmaven.repo.local="$base/par-$i" \
     dependency:go-offline >"$base/par-$i.log" 2>&1 &
   pids+=($!)
 done
@@ -472,6 +513,33 @@ status=$(curl -s -o /dev/null -w '%{http_code}' -X PUT --data x "$cache/maven2/o
 exit "$fail"
 EOF
     check $? "maven: checksum fields replayed, 404s, the strict layout and deploys"
+    # The two ways an artefact is verified against upstream's SHA-256: Google's .sha256 files
+    # (fetched first), Artifactory's x-checksum-sha256 field.
+    since=$(server_now)
+    on_client "$BASE" "$GOOGLE_FILE" "$SPRING_FILE" <<'EOF'
+set -euo pipefail
+cache=$1 google=$2 spring=$3
+fail=0
+want=$(curl -fsS "https://dl.google.com/dl/android/maven2$google.sha256")
+got=$(curl -fsS "$cache/google$google" | sha256sum | cut -d' ' -f1)
+[ "$got" = "$want" ] || { echo "  google: $got, its .sha256 says $want"; fail=1; }
+want=$(curl -fsSI "https://repo.spring.io/milestone$spring" | tr -d '\r' |
+  awk 'tolower($1) == "x-checksum-sha256:" { print $2 }')
+got=$(curl -fsS -D head.txt "$cache/spring-milestone$spring" | sha256sum | cut -d' ' -f1)
+replayed=$(tr -d '\r' <head.txt | awk 'tolower($1) == "x-checksum-sha256:" { print $2 }')
+rm -f head.txt
+[ -n "$want" ] && [ "$got" = "$want" ] && [ "$replayed" = "$want" ] ||
+  { echo "  spring: $got, replayed $replayed, upstream says $want"; fail=1; }
+echo "  google's and Artifactory's sha256 match the bytes served"
+exit "$fail"
+EOF
+    check $? "maven: artefacts from a .sha256 repository and an Artifactory one served intact"
+    access_since "$since" | jq -r 'select(.cache == "google") | "  google: \(.result) \(.path)"'
+    # The jar's miss made two upstream requests: its .sha256, then the jar.
+    google=$(upstream_fetches google)
+    echo "  google upstream requests: $google"
+    [ "$google" = 2 ]
+    check $? "maven: the google cache fetched the .sha256 first ($google requests for one jar)"
     after=$(upstream_fetches maven-central)
     # Two HEADs and a GET of the pom are one fetch, the 404 one, the rest none.
     echo "  upstream requests: $((after - before))"
@@ -488,6 +556,8 @@ if sudo test -d "$data"; then sudo rm -r -- "$data"; fi
 echo "  stopped and disabled $unit, deleted $data"
 EOF
     ;;
+
+  direct-maven) ;; # done above, falling through to the Gradle arm
 
   *) echo "unknown step $step" >&2; exit 2 ;;
   esac
