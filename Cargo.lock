@@ -264,6 +264,7 @@ version = "0.0.0"
 dependencies = [
  "bytes",
  "cachedaddy-api",
+ "cachedaddy-auth-github",
  "cachedaddy-blob-fs",
  "cachedaddy-blob-s3",
  "cachedaddy-conformance",
@@ -309,6 +310,26 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror",
+]
+
+[[package]]
+name = "cachedaddy-auth-github"
+version = "0.0.0"
+dependencies = [
+ "base64 0.23.1",
+ "cachedaddy-api",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "reqwest",
+ "ring",
+ "rustls",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "toml",
+ "tracing",
 ]
 
 [[package]]

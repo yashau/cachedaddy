@@ -147,6 +147,15 @@ pub trait EvictionView: Send + Sync + Debug {
 
     /// Every referenced blob, least recently used first.
     fn blobs_by_last_used(&self) -> BoxStream<'_, Result<BlobSummary>>;
+
+    /// The caches whose entries refer to `blob`, each once, in name order; empty for a blob no
+    /// entry refers to. For the global budget, which leaves alone what a cache kept outside it
+    /// refers to (the Actions cache, whose data cannot be refetched).
+    ///
+    /// # Errors
+    ///
+    /// The backend's error.
+    fn blob_caches(&self, blob: Digest) -> BoxFuture<'_, Result<Vec<CacheName>>>;
 }
 
 /// Names one entry: a key within a cache.

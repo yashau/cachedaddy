@@ -1,12 +1,13 @@
-//! The three built-in eviction policies (R31), each registered through a [`Factory`] like any
-//! plugin: a cache's idle age, a cache's maximum size, and the global budget.
+//! The built-in eviction policies (R31), each registered through a [`Factory`] like any plugin:
+//! a cache's idle age, a cache's maximum size, a writing cache's maximum size per repository
+//! (the Actions cache, R11), and the global budget.
 //!
 //! Each sees only the [`EvictionView`] and returns [`Victims`]. The two size limits have
 //! hysteresis: once usage passes the limit they choose victims until it is down to the low-water
 //! mark (a percentage of the limit), and keep doing so on later calls until it is, so a cache
 //! hovering at its limit is not evicted a little on every commit.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, SystemTime};
 
@@ -17,6 +18,7 @@ use cachedaddy_api::{
 use serde::{Deserialize, Serialize};
 
 use super::next;
+use crate::fetch::write::repository_of;
 
 /// A policy with the name it is counted under (`cachedaddy.evictions`' `reason`): its factory's
 /// type.
@@ -39,6 +41,17 @@ pub struct Limits {
     pub low_water: u8,
 }
 
+impl Limits {
+    /// The caches kept outside the global budget.
+    fn outside_budget(&self) -> Vec<CacheName> {
+        self.caches
+            .iter()
+            .filter(|cache| cache.outside_budget)
+            .map(|cache| cache.name.clone())
+            .collect()
+    }
+}
+
 /// One cache's limits.
 #[derive(Debug, Clone)]
 pub struct CacheLimits {
@@ -50,11 +63,18 @@ pub struct CacheLimits {
     pub max_size: Option<u64>,
     /// `max_idle`, if set.
     pub max_idle: Option<Duration>,
+    /// The most each repository's entries may hold, if set: a writing cache's (the Actions
+    /// cache's keys name their repository, `fetch::write`).
+    pub max_size_per_repository: Option<u64>,
+    /// Whether the global budget leaves the cache alone: its data cannot be refetched (R46), so
+    /// only its own limits evict it.
+    pub outside_budget: bool,
 }
 
 /// The built-in policies for `limits`, each built through its factory: every cache's idle age
-/// first (it frees space without regard to size), then every cache's maximum size, then the
-/// global budget, so each sees what the ones before it freed. An unset limit has no policy.
+/// first (it frees space without regard to size), then every cache's maximum size, then each
+/// writing cache's size per repository, then the global budget, so each sees what the ones
+/// before it freed. An unset limit has no policy.
 ///
 /// # Errors
 ///
@@ -80,10 +100,21 @@ pub async fn built_in(limits: &Limits) -> Result<Vec<NamedPolicy>> {
             policies.push(named(&MaxSizeFactory, config).await?);
         }
     }
+    for cache in &limits.caches {
+        if let Some(max_size) = cache.max_size_per_repository {
+            let config = RepositorySizeConfig {
+                cache: cache.name.clone(),
+                max_size: ByteSize(max_size),
+                low_water: limits.low_water,
+            };
+            policies.push(named(&RepositorySizeFactory, config).await?);
+        }
+    }
     if let Some(max_size) = limits.max_size {
         let config = BudgetConfig {
             max_size: ByteSize(max_size),
             low_water: limits.low_water,
+            outside: limits.outside_budget(),
         };
         policies.push(named(&BudgetFactory, config).await?);
     }
@@ -257,6 +288,111 @@ impl Factory for MaxSizeFactory {
 }
 
 // ---------------------------------------------------------------------------------------------
+// A writing cache's maximum size per repository.
+
+/// A writing cache's maximum size per repository (GitHub's 10 GB a repository for the Actions
+/// cache): a repository past it loses its least recently used entries until it is down to the
+/// low-water mark, and other repositories keep theirs. Each blob counts once per repository.
+#[derive(Debug)]
+pub struct RepositorySize {
+    cache: CacheName,
+    limit: u64,
+    target: u64,
+}
+
+impl EvictionPolicy for RepositorySize {
+    fn choose<'a>(
+        &'a self,
+        view: &'a dyn EvictionView,
+        _now: SystemTime,
+    ) -> BoxFuture<'a, Result<Victims>> {
+        Box::pin(async move {
+            // One listing to size each repository, another to choose from those over.
+            let mut sizes: BTreeMap<String, (u64, HashSet<cachedaddy_api::Digest>)> =
+                BTreeMap::new();
+            let mut entries = view.entries_by_last_used(self.cache.clone());
+            while let Some(entry) = next(&mut entries).await {
+                let entry = entry?;
+                let Some(repository) = repository_of(entry.key.key.as_str()) else {
+                    continue;
+                };
+                let (size, seen) = sizes.entry(repository.to_owned()).or_default();
+                if seen.insert(entry.digest) {
+                    *size = size.saturating_add(entry.size);
+                }
+            }
+            drop(entries);
+            let mut over: BTreeMap<String, (u64, HashSet<cachedaddy_api::Digest>)> = sizes
+                .into_iter()
+                .filter(|(_, (size, _))| *size > self.limit)
+                .map(|(repository, (size, _))| (repository, (size - self.target, HashSet::new())))
+                .collect();
+            let mut victims = Victims::default();
+            if over.is_empty() {
+                return Ok(victims);
+            }
+            let mut entries = view.entries_by_last_used(self.cache.clone());
+            while victims.entries.len() < Victims::MAX && !over.is_empty() {
+                let Some(entry) = next(&mut entries).await else {
+                    break;
+                };
+                let entry = entry?;
+                let Some(repository) = repository_of(entry.key.key.as_str()) else {
+                    continue;
+                };
+                let Some((left, freed)) = over.get_mut(repository) else {
+                    continue;
+                };
+                let repository = repository.to_owned();
+                if freed.insert(entry.digest) {
+                    *left = left.saturating_sub(entry.size);
+                }
+                victims.entries.push(entry.key);
+                if *left == 0 {
+                    over.remove(&repository);
+                }
+            }
+            Ok(victims)
+        })
+    }
+}
+
+/// The settings of a [`RepositorySize`] policy.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RepositorySizeConfig {
+    /// The cache.
+    pub cache: CacheName,
+    /// Each repository's limit.
+    pub max_size: ByteSize,
+    /// What a repository past it is brought down to, a percentage of `max_size`.
+    pub low_water: u8,
+}
+
+/// The factory of [`RepositorySize`], type `repository-size`.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct RepositorySizeFactory;
+
+impl Factory for RepositorySizeFactory {
+    type Plugin = dyn EvictionPolicy;
+    type Config = RepositorySizeConfig;
+    const TYPE: &'static str = "repository-size";
+
+    fn build(
+        &self,
+        config: RepositorySizeConfig,
+    ) -> BoxFuture<'static, Result<Arc<dyn EvictionPolicy>>> {
+        Box::pin(async move {
+            Ok(Arc::new(RepositorySize {
+                cache: config.cache,
+                limit: config.max_size.0,
+                target: low_water(config.max_size.0, config.low_water),
+            }) as Arc<dyn EvictionPolicy>)
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
 // The global budget.
 
 /// The global budget, `[limits] max_size`: past it, the least recently used blobs go, each with
@@ -271,6 +407,8 @@ pub struct Budget {
     limit: u64,
     target: u64,
     draining: Mutex<bool>,
+    /// Caches it leaves alone: their bytes are not counted and their blobs never chosen.
+    outside: Vec<CacheName>,
 }
 
 impl EvictionPolicy for Budget {
@@ -280,9 +418,12 @@ impl EvictionPolicy for Budget {
         _now: SystemTime,
     ) -> BoxFuture<'a, Result<Victims>> {
         Box::pin(async move {
-            let used = referenced(view).await?;
+            let mut used = referenced(view).await?;
+            for cache in &self.outside {
+                used = used.saturating_sub(view.cache_size(cache.clone()).await?);
+            }
             match over(&self.draining, used, self.limit, self.target) {
-                Some(over) => Ok(lru_blobs(view, over).await?.0),
+                Some(over) => Ok(lru_blobs_outside(view, over, &self.outside).await?.0),
                 None => Ok(Victims::default()),
             }
         })
@@ -299,6 +440,15 @@ pub(crate) async fn referenced(view: &dyn EvictionView) -> Result<u64> {
 /// The least recently used blobs that free `over` bytes, at most [`Victims::MAX`] of them, and
 /// the bytes they free.
 pub(crate) async fn lru_blobs(view: &dyn EvictionView, over: u64) -> Result<(Victims, u64)> {
+    lru_blobs_outside(view, over, &[]).await
+}
+
+/// As [`lru_blobs`], skipping every blob an entry of a cache in `outside` refers to.
+async fn lru_blobs_outside(
+    view: &dyn EvictionView,
+    over: u64,
+    outside: &[CacheName],
+) -> Result<(Victims, u64)> {
     let mut victims = Victims::default();
     let mut freed = 0u64;
     let mut blobs = view.blobs_by_last_used();
@@ -307,6 +457,15 @@ pub(crate) async fn lru_blobs(view: &dyn EvictionView, over: u64) -> Result<(Vic
             break;
         };
         let blob = blob?;
+        if !outside.is_empty()
+            && view
+                .blob_caches(blob.digest)
+                .await?
+                .iter()
+                .any(|cache| outside.contains(cache))
+        {
+            continue;
+        }
         freed = freed.saturating_add(blob.size);
         victims.blobs.push(blob.digest);
     }
@@ -321,6 +480,9 @@ pub struct BudgetConfig {
     pub max_size: ByteSize,
     /// What it is brought down to once passed, a percentage of `max_size`.
     pub low_water: u8,
+    /// Caches it leaves alone.
+    #[serde(default)]
+    pub outside: Vec<CacheName>,
 }
 
 /// The factory of [`Budget`], type `budget`.
@@ -338,6 +500,7 @@ impl Factory for BudgetFactory {
                 limit: config.max_size.0,
                 target: low_water(config.max_size.0, config.low_water),
                 draining: Mutex::new(false),
+                outside: config.outside,
             }) as Arc<dyn EvictionPolicy>)
         })
     }

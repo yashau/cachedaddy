@@ -2,13 +2,16 @@
 
 use std::sync::Arc;
 
-use cachedaddy_api::{CacheName, Protocol};
+use cachedaddy_api::{CacheName, JobTokenValidator, Protocol};
 use cachedaddy_core::evict::{CacheLimits, Limits};
 use cachedaddy_core::{Route, RouteTable, Spec};
 
 use crate::config::Config;
 
-/// The route table for `config`'s caches, each with its built protocol.
+/// A cache's built job-token validator, by cache.
+pub type Validators = [(CacheName, Arc<dyn JobTokenValidator>)];
+
+/// The route table for `config`'s caches, each with its built protocol and validator.
 ///
 /// # Errors
 ///
@@ -17,6 +20,7 @@ use crate::config::Config;
 pub fn routes(
     config: &Config,
     protocols: &[(CacheName, Arc<dyn Protocol>)],
+    validators: &Validators,
 ) -> Result<RouteTable, String> {
     let mut routes = Vec::new();
     for cache in &config.cache {
@@ -36,8 +40,11 @@ pub fn routes(
             protocol,
             // No auth scheme plugin exists yet, so the configuration names none.
             auth: Vec::new(),
-            // No job-token validator plugin exists yet: a writing cache refuses every token.
-            validator: None,
+            // A writing cache without one refuses every token.
+            validator: validators
+                .iter()
+                .find(|(name, _)| *name == common.name)
+                .map(|(_, validator)| Arc::clone(validator)),
             fetch: common.fetch.clone(),
         });
     }
@@ -45,18 +52,32 @@ pub fn routes(
 }
 
 /// The limits the evictor's built-in policies enforce for `config`: each cache's `max_size` and
-/// `max_idle`, `[limits] max_size` and `[eviction] low_water`.
+/// `max_idle`, a writing cache's retention ([`cachedaddy_api::Protocol::retention`]: its
+/// default idle age, its size per repository, whether the global budget leaves it alone),
+/// `[limits] max_size` and `[eviction] low_water`.
 #[must_use]
-pub fn eviction_limits(config: &Config) -> Limits {
+pub fn eviction_limits(config: &Config, protocols: &[(CacheName, Arc<dyn Protocol>)]) -> Limits {
     Limits {
         caches: config
             .cache
             .iter()
-            .map(|cache| CacheLimits {
-                name: cache.common.name.clone(),
-                ecosystem: cache.common.type_name.clone(),
-                max_size: cache.common.max_size.map(|size| size.0),
-                max_idle: cache.common.max_idle.map(|idle| idle.0),
+            .map(|cache| {
+                let retention = protocols
+                    .iter()
+                    .find(|(name, _)| *name == cache.common.name)
+                    .and_then(|(_, protocol)| protocol.retention());
+                CacheLimits {
+                    name: cache.common.name.clone(),
+                    ecosystem: cache.common.type_name.clone(),
+                    max_size: cache.common.max_size.map(|size| size.0),
+                    max_idle: cache
+                        .common
+                        .max_idle
+                        .map(|idle| idle.0)
+                        .or_else(|| retention.and_then(|r| r.max_idle)),
+                    max_size_per_repository: retention.and_then(|r| r.max_size_per_repository),
+                    outside_budget: retention.is_some_and(|r| !r.in_global_budget),
+                }
             })
             .collect(),
         max_size: config.limits.max_size.map(|size| size.0),
@@ -79,11 +100,15 @@ pub fn eviction_caches(config: &Config) -> Vec<(CacheName, String)> {
 /// # Errors
 ///
 /// As [`routes`].
-pub fn spec(config: &Config, protocols: &[(CacheName, Arc<dyn Protocol>)]) -> Result<Spec, String> {
+pub fn spec(
+    config: &Config,
+    protocols: &[(CacheName, Arc<dyn Protocol>)],
+    validators: &Validators,
+) -> Result<Spec, String> {
     Ok(Spec {
         listeners: config.listener.clone(),
         admin: config.admin.clone(),
-        routes: routes(config, protocols)?,
+        routes: routes(config, protocols, validators)?,
     })
 }
 
@@ -124,7 +149,7 @@ mod tests {
         let protocols = runtime
             .block_on(build_caches(loaded.plugins.caches))
             .unwrap();
-        let table = routes(&loaded.config, &protocols).unwrap();
+        let table = routes(&loaded.config, &protocols, &[]).unwrap();
         assert_eq!(table.len(), 2);
         let (npm, rest) = table.route("npm.old.example.org", "/lodash").unwrap();
         assert_eq!((npm.name.as_str(), rest), ("npm", "/lodash"));
@@ -165,7 +190,7 @@ mod tests {
         "#;
         let loaded =
             config::parse(text, Vec::<(OsString, OsString)>::new(), &dummy::registry()).unwrap();
-        let limits = super::eviction_limits(&loaded.config);
+        let limits = super::eviction_limits(&loaded.config, &[]);
         assert_eq!((limits.max_size, limits.low_water), (Some(1 << 30), 80));
         let caches: Vec<_> = limits
             .caches
@@ -200,6 +225,109 @@ mod tests {
         let reasons: Vec<_> = policies.iter().map(|p| p.reason).collect();
         assert_eq!(reasons, ["idle-age", "max-size", "budget"]);
         assert_eq!(super::eviction_caches(&loaded.config).len(), 2);
+    }
+
+    /// A writing cache's protocol: its retention, kept outside the global budget or not.
+    #[derive(Debug)]
+    struct Writing(bool);
+
+    impl cachedaddy_api::Protocol for Writing {
+        fn classify(
+            &self,
+            _: &cachedaddy_api::Request,
+        ) -> cachedaddy_api::Result<cachedaddy_api::Plan> {
+            Err(cachedaddy_api::Error::NotFound)
+        }
+        fn retention(&self) -> Option<cachedaddy_api::Retention> {
+            Some(cachedaddy_api::Retention {
+                max_idle: Some(std::time::Duration::from_hours(168)),
+                max_size_per_repository: Some(10 << 30),
+                in_global_budget: self.0,
+            })
+        }
+    }
+
+    #[test]
+    fn a_writing_caches_retention_fills_in_its_limits() {
+        let text = r#"
+            [limits]
+            max_size = "1GiB"
+
+            [[cache]]
+            name = "actions"
+            type = "dummy"
+            hosts = ["actions.example.org"]
+
+            [[cache]]
+            name = "budgeted"
+            type = "dummy"
+            hosts = ["budgeted.example.org"]
+            max_idle = "1d"
+
+            [blob]
+            type = "dummy"
+
+            [metadata]
+            type = "dummy"
+        "#;
+        let loaded =
+            config::parse(text, Vec::<(OsString, OsString)>::new(), &dummy::registry()).unwrap();
+        let name = |n: &str| cachedaddy_api::CacheName::new(n).unwrap();
+        let protocols: Vec<(
+            cachedaddy_api::CacheName,
+            std::sync::Arc<dyn cachedaddy_api::Protocol>,
+        )> = vec![
+            (name("actions"), std::sync::Arc::new(Writing(false))),
+            (name("budgeted"), std::sync::Arc::new(Writing(true))),
+        ];
+        let limits = super::eviction_limits(&loaded.config, &protocols);
+        let caches: Vec<_> = limits
+            .caches
+            .iter()
+            .map(|c| {
+                (
+                    c.name.as_str(),
+                    c.max_idle,
+                    c.max_size_per_repository,
+                    c.outside_budget,
+                )
+            })
+            .collect();
+        // Its own max_idle wins over the protocol's.
+        assert_eq!(
+            caches,
+            [
+                (
+                    "actions",
+                    Some(std::time::Duration::from_hours(168)),
+                    Some(10 << 30),
+                    true
+                ),
+                (
+                    "budgeted",
+                    Some(std::time::Duration::from_hours(24)),
+                    Some(10 << 30),
+                    false
+                ),
+            ]
+        );
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let policies = runtime
+            .block_on(cachedaddy_core::evict::built_in(&limits))
+            .unwrap();
+        let reasons: Vec<_> = policies.iter().map(|p| p.reason).collect();
+        assert_eq!(
+            reasons,
+            [
+                "idle-age",
+                "idle-age",
+                "repository-size",
+                "repository-size",
+                "budget"
+            ]
+        );
     }
 
     /// The whole `serve` path with the compiled-in storage: configuration, every plugin built
@@ -245,7 +373,7 @@ mod tests {
         registry.protocol.add(dummy::Protocol);
         let loaded = config::parse(&text, Vec::<(OsString, OsString)>::new(), &registry).unwrap();
         let instances = loaded.plugins.build().await.unwrap();
-        let spec = super::spec(&loaded.config, &instances.caches).unwrap();
+        let spec = super::spec(&loaded.config, &instances.caches, &instances.validators).unwrap();
         let metrics = Arc::new(Metrics::new().unwrap());
         let config = &loaded.config;
         let fetcher = Arc::new(
