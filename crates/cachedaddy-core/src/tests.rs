@@ -260,9 +260,84 @@ async fn routes_by_host_and_alias() {
     assert!(
         reply
             .body
-            .contains("base_url: http://NPM-old.example.org:8080\n"),
+            .contains("base_url: http://npm-old.example.org:8080\n"),
         "{reply:?}"
     );
+}
+
+#[tokio::test]
+async fn spellings_of_one_host_are_one_base_url() {
+    let (_server, address) = start(Listener::new(local())).await;
+    // The five spellings the Envoy run sent (case, port, trailing dot), and two more.
+    for host in [
+        "npm.example.org",
+        "NPM.EXAMPLE.ORG",
+        "npm.example.org:80",
+        "npm.example.org.",
+        "Npm.Example.Org.:80",
+        "npm.example.org:",
+        "npm.example.org:0080",
+    ] {
+        let reply = send(address, &get(host, "/lodash")).await;
+        assert!(reply.body.contains("cache: npm\n"), "{host}: {reply:?}");
+        assert!(
+            reply.body.contains("base_url: http://npm.example.org\n"),
+            "{host}: {reply:?}"
+        );
+    }
+    // Another port is another endpoint; so is 443 over plain HTTP.
+    for (host, base) in [
+        ("NPM.example.org.:8080", "http://npm.example.org:8080"),
+        ("npm.example.org:443", "http://npm.example.org:443"),
+    ] {
+        let reply = send(address, &get(host, "/lodash")).await;
+        assert!(
+            reply.body.contains(&format!("base_url: {base}\n")),
+            "{host}: {reply:?}"
+        );
+    }
+    // Behind a trusted proxy, the default port is the forwarded scheme's.
+    let mut listener = Listener::new(local());
+    listener.trusted_proxies = prefixes(&["127.0.0.0/8"]);
+    let (_server, address) = start(listener).await;
+    for (headers, base) in [
+        (
+            "X-Forwarded-Proto: https\r\nX-Forwarded-Host: NPM.example.org.:443\r\n",
+            "https://npm.example.org",
+        ),
+        (
+            "X-Forwarded-Proto: https\r\nX-Forwarded-Host: npm.example.org:80\r\n",
+            "https://npm.example.org:80",
+        ),
+    ] {
+        let reply = send(address, &with_headers("internal", "/lodash", headers)).await;
+        assert!(
+            reply.body.contains(&format!("base_url: {base}\n")),
+            "{headers}: {reply:?}"
+        );
+    }
+    let reply = send(
+        address,
+        &with_headers(
+            "npm.example.org:443",
+            "/lodash",
+            "X-Forwarded-Proto: https\r\n",
+        ),
+    )
+    .await;
+    assert!(
+        reply.body.contains("base_url: https://npm.example.org\n"),
+        "{reply:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_host_that_is_not_a_host_and_port_is_400() {
+    let (_server, address) = start(Listener::new(local())).await;
+    for host in ["npm.example.org:99999", "npm.example.org:http", "[::1"] {
+        let reply = send(address, &get(host, "/lodash")).await;
+        assert_eq!(reply.status, 400, "{host}: {reply:?}");
+    }
 }
 
 #[tokio::test]
@@ -393,8 +468,73 @@ async fn allowlists_see_the_client_behind_a_trusted_proxy() {
         "X-Forwarded-For: 192.0.2.9\r\n",
     );
     assert_eq!(send(address, &forwarded).await.status, 501);
-    let forwarded = with_headers("npm.example.org", "/x", "Forwarded: for=198.51.100.1\r\n");
+    let forwarded = with_headers("npm.example.org", "/x", "X-Forwarded-For: 198.51.100.1\r\n");
     assert_eq!(send(address, &forwarded).await.status, 403);
+}
+
+#[tokio::test]
+async fn a_clients_forwarded_through_a_trusted_proxy_changes_nothing_by_default() {
+    // What a client sends when the proxy (Envoy, nginx, Caddy, Traefik, ingress-nginx) passes
+    // its `Forwarded` on, beside the `X-Forwarded-*` the proxy set.
+    let proxy = "X-Forwarded-For: 198.51.100.9\r\nX-Forwarded-Proto: https\r\n";
+    let spoof = "Forwarded: for=192.0.2.66;proto=http;host=members.example.org\r\n";
+    let mut listener = Listener::new(local());
+    listener.trusted_proxies = prefixes(&["127.0.0.0/8"]);
+    let (_server, address) = start(listener).await;
+    let honest = send(address, &with_headers("npm.example.org", "/x", proxy)).await;
+    assert!(
+        honest.body.contains("base_url: https://npm.example.org\n"),
+        "{honest:?}"
+    );
+    let spoofed = send(
+        address,
+        &with_headers("npm.example.org", "/x", &format!("{spoof}{proxy}")),
+    )
+    .await;
+    assert_eq!(spoofed.status, honest.status, "{spoofed:?}");
+    assert_eq!(spoofed.body, honest.body);
+    // The members cache admits 192.0.2.0/24: the client's claim to be in it is not believed.
+    let reply = send(
+        address,
+        &with_headers("members.example.org", "/x", &format!("{spoof}{proxy}")),
+    )
+    .await;
+    assert_eq!(reply.status, 403, "{reply:?}");
+}
+
+#[tokio::test]
+async fn a_listener_reading_forwarded_ignores_x_forwarded() {
+    let mut listener = Listener::new(local());
+    listener.trusted_proxies = prefixes(&["127.0.0.0/8"]);
+    listener.forwarded_headers = crate::settings::ForwardedHeaders::Forwarded;
+    let (_server, address) = start(listener).await;
+    let claims = "X-Forwarded-For: 192.0.2.9\r\nX-Forwarded-Proto: https\r\nX-Forwarded-Host: npm.example.org\r\n";
+    let reply = send(address, &with_headers("members.example.org", "/x", claims)).await;
+    assert_eq!(reply.status, 403, "{reply:?}");
+    let reply = send(address, &with_headers("internal", "/x", claims)).await;
+    assert_eq!(reply.status, 404, "{reply:?}");
+    let reply = send(address, &with_headers("npm.example.org", "/x", claims)).await;
+    assert!(
+        reply.body.contains("base_url: http://npm.example.org\n"),
+        "{reply:?}"
+    );
+    // Its own family is believed.
+    let forwarded = "Forwarded: for=192.0.2.9;proto=https;host=npm.example.org\r\nX-Forwarded-For: 203.0.113.1\r\n";
+    let reply = send(address, &with_headers("internal", "/x", forwarded)).await;
+    assert!(
+        reply.body.contains("base_url: https://npm.example.org\n"),
+        "{reply:?}"
+    );
+    let reply = send(
+        address,
+        &with_headers(
+            "members.example.org",
+            "/x",
+            "Forwarded: for=192.0.2.9\r\nX-Forwarded-For: 203.0.113.1\r\n",
+        ),
+    )
+    .await;
+    assert_eq!(reply.status, 501, "{reply:?}");
 }
 
 #[tokio::test]

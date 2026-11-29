@@ -4,6 +4,7 @@ use std::ffi::OsString;
 use std::time::Duration;
 
 use cachedaddy_api::{ByteSize, HumanDuration};
+use cachedaddy_core::settings::ForwardedHeaders;
 
 use crate::config::{
     Eviction, LoadError, Loaded, LogFormat, Problem, load, parse, render, restart_only_changes,
@@ -59,6 +60,7 @@ idle_timeout = "5m"
 [[listener]]
 address = "0.0.0.0:80"
 trusted_proxies = ["192.0.2.1"]
+forwarded_headers = "forwarded"
 
 [[cache]]
 name = "npm"
@@ -159,6 +161,15 @@ fn parses_every_section() {
         String::from(config.listener[1].trusted_proxies[0]),
         "192.0.2.1/32"
     );
+    assert_eq!(
+        config.listener[0].forwarded_headers,
+        ForwardedHeaders::XForwarded,
+        "the default"
+    );
+    assert_eq!(
+        config.listener[1].forwarded_headers,
+        ForwardedHeaders::Forwarded
+    );
 
     let [npm, torch] = &config.cache[..] else {
         panic!("{:?}", config.cache);
@@ -192,19 +203,6 @@ fn parses_every_section() {
             orphan_grace: HumanDuration(Duration::from_mins(20)),
         }
     );
-    let stats = &config.stats;
-    assert_eq!(stats.interval, HumanDuration(Duration::from_secs(30)));
-    assert_eq!(
-        stats.hourly_retention,
-        HumanDuration(Duration::from_hours(24 * 14))
-    );
-    assert_eq!(
-        stats.daily_retention,
-        HumanDuration(Duration::from_hours(24 * 365))
-    );
-    assert_eq!(stats.max_groups, 500);
-    assert_eq!(stats.clients["office"].len(), 2);
-    assert_eq!(stats.clients["ci"][0].len, 16);
     assert_eq!(
         npm.settings["upstream"].as_str(),
         Some("https://registry.npmjs.org/")
@@ -273,6 +271,24 @@ fn fills_in_defaults() {
     );
     assert_eq!(config.stats.max_groups, 1000);
     assert_eq!(config.stats.bucket, HumanDuration(Duration::from_hours(1)));
+}
+
+#[test]
+fn the_stats_section_loads() {
+    let config = loaded(FULL, &[]).config;
+    let stats = &config.stats;
+    assert_eq!(stats.interval, HumanDuration(Duration::from_secs(30)));
+    assert_eq!(
+        stats.hourly_retention,
+        HumanDuration(Duration::from_hours(24 * 14))
+    );
+    assert_eq!(
+        stats.daily_retention,
+        HumanDuration(Duration::from_hours(24 * 365))
+    );
+    assert_eq!(stats.max_groups, 500);
+    assert_eq!(stats.clients["office"].len(), 2);
+    assert_eq!(stats.clients["ci"][0].len, 16);
 }
 
 #[test]
@@ -622,6 +638,47 @@ fn errors_name_the_key_including_inside_plugin_settings() {
     assert_eq!(found.len(), expected.len(), "{found:#?}");
     for (found, want) in found.iter().zip(expected) {
         assert!(found.starts_with(want), "{found:?} is not {want:?}");
+    }
+}
+
+#[test]
+fn hosts_that_normalise_to_one_name_clash() {
+    // Requests' authorities are normalised (case, a trailing dot, an IPv6 address's spelling),
+    // so names that normalise alike would be one route: refused, in one cache or two.
+    let text = format!(
+        "{MINIMAL}\n{}",
+        r#"
+        [[cache]]
+        name = "a"
+        type = "dummy"
+        hosts = ["2001:db8::1", "x.example.org"]
+        [[cache]]
+        name = "b"
+        type = "dummy"
+        hosts = ["2001:DB8:0:0::1", "y.example.org", "Y.Example.org"]
+        "#
+    );
+    let found = problems(&text, &[]);
+    let expected = [
+        "cache.b.hosts: 2001:db8::1/ is also cache \"a\"",
+        "cache.b.hosts: y.example.org/ is also cache \"b\"",
+    ];
+    for want in expected {
+        assert!(
+            found.iter().any(|f| f.starts_with(want)),
+            "no {want:?} in {found:#?}"
+        );
+    }
+    assert_eq!(found.len(), expected.len(), "{found:#?}");
+    // A trailing dot or a port is not a host at all.
+    for host in ["x.example.org.", "x.example.org:8080", "[2001:db8::1]"] {
+        let text =
+            format!("{MINIMAL}\n[[cache]]\nname = \"a\"\ntype = \"dummy\"\nhosts = [\"{host}\"]\n");
+        let found = problems(&text, &[]);
+        assert!(
+            found.iter().any(|f| f.contains("invalid host")),
+            "{host}: {found:#?}"
+        );
     }
 }
 

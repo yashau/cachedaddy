@@ -23,6 +23,9 @@ pub struct Listener {
     /// Proxies whose forwarded headers are trusted for the client address and scheme (R44).
     #[serde(default)]
     pub trusted_proxies: Vec<AddrPrefix>,
+    /// The header family the trusted proxies set; the other family is ignored entirely.
+    #[serde(default)]
+    pub forwarded_headers: ForwardedHeaders,
     /// TLS from certificate files or a certificate ACME keeps; plain HTTP if absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tls: Option<Tls>,
@@ -51,6 +54,20 @@ pub struct Listener {
     /// more every `per / max`; past it, its requests with credentials get 429.
     #[serde(default)]
     pub auth_failures: AuthFailures,
+}
+
+/// Which forwarded headers a listener's trusted proxies set (R44). Only that family is read;
+/// the other is ignored, since proxies pass on what a client sent in a field they do not set
+/// themselves.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ForwardedHeaders {
+    /// `X-Forwarded-For`, `X-Forwarded-Proto` and `X-Forwarded-Host`: what Envoy, nginx's usual
+    /// configuration, Caddy, Traefik and ingress-nginx set.
+    #[default]
+    XForwarded,
+    /// `Forwarded` (RFC 7239).
+    Forwarded,
 }
 
 /// A limit on refused client credentials per client address, as a token bucket: `max` refusals
@@ -186,6 +203,7 @@ impl Listener {
             address,
             allow: Vec::new(),
             trusted_proxies: Vec::new(),
+            forwarded_headers: ForwardedHeaders::default(),
             tls: None,
             max_connections: default_max_connections(),
             max_header_size: default_max_header_size(),

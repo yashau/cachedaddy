@@ -24,7 +24,7 @@ use crate::handler::{Handler, Outcome, Response, Verbatim};
 use crate::listener::{Conn, Service, Settings};
 use crate::metrics::Metrics;
 use crate::net::allowed;
-use crate::route::{Route, RouteTable, host_name};
+use crate::route::{Authority, Route, RouteTable};
 use crate::settings::AuthFailures;
 use crate::stats::Finished;
 use crate::telemetry::{self, SPANS};
@@ -59,21 +59,23 @@ impl Service for Router {
             conn.tls,
             request.headers(),
             &conn.settings.trusted_proxies,
+            conn.settings.forwarded_headers,
         );
         let (parts, body) = request.into_parts();
         let trace = trace_context(&parts.headers);
+        // Normalised once, here, for both the route and `base_url`.
         let authority = origin
             .host
-            .clone()
-            .or_else(|| parts.uri.authority().map(|a| a.as_str().to_owned()))
+            .as_deref()
+            .or_else(|| parts.uri.authority().map(http::uri::Authority::as_str))
             .or_else(|| {
                 parts
                     .headers
                     .get(header::HOST)
                     .and_then(|v| v.to_str().ok())
-                    .map(str::to_owned)
-            });
-        let host = authority.as_deref().and_then(host_name);
+            })
+            .and_then(|text| Authority::parse(text, origin.scheme));
+        let host = authority.as_ref().map(|a| a.host().to_owned());
         // The request's span (when an exporter takes spans), parent of the lookup, fetch and
         // write spans; its trace is the client's when it sent a valid `traceparent`.
         let span = info_span!(
@@ -154,7 +156,7 @@ impl Service for Router {
 struct Arrival {
     parts: http::request::Parts,
     body: hyper::body::Incoming,
-    authority: Option<String>,
+    authority: Option<Authority>,
     scheme: &'static str,
     /// The listener's settings when the connection was accepted: allowlist, body timeout,
     /// the limit on refused credentials.
@@ -205,7 +207,11 @@ async fn serve(
         return refuse_method(routes, &parts, record);
     };
     let (Some(authority), Some(host)) = (authority, record.host.clone()) else {
-        return plain(StatusCode::BAD_REQUEST, "rejected", "bad request: no Host");
+        return plain(
+            StatusCode::BAD_REQUEST,
+            "rejected",
+            "bad request: no Host, or one that is not a host and port",
+        );
     };
     let path = parts.uri.path();
     let Some((route, rest)) = routes.route(&host, path) else {
