@@ -24,6 +24,13 @@ use hyper_util::rt::TokioIo;
 use sha2::{Digest as _, Sha256};
 use tokio::net::{TcpListener, TcpStream};
 
+/// The TTLs of a test that waits for an entry to expire ([`Cache::start_with_ttl`]).
+const TTL: Duration = Duration::from_millis(1500);
+
+/// The TTLs of every other test: no test asserts freshness on a clock that a slow runner can
+/// outrun.
+const HOUR: Duration = Duration::from_secs(3600);
+
 const CRATE: &[u8] = b"serde-1.0.0.crate, a gzipped tar in real life";
 
 fn sha256(bytes: &[u8]) -> String {
@@ -176,7 +183,13 @@ struct Cache {
 }
 
 impl Cache {
+    /// A cache whose entries stay fresh for the whole test.
     async fn start() -> Self {
+        Self::start_with_ttl(HOUR).await
+    }
+
+    /// A cache whose TTLs are `ttl`, for a test that waits for an entry to expire.
+    async fn start_with_ttl(ttl: Duration) -> Self {
         let (registry_address, registry) = start_registry().await;
         let scratch = tempfile::tempdir().unwrap();
         let text = format!(
@@ -198,7 +211,7 @@ impl Cache {
             index = "sparse+http://{registry_address}/idx/"
             download = "http://{registry_address}/dl"
             api = "http://{registry_address}/web"
-            index_ttl = "1s"
+            index_ttl = "{ttl}ms"
             fetch = {{ headers = {{ authorization = "upstream-token" }} }}
 
             [blob]
@@ -213,6 +226,7 @@ impl Cache {
             [spool]
             path = "{spool}"
             "#,
+            ttl = ttl.as_millis(),
             blobs = scratch.path().join("blobs").display(),
             metadata = scratch.path().join("metadata.redb").display(),
             spool = scratch.path().join("spool").display(),
@@ -431,7 +445,7 @@ async fn config_json_points_dl_at_the_cache_for_each_alias_with_the_checksum() {
 }
 
 #[tokio::test]
-async fn an_index_file_is_kept_answered_304_and_revalidated_with_its_etag() {
+async fn an_index_file_is_kept_and_answered_304() {
     let cache = Cache::start().await;
     let first = cache.get("crates.test", "/index/se/rd/serde", &[]).await;
     assert_eq!(first.status, 200);
@@ -459,9 +473,19 @@ async fn an_index_file_is_kept_answered_304_and_revalidated_with_its_etag() {
         assert_eq!(since.status, 304, "{path}");
     }
     assert_eq!(cache.registry.requests("/idx/se/rd/serde").len(), 1);
+    cache.stop().await;
+}
 
-    // Past the TTL: revalidated upstream with the ETag, renewed by its 304.
-    tokio::time::sleep(Duration::from_millis(1300)).await;
+#[tokio::test]
+async fn an_index_file_is_revalidated_with_its_etag_after_its_ttl() {
+    let cache = Cache::start_with_ttl(TTL).await;
+    let first = cache.get("crates.test", "/index/se/rd/serde", &[]).await;
+    assert_eq!(first.status, 200);
+    cache.committed("/index/se/rd/serde").await;
+
+    // Past the TTL: revalidated upstream with the ETag, renewed by its 304. The renewed entry is
+    // asked for once, straight after the 304: a single request, well inside the TTL.
+    tokio::time::sleep(TTL + Duration::from_millis(300)).await;
     let stale = cache.get("crates.test", "/index/se/rd/serde", &[]).await;
     assert_eq!((stale.status, &stale.body), (200, &first.body));
     let asked = cache.registry.requests("/idx/se/rd/serde");
@@ -507,7 +531,7 @@ async fn an_index_file_travels_coded_to_a_client_that_accepts_gzip() {
 
 #[tokio::test]
 async fn a_crate_is_verified_against_its_checksum_fetched_once_and_kept() {
-    let cache = Cache::start().await;
+    let cache = Cache::start_with_ttl(TTL).await;
     let config = cache.get("crates.test", "/index/config.json", &[]).await;
     let dl = config.json()["dl"].as_str().unwrap().to_owned();
     let url = dl
@@ -529,7 +553,7 @@ async fn a_crate_is_verified_against_its_checksum_fetched_once_and_kept() {
         .await;
 
     // Well past the index TTL a crate is still fresh.
-    tokio::time::sleep(Duration::from_millis(1300)).await;
+    tokio::time::sleep(TTL + Duration::from_millis(300)).await;
     let warm = cache.get("crates.test", &path, &[]).await;
     assert_eq!(warm.body, CRATE);
     assert_eq!(warm.header("cache-control"), "max-age=31536000, immutable");

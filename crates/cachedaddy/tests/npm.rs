@@ -23,6 +23,13 @@ use hyper::body::Incoming;
 use hyper_util::rt::TokioIo;
 use tokio::net::{TcpListener, TcpStream};
 
+/// The TTLs of a test that waits for an entry to expire ([`Cache::start_with_ttl`]).
+const TTL: Duration = Duration::from_millis(1500);
+
+/// The TTLs of every other test: no test asserts freshness on a clock that a slow runner can
+/// outrun.
+const HOUR: Duration = Duration::from_secs(3600);
+
 const CORGI: &str = "application/vnd.npm.install-v1+json; q=1.0, application/json; q=0.8, */*";
 
 // ---------------------------------------------------------------------------------------------
@@ -178,7 +185,13 @@ struct Cache {
 }
 
 impl Cache {
+    /// A cache whose entries stay fresh for the whole test.
     async fn start() -> Self {
+        Self::start_with_ttl(HOUR).await
+    }
+
+    /// A cache whose TTLs are `ttl`, for a test that waits for an entry to expire.
+    async fn start_with_ttl(ttl: Duration) -> Self {
         let (registry_address, registry) = start_registry().await;
         let scratch = tempfile::tempdir().unwrap();
         let text = format!(
@@ -198,7 +211,7 @@ impl Cache {
             type = "npm"
             hosts = ["npm.test", "npm-old.test"]
             upstream = "http://{registry_address}"
-            metadata_ttl = "1s"
+            metadata_ttl = "{ttl}ms"
             fetch = {{ headers = {{ authorization = "Bearer upstream-token" }} }}
 
             [blob]
@@ -213,6 +226,7 @@ impl Cache {
             [spool]
             path = "{spool}"
             "#,
+            ttl = ttl.as_millis(),
             blobs = scratch.path().join("blobs").display(),
             metadata = scratch.path().join("metadata.redb").display(),
             spool = scratch.path().join("spool").display(),
@@ -411,7 +425,7 @@ async fn the_two_packument_forms_are_two_entries_each_rewritten_for_the_alias_us
 
 #[tokio::test]
 async fn tarballs_come_through_the_rewritten_url_and_are_kept() {
-    let cache = Cache::start().await;
+    let cache = Cache::start_with_ttl(TTL).await;
     let packument = cache.get("npm.test", "/@types%2Fnode", Some(CORGI)).await;
     let url = tarball(&packument);
     assert_eq!(url, "http://npm.test/@types/node/-/node-1.0.0.tgz");
@@ -423,7 +437,7 @@ async fn tarballs_come_through_the_rewritten_url_and_are_kept() {
     );
     cache.committed("/@types/node/-/node-1.0.0.tgz").await;
     // Well past the metadata TTL: a tarball is immutable, and its other spelling is one entry.
-    tokio::time::sleep(Duration::from_millis(1300)).await;
+    tokio::time::sleep(TTL + Duration::from_millis(300)).await;
     let second = cache
         .get("npm.test", "/@types%2fnode/-/node-1.0.0.tgz", None)
         .await;
@@ -442,19 +456,20 @@ async fn tarballs_come_through_the_rewritten_url_and_are_kept() {
 
 #[tokio::test]
 async fn a_stale_packument_is_revalidated_with_its_etag() {
-    let cache = Cache::start().await;
+    let cache = Cache::start_with_ttl(TTL).await;
     let first = cache.get("npm.test", "/react", Some(CORGI)).await;
     cache
         .committed("/react#install-v1#base=http://npm.test")
         .await;
-    tokio::time::sleep(Duration::from_millis(1300)).await;
+    tokio::time::sleep(TTL + Duration::from_millis(300)).await;
     let again = cache.get("npm.test", "/react", Some(CORGI)).await;
     assert_eq!((again.status, &again.body), (200, &first.body));
     let asked = cache.registry.requests("/react");
     assert_eq!(asked.len(), 2);
     assert_eq!(asked[1].headers["if-none-match"], "\"c1\"");
     // The 304 made it fresh again: the next request is a hit, not another revalidation
-    // (Verdaccio's issue 6115 is the bug where it was not).
+    // (Verdaccio's issue 6115 is the bug where it was not). A single request straight after the
+    // 304, well inside the TTL.
     let third = cache.get("npm.test", "/react", Some(CORGI)).await;
     assert_eq!(third.body, first.body);
     assert_eq!(third.header("vary"), "accept");
