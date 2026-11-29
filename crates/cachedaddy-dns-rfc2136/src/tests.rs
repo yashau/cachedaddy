@@ -85,7 +85,7 @@ async fn a_wrong_secret_is_refused_by_the_server() {
     wrong.secret = vec![7; 32];
     let provider = Rfc2136::new(&config(&server, Some(&wrong))).unwrap();
     let error = provider.create(record("v")).await.unwrap_err();
-    assert!(matches!(error, Error::Unavailable(_)), "{error}");
+    assert!(matches!(error, Error::Unauthenticated(_)), "{error}");
     assert!(error.to_string().contains("NOTAUTH"), "{error}");
     assert!(error.to_string().contains("BadSig"), "{error}");
     assert_eq!(
@@ -107,6 +107,7 @@ async fn an_unsigned_update_is_refused_where_a_key_is_needed() {
     let server = FakeDns::start("example.test", Some(key(Algorithm::HmacSha256))).await;
     let provider = Rfc2136::new(&config(&server, None)).unwrap();
     let error = provider.create(record("v")).await.unwrap_err();
+    assert!(matches!(error, Error::Unauthenticated(_)), "{error}");
     assert!(error.to_string().contains("REFUSED"), "{error}");
     assert_eq!(
         server.txt("_acme-challenge.cache.example.test"),

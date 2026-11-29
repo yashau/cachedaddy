@@ -19,4 +19,4 @@ mod order;
 pub mod store;
 pub mod timing;
 
-pub use manager::{Decision, Manager, Setup, decide};
+pub use manager::{Decision, Manager, PICK_UP, Setup, decide};
