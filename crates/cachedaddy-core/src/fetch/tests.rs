@@ -1784,3 +1784,131 @@ async fn a_fetch_stopped_past_the_grace_period_releases_its_lease() {
         Acquired::Granted(_)
     ));
 }
+
+/// A coordinator in front of which another replica holds every key until `give_up` (with its
+/// commit done or not, as the test arranges), as a shared PostgreSQL lease table would say.
+#[derive(Debug)]
+struct Elsewhere {
+    inner: InProcessCoordinator,
+    other: Mutex<bool>,
+    asked: AtomicUsize,
+}
+
+impl Elsewhere {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            inner: InProcessCoordinator::new(),
+            other: Mutex::new(true),
+            asked: AtomicUsize::new(0),
+        })
+    }
+
+    fn give_up(&self) {
+        *self.other.lock().unwrap() = false;
+    }
+}
+
+impl Coordinator for Elsewhere {
+    fn acquire(&self, key: LeaseKey) -> cachedaddy_api::BoxFuture<'_, Result<Acquired>> {
+        self.asked.fetch_add(1, Ordering::Relaxed);
+        if *self.other.lock().unwrap() {
+            return Box::pin(async {
+                Ok(Acquired::Held {
+                    owner: "replica-b.internal:9090".to_owned(),
+                })
+            });
+        }
+        self.inner.acquire(key)
+    }
+
+    fn renew(&self, lease: Lease) -> cachedaddy_api::BoxFuture<'_, Result<Option<Lease>>> {
+        self.inner.renew(lease)
+    }
+
+    fn release(&self, lease: Lease) -> cachedaddy_api::BoxFuture<'_, Result<()>> {
+        self.inner.release(lease)
+    }
+}
+
+/// While another replica holds a key's lease, clients of this one wait (rather than getting a
+/// 503); once it has committed and released, they are served its entry from the shared stores,
+/// and nothing is fetched here.
+#[tokio::test]
+async fn a_key_another_replica_is_fetching_is_served_from_its_commit() {
+    let coordinator = Elsewhere::new();
+    let h = Harness::with(Setup {
+        coordinator: Some(Arc::clone(&coordinator) as Arc<dyn Coordinator>),
+        ..Setup::default()
+    })
+    .await;
+    let len: u64 = 200_000;
+    let path = format!("/i/data/{len}");
+    let other_replica = async {
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        let bytes = data(len);
+        h.blob
+            .put(
+                data_digest(len),
+                len,
+                cachedaddy_conformance::support::body_of(&bytes, 64 << 10),
+            )
+            .await
+            .unwrap();
+        let now = SystemTime::now();
+        let entry = cachedaddy_api::Entry {
+            digest: data_digest(len),
+            size: len,
+            headers: Headers::new(),
+            validators: cachedaddy_api::Validators::default(),
+            fetched_at: now,
+            last_used: now,
+        };
+        h.metadata
+            .put_entry(Harness::key(&path), entry)
+            .await
+            .unwrap();
+        coordinator.give_up();
+    };
+    let (replies, ()) = tokio::join!(
+        async { tokio::join!(h.get(&path), h.get(&path), h.get(&path)) },
+        other_replica
+    );
+    for reply in [replies.0, replies.1, replies.2] {
+        assert_eq!(reply.status, 200);
+        assert_eq!(reply.body.unwrap(), data(len));
+    }
+    assert_eq!(h.upstream.count(&format!("/data/{len}")), 0, "fetched here");
+    assert!(
+        coordinator.asked.load(Ordering::Relaxed) > 2,
+        "asked again while it waited"
+    );
+    h.stop().await;
+}
+
+/// If the other replica gives its lease up without committing (its fetch failed), the waiting
+/// replica takes the lease and fetches itself, once.
+#[tokio::test]
+async fn a_key_another_replica_gave_up_on_is_fetched_here() {
+    let coordinator = Elsewhere::new();
+    let h = Harness::with(Setup {
+        coordinator: Some(Arc::clone(&coordinator) as Arc<dyn Coordinator>),
+        ..Setup::default()
+    })
+    .await;
+    let len: u64 = 200_000;
+    let path = format!("/i/data/{len}");
+    let other_replica = async {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        coordinator.give_up();
+    };
+    let (replies, ()) = tokio::join!(
+        async { tokio::join!(h.get(&path), h.get(&path)) },
+        other_replica
+    );
+    for reply in [replies.0, replies.1] {
+        assert_eq!(reply.status, 200);
+        assert_eq!(reply.body.unwrap(), data(len));
+    }
+    assert_eq!(h.upstream.count(&format!("/data/{len}")), 1);
+    h.stop().await;
+}
