@@ -1305,10 +1305,13 @@ path of a known hash with the wrong length is 404, not fetched. Proxy mode is ma
 new listener or method: it is what apt-cacher-ng's users configure, and refusing it would make
 every such client rewrite its sources.
 
-**Not built:** answering apt's `If-Modified-Since` with a 304. apt sends no `If-None-Match`, and
-the core answers only that, so a warm `apt-get update` gets each `InRelease` whole again (on the
-test VMs, four of about 135 KB, nothing fetched upstream); apt then finds it unchanged and asks
-for no index.
+**Conditional requests.** apt sends `If-Modified-Since` and no `If-None-Match`; the core answers
+it with a 304 when the entry's `Last-Modified` is no later (see *The fetcher*, *Responses*), so a
+warm `apt-get update` no longer gets each `InRelease` whole again (on the test VMs, four of about
+135 KB each before), and apt, finding it unchanged, asks for no index. apt sends no
+`Accept-Encoding` and decodes no coding, so apt's indexes are not marked compressible: an
+uncompressed `Packages` is rarely asked (apt prefers the `.xz`), and every apt client would get
+it decoded anyway.
 
 **Checked** on 2026-11-29: Debian's repository format (wiki `DebianRepository/Format`: the
 `dists/` layout, flat repositories, `Acquire-By-Hash` and `by-hash/<field name>/<hash>`, "the
