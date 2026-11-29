@@ -15,7 +15,7 @@ use cachedaddy_api::{
 };
 pub use cachedaddy_core::net::{AddrPrefix, Host, PathPrefix};
 pub use cachedaddy_core::settings::{
-    Admin, Eviction, Export, Fetch, Listener, Shutdown, Spool, Tls, TlsSource, Touches,
+    Admin, Eviction, Export, Fetch, Listener, Shutdown, Spool, Stats, Tls, TlsSource, Touches,
 };
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -27,7 +27,7 @@ use crate::registry::{Builder, PrepareError, Registry, Slot};
 use crate::secrets::Files;
 
 /// The top-level sections.
-const SECTIONS: [&str; 17] = [
+const SECTIONS: [&str; 18] = [
     "log",
     "limits",
     "admin",
@@ -35,6 +35,7 @@ const SECTIONS: [&str; 17] = [
     "spool",
     "touches",
     "eviction",
+    "stats",
     "listener",
     "cache",
     "blob",
@@ -96,6 +97,8 @@ pub struct Config {
     pub touches: Touches,
     /// `[eviction]`.
     pub eviction: Eviction,
+    /// `[stats]`.
+    pub stats: Stats,
     /// `[[listener]]`.
     pub listener: Vec<Listener>,
     /// `[[cache]]`.
@@ -131,12 +134,13 @@ pub struct Config {
 const FILES: &str = "#files";
 
 /// The sections a reload does not apply, as [`restart_only_changes`] names them.
-pub const RESTART_ONLY: [&str; 12] = [
+pub const RESTART_ONLY: [&str; 13] = [
     "log",
     "limits",
     "spool",
     "touches",
     "eviction",
+    "stats",
     "blob",
     "metadata",
     "coordination",
@@ -177,6 +181,7 @@ pub fn restart_only_changes(running: &Config, reloaded: &Config) -> Vec<&'static
         running.spool != reloaded.spool,
         running.touches != reloaded.touches,
         running.eviction != reloaded.eviction,
+        running.stats != reloaded.stats,
         !backend(&running.blob, &reloaded.blob) || plugin("blob"),
         !backend(&running.metadata, &reloaded.metadata) || plugin("metadata"),
         !backend(&running.coordination, &reloaded.coordination) || plugin("coordination"),
@@ -619,6 +624,7 @@ fn sections(table: Table, registry: &Registry, p: &mut Problems) -> Option<Loade
     let mut spool = Spool::default();
     let mut touches = Touches::default();
     let mut eviction = Eviction::default();
+    let mut stats = Stats::default();
     let mut listeners = Vec::new();
     let mut caches = Vec::new();
     let mut blob = None;
@@ -651,6 +657,7 @@ fn sections(table: Table, registry: &Registry, p: &mut Problems) -> Option<Loade
             "spool" => spool = p.parse(value, "spool").unwrap_or_default(),
             "touches" => touches = p.parse(value, "touches").unwrap_or_default(),
             "eviction" => eviction = p.parse(value, "eviction").unwrap_or_default(),
+            "stats" => stats = p.parse(value, "stats").unwrap_or_default(),
             "listener" => {
                 for (label, item) in p.elements(value, "listener", Naming::Index) {
                     if let Some(listener) = p.parse(Value::Table(item), &label) {
@@ -738,6 +745,9 @@ fn sections(table: Table, registry: &Registry, p: &mut Problems) -> Option<Loade
     for (key, message) in eviction.problems() {
         p.push(&format!("eviction.{key}"), message);
     }
+    for (key, message) in stats.problems() {
+        p.push(&format!("stats.{key}"), message);
+    }
     check(&log, &admin, &listeners, &caches, &exporters, p);
     check_tls(acme.as_ref(), &certificates, &providers, &listeners, p);
     check_auth(&listeners, &caches, &schemes, &declared, p);
@@ -786,6 +796,7 @@ fn sections(table: Table, registry: &Registry, p: &mut Problems) -> Option<Loade
             spool,
             touches,
             eviction,
+            stats,
             listener: listeners
                 .into_iter()
                 .map(|(_, listener)| listener)

@@ -826,6 +826,7 @@ impl Client {
                 self.metrics
                     .client_duration
                     .record(started.elapsed().as_secs_f64(), &attributes);
+                self.metrics.stats.upstream(route.name.as_str(), 0, true);
                 let cause = chain(&error);
                 let message = format!("{} {uri}: {kind} failed: {cause}", verb.as_str());
                 // The guard refused every address: no network fault, so not retried elsewhere.
@@ -840,6 +841,7 @@ impl Client {
                 self.metrics
                     .client_duration
                     .record(started.elapsed().as_secs_f64(), &attributes);
+                self.metrics.stats.upstream(route.name.as_str(), 0, true);
                 return Err(Failure::Unreachable(format!(
                     "{} {uri}: no response within {}",
                     verb.as_str(),
@@ -857,6 +859,7 @@ impl Client {
                 "error.type",
                 parts.status.as_u16().to_string(),
             ));
+            self.metrics.stats.upstream(route.name.as_str(), 0, true);
         }
         // An answer other than 200 is a redirect, a challenge or a status: its duration ends at
         // its head. A 200's ends with its body.
@@ -984,7 +987,15 @@ impl Answer {
     /// The body as a stream of chunks: each must arrive within `read_timeout`; received bytes
     /// are counted; the call's duration is recorded when it ends.
     pub(crate) fn into_stream(self, read_timeout: Duration, metrics: &CacheMetrics) -> Upstream {
+        // The cache, for the stats history: the fourth attribute (see `exchange`).
+        let cache = self
+            .attributes
+            .get(3)
+            .map_or_else(String::new, |kv| kv.value.as_str().into_owned());
         Upstream {
+            cache,
+            bytes: 0,
+            counted: false,
             body: self.body,
             read_timeout,
             sleep: Box::pin(tokio::time::sleep(read_timeout)),
@@ -1021,6 +1032,12 @@ impl Answer {
 
 /// An upstream body as a stream of chunks.
 pub(crate) struct Upstream {
+    /// The cache the body is fetched for.
+    cache: String,
+    /// The body's bytes so far.
+    bytes: u64,
+    /// The stats history has its bytes.
+    counted: bool,
     body: Incoming,
     read_timeout: Duration,
     sleep: Pin<Box<Sleep>>,
@@ -1034,6 +1051,11 @@ pub(crate) struct Upstream {
 impl Upstream {
     fn end(&mut self, error: Option<&'static str>) {
         self.done = true;
+        if !std::mem::replace(&mut self.counted, true) {
+            // A body nobody reads any more is no upstream failure.
+            let failed = error.is_some_and(|kind| kind != "cancelled");
+            self.metrics.stats.upstream(&self.cache, self.bytes, failed);
+        }
         if self.recorded {
             return;
         }
@@ -1073,6 +1095,7 @@ impl Stream for Upstream {
                     this.metrics
                         .upstream_bytes
                         .add(data.len() as u64, &this.attributes[3..5]);
+                    this.bytes += data.len() as u64;
                     return Poll::Ready(Some(Ok(data)));
                 }
                 Poll::Ready(Some(Err(error))) => {
