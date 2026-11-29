@@ -50,7 +50,7 @@ impl Headers {
     }
 }
 
-/// A client request after routing: what protocol and auth plugins see.
+/// A client request after routing: what protocol plugins see.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Request {
     /// The method.
@@ -67,8 +67,8 @@ pub struct Request {
     pub base_url: String,
     /// The request body, read whole: git's `upload-pack` negotiation and the Actions cache API
     /// classify by it. The core reads at most the cache's `max_request_body` and answers 413 past
-    /// it, so this is always small. Empty when the request has none, and while auth schemes run:
-    /// the core reads the body only once the request is admitted.
+    /// it, so this is always small. Empty when the request has none. The core reads the body
+    /// only once the request is admitted (allowlists and auth schemes).
     pub body: Bytes,
 }
 
