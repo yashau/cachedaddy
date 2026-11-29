@@ -212,13 +212,13 @@ pub(crate) struct Call<'a> {
     /// The `Accept-Encoding` sent: `identity`, or for a compressible document the codings the
     /// cache stores.
     pub(crate) accept_encoding: &'static str,
-    /// The stats group of the request whose fetch this is ([`cachedaddy_api::Plan::group`]):
-    /// the upstream bytes and errors count in it as well as in the cache.
-    pub(crate) group: Option<&'a str>,
     /// The client's own `Authorization`, forwarded to the upstream's own origin only (never to a
     /// redirect's), for a protocol that must ([`cachedaddy_api::Protocol::forwards_authorization`]:
     /// the Actions cache's artifact calls to GitHub's results service, R22's one exception).
     pub(crate) authorization: Option<&'a Secret>,
+    /// The stats group of the request whose fetch this is ([`cachedaddy_api::Plan::group`]):
+    /// the upstream bytes and errors count in it as well as in the cache.
+    pub(crate) group: Option<&'a str>,
 }
 
 /// The shared client: one connection pool per distinct connect timeout, tokens by challenge.
@@ -602,6 +602,10 @@ impl Client {
     }
 
     /// One logical request: redirects followed, a bearer challenge answered once.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one loop over redirects and the token flow, read in one place"
+    )]
     pub(crate) async fn send(&self, call: Call<'_>) -> Result<Answer, Failure> {
         let started = Instant::now();
         let first: Uri = call
@@ -713,6 +717,14 @@ impl Client {
 
     fn tokens(&self) -> std::sync::MutexGuard<'_, HashMap<String, (Secret, Instant)>> {
         self.tokens.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Counts an upstream call that failed (no connection, no answer, a 5xx) in the stats
+    /// history, for the cache and the fetch's group.
+    fn failed(&self, route: &Route, group: Option<&str>) {
+        self.metrics
+            .stats
+            .upstream(route.name.as_str(), group, 0, true);
     }
 
     /// One HTTP exchange, to the response head; `guarded` for a redirect to another host.
@@ -843,9 +855,7 @@ impl Client {
                 self.metrics
                     .client_duration
                     .record(started.elapsed().as_secs_f64(), &attributes);
-                self.metrics
-                    .stats
-                    .upstream(route.name.as_str(), group, 0, true);
+                self.failed(route, group);
                 let cause = chain(&error);
                 let message = format!("{} {uri}: {kind} failed: {cause}", verb.as_str());
                 // The guard refused every address: no network fault, so not retried elsewhere.
@@ -860,9 +870,7 @@ impl Client {
                 self.metrics
                     .client_duration
                     .record(started.elapsed().as_secs_f64(), &attributes);
-                self.metrics
-                    .stats
-                    .upstream(route.name.as_str(), group, 0, true);
+                self.failed(route, group);
                 return Err(Failure::Unreachable(format!(
                     "{} {uri}: no response within {}",
                     verb.as_str(),
@@ -880,9 +888,7 @@ impl Client {
                 "error.type",
                 parts.status.as_u16().to_string(),
             ));
-            self.metrics
-                .stats
-                .upstream(route.name.as_str(), group, 0, true);
+            self.failed(route, group);
         }
         // An answer other than 200 is a redirect, a challenge or a status: its duration ends at
         // its head. A 200's ends with its body.
