@@ -3,6 +3,7 @@
 //! protocol's bearer-token flow.
 
 use std::collections::HashMap;
+use std::future::Future;
 use std::io;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -20,7 +21,7 @@ use http_body_util::Full;
 use hyper::body::Incoming;
 use hyper_rustls::HttpsConnector;
 use hyper_util::client::legacy::Client as Pooled;
-use hyper_util::client::legacy::connect::HttpConnector;
+use hyper_util::client::legacy::connect::{Connected, Connection, HttpConnector};
 use hyper_util::rt::{TokioExecutor, TokioTimer};
 use opentelemetry::KeyValue;
 use tokio::time::{Instant, Sleep};
@@ -32,10 +33,129 @@ use crate::route::Route;
 /// The most of a token endpoint's answer the core reads.
 const MAX_TOKEN_ANSWER: usize = 64 * 1024;
 
-/// How long an idle pooled connection is kept.
-const POOL_IDLE: Duration = Duration::from_secs(90);
+/// How long an idle pooled connection is kept: shorter than upstreams keep theirs (nginx 75 s,
+/// load balancers 60 s, some fronts less), so the pool seldom hands out a connection the
+/// upstream is closing. The race left is covered by [`Client::exchange`]'s one resend.
+const POOL_IDLE: Duration = Duration::from_secs(15);
 
-type Connector = HttpsConnector<HttpConnector>;
+type Connector = Stamping<HttpsConnector<HttpConnector>>;
+
+/// When a pooled connection was made: kept in its [`Connected`] extras, so a failed request
+/// can tell a connection reused from the pool from one made for it.
+#[derive(Debug, Clone, Copy)]
+struct Born(Instant);
+
+/// A connector whose connections carry their [`Born`].
+#[derive(Debug, Clone)]
+pub(crate) struct Stamping<C>(C);
+
+impl<C> tower_service::Service<Uri> for Stamping<C>
+where
+    C: tower_service::Service<Uri>,
+    C::Future: Send + 'static,
+{
+    type Response = Stamped<C::Response>;
+    type Error = C::Error;
+    type Future = Pin<Box<dyn Future<Output = Result<Self::Response, Self::Error>> + Send>>;
+
+    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        self.0.poll_ready(cx)
+    }
+
+    fn call(&mut self, uri: Uri) -> Self::Future {
+        let connecting = self.0.call(uri);
+        Box::pin(async move {
+            let io = connecting.await?;
+            Ok(Stamped {
+                io,
+                born: Instant::now(),
+            })
+        })
+    }
+}
+
+/// A connection and when it was made.
+#[derive(Debug)]
+pub(crate) struct Stamped<T> {
+    io: T,
+    born: Instant,
+}
+
+impl<T: Connection> Connection for Stamped<T> {
+    fn connected(&self) -> Connected {
+        self.io.connected().extra(Born(self.born))
+    }
+}
+
+impl<T: hyper::rt::Read + Unpin> hyper::rt::Read for Stamped<T> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: hyper::rt::ReadBufCursor<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.io).poll_read(cx, buf)
+    }
+}
+
+impl<T: hyper::rt::Write + Unpin> hyper::rt::Write for Stamped<T> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.io).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.io).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.io).poll_shutdown(cx)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.io.is_write_vectored()
+    }
+
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.io).poll_write_vectored(cx, bufs)
+    }
+}
+
+/// An error and every cause below it, joined: hyper's own message alone ("http2 error",
+/// "connection error") does not say what happened.
+pub(crate) fn chain(error: &(dyn std::error::Error + 'static)) -> String {
+    let mut text = error.to_string();
+    let mut cause = error.source();
+    while let Some(error) = cause {
+        let more = error.to_string();
+        // Some errors repeat their source's message in their own.
+        if !text.ends_with(&more) {
+            text.push_str(": ");
+            text.push_str(&more);
+        }
+        cause = error.source();
+    }
+    text
+}
+
+/// Whether `error`, from a request sent at `sent`, failed on a connection the pool had made
+/// before: one the upstream may have closed as it was handed out.
+fn on_reused_connection(error: &hyper_util::client::legacy::Error, sent: Instant) -> bool {
+    let Some(connected) = error.connect_info() else {
+        return false;
+    };
+    let mut extensions = http::Extensions::new();
+    connected.get_extras(&mut extensions);
+    extensions
+        .get::<Born>()
+        .is_some_and(|Born(born)| *born < sent)
+}
 
 /// Why an upstream call gave no usable answer.
 #[derive(Debug, Clone)]
@@ -86,9 +206,17 @@ pub(crate) struct Call<'a> {
 /// The shared client: one connection pool per distinct connect timeout, tokens by challenge.
 pub(crate) struct Client {
     tls: rustls::ClientConfig,
-    pools: Mutex<HashMap<Duration, Pooled<Connector, Full<Bytes>>>>,
+    /// Per connect timeout: the pool, and a client that keeps no connection, for a resend that
+    /// must go on a new one.
+    pools: Mutex<HashMap<Duration, Pools>>,
     tokens: Mutex<HashMap<String, (Secret, Instant)>>,
     metrics: CacheMetrics,
+}
+
+#[derive(Clone)]
+struct Pools {
+    pooled: Pooled<Connector, Full<Bytes>>,
+    fresh: Pooled<Connector, Full<Bytes>>,
 }
 
 impl std::fmt::Debug for Client {
@@ -319,7 +447,7 @@ impl Client {
         }
     }
 
-    fn pool(&self, connect_timeout: Duration) -> Pooled<Connector, Full<Bytes>> {
+    fn pools(&self, connect_timeout: Duration) -> Pools {
         let mut pools = self.pools.lock().unwrap_or_else(PoisonError::into_inner);
         pools
             .entry(connect_timeout)
@@ -328,16 +456,25 @@ impl Client {
                 http.enforce_http(false);
                 http.set_nodelay(true);
                 http.set_connect_timeout(Some(connect_timeout));
-                let https = hyper_rustls::HttpsConnectorBuilder::new()
-                    .with_tls_config(self.tls.clone())
-                    .https_or_http()
-                    .enable_all_versions()
-                    .wrap_connector(http);
-                Pooled::builder(TokioExecutor::new())
-                    .pool_idle_timeout(POOL_IDLE)
-                    .pool_timer(TokioTimer::new())
-                    .timer(TokioTimer::new())
-                    .build(https)
+                let https = Stamping(
+                    hyper_rustls::HttpsConnectorBuilder::new()
+                        .with_tls_config(self.tls.clone())
+                        .https_or_http()
+                        .enable_all_versions()
+                        .wrap_connector(http),
+                );
+                let build = |max_idle| {
+                    Pooled::builder(TokioExecutor::new())
+                        .pool_idle_timeout(POOL_IDLE)
+                        .pool_max_idle_per_host(max_idle)
+                        .pool_timer(TokioTimer::new())
+                        .timer(TokioTimer::new())
+                        .build(https.clone())
+                };
+                Pools {
+                    pooled: build(usize::MAX),
+                    fresh: build(0),
+                }
             })
             .clone()
     }
@@ -475,6 +612,11 @@ impl Client {
 
     /// Sends one request and waits for its head, within the cache's timeouts, recording its
     /// duration unless it is a 200, whose body ends it.
+    ///
+    /// A GET or HEAD that fails on a connection reused from the pool, before any of a response
+    /// arrived, is sent once more on a new connection: a pool cannot tell a connection the
+    /// upstream is just closing (an idle timeout, a GOAWAY) from a live one, and no answer was
+    /// lost. hyper-util resends a request only if it was never written; this covers one that was.
     async fn exchange(
         &self,
         route: &Route,
@@ -482,6 +624,13 @@ impl Client {
     ) -> Result<Answer, Failure> {
         let verb = outgoing.method().clone();
         let uri = outgoing.uri().clone();
+        let resend = matches!(verb, http::Method::GET | http::Method::HEAD).then(|| {
+            let mut again = http::Request::new(outgoing.body().clone());
+            *again.method_mut() = verb.clone();
+            *again.uri_mut() = uri.clone();
+            *again.headers_mut() = outgoing.headers().clone();
+            again
+        });
 
         let mut attributes = vec![
             KeyValue::new("http.request.method", verb.as_str().to_owned()),
@@ -495,8 +644,16 @@ impl Client {
         }
         let fetch = &route.fetch;
         let started = Instant::now();
-        let pool = self.pool(fetch.connect_timeout.0);
-        let sent = tokio::time::timeout(fetch.response_timeout.0, pool.request(outgoing)).await;
+        let deadline = started + fetch.response_timeout.0;
+        let pools = self.pools(fetch.connect_timeout.0);
+        let mut sent = tokio::time::timeout_at(deadline, pools.pooled.request(outgoing)).await;
+        if let (Ok(Err(error)), Some(again)) = (&sent, resend)
+            && !error.is_connect()
+            && on_reused_connection(error, started)
+        {
+            tracing::info!(cache = %route.name, upstream = %uri, error = chain(error), "a reused upstream connection failed before an answer; sending once more on a new one");
+            sent = tokio::time::timeout_at(deadline, pools.fresh.request(again)).await;
+        }
         let response = match sent {
             Ok(Ok(response)) => response,
             Ok(Err(error)) => {
@@ -509,8 +666,7 @@ impl Client {
                 self.metrics
                     .client_duration
                     .record(started.elapsed().as_secs_f64(), &attributes);
-                let cause = std::error::Error::source(&error)
-                    .map_or_else(|| error.to_string(), ToString::to_string);
+                let cause = chain(&error);
                 return Err(Failure::Unreachable(format!(
                     "{} {uri}: {kind} failed: {cause}",
                     verb.as_str()
@@ -732,7 +888,8 @@ impl Stream for Upstream {
                 Poll::Ready(Some(Err(error))) => {
                     this.end(Some("body"));
                     return Poll::Ready(Some(Err(io::Error::other(format!(
-                        "the upstream body failed: {error}"
+                        "the upstream body failed: {}",
+                        chain(&error)
                     )))));
                 }
                 Poll::Ready(None) => {
@@ -756,6 +913,9 @@ impl Stream for Upstream {
         }
     }
 }
+
+#[cfg(test)]
+mod reuse_tests;
 
 #[cfg(test)]
 mod tests {

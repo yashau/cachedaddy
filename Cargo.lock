@@ -242,6 +242,7 @@ dependencies = [
  "thiserror",
  "tokio",
  "tokio-rustls",
+ "tower-service",
  "tracing",
  "tracing-subscriber",
  "webpki-roots",

@@ -30,6 +30,7 @@ tempfile.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "sync", "time"] }
 tokio-rustls = { workspace = true, features = ["ring", "tls12"] }
+tower-service.workspace = true
 tracing.workspace = true
 webpki-roots.workspace = true
 
