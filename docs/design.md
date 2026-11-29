@@ -120,7 +120,7 @@ a loader would add factories without changing a trait.
    it: `Error::NotFound` 404, `Error::Invalid` 400, `Error::Unsupported` 405 with
    `Allow: GET, HEAD` for a write to a read-only cache):
    *immutable* (kept until evicted), *mutable* (fresh for a TTL, then revalidated), *synthesised*
-   (built by the module, e.g. crates' `config.json`), *pass-through* (forwarded uncached, e.g.
+   (built by the module, e.g. Go's `/sumdb/<name>/supported`), *pass-through* (forwarded uncached, e.g.
    `npm audit`, Actions artifacts) or *write* (Actions cache uploads). A path no rule allows is 404
    (R13). The admitted request and its plan then go to the core's `Handler`
    (`cachedaddy_core::Handler::serve(route, request, plan)`), which does steps 5 to 9: the
@@ -926,7 +926,7 @@ grouping for stats (package, image, module...). Defaults below are configurable 
 | pypi | files and their metadata, verified by the page's sha256 | project pages (10 min), the project list (1 day) | file links to the cache, every other byte (fragments, `data-*`, upload times) kept (see *PyPI*) |
 | maven | release artefacts and checksums | `maven-metadata.xml`, SNAPSHOT files (10 min); 404s (2 min) | none |
 | go | canonical `.info/.mod/.zip`, sumdb tiles and lookups | lists, `@latest`, queries, sumdb `latest` (10 min); 404s (1 min) | `/sumdb/<name>/supported` (see *Go modules*) |
-| crates | crate files | sparse index (1 min) | `config.json` |
+| crates | crate files, verified by the `cksum` in their path | `config.json`, index files (1 min) | `config.json` rewritten (`dl`, `api`; see *crates*) |
 | composer | dists by commit | `packages.json`, `/p2/` (10 min) | `packages.json`, dist mirror via codeload |
 | git | packs for a given want/have set | `info/refs` (1 min) | none |
 | actions | committed entries | n/a (written by CI) | none; JWT validation |
@@ -1781,6 +1781,183 @@ host on 404 and on any status above 399) and `hosts.toml` docs, moby's mirror co
 `Accept` list and `registries.conf` docs, distribution's proxy and error codes, Zot's mirroring
 docs and Harbor's proxy cache docs (Harbor also checks a cached tag with `HEAD`, for the same
 reason).
+
+## crates
+
+`cachedaddy-proto-crates`, `type = "crates"`: a read-only pull-through cache of a cargo sparse
+registry, R7. By default it fronts crates.io (`index.crates.io` and `static.crates.io`); it can
+also front any other registry that speaks the sparse protocol. The plugin is pure configuration
+and classification. The core does revalidation, stale on failure, coalescing, negative caching
+and verification. [examples/crates.toml](examples/crates.toml) is a complete configuration,
+checked by `check-config` in the tests.
+
+| Key | Default | Meaning |
+|---|---|---|
+| `index` | `https://index.crates.io` | the sparse index's base URL, with or without cargo's `sparse+` (`http` or `https`, a host, an optional path; no query, fragment or credentials) |
+| `download` | `https://static.crates.io/crates` for crates.io's index; required for any other | the upstream's download template: the `dl` of its `config.json`. It takes cargo's markers (`{crate}`, `{version}`, `{prefix}`, `{lowerprefix}`, `{sha256-checksum}`); a template with none gets `/{crate}/{version}/download` appended, as cargo does |
+| `api` | `https://crates.io` for crates.io's index; none for any other | the upstream's web API: the `api` of its `config.json` |
+| `index_ttl` | `1m` | how long `config.json` and each index file are fresh before they are revalidated |
+| `negative_ttl` | `1m` | how long an upstream 404 or 410 is remembered; the core's `fetch.negative_ttl` overrides it |
+| `online` | `pass-through` | `cargo search`: `pass-through` forwards it uncached; `refuse` answers 404 and leaves `api` out of `config.json` |
+| `auth_required` | `false` | whether the cache's `config.json` says `auth-required`, which makes cargo send its token on every request. Set it when the cache admits only authenticated clients |
+
+`download` and `api` have to be settings because a plan does no I/O: the cache cannot read the
+upstream's `config.json` before it builds a crate request. A private registry's token goes in
+the core's `fetch.headers` (`authorization = "<token>"`; cargo sends a registry token as the bare
+value). It is a `Secret`, sent only to the upstream's own origin. Anyone the cache admits can
+read whatever the token can read, so such a cache needs an `allow` list or auth.
+
+**Requests.** A name may hold what cargo accepts, in ASCII: letters, digits, `-` and `_`, at most
+256 characters. A version must start with a digit, then letters, digits, `.`, `-` or `+`;
+`%2B` is read as `+`. Any other path is 404, never asked upstream.
+
+| Request | Class | Key | Upstream |
+|---|---|---|---|
+| `GET /index/config.json` (or `/config.json`) | mutable (`index_ttl`), rewritten | `/index/config.json` | `<index>/config.json` |
+| `GET /index/<prefix>/<name>` (or at the root): `1/a`, `2/ab`, `3/a/abc`, `se/rd/serde`, the prefix matching the name | mutable (`index_ttl`) | `/index/<prefix>/<name>` | `<index>/<prefix>/<name>` |
+| `GET /crates/<name>/<version>/<sha256>/download` | immutable, verified against `<sha256>` | `/crates/<name>/<version>/<sha256>`, hex lowercase | `download` filled in |
+| `GET /crates/<name>/<version>/download` | immutable, checked by length only | `/crates/<name>/<version>` | the same (404 when `download` needs `{sha256-checksum}`) |
+| `GET /api/v1/crates?q=...` (`cargo search`) | pass-through (404 with `online = "refuse"` or no `api`) | | `<api>/api/v1/crates?...`, with the client's `Accept` |
+| any other `/api/` read (owners, `/me`) | 404 | | |
+| `PUT`/`POST`/`DELETE` anything (publish, yank, unyank, owner changes) | 405 with `Allow: GET, HEAD` (R43) | | |
+
+Index requests go upstream with cargo's own `Accept: text/plain` and `cargo-protocol:
+version=1`, so a registry that recognises sparse clients by that header answers the cache as it
+answers cargo. Index and crate paths take no query, since cargo sends none. A request's stats
+group is its crate name, in lowercase.
+
+**Layout.** The index is served at two places, which share one entry per file:
+- under `/index/`, which R7 asks for and which existing crates mirrors' clients often use
+  (`sparse+https://<cache>/index/`);
+- at the cache's root (`sparse+https://<cache>/`).
+
+The two never collide. An index file's first directory is `1`, `2`, `3` or two characters long,
+so it is never `crates`, `api` or `index`.
+
+**Rewrite.** Only `config.json` is rewritten:
+- `dl` becomes `<base_url>/crates/{crate}/{version}/{sha256-checksum}/download`;
+- `api` becomes `<base_url>`, or is removed when search is refused or no `api` is configured;
+- `auth-required` is set from the cache's own `auth_required`, or removed.
+
+Every other key is kept, so a field cargo adds later still reaches it. The rewritten document is
+served as `application/json` and keeps the upstream's `Last-Modified`. A `config.json` that is
+not a JSON object with a string `dl` is answered 502. Like every rewritten document, it is stored
+once per alias.
+
+**Integrity.** Cargo verifies every crate against the `cksum` in the crate's index entry. With
+`{sha256-checksum}` in the cache's `dl`, cargo puts that digest in the path of every download.
+The plan carries it as `expected_digest`, so the core refuses to store, or to finish serving, a
+crate that does not match (R21). This happens on the first fetch and needs no index parse.
+kellnr does the same check against its cached index, and panamax has a `verify` step.
+
+The checksum is part of the key. A fetch that names a wrong digest fails only the clients that
+named that digest: a client naming the right one is in a fetch of its own, and both entries
+share one blob, stored by content. Had they shared a key, a client could forge a checksum and
+fail every honest client coalesced onto its fetch (a request's digest is trusted only as far as
+that, see `Protocol::request_checksums`).
+
+The path without a checksum (`/crates/<name>/<version>/download`) is cargo's default shape,
+panamax's first route and a common mirror `dl`, so a client still holding an old
+`config.json` keeps working. It is an entry of its own. A miss through it is checked only by
+length, and the client's own `cksum` check covers the rest.
+
+Index files carry no URLs and are never rewritten (R21), so their bytes and `ETag`s are
+upstream's.
+
+**Freshness.** Cargo keeps each index file it reads, with its `ETag` (or its `Last-Modified`
+when there is no `ETag`). On every resolution that goes to the network it asks again with
+`If-None-Match` (or `If-Modified-Since`). Within `index_ttl` the cache answers those 304 itself,
+with no upstream call; after that it revalidates upstream with the stored `ETag`.
+
+The TTL is a minute (R7). It bounds how long a newly
+published version takes to show up through the cache. Upstream headers don't help: cargo ignores
+`Cache-Control`, and crates.io's CDN sends `max-age=600` but is purged on publish. A longer TTL
+would hold up `cargo publish` workflows that depend on the crate they just published. A shorter
+one buys nothing, because cargo's revalidations are answered locally either way. `config.json`
+has the same TTL; cargo fetches it once per run, without validators.
+
+A 404, 410 or 451 is how a registry says a crate does not exist (cargo treats all three as "not
+found"). A 404 is remembered for `negative_ttl`, so cargo's `-`/`_` spelling probes for a
+missing name do not each go upstream.
+
+No guard against an older answer (`Protocol::older`) is used. A `Last-Modified` comparison would
+leave a cache in front of a registry restored from backup stuck on stale files, and the
+one-minute TTL already limits how long a lagging CDN node can matter.
+
+**Compression.** `config.json` and the index files are compressible (`compressible`: every
+mutable plan). index.crates.io serves them uncoded even when asked for zstd, brotli or gzip (it
+is S3 behind a CDN), so the core stores them plain and derives the codings itself. Cargo asks
+with libcurl's `accept_encoding("")`, which offers every coding its libcurl was built with, and
+decodes what it gets. Crate files never travel coded: they are gzipped tars that cargo checks
+byte for byte.
+
+**Web API.** Every call except search sends the user's token, which the cache never forwards
+(R22), so none of them could work through it. They are refused without asking upstream: writes
+with 405, reads with 404. Each refusal is worded the way the API words its own errors, `{"errors":
+[{"detail": "..."}]}`, which cargo prints (`Protocol::error_document`, for `/api/` paths only).
+Errors on index and crate paths keep the core's plain text, which cargo prints as the body of a
+failed request. With source replacement, cargo's publishing commands already refuse a replaced
+source and need `--registry crates-io`, which goes to crates.io itself.
+
+Search is forwarded because it is anonymous and read-only; kellnr forwards it too. panamax names
+itself as `api` and implements none of it, so `cargo publish` against it fails confusingly.
+
+**Clients.** Any cargo with sparse registries (1.68 or later) works, pointed at the cache's URL
+as a sparse registry. Plain `http` works too: cargo 1.100.0 took `sparse+http://` without a flag
+on the test VMs. Over plain HTTP, though, cargo asks to upgrade to HTTP/2 (`Upgrade: h2c`),
+which the core's listeners do not do (they speak HTTP/2 on plain TCP only from its connection
+preface), so it stays on HTTP/1.1, without multiplexing. Serve cargo over HTTPS where cold
+resolutions matter. On the test VMs, a direct cold fetch of a
+132-crate tree took 2.4 s with HTTP/2 and 7.7 s with `CARGO_HTTP_MULTIPLEXING=false`; through the
+plain-HTTP cache it took 9.2 s cold and 0.9 s warm (`tests/e2e/crates.sh`).
+
+| Client | Setting |
+|---|---|
+| cargo, source replacement (recommended) | In `.cargo/config.toml` or `$CARGO_HOME/config.toml`: `[source.crates-io]` with `replace-with = "cache"`, and `[source.cache]` with `registry = "sparse+https://crates.cache.example.org/index/"`. Cargo has no environment variable for `[source]`; `cargo --config 'source.crates-io.replace-with="cache"' --config 'source.cache.registry="sparse+..."'` sets it for one command. `Cargo.lock` keeps naming crates.io (`registry+https://github.com/rust-lang/crates.io-index`), so lockfiles work unchanged between direct and cached builds, and the checksums match |
+| cargo, a named registry | `[registries] cache = { index = "sparse+https://crates.cache.example.org/index/" }` (or `CARGO_REGISTRIES_CACHE_INDEX`). Then either `replace-with = "cache"` under `[source.crates-io]` as above, or `registry = "cache"` on each dependency, for a private registry fronted by the cache. Only a dependency named this way records the cache's URL in `Cargo.lock` (`registry+sparse+https://...`), so that URL must stay stable (R15) |
+| `CARGO_REGISTRIES_CRATES_IO_PROTOCOL=sparse` | Sparse has been the default since cargo 1.70, and this variable only chooses how cargo reaches crates.io directly, not the cache. A replaced crates.io uses its replacement's protocol, taken from the `sparse+` URL |
+
+**Checked** on 2026-11-29:
+- The Cargo book's *Registry Index*:
+  - `config.json` keys `dl`, `api` and `auth-required`;
+  - the `dl` markers, and the `/{crate}/{version}/download` appended when there are none;
+  - the `1`/`2`/`3/{c}`/`{ab}/{cd}` layout of lowercased names, and `cksum`;
+  - `yanked` is the only field that changes;
+  - caching by `ETag` (preferred) or `Last-Modified`;
+  - 404, 410 or 451 for a missing crate;
+  - the `config.json` probe and its 401.
+- The Cargo book's other chapters:
+  - *Source Replacement*: `replace-with`, `registry`, and `--registry` for publishing commands;
+  - *Registries*: `[registries]`, `CARGO_REGISTRIES_<name>_INDEX`, and the lockfile recording a
+    registry's URL;
+  - *Web API*: endpoints, methods, `{"errors":[{"detail"}]}`, and search's `q` and `per_page`;
+  - *Configuration*: `source.*` has no environment variable; `registries.crates-io.protocol`.
+- RFC 2789: the sparse index, conditional requests, and 404/410/451.
+- cargo's source at master `dbaabd2`:
+  - `http_remote.rs`: `cargo-protocol: version=1` and `Accept: text/plain`; `If-None-Match` from
+    a stored `etag`, or `If-Modified-Since` from `last-modified`; `config.json` fetched uncached;
+  - `download.rs`, with cargo-util's `crate_url` and `make_dep_path`: the markers, `{prefix}`
+    from the name as written, index paths from the lowercased name, and the sha256 check;
+  - `http.rs`: `accept_encoding("")`.
+- panamax:
+  - `serve.rs`: the sparse index at `/index/`, `/crates/{crate}/{version}/download`, and its own
+    `{prefix}/{crate}/{version}/{crate}-{version}.crate`;
+  - `crates_index.rs`: `config.json` rewritten with `dl` and `api`.
+- kellnr:
+  - `config_json.rs`: its crates.io proxy has no `api`, and an `auth-required` of its own;
+  - `cratesio_api.rs`: a crate checked against the index's `cksum`, 502 on a mismatch, and search
+    forwarded;
+  - `proxy.rs`: an identifying `User-Agent` for crates.io.
+- index.crates.io, with `HEAD` and small `GET`s:
+  - `config.json` is `{"dl":"https://static.crates.io/crates","api":"https://crates.io"}`;
+  - index files are `text/plain` with an `ETag`, a `Last-Modified` and `Cache-Control:
+    public,max-age=600`, and no `Content-Encoding` whatever was asked;
+  - a missing or uppercase name is 404.
+- static.crates.io, with `HEAD` and small `GET`s:
+  - `/crates/<name>/<version>/download` is 200 `application/gzip`, `immutable`;
+  - names are case-sensitive: `Inflector` is 200 and `inflector` 404;
+  - `0.14.2+1.5.1` and `%2B` are both 200, `%2b` is 403;
+  - a missing version is 404.
 
 ## TLS and access
 
