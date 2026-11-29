@@ -22,6 +22,7 @@ cachedaddy-conformance = { path = "crates/cachedaddy-conformance" }
 cachedaddy-coord-pg = { path = "crates/cachedaddy-coord-pg" }
 cachedaddy-export-loki = { path = "crates/cachedaddy-export-loki" }
 cachedaddy-export-otlp = { path = "crates/cachedaddy-export-otlp" }
+cachedaddy-export-sentry = { path = "crates/cachedaddy-export-sentry" }
 cachedaddy-core = { path = "crates/cachedaddy-core" }
 cachedaddy-meta-pg = { path = "crates/cachedaddy-meta-pg" }
 cachedaddy-meta-redb = { path = "crates/cachedaddy-meta-redb" }

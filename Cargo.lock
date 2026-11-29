@@ -278,6 +278,7 @@ dependencies = [
  "cachedaddy-core",
  "cachedaddy-export-loki",
  "cachedaddy-export-otlp",
+ "cachedaddy-export-sentry",
  "cachedaddy-meta-pg",
  "cachedaddy-meta-redb",
  "cachedaddy-proto-apt",
@@ -457,6 +458,17 @@ dependencies = [
  "opentelemetry-proto",
  "prost",
  "serde",
+ "toml",
+]
+
+[[package]]
+name = "cachedaddy-export-sentry"
+version = "0.0.0"
+dependencies = [
+ "bytes",
+ "cachedaddy-api",
+ "serde",
+ "serde_json",
  "toml",
 ]
 

@@ -2878,6 +2878,30 @@ level = "info"                            # the default
 compression = "gzip"                      # default "none"
 ```
 
+**Sentry** (`type = "sentry"`): error lines (and warnings, with `level = "warn"`) as Sentry
+events, one envelope each, posted to the DSN's `/api/<project>/envelope/` with `X-Sentry-Auth`;
+any Sentry-compatible server takes them (sentry.io, self-hosted Sentry, GlitchTip, Bugsink). An
+event has the line's message, target (`logger`), level, `cache`, `ecosystem` and `stage` as tags,
+the other fields as extra data, the request's trace as its trace context, `release`
+(`cachedaddy@<version>`), `environment` and `server_name`. Panics are caught by a hook the
+binary installs with logging: each is logged as an error line (target `cachedaddy::panic`, with
+`location`, `thread` and the backtrace), which becomes an unhandled `panic` exception with its
+stack frames, oldest first, `in_app` for cachedaddy's own. `sample_rate` thins errors, never
+panics. A 429 is a failed push like any other (dropped, counted). Not the sentry crate: its
+transport queues 30 envelopes and drops silently past them, with a reqwest, ureq or curl client
+of its own; an envelope is a few lines of JSON.
+
+```toml
+[[exporter]]
+type = "sentry"
+dsn_file = "/run/credentials/cachedaddy.service/sentry-dsn"   # or dsn = "https://<key>@<host>/<project>"
+environment = "production"
+# release = "cachedaddy@0.0.0"      # the default
+# server_name = "cache-1"           # default: the host's name
+level = "error"                     # the default; or "warn"
+sample_rate = 1.0                   # the default; panics are always sent
+```
+
 **Stats history** (R38). Each request adds to an in-memory accumulator keyed by hour, cache,
 group and named client prefix. It is flushed every minute as upserts through the metadata trait;
 daily buckets are derived, and buckets past retention are pruned. The JSON stats API reads only
@@ -3613,7 +3637,7 @@ docs.rs page or repository. Only what is listed here was verified.
 | prometheus | 0.14.0 (2025-03-27) | the registry opentelemetry-prometheus writes to; `process` feature: a Linux process collector (procfs) | `/metrics` encoding, process metrics |
 | prometheus-client | 0.26.0 (2026-11-11) | official Prometheus client | not needed: opentelemetry-prometheus names correctly |
 | tracing-loki | 0.2.7 (2026-05-04) | tracing layer shipping to Loki from a background task: a 512-event channel that drops silently when full, then an unbounded queue per level while it backs off (up to 30 s, then drops); reqwest below 0.13 (a second copy here), snap, protobuf | not used: the Loki exporter is JSON on the core's queues (open question 2, settled) |
-| sentry | 0.49.6 (2026-11-16) | `panic` (default), `tracing`, `tower` features; `rustls` transport | errors |
+| sentry | 0.49.6 (2026-11-16) | `panic` (default), `tracing`, `tower` features; transports on reqwest, ureq or curl, each a thread with a 30-envelope channel that drops silently when full | not used: the Sentry exporter writes envelopes itself on the core's queues, which count every drop |
 | jsonwebtoken | 12.0.0 (2026-11-13) | `DecodingKey::from_jwk`, `from_rsa_components`; `jwk` module | Actions job tokens |
 | oci-spec | 0.10.0 (2026-05-27) | `image` (`ImageManifest`, `ImageIndex`, `Descriptor`, `Digest`), `distribution` | OCI types |
 | toml | 1.2.3 (2026-11-25) | `serde`, `parse` features | configuration |
