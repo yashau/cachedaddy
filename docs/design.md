@@ -670,7 +670,7 @@ One trait, two backends: **redb** for a single node, **PostgreSQL** for replicas
 | Leases | key -> fencing token, owner replica (its internal address), holder, expires-at on the database's clock (PostgreSQL only) |
 | Stats roll-ups | hourly and daily buckets (see *Stats history*) |
 | Actions cache | cache records, scopes, upload state |
-| ACME state | account key and certificates, so replicas share one certificate |
+| ACME state | small JSON documents by key (`state`, `put_state`): the account, each certificate with its key, its failed orders; so replicas share one certificate (see *TLS and access*) |
 
 Each write that changes references (add an entry, replace it, evict it) is one transaction that
 adjusts reference counts, so a count cannot drift. A cache's size counts each blob it refers to
@@ -2585,11 +2585,13 @@ npm cannot be pointed at a mirror (above), so it was not run.
 
 ## TLS and access
 
-- **TLS** with rustls via tokio-rustls, from certificate files or ACME. ACME uses instant-acme,
-  whose challenge types include HTTP-01, DNS-01 and TLS-ALPN-01. DNS-01 providers first:
-  Cloudflare (its HTTP API) and RFC 2136 dynamic update, built with hickory-proto's update
-  messages and signed with its TSIG signer (RFC 8945, HMAC-SHA256 by default); unsigned updates
-  only when configured explicitly. HTTP-01 is answered on the port-80 listener. A renewed certificate is swapped in without a restart.
+- **TLS** with rustls via tokio-rustls, from certificate files or ACME (`cachedaddy-acme`, see
+  *ACME* below). ACME uses instant-acme, whose challenge types include HTTP-01, DNS-01 and
+  TLS-ALPN-01; cachedaddy orders by DNS-01 only, so wildcards work and no port 80 is needed. DNS-01
+  providers are plugins: RFC 2136 dynamic update first (`cachedaddy-dns-rfc2136`), built with
+  hickory-proto's update messages and signed with its TSIG signer (RFC 8945, HMAC-SHA256 by
+  default); unsigned updates only when configured explicitly. Cloudflare's HTTP API next.
+  A renewed certificate is swapped in without a restart.
   TLS uses rustls's `ring` provider (no C toolchain or CMake to build), with ALPN offering `h2`
   and `http/1.1`.
 - **Listeners** are hyper 1 servers, HTTP/1.1 and HTTP/2 on every listener: by ALPN over TLS,
@@ -2615,6 +2617,47 @@ npm cannot be pointed at a mirror (above), so it was not run.
   are taken only from what trusted proxies added: in `Forwarded`, the walked element nearest the
   client that has them; `X-Forwarded-Proto` and `X-Forwarded-Host`, the last value. They set
   the request's `base_url` and, for the host, its route.
+- **ACME**: `[acme]` names the CA and account, each `[[certificate]]` a set of names, and a
+  listener takes one with `tls.certificate = "<name>"`. Every replica runs one task per
+  certificate:
+  - *Storage.* The account (its URL and key, keyed by the SHA-256 of the directory URL), each
+    certificate (what was ordered: directory, names, profile; the chain and its PKCS#8 key, PEM)
+    and each certificate's failed orders in a row are JSON documents in the metadata store's
+    state (`state`/`put_state`: keys `acme/account/<sha256>`, `acme/certificate/<name>`,
+    `acme/failures/<name>`; redb's `state` table, PostgreSQL's `state` table from migration
+    0002). So a single node keeps them in its data directory, replicas on PostgreSQL share them,
+    and a restart serves the stored certificate before anything touches the network. Keys are
+    as safe as the metadata store's file or database.
+  - *When to order.* At once when nothing is stored, or the stored certificate's names,
+    directory or profile differ from the configuration, or it has expired. Otherwise at a time
+    chosen uniformly in the CA's renewal window (ARI, RFC 9773), asked again as its
+    `Retry-After` says (1 minute to 12 hours); without ARI, when a third of the lifetime is left
+    (half, under ten days). A renewal names the certificate it `replaces`, retried without it if
+    the CA refuses. A task looks at its certificate at least every 12 hours.
+  - *One replica orders.* A task whose certificate is due asks the coordinator for the lease
+    `acme`/`certificate/<name>` (part `u64::MAX`, which no fetch uses), renews it halfway to each
+    expiry while it orders, and abandons the order if the lease is lost. A replica finding the
+    lease held looks again 15 s later and picks the new certificate up from the store, as every
+    task does on each look.
+  - *An order.* For each authorisation: the challenge name `_acme-challenge.<name>` is followed
+    through its CNAMEs (`follow_cname`, on by default) through the `resolvers` (else
+    `/etc/resolv.conf`), the zone found from the SOA, the record created by the certificate's
+    provider beside any at that name (a name and its wildcard share one), and every
+    authoritative nameserver of the zone (its NS records, or `nameservers`) asked without
+    recursion until it serves the value, for `propagation_timeout`. Only then is the CA asked to
+    validate. instant-acme makes the key and CSR with rcgen (ECDSA P-256), and every record created is
+    deleted afterwards, whether the order passed, failed or was abandoned at shutdown (for up to
+    10 s).
+  - *Swapping.* Each certificate is a rustls resolver (`Certificates` in core) whose
+    `CertifiedKey` is replaced atomically; listeners hold the resolver, so the next handshake
+    gets the new certificate while open connections keep theirs, and a reload's new listeners
+    take the same resolvers. A listener naming a certificate not issued yet refuses handshakes
+    until it is.
+  - *Failures.* A failed order keeps the certificate served and stored, records the error, and
+    is retried after 1 minute, 10, 100, then every 6 hours (Let's Encrypt allows five failed
+    authorisations per name per hour). Metrics: `cachedaddy.acme.orders` (by certificate and
+    `result`), `cachedaddy.acme.failures` (in a row) and `cachedaddy.certificate.not_after`.
+  - `[acme]`, `[[certificate]]` and `[[dns]]` are restart-only.
 - **Access**: anonymous by default; allowlists of address prefixes per listener and per cache
   (an IPv4 client seen through a dual-stack socket matches its IPv4 prefix); optional per-cache
   auth (static bearer or basic tokens, and the protocol's own scheme: registry token login, npm
@@ -2705,7 +2748,7 @@ secrets as `"<redacted>"` (or `"<redacted, read from /path>"`, see *Secrets from
 | `[limits]` | `memory`: the memory cap (default `1GiB`); `max_size`: the global storage budget (optional) |
 | `[admin]` | `address` (default `127.0.0.1:9464`, local only); `allow`. Serves `/livez`, `/readyz`, `/startupz`, `/metrics`; never a client listener's address |
 | `[shutdown]` | `grace`: how long in-flight requests may run after SIGTERM (default `30s`) |
-| `[[listener]]` | `address`; `allow` and `trusted_proxies`: address prefixes; `tls = { cert, key }`: PEM files, plain HTTP without. `tls.acme` joins with ACME. `max_connections` (default 1024), `max_header_size` (default `64KiB`, 1 KiB to 1 MiB), `header_timeout` (default `30s`), `body_timeout` (default `60s`), `idle_timeout` (default `2m`) |
+| `[[listener]]` | `address`; `allow` and `trusted_proxies`: address prefixes; `tls = { cert, key }`: PEM files, or `tls = { certificate = "<name>" }`: a `[[certificate]]` ACME keeps; plain HTTP without. `max_connections` (default 1024), `max_header_size` (default `64KiB`, 1 KiB to 1 MiB), `header_timeout` (default `30s`), `body_timeout` (default `60s`), `idle_timeout` (default `2m`) |
 | `[spool]` | `path`: a directory on local disk for bodies in flight (default `/var/lib/cachedaddy/spool`) |
 | `[touches]` | `interval`: how often last-used times are written (default `60s`) |
 | `[eviction]` | `interval`: how often the evictor runs (default `5m`, at least `1s`); `low_water`: the percentage of a size limit usage is brought down to once past it (default `95`, 1 to 100); `orphan_grace`: how long an unreferenced blob is kept before it is deleted (default `10m`). The limits are `[limits] max_size` and each cache's `max_size` and `max_idle` |
@@ -2713,6 +2756,9 @@ secrets as `"<redacted>"` (or `"<redacted, read from /path>"`, see *Secrets from
 | `[blob]`, `[metadata]` | `type`, then the plugin's keys. Both required. `type = "fs"`: `path`. `type = "s3"`: see *Blob store*, *S3*. `type = "redb"`: `path`; `cache_size` (default `64MiB`). `type = "postgres"`: `url` (a secret) or `host`, `hostaddr`, `port`, `user`, `password` (a secret), `database`, each else from libpq's `PG*` variables; `schema` (default `cachedaddy`); `tls` (`verify-full`, `verify-ca`, `require`, `disable`; default `verify-full`); `ca_file`; `pool` (`max_connections` 16, `min_connections` 0, `acquire_timeout` `10s`, `idle_timeout` `10m`, `max_lifetime` `30m`, `statement_timeout` `30s`): see *Metadata store* |
 | `[coordination]` | `type`: `in-process` (the default when the section is left out; no keys) or `postgres`: `lease` (default `30s`, at least `1s`), `owner` (what other replicas are told holds a lease; default the host name and process id), and the connection keys of `[metadata] type = "postgres"`: see *Coalescing* |
 | `[[exporter]]` | `name` (default: the `type`); `type`; then the plugin's keys |
+| `[acme]` | Required by any `[[certificate]]`. `directory`: the CA's directory URL, `https://` (default Let's Encrypt's staging, `https://acme-staging-v02.api.letsencrypt.org/directory`); `accept_terms`: must be `true`; `contact`: URLs (`mailto:ops@example.org`); `ca_file`: PEM roots trusted for the CA's own HTTPS besides Mozilla's; `resolvers`: `address:port` recursive resolvers for CNAMEs, zones and nameservers (default `/etc/resolv.conf`'s); `nameservers`: `address:port` servers that must all serve a challenge record (default every NS of its zone, port 53); `propagation_timeout` (default `2m`, at least `1s`); `follow_cname` (default `true`) |
+| `[[certificate]]` | `name`; `names`: DNS names, the first the subject, `*.example.org` for a wildcard (IDNs as punycode); `dns`: the `[[dns]]` provider answering its challenges; `profile`: the CA's certificate profile (Let's Encrypt's `classic`, `tlsserver`, `shortlived`; default the CA's) |
+| `[[dns]]` | `name` (default: the `type`); `type`; then the plugin's keys. `type = "rfc2136"`: `server` (`host:port`, the zone's primary); `zone` (default: found from the SOA); `tsig_key`, `tsig_algorithm` (`hmac-sha256` default, `hmac-sha384`, `hmac-sha512`), `tsig_secret` (base64, a secret); or `unsigned = true` instead of a key; `ttl` (default `60`); `timeout` (default `10s`) |
 
 Sizes are bytes or a whole number with a unit (`B`, `KiB` to `TiB`, `KB` to `TB`); durations a
 whole number with `ms`, `s`, `m`, `h` or `d`. Names are 1 to 63 of `a-z`, `0-9` and `-`, starting
@@ -2728,7 +2774,7 @@ stays text.
 
 **Secrets from files.** Every secret setting `<key>` (a `fetch.headers` value, an S3 key, a
 registry's `password`, PostgreSQL's `password` or `url` in `[metadata]` and `[coordination]`, a
-plugin's token) may instead be given as `<key>_file = "/path"`, an
+TSIG `tsig_secret`, a plugin's token) may instead be given as `<key>_file = "/path"`, an
 absolute path; setting both is an error. The file is read at startup and on every reload, one
 trailing newline (`\n` or `\r\n`) is trimmed, and it is refused, naming the key, the path and its
 mode, if other users may read or write it (any of the mode's `0o006` bits) or if it is empty.
@@ -3137,7 +3183,8 @@ pod's group) and the override set, and was refused with the files at `0644`.
 | `cachedaddy` | the binary and its library: configuration loading, the plugin registry (one feature-gated line per plugin), logging, signals |
 | `cachedaddy-api` | every plugin trait and the owned types they exchange |
 | `cachedaddy-conformance` | the shared test suite for each trait |
-| `cachedaddy-core` | listeners, router, request pipeline, admin endpoints, metrics, the fetcher (coalescer, upstream client, spool, freshness, hot index, memory budget, touches), the pins, the evictor with the built-in policies, the orphan sweep and startup reconciliation, and the in-process coordinator; then the stats accumulator, ACME |
+| `cachedaddy-core` | listeners, router, request pipeline, admin endpoints, metrics, the fetcher (coalescer, upstream client, spool, freshness, hot index, memory budget, touches), the pins, the evictor with the built-in policies, the orphan sweep and startup reconciliation, and the in-process coordinator, and the `Certificates` resolvers listeners take; then the stats accumulator |
+| `cachedaddy-acme` | ACME: the manager (one task per certificate), orders, the DNS lookups around a challenge, its state in the metadata store; in every build, beside the core |
 | `cachedaddy-proto-{http,oci,apt,npm,pypi,maven,go,crates,composer,git,actions,tuf}` | protocol plugins, one per ecosystem |
 | `cachedaddy-blob-{fs,s3}` | blob stores |
 | `cachedaddy-meta-{redb,pg}` | metadata stores |
@@ -3214,10 +3261,12 @@ docs.rs page or repository. Only what is listed here was verified.
 | tower, tower-http | 0.5.3 (2026-01-12), 0.7.1 (2026-08-31) | `timeout`, `limit`, `trace`, `sensitive-headers` features | not used: the few layers needed are written directly |
 | axum | 0.8.9 (2026-04-14) | maintained (tokio-rs); `json`, `query` features | not used for the admin endpoints (four fixed paths); maybe for the stats API |
 | rustls, tokio-rustls | 0.23.46 (2026-10-14), 0.26.6 (2026-09-28) | `aws-lc-rs` and `ring` providers, `tls12`; `pki_types::pem::PemObject` reads PEM certificates and keys | TLS, `ring` provider |
-| rcgen | 0.14.10 (2026-08-28) | `generate_simple_self_signed`, `ring` feature | test certificates only |
-| instant-acme | 0.8.5 (2026-02-24) | async RFC 8555 client on tokio; challenge types Http01, Dns01, TlsAlpn01; ARI renewal info | ACME |
+| rcgen | 0.14.10 (2026-08-28) | `generate_simple_self_signed`, `ring` feature | test certificates; through instant-acme's `rcgen` feature, each ACME certificate's key and CSR |
+| instant-acme | 0.8.5 (2026-02-24) | async RFC 8555 client on tokio; challenge types Http01, Dns01, TlsAlpn01; ARI renewal info (`renewal_info`, `replaces`), profiles; a pluggable `HttpClient` (ours: hyper-rustls on `ring`, so no aws-lc-rs) | ACME |
 | rustls-acme | 0.15.4 (2026-08-11) | TLS-ALPN-01 or HTTP-01 only, no DNS-01 | rejected: no wildcards |
-| hickory-proto | 0.26.4 (2026-11-24) | `op::update_message`: create, append, delete; `rr::TSigner` (RFC 8945) with `sign_message`, behind `dnssec-ring` or `dnssec-aws-lc-rs`; HMAC-SHA256, -384, -512 usable | RFC 2136 with TSIG |
+| hickory-proto | 0.26.4 (2026-11-24) | `op::update_message`: create, append, delete; `rr::TSigner` (RFC 8945) with `sign_message`, behind `dnssec-ring` or `dnssec-aws-lc-rs`; HMAC-SHA256, -384, -512 usable; `TSigner::finalize` returns the verifier for a signed answer | RFC 2136 with TSIG; ACME's queries (CNAME, SOA, NS, TXT) |
+| x509-parser | 0.18.1 | the version instant-acme uses for ARI | a stored certificate's validity and serial |
+| data-encoding | 2.11.1 | already in the build through hickory | TSIG secrets, base64 |
 | redb | 5.0.0 (2026-11-18) | pure Rust, ACID, MVCC readers beside a writer, crash-safe; no file-format stability promise; one write transaction at a time; tuple, array and `Option` keys and values; `Durability::None` commits made durable by the next `Immediate` one; the default `ExclusiveWriter` mode locks the file against every other process (`DatabaseAlreadyOpen`); page cache 1 GiB unless `set_cache_size` | single-node metadata; major pinned (`5.0.0`, so below 6) |
 | sqlx | 0.9.1 (2026-11-18), still the latest on 2026-11-29 | features `postgres`, `runtime-tokio`, `tls-rustls-ring-webpki` (rustls on ring with webpki's roots; `ssl_root_cert` adds a CA beside them), `migrate`, `macros` (for `migrate!`, which embeds the migrations); default features off (no `any`, `json`, other databases). `PgConnectOptions::new` reads libpq's `PG*` variables and `~/.pgpass`; `hostaddr` connects to an address while the certificate is checked for `host`; `options` sends session settings at startup. Dynamic SQL must be wrapped in `AssertSqlSafe`. `Migrator::run` holds an advisory lock while it migrates. | the PostgreSQL metadata store and coordinator |
 | tokio-postgres | 0.7.18 (2026-06-12) | maintained; lower level | alternative to sqlx |
@@ -3248,6 +3297,7 @@ Also checked on 2026-11-29:
 |---|---|
 | PostgreSQL for CI | theseus-rs/postgresql-binaries: PostgreSQL's own sources, built for each platform and released on GitHub with SHA-256 digests and build attestations, under the PostgreSQL licence; 18.7.0 released 2026-11-12 (19.0.0 on 2026-11-22). `mise lock` resolves `github:theseus-rs/postgresql-binaries` 18.7.0 for linux-x64 to the gnu tarball with a checksum equal to GitHub's digest and `provenance = "github-attestations"`. On a test VM (Ubuntu): installed by mise in 6 s; `initdb` and `pg_ctl start` in 0.6 s. |
 | RustFS (local S3 for CI) | Apache-2.0; releases 1.0.0 (2026-09-16) to 1.0.7 (2026-11-26), every one to three weeks; versioned linux x86_64 gnu and musl zips with a SHA-256 digest on GitHub; not in the aqua registry. mise 2026.11.12's `github:rustfs/rustfs` lists 1.0.0-1.0.7, and `mise lock` for linux-x64 resolves the gnu zip with a checksum equal to GitHub's digest. Its S3 compatibility matrix lists ListObjectsV2, multipart create/upload/complete/abort, range and conditional reads, conditional writes as supported; its tests cover `If-None-Match: *` on PutObject and CompleteMultipartUpload. Uploads slower than 64 KiB per 60 s are refused. |
+| Pebble (local ACME CA for CI) | MPL-2.0, Let's Encrypt's test CA; 2.10.3 from GitHub releases through mise's github backend, checksum locked; the archive's binary has no executable bit (mise.toml's `postinstall`). `-dnsserver` points its DNS-01 validation at a test DNS server; `profiles` set each profile's `validityPeriod`, so a renewal can be tested in under a minute; ARI, `replaces` and profiles as Boulder; `/roots/0` on its management port gives the root it signs with (new every start); `PEBBLE_AUTHZREUSE=0` makes every order validate again |
 | OpenTelemetry HTTP metrics | `http.server.request.duration` and `http.client.request.duration` are stable histograms in `s`; the other HTTP metrics are in development |
 | OTel to Prometheus | unit suffix added (`s` -> `seconds`), `_total` on monotonic sums, invalid characters to `_`; opentelemetry-prometheus 0.33.1 does all three (tested, see *Observability*) |
 | Maven | repository layout (`groupId` as path, `artifactId/baseVersion/artifactId-version[-classifier].ext`); `maven-metadata.xml` at group (plugins), artifact (versions) and SNAPSHOT version level, deployed with checksums; MD5, SHA-1, SHA-256, SHA-512 checksum files beside each file; `settings.xml` `<mirror>`/`<mirrorOf>`; Gradle `repositories { maven { url = ... } }` |
