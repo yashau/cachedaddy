@@ -1025,6 +1025,7 @@ impl Harness {
                 redirect_hosts: vec!["localhost".to_owned()],
             }),
             auth: setup.auth,
+            anonymous_from: Vec::new(),
             validator: None,
             fetch: setup.fetch,
         };

@@ -243,6 +243,12 @@ impl Static {
                     "a name is 1 to 64 of ASCII letters, digits, `.`, `_`, `-` and `@`".to_owned(),
                 ));
             }
+            if name == Principal::ANONYMOUS {
+                return Err(at(format!(
+                    "{:?} is reserved for requests admitted without credentials",
+                    Principal::ANONYMOUS
+                )));
+            }
             if principals.iter().any(|p| p.name == *name) {
                 return Err(at("another principal has this name".to_owned()));
             }

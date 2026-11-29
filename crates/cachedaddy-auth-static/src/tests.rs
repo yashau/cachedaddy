@@ -177,6 +177,10 @@ fn principals_are_checked_when_the_configuration_loads() {
             "principals[1] (\"a\"): another principal has this name",
         ),
         (
+            "[[principals]]\nname = 'anonymous'\ntoken = 'x123456789abcdefg'",
+            "principals[0] (\"anonymous\"): \"anonymous\" is reserved",
+        ),
+        (
             "[[principals]]\nname = 'a'\ntoken = 'short'",
             "a token has at least 16 characters",
         ),

@@ -47,6 +47,7 @@ pub fn routes(
             max_request_body: common.max_request_body.0,
             protocol,
             auth: resolve(&common.auth, schemes)?,
+            anonymous_from: common.anonymous_from.clone(),
             // A writing cache without one refuses every token.
             validator: validators
                 .iter()

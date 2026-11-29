@@ -121,7 +121,8 @@ a loader would add factories without changing a trait.
    fields stay, and an upstream's answer passed through is left alone.
 3. **Admit.** The listener's allowlist, then the cache's (both against the resolved client
    address; 403), then the cache's auth schemes if it has any: any scheme allowing is enough,
-   otherwise 401 with every scheme's challenge (R42). Only then is the request body read whole,
+   otherwise 401 with every scheme's challenge (R42); a request without a credential from one of
+   the cache's `anonymous_from` prefixes needs none. Only then is the request body read whole,
    up to the cache's `max_request_body` (413 past it, 408 if it is slower than `body_timeout`):
    git's `upload-pack` negotiation and the Actions cache API classify by it. An upload whose
    protocol streams it (`Protocol::streams_body`, see *Client writes*) is not read here: its
@@ -3121,7 +3122,7 @@ which the cache does not serve.
       record went to the delegated zone and the wait asked its nameservers.
 - **Access**: anonymous by default; allowlists of address prefixes per listener and per cache
   (an IPv4 client seen through a dual-stack socket matches its IPv4 prefix); optional per-cache
-  client authentication, below. A request must pass the allowlists *and* the cache's auth.
+  client authentication, below, with prefixes that may skip it (`anonymous_from`). A request must pass the allowlists *and* the cache's auth.
 - **Actions cache**: every request's job token (a JWT) is verified against GitHub's published
   keys (fetched and cached), and its claims scope the request to repository and branch.
 
@@ -3176,9 +3177,47 @@ auth_failures = { max = 10, per = "1m" }   # the default
   key: a request with the same password costs one SHA-256. Only a new or wrong password runs the
   hash, on the blocking pool, at most two at a time (bounding memory, R28). A reload builds new
   instances, so a changed hash takes effect at once.
-- **Reload.** `[[auth]]` and each cache's `auth` are applied by a reload like the caches;
-  secret files are read again. A listener's `auth_failures` applies to the connections it
-  accepts after a reload; the refusal counts themselves survive reloads.
+- **Reload.** `[[auth]]` and each cache's `auth` and `anonymous_from` are applied by a reload
+  like the caches; secret files are read again. A listener's `auth_failures` applies to the
+  connections it accepts after a reload; the refusal counts themselves survive reloads.
+
+**Anonymous networks.** A cache's `anonymous_from` lists address prefixes whose requests need
+no credential, while everyone else authenticates: the office or the CI network reads freely,
+the internet signs in.
+
+```toml
+[[cache]]
+name = "npm"
+type = "npm"
+hosts = ["npm.cache.example.org"]
+auth = ["staff"]
+anonymous_from = ["10.20.0.0/16", "2001:db8:20::/48"]
+```
+
+- **Where it sits.** On the cache, beside `allow` (the other per-cache list of prefixes) and
+  `auth`, not on an `[[auth]]` scheme: a scheme is shared by the caches that name it, while which
+  networks may skip credentials differs per cache; and a scheme only judges credentials, so
+  "no credential needed here" is not a question any scheme is asked. It needs `auth` (on a cache
+  without it everyone is admitted already, so the configuration is refused as meaningless). The
+  `allow` lists still apply first: `anonymous_from` admits without a credential, it never admits
+  an address the allowlists refuse.
+- **The address** is the client address the listener resolved: the socket's, or the client a
+  trusted proxy's forwarded fields name, read only in the listener's `forwarded_headers` family
+  (*TLS and access*); the same address the allowlists and the refusal limit see. A client
+  cannot claim a place in an anonymous prefix: forwarded fields from an untrusted peer, the other
+  family's fields, and addresses a client wrote left of its proxy's entry are never read (tested
+  in `forwarded_fields_place_no_one_in_an_anonymous_prefix_unless_trusted`). A proxy's own
+  address is the client only for what it sends itself, so list a proxy in `anonymous_from` only
+  if everything it forwards may skip credentials.
+- **A credential sent from an anonymous prefix is checked** like any other: allowed, the request
+  is logged and counted as its principal; refused, it gets 401 (and counts toward
+  `auth_failures`), never admitted as anonymous instead. A client that sends a credential means
+  to be someone: a wrong token silently let in would work inside the network and fail the day the
+  client leaves it, and the logs would name nobody. Being strict costs nothing on the network,
+  where a client can simply send no credential.
+- **Logs and metrics** call a request admitted without a credential `principal="anonymous"`
+  (`cachedaddy_auth_total{result="allowed",principal="anonymous"}`); the name is reserved, so no
+  scheme may allow a principal called `anonymous`.
 
 **Credentials.** The core reads the `Authorization` field, the same for every protocol, since
 every ecosystem's standard client sends one of three forms; the schemes see only the parsed
@@ -3681,7 +3720,7 @@ secrets as `"<redacted>"` (or `"<redacted, read from /path>"`, see *Secrets from
 | `[touches]` | `interval`: how often last-used times are written (default `60s`) |
 | `[stats]` | `interval`: how often counts are flushed to the metadata store (default `60s`, at least `1s`); `hourly_retention` (default `7d`), `daily_retention` (default `90d`); `max_groups`: groups counted on their own per cache and bucket (default `1000`, the rest `~other`); `clients`: named address prefixes, `{ ci = ["10.1.0.0/16"] }`; `bucket`: an hour's length (default `1h`; shorter only for tests). See *Stats history* |
 | `[eviction]` | `interval`: how often the evictor runs (default `5m`, at least `1s`); `low_water`: the percentage of a size limit usage is brought down to once past it (default `95`, 1 to 100); `orphan_grace`: how long an unreferenced blob is kept before it is deleted (default `10m`); with replicas it also sets when a read is leased (after half of it) and how long the hot index serves an entry before reading the store again (a quarter, at most a minute), so keep it well above a coordinator round trip and the replicas' clock skew. The limits are `[limits] max_size` and each cache's `max_size` and `max_idle` |
-| `[[cache]]` | `name`; `type`: the protocol plugin; `hosts`: at least one, the rest aliases; `path_prefix` (default `/`); `allow`; `max_size`; `max_idle`; `max_request_body` (default `1MiB`); `fetch`, a table: `connect_timeout` (`10s`), `response_timeout` (`30s`), `read_timeout` (`60s`), `max_redirects` (`5`, at most 20), `redirect_hosts` (none), `redirect_private` (none: address prefixes a redirect or token realm on another host may reach although not public, see *The fetcher*), `negative_ttl` (the protocol's), `stale_if_error` (`1d`), `headers` (upstream credentials, secrets), `trace_context` (`false`: send `traceparent` to the upstream's own origin, see *Exporters*); `job_token`, a table: the cache's job-token validator, `type` and its keys (see below); `auth`: the `[[auth]]` schemes whose principals may use it (none: anonymous). Every other key is the plugin's |
+| `[[cache]]` | `name`; `type`: the protocol plugin; `hosts`: at least one, the rest aliases; `path_prefix` (default `/`); `allow`; `max_size`; `max_idle`; `max_request_body` (default `1MiB`); `fetch`, a table: `connect_timeout` (`10s`), `response_timeout` (`30s`), `read_timeout` (`60s`), `max_redirects` (`5`, at most 20), `redirect_hosts` (none), `redirect_private` (none: address prefixes a redirect or token realm on another host may reach although not public, see *The fetcher*), `negative_ttl` (the protocol's), `stale_if_error` (`1d`), `headers` (upstream credentials, secrets), `trace_context` (`false`: send `traceparent` to the upstream's own origin, see *Exporters*); `job_token`, a table: the cache's job-token validator, `type` and its keys (see below); `auth`: the `[[auth]]` schemes whose principals may use it (none: anonymous); `anonymous_from`: address prefixes admitted without a credential on a cache with `auth` (none; see *Client authentication*). Every other key is the plugin's |
 | `[cache.job_token]`, `type = "github"` | the Actions cache's job-token validator (`cachedaddy-auth-github`): `issuer` (`https://token.actions.githubusercontent.com`, which a runtime token's `iss` must equal exactly); `jwks_url` (none: the issuer's discovery document names it); `jwks_file` (none: a pinned key set for a site without internet access, never fetched, valid until the issuer rotates its keys); `leeway` (`60s`, the clock skew allowed on `exp` and `nbf`); `refresh` (`1h`); `cooldown` (`30s`, the least time between fetches for tokens naming unknown keys); `timeout` (`10s`) |
 | `[blob]`, `[metadata]` | `type`, then the plugin's keys. Both required. `type = "fs"`: `path`. `type = "s3"`: see *Blob store*, *S3*. `type = "redb"`: `path`; `cache_size` (default `64MiB`). `type = "postgres"`: `url` (a secret) or `host`, `hostaddr`, `port`, `user`, `password` (a secret), `database`, each else from libpq's `PG*` variables; `schema` (default `cachedaddy`); `tls` (`verify-full`, `verify-ca`, `require`, `disable`; default `verify-full`); `ca_file`; `pool` (`max_connections` 16, `min_connections` 0, `acquire_timeout` `10s`, `idle_timeout` `10m`, `max_lifetime` `30m`, `statement_timeout` `30s`): see *Metadata store* |
 | `[coordination]` | `type`: `in-process` (the default when the section is left out; no keys) or `postgres`: `lease` (default `30s`, at least `1s`), `owner` (what other replicas are told holds a lease; default the host name and process id), and the connection keys of `[metadata] type = "postgres"`: see *Coalescing* |
