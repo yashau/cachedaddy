@@ -6,7 +6,7 @@ use std::net::{Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use cachedaddy_api::{ByteSize, HumanDuration, Secret};
+use cachedaddy_api::{ByteSize, HumanDuration, InstanceName, Secret};
 use serde::{Deserialize, Serialize};
 
 use crate::net::AddrPrefix;
@@ -215,7 +215,8 @@ impl Listener {
     }
 }
 
-/// `[admin]`: the listener for health checks and `/metrics`, never a client listener.
+/// `[admin]`: the listener for health checks, `/metrics` and the stats API, never a client
+/// listener.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Admin {
@@ -223,6 +224,11 @@ pub struct Admin {
     pub address: SocketAddr,
     /// Client address prefixes allowed; empty allows all (the default address is local).
     pub allow: Vec<AddrPrefix>,
+    /// The `[[auth]]` schemes whose principals may read `/metrics` and the stats API (R43);
+    /// empty (the default) leaves them to `allow` alone. The probes never need credentials.
+    pub auth: Vec<InstanceName>,
+    /// The limit on refused credentials per client address, as a client listener's.
+    pub auth_failures: AuthFailures,
 }
 
 impl Default for Admin {
@@ -230,6 +236,8 @@ impl Default for Admin {
         Self {
             address: SocketAddr::from((Ipv4Addr::LOCALHOST, 9464)),
             allow: Vec::new(),
+            auth: Vec::new(),
+            auth_failures: AuthFailures::default(),
         }
     }
 }

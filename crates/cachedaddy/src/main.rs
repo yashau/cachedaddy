@@ -168,8 +168,8 @@ fn meta_command(command: MetaCommand) -> ExitCode {
         Ok(counts) => {
             // Standard error: an export's standard output is the dump.
             eprintln!(
-                "{done} {} blobs and {} entries",
-                counts.blobs, counts.entries
+                "{done} {} blobs, {} entries, {} state documents and {} stats rows",
+                counts.blobs, counts.entries, counts.state, counts.stats
             );
             ExitCode::SUCCESS
         }
@@ -669,7 +669,13 @@ async fn reload(running: &Running<'_>, loaded: Loaded, grace: &mut Duration) -> 
     };
     let caches = spec.routes.len();
     match server
-        .reload(spec.listeners, &spec.admin, spec.routes, *grace)
+        .reload(
+            spec.listeners,
+            &spec.admin,
+            spec.admin_auth,
+            spec.routes,
+            *grace,
+        )
         .await
     {
         Ok(reloaded) => {

@@ -283,6 +283,7 @@ impl Inner {
     }
 
     /// Fetches the object `answer` began in parts over `connections` at once into `spool`,
+    /// hashing it as [`Inner::fetch_whole`] does,
     /// publishing its contiguous prefix to `flight`'s waiters. Its hashes and length once
     /// complete, or why it failed (logged).
     #[expect(
@@ -297,7 +298,7 @@ impl Inner {
         answer: Answer,
         shape: &Shape,
         spool: &Spool,
-        expected: &[Checksum],
+        (expected, all): (&[Checksum], bool),
         connections: usize,
     ) -> Result<(Hashes, u64), String> {
         let route = &job.route;
@@ -317,7 +318,7 @@ impl Inner {
             spool.clone(),
             follow,
             size,
-            Hashes::new(expected),
+            Hashes::new(expected, all),
         )));
         let object = Object {
             job,

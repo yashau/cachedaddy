@@ -750,7 +750,7 @@ fn sections(table: Table, registry: &Registry, p: &mut Problems) -> Option<Loade
     }
     check(&log, &admin, &listeners, &caches, &exporters, p);
     check_tls(acme.as_ref(), &certificates, &providers, &listeners, p);
-    check_auth(&listeners, &caches, &schemes, &declared, p);
+    check_auth(&admin, &listeners, &caches, &schemes, &declared, p);
     let coordination = coordination.unwrap_or_else(|| {
         let mut table = Table::new();
         table.insert("type".to_owned(), Value::String(IN_PROCESS.to_owned()));
@@ -912,8 +912,10 @@ fn check_tls(
 }
 
 /// Checks client authentication across sections: `[[auth]]` names unique, every scheme a cache
-/// names configured, every listener's `auth_failures` usable.
+/// or `[admin]` names configured, every listener's (and the admin listener's) `auth_failures`
+/// usable.
 fn check_auth(
+    admin: &Admin,
     listeners: &[Labelled<Listener>],
     caches: &[Labelled<(Cache, Builder<dyn Protocol>)>],
     schemes: &[Labelled<(Named, Builder<dyn AuthScheme>)>],
@@ -925,6 +927,9 @@ fn check_auth(
             p.push(&format!("{label}.auth_failures.{key}"), message);
         }
     }
+    for (key, message) in admin.auth_failures.problems() {
+        p.push(&format!("admin.auth_failures.{key}"), message);
+    }
     for (i, (label, (scheme, _))) in schemes.iter().enumerate() {
         if schemes[..i].iter().any(|(_, (s, _))| s.name == scheme.name) {
             p.push(
@@ -933,8 +938,12 @@ fn check_auth(
             );
         }
     }
-    for (label, (cache, _)) in caches {
-        for (j, name) in cache.common.auth.iter().enumerate() {
+    let named = caches
+        .iter()
+        .map(|(label, (cache, _))| (label.as_str(), &cache.common.auth))
+        .chain(std::iter::once(("admin", &admin.auth)));
+    for (label, names) in named {
+        for (j, name) in names.iter().enumerate() {
             if !declared.iter().any(|declared| declared == name.as_str()) {
                 let known: Vec<_> = declared.iter().map(String::as_str).collect();
                 p.push(
