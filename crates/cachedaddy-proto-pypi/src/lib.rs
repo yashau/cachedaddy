@@ -302,7 +302,27 @@ impl cachedaddy_api::Protocol for Pypi {
     fn compressible(&self, plan: &Plan) -> bool {
         plan.rewrite
     }
+
+    /// A page keeps pypi.org's `X-PyPI-Last-Serial`: the serial of the index's last change to
+    /// the project (or to any project, on the project list).
+    fn kept_headers(&self, plan: &Plan) -> &'static [&'static str] {
+        if plan.rewrite { &[LAST_SERIAL] } else { &[] }
+    }
+
+    /// A page whose serial is below the cached page's is older: a CDN node behind the one asked
+    /// before (devpi refuses it the same way). Only when both carry one: an index that sends none
+    /// (most besides pypi.org) is never refused, and neither is an answer without it.
+    fn older(&self, plan: &Plan, stored: &Headers, fetched: &Headers) -> bool {
+        let serial = |headers: &Headers| headers.get(LAST_SERIAL)?.trim().parse::<u64>().ok();
+        plan.rewrite
+            && serial(fetched)
+                .zip(serial(stored))
+                .is_some_and(|(fetched, stored)| fetched < stored)
+    }
 }
+
+/// pypi.org's serial of a page's last change.
+const LAST_SERIAL: &str = "x-pypi-last-serial";
 
 #[cfg(test)]
 mod tests;

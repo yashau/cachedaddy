@@ -52,7 +52,7 @@ registry line. Nothing in the core changes.
 
 | Trait | Plugins | The core guarantees | A plugin must |
 |---|---|---|---|
-| Protocol | oci, apt, npm, pypi, maven, go, crates, composer, http, git, actions, tuf | routing, access, storage, coalescing, freshness bookkeeping, revalidation, stale-on-failure, ranges, eviction, stats, metrics; every response streamed | map a request to a cache key, a class (immutable, mutable with TTL, synthesised, pass-through, write) and an upstream request; give expected digests where known; rewrite or synthesise documents (pure, bounded by the memory cap); name its stats group; optionally set its negative TTL, name an upstream's redirect hosts (`redirect_hosts`), answer an upstream's token challenge (`token_request`, `token`, `token_scope`), revalidate by `HEAD` (`head_validator`), record an object under its digest too (`digest_key`), answer an upstream's final 401 or 403 (`upstream_refused`), word the core's errors (`error_document`), the `Cache-Control` clients get (`cache_control`) and which documents may travel coded (`compressible`); never touch storage or the network directly |
+| Protocol | oci, apt, npm, pypi, maven, go, crates, composer, http, git, actions, tuf | routing, access, storage, coalescing, freshness bookkeeping, revalidation, stale-on-failure, ranges, eviction, stats, metrics; every response streamed | map a request to a cache key, a class (immutable, mutable with TTL, synthesised, pass-through, write) and an upstream request; give expected digests where known; rewrite or synthesise documents (pure, bounded by the memory cap); name its stats group; optionally set its negative TTL, name an upstream's redirect hosts (`redirect_hosts`), answer an upstream's token challenge (`token_request`, `token`, `token_scope`), revalidate by `HEAD` (`head_validator`), record an object under its digest too (`digest_key`), answer an upstream's final 401 or 403 (`upstream_refused`), word the core's errors (`error_document`), the `Cache-Control` clients get (`cache_control`), which documents may travel coded (`compressible`) and which upstream fields mark an older answer (`kept_headers`, `older`); never touch storage or the network directly |
 | Blob store | fs, s3 | calls `put` only with a verified hash and the exact bytes; never reads an object it has not committed | the five operations in *Blob store*; idempotent `put`; check each body against its digest and size; never show a partial object; ranged reads; durable once `put` returns |
 | Metadata store | redb, postgres | reference-changing writes go through one call each; touches arrive in batches | atomic transactions over entries, blobs and counts; the eviction queries and `evict` returning what it dropped; reconciliation's `known_blobs` and `adopt_orphans` (stats, Actions, ACME and export queries join with those features); safe for concurrent callers; report the memory it keeps (`memory`), counted in the cap |
 | Coordination | in-process, postgres | asks for a lease before an upstream fetch, renews it while fetching and releases the latest renewal when the fetch ends (also when it is stopped at shutdown) | grant at most one live lease per key; expire leases of a dead owner, by one clock for every replica; give every grant a fencing token larger than any before it for the key, and renew or release only by key and token; report the owner's address |
@@ -362,6 +362,14 @@ revalidation fails (every upstream unreachable, timed out or 5xx) is served stal
 110 cachedaddy "Response is Stale", 111 cachedaddy "Revalidation Failed"`, while `now <=
 fetched_at + ttl + fetch.stale_if_error` (default `1d`; `0ms` never serves stale). A 404 on
 revalidation is not a failure: it is answered and remembered. Immutable entries are never stale.
+
+**An older answer.** A protocol may keep upstream fields with each entry (`Protocol::kept_headers`,
+stored and served beside the core's own) and compare them when a revalidation is answered 200
+(`Protocol::older`): an answer older than the entry it would replace, from an upstream node that
+lags behind the one asked before, is dropped unread, and the entry is served as a stale copy
+(the `Warning` above, counted as stale) whatever `stale_if_error` says, since it is the newer of
+the two, and is not renewed, so the next request asks again. A lagging CDN so cannot roll the
+cache back. PyPI compares pypi.org's `X-PyPI-Last-Serial` (see *PyPI*).
 
 **Responses.** Stored with an entry and replayed: `cache-control` (reworded, below), `content-type`, `content-encoding`,
 `content-language`, `content-disposition`, `docker-content-digest`,
@@ -1188,9 +1196,13 @@ Rewriting it reserves three times its size from the memory cap for a few seconds
 VMs, 3.2 s cold and 60 ms warm, 79 MB rewritten). Files with no published sha256 are still
 immutable: PyPI forbids re-uploading a filename, and other indexes are trusted to the same rule.
 The JSON API (`/pypi/<project>/json`) is not served: no installer needs it with a simple index.
-pypi.org's `X-PyPI-Last-Serial` is not checked (devpi refuses a page older than the one it has,
-since a CDN node may lag): the core keeps no such header, so a revalidation can, rarely, take an
-older page for one TTL.
+A page keeps pypi.org's `X-PyPI-Last-Serial` (`kept_headers`), and a revalidation answered with a
+lower serial than the cached page's is refused (`older`): a CDN node can lag behind the one asked
+before; devpi refuses such a page the same way, as a "serial mismatch" upstream error.
+The cached page is served as a stale copy and not renewed, so the next request asks again. Only a
+page and an answer that both carry a serial are compared: devpi counts a missing serial as -1
+and so refuses an answer without one, which would freeze the cache on an index that stopped
+sending it.
 
 **Checked** on 2026-11-29 against the simple repository API specification (PEP 503, 592, 629,
 658, 691, 700, 714, 740, 792), pypi.org's answers (headers and pages), the PyTorch and NVIDIA

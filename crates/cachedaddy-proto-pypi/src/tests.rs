@@ -78,6 +78,42 @@ fn pages_are_compressible_and_files_never() {
 }
 
 #[test]
+fn a_page_with_a_lower_serial_is_older() {
+    let pypi = cache("");
+    let page = plan(&pypi, "/simple/six/", None).unwrap();
+    assert_eq!(pypi.kept_headers(&page), ["x-pypi-last-serial"]);
+    let serial = |value: Option<&str>| {
+        let mut headers = Headers::new();
+        if let Some(value) = value {
+            headers.append("X-PyPI-Last-Serial", value);
+        }
+        headers
+    };
+    for (stored, fetched, older) in [
+        (Some("10"), Some("9"), true),
+        (Some("10"), Some("10"), false),
+        (Some("10"), Some("11"), false),
+        (Some("10"), None, false),
+        (None, Some("9"), false),
+        (Some("10"), Some("nine"), false),
+    ] {
+        assert_eq!(
+            pypi.older(&page, &serial(stored), &serial(fetched)),
+            older,
+            "{stored:?} then {fetched:?}"
+        );
+    }
+    let file = plan(
+        &pypi,
+        &format!("/files/https/files.pythonhosted.org/{A}/{B}/packages/ab/cd/six-1.0.tar.gz"),
+        None,
+    )
+    .unwrap();
+    assert_eq!(pypi.kept_headers(&file), &[] as &[&str]);
+    assert!(!pypi.older(&file, &serial(Some("10")), &serial(Some("9"))));
+}
+
+#[test]
 fn project_pages_are_normalised_negotiated_and_mutable() {
     let pypi = cache("");
     let json = plan(&pypi, "/simple/Foo_Bar", Some(PIP_ACCEPT)).unwrap();

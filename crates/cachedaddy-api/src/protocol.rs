@@ -187,6 +187,25 @@ pub trait Protocol: Send + Sync + Debug {
         let _ = plan;
         false
     }
+
+    /// Upstream response fields kept with each entry of `plan`, besides the ones the core keeps
+    /// itself, and served with it: what [`Protocol::older`] compares, such as pypi.org's
+    /// `X-PyPI-Last-Serial`. Names in lowercase. The default keeps none.
+    fn kept_headers(&self, plan: &Plan) -> &'static [&'static str] {
+        let _ = plan;
+        &[]
+    }
+
+    /// Whether an upstream's fresh answer to a revalidation of `plan` (its fields `fetched`) is
+    /// older than the entry it would replace (its kept fields `stored`): a CDN node that lags
+    /// behind the one the cache asked before. Then the cache keeps its entry and serves it, as it
+    /// would a stale copy (not renewed, so the next request asks again), and the older answer
+    /// is dropped, so a lagging upstream cannot roll the cache back. devpi refuses a pypi.org
+    /// page whose serial is below the one it holds. The default, `false`, takes every answer.
+    fn older(&self, plan: &Plan, stored: &Headers, fetched: &Headers) -> bool {
+        let _ = (plan, stored, fetched);
+        false
+    }
 }
 
 /// How fresh the cache holds an object it serves, for [`Protocol::cache_control`].

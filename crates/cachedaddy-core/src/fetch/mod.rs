@@ -48,7 +48,7 @@ use sha2::{Digest as _, Sha256};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
-use tracing::{debug, error, warn};
+use tracing::{debug, error, info, warn};
 
 use self::flight::{End, Flight, Guard, Head, Settled, State, Streaming};
 use self::memory::{Cached, Memory};
@@ -392,6 +392,32 @@ fn entry_headers(headers: &HeaderMap, coded: bool) -> Headers {
     stored
 }
 
+/// The fields of an upstream answer the protocol keeps with an entry of `plan`
+/// ([`cachedaddy_api::Protocol::kept_headers`]).
+fn kept_headers(route: &Route, plan: &Plan, headers: &HeaderMap) -> Headers {
+    let mut kept = Headers::new();
+    for name in route.protocol.kept_headers(plan) {
+        for value in headers.get_all(*name) {
+            if let Ok(value) = value.to_str() {
+                kept.append(name, value);
+            }
+        }
+    }
+    kept
+}
+
+/// `headers`, then each kept field it does not have already.
+fn with_kept(mut headers: Headers, kept: &Headers) -> Headers {
+    let missing: Vec<(&str, &str)> = kept
+        .iter()
+        .filter(|(name, _)| headers.get(name).is_none())
+        .collect();
+    for (name, value) in missing {
+        headers.append(name, value);
+    }
+    headers
+}
+
 fn validators(headers: &HeaderMap) -> Validators {
     let text = |name| {
         headers
@@ -446,7 +472,10 @@ fn set_cache_control(headers: &mut HeaderMap, route: &Route, plan: &Plan, fetche
 /// The head a body streamed from its spool is served with, from upstream's fields.
 fn streaming_head(route: &Route, plan: &Plan, upstream: &HeaderMap, length: Option<u64>) -> Head {
     let coded = Inner::coded(route, plan);
-    let mut headers = header_map(&entry_headers(upstream, coded));
+    let mut headers = header_map(&with_kept(
+        entry_headers(upstream, coded),
+        &kept_headers(route, plan, upstream),
+    ));
     set_cache_control(&mut headers, route, plan, SystemTime::now());
     for name in [header::ETAG, header::LAST_MODIFIED] {
         if let Some(value) = upstream.get(&name) {
@@ -1352,6 +1381,18 @@ impl Inner {
         }
         match answer {
             Ok(answer) if answer.status == StatusCode::OK => {
+                if let Some(old) = stale
+                    && route.protocol.older(
+                        &job.plan,
+                        &old.headers,
+                        &kept_headers(route, &job.plan, &answer.headers),
+                    )
+                {
+                    // A lagging upstream: the newer entry stays, served as stale, not renewed.
+                    info!(cache = %route.name, key = %job.key.key, "upstream answered with an older document than the cached one; keeping the cached one");
+                    flight.settle(Settled::Stale(old.clone()));
+                    return;
+                }
                 self.metrics.misses.add(1, &attributes);
                 if job.plan.rewrite {
                     self.rewrite(flight, job, answer).await;
@@ -1761,7 +1802,10 @@ impl Inner {
         let entry = Entry {
             digest,
             size,
-            headers: entry_headers(&headers, coded),
+            headers: with_kept(
+                entry_headers(&headers, coded),
+                &kept_headers(&job.route, &job.plan, &headers),
+            ),
             validators: validators(&headers),
             fetched_at: now,
             last_used: now,
@@ -1957,7 +2001,10 @@ impl Inner {
         let entry = Entry {
             digest: Digest::from_bytes(Sha256::digest(&document.body).into()),
             size: document.body.len() as u64,
-            headers: document.headers,
+            headers: with_kept(
+                document.headers,
+                &kept_headers(&job.route, &job.plan, &upstream_headers),
+            ),
             validators: validators(&upstream_headers),
             fetched_at: now,
             last_used: now,
