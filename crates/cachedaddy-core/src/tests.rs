@@ -143,6 +143,7 @@ fn route(name: &str, hosts: &[&str], prefix: &str) -> Route {
         max_request_body: 1024,
         protocol: Arc::new(Echo),
         auth: Vec::new(),
+        anonymous_from: Vec::new(),
         validator: None,
         fetch: crate::settings::Fetch::default(),
     }
@@ -154,6 +155,10 @@ fn caches() -> Vec<Route> {
     members.allow = prefixes(&["192.0.2.0/24"]);
     let mut private = route("private", &["private.example.org"], "/");
     private.auth = vec![Arc::new(Token)];
+    // Credentials needed, except from the documentation network (seen behind a trusted proxy).
+    let mut lab = route("lab", &["lab.example.org"], "/");
+    lab.auth = vec![Arc::new(Token)];
+    lab.anonymous_from = prefixes(&["192.0.2.0/24"]);
     vec![
         route("npm", &["npm.example.org", "npm-old.example.org"], "/"),
         route("pypi", &["cache.example.org"], "/pypi"),
@@ -161,6 +166,7 @@ fn caches() -> Vec<Route> {
         route("root", &["cache.example.org"], "/"),
         members,
         private,
+        lab,
     ]
 }
 

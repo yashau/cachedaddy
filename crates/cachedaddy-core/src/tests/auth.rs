@@ -6,7 +6,7 @@ use std::time::Duration;
 use cachedaddy_api::HumanDuration;
 
 use super::access::{access_lines, capture};
-use super::{get, local, send, start, with_headers};
+use super::{get, local, prefixes, send, start, with_headers};
 use crate::settings::{AuthFailures, Listener};
 
 /// `tester:pass`, as a `Basic` value.
@@ -165,4 +165,100 @@ async fn the_principal_is_logged_and_counted_never_the_credential() {
         assert!(!line.contains("principal"), "{line}");
         assert!(line.ends_with(" 1"), "{line}");
     }
+}
+
+fn lab(headers: &str) -> Vec<u8> {
+    with_headers("lab.example.org", "/x", headers)
+}
+
+/// The lab cache admits 192.0.2.0/24 without credentials. These requests come through a trusted
+/// proxy on loopback, so the client is the one `X-Forwarded-For` names.
+const FROM_LAB: &str = "X-Forwarded-For: 192.0.2.7\r\n";
+const FROM_ELSEWHERE: &str = "X-Forwarded-For: 198.51.100.7\r\n";
+
+/// The `principal` of an access line, if it has one.
+fn principal(line: &str) -> Option<String> {
+    line.split("\"principal\":\"")
+        .nth(1)
+        .and_then(|rest| rest.split('"').next())
+        .map(str::to_owned)
+}
+
+#[tokio::test]
+async fn anonymous_prefixes_skip_credentials_and_check_any_sent() {
+    let (captured, _logging) = capture();
+    let mut listener = Listener::new(local());
+    listener.trusted_proxies = prefixes(&["127.0.0.1"]);
+    let (server, address) = start(listener).await;
+    // From the anonymous prefix: in without credentials...
+    assert_eq!(send(address, &lab(FROM_LAB)).await.status, 501);
+    // ...as the principal its credential proves when it sends one...
+    assert_eq!(
+        send(address, &lab(&format!("{FROM_LAB}{TESTER}")))
+            .await
+            .status,
+        501
+    );
+    // ...and refused for a wrong one, never let in as anonymous instead.
+    let reply = send(address, &lab(&format!("{FROM_LAB}{WRONG}"))).await;
+    assert_eq!(reply.status, 401, "{reply:?}");
+    assert!(reply.body.contains("refused the credentials"), "{reply:?}");
+    // Elsewhere, credentials are needed as on any cache with auth.
+    let reply = send(address, &lab(FROM_ELSEWHERE)).await;
+    assert_eq!(reply.status, 401, "{reply:?}");
+    assert!(reply.body.contains("needs credentials"), "{reply:?}");
+    assert_eq!(
+        send(address, &lab(&format!("{FROM_ELSEWHERE}{TESTER}")))
+            .await
+            .status,
+        501
+    );
+    // The proxy's own address is not in the prefix.
+    assert_eq!(send(address, &lab("")).await.status, 401);
+    // Another cache's auth knows nothing of the lab's prefixes.
+    assert_eq!(send(address, &private(FROM_LAB)).await.status, 401);
+
+    let lines = access_lines(&captured, 7).await;
+    assert_eq!(lines.len(), 7, "{lines:#?}");
+    let principals: Vec<Option<String>> = lines.iter().map(|line| principal(line)).collect();
+    let named = |name: &str| Some(name.to_owned());
+    assert_eq!(
+        principals,
+        [
+            named("anonymous"),
+            named("tester"),
+            None,
+            None,
+            named("tester"),
+            None,
+            None,
+        ],
+        "{lines:#?}"
+    );
+    assert!(
+        lines[0].contains("\"client\":\"192.0.2.7\""),
+        "{}",
+        lines[0]
+    );
+
+    let admin = server.admin_address();
+    let mut text = String::new();
+    for _ in 0..50 {
+        text = send(admin, &get("localhost", "/metrics")).await.body;
+        if text.contains("principal=\"anonymous\"") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let anonymous: Vec<&str> = text
+        .lines()
+        .filter(|line| {
+            line.starts_with("cachedaddy_auth_total{") && line.contains("principal=\"anonymous\"")
+        })
+        .collect();
+    assert_eq!(anonymous.len(), 1, "{text}");
+    for attribute in ["cache=\"lab\"", "result=\"allowed\""] {
+        assert!(anonymous[0].contains(attribute), "{}", anonymous[0]);
+    }
+    assert!(anonymous[0].ends_with(" 1"), "{}", anonymous[0]);
 }

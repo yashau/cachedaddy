@@ -56,6 +56,7 @@ pub fn routes(
                         .ok_or_else(|| format!("auth scheme {name} was not built"))
                 })
                 .collect::<Result<_, _>>()?,
+            anonymous_from: common.anonymous_from.clone(),
             // A writing cache without one refuses every token.
             validator: validators
                 .iter()

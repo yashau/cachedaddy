@@ -66,6 +66,12 @@ pub enum AuthDecision {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Principal(pub String);
 
+impl Principal {
+    /// The name logs and metrics give a request a cache admitted without a credential, from one
+    /// of its `anonymous_from` prefixes. Reserved: no scheme may allow a principal by this name.
+    pub const ANONYMOUS: &'static str = "anonymous";
+}
+
 /// Verifies the job token (a JWT) on every GitHub Actions cache call (R11).
 ///
 /// **The core guarantees:** it runs the validator on every Actions cache call that carries a

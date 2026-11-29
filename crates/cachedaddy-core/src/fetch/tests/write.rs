@@ -303,6 +303,7 @@ impl Write {
             max_request_body: 1024,
             protocol: Arc::new(WriteProto),
             auth: Vec::new(),
+            anonymous_from: Vec::new(),
             validator: validator.then(|| Arc::new(Validator(scopes())) as _),
             fetch: Fetch::default(),
         };

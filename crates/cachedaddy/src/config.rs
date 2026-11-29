@@ -44,7 +44,7 @@ const SECTIONS: [&str; 14] = [
 ];
 
 /// The keys of a `[[cache]]` table the core reads; every other key is the protocol plugin's.
-const CACHE_KEYS: [&str; 11] = [
+const CACHE_KEYS: [&str; 12] = [
     "name",
     "type",
     "hosts",
@@ -56,6 +56,7 @@ const CACHE_KEYS: [&str; 11] = [
     "fetch",
     "job_token",
     "auth",
+    "anonymous_from",
 ];
 
 /// The keys of an `[[exporter]]` table the core reads; every other key is the exporter plugin's.
@@ -268,6 +269,11 @@ pub struct CacheCommon {
     /// anyone its allowlists do. Any one scheme allowing a request's credential is enough.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub auth: Vec<InstanceName>,
+    /// Client address prefixes whose requests may come without a credential (R42), admitted as
+    /// the principal `anonymous`; everyone else authenticates. Only with `auth`. A credential
+    /// sent from them is still checked: a refused one is refused.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub anonymous_from: Vec<AddrPrefix>,
 }
 
 const fn default_max_request_body() -> ByteSize {
@@ -774,6 +780,12 @@ fn check_auth(
         }
     }
     for (label, (cache, _)) in caches {
+        if cache.common.auth.is_empty() && !cache.common.anonymous_from.is_empty() {
+            p.push(
+                &format!("{label}.anonymous_from"),
+                "a cache without `auth` admits everyone already; name its `auth` schemes, or remove this".to_owned(),
+            );
+        }
         for (j, name) in cache.common.auth.iter().enumerate() {
             if !declared.iter().any(|declared| declared == name.as_str()) {
                 let known: Vec<_> = declared.iter().map(String::as_str).collect();
