@@ -1,0 +1,431 @@
+#!/usr/bin/env bash
+# The PyPI caches with real clients: pip, uv, poetry and pipx against pypi.org and the PyTorch
+# CPU index, through their own unit on the server (so it can run beside the other e2e caches).
+#   setup     installs the binary as unit E2E_PYPI_UNIT with its own user, configuration
+#             (three caches: pypi, pytorch-cpu, and pypi-b, a second pypi.org cache) and data
+#             directory; plain HTTP on E2E_PYPI_PORT; starts it on an empty store.
+#   client    pins python, uv and poetry with mise in a client directory, and resolves the
+#             requirement sets directly against the upstream indexes (metadata only), with hashes.
+#   pages     a project page through the cache and directly: equal but for the file URLs, in
+#             HTML and JSON; every file link and its .metadata served and hashing to the page's
+#             digests; a yanked file's attribute kept; names normalised.
+#   fresh     restarts the unit on an empty store.
+#   pip       `pip install --require-hashes` of the set, cold then warm; the warm run fetches
+#             nothing upstream. Then torch from the PyTorch index with pypi.org as an extra
+#             index (two caches), cold then warm.
+#   uv        the same with `uv pip install --require-hashes`. Run each on a fresh store
+#             (`fresh pip fresh uv`): uv reads the PEP 658 metadata files, pip only the wheels,
+#             so one's warm run is not the other's.
+#   parallel  on an empty store, 16 `uv pip install`s of the set at once: upstream fetches
+#             counted against the objects fetched.
+#   clients   uv with [[tool.uv.index]] (lock and sync; the lock names the cache), poetry with a
+#             primary source, pipx through PIP_INDEX_URL, pip with two caches as index and extra
+#             index.
+#   stop      stops and disables the unit and deletes its data directory.
+# Needs sudo on the server, mise and pipx on the client. Usage: pypi.sh <step>...
+# Remote snippets are single-quoted on purpose: they expand on the server or the client.
+# shellcheck disable=SC2016
+E2E_UNIT=${E2E_PYPI_UNIT:-cachedaddy-pypi}
+E2E_ADMIN=${E2E_PYPI_ADMIN:-127.0.0.1:28102}
+# shellcheck source=lib.sh
+. "$(dirname "$0")/lib.sh"
+# A failed step is recorded as a FAIL by `check`, and the run goes on.
+set +e
+
+E2E_BINARY=${E2E_BINARY:-cachedaddy/target/release/cachedaddy} # on the server, from its home
+PORT=${E2E_PYPI_PORT:-18102}
+HOST=${E2E_PYPI_HOST:-$E2E_SERVER_ADDR}
+BASE="http://$HOST:$PORT"
+DIR=${E2E_PYPI_CLIENT_DIR:-e2e-pypi} # on the client, under its home
+PYTHON=${E2E_PYPI_PYTHON:-3.12.15}
+UV=${E2E_PYPI_UV:-0.13.9}
+POETRY=${E2E_PYPI_POETRY:-2.5.1}
+# The requirement set (one per line, pinned with hashes by `client`) and the large wheel.
+REQUIREMENTS=${E2E_PYPI_REQUIREMENTS:-'requests
+numpy
+pandas
+pydantic
+fastapi'}
+TORCH=${E2E_PYPI_TORCH:-torch==2.9.1+cpu}
+PARALLEL=${E2E_PYPI_PARALLEL:-16}
+DATA=/var/lib/$E2E_UNIT
+
+upstream_fetches() { # <cache>: upstream requests so far
+  metrics | metric_sum http_client_request_duration_seconds_count "cache=\"$1\""
+}
+
+fresh_store() {
+  on_server "$E2E_UNIT" "$DATA" <<'EOF'
+set -eu
+unit=$1 data=$2
+sudo systemctl stop "$unit"
+for path in "$data/blobs" "$data/spool" "$data/metadata.redb"; do
+  if sudo test -e "$path"; then sudo rm -r -- "$path"; fi
+done
+sudo systemctl start "$unit"
+EOF
+  wait_ready
+}
+
+for step in "$@"; do
+  echo "== $step"
+  case $step in
+  setup)
+    on_server "$E2E_BINARY" "$E2E_UNIT" "$PORT" "$E2E_ADMIN" "$HOST" <<'EOF'
+set -eu
+binary=$HOME/$1 unit=$2 port=$3 admin=$4 host=$5
+user=$unit
+id "$user" >/dev/null 2>&1 ||
+  sudo useradd --system --home-dir "/var/lib/$unit" --no-create-home --shell /usr/sbin/nologin "$user"
+sudo install -d -m 0755 "/usr/local/lib/$unit"
+sudo install -m 0755 "$binary" "/usr/local/lib/$unit/cachedaddy"
+sudo install -d -m 0750 -o root -g "$user" "/etc/$unit"
+config=$(mktemp -p "$HOME")
+cat >"$config" <<TOML
+[log]
+format = "json"
+
+[limits]
+memory = "512MiB"
+
+[admin]
+address = "$admin"
+
+[shutdown]
+grace = "10s"
+
+[spool]
+path = "/var/lib/$unit/spool"
+
+[[listener]]
+address = "0.0.0.0:$port"
+max_connections = 512
+
+[[cache]]
+name = "pypi"
+type = "pypi"
+hosts = ["$host"]
+path_prefix = "/pypi"
+
+[[cache]]
+name = "pypi-b"
+type = "pypi"
+hosts = ["$host"]
+path_prefix = "/pypi-b"
+
+[[cache]]
+name = "pytorch-cpu"
+type = "pypi"
+hosts = ["$host"]
+path_prefix = "/pytorch-cpu"
+upstream = "https://download.pytorch.org/whl/cpu/"
+file_hosts = ["download-r2.pytorch.org"]
+
+[blob]
+type = "fs"
+path = "/var/lib/$unit/blobs"
+
+[metadata]
+type = "redb"
+path = "/var/lib/$unit/metadata.redb"
+TOML
+sudo install -m 0640 -o root -g "$user" "$config" "/etc/$unit/config.toml"
+rm -- "$config"
+sudo -u "$user" "/usr/local/lib/$unit/cachedaddy" check-config --config "/etc/$unit/config.toml" >/dev/null
+sudo tee "/etc/systemd/system/$unit.service" >/dev/null <<UNIT
+[Unit]
+Description=cachedaddy PyPI end-to-end cache
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=exec
+User=$user
+Group=$user
+ExecStart=/usr/local/lib/$unit/cachedaddy serve --config /etc/$unit/config.toml
+KillSignal=SIGTERM
+TimeoutStopSec=30
+LimitNOFILE=65536
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ReadWritePaths=/var/lib/$unit
+StateDirectory=$unit
+StateDirectoryMode=0750
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+sudo systemctl daemon-reload
+sudo systemctl enable -q "$unit"
+EOF
+    fresh_store
+    check $? "pypi: $E2E_UNIT serves on $BASE"
+    ;;
+
+  client)
+    on_client "$DIR" "$PYTHON" "$UV" "$POETRY" "$REQUIREMENTS" "$TORCH" <<'EOF'
+set -euo pipefail
+base=$HOME/$1 python=$2 uv=$3 poetry=$4 requirements=$5 torch=$6
+mkdir -p "$base"
+cd "$base"
+printf '[tools]\npython = "%s"\nuv = "%s"\n"pipx:poetry" = "%s"\n' "$python" "$uv" "$poetry" >mise.toml
+mise trust -q mise.toml
+mise install -q >/dev/null
+mise exec -- python --version
+mise exec -- uv --version
+mise exec -- poetry --version
+printf '%s\n' "$requirements" >set.in
+printf '%s\n' "$torch" >torch.in
+# The hashes come straight from the upstream indexes, never through the cache.
+export UV_NO_CACHE=1
+mise exec -- uv pip compile -q --generate-hashes --python-version 3.12 \
+  --python-platform x86_64-manylinux_2_28 --index-url https://pypi.org/simple set.in -o set.txt
+mise exec -- uv pip compile -q --generate-hashes --python-version 3.12 \
+  --python-platform x86_64-manylinux_2_28 --index-url https://download.pytorch.org/whl/cpu \
+  --extra-index-url https://pypi.org/simple --index-strategy unsafe-best-match torch.in -o torch.txt
+echo "set: $(grep -c '==' set.txt) pinned, torch: $(grep -c '==' torch.txt) pinned"
+EOF
+    check $? "pypi: client tools pinned and the sets resolved directly"
+    ;;
+
+  pages)
+    on_client "$BASE" <<'EOF'
+set -euo pipefail
+base=$1
+work=$(mktemp -d -p "$HOME")
+cd "$work"
+fail=0
+strip_html() { sed -E 's/href="[^"]*"//g' "$1"; }
+for project in requests numpy; do
+  curl -fsS -H 'Accept: text/html' "https://pypi.org/simple/$project/" -o direct.html
+  curl -fsS -H 'Accept: text/html' "$base/pypi/simple/$project/" -o cached.html
+  if cmp -s <(strip_html direct.html) <(strip_html cached.html); then
+    echo "  $project html: equal but for the links"
+  else echo "  $project html differs beyond the links"; fail=1; fi
+  accept='application/vnd.pypi.simple.v1+json'
+  curl -fsS -H "Accept: $accept" "https://pypi.org/simple/$project/" -o direct.json
+  curl -fsS -D head.txt -H "Accept: $accept" "$base/pypi/simple/$project/" -o cached.json
+  grep -qi "^content-type: $accept" head.txt || { echo "  $project json: wrong type"; fail=1; }
+  if cmp -s <(jq -S 'del(.files[].url)' direct.json) <(jq -S 'del(.files[].url)' cached.json); then
+    echo "  $project json: equal but for the urls ($(jq '.files | length' cached.json) files)"
+  else echo "  $project json differs beyond the urls"; fail=1; fi
+  bad=$(jq -r --arg b "$base/pypi/files/https/files.pythonhosted.org/" \
+    '[.files[].url | select(startswith($b) | not)] | length' cached.json)
+  [ "$bad" = 0 ] || { echo "  $project json: $bad urls not through the cache"; fail=1; }
+done
+# The last few files of requests and their metadata, against the page's digests.
+for i in 1 2 3; do
+  file=$(jq -c ".files[-$i]" <(curl -fsS -H 'Accept: application/vnd.pypi.simple.v1+json' "$base/pypi/simple/requests/"))
+  url=$(jq -r .url <<<"$file")
+  want=$(jq -r .hashes.sha256 <<<"$file")
+  got=$(curl -fsS "$url" | sha256sum | cut -d' ' -f1)
+  [ "$got" = "$want" ] || { echo "  $(jq -r .filename <<<"$file"): sha256 $got, page says $want"; fail=1; }
+  meta=$(jq -r '."core-metadata" | if type == "object" then .sha256 else empty end' <<<"$file")
+  if [ -n "$meta" ]; then
+    got=$(curl -fsS "$url.metadata" | sha256sum | cut -d' ' -f1)
+    [ "$got" = "$meta" ] || { echo "  metadata sha256 $got, page says $meta"; fail=1; }
+  fi
+done
+echo "  files and metadata: checked against the page's digests"
+# Yanked files keep their attribute (requests 2.32.0 and 2.32.1 were yanked).
+direct=$(curl -fsS https://pypi.org/simple/requests/ | grep -c 'data-yanked' || true)
+cached=$(curl -fsS "$base/pypi/simple/requests/" | grep -c 'data-yanked' || true)
+echo "  yanked links: $direct direct, $cached cached"
+[ "$direct" = "$cached" ] && [ "$direct" -gt 0 ] || fail=1
+# Names are normalised; an unknown project is 404.
+[ "$(curl -s -o /dev/null -w '%{http_code}' "$base/pypi/simple/Zope.Interface")" = 200 ] || fail=1
+[ "$(curl -s -o /dev/null -w '%{http_code}' "$base/pypi/simple/no-such-project-e2e-x/")" = 404 ] || fail=1
+# The PyTorch index: its links on download-r2.pytorch.org point at the cache too.
+curl -fsS "$base/pytorch-cpu/simple/torch/" -o torch.html
+other=$(grep -o 'href="[^"]*"' torch.html | grep -vc "href=\"$base/pytorch-cpu/files/" || true)
+echo "  torch page: $(grep -c '<a ' torch.html) links, $other not through the cache"
+[ "$other" = 0 ] || fail=1
+for f in direct.html cached.html direct.json cached.json head.txt torch.html; do rm -f -- "$f"; done
+cd "$HOME"; rmdir "$work"
+exit "$fail"
+EOF
+    check $? "pypi: pages equal to upstream's but for the links; files and metadata verified"
+    ;;
+
+  fresh)
+    fresh_store
+    check $? "pypi: $E2E_UNIT restarted on an empty store"
+    ;;
+
+  pip | uv)
+    tool=$step
+    for set in set torch; do
+      for run in cold warm; do
+        before=$(metrics)
+        on_client "$DIR" "$BASE" "$tool" "$set" "$run" "$HOST" <<'EOF'
+set -euo pipefail
+base=$HOME/$1 cache=$2 tool=$3 set=$4 run=$5 host=$6
+cd "$base"
+venv=$base/venv-$tool-$set-$run
+if [ -d "$venv" ]; then rm -r -- "$venv"; fi
+mise exec -- python -m venv "$venv"
+index=$cache/pypi/simple extra=()
+if [ "$set" = torch ]; then index=$cache/pytorch-cpu/simple extra=(--extra-index-url "$cache/pypi/simple"); fi
+start=$(date +%s.%N)
+if [ "$tool" = pip ]; then
+  PIP_INDEX_URL=$index PIP_TRUSTED_HOST=$host "$venv/bin/pip" install -q --no-cache-dir \
+    --disable-pip-version-check --require-hashes --only-binary :all: "${extra[@]}" -r "$set.txt"
+else
+  UV_NO_CACHE=1 UV_DEFAULT_INDEX=$index mise exec -- uv pip install -q --python "$venv/bin/python" \
+    --require-hashes --index-strategy unsafe-best-match "${extra[@]}" -r "$set.txt"
+fi
+end=$(date +%s.%N)
+printf '  %s %s %s: %.1f s, %s packages\n' "$tool" "$set" "$run" "$(echo "$end - $start" | bc)" \
+  "$("$venv/bin/python" -m pip list --disable-pip-version-check 2>/dev/null | tail -n +3 | wc -l)"
+rm -r -- "$venv"
+EOF
+        ok=$?
+        after=$(metrics)
+        fetched=0
+        for cache in pypi pytorch-cpu; do
+          b=$(metric_sum http_client_request_duration_seconds_count "cache=\"$cache\"" <<<"$before")
+          a=$(metric_sum http_client_request_duration_seconds_count "cache=\"$cache\"" <<<"$after")
+          fetched=$((fetched + a - b))
+        done
+        echo "  upstream requests: $fetched"
+        check "$ok" "pypi: $tool --require-hashes $set $run"
+        if [ "$run" = warm ]; then
+          [ "$fetched" = 0 ]
+          check $? "pypi: $tool $set warm fetched nothing upstream ($fetched)"
+        fi
+      done
+    done
+    ;;
+
+  parallel)
+    fresh_store
+    since=$(server_now)
+    before=$(upstream_fetches pypi)
+    on_client "$DIR" "$BASE" "$PARALLEL" <<'EOF'
+set -euo pipefail
+base=$HOME/$1 cache=$2 n=$3
+cd "$base"
+# Without a cache uv unpacks into a temporary directory: on disk, not in a small /tmp.
+mkdir -p "$base/tmp"
+export TMPDIR=$base/tmp
+for i in $(seq 1 "$n"); do
+  if [ -d "par-$i" ]; then rm -r -- "par-$i"; fi
+  mise exec -- uv venv -q "par-$i" --python "$(mise which python)"
+done
+start=$(date +%s.%N)
+pids=()
+for i in $(seq 1 "$n"); do
+  UV_NO_CACHE=1 UV_DEFAULT_INDEX=$cache/pypi/simple mise exec -- uv pip install -q \
+    --python "par-$i/bin/python" --require-hashes -r set.txt >"par-$i.log" 2>&1 &
+  pids+=($!)
+done
+fail=0
+for pid in "${pids[@]}"; do wait "$pid" || fail=1; done
+end=$(date +%s.%N)
+printf '  %s parallel cold installs: %.1f s\n' "$n" "$(echo "$end - $start" | bc)"
+for i in $(seq 1 "$n"); do
+  [ -s "par-$i.log" ] && { echo "  install $i:"; tail -5 "par-$i.log"; }
+  rm -f -- "par-$i.log"; rm -r -- "par-$i"
+done
+exit "$fail"
+EOF
+    check $? "pypi: $PARALLEL parallel cold uv installs succeeded"
+    after=$(upstream_fetches pypi)
+    lines=$(access_since "$since" | jq -c 'select(.cache == "pypi")')
+    echo "  access lines by result:"; by_result <<<"$lines" | sed 's/^/    /'
+    distinct=$(jq -r 'select(.result == "miss") | .path' <<<"$lines" | sort -u | wc -l)
+    misses=$(jq -r 'select(.result == "miss") | .path' <<<"$lines" | wc -l)
+    echo "  upstream requests $((after - before)), distinct objects fetched $distinct, misses $misses"
+    [ "$((after - before))" = "$distinct" ] && [ "$misses" = "$distinct" ]
+    check $? "pypi: one upstream fetch per object under $PARALLEL parallel installs"
+    ;;
+
+  clients)
+    before=$(metrics)
+    on_client "$DIR" "$BASE" "$HOST" <<'EOF'
+set -euo pipefail
+base=$HOME/$1 cache=$2 host=$3
+cd "$base"
+fail=0
+# uv with [[tool.uv.index]]: the lock records the cache's URLs.
+for d in uvproj poetryproj; do if [ -d "$d" ]; then rm -r -- "$d"; fi; done
+mkdir uvproj
+cat >uvproj/pyproject.toml <<TOML
+[project]
+name = "e2e-uv"
+version = "0"
+requires-python = ">=3.12"
+dependencies = ["requests==2.32.5", "pydantic==2.12.5"]
+
+[[tool.uv.index]]
+name = "cache"
+url = "$cache/pypi/simple"
+default = true
+TOML
+(cd uvproj && UV_NO_CACHE=1 mise exec -- uv lock -q && UV_NO_CACHE=1 mise exec -- uv sync -q --python "$(mise which python)") ||
+  { echo "  uv project failed"; fail=1; }
+urls=$(grep -c "url = \"$cache/pypi/files/" uvproj/uv.lock || true)
+others=$(grep -E 'url = "https?://' uvproj/uv.lock | grep -vc "$cache/" || true)
+echo "  uv.lock: $urls file urls through the cache, $others elsewhere"
+[ "$urls" -gt 0 ] && [ "$others" = 0 ] || fail=1
+# poetry with a primary source.
+mkdir poetryproj
+cat >poetryproj/pyproject.toml <<TOML
+[project]
+name = "e2e-poetry"
+version = "0"
+requires-python = ">=3.12"
+dependencies = ["requests==2.32.5"]
+
+[tool.poetry]
+package-mode = false
+
+[[tool.poetry.source]]
+name = "cache"
+url = "$cache/pypi/simple"
+priority = "primary"
+TOML
+(cd poetryproj && POETRY_VIRTUALENVS_IN_PROJECT=true POETRY_CACHE_DIR="$base/poetry-cache" \
+  mise exec -- poetry install -q --no-interaction) || { echo "  poetry failed"; fail=1; }
+grep -q "$cache/pypi/files/" poetryproj/poetry.lock 2>/dev/null &&
+  echo "  poetry.lock names the cache" || echo "  poetry.lock: no cache urls (it records only hashes)"
+if [ -d "$base/poetry-cache" ]; then rm -r -- "$base/poetry-cache"; fi
+# pipx, which runs pip, with only PIP_INDEX_URL set.
+export PIPX_HOME=$base/pipx PIPX_BIN_DIR=$base/pipx-bin
+PIP_INDEX_URL=$cache/pypi/simple PIP_TRUSTED_HOST=$host PIP_NO_CACHE_DIR=1 \
+  pipx install -q --python "$(mise which python)" pycowsay >/dev/null || { echo "  pipx failed"; fail=1; }
+"$PIPX_BIN_DIR/pycowsay" e2e | grep -q e2e && echo "  pipx: pycowsay runs" || fail=1
+for d in pipx pipx-bin uvproj poetryproj; do if [ -d "$d" ]; then rm -r -- "$d"; fi; done
+# pip with two caches as index and extra index: both are asked, and either may serve.
+venv=$base/venv-extra
+mise exec -- python -m venv "$venv"
+PIP_TRUSTED_HOST=$host "$venv/bin/pip" install -q --no-cache-dir --disable-pip-version-check \
+  --index-url "$cache/pypi-b/simple" --extra-index-url "$cache/pypi/simple" six==1.17.0 ||
+  { echo "  pip with an extra index failed"; fail=1; }
+rm -r -- "$venv"
+exit "$fail"
+EOF
+    check $? "pypi: uv [[tool.uv.index]], poetry, pipx and pip --extra-index-url through the caches"
+    after=$(metrics)
+    for cache in pypi pypi-b; do
+      printf '  %s: %s page or file requests upstream\n' "$cache" \
+        "$(( $(metric_sum http_client_request_duration_seconds_count "cache=\"$cache\"" <<<"$after") - \
+             $(metric_sum http_client_request_duration_seconds_count "cache=\"$cache\"" <<<"$before") ))"
+    done
+    ;;
+
+  stop)
+    on_server "$E2E_UNIT" "$DATA" <<'EOF'
+set -eu
+unit=$1 data=$2
+sudo systemctl disable --now -q "$unit"
+if sudo test -d "$data"; then sudo rm -r -- "$data"; fi
+echo "  stopped and disabled $unit, deleted $data"
+EOF
+    ;;
+
+  *) echo "unknown step $step" >&2; exit 2 ;;
+  esac
+done

@@ -1,0 +1,299 @@
+//! The `PyPI` protocol of cachedaddy (`type = "pypi"`, R4): a pull-through cache of one Python
+//! package index that speaks the simple repository API (PEP 503 HTML, PEP 691 JSON), pypi.org by
+//! default, or any other (the `PyTorch` and NVIDIA indexes, devpi, a private one). Run one cache
+//! per index.
+//!
+//! The cache's own layout, below its prefix:
+//!
+//! | Path | What | Class |
+//! |---|---|---|
+//! | `/simple/` | the project list | mutable, `project_list_ttl` (1 day), rewritten; or 404 |
+//! | `/simple/<project>/` | a project page, HTML or JSON by negotiation | mutable, `ttl` (10 minutes), rewritten |
+//! | `/files/<scheme>/<host>/<sha256>/<metadata sha256>/<path>` | a file a page links | immutable, verified |
+//! | the same with `.metadata` appended | its core metadata (PEP 658, 714) | immutable, verified |
+//!
+//! Everything else is 404. A client's index URL is `<cache>/simple`. Project names are
+//! normalised (PEP 503), so `/simple/Foo_Bar` and `/simple/foo-bar/` are one object, fetched as
+//! `<upstream>/foo-bar/`. Each page's links are rewritten to `/files/...` URLs naming the cache
+//! as the client reached it; see [`files`] for their shape.
+
+mod accept;
+mod config;
+mod files;
+mod html;
+mod json;
+mod name;
+mod url;
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use cachedaddy_api::{
+    BoxFuture, CacheKey, Class, Digest, Document, Error, Headers, Method, Plan, Request, Result,
+    UpstreamRequest,
+};
+
+pub use config::{ProjectList, PypiConfig};
+
+use crate::url::Url;
+
+/// The factory, registered as `type = "pypi"`.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Factory;
+
+impl cachedaddy_api::Factory for Factory {
+    type Plugin = dyn cachedaddy_api::Protocol;
+    type Config = PypiConfig;
+    const TYPE: &'static str = "pypi";
+
+    fn build(&self, config: PypiConfig) -> BoxFuture<'static, Result<Arc<Self::Plugin>>> {
+        Box::pin(async move { Ok(Arc::new(Pypi::new(config)) as Arc<Self::Plugin>) })
+    }
+}
+
+/// One `pypi` cache.
+#[derive(Debug)]
+pub struct Pypi {
+    config: PypiConfig,
+    /// The index root, `<upstream>/`.
+    index: Url,
+}
+
+/// A request for a page of the index.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Page {
+    /// `/simple/`.
+    List,
+    /// `/simple/<normalised name>/`.
+    Project(String),
+}
+
+impl Pypi {
+    /// A cache with these settings.
+    #[must_use]
+    pub fn new(config: PypiConfig) -> Self {
+        let index = config.index();
+        Self { config, index }
+    }
+
+    /// The page a path names, if it names one: `/simple`, `/simple/`, `/simple/<name>` or
+    /// `/simple/<name>/`, the name valid.
+    fn page(path: &str) -> Result<Option<Page>> {
+        let Some(rest) = path.strip_prefix("/simple") else {
+            return Ok(None);
+        };
+        let rest = match rest {
+            "" | "/" => return Ok(Some(Page::List)),
+            rest => rest.strip_prefix('/').ok_or(Error::NotFound)?,
+        };
+        let name = rest.strip_suffix('/').unwrap_or(rest);
+        name::normalise(name)
+            .map(|name| Some(Page::Project(name)))
+            .ok_or(Error::NotFound)
+    }
+
+    /// The upstream URL of a page.
+    fn page_url(&self, page: &Page) -> Url {
+        match page {
+            Page::List => self.index.clone(),
+            Page::Project(name) => Url {
+                path: format!("{}{name}/", self.index.path),
+                ..self.index.clone()
+            },
+        }
+    }
+
+    /// Whether files may be fetched from an origin: the index's own, or a configured file host
+    /// over HTTPS.
+    fn allowed(&self, scheme: &str, authority: &str) -> bool {
+        (scheme == self.index.scheme && authority == self.index.authority)
+            || (scheme == "https" && self.config.file_hosts.iter().any(|host| host == authority))
+    }
+
+    fn page_plan(&self, request: &Request, page: &Page) -> Result<Plan> {
+        let format = accept::choose(request.headers.get("accept"), request.query.as_deref());
+        let (path, ttl, group) = match page {
+            Page::List => {
+                if self.config.project_list == ProjectList::Refuse {
+                    return Err(Error::NotFound);
+                }
+                ("/simple/".to_owned(), self.config.project_list_ttl.0, None)
+            }
+            Page::Project(name) => (
+                format!("/simple/{name}/"),
+                self.config.ttl.0,
+                Some(name.clone()),
+            ),
+        };
+        let mut headers = Headers::new();
+        headers.append("accept", format.upstream_accept());
+        Ok(Plan {
+            key: CacheKey::new(format!("{path}#{}", format.key())),
+            class: Class::Mutable { ttl },
+            upstreams: vec![UpstreamRequest {
+                method: Method::Get,
+                url: self.page_url(page).as_string(),
+                headers,
+            }],
+            expected_digest: None,
+            rewrite: true,
+            group,
+        })
+    }
+
+    fn file_plan(&self, request: &Request) -> Result<Plan> {
+        let file = files::parse(
+            &request.path,
+            request.query.as_deref(),
+            |scheme, authority| self.allowed(scheme, authority),
+        )?;
+        Ok(Plan {
+            key: CacheKey::new(file.key),
+            class: Class::Immutable,
+            upstreams: vec![UpstreamRequest {
+                method: Method::Get,
+                url: file.url.as_string(),
+                headers: Headers::new(),
+            }],
+            expected_digest: file.expected,
+            rewrite: false,
+            group: files::project_of(&file.filename),
+        })
+    }
+
+    /// The link a page's reference becomes: a file URL in the cache for a project page (verified
+    /// against `file`, the JSON page's `hashes`, else the link's `#sha256=`), a page
+    /// URL in the cache for the project list. A link to an origin the cache does not fetch from
+    /// (or one it cannot read) is made absolute against the upstream page, so it still names what
+    /// upstream meant, not a path in the cache.
+    fn link(
+        &self,
+        base: &str,
+        page: &Page,
+        page_url: &Url,
+        reference: &str,
+        file: Option<Digest>,
+        metadata: Option<Digest>,
+    ) -> Option<String> {
+        let (url, fragment) = page_url.resolve(reference)?;
+        // `None` (the link kept as written) when it is absolute already.
+        let absolute = || {
+            let mut text = url.as_string();
+            if let Some(fragment) = fragment {
+                text.push('#');
+                text.push_str(fragment);
+            }
+            (text != reference).then_some(text)
+        };
+        match page {
+            Page::List => {
+                let below = url
+                    .path
+                    .strip_prefix(&self.index.path)
+                    .filter(|_| url.origin() == self.index.origin());
+                match below {
+                    Some(rest) => {
+                        let mut text = format!("{base}/simple/{rest}");
+                        if let Some(query) = &url.query {
+                            text.push('?');
+                            text.push_str(query);
+                        }
+                        Some(text)
+                    }
+                    None => absolute(),
+                }
+            }
+            Page::Project(_) => {
+                if self.allowed(&url.scheme, &url.authority)
+                    && let Some(link) = files::link(
+                        base,
+                        &url,
+                        file.or_else(|| files::fragment_digest(fragment)),
+                        metadata,
+                        fragment,
+                    )
+                {
+                    Some(link)
+                } else {
+                    absolute()
+                }
+            }
+        }
+    }
+}
+
+/// Whether a fetched page is JSON: by its `Content-Type`, else by its first byte.
+fn is_json(document: &Document) -> bool {
+    match document.headers.get("content-type") {
+        Some(media) => media.to_ascii_lowercase().contains("json"),
+        None => document.body.trim_ascii_start().starts_with(b"{"),
+    }
+}
+
+impl cachedaddy_api::Protocol for Pypi {
+    fn classify(&self, request: &Request) -> Result<Plan> {
+        if !matches!(request.method, Method::Get | Method::Head) {
+            return Err(Error::Invalid(
+                "a pypi cache serves GET and HEAD only".to_owned(),
+            ));
+        }
+        if let Some(page) = Self::page(&request.path)? {
+            return self.page_plan(request, &page);
+        }
+        if request.path.starts_with(files::PREFIX) {
+            return self.file_plan(request);
+        }
+        Err(Error::NotFound)
+    }
+
+    fn rewrite(&self, request: &Request, document: Document) -> Result<Document> {
+        let page = Self::page(&request.path)?.ok_or(Error::NotFound)?;
+        let page_url = self.page_url(&page);
+        let base = request.base_url.as_str();
+        let body = if is_json(&document) {
+            match page {
+                // The JSON project list holds names, no URLs.
+                Page::List => document.body.to_vec(),
+                Page::Project(_) => json::rewrite(&document.body, |file| {
+                    self.link(
+                        base,
+                        &page,
+                        &page_url,
+                        &file.url,
+                        file.sha256,
+                        file.metadata,
+                    )
+                })?,
+            }
+        } else {
+            // Relative links resolve against the page's first `<base href>`, itself resolved
+            // against the page, as pip, uv and Poetry read them.
+            let page_url = html::base(&document.body)
+                .and_then(|href| page_url.resolve(&href).map(|(base, _)| base))
+                .unwrap_or(page_url);
+            html::rewrite(&document.body, |anchor| {
+                let href = anchor.get("href")?;
+                // PEP 714's name first, then PEP 658's, as clients read them.
+                let metadata = anchor
+                    .get("data-core-metadata")
+                    .or_else(|| anchor.get("data-dist-info-metadata"))
+                    .and_then(|value| files::fragment_digest(Some(value)));
+                self.link(base, &page, &page_url, href, None, metadata)
+            })
+        };
+        let mut headers = document.headers;
+        // One URL, two serialisations: a shared cache in front must keep them apart.
+        headers.append("vary", "Accept");
+        Ok(Document {
+            headers,
+            body: body.into(),
+        })
+    }
+
+    fn negative_ttl(&self) -> Duration {
+        self.config.negative_ttl.0
+    }
+}
+
+#[cfg(test)]
+mod tests;

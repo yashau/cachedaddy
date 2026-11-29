@@ -1,0 +1,683 @@
+//! The `pypi` protocol end to end, in process, through the binary's own path: the configuration
+//! loaded with the compiled-in registry, every plugin built (fs and redb on a scratch directory),
+//! the fetcher and the server; against a fake index on 127.0.0.1 inside the test. No other
+//! network.
+#![cfg(all(feature = "proto-pypi", feature = "blob-fs", feature = "meta-redb"))]
+
+use std::collections::HashMap;
+use std::convert::Infallible;
+use std::ffi::OsString;
+use std::net::SocketAddr;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use bytes::Bytes;
+use cachedaddy::config::{self, Instances};
+use cachedaddy::registry::Registry;
+use cachedaddy_api::{CacheKey, CacheName, EntryKey};
+use cachedaddy_core::evict::built_in;
+use cachedaddy_core::{
+    Evictor, Fetcher, InProcessCoordinator, Inherited, Metrics, Options, Server, connection_memory,
+};
+use http::{HeaderMap, StatusCode};
+use http_body_util::{BodyExt as _, Empty, Full};
+use hyper::body::Incoming;
+use hyper_util::rt::TokioIo;
+use sha2::{Digest as _, Sha256};
+use tokio::net::{TcpListener, TcpStream};
+
+// ---------------------------------------------------------------------------------------------
+// The fake index.
+
+const WHEEL: &[u8] = b"a wheel's bytes";
+const METADATA: &[u8] = b"Metadata-Version: 2.1\nName: six\nVersion: 1.0\n";
+const SDIST: &[u8] = b"an sdist's bytes";
+
+fn sha256(bytes: &[u8]) -> String {
+    cachedaddy_api::Digest::from_bytes(Sha256::digest(bytes).into()).to_string()
+}
+
+#[derive(Debug, Default)]
+struct Upstream {
+    port: Mutex<u16>,
+    /// Requests by path and query, in order, with their fields.
+    seen: Mutex<Vec<(String, HeaderMap)>>,
+}
+
+impl Upstream {
+    fn requests(&self, target: &str) -> Vec<HeaderMap> {
+        self.seen
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(seen, _)| seen == target)
+            .map(|(_, headers)| headers.clone())
+            .collect()
+    }
+
+    fn count(&self, target: &str) -> usize {
+        self.requests(target).len()
+    }
+
+    fn total(&self) -> usize {
+        self.seen.lock().unwrap().len()
+    }
+}
+
+fn reply(
+    status: u16,
+    headers: &[(&str, &str)],
+    body: impl Into<Bytes>,
+) -> http::Response<Full<Bytes>> {
+    let mut response = http::Response::new(Full::new(body.into()));
+    *response.status_mut() = StatusCode::from_u16(status).unwrap();
+    for (name, value) in headers {
+        response.headers_mut().append(
+            http::HeaderName::from_bytes(name.as_bytes()).unwrap(),
+            http::HeaderValue::from_str(value).unwrap(),
+        );
+    }
+    response
+}
+
+/// six's page: the wheel by an absolute URL, with metadata, yanked; the sdist by a path
+/// relative to the page; a file on a host the cache does not fetch from.
+fn six_html() -> String {
+    format!(
+        "<!DOCTYPE html>\n<html><head><meta name=\"pypi:repository-version\" content=\"1.1\"></head><body>\n\
+<a href=\"/packages/ab/six-1.0-py3-none-any.whl#sha256={wheel}\" data-requires-python=\"&gt;=3.8\" data-core-metadata=\"sha256={metadata}\" data-dist-info-metadata=\"sha256={metadata}\" data-yanked=\"\">six-1.0-py3-none-any.whl</a><br/>\n\
+<a href=\"../../packages/cd/six-1.0.tar.gz#sha256={sdist}\">six-1.0.tar.gz</a><br/>\n\
+<a href=\"https://elsewhere.example.org/six-0.9.tar.gz#sha256={sdist}\">six-0.9.tar.gz</a>\n</body></html>\n",
+        wheel = sha256(WHEEL),
+        metadata = sha256(METADATA),
+        sdist = sha256(SDIST),
+    )
+}
+
+fn six_json(port: u16) -> String {
+    format!(
+        r#"{{"files":[{{"core-metadata":{{"sha256":"{metadata}"}},"filename":"six-1.0-py3-none-any.whl","hashes":{{"sha256":"{wheel}"}},"requires-python":">=3.8","size":{size},"upload-time":"2024-01-02T03:04:05.678901Z","url":"http://127.0.0.1:{port}/packages/ab/six-1.0-py3-none-any.whl","yanked":true}}],"meta":{{"api-version":"1.1"}},"name":"six","versions":["1.0"]}}"#,
+        wheel = sha256(WHEEL),
+        metadata = sha256(METADATA),
+        size = WHEEL.len(),
+    )
+}
+
+async fn answer(
+    state: Arc<Upstream>,
+    request: http::Request<Incoming>,
+) -> http::Response<Full<Bytes>> {
+    let target = request
+        .uri()
+        .path_and_query()
+        .map_or("/", |p| p.as_str())
+        .to_owned();
+    let headers = request.headers().clone();
+    state
+        .seen
+        .lock()
+        .unwrap()
+        .push((target.clone(), headers.clone()));
+    let port = *state.port.lock().unwrap();
+    let accept = headers
+        .get("accept")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default()
+        .to_owned();
+    let json = accept.starts_with("application/vnd.pypi.simple.v1+json");
+    match target.as_str() {
+        "/simple/six/" if json => {
+            if headers.get("if-none-match").is_some_and(|v| v == "\"j1\"") {
+                return reply(304, &[("etag", "\"j1\"")], "");
+            }
+            reply(
+                200,
+                &[
+                    ("content-type", "application/vnd.pypi.simple.v1+json"),
+                    ("etag", "\"j1\""),
+                ],
+                six_json(port),
+            )
+        }
+        "/simple/six/" => {
+            if headers.get("if-none-match").is_some_and(|v| v == "\"h1\"") {
+                return reply(304, &[("etag", "\"h1\"")], "");
+            }
+            reply(
+                200,
+                &[("content-type", "text/html"), ("etag", "\"h1\"")],
+                six_html(),
+            )
+        }
+        "/simple/" => reply(
+            200,
+            &[("content-type", "text/html")],
+            "<html><body><a href=\"/simple/six/\">six</a><a href=\"bad/\">bad</a></body></html>",
+        ),
+        // A page whose link publishes a digest its file does not have.
+        "/simple/bad/" => reply(
+            200,
+            &[("content-type", "text/html")],
+            format!(
+                "<a href=\"/packages/bad-1.0.tar.gz#sha256={}\">bad-1.0.tar.gz</a>",
+                sha256(b"other bytes")
+            ),
+        ),
+        "/packages/ab/six-1.0-py3-none-any.whl" => reply(200, &[], WHEEL),
+        "/packages/ab/six-1.0-py3-none-any.whl.metadata" => reply(200, &[], METADATA),
+        "/packages/cd/six-1.0.tar.gz" => {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            reply(200, &[], SDIST)
+        }
+        "/packages/bad-1.0.tar.gz" => reply(200, &[], "tampered"),
+        _ => reply(404, &[], "no such project"),
+    }
+}
+
+async fn start_upstream() -> (SocketAddr, Arc<Upstream>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let state = Arc::new(Upstream::default());
+    *state.port.lock().unwrap() = address.port();
+    let shared = Arc::clone(&state);
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let state = Arc::clone(&shared);
+            tokio::spawn(async move {
+                let service = hyper::service::service_fn(move |request| {
+                    let state = Arc::clone(&state);
+                    async move { Ok::<_, Infallible>(answer(state, request).await) }
+                });
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(TokioIo::new(stream), service)
+                    .await;
+            });
+        }
+    });
+    (address, state)
+}
+
+// ---------------------------------------------------------------------------------------------
+// The cache.
+
+struct Cache {
+    upstream: Arc<Upstream>,
+    upstream_port: u16,
+    address: SocketAddr,
+    server: Option<Server>,
+    evictor: Option<Evictor>,
+    fetcher: Arc<Fetcher>,
+    instances: Instances,
+    _scratch: tempfile::TempDir,
+}
+
+impl Cache {
+    async fn start() -> Self {
+        let (upstream_address, upstream) = start_upstream().await;
+        let scratch = tempfile::tempdir().unwrap();
+        let text = format!(
+            r#"
+            [admin]
+            address = "127.0.0.1:0"
+
+            [limits]
+            memory = "64MiB"
+
+            [[listener]]
+            address = "127.0.0.1:0"
+            max_connections = 64
+
+            [[cache]]
+            name = "pypi"
+            type = "pypi"
+            hosts = ["pypi.test", "alias.test"]
+            path_prefix = "/pypi"
+            upstream = "http://{upstream_address}/simple/"
+            ttl = "1s"
+            negative_ttl = "1s"
+            fetch = {{ connect_timeout = "2s", response_timeout = "5s" }}
+
+            [blob]
+            type = "fs"
+            path = "{blobs}"
+
+            [metadata]
+            type = "redb"
+            path = "{metadata}"
+            cache_size = "1MiB"
+
+            [spool]
+            path = "{spool}"
+            "#,
+            blobs = scratch.path().join("blobs").display(),
+            metadata = scratch.path().join("metadata.redb").display(),
+            spool = scratch.path().join("spool").display(),
+        );
+        let loaded = config::parse(
+            &text,
+            Vec::<(OsString, OsString)>::new(),
+            &Registry::compiled_in(),
+        )
+        .unwrap();
+        let instances = loaded.plugins.build().await.unwrap();
+        let spec = cachedaddy::serve::spec(&loaded.config, &instances.caches).unwrap();
+        let metrics = Arc::new(Metrics::new().unwrap());
+        let config = &loaded.config;
+        let fetcher = Arc::new(
+            Fetcher::new(
+                Arc::clone(&instances.blob),
+                Arc::clone(&instances.metadata),
+                Arc::new(InProcessCoordinator::new()),
+                &metrics,
+                Options {
+                    spool: config.spool.path.clone(),
+                    memory: config.limits.memory.0,
+                    set_aside: connection_memory(&config.listener),
+                    touch_interval: config.touches.interval.0,
+                    upstream_roots: None,
+                },
+            )
+            .unwrap(),
+        );
+        let limits = cachedaddy::serve::eviction_limits(config);
+        let evictor = Evictor::new(
+            &fetcher,
+            &metrics,
+            config.eviction,
+            built_in(&limits).await.unwrap(),
+            cachedaddy::serve::eviction_caches(config),
+        );
+        let server = Server::start(
+            spec,
+            Arc::clone(&fetcher) as _,
+            metrics,
+            Inherited::default(),
+        )
+        .await
+        .unwrap();
+        let address = server.addresses().await[0];
+        evictor.spawn();
+        Self {
+            upstream,
+            upstream_port: upstream_address.port(),
+            address,
+            server: Some(server),
+            evictor: Some(evictor),
+            fetcher,
+            instances,
+            _scratch: scratch,
+        }
+    }
+
+    async fn send(&self, host: &str, target: &str, headers: &[(&str, &str)]) -> Reply {
+        let stream = TcpStream::connect(self.address).await.unwrap();
+        let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+            .await
+            .unwrap();
+        tokio::spawn(connection);
+        let mut request = http::Request::builder().uri(target).header("host", host);
+        for (name, value) in headers {
+            request = request.header(*name, *value);
+        }
+        let response = sender
+            .send_request(request.body(Empty::<Bytes>::new()).unwrap())
+            .await;
+        // An aborted body can reach the client before its head: hyper writes a small head with
+        // the first chunk, so the connection closes with neither.
+        let Ok(response) = response else {
+            return Reply {
+                status: 0,
+                headers: HeaderMap::new(),
+                complete: false,
+                body: Vec::new(),
+            };
+        };
+        let (parts, body) = response.into_parts();
+        let body = body.collect().await.map(|b| b.to_bytes().to_vec());
+        Reply {
+            status: parts.status.as_u16(),
+            headers: parts.headers,
+            complete: body.is_ok(),
+            body: body.unwrap_or_default(),
+        }
+    }
+
+    async fn get(&self, target: &str, accept: &str) -> Reply {
+        self.send("pypi.test", target, &[("accept", accept)]).await
+    }
+
+    /// Waits until the entry for `key` is committed.
+    async fn committed(&self, key: &str) {
+        let key = EntryKey {
+            cache: CacheName::new("pypi").unwrap(),
+            key: CacheKey::new(key),
+        };
+        for _ in 0..500 {
+            if self
+                .instances
+                .metadata
+                .get_entry(key.clone())
+                .await
+                .unwrap()
+                .is_some()
+            {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("{key:?} was never committed");
+    }
+
+    /// The cache's link prefix for the fake index's files, as `pypi.test` sees it.
+    fn files(&self) -> String {
+        format!(
+            "http://pypi.test/pypi/files/http/127.0.0.1:{}",
+            self.upstream_port
+        )
+    }
+
+    async fn stop(mut self) {
+        if let Some(server) = self.server.take() {
+            server.shutdown(Duration::from_secs(1)).await;
+        }
+        if let Some(evictor) = self.evictor.take() {
+            evictor.shutdown().await;
+        }
+        self.fetcher.shutdown().await;
+    }
+}
+
+#[derive(Debug)]
+struct Reply {
+    status: u16,
+    headers: HeaderMap,
+    complete: bool,
+    body: Vec<u8>,
+}
+
+impl Reply {
+    fn header(&self, name: &str) -> &str {
+        self.headers
+            .get(name)
+            .map_or("", |v| v.to_str().unwrap_or(""))
+    }
+
+    fn text(&self) -> String {
+        String::from_utf8_lossy(&self.body).into_owned()
+    }
+}
+
+const PIP: &str = "application/vnd.pypi.simple.v1+json, application/vnd.pypi.simple.v1+html; q=0.1, text/html; q=0.01";
+const HTML: &str = "text/html";
+
+/// The path of a link, below the cache's host.
+fn path_of(link: &str) -> &str {
+    let rest = link.strip_prefix("http://pypi.test").unwrap();
+    rest.split('#').next().unwrap()
+}
+
+// ---------------------------------------------------------------------------------------------
+// The tests.
+
+#[tokio::test]
+async fn an_html_page_links_every_file_through_the_cache() {
+    let cache = Cache::start().await;
+    let page = cache.get("/pypi/simple/Six", HTML).await;
+    assert_eq!(page.status, 200);
+    assert_eq!(page.header("content-type"), "text/html");
+    assert_eq!(page.header("vary"), "Accept");
+    let files = cache.files();
+    let (wheel, metadata, sdist) = (sha256(WHEEL), sha256(METADATA), sha256(SDIST));
+    let expected = six_html()
+        .replace(
+            "\"/packages/ab/",
+            &format!("\"{files}/{wheel}/{metadata}/packages/ab/"),
+        )
+        .replace(
+            "\"../../packages/cd/",
+            &format!("\"{files}/{sdist}/-/packages/cd/"),
+        );
+    assert_eq!(page.text(), expected);
+    // Each link is served, verified, from the index's origin.
+    let link = format!("{files}/{wheel}/{metadata}/packages/ab/six-1.0-py3-none-any.whl");
+    let reply = cache.get(path_of(&link), "*/*").await;
+    assert_eq!((reply.status, reply.body.as_slice()), (200, WHEEL));
+    let reply = cache
+        .get(&format!("{}.metadata", path_of(&link)), "*/*")
+        .await;
+    assert_eq!((reply.status, reply.body.as_slice()), (200, METADATA));
+    let reply = cache
+        .get(
+            path_of(&format!("{files}/{sdist}/-/packages/cd/six-1.0.tar.gz")),
+            "*/*",
+        )
+        .await;
+    assert_eq!((reply.status, reply.body.as_slice()), (200, SDIST));
+    // Upstream got the normalised name, the Accept the cache chose, and no client field.
+    let asked = cache.upstream.requests("/simple/six/");
+    assert_eq!(asked.len(), 1);
+    assert_eq!(
+        asked[0].get("accept").unwrap(),
+        "text/html, application/vnd.pypi.simple.v1+html;q=0.1"
+    );
+    cache.stop().await;
+}
+
+#[tokio::test]
+async fn json_and_html_are_separate_and_warm_requests_stay_local() {
+    let cache = Cache::start().await;
+    let json = cache.get("/pypi/simple/six/", PIP).await;
+    assert_eq!(
+        json.header("content-type"),
+        "application/vnd.pypi.simple.v1+json"
+    );
+    let files = cache.files();
+    let link = format!(
+        "{files}/{}/{}/packages/ab/six-1.0-py3-none-any.whl",
+        sha256(WHEEL),
+        sha256(METADATA)
+    );
+    assert_eq!(
+        json.text(),
+        six_json(cache.upstream_port).replace(
+            &format!(
+                "http://127.0.0.1:{}/packages/ab/six-1.0-py3-none-any.whl",
+                cache.upstream_port
+            ),
+            &link
+        )
+    );
+    let html = cache.get("/pypi/simple/six/", HTML).await;
+    assert_eq!(html.header("content-type"), "text/html");
+    assert_eq!(
+        cache.upstream.count("/simple/six/"),
+        2,
+        "one fetch per serialisation"
+    );
+    assert_eq!(cache.get(path_of(&link), "*/*").await.body, WHEEL);
+    cache
+        .committed("/simple/six/#json#base=http://pypi.test/pypi")
+        .await;
+    cache
+        .committed("/simple/six/#html#base=http://pypi.test/pypi")
+        .await;
+    cache
+        .committed(path_of(&link).strip_prefix("/pypi").unwrap())
+        .await;
+    let before = cache.upstream.total();
+    for _ in 0..3 {
+        assert_eq!(cache.get("/pypi/simple/six/", PIP).await.body, json.body);
+        assert_eq!(cache.get("/pypi/simple/SIX", HTML).await.body, html.body);
+        assert_eq!(cache.get(path_of(&link), "*/*").await.body, WHEEL);
+        // pip quotes each path segment before it fetches a link, so the port's `:` is `%3A`.
+        let quoted = path_of(&link).replacen("127.0.0.1:", "127.0.0.1%3A", 1);
+        assert_eq!(cache.get(&quoted, "*/*").await.body, WHEEL);
+    }
+    assert_eq!(
+        cache.upstream.total(),
+        before,
+        "a warm request went upstream"
+    );
+    cache.stop().await;
+}
+
+#[tokio::test]
+async fn links_follow_the_alias_the_client_used() {
+    let cache = Cache::start().await;
+    let page = cache
+        .send("alias.test", "/pypi/simple/six/", &[("accept", HTML)])
+        .await;
+    let alias = cache.files().replace("pypi.test", "alias.test");
+    assert!(
+        page.text().contains(&format!("\"{alias}/")),
+        "{}",
+        page.text()
+    );
+    assert!(!page.text().contains("pypi.test"), "{}", page.text());
+    let main = cache.get("/pypi/simple/six/", HTML).await;
+    assert!(main.text().contains(&format!("\"{}/", cache.files())));
+    cache.stop().await;
+}
+
+#[tokio::test]
+async fn a_page_is_revalidated_after_its_ttl() {
+    let cache = Cache::start().await;
+    let first = cache.get("/pypi/simple/six/", HTML).await;
+    cache
+        .committed("/simple/six/#html#base=http://pypi.test/pypi")
+        .await;
+    tokio::time::sleep(Duration::from_millis(1300)).await;
+    let again = cache.get("/pypi/simple/six/", HTML).await;
+    assert_eq!((again.status, &again.body), (200, &first.body));
+    let asked = cache.upstream.requests("/simple/six/");
+    assert_eq!(asked.len(), 2);
+    assert_eq!(asked[1].get("if-none-match").unwrap(), "\"h1\"");
+    cache.stop().await;
+}
+
+#[tokio::test]
+async fn a_file_that_does_not_match_its_published_digest_is_never_stored() {
+    let cache = Cache::start().await;
+    let page = cache.get("/pypi/simple/bad/", HTML).await;
+    let link = page
+        .text()
+        .split("href=\"")
+        .nth(1)
+        .unwrap()
+        .split('"')
+        .next()
+        .unwrap()
+        .to_owned();
+    for _ in 0..2 {
+        let reply = cache.get(path_of(&link), "*/*").await;
+        assert!(
+            reply.status != 200 || !reply.complete,
+            "a tampered file was served whole: {reply:?}"
+        );
+        assert_ne!(reply.body, b"tampered");
+    }
+    assert_eq!(
+        cache.upstream.count("/packages/bad-1.0.tar.gz"),
+        2,
+        "a mismatch was stored"
+    );
+    cache.stop().await;
+}
+
+#[tokio::test]
+async fn only_the_index_origin_and_valid_paths_are_fetched() {
+    let cache = Cache::start().await;
+    let page = cache.get("/pypi/simple/six/", HTML).await;
+    // A link to a host the cache does not fetch from stays upstream's.
+    assert!(
+        page.text()
+            .contains("href=\"https://elsewhere.example.org/six-0.9.tar.gz#sha256=")
+    );
+    for target in [
+        "/pypi/files/https/elsewhere.example.org/-/-/six-0.9.tar.gz",
+        "/pypi/files/http/127.0.0.2/-/-/x.whl",
+        "/pypi/pypi/six/json",
+        "/pypi/simple/-six/",
+        "/pypi/",
+    ] {
+        assert_eq!(cache.get(target, "*/*").await.status, 404, "{target}");
+    }
+    let traversal = format!(
+        "/pypi/files/http/127.0.0.1:{}/-/-/a/%2e%2e/simple/six/",
+        cache.upstream_port
+    );
+    assert_eq!(cache.get(&traversal, "*/*").await.status, 400);
+    assert_eq!(cache.upstream.count("/simple/six/"), 1);
+    assert_eq!(cache.upstream.total(), 1, "a refused path went upstream");
+    cache.stop().await;
+}
+
+#[tokio::test]
+async fn the_project_list_links_to_the_cache_and_a_missing_project_is_remembered() {
+    let cache = Cache::start().await;
+    let list = cache.get("/pypi/simple/", HTML).await;
+    assert_eq!(
+        list.text(),
+        "<html><body><a href=\"http://pypi.test/pypi/simple/six/\">six</a><a href=\"http://pypi.test/pypi/simple/bad/\">bad</a></body></html>"
+    );
+    assert_eq!(cache.get("/pypi/simple/nothing/", PIP).await.status, 404);
+    assert_eq!(cache.get("/pypi/simple/Nothing", PIP).await.status, 404);
+    assert_eq!(cache.upstream.count("/simple/nothing/"), 1);
+    cache.stop().await;
+}
+
+#[tokio::test]
+async fn sixteen_cold_installers_make_one_fetch_per_object() {
+    let cache = Arc::new(Cache::start().await);
+    let link = format!(
+        "{}/{}/-/packages/cd/six-1.0.tar.gz",
+        cache.files(),
+        sha256(SDIST)
+    );
+    let mut clients = Vec::new();
+    for _ in 0..16 {
+        let cache = Arc::clone(&cache);
+        let link = link.clone();
+        clients.push(tokio::spawn(async move {
+            let page = cache.get("/pypi/simple/six/", PIP).await;
+            let file = cache.get(path_of(&link), "*/*").await;
+            (page.body, file.body)
+        }));
+    }
+    let mut seen = HashMap::new();
+    for client in clients {
+        *seen.entry(client.await.unwrap()).or_insert(0) += 1;
+    }
+    assert_eq!(seen.len(), 1, "every client got the same bytes");
+    assert_eq!(seen.keys().next().unwrap().1, SDIST);
+    assert_eq!(cache.upstream.count("/simple/six/"), 1);
+    assert_eq!(cache.upstream.count("/packages/cd/six-1.0.tar.gz"), 1);
+    Arc::into_inner(cache).unwrap().stop().await;
+}
+
+/// The shipped example configuration is valid, and check-config prints each cache resolved.
+#[test]
+fn check_config_accepts_the_example() {
+    let example = concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/examples/pypi.toml");
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_cachedaddy"))
+        .args(["check-config", "--config", example])
+        .env_clear()
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    for resolved in [
+        r#"upstream = "https://pypi.org/simple""#,
+        r#"file_hosts = ["files.pythonhosted.org"]"#,
+        r#"upstream = "https://download.pytorch.org/whl/cpu""#,
+        r#"file_hosts = ["download-r2.pytorch.org"]"#,
+        r#"upstream = "https://pypi.nvidia.com""#,
+        r#"project_list_ttl = "1d""#,
+    ] {
+        assert!(stdout.contains(resolved), "{resolved} not in:\n{stdout}");
+    }
+}

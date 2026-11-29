@@ -165,6 +165,7 @@ dependencies = [
  "cachedaddy-core",
  "cachedaddy-meta-redb",
  "cachedaddy-proto-http",
+ "cachedaddy-proto-pypi",
  "clap",
  "http",
  "http-body-util",
@@ -172,6 +173,7 @@ dependencies = [
  "hyper-util",
  "serde",
  "serde_path_to_error",
+ "sha2",
  "tempfile",
  "thiserror",
  "tokio",
@@ -268,6 +270,16 @@ dependencies = [
  "cachedaddy-api",
  "http",
  "serde",
+ "toml",
+]
+
+[[package]]
+name = "cachedaddy-proto-pypi"
+version = "0.0.0"
+dependencies = [
+ "cachedaddy-api",
+ "serde",
+ "serde_json",
  "toml",
 ]
 
