@@ -101,7 +101,7 @@ struct Issuer {
     keys: Arc<Mutex<Value>>,
     up: Arc<AtomicBool>,
     fetches: Arc<AtomicUsize>,
-    discovered_issuer: Arc<Mutex<Option<String>>>,
+    discovery_names: Arc<Mutex<Option<String>>>,
 }
 
 impl Issuer {
@@ -111,12 +111,12 @@ impl Issuer {
         let keys = Arc::new(Mutex::new(keys));
         let up = Arc::new(AtomicBool::new(true));
         let fetches = Arc::new(AtomicUsize::new(0));
-        let discovered_issuer = Arc::new(Mutex::new(None));
+        let discovery_names = Arc::new(Mutex::new(None));
         let (k, u, f, d) = (
             Arc::clone(&keys),
             Arc::clone(&up),
             Arc::clone(&fetches),
-            Arc::clone(&discovered_issuer),
+            Arc::clone(&discovery_names),
         );
         tokio::spawn(async move {
             loop {
@@ -139,9 +139,7 @@ impl Issuer {
                         );
                         async move {
                             let base = format!("http://{address}");
-                            let (status, body) = if !u.load(Ordering::SeqCst) {
-                                (500, String::new())
-                            } else {
+                            let (status, body) = if u.load(Ordering::SeqCst) {
                                 match request.uri().path() {
                                     "/.well-known/openid-configuration" => {
                                         let issuer = d
@@ -157,6 +155,8 @@ impl Issuer {
                                     }
                                     _ => (404, String::new()),
                                 }
+                            } else {
+                                (500, String::new())
                             };
                             let mut response = hyper::Response::new(Full::new(Bytes::from(body)));
                             *response.status_mut() = hyper::StatusCode::from_u16(status).unwrap();
@@ -174,7 +174,7 @@ impl Issuer {
             keys,
             up,
             fetches,
-            discovered_issuer,
+            discovery_names,
         }
     }
 
@@ -429,7 +429,7 @@ async fn an_unreachable_issuer_is_unavailable_until_keys_are_known_then_they_sta
 async fn a_discovery_document_naming_another_issuer_is_not_trusted() {
     let current = key_pair(CURRENT);
     let issuer = Issuer::start(json!({"keys": [jwk(&current, "k1")]})).await;
-    *issuer.discovered_issuer.lock().unwrap() = Some("https://token.example".to_owned());
+    *issuer.discovery_names.lock().unwrap() = Some("https://token.example".to_owned());
     let validator = GithubValidator::start(config(&issuer.url())).await.unwrap();
     let token = sign(&current, &header("k1"), &claims(&issuer.url()));
     assert!(matches!(
