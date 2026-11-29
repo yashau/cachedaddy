@@ -1932,10 +1932,16 @@ itself as `api` and implements none of it, so `cargo publish` against it fails c
 as a sparse registry. Plain `http` works too: cargo 1.100.0 took `sparse+http://` without a flag
 on the test VMs. Over plain HTTP, though, cargo asks to upgrade to HTTP/2 (`Upgrade: h2c`),
 which the core's listeners do not do (they speak HTTP/2 on plain TCP only from its connection
-preface), so it stays on HTTP/1.1, without multiplexing. Serve cargo over HTTPS where cold
-resolutions matter. On the test VMs, a direct cold fetch of a
-132-crate tree took 2.4 s with HTTP/2 and 7.7 s with `CARGO_HTTP_MULTIPLEXING=false`; through the
-plain-HTTP cache it took 9.2 s cold and 0.9 s warm (`tests/e2e/crates.sh`).
+preface; see *TLS and access* for why there is no upgrade), so it stays on HTTP/1.1, without
+multiplexing. Serve cargo over HTTPS where cold resolutions matter. On the test VMs, a direct
+cold fetch of a 132-crate tree took 2.4 s with HTTP/2 and 7.7 s with
+`CARGO_HTTP_MULTIPLEXING=false`; through the plain-HTTP cache it took 9.2 s cold and 0.9 s warm
+(`tests/e2e/crates.sh`). The protocol is the difference, not the cache: cargo's HTTP client
+allows two connections per host (`set_max_host_connections(2)` in `http_async.rs`), so over
+HTTP/1.1 at most two of the cold run's 304 requests are in flight at once, each waiting for an
+upstream round trip through the cache (9.2 s over 152 pairs is about 60 ms each). Over HTTP/2
+they share one connection without that limit. The warm run is the same HTTP/1.1 with no
+upstream behind each request, and takes 0.9 s.
 
 | Client | Setting |
 |---|---|
@@ -2358,8 +2364,14 @@ basic credentials checked upstream).
   TLS uses rustls's `ring` provider (no C toolchain or CMake to build), with ALPN offering `h2`
   and `http/1.1`.
 - **Listeners** are hyper 1 servers, HTTP/1.1 and HTTP/2 on every listener: by ALPN over TLS,
-  by HTTP/2's connection preface on plain TCP. Each connection is served by hyper's own
-  HTTP/1 or HTTP/2 builder rather than hyper-util's auto builder, whose protocol sniffing has no
+  by HTTP/2's connection preface on plain TCP (prior knowledge). The HTTP/1.1 upgrade to HTTP/2
+  (`Upgrade: h2c`, which cargo and other libcurl clients asking for HTTP/2 send over plain HTTP)
+  is ignored, and the request is answered over HTTP/1.1, as RFC 7540 allows. Taking it would mean
+  answering the upgraded request on HTTP/2 stream 1, which neither hyper nor h2 can do: h2's
+  server takes streams only from HEADERS frames it receives, and hyper-util's auto builder
+  only sniffs the preface. RFC 9113 dropped the upgrade, and HTTPS gives every client HTTP/2 by
+  ALPN, so HTTPS is the recommendation where it matters (see *crates*). Each connection is
+  served by hyper's own HTTP/1 or HTTP/2 builder rather than hyper-util's auto builder, whose protocol sniffing has no
   timeout and which does not expose HTTP/1's header size limit. Per listener: `max_connections`
   (past it the listener stops accepting, so clients wait in the kernel's backlog rather than
   being refused); `max_header_size` (431 for HTTP/1, HTTP/2's header list limit);
