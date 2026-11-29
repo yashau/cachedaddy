@@ -27,7 +27,7 @@ configuration; a deployment runs any number of caches of each type.
 | R9 | git smart-HTTP | Clone and fetch through the cache: `info/refs` short-lived, packs cached so repeated clones of the same commits are served locally. Read-only (no push). |
 | R10 | codeload | Repository archives by ref or commit (`tar.gz`, `zip`); by commit immutable, by branch short-lived. |
 | R11 | GitHub Actions cache | The runner's cache API (the results service's cache calls). Uploads of any size. Every request's job token is validated against GitHub's signing keys, and caches are scoped to repository and branch by GitHub's rules. Calls the cache does not implement (artifacts) are forwarded to GitHub. Its data is written by CI, so it cannot be refetched (R46). |
-| R12 | Sigstore TUF | TUF metadata and targets, respecting TUF's own expiry: versioned metadata and hashed targets immutable, `timestamp.json` and unversioned roles short-lived, never served past their `expires`. |
+| R12 | Sigstore TUF | TUF metadata and targets: versioned metadata and hashed targets immutable, `timestamp.json` and unversioned roles short-lived. The cache does not read a document's `expires`: how stale a copy it serves is bounded by `metadata_ttl` while upstream is reachable and by `fetch.stale_if_error` while it is not, and operators keep `stale_if_error` below the repository's signing period (the repository signs a new timestamp once less than that remains before the current one's `expires`), so a copy served stale has not expired. |
 | R13 | Generic HTTP | Any upstream host, with an allowlist of path patterns per cache and 404 for anything else. Freshness per pattern (immutable or N minutes). Upstream redirects followed by the cache and the result keyed by the client's URL, so signed storage URLs that change every time still hit. Covers browser downloads (Playwright), release downloads (GitHub, Node, Go, HashiCorp, Helm), conda packages and repodata, Alpine packages and indexes, PECL archives, and tool version lists such as mise's (short freshness). |
 
 A cache type may synthesise or rewrite a small document (R4, R6, R7, R8). It never alters an
@@ -143,6 +143,7 @@ artefact's bytes.
 - **R41. One configuration file** defines listeners and every cache (type, names, upstreams, path
   rules, freshness, limits, access), with environment overrides for secrets and containers, and
   any secret readable from a file instead (systemd credentials, Kubernetes and Docker secrets).
+  Secrets managers (OpenBao, Infisical, prick) reach it by those two routes, with no plugin.
 - **R49. Metadata survives upgrades:** each metadata store records its schema and format
   version; a portable export and import moves metadata between versions and backends, so an
   embedded store's incompatible format change is an offline export, upgrade, import.
