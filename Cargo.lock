@@ -165,12 +165,14 @@ dependencies = [
  "cachedaddy-core",
  "cachedaddy-meta-redb",
  "cachedaddy-proto-http",
+ "cachedaddy-proto-npm",
  "clap",
  "http",
  "http-body-util",
  "hyper",
  "hyper-util",
  "serde",
+ "serde_json",
  "serde_path_to_error",
  "tempfile",
  "thiserror",
@@ -268,6 +270,17 @@ dependencies = [
  "cachedaddy-api",
  "http",
  "serde",
+ "toml",
+]
+
+[[package]]
+name = "cachedaddy-proto-npm"
+version = "0.0.0"
+dependencies = [
+ "cachedaddy-api",
+ "http",
+ "serde",
+ "serde_json",
  "toml",
 ]
 
