@@ -78,7 +78,7 @@ RUSTFS_VOLUMES="$data/data" RUSTFS_ADDRESS=127.0.0.1:9000 RUSTFS_CONSOLE_ENABLE=
   RUSTFS_REGION=us-east-1 RUSTFS_ACCESS_KEY="$AWS_ACCESS_KEY_ID" \\
   RUSTFS_SECRET_KEY="$AWS_SECRET_ACCESS_KEY" rustfs server > "$data/rustfs.log" 2>&1 &
 rustfs=$!
-trap 'kill "$rustfs" 2>/dev/null || true' EXIT
+trap 'kill "$rustfs" 2>/dev/null || true; wait "$rustfs" 2>/dev/null || true; rm -r -- "$data"' EXIT
 # Ready when its health endpoint answers; a server that exited or never answers fails the task
 # with its log.
 for _ in $(seq 100); do
