@@ -209,8 +209,8 @@ impl Dialer {
                 note(
                     address,
                     format!(
-                        "not tried: a {kind} address, which a redirect reaches only when \
-                         fetch.redirect_private allows it"
+                        "not tried: a {kind} address, which another host's redirect or token realm reaches \
+                         only when fetch.redirect_private allows it"
                     ),
                 );
                 continue;

@@ -11,9 +11,9 @@ use std::time::{Duration, SystemTime};
 
 use bytes::Bytes;
 use cachedaddy_api::{
-    Acquired, BlobStore, ByteSize, CacheKey, CacheName, Challenge, Class, Coordinator, Digest,
-    Document, EntryKey, Error, Headers, HumanDuration, Lease, LeaseKey, MetadataStore, Method,
-    Plan, Protocol, Refusal, Request, Result, Secret, Token, TokenRequest, UpstreamRequest,
+    Acquired, BlobStore, ByteSize, CacheKey, CacheName, Challenge, Checksum, Class, Coordinator,
+    Digest, Document, EntryKey, Error, Headers, HumanDuration, Lease, LeaseKey, MetadataStore,
+    Method, Plan, Protocol, Refusal, Request, Result, Secret, Token, TokenRequest, UpstreamRequest,
 };
 use cachedaddy_blob_fs::FsBlobStore;
 use cachedaddy_meta_redb::RedbMetadataStore;
@@ -25,7 +25,8 @@ use sha2::{Digest as _, Sha256};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Semaphore;
 
-use super::stream::unfold;
+use super::coding::{self, Coding, MIN_DERIVE};
+use super::stream::{next, unfold};
 use super::{FETCH_BUFFER, Fetcher, Options};
 use crate::body::Body;
 use crate::net::{Host, PathPrefix};
@@ -167,6 +168,80 @@ fn text(status: u16, headers: &[(&str, &str)], body: &str) -> http::Response<Bod
     reply(status, &all, Body::full(body.to_owned()))
 }
 
+/// A JSON document of at least `len` bytes, shaped like a packument: one version after another,
+/// each with an integrity digest that does not compress, and a `{{BASE}}` for rewrites.
+pub(crate) fn document(len: usize) -> Vec<u8> {
+    use std::fmt::Write as _;
+    let mut text = String::from("{\"tarball\":\"{{BASE}}/file\",\"versions\":{");
+    let mut i = 0u64;
+    while text.len() < len {
+        let mut digest = String::new();
+        for byte in &block(i)[..48] {
+            let _ = write!(digest, "{byte:02x}");
+        }
+        let _ = write!(
+            text,
+            "\"1.{i}.0\":{{\"name\":\"example\",\"version\":\"1.{i}.0\",\"dist\":{{\"integrity\":\"sha512-{digest}\",\"tarball\":\"https://registry.example/example/-/example-1.{i}.0.tgz\"}},\"engines\":{{\"node\":\">=18\"}}}},"
+        );
+        i += 1;
+    }
+    text.push_str("\"end\":{}}}");
+    text.into_bytes()
+}
+
+/// The coding a token names; `None` for `identity`.
+fn coding_named(token: &str) -> Option<Coding> {
+    Coding::ALL.into_iter().find(|c| c.token() == token)
+}
+
+/// `plain` in `coding`.
+pub(crate) async fn encoded(coding: Option<Coding>, plain: Vec<u8>) -> Vec<u8> {
+    let Some(coding) = coding else { return plain };
+    collect(coding::encode(coding, super::once(Bytes::from(plain)))).await
+}
+
+/// `coded` decoded from `coding`.
+pub(crate) async fn decoded(coding: Option<Coding>, coded: Vec<u8>) -> Vec<u8> {
+    let Some(coding) = coding else { return coded };
+    collect(coding::decode(coding, super::once(Bytes::from(coded)))).await
+}
+
+async fn collect(mut body: cachedaddy_api::ByteStream) -> Vec<u8> {
+    let mut all = Vec::new();
+    while let Some(chunk) = next(&mut body).await {
+        all.extend_from_slice(&chunk.unwrap());
+    }
+    all
+}
+
+/// A compressible document's answer: in `coding` whatever was asked, or by the request's
+/// `Accept-Encoding` (`gzip` if it names it) when `coding` is `None`, as a registry answers.
+async fn coded_answer(
+    headers: &HeaderMap,
+    coding: Option<&str>,
+    len: usize,
+) -> http::Response<Body> {
+    let coding = match coding {
+        Some(token) => coding_named(token),
+        None => headers
+            .get("accept-encoding")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.contains("gzip"))
+            .then_some(Coding::Gzip),
+    };
+    let body = encoded(coding, document(len)).await;
+    let length = body.len().to_string();
+    let mut fields = vec![
+        ("content-length", length.as_str()),
+        ("content-type", "application/json"),
+        ("etag", "\"doc\""),
+    ];
+    if let Some(coding) = coding {
+        fields.push(("content-encoding", coding.token()));
+    }
+    reply(200, &fields, Body::full(body))
+}
+
 #[expect(clippy::too_many_lines, reason = "one arm per fake upstream path")]
 async fn upstream_answer(
     state: Arc<UpstreamState>,
@@ -243,7 +318,7 @@ async fn upstream_answer(
             Body::empty(),
         ),
         ["echo"] => text(200, &[], "echoed"),
-        [kind @ ("protected" | "scoped" | "own"), _] => {
+        [kind @ ("protected" | "scoped" | "own" | "far-realm"), _] => {
             let valid = if state.revoked.load(Ordering::SeqCst) {
                 "Bearer tok999"
             } else {
@@ -253,8 +328,14 @@ async fn upstream_answer(
                 text(200, &[], "secret")
             } else {
                 let realm = if *kind == "own" { "token-own" } else { "token" };
+                // `far-realm`: the token server is on another host (a name for loopback).
+                let host = if *kind == "far-realm" {
+                    "localhost"
+                } else {
+                    "127.0.0.1"
+                };
                 let challenge = format!(
-                    "Bearer realm=\"http://127.0.0.1:{port}/{realm}\",service=\"test\",scope=\"repo:pull\""
+                    "Bearer realm=\"http://{host}:{port}/{realm}\",service=\"test\",scope=\"repo:pull\""
                 );
                 reply(401, &[("www-authenticate", &challenge)], Body::empty())
             }
@@ -336,6 +417,24 @@ async fn upstream_answer(
             })),
         ),
         ["doc"] => text(200, &[("content-type", "text/plain")], "see {{BASE}}/file"),
+        ["coded", coding, len] => coded_answer(headers, Some(coding), len.parse().unwrap()).await,
+        ["packument", len] => coded_answer(headers, None, len.parse().unwrap()).await,
+        ["cc"] => text(
+            200,
+            &[
+                ("cache-control", "public, max-age=300"),
+                ("cache-control", "must-revalidate, no-transform"),
+            ],
+            "cache-controlled",
+        ),
+        ["dated"] => text(
+            200,
+            &[
+                ("etag", "\"dated\""),
+                ("last-modified", "Sat, 01 Jan 2022 00:00:00 GMT"),
+            ],
+            "see {{BASE}}/file, as of 2022",
+        ),
         ["n", n] => text(200, &[], n),
         // Bodies naming their own SHA-256 in a field, rightly or not, and checksum files beside
         // bodies, one wrong, one missing.
@@ -345,6 +444,33 @@ async fn upstream_answer(
                 200,
                 &[("x-sum-sha1", "not checked"), ("x-sum-sha256", &sum)],
                 "summed body",
+            )
+        }
+        // A body naming its SHA-1 and SHA-512, each right or wrong.
+        ["multisummed", sha1, sha512] => {
+            use sha1::Digest as _;
+            let body = b"multisummed body";
+            let other = b"another body";
+            let pick = |right: &str| {
+                if right == "right" {
+                    &body[..]
+                } else {
+                    &other[..]
+                }
+            };
+            let to_hex = |bytes: Vec<u8>| {
+                bytes
+                    .iter()
+                    .map(|b| format!("{b:02x}"))
+                    .collect::<Vec<_>>()
+                    .concat()
+            };
+            let sha1 = to_hex(sha1::Sha1::digest(pick(sha1)).to_vec());
+            let sha512 = to_hex(sha2::Sha512::digest(pick(sha512)).to_vec());
+            text(
+                200,
+                &[("x-sum-sha1", &sha1), ("x-sum-sha512", &sha512)],
+                "multisummed body",
             )
         }
         // A mebibyte, so the head and the first bytes reach the client before the mismatch.
@@ -454,8 +580,9 @@ impl Protocol for Proto {
                     ttl: Duration::ZERO,
                 }
             }
-            // `t`: recorded under its digest too, as `d/<digest>/<rest>`.
-            "h" | "t" => {
+            // `t`: recorded under its digest too, as `d/<digest>/<rest>`; `g`: compressible
+            // ([`Proto::compressible`]).
+            "h" | "t" | "g" => {
                 plan.class = Class::Mutable {
                     ttl: Duration::from_hours(1),
                 }
@@ -479,7 +606,8 @@ impl Protocol for Proto {
                 plan.class = Class::Synthesised;
                 plan.upstreams.clear();
             }
-            "r" => {
+            // `e` is compressible too ([`Proto::compressible`]), as `g` is.
+            "r" | "e" => {
                 plan.class = Class::Mutable {
                     ttl: Duration::from_hours(1),
                 };
@@ -550,8 +678,21 @@ impl Protocol for Proto {
         &["x-sum-sha1"]
     }
 
-    fn answer_digest(&self, _plan: &Plan, headers: &Headers) -> Option<Digest> {
-        headers.get("x-sum-sha256")?.parse().ok()
+    fn answer_checksums(&self, _plan: &Plan, headers: &Headers) -> Vec<Checksum> {
+        ["x-sum-sha256", "x-sum-sha1", "x-sum-sha512"]
+            .iter()
+            .filter_map(|name| Checksum::from_hex(headers.get(name)?))
+            .collect()
+    }
+
+    /// pacote's way: the client names the digest it expects (here in hex).
+    fn request_checksums(&self, request: &Request, _plan: &Plan) -> Vec<Checksum> {
+        request
+            .headers
+            .get("x-integrity")
+            .and_then(Checksum::from_hex)
+            .into_iter()
+            .collect()
     }
 
     fn checksum_request(&self, plan: &Plan) -> Option<UpstreamRequest> {
@@ -562,13 +703,13 @@ impl Protocol for Proto {
         })
     }
 
-    fn checksum(&self, document: &[u8]) -> Option<Digest> {
-        std::str::from_utf8(document)
-            .ok()?
-            .split_whitespace()
-            .next()?
-            .parse()
-            .ok()
+    fn checksum(&self, document: &[u8]) -> Option<Checksum> {
+        Checksum::from_hex(
+            std::str::from_utf8(document)
+                .ok()?
+                .split_whitespace()
+                .next()?,
+        )
     }
 
     fn digest_key(&self, plan: &Plan, digest: &Digest) -> Option<CacheKey> {
@@ -582,6 +723,12 @@ impl Protocol for Proto {
         } else {
             &[]
         }
+    }
+
+    fn compressible(&self, plan: &Plan) -> bool {
+        ["g/", "e/"]
+            .iter()
+            .any(|kind| plan.key.as_str().starts_with(kind))
     }
 
     fn upstream_refused(&self, plan: &Plan, status: u16) -> Option<Refusal> {
@@ -762,6 +909,38 @@ impl Harness {
             metadata,
             metrics,
         }
+    }
+
+    /// A GET whose answer may end before its head (a small body refused before its first byte
+    /// went out); `Err` then. Waits for the fetch to finish, as [`Self::get_with`] does.
+    pub(crate) async fn try_get_with(
+        &self,
+        path: &str,
+        headers: &[(&str, &str)],
+    ) -> std::result::Result<Reply, String> {
+        let stream = TcpStream::connect(self.address).await.unwrap();
+        let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+            .await
+            .unwrap();
+        tokio::spawn(connection);
+        let mut request = http::Request::builder()
+            .uri(path)
+            .header("host", "cache.test");
+        for (name, value) in headers {
+            request = request.header(*name, *value);
+        }
+        let sent = sender
+            .send_request(request.body(Empty::<Bytes>::new()).unwrap())
+            .await;
+        let reply = match sent {
+            Ok(response) => {
+                let reply = Reply::read(response).await;
+                reply.body.clone().map(|_| reply)
+            }
+            Err(error) => Err(error.to_string()),
+        };
+        self.fetcher.idle().await;
+        reply
     }
 
     /// Sends a request and returns the response with its body unread.
@@ -1108,8 +1287,8 @@ async fn a_redirect_to_another_host_reaches_no_private_address_unless_allowed() 
         assert!(text.contains("cannot connect to localhost: "), "{text}");
         assert!(
             text.contains(
-                "not tried: a loopback address, which a redirect reaches only when \
-                 fetch.redirect_private allows it"
+                "not tried: a loopback address, which another host's redirect or token realm reaches \
+                 only when fetch.redirect_private allows it"
             ),
             "{text}"
         );
@@ -1122,6 +1301,37 @@ async fn a_redirect_to_another_host_reaches_no_private_address_unless_allowed() 
     );
     // The upstream itself is on loopback, and reached as configured.
     assert_eq!(h.get("/i/redirect/1").await.text(), "landed");
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn a_token_realm_on_another_host_reaches_no_private_address_unless_allowed() {
+    let mut setup = Setup::default();
+    setup.fetch.redirect_private.clear();
+    let h = Harness::with(setup).await;
+    let refused = h.get("/i/far-realm/a").await;
+    assert_eq!(refused.status, 502, "{refused:?}");
+    let text = refused.text();
+    assert!(text.contains("the upstream's token flow failed"), "{text}");
+    assert!(text.contains("cannot connect to localhost: "), "{text}");
+    assert!(
+        text.contains(
+            "not tried: a loopback address, which another host's redirect or token realm reaches \
+             only when fetch.redirect_private allows it"
+        ),
+        "{text}"
+    );
+    assert_eq!(h.upstream.count("/token?scope=repo:pull"), 0, "never sent");
+    // A realm on the upstream's own host is not guarded, as its redirects are not.
+    assert_eq!(h.get("/i/protected/a").await.text(), "secret");
+    h.stop().await;
+
+    // `fetch.redirect_private` lets it through.
+    let h = Harness::new().await;
+    let allowed = h.get("/i/far-realm/a").await;
+    assert_eq!(allowed.status, 200, "{allowed:?}");
+    assert_eq!(allowed.text(), "secret");
+    assert_eq!(h.upstream.count("/token?scope=repo:pull"), 1);
     h.stop().await;
 }
 
@@ -1428,6 +1638,56 @@ fn reason(status: &str) -> &'static str {
 }
 
 #[tokio::test]
+async fn every_expected_digest_is_verified_whatever_its_algorithm() {
+    use sha1::Digest as _;
+    let h = Harness::new().await;
+    let good = h.get("/i/multisummed/right/right").await;
+    assert_eq!(good.text(), "multisummed body");
+    let stored = h
+        .metadata
+        .get_entry(Harness::key("/i/multisummed/right/right"))
+        .await
+        .unwrap()
+        .expect("stored");
+    // The content address is still the body's SHA-256.
+    assert_eq!(
+        stored.digest,
+        Digest::from_bytes(Sha256::digest(b"multisummed body").into())
+    );
+    for path in ["/i/multisummed/wrong/right", "/i/multisummed/right/wrong"] {
+        let bad = h.try_get_with(path, &[]).await;
+        assert!(bad.is_err(), "{path}: {bad:?}");
+        let entry = h.metadata.get_entry(Harness::key(path)).await.unwrap();
+        assert!(entry.is_none(), "{path}: stored");
+    }
+    // A digest the request names, in SHA-512 (pacote's `pacote-integrity`).
+    let sha512 = |body: &[u8]| {
+        sha2::Sha512::digest(body)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<Vec<_>>()
+            .concat()
+    };
+    let right = h
+        .get_with("/i/n/5", &[("x-integrity", &sha512(b"5"))])
+        .await;
+    assert_eq!(right.text(), "5");
+    let wrong = h
+        .try_get_with("/i/n/6", &[("x-integrity", &sha512(b"5"))])
+        .await;
+    assert!(wrong.is_err(), "{wrong:?}");
+    assert!(
+        h.metadata
+            .get_entry(Harness::key("/i/n/6"))
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(h.metric("cachedaddy_verification_failures_total"), 3);
+    h.stop().await;
+}
+
+#[tokio::test]
 async fn a_digest_mismatch_commits_nothing_and_aborts_every_waiter() {
     let h = Harness::new().await;
     let len = 1 << 20;
@@ -1655,6 +1915,326 @@ async fn the_fetch_completes_after_the_last_client_leaves() {
     assert_eq!(stored.expect("committed").size, len);
     assert_eq!(h.get(&path).await.body.unwrap(), data(len));
     assert_eq!(h.upstream.count(&format!("/gated/{len}/alone")), 1);
+    h.stop().await;
+}
+
+fn varies_by_encoding(reply: &Reply) -> bool {
+    reply
+        .headers
+        .get_all("vary")
+        .iter()
+        .any(|v| v.to_str().unwrap_or("").contains("accept-encoding"))
+}
+
+#[tokio::test]
+async fn a_compressible_document_is_served_in_the_best_coding_each_client_accepts() {
+    let plain = document(20_000);
+    for upstream in ["identity", "gzip", "br", "zstd"] {
+        let h = Harness::new().await;
+        let path = format!("/g/coded/{upstream}/20000");
+        // Cold, to a client that takes gzip alone: as upstream sent it, or decoded on the way.
+        let cold = h
+            .get_with(&path, &[("accept-encoding", "gzip, deflate")])
+            .await;
+        assert_eq!(cold.status, 200, "{upstream}: {cold:?}");
+        let asked = &h.upstream.seen(&format!("/coded/{upstream}/20000"))[0].headers;
+        assert_eq!(asked["accept-encoding"], "zstd, br, gzip");
+        let cold_coding = if upstream == "gzip" { "gzip" } else { "" };
+        assert_eq!(cold.header("content-encoding"), cold_coding, "{upstream}");
+        let body = cold.body.clone().unwrap();
+        assert!(
+            decoded(coding_named(cold_coding), body).await == plain,
+            "{upstream}: the cold body"
+        );
+        assert!(varies_by_encoding(&cold), "{upstream}: {cold:?}");
+        assert_eq!(
+            cold.header("accept-ranges"),
+            "",
+            "a coded document is served whole"
+        );
+
+        // Warm, with every coding derived: each client gets the best it accepts.
+        let mut tags = std::collections::HashSet::new();
+        for (accept, served) in [
+            ("zstd", "zstd"),
+            ("br", "br"),
+            ("gzip", "gzip"),
+            ("gzip, zstd", "zstd"),
+            ("br;q=1, zstd;q=0.5", "br"),
+            ("identity", ""),
+            ("", ""),
+        ] {
+            let mut fields = vec![];
+            if !accept.is_empty() {
+                fields.push(("accept-encoding", accept));
+            }
+            let reply = h.get_with(&path, &fields).await;
+            assert_eq!(reply.status, 200, "{upstream}, {accept:?}: {reply:?}");
+            assert_eq!(
+                reply.header("content-encoding"),
+                served,
+                "{upstream}, {accept:?}"
+            );
+            assert!(varies_by_encoding(&reply), "{upstream}, {accept:?}");
+            let body = reply.body.clone().unwrap();
+            if served.is_empty() {
+                // Decoded as it streams, with no length, or the stored plain bytes.
+                let length = if upstream == "identity" {
+                    plain.len().to_string()
+                } else {
+                    String::new()
+                };
+                assert_eq!(reply.header("content-length"), length, "{upstream}");
+            } else {
+                assert_eq!(reply.header("content-length"), body.len().to_string());
+                assert!(body.len() * 3 < plain.len(), "{upstream}, {served}: coded");
+            }
+            assert!(
+                decoded(coding_named(served), body).await == plain,
+                "{upstream}, {accept:?}: the document"
+            );
+            let etag = reply.header("etag").to_owned();
+            tags.insert((served, etag.clone()));
+            fields.push(("if-none-match", &etag));
+            let again = h.get_with(&path, &fields).await;
+            assert_eq!(again.status, 304, "{upstream}, {accept:?}: its own tag");
+        }
+        let served: std::collections::HashSet<&str> = tags.iter().map(|(s, _)| *s).collect();
+        let distinct: std::collections::HashSet<&String> = tags.iter().map(|(_, t)| t).collect();
+        assert_eq!(
+            served.len(),
+            distinct.len(),
+            "{upstream}: one tag per coding: {tags:?}"
+        );
+        // A range of a coded document is not served: the whole one is.
+        let ranged = h
+            .get_with(
+                &path,
+                &[("accept-encoding", "gzip"), ("range", "bytes=0-9")],
+            )
+            .await;
+        assert_eq!(ranged.status, 200, "{upstream}");
+        let head = Reply::read(h.send("HEAD", &path, &[("accept-encoding", "zstd")]).await).await;
+        assert_eq!(head.header("content-encoding"), "zstd", "{upstream}: HEAD");
+        assert_eq!(
+            h.upstream.count(&format!("/coded/{upstream}/20000")),
+            1,
+            "{upstream}: fetched once"
+        );
+        let derived = if upstream == "identity" { 3 } else { 2 };
+        assert_eq!(h.metric("cachedaddy_variants_total"), derived, "{upstream}");
+        h.stop().await;
+    }
+}
+
+#[tokio::test]
+async fn a_rewritten_compressible_document_is_decoded_rewritten_and_coded_again() {
+    let h = Harness::new().await;
+    let path = "/e/coded/br/20000";
+    let expected = String::from_utf8(document(20_000))
+        .unwrap()
+        .replace("{{BASE}}", "http://cache.test")
+        .into_bytes();
+    for (accept, served) in [("gzip", "gzip"), ("zstd", "zstd"), ("", ""), ("br", "br")] {
+        let mut fields = vec![];
+        if !accept.is_empty() {
+            fields.push(("accept-encoding", accept));
+        }
+        let reply = h.get_with(path, &fields).await;
+        assert_eq!(reply.status, 200, "{accept:?}: {reply:?}");
+        assert_eq!(reply.header("content-encoding"), served, "{accept:?}");
+        assert!(
+            decoded(coding_named(served), reply.body.clone().unwrap()).await == expected,
+            "{accept:?}: rewritten"
+        );
+    }
+    assert_eq!(h.upstream.count("/coded/br/20000"), 1);
+    assert_eq!(
+        h.metric("cachedaddy_variants_total"),
+        3,
+        "stored plain, each coding derived"
+    );
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn a_small_document_has_no_variants_and_an_artefact_is_never_coded() {
+    let h = Harness::new().await;
+    // Below the threshold: stored and served as upstream sent it.
+    let small = usize::try_from(MIN_DERIVE).unwrap() / 2;
+    let path = format!("/g/coded/identity/{small}");
+    h.get(&path).await;
+    let reply = h.get_with(&path, &[("accept-encoding", "gzip")]).await;
+    assert_eq!(reply.header("content-encoding"), "");
+    assert_eq!(h.metric("cachedaddy_variants_total"), 0);
+
+    // An object no protocol marked compressible: asked as identity, and an upstream's
+    // `Content-Encoding` regardless (a static server's for a `.tar.gz`) is not passed on, so no
+    // client unpacks the file it asked for.
+    let gz = h
+        .get_with("/i/coded/gzip/20000", &[("accept-encoding", "gzip")])
+        .await;
+    assert_eq!(
+        h.upstream.seen("/coded/gzip/20000")[0].headers["accept-encoding"],
+        "identity"
+    );
+    assert_eq!(gz.header("content-encoding"), "", "{gz:?}");
+    assert_eq!(gz.header("accept-ranges"), "bytes");
+    let stored = h.get("/i/coded/gzip/20000").await;
+    assert_eq!(stored.header("content-encoding"), "");
+    assert!(
+        stored.body.unwrap() == encoded(Some(Coding::Gzip), document(20_000)).await,
+        "the bytes as upstream sent them"
+    );
+    assert_eq!(h.metric("cachedaddy_variants_total"), 0);
+    h.stop().await;
+}
+
+/// The bytes from upstream and to clients for a large packument, before (fetched and served as
+/// identity, as an object no protocol marks compressible) and after.
+#[tokio::test]
+async fn a_large_packument_travels_coded_both_ways() {
+    const LEN: usize = 4 << 20;
+    let h = Harness::new().await;
+    let measure = |before: (u64, u64)| {
+        (
+            h.metric("cachedaddy_upstream_bytes_bytes_total") - before.0,
+            h.metric("cachedaddy_bytes_served_bytes_total") - before.1,
+        )
+    };
+    let start = (0, 0);
+    let npm = [("accept-encoding", "gzip,deflate")];
+    // Before: npm asks as it does; the cache takes and serves identity.
+    h.get_with(&format!("/i/packument/{LEN}"), &npm).await;
+    let (up_before, cold_before) = measure(start);
+    let mark = measure((0, 0));
+    h.get_with(&format!("/i/packument/{LEN}"), &npm).await;
+    let (_, warm_before) = measure(mark);
+    // After.
+    let mark = measure((0, 0));
+    h.get_with(&format!("/g/packument/{LEN}"), &npm).await;
+    let (up_after, cold_after) = measure(mark);
+    let mark = measure((0, 0));
+    h.get_with(&format!("/g/packument/{LEN}"), &npm).await;
+    let (_, warm_after) = measure(mark);
+    let mark = measure((0, 0));
+    h.get_with(
+        &format!("/g/packument/{LEN}"),
+        &[("accept-encoding", "gzip, zstd")],
+    )
+    .await;
+    let (_, warm_zstd) = measure(mark);
+    println!(
+        "a {LEN}-byte packument: from upstream {up_before} -> {up_after} bytes; to npm cold \
+         {cold_before} -> {cold_after}, warm {warm_before} -> {warm_after}; to pnpm or uv (zstd) \
+         warm {warm_zstd}"
+    );
+    assert!(up_before >= LEN as u64 && cold_before >= LEN as u64);
+    assert!(up_after * 3 < up_before, "{up_after} of {up_before}");
+    assert!(cold_after * 3 < cold_before && warm_after * 3 < warm_before);
+    assert!(warm_zstd <= warm_after, "{warm_zstd} > {warm_after}");
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn cache_control_is_the_caches_own_freshness() {
+    let h = Harness::new().await;
+    let max_age = |reply: &Reply| -> u64 {
+        let value = reply.header("cache-control");
+        let rest = value
+            .strip_prefix("public, no-transform, max-age=")
+            .unwrap_or_else(|| panic!("{value:?}"));
+        rest.parse().unwrap()
+    };
+    // Mutable for an hour: the upstream's `max-age=300` and `must-revalidate` give way to what
+    // is left of the cache's TTL, on the miss and on the hit; `public` and `no-transform` stay.
+    let miss = h.get("/h/cc").await;
+    assert!((3590..=3600).contains(&max_age(&miss)), "{miss:?}");
+    let hit = h.get("/h/cc").await;
+    assert!((3590..=3600).contains(&max_age(&hit)), "{hit:?}");
+    // Immutable: a year, and `immutable`.
+    for path in ["/i/cc", "/i/cc"] {
+        let reply = h.get(path).await;
+        assert_eq!(
+            reply.header("cache-control"),
+            "public, no-transform, max-age=31536000, immutable",
+            "{reply:?}"
+        );
+    }
+    assert_eq!(
+        h.get("/i/hello").await.header("cache-control"),
+        "max-age=31536000, immutable",
+        "without the upstream's"
+    );
+    // Past its TTL, an entry is fresh for no time at all, served stale too.
+    h.get("/m/cc").await;
+    let again = h.get("/m/cc").await;
+    assert_eq!(max_age(&again), 0, "{again:?}");
+    // A pass-through answer is the upstream's own.
+    let passed = h.get("/p/cc").await;
+    assert_eq!(passed.header("cache-control"), "public, max-age=300");
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn if_modified_since_is_answered_with_304() {
+    const MODIFIED: &str = "Sat, 01 Jan 2022 00:00:00 GMT";
+    let h = Harness::new().await;
+    // A stored entry, and a rewritten document, which keeps its upstream's time.
+    for (fetched, path) in [(1, "/i/dated"), (2, "/r/dated")] {
+        let cold = h.get(path).await;
+        assert_eq!(cold.status, 200, "{path}: {cold:?}");
+        let stored = h.get(path).await;
+        assert_eq!(stored.header("last-modified"), MODIFIED, "{path}");
+        for (since, status) in [
+            (MODIFIED, 304),
+            ("Sun, 01 Jan 2023 00:00:00 GMT", 304),
+            // The two obsolete forms a recipient must read (RFC 9110 5.6.7).
+            ("Saturday, 01-Jan-22 00:00:00 GMT", 304),
+            ("Sat Jan  1 00:00:00 2022", 304),
+            ("Fri, 31 Dec 2021 23:59:59 GMT", 200),
+            // Ignored: a date in the future, and one that is not a date.
+            ("Fri, 01 Jan 2100 00:00:00 GMT", 200),
+            ("yesterday", 200),
+        ] {
+            let reply = h.get_with(path, &[("if-modified-since", since)]).await;
+            assert_eq!(reply.status, status, "{path}, since {since:?}: {reply:?}");
+            if status == 304 {
+                assert_eq!(reply.body.as_deref(), Ok(&[][..]), "{path}");
+                assert_eq!(reply.header("last-modified"), MODIFIED, "{path}");
+            }
+            let head =
+                Reply::read(h.send("HEAD", path, &[("if-modified-since", since)]).await).await;
+            assert_eq!(head.status, status, "HEAD {path}, since {since:?}");
+        }
+        // `If-None-Match` takes precedence, either way.
+        let other = h
+            .get_with(
+                path,
+                &[
+                    ("if-none-match", "\"other\""),
+                    ("if-modified-since", MODIFIED),
+                ],
+            )
+            .await;
+        assert_eq!(other.status, 200, "{path}: a tag that does not match");
+        let etag = stored.header("etag").to_owned();
+        let same = h
+            .get_with(
+                path,
+                &[
+                    ("if-none-match", &etag),
+                    ("if-modified-since", "Fri, 31 Dec 2021 23:59:59 GMT"),
+                ],
+            )
+            .await;
+        assert_eq!(same.status, 304, "{path}: a tag that matches");
+        assert_eq!(
+            h.upstream.count("/dated"),
+            fetched,
+            "{path}: answered from the cache"
+        );
+    }
     h.stop().await;
 }
 

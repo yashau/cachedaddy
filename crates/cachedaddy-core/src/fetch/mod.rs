@@ -17,6 +17,8 @@
 //!   the hot index, so the evictor leaves them alone ([`crate::pins`]). A write that finds the
 //!   disk full fails that fetch's commit, is counted, and wakes the evictor.
 
+mod coded;
+mod coding;
 mod flight;
 pub(crate) mod hygiene;
 pub(crate) mod memory;
@@ -36,9 +38,9 @@ use std::time::{Duration, SystemTime};
 
 use bytes::{Bytes, BytesMut};
 use cachedaddy_api::{
-    Acquired, BlobStore, BoxFuture, ByteRange, ByteStream, CacheKey, CacheName, Class, Coordinator,
-    Digest, Document, Entry, EntryKey, Error, Headers, Lease, LeaseKey, MetadataStore, Method,
-    Plan, Request, Result, UpstreamRequest, Validators,
+    Acquired, Algorithm, BlobStore, BoxFuture, ByteRange, ByteStream, CacheKey, CacheName,
+    Checksum, Class, Coordinator, Digest, Document, Entry, EntryKey, Error, Freshness, Headers,
+    Lease, LeaseKey, MetadataStore, Method, Plan, Request, Result, UpstreamRequest, Validators,
 };
 use http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header};
 use opentelemetry::KeyValue;
@@ -46,7 +48,7 @@ use sha2::{Digest as _, Sha256};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
-use tracing::{debug, error, warn};
+use tracing::{debug, error, info, warn};
 
 use self::flight::{End, Flight, Guard, Head, Settled, State, Streaming};
 use self::memory::{Cached, Memory};
@@ -95,8 +97,10 @@ const WARN_EVERY: Duration = Duration::from_mins(1);
 const REWRITE_FACTOR: u64 = 3;
 
 /// Upstream fields stored with an entry and replayed to clients. Validators are kept apart, and
-/// lengths and ranges are the core's.
-const STORED: [&str; 6] = [
+/// lengths and ranges are the core's. `cache-control` is served as the protocol words it from
+/// the cache's own freshness ([`cachedaddy_api::Protocol::cache_control`]).
+const STORED: [&str; 7] = [
+    "cache-control",
     "content-type",
     "content-encoding",
     "content-language",
@@ -171,6 +175,8 @@ struct Inner {
     stop: tokio::sync::Notify,
     /// How many leases of stopped fetches are being released on tasks of their own.
     releasing: watch::Sender<usize>,
+    /// Derivations of coded variants that may run at once: half the CPUs, at least one.
+    derivations: tokio::sync::Semaphore,
     /// Makes every spool write fail with this error, to test a full disk.
     #[cfg(test)]
     spool_fault: Mutex<Option<std::io::ErrorKind>>,
@@ -215,6 +221,9 @@ impl Fetcher {
             warned: Mutex::new(HashMap::new()),
             stop: tokio::sync::Notify::new(),
             releasing: watch::Sender::new(0),
+            derivations: tokio::sync::Semaphore::new(
+                std::thread::available_parallelism().map_or(1, |n| (n.get() / 2).max(1)),
+            ),
             #[cfg(test)]
             spool_fault: Mutex::new(None),
         });
@@ -374,18 +383,118 @@ fn stored_headers(headers: &HeaderMap, extra: &[&str]) -> Headers {
     stored
 }
 
-/// The digest a fetched body must hash to: the plan's, else the one the protocol reads from the
-/// answer's fields ([`cachedaddy_api::Protocol::answer_digest`]).
-fn expected_digest(job: &Job, answer: &HeaderMap) -> Option<Digest> {
-    job.plan.expected_digest.or_else(|| {
-        let mut fields = Headers::new();
-        for (name, value) in answer {
+/// The upstream fields an entry of a plan keeps: [`stored_headers`], without `content-encoding`
+/// unless the plan is a compressible document. The cache asked for no coding, so the bytes are
+/// the object itself, and a client that decoded them by a wrong `Content-Encoding` (a static
+/// file server's for `.tar.gz`) would unpack the file it asked for.
+fn entry_headers(headers: &HeaderMap, extra: &[&str], coded: bool) -> Headers {
+    let mut stored = Headers::new();
+    for (name, value) in stored_headers(headers, extra).iter() {
+        if coded || name != "content-encoding" {
+            stored.append(name, value);
+        }
+    }
+    stored
+}
+
+/// The fields of an upstream answer the protocol keeps with an entry of `plan`
+/// ([`cachedaddy_api::Protocol::kept_headers`]).
+fn kept_headers(route: &Route, plan: &Plan, headers: &HeaderMap) -> Headers {
+    let mut kept = Headers::new();
+    for name in route.protocol.kept_headers(plan) {
+        for value in headers.get_all(*name) {
             if let Ok(value) = value.to_str() {
-                fields.append(name.as_str(), value);
+                kept.append(name, value);
             }
         }
-        job.route.protocol.answer_digest(&job.plan, &fields)
-    })
+    }
+    kept
+}
+
+/// `headers`, then each kept field it does not have already.
+fn with_kept(mut headers: Headers, kept: &Headers) -> Headers {
+    let missing: Vec<(&str, &str)> = kept
+        .iter()
+        .filter(|(name, _)| headers.get(name).is_none())
+        .collect();
+    for (name, value) in missing {
+        headers.append(name, value);
+    }
+    headers
+}
+
+/// Every digest a fetched body must match: the plan's SHA-256, the job's (from the request and
+/// a checksum file), and those the protocol reads from the answer's fields
+/// ([`cachedaddy_api::Protocol::answer_checksums`]).
+fn expected_checksums(job: &Job, answer: &HeaderMap) -> Vec<Checksum> {
+    let mut fields = Headers::new();
+    for (name, value) in answer {
+        if let Ok(value) = value.to_str() {
+            fields.append(name.as_str(), value);
+        }
+    }
+    let mut all: Vec<Checksum> = job
+        .plan
+        .expected_digest
+        .map(Checksum::from)
+        .into_iter()
+        .collect();
+    for checksum in job
+        .checksums
+        .iter()
+        .cloned()
+        .chain(job.route.protocol.answer_checksums(&job.plan, &fields))
+    {
+        if !all.contains(&checksum) {
+            all.push(checksum);
+        }
+    }
+    all
+}
+
+/// The body's hashes in every algorithm some expected checksum is in, as it streams: SHA-256
+/// always (the content address), SHA-1 and SHA-512 only when asked for.
+struct Hashes {
+    sha256: Sha256,
+    sha1: Option<sha1::Sha1>,
+    sha512: Option<sha2::Sha512>,
+}
+
+impl Hashes {
+    fn new(expected: &[Checksum]) -> Self {
+        let wants = |algorithm| expected.iter().any(|c| c.algorithm == algorithm);
+        Self {
+            sha256: Sha256::new(),
+            sha1: wants(Algorithm::Sha1).then(sha1::Sha1::new),
+            sha512: wants(Algorithm::Sha512).then(sha2::Sha512::new),
+        }
+    }
+
+    fn update(&mut self, chunk: &[u8]) {
+        self.sha256.update(chunk);
+        if let Some(sha1) = &mut self.sha1 {
+            sha1.update(chunk);
+        }
+        if let Some(sha512) = &mut self.sha512 {
+            sha512.update(chunk);
+        }
+    }
+
+    /// The content address, and the first expected checksum the body does not match.
+    fn finish(self, expected: &[Checksum]) -> (Digest, Option<Checksum>) {
+        let digest = Digest::from_bytes(self.sha256.finalize().into());
+        let sha1 = self.sha1.map(|h| h.finalize().to_vec());
+        let sha512 = self.sha512.map(|h| h.finalize().to_vec());
+        let wrong = expected.iter().find(|checksum| {
+            let actual = match checksum.algorithm {
+                Algorithm::Sha256 => Some(digest.as_bytes().to_vec()),
+                Algorithm::Sha1 => sha1.clone(),
+                Algorithm::Sha512 => sha512.clone(),
+            };
+            actual.as_deref() != Some(checksum.value.as_slice())
+        });
+        (digest, wrong.cloned())
+    }
 }
 
 fn validators(headers: &HeaderMap) -> Validators {
@@ -410,10 +519,81 @@ fn served_etag(entry: &Entry, rewritten: bool) -> String {
     }
 }
 
+/// Replaces the upstream's `Cache-Control` in `headers` with the protocol's for an object of
+/// `plan` fetched or revalidated at `fetched_at`: a mutable one is fresh for what is left of its
+/// TTL (none when stale), an immutable one for good.
+fn set_cache_control(headers: &mut HeaderMap, route: &Route, plan: &Plan, fetched_at: SystemTime) {
+    let upstream: Vec<&str> = headers
+        .get_all(header::CACHE_CONTROL)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .collect();
+    let upstream = (!upstream.is_empty()).then(|| upstream.join(", "));
+    headers.remove(header::CACHE_CONTROL);
+    let freshness = match plan.class {
+        Class::Mutable { ttl } => Freshness::Remaining(
+            fetched_at
+                .checked_add(ttl)
+                .and_then(|until| until.duration_since(SystemTime::now()).ok())
+                .unwrap_or_default(),
+        ),
+        _ => Freshness::Immutable,
+    };
+    if let Some(value) = route
+        .protocol
+        .cache_control(plan, freshness, upstream.as_deref())
+        .and_then(|value| HeaderValue::from_str(&value).ok())
+    {
+        headers.insert(header::CACHE_CONTROL, value);
+    }
+}
+
+/// The head a body streamed from its spool is served with, from upstream's fields.
+fn streaming_head(route: &Route, plan: &Plan, upstream: &HeaderMap, length: Option<u64>) -> Head {
+    let coded = Inner::coded(route, plan);
+    let mut headers = header_map(&with_kept(
+        entry_headers(upstream, route.protocol.stored_fields(), coded),
+        &kept_headers(route, plan, upstream),
+    ));
+    set_cache_control(&mut headers, route, plan, SystemTime::now());
+    for name in [header::ETAG, header::LAST_MODIFIED] {
+        if let Some(value) = upstream.get(&name) {
+            headers.insert(name, value.clone());
+        }
+    }
+    if coded {
+        // Served in a coding each client accepts, whole.
+        headers.append(header::VARY, HeaderValue::from_static("accept-encoding"));
+    } else {
+        // A range of this body is served with or without upstream's length: from the spool as
+        // it lands, or once the whole body has arrived.
+        headers.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+    }
+    Head {
+        headers,
+        length,
+        coded,
+    }
+}
+
 /// Whether a client's `If-None-Match` matches `etag` (weak comparison, RFC 9110 13.1.2).
 fn none_match(value: &str, etag: &str) -> bool {
     let bare = |tag: &str| tag.trim().trim_start_matches("W/").to_owned();
     value.trim() == "*" || value.split(',').any(|tag| bare(tag) == bare(etag))
+}
+
+/// Whether an entry last modified at `last_modified` (its upstream's `Last-Modified`, kept for a
+/// rewritten document too) is unchanged since a client's `If-Modified-Since` (RFC 9110 13.1.3):
+/// its time is at or before the client's. A client's date that is not an HTTP-date, or is later
+/// than now, is ignored, as is an entry with no `Last-Modified`.
+fn unmodified_since(last_modified: Option<&str>, since: &str) -> bool {
+    let (Some(modified), Ok(since)) = (
+        last_modified.and_then(|value| httpdate::parse_http_date(value).ok()),
+        httpdate::parse_http_date(since.trim()),
+    ) else {
+        return false;
+    };
+    since <= SystemTime::now() && modified <= since
 }
 
 fn header_map(headers: &Headers) -> HeaderMap {
@@ -582,6 +762,9 @@ struct Job {
     plan: Plan,
     key: EntryKey,
     stale: Option<Entry>,
+    /// Digests the body must match besides the plan's SHA-256: the request's
+    /// ([`cachedaddy_api::Protocol::request_checksums`]) and a checksum file's.
+    checksums: Vec<Checksum>,
     /// The key, and the stale entry's blob, pinned while the fetch runs.
     _pin: Pin,
 }
@@ -626,7 +809,7 @@ impl Inner {
     async fn pass_through(&self, route: &Route, request: &Request, plan: &Plan) -> Response {
         let answer = self
             .client
-            .first(route, &plan.upstreams, None, &request.body)
+            .first(route, &plan.upstreams, None, &request.body, "identity")
             .await;
         let answer = match answer {
             Ok(answer) => answer,
@@ -819,6 +1002,7 @@ impl Inner {
                 request: request.clone(),
                 plan: plan.clone(),
                 key: key.clone(),
+                checksums: route.protocol.request_checksums(&request, &plan),
                 stale,
                 _pin: pin,
             };
@@ -847,11 +1031,12 @@ impl Inner {
         let response = match state {
             State::Pending => plain(StatusCode::BAD_GATEWAY, "bad gateway: the fetch stopped"),
             State::Streaming(streaming) => {
-                return Ok(with_outcome(
-                    Self::spool_response(request, flight, streaming).await,
-                    result("miss"),
-                    upstream,
-                ));
+                let response = if streaming.head.coded {
+                    self.coded_spool_response(request, flight, streaming).await
+                } else {
+                    Self::spool_response(request, flight, streaming).await
+                };
+                return Ok(with_outcome(response, result("miss"), upstream));
             }
             State::Settled(Settled::Entry { entry, result: own }) => {
                 let (pin, _) = self.pins.pin(Some(key), Some(entry.digest)).await;
@@ -975,8 +1160,14 @@ impl Inner {
         warning: Option<&'static str>,
         pin: Pin,
     ) -> Result<Option<Response>> {
+        if Self::coded(route, plan) {
+            return self
+                .serve_coded(route, request, plan, key, entry, warning, pin)
+                .await;
+        }
         let etag = served_etag(entry, plan.rewrite);
         let mut headers = header_map(&entry.headers);
+        set_cache_control(&mut headers, route, plan, entry.fetched_at);
         if let Ok(value) = HeaderValue::from_str(&etag) {
             headers.insert(header::ETAG, value);
         }
@@ -994,11 +1185,20 @@ impl Inner {
         }
         self.memory.touch(key, SystemTime::now());
 
-        if request
-            .headers
-            .get("if-none-match")
-            .is_some_and(|value| none_match(value, &etag))
-        {
+        let not_modified = match request.headers.get("if-none-match") {
+            Some(value) => none_match(value, &etag),
+            // Only without `If-None-Match`, which takes precedence (RFC 9110 13.2.2).
+            None => {
+                matches!(request.method, Method::Get | Method::Head)
+                    && request
+                        .headers
+                        .get("if-modified-since")
+                        .is_some_and(|since| {
+                            unmodified_since(entry.validators.last_modified.as_deref(), since)
+                        })
+            }
+        };
+        if not_modified {
             let mut response = Response::new(Body::empty());
             *response.status_mut() = StatusCode::NOT_MODIFIED;
             headers.remove(header::ACCEPT_RANGES);
@@ -1053,7 +1253,6 @@ impl Inner {
                 Err(error) => return Err(error),
             }
         };
-        let _ = route;
         let mut response = Response::new(body);
         *response.status_mut() = status;
         *response.headers_mut() = headers;
@@ -1159,8 +1358,11 @@ impl Inner {
                         let latest = Arc::clone(&held.latest);
                         async move { inner.renew(&latest).await }
                     }));
-                    if job.stale.is_none() && job.plan.expected_digest.is_none() {
-                        job.plan.expected_digest = self.published_checksum(&job).await;
+                    if job.stale.is_none()
+                        && job.plan.expected_digest.is_none()
+                        && let Some(checksum) = self.published_checksum(&job).await
+                    {
+                        job.checksums.push(checksum);
                     }
                     self.fetch(&flight, &job).await;
                     drop(renewing);
@@ -1263,6 +1465,7 @@ impl Inner {
                 &job.plan.upstreams,
                 stale.map(|entry| &entry.validators),
                 &Bytes::new(),
+                Self::accept_encoding(route, &job.plan),
             )
             .await;
         if let Ok(answer) = &answer {
@@ -1270,6 +1473,18 @@ impl Inner {
         }
         match answer {
             Ok(answer) if answer.status == StatusCode::OK => {
+                if let Some(old) = stale
+                    && route.protocol.older(
+                        &job.plan,
+                        &old.headers,
+                        &kept_headers(route, &job.plan, &answer.headers),
+                    )
+                {
+                    // A lagging upstream: the newer entry stays, served as stale, not renewed.
+                    info!(cache = %route.name, key = %job.key.key, "upstream answered with an older document than the cached one; keeping the cached one");
+                    flight.settle(Settled::Stale(old.clone()));
+                    return;
+                }
                 self.metrics.misses.add(1, &attributes);
                 if job.plan.rewrite {
                     self.rewrite(flight, job, answer).await;
@@ -1327,13 +1542,19 @@ impl Inner {
     /// its protocol names ([`cachedaddy_api::Protocol::checksum_request`]), if it does: the
     /// expected digest of the fetch that follows. A missing file, a failure or a file the
     /// protocol cannot read leaves the object unverified; the last two are logged.
-    async fn published_checksum(&self, job: &Job) -> Option<Digest> {
+    async fn published_checksum(&self, job: &Job) -> Option<Checksum> {
         let route = &job.route;
         let request = route.protocol.checksum_request(&job.plan)?;
         let url = request.url.clone();
         let answer = self
             .client
-            .first(route, std::slice::from_ref(&request), None, &Bytes::new())
+            .first(
+                route,
+                std::slice::from_ref(&request),
+                None,
+                &Bytes::new(),
+                "identity",
+            )
             .await;
         let answer = match answer {
             Ok(answer) if answer.status == StatusCode::OK => answer,
@@ -1358,7 +1579,7 @@ impl Inner {
         };
         let digest = route.protocol.checksum(&body);
         if digest.is_none() {
-            warn!(cache = %route.name, key = %job.key.key, %url, "the checksum file holds no SHA-256; the object is not verified");
+            warn!(cache = %route.name, key = %job.key.key, %url, "the checksum file holds no digest; the object is not verified by it");
         }
         digest
     }
@@ -1382,7 +1603,13 @@ impl Inner {
             .collect();
         let answer = match self
             .client
-            .first(route, &heads, Some(&old.validators), &Bytes::new())
+            .first(
+                route,
+                &heads,
+                Some(&old.validators),
+                &Bytes::new(),
+                Self::accept_encoding(route, &job.plan),
+            )
             .await
         {
             Ok(answer) if answer.status.is_server_error() => {
@@ -1573,25 +1800,15 @@ impl Inner {
             .and_then(|v| v.to_str().ok())
             .and_then(|v| v.parse::<u64>().ok());
         let upstream_headers = answer.headers.clone();
-        let expected = expected_digest(job, &upstream_headers);
+        let expected = expected_checksums(job, &upstream_headers);
         if publish {
-            let mut headers = header_map(&stored_headers(
-                &upstream_headers,
-                route.protocol.stored_fields(),
-            ));
-            for name in [header::ETAG, header::LAST_MODIFIED] {
-                if let Some(value) = upstream_headers.get(&name) {
-                    headers.insert(name, value.clone());
-                }
-            }
-            // A range of this body is served with or without upstream's length: from the
-            // spool as it lands, or once the whole body has arrived.
-            headers.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
             flight.state.send_replace(State::Streaming(Streaming {
-                head: Arc::new(Head {
-                    headers,
-                    length: declared,
-                }),
+                head: Arc::new(streaming_head(
+                    route,
+                    &job.plan,
+                    &upstream_headers,
+                    declared,
+                )),
                 spool: spool.clone(),
                 written: 0,
                 end: End::Open,
@@ -1608,7 +1825,7 @@ impl Inner {
             }
         };
         let mut body = answer.into_stream(route.fetch.read_timeout.0, &self.metrics);
-        let mut hasher = Sha256::new();
+        let mut hasher = Hashes::new(&expected);
         let mut written = 0u64;
         while let Some(chunk) = next(&mut body).await {
             let chunk = match chunk {
@@ -1631,16 +1848,14 @@ impl Inner {
                 flight.wrote(len);
             }
         }
-        let digest = Digest::from_bytes(hasher.finalize().into());
+        let (digest, wrong) = hasher.finish(&expected);
         let mismatch = if declared.is_some_and(|declared| declared != written) {
             Some(format!(
                 "{written} bytes arrived, not the {} upstream declared",
                 declared.unwrap_or_default()
             ))
         } else {
-            expected
-                .filter(|expected| *expected != digest)
-                .map(|expected| format!("the body hashes to {digest:?}, not {expected:?}"))
+            wrong.map(|expected| format!("the body does not hash to {expected:?}"))
         };
         if let Some(reason) = mismatch {
             self.metrics
@@ -1719,16 +1934,37 @@ impl Inner {
             return;
         };
         let now = SystemTime::now();
+        let coded = Self::coded(&job.route, &job.plan);
         let entry = Entry {
             digest,
             size,
-            headers: stored_headers(&headers, job.route.protocol.stored_fields()),
+            headers: with_kept(
+                entry_headers(&headers, job.route.protocol.stored_fields(), coded),
+                &kept_headers(&job.route, &job.plan, &headers),
+            ),
             validators: validators(&headers),
             fetched_at: now,
             last_used: now,
         };
         let also = job.route.protocol.digest_key(&job.plan, &digest);
-        self.commit(job, entry, spool_body(spool, size), also).await;
+        let committed = self
+            .commit(
+                &job.route,
+                &job.key,
+                entry.clone(),
+                spool_body(spool.clone(), size),
+                also,
+            )
+            .await;
+        if committed && coded {
+            self.derive(
+                &job.route,
+                &job.key,
+                &entry,
+                coded::Source::Spool(spool, size),
+            )
+            .await;
+        }
     }
 
     /// Stores the blob, then the entry (and under `also`, the protocol's
@@ -1741,30 +1977,26 @@ impl Inner {
     /// waits for it and the put writes them anew.
     async fn commit(
         &self,
-        job: &Job,
+        route: &Route,
+        at: &EntryKey,
         entry: Entry,
         body: ByteStream,
         also: Option<CacheKey>,
     ) -> bool {
-        let route = &job.route;
         let (_pin, _) = self.pins.pin(None, Some(entry.digest)).await;
         if let Err(error) = self.blob.put(entry.digest, entry.size, body).await {
             if disk_full(&error) {
                 self.disk_full(route, "blob", &error);
             } else {
-                error!(cache = %route.name, key = %job.key.key, %error, "cannot store the blob");
+                error!(cache = %route.name, key = %at.key, %error, "cannot store the blob");
             }
             return false;
         }
-        if let Err(error) = self
-            .metadata
-            .put_entry(job.key.clone(), entry.clone())
-            .await
-        {
-            error!(cache = %route.name, key = %job.key.key, %error, "cannot record the entry");
+        if let Err(error) = self.metadata.put_entry(at.clone(), entry.clone()).await {
+            error!(cache = %route.name, key = %at.key, %error, "cannot record the entry");
             return false;
         }
-        if let Some(key) = also.filter(|key| *key != job.key.key) {
+        if let Some(key) = also.filter(|key| *key != at.key) {
             let key = EntryKey {
                 cache: route.name.clone(),
                 key,
@@ -1776,7 +2008,7 @@ impl Inner {
                 }
             }
         }
-        self.memory.insert(job.key.clone(), Cached::Entry(entry));
+        self.memory.insert(at.clone(), Cached::Entry(entry));
         self.pins.committed();
         true
     }
@@ -1794,35 +2026,89 @@ impl Inner {
 
     /// Downloads a document, rewrites it on the blocking pool within the memory cap, commits the
     /// result and settles the waiters on it.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "download, decode, rewrite, commit and derive, each with its failure"
+    )]
     async fn rewrite(&self, flight: &Arc<Flight>, job: &Job, answer: Answer) {
         let Some((spool, _, size, upstream_headers)) =
             self.download(flight, job, answer, false).await
         else {
             return;
         };
-        let Some(_held) = self.memory.try_reserve(size.saturating_mul(REWRITE_FACTOR)) else {
-            flight.settle(Settled::Status(
-                StatusCode::SERVICE_UNAVAILABLE,
-                format!("service unavailable: a {size}-byte document is too large to rewrite within the memory cap").into(),
-            ));
-            return;
-        };
-        let mut whole = BytesMut::with_capacity(usize::try_from(size).unwrap_or(0));
-        let mut body = spool_body(spool, size);
-        while let Some(chunk) = next(&mut body).await {
-            match chunk {
-                Ok(chunk) => whole.extend_from_slice(&chunk),
-                Err(error) => {
+        let coded = Self::coded(&job.route, &job.plan);
+        // A compressible document is rewritten decoded; the result is stored plain, and its
+        // codings derived from it.
+        let coding = if coded {
+            let value = upstream_headers
+                .get(header::CONTENT_ENCODING)
+                .and_then(|v| v.to_str().ok());
+            match coding::Form::of(value) {
+                coding::Form::Identity => None,
+                coding::Form::Coded(coding) => Some(coding),
+                coding::Form::Other => {
                     flight.settle(Settled::Status(
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        format!("internal server error: reading the spool: {error}").into(),
+                        StatusCode::BAD_GATEWAY,
+                        format!(
+                            "bad gateway: the upstream document is in a coding the cache does not decode ({})",
+                            value.unwrap_or_default()
+                        )
+                        .into(),
                     ));
                     return;
                 }
             }
+        } else {
+            None
+        };
+        let mut body = spool_body(spool, size);
+        if let Some(coding) = coding {
+            body = coding::decode(coding, body);
+        }
+        // Reserved as the document grows: three times its decoded size.
+        let mut held = Vec::new();
+        let mut reserved = 0u64;
+        let mut whole = BytesMut::with_capacity(usize::try_from(size).unwrap_or(0));
+        while let Some(chunk) = next(&mut body).await {
+            let chunk = match chunk {
+                Ok(chunk) => chunk,
+                Err(error) => {
+                    let (status, what) = if coding.is_some() {
+                        (
+                            StatusCode::BAD_GATEWAY,
+                            "bad gateway: decoding the upstream document",
+                        )
+                    } else {
+                        (
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            "internal server error: reading the spool",
+                        )
+                    };
+                    flight.settle(Settled::Status(status, format!("{what}: {error}").into()));
+                    return;
+                }
+            };
+            let needed = ((whole.len() + chunk.len()) as u64).saturating_mul(REWRITE_FACTOR);
+            if needed > reserved {
+                let more = (needed - reserved).max(size.saturating_mul(REWRITE_FACTOR));
+                let Some(reservation) = self.memory.try_reserve(more) else {
+                    flight.settle(Settled::Status(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        format!(
+                            "service unavailable: a document of more than {} bytes is too large to rewrite within the memory cap",
+                            whole.len()
+                        )
+                        .into(),
+                    ));
+                    return;
+                };
+                held.push(reservation);
+                reserved += more;
+            }
+            whole.extend_from_slice(&chunk);
         }
         let document = Document {
-            headers: stored_headers(&upstream_headers, &[]),
+            headers: entry_headers(&upstream_headers, &[], false),
             body: whole.freeze(),
         };
         let protocol = Arc::clone(&job.route.protocol);
@@ -1851,15 +2137,36 @@ impl Inner {
         let entry = Entry {
             digest: Digest::from_bytes(Sha256::digest(&document.body).into()),
             size: document.body.len() as u64,
-            headers: document.headers,
+            headers: with_kept(
+                document.headers,
+                &kept_headers(&job.route, &job.plan, &upstream_headers),
+            ),
             validators: validators(&upstream_headers),
             fetched_at: now,
             last_used: now,
         };
         if self
-            .commit(job, entry.clone(), once(document.body), None)
+            .commit(
+                &job.route,
+                &job.key,
+                entry.clone(),
+                once(document.body.clone()),
+                None,
+            )
             .await
         {
+            drop(held);
+            // Derived before the waiters are served, so a cold client gets a coding it accepts
+            // too; a document's codings take milliseconds (design.md, *Compression*).
+            if coded {
+                self.derive(
+                    &job.route,
+                    &job.key,
+                    &entry,
+                    coded::Source::Bytes(document.body),
+                )
+                .await;
+            }
             flight.settle(Settled::Entry {
                 entry,
                 result: "miss",

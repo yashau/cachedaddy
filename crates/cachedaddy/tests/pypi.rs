@@ -42,6 +42,8 @@ struct Upstream {
     port: Mutex<u16>,
     /// Requests by path and query, in order, with their fields.
     seen: Mutex<Vec<(String, HeaderMap)>>,
+    /// Answers given for `/simple/lagging/`.
+    lagging: std::sync::atomic::AtomicUsize,
 }
 
 impl Upstream {
@@ -170,6 +172,24 @@ async fn answer(
             reply(200, &[], SDIST)
         }
         "/packages/bad-1.0.tar.gz" => reply(200, &[], "tampered"),
+        // A CDN whose second node lags: serials 10, then 9, then 11.
+        "/simple/lagging/" => {
+            let n = state
+                .lagging
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let serial = [10, 9, 11].get(n).copied().unwrap_or(11);
+            reply(
+                200,
+                &[
+                    ("content-type", "text/html"),
+                    ("etag", &format!("\"l{serial}\"")),
+                    ("x-pypi-last-serial", &serial.to_string()),
+                ],
+                format!(
+                    "<a href=\"/packages/lagging-{serial}.tar.gz\">lagging-{serial}.tar.gz</a>"
+                ),
+            )
+        }
         _ => reply(404, &[], "no such project"),
     }
 }
@@ -552,6 +572,37 @@ async fn a_page_is_revalidated_after_its_ttl() {
     let asked = cache.upstream.requests("/simple/six/");
     assert_eq!(asked.len(), 2);
     assert_eq!(asked[1].get("if-none-match").unwrap(), "\"h1\"");
+    cache.stop().await;
+}
+
+#[tokio::test]
+async fn a_page_older_than_the_cached_one_is_refused() {
+    let cache = Cache::start().await;
+    let key = "/simple/lagging/#html#base=http://pypi.test/pypi";
+    let first = cache.get("/pypi/simple/lagging/", HTML).await;
+    assert_eq!(first.status, 200);
+    assert!(String::from_utf8_lossy(&first.body).contains("lagging-10.tar.gz"));
+    assert_eq!(first.headers["x-pypi-last-serial"], "10");
+    cache.committed(key).await;
+    // Past its TTL, a node behind the first answers serial 9: the cached page stays, served as
+    // a stale copy, and is not renewed.
+    tokio::time::sleep(Duration::from_millis(1300)).await;
+    let lagging = cache.get("/pypi/simple/lagging/", HTML).await;
+    assert_eq!(lagging.status, 200);
+    let body = String::from_utf8_lossy(&lagging.body).into_owned();
+    assert!(body.contains("lagging-10.tar.gz"), "{body}");
+    assert_eq!(lagging.headers["x-pypi-last-serial"], "10");
+    assert!(
+        lagging.headers.contains_key("warning"),
+        "{:?}",
+        lagging.headers
+    );
+    // So the next request asks again, and takes the newer page.
+    let newer = cache.get("/pypi/simple/lagging/", HTML).await;
+    let body = String::from_utf8_lossy(&newer.body).into_owned();
+    assert!(body.contains("lagging-11.tar.gz"), "{body}");
+    assert_eq!(newer.headers["x-pypi-last-serial"], "11");
+    assert_eq!(cache.upstream.count("/simple/lagging/"), 3);
     cache.stop().await;
 }
 

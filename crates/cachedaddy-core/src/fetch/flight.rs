@@ -57,6 +57,8 @@ pub(crate) struct Head {
     pub(crate) headers: HeaderMap,
     /// Its length, if upstream said.
     pub(crate) length: Option<u64>,
+    /// Whether it is a compressible document, served in a coding the client accepts.
+    pub(crate) coded: bool,
 }
 
 /// A fetch's outcome other than a streamed body.
@@ -295,6 +297,7 @@ mod tests {
             head: Arc::new(Head {
                 headers: HeaderMap::new(),
                 length,
+                coded: false,
             }),
             spool: spool.clone(),
             written: 0,

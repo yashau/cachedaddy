@@ -107,6 +107,34 @@ fn the_first_matching_rule_picks_the_class_and_the_rest_get_the_default() {
 }
 
 #[test]
+fn only_mutable_json_and_text_documents_are_compressible() {
+    let http = cache(
+        r#"
+        upstream = "https://dl.example.org"
+        paths = ["/**"]
+        rules = [{ path = "/pinned/**", class = "immutable" }]
+    "#,
+    );
+    for (target, compressible) in [
+        ("/index.json", true),
+        ("/data/node.toml", true),
+        ("/data/github/jdx/mise/releases.JSON", true),
+        ("/repodata.json?v=2", true),
+        ("/notes.txt", true),
+        ("/feed.xml", true),
+        ("/data/python-index.gz", false),
+        ("/tool.tar.gz", false),
+        ("/releases/latest/download/kubectl", false),
+        ("/data/.json", false),
+        ("/json", false),
+        ("/pinned/index.json", false),
+    ] {
+        let plan = plan(&http, target).unwrap();
+        assert_eq!(http.compressible(&plan), compressible, "{target}");
+    }
+}
+
+#[test]
 fn the_key_is_the_normal_path_and_each_upstream_gets_it() {
     let http = cache(RELEASES);
     let plan = plan(&http, "/releases//v1/tool%2dx.tar.gz").unwrap();

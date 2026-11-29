@@ -71,9 +71,158 @@ impl FromStr for Digest {
     }
 }
 
+/// A hash algorithm a [`Checksum`] is in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Algorithm {
+    /// SHA-1: npm's `shasum`, Maven's `.sha1` and `x-checksum-sha1`.
+    Sha1,
+    /// SHA-256: the content address, and the digest most ecosystems publish.
+    Sha256,
+    /// SHA-512: npm's `integrity`, Maven's `.sha512`.
+    Sha512,
+}
+
+impl Algorithm {
+    /// The length of its output in bytes.
+    #[must_use]
+    pub const fn output_len(self) -> usize {
+        match self {
+            Self::Sha1 => 20,
+            Self::Sha256 => 32,
+            Self::Sha512 => 64,
+        }
+    }
+}
+
+/// A digest a body must hash to, in one of the [`Algorithm`]s: what a plan, an upstream's answer
+/// or a checksum file names. The core hashes a body with every algorithm its checksums use while
+/// it streams, and stores it only if every one matches (R21). The content address stays the
+/// body's SHA-256 ([`Digest`]) whatever these are.
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub struct Checksum {
+    /// The algorithm.
+    pub algorithm: Algorithm,
+    /// The digest, [`Algorithm::output_len`] bytes.
+    pub value: Vec<u8>,
+}
+
+impl fmt::Debug for Checksum {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{:?}:", self.algorithm)?;
+        for byte in &self.value {
+            write!(f, "{byte:02x}")?;
+        }
+        Ok(())
+    }
+}
+
+impl From<Digest> for Checksum {
+    fn from(digest: Digest) -> Self {
+        Self {
+            algorithm: Algorithm::Sha256,
+            value: digest.0.to_vec(),
+        }
+    }
+}
+
+impl Checksum {
+    /// A digest in hex, either case, its algorithm told by its length (40, 64 or 128 digits).
+    #[must_use]
+    pub fn from_hex(hex: &str) -> Option<Self> {
+        let algorithm = match hex.len() {
+            40 => Algorithm::Sha1,
+            64 => Algorithm::Sha256,
+            128 => Algorithm::Sha512,
+            _ => return None,
+        };
+        let digit = |b: u8| char::from(b).to_digit(16);
+        let value = hex
+            .as_bytes()
+            .chunks(2)
+            .map(|pair| u8::try_from(digit(pair[0])? << 4 | digit(pair[1])?).ok())
+            .collect::<Option<Vec<u8>>>()?;
+        Some(Self { algorithm, value })
+    }
+
+    /// The digests of a Subresource Integrity value (`sha512-<base64>`, several separated by
+    /// spaces, as npm's `dist.integrity` and pacote's `pacote-integrity` write them): each in a
+    /// known algorithm whose base64 decodes to its length. Options after a `?` are ignored.
+    #[must_use]
+    pub fn from_sri(value: &str) -> Vec<Self> {
+        value
+            .split_ascii_whitespace()
+            .filter_map(|item| {
+                let (name, rest) = item.split_once('-')?;
+                let algorithm = match name.to_ascii_lowercase().as_str() {
+                    "sha1" => Algorithm::Sha1,
+                    "sha256" => Algorithm::Sha256,
+                    "sha512" => Algorithm::Sha512,
+                    _ => return None,
+                };
+                let encoded = rest.split('?').next().unwrap_or_default();
+                let value = base64(encoded)?;
+                (value.len() == algorithm.output_len()).then_some(Self { algorithm, value })
+            })
+            .collect()
+    }
+}
+
+/// Standard base64 (RFC 4648 section 4), padded or not.
+fn base64(text: &str) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(text.len() * 3 / 4);
+    let mut buffer = 0u32;
+    let mut bits = 0;
+    for byte in text.trim_end_matches('=').bytes() {
+        let value = match byte {
+            b'A'..=b'Z' => byte - b'A',
+            b'a'..=b'z' => byte - b'a' + 26,
+            b'0'..=b'9' => byte - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => return None,
+        };
+        buffer = buffer << 6 | u32::from(value);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(u8::try_from(buffer >> bits & 0xff).ok()?);
+        }
+    }
+    Some(out)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::Digest;
+    use super::{Algorithm, Checksum, Digest};
+
+    #[test]
+    fn checksums_read_hex_and_sri() {
+        let sha1 = Checksum::from_hex("A9993E364706816ABA3E25717850C26C9CD0D89D").unwrap();
+        assert_eq!(sha1.algorithm, Algorithm::Sha1);
+        assert_eq!(sha1.value[0], 0xa9);
+        assert_eq!(
+            Checksum::from_hex(EMPTY).unwrap().algorithm,
+            Algorithm::Sha256
+        );
+        assert!(Checksum::from_hex("abc").is_none());
+        assert!(Checksum::from_hex(&"g".repeat(40)).is_none());
+        // npm's integrity for the empty string, in SHA-512, and two at once.
+        let empty = "sha512-z4PhNX7vuL3xVChQ1m2AB9Yg5AULVxXcg/SpIdNs6c5H0NE8XYXysP+DGNKHfuwvY7kxvUdBeoGlODJ6+SfaPg==";
+        let read = Checksum::from_sri(empty);
+        assert_eq!(read.len(), 1);
+        assert_eq!(read[0].algorithm, Algorithm::Sha512);
+        // SHA-512 of the empty string, in hex.
+        let hex = "cf83e1357eefb8bdf1542850d66d8007d620e4050b5715dc83f4a921d36ce9ce47d0d13c5d85f2b0ff8318d2877eec2f63b931bd47417a81a538327af927da3e";
+        assert_eq!(read[0], Checksum::from_hex(hex).unwrap());
+        let two = format!("sha1-2jmj7l5rSw0yVb/vlWAYkK/YBwk= {empty}?opt");
+        assert_eq!(Checksum::from_sri(&two).len(), 2);
+        assert_eq!(
+            Checksum::from_sri("md5-1B2M2Y8AsgTpgAmY7PhCfg== sha512-short"),
+            []
+        );
+        let digest: Digest = EMPTY.parse().unwrap();
+        assert_eq!(Checksum::from(digest), Checksum::from_hex(EMPTY).unwrap());
+    }
 
     /// SHA-256 of the empty string.
     const EMPTY: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";

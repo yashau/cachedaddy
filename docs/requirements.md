@@ -61,7 +61,9 @@ artefact's bytes.
 - **R18. Freshness from the protocol**, not from upstream cache headers: immutable artefacts kept
   until evicted; indexes and metadata for a per-cache, per-pattern time; expired entries
   revalidated with ETag or Last-Modified. Defaults follow each ecosystem (minutes, not seconds:
-  a metadata freshness that is too short makes every install wait on upstream).
+  a metadata freshness that is too short makes every install wait on upstream). Clients are
+  served a `Cache-Control` of the cache's own freshness: what is left of a mutable entry's time,
+  and `immutable` for an immutable one.
 - **R19. Stale on failure:** when upstream errors or times out, the last good copy of an index is
   served, and the response says so.
 - **R20. Ranges:** client `Range` requests served from storage, including while the object is
@@ -75,7 +77,8 @@ artefact's bytes.
 - **R22. Upstream hygiene:** client credentials, cookies and forwarding headers are never sent
   upstream; upstream TLS is verified; per-upstream connect and read timeouts; per-upstream
   credentials from configuration or files, never logged. A redirect from an upstream reaches
-  only allowed hosts, and never a loopback, link-local or private address unless configured.
+  only allowed hosts, and neither it nor a token request to a realm the upstream names on
+  another host reaches a loopback, link-local or private address unless configured.
 
 ## Performance and coalescing
 
@@ -84,12 +87,18 @@ artefact's bytes.
   concurrently.
 - **R24. Stream everything:** bodies go to the client and to storage at once; no whole file is
   buffered in memory.
+- **R50. Metadata travels compressed:** documents a protocol marks compressible (packuments,
+  index pages, JSON and text listings; never an archive or a blob) are fetched in any of zstd,
+  brotli and gzip, stored once per coding, and served to each client in the best coding it
+  accepts, or decoded as they stream for one that accepts none. An artefact's bytes are never
+  coded.
 - **R25. Coalesce misses:** concurrent requests for one object make one upstream fetch, and
   waiters stream what has arrived. A waiting client gets its first bytes within seconds (pip
   gives up after 15 s with no byte, uv after 30 s).
 - **R26.** Coalescing also holds across replicas (R45).
 - **R27. A hit is fast:** served from local storage with no upstream call while fresh, in
-  milliseconds.
+  milliseconds; a client's conditional request (`If-None-Match`, or `If-Modified-Since` alone)
+  is answered 304 when the entry matches it.
 - **R28. Bounded memory:** one configurable cap (default about 1 GiB) covers in-memory indexes,
   metadata caches and buffers. Over the cap, in-memory state is evicted; the process is never
   OOM-killed for caching.

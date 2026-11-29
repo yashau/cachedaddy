@@ -29,7 +29,9 @@ const POM: &str = "/org/example/lib/1.0/lib-1.0.pom";
 const JAR: &str = "/org/example/lib/1.0/lib-1.0.jar";
 const METADATA: &str = "/org/example/lib/maven-metadata.xml";
 const SNAPSHOT: &str = "/org/example/lib/1.0-SNAPSHOT/lib-1.0-20241123.081500-3.jar";
-const SHA1: &str = "5982501ade69454365a21174d638b193a388f91d";
+/// The SHA-1s of the POM's and the metadata's bodies, which the core now verifies.
+const SHA1: &str = "31a6e1717665b9fb4646a906d52abae65a7eefbc";
+const METADATA_SHA1: &str = "1126a334b87160e2fcad658dec76c2a23299d348";
 
 fn sha256(body: &str) -> String {
     Digest::from_bytes(Sha256::digest(body.as_bytes()).into()).to_string()
@@ -120,7 +122,7 @@ fn answer(
             } else {
                 reply(
                     200,
-                    &[("etag", "\"m1\""), ("x-checksum-sha1", SHA1)],
+                    &[("etag", "\"m1\""), ("x-checksum-sha1", METADATA_SHA1)],
                     "<metadata/>",
                 )
             }
@@ -416,7 +418,7 @@ async fn metadata_is_revalidated_after_its_ttl_and_snapshots_are_refetched() {
     tokio::time::sleep(Duration::from_millis(1100)).await;
     let renewed = cache.get(&target).await;
     assert_eq!(renewed.text(), "<metadata/>");
-    assert_eq!(renewed.header("x-checksum-sha1"), SHA1);
+    assert_eq!(renewed.header("x-checksum-sha1"), METADATA_SHA1);
     let seen = cache.repository.requests(&format!("/maven2{METADATA}"));
     assert_eq!(seen.len(), 2);
     assert_eq!(seen[1].headers.get("if-none-match").unwrap(), "\"m1\"");

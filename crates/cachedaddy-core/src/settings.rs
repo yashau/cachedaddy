@@ -229,10 +229,11 @@ pub struct Fetch {
     /// for any name below `example.com`. A redirect anywhere else, or from HTTPS to HTTP, fails
     /// the fetch.
     pub redirect_hosts: Vec<String>,
-    /// Address prefixes a redirect to another host may still connect to although they are not
-    /// public: loopback, private, link-local and the other ranges [`crate::net::not_public`]
-    /// names. A redirect whose host resolves to such addresses alone fails the fetch, so an
-    /// upstream cannot point the cache at its own network (SSRF). Empty by default.
+    /// Address prefixes a redirect to another host, or a token realm on another host, may still
+    /// connect to although they are not public: loopback, private, link-local and the other
+    /// ranges [`crate::net::not_public`] names. A hop whose host resolves to such addresses alone
+    /// fails the fetch, so an upstream cannot point the cache at its own network (SSRF). Empty by
+    /// default.
     pub redirect_private: Vec<crate::net::AddrPrefix>,
     /// How long an upstream 404 or 410 is remembered; `0ms` turns it off. Absent: the protocol's
     /// default.

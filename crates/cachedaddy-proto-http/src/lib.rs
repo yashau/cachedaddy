@@ -133,7 +133,28 @@ impl cachedaddy_api::Protocol for Http {
     fn negative_ttl(&self) -> Duration {
         self.config.negative_ttl.0
     }
+
+    /// A mutable JSON or text document, by its file name's extension ([`TEXT`]): version lists
+    /// (mise's `data/<tool>.toml`, `index.v1.json`), conda's `repodata.json`. Never an immutable
+    /// object, a name without an extension (a release's `latest/download/<binary>`) or an
+    /// archive, even mutable (mise's `<python index>.gz`).
+    fn compressible(&self, plan: &Plan) -> bool {
+        if !matches!(plan.class, Class::Mutable { .. }) {
+            return false;
+        }
+        let path = plan.key.as_str();
+        let path = path.split_once('?').map_or(path, |(path, _)| path);
+        let name = path.rsplit('/').next().unwrap_or_default();
+        name.rsplit_once('.').is_some_and(|(stem, extension)| {
+            !stem.is_empty() && TEXT.iter().any(|text| extension.eq_ignore_ascii_case(text))
+        })
+    }
 }
+
+/// The extensions of the text documents a mutable path is served coded for.
+const TEXT: [&str; 11] = [
+    "json", "txt", "toml", "yaml", "yml", "xml", "html", "htm", "csv", "md", "tsv",
+];
 
 #[cfg(test)]
 mod tests;

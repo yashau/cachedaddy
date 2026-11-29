@@ -27,8 +27,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use cachedaddy_api::{
-    BoxFuture, Bytes, CacheKey, Class, Document, Error, Headers, Method, Plan, Request, Result,
-    UpstreamRequest,
+    BoxFuture, Bytes, CacheKey, Checksum, Class, Document, Error, Headers, Method, Plan, Request,
+    Result, UpstreamRequest,
 };
 
 pub use config::{NpmConfig, Online, Upstream};
@@ -361,6 +361,26 @@ impl cachedaddy_api::Protocol for Npm {
 
     fn negative_ttl(&self) -> Duration {
         self.config.negative_ttl.0
+    }
+
+    /// The JSON documents: packuments, version documents, dist-tags, the signing keys and
+    /// attestations, all mutable. Never a tarball, which every client verifies by its
+    /// `integrity`.
+    fn compressible(&self, plan: &Plan) -> bool {
+        matches!(plan.class, Class::Mutable { .. })
+    }
+
+    /// A tarball's `integrity` as npm knows it from the packument or the lockfile: pacote sends
+    /// it as `pacote-integrity` (an SRI, SHA-512 for every package published since 2017, SHA-1
+    /// for older ones). Other clients send none, and their tarballs are checked by length only.
+    fn request_checksums(&self, request: &Request, plan: &Plan) -> Vec<Checksum> {
+        if plan.class != Class::Immutable {
+            return Vec::new();
+        }
+        request
+            .headers
+            .get("pacote-integrity")
+            .map_or_else(Vec::new, Checksum::from_sri)
     }
 }
 

@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use bytes::Bytes;
 
-use crate::{CacheKey, Digest, Error, Headers, Method, Request, Result, Secret};
+use crate::{CacheKey, Checksum, Digest, Error, Headers, Method, Request, Result, Secret};
 
 /// One ecosystem (npm, OCI, apt, generic HTTP...): it maps a client request to a cache key, a
 /// class and the upstream request that fills it, and rewrites or synthesises the few documents
@@ -134,31 +134,42 @@ pub trait Protocol: Send + Sync + Debug {
         &[]
     }
 
-    /// The SHA-256 an upstream's answer names for its own body in its header fields (a Maven
-    /// repository's `x-checksum-sha256`), for a fetch whose plan names no expected digest: the
-    /// body must hash to it, exactly as to [`Plan::expected_digest`], or nothing is stored and
-    /// every client gets an aborted body. Called with the answer's fields, names lowercase.
-    /// The default names none.
-    fn answer_digest(&self, plan: &Plan, headers: &Headers) -> Option<Digest> {
+    /// Digests the client's request names for the object of `plan`, in any [`Algorithm`](crate::Algorithm)
+    /// (pacote's `pacote-integrity`, the SRI of an npm tarball the client already knows from
+    /// its packument or lockfile). The body of the fetch the request starts must match each, as
+    /// [`Plan::expected_digest`]. A wrong one fails that fetch for every client waiting on it,
+    /// so only digests a client could not have reason to forge belong here: the client verifies
+    /// the same one itself. The default names none.
+    fn request_checksums(&self, request: &Request, plan: &Plan) -> Vec<Checksum> {
+        let _ = (request, plan);
+        Vec::new()
+    }
+
+    /// Digests an upstream's answer names for its own body in its header fields, in any
+    /// [`Algorithm`](crate::Algorithm) (a Maven repository's `x-checksum-sha1`, which Maven Central sends with every
+    /// file, and `x-checksum-sha256`): the body must match each, exactly as
+    /// [`Plan::expected_digest`], or nothing is stored and every client gets an aborted body.
+    /// Called with the answer's fields, names lowercase. The default names none.
+    fn answer_checksums(&self, plan: &Plan, headers: &Headers) -> Vec<Checksum> {
         let _ = (plan, headers);
-        None
+        Vec::new()
     }
 
     /// A checksum file the upstream publishes beside the object of `plan` (a Maven
-    /// repository's `.sha256`), fetched before the object when a fetch that is not a
-    /// revalidation starts and the plan names no expected digest. A `200` answer of at most
-    /// 4 KiB goes to [`Protocol::checksum`], and the digest it reads becomes the fetch's
-    /// expected digest. Any other answer, a failure, or a document `checksum` cannot read
-    /// leaves the object unverified (a missing file is the usual case). It is not stored. The
-    /// default names none, so nothing is fetched first.
+    /// repository's `.sha256` or `.sha512`), fetched before the object when a fetch that is not
+    /// a revalidation starts and the plan names no expected digest. A `200` answer of at most
+    /// 4 KiB goes to [`Protocol::checksum`], and the digest it reads joins the fetch's expected
+    /// digests. Any other answer, a failure, or a document `checksum` cannot read leaves the
+    /// object unverified by it (a missing file is the usual case). It is not stored. The default
+    /// names none, so nothing is fetched first.
     fn checksum_request(&self, plan: &Plan) -> Option<UpstreamRequest> {
         let _ = plan;
         None
     }
 
-    /// Reads the SHA-256 out of the document a [`Protocol::checksum_request`] fetched, or
-    /// `None` if it holds none. The default reads none.
-    fn checksum(&self, document: &[u8]) -> Option<Digest> {
+    /// Reads the digest out of the document a [`Protocol::checksum_request`] fetched, or `None`
+    /// if it holds none. The default reads none.
+    fn checksum(&self, document: &[u8]) -> Option<Checksum> {
         let _ = document;
         None
     }
@@ -198,6 +209,97 @@ pub trait Protocol: Send + Sync + Debug {
         let _ = (path, status, message);
         None
     }
+
+    /// The `Cache-Control` a client is served with a cached object of `plan`, given how fresh
+    /// the cache holds it and the upstream's own `Cache-Control`, if it sent one. Freshness is
+    /// the cache's, never the upstream's (R18): a client's HTTP cache keeps the object no longer
+    /// than this cache would. `None` serves none. The default is [`cache_control`].
+    fn cache_control(
+        &self,
+        plan: &Plan,
+        freshness: Freshness,
+        upstream: Option<&str>,
+    ) -> Option<String> {
+        let _ = plan;
+        Some(cache_control(freshness, upstream))
+    }
+
+    /// Whether the object `plan` fetches is a metadata document the core may store and serve
+    /// with a content coding (zstd, brotli, gzip): a packument, an index page, a JSON or text
+    /// listing. The core then asks upstream for any of them, keeps what upstream sent, derives
+    /// the others once, and serves each client the best it accepts, decoding for a client that
+    /// accepts none. Its digest is of the bytes stored, as always; a plan with an expected
+    /// digest is never coded. Never mark an archive, a package or a blob: a client that decodes
+    /// a `Content-Encoding` would unpack the file it asked for (proxpi served `.tar.gz` sdists
+    /// as gzip-coded tars, and uv and Poetry decoded them into hash mismatches). The default,
+    /// `false`, fetches and serves every object as upstream's identity bytes.
+    fn compressible(&self, plan: &Plan) -> bool {
+        let _ = plan;
+        false
+    }
+
+    /// Upstream response fields kept with each entry of `plan`, besides the ones the core keeps
+    /// itself, and served with it: what [`Protocol::older`] compares, such as pypi.org's
+    /// `X-PyPI-Last-Serial`. Names in lowercase. The default keeps none.
+    fn kept_headers(&self, plan: &Plan) -> &'static [&'static str] {
+        let _ = plan;
+        &[]
+    }
+
+    /// Whether an upstream's fresh answer to a revalidation of `plan` (its fields `fetched`) is
+    /// older than the entry it would replace (its kept fields `stored`): a CDN node that lags
+    /// behind the one the cache asked before. Then the cache keeps its entry and serves it, as it
+    /// would a stale copy (not renewed, so the next request asks again), and the older answer
+    /// is dropped, so a lagging upstream cannot roll the cache back. devpi refuses a pypi.org
+    /// page whose serial is below the one it holds. The default, `false`, takes every answer.
+    fn older(&self, plan: &Plan, stored: &Headers, fetched: &Headers) -> bool {
+        let _ = (plan, stored, fetched);
+        false
+    }
+}
+
+/// How fresh the cache holds an object it serves, for [`Protocol::cache_control`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Freshness {
+    /// [`Class::Immutable`]: kept until evicted.
+    Immutable,
+    /// [`Class::Mutable`]: fresh for this much longer; zero when it is served stale or after its
+    /// time.
+    Remaining(Duration),
+}
+
+/// A year, the longest `max-age` worth sending (RFC 9111 5.2.2.1 lets a cache treat anything
+/// larger as this much), for immutable objects.
+pub const IMMUTABLE_MAX_AGE: Duration = Duration::from_hours(365 * 24);
+
+/// The default `Cache-Control`: the upstream's `public`, `private` and `no-transform`
+/// directives, which say who may keep the object and whether it may be transformed, followed by
+/// the cache's own freshness: `max-age=<seconds left>` for a mutable object, `max-age=31536000,
+/// immutable` for an immutable one. The upstream's own freshness directives (`max-age`,
+/// `s-maxage`, `no-cache`, `must-revalidate`, `stale-while-revalidate`...) are dropped, since
+/// the cache revalidates on its own schedule.
+#[must_use]
+pub fn cache_control(freshness: Freshness, upstream: Option<&str>) -> String {
+    let mut directives: Vec<String> = upstream
+        .into_iter()
+        .flat_map(|value| value.split(','))
+        .filter_map(|directive| {
+            let name = directive.split('=').next().unwrap_or_default().trim();
+            ["public", "private", "no-transform"]
+                .iter()
+                .find(|kept| name.eq_ignore_ascii_case(kept))
+                .map(|kept| (*kept).to_owned())
+        })
+        .collect();
+    directives.dedup();
+    match freshness {
+        Freshness::Immutable => {
+            directives.push(format!("max-age={}", IMMUTABLE_MAX_AGE.as_secs()));
+            directives.push("immutable".to_owned());
+        }
+        Freshness::Remaining(left) => directives.push(format!("max-age={}", left.as_secs())),
+    }
+    directives.join(", ")
 }
 
 /// A `WWW-Authenticate` challenge from an upstream, parsed: the scheme and its parameters
@@ -318,4 +420,35 @@ pub struct Document {
     pub headers: Headers,
     /// The bytes.
     pub body: Bytes,
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::{Freshness, cache_control};
+
+    #[test]
+    fn cache_control_keeps_who_may_store_and_replaces_freshness() {
+        let left = Freshness::Remaining(Duration::from_millis(90_900));
+        assert_eq!(cache_control(left, None), "max-age=90");
+        assert_eq!(
+            cache_control(
+                left,
+                Some("Public, max-age=300, s-maxage=600, must-revalidate, no-transform")
+            ),
+            "public, no-transform, max-age=90"
+        );
+        assert_eq!(
+            cache_control(
+                Freshness::Immutable,
+                Some("private, no-cache=\"set-cookie\"")
+            ),
+            "private, max-age=31536000, immutable"
+        );
+        assert_eq!(
+            cache_control(Freshness::Remaining(Duration::ZERO), Some("no-store")),
+            "max-age=0"
+        );
+    }
 }

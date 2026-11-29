@@ -28,12 +28,14 @@ cachedaddy-proto-maven = { path = "crates/cachedaddy-proto-maven" }
 cachedaddy-proto-npm = { path = "crates/cachedaddy-proto-npm" }
 cachedaddy-proto-oci = { path = "crates/cachedaddy-proto-oci" }
 cachedaddy-proto-pypi = { path = "crates/cachedaddy-proto-pypi" }
+async-compression = { version = "0.4.54", default-features = false }
 bytes = "1.12.2"
 clap = { version = "4.6.10", features = ["derive"] }
 futures-core = "0.3.34"
 http = "1.5.0"
 http-body = "1.1.0"
 http-body-util = "0.1.5"
+httpdate = "1.0.3"
 hyper = { version = "1.13.0", default-features = false }
 hyper-rustls = { version = "0.27.10", default-features = false }
 hyper-util = { version = "0.1.21", default-features = false }
@@ -52,6 +54,7 @@ rustls = { version = "0.23.46", default-features = false }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 serde_path_to_error = "0.1.20"
+sha1 = "0.11.0"
 sha2 = "0.11.2"
 # PostgreSQL for the shared metadata store and the lease table; features are chosen per crate.
 sqlx = { version = "0.9.1", default-features = false }
@@ -79,4 +82,15 @@ pedantic = { level = "warn", priority = -1 }
 # SHA-256 runs over every stored byte, and unoptimised it is slow enough to stretch the tests'
 # large streamed puts from milliseconds into seconds.
 [profile.dev.package.sha2]
+opt-level = 3
+
+# The coders of compressible documents, for the same reason: unoptimised, a test coding a few
+# megabytes takes seconds.
+[profile.dev.package.brotli]
+opt-level = 3
+[profile.dev.package.brotli-decompressor]
+opt-level = 3
+[profile.dev.package.miniz_oxide]
+opt-level = 3
+[profile.dev.package.zstd-sys]
 opt-level = 3

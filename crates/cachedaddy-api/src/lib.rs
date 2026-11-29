@@ -46,7 +46,7 @@ pub use auth::{AuthDecision, AuthScheme, JobScope, JobTokenValidator, Principal,
 pub use blob::{BlobStore, ByteRange};
 pub use config::{ByteSize, HumanDuration, Secret};
 pub use coordination::{Acquired, Coordinator, Lease, LeaseKey};
-pub use digest::Digest;
+pub use digest::{Algorithm, Checksum, Digest};
 pub use dns01::{Dns01Provider, RecordId, TxtRecord};
 pub use error::{Error, Result};
 pub use eviction::{EvictionPolicy, Victims};
@@ -57,7 +57,8 @@ pub use metadata::{
 };
 pub use names::{CacheKey, CacheName, InstanceName, InvalidName};
 pub use protocol::{
-    Challenge, Class, Document, Plan, Protocol, Refusal, Token, TokenRequest, UpstreamRequest,
+    Challenge, Class, Document, Freshness, IMMUTABLE_MAX_AGE, Plan, Protocol, Refusal, Token,
+    TokenRequest, UpstreamRequest, cache_control,
 };
 pub use request::{Headers, Method, Request};
 pub use stream::ByteStream;
