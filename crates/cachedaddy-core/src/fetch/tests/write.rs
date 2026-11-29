@@ -647,7 +647,7 @@ async fn blocks_are_joined_in_the_order_listed() {
     assert_eq!(got.body.as_deref().unwrap(), &expected[..]);
     // The blocks went with the join; only the committed entry remains of the upload.
     for block in ["QQ", "Qg", "Qw"] {
-        let key = Write::key(&format!("p/{}/block/{block}", upload.id));
+        let key = Write::key(&format!("p/1/{}/block/{block}", upload.id));
         assert_eq!(w.metadata.get_entry(key).await.unwrap(), None);
     }
     w.stop().await;

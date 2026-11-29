@@ -86,7 +86,7 @@ with no server to run against skips (`skip`), and each case passes after printin
 | Suite | Cases |
 |---|---|
 | Blob store | put, get, head, delete; absent objects; list by every prefix length; ranges at every edge (first and last byte, across chunk boundaries, end clamped, empty, start at the end; start past the end or end before start refused); put idempotent; a body of another digest, or shorter or longer than its size, refused with nothing stored; eight concurrent puts of one digest; no partial object visible during a put, after its body fails, after it is cancelled, or after a short body; a 64 MiB streamed put and read growing resident memory by under a quarter of the object, measured in a child process so no other test disturbs it |
-| Metadata store | entries put, get and replace (exact to the nanosecond, headers in order); renewal keeps one reference; touches in one batch (latest wins in any order, never lowered, missing keys skipped, a blob's last use the latest of its entries'); the eviction views (cache size counts each blob once and in full, total, both LRU orders); listings longer than a page after a burst of concurrent puts and a large touch batch, and one dropped early; evicting entries and blobs (every referring entry, in any cache), idempotently, returning each entry dropped once; the orphaned size through evictions, re-references, replacements and forgets; reconciliation (`known_blobs` per digest, `adopt_orphans` recording only blobs with no record, as orphans counted in both sizes, a commit before or after keeping its reference); a shared blob kept while any cache refers to it; the orphan two-step (`orphans` strictly before a time, then `forget_orphan` only if still unreferenced; a blob referred to again in between is kept); 64 concurrent writers keeping counts; `insert_entry` never replacing, and of 32 concurrent inserts of one key exactly one inserting, its blob alone counted; `entries_with_prefix` listing exactly a cache's keys with the prefix, in byte order, across pages; data kept across a reopen, and a newer schema version refused, naming the version |
+| Metadata store | entries put, get and replace (exact to the nanosecond, headers in order); renewal keeps one reference; touches in one batch (latest wins in any order, never lowered, missing keys skipped, a blob's last use the latest of its entries'); the eviction views (cache size counts each blob once and in full, total, both LRU orders); listings longer than a page after a burst of concurrent puts and a large touch batch, and one dropped early; evicting entries and blobs (every referring entry, in any cache), idempotently, returning each entry dropped once; the orphaned size through evictions, re-references, replacements and forgets; reconciliation (`known_blobs` per digest, `adopt_orphans` recording only blobs with no record, as orphans counted in both sizes, a commit before or after keeping its reference); a shared blob kept while any cache refers to it; the orphan two-step (`orphans` strictly before a time, then `forget_orphan` only if still unreferenced; a blob referred to again in between is kept); 64 concurrent writers keeping counts; `insert_entry` never replacing, and of 32 concurrent inserts of one key exactly one inserting, its blob alone counted; `entries_with_prefix` listing exactly a cache's keys with the prefix, in byte order, across pages; `blob_caches` naming each cache that refers to a blob once, through replacements and evictions; data kept across a reopen, and a newer schema version refused, naming the version |
 | Coordinator | 48 concurrent acquires of one key from three replicas grant exactly one, every other answer naming its owner; other keys, and other parts of one entry, are independent; a renewal keeps the key and token and moves the expiry on; a token never granted is neither renewed nor released; a lease that lapses is taken over with a larger token, after which its old holder can neither renew it nor release the new holder's; a lapsed lease nobody took over still renews; a release frees the key at once, every later grant's token is larger, and releasing twice or a key never held succeeds |
 
 **In-tree only.** Plugins are Rust crates compiled in, chosen by Cargo features and
@@ -183,7 +183,7 @@ key last so restore keys match by prefix:
 |---|---|
 | `e/<repository>/<version>/<scope>/<key>` | a committed entry, inserted only where absent (`insert_entry`): immutable, a second save is `Exists` |
 | `r/<repository>/<version>/<scope>/<key>` | its reservation while it uploads: an empty entry naming a random upload id, inserted only where absent; one older than an hour (an upload abandoned by a cancelled job) is taken over |
-| `p/<upload>/whole`, `p/<upload>/block/<id>` | the upload's bytes, whole or one block, each its own blob, so blocks may reach any replica |
+| `p/<repository>/<upload>/whole`, `p/<repository>/<upload>/block/<id>` | the upload's bytes, whole or one block, each its own blob, so blocks may reach any replica |
 
 Scopes come only from the job token the route's validator verified (`JobScope`: the repository
 id and its refs, each readable, writable or both); a route without a validator refuses every
@@ -657,6 +657,64 @@ against 2.1 GB/s from the filesystem; 32 parallel warm downloads 1.1 to 3.3 GB/s
 RustFS's two cores at 100%, against 3.0 to 3.2 GB/s from the filesystem; a cold download about
 240 MB/s on both (the test's origin is the limit).
 
+#### Ceph RGW
+
+Tested on 2026-11-29 against Ceph Object Gateway "tentacle" (Ceph 20; RGW names only the
+release in its `Server` header), through an HTTPS reverse proxy with a public certificate, from
+a test VM: a bucket of its own, owned by a user with one key and a 100 GB quota. Nothing in
+cachedaddy needed changing. The settings:
+
+- `url_style = "path"` (the default): virtual-hosted requests need a wildcard DNS name for the
+  buckets, which an RGW behind one name does not have.
+- `region`: RGW checks the signature but not the region in it (requests signed for `default`,
+  `us-east-1` and a made-up region were all accepted, and the bucket's location answers
+  `us-east-1`), so any value works; use the zonegroup's name for clarity.
+- `ca_file` only when talking to RGW directly with a private CA; through a proxy with a public
+  certificate the system's roots are enough.
+- `part_size` as the default, 16 MiB: RGW enforces S3's 5 MiB minimum for every part but the
+  last (`EntityTooSmall` at `CompleteMultipartUpload`, which leaves the upload in place, as on
+  AWS), and `MIN_PART_SIZE` already keeps the configuration above it.
+- A lifecycle rule for crashed uploads (below), set on the bucket by its owner.
+
+**The S3 suite** (`test:s3`'s tests, the blob store conformance cases and the S3 crate's own:
+12 tests) passed on four runs, under a prefix of their own, each in under 2 s. **Behaviour
+probed by hand** beside it, and how it compares with what the store relies on: a single put's
+`ETag` is the body's MD5 and a multipart one's `<md5>-<parts>` (RGW adds
+`x-amz-mp-parts-count`); `If-None-Match: *` on an existing key and `If-Match` with another ETag
+answer 412 `PreconditionFailed`; `DeleteObject` of a missing key answers 204, and bulk
+`DeleteObjects` and `CopyObject` work (the store uses neither); a range starting at the end, and
+any range of an empty object, answer 416 `InvalidRange`, and a range past the end is clipped
+(206), which the store's edge handling expects; a wrong `Content-MD5` is refused (`BadDigest`)
+and so is a wrong `x-amz-content-sha256` (`XAmzContentSHA256Mismatch`), while
+`UNSIGNED-PAYLOAD` is accepted; a new object is listed at once. The one difference from AWS:
+the flexible checksum headers (`x-amz-checksum-crc32`, `-crc64nvme`, `-sha256`,
+`x-amz-checksum-algorithm` on `CreateMultipartUpload`) are neither checked nor stored (a wrong
+CRC32 is accepted, `GetObjectAttributes` returns an empty `Checksum`) on this endpoint; whether
+the proxy or RGW drops them was not settled (user metadata headers do pass through it).
+`object_store` 0.14 sends none of them, and the store's own SHA-256 is what verifies a body.
+
+**End to end** ([tests/e2e/s3-rgw.sh](../tests/e2e/README.md), redb metadata, the single-node
+default): `npm install` of the e2e project (365 packages) cold in 183 to 191 s with 612
+upstream requests, the registry's packument sizes being the limit, leaving 1,581 objects
+(598 MB) in the bucket, and `npm ci` warm from an empty npm cache in 3.9 to 4.1 s with none;
+`crane pull` of nginx and python:3.13-slim cold in 4 to 6 s and warm in 0.24 to 0.33 s, with
+the registry's digests; 16 parallel cold pulls of python:3.13-slim in 5.6 to 6.1 s, one upstream
+fetch per blob (5 blobs, 14 upstream requests in all with tokens and redirects, the other 105
+blob requests coalesced); a 1 GiB file cold at 244 to 262 MB/s (the test's origin) and warm at
+204 to 1,033 MB/s, stored as a 64-part upload; a restart, after which all of it came warm with
+nothing upstream and the same 1,600 objects in the bucket; a budget below what was stored,
+whose sweep deleted exactly as many objects as it counted orphans (1,600 of 1,601, and 19 of
+20 on a smaller run). No warning or error was logged.
+
+**A crash during an upload** (the server killed with SIGKILL as a 1 GiB object's multipart
+upload began) leaves that upload and the parts it sent (one 16 MiB part here), listed by
+`ListMultipartUploads` and still there after the restart; startup reconciliation does not
+touch uploads, the object is absent, and the entry is fetched again on its next request. The
+bucket's owner can set a lifecycle configuration: RGW accepted, returned and deleted a rule
+`AbortIncompleteMultipartUpload` with `DaysAfterInitiation` 1 under a prefix. Its effect was
+not watched: a day is the smallest age, and RGW runs lifecycle in a daily window
+(`rgw_lifecycle_work_time`, by default 00:00 to 06:00).
+
 Other backends (Azure Blob, GCS, WebDAV) fit the same trait later.
 
 ## Metadata store
@@ -926,12 +984,13 @@ plugin (its `TYPE` is the `reason` its evictions are counted under):
 |---|---|---|---|
 | `max_idle` | `idle-age` | per cache | drop entries unused for longer |
 | `max_size` | `max-size` | per cache | past it, drop the cache's least recently used entries down to the low-water mark; a shared blob counts in full toward each cache, so dropping this cache's entries frees it here while another cache keeps the blob |
-| `[limits] max_size` | `budget` | everything | past it, drop the least recently used blobs, with every entry referring to them, down to the low-water mark |
+| `Protocol::retention`'s size per repository | `repository-size` | per repository of a writing cache | past it, drop that repository's least recently used entries (committed, reserved and upload parts alike: each key names its repository) down to the low-water mark; other repositories keep theirs |
+| `[limits] max_size` | `budget` | everything but caches kept outside it | past it, drop the least recently used blobs, with every entry referring to them, down to the low-water mark; a writing cache kept outside the budget (the default) neither counts toward it nor loses a blob to it (`EvictionView::blob_caches`) |
 
 **The pass.** Every `[eviction] interval` (default `5m`), and soon after a commit (a limit may
 now be over) or a full disk, at most once a second: write the pending touches first, so the
 policies see current last-used times; run the policies in order (every idle age, then every max
-size, then the budget), each one's victims applied with one `MetadataStore::evict` before the
+size, then every size per repository, then the budget), each one's victims applied with one `MetadataStore::evict` before the
 next reads the view, and each called again until it chooses nothing (at most `Victims::MAX`,
 4096, a call, so one eviction is one bounded transaction); drop every entry `evict` returns from
 the hot index; after a full disk, one emergency round; then the orphan sweep; then the gauges.
@@ -993,7 +1052,13 @@ which, at most once an interval, also evicts the least recently used blobs down 
 share of what entries refer to (reason `disk-full`), whatever the limits say. Nothing else
 stops.
 
-The Actions cache follows its own age and size limits (R11).
+The Actions cache follows its own age and size limits (R11), from its protocol's retention
+defaults (`Protocol::retention`), GitHub's by default: entries unused for 7 days go (the cache's
+`max_idle` overrides it), and a repository past 10 GB loses its least recently used entries.
+Its data cannot be refetched, so the global budget leaves it alone unless its protocol is
+configured to put it in. A full disk's emergency round is the exception: it frees space whatever
+the limits say, the Actions cache included; on a single node that is an accepted loss (R46),
+and a lost entry is only a cache miss for the next job.
 
 ## Protocol modules
 
@@ -3268,7 +3333,7 @@ behind features; conformance suites are one crate every plugin's tests use.
   `CACHEDADDY_TEST_PG_CA_FILE` for TLS): CI and the test VMs. Elsewhere they pass after printing
   why they skipped (`skip` on the harness). CI's PostgreSQL is plain TCP on loopback; TLS with a
   private CA (`verify-full`) is covered on the test VMs. Before a release the S3 suite also runs
-  against a Ceph RGW.
+  against a Ceph RGW (last on 2026-11-29: every test passed; see *Blob store*, *Ceph RGW*).
 - **Integration and end-to-end tests** (real clients: docker, apt, npm, pip, mvn, go, cargo,
   composer, git, the Actions runner) run on dedicated test VMs, never on the development machine.
   The harness is [tests/e2e](../tests/e2e/README.md): shell scripts run over SSH against a server
