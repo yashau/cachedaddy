@@ -1,0 +1,118 @@
+# cachedaddy on Kubernetes, with its secrets from a Secret: one as an environment variable
+# (secretKeyRef, a CACHEDADDY_* override), the others as files in a mounted volume (`<key>_file`).
+# The reference is design.md, "Configuration", "Secrets managers". `mise run lint:k8s` checks this
+# file against the Kubernetes schemas; it has not been applied to a cluster.
+#
+# One replica: redb and the filesystem are single-node stores (shared ones are S3 and PostgreSQL,
+# see design.md). The image name is a placeholder: no image is published yet.
+apiVersion: v1
+kind: Secret
+metadata:
+  name: cachedaddy
+type: Opaque
+stringData:
+  npm-authorization: "Bearer replace-me"
+  s3-access-key-id: "replace-me"
+  s3-secret-access-key: "replace-me"
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: cachedaddy-config
+data:
+  config.toml: |
+    [spool]
+    path = "/var/lib/cachedaddy/spool"
+
+    [[listener]]
+    address = "[::]:8080"
+
+    [[cache]]
+    name = "npm"
+    type = "npm"
+    hosts = ["npm.cache.example.org"]
+    upstream = "https://registry.npmjs.org/"
+    # fetch.headers.authorization comes from CACHEDADDY_CACHE__NPM__FETCH__HEADERS__AUTHORIZATION.
+
+    [blob]
+    type = "s3"
+    endpoint = "https://s3.example.org"
+    bucket = "cachedaddy"
+    access_key_id_file = "/run/secrets/cachedaddy/s3-access-key-id"
+    secret_access_key_file = "/run/secrets/cachedaddy/s3-secret-access-key"
+
+    [metadata]
+    type = "redb"
+    path = "/var/lib/cachedaddy/metadata.redb"
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: cachedaddy
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: cachedaddy
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: cachedaddy
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        # The Secret's files are group-owned by this group, so 0440 lets the server read them.
+        fsGroup: 10001
+      containers:
+        - name: cachedaddy
+          image: registry.example.org/cachedaddy:replace-me
+          args: ["serve", "--config", "/etc/cachedaddy/config.toml"]
+          ports:
+            - name: http
+              containerPort: 8080
+          env:
+            - name: CACHEDADDY_CACHE__NPM__FETCH__HEADERS__AUTHORIZATION
+              valueFrom:
+                secretKeyRef:
+                  name: cachedaddy
+                  key: npm-authorization
+          volumeMounts:
+            - name: config
+              mountPath: /etc/cachedaddy
+              readOnly: true
+            - name: secrets
+              mountPath: /run/secrets/cachedaddy
+              readOnly: true
+            - name: data
+              mountPath: /var/lib/cachedaddy
+      volumes:
+        - name: config
+          configMap:
+            name: cachedaddy-config
+        - name: secrets
+          secret:
+            secretName: cachedaddy
+            # The default, 0644, is refused: other users could read the files.
+            defaultMode: 0440
+            items:
+              - key: s3-access-key-id
+                path: s3-access-key-id
+              - key: s3-secret-access-key
+                path: s3-secret-access-key
+        - name: data
+          persistentVolumeClaim:
+            claimName: cachedaddy-data
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: cachedaddy-data
+spec:
+  accessModes: ["ReadWriteOnce"]
+  resources:
+    requests:
+      storage: 20Gi
