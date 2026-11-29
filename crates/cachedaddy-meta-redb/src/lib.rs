@@ -38,7 +38,8 @@ use cachedaddy_api::{
 use redb::{Database, DatabaseError, ReadableDatabase, ReadableTable};
 use serde::{Deserialize, Serialize};
 
-pub use dump::{Counts, DUMP_VERSION, export, import};
+pub use cachedaddy_api::dump::{Counts, DUMP_VERSION};
+pub use dump::{export, import};
 
 use paged::{PAGE, Paged, ReadPage};
 use tables::{

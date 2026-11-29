@@ -28,7 +28,7 @@ mod tests;
 
 pub use admin::Health;
 pub use body::Body;
-pub use coordinator::InProcessCoordinator;
+pub use coordinator::{InProcessConfig, InProcessCoordinator, InProcessFactory};
 pub use evict::Evictor;
 pub use fetch::{Fetcher, Options, connection_memory};
 pub use handler::{Handler, Outcome, Response};

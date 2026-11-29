@@ -4,7 +4,9 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::Arc;
 
-use cachedaddy_api::{BlobStore, BoxFuture, Exporter, Factory, MetadataStore, Protocol, Result};
+use cachedaddy_api::{
+    BlobStore, BoxFuture, Coordinator, Exporter, Factory, MetadataStore, Protocol, Result,
+};
 use toml::{Table, Value};
 
 /// Every factory compiled into this binary, one slot per plugin kind the configuration
@@ -17,6 +19,8 @@ pub struct Registry {
     pub blob: Slot<dyn BlobStore>,
     /// Metadata stores, for `[metadata]`.
     pub metadata: Slot<dyn MetadataStore>,
+    /// Coordinators, for `[coordination]`.
+    pub coordinator: Slot<dyn Coordinator>,
     /// Exporters, one per `[[exporter]]`.
     pub exporter: Slot<dyn Exporter>,
 }
@@ -29,6 +33,7 @@ impl Registry {
             protocol: Slot::new("cache"),
             blob: Slot::new("blob store"),
             metadata: Slot::new("metadata store"),
+            coordinator: Slot::new("coordinator"),
             exporter: Slot::new("exporter"),
         }
     }
@@ -43,8 +48,9 @@ impl Registry {
     ///
     #[must_use]
     pub fn compiled_in() -> Self {
-        #[allow(unused_mut, reason = "a build with no plugin features adds nothing")]
         let mut registry = Self::empty();
+        // Built into the core: every build has it, and it is the default.
+        registry.coordinator.add(cachedaddy_core::InProcessFactory);
         #[cfg(feature = "blob-fs")]
         registry.blob.add(cachedaddy_blob_fs::Factory);
         #[cfg(feature = "blob-s3")]

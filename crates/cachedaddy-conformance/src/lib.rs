@@ -18,8 +18,44 @@
 //! dev-dependency with the `macros` and `rt-multi-thread` features.
 
 pub mod blob;
+pub mod coordination;
 pub mod metadata;
 pub mod support;
+
+/// Declares one test per case of the coordinator suite ([`coordination`]) for a
+/// [`coordination::CoordinatorHarness`].
+#[macro_export]
+macro_rules! coordinator_tests {
+    ($harness:ty) => {
+        $crate::__coordinator_cases!(
+            $harness;
+            one_lease_per_key_under_contention,
+            renew_extends_and_keeps_the_token,
+            a_lapsed_lease_is_taken_over,
+            a_lapsed_lease_not_taken_over_renews,
+            release_frees_the_key,
+        );
+    };
+}
+
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __coordinator_cases {
+    ($harness:ty; $($case:ident),* $(,)?) => {
+        $(
+            #[::tokio::test(flavor = "multi_thread", worker_threads = 2)]
+            async fn $case() {
+                if let Some(reason) =
+                    <$harness as $crate::coordination::CoordinatorHarness>::skip()
+                {
+                    println!("skipped: {reason}");
+                    return;
+                }
+                $crate::coordination::$case::<$harness>().await;
+            }
+        )*
+    };
+}
 
 /// Declares one test per case of the blob store suite ([`blob`]) for a [`blob::BlobHarness`].
 #[macro_export]
@@ -110,6 +146,10 @@ macro_rules! __metadata_cases {
         $(
             #[::tokio::test(flavor = "multi_thread", worker_threads = 2)]
             async fn $case() {
+                if let Some(reason) = <$harness as $crate::metadata::MetadataHarness>::skip() {
+                    println!("skipped: {reason}");
+                    return;
+                }
                 $crate::metadata::$case::<$harness>().await;
             }
         )*

@@ -13,9 +13,7 @@ use cachedaddy::config::{self, Loaded, LogFormat};
 use cachedaddy::registry::Registry;
 use cachedaddy::{banner, logging, serve};
 use cachedaddy_core::evict::{Limits, built_in};
-use cachedaddy_core::{
-    Evictor, Fetcher, InProcessCoordinator, Inherited, Metrics, Options, Server, connection_memory,
-};
+use cachedaddy_core::{Evictor, Fetcher, Inherited, Metrics, Options, Server, connection_memory};
 use clap::{Parser, Subcommand};
 use tokio::signal::unix::{SignalKind, signal};
 use tracing::{error, info, warn};
@@ -202,6 +200,7 @@ async fn run(path: &Path, registry: &Registry, loaded: Loaded, inherited: Inheri
     };
     info!(r#type = config.blob.type_name, "blob store ready");
     info!(r#type = config.metadata.type_name, "metadata store ready");
+    info!(r#type = config.coordination.type_name, "coordinator ready");
     for exporter in &config.exporter {
         info!(name = %exporter.name, r#type = exporter.type_name, "exporter ready");
     }
@@ -222,7 +221,7 @@ async fn run(path: &Path, registry: &Registry, loaded: Loaded, inherited: Inheri
     let fetcher = match Fetcher::new(
         Arc::clone(&instances.blob),
         Arc::clone(&instances.metadata),
-        Arc::new(InProcessCoordinator::new()),
+        Arc::clone(&instances.coordinator),
         &metrics,
         Options {
             spool: config.spool.path.clone(),
