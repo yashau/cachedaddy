@@ -36,9 +36,9 @@ use std::time::{Duration, SystemTime};
 
 use bytes::{Bytes, BytesMut};
 use cachedaddy_api::{
-    Acquired, BlobStore, BoxFuture, ByteRange, ByteStream, CacheKey, Class, Coordinator, Digest,
-    Document, Entry, EntryKey, Error, Headers, LeaseKey, MetadataStore, Method, Plan, Request,
-    Result, Validators,
+    Acquired, BlobStore, BoxFuture, ByteRange, ByteStream, CacheKey, CacheName, Class, Coordinator,
+    Digest, Document, Entry, EntryKey, Error, Headers, LeaseKey, MetadataStore, Method, Plan,
+    Request, Result, Validators,
 };
 use http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header};
 use opentelemetry::KeyValue;
@@ -67,6 +67,10 @@ const FETCH_BUFFER: u64 = 512 * 1024;
 /// Memory each client connection may hold, set aside for every listener's connection cap: its
 /// request head, and a chunk of response body read and another queued to send.
 const CONNECTION_BUFFER: u64 = 128 * 1024;
+
+/// At most one warning per cache and upstream host this often, for failures answered with an
+/// error because nothing was cached.
+const WARN_EVERY: Duration = Duration::from_mins(1);
 
 /// A rewrite holds the document, its parse and its result at once: this many times its size.
 const REWRITE_FACTOR: u64 = 3;
@@ -140,6 +144,9 @@ struct Inner {
     pins: Arc<Pins>,
     spool: PathBuf,
     metrics: CacheMetrics,
+    /// When an upstream host's failure was last warned of, per cache, and how many warnings
+    /// there have been in that period (the first, and those left out).
+    warned: Mutex<HashMap<(CacheName, String), (Instant, u64)>>,
     stop: tokio::sync::Notify,
     /// Makes every spool write fail with this error, to test a full disk.
     #[cfg(test)]
@@ -178,6 +185,7 @@ impl Fetcher {
             pins: Pins::new(),
             spool: options.spool,
             metrics: metrics.cache.clone(),
+            warned: Mutex::new(HashMap::new()),
             stop: tokio::sync::Notify::new(),
             #[cfg(test)]
             spool_fault: Mutex::new(None),
@@ -492,6 +500,8 @@ impl Inner {
         let answer = match answer {
             Ok(answer) => answer,
             Err(failure) => {
+                let upstream = plan.upstreams.last().map_or("", |u| u.url.as_str());
+                self.unanswered(route, upstream, failure.message(), StatusCode::BAD_GATEWAY);
                 return with_outcome(
                     plain(
                         StatusCode::BAD_GATEWAY,
@@ -977,7 +987,7 @@ impl Inner {
             }
             Ok(answer) if answer.status.is_server_error() => {
                 let failure = format!("upstream answered {}", answer.status);
-                Self::failed(flight, job, &failure, StatusCode::BAD_GATEWAY);
+                self.failed(flight, job, &failure, StatusCode::BAD_GATEWAY);
             }
             Ok(answer) => {
                 let failure = format!("upstream answered {}", answer.status);
@@ -992,7 +1002,7 @@ impl Inner {
                 } else {
                     StatusCode::BAD_GATEWAY
                 };
-                Self::failed(flight, job, &message, status);
+                self.failed(flight, job, &message, status);
             }
             Err(Failure::Refused(message)) => {
                 flight.settle(Settled::Status(
@@ -1061,7 +1071,7 @@ impl Inner {
 
     /// Every upstream failed: serve the stale copy if there is one still allowed (R19), else
     /// `status`.
-    fn failed(flight: &Flight, job: &Job, failure: &str, status: StatusCode) {
+    fn failed(&self, flight: &Flight, job: &Job, failure: &str, status: StatusCode) {
         let allowed = match (&job.stale, job.plan.class) {
             (Some(entry), Class::Mutable { ttl }) => {
                 let limit = job.route.fetch.stale_if_error.0;
@@ -1077,6 +1087,8 @@ impl Inner {
             warn!(cache = %job.route.name, key = %job.key.key, error = failure, "upstream failed; serving the stale copy");
             flight.settle(Settled::Stale(entry.clone()));
         } else {
+            let upstream = job.plan.upstreams.last().map_or("", |u| u.url.as_str());
+            self.unanswered(&job.route, upstream, failure, status);
             flight.settle(Settled::Status(
                 status,
                 format!(
@@ -1195,6 +1207,40 @@ impl Inner {
             flight.end(End::Verified);
         }
         Some((spool, digest, written, upstream_headers))
+    }
+
+    /// Warns that upstream failed and a client got `status` for it, with nothing cached to
+    /// serve: at most once per cache and upstream host every [`WARN_EVERY`], saying how many
+    /// were left out since, so a dead upstream cannot flood the log.
+    fn unanswered(&self, route: &Route, upstream: &str, failure: &str, status: StatusCode) {
+        let host = upstream
+            .parse::<http::Uri>()
+            .ok()
+            .and_then(|uri| uri.host().map(str::to_owned))
+            .unwrap_or_default();
+        let now = Instant::now();
+        let suppressed = {
+            let mut warned = self.warned.lock().unwrap_or_else(PoisonError::into_inner);
+            let last = warned
+                .entry((route.name.clone(), host.clone()))
+                .or_insert((now, 0));
+            if last.1 > 0 && now < last.0 + WARN_EVERY {
+                last.1 += 1;
+                return;
+            }
+            // The first warning for this host, or the first after the quiet period.
+            let suppressed = last.1.saturating_sub(1);
+            *last = (now, 1);
+            suppressed
+        };
+        warn!(
+            cache = %route.name,
+            host,
+            status = status.as_u16(),
+            error = failure,
+            suppressed,
+            "upstream failed and nothing is cached to serve instead"
+        );
     }
 
     /// Logs a spool error, or handles it as a full disk.
