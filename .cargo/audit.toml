@@ -1,0 +1,10 @@
+# cargo audit's configuration, read by `mise run audit` (Cargo.lock, part of the gate) and
+# `mise run audit:bin` (a built binary; the image workflow's release gate). Run from the
+# repository's root.
+
+[advisories]
+# Advisories that may be ignored: none. A known vulnerability fails the gate and the release. One
+# goes here only when it cannot reach cachedaddy (an unused code path or feature) or until a fixed
+# release exists, each with its RUSTSEC id, a comment saying why, and when to look again, e.g.
+#   "RUSTSEC-0000-0000", # <crate>: <why it does not apply>; drop when <crate> >= x.y
+ignore = []
