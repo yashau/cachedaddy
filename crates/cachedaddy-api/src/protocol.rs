@@ -5,7 +5,10 @@ use std::time::Duration;
 
 use bytes::Bytes;
 
-use crate::{CacheKey, Checksum, Digest, Error, Headers, Method, Request, Result, Secret};
+use crate::{
+    CacheKey, Checksum, Digest, Error, Headers, Method, Request, Result, Secret, WriteAnswer,
+    WriteCall, WriteOutcome,
+};
 
 /// One ecosystem (npm, OCI, apt, generic HTTP...): it maps a client request to a cache key, a
 /// class and the upstream request that fills it, and rewrites or synthesises the few documents
@@ -56,6 +59,49 @@ pub trait Protocol: Send + Sync + Debug {
     fn synthesise(&self, request: &Request) -> Result<Document> {
         let _ = request;
         Err(Error::NotFound)
+    }
+
+    /// Whether this request's body is streamed to the core instead of read whole before
+    /// [`Protocol::classify`]: decided from the method, path, query and fields alone, since the
+    /// body has not been read. Only a [`Class::Write`] upload ([`WriteCall::Upload`]) streams;
+    /// `classify` then sees an empty body. The default streams nothing.
+    fn streams_body(&self, request: &Request) -> bool {
+        let _ = request;
+        false
+    }
+
+    /// What a request classified [`Class::Write`] asks the core to do. Pure, like
+    /// [`Protocol::classify`]: it parses the call and checks the signature of a URL the cache
+    /// issued, never trusting a scope the client names (the core takes scopes from the verified
+    /// job token).
+    ///
+    /// # Errors
+    ///
+    /// As for [`Protocol::classify`]; [`Error::Unauthenticated`] for a URL whose signature or
+    /// expiry fails. The default refuses, for protocols that take no writes.
+    fn write_call(&self, request: &Request) -> Result<WriteCall> {
+        let _ = request;
+        Err(Error::Unsupported(
+            "this protocol takes no writes".to_owned(),
+        ))
+    }
+
+    /// Words what came of a [`WriteCall`] in the protocol's own format: a twirp response, an
+    /// Azure Blob answer, an upload or download URL signed for the client. Not called for
+    /// [`WriteCall::Download`] when the entry is served.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Invalid`] if the outcome cannot be worded; the client gets 500. The default
+    /// refuses.
+    fn write_answer(
+        &self,
+        request: &Request,
+        call: &WriteCall,
+        outcome: WriteOutcome,
+    ) -> Result<WriteAnswer> {
+        let _ = (request, call, outcome);
+        Err(Error::Invalid("this protocol takes no writes".to_owned()))
     }
 
     /// The document a request classified [`Class::Dependent`] is planned from, as a path below
@@ -443,7 +489,8 @@ pub enum Class {
     Synthesised,
     /// Forwarded upstream and streamed back, never stored (`npm audit`, Actions artifacts).
     PassThrough,
-    /// A client upload the core stores (the Actions cache); it cannot be refetched.
+    /// A client write the core does ([`Protocol::write_call`]; the Actions cache): stored, not
+    /// fetched, and it cannot be refetched.
     Write,
     /// Planned from another document of the same cache, which names what the request fetches
     /// (a Composer dist mirror's archive is found in its package's metadata). The core fetches

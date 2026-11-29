@@ -25,8 +25,9 @@ pub(crate) mod hygiene;
 pub(crate) mod memory;
 mod range;
 mod spool;
-mod stream;
+pub(crate) mod stream;
 mod upstream;
+mod write;
 
 #[cfg(test)]
 pub(crate) mod tests;
@@ -337,6 +338,22 @@ impl Handler for Fetcher {
     fn abort(&self) -> BoxFuture<'static, usize> {
         let inner = Arc::clone(&self.inner);
         Box::pin(async move { inner.abort().await })
+    }
+
+    fn upload(
+        &self,
+        route: Arc<Route>,
+        request: Request,
+        plan: Plan,
+        body: ByteStream,
+    ) -> BoxFuture<'static, Result<Response>> {
+        let inner = Arc::clone(&self.inner);
+        Box::pin(async move {
+            if plan.class != Class::Write {
+                return Err(Error::Invalid("only a write's body is streamed".to_owned()));
+            }
+            inner.write(route, request, Some(body)).await
+        })
     }
 }
 
@@ -842,14 +859,7 @@ impl Inner {
             Class::Dependent => Err(Error::NotFound),
             Class::Synthesised => Self::synthesised(&route, &request),
             Class::PassThrough => Ok(self.pass_through(&route, &request, &plan).await),
-            Class::Write => Ok(with_outcome(
-                plain(
-                    StatusCode::NOT_IMPLEMENTED,
-                    "not implemented: this cache does not take writes yet",
-                ),
-                "error",
-                None,
-            )),
+            Class::Write => self.write(route, request, None).await,
             Class::Immutable | Class::Mutable { .. } => self.cached(route, request, plan).await,
         }
     }

@@ -35,6 +35,7 @@ mod names;
 mod protocol;
 mod request;
 mod stream;
+mod write;
 
 use std::future::Future;
 use std::pin::Pin;
@@ -62,6 +63,7 @@ pub use protocol::{
 };
 pub use request::{Headers, Method, Request};
 pub use stream::ByteStream;
+pub use write::{JobToken, Record, Upload, WriteAnswer, WriteCall, WriteOutcome};
 
 /// A boxed, sendable future: what every async trait method returns, so the traits stay
 /// object-safe.

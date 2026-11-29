@@ -6,7 +6,7 @@ use std::fmt;
 use std::sync::Arc;
 use std::time::Duration;
 
-use cachedaddy_api::{BoxFuture, Plan, Request, Result};
+use cachedaddy_api::{BoxFuture, ByteStream, Plan, Request, Result};
 
 use crate::route::Route;
 
@@ -33,6 +33,23 @@ pub trait Handler: Send + Sync + fmt::Debug + 'static {
         request: Request,
         plan: Plan,
     ) -> BoxFuture<'static, Result<Response>>;
+
+    /// Serves a request whose body is streamed ([`cachedaddy_api::Protocol::streams_body`]): an
+    /// Actions cache upload. As [`Handler::serve`], except that `request.body` is empty and the
+    /// body arrives as `body`, any size, each chunk within the listener's `body_timeout`. The
+    /// default refuses.
+    fn upload(
+        &self,
+        route: Arc<Route>,
+        request: Request,
+        plan: Plan,
+        body: ByteStream,
+    ) -> BoxFuture<'static, Result<Response>> {
+        let _ = (route, request, plan, body);
+        Box::pin(std::future::ready(Err(cachedaddy_api::Error::Unsupported(
+            "this handler takes no uploads".to_owned(),
+        ))))
+    }
 
     /// Resolves once the work the handler runs apart from its requests is done: for the
     /// [`crate::Fetcher`], every fetch in flight, including those whose clients have left or
