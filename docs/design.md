@@ -3753,9 +3753,44 @@ attestations.
   jemalloc, a dependency and C code of their own); the 9 MB saved is not worth that.
 - **Reproducible:** both base images and the Dockerfile frontend pinned by digest, the build image
   is the Rust toolchain pinned in `mise.toml` (they move together), the arm64 cross compiler comes
-  from the Debian snapshot the build image was made from (`DEBIAN_SNAPSHOT`), crates by
-  `Cargo.lock`, and the workflow sets `SOURCE_DATE_EPOCH` to the commit's time with
+  from the Debian snapshot the build image was made from (`DEBIAN_SNAPSHOT`), cargo-auditable by
+  checksum, crates by `Cargo.lock`, and the workflow sets `SOURCE_DATE_EPOCH` to the commit's time with
   `rewrite-timestamp`. The arm64 image is cross-compiled on the build host, never emulated.
+- **The binary carries its dependency list (cargo auditable).** The Dockerfile builds with
+  `cargo auditable build` (cargo-auditable 0.7.8, the release `mise.toml` pins, fetched by
+  checksum), which links a `.dep-v0` section into the binary: zlib-compressed JSON naming every
+  crate compiled in, with its version, source (crates.io, git or local) and whether it is a runtime
+  or build-time dependency. That is the crates actually built for that binary's features and
+  target: when measured (before client auth landed), 279 in each of the amd64 and arm64 binaries
+  (249 runtime, 30 build-time), against 372 in `Cargo.lock`. The section is about 4 KiB and does nothing at run time. Scanners read it from
+  the binary or the image with no other file (tried on the test VMs: `cargo audit bin` reports
+  every crate; syft 1.57, Trivy 0.76 and Grype 0.122 skip the build-time ones):
+
+  ```sh
+  cargo audit bin ./cachedaddy        # or: mise run audit:bin ./cachedaddy
+  trivy image ghcr.io/yashau/cachedaddy:<tag>
+  grype ghcr.io/yashau/cachedaddy:<tag>
+  syft ghcr.io/yashau/cachedaddy:<tag>   # lists the crates as rust-crate packages
+  ```
+
+  (Copy the binary out of the image with `docker create` and `docker cp`: the image has no
+  shell.) **Release gate:** before pushing, the image workflow exports both platforms'
+  filesystems and runs `cargo audit bin` on each binary; it fails unless the output has the line
+  `Found 'cargo auditable' data in … (N dependencies)` with N of at least 100, and fails on any
+  known vulnerability or warning (unmaintained, unsound, yanked), as the owner's prick does.
+  Matching that exact line matters: on a binary without the section, `cargo audit bin` guesses about
+  100 crates from panic messages, warns that the report is incomplete and exits 0, which looks like
+  a clean result. Ignores live in `.cargo/audit.toml`, each with why, what pulls the crate in, what
+  replacing it would take and a revisit date: today chrono and humantime (unmaintained,
+  RUSTSEC-2026-0543 and -0542), both pulled in only by `object_store`, the S3 client, non-optionally
+  (chrono is in its public API); upstream has issue #909 and pull request #908 open, and dropping
+  them here would mean replacing the S3 client. **The gate** (`mise run ci`) also runs `mise run
+  audit`, `cargo audit` over `Cargo.lock`, so an advisory against a locked crate shows on the next
+  pull request rather than at release time. It takes a few seconds and needs the advisory database,
+  a git clone cargo audit keeps in `~/.cargo/advisory-db` and updates on each run. If the update
+  fails, it audits against the cached copy only if that was updated within three days, and says so;
+  otherwise it fails. Vulnerabilities and warnings fail alike. CI fetches the database fresh on each
+  run (a few seconds, from GitHub to GitHub) rather than caching it.
 - **Contract (R47):** runs as 65532 with a read-only root filesystem; the only writable path is
   `/var/lib/cachedaddy` (spool, and the default place for fs blobs and redb), a volume. The
   default command is `serve --config /etc/cachedaddy/config.toml`; ports 8080 (client) and 9464
@@ -3766,10 +3801,16 @@ attestations.
   certificate issued to the workflow and pushed to GHCR beside the image as an OCI referrer of the
   image index: SLSA build provenance (`actions/attest-build-provenance`), and an SPDX SBOM of the
   source's dependency tree (syft over the checkout, through `anchore/sbom-action`, attested with
-  `actions/attest`'s `sbom-path`), which BuildKit's SBOM of the image cannot list since the binary
-  carries no record of its crates. Both name the index's digest, and the index names each
+  `actions/attest`'s `sbom-path`). Both name the index's digest, and the index names each
   platform's manifest and BuildKit's SBOM and provenance manifests by digest, so those are covered
   too. A dispatched run attests as well: its `sha-<commit>` image is pushed and can be pulled.
+  **The SBOMs and the embedded list:** BuildKit's SBOM of each platform's image (`sbom: true`,
+  made by syft scanning the image) lists the crates too, read from the binary's embedded list (its
+  runtime crates, on the test VMs); the attested SBOM is the source's view, every crate in
+  `Cargo.lock` whatever the features, signed by the workflow. The embedded list is
+  the record of what a binary contains and travels with it (copied out of the image, it still
+  answers `cargo audit bin`), but it is not signed on its own: its integrity comes from the
+  image's digest, which the provenance attestation covers.
   Users verify with the GitHub CLI (`--repo yashau/cachedaddy` pins the repository rather than
   the owner; add `--predicate-type https://spdx.dev/Document/v2.3` for the SBOM; for a private
   image, `docker login ghcr.io` first):
@@ -3793,7 +3834,9 @@ attestations.
   restart. SIGTERM (`docker stop`) dropped `/readyz` to 503 at once and exited 0 when the download
   in flight finished, or cut it at `shutdown.grace`. Two builds from scratch with the same
   `SOURCE_DATE_EPOCH` gave identical image manifests for both platforms (only BuildKit's
-  provenance attestation differs). **Drained downloads under Docker:** the drain used to end once
+  provenance attestation differs), and still do with cargo auditable (fresh builder with the
+  workflow's BuildKit, cache mounts pruned, `--no-cache`: the same binaries and platform
+  manifests). **Drained downloads under Docker:** the drain used to end once
   a body was written into the socket, and Docker then removed the port mapping and the container's
   interface, so the kernel could not send what was still queued: the socket was left in FIN-WAIT-1
   with 1,289,001 bytes unacknowledged, the host reset the client 38 ms after the exit, and curl
