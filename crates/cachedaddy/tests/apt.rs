@@ -311,15 +311,8 @@ impl Cache {
             .header("authorization", "Basic Y2xpZW50OnNlY3JldA==")
             .body(Full::new(Bytes::new()))
             .unwrap();
-        // A connection closed before any head (a short body that failed verification) is
-        // status 0 and no body.
-        let Ok(response) = sender.send_request(request).await else {
-            return Reply {
-                status: 0,
-                headers: HeaderMap::new(),
-                body: None,
-            };
-        };
+        // The head always arrives, also before a body that fails verification.
+        let response = sender.send_request(request).await.expect("a response head");
         let (parts, body) = response.into_parts();
         Reply {
             status: parts.status.as_u16(),
@@ -507,6 +500,7 @@ async fn a_by_hash_file_that_does_not_match_its_name_is_refused() {
         hex(b"the truth")
     );
     let lie = cache.get(&path).await;
+    assert_eq!(lie.status, 200, "{lie:?}");
     assert_eq!(lie.body, None, "a mismatch is never served whole");
     cache.get(&path).await;
     let upstream = format!(

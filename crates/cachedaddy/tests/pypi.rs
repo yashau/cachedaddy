@@ -353,19 +353,11 @@ impl Cache {
         for (name, value) in headers {
             request = request.header(*name, *value);
         }
+        // The head always arrives, also before a body that fails verification.
         let response = sender
             .send_request(request.body(Empty::<Bytes>::new()).unwrap())
-            .await;
-        // An aborted body can reach the client before its head: hyper writes a small head with
-        // the first chunk, so the connection closes with neither.
-        let Ok(response) = response else {
-            return Reply {
-                status: 0,
-                headers: HeaderMap::new(),
-                complete: false,
-                body: Vec::new(),
-            };
-        };
+            .await
+            .expect("a response head");
         let (parts, body) = response.into_parts();
         let body = body.collect().await.map(|b| b.to_bytes().to_vec());
         Reply {
@@ -635,9 +627,10 @@ async fn a_file_that_does_not_match_its_published_digest_is_never_stored() {
         .to_owned();
     for _ in 0..2 {
         let reply = cache.get(path_of(&link), "*/*").await;
-        assert!(
-            reply.status != 200 || !reply.complete,
-            "a tampered file was served whole: {reply:?}"
+        assert_eq!(
+            (reply.status, reply.complete),
+            (200, false),
+            "a tampered file is an aborted body: {reply:?}"
         );
         assert_ne!(reply.body, b"tampered");
     }
