@@ -255,7 +255,9 @@ impl Cache {
         )
         .unwrap();
         let instances = loaded.plugins.build().await.unwrap();
-        let spec = cachedaddy::serve::spec(&loaded.config, &instances.caches).unwrap();
+        let spec =
+            cachedaddy::serve::spec(&loaded.config, &instances.caches, &instances.validators)
+                .unwrap();
         let metrics = Arc::new(Metrics::new().unwrap());
         let config = &loaded.config;
         let fetcher = Arc::new(
