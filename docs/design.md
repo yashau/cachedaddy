@@ -1422,6 +1422,12 @@ cache never alters a byte of either.
 stored and served coded (the go command's net/http asks for gzip and decodes it); a `.zip` and a
 tile never are.
 
+**Redirects.** proxy.golang.org answers some zips, the go command's toolchains among them
+(`golang.org/toolchain`), with a 302 to a signed URL on `storage.googleapis.com`; that host is
+allowed for requests to proxy.golang.org (`Protocol::redirect_hosts`), and the result is kept
+under the cache's own key. Another upstream's storage hosts go in the cache's
+`fetch.redirect_hosts`.
+
 **Settings.**
 
 | Key | Default | Meaning |

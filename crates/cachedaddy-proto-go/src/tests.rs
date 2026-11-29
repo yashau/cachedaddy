@@ -455,3 +455,23 @@ fn canonical_versions_as_golang_org_x_mod_has_them() {
         assert!(!is_canonical(v), "{v}");
     }
 }
+
+#[test]
+fn proxy_golang_orgs_storage_is_a_redirect_host_for_it_alone() {
+    let go = cache("");
+    // A toolchain's zip: proxy.golang.org answers 302 to storage.googleapis.com.
+    let zip = plan(
+        &go,
+        "/golang.org/toolchain/@v/v0.0.1-go1.27.4.linux-amd64.zip",
+    )
+    .unwrap();
+    assert_eq!(
+        go.redirect_hosts(&zip.upstreams[0]),
+        ["storage.googleapis.com"]
+    );
+    let latest = plan(&go, "/sumdb/sum.golang.org/latest").unwrap();
+    assert_eq!(go.redirect_hosts(&latest.upstreams[0]), [] as [String; 0]);
+    let other = cache("upstream = 'https://goproxy.example'");
+    let zip = plan(&other, "/example.com/m/@v/v1.0.0.zip").unwrap();
+    assert_eq!(other.redirect_hosts(&zip.upstreams[0]), [] as [String; 0]);
+}

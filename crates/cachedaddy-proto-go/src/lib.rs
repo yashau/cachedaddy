@@ -53,13 +53,23 @@ impl cachedaddy_api::Factory for Factory {
 #[derive(Debug)]
 pub struct Go {
     config: GoConfig,
+    /// [`STORAGE_HOSTS`], owned, for [`cachedaddy_api::Protocol::redirect_hosts`].
+    storage_hosts: Vec<String>,
 }
+
+/// proxy.golang.org answers some `.zip` requests (the go command's toolchains,
+/// `golang.org/toolchain`) with a 302 to a signed URL on Google Cloud Storage.
+const PROXY_GOLANG_ORG: &str = "https://proxy.golang.org/";
+const STORAGE_HOSTS: [&str; 1] = ["storage.googleapis.com"];
 
 impl Go {
     /// A cache with these settings.
     #[must_use]
-    pub const fn new(config: GoConfig) -> Self {
-        Self { config }
+    pub fn new(config: GoConfig) -> Self {
+        Self {
+            config,
+            storage_hosts: STORAGE_HOSTS.iter().map(|&host| host.to_owned()).collect(),
+        }
     }
 
     fn parse(&self, path: &str) -> Result<Target> {
@@ -212,6 +222,16 @@ impl cachedaddy_api::Protocol for Go {
                 })
             }
             _ => Err(Error::NotFound),
+        }
+    }
+
+    /// The storage proxy.golang.org redirects its large files to, for a request to it; another
+    /// upstream's go in the cache's `fetch.redirect_hosts`.
+    fn redirect_hosts(&self, upstream: &UpstreamRequest) -> &[String] {
+        if upstream.url.starts_with(PROXY_GOLANG_ORG) {
+            &self.storage_hosts
+        } else {
+            &[]
         }
     }
 

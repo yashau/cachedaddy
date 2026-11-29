@@ -280,8 +280,14 @@ EOF
     [ "$lookups" -gt 0 ]
     check $? "go: the go command verified through the cache's sumdb ($lookups lookups, supported $supported)"
     if [ "$run" = warm ]; then
-      [ "$((after - before))" = 0 ]
-      check $? "go: the warm run fetched nothing upstream ($((after - before)))"
+      # Every module file and lookup is a hit. A checksum database tile may still be new: each
+      # lookup carries the tree head current when the cache fetched it, and the go command
+      # proves the heads it meets consistent in the order it meets them, so a run in another
+      # order can need a partial tile no run asked for before (a new object, fetched once).
+      others=$(jq -r 'select(.result != "hit" and .result != "synthesised" and (.path | test("/sumdb/[^/]+/tile/") | not)) | .path' <<<"$lines" | wc -l)
+      tiles=$(jq -r 'select(.result == "miss" and (.path | test("/sumdb/[^/]+/tile/"))) | .path' <<<"$lines" | wc -l)
+      [ "$others" = 0 ] && [ "$((after - before))" = "$tiles" ]
+      check $? "go: the warm run fetched no module file or lookup upstream (upstream $((after - before)): $tiles new tiles)"
     fi
     ;;
 
@@ -312,12 +318,12 @@ for pid in "${pids[@]}"; do wait "$pid" || fail=1; done
 end=$(date +%s.%N)
 printf '  %s parallel cold go mod downloads: %.1f s\n' "$n" "$(echo "$end - $start" | bc)"
 # Every run's zips equal the direct run's (the go command checked each against go.sum).
-(cd "$base/gopath-direct/pkg/mod/cache/download" && find . -name '*.zip' -exec sha256sum {} + | sort -k2) >"$base/direct.zips"
+(cd "$base/gopath-direct/pkg/mod/cache/download" && find . -name '*.zip' -exec sha256sum {} + | LC_ALL=C sort) >"$base/direct.zips"
 for i in $(seq 1 "$n"); do
   [ -s "$base/par-$i.log" ] && { echo "  run $i:"; tail -5 "$base/par-$i.log"; }
-  (cd "$base/par-$i/pkg/mod/cache/download" && find . -name '*.zip' -exec sha256sum {} + | sort -k2) >"$base/par-$i.zips"
+  (cd "$base/par-$i/pkg/mod/cache/download" && find . -name '*.zip' -exec sha256sum {} + | LC_ALL=C sort) >"$base/par-$i.zips"
   # The direct run built and tidied too, so it holds more zips; each run's must be among them.
-  if [ -n "$(comm -13 "$base/direct.zips" "$base/par-$i.zips")" ] || [ ! -s "$base/par-$i.zips" ]; then
+  if [ -n "$(LC_ALL=C comm -13 "$base/direct.zips" "$base/par-$i.zips")" ] || [ ! -s "$base/par-$i.zips" ]; then
     echo "  run $i: zips differ from the direct run's"; fail=1
   fi
   rm -f -- "$base/par-$i.log" "$base/par-$i.zips"
@@ -351,7 +357,7 @@ if [ -d "$gopath" ]; then chmod -R u+w "$gopath"; rm -r -- "$gopath"; fi
 printf 'module e2e/extras\n\ngo 1.21\n' >go.mod
 rm -f go.sum
 # shellcheck disable=SC2086
-go() { $cached_env GOPATH="$gopath" GOMODCACHE="$gopath/pkg/mod" GOPROXY="$proxy" mise -C "$base" exec -- go "$@"; }
+go() { $cached_env GOPATH="$gopath" GOMODCACHE="$gopath/pkg/mod" GOPROXY="$proxy" mise exec -- go "$@"; }
 go get github.com/spf13/pflag@latest >/dev/null 2>&1 || { echo "  go get @latest failed"; fail=1; }
 # A branch: resolved by the proxy to a pseudo-version (.info of a query), then verified.
 go get golang.org/x/example/hello@master >/dev/null 2>&1 || { echo "  go get @master failed"; fail=1; }
@@ -393,7 +399,7 @@ if [ -d "$gopath" ]; then chmod -R u+w "$gopath"; rm -r -- "$gopath"; fi
 printf 'module e2e/toolchain\n\ngo %s\n' "$toolchain" >go.mod
 # shellcheck disable=SC2086
 got=$(${cached_env/GOTOOLCHAIN=local/GOTOOLCHAIN=auto} GOPATH="$gopath" GOMODCACHE="$gopath/pkg/mod" GOPROXY="$proxy" \
-  mise -C "$base" exec -- go version)
+  mise exec -- go version)
 echo "  $got"
 chmod -R u+w "$gopath"; rm -r -- "$gopath"
 grep -q "go$toolchain " <<<"$got"
