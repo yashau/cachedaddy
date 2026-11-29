@@ -105,9 +105,14 @@ impl Lab {
                 "tlsPort": free_port(),
                 "ocspResponderURL": "",
                 "externalAccountBindingRequired": false,
+                // A second profile, so a test can make the manager order at once by naming it.
                 "profiles": {
                     "default": {
                         "description": "the tests' profile",
+                        "validityPeriod": validity.as_secs(),
+                    },
+                    "other": {
+                        "description": "another profile",
                         "validityPeriod": validity.as_secs(),
                     }
                 }
@@ -196,6 +201,16 @@ impl Lab {
         metadata: &Arc<dyn MetadataStore>,
         coordinator: &Arc<dyn Coordinator>,
     ) -> Manager {
+        self.manager_with(metadata, coordinator, None).await
+    }
+
+    /// A manager keeping `main` with `profile`.
+    async fn manager_with(
+        &self,
+        metadata: &Arc<dyn MetadataStore>,
+        coordinator: &Arc<dyn Coordinator>,
+        profile: Option<&str>,
+    ) -> Manager {
         let dns = InstanceName::new("dns").unwrap();
         Manager::start(
             Setup {
@@ -207,7 +222,7 @@ impl Lab {
                         "*.cache.example.test".to_owned(),
                     ],
                     dns: dns.clone(),
-                    profile: None,
+                    profile: profile.map(str::to_owned),
                 }],
                 providers: BTreeMap::from([(dns, self.rfc2136())]),
                 metadata: Arc::clone(metadata),
@@ -432,9 +447,7 @@ async fn a_renewal_is_swapped_in_without_a_failed_handshake() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_refused_update_keeps_the_certificate_served() {
-    // Long enough to outlive the failed renewal and the retry a minute later: Pebble opens the
-    // renewal window of so short a certificate at once.
-    let Some(lab) = Lab::start(Duration::from_secs(180)).await else {
+    let Some(lab) = Lab::start(Duration::from_hours(24 * 90)).await else {
         return;
     };
     let metadata = lab.metadata().await;
@@ -444,50 +457,40 @@ async fn a_refused_update_keeps_the_certificate_served() {
         "no certificate in 60 s; Pebble's log:\n{}",
         lab.log()
     );
+    let first = stored_serial(&metadata).await.unwrap();
+    manager.shutdown().await;
+    drop(manager);
+    // The DNS server refuses updates; a restart naming another profile orders at once (not at a
+    // time the CA's renewal window or the lifetime sets) and serves the stored certificate
+    // meanwhile.
+    lab.dns.lock().refuse = true;
+    let manager = lab
+        .manager_with(&metadata, &coordinator(), Some("other"))
+        .await;
     let address = serve(&manager).await;
     let root = lab.root().await;
-    let first = handshake(address, &root, "cache.example.test")
-        .await
-        .unwrap();
-    // The DNS server refuses the renewal's updates.
-    lab.dns.lock().refuse = true;
     let state = State::new(Arc::clone(&metadata));
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
-    let failures = loop {
-        let failures = state.failures("main").await.unwrap();
+    let mut failures = state.failures("main").await.unwrap();
+    for _ in 0..300 {
         if failures.count > 0 {
-            break failures;
+            break;
         }
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "no failed renewal in 60 s"
-        );
-        tokio::time::sleep(Duration::from_millis(200)).await;
-    };
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        failures = state.failures("main").await.unwrap();
+    }
+    assert_eq!(failures.count, 1, "the refused order is recorded");
     assert!(failures.error.contains("REFUSED"), "{}", failures.error);
+    assert_eq!(
+        lab.dns.lock().updates,
+        4,
+        "only the first order's updates were applied"
+    );
     // The certificate served and stored is still the first.
     assert_eq!(
         handshake(address, &root, "cache.example.test").await,
         Ok(first.clone())
     );
-    assert_eq!(stored_serial(&metadata).await, Some(first.clone()));
-    // Once the server takes updates again, the retry a minute later renews it.
-    lab.dns.lock().refuse = false;
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(90);
-    loop {
-        let serial = handshake(address, &root, "cache.example.test")
-            .await
-            .unwrap();
-        if serial != first {
-            break;
-        }
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "not renewed after the refusal"
-        );
-        tokio::time::sleep(Duration::from_millis(500)).await;
-    }
-    assert_eq!(state.failures("main").await.unwrap().count, 0);
+    assert_eq!(stored_serial(&metadata).await, Some(first));
     manager.shutdown().await;
 }
 

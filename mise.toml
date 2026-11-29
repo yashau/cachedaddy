@@ -199,8 +199,8 @@ echo "test:pg took $(( $(date +%s) - started ))s"
 description = "ACME against Pebble, Let's Encrypt's test CA, with RFC 2136 updates signed by TSIG (CI only: it starts servers)"
 # Not part of the gate: each test starts a Pebble (pinned in [tools]) on loopback, which never runs
 # on the development machine. CI runs it after the gate; elsewhere the Pebble tests pass without
-# doing anything (see crates/cachedaddy-acme/tests/pebble.rs). The tests wait out renewals of
-# 40- and 180-second certificates, so this takes about two minutes.
+# doing anything (see crates/cachedaddy-acme/tests/pebble.rs). The renewal test waits out a
+# 40-second certificate, so this takes under a minute.
 run = """
 set -eu
 if [ "${CI:-}" != "true" ]; then
