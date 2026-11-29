@@ -341,5 +341,6 @@ async fn settings_are_checked_when_the_configuration_loads() {
     assert_eq!(defaults.principal_claim, "sub");
     assert_eq!(defaults.algorithms, [cachedaddy_jwt::Algorithm::Rs256]);
     assert_eq!(defaults.leeway.0, Duration::from_secs(60));
+    assert_eq!(defaults.cooldown.0, Duration::from_secs(10));
     assert_eq!(Principal::ANONYMOUS, "anonymous");
 }

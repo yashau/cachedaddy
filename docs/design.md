@@ -3203,7 +3203,7 @@ audience = "cachedaddy"                          # `aud` must be or hold this
 algorithms = ["RS256", "ES256"]                  # default ["RS256"]; asymmetric only
 principal_claim = "preferred_username"           # default "sub"
 leeway = "60s"                                   # on exp and nbf
-# refresh = "1h", cooldown = "30s", timeout = "10s"
+# refresh = "1h", cooldown = "10s", timeout = "10s"
 
 [auth.require]                                   # every listed claim must match
 groups = "ci"                                    # equals, or an array claim holds it
@@ -3252,7 +3252,10 @@ auth = ["staff", "sso", "actions"]
   discovery document cannot send the cache to another host for keys); or from `jwks_url`; or
   pinned in `jwks_file`. Fetched at start, again every `refresh`, and again for a token naming
   a key not seen yet, at most once a `cooldown` and once for any number of such tokens, so tokens
-  naming made-up keys cannot make the cache hammer the issuer. A failed fetch keeps the last good
+  naming made-up keys cannot make the cache hammer the issuer: the `jwt` scheme's default
+  `cooldown` is 10 s (at most six fetches a minute per scheme and replica, however many tokens
+  name unknown keys), short so that a client holding a token from a freshly rotated key waits
+  little (the Actions validator keeps its 30 s). A failed fetch keeps the last good
   set. Redirects are not followed. Discovery and keys go over HTTPS verified against the system's
   roots; an `http://` issuer works (for a test bed) but is logged as a warning at start, since
   anyone on the path could forge tokens. Verifying costs one signature check and no network,
@@ -3709,7 +3712,7 @@ secrets as `"<redacted>"` (or `"<redacted, read from /path>"`, see *Secrets from
 | `[blob]`, `[metadata]` | `type`, then the plugin's keys. Both required. `type = "fs"`: `path`. `type = "s3"`: see *Blob store*, *S3*. `type = "redb"`: `path`; `cache_size` (default `64MiB`). `type = "postgres"`: `url` (a secret) or `host`, `hostaddr`, `port`, `user`, `password` (a secret), `database`, each else from libpq's `PG*` variables; `schema` (default `cachedaddy`); `tls` (`verify-full`, `verify-ca`, `require`, `disable`; default `verify-full`); `ca_file`; `pool` (`max_connections` 16, `min_connections` 0, `acquire_timeout` `10s`, `idle_timeout` `10m`, `max_lifetime` `30m`, `statement_timeout` `30s`): see *Metadata store* |
 | `[coordination]` | `type`: `in-process` (the default when the section is left out; no keys) or `postgres`: `lease` (default `30s`, at least `1s`), `owner` (what other replicas are told holds a lease; default the host name and process id), and the connection keys of `[metadata] type = "postgres"`: see *Coalescing* |
 | `[[exporter]]` | `name` (default: the `type`); `type`; `queue_size` (default 2048, per signal), `batch_size` (512), `batch_interval` (`5s`), `timeout` (`10s`, per push), `ca_file` (PEM certificates trusted besides the Mozilla roots); then the plugin's keys (see *Exporters*) |
-| `[[auth]]` | `name` (default: the `type`); `type`; then the plugin's keys. `type = "static"`: `principals`, each `name` and one or both of a token (`token` or `token_sha256`, secrets) and `password_hash` (a secret). `type = "jwt"`: `issuer` and `audience` (required); `jwks_url` or `jwks_file` (none: discovery); `algorithms` (`["RS256"]`; asymmetric only); `principal_claim` (`sub`); `require` (none: a table of claim to value, or list of values any of which will do); `leeway` (`60s`); `refresh` (`1h`); `cooldown` (`30s`); `timeout` (`10s`). See *Client authentication* |
+| `[[auth]]` | `name` (default: the `type`); `type`; then the plugin's keys. `type = "static"`: `principals`, each `name` and one or both of a token (`token` or `token_sha256`, secrets) and `password_hash` (a secret). `type = "jwt"`: `issuer` and `audience` (required); `jwks_url` or `jwks_file` (none: discovery); `algorithms` (`["RS256"]`; asymmetric only); `principal_claim` (`sub`); `require` (none: a table of claim to value, or list of values any of which will do); `leeway` (`60s`); `refresh` (`1h`); `cooldown` (`10s`); `timeout` (`10s`). See *Client authentication* |
 | `[acme]` | Required by any `[[certificate]]`. `directory`: the CA's directory URL, `https://` (default Let's Encrypt's staging, `https://acme-staging-v02.api.letsencrypt.org/directory`); `accept_terms`: must be `true`; `contact`: URLs (`mailto:ops@example.org`); `ca_file`: PEM roots trusted for the CA's own HTTPS besides Mozilla's; `resolvers`: `address:port` recursive resolvers for CNAMEs, zones and nameservers (default `/etc/resolv.conf`'s); `nameservers`: `address:port` servers that must all serve a challenge record (default every NS of its zone, port 53); `propagation_timeout` (default `2m`, at least `1s`); `follow_cname` (default `true`) |
 | `[[certificate]]` | `name`; `names`: DNS names, the first the subject, `*.example.org` for a wildcard (IDNs as punycode); `dns`: the `[[dns]]` provider answering its challenges; `profile`: the CA's certificate profile (Let's Encrypt's `classic`, `tlsserver`, `shortlived`; default the CA's) |
 | `[[dns]]` | `name` (default: the `type`); `type`; then the plugin's keys. `type = "rfc2136"`: `server` (`host:port`, the zone's primary); `zone` (default: found from the SOA); `tsig_key`, `tsig_algorithm` (`hmac-sha256` default, `hmac-sha384`, `hmac-sha512`), `tsig_secret` (base64, a secret); or `unsigned = true` instead of a key; `ttl` (default `60`); `timeout` (default `10s`) |

@@ -257,7 +257,7 @@ EOF
     good=$(token)
     # The key Dex signs with now is known to the cache (after the cooldown if it is new).
     file=/http/alpine/latest-stable/releases/x86_64/latest-releases.yaml
-    [ "$(status "$file" -H "Authorization: Bearer $good")" = 200 ] || sleep 31
+    [ "$(status "$file" -H "Authorization: Bearer $good")" = 200 ] || sleep 11
     [ "$(status "$file" -H "Authorization: Bearer $good")" = 200 ]
     check $? "jwt: Dex's current key verifies"
     remote "$DEX" <<'EOF'
@@ -274,12 +274,12 @@ EOF
     kid() { echo "$1" | cut -d. -f1 | tr '_-' '/+' | jq -Rr '@base64d | fromjson | .kid'; }
     [ "$(kid "$new")" != "$(kid "$good")" ]
     check $? "jwt: Dex rotated its signing key ($(kid "$good") -> $(kid "$new"))"
-    # Within the cooldown (30 s) of the last fetch for an unknown key, the new key is not
+    # Within the cooldown (10 s) of the last fetch for an unknown key, the new key is not
     # fetched yet: 503, never 401. After it, the first token naming it fetches it.
     first=$(status /http/alpine/latest-stable/releases/x86_64/latest-releases.yaml -H "Authorization: Bearer $new")
     case $first in 200 | 503) true ;; *) false ;; esac
     check $? "jwt: a token signed by the new key: 200, or 503 within the cooldown (got $first)"
-    [ "$first" = 200 ] || sleep 31
+    [ "$first" = 200 ] || sleep 11
     [ "$(status /http/alpine/latest-stable/releases/x86_64/latest-releases.yaml -H "Authorization: Bearer $new")" = 200 ]
     check $? "jwt: a token signed by the new key verifies once fetched"
     on_server "$E2E_UNIT" <<'EOF' | tail -3

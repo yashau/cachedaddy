@@ -69,7 +69,9 @@ pub struct Config {
     /// How often fetched keys are fetched again.
     #[serde(default = "default_refresh")]
     pub refresh: HumanDuration,
-    /// The least time between two fetches for tokens naming unknown keys.
+    /// The least time between two fetches for tokens naming unknown keys: one fetch at a time
+    /// for any number of such tokens, and at most one per cooldown, so at most six a minute at
+    /// the default.
     #[serde(default = "default_cooldown")]
     pub cooldown: HumanDuration,
     /// How long a fetch of the discovery document or the key set may take.
@@ -94,7 +96,7 @@ const fn default_refresh() -> HumanDuration {
 }
 
 const fn default_cooldown() -> HumanDuration {
-    HumanDuration(Duration::from_secs(30))
+    HumanDuration(Duration::from_secs(10))
 }
 
 const fn default_timeout() -> HumanDuration {
