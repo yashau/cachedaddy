@@ -3,26 +3,17 @@ name: Miri
 # Undefined-behaviour check of the pure unit tests (`mise run test:miri`), apart from the gate so
 # the gate stays fast. Miri interprets the tests, 10 to 100 times slower than native.
 #
-# Runs on every push to main, and on a pull request only when it touches what Miri runs: the
-# crates in the task's scope, the lockfile, the pinned toolchain or this workflow. The workspace
-# forbids unsafe code, so what Miri can find is UB in dependencies' unsafe code (and in how this
-# code uses them) and in the pure logic; that changes with a dependency or toolchain bump and
-# with the crates it runs, not with every PR, so a PR that touches none of them skips the
-# minutes. Not a required check (the ruleset requires `ci` alone), so a skipped run blocks no one.
+# Runs on every push to main and by hand (workflow_dispatch: `gh workflow run miri.yml --ref
+# <branch>` checks a branch before it merges), never on pull requests: warm, with every
+# compilation cached, it still took 7.5 minutes on a pull request (run 46253020147), nearly all
+# of it Miri interpreting the tests, which no cache shortens. The workspace forbids unsafe code,
+# so what Miri can find is UB in dependencies' unsafe code (and in how this code uses them) and in
+# the pure logic; a main push catches it one merge later. Not a required check (the ruleset
+# requires `ci` alone).
 on:
   push:
     branches: [main]
-  pull_request:
-    branches: [main]
-    paths:
-      - ".github/workflows/miri.yml"
-      - "Cargo.lock"
-      - "mise.toml"
-      - "mise.lock"
-      - "rust-toolchain.toml"
-      - "crates/cachedaddy-api/**"
-      - "crates/cachedaddy-core/**"
-      - "crates/cachedaddy-proto-*/**"
+  workflow_dispatch:
 
 permissions:
   contents: read
