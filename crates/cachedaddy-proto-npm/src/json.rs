@@ -284,7 +284,10 @@ mod tests {
         // Nesting is bounded, so a hostile document cannot exhaust the stack.
         let nested = |levels| format!("{}{}", "[".repeat(levels), "]".repeat(levels));
         assert!(rewrite_strings(nested(128).as_bytes(), &TARBALLS, upper).is_ok());
-        for levels in [129, 100_000] {
+        // Under Miri a thousand levels stand for a hundred thousand: past the bound either way,
+        // and the full depth took Miri two minutes of the job's ten.
+        let hostile = if cfg!(miri) { 1_000 } else { 100_000 };
+        for levels in [129, hostile] {
             let deep = nested(levels);
             assert!(rewrite_strings(deep.as_bytes(), &TARBALLS, upper).is_err());
         }
