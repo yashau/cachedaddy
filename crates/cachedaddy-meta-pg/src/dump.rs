@@ -2,9 +2,10 @@
 //! writes, so a dump moves between redb and PostgreSQL both ways.
 //!
 //! **Export** reads one snapshot (a `repeatable read`, read-only transaction), so it is
-//! consistent even while servers use the store; blobs in digest order, then entries in (cache,
-//! key) order, both by bytes, as redb lists them: the same store exports to the same dump from
-//! either backend.
+//! consistent even while servers use the store; blobs in digest order, entries in (cache, key)
+//! order, state documents by key, then hourly and daily stats rows by (start, cache, kind,
+//! name), all by bytes, as redb lists them: the same store exports to the same dump from either
+//! backend.
 //!
 //! **Import** makes a new store: the schema is created or migrated, then everything happens in
 //! one transaction that first locks the tables against writers and refuses a store that holds
@@ -16,8 +17,10 @@ use std::io::{BufRead, BufWriter, Write};
 use std::pin::Pin;
 use std::time::SystemTime;
 
-use cachedaddy_api::dump::{Counts, DumpBlob, DumpEntry, DumpReader, DumpWriter, Record};
-use cachedaddy_api::{CacheKey, Error, Result, Stream};
+use cachedaddy_api::dump::{
+    Counts, DumpBlob, DumpEntry, DumpReader, DumpState, DumpStats, DumpWriter, Record,
+};
+use cachedaddy_api::{CacheKey, Dimension, Error, Period, Result, StatsCounts, Stream};
 use sqlx::{PgConnection, PgPool};
 
 use crate::store::{cache_name, digest, nanos, size, stored_size};
@@ -108,8 +111,82 @@ pub async fn export_from(pool: &PgPool, out: impl Write) -> Result<Counts> {
             })?;
         }
     }
+    {
+        let mut state =
+            sqlx::query_as::<_, (String, Vec<u8>)>("select key, value from state order by key")
+                .fetch(&mut *tx);
+        while let Some(row) = next(&mut state).await {
+            let (key, value) = row.map_err(db)?;
+            dump.state(&DumpState { key, value })?;
+        }
+    }
+    for (period, table) in [(Period::Hour, "stats_hourly"), (Period::Day, "stats_daily")] {
+        let query = format!(
+            "select start, cache, kind, name, requests, hits, misses, revalidated, stale, \
+             coalesced, negative, errors, bytes_served, upstream_bytes, upstream_errors, \
+             evictions, storage_bytes from {table} order by start, cache, kind, name"
+        );
+        let mut rows =
+            sqlx::query_as::<_, StatsColumns>(sqlx::AssertSqlSafe(query)).fetch(&mut *tx);
+        while let Some(row) = next(&mut rows).await {
+            dump.stats(&stats_of(period, row.map_err(db)?)?)?;
+        }
+    }
     tx.commit().await.map_err(db)?;
     dump.finish()
+}
+
+/// A stats row's columns, in the order the export selects them.
+#[derive(sqlx::FromRow)]
+struct StatsColumns {
+    start: i64,
+    cache: String,
+    kind: String,
+    name: String,
+    requests: i64,
+    hits: i64,
+    misses: i64,
+    revalidated: i64,
+    stale: i64,
+    coalesced: i64,
+    negative: i64,
+    errors: i64,
+    bytes_served: i64,
+    upstream_bytes: i64,
+    upstream_errors: i64,
+    evictions: i64,
+    storage_bytes: Option<i64>,
+}
+
+fn stats_of(period: Period, row: StatsColumns) -> Result<DumpStats> {
+    let count = |stored: i64| {
+        u64::try_from(stored).map_err(|_| crate::store::corrupt("a negative stats count"))
+    };
+    Ok(DumpStats {
+        period,
+        start_s: u64::try_from(row.start)
+            .map_err(|_| crate::store::corrupt("a stats bucket before 1970"))?,
+        cache: cache_name(&row.cache)?,
+        dimension: Dimension::from_stored(&row.kind, &row.name)
+            .ok_or_else(|| crate::store::corrupt("a stats row of an unknown kind"))?,
+        counts: StatsCounts::from_counts(
+            [
+                count(row.requests)?,
+                count(row.hits)?,
+                count(row.misses)?,
+                count(row.revalidated)?,
+                count(row.stale)?,
+                count(row.coalesced)?,
+                count(row.negative)?,
+                count(row.errors)?,
+                count(row.bytes_served)?,
+                count(row.upstream_bytes)?,
+                count(row.upstream_errors)?,
+                count(row.evictions)?,
+            ],
+            row.storage_bytes.map(count).transpose()?,
+        ),
+    })
 }
 
 /// The next item of a stream.
@@ -151,19 +228,25 @@ pub async fn import(input: impl BufRead, connection: &Connection) -> Result<Coun
 pub async fn import_into(pool: &PgPool, input: impl BufRead, schema: &str) -> Result<Counts> {
     let mut tx = pool.begin().await.map_err(db)?;
     // Writers wait until the import is done; readers see the empty store meanwhile.
-    sqlx::query("lock table entries, blobs, cache_blobs, cache_sizes, sizes in exclusive mode")
-        .execute(&mut *tx)
-        .await
-        .map_err(db)?;
-    let holds: bool =
-        sqlx::query_scalar("select exists (select 1 from blobs) or exists (select 1 from entries)")
-            .fetch_one(&mut *tx)
-            .await
-            .map_err(db)?;
+    sqlx::query(
+        "lock table entries, blobs, cache_blobs, cache_sizes, sizes, state, stats_hourly, \
+         stats_daily in exclusive mode",
+    )
+    .execute(&mut *tx)
+    .await
+    .map_err(db)?;
+    let holds: bool = sqlx::query_scalar(
+        "select exists (select 1 from blobs) or exists (select 1 from entries) \
+         or exists (select 1 from state) or exists (select 1 from stats_hourly) \
+         or exists (select 1 from stats_daily)",
+    )
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(db)?;
     if holds {
         return Err(Error::Invalid(format!(
-            "the metadata store in schema {schema} exists and holds blobs or entries: an import \
-             makes a new store, so import into an empty schema"
+            "the metadata store in schema {schema} exists and holds blobs, entries, state or \
+             stats: an import makes a new store, so import into an empty schema"
         )));
     }
     let now = nanos(SystemTime::now())?;
@@ -196,6 +279,7 @@ pub async fn import_into(pool: &PgPool, input: impl BufRead, schema: &str) -> Re
 async fn apply(conn: &mut PgConnection, batch: &mut Vec<(usize, Record)>, now: i64) -> Result<()> {
     let mut blobs = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     let mut entries = Entries::default();
+    let mut rest = Vec::new();
     for (number, record) in batch.drain(..) {
         match record {
             Record::Blob(blob) => {
@@ -210,6 +294,7 @@ async fn apply(conn: &mut PgConnection, batch: &mut Vec<(usize, Record)>, now: i
                 );
             }
             Record::Entry(entry) => entries.push(number, entry)?,
+            record @ (Record::State(_) | Record::Stats(_)) => rest.push((number, record)),
         }
     }
     if !blobs.0.is_empty() {
@@ -230,7 +315,65 @@ async fn apply(conn: &mut PgConnection, batch: &mut Vec<(usize, Record)>, now: i
     if !entries.numbers.is_empty() {
         entries.insert(conn).await?;
     }
+    // State documents and stats rows are few next to entries: one statement each.
+    for (number, record) in rest {
+        let inserted = match record {
+            Record::State(state) => sqlx::query(
+                "insert into state (key, value) values ($1, $2) on conflict (key) do nothing",
+            )
+            .bind(&state.key)
+            .bind(&state.value)
+            .execute(&mut *conn)
+            .await
+            .map_err(db)?
+            .rows_affected(),
+            Record::Stats(row) => insert_stats(conn, number, &row).await?,
+            Record::Blob(_) | Record::Entry(_) => 1,
+        };
+        if inserted == 0 {
+            return Err(Error::Invalid(format!(
+                "dump line {number}: the record appears twice"
+            )));
+        }
+    }
     Ok(())
+}
+
+/// Inserts one stats row; says how many rows it inserted (none if the row is there already).
+async fn insert_stats(conn: &mut PgConnection, number: usize, row: &DumpStats) -> Result<u64> {
+    let table = match row.period {
+        Period::Hour => "stats_hourly",
+        Period::Day => "stats_daily",
+    };
+    let big = |value: u64| {
+        i64::try_from(value).map_err(|_| {
+            Error::Invalid(format!(
+                "dump line {number}: a count past 2^63, which PostgreSQL stores cannot hold"
+            ))
+        })
+    };
+    let query = format!(
+        "insert into {table} (start, cache, kind, name, requests, hits, misses, revalidated, \
+         stale, coalesced, negative, errors, bytes_served, upstream_bytes, upstream_errors, \
+         evictions, storage_bytes) \
+         values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17) \
+         on conflict (start, cache, kind, name) do nothing"
+    );
+    // The table is one of two names, never input.
+    let mut insert = sqlx::query(sqlx::AssertSqlSafe(query))
+        .bind(big(row.start_s)?)
+        .bind(row.cache.as_str())
+        .bind(row.dimension.kind().as_str())
+        .bind(row.dimension.name());
+    for count in row.counts.counts() {
+        insert = insert.bind(big(count)?);
+    }
+    Ok(insert
+        .bind(row.counts.storage_bytes.map(big).transpose()?)
+        .execute(&mut *conn)
+        .await
+        .map_err(db)?
+        .rows_affected())
 }
 
 /// A batch of entries as columns.

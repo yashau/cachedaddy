@@ -8,8 +8,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, UNIX_EPOCH};
 
 use cachedaddy_api::{
-    ByteSize, CacheKey, CacheName, Digest, Entry, EntryKey, Error, EvictionView, Headers,
-    MetadataStore, Touch, Validators, Victims,
+    ByteSize, Bytes, CacheKey, CacheName, Digest, Dimension, Entry, EntryKey, Error, EvictionView,
+    Headers, MetadataStore, Period, StatsCounts, StatsFlush, StatsQuery, StatsRow, Touch,
+    Validators, Victims,
 };
 use cachedaddy_conformance::support::{collect, sha256};
 use cachedaddy_meta_pg::testing::{Scratch, skip};
@@ -234,8 +235,54 @@ async fn redb(path: &Path) -> RedbMetadataStore {
         .unwrap()
 }
 
-/// Two caches sharing a blob, a renewed entry, a touch and an orphan.
+/// The stats one flush adds in `hour`: a cache row with a storage level, a group's, a client's.
+fn flush(hour: u64) -> StatsFlush {
+    let at = |secs| UNIX_EPOCH + Duration::from_secs(secs);
+    let npm = CacheName::new("npm").unwrap();
+    let row = |dimension, requests| StatsRow {
+        start: at(hour),
+        cache: npm.clone(),
+        dimension,
+        counts: StatsCounts {
+            requests,
+            hits: requests - 1,
+            bytes_served: requests * 100,
+            ..StatsCounts::default()
+        },
+    };
+    let mut cache = row(Dimension::Cache, 5);
+    cache.counts.upstream_bytes = 77;
+    cache.counts.storage_bytes = Some(30);
+    StatsFlush {
+        hour: at(hour),
+        day: at(hour - hour % 86_400),
+        rows: vec![
+            cache,
+            row(Dimension::Group("left-pad".to_owned()), 3),
+            row(Dimension::Client("office".to_owned()), 2),
+        ],
+    }
+}
+
+/// Two caches sharing a blob, a renewed entry, a touch, an orphan, two state documents (one not
+/// UTF-8) and stats rows in two hours of one day.
 async fn populate(store: &dyn MetadataStore) {
+    store
+        .put_state(
+            "acme/certificate/main".to_owned(),
+            Bytes::from_static(b"{\"chain\":\"-----BEGIN\"}"),
+        )
+        .await
+        .unwrap();
+    store
+        .put_state(
+            "acme/account/00ff".to_owned(),
+            Bytes::from_static(&[0, 0xff, 0xfe]),
+        )
+        .await
+        .unwrap();
+    store.add_stats(flush(1_764_403_200)).await.unwrap();
+    store.add_stats(flush(1_764_406_800)).await.unwrap();
     let (a, b, c) = (sha256(b"a"), sha256(b"b"), sha256(b"c"));
     store
         .put_entry(key("npm", "/a"), entry(a, 10, 100))
@@ -305,6 +352,23 @@ async fn observe(store: &dyn MetadataStore) -> Vec<String> {
         "{:?}",
         collect(store.orphans(later)).await.unwrap()
     ));
+    for key in ["acme/certificate/main", "acme/account/00ff", "acme/none"] {
+        seen.push(format!("{:?}", store.state(key.to_owned()).await.unwrap()));
+    }
+    for period in [Period::Hour, Period::Day] {
+        let rows = store
+            .stats(StatsQuery {
+                period,
+                from: UNIX_EPOCH,
+                to: UNIX_EPOCH + Duration::from_hours(1_000_000),
+                cache: None,
+                kind: None,
+                name: None,
+            })
+            .await
+            .unwrap();
+        seen.push(format!("{rows:?}"));
+    }
     seen
 }
 
@@ -391,17 +455,36 @@ async fn imports_refuse_and_leave_the_store_as_they_found_it() {
         doubled.insert(5, lines[4]);
         doubled
             .join("\n")
-            .replace("\"entries\":3}}", "\"entries\":4}}")
+            .replace("\"entries\":3,", "\"entries\":4,")
+    };
+    // A stats row twice, counted twice by the end record too: only the store can tell.
+    let doubled_stats = {
+        let at = lines
+            .iter()
+            .position(|l| l.starts_with("{\"stats\""))
+            .unwrap();
+        let mut doubled = lines.clone();
+        doubled.insert(at + 1, lines[at]);
+        doubled.join("\n").replace("\"stats\":9}", "\"stats\":10}")
     };
     for (bad, expected) in [
         (truncated.as_str(), "truncated"),
         (doubled.as_str(), "appears twice"),
+        (doubled_stats.as_str(), "appears twice"),
     ] {
         match import_into(empty.store.pool(), bad.as_bytes(), "test").await {
             Err(Error::Invalid(message)) => assert!(message.contains(expected), "{message}"),
             other => panic!("{other:?}"),
         }
         assert_eq!(empty.store.total_size().await.unwrap(), 0);
+        assert_eq!(
+            empty
+                .store
+                .state("acme/account/00ff".to_owned())
+                .await
+                .unwrap(),
+            None
+        );
         assert!(
             empty
                 .store
@@ -414,7 +497,7 @@ async fn imports_refuse_and_leave_the_store_as_they_found_it() {
 
     let digest = sha256(b"lonely");
     let unmarked = format!(
-        "{{\"dump\":{{\"version\":1}}}}\n{{\"blob\":{{\"digest\":\"{digest}\",\"size\":5,\"last_used_ns\":1,\"orphaned_at_ns\":null}}}}\n{{\"end\":{{\"blobs\":1,\"entries\":0}}}}\n"
+        "{{\"dump\":{{\"version\":2}}}}\n{{\"blob\":{{\"digest\":\"{digest}\",\"size\":5,\"last_used_ns\":1,\"orphaned_at_ns\":null}}}}\n{{\"end\":{{\"blobs\":1,\"entries\":0,\"state\":0,\"stats\":0}}}}\n"
     );
     import_into(empty.store.pool(), unmarked.as_bytes(), "test")
         .await

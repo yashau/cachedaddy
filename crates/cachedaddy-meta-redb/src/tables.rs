@@ -273,6 +273,38 @@ impl<'t> Tables<'t> {
         Ok(())
     }
 
+    /// Stores a state document an import read; refused if one is under `key` already.
+    pub(crate) fn insert_state(&mut self, key: &str, value: &[u8]) -> Result<()> {
+        if self.state.insert(key, value).map_err(backend)?.is_some() {
+            return Err(Error::Invalid(format!(
+                "the state document {key:?} appears twice"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Stores a stats row an import read; refused if the row is there already.
+    pub(crate) fn insert_stats(
+        &mut self,
+        daily: bool,
+        key: (u64, &str, &str, &str),
+        value: StatsValue,
+    ) -> Result<()> {
+        let table = if daily {
+            &mut self.stats_daily
+        } else {
+            &mut self.stats_hourly
+        };
+        if table.insert(key, value).map_err(backend)?.is_some() {
+            let (start, cache, kind, name) = key;
+            return Err(Error::Invalid(format!(
+                "the stats row ({}, {start}, {cache}, {kind}, {name:?}) appears twice",
+                if daily { "day" } else { "hour" }
+            )));
+        }
+        Ok(())
+    }
+
     pub(crate) fn meta(&self, name: &str) -> Result<Option<u64>> {
         Ok(self.meta.get(name).map_err(backend)?.map(|v| v.value()))
     }

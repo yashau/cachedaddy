@@ -909,20 +909,28 @@ lock, and the command says so); an export reads one snapshot, and an import buil
 beside its path and renames it into place only once the whole dump has been read and checked.
 For PostgreSQL an export is one `repeatable read`, read-only transaction, so it is consistent
 even beside running servers; an import runs in one transaction that locks the tables against
-writers and refuses a store holding any blob or entry ("exists"), so a failed import leaves the
-store as empty as it found it.
+writers and refuses a store holding any blob, entry, state document or stats row ("exists"), so
+a failed import leaves the store as empty as it found it.
 
-The dump is JSON Lines: a header `{"dump":{"version":1}}`; every blob record
+The dump is JSON Lines: a header `{"dump":{"version":2}}`; every blob record
 (`{"blob":{"digest","size","last_used_ns","orphaned_at_ns"}}`); every entry
 (`{"entry":{"cache","key","digest","size","headers","etag","last_modified","fetched_at_ns","last_used_ns"}}`,
-headers as `[name, value]` pairs in order); and `{"end":{"blobs":n,"entries":n}}`, so a truncated
-dump is an error, not a smaller store. Times are nanoseconds since the Unix epoch. Reference
+headers as `[name, value]` pairs in order); every state document (`{"state":{"key","value"}}`,
+the value in standard base64: the ACME account, certificates and failure counts, so a restored
+store serves its certificates without ordering again); every stats row (`{"stats":{"period",
+"start_s","cache","kind","name","counts"}}`, hourly rows then daily, the counts by name with
+`storage_bytes` `null` where the row has no level: the whole history, R38); and
+`{"end":{"blobs":n,"entries":n,"state":n,"stats":n}}`, so a truncated dump is an error, not a
+smaller store. Version 1 (blobs and entries only) is not read: no release wrote one, and a
+format upgrade that dropped the history and the certificates would lose what R49 promises to
+keep. Times are nanoseconds since the Unix epoch, a bucket's start seconds. Reference
 counts, cache sizes and indexes are not in it: an import derives them from the entries, so they
 cannot disagree, and a blob the dump calls referenced that no entry refers to is orphaned by the
 import. The format, its writer and its checking reader (order, version, counts, every field,
 naming the line of the first problem) are `cachedaddy_api::dump`, shared by both backends; a
-backend checks only what needs its store (an entry or a blob twice). Both list blobs by digest and
-entries by (cache, key), by bytes, so one store dumps to the same bytes from either backend:
+backend checks only what needs its store (an entry, a blob, a state document or a stats row
+twice). Both list blobs by digest, entries by (cache, key), state by key and stats rows by
+(start, cache, kind, name), by bytes, so one store dumps to the same bytes from either backend:
 tested redb to PostgreSQL and back, byte for byte, through the commands too.
 
 **Hot index.** An in-memory, bounded map of recently used entries answers most hits without
