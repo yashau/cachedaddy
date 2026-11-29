@@ -1,0 +1,96 @@
+# End-to-end tests
+
+Scripts that run cachedaddy for real, as a systemd service with generic HTTP caches in front of
+real upstreams (GitHub releases, codeload, mise's version lists, Playwright's browser builds,
+HashiCorp releases), and test it with real clients. They are not part of the gate and never run
+in CI: they need two hosts, root on them, and the internet. Never run them on a development
+machine; use two disposable test hosts.
+
+## Shape
+
+The scripts run on an orchestrating machine and do all their work over SSH on two hosts:
+
+- the **server** builds and runs cachedaddy (`/usr/local/bin/cachedaddy`, unit `cachedaddy`,
+  configuration `/etc/cachedaddy/config.toml`, data and spool on `/var/lib/cachedaddy`), and its
+  admin listener (`/metrics`, health) is read there, on `127.0.0.1:9464`;
+- the **client** runs curl, mise, `npx playwright` and the load, and reaches the caches by name
+  through its `/etc/hosts`.
+
+The orchestrating machine needs bash, ssh (key access, no prompts), scp, jq and coreutils. Both
+hosts need passwordless sudo, curl, jq, bc and nftables; the server also openssl, python3,
+sysstat (`pidstat`) and iperf3; the client sysstat (`mpstat`), iperf3, mise and node (for `npx`).
+On Ubuntu: `apt-get install -y curl jq bc nftables sysstat iperf3 openssl python3`.
+
+## Configuration
+
+Everything is an environment variable; the defaults are placeholders.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `E2E_SERVER` | required | SSH target of the server, e.g. `admin@server.example.test` |
+| `E2E_CLIENT` | required | SSH target of the client |
+| `E2E_SERVER_ADDR` | the host part of `E2E_SERVER` | the address the client reaches the server at |
+| `E2E_DOMAIN` | `cache.example.test` | the caches' names: `github.`, `codeload.`, `mise-versions.`, `playwright.` below it, HashiCorp at `<domain>/hashicorp` |
+| `E2E_HOST_GITHUB`, `_CODELOAD`, `_MISE`, `_PLAYWRIGHT`, `_SHARED` | derived from `E2E_DOMAIN` | one cache's name |
+| `E2E_SCHEME` | `https` | `https` (the TLS listener) or `http` (the plain one) |
+| `E2E_ADMIN` | `127.0.0.1:9464` | the admin listener, as seen on the server |
+| `E2E_UNIT` | `cachedaddy` | the systemd unit |
+| `E2E_SERVICE_USER` | `cachedaddy` | the system user it runs as (pick another name if a login user already has that one) |
+| `E2E_BINARY` | `cachedaddy/target/release/cachedaddy` | the binary on the server, relative to the SSH user's home |
+| `E2E_CLIENT_DIR` | `e2e` | scratch directory on the client, under its home |
+| `E2E_OUT` | `./e2e-out` | logs of the run on the orchestrating machine; `checks.txt` collects every PASS and FAIL |
+
+Each script names the further variables it reads at its top (the files it fetches, sizes and
+timings), so a run can use other files or limits.
+
+[config.example.toml](config.example.toml) is the server's configuration: plain HTTP on `:80`,
+TLS on `:443` (a test CA and certificate made by `00-setup.sh`), `[limits] memory = "512MiB"`,
+the presets `github-releases` (with its `redirect_hosts`), `codeload` and `mise-versions`, and
+two caches written out: Playwright's builds (`cdn.playwright.dev`, whose Chrome for Testing
+builds redirect to `storage.googleapis.com` and whose `/dbazure/...` mirror redirects to
+`playwright.download.prss.microsoft.com`) and HashiCorp's releases under a path prefix, with a
+1-minute TTL on its index pages so freshness can be watched.
+
+## Running
+
+Build on the server first (`mise exec -- cargo build --release` in its clone), then:
+
+```sh
+export E2E_SERVER=admin@server.example.test E2E_CLIENT=admin@client.example.test
+cd tests/e2e
+./00-setup.sh server client accounting   # install, trust the CA, name the caches, count bytes
+./01-correctness.sh                      # direct vs cold vs warm: sha256 and headers
+./02-clients.sh mise playwright          # mise install and npx playwright install, cold then warm
+E2E_SCHEME=http ./03-coalesce.sh all warm kill-half kill-all
+./04-freshness.sh revalidate stale negative
+./05-ranges.sh
+E2E_SCHEME=http ./06-restart.sh restart orphan kill9 drain socket   # socket: the control run
+./00-setup.sh socket && ./06-restart.sh socket                       # with socket activation
+./07-eviction.sh limits budget pinned clear
+./08-throughput.sh
+./09-logs.sh health log
+./00-setup.sh accounting-show stop
+```
+
+Most tests need files the cache has not seen: run them on a fresh store, or point the variables
+at other files. They fetch about 3 GB from the internet in all, and keep concurrency against
+upstreams low (the 64-client tests hit the cache, which makes one upstream fetch).
+
+| Script | Test |
+|---|---|
+| `01-correctness.sh` | each cache: a real file directly, cold and warm through the cache; equal sha256; Content-Length, ETag, Content-Type, Accept-Ranges |
+| `02-clients.sh` | `mise install` with `MISE_URL_REPLACEMENTS`, `npx playwright install chromium` with `PLAYWRIGHT_DOWNLOAD_HOST`; the warm run must take nothing from upstream |
+| `03-coalesce.sh` | 64 clients on one cold file: one upstream fetch, identical bytes; half killed; all killed (the fetch still commits); the warm baseline |
+| `04-freshness.sh` | revalidation past the TTL (304 upstream), stale on error with the upstream blocked by an nftables rule on the server, a remembered 404 |
+| `05-ranges.sh` | single ranges, first and last byte, 416, several ranges; HEAD on a hit and a miss; a range of a file still arriving; `curl -C -` |
+| `06-restart.sh` | restart during a download, a client-less fetch at shutdown, `kill -9` during a blob write, the SIGTERM drain, socket activation |
+| `07-eviction.sh` | per-cache and global limits draining to the low-water mark, the orphan grace, a streamed entry kept while it streams, a reload |
+| `08-throughput.sh` | iperf3 as the ceiling; one and 32 parallel warm downloads over HTTP and HTTPS; server RSS and CPU |
+| `09-logs.sh` | every WARN and ERROR of the run, and the health endpoints through a drain |
+
+Each script prints what it measured and `PASS` or `FAIL` lines, and appends them to
+`$E2E_OUT/checks.txt`. A FAIL is a finding to chase, not something to rerun until it passes.
+
+The scripts change the server: they restart cachedaddy, add and remove a systemd drop-in, edit
+the github cache's `max_size` in the configuration, and add nftables tables (`e2e_block`, removed
+after the test, and `e2e_acct`, a counter). Use hosts that exist for this.

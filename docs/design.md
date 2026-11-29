@@ -816,6 +816,9 @@ behind features; conformance suites are one crate every plugin's tests use.
   backend with a locked checksum, and a pinned PostgreSQL on GitHub's runners. Before a release the S3 suite also runs against a Ceph RGW.
 - **Integration and end-to-end tests** (real clients: docker, apt, npm, pip, mvn, go, cargo,
   composer, git, the Actions runner) run on dedicated test VMs, never on the development machine.
+  The harness is [tests/e2e](../tests/e2e/README.md): shell scripts run over SSH against a server
+  and a client host, so far for the generic HTTP caches (correctness, real clients, coalescing,
+  freshness, ranges, restarts, eviction, throughput, logs). It is not part of the gate or CI.
 
 ## Build order
 
