@@ -1,0 +1,19 @@
+cachedaddy {{ .Chart.AppVersion }} is deployed as {{ include "cachedaddy.fullname" . }} ({{ .Values.replicaCount }} {{ ternary "replica" "replicas" (eq (int .Values.replicaCount) 1) }}).
+
+Clients reach it through the Service {{ include "cachedaddy.fullname" . }} on port {{ .Values.service.port }}{{ if .Values.ingress.enabled }} and the Ingress{{ end }}. Each cache answers only to its own hosts, so the Host header clients send must be one of them.
+{{- if not .Values.config.cache }}
+
+WARNING: config.cache is empty, so every request is answered 404. Add caches to the config value.
+{{- end }}
+{{- if and (include "cachedaddy.localStorage" .) (not .Values.persistence.enabled) }}
+
+WARNING: the filesystem blob store or redb is in use without persistence: the cache is on an emptyDir and is lost whenever the pod is replaced.
+{{- end }}
+{{- $config := include "cachedaddy.config" . | fromJson }}
+{{- range $key := list "blob" "metadata" }}
+{{- $store := index $config $key }}
+{{- if and $store.path (not (hasPrefix "/var/lib/cachedaddy/" (toString $store.path))) }}
+
+WARNING: config.{{ $key }}.path ({{ $store.path }}) is outside /var/lib/cachedaddy, the only writable volume: the root filesystem is read-only. Mount a volume there with extraVolumes and extraVolumeMounts.
+{{- end }}
+{{- end }}

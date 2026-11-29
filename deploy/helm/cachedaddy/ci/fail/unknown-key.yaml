@@ -1,0 +1,3 @@
+# Must fail (schema): a misspelt top-level key.
+# expect: additional properties 'replicas' not allowed
+replicas: 2

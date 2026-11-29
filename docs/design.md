@@ -86,7 +86,7 @@ with no server to run against skips (`skip`), and each case passes after printin
 | Suite | Cases |
 |---|---|
 | Blob store | put, get, head, delete; absent objects; list by every prefix length; ranges at every edge (first and last byte, across chunk boundaries, end clamped, empty, start at the end; start past the end or end before start refused); put idempotent; a body of another digest, or shorter or longer than its size, refused with nothing stored; eight concurrent puts of one digest; no partial object visible during a put, after its body fails, after it is cancelled, or after a short body; a 64 MiB streamed put and read growing resident memory by under a quarter of the object, measured in a child process so no other test disturbs it |
-| Metadata store | entries put, get and replace (exact to the nanosecond, headers in order); renewal keeps one reference; touches in one batch (latest wins in any order, never lowered, missing keys skipped, a blob's last use the latest of its entries'); the eviction views (cache size counts each blob once and in full, total, both LRU orders); listings longer than a page after a burst of concurrent puts and a large touch batch, and one dropped early; evicting entries and blobs (every referring entry, in any cache), idempotently, returning each entry dropped once; the orphaned size through evictions, re-references, replacements and forgets; reconciliation (`known_blobs` per digest, `adopt_orphans` recording only blobs with no record, as orphans counted in both sizes, a commit before or after keeping its reference); a shared blob kept while any cache refers to it; the orphan two-step (`orphans` strictly before a time, then `forget_orphan` only if still unreferenced; a blob referred to again in between is kept); 64 concurrent writers keeping counts; `insert_entry` never replacing, and of 32 concurrent inserts of one key exactly one inserting, its blob alone counted; `entries_with_prefix` listing exactly a cache's keys with the prefix, in byte order, across pages; data kept across a reopen, and a newer schema version refused, naming the version |
+| Metadata store | entries put, get and replace (exact to the nanosecond, headers in order); renewal keeps one reference; touches in one batch (latest wins in any order, never lowered, missing keys skipped, a blob's last use the latest of its entries'); the eviction views (cache size counts each blob once and in full, total, both LRU orders); listings longer than a page after a burst of concurrent puts and a large touch batch, and one dropped early; evicting entries and blobs (every referring entry, in any cache), idempotently, returning each entry dropped once; the orphaned size through evictions, re-references, replacements and forgets; reconciliation (`known_blobs` per digest, `adopt_orphans` recording only blobs with no record, as orphans counted in both sizes, a commit before or after keeping its reference); a shared blob kept while any cache refers to it; the orphan two-step (`orphans` strictly before a time, then `forget_orphan` only if still unreferenced; a blob referred to again in between is kept); 64 concurrent writers keeping counts; `insert_entry` never replacing, and of 32 concurrent inserts of one key exactly one inserting, its blob alone counted; `entries_with_prefix` listing exactly a cache's keys with the prefix, in byte order, across pages; `blob_caches` naming each cache that refers to a blob once, through replacements and evictions; data kept across a reopen, and a newer schema version refused, naming the version |
 | Coordinator | 48 concurrent acquires of one key from three replicas grant exactly one, every other answer naming its owner; other keys, and other parts of one entry, are independent; a renewal keeps the key and token and moves the expiry on; a token never granted is neither renewed nor released; a lease that lapses is taken over with a larger token, after which its old holder can neither renew it nor release the new holder's; a lapsed lease nobody took over still renews; a release frees the key at once, every later grant's token is larger, and releasing twice or a key never held succeeds |
 
 **In-tree only.** Plugins are Rust crates compiled in, chosen by Cargo features and
@@ -183,7 +183,7 @@ key last so restore keys match by prefix:
 |---|---|
 | `e/<repository>/<version>/<scope>/<key>` | a committed entry, inserted only where absent (`insert_entry`): immutable, a second save is `Exists` |
 | `r/<repository>/<version>/<scope>/<key>` | its reservation while it uploads: an empty entry naming a random upload id, inserted only where absent; one older than an hour (an upload abandoned by a cancelled job) is taken over |
-| `p/<upload>/whole`, `p/<upload>/block/<id>` | the upload's bytes, whole or one block, each its own blob, so blocks may reach any replica |
+| `p/<repository>/<upload>/whole`, `p/<repository>/<upload>/block/<id>` | the upload's bytes, whole or one block, each its own blob, so blocks may reach any replica |
 
 Scopes come only from the job token the route's validator verified (`JobScope`: the repository
 id and its refs, each readable, writable or both); a route without a validator refuses every
@@ -657,6 +657,64 @@ against 2.1 GB/s from the filesystem; 32 parallel warm downloads 1.1 to 3.3 GB/s
 RustFS's two cores at 100%, against 3.0 to 3.2 GB/s from the filesystem; a cold download about
 240 MB/s on both (the test's origin is the limit).
 
+#### Ceph RGW
+
+Tested on 2026-11-29 against Ceph Object Gateway "tentacle" (Ceph 20; RGW names only the
+release in its `Server` header), through an HTTPS reverse proxy with a public certificate, from
+a test VM: a bucket of its own, owned by a user with one key and a 100 GB quota. Nothing in
+cachedaddy needed changing. The settings:
+
+- `url_style = "path"` (the default): virtual-hosted requests need a wildcard DNS name for the
+  buckets, which an RGW behind one name does not have.
+- `region`: RGW checks the signature but not the region in it (requests signed for `default`,
+  `us-east-1` and a made-up region were all accepted, and the bucket's location answers
+  `us-east-1`), so any value works; use the zonegroup's name for clarity.
+- `ca_file` only when talking to RGW directly with a private CA; through a proxy with a public
+  certificate the system's roots are enough.
+- `part_size` as the default, 16 MiB: RGW enforces S3's 5 MiB minimum for every part but the
+  last (`EntityTooSmall` at `CompleteMultipartUpload`, which leaves the upload in place, as on
+  AWS), and `MIN_PART_SIZE` already keeps the configuration above it.
+- A lifecycle rule for crashed uploads (below), set on the bucket by its owner.
+
+**The S3 suite** (`test:s3`'s tests, the blob store conformance cases and the S3 crate's own:
+12 tests) passed on four runs, under a prefix of their own, each in under 2 s. **Behaviour
+probed by hand** beside it, and how it compares with what the store relies on: a single put's
+`ETag` is the body's MD5 and a multipart one's `<md5>-<parts>` (RGW adds
+`x-amz-mp-parts-count`); `If-None-Match: *` on an existing key and `If-Match` with another ETag
+answer 412 `PreconditionFailed`; `DeleteObject` of a missing key answers 204, and bulk
+`DeleteObjects` and `CopyObject` work (the store uses neither); a range starting at the end, and
+any range of an empty object, answer 416 `InvalidRange`, and a range past the end is clipped
+(206), which the store's edge handling expects; a wrong `Content-MD5` is refused (`BadDigest`)
+and so is a wrong `x-amz-content-sha256` (`XAmzContentSHA256Mismatch`), while
+`UNSIGNED-PAYLOAD` is accepted; a new object is listed at once. The one difference from AWS:
+the flexible checksum headers (`x-amz-checksum-crc32`, `-crc64nvme`, `-sha256`,
+`x-amz-checksum-algorithm` on `CreateMultipartUpload`) are neither checked nor stored (a wrong
+CRC32 is accepted, `GetObjectAttributes` returns an empty `Checksum`) on this endpoint; whether
+the proxy or RGW drops them was not settled (user metadata headers do pass through it).
+`object_store` 0.14 sends none of them, and the store's own SHA-256 is what verifies a body.
+
+**End to end** ([tests/e2e/s3-rgw.sh](../tests/e2e/README.md), redb metadata, the single-node
+default): `npm install` of the e2e project (365 packages) cold in 183 to 191 s with 612
+upstream requests, the registry's packument sizes being the limit, leaving 1,581 objects
+(598 MB) in the bucket, and `npm ci` warm from an empty npm cache in 3.9 to 4.1 s with none;
+`crane pull` of nginx and python:3.13-slim cold in 4 to 6 s and warm in 0.24 to 0.33 s, with
+the registry's digests; 16 parallel cold pulls of python:3.13-slim in 5.6 to 6.1 s, one upstream
+fetch per blob (5 blobs, 14 upstream requests in all with tokens and redirects, the other 105
+blob requests coalesced); a 1 GiB file cold at 244 to 262 MB/s (the test's origin) and warm at
+204 to 1,033 MB/s, stored as a 64-part upload; a restart, after which all of it came warm with
+nothing upstream and the same 1,600 objects in the bucket; a budget below what was stored,
+whose sweep deleted exactly as many objects as it counted orphans (1,600 of 1,601, and 19 of
+20 on a smaller run). No warning or error was logged.
+
+**A crash during an upload** (the server killed with SIGKILL as a 1 GiB object's multipart
+upload began) leaves that upload and the parts it sent (one 16 MiB part here), listed by
+`ListMultipartUploads` and still there after the restart; startup reconciliation does not
+touch uploads, the object is absent, and the entry is fetched again on its next request. The
+bucket's owner can set a lifecycle configuration: RGW accepted, returned and deleted a rule
+`AbortIncompleteMultipartUpload` with `DaysAfterInitiation` 1 under a prefix. Its effect was
+not watched: a day is the smallest age, and RGW runs lifecycle in a daily window
+(`rgw_lifecycle_work_time`, by default 00:00 to 06:00).
+
 Other backends (Azure Blob, GCS, WebDAV) fit the same trait later.
 
 ## Metadata store
@@ -701,6 +759,18 @@ keeps its own result: when one call in a group fails, the group's transaction is
 each call runs again alone. Readers run beside the writer on their own snapshots. redb's page
 cache is set by `cache_size` (default 64 MiB), since redb's own default is 1 GiB, the whole
 memory cap.
+
+*Creating the file.* redb's own create sizes the file before it writes the header and its magic
+number, so a create cut short in between (a kill during startup did it) leaves a file every
+later open refuses ("not a redb database"). So a new store is built beside its path, at
+`<path>.creating.<pid>`: created, given its versions and tables in one committed (fsynced)
+transaction, hard-linked into place, which fails rather than replace a store another process
+linked first (that one is then opened), and the directory fsynced. An interruption at any point
+leaves nothing at the path or the whole store: tested by killing a create at moments spread over
+its run, 120 times. A partial store left beside the path never holds data (it is never written
+once linked, and a linked store keeps its data under the path), so each open that may create
+removes them. A file at the path that is not a redb database is never removed or rewritten: the
+open is refused, naming the file and what to do (restore it, or move it aside for a new store).
 
 **PostgreSQL** (`cachedaddy-meta-pg`, `type = "postgres"`), on sqlx: one schema of one database
 (`schema`, default `cachedaddy`, created if absent), so several stores can share a database.
@@ -914,12 +984,13 @@ plugin (its `TYPE` is the `reason` its evictions are counted under):
 |---|---|---|---|
 | `max_idle` | `idle-age` | per cache | drop entries unused for longer |
 | `max_size` | `max-size` | per cache | past it, drop the cache's least recently used entries down to the low-water mark; a shared blob counts in full toward each cache, so dropping this cache's entries frees it here while another cache keeps the blob |
-| `[limits] max_size` | `budget` | everything | past it, drop the least recently used blobs, with every entry referring to them, down to the low-water mark |
+| `Protocol::retention`'s size per repository | `repository-size` | per repository of a writing cache | past it, drop that repository's least recently used entries (committed, reserved and upload parts alike: each key names its repository) down to the low-water mark; other repositories keep theirs |
+| `[limits] max_size` | `budget` | everything but caches kept outside it | past it, drop the least recently used blobs, with every entry referring to them, down to the low-water mark; a writing cache kept outside the budget (the default) neither counts toward it nor loses a blob to it (`EvictionView::blob_caches`) |
 
 **The pass.** Every `[eviction] interval` (default `5m`), and soon after a commit (a limit may
 now be over) or a full disk, at most once a second: write the pending touches first, so the
 policies see current last-used times; run the policies in order (every idle age, then every max
-size, then the budget), each one's victims applied with one `MetadataStore::evict` before the
+size, then every size per repository, then the budget), each one's victims applied with one `MetadataStore::evict` before the
 next reads the view, and each called again until it chooses nothing (at most `Victims::MAX`,
 4096, a call, so one eviction is one bounded transaction); drop every entry `evict` returns from
 the hot index; after a full disk, one emergency round; then the orphan sweep; then the gauges.
@@ -981,7 +1052,13 @@ which, at most once an interval, also evicts the least recently used blobs down 
 share of what entries refer to (reason `disk-full`), whatever the limits say. Nothing else
 stops.
 
-The Actions cache follows its own age and size limits (R11).
+The Actions cache follows its own age and size limits (R11), from its protocol's retention
+defaults (`Protocol::retention`), GitHub's by default: entries unused for 7 days go (the cache's
+`max_idle` overrides it), and a repository past 10 GB loses its least recently used entries.
+Its data cannot be refetched, so the global budget leaves it alone unless its protocol is
+configured to put it in. A full disk's emergency round is the exception: it frees space whatever
+the limits say, the Actions cache included; on a single node that is an accepted loss (R46),
+and a lost entry is only a cache miss for the next job.
 
 ## Protocol modules
 
@@ -3046,7 +3123,7 @@ template {
   perms                = "0400"
   error_on_missing_key = true
   exec {
-    command = ["/bin/sh", "-c", "if systemctl -q is-active cachedaddy.service; then systemctl reload cachedaddy.service; fi"]
+    command = ["systemctl", "try-reload-or-restart", "cachedaddy.service"]
   }
 }
 
@@ -3083,6 +3160,8 @@ Wants=cachedaddy-bao-agent.service
 After=cachedaddy-bao-agent.service
 
 [Service]
+# Started once cachedaddy is executing, not merely forked: see below.
+Type=exec
 User=cachedaddy
 # The agent renders its templates after it starts; wait for the last one.
 ExecStartPre=/bin/sh -c 'until [ -s /run/cachedaddy/s3-secret-access-key ]; do sleep 1; done'
@@ -3105,11 +3184,23 @@ access_key_id_file = "/run/cachedaddy/s3-access-key-id"
 secret_access_key_file = "/run/cachedaddy/s3-secret-access-key"
 ```
 
-The reload is guarded, and the server waits for the files, because the agent runs a template's
-`exec` on its first render too: a reload or restart sent while cachedaddy is still starting stops
-it. Run against `bao server -dev` as above, with S3 against RustFS: the cache stored the
-upstream's body under its SHA-256 in the bucket, and a changed header was re-rendered and applied
-by a reload, the process id unchanged.
+The server waits for the files because it reads them as it starts, and the agent writes them
+only once it is running. The agent runs a template's `exec` on its first render too, while
+cachedaddy may still be waiting for the files or starting: `try-reload-or-restart` does nothing
+until the service is running and reloads it from then on (it never restarts cachedaddy, which
+has a reload), and a SIGHUP that reaches cachedaddy while it starts is applied once it has
+started (*Shutdown, restart and health*). A plain `systemctl reload` would fail while the service
+is stopped, and while it waits for the files, wait with it and then not reload. `Type=exec`
+matters here: with the default `Type=simple` the service counts as running as soon as systemd
+has forked its process, so a reload in the next few milliseconds sends SIGHUP before cachedaddy
+is executing, which ends it, and systemd takes an end by SIGHUP for a clean exit, so
+`Restart=on-failure` does not start it again (on the test VMs, a reload sent 0 to 40 ms after
+`systemctl start` stopped the service in 14 of 100 starts with `Type=simple`, and in none of 250
+with `Type=exec`). Run against `bao server -dev` as above, with S3 against RustFS: the cache
+stored the upstream's body under its SHA-256 in the bucket, and a changed header was re-rendered
+and applied by a reload, the process id unchanged. Run again with the reload as here, without S3:
+20 cold starts of both units, each on a new metadata store, each served with the agent's header
+and none restarted, then a rotation applied by a reload.
 
 **systemd credentials.** systemd copies each credential into the unit's credentials directory
 when it starts (see *Secrets from files*); `%d` names that directory in the unit, so a `_file`
@@ -3186,6 +3277,20 @@ pod's group) and the override set, and was refused with the files at `0644`.
   admin listener stops last (so probes see the whole drain, `/readyz` 503 throughout), the
   evictor stops, touches and stats are flushed after the last commit, then the stores close and
   the process exits (R39).
+- Signals during startup. SIGTERM, SIGINT and SIGHUP are caught from the moment the async
+  runtime exists, before the configuration is read and long before a store opens; only the
+  first instant of the process (before the runtime has started, well under a millisecond) is left
+  to a signal's default action, which ends it. Under systemd that instant is longer with the
+  default `Type=simple`, which counts the service as started once forked, before it executes:
+  a unit that may be reloaded right after it starts takes `Type=exec` (see *Secrets managers*,
+  OpenBao Agent's template mode). Closing the instant altogether needs `Type=notify` (sd_notify),
+  not built. SIGTERM or SIGINT during startup stops the startup
+  where it is: what it has opened closes (a store being opened on the blocking pool finishes
+  opening and is closed, as the runtime waits for blocking work when it stops), nothing listens
+  yet, and the process exits with the normal shutdown code, 0. A SIGHUP during startup is kept
+  and applied once started (logged when it arrives), rather than ignored: what it asks to read
+  again (`_file` secrets, the configuration) may have changed after the startup read it, as when
+  a secrets manager renders a file and reloads the service while it starts.
 - Binary upgrade: under systemd, sockets come from socket activation (`LISTEN_FDS`, with
   `LISTEN_PID` checked): each passed TCP socket is matched to the listener (or `[admin]`) whose
   configured address it is bound to; a listener with no passed socket binds its own, and a
@@ -3222,6 +3327,73 @@ pod's group) and the override set, and was refused with the files at `0644`.
   documented (Envoy's header hash looks the name up in the request header map, which also holds
   pseudo-headers, but no doc or test shows `:path`); it is a fact to check on a test VM, not a
   dependency, since the lease makes affinity optional.
+
+### Container image
+
+The `Dockerfile` at the repository's root builds `ghcr.io/yashau/cachedaddy` for amd64 and
+arm64; `.github/workflows/image.yml` pushes it, with BuildKit's provenance and SBOM
+attestations, on a `v*` tag or by hand, never on a pull request.
+
+- **Base: distroless `cc` (Debian 13), the binary linked dynamically against glibc.** The binary
+  needs only glibc, libm and libgcc_s: TLS is rustls with `ring` (no OpenSSL), and the only C it
+  carries is ring's and zstd's, compiled in. `cc` adds those to distroless's `base` (CA
+  certificates, tzdata, `/etc/passwd` with `nonroot`, 65532), with no shell or package manager.
+  The CA bundle matters: the S3 client verifies with the platform's roots
+  (`rustls-platform-verifier`), the fetcher and PostgreSQL with the roots built in.
+- **Not a static musl build, though one works.** `x86_64-unknown-linux-musl` builds unchanged
+  (Alpine's toolchain; tested on a test VM: a static-pie binary, an image of 13 MB compressed on
+  distroless `static`, against 22 MB) but it is slower: musl's allocator and memcpy are slower
+  under many threads, and cachedaddy is a multi-threaded server moving bodies. Measured on the
+  test VMs (oha from one VM, both images on another with 4 cores, hot hits, 15 s each): 64 KiB
+  hits at 64 connections 12,100 requests/s with glibc and 6,900 with musl (43% fewer, and more
+  CPU per request); 1 MiB hits at 16 connections 1,950 against 1,340; at 64 connections both hit
+  the network's limit (about 2.8 GB/s). Making musl fast means bringing an allocator (mimalloc or
+  jemalloc, a dependency and C code of their own); the 9 MB saved is not worth that.
+- **Reproducible:** both base images and the Dockerfile frontend pinned by digest, the build image
+  is the Rust toolchain pinned in `mise.toml` (they move together), the arm64 cross compiler comes
+  from the Debian snapshot the build image was made from (`DEBIAN_SNAPSHOT`), crates by
+  `Cargo.lock`, and the workflow sets `SOURCE_DATE_EPOCH` to the commit's time with
+  `rewrite-timestamp`. The arm64 image is cross-compiled on the build host, never emulated.
+- **Contract (R47):** runs as 65532 with a read-only root filesystem; the only writable path is
+  `/var/lib/cachedaddy` (spool, and the default place for fs blobs and redb), a volume. The
+  default command is `serve --config /etc/cachedaddy/config.toml`; ports 8080 (client) and 9464
+  (admin) are the convention, and the configuration must move `[admin] address` off loopback for
+  probes to reach it. No `HEALTHCHECK`: the binary has no check command and the image no HTTP
+  client; orchestrators probe `/livez`, `/readyz` and `/startupz`. Signing (cosign) is not done
+  yet.
+- **Run on the test VMs** (Docker 29, `--read-only --cap-drop ALL --security-opt
+  no-new-privileges`, a named volume): the process is uid 65532 with no capabilities, seccomp on;
+  HashiCorp release files fetched from another VM matched their published SHA-256 and hit after
+  a restart. SIGTERM (`docker stop`) dropped `/readyz` to 503 at once and exited 0 when the
+  download in flight finished, or cut it at `shutdown.grace`. Two builds from scratch with the
+  same `SOURCE_DATE_EPOCH` gave identical image manifests for both platforms (only BuildKit's
+  provenance attestation differs). **A gap:** under Docker the client of a drained download lost
+  its last 3.5 MB (curl exit 56): cachedaddy exits once the body is written to the socket, and
+  Docker removes the container's network namespace, kernel send buffers with it. The same binary
+  under systemd, and the chart's pod on k3s, delivered every byte. The drain should wait for each
+  connection's send queue to empty (or for the client to close) before the process exits.
+
+### Helm chart
+
+`deploy/helm/cachedaddy` (its README and `values.yaml` are the reference): a Deployment, a
+Service, optionally an Ingress, an admin Service and a ServiceMonitor; the configuration as YAML
+rendered to TOML in a ConfigMap; secrets from existing Secrets as `secretKeyRef` variables or
+files mounted for `<key>_file`; a PersistentVolumeClaim at `/var/lib/cachedaddy` for the
+single-node stores. One workload kind for both shapes: a Deployment with `Recreate` for one pod
+on its own volume, a rolling update for replicas. It refuses more than one replica unless blobs
+are in S3 and metadata and leases in PostgreSQL, refuses an admin listener the probes cannot
+reach, and derives the termination grace period from `shutdown.grace` plus the preStop sleep.
+`mise run lint:k8s` lints it, renders it with each values file in its `ci/` directory, checks the
+renderings against the Kubernetes 1.30 and 1.34 schemas, and checks that each file in
+`ci/fail/` is refused with the expected reason.
+
+Run on k3s 1.34 on a test VM: the single-node shape (local-path volume, a NodePort, a header
+from a Secret file and an override from `secretKeyRef`) served misses and hits to another VM,
+ran as 65532 with a read-only root, no capabilities and seccomp, and on deletion slept, drained
+and delivered a download in flight whole; the replicated shape (two pods, RustFS and PostgreSQL)
+answered 20 concurrent requests for one new file, spread over both pods, with one upstream fetch.
+A Secret mounted with `defaultMode: 0400` was readable too: the kubelet adds the group's read
+bit for the pod's `fsGroup`, so the files are `0440`, owned by root and that group.
 
 ## Workspace layout
 
@@ -3261,7 +3433,7 @@ behind features; conformance suites are one crate every plugin's tests use.
   `CACHEDADDY_TEST_PG_CA_FILE` for TLS): CI and the test VMs. Elsewhere they pass after printing
   why they skipped (`skip` on the harness). CI's PostgreSQL is plain TCP on loopback; TLS with a
   private CA (`verify-full`) is covered on the test VMs. Before a release the S3 suite also runs
-  against a Ceph RGW.
+  against a Ceph RGW (last on 2026-11-29: every test passed; see *Blob store*, *Ceph RGW*).
 - **Integration and end-to-end tests** (real clients: docker, apt, npm, pip, mvn, go, cargo,
   composer, git, the Actions runner) run on dedicated test VMs, never on the development machine.
   The harness is [tests/e2e](../tests/e2e/README.md): shell scripts run over SSH against a server

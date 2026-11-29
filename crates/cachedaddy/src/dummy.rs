@@ -100,6 +100,9 @@ impl EvictionView for Dummy {
     fn blobs_by_last_used(&self) -> BoxStream<'_, Result<BlobSummary>> {
         nothing()
     }
+    fn blob_caches(&self, _: Digest) -> BoxFuture<'_, Result<Vec<CacheName>>> {
+        fail()
+    }
 }
 
 impl api::MetadataStore for Dummy {

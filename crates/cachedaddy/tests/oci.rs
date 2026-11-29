@@ -390,7 +390,7 @@ impl Cache {
             )
             .unwrap(),
         );
-        let limits = cachedaddy::serve::eviction_limits(config);
+        let limits = cachedaddy::serve::eviction_limits(config, &instances.caches);
         let evictor = Evictor::new(
             &fetcher,
             &metrics,
