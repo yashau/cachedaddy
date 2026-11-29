@@ -23,8 +23,10 @@ pub(crate) enum Refusal {
     Malformed(&'static str),
     /// An algorithm other than RS256, RS384 or RS512 (`none` and HMAC included).
     Algorithm,
-    /// No key of the set has its `kid` (or, without one, verifies it).
+    /// No key of the set has its `kid` for its algorithm.
     UnknownKey,
+    /// It names no `kid` and the set has several keys: which one signed it is not guessed.
+    NoKeyId,
     /// A key matched but the signature does not verify.
     Signature,
     /// `iss` is not the configured issuer.
@@ -45,6 +47,7 @@ impl std::fmt::Display for Refusal {
             Self::Malformed(what) => what,
             Self::Algorithm => "the token is not signed with RS256, RS384 or RS512",
             Self::UnknownKey => "the token is signed by a key the issuer does not publish",
+            Self::NoKeyId => "the token names no key (kid) and the issuer publishes several",
             Self::Signature => "the token's signature does not verify",
             Self::Issuer => "the token is from another issuer",
             Self::Expired => "the token has expired",
@@ -60,6 +63,9 @@ impl std::fmt::Display for Refusal {
 pub(crate) struct Key {
     /// Its `kid`, if it has one.
     pub(crate) id: Option<String>,
+    /// The algorithm it is published for (`alg`), if it names one: a token of another is not
+    /// checked against it.
+    pub(crate) alg: Option<String>,
     /// The modulus, big-endian.
     pub(crate) n: Vec<u8>,
     /// The exponent, big-endian.
@@ -77,6 +83,7 @@ struct Jwk {
     kid: Option<String>,
     #[serde(rename = "use")]
     usage: Option<String>,
+    alg: Option<String>,
     n: Option<String>,
     e: Option<String>,
 }
@@ -96,6 +103,7 @@ pub(crate) fn parse_jwks(document: &[u8]) -> Result<Vec<Key>, String> {
         .filter_map(|jwk| {
             Some(Key {
                 id: jwk.kid,
+                alg: jwk.alg,
                 n: URL_SAFE_NO_PAD.decode(jwk.n?.trim_end_matches('=')).ok()?,
                 e: URL_SAFE_NO_PAD.decode(jwk.e?.trim_end_matches('=')).ok()?,
             })
@@ -169,9 +177,13 @@ pub(crate) fn verify(token: &str, keys: &[Key], rules: &Rules<'_>) -> Result<Job
     let signature = decode(signature)
         .map_err(|_| Refusal::Malformed("the token's signature cannot be read"))?;
     let signed = &token[..header_and_payload_len(token)];
+    if header.kid.is_none() && keys.len() > 1 {
+        return Err(Refusal::NoKeyId);
+    }
     let candidates: Vec<&Key> = keys
         .iter()
         .filter(|key| header.kid.is_none() || key.id == header.kid)
+        .filter(|key| key.alg.as_deref().is_none_or(|alg| alg == header.alg))
         .collect();
     if candidates.is_empty() {
         return Err(Refusal::UnknownKey);

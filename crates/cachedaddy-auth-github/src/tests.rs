@@ -102,6 +102,8 @@ struct Issuer {
     up: Arc<AtomicBool>,
     fetches: Arc<AtomicUsize>,
     discovery_names: Arc<Mutex<Option<String>>>,
+    /// Where its discovery document says the keys are, if not here.
+    keys_at: Arc<Mutex<Option<String>>>,
 }
 
 impl Issuer {
@@ -112,30 +114,34 @@ impl Issuer {
         let up = Arc::new(AtomicBool::new(true));
         let fetches = Arc::new(AtomicUsize::new(0));
         let discovery_names = Arc::new(Mutex::new(None));
-        let (k, u, f, d) = (
+        let keys_at: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let (k, u, f, d, at) = (
             Arc::clone(&keys),
             Arc::clone(&up),
             Arc::clone(&fetches),
             Arc::clone(&discovery_names),
+            Arc::clone(&keys_at),
         );
         tokio::spawn(async move {
             loop {
                 let Ok((stream, _)) = listener.accept().await else {
                     return;
                 };
-                let (k, u, f, d) = (
+                let (k, u, f, d, at) = (
                     Arc::clone(&k),
                     Arc::clone(&u),
                     Arc::clone(&f),
                     Arc::clone(&d),
+                    Arc::clone(&at),
                 );
                 tokio::spawn(async move {
                     let service = service_fn(move |request: hyper::Request<Incoming>| {
-                        let (k, u, f, d) = (
+                        let (k, u, f, d, at) = (
                             Arc::clone(&k),
                             Arc::clone(&u),
                             Arc::clone(&f),
                             Arc::clone(&d),
+                            Arc::clone(&at),
                         );
                         async move {
                             let base = format!("http://{address}");
@@ -147,7 +153,15 @@ impl Issuer {
                                             .unwrap()
                                             .clone()
                                             .unwrap_or_else(|| base.clone());
-                                        (200, json!({"issuer": issuer, "jwks_uri": format!("{base}/.well-known/jwks")}).to_string())
+                                        let jwks_uri =
+                                            at.lock().unwrap().clone().unwrap_or_else(|| {
+                                                format!("{base}/.well-known/jwks")
+                                            });
+                                        (
+                                            200,
+                                            json!({"issuer": issuer, "jwks_uri": jwks_uri})
+                                                .to_string(),
+                                        )
                                     }
                                     "/.well-known/jwks" => {
                                         f.fetch_add(1, Ordering::SeqCst);
@@ -175,6 +189,7 @@ impl Issuer {
             up,
             fetches,
             discovery_names,
+            keys_at,
         }
     }
 
@@ -484,4 +499,95 @@ fn the_defaults_are_githubs() {
         toml::from_str::<Config>("audience = \"x\"").is_err(),
         "unknown keys are refused"
     );
+}
+
+#[tokio::test]
+async fn algorithm_confusion_is_refused() {
+    let current = key_pair(CURRENT);
+    let issuer = Issuer::start(json!({"keys": [jwk(&current, "k1")]})).await;
+    let validator = GithubValidator::start(config(&issuer.url())).await.unwrap();
+    let signed = format!(
+        "{}.{}",
+        URL_SAFE_NO_PAD.encode(json!({"alg": "HS256", "kid": "k1"}).to_string()),
+        URL_SAFE_NO_PAD.encode(claims(&issuer.url()).to_string())
+    );
+    // HMAC keyed with the public key's bytes, as published: the modulus, and the whole JWK.
+    let public: ring::rsa::PublicKeyComponents<Vec<u8>> = current.public().into();
+    for secret in [
+        public.n.clone(),
+        jwk(&current, "k1").to_string().into_bytes(),
+    ] {
+        let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, &secret);
+        let tag = ring::hmac::sign(&key, signed.as_bytes());
+        let token = format!("{signed}.{}", URL_SAFE_NO_PAD.encode(tag.as_ref()));
+        assert!(refused(&validator, token).await.contains("RS256"));
+    }
+    let none = format!(
+        "{}.{}.",
+        URL_SAFE_NO_PAD.encode(json!({"alg": "none"}).to_string()),
+        URL_SAFE_NO_PAD.encode(claims(&issuer.url()).to_string())
+    );
+    assert!(refused(&validator, none).await.contains("RS256"));
+}
+
+#[tokio::test]
+async fn a_token_without_a_kid_is_refused_when_the_issuer_publishes_several_keys() {
+    let current = key_pair(CURRENT);
+    let rotated = key_pair(ROTATED);
+    let issuer = Issuer::start(json!({"keys": [jwk(&current, "k1"), jwk(&rotated, "k2")]})).await;
+    let validator = GithubValidator::start(config(&issuer.url())).await.unwrap();
+    let bare = sign(&current, &json!({"alg": "RS256"}), &claims(&issuer.url()));
+    assert!(refused(&validator, bare).await.contains("names no key"));
+}
+
+#[tokio::test]
+async fn a_key_published_for_another_use_or_algorithm_is_not_used() {
+    let current = key_pair(CURRENT);
+    let rotated = key_pair(ROTATED);
+    let mut encryption = jwk(&current, "k1");
+    encryption["use"] = json!("enc");
+    let mut other_alg = jwk(&current, "k3");
+    other_alg["alg"] = json!("RS512");
+    let issuer = Issuer::start(json!({"keys": [encryption, other_alg, jwk(&rotated, "k2")]})).await;
+    let validator = GithubValidator::start(Config {
+        cooldown: HumanDuration(Duration::ZERO),
+        ..config(&issuer.url())
+    })
+    .await
+    .unwrap();
+    let as_encryption_key = sign(&current, &header("k1"), &claims(&issuer.url()));
+    assert!(
+        refused(&validator, as_encryption_key)
+            .await
+            .contains("does not publish")
+    );
+    let as_rs512_key = sign(&current, &header("k3"), &claims(&issuer.url()));
+    assert!(
+        refused(&validator, as_rs512_key)
+            .await
+            .contains("does not publish")
+    );
+    let good = sign(&rotated, &header("k2"), &claims(&issuer.url()));
+    assert_eq!(validator.validate(good).await.unwrap(), expected());
+}
+
+#[tokio::test]
+async fn keys_at_another_origin_than_the_issuers_are_not_fetched() {
+    let current = key_pair(CURRENT);
+    let issuer = Issuer::start(json!({"keys": [jwk(&current, "k1")]})).await;
+    // Another server, holding keys the attacker controls, named by the discovery document.
+    let elsewhere = Issuer::start(json!({"keys": [jwk(&current, "k1")]})).await;
+    *issuer.keys_at.lock().unwrap() = Some(format!("{}/.well-known/jwks", elsewhere.url()));
+    let validator = GithubValidator::start(config(&issuer.url())).await.unwrap();
+    let token = sign(&current, &header("k1"), &claims(&issuer.url()));
+    match validator.validate(token).await {
+        Err(Error::Unavailable(reason)) => assert!(reason.contains("another origin"), "{reason}"),
+        other => panic!("expected unavailable, got {other:?}"),
+    }
+    assert_eq!(
+        elsewhere.fetches(),
+        0,
+        "the other origin's keys are never fetched"
+    );
+    assert_eq!(issuer.fetches(), 0);
 }

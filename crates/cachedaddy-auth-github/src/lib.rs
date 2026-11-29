@@ -297,9 +297,26 @@ impl GithubValidator {
         {
             return Err(format!("{url} names another issuer"));
         }
-        discovery
+        let jwks_uri = discovery
             .jwks_uri
-            .ok_or_else(|| format!("{url} names no jwks_uri"))
+            .ok_or_else(|| format!("{url} names no jwks_uri"))?;
+        // Keys only from the issuer's own origin: a discovery document cannot send the cache
+        // to another host for them. A configured `jwks_url` is not held to this.
+        let origin = |text: &str| {
+            reqwest::Url::parse(text).ok().map(|u| {
+                (
+                    u.scheme().to_owned(),
+                    u.host_str().map(str::to_owned),
+                    u.port_or_known_default(),
+                )
+            })
+        };
+        if origin(&jwks_uri).is_none() || origin(&jwks_uri) != origin(&self.config.issuer) {
+            return Err(format!(
+                "{url} names keys at another origin than the issuer's ({jwks_uri})"
+            ));
+        }
+        Ok(jwks_uri)
     }
 
     /// Fetches the key set again for a token naming `kid`, a key not in it: one fetch for any
