@@ -3,7 +3,7 @@
 
 use std::collections::BTreeMap;
 use std::net::{Ipv4Addr, SocketAddr};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use cachedaddy_api::{ByteSize, HumanDuration, Secret};
@@ -23,7 +23,10 @@ pub struct Listener {
     /// Proxies whose forwarded headers are trusted for the client address and scheme (R44).
     #[serde(default)]
     pub trusted_proxies: Vec<AddrPrefix>,
-    /// TLS from certificate files; plain HTTP if absent.
+    /// The header family the trusted proxies set; the other family is ignored entirely.
+    #[serde(default)]
+    pub forwarded_headers: ForwardedHeaders,
+    /// TLS from certificate files or a certificate ACME keeps; plain HTTP if absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tls: Option<Tls>,
     /// Open connections at most; past it the listener stops accepting until one closes, so
@@ -51,6 +54,20 @@ pub struct Listener {
     /// more every `per / max`; past it, its requests with credentials get 429.
     #[serde(default)]
     pub auth_failures: AuthFailures,
+}
+
+/// Which forwarded headers a listener's trusted proxies set (R44). Only that family is read;
+/// the other is ignored, since proxies pass on what a client sent in a field they do not set
+/// themselves.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ForwardedHeaders {
+    /// `X-Forwarded-For`, `X-Forwarded-Proto` and `X-Forwarded-Host`: what Envoy, nginx's usual
+    /// configuration, Caddy, Traefik and ingress-nginx set.
+    #[default]
+    XForwarded,
+    /// `Forwarded` (RFC 7239).
+    Forwarded,
 }
 
 /// A limit on refused client credentials per client address, as a token bucket: `max` refusals
@@ -88,14 +105,74 @@ impl AuthFailures {
     }
 }
 
-/// A listener's TLS certificate and key, PEM files.
+/// A listener's TLS: a certificate and key in PEM files (`cert` and `key`), or a certificate
+/// ACME keeps (`certificate`, a `[[certificate]]` by name), never both.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Tls {
     /// The certificate chain.
-    pub cert: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cert: Option<PathBuf>,
     /// The private key.
-    pub key: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<PathBuf>,
+    /// The name of a certificate ACME keeps, swapped in on every renewal without a restart.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub certificate: Option<String>,
+}
+
+/// Where a listener's certificate comes from, once [`Tls`] is checked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TlsSource<'a> {
+    /// PEM files, read at startup and on every reload.
+    Files {
+        /// The certificate chain.
+        cert: &'a Path,
+        /// The private key.
+        key: &'a Path,
+    },
+    /// A certificate ACME keeps, by name.
+    Certificate(&'a str),
+}
+
+impl Tls {
+    /// TLS from PEM files.
+    #[must_use]
+    pub fn files(cert: PathBuf, key: PathBuf) -> Self {
+        Self {
+            cert: Some(cert),
+            key: Some(key),
+            certificate: None,
+        }
+    }
+
+    /// TLS with the certificate ACME keeps under `name`.
+    #[must_use]
+    pub fn certificate(name: impl Into<String>) -> Self {
+        Self {
+            cert: None,
+            key: None,
+            certificate: Some(name.into()),
+        }
+    }
+
+    /// Where the certificate comes from.
+    ///
+    /// # Errors
+    ///
+    /// Unless exactly one of the two ways is given whole: `cert` with `key`, or `certificate`.
+    pub fn source(&self) -> Result<TlsSource<'_>, &'static str> {
+        match (&self.cert, &self.key, &self.certificate) {
+            (Some(cert), Some(key), None) => Ok(TlsSource::Files { cert, key }),
+            (None, None, Some(name)) => Ok(TlsSource::Certificate(name)),
+            (_, _, Some(_)) => Err("give either `certificate` or `cert` and `key`, not both"),
+            (Some(_), None, None) => Err("`cert` needs `key`"),
+            (None, Some(_), None) => Err("`key` needs `cert`"),
+            (None, None, None) => Err(
+                "give `cert` and `key` (PEM files) or `certificate` (a [[certificate]] ACME keeps)",
+            ),
+        }
+    }
 }
 
 const fn default_max_connections() -> usize {
@@ -126,6 +203,7 @@ impl Listener {
             address,
             allow: Vec::new(),
             trusted_proxies: Vec::new(),
+            forwarded_headers: ForwardedHeaders::default(),
             tls: None,
             max_connections: default_max_connections(),
             max_header_size: default_max_header_size(),
@@ -267,6 +345,89 @@ impl Default for Touches {
         Self {
             interval: HumanDuration(Duration::from_secs(60)),
         }
+    }
+}
+
+/// `[stats]`: the stats history (R38) the admin listener's `/stats` serves.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Stats {
+    /// How often the counts kept in memory are added to the metadata store, in one transaction;
+    /// also at every bucket's end and at shutdown. A crash loses at most this much.
+    pub interval: HumanDuration,
+    /// How long hourly buckets are kept.
+    pub hourly_retention: HumanDuration,
+    /// How long daily buckets are kept.
+    pub daily_retention: HumanDuration,
+    /// The most stats groups a cache counts on their own in one hourly bucket; the rest count
+    /// together as the group `~other`, so a client cannot fill the store with made-up names.
+    pub max_groups: usize,
+    /// Named client address prefixes, each counted on its own: `{ ci = ["10.1.0.0/16"] }`. A
+    /// client in several counts under the longest prefix; one in none is in the cache's totals
+    /// only.
+    pub clients: BTreeMap<String, Vec<AddrPrefix>>,
+    /// The length of an "hour": `1h`. A day is 24 of them. Shorter only to watch buckets roll
+    /// over in a test; it must divide an hour into whole seconds.
+    pub bucket: HumanDuration,
+}
+
+impl Default for Stats {
+    fn default() -> Self {
+        Self {
+            interval: HumanDuration(Duration::from_secs(60)),
+            hourly_retention: HumanDuration(Duration::from_hours(24 * 7)),
+            daily_retention: HumanDuration(Duration::from_hours(24 * 90)),
+            max_groups: 1000,
+            clients: BTreeMap::new(),
+            bucket: HumanDuration(Duration::from_hours(1)),
+        }
+    }
+}
+
+impl Stats {
+    /// What is wrong with these settings, as (key within the table, message) pairs.
+    #[must_use]
+    pub fn problems(&self) -> Vec<(String, String)> {
+        let mut problems = Vec::new();
+        if self.interval.0 < Duration::from_secs(1) {
+            problems.push(("interval".to_owned(), "must be at least 1s".to_owned()));
+        }
+        let bucket = self.bucket.0;
+        if bucket.subsec_nanos() != 0 || bucket.is_zero() || 3600 % bucket.as_secs() != 0 {
+            problems.push((
+                "bucket".to_owned(),
+                "must divide an hour into whole seconds (1h, 30m, 1m, 10s...)".to_owned(),
+            ));
+        }
+        for (key, retention) in [
+            ("hourly_retention", self.hourly_retention),
+            ("daily_retention", self.daily_retention),
+        ] {
+            if retention.0 < bucket {
+                problems.push((
+                    key.to_owned(),
+                    format!("must be at least bucket ({bucket:?})"),
+                ));
+            }
+        }
+        if self.max_groups == 0 {
+            problems.push(("max_groups".to_owned(), "must be at least 1".to_owned()));
+        }
+        for (name, prefixes) in &self.clients {
+            if name.is_empty() || name.len() > 64 || name.chars().any(char::is_control) {
+                problems.push((
+                    format!("clients.{name}"),
+                    "a name is 1 to 64 printable characters".to_owned(),
+                ));
+            }
+            if prefixes.is_empty() {
+                problems.push((
+                    format!("clients.{name}"),
+                    "names no address prefix".to_owned(),
+                ));
+            }
+        }
+        problems
     }
 }
 

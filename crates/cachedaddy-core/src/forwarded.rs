@@ -1,19 +1,22 @@
 //! The client's address, scheme and host, from the socket or, behind a trusted proxy, from its
 //! forwarded headers (R44).
 //!
-//! Headers are believed only from a peer in the listener's `trusted_proxies`. `Forwarded`
-//! (RFC 7239) wins over `X-Forwarded-*` when both are present. The address list is walked from
-//! the right, past every trusted proxy; the first address that is not one is the client. An
-//! obfuscated or `unknown` address stops the walk, and the last trusted hop is taken as the
-//! client. The scheme and host come only from elements a trusted proxy added: in `Forwarded`, the
-//! one nearest the client that says; for `X-Forwarded-Proto` and `X-Forwarded-Host`, the last
-//! value, which the nearest proxy set.
+//! Headers are believed only from a peer in the listener's `trusted_proxies`, and only the family
+//! its `forwarded_headers` names: `X-Forwarded-*` (the default) or `Forwarded` (RFC 7239). The
+//! other family is ignored entirely, since proxies pass on whatever a client sent in a field they
+//! do not set themselves. The address list is walked from the right, past every trusted proxy;
+//! the first address that is not one is the client, so a client's own values to the left of what
+//! the proxy appended are never reached. An obfuscated or `unknown` address stops the walk, and
+//! the last trusted hop is taken as the client. The scheme and host come only from elements a
+//! trusted proxy added: in `Forwarded`, the one nearest the client that says; for
+//! `X-Forwarded-Proto` and `X-Forwarded-Host`, the last value, which the nearest proxy set.
 
 use std::net::IpAddr;
 
 use http::HeaderMap;
 
 use crate::net::AddrPrefix;
+use crate::settings::ForwardedHeaders;
 
 /// Where a request came from, as far as the listener can tell.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -31,9 +34,16 @@ fn trusted(proxies: &[AddrPrefix], address: IpAddr) -> bool {
     proxies.iter().any(|prefix| prefix.contains(address))
 }
 
-/// Resolves the origin of a request that arrived from `peer` (over TLS if `tls`).
+/// Resolves the origin of a request that arrived from `peer` (over TLS if `tls`), reading the
+/// `family` of forwarded headers when `peer` is one of `proxies`.
 #[must_use]
-pub fn resolve(peer: IpAddr, tls: bool, headers: &HeaderMap, proxies: &[AddrPrefix]) -> Origin {
+pub fn resolve(
+    peer: IpAddr,
+    tls: bool,
+    headers: &HeaderMap,
+    proxies: &[AddrPrefix],
+    family: ForwardedHeaders,
+) -> Origin {
     let mut origin = Origin {
         client: peer.to_canonical(),
         scheme: if tls { "https" } else { "http" },
@@ -42,8 +52,7 @@ pub fn resolve(peer: IpAddr, tls: bool, headers: &HeaderMap, proxies: &[AddrPref
     if !trusted(proxies, peer) {
         return origin;
     }
-    let forwarded: Vec<&str> = values(headers, "forwarded");
-    let hops = if forwarded.is_empty() {
+    let hops = if family == ForwardedHeaders::XForwarded {
         let mut hops: Vec<Hop> = list(&values(headers, "x-forwarded-for"))
             .map(|value| Hop {
                 address: parse_address(value),
@@ -64,7 +73,9 @@ pub fn resolve(peer: IpAddr, tls: bool, headers: &HeaderMap, proxies: &[AddrPref
         hops[end] = last;
         hops
     } else {
-        list(&forwarded).map(parse_element).collect()
+        list(&values(headers, "forwarded"))
+            .map(parse_element)
+            .collect()
     };
     for hop in hops.iter().rev() {
         origin = apply(origin, hop);
@@ -174,6 +185,10 @@ mod tests {
 
     use super::{Origin, resolve};
     use crate::net::AddrPrefix;
+    use crate::settings::ForwardedHeaders;
+
+    const XF: ForwardedHeaders = ForwardedHeaders::XForwarded;
+    const RFC: ForwardedHeaders = ForwardedHeaders::Forwarded;
 
     fn ip(text: &str) -> IpAddr {
         text.parse().unwrap()
@@ -213,11 +228,11 @@ mod tests {
             ("x-forwarded-proto", "https"),
         ]);
         assert_eq!(
-            resolve(ip("203.0.113.5"), false, &claims, &proxies()),
+            resolve(ip("203.0.113.5"), false, &claims, &proxies(), XF),
             origin("203.0.113.5", "http", None)
         );
         assert_eq!(
-            resolve(ip("203.0.113.5"), true, &HeaderMap::new(), &[]),
+            resolve(ip("203.0.113.5"), true, &HeaderMap::new(), &[], XF),
             origin("203.0.113.5", "https", None)
         );
     }
@@ -230,7 +245,7 @@ mod tests {
             ("x-forwarded-host", "npm.example.org"),
         ]);
         assert_eq!(
-            resolve(ip("10.0.0.2"), false, &claims, &proxies()),
+            resolve(ip("10.0.0.2"), false, &claims, &proxies(), XF),
             origin("192.0.2.60", "https", Some("npm.example.org"))
         );
     }
@@ -243,7 +258,7 @@ mod tests {
         for spoofed in ["198.51.100.66", "10.9.9.9"] {
             let claims = headers(&[("x-forwarded-for", &format!("{spoofed}, 192.0.2.60"))]);
             assert_eq!(
-                resolve(ip("10.0.0.2"), false, &claims, &proxies()).client,
+                resolve(ip("10.0.0.2"), false, &claims, &proxies(), XF).client,
                 ip("192.0.2.60"),
                 "{spoofed}"
             );
@@ -251,9 +266,42 @@ mod tests {
     }
 
     #[test]
-    fn forwarded_wins_and_takes_the_scheme_nearest_the_client() {
+    fn a_clients_forwarded_through_an_x_forwarded_proxy_changes_nothing() {
+        // The proxy appended to `X-Forwarded-For` and set the scheme, and passed on the
+        // client's own `Forwarded` (as Envoy, nginx, Caddy and Traefik do).
+        let honest = [
+            ("x-forwarded-for", "192.0.2.60"),
+            ("x-forwarded-proto", "https"),
+        ];
+        let mut claims = headers(&honest);
+        claims.append(
+            "forwarded",
+            "for=192.0.2.66;proto=http;host=evil.example"
+                .parse()
+                .unwrap(),
+        );
+        assert_eq!(
+            resolve(ip("10.0.0.2"), false, &claims, &proxies(), XF),
+            resolve(ip("10.0.0.2"), false, &headers(&honest), &proxies(), XF),
+        );
+        assert_eq!(
+            resolve(ip("10.0.0.2"), false, &claims, &proxies(), XF),
+            origin("192.0.2.60", "https", None)
+        );
+        // Nor does a `Forwarded` alone.
+        let claims = headers(&[("forwarded", "for=192.0.2.66;proto=https")]);
+        assert_eq!(
+            resolve(ip("10.0.0.2"), false, &claims, &proxies(), XF),
+            origin("10.0.0.2", "http", None)
+        );
+    }
+
+    #[test]
+    fn forwarded_takes_the_scheme_nearest_the_client_and_ignores_x_forwarded() {
         let claims = headers(&[
             ("x-forwarded-for", "203.0.113.1"),
+            ("x-forwarded-proto", "http"),
+            ("x-forwarded-host", "evil.example"),
             (
                 "forwarded",
                 r#"for=192.0.2.60;proto=https;host="cache.example.org:8443""#,
@@ -261,16 +309,45 @@ mod tests {
             ("forwarded", r#"for="[fd00::1]:4711";proto=http"#),
         ]);
         assert_eq!(
-            resolve(ip("10.0.0.2"), false, &claims, &proxies()),
+            resolve(ip("10.0.0.2"), false, &claims, &proxies(), RFC),
             origin("192.0.2.60", "https", Some("cache.example.org:8443"))
         );
+        // `X-Forwarded-*` alone says nothing to a listener reading `Forwarded`.
+        let claims = headers(&[
+            ("x-forwarded-for", "192.0.2.66"),
+            ("x-forwarded-proto", "https"),
+            ("x-forwarded-host", "evil.example"),
+        ]);
+        assert_eq!(
+            resolve(ip("10.0.0.2"), false, &claims, &proxies(), RFC),
+            origin("10.0.0.2", "http", None)
+        );
+    }
+
+    #[test]
+    fn a_clients_forwarded_elements_left_of_the_proxys_are_not_reached() {
+        // The proxy appended its element to the client's own: the walk stops at the client.
+        for spoofed in [
+            "for=198.51.100.66;host=evil.example",
+            "for=10.9.9.9;proto=http",
+        ] {
+            let claims = headers(&[
+                ("forwarded", spoofed),
+                ("forwarded", "for=192.0.2.60;proto=https"),
+            ]);
+            assert_eq!(
+                resolve(ip("10.0.0.2"), false, &claims, &proxies(), RFC),
+                origin("192.0.2.60", "https", None),
+                "{spoofed}"
+            );
+        }
     }
 
     #[test]
     fn an_unknown_hop_stops_at_the_last_trusted_address() {
         let claims = headers(&[("forwarded", "for=unknown, for=10.3.3.3")]);
         assert_eq!(
-            resolve(ip("10.0.0.2"), false, &claims, &proxies()).client,
+            resolve(ip("10.0.0.2"), false, &claims, &proxies(), RFC).client,
             ip("10.3.3.3")
         );
     }
@@ -279,7 +356,7 @@ mod tests {
     fn a_proxy_may_set_only_the_scheme() {
         let claims = headers(&[("x-forwarded-proto", "https")]);
         assert_eq!(
-            resolve(ip("::ffff:10.0.0.2"), false, &claims, &proxies()),
+            resolve(ip("::ffff:10.0.0.2"), false, &claims, &proxies(), XF),
             origin("10.0.0.2", "https", None)
         );
     }

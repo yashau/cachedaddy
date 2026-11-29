@@ -16,7 +16,8 @@ use cachedaddy::{banner, logging, serve};
 use cachedaddy_api::{CacheName, Protocol};
 use cachedaddy_core::evict::{Limits, built_in};
 use cachedaddy_core::{
-    Evictor, Fetcher, Inherited, Metrics, Options, Server, Telemetry, connection_memory,
+    Evictor, Fetcher, Inherited, Metrics, Options, Server, Stats, SystemClock, Telemetry,
+    connection_memory,
 };
 use clap::{Parser, Subcommand};
 use tokio::signal::unix::{Signal, SignalKind, signal};
@@ -308,11 +309,13 @@ impl Signals {
 /// What a startup built: what serves, and what stops with it.
 struct Started {
     instances: Instances,
+    acme: cachedaddy_acme::Manager,
     fetcher: Arc<Fetcher>,
     evictor: Evictor,
     limits: Limits,
     server: Server,
     metrics: Arc<Metrics>,
+    stats: Arc<Stats>,
 }
 
 async fn run(
@@ -366,15 +369,18 @@ async fn run(
     };
     let Started {
         instances,
+        acme,
         fetcher,
         evictor,
         limits,
         server,
         metrics,
+        stats,
     } = started;
-    // Both in the background: serving starts at once (R39).
+    // In the background: serving starts at once (R39).
     evictor.spawn();
     evictor.spawn_reconcile();
+    stats.spawn();
     info!(
         caches = instances.caches.len(),
         "running; waiting for SIGTERM or SIGINT"
@@ -385,6 +391,7 @@ async fn run(
         server: &server,
         evictor: &evictor,
         limits: &limits,
+        stats: &stats,
         started: &config,
         notifier: &notifier,
     };
@@ -403,8 +410,12 @@ async fn run(
         "{signal}: draining in-flight requests (grace {grace:?})"
     ));
     drain(server, grace).await;
+    acme.shutdown().await;
     evictor.shutdown().await;
     drop(evictor);
+    // The last requests' and evictions' counts go to the metadata store before it closes.
+    stats.shutdown().await;
+    drop(stats);
     // The last touches go to the metadata store before it closes.
     fetcher.shutdown().await;
     drop(fetcher);
@@ -439,7 +450,7 @@ async fn start(
             return None;
         }
     };
-    let spec = match serve::spec(
+    let mut spec = match serve::spec(
         config,
         &instances.caches,
         &instances.validators,
@@ -451,6 +462,8 @@ async fn start(
             return None;
         }
     };
+    let acme = acme(config, &instances, &metrics).await?;
+    spec.certificates = acme.certificates();
     let fetcher = match Fetcher::new(
         Arc::clone(&instances.blob),
         Arc::clone(&instances.metadata),
@@ -471,6 +484,13 @@ async fn start(
         }
     };
     let (evictor, limits) = evictor(config, &instances.caches, &fetcher, &metrics).await?;
+    let stats = Stats::new(
+        &metrics,
+        Arc::clone(&instances.metadata),
+        config.stats.clone(),
+        serve::eviction_caches(config),
+        Arc::new(SystemClock),
+    );
     let server = match Server::start(
         spec,
         Arc::clone(&fetcher) as _,
@@ -489,15 +509,29 @@ async fn start(
     for address in server.addresses().await {
         info!(%address, "listening");
     }
-    info!(address = %server.admin_address(), "admin listener serving /livez, /readyz, /startupz, /metrics");
+    info!(address = %server.admin_address(), "admin listener serving /livez, /readyz, /startupz, /metrics, /stats");
     Some(Started {
         instances,
+        acme,
         fetcher,
         evictor,
         limits,
         server,
         metrics,
+        stats,
     })
+}
+
+/// ACME for `config`'s certificates (see [`serve::acme`]); `None` (logged) if it cannot start.
+async fn acme(
+    config: &config::Config,
+    instances: &config::Instances,
+    metrics: &Metrics,
+) -> Option<cachedaddy_acme::Manager> {
+    serve::acme(config, instances, metrics)
+        .await
+        .map_err(|error| error!(%error, "cannot start ACME"))
+        .ok()
 }
 
 /// Drains the server within `grace` (see [`Server::shutdown`]) and says what it had to cut.
@@ -582,6 +616,8 @@ struct Running<'a> {
     evictor: &'a Evictor,
     /// The eviction limits started with: `[limits]` and `[eviction]` need a restart.
     limits: &'a Limits,
+    /// The stats history, which follows the caches; `[stats]` needs a restart.
+    stats: &'a Stats,
     /// The configuration started with, whose restart-only sections stay in force.
     started: &'a config::Config,
     notifier: &'a Notifier,
@@ -651,6 +687,7 @@ async fn reload(running: &Running<'_>, loaded: Loaded, grace: &mut Duration) -> 
                     error!(%error, "SIGHUP: the caches' eviction limits stay as they were");
                 }
             }
+            running.stats.reconfigure(serve::eviction_caches(&config));
             info!(
                 caches,
                 added = ?reloaded.added,

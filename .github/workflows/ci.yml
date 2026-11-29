@@ -69,3 +69,7 @@ jobs:
       # (pinned in mise.toml) on a scratch directory, gone with the job; each test has a schema of
       # its own. After the gate, so it reuses the gate's build.
       - run: mise run test:pg
+      # ACME against Pebble (pinned in mise.toml): each test starts its own on loopback, with the
+      # RFC 2136 provider updating an in-process DNS server Pebble validates against. After the
+      # gate, so it reuses the gate's build.
+      - run: mise run test:acme

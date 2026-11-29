@@ -1036,6 +1036,7 @@ impl Harness {
                     allow: Vec::new(),
                 },
                 routes: RouteTable::new(vec![route]).unwrap(),
+                certificates: crate::Certificates::new(),
             },
             Arc::clone(&fetcher) as _,
             Arc::clone(&metrics),
@@ -1069,10 +1070,13 @@ impl Harness {
             .await
             .unwrap();
         tokio::spawn(connection);
-        let mut request = http::Request::builder()
-            .method(method)
-            .uri(path)
-            .header("host", "cache.test");
+        let mut request = http::Request::builder().method(method).uri(path);
+        if !headers
+            .iter()
+            .any(|(name, _)| name.eq_ignore_ascii_case("host"))
+        {
+            request = request.header("host", "cache.test");
+        }
         for (name, value) in headers {
             request = request.header(*name, *value);
         }
@@ -1220,6 +1224,13 @@ async fn a_miss_then_a_hit() {
     assert!(h.metric("cachedaddy_bytes_served_bytes_total") >= 22);
     assert!(h.metric("cachedaddy_upstream_bytes_bytes_total") >= 11);
     assert!(h.metric("http_client_request_duration_seconds_count") >= 1);
+    let stats = h.metrics.stats.totals("test");
+    assert_eq!(
+        stats.upstream_bytes,
+        h.metric("cachedaddy_upstream_bytes_bytes_total"),
+        "the stats history counts the upstream bytes the instrument does"
+    );
+    assert_eq!(stats.upstream_errors, 0);
     // A client's conditional request on a hit.
     let conditional = h.get_with("/i/hello", &[("if-none-match", "\"v1\"")]).await;
     assert_eq!(conditional.status, 304);
@@ -1306,6 +1317,10 @@ async fn upstream_failure_serves_the_stale_copy_marked_stale() {
     assert_eq!(stale.text(), "fresh copy");
     assert!(stale.header("warning").starts_with("110 "), "{stale:?}");
     assert_eq!(h.metric("cachedaddy_stale_total"), 1);
+    assert!(
+        h.metrics.stats.totals("test").upstream_errors >= 1,
+        "the failed upstream call is in the stats history"
+    );
     h.stop().await;
 
     // With no stale allowance, the failure is the client's.
@@ -2664,6 +2679,41 @@ async fn synthesised_pass_through_and_rewritten_documents() {
     assert_eq!(doc.header("content-type"), "text/plain");
     assert_eq!(h.get("/r/doc").await.text(), "see http://cache.test/file");
     assert_eq!(h.upstream.count("/doc"), 1);
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn spellings_of_one_host_share_one_rewritten_entry() {
+    let h = Harness::new().await;
+    // The five spellings of one Host the Envoy run sent: one fetch, one entry.
+    for host in [
+        "cache.test",
+        "CACHE.TEST",
+        "cache.test:80",
+        "cache.test.",
+        "Cache.Test.:80",
+    ] {
+        let doc = h.get_with("/r/doc", &[("host", host)]).await;
+        assert_eq!(doc.text(), "see http://cache.test/file", "{host}");
+    }
+    assert_eq!(h.upstream.count("/doc"), 1);
+    let entries = || async {
+        let mut entries = h
+            .metadata
+            .entries_by_last_used(CacheName::new("test").unwrap());
+        let mut count = 0;
+        while let Some(entry) = next(&mut entries).await {
+            entry.unwrap();
+            count += 1;
+        }
+        count
+    };
+    assert_eq!(entries().await, 1);
+    // Another port is another endpoint, with its own entry.
+    let doc = h.get_with("/r/doc", &[("host", "cache.test:8080")]).await;
+    assert_eq!(doc.text(), "see http://cache.test:8080/file");
+    assert_eq!(h.upstream.count("/doc"), 2);
+    assert_eq!(entries().await, 2);
     h.stop().await;
 }
 

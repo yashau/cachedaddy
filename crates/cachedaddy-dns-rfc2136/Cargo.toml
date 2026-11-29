@@ -1,0 +1,31 @@
+[package]
+name = "cachedaddy-dns-rfc2136"
+description = "The RFC 2136 DNS-01 provider of cachedaddy: challenge records by DNS UPDATE, signed with TSIG"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[features]
+# A fake authoritative server (queries, and updates checked with TSIG) for other crates' tests.
+testing = []
+
+[dependencies]
+cachedaddy-api.workspace = true
+# The TSIG secret, base64 as in BIND's and Knot's key files; already in the build through hickory.
+data-encoding.workspace = true
+# Update messages and the TSIG signer (`dnssec-ring`: HMAC by ring, no aws-lc-rs).
+hickory-proto = { workspace = true, features = ["dnssec-ring", "std"] }
+serde.workspace = true
+tokio = { workspace = true, features = ["io-util", "net", "rt", "time"] }
+tracing.workspace = true
+
+[dev-dependencies]
+cachedaddy-conformance.workspace = true
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+toml.workspace = true
+
+[lints]
+workspace = true

@@ -43,7 +43,8 @@ impl Protocol for Echo {
                 upstreams: Vec::new(),
                 expected_digest: None,
                 rewrite: false,
-                group: None,
+                // The first segment, as a package name would be.
+                group: path.split('/').nth(1).map(str::to_owned),
                 fresh_after: Vec::new(),
             }),
         }
@@ -181,6 +182,7 @@ async fn start_with(listener: Listener, routes: Vec<Route>, handler: Arc<dyn Han
             listeners: vec![listener],
             admin: admin(),
             routes: RouteTable::new(routes).unwrap(),
+            certificates: crate::Certificates::new(),
         },
         handler,
         Arc::new(Metrics::new().unwrap()),
@@ -258,9 +260,84 @@ async fn routes_by_host_and_alias() {
     assert!(
         reply
             .body
-            .contains("base_url: http://NPM-old.example.org:8080\n"),
+            .contains("base_url: http://npm-old.example.org:8080\n"),
         "{reply:?}"
     );
+}
+
+#[tokio::test]
+async fn spellings_of_one_host_are_one_base_url() {
+    let (_server, address) = start(Listener::new(local())).await;
+    // The five spellings the Envoy run sent (case, port, trailing dot), and two more.
+    for host in [
+        "npm.example.org",
+        "NPM.EXAMPLE.ORG",
+        "npm.example.org:80",
+        "npm.example.org.",
+        "Npm.Example.Org.:80",
+        "npm.example.org:",
+        "npm.example.org:0080",
+    ] {
+        let reply = send(address, &get(host, "/lodash")).await;
+        assert!(reply.body.contains("cache: npm\n"), "{host}: {reply:?}");
+        assert!(
+            reply.body.contains("base_url: http://npm.example.org\n"),
+            "{host}: {reply:?}"
+        );
+    }
+    // Another port is another endpoint; so is 443 over plain HTTP.
+    for (host, base) in [
+        ("NPM.example.org.:8080", "http://npm.example.org:8080"),
+        ("npm.example.org:443", "http://npm.example.org:443"),
+    ] {
+        let reply = send(address, &get(host, "/lodash")).await;
+        assert!(
+            reply.body.contains(&format!("base_url: {base}\n")),
+            "{host}: {reply:?}"
+        );
+    }
+    // Behind a trusted proxy, the default port is the forwarded scheme's.
+    let mut listener = Listener::new(local());
+    listener.trusted_proxies = prefixes(&["127.0.0.0/8"]);
+    let (_server, address) = start(listener).await;
+    for (headers, base) in [
+        (
+            "X-Forwarded-Proto: https\r\nX-Forwarded-Host: NPM.example.org.:443\r\n",
+            "https://npm.example.org",
+        ),
+        (
+            "X-Forwarded-Proto: https\r\nX-Forwarded-Host: npm.example.org:80\r\n",
+            "https://npm.example.org:80",
+        ),
+    ] {
+        let reply = send(address, &with_headers("internal", "/lodash", headers)).await;
+        assert!(
+            reply.body.contains(&format!("base_url: {base}\n")),
+            "{headers}: {reply:?}"
+        );
+    }
+    let reply = send(
+        address,
+        &with_headers(
+            "npm.example.org:443",
+            "/lodash",
+            "X-Forwarded-Proto: https\r\n",
+        ),
+    )
+    .await;
+    assert!(
+        reply.body.contains("base_url: https://npm.example.org\n"),
+        "{reply:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_host_that_is_not_a_host_and_port_is_400() {
+    let (_server, address) = start(Listener::new(local())).await;
+    for host in ["npm.example.org:99999", "npm.example.org:http", "[::1"] {
+        let reply = send(address, &get(host, "/lodash")).await;
+        assert_eq!(reply.status, 400, "{host}: {reply:?}");
+    }
 }
 
 #[tokio::test]
@@ -391,8 +468,73 @@ async fn allowlists_see_the_client_behind_a_trusted_proxy() {
         "X-Forwarded-For: 192.0.2.9\r\n",
     );
     assert_eq!(send(address, &forwarded).await.status, 501);
-    let forwarded = with_headers("npm.example.org", "/x", "Forwarded: for=198.51.100.1\r\n");
+    let forwarded = with_headers("npm.example.org", "/x", "X-Forwarded-For: 198.51.100.1\r\n");
     assert_eq!(send(address, &forwarded).await.status, 403);
+}
+
+#[tokio::test]
+async fn a_clients_forwarded_through_a_trusted_proxy_changes_nothing_by_default() {
+    // What a client sends when the proxy (Envoy, nginx, Caddy, Traefik, ingress-nginx) passes
+    // its `Forwarded` on, beside the `X-Forwarded-*` the proxy set.
+    let proxy = "X-Forwarded-For: 198.51.100.9\r\nX-Forwarded-Proto: https\r\n";
+    let spoof = "Forwarded: for=192.0.2.66;proto=http;host=members.example.org\r\n";
+    let mut listener = Listener::new(local());
+    listener.trusted_proxies = prefixes(&["127.0.0.0/8"]);
+    let (_server, address) = start(listener).await;
+    let honest = send(address, &with_headers("npm.example.org", "/x", proxy)).await;
+    assert!(
+        honest.body.contains("base_url: https://npm.example.org\n"),
+        "{honest:?}"
+    );
+    let spoofed = send(
+        address,
+        &with_headers("npm.example.org", "/x", &format!("{spoof}{proxy}")),
+    )
+    .await;
+    assert_eq!(spoofed.status, honest.status, "{spoofed:?}");
+    assert_eq!(spoofed.body, honest.body);
+    // The members cache admits 192.0.2.0/24: the client's claim to be in it is not believed.
+    let reply = send(
+        address,
+        &with_headers("members.example.org", "/x", &format!("{spoof}{proxy}")),
+    )
+    .await;
+    assert_eq!(reply.status, 403, "{reply:?}");
+}
+
+#[tokio::test]
+async fn a_listener_reading_forwarded_ignores_x_forwarded() {
+    let mut listener = Listener::new(local());
+    listener.trusted_proxies = prefixes(&["127.0.0.0/8"]);
+    listener.forwarded_headers = crate::settings::ForwardedHeaders::Forwarded;
+    let (_server, address) = start(listener).await;
+    let claims = "X-Forwarded-For: 192.0.2.9\r\nX-Forwarded-Proto: https\r\nX-Forwarded-Host: npm.example.org\r\n";
+    let reply = send(address, &with_headers("members.example.org", "/x", claims)).await;
+    assert_eq!(reply.status, 403, "{reply:?}");
+    let reply = send(address, &with_headers("internal", "/x", claims)).await;
+    assert_eq!(reply.status, 404, "{reply:?}");
+    let reply = send(address, &with_headers("npm.example.org", "/x", claims)).await;
+    assert!(
+        reply.body.contains("base_url: http://npm.example.org\n"),
+        "{reply:?}"
+    );
+    // Its own family is believed.
+    let forwarded = "Forwarded: for=192.0.2.9;proto=https;host=npm.example.org\r\nX-Forwarded-For: 203.0.113.1\r\n";
+    let reply = send(address, &with_headers("internal", "/x", forwarded)).await;
+    assert!(
+        reply.body.contains("base_url: https://npm.example.org\n"),
+        "{reply:?}"
+    );
+    let reply = send(
+        address,
+        &with_headers(
+            "members.example.org",
+            "/x",
+            "Forwarded: for=192.0.2.9\r\nX-Forwarded-For: 203.0.113.1\r\n",
+        ),
+    )
+    .await;
+    assert_eq!(reply.status, 501, "{reply:?}");
 }
 
 #[tokio::test]
@@ -583,6 +725,109 @@ async fn health_endpoints() {
     server.health().set_draining();
     assert_eq!(send(admin, &get("localhost", "/readyz")).await.status, 503);
     assert_eq!(send(admin, &get("localhost", "/livez")).await.status, 200);
+}
+
+/// Requests reach the stats history from the router, with their cache, group and named client,
+/// and the admin listener serves it as JSON, flushed or not.
+#[tokio::test]
+async fn the_stats_api_counts_routed_requests() {
+    let dir = tempfile::tempdir().unwrap();
+    let store: Arc<dyn cachedaddy_api::MetadataStore> = Arc::new(
+        cachedaddy_meta_redb::RedbMetadataStore::open(
+            dir.path().join("meta.redb"),
+            cachedaddy_api::ByteSize(1 << 20),
+        )
+        .await
+        .unwrap(),
+    );
+    let metrics = Arc::new(Metrics::new().unwrap());
+    let mut settings = crate::settings::Stats::default();
+    settings
+        .clients
+        .insert("local".to_owned(), prefixes(&["127.0.0.0/8"]));
+    let stats = crate::Stats::new(
+        &metrics,
+        Arc::clone(&store),
+        settings,
+        vec![(CacheName::new("npm").unwrap(), "echo".to_owned())],
+        Arc::new(crate::SystemClock),
+    );
+    let server = Server::start(
+        Spec {
+            listeners: vec![Listener::new(local())],
+            admin: admin(),
+            routes: RouteTable::new(caches()).unwrap(),
+            certificates: crate::Certificates::new(),
+        },
+        Arc::new(PlanStub),
+        Arc::clone(&metrics),
+        Inherited::default(),
+    )
+    .await
+    .unwrap();
+    let address = server.addresses().await[0];
+    let admin = server.admin_address();
+    for path in ["/lodash/-/lodash-4.tgz", "/lodash", "/react"] {
+        assert_eq!(
+            send(address, &get("npm.example.org", path)).await.status,
+            501
+        );
+    }
+    let mut tries = 0;
+    let top = loop {
+        // The record is written when the response body ends, just after the client has it.
+        let reply = send(admin, &get("localhost", "/stats/top?cache=npm")).await;
+        assert_eq!(reply.status, 200, "{reply:?}");
+        assert!(
+            reply.head.contains("content-type: application/json"),
+            "{reply:?}"
+        );
+        let top: serde_json::Value = serde_json::from_str(&reply.body).unwrap();
+        tries += 1;
+        if top["items"][1]["requests"] == 1 || tries == 50 {
+            break top;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    assert_eq!(top["items"][0]["name"], "lodash");
+    assert_eq!(top["items"][0]["requests"], 2);
+    assert_eq!(top["items"][0]["errors"], 2, "the stub answers 501");
+    assert_eq!(top["items"][1]["name"], "react");
+    stats.flush().await.unwrap();
+    let reply = send(admin, &get("localhost", "/stats")).await;
+    let summary: serde_json::Value = serde_json::from_str(&reply.body).unwrap();
+    assert_eq!(summary["caches"][0]["cache"], "npm");
+    assert_eq!(summary["caches"][0]["24h"]["requests"], 3, "{summary}");
+    assert!(
+        summary["caches"][0]["24h"]["bytes_served"]
+            .as_u64()
+            .unwrap()
+            > 0
+    );
+    let reply = send(admin, &get("localhost", "/stats?period=hour&client=local")).await;
+    let series: serde_json::Value = serde_json::from_str(&reply.body).unwrap();
+    assert_eq!(series["points"][23]["requests"], 3, "{series}");
+    for (path, status) in [
+        ("/stats?cache=npm", 400),
+        ("/stats/top?bogus=1", 400),
+        ("/stats?period=hour&from=%zz", 400),
+        ("/stats/top?by=package", 400),
+    ] {
+        let reply = send(admin, &get("localhost", path)).await;
+        assert_eq!(reply.status, status, "{path}: {reply:?}");
+        let error: serde_json::Value = serde_json::from_str(&reply.body).unwrap();
+        assert!(error["error"].is_string(), "{path}: {reply:?}");
+    }
+    server.shutdown(Duration::from_secs(1)).await;
+}
+
+/// Without a stats history, the stats API says so.
+#[tokio::test]
+async fn the_stats_api_needs_a_history() {
+    let (server, _) = start(Listener::new(local())).await;
+    let reply = send(server.admin_address(), &get("localhost", "/stats")).await;
+    assert_eq!(reply.status, 404, "{reply:?}");
+    assert!(reply.body.contains("not running"), "{reply:?}");
 }
 
 /// A blob store whose probe answers as a test sets it: fine, failing, or never.
@@ -967,10 +1212,10 @@ async fn reload_moves_listeners_and_refuses_a_bad_configuration() {
     let old = server.addresses().await[0];
 
     let mut broken = Listener::new(local());
-    broken.tls = Some(Tls {
-        cert: PathBuf::from("/nonexistent/cert.pem"),
-        key: PathBuf::from("/nonexistent/key.pem"),
-    });
+    broken.tls = Some(Tls::files(
+        PathBuf::from("/nonexistent/cert.pem"),
+        PathBuf::from("/nonexistent/key.pem"),
+    ));
     let error = server
         .reload(
             vec![broken],
@@ -1049,10 +1294,10 @@ async fn tls_serves_both_protocols_by_alpn() {
     let certified = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).unwrap();
     let mut scratch = Scratch::new();
     let mut listener = Listener::new(local());
-    listener.tls = Some(Tls {
-        cert: scratch.write("cert.pem", &certified.cert.pem()),
-        key: scratch.write("key.pem", &certified.signing_key.serialize_pem()),
-    });
+    listener.tls = Some(Tls::files(
+        scratch.write("cert.pem", &certified.cert.pem()),
+        scratch.write("key.pem", &certified.signing_key.serialize_pem()),
+    ));
     let server = start_with(
         listener,
         vec![route("local", &["localhost"], "/")],
@@ -1122,6 +1367,7 @@ async fn inherited_sockets_are_used_for_their_address() {
             listeners: vec![Listener::new(address)],
             admin: admin(),
             routes: RouteTable::new(caches()).unwrap(),
+            certificates: crate::Certificates::new(),
         },
         Arc::new(PlanStub),
         Arc::new(Metrics::new().unwrap()),

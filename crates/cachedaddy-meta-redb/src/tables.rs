@@ -11,6 +11,11 @@
 //! | `cache_blobs` | (cache, digest) | how many of the cache's entries refer to the blob |
 //! | `cache_sizes` | cache | bytes of the distinct blobs the cache refers to |
 //! | `orphans` | (orphaned-at, digest) | none: unreferenced blobs, oldest first |
+//! | `stats_hourly`, `stats_daily` | (bucket start in seconds, cache, kind, name) | the twelve counts, the storage level |
+//! | `state` | key | a state document (ACME accounts and certificates) |
+//!
+//! `state` joined after schema version 2 without raising it (a read finds a store without it
+//! empty); the stats tables raised it to 3, so every store of this build has all of them.
 //!
 //! Times are nanoseconds since the Unix epoch. Every index is maintained in the same
 //! transaction as the rows it indexes, so none can drift from them.
@@ -22,7 +27,7 @@ use redb::{ReadableTable, Table, TableDefinition, WriteTransaction};
 
 /// This build's table layout. Raised with every change to a table or its encoding; a store with
 /// another version is refused at open, and moved across by export and import.
-pub(crate) const SCHEMA_VERSION: u64 = 2;
+pub(crate) const SCHEMA_VERSION: u64 = 3;
 
 /// The redb major version, which is its file format: redb promises no compatibility across
 /// majors. Kept equal to the major of the `redb` dependency.
@@ -56,6 +61,18 @@ pub(crate) const CACHE_BLOBS: TableDefinition<(&str, [u8; 32]), u64> =
     TableDefinition::new("cache_blobs");
 pub(crate) const CACHE_SIZES: TableDefinition<&str, u64> = TableDefinition::new("cache_sizes");
 pub(crate) const ORPHANS: TableDefinition<(u64, [u8; 32]), ()> = TableDefinition::new("orphans");
+pub(crate) const STATS_HOURLY: TableDefinition<StatsKey, StatsValue> =
+    TableDefinition::new("stats_hourly");
+pub(crate) const STATS_DAILY: TableDefinition<StatsKey, StatsValue> =
+    TableDefinition::new("stats_daily");
+
+/// A stats row's key: its bucket's start in seconds since the Unix epoch, the cache, the kind
+/// (`cache`, `group`, `client`) and the group's or client's name (empty for the cache).
+pub(crate) type StatsKey = (u64, &'static str, &'static str, &'static str);
+
+/// A stats row: the twelve counts in `StatsCounts::counts` order, and the storage level.
+pub(crate) type StatsValue = ([u64; 12], Option<u64>);
+pub(crate) const STATE: TableDefinition<&str, &[u8]> = TableDefinition::new("state");
 
 pub(crate) const SCHEMA_KEY: &str = "schema";
 pub(crate) const FORMAT_KEY: &str = "format";
@@ -179,6 +196,9 @@ pub(crate) struct Tables<'t> {
     cache_blobs: Table<'t, (&'static str, [u8; 32]), u64>,
     cache_sizes: Table<'t, &'static str, u64>,
     orphans: Table<'t, (u64, [u8; 32]), ()>,
+    stats_hourly: Table<'t, StatsKey, StatsValue>,
+    stats_daily: Table<'t, StatsKey, StatsValue>,
+    state: Table<'t, &'static str, &'static [u8]>,
 }
 
 impl<'t> Tables<'t> {
@@ -194,7 +214,63 @@ impl<'t> Tables<'t> {
             cache_blobs: txn.open_table(CACHE_BLOBS).map_err(backend)?,
             cache_sizes: txn.open_table(CACHE_SIZES).map_err(backend)?,
             orphans: txn.open_table(ORPHANS).map_err(backend)?,
+            state: txn.open_table(STATE).map_err(backend)?,
+            stats_hourly: txn.open_table(STATS_HOURLY).map_err(backend)?,
+            stats_daily: txn.open_table(STATS_DAILY).map_err(backend)?,
         })
+    }
+
+    /// Adds `counts` to a stats row (created at zero if absent); `storage`, if given, replaces
+    /// its storage level.
+    pub(crate) fn add_stats(
+        &mut self,
+        daily: bool,
+        key: (u64, &str, &str, &str),
+        counts: [u64; 12],
+        storage: Option<u64>,
+    ) -> Result<()> {
+        let table = if daily {
+            &mut self.stats_daily
+        } else {
+            &mut self.stats_hourly
+        };
+        let (mut sum, mut level) = table
+            .get(key)
+            .map_err(backend)?
+            .map_or(([0; 12], None), |row| row.value());
+        for (total, count) in sum.iter_mut().zip(counts) {
+            *total = total.saturating_add(count);
+        }
+        if storage.is_some() {
+            level = storage;
+        }
+        table.insert(key, (sum, level)).map_err(backend)?;
+        Ok(())
+    }
+
+    /// Deletes the stats rows of one period whose bucket starts before `before` (seconds), and
+    /// says how many.
+    pub(crate) fn prune_stats(&mut self, daily: bool, before: u64) -> Result<u64> {
+        let table = if daily {
+            &mut self.stats_daily
+        } else {
+            &mut self.stats_hourly
+        };
+        let mut pruned = 0;
+        // Keys start with the bucket's start, so the old rows are the table's first.
+        table
+            .retain_in(..(before, "", "", ""), |_, _| {
+                pruned += 1;
+                false
+            })
+            .map_err(backend)?;
+        Ok(pruned)
+    }
+
+    /// Stores a state document, replacing any under `key`.
+    pub(crate) fn put_state(&mut self, key: &str, value: &[u8]) -> Result<()> {
+        self.state.insert(key, value).map_err(backend)?;
+        Ok(())
     }
 
     pub(crate) fn meta(&self, name: &str) -> Result<Option<u64>> {

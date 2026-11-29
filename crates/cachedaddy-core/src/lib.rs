@@ -1,5 +1,5 @@
 //! The core of cachedaddy: what is the same for every ecosystem. So far: the listeners (HTTP/1.1
-//! and HTTP/2 over TCP, TLS from certificate files), forwarded headers from trusted proxies,
+//! and HTTP/2 over TCP, TLS from certificate files or a resolver ACME keeps), forwarded headers from trusted proxies,
 //! allowlists, the router and its admission steps, the [`Handler`] seam and the [`Fetcher`]
 //! behind it (hot index, coalescing, the upstream client, spooling, verification, freshness,
 //! negative and stale caching, the memory cap and touches), the in-process coordinator, the
@@ -24,6 +24,7 @@ mod route;
 mod router;
 mod server;
 pub mod settings;
+pub mod stats;
 pub mod telemetry;
 
 #[cfg(test)]
@@ -35,7 +36,9 @@ pub use coordinator::{InProcessConfig, InProcessCoordinator, InProcessFactory};
 pub use evict::Evictor;
 pub use fetch::{Fetcher, Options, connection_memory};
 pub use handler::{Handler, Outcome, Response};
+pub use listener::Certificates;
 pub use metrics::Metrics;
-pub use route::{Route, RouteTable, host_name};
+pub use route::{Authority, Route, RouteTable};
 pub use server::{Drained, Inherited, Reloaded, Server, Spec, StartError};
+pub use stats::{Clock, Stats, SystemClock};
 pub use telemetry::{ExporterSpec, Telemetry};

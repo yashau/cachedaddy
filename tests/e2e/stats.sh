@@ -1,0 +1,362 @@
+#!/usr/bin/env bash
+# The stats history (/stats on the admin listener) with real clients: npm and pip through their
+# own caches on one unit, the history's totals checked against /metrics, the access lines and the
+# clients' own counts, then across a restart, a kill and bucket ends.
+#   setup     installs the binary as unit E2E_STATS_UNIT with its own user, configuration (an npm
+#             cache at /npm and a PyPI cache at /pypi; [stats] with a short interval and bucket,
+#             the client's address as the named client `client`) and data directory; plain HTTP
+#             on E2E_STATS_PORT; starts it on an empty store.
+#   traffic   `npm install` of E2E_STATS_NPM and `pip download` of E2E_STATS_PIP through the
+#             caches, cold then warm, each into empty client caches; prints what each client
+#             fetched.
+#   totals    once flushed: /stats per cache against /metrics (requests, hits, misses, coalesced,
+#             bytes served and fetched upstream), against the access lines (requests by result),
+#             and the groups /stats/top lists against the packages the clients fetched; the named
+#             client's totals against the cache's.
+#   restart   SIGTERM and start: the history is unchanged (the last counts flushed at shutdown).
+#   kill9     traffic, a wait past the flush interval, SIGKILL and start: nothing flushed is lost.
+#   rollover  traffic in one bucket and in the next: the series has a point for each with their
+#             counts, and the day sums them.
+#   stop      stops and disables the unit and deletes its data directory.
+# Needs sudo on the server; npm, pip and curl on the client. Usage: stats.sh <step>...
+# Remote snippets are single-quoted on purpose: they expand on the server or the client.
+# shellcheck disable=SC2016
+E2E_UNIT=${E2E_STATS_UNIT:-cachedaddy-stats}
+E2E_ADMIN=${E2E_STATS_ADMIN:-127.0.0.1:28152}
+# shellcheck source=lib.sh
+. "$(dirname "$0")/lib.sh"
+# A failed step is recorded as a FAIL by `check`, and the run goes on.
+set +e
+
+E2E_BINARY=${E2E_BINARY:-cachedaddy/target/release/cachedaddy} # on the server, from its home
+PORT=${E2E_STATS_PORT:-18152}
+HOST=${E2E_STATS_HOST:-$E2E_SERVER_ADDR}
+BASE="http://$HOST:$PORT"
+# The client's address as the server sees it, the named client `client`.
+CLIENT_ADDR=${E2E_STATS_CLIENT_ADDR:-${E2E_CLIENT#*@}}
+DIR=${E2E_STATS_CLIENT_DIR:-e2e-stats} # on the client, under its home
+NPM_PACKAGES=${E2E_STATS_NPM:-express@4.21.2 lodash@4.17.21}
+PIP_PACKAGES=${E2E_STATS_PIP:-requests==2.32.3}
+# A short flush interval and bucket, so a test sees flushes and bucket ends within minutes.
+INTERVAL=${E2E_STATS_INTERVAL:-5}
+BUCKET=${E2E_STATS_BUCKET:-1m}
+DATA=/var/lib/$E2E_UNIT
+
+stats() { # <path and query>: the admin listener's answer, from the server
+  # Quoted for the remote shell, which would take each `&` of the query for its own.
+  ssh -o BatchMode=yes "$E2E_SERVER" "curl -fsS $(printf %q "http://$E2E_ADMIN$1")"
+}
+
+flushed() { sleep $((INTERVAL + 2)); }
+
+fresh_store() {
+  on_server "$E2E_UNIT" "$DATA" <<'EOF'
+set -eu
+unit=$1 data=$2
+sudo systemctl stop "$unit"
+for path in "$data/blobs" "$data/spool" "$data/metadata.redb"; do
+  if sudo test -e "$path"; then sudo rm -r -- "$path"; fi
+done
+sudo systemctl start "$unit"
+EOF
+  wait_ready
+}
+
+# The access lines of the unit's current run, as JSON objects (their `fields`), one per line.
+access_lines() {
+  on_server "$E2E_UNIT" <<'EOF'
+id=$(systemctl show -p InvocationID --value "$1")
+journalctl _SYSTEMD_INVOCATION_ID="$id" -o cat --no-pager | grep '^{' |
+  jq -c 'select(.target? == "cachedaddy::access") | .fields' || true
+EOF
+}
+
+# One client run: `npm` or `pip`, into empty client caches. Prints what the client fetched.
+client_run() { # <npm|pip> <run name>
+  on_client "$DIR" "$1" "$2" "$BASE" "$HOST" "$NPM_PACKAGES" "$PIP_PACKAGES" <<'EOF'
+set -euo pipefail
+base=$HOME/$1 tool=$2 run=$3 cache=$4 host=$5 npm_packages=$6 pip_packages=$7
+mkdir -p "$base" && cd "$base"
+work=$base/$tool-$run
+if [ -d "$work" ]; then rm -r -- "$work"; fi
+mkdir -p "$work/project" "$work/cache" "$work/files"
+case $tool in
+npm)
+  cd "$work/project"
+  printf '{"name":"e2e-stats","version":"0.0.0","private":true}\n' >package.json
+  # shellcheck disable=SC2086 # one argument per package
+  npm install --no-audit --no-fund --loglevel=error --cache "$work/cache" \
+    --registry "$cache/npm/" $npm_packages >"$work/log" 2>&1 || { tail "$work/log"; exit 1; }
+  # Every package installed, once each: what npm fetched a tarball of.
+  jq -r '.packages | to_entries[] | select(.key != "") | .key | sub(".*node_modules/"; "")' \
+    package-lock.json | sort -u >"$base/$tool-$run.packages"
+  ;;
+pip)
+  # shellcheck disable=SC2086 # one argument per requirement
+  pip download --no-cache-dir --quiet -d "$work/files" --index-url "$cache/pypi/simple/" \
+    --trusted-host "$host" $pip_packages >"$work/log" 2>&1 || { tail "$work/log"; exit 1; }
+  # Each file's project, as PyPI normalises names (PEP 503).
+  for file in "$work/files"/*; do
+    basename "$file" | sed -E 's/-[0-9].*//' | tr 'A-Z_.' 'a-z--'
+  done | sort -u >"$base/$tool-$run.packages"
+  ;;
+esac
+echo "  $tool $run: $(wc -l <"$base/$tool-$run.packages") packages"
+EOF
+}
+
+# The packages every client run fetched, one per line: `npm lodash`, `pip requests`.
+client_packages() {
+  on_client "$DIR" <<'EOF'
+cd "$HOME/$1" && for f in npm-*.packages pip-*.packages; do
+  [ -e "$f" ] && sed "s/^/${f%%-*} /" "$f"
+done | sort -u
+EOF
+}
+
+for step in "$@"; do
+  echo "== $step"
+  case $step in
+  setup)
+    on_server "$E2E_BINARY" "$E2E_UNIT" "$PORT" "$E2E_ADMIN" "$HOST" "$CLIENT_ADDR" "$INTERVAL" "$BUCKET" <<'EOF'
+set -eu
+binary=$HOME/$1 unit=$2 port=$3 admin=$4 host=$5 client=$6 interval=$7 bucket=$8
+user=$unit
+id "$user" >/dev/null 2>&1 ||
+  sudo useradd --system --home-dir "/var/lib/$unit" --no-create-home --shell /usr/sbin/nologin "$user"
+sudo install -d -m 0755 "/usr/local/lib/$unit"
+sudo install -m 0755 "$binary" "/usr/local/lib/$unit/cachedaddy"
+sudo install -d -m 0750 -o root -g "$user" "/etc/$unit"
+config=$(mktemp -p "$HOME")
+cat >"$config" <<TOML
+[log]
+format = "json"
+
+[limits]
+memory = "512MiB"
+
+[admin]
+address = "$admin"
+
+[shutdown]
+grace = "10s"
+
+[spool]
+path = "/var/lib/$unit/spool"
+
+[stats]
+interval = "${interval}s"
+bucket = "$bucket"
+clients = { client = ["$client/32"] }
+
+[[listener]]
+address = "0.0.0.0:$port"
+
+[[cache]]
+name = "npm"
+type = "npm"
+hosts = ["$host"]
+path_prefix = "/npm"
+
+[[cache]]
+name = "pypi"
+type = "pypi"
+hosts = ["$host"]
+path_prefix = "/pypi"
+
+[blob]
+type = "fs"
+path = "/var/lib/$unit/blobs"
+
+[metadata]
+type = "redb"
+path = "/var/lib/$unit/metadata.redb"
+TOML
+sudo install -m 0640 -o root -g "$user" "$config" "/etc/$unit/config.toml"
+rm -- "$config"
+sudo -u "$user" "/usr/local/lib/$unit/cachedaddy" check-config --config "/etc/$unit/config.toml" >/dev/null
+sudo tee "/etc/systemd/system/$unit.service" >/dev/null <<UNIT
+[Unit]
+Description=cachedaddy stats end-to-end cache
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=exec
+User=$user
+Group=$user
+ExecStart=/usr/local/lib/$unit/cachedaddy serve --config /etc/$unit/config.toml
+KillSignal=SIGTERM
+TimeoutStopSec=30
+LimitNOFILE=65536
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ReadWritePaths=/var/lib/$unit
+StateDirectory=$unit
+StateDirectoryMode=0750
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+sudo systemctl daemon-reload
+sudo systemctl enable -q "$unit"
+EOF
+    fresh_store
+    check $? "stats: $E2E_UNIT serves on $BASE"
+    ;;
+
+  traffic)
+    ok=0
+    for run in cold warm; do
+      client_run npm "$run" || ok=1
+      client_run pip "$run" || ok=1
+    done
+    check "$ok" "stats: npm and pip through the caches, cold then warm"
+    ;;
+
+  totals)
+    flushed
+    summary=$(stats /stats)
+    m=$(metrics)
+    lines=$(access_lines)
+    ok=0
+    for cache in npm pypi; do
+      s=$(jq -c --arg c "$cache" '.caches[] | select(.cache == $c) | .["24h"]' <<<"$summary")
+      echo "  /stats $cache 24h: $s"
+      for pair in requests:http_server_request_duration_seconds_count hits:cachedaddy_hits_total \
+        misses:cachedaddy_misses_total coalesced:cachedaddy_coalesced_total \
+        bytes_served:cachedaddy_bytes_served_bytes_total \
+        upstream_bytes:cachedaddy_upstream_bytes_bytes_total; do
+        field=${pair%%:*} name=${pair#*:}
+        ours=$(jq -r ".$field" <<<"$s")
+        theirs=$(metric_sum "$name" "cache=\"$cache\"" <<<"$m")
+        if [ "$ours" = "$theirs" ]; then
+          echo "    $field $ours = /metrics $name"
+        else
+          echo "    $field $ours != /metrics $name $theirs"; ok=1
+        fi
+      done
+      logged=$(jq -c --arg c "$cache" 'select(.cache == $c)' <<<"$lines")
+      for pair in hit:hits miss:misses revalidated:revalidated coalesced:coalesced; do
+        result=${pair%%:*} field=${pair#*:}
+        ours=$(jq -r ".$field" <<<"$s")
+        theirs=$(jq -r --arg r "$result" 'select(.result == $r) | .result' <<<"$logged" | grep -c .)
+        if [ "$ours" = "$theirs" ]; then
+          echo "    $result: $ours = access lines"
+        else
+          echo "    $result: $ours != access lines $theirs"; ok=1
+        fi
+      done
+      total=$(grep -c . <<<"$logged")
+      ours=$(jq -r '.requests' <<<"$s")
+      if [ "$ours" = "$total" ]; then
+        echo "    requests $ours = access lines"
+      else
+        echo "    requests $ours != access lines $total"; ok=1
+      fi
+    done
+    check "$ok" "stats: /stats totals equal /metrics and the access lines"
+
+    ok=0
+    for pair in npm:npm pip:pypi; do
+      tool=${pair%%:*} cache=${pair#*:}
+      fetched=$(client_packages | awk -v t="$tool" '$1 == t { print $2 }' | sort -u)
+      listed=$(stats "/stats/top?by=group&cache=$cache&limit=1000" | jq -r '.items[].name')
+      # PyPI's projects compare normalised (PEP 503); npm's names exactly.
+      if [ "$tool" = pip ]; then listed=$(tr 'A-Z_.' 'a-z--' <<<"$listed"); fi
+      listed=$(sort -u <<<"$listed")
+      missing=$(comm -23 <(echo "$fetched") <(echo "$listed"))
+      echo "  $tool fetched $(grep -c . <<<"$fetched") packages; /stats/top lists $(grep -c . <<<"$listed") groups of $cache"
+      if [ -n "$missing" ]; then echo "    not listed: $missing"; ok=1; fi
+      stats "/stats/top?by=group&cache=$cache&limit=3" |
+        jq -r '.items[] | "    top: \({name, requests, hits, misses} | tojson)"'
+    done
+    check "$ok" "stats: every package the clients fetched is a group in /stats/top"
+
+    client=$(stats "/stats/top?by=client" | jq -c '[.items[] | {cache, name, requests}]')
+    echo "  named clients: $client"
+    for cache in npm pypi; do
+      a=$(jq -r --arg c "$cache" '.[] | select(.cache == $c and .name == "client") | .requests' <<<"$client")
+      b=$(jq -r --arg c "$cache" '.caches[] | select(.cache == $c) | .["24h"].requests' <<<"$summary")
+      [ "$a" = "$b" ]
+      check $? "stats: the named client made all of $cache's requests ($a of $b)"
+    done
+    stats /stats | jq -c '{total: .total["24h"], storage: .total.storage_bytes}' |
+      sed 's/^/  total: /'
+    stats "/stats?period=hour" | jq -c '[.points[] | select(.requests > 0) | {start, requests, storage_bytes}]' |
+      sed 's/^/  series: /'
+    ;;
+
+  restart)
+    before=$(stats /stats | jq -c '[.caches[] | {cache, c: .["24h"]}]')
+    on_server "$E2E_UNIT" <<'EOF'
+sudo systemctl restart "$1"
+EOF
+    wait_ready
+    after=$(stats /stats | jq -c '[.caches[] | {cache, c: .["24h"]}]')
+    echo "  before: $before"
+    echo "  after:  $after"
+    [ "$before" = "$after" ]
+    check $? "stats: the history is the same after a restart"
+    ;;
+
+  kill9)
+    before=$(stats /stats | jq '[.caches[] | .["24h"].requests] | add')
+    client_run npm kill9
+    flushed
+    counted=$(stats /stats | jq '[.caches[] | .["24h"].requests] | add')
+    on_server "$E2E_UNIT" <<'EOF'
+sudo systemctl kill -s SIGKILL "$1"
+for _ in $(seq 1 50); do systemctl is-active -q "$1" || break; sleep 0.1; done
+sudo systemctl start "$1"
+EOF
+    wait_ready
+    after=$(stats /stats | jq '[.caches[] | .["24h"].requests] | add')
+    echo "  requests: $before before, $counted once flushed, $after after SIGKILL and start"
+    [ "$after" = "$counted" ] && [ "$counted" -gt "$before" ]
+    check $? "stats: SIGKILL loses nothing flushed"
+    ;;
+
+  rollover)
+    # Wait for the start of a bucket, then traffic in it and in the next one.
+    seconds=$(stats /stats | jq -r '.bucket_seconds')
+    now=$(ssh -o BatchMode=yes "$E2E_SERVER" date +%s)
+    sleep $((seconds - now % seconds + 2))
+    first=$(ssh -o BatchMode=yes "$E2E_SERVER" date +%s)
+    client_run pip rollover-1
+    now=$(ssh -o BatchMode=yes "$E2E_SERVER" date +%s)
+    sleep $((seconds - now % seconds + 2))
+    client_run pip rollover-2
+    flushed
+    from=$((first - first % seconds))
+    series=$(stats "/stats?period=hour&cache=pypi&from=$from")
+    points=$(jq -c '[.points[] | {start, requests}]' <<<"$series")
+    echo "  pypi, $seconds-second buckets from $from: $points"
+    n=$(jq '[.points[] | select(.requests > 0)] | length' <<<"$series")
+    ok=1
+    if [ "$n" -ge 2 ]; then ok=0; fi
+    check "$ok" "stats: traffic in two buckets is two points of the series"
+    days=$(stats "/stats?period=day&cache=pypi" | jq -c '[.points[] | select(.requests > 0) | {start, requests}]')
+    echo "  pypi days of 24 buckets: $days"
+    sum_points=$(jq '[.points[].requests] | add' <<<"$series")
+    day_from=$((from - from % (seconds * 24)))
+    sum_days=$(stats "/stats?period=day&cache=pypi&from=$day_from" | jq '[.points[].requests] | add')
+    [ "$sum_days" -ge "$sum_points" ]
+    check $? "stats: the days hold the buckets' counts ($sum_days >= $sum_points)"
+    ;;
+
+  stop)
+    on_server "$E2E_UNIT" "$DATA" <<'EOF'
+set -eu
+unit=$1 data=$2
+sudo systemctl disable --now -q "$unit"
+if sudo test -d "$data"; then sudo rm -r -- "$data"; fi
+EOF
+    check $? "stats: $E2E_UNIT stopped and its data deleted"
+    ;;
+
+  *) echo "unknown step $step" >&2; exit 2 ;;
+  esac
+done

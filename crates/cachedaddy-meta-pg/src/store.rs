@@ -35,10 +35,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use cachedaddy_api::{
-    BlobSummary, BoxFuture, BoxStream, CacheKey, CacheName, Digest, Entry, EntryKey, EntrySummary,
-    Error, EvictionView, Headers, MetadataStore, Result, Touch, Validators, Victims,
+    BlobSummary, BoxFuture, BoxStream, CacheKey, CacheName, Digest, Dimension, Entry, EntryKey,
+    EntrySummary, Error, EvictionView, Headers, MetadataStore, Period, Result, StatsCounts,
+    StatsFlush, StatsQuery, StatsRow, Touch, Validators, Victims,
 };
-use sqlx::{PgConnection, PgPool};
+use sqlx::{AssertSqlSafe, PgConnection, PgPool};
 
 use crate::paged::{PAGE, PAGE_LIMIT, Page, Paged};
 use crate::{Connection, connect, db};
@@ -1087,9 +1088,245 @@ impl MetadataStore for PgMetadataStore {
         })
     }
 
+    fn add_stats(&self, flush: StatsFlush) -> BoxFuture<'_, Result<()>> {
+        Box::pin(async move {
+            let (hour, day) = (secs(flush.hour)?, secs(flush.day)?);
+            let mut rows = flush.rows;
+            if rows.is_empty() {
+                return Ok(());
+            }
+            // One lock order for every replica's flushes: the statement inserts the rows by key
+            // (`order by`); sorted here too so the arrays bind the same way each time.
+            rows.sort_by(|a, b| (&a.cache, &a.dimension).cmp(&(&b.cache, &b.dimension)));
+            let columns = Arc::new(StatsColumns::of(&rows));
+            self.write(move |conn| {
+                let columns = Arc::clone(&columns);
+                Box::pin(async move {
+                    for (table, start) in [("stats_hourly", hour), ("stats_daily", day)] {
+                        add_stats(conn, table, start, &columns).await?;
+                    }
+                    Ok(())
+                })
+            })
+            .await
+        })
+    }
+
+    fn stats(&self, query: StatsQuery) -> BoxFuture<'_, Result<Vec<StatsRow>>> {
+        Box::pin(async move {
+            let table = match query.period {
+                Period::Hour => "stats_hourly",
+                Period::Day => "stats_daily",
+            };
+            let (from, to) = (secs_or_bound(query.from), secs_or_bound(query.to) + 1);
+            // Safe: the table and the columns are this file's constants; the values are bound.
+            let rows: Vec<StatsColumnsRow> = sqlx::query_as(AssertSqlSafe(format!(
+                "select start, cache, kind, name, array[{counts}], storage_bytes from {table} \
+                 where start >= $1 and start < $2 and ($3::text is null or cache = $3) \
+                 and ($4::text is null or kind = $4) and ($5::text is null or name = $5) \
+                 order by start, cache, kind, name",
+                counts = STATS_COUNTS.join(", ")
+            )))
+            .bind(from)
+            .bind(to)
+            .bind(query.cache.as_ref().map(CacheName::as_str))
+            .bind(query.kind.map(cachedaddy_api::DimensionKind::as_str))
+            .bind(query.name.as_deref())
+            .fetch_all(&self.pool)
+            .await
+            .map_err(db)?;
+            let mut out = Vec::with_capacity(rows.len());
+            for row in rows {
+                let row = stats_row(row)?;
+                if query.matches(&row) {
+                    out.push(row);
+                }
+            }
+            Ok(out)
+        })
+    }
+
+    fn prune_stats(
+        &self,
+        hours_before: SystemTime,
+        days_before: SystemTime,
+    ) -> BoxFuture<'_, Result<u64>> {
+        Box::pin(async move {
+            let (hours, days) = (secs_or_bound(hours_before), secs_or_bound(days_before));
+            self.write(move |conn| {
+                Box::pin(async move {
+                    let mut pruned = 0;
+                    for (table, before) in [("stats_hourly", hours), ("stats_daily", days)] {
+                        // Safe: the table is one of two constants.
+                        let delete = format!("delete from {table} where start < $1");
+                        pruned += sqlx::query(AssertSqlSafe(delete))
+                            .bind(before)
+                            .execute(&mut *conn)
+                            .await?
+                            .rows_affected();
+                    }
+                    Ok(pruned)
+                })
+            })
+            .await
+        })
+    }
+
+    fn state(&self, key: String) -> BoxFuture<'_, Result<Option<cachedaddy_api::Bytes>>> {
+        Box::pin(async move {
+            let value: Option<(Vec<u8>,)> =
+                sqlx::query_as("select value from state where key = $1")
+                    .bind(key.as_str())
+                    .fetch_optional(&self.pool)
+                    .await
+                    .map_err(db)?;
+            Ok(value.map(|(value,)| cachedaddy_api::Bytes::from(value)))
+        })
+    }
+
+    fn put_state(&self, key: String, value: cachedaddy_api::Bytes) -> BoxFuture<'_, Result<()>> {
+        Box::pin(async move {
+            sqlx::query(
+                "insert into state (key, value) values ($1, $2) \
+                 on conflict (key) do update set value = excluded.value",
+            )
+            .bind(key.as_str())
+            .bind(value.as_ref())
+            .execute(&self.pool)
+            .await
+            .map_err(db)?;
+            Ok(())
+        })
+    }
+
     fn memory(&self) -> u64 {
         self.memory
     }
+}
+
+/// A bucket's start as stored: whole seconds since the Unix epoch.
+fn secs(time: SystemTime) -> Result<i64> {
+    time.duration_since(UNIX_EPOCH)
+        .ok()
+        .and_then(|since| i64::try_from(since.as_secs()).ok())
+        .ok_or_else(|| Error::Invalid(format!("{time:?} is outside the stored range")))
+}
+
+/// A query's bound in seconds, clamped to the stored range.
+fn secs_or_bound(time: SystemTime) -> i64 {
+    time.duration_since(UNIX_EPOCH).map_or(0, |since| {
+        i64::try_from(since.as_secs()).unwrap_or(i64::MAX - 1)
+    })
+}
+
+/// A count as stored (`bigint`): one past its range saturates.
+fn stored_count(count: u64) -> i64 {
+    i64::try_from(count).unwrap_or(i64::MAX)
+}
+
+/// A flush's rows as one array per column, for one `unnest`.
+struct StatsColumns {
+    caches: Vec<String>,
+    kinds: Vec<&'static str>,
+    names: Vec<String>,
+    counts: [Vec<i64>; 12],
+    storage: Vec<Option<i64>>,
+}
+
+impl StatsColumns {
+    fn of(rows: &[StatsRow]) -> Self {
+        let mut counts: [Vec<i64>; 12] = std::array::from_fn(|_| Vec::with_capacity(rows.len()));
+        for row in rows {
+            for (column, count) in counts.iter_mut().zip(row.counts.counts()) {
+                column.push(stored_count(count));
+            }
+        }
+        Self {
+            caches: rows.iter().map(|r| r.cache.as_str().to_owned()).collect(),
+            kinds: rows.iter().map(|r| r.dimension.kind().as_str()).collect(),
+            names: rows.iter().map(|r| r.dimension.name().to_owned()).collect(),
+            counts,
+            storage: rows
+                .iter()
+                .map(|r| r.counts.storage_bytes.map(stored_count))
+                .collect(),
+        }
+    }
+}
+
+/// The stats columns, as the `add_stats` statement names them, in `StatsCounts::counts` order.
+const STATS_COUNTS: [&str; 12] = [
+    "requests",
+    "hits",
+    "misses",
+    "revalidated",
+    "stale",
+    "coalesced",
+    "negative",
+    "errors",
+    "bytes_served",
+    "upstream_bytes",
+    "upstream_errors",
+    "evictions",
+];
+
+/// Adds a flush's rows to one table's bucket at `start`: one statement, rows in key order.
+async fn add_stats(
+    conn: &mut PgConnection,
+    table: &str,
+    start: i64,
+    columns: &StatsColumns,
+) -> Result<(), Fail> {
+    let counts = STATS_COUNTS.join(", ");
+    let arrays = (0..STATS_COUNTS.len())
+        .map(|i| format!("${}::int8[]", i + 5))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let sums = STATS_COUNTS
+        .iter()
+        .map(|c| format!("{c} = s.{c} + excluded.{c}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let statement = format!(
+        "insert into {table} as s (start, cache, kind, name, {counts}, storage_bytes) \
+         select $1, t.* from unnest($2::text[], $3::text[], $4::text[], {arrays}, $17::int8[]) \
+         as t order by 2, 3, 4 \
+         on conflict (start, cache, kind, name) do update set {sums}, \
+         storage_bytes = coalesce(excluded.storage_bytes, s.storage_bytes)"
+    );
+    // Safe: the table and the columns are this file's constants; the values are bound.
+    let mut query = sqlx::query(AssertSqlSafe(statement))
+        .bind(start)
+        .bind(&columns.caches)
+        .bind(&columns.kinds)
+        .bind(&columns.names);
+    for column in &columns.counts {
+        query = query.bind(column);
+    }
+    query.bind(&columns.storage).execute(&mut *conn).await?;
+    Ok(())
+}
+
+/// A stats row as selected: the key, the counts in `STATS_COUNTS` order, the storage level.
+type StatsColumnsRow = (i64, String, String, String, Vec<i64>, Option<i64>);
+
+fn stats_row(row: StatsColumnsRow) -> Result<StatsRow> {
+    let count = |n: i64| u64::try_from(n).map_err(|_| corrupt("a stats count is negative"));
+    let (start, cache, kind, name, stored, storage) = row;
+    let mut counts = [0; 12];
+    if stored.len() != counts.len() {
+        return Err(corrupt("a stats row has the wrong number of counts"));
+    }
+    for (count_slot, n) in counts.iter_mut().zip(stored) {
+        *count_slot = count(n)?;
+    }
+    Ok(StatsRow {
+        start: UNIX_EPOCH + Duration::from_secs(count(start)?),
+        cache: CacheName::new(&cache).map_err(|_| corrupt("a stored cache name is invalid"))?,
+        dimension: Dimension::from_stored(&kind, &name)
+            .ok_or_else(|| corrupt("a stats row has an unknown kind"))?,
+        counts: StatsCounts::from_counts(counts, storage.map(count).transpose()?),
+    })
 }
 
 impl EvictionView for PgMetadataStore {

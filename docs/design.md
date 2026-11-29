@@ -105,8 +105,17 @@ a loader would add factories without changing a trait.
    Host (HTTP/2's authority, or a trusted proxy's forwarded host) and the longest matching path
    prefix, matched by whole segments (`/pypi` matches `/pypi/x`, not `/pypix`). Unknown names and
    paths get 404 naming the host and path. Aliases are extra names on the same cache (R16); the
-   request's `base_url` is the scheme, the authority exactly as the client sent it and the
-   prefix, so rewritten documents follow the alias the client used. Every error the core answers
+   request's `base_url` is the scheme, the authority and the prefix, so rewritten documents
+   follow the alias the client used. The authority is normalised once, here, for both the route
+   and `base_url`, so that one name spelled several ways is one entry: the host lowercase,
+   without one trailing dot, an IPv6 address in its canonical form, and the port dropped when it
+   is the scheme's default (80 for `http`, 443 for `https`; behind a trusted proxy, the forwarded
+   scheme's). Another port stays, since it can be another public endpoint. A port that is not a
+   number up to 65535 is 400. Non-ASCII names never route: hyper refuses one in an HTTP/2
+   authority and a `Host` that is not visible ASCII counts as none (400), so an IDN is
+   configured and sent in its `xn--` form. `hosts` are stored normalised (an IP address in its
+   canonical form; a trailing dot or a port refused), and two that normalise alike are refused
+   at load, in one cache or two. Every error the core answers
    for a request routed to a cache (a 405 for its method included) may be worded by its protocol
    (`Protocol::error_document`, an OCI registry's `{"errors":[...]}`); the status and the other
    fields stay, and an upstream's answer passed through is left alone.
@@ -147,8 +156,8 @@ a loader would add factories without changing a trait.
    written under its hash, a no-op if it already exists, then one metadata transaction records
    the entry and the reference.
 10. **Record.** When the response body ends (or the client leaves), the access log line and the
-    request's metric point are written; trace spans and the stats accumulator are updated off
-    the request path (R35-R38).
+    request's metric point are written, and the stats accumulator gets its counts (atomics; see
+    *Stats history*); trace spans are updated off the request path (R35-R38).
 
 ## The fetcher
 
@@ -291,7 +300,10 @@ times the document's size is reserved as it is read, decoded if it is a compress
 upstream sent coded; past the cap, 503), rewritten on the blocking pool, stored under the
 result's digest and served from the blob store. The rewrite names the cache as the
 client reached it, so the entry's key is the plan's key plus `#base=` and the request's
-`base_url`: each alias has its own entry.
+`base_url`: each alias (and each non-default port) has its own entry, while spellings of one
+name (case, a trailing dot, the default port) share one, since the authority is normalised (see
+*A request, end to end*). Before that, five spellings of one Host gave five upstream fetches
+and five entries for one npm document (the Envoy run).
 
 **Compression.** Metadata documents are most of what a cold install moves: on the test VMs a
 cold npm install of about 350 packages took 430 MB from the registry, of which 52 MB were
@@ -754,7 +766,7 @@ One trait, two backends: **redb** for a single node, **PostgreSQL** for replicas
 | Leases | key -> fencing token, owner replica (its internal address), holder, expires-at on the database's clock (PostgreSQL only) |
 | Stats roll-ups | hourly and daily buckets (see *Stats history*) |
 | Actions cache | cache records, scopes, upload state |
-| ACME state | account key and certificates, so replicas share one certificate |
+| ACME state | small JSON documents by key (`state`, `put_state`): the account, each certificate with its key, its failed orders; so replicas share one certificate (see *TLS and access*) |
 
 Each write that changes references (add an entry, replace it, evict it) is one transaction that
 adjusts reference counts, so a count cannot drift. A cache's size counts each blob it refers to
@@ -765,7 +777,7 @@ and the orphaned size is that part of it.
 
 | Table | Key | Value |
 |---|---|---|
-| `meta` | name | `schema` (2), `format` (the redb major that wrote the file), `total_size`, `orphaned_size` |
+| `meta` | name | `schema` (3), `format` (the redb major that wrote the file), `total_size`, `orphaned_size` |
 | `entries` | (cache, key) | digest, size, fetched-at, last-used, ETag, Last-Modified, headers |
 | `entries_by_last_used` | (cache, last-used, key) | none: each cache's LRU order |
 | `blobs` | digest | size, reference count, last-used, orphaned-at |
@@ -774,6 +786,7 @@ and the orphaned size is that part of it.
 | `cache_blobs` | (cache, digest) | how many of the cache's entries refer to the blob |
 | `cache_sizes` | cache | bytes of the distinct blobs the cache refers to |
 | `orphans` | (orphaned-at, digest) | none: unreferenced blobs, oldest first |
+| `stats_hourly`, `stats_daily` | (bucket start in seconds, cache, kind, name) | the twelve counts, the storage level (see *Stats history*) |
 
 Times are nanoseconds since the Unix epoch. Every index changes in the transaction that changes
 its rows. Listings read 256 rows a page, each page its own snapshot, so a policy that stops early
@@ -804,13 +817,14 @@ Shared by every replica.
 
 | Table | Key | Columns |
 |---|---|---|
-| `meta` | name | `schema` (1): the version the store was last migrated to |
+| `meta` | name | `schema` (3): the version the store was last migrated to |
 | `entries` | (cache, key) | digest, size, fetched-at, last-used, ETag, Last-Modified, header names and values (two arrays, in order) |
 | `blobs` | digest | size, reference count, last-used, orphaned-at (set exactly while the count is zero) |
 | `cache_blobs` | (cache, digest) | how many of the cache's entries refer to the blob |
 | `cache_sizes` | (cache, shard) | bytes of the distinct blobs the cache refers to, in 16 shards |
 | `sizes` | shard | bytes of every blob with a record and of the orphaned ones, in 16 shards |
 | `leases` | (cache, key, part) | the coordinator's: fencing token, owner, holder, expires-at (see *Coalescing*) |
+| `stats_hourly`, `stats_daily` | (start, cache, kind, name) | the twelve counts and `storage_bytes` (see *Stats history*) |
 
 Indexes: `entries (cache, last_used, key)` for each cache's LRU order, `entries (digest)` to evict a
 blob with every entry referring to it, and two partial indexes on `blobs`: `(last_used, digest)
@@ -841,7 +855,7 @@ unrelated keys.
 
 *No deadlocks*, by one lock order: entry rows by (cache, key), then blob rows by digest, then
 `cache_blobs` rows (taken only under their blob's lock, so never waited for), then `cache_sizes`
-rows by (cache, shard), then `sizes` rows by shard; several rows of a table are locked by one
+rows by (cache, shard), then `sizes` rows by shard (a stats flush locks only stats rows, in key order, in a transaction of its own); several rows of a table are locked by one
 `select ... order by ... for update`. PostgreSQL's deadlock (40P01) and serialization (40001)
 aborts are still retried, up to five times, but logged as warnings and counted (`retried()`),
 since they mean the order is broken; the concurrency test requires none.
@@ -2843,11 +2857,13 @@ which the cache does not serve.
 
 ## TLS and access
 
-- **TLS** with rustls via tokio-rustls, from certificate files or ACME. ACME uses instant-acme,
-  whose challenge types include HTTP-01, DNS-01 and TLS-ALPN-01. DNS-01 providers first:
-  Cloudflare (its HTTP API) and RFC 2136 dynamic update, built with hickory-proto's update
-  messages and signed with its TSIG signer (RFC 8945, HMAC-SHA256 by default); unsigned updates
-  only when configured explicitly. HTTP-01 is answered on the port-80 listener. A renewed certificate is swapped in without a restart.
+- **TLS** with rustls via tokio-rustls, from certificate files or ACME (`cachedaddy-acme`, see
+  *ACME* below). ACME uses instant-acme, whose challenge types include HTTP-01, DNS-01 and
+  TLS-ALPN-01; cachedaddy orders by DNS-01 only, so wildcards work and no port 80 is needed. DNS-01
+  providers are plugins: RFC 2136 dynamic update first (`cachedaddy-dns-rfc2136`), built with
+  hickory-proto's update messages and signed with its TSIG signer (RFC 8945, HMAC-SHA256 by
+  default); unsigned updates only when configured explicitly. Cloudflare's HTTP API next.
+  A renewed certificate is swapped in without a restart.
   TLS uses rustls's `ring` provider (no C toolchain or CMake to build), with ALPN offering `h2`
   and `http/1.1`.
 - **Listeners** are hyper 1 servers, HTTP/1.1 and HTTP/2 on every listener: by ALPN over TLS,
@@ -2867,13 +2883,122 @@ which the cache does not serve.
   `idle_timeout` closing a connection on which no byte moves either way (an idle HTTP/2
   connection, a client that stopped reading); `body_timeout` for a request body.
 - **Behind a proxy**, listeners run plain HTTP; forwarded headers are trusted only from
-  configured proxy addresses. `Forwarded` (RFC 7239) wins over `X-Forwarded-*`. The address list
-  is walked from the right past every trusted proxy; the first untrusted address is the client
-  (an `unknown` or obfuscated one stops the walk at the last trusted hop). The scheme and host
-  are taken only from what trusted proxies added: in `Forwarded`, the walked element nearest the
-  client that has them; `X-Forwarded-Proto` and `X-Forwarded-Host`, the last value. They set
-  the request's `base_url` and, for the host, its route. What the proxy must do (forwarded
-  fields, removing a client's, timeouts, buffering) is in *Behind a reverse proxy*.
+  configured proxy addresses, and only the family the listener's `forwarded_headers` names:
+  `x-forwarded` (the default: `X-Forwarded-For`, `-Proto`, `-Host`) or `forwarded` (RFC 7239).
+  The other family is ignored entirely: proxies pass on what a client sent in a field they do
+  not set themselves, and Envoy, nginx, Caddy, Traefik and ingress-nginx set only
+  `X-Forwarded-*`, so a `Forwarded` that won over them let any client choose the address the
+  allowlists judge and the scheme and host of `base_url` (the Envoy run: a client's
+  `Forwarded` set the logged client to 192.0.2.66). The address list is walked from the right
+  past every trusted proxy; the first untrusted address is the client (an `unknown` or
+  obfuscated one stops the walk at the last trusted hop), so what a client put to the left of
+  what the proxy appended is never reached: a proxy may append to the address list or overwrite
+  it. The scheme and host are taken only from what trusted proxies added: in `Forwarded`, the
+  walked element nearest the client that has them; `X-Forwarded-Proto` and `X-Forwarded-Host`,
+  the last value, so the proxy appends or overwrites those too, or removes a client's when it
+  does not set them. They set the request's `base_url` and, for the host, its route. What the
+  proxy must do (forwarded fields, timeouts, buffering) is in *Behind a reverse proxy*.
+- **ACME**: `[acme]` names the CA and account, each `[[certificate]]` a set of names, and a
+  listener takes one with `tls.certificate = "<name>"`. Every replica runs one task per
+  certificate:
+  - *Storage.* The account (its URL and key, keyed by the SHA-256 of the directory URL), each
+    certificate (what was ordered: directory, names, profile; the chain and its PKCS#8 key, PEM)
+    and each certificate's failed orders in a row are JSON documents in the metadata store's
+    state (`state`/`put_state`: keys `acme/account/<sha256>`, `acme/certificate/<name>`,
+    `acme/failures/<name>`; redb's `state` table, PostgreSQL's `state` table from migration
+    0002). So a single node keeps them in its data directory, replicas on PostgreSQL share them,
+    and a restart serves the stored certificate before anything touches the network. Keys are
+    as safe as the metadata store's file or database.
+  - *When to order.* At once when nothing is stored, or the stored certificate's names,
+    directory or profile differ from the configuration, or it has expired. Otherwise at a time
+    chosen uniformly in the CA's renewal window (ARI, RFC 9773), asked again as its
+    `Retry-After` says (1 minute to 12 hours), but never later than a sixth of the lifetime before
+    expiry (15 days of 90), so failed orders are retried in time; without ARI, when a third of the
+    lifetime is left (half, under ten days). A renewal names the certificate it `replaces`, retried without it if
+    the CA refuses. A task looks at its certificate at least every 12 hours.
+  - *One replica orders.* A task whose certificate is due asks the coordinator for the lease
+    `acme`/`certificate/<name>` (part `i64::MAX`, the largest PostgreSQL's lease table stores,
+    which no fetch reaches), renews it halfway to each
+    expiry while it orders, and abandons the order if the lease is lost. A replica finding the
+    lease held looks again 15 s later and picks the new certificate up from the store. Every task
+    also re-reads the store at least once a minute (`PICK_UP`) between its own looks, so a
+    certificate another replica renewed is served everywhere within about a minute: behind a
+    load balancer, replicas do not serve different certificates for hours.
+  - *An order.* For each authorisation: the challenge name `_acme-challenge.<name>` is followed
+    through its CNAMEs (`follow_cname`, on by default) through the `resolvers` (else
+    `/etc/resolv.conf`), the zone found from the SOA, the record created by the certificate's
+    provider beside any at that name (a name and its wildcard share one), and every
+    authoritative nameserver of the zone (its NS records, or `nameservers`) asked without
+    recursion until it serves the value, for `propagation_timeout`, unless the provider declares
+    that it reports propagation itself (`Dns01Needs::reports_propagation`, as Route 53's `INSYNC`). Only then is the CA asked to
+    validate. instant-acme makes the key and CSR with rcgen (ECDSA P-256), and every record
+    created is deleted afterwards, whether the order passed, failed or was abandoned at shutdown (for up to
+    10 s).
+  - *Swapping.* Each certificate is a rustls resolver (`Certificates` in core) whose
+    `CertifiedKey` is replaced atomically; listeners hold the resolver, so the next handshake
+    gets the new certificate while open connections keep theirs, and a reload's new listeners
+    take the same resolvers. A listener naming a certificate not issued yet refuses handshakes
+    until it is.
+  - *Failures.* A failed order keeps the certificate served and stored, records the error, and
+    is retried after 1 minute, 10, 100, then every 6 hours (Let's Encrypt allows five failed
+    authorisations per name per hour). Metrics: `cachedaddy.acme.orders` (by certificate and
+    `result`), `cachedaddy.acme.failures` (in a row) and `cachedaddy.certificate.not_after`.
+  - `[acme]`, `[[certificate]]` and `[[dns]]` are restart-only.
+  - *Providers* are plugins on `Dns01Provider` (`cachedaddy-api`): only the API calls, typed
+    errors, and what they declare (`needs`). One crate and one cargo feature each, registered by
+    one line; each passes the `dns01` conformance suite against a fake of its service.
+    docs/dns-providers.md is the guide to writing one.
+  - *Production's DNS credential* (owner, 2026-11-29): production reuses infra's Cloudflare token
+    for now. A delegated challenge zone (below) is the hardening option, to follow.
+  - *Delegating `_acme-challenge`.* A cache need not hold a credential for its whole zone. Delegate
+    a small zone for challenges to an authoritative server the cache may update (BIND or Knot by
+    RFC 2136 with a key scoped to that zone, or acme-dns), and point the challenge name at it with
+    a CNAME. For `cache.example.org` and `*.cache.example.org`, in the parent zone:
+
+    ```
+    acme.cache.example.org.            NS     ns-acme.example.org.
+    ns-acme.example.org.               A      203.0.113.53
+    _acme-challenge.cache.example.org. CNAME  cache.acme.cache.example.org.
+    ```
+
+    and in the delegated zone `acme.cache.example.org` (on 203.0.113.53) the key may change TXT
+    records only:
+
+    ```
+    zone "acme.cache.example.org" {
+      type primary; file "acme.cache.example.org.zone";
+      update-policy { grant cachedaddy-acme zonesub TXT; };
+    };
+    ```
+
+    ```toml
+    [[certificate]]
+    name = "main"
+    names = ["cache.example.org", "*.cache.example.org"]
+    dns = "challenges"
+
+    [[dns]]
+    name = "challenges"
+    type = "rfc2136"
+    server = "203.0.113.53:53"
+    tsig_key = "cachedaddy-acme"
+    tsig_secret_file = "/run/credentials/cachedaddy.service/tsig"
+    ```
+
+    The name and its wildcard share the one challenge name, so one CNAME serves both. The core
+    follows the CNAME (`follow_cname`, on by default), finds `acme.cache.example.org` from its
+    SOA, has the provider write `cache.acme.cache.example.org`, and waits for that zone's own
+    nameservers (its NS records), not the parent's. Notes:
+    - The NS delegation wins over a `*.cache.example.org` wildcard in the parent: a wildcard never
+      matches below a delegation point, and the explicit CNAME wins over it for the challenge name.
+    - The delegated server must answer on port 53, UDP and TCP, from the internet: the CA
+      validates from several public vantage points through recursive resolvers. The cache itself
+      can stay internal; it needs to reach only the server it updates, its resolvers and the CA.
+    - Cloudflare API tokens cannot be narrower than a zone, so a token there can change every
+      record of `example.org`; delegating keeps such a credential off the cache.
+    - Checked on the test VMs: BIND serving `example.test` with the CNAME and NS above and the
+      delegated zone, unbound as the CA's recursive resolver, Pebble validating through it; the
+      record went to the delegated zone and the wait asked its nameservers.
 - **Access**: anonymous by default; allowlists of address prefixes per listener and per cache
   (an IPv4 client seen through a dual-stack socket matches its IPv4 prefix); optional per-cache
   client authentication, below. A request must pass the allowlists *and* the cache's auth.
@@ -3218,10 +3343,117 @@ level = "error"                     # the default; or "warn"
 sample_rate = 1.0                   # the default; panics are always sent
 ```
 
-**Stats history** (R38). Each request adds to an in-memory accumulator keyed by hour, cache,
-group and named client prefix. It is flushed every minute as upserts through the metadata trait;
-daily buckets are derived, and buckets past retention are pruned. The JSON stats API reads only
-these roll-ups and the storage counters, so history needs no other service.
+### Stats history
+
+R38: per cache, per stats group and per named client address prefix, hourly and daily, kept in
+the metadata store, so the history needs no other service and replicas sharing a store see one
+history. The admin listener serves it as JSON (`/stats`, `/stats/top`); it is read-only and, like
+everything on that listener, behind `[admin] allow` (local only by default).
+
+**What is counted.** One row per bucket, cache and dimension: the cache as a whole, one of its
+stats groups (the protocol's `Plan::group`: a package, image, module, crate, repository), or one
+named client (`[stats] clients`). Each row has `requests` (routed to the cache, whatever the
+result), `hits`, `misses`, `revalidated`, `stale`, `coalesced`, `negative` (the access line's
+`result` of each), `errors` (5xx answers), `bytes_served`; and, on the cache row only,
+`upstream_bytes`, `upstream_errors` (calls that got no connection, no answer in time, a 5xx, a
+broken body), `evictions` and `storage_bytes`. Upstream counts are per cache only because a fetch
+is made below the request that names a group (a coalesced fetch serves many requests);
+`storage_bytes` is a level (each blob the cache refers to, once), recorded at every flush, and
+summed across caches in a series point. A client in several named prefixes counts under the
+longest; one in none counts in the totals only.
+
+**On the request path, atomics only.** The router adds a finished request to an in-memory
+accumulator when it writes the access line: a read lock on a map of caches, a hash lookup of the
+group and the named client, and a few relaxed atomic adds; the write lock is taken only the
+first time a group or client is seen in a bucket. The upstream body adds its bytes when it ends,
+the evictor what each pass dropped. Groups are capped per cache and bucket (`max_groups`, default
+1000): past it, a new group counts as `~other`, so a client cannot fill memory or the store with
+made-up names, and the cache's totals still count every request.
+
+**The same events as the metrics, never counted twice.** The accumulator is fed at the call sites
+of the OpenTelemetry instruments (`http.server.request.duration`, `cachedaddy.bytes_served`,
+`cachedaddy.upstream_bytes`, `http.client.request.duration`'s errors, `cachedaddy.evictions`),
+from the same values. `/metrics` and the OTLP exporters read the instruments; the stats rows are
+never exported as metrics, so nothing reaches Prometheus twice. The two differ where they should:
+`/metrics` is cumulative since the process started and per process; the history survives restarts
+and is summed across replicas. Where the instruments count at decision time (`cachedaddy.hits`
+when the handler chooses to serve from storage) the history counts the access line's result, so
+a request whose client left before the response head is `client_gone` there, not a hit.
+
+**Flushes.** Every `[stats] interval` (default `60s`), at every bucket's end, and at shutdown
+(after the drain and the evictor, before the store closes), the counts are taken (swapped to zero
+under the write lock) and added to the store in one `add_stats` call, to the hourly bucket and to
+its day. A flush's counts belong to the bucket in which the previous flush happened: every bucket
+ends with a flush, so the counts of one interval lie in one bucket, and a flush a moment late
+(`23:00:00.4`) still lands in the bucket it counted (`22:00`). A flush the store refuses puts its
+counts back for the next one, so a database outage loses nothing while the process lives; a
+crash or a kill loses at most one interval. Each replica flushes its own counts, adding to the
+same rows (redb: one write transaction; PostgreSQL: `insert ... on conflict do update set x = x +
+excluded.x`, rows in key order), so no leaseholder is needed and nothing is double counted.
+
+**Retention.** Once per bucket, the flush deletes hourly rows older than `hourly_retention`
+(default `7d`) and daily rows older than `daily_retention` (default `90d`), each from the bucket
+boundary. Daily rows are written by the same flushes as hourly ones, so there is no compaction
+job: a day's row is complete when the day ends, and nothing is lost when the hourly rows go.
+Rows are small (twelve counters): with the defaults, a cache with 1000 groups a bucket has at most
+about 168,000 hourly and 90,000 daily group rows.
+
+**Buckets.** An hour is `[stats] bucket` (`1h`), a day 24 of them from midnight UTC. A shorter
+bucket (it must divide an hour into whole seconds) only exists to watch buckets roll over in a
+test: with `bucket = "1m"`, a "day" is 24 minutes.
+
+**The API.** On the admin listener; JSON, `Cache-Control: no-store`. Every answer adds the counts
+not flushed yet to the current bucket, so it is live. Times are RFC 3339 in UTC to the second
+(`2026-11-29T10:00:00Z`); `from` and `to` also take a date (`2026-11-29`) or seconds since the
+Unix epoch, and are rounded down to their bucket. A bad parameter is 400 with
+`{"error": "..."}`; an unknown parameter too.
+
+- `GET /stats`: every configured cache (and any other with rows in range, `configured: false`)
+  with its `ecosystem`, `storage_bytes` now, and its counts over `24h` (the last 24 hourly
+  buckets, the current one included), `7d` and `30d` (daily buckets, today included); `total`
+  sums them and adds `storage_bytes` (every blob once, orphans included) and
+  `storage_bytes_cached` (the caches' sizes added up).
+- `GET /stats?period=hour|day[&from=][&to=][&cache=][&group=|&client=]`: a series, one point per
+  bucket from `from` to `to` inclusive, zeros included (default: the last 24 hours or 30 days; at
+  most 10,000 points). Without `cache`, every cache's rows are summed; with `group` or `client`,
+  that dimension's rows instead of the caches'.
+- `GET /stats/top?by=group|client[&cache=][&window=24h|7d|30d][&sort=<count>][&limit=]`: the
+  groups or named clients with the most of one count (default `requests`; any count above) over
+  the window, most first, ties by cache and name (default limit 20, at most 1000).
+
+```json
+{
+  "generated_at": "2026-11-29T10:15:02Z",
+  "bucket_seconds": 3600,
+  "caches": [
+    {
+      "cache": "npm", "ecosystem": "npm", "configured": true, "storage_bytes": 734003200,
+      "24h": { "requests": 18211, "hits": 16020, "misses": 1803, "revalidated": 310,
+               "stale": 0, "coalesced": 41, "negative": 37, "errors": 0,
+               "bytes_served": 9321000000, "upstream_bytes": 812000000,
+               "upstream_errors": 2, "evictions": 0 },
+      "7d": { "...": "..." }, "30d": { "...": "..." }
+    }
+  ],
+  "total": { "24h": { "...": "..." }, "7d": { "...": "..." }, "30d": { "...": "..." },
+             "storage_bytes": 901000000, "storage_bytes_cached": 734003200 }
+}
+```
+
+**Why built in, when Prometheus can keep this.** Prometheus recording rules over `/metrics`
+(`increase(cachedaddy_hits_total[1h])` recorded hourly, or `sum by (cache)` across replicas) are
+the usual answer, and they stay the answer for alerting and dashboards. But they need a
+Prometheus with long retention that someone runs; per-group counts cannot be Prometheus labels
+(each package a series: unbounded cardinality, which is why the instruments have none); counters
+reset on restart and are summed by the query; and "what used the cache this month, and which
+packages" should be one request to the cache itself (R37: nothing leaves the machine by default;
+R38: no extra service). Verdaccio has no download counts of its own (plugins add them, writing to
+PostgreSQL, Redis or Elasticsearch); Nexus Repository counts requests per day for its usage page,
+with no per-component counts or API (people parse its request log); Zot's metrics extension keeps
+per-repository download counters in memory, reset on restart, with no history; apt-cacher-ng's
+report page shows hits and misses since its logs began, read from its logs. The history here is
+the small part of those that a cache needs: counts by bucket, per cache and per group, kept by
+the store it already has.
 
 ## Configuration
 
@@ -3233,11 +3465,12 @@ secrets as `"<redacted>"` (or `"<redacted, read from /path>"`, see *Secrets from
 |---|---|
 | `[log]` | `format`: `json` (default) or `pretty`, overridden by `serve --log-format`; `level`: `info` (default) or `tracing` filter directives |
 | `[limits]` | `memory`: the memory cap (default `1GiB`); `max_size`: the global storage budget (optional) |
-| `[admin]` | `address` (default `127.0.0.1:9464`, local only); `allow`. Serves `/livez`, `/readyz`, `/startupz`, `/metrics`; never a client listener's address |
+| `[admin]` | `address` (default `127.0.0.1:9464`, local only); `allow`. Serves `/livez`, `/readyz`, `/startupz`, `/metrics`, `/stats`, `/stats/top`; never a client listener's address |
 | `[shutdown]` | `grace`: how long in-flight requests may run after SIGTERM (default `30s`) |
-| `[[listener]]` | `address`; `allow` and `trusted_proxies`: address prefixes; `tls = { cert, key }`: PEM files, plain HTTP without. `tls.acme` joins with ACME. `max_connections` (default 1024), `max_header_size` (default `64KiB`, 1 KiB to 1 MiB), `header_timeout` (default `30s`), `body_timeout` (default `60s`), `idle_timeout` (default `2m`); `auth_failures = { max, per }`: refused client credentials per address (default 10 per `1m`, see *Client authentication*) |
+| `[[listener]]` | `address`; `allow` and `trusted_proxies`: address prefixes; `forwarded_headers`: the family the trusted proxies set, `x-forwarded` (default) or `forwarded`, the other ignored; `tls = { cert, key }`: PEM files, or `tls = { certificate = "<name>" }`: a `[[certificate]]` ACME keeps; plain HTTP without. `max_connections` (default 1024), `max_header_size` (default `64KiB`, 1 KiB to 1 MiB), `header_timeout` (default `30s`), `body_timeout` (default `60s`), `idle_timeout` (default `2m`); `auth_failures = { max, per }`: refused client credentials per address (default 10 per `1m`, see *Client authentication*) |
 | `[spool]` | `path`: a directory on local disk for bodies in flight (default `/var/lib/cachedaddy/spool`) |
 | `[touches]` | `interval`: how often last-used times are written (default `60s`) |
+| `[stats]` | `interval`: how often counts are flushed to the metadata store (default `60s`, at least `1s`); `hourly_retention` (default `7d`), `daily_retention` (default `90d`); `max_groups`: groups counted on their own per cache and bucket (default `1000`, the rest `~other`); `clients`: named address prefixes, `{ ci = ["10.1.0.0/16"] }`; `bucket`: an hour's length (default `1h`; shorter only for tests). See *Stats history* |
 | `[eviction]` | `interval`: how often the evictor runs (default `5m`, at least `1s`); `low_water`: the percentage of a size limit usage is brought down to once past it (default `95`, 1 to 100); `orphan_grace`: how long an unreferenced blob is kept before it is deleted (default `10m`). The limits are `[limits] max_size` and each cache's `max_size` and `max_idle` |
 | `[[cache]]` | `name`; `type`: the protocol plugin; `hosts`: at least one, the rest aliases; `path_prefix` (default `/`); `allow`; `max_size`; `max_idle`; `max_request_body` (default `1MiB`); `fetch`, a table: `connect_timeout` (`10s`), `response_timeout` (`30s`), `read_timeout` (`60s`), `max_redirects` (`5`, at most 20), `redirect_hosts` (none), `redirect_private` (none: address prefixes a redirect or token realm on another host may reach although not public, see *The fetcher*), `negative_ttl` (the protocol's), `stale_if_error` (`1d`), `headers` (upstream credentials, secrets), `trace_context` (`false`: send `traceparent` to the upstream's own origin, see *Exporters*); `job_token`, a table: the cache's job-token validator, `type` and its keys (see below); `auth`: the `[[auth]]` schemes whose principals may use it (none: anonymous). Every other key is the plugin's |
 | `[cache.job_token]`, `type = "github"` | the Actions cache's job-token validator (`cachedaddy-auth-github`): `issuer` (`https://token.actions.githubusercontent.com`, which a runtime token's `iss` must equal exactly); `jwks_url` (none: the issuer's discovery document names it); `jwks_file` (none: a pinned key set for a site without internet access, never fetched, valid until the issuer rotates its keys); `leeway` (`60s`, the clock skew allowed on `exp` and `nbf`); `refresh` (`1h`); `cooldown` (`30s`, the least time between fetches for tokens naming unknown keys); `timeout` (`10s`) |
@@ -3245,6 +3478,9 @@ secrets as `"<redacted>"` (or `"<redacted, read from /path>"`, see *Secrets from
 | `[coordination]` | `type`: `in-process` (the default when the section is left out; no keys) or `postgres`: `lease` (default `30s`, at least `1s`), `owner` (what other replicas are told holds a lease; default the host name and process id), and the connection keys of `[metadata] type = "postgres"`: see *Coalescing* |
 | `[[exporter]]` | `name` (default: the `type`); `type`; `queue_size` (default 2048, per signal), `batch_size` (512), `batch_interval` (`5s`), `timeout` (`10s`, per push), `ca_file` (PEM certificates trusted besides the Mozilla roots); then the plugin's keys (see *Exporters*) |
 | `[[auth]]` | `name` (default: the `type`); `type`; then the plugin's keys. `type = "static"`: `principals`, each `name` and one or both of a token (`token` or `token_sha256`, secrets) and `password_hash` (a secret): see *Client authentication* |
+| `[acme]` | Required by any `[[certificate]]`. `directory`: the CA's directory URL, `https://` (default Let's Encrypt's staging, `https://acme-staging-v02.api.letsencrypt.org/directory`); `accept_terms`: must be `true`; `contact`: URLs (`mailto:ops@example.org`); `ca_file`: PEM roots trusted for the CA's own HTTPS besides Mozilla's; `resolvers`: `address:port` recursive resolvers for CNAMEs, zones and nameservers (default `/etc/resolv.conf`'s); `nameservers`: `address:port` servers that must all serve a challenge record (default every NS of its zone, port 53); `propagation_timeout` (default `2m`, at least `1s`); `follow_cname` (default `true`) |
+| `[[certificate]]` | `name`; `names`: DNS names, the first the subject, `*.example.org` for a wildcard (IDNs as punycode); `dns`: the `[[dns]]` provider answering its challenges; `profile`: the CA's certificate profile (Let's Encrypt's `classic`, `tlsserver`, `shortlived`; default the CA's) |
+| `[[dns]]` | `name` (default: the `type`); `type`; then the plugin's keys. `type = "rfc2136"`: `server` (`host:port`, the zone's primary); `zone` (default: found from the SOA); `tsig_key`, `tsig_algorithm` (`hmac-sha256` default, `hmac-sha384`, `hmac-sha512`), `tsig_secret` (base64, a secret); or `unsigned = true` instead of a key; `ttl` (default `60`); `timeout` (default `10s`) |
 
 Sizes are bytes or a whole number with a unit (`B`, `KiB` to `TiB`, `KB` to `TB`); durations a
 whole number with `ms`, `s`, `m`, `h` or `d`. Names are 1 to 63 of `a-z`, `0-9` and `-`, starting
@@ -3260,7 +3496,7 @@ stays text.
 
 **Secrets from files.** Every secret setting `<key>` (a `fetch.headers` value, an S3 key, a
 registry's `password`, PostgreSQL's `password` or `url` in `[metadata]` and `[coordination]`, a
-plugin's token) may instead be given as `<key>_file = "/path"`, an
+TSIG `tsig_secret`, a plugin's token) may instead be given as `<key>_file = "/path"`, an
 absolute path; setting both is an error. The file is read at startup and on every reload, one
 trailing newline (`\n` or `\r\n`) is trimmed, and it is refused, naming the key, the path and its
 mode, if other users may read or write it (any of the mode's `0o006` bits) or if it is empty.
@@ -3307,7 +3543,7 @@ removed ones stop accepting and drain within the grace period in the background;
 `shutdown.grace` applies; the caches' `max_size` and `max_idle` apply to the evictor's next pass
 (a size limit's hysteresis starts afresh). A reload cannot change, and logs as needing a
 restart: a kept listener's `max_connections`, `[admin]`, `[log]`, `[limits]`, `[spool]`,
-`[touches]`, `[eviction]`, `[blob]`, `[metadata]`, `[coordination]` and the exporters. It warns only of those that
+`[touches]`, `[eviction]`, `[stats]`, `[blob]`, `[metadata]`, `[coordination]` and the exporters. It warns only of those that
 differ from the configuration the process started with (the plugin sections compared as written
 too, since their printed form hides secrets), naming each.
 
@@ -3906,19 +4142,38 @@ bit for the pod's `fsGroup`, so the files are `0440`, owned by root and that gro
 A proxy terminating TLS in front of a plain listener (see *TLS and access*) needs five things
 from its configuration, whatever the proxy:
 
-- **Forwarded headers.** The listener names the proxy in `trusted_proxies`. The proxy appends
-  the peer's address to `X-Forwarded-For`, sets `X-Forwarded-Proto` to the scheme the client
-  used, and passes `Host` (HTTP/2's `:authority`) on exactly as the client sent it, port
-  included, since that is what `base_url` and every rewritten URL (npm tarballs, PyPI files,
-  crates' `dl`, Composer's mirror) are built from; a proxy that changes the Host sets
-  `X-Forwarded-Host` to the client's instead. Without `trusted_proxies` the documents name the
-  socket's scheme: behind a TLS proxy, `http://<public name>:<TLS port>`, which clients cannot
-  use.
-- **Client-sent forwarding fields removed.** cachedaddy believes `Forwarded` and
-  `X-Forwarded-Host` from a trusted peer, and `Forwarded` wins over `X-Forwarded-*`. A proxy that
-  passes on what the client sent in a field it does not set itself (Envoy does, for both) lets
-  any client choose its own address (which allowlists then judge) and the scheme and host of
-  `base_url`. The proxy removes both, unless it sets them itself.
+- **Forwarded headers.** The listener names the proxy in `trusted_proxies`, and in
+  `forwarded_headers` the family it sets: `x-forwarded`, the default, or `forwarded`. The
+  proxy appends the peer's address to `X-Forwarded-For` (or overwrites it), sets
+  `X-Forwarded-Proto` to the scheme the client used, and passes `Host` (HTTP/2's `:authority`)
+  on as the client sent it, port included, since that is what `base_url` and every rewritten
+  URL (npm tarballs, PyPI files, crates' `dl`, Composer's mirror) are built from (normalised:
+  case, a trailing dot and the default port do not matter, another port does); a proxy that
+  changes the Host sets `X-Forwarded-Host` to the client's instead. Without `trusted_proxies`
+  the documents name the socket's scheme: behind a TLS proxy, `http://<public name>:<TLS
+  port>`, which clients cannot use. What each proxy sets by default (checked 2026-11-29 in
+  their docs): Envoy appends to `X-Forwarded-For` only with `use_remote_address: true` (left
+  untouched otherwise), always overwrites `X-Forwarded-Proto` from an untrusted downstream, and
+  adds `X-Forwarded-Host` only with `append_x_forwarded_host` on a host rewrite; nginx sets
+  none (its defaults are `Host $proxy_host` and `Connection close`; `$proxy_add_x_forwarded_for`
+  appends); Caddy's `reverse_proxy` sets `X-Forwarded-For` (appending), `-Proto` and `-Host`,
+  ignoring a client's unless Caddy's own `trusted_proxies` names it; Traefik adds
+  `X-Forwarded-For` (appending), `-Proto`, `-Host`, `-Port`, `-Server` and `X-Real-Ip`;
+  ingress-nginx sets `X-Forwarded-For` (replacing a client's unless `use-forwarded-headers` and
+  `compute-full-forwarded-for`), `-Host`, `-Port`, `-Proto`, `-Scheme` and `X-Real-IP`, a
+  client's `X-Forwarded-*` replaced unless `use-forwarded-headers`. None of them sets
+  `Forwarded`, and Envoy, nginx and Traefik pass a client's on untouched (Traefik's docs say
+  so), which is why `x-forwarded` is the default and `Forwarded` is then ignored. Choose
+  `forwarded` only for a proxy configured to set it (HAProxy's `option forwarded`, an nginx
+  `proxy_set_header Forwarded ...`); `X-Forwarded-*` is then ignored.
+- **Client-sent fields of the chosen family the proxy does not set, removed.** The address list
+  is safe whether the proxy appends or overwrites (it is walked from the right). But
+  `X-Forwarded-Proto` and `X-Forwarded-Host` are read as their last value, so a proxy that
+  passes on a client's without setting its own (Envoy does, for `X-Forwarded-Host`) lets the
+  client choose the scheme or host of `base_url` (never another cache's entries: the host still
+  has to be one a cache answers to, and the entry is keyed by the `base_url` it names). The
+  proxy removes those fields unless it sets them itself. A client's `Forwarded` under
+  `x-forwarded` (or `X-Forwarded-*` under `forwarded`) does nothing, removed or not.
 - **No response deadline.** A layer or a large file streams for as long as it takes; only a
   stream on which nothing moves for a while should be stopped. An overall deadline (Envoy's route
   timeout, 15 s by default) resets every response that lasts longer, after its status has gone
@@ -3945,7 +4200,7 @@ The listener takes HTTP/1.1 and HTTP/2 with prior knowledge (h2c) from the proxy
       virtual_hosts:
         - name: cachedaddy
           domains: ["*"]
-          request_headers_to_remove: ["forwarded", "x-forwarded-host"]
+          request_headers_to_remove: ["x-forwarded-host"]   # Envoy does not set it
           routes:
             - match: { prefix: "/" }
               route: { cluster: cachedaddy, timeout: 0s }   # no overall deadline
@@ -3980,13 +4235,17 @@ Envoy's defaults, a 102 MiB file and a 28 MiB layer read at 1 MiB/s were reset a
 `X-Forwarded-Host`, `X-Forwarded-Proto: http` and `X-Forwarded-For: 127.0.0.1` sent through
 Envoy changed nothing (the access log named the client's own address); without
 `request_headers_to_remove`, its `Forwarded: for=192.0.2.66;proto=http;host=...` set both the
-logged client address and `base_url`. `X-Forwarded-Host` sent straight to cachedaddy's port from
+logged client address and `base_url`, which is why `forwarded_headers` exists: under its
+default, a client's `Forwarded` is ignored whatever the proxy passes on. Five spellings of one
+Host (case, port, trailing dot) gave five upstream fetches and five entries for one npm
+document, which is why the authority is normalised. `X-Forwarded-Host` sent straight to cachedaddy's port from
 an address outside `trusted_proxies` was ignored, and from the proxy's address believed. Without
 `trusted_proxies`, the documents named `http://<name>:<port>` and `npm install` failed
 (`ECONNRESET`: plain HTTP to the TLS port).
 
 **nginx, not run.** `$host` drops the port, so the Host is `$http_host`; nginx passes the
-client's other fields on, so the forwarding ones it does not set are blanked:
+client's other fields on, so `X-Forwarded-Host`, which this configuration does not set, is
+blanked (a client's `Forwarded` is ignored under the default `forwarded_headers`):
 
 ```nginx
 location / {
@@ -3997,7 +4256,6 @@ location / {
     proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
     proxy_set_header X-Forwarded-Proto $scheme;
     proxy_set_header X-Forwarded-Host "";
-    proxy_set_header Forwarded "";
     proxy_buffering off;
     proxy_request_buffering off;
     proxy_read_timeout 300s;    # between two reads, not the whole response
@@ -4009,16 +4267,17 @@ location / {
 **Caddy, not run.** `reverse_proxy 127.0.0.1:8080` passes the Host on and sets
 `X-Forwarded-For`, `-Proto` and `-Host`, replacing a client's unless Caddy's own
 `trusted_proxies` names it; it has no response deadline or body limit by default. Add
-`header_up -Forwarded` (Caddy does not set it) and `flush_interval -1` (write each chunk as it
-arrives).
+`flush_interval -1` (write each chunk as it arrives). It passes a client's `Forwarded` on,
+which the default `forwarded_headers` ignores.
 
 **A Kubernetes ingress, not run.** With ingress-nginx, the annotations
 `nginx.ingress.kubernetes.io/proxy-body-size: "0"`, `proxy-buffering: "off"`,
 `proxy-request-buffering: "off"`, `proxy-read-timeout: "300"` and `proxy-send-timeout: "300"`,
-and `trusted_proxies` naming the controller pods' range; check that the controller removes a
-client's `Forwarded`. With the Gateway API (Envoy Gateway and others), an HTTPRoute rule's
-`timeouts.request: 0s` disables the overall deadline, and the client-sent fields are removed with
-a `RequestHeaderModifier` filter (`remove: ["Forwarded", "X-Forwarded-Host"]`).
+and `trusted_proxies` naming the controller pods' range; the controller sets every
+`X-Forwarded-*` field itself (leave `use-forwarded-headers` off unless another trusted proxy is
+in front). With the Gateway API (Envoy Gateway and others), an HTTPRoute rule's
+`timeouts.request: 0s` disables the overall deadline, and a client's `X-Forwarded-Host` is
+removed with a `RequestHeaderModifier` filter (`remove: ["X-Forwarded-Host"]`).
 
 ## Workspace layout
 
@@ -4027,7 +4286,8 @@ a `RequestHeaderModifier` filter (`remove: ["Forwarded", "X-Forwarded-Host"]`).
 | `cachedaddy` | the binary and its library: configuration loading, the plugin registry (one feature-gated line per plugin), logging, signals |
 | `cachedaddy-api` | every plugin trait and the owned types they exchange |
 | `cachedaddy-conformance` | the shared test suite for each trait |
-| `cachedaddy-core` | listeners, router, request pipeline, admin endpoints, metrics, the fetcher (coalescer, upstream client, spool, freshness, hot index, memory budget, touches), the pins, the evictor with the built-in policies, the orphan sweep and startup reconciliation, and the in-process coordinator; then the stats accumulator, ACME |
+| `cachedaddy-core` | listeners, router, request pipeline, admin endpoints, metrics, the fetcher (coalescer, upstream client, spool, freshness, hot index, memory budget, touches), the pins, the evictor with the built-in policies, the orphan sweep and startup reconciliation, the in-process coordinator, the stats history, and the `Certificates` resolvers listeners take |
+| `cachedaddy-acme` | ACME: the manager (one task per certificate), orders, the DNS lookups around a challenge, its state in the metadata store; in every build, beside the core |
 | `cachedaddy-proto-{http,oci,apt,npm,pypi,maven,go,crates,composer,git,actions,tuf}` | protocol plugins, one per ecosystem |
 | `cachedaddy-blob-{fs,s3}` | blob stores |
 | `cachedaddy-meta-{redb,pg}` | metadata stores |
@@ -4106,10 +4366,12 @@ docs.rs page or repository. Only what is listed here was verified.
 | tower, tower-http | 0.5.3 (2026-01-12), 0.7.1 (2026-08-31) | `timeout`, `limit`, `trace`, `sensitive-headers` features | not used: the few layers needed are written directly |
 | axum | 0.8.9 (2026-04-14) | maintained (tokio-rs); `json`, `query` features | not used for the admin endpoints (four fixed paths); maybe for the stats API |
 | rustls, tokio-rustls | 0.23.46 (2026-10-14), 0.26.6 (2026-09-28) | `aws-lc-rs` and `ring` providers, `tls12`; `pki_types::pem::PemObject` reads PEM certificates and keys | TLS, `ring` provider |
-| rcgen | 0.14.10 (2026-08-28) | `generate_simple_self_signed`, `ring` feature | test certificates only |
-| instant-acme | 0.8.5 (2026-02-24) | async RFC 8555 client on tokio; challenge types Http01, Dns01, TlsAlpn01; ARI renewal info | ACME |
+| rcgen | 0.14.10 (2026-08-28) | `generate_simple_self_signed`, `ring` feature | test certificates; through instant-acme's `rcgen` feature, each ACME certificate's key and CSR |
+| instant-acme | 0.8.5 (2026-02-24) | async RFC 8555 client on tokio; challenge types Http01, Dns01, TlsAlpn01; ARI renewal info (`renewal_info`, `replaces`), profiles; a pluggable `HttpClient` (ours: hyper-rustls on `ring`, so no aws-lc-rs) | ACME |
 | rustls-acme | 0.15.4 (2026-08-11) | TLS-ALPN-01 or HTTP-01 only, no DNS-01 | rejected: no wildcards |
-| hickory-proto | 0.26.4 (2026-11-24) | `op::update_message`: create, append, delete; `rr::TSigner` (RFC 8945) with `sign_message`, behind `dnssec-ring` or `dnssec-aws-lc-rs`; HMAC-SHA256, -384, -512 usable | RFC 2136 with TSIG |
+| hickory-proto | 0.26.4 (2026-11-24) | `op::update_message`: create, append, delete; `rr::TSigner` (RFC 8945) with `sign_message`, behind `dnssec-ring` or `dnssec-aws-lc-rs`; HMAC-SHA256, -384, -512 usable; `TSigner::finalize` returns the verifier for a signed answer | RFC 2136 with TSIG; ACME's queries (CNAME, SOA, NS, TXT) |
+| x509-parser | 0.18.1 | the version instant-acme uses for ARI | a stored certificate's validity and serial |
+| data-encoding | 2.11.1 | already in the build through hickory | TSIG secrets, base64 |
 | redb | 5.0.0 (2026-11-18) | pure Rust, ACID, MVCC readers beside a writer, crash-safe; no file-format stability promise; one write transaction at a time; tuple, array and `Option` keys and values; `Durability::None` commits made durable by the next `Immediate` one; the default `ExclusiveWriter` mode locks the file against every other process (`DatabaseAlreadyOpen`); page cache 1 GiB unless `set_cache_size` | single-node metadata; major pinned (`5.0.0`, so below 6) |
 | sqlx | 0.9.1 (2026-11-18), still the latest on 2026-11-29 | features `postgres`, `runtime-tokio`, `tls-rustls-ring-webpki` (rustls on ring with webpki's roots; `ssl_root_cert` adds a CA beside them), `migrate`, `macros` (for `migrate!`, which embeds the migrations); default features off (no `any`, `json`, other databases). `PgConnectOptions::new` reads libpq's `PG*` variables and `~/.pgpass`; `hostaddr` connects to an address while the certificate is checked for `host`; `options` sends session settings at startup. Dynamic SQL must be wrapped in `AssertSqlSafe`. `Migrator::run` holds an advisory lock while it migrates. | the PostgreSQL metadata store and coordinator |
 | tokio-postgres | 0.7.18 (2026-06-12) | maintained; lower level | alternative to sqlx |
@@ -4148,6 +4410,7 @@ Also checked on 2026-11-29:
 |---|---|
 | PostgreSQL for CI | theseus-rs/postgresql-binaries: PostgreSQL's own sources, built for each platform and released on GitHub with SHA-256 digests and build attestations, under the PostgreSQL licence; 18.7.0 released 2026-11-12 (19.0.0 on 2026-11-22). `mise lock` resolves `github:theseus-rs/postgresql-binaries` 18.7.0 for linux-x64 to the gnu tarball with a checksum equal to GitHub's digest and `provenance = "github-attestations"`. On a test VM (Ubuntu): installed by mise in 6 s; `initdb` and `pg_ctl start` in 0.6 s. |
 | RustFS (local S3 for CI) | Apache-2.0; releases 1.0.0 (2026-09-16) to 1.0.7 (2026-11-26), every one to three weeks; versioned linux x86_64 gnu and musl zips with a SHA-256 digest on GitHub; not in the aqua registry. mise 2026.11.12's `github:rustfs/rustfs` lists 1.0.0-1.0.7, and `mise lock` for linux-x64 resolves the gnu zip with a checksum equal to GitHub's digest. Its S3 compatibility matrix lists ListObjectsV2, multipart create/upload/complete/abort, range and conditional reads, conditional writes as supported; its tests cover `If-None-Match: *` on PutObject and CompleteMultipartUpload. Uploads slower than 64 KiB per 60 s are refused. |
+| Pebble (local ACME CA for CI) | MPL-2.0, Let's Encrypt's test CA; 2.10.3 from GitHub releases through mise's github backend, checksum locked; the archive's binary has no executable bit (mise.toml's `postinstall`). `-dnsserver` points its DNS-01 validation at a test DNS server; `profiles` set each profile's `validityPeriod`, so a renewal can be tested in under a minute; ARI, `replaces` and profiles as Boulder; `/roots/0` on its management port gives the root it signs with (new every start); `PEBBLE_AUTHZREUSE=0` makes every order validate again |
 | OpenTelemetry HTTP metrics | `http.server.request.duration` and `http.client.request.duration` are stable histograms in `s`; the other HTTP metrics are in development |
 | OTel to Prometheus | unit suffix added (`s` -> `seconds`), `_total` on monotonic sums, invalid characters to `_`; opentelemetry-prometheus 0.33.1 does all three (tested, see *Observability*) |
 | Maven | repository layout (`groupId` as path, `artifactId/baseVersion/artifactId-version[-classifier].ext`); `maven-metadata.xml` at group (plugins), artifact (versions) and SNAPSHOT version level, deployed with checksums; MD5, SHA-1, SHA-256, SHA-512 checksum files beside each file; `settings.xml` `<mirror>`/`<mirrorOf>`; Gradle `repositories { maven { url = ... } }` |

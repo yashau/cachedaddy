@@ -149,7 +149,9 @@ impl From<AddrPrefix> for String {
     }
 }
 
-/// A hostname a cache answers to, or an IP address; stored lowercase.
+/// A hostname a cache answers to, or an IP address; stored as [`crate::Authority`] normalises a
+/// request's host: lowercase, an IP address in its canonical form. A trailing dot or a port is
+/// refused.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
 pub struct Host(String);
@@ -175,7 +177,11 @@ impl TryFrom<String> for Host {
                     .bytes()
                     .all(|b| b.is_ascii_alphanumeric() || b == b'-')
         };
-        if host.parse::<IpAddr>().is_ok() || (host.len() <= 253 && host.split('.').all(label_ok)) {
+        if let Ok(address) = host.parse::<IpAddr>() {
+            // Canonical, as requests' authorities are normalised: two spellings of one address
+            // are one host, which the configuration's duplicate check then refuses.
+            Ok(Self(address.to_string()))
+        } else if host.len() <= 253 && host.split('.').all(label_ok) {
             Ok(Self(host))
         } else {
             Err(format!(

@@ -8,13 +8,14 @@ use std::fmt::{self, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+pub use cachedaddy_acme::config::{Acme, Certificate};
 use cachedaddy_api::{
-    AuthScheme, BlobStore, ByteSize, CacheName, Coordinator, Exporter, HumanDuration, InstanceName,
-    JobTokenValidator, MetadataStore, Protocol, Secret,
+    AuthScheme, BlobStore, ByteSize, CacheName, Coordinator, Dns01Provider, Exporter,
+    HumanDuration, InstanceName, JobTokenValidator, MetadataStore, Protocol, Secret,
 };
 pub use cachedaddy_core::net::{AddrPrefix, Host, PathPrefix};
 pub use cachedaddy_core::settings::{
-    Admin, Eviction, Export, Fetch, Listener, Shutdown, Spool, Tls, Touches,
+    Admin, Eviction, Export, Fetch, Listener, Shutdown, Spool, Stats, Tls, TlsSource, Touches,
 };
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -26,7 +27,7 @@ use crate::registry::{Builder, PrepareError, Registry, Slot};
 use crate::secrets::Files;
 
 /// The top-level sections.
-const SECTIONS: [&str; 14] = [
+const SECTIONS: [&str; 18] = [
     "log",
     "limits",
     "admin",
@@ -34,12 +35,16 @@ const SECTIONS: [&str; 14] = [
     "spool",
     "touches",
     "eviction",
+    "stats",
     "listener",
     "cache",
     "blob",
     "metadata",
     "coordination",
     "exporter",
+    "acme",
+    "certificate",
+    "dns",
     "auth",
 ];
 
@@ -92,6 +97,8 @@ pub struct Config {
     pub touches: Touches,
     /// `[eviction]`.
     pub eviction: Eviction,
+    /// `[stats]`.
+    pub stats: Stats,
     /// `[[listener]]`.
     pub listener: Vec<Listener>,
     /// `[[cache]]`.
@@ -104,10 +111,19 @@ pub struct Config {
     pub coordination: Backend,
     /// `[[exporter]]`.
     pub exporter: Vec<Named>,
+    /// `[acme]`: the ACME server and account, needed by any `[[certificate]]`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub acme: Option<Acme>,
+    /// `[[certificate]]`: certificates ACME keeps.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub certificate: Vec<Certificate>,
+    /// `[[dns]]`: the DNS-01 providers certificates name.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub dns: Vec<Named>,
     /// `[[auth]]`: the auth schemes caches name in their `auth`.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub auth: Vec<Named>,
-    /// `[blob]`, `[metadata]`, `[coordination]` and `[[exporter]]` as written, after the
+    /// `[blob]`, `[metadata]`, `[coordination]`, `[[exporter]]` and `[[dns]]` as written, after the
     /// environment overrides: their printed settings hide secrets, so a reload compares these
     /// too.
     #[serde(skip)]
@@ -118,16 +134,20 @@ pub struct Config {
 const FILES: &str = "#files";
 
 /// The sections a reload does not apply, as [`restart_only_changes`] names them.
-pub const RESTART_ONLY: [&str; 9] = [
+pub const RESTART_ONLY: [&str; 13] = [
     "log",
     "limits",
     "spool",
     "touches",
     "eviction",
+    "stats",
     "blob",
     "metadata",
     "coordination",
     "exporter",
+    "acme",
+    "certificate",
+    "dns",
 ];
 
 /// The sections of [`RESTART_ONLY`] in which `reloaded` differs from `running`: their values,
@@ -151,16 +171,24 @@ pub fn restart_only_changes(running: &Config, reloaded: &Config) -> Vec<&'static
                     && a.export == b.export
                     && a.settings == b.settings
             });
+    let providers = running.dns.len() == reloaded.dns.len()
+        && running.dns.iter().zip(&reloaded.dns).all(|(a, b)| {
+            a.name == b.name && a.type_name == b.type_name && a.settings == b.settings
+        });
     let changed = [
         running.log != reloaded.log,
         running.limits != reloaded.limits,
         running.spool != reloaded.spool,
         running.touches != reloaded.touches,
         running.eviction != reloaded.eviction,
+        running.stats != reloaded.stats,
         !backend(&running.blob, &reloaded.blob) || plugin("blob"),
         !backend(&running.metadata, &reloaded.metadata) || plugin("metadata"),
         !backend(&running.coordination, &reloaded.coordination) || plugin("coordination"),
         !exporters || plugin("exporter"),
+        running.acme != reloaded.acme,
+        running.certificate != reloaded.certificate,
+        !providers || plugin("dns"),
     ];
     RESTART_ONLY
         .into_iter()
@@ -323,6 +351,8 @@ pub struct Plugins {
     pub coordinator: Builder<dyn Coordinator>,
     /// One per exporter, in configuration order.
     pub exporters: Vec<(InstanceName, Builder<dyn Exporter>)>,
+    /// One per DNS-01 provider, in configuration order.
+    pub dns: Vec<(InstanceName, Builder<dyn Dns01Provider>)>,
     /// One per cache that names a job-token validator.
     pub validators: Vec<(CacheName, Builder<dyn JobTokenValidator>)>,
     /// One per `[[auth]]`, in configuration order.
@@ -342,6 +372,8 @@ pub struct Instances {
     pub coordinator: Arc<dyn Coordinator>,
     /// One per exporter, in configuration order.
     pub exporters: Vec<(InstanceName, Arc<dyn Exporter>)>,
+    /// One per DNS-01 provider, in configuration order.
+    pub dns: Vec<(InstanceName, Arc<dyn Dns01Provider>)>,
     /// One per cache that names a job-token validator.
     pub validators: Vec<(CacheName, Arc<dyn JobTokenValidator>)>,
     /// One per `[[auth]]`, in configuration order.
@@ -375,6 +407,14 @@ impl Plugins {
                 .map_err(failed(format!("exporter.{name}")))?;
             exporters.push((name, built));
         }
+        let mut dns = Vec::new();
+        for (name, builder) in self.dns {
+            let built = builder
+                .build()
+                .await
+                .map_err(failed(format!("dns.{name}")))?;
+            dns.push((name, built));
+        }
         let caches = build_caches(self.caches).await?;
         let validators = build_validators(self.validators).await?;
         let auth = build_auth(self.auth).await?;
@@ -384,6 +424,7 @@ impl Plugins {
             metadata,
             coordinator,
             exporters,
+            dns,
             validators,
             auth,
         })
@@ -583,12 +624,16 @@ fn sections(table: Table, registry: &Registry, p: &mut Problems) -> Option<Loade
     let mut spool = Spool::default();
     let mut touches = Touches::default();
     let mut eviction = Eviction::default();
+    let mut stats = Stats::default();
     let mut listeners = Vec::new();
     let mut caches = Vec::new();
     let mut blob = None;
     let mut metadata = None;
     let mut coordination = None;
     let mut exporters = Vec::new();
+    let mut acme = None;
+    let mut certificates = Vec::new();
+    let mut providers = Vec::new();
     let mut validators = Vec::new();
     let mut schemes = Vec::new();
     // Every `[[auth]]` name written, valid or not, so a cache naming one whose settings are
@@ -598,7 +643,7 @@ fn sections(table: Table, registry: &Registry, p: &mut Problems) -> Option<Loade
     for (key, value) in table {
         let plugin_section = matches!(
             key.as_str(),
-            "blob" | "metadata" | "coordination" | "exporter"
+            "blob" | "metadata" | "coordination" | "exporter" | "dns"
         );
         if plugin_section {
             plugin_sections.insert(key.clone(), value.clone());
@@ -612,6 +657,7 @@ fn sections(table: Table, registry: &Registry, p: &mut Problems) -> Option<Loade
             "spool" => spool = p.parse(value, "spool").unwrap_or_default(),
             "touches" => touches = p.parse(value, "touches").unwrap_or_default(),
             "eviction" => eviction = p.parse(value, "eviction").unwrap_or_default(),
+            "stats" => stats = p.parse(value, "stats").unwrap_or_default(),
             "listener" => {
                 for (label, item) in p.elements(value, "listener", Naming::Index) {
                     if let Some(listener) = p.parse(Value::Table(item), &label) {
@@ -652,6 +698,21 @@ fn sections(table: Table, registry: &Registry, p: &mut Problems) -> Option<Loade
                     }
                 }
             }
+            "acme" => acme = p.parse::<Acme>(value, "acme"),
+            "certificate" => {
+                for (label, item) in p.elements(value, "certificate", Naming::Name) {
+                    if let Some(certificate) = p.parse::<Certificate>(Value::Table(item), &label) {
+                        certificates.push((label, certificate));
+                    }
+                }
+            }
+            "dns" => {
+                for (label, item) in p.elements(value, "dns", Naming::NameOrType) {
+                    if let Some(provider) = named(item, &label, &registry.dns, p) {
+                        providers.push((label, provider));
+                    }
+                }
+            }
             "auth" => {
                 for (label, item) in p.elements(value, "auth", Naming::NameOrType) {
                     if let Some(name) = item.get("name").or_else(|| item.get("type"))
@@ -684,7 +745,11 @@ fn sections(table: Table, registry: &Registry, p: &mut Problems) -> Option<Loade
     for (key, message) in eviction.problems() {
         p.push(&format!("eviction.{key}"), message);
     }
+    for (key, message) in stats.problems() {
+        p.push(&format!("stats.{key}"), message);
+    }
     check(&log, &admin, &listeners, &caches, &exporters, p);
+    check_tls(acme.as_ref(), &certificates, &providers, &listeners, p);
     check_auth(&listeners, &caches, &schemes, &declared, p);
     let coordination = coordination.unwrap_or_else(|| {
         let mut table = Table::new();
@@ -699,6 +764,13 @@ fn sections(table: Table, registry: &Registry, p: &mut Problems) -> Option<Loade
         .map(|(_, (cache, builder))| {
             let name = cache.common.name.clone();
             (cache, (name, builder))
+        })
+        .unzip();
+    let (dns, dns_builders): (Vec<_>, Vec<_>) = providers
+        .into_iter()
+        .map(|(_, (provider, builder))| {
+            let name = provider.name.clone();
+            (provider, (name, builder))
         })
         .unzip();
     let (exporter, exporter_builders): (Vec<_>, Vec<_>) = exporters
@@ -724,6 +796,7 @@ fn sections(table: Table, registry: &Registry, p: &mut Problems) -> Option<Loade
             spool,
             touches,
             eviction,
+            stats,
             listener: listeners
                 .into_iter()
                 .map(|(_, listener)| listener)
@@ -733,6 +806,12 @@ fn sections(table: Table, registry: &Registry, p: &mut Problems) -> Option<Loade
             metadata,
             coordination,
             exporter,
+            acme,
+            certificate: certificates
+                .into_iter()
+                .map(|(_, certificate)| certificate)
+                .collect(),
+            dns,
             auth,
             plugin_sections,
         },
@@ -742,6 +821,7 @@ fn sections(table: Table, registry: &Registry, p: &mut Problems) -> Option<Loade
             metadata: metadata_builder,
             coordinator: coordinator_builder,
             exporters: exporter_builders,
+            dns: dns_builders,
             validators,
             auth: auth_builders,
         },
@@ -750,6 +830,86 @@ fn sections(table: Table, registry: &Registry, p: &mut Problems) -> Option<Loade
 
 /// A parsed section with the label its problems are reported under.
 type Labelled<T> = (String, T);
+
+/// Checks TLS across sections: each listener's `tls`, and ACME's `[acme]`, `[[certificate]]` and
+/// `[[dns]]`, which name each other.
+fn check_tls(
+    acme: Option<&Acme>,
+    certificates: &[Labelled<Certificate>],
+    providers: &[Labelled<(Named, Builder<dyn Dns01Provider>)>],
+    listeners: &[Labelled<Listener>],
+    p: &mut Problems,
+) {
+    for (label, listener) in listeners {
+        let Some(tls) = &listener.tls else {
+            continue;
+        };
+        match tls.source() {
+            Err(message) => p.push(&format!("{label}.tls"), message),
+            Ok(TlsSource::Certificate(name)) => {
+                if !certificates.iter().any(|(_, c)| c.name.as_str() == name) {
+                    p.push(
+                        &format!("{label}.tls.certificate"),
+                        format!("no [[certificate]] is named {name:?}"),
+                    );
+                }
+            }
+            Ok(TlsSource::Files { .. }) => {}
+        }
+    }
+    for (i, (label, certificate)) in certificates.iter().enumerate() {
+        if certificates[..i]
+            .iter()
+            .any(|(_, c)| c.name == certificate.name)
+        {
+            p.push(
+                &format!("{label}.name"),
+                format!(
+                    "another certificate is named {:?}",
+                    certificate.name.as_str()
+                ),
+            );
+        }
+        for (key, message) in certificate.problems() {
+            p.push(&format!("{label}.{key}"), message);
+        }
+        if !providers
+            .iter()
+            .any(|(_, (d, _))| d.name == certificate.dns)
+        {
+            p.push(
+                &format!("{label}.dns"),
+                format!(
+                    "no [[dns]] provider is named {:?}",
+                    certificate.dns.as_str()
+                ),
+            );
+        }
+    }
+    for (i, (label, (provider, _))) in providers.iter().enumerate() {
+        if providers[..i]
+            .iter()
+            .any(|(_, (d, _))| d.name == provider.name)
+        {
+            p.push(
+                &format!("{label}.name"),
+                format!("another DNS provider is named {:?}", provider.name.as_str()),
+            );
+        }
+    }
+    match acme {
+        Some(acme) => {
+            for (key, message) in acme.problems() {
+                p.push(&format!("acme.{key}"), message);
+            }
+        }
+        None if !certificates.is_empty() => p.push(
+            "acme",
+            "missing: a [[certificate]] is ordered with the ACME server and account [acme] names",
+        ),
+        None => {}
+    }
+}
 
 /// Checks client authentication across sections: `[[auth]]` names unique, every scheme a cache
 /// names configured, every listener's `auth_failures` usable.

@@ -24,8 +24,9 @@ use crate::handler::{Handler, Outcome, Response, Verbatim};
 use crate::listener::{Conn, Service, Settings};
 use crate::metrics::Metrics;
 use crate::net::allowed;
-use crate::route::{Route, RouteTable, host_name};
+use crate::route::{Authority, Route, RouteTable};
 use crate::settings::AuthFailures;
+use crate::stats::Finished;
 use crate::telemetry::{self, SPANS};
 
 /// The route table every client listener reads; a reload replaces it whole.
@@ -58,21 +59,23 @@ impl Service for Router {
             conn.tls,
             request.headers(),
             &conn.settings.trusted_proxies,
+            conn.settings.forwarded_headers,
         );
         let (parts, body) = request.into_parts();
         let trace = trace_context(&parts.headers);
+        // Normalised once, here, for both the route and `base_url`.
         let authority = origin
             .host
-            .clone()
-            .or_else(|| parts.uri.authority().map(|a| a.as_str().to_owned()))
+            .as_deref()
+            .or_else(|| parts.uri.authority().map(http::uri::Authority::as_str))
             .or_else(|| {
                 parts
                     .headers
                     .get(header::HOST)
                     .and_then(|v| v.to_str().ok())
-                    .map(str::to_owned)
-            });
-        let host = authority.as_deref().and_then(host_name);
+            })
+            .and_then(|text| Authority::parse(text, origin.scheme));
+        let host = authority.as_ref().map(|a| a.host().to_owned());
         // The request's span (when an exporter takes spans), parent of the lookup, fetch and
         // write spans; its trace is the client's when it sent a valid `traceparent`.
         let span = info_span!(
@@ -115,6 +118,7 @@ impl Service for Router {
             started,
             metrics,
             outcome: None,
+            group: std::sync::OnceLock::new(),
             principal: None,
             written: false,
         };
@@ -152,7 +156,7 @@ impl Service for Router {
 struct Arrival {
     parts: http::request::Parts,
     body: hyper::body::Incoming,
-    authority: Option<String>,
+    authority: Option<Authority>,
     scheme: &'static str,
     /// The listener's settings when the connection was accepted: allowlist, body timeout,
     /// the limit on refused credentials.
@@ -203,7 +207,11 @@ async fn serve(
         return refuse_method(routes, &parts, record);
     };
     let (Some(authority), Some(host)) = (authority, record.host.clone()) else {
-        return plain(StatusCode::BAD_REQUEST, "rejected", "bad request: no Host");
+        return plain(
+            StatusCode::BAD_REQUEST,
+            "rejected",
+            "bad request: no Host, or one that is not a host and port",
+        );
     };
     let path = parts.uri.path();
     let Some((route, rest)) = routes.route(&host, path) else {
@@ -268,6 +276,9 @@ async fn serve(
         record
             .span
             .record("cachedaddy.class", class_name(&plan.class));
+        if let Some(group) = &plan.group {
+            let _ = record.group.set(group.clone());
+        }
         match handler.serve(Arc::clone(route), request, plan).await {
             Ok(response) => response,
             Err(error) => failure(route, &error, "not_found", record),
@@ -500,6 +511,9 @@ async fn upload(
     record
         .span
         .record("cachedaddy.class", class_name(&plan.class));
+    if let Some(group) = &plan.group {
+        let _ = record.group.set(group.clone());
+    }
     match handler.upload(Arc::clone(route), request, plan, body).await {
         Ok(response) => response,
         Err(error) => failure(route, &error, "not_found", record),
@@ -686,6 +700,8 @@ struct Record {
     metrics: Arc<Metrics>,
     /// What the router or the handler did, if it said.
     outcome: Option<Outcome>,
+    /// The stats group the protocol named for the request, once classified.
+    group: std::sync::OnceLock<String>,
     /// Who the cache's auth schemes allowed the request as, if it has schemes.
     principal: Option<String>,
     /// The line and the point are written.
@@ -809,6 +825,14 @@ impl Tap for Record {
             attributes.push(KeyValue::new("ecosystem", route.ecosystem.clone()));
             let cache = &attributes[attributes.len() - 2..];
             self.metrics.cache.bytes_served.add(self.bytes, cache);
+            self.metrics.stats.request(&Finished {
+                cache: route.name.as_str(),
+                group: self.group.get().map(String::as_str),
+                client: self.client,
+                result,
+                status: self.status,
+                bytes: self.bytes,
+            });
         }
         self.metrics.request(elapsed.as_secs_f64(), &attributes);
     }
