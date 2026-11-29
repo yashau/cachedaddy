@@ -172,7 +172,13 @@ The cases:
 - a service that went away as `Unavailable`, within a minute.
 
 Add your own tests for what is particular to the service: its pagination, rate limits and
-error bodies. `cachedaddy-dns-rfc2136/src/conformance.rs` is a complete harness.
+error bodies.
+
+**The reference example is `cachedaddy-dns-cloudflare`**: an HTTP API provider in one file
+(`src/lib.rs`), a fake of the API (`src/fake.rs`, a hyper server keeping records in memory),
+the harness (`src/conformance.rs`, under 60 lines) and its own tests (`src/tests.rs`). Copy
+its shape. `cachedaddy-dns-rfc2136` shows a provider whose fake is a DNS server rather than an
+HTTP API.
 
 As everywhere in this repository, see each test fail first: break the behaviour, watch the case
 fail, put it back.
