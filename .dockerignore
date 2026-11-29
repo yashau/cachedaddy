@@ -1,0 +1,7 @@
+# The build context is the source tree; nothing the build makes or the machine holds.
+/target
+/.git
+/.claude
+/.github
+/deploy
+/docs

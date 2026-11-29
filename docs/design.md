@@ -3052,13 +3052,16 @@ credential, `fetch.headers.authorization`, and a fake upstream logged the `Autho
 the cache sent it: the value from the manager. Where an example also gives S3 keys, the cache
 stored its blobs in RustFS with them. The examples use the usual install paths and
 `cachedaddy.service`; the runs used their own names and the managers' development servers, as
-each says.
+each says. A unit that runs cachedaddy as its main process takes `Type=notify-reload` (systemd
+253 or later; `Type=notify` with `ExecReload=/bin/kill -HUP $MAINPID` before that): systemd counts
+it started once it serves, sends the reload's SIGHUP itself, and `systemctl reload` returns once
+the reload is applied (*Shutdown, restart and health*, systemd readiness).
 
 **prick** (`prk run`). prick stores the secret under the override's name; `prk run` puts the
 environment's secrets in the command's environment and `exec`s it, so cachedaddy is the unit's
-main process and gets reload and stop signals directly. The service token's secret is a systemd
-credential, so it is in neither the unit nor the environment (`%d` is the unit's credentials
-directory):
+main process and gets reload and stop signals directly, and its readiness reaches systemd (prk
+keeps `NOTIFY_SOCKET` in the environment). The service token's secret is a systemd credential, so
+it is in neither the unit nor the environment (`%d` is the unit's credentials directory):
 
 ```sh
 printf 'Bearer ...' | prk secrets set CACHEDADDY_CACHE__ORIGIN__FETCH__HEADERS__AUTHORIZATION \
@@ -3067,17 +3070,20 @@ printf 'Bearer ...' | prk secrets set CACHEDADDY_CACHE__ORIGIN__FETCH__HEADERS__
 
 ```ini
 [Service]
+Type=notify-reload
 User=cachedaddy
 Environment=PRK_API_URL=https://secrets.example.org PRK_PROJECT=cachedaddy PRK_ENV=production
 Environment=PRK_ACCESS_CLIENT_ID=<the service token's client id>
 LoadCredential=prick-secret:/etc/cachedaddy/prick-client-secret
 ExecStart=/usr/local/bin/prk run --no-input --access-client-secret-file %d/prick-secret -- /usr/local/bin/cachedaddy serve --config /etc/cachedaddy/config.toml
-ExecReload=/bin/kill -HUP $MAINPID
 ```
 
-Run with prk 2026.1031.1 against prick's own local server (`mise run demo` in prick's
-repository at that release), not a deployed Worker: that server's harness stands where Cloudflare
-Access would and signs every request in, so the service token itself was not checked.
+Run with prk 2026.1119.0 against prick's own local server (`mise run demo` in prick's
+repository at that release): `systemctl start` returned with the listeners serving, the main
+process was cachedaddy, the upstream got the header, and `systemctl reload` returned once the
+reload was applied, the process id unchanged. That server is not a deployed Worker: its harness
+stands where Cloudflare Access would and signs every request in, so the service token itself was
+not checked.
 
 **Infisical** (`infisical run`). A machine identity with Universal Auth logs in, and
 `infisical run` starts cachedaddy with the environment's secrets. It stays the parent process
@@ -3097,7 +3103,10 @@ ExecReload=/bin/kill -HUP $MAINPID
 
 Run with Infisical CLI 0.45.8 against a self-hosted Infisical v0.167.10 (its container with
 PostgreSQL and Redis, set up with `infisical bootstrap`), the identity holding the project's
-viewer role.
+viewer role. Not run again with readiness: `infisical run` is cachedaddy's parent, so
+`Type=notify-reload` would need `NotifyAccess=all`, and whether `infisical run` passes
+`NOTIFY_SOCKET` on, or says `READY=1` itself, is unchecked; the unit above keeps the default
+type, with its reload race (see *Shutdown, restart and health*).
 
 **OpenBao Agent, exec mode.** The agent logs in (AppRole here), renders each `env_template`
 into an environment variable and runs cachedaddy as its child; when a secret changes it restarts
@@ -3133,6 +3142,8 @@ exec {
 
 ```ini
 [Service]
+# Not Type=notify or notify-reload: the agent is the main process (see below).
+Type=exec
 User=cachedaddy
 LoadCredential=role-id:/etc/cachedaddy/bao-role-id
 LoadCredential=secret-id:/etc/cachedaddy/bao-secret-id
@@ -3144,8 +3155,19 @@ ExecReload=/usr/bin/pkill -HUP --parent $MAINPID -x cachedaddy
 
 The agent re-reads a KV secret every `template_config { static_secret_render_interval }`
 (default 5 minutes). Run with OpenBao 2.7.2 against `bao server -dev`, the render interval set to
-10 s: a changed secret restarted cachedaddy with the new header within it; `systemctl reload`
-reloaded cachedaddy, and `systemctl stop` drained it.
+10 s (5 s in a second run, with this unit): a changed secret restarted cachedaddy with the new
+header within it; `systemctl reload` reloaded cachedaddy, and `systemctl stop` drained it.
+
+This unit cannot use cachedaddy's readiness. The agent, not cachedaddy, is the main process, and
+it says `READY=1` itself as soon as it starts, before it has rendered the secret and started
+cachedaddy (about 2 s later in the runs), so `Type=notify` counts the service started before
+cachedaddy runs. `NotifyAccess=all` lets cachedaddy's own messages through, but then a secret
+change ends the whole service: the agent stops cachedaddy to restart it, cachedaddy says
+`STOPPING=1` as its drain starts, and systemd stops the unit ("Service must stop after
+STOPPING=1 notification"; seen with both `Type=notify` and `Type=notify-reload`, systemd 259).
+`Type=notify-reload` fails besides: its SIGHUP goes to the agent, which does not pass it on, so
+the reload times out. Under `Type=exec` systemd sets no `NOTIFY_SOCKET`, so cachedaddy says
+nothing.
 
 **OpenBao Agent, template mode.** The agent runs as its own service and writes each secret to a
 file, which `<key>_file` names; cachedaddy waits for the files, and a rotated header is applied
@@ -3199,14 +3221,13 @@ Wants=cachedaddy-bao-agent.service
 After=cachedaddy-bao-agent.service
 
 [Service]
-# Started once cachedaddy is executing, not merely forked: see below.
-Type=exec
+# Started once cachedaddy serves, and reloads held back until then: see below.
+Type=notify-reload
 User=cachedaddy
 # The agent renders its templates after it starts; wait for the last one.
 ExecStartPre=/bin/sh -c 'until [ -s /run/cachedaddy/s3-secret-access-key ]; do sleep 1; done'
 TimeoutStartSec=60
 ExecStart=/usr/local/bin/cachedaddy serve --config /etc/cachedaddy/config.toml
-ExecReload=/bin/kill -HUP $MAINPID
 Restart=on-failure
 ```
 
@@ -3226,20 +3247,25 @@ secret_access_key_file = "/run/cachedaddy/s3-secret-access-key"
 The server waits for the files because it reads them as it starts, and the agent writes them
 only once it is running. The agent runs a template's `exec` on its first render too, while
 cachedaddy may still be waiting for the files or starting: `try-reload-or-restart` does nothing
-until the service is running and reloads it from then on (it never restarts cachedaddy, which
-has a reload), and a SIGHUP that reaches cachedaddy while it starts is applied once it has
-started (*Shutdown, restart and health*). A plain `systemctl reload` would fail while the service
-is stopped, and while it waits for the files, wait with it and then not reload. `Type=exec`
-matters here: with the default `Type=simple` the service counts as running as soon as systemd
-has forked its process, so a reload in the next few milliseconds sends SIGHUP before cachedaddy
-is executing, which ends it, and systemd takes an end by SIGHUP for a clean exit, so
-`Restart=on-failure` does not start it again (on the test VMs, a reload sent 0 to 40 ms after
-`systemctl start` stopped the service in 14 of 100 starts with `Type=simple`, and in none of 250
-with `Type=exec`). Run against `bao server -dev` as above, with S3 against RustFS: the cache
-stored the upstream's body under its SHA-256 in the bucket, and a changed header was re-rendered
-and applied by a reload, the process id unchanged. Run again with the reload as here, without S3:
-20 cold starts of both units, each on a new metadata store, each served with the agent's header
-and none restarted, then a rotation applied by a reload.
+while the service is stopped, is merged into the start while it starts (the start reads the
+files anyway), and reloads it once it is running (it never restarts cachedaddy, which has a
+reload). A plain `systemctl reload` would fail while the service is stopped.
+`Type=notify-reload` matters here: with the default `Type=simple` (or `Type=exec`) the service
+counts as running as soon as systemd has forked (or executed) its process, so a reload queued
+behind the start is sent at once, before cachedaddy catches SIGHUP, which ends it, and systemd
+takes an end by SIGHUP for a clean exit, so `Restart=on-failure` does not start it again. On the
+test VMs, with a 20 ms `ExecStartPre=` and a reload sent 0 to 40 ms after
+`systemctl start --no-block`, that stopped the service in 5 of 100 starts with `Type=simple`
+(14 of 100 in an earlier run) and in none of 250 with `Type=notify-reload`, where no SIGHUP
+reached cachedaddy before it was serving. With `Type=notify-reload` one gap is left: a rotation
+rendered after cachedaddy read the files and before it serves has its reload merged into the
+start, so it applies with the next reload. Run against `bao server -dev` as above, with S3
+against RustFS: the cache stored the upstream's body under its SHA-256 in the bucket, and a
+changed header was re-rendered and applied by a reload, the process id unchanged. Run again with
+`Type=notify-reload`, without S3: 20 cold starts of both units, each on a new metadata store,
+each serving as `systemctl start` returned, with the agent's header and none restarted; a
+rotation applied by a reload, the process id unchanged; and 100 starts with the agent's command,
+`try-reload-or-restart`, sent 0 to 40 ms after the start, none lost.
 
 **systemd credentials.** systemd copies each credential into the unit's credentials directory
 when it starts (see *Secrets from files*); `%d` names that directory in the unit, so a `_file`
@@ -3255,13 +3281,13 @@ printf %s "$SECRET_ACCESS_KEY" | systemd-creds encrypt --name=s3-secret-access-k
 
 ```ini
 [Service]
+Type=notify-reload
 User=cachedaddy
 LoadCredential=authorization:/etc/cachedaddy/authorization
 LoadCredentialEncrypted=s3-secret-access-key:/etc/cachedaddy/s3-secret-access-key.cred
 SetCredential=s3-access-key-id:<access key id>
 Environment=CACHEDADDY_CACHE__ORIGIN__FETCH__HEADERS__AUTHORIZATION_FILE=%d/authorization
 ExecStart=/usr/local/bin/cachedaddy serve --config /etc/cachedaddy/config.toml
-ExecReload=/bin/kill -HUP $MAINPID
 ```
 
 ```toml
@@ -3274,7 +3300,10 @@ secret_access_key_file = "/run/credentials/cachedaddy.service/s3-secret-access-k
 
 Run as written (both the `Environment=` form and `authorization_file` in the configuration): the
 header and S3 against RustFS worked. A credential is copied only at start, so after its source
-file changed a reload still sent the old header and a restart the new one.
+file changed a reload still sent the old header and a restart the new one. Run again with
+`Type=notify-reload` (the `Environment=` form, S3 against RustFS): `/startupz` answered 200 as
+`systemctl start` returned, the upstream got the header, the blob was stored under its SHA-256,
+and `systemctl reload` returned once the reload was applied.
 
 **Kubernetes.** A Secret reaches the pod as an environment variable (`env[].valueFrom.secretKeyRef`
 naming the override) or as files in a mounted `secret` volume (`<key>_file`, with
@@ -3320,16 +3349,47 @@ pod's group) and the override set, and was refused with the files at `0644`.
   runtime exists, before the configuration is read and long before a store opens; only the
   first instant of the process (before the runtime has started, well under a millisecond) is left
   to a signal's default action, which ends it. Under systemd that instant is longer with the
-  default `Type=simple`, which counts the service as started once forked, before it executes:
-  a unit that may be reloaded right after it starts takes `Type=exec` (see *Secrets managers*,
-  OpenBao Agent's template mode). Closing the instant altogether needs `Type=notify` (sd_notify),
-  not built. SIGTERM or SIGINT during startup stops the startup
+  default `Type=simple`, which counts the service as started once forked, before it executes, and
+  with `Type=exec`, which counts it started once executing: a reload sent then ends the process,
+  and systemd takes an end by SIGHUP for a clean exit, so `Restart=on-failure` does not start it
+  again. `Type=notify-reload` closes it (see *systemd readiness* below). SIGTERM or SIGINT during
+  startup stops the startup
   where it is: what it has opened closes (a store being opened on the blocking pool finishes
   opening and is closed, as the runtime waits for blocking work when it stops), nothing listens
   yet, and the process exits with the normal shutdown code, 0. A SIGHUP during startup is kept
   and applied once started (logged when it arrives), rather than ignored: what it asks to read
   again (`_file` secrets, the configuration) may have changed after the startup read it, as when
   a secrets manager renders a file and reloads the service while it starts.
+- systemd readiness (`sd_notify(3)`, written directly: a datagram to `$NOTIFY_SOCKET`, a path or
+  `@` and an abstract name; no libsystemd). Without `NOTIFY_SOCKET` nothing is sent; an address
+  that is neither (`vsock:`) is logged as a warning and nothing is sent. The variables are left
+  set, since cachedaddy starts no child processes.
+  - `READY=1` once every listener is bound and serving (when `/startupz` turns 200), with
+    `STATUS=serving N caches`. Under `Type=notify` or `Type=notify-reload` systemd counts the
+    service started only then: `systemctl start` returns once it serves, units ordered `After=`
+    it start once it serves. systemd merges a reload asked for while the service is starting
+    into the start, so no SIGHUP is sent then: nothing reaches cachedaddy in the instant before
+    it catches signals. The flip side: a file that changes after the startup read it, while the
+    start is still running, is picked up by the next reload, not this one.
+  - On SIGHUP, `RELOADING=1` with `MONOTONIC_USEC` (`CLOCK_MONOTONIC`, read after the signal
+    arrived, so after systemd sent it), then `READY=1` once the reload is applied or rejected.
+    This is `Type=notify-reload` (systemd 253 or later), where systemd sends the SIGHUP itself
+    and `systemctl reload` returns once cachedaddy says `READY=1`. A rejected reload still ends
+    with `READY=1`, as the old configuration keeps serving, so `systemctl reload` succeeds; the
+    status says `reload rejected (see the log); the running configuration stays` until the next
+    one. Before systemd 253 (Debian 12 and RHEL 9 have 252), `Type=notify` with
+    `ExecReload=/bin/kill -HUP $MAINPID` gives the same readiness at start; its `systemctl
+    reload` returns once the signal is sent, not once it is applied.
+  - `STOPPING=1` when the drain starts (or a startup is stopped), with the signal and grace.
+  - `WATCHDOG=1` every half of `WATCHDOG_USEC` when the unit sets `WatchdogSec=` (and
+    `WATCHDOG_PID`, if set, is this process), from a task on the runtime: a runtime too wedged to
+    run a timer gets the service killed and, with `Restart=on-failure`, started again. Off unless
+    the unit asks for it; no example does.
+  - Only the main process may notify by default (`NotifyAccess=main`). A supervisor that runs
+    cachedaddy as its child is the main process instead; letting the child notify takes
+    `NotifyAccess=all`, and is wrong for a supervisor that restarts it, since the child's
+    `STOPPING=1` then stops the whole unit. OpenBao Agent's exec mode is such a supervisor and
+    keeps `Type=exec` (see *Secrets managers*).
 - Binary upgrade: under systemd, sockets come from socket activation (`LISTEN_FDS`, with
   `LISTEN_PID` checked): each passed TCP socket is matched to the listener (or `[admin]`) whose
   configured address it is bound to; a listener with no passed socket binds its own, and a
@@ -3366,6 +3426,73 @@ pod's group) and the override set, and was refused with the files at `0644`.
   documented (Envoy's header hash looks the name up in the request header map, which also holds
   pseudo-headers, but no doc or test shows `:path`); it is a fact to check on a test VM, not a
   dependency, since the lease makes affinity optional.
+
+### Container image
+
+The `Dockerfile` at the repository's root builds `ghcr.io/yashau/cachedaddy` for amd64 and
+arm64; `.github/workflows/image.yml` pushes it, with BuildKit's provenance and SBOM
+attestations, on a `v*` tag or by hand, never on a pull request.
+
+- **Base: distroless `cc` (Debian 13), the binary linked dynamically against glibc.** The binary
+  needs only glibc, libm and libgcc_s: TLS is rustls with `ring` (no OpenSSL), and the only C it
+  carries is ring's and zstd's, compiled in. `cc` adds those to distroless's `base` (CA
+  certificates, tzdata, `/etc/passwd` with `nonroot`, 65532), with no shell or package manager.
+  The CA bundle matters: the S3 client verifies with the platform's roots
+  (`rustls-platform-verifier`), the fetcher and PostgreSQL with the roots built in.
+- **Not a static musl build, though one works.** `x86_64-unknown-linux-musl` builds unchanged
+  (Alpine's toolchain; tested on a test VM: a static-pie binary, an image of 13 MB compressed on
+  distroless `static`, against 22 MB) but it is slower: musl's allocator and memcpy are slower
+  under many threads, and cachedaddy is a multi-threaded server moving bodies. Measured on the
+  test VMs (oha from one VM, both images on another with 4 cores, hot hits, 15 s each): 64 KiB
+  hits at 64 connections 12,100 requests/s with glibc and 6,900 with musl (43% fewer, and more
+  CPU per request); 1 MiB hits at 16 connections 1,950 against 1,340; at 64 connections both hit
+  the network's limit (about 2.8 GB/s). Making musl fast means bringing an allocator (mimalloc or
+  jemalloc, a dependency and C code of their own); the 9 MB saved is not worth that.
+- **Reproducible:** both base images and the Dockerfile frontend pinned by digest, the build image
+  is the Rust toolchain pinned in `mise.toml` (they move together), the arm64 cross compiler comes
+  from the Debian snapshot the build image was made from (`DEBIAN_SNAPSHOT`), crates by
+  `Cargo.lock`, and the workflow sets `SOURCE_DATE_EPOCH` to the commit's time with
+  `rewrite-timestamp`. The arm64 image is cross-compiled on the build host, never emulated.
+- **Contract (R47):** runs as 65532 with a read-only root filesystem; the only writable path is
+  `/var/lib/cachedaddy` (spool, and the default place for fs blobs and redb), a volume. The
+  default command is `serve --config /etc/cachedaddy/config.toml`; ports 8080 (client) and 9464
+  (admin) are the convention, and the configuration must move `[admin] address` off loopback for
+  probes to reach it. No `HEALTHCHECK`: the binary has no check command and the image no HTTP
+  client; orchestrators probe `/livez`, `/readyz` and `/startupz`. Signing (cosign) is not done
+  yet.
+- **Run on the test VMs** (Docker 29, `--read-only --cap-drop ALL --security-opt
+  no-new-privileges`, a named volume): the process is uid 65532 with no capabilities, seccomp on;
+  HashiCorp release files fetched from another VM matched their published SHA-256 and hit after
+  a restart. SIGTERM (`docker stop`) dropped `/readyz` to 503 at once and exited 0 when the
+  download in flight finished, or cut it at `shutdown.grace`. Two builds from scratch with the
+  same `SOURCE_DATE_EPOCH` gave identical image manifests for both platforms (only BuildKit's
+  provenance attestation differs). **A gap:** under Docker the client of a drained download lost
+  its last 3.5 MB (curl exit 56): cachedaddy exits once the body is written to the socket, and
+  Docker removes the container's network namespace, kernel send buffers with it. The same binary
+  under systemd, and the chart's pod on k3s, delivered every byte. The drain should wait for each
+  connection's send queue to empty (or for the client to close) before the process exits.
+
+### Helm chart
+
+`deploy/helm/cachedaddy` (its README and `values.yaml` are the reference): a Deployment, a
+Service, optionally an Ingress, an admin Service and a ServiceMonitor; the configuration as YAML
+rendered to TOML in a ConfigMap; secrets from existing Secrets as `secretKeyRef` variables or
+files mounted for `<key>_file`; a PersistentVolumeClaim at `/var/lib/cachedaddy` for the
+single-node stores. One workload kind for both shapes: a Deployment with `Recreate` for one pod
+on its own volume, a rolling update for replicas. It refuses more than one replica unless blobs
+are in S3 and metadata and leases in PostgreSQL, refuses an admin listener the probes cannot
+reach, and derives the termination grace period from `shutdown.grace` plus the preStop sleep.
+`mise run lint:k8s` lints it, renders it with each values file in its `ci/` directory, checks the
+renderings against the Kubernetes 1.30 and 1.34 schemas, and checks that each file in
+`ci/fail/` is refused with the expected reason.
+
+Run on k3s 1.34 on a test VM: the single-node shape (local-path volume, a NodePort, a header
+from a Secret file and an override from `secretKeyRef`) served misses and hits to another VM,
+ran as 65532 with a read-only root, no capabilities and seccomp, and on deletion slept, drained
+and delivered a download in flight whole; the replicated shape (two pods, RustFS and PostgreSQL)
+answered 20 concurrent requests for one new file, spread over both pods, with one upstream fetch.
+A Secret mounted with `defaultMode: 0400` was readable too: the kubelet adds the group's read
+bit for the pod's `fsGroup`, so the files are `0440`, owned by root and that group.
 
 ## Workspace layout
 
@@ -3448,6 +3575,8 @@ docs.rs page or repository. Only what is listed here was verified.
 | httpdate | 1.0.3 (2023-08-13), already in the build through hyper | `parse_http_date` reads all three HTTP-date forms (IMF-fixdate, RFC 850, asctime) to a `SystemTime` | `If-Modified-Since` against an entry's `Last-Modified` |
 | async-compression | 0.4.54 (2026-11-24), MIT or Apache-2.0, Nullus157 | features `tokio`, `gzip`, `zstd`, `brotli` (default features off): `tokio::bufread` encoders (`with_quality`, `Level::Precise`) and decoders over an `AsyncBufRead`; `GzipDecoder::multiple_members`; `ZstdDecoder::new_for_http` (the window bounded as RFC 8878 asks of HTTP). Its codecs are `compression-codecs` 0.4.49 over flate2 1.1.11 (miniz_oxide 0.9.1, pure Rust), zstd 0.14.5 (zstd-sys 2.2.0, libzstd 1.6.0, built with `cc`; BSD-3-Clause) and brotli 9.1.3 with brotli-decompressor 6.4.0 (Dropbox, pure Rust; BSD-3-Clause and MIT) | compressible documents: decoding as they stream, deriving variants (see *The fetcher*, *Compression*) |
 | listenfd | 1.0.2 (2025-01-19) | reads `LISTEN_FDS` (and `LISTEN_PID`), validates each descriptor as a TCP socket, marks it close-on-exec; the `unsafe` stays in that crate (cachedaddy forbids its own) | systemd socket activation |
+| rustix | 1.1.6, already in the build through tempfile | feature `time`: `clock_gettime(ClockId::Monotonic)`, safe, on Linux through raw system calls (no libc) | `MONOTONIC_USEC` for sd_notify; the datagram itself is std's `UnixDatagram` (`SocketAddrExt::from_abstract_name` for `@` names) |
+| sd-notify | 0.5.0, MIT or Apache-2.0 | pure Rust over libc; opens a socket per message; its variants that unset `NOTIFY_SOCKET` are `unsafe` (`remove_var`) | not used: the protocol is a few lines, and only the clock needs `unsafe`, which rustix keeps |
 | tower, tower-http | 0.5.3 (2026-01-12), 0.7.1 (2026-08-31) | `timeout`, `limit`, `trace`, `sensitive-headers` features | not used: the few layers needed are written directly |
 | axum | 0.8.9 (2026-04-14) | maintained (tokio-rs); `json`, `query` features | not used for the admin endpoints (four fixed paths); maybe for the stats API |
 | rustls, tokio-rustls | 0.23.46 (2026-10-14), 0.26.6 (2026-09-28) | `aws-lc-rs` and `ring` providers, `tls12`; `pki_types::pem::PemObject` reads PEM certificates and keys | TLS, `ring` provider |

@@ -1,0 +1,5 @@
+# Must fail: two replicas on the filesystem store and redb.
+# expect: (have "fs", "redb", "in-process")
+replicaCount: 2
+persistence:
+  enabled: false

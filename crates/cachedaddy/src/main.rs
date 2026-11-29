@@ -10,6 +10,7 @@ use std::task::Poll;
 use std::time::Duration;
 
 use cachedaddy::config::{self, Instances, Loaded, LogFormat};
+use cachedaddy::notify::Notifier;
 use cachedaddy::registry::Registry;
 use cachedaddy::{banner, logging, serve};
 use cachedaddy_api::{CacheName, Protocol};
@@ -207,6 +208,7 @@ fn serve(path: &Path, log_format: Option<LogFormat>) -> ExitCode {
     // Socket activation changes the environment, so it is read before any thread starts; an
     // error is reported once logging is up.
     let inherited = Inherited::from_env();
+    let notifier = Notifier::from_env();
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -250,7 +252,11 @@ fn serve(path: &Path, log_format: Option<LogFormat>) -> ExitCode {
                 return ExitCode::FAILURE;
             }
         };
-        run(path, &registry, loaded, inherited, signals).await
+        let notifier = notifier.unwrap_or_else(|error| {
+            warn!(%error, "cannot tell systemd the service's state");
+            Notifier::default()
+        });
+        run(path, &registry, loaded, inherited, signals, notifier).await
     })
 }
 
@@ -302,9 +308,22 @@ async fn run(
     loaded: Loaded,
     inherited: Inherited,
     mut signals: Signals,
+    notifier: Notifier,
 ) -> ExitCode {
     let Loaded { config, plugins } = loaded;
     info!(version = env!("CARGO_PKG_VERSION"), config = %path.display(), "starting");
+    notifier.status("starting");
+    let notifier = Arc::new(notifier);
+    if let Some(interval) = notifier.watchdog() {
+        let notifier = Arc::clone(&notifier);
+        tokio::spawn(async move {
+            let mut ticks = tokio::time::interval(interval);
+            loop {
+                ticks.tick().await;
+                notifier.watchdog_ping();
+            }
+        });
+    }
     // SIGTERM or SIGINT stops the startup where it is: it is dropped, so what it has opened
     // closes. A SIGHUP is kept for once it has started, as the files it asks to read again may
     // have changed after the startup read them.
@@ -325,6 +344,7 @@ async fn run(
             reload_pending = true;
         } else {
             info!(signal, "stopping during startup: closing what is open");
+            notifier.stopping(&format!("{signal} during startup: closing what is open"));
             drop(startup);
             info!("stopped");
             return ExitCode::SUCCESS;
@@ -344,12 +364,14 @@ async fn run(
         caches = instances.caches.len(),
         "running; waiting for SIGTERM or SIGINT"
     );
+    notifier.ready(&serving(instances.caches.len()));
     let mut grace = config.shutdown.grace.0;
     let running = Running {
         server: &server,
         evictor: &evictor,
         limits: &limits,
         started: &config,
+        notifier: &notifier,
     };
     let signal = wait(
         path,
@@ -361,6 +383,9 @@ async fn run(
     )
     .await;
     info!(signal, grace = ?grace, "stopping: draining in-flight requests");
+    notifier.stopping(&format!(
+        "{signal}: draining in-flight requests (grace {grace:?})"
+    ));
     drain(server, grace).await;
     evictor.shutdown().await;
     drop(evictor);
@@ -484,12 +509,21 @@ async fn wait(
                 return received;
             }
         }
-        match load(path, registry) {
+        running
+            .notifier
+            .reloading("SIGHUP: reloading the configuration");
+        let applied = match load(path, registry) {
             Ok(loaded) => reload(running, loaded, grace).await,
             Err(error) => {
                 error!(%error, "SIGHUP: reload rejected; the running configuration stays");
+                None
             }
-        }
+        };
+        // systemd's reload succeeds either way; the status says which it was.
+        running.notifier.ready(&match applied {
+            Some(caches) => format!("{}; configuration reloaded", serving(caches)),
+            None => "reload rejected (see the log); the running configuration stays".to_owned(),
+        });
     }
 }
 
@@ -527,41 +561,51 @@ struct Running<'a> {
     limits: &'a Limits,
     /// The configuration started with, whose restart-only sections stay in force.
     started: &'a config::Config,
+    notifier: &'a Notifier,
+}
+
+/// The status line while serving.
+fn serving(caches: usize) -> String {
+    match caches {
+        1 => "serving 1 cache".to_owned(),
+        _ => format!("serving {caches} caches"),
+    }
 }
 
 /// Applies a reloaded configuration: the caches' protocols are built anew and the route table
 /// swapped; listeners follow (see [`Server::reload`]); the shutdown grace period is taken; the
 /// caches' own eviction limits (`max_size`, `max_idle`) apply. The rest (logging, `[limits]`,
 /// `[eviction]`, storage, exporters, `[admin]`) needs a restart.
-async fn reload(running: &Running<'_>, loaded: Loaded, grace: &mut Duration) {
+/// Returns the number of caches if it was applied, `None` (logged) if it was rejected.
+async fn reload(running: &Running<'_>, loaded: Loaded, grace: &mut Duration) -> Option<usize> {
     let server = running.server;
     let Loaded { config, plugins } = loaded;
     let protocols = match config::build_caches(plugins.caches).await {
         Ok(protocols) => protocols,
         Err(error) => {
             error!(%error, "SIGHUP: reload rejected; the running configuration stays");
-            return;
+            return None;
         }
     };
     let validators = match config::build_validators(plugins.validators).await {
         Ok(validators) => validators,
         Err(error) => {
             error!(%error, "SIGHUP: reload rejected; the running configuration stays");
-            return;
+            return None;
         }
     };
     let schemes = match config::build_auth(plugins.auth).await {
         Ok(schemes) => schemes,
         Err(error) => {
             error!(%error, "SIGHUP: reload rejected; the running configuration stays");
-            return;
+            return None;
         }
     };
     let spec = match serve::spec(&config, &protocols, &validators, &schemes) {
         Ok(spec) => spec,
         Err(error) => {
             error!(%error, "SIGHUP: reload rejected; the running configuration stays");
-            return;
+            return None;
         }
     };
     let caches = spec.routes.len();
@@ -601,7 +645,11 @@ async fn reload(running: &Running<'_>, loaded: Loaded, grace: &mut Duration) {
                     "SIGHUP: these sections changed and apply only after a restart"
                 );
             }
+            Some(caches)
         }
-        Err(error) => error!(%error, "SIGHUP: reload rejected; the running configuration stays"),
+        Err(error) => {
+            error!(%error, "SIGHUP: reload rejected; the running configuration stays");
+            None
+        }
     }
 }

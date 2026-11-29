@@ -1,0 +1,17 @@
+apiVersion: v2
+name: cachedaddy
+description: An all-in-one, modular download cache in one binary
+type: application
+# The chart's own version; bumped with any change to the chart.
+version: 0.1.0
+# The cachedaddy release the chart deploys by default (the image tag when image.tag is empty).
+appVersion: "0.0.0"
+# The pod's preStop sleep action is on by default from 1.30.
+kubeVersion: ">=1.30.0-0"
+home: https://github.com/yashau/cachedaddy
+sources:
+  - https://github.com/yashau/cachedaddy
+keywords:
+  - cache
+  - proxy
+  - mirror
