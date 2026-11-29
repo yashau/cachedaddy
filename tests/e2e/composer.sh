@@ -233,7 +233,7 @@ cd "$base"
 # PHP's CLI with the extensions Composer uses (curl for parallel downloads, zip to unpack).
 sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -q php-cli php-curl php-zip php-mbstring php-xml unzip >/dev/null
 php --version | head -1
-if ! echo "$sha  composer.phar" | sha256sum -c --status 2>/dev/null; then
+if ! echo "$sha  composer.phar" | sha256sum -c --status >/dev/null 2>&1; then
   curl -fsSL -o composer.phar "https://getcomposer.org/download/$version/composer.phar"
   echo "$sha  composer.phar" | sha256sum -c --quiet
 fi

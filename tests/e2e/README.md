@@ -193,6 +193,39 @@ from the internet, most of it the toolchain (each fetch of the project is 12 MB)
   - a refused `cargo publish`.
 - `stop` disables the unit and deletes its data.
 
+## The Composer cache
+
+[composer.sh](composer.sh) runs on its own unit (`cachedaddy-composer`, plain HTTP on port
+18108, admin on `127.0.0.1:28108`, data in `/var/lib/cachedaddy-composer`): Packagist at
+`/composer` with every default, and again at `/composer-offline` with `online = "refuse"`. It
+needs `E2E_SERVER`, `E2E_CLIENT` and the binary, plus sudo on the client (PHP's CLI from the
+distribution's archive). Composer is its versioned phar, its sha256 checked. `E2E_COMPOSER_*` at
+its top change the port, Composer's version and sha256, the project's requirements and the
+parallel run. About 0.1 GB from the internet (each resolution of the project is 74 packages,
+8 MB):
+
+```sh
+./composer.sh setup client direct fresh install parallel revalidate extras stop
+```
+
+- `direct` runs `composer update` for a project requiring laravel/framework, guzzle and monolog,
+  straight from Packagist, with an empty `COMPOSER_HOME` and cache.
+- `install` goes through the cache (`composer config -g repos.packagist composer ...` and
+  `secure-http false`), each with an empty `COMPOSER_HOME` and cache, and compares every
+  archive's sha256 and the lock with the direct run's (the lock but for the dist URLs and
+  `notification-url`, which name the cache):
+  - cold, `composer update`, resolving;
+  - warm, `composer install` from that lock, which must make no upstream request;
+  - warm again, resolving, which must make none inside the metadata TTL.
+- `parallel` runs 16 cold `composer update` at once, each with its own `COMPOSER_HOME` and
+  cache, and counts the upstream fetches against the objects.
+- `revalidate` resolves twice with one `COMPOSER_HOME`: Composer asks every metadata file again
+  with `If-Modified-Since`, and the cache answers 304.
+- `extras` checks the rewritten `packages.json`, `composer search`, `composer audit`, a missing
+  package's 404, a refused write, a resolution and an audit through the offline cache, and which
+  hosts the locks' dist URLs name.
+- `stop` disables the unit and deletes its data.
+
 ## The Go module cache
 
 [go.sh](go.sh) runs on its own unit (`cachedaddy-go`, plain HTTP on port 18106, admin on
