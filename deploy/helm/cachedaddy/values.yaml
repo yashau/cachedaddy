@@ -1,0 +1,245 @@
+# Values for the cachedaddy chart. README.md beside this file explains the two shapes (one pod
+# on a volume, or replicas on S3 and PostgreSQL) and the checks the chart makes.
+
+image:
+  # The image the Dockerfile at the repository's root builds.
+  repository: ghcr.io/yashau/cachedaddy
+  # Defaults to the chart's appVersion.
+  tag: ""
+  # A digest (sha256:...) pins the image exactly and wins over the tag.
+  digest: ""
+  pullPolicy: IfNotPresent
+
+imagePullSecrets: []
+nameOverride: ""
+fullnameOverride: ""
+
+# More than one replica needs shared storage: config.blob.type "s3", config.metadata.type
+# "postgres" and config.coordination.type "postgres", and persistence off. The chart refuses
+# anything else, since the filesystem blob store and redb are single-node stores.
+replicaCount: 1
+
+# The container ports. The configuration must listen on them: config.listener (one listener's
+# address must use ports.http) and config.admin.address (ports.admin). The chart checks both.
+ports:
+  http: 8080
+  admin: 9464
+
+# The configuration file, written as YAML and rendered to TOML (/etc/cachedaddy/config.toml):
+# each map is a TOML table, each list of maps an array of tables ([[listener]], [[cache]]).
+# Every key is cachedaddy's own (docs/design.md, "Configuration"); `cachedaddy check-config`
+# validates the rendered file. Never put a secret here: it lands in a ConfigMap. Secrets come
+# from existing Secrets, as environment overrides (secretEnv) or as files (secretFiles) named by
+# `<key>_file`.
+config:
+  log:
+    format: json
+  shutdown:
+    # How long in-flight requests may run after SIGTERM. The pod's termination grace period is
+    # derived from it (terminationGracePeriodSeconds).
+    grace: 30s
+  admin:
+    # Kubelet probes and Prometheus reach the admin listener on the pod's address, so it cannot
+    # stay on the default (loopback). `allow` can narrow it to the node and monitoring ranges.
+    address: "[::]:9464"
+  listener:
+    - address: "[::]:8080"
+      # Behind an Ingress, trust the controller's forwarded headers, e.g.:
+      # trusted_proxies: ["10.42.0.0/16"]
+  spool:
+    path: /var/lib/cachedaddy/spool
+  # The caches. Each is a table of its own; for example:
+  # cache:
+  #   - name: npm
+  #     type: npm
+  #     hosts: ["npm.cache.example.org"]
+  #     upstream: "https://registry.npmjs.org/"
+  cache: []
+  # The stores. Left out, each is the single-node store on the volume (persistence):
+  # blob: {type: fs, path: /var/lib/cachedaddy/blobs}
+  # metadata: {type: redb, path: /var/lib/cachedaddy/metadata.redb}
+  # (the chart fills them in, rather than this file, because Helm merges maps: an S3 `blob` here
+  # would keep the filesystem store's `path`).
+  # Replicas instead (with replicaCount > 1 and persistence.enabled false), e.g.:
+  # blob:
+  #   type: s3
+  #   endpoint: "https://s3.example.org"
+  #   bucket: cachedaddy
+  #   access_key_id_file: /run/secrets/cachedaddy/s3/access-key-id
+  #   secret_access_key_file: /run/secrets/cachedaddy/s3/secret-access-key
+  # metadata:
+  #   type: postgres
+  #   host: postgres.example.org
+  #   user: cachedaddy
+  #   database: cachedaddy
+  #   password_file: /run/secrets/cachedaddy/pg/password
+  # coordination:
+  #   type: postgres
+  #   host: postgres.example.org
+  #   user: cachedaddy
+  #   database: cachedaddy
+  #   password_file: /run/secrets/cachedaddy/pg/password
+
+# Environment variables from existing Secrets (secretKeyRef): CACHEDADDY_* overrides of secret
+# keys, or the PG* and AWS_* variables the stores read. Fixed for the life of the pod.
+secretEnv: []
+#  - name: CACHEDADDY_CACHE__NPM__FETCH__HEADERS__AUTHORIZATION
+#    secretName: cachedaddy
+#    key: npm-authorization
+
+# Existing Secrets mounted as files, for `<key>_file` settings. Files are re-read on SIGHUP.
+# cachedaddy refuses a secret file that other users can read, so the mode defaults to 0440 with
+# the pod's fsGroup owning the files (Kubernetes' own default, 0644, is refused).
+secretFiles: []
+#  - secretName: cachedaddy-s3
+#    mountPath: /run/secrets/cachedaddy/s3
+#    # Optional: only these keys, at these paths (default: every key, as a file of its name).
+#    items:
+#      - key: access-key-id
+#        path: access-key-id
+#    defaultMode: 0440
+
+# Plain environment variables (name/value or valueFrom), e.g. OTEL_* or RUST_BACKTRACE.
+extraEnv: []
+
+# The volume at /var/lib/cachedaddy: the spool and, with the default configuration, the blobs
+# and the redb file. Required for the filesystem and redb stores to survive a restart (without it
+# they live on an emptyDir and are lost with the pod; the chart warns). Must be off with more
+# than one replica: each pod then spools on an emptyDir of its own.
+persistence:
+  enabled: true
+  # Use this PersistentVolumeClaim instead of creating one.
+  existingClaim: ""
+  # Empty uses the cluster's default StorageClass; "-" sets no class at all.
+  storageClass: ""
+  accessModes: [ReadWriteOnce]
+  size: 20Gi
+  annotations: {}
+  # Keep the claim (and the cache in it) when the release is uninstalled.
+  keep: false
+
+# The emptyDir at /var/lib/cachedaddy when persistence is off: the spool holds bodies in flight.
+emptyDir:
+  sizeLimit: 10Gi
+
+# How the pods are replaced. Empty picks Recreate for one pod on its own volume (two pods must
+# not open the same redb file, and a ReadWriteOnce volume attaches to one node), else a rolling
+# update gated by readiness.
+strategy: {}
+
+# The time Kubernetes gives the pod between SIGTERM and SIGKILL. Empty derives it:
+# config.shutdown.grace plus preStopSleepSeconds plus 15 seconds for stores to flush and close.
+# A value set here must be longer than shutdown.grace plus preStopSleepSeconds; the chart checks.
+terminationGracePeriodSeconds: null
+
+# A sleep before SIGTERM, so endpoints and load balancers drop the pod before it stops
+# accepting (cachedaddy closes its listening sockets at once on SIGTERM). 0 turns it off.
+preStopSleepSeconds: 5
+
+# Probes on the admin listener (docs/design.md, "Shutdown, restart and health"): /startupz once
+# every listener is bound, /livez while the process runs, /readyz while it serves and the blob
+# store answers its probe within 2 s (so timeoutSeconds stays above 2). Each map is merged over
+# the chart's defaults.
+probes:
+  startup:
+    httpGet: {path: /startupz, port: admin}
+    periodSeconds: 2
+    timeoutSeconds: 3
+    failureThreshold: 60
+  liveness:
+    httpGet: {path: /livez, port: admin}
+    periodSeconds: 10
+    timeoutSeconds: 3
+    failureThreshold: 3
+  readiness:
+    httpGet: {path: /readyz, port: admin}
+    periodSeconds: 5
+    timeoutSeconds: 3
+    failureThreshold: 2
+
+# No CPU limit (throttling only slows downloads). Keep the memory limit above config.limits.memory
+# (default 1GiB, cachedaddy's own cap on bodies held in memory) with room for the rest.
+resources:
+  requests:
+    cpu: 250m
+    memory: 512Mi
+  limits:
+    memory: 2Gi
+
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 65532
+  runAsGroup: 65532
+  # Owns the volume and the secret files (secretFiles' 0440).
+  fsGroup: 65532
+  fsGroupChangePolicy: OnRootMismatch
+  seccompProfile:
+    type: RuntimeDefault
+
+securityContext:
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: true
+  privileged: false
+  capabilities:
+    drop: [ALL]
+
+serviceAccount:
+  create: true
+  # Empty uses the release's full name (or "default" when create is false).
+  name: ""
+  annotations: {}
+  # cachedaddy never calls the Kubernetes API.
+  automountServiceAccountToken: false
+
+service:
+  type: ClusterIP
+  port: 80
+  annotations: {}
+  # For type LoadBalancer or NodePort.
+  loadBalancerClass: ""
+  externalTrafficPolicy: ""
+  nodePort: null
+
+# A second Service for the admin listener (/metrics), created when this or serviceMonitor is on.
+# It is never on the client Service.
+adminService:
+  enabled: false
+  port: 9464
+  annotations: {}
+
+# cachedaddy routes by Host, so every cache host goes here. Behind an Ingress set
+# trusted_proxies on the listener, so client addresses and the scheme are taken from the
+# controller's forwarded headers.
+ingress:
+  enabled: false
+  className: ""
+  annotations: {}
+  hosts: []
+  #  - host: npm.cache.example.org
+  #    paths:
+  #      - path: /
+  #        pathType: Prefix
+  tls: []
+  #  - secretName: cache-example-org-tls
+  #    hosts: [npm.cache.example.org]
+
+# A Prometheus Operator ServiceMonitor scraping /metrics through the admin Service.
+serviceMonitor:
+  enabled: false
+  interval: 30s
+  scrapeTimeout: 10s
+  labels: {}
+
+# Restart the pods when the rendered configuration changes. cachedaddy can reload on SIGHUP, but
+# nothing sends one when a ConfigMap changes.
+rollOnConfigChange: true
+
+podAnnotations: {}
+podLabels: {}
+priorityClassName: ""
+nodeSelector: {}
+tolerations: []
+affinity: {}
+topologySpreadConstraints: []
+extraVolumes: []
+extraVolumeMounts: []

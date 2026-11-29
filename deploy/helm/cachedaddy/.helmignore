@@ -1,0 +1,5 @@
+# Patterns the packaged chart leaves out.
+.git/
+ci/
+*.orig
+*.tmp

@@ -1,0 +1,11 @@
+{{- include "cachedaddy.validate" . -}}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "cachedaddy.fullname" . }}
+  labels:
+    {{- include "cachedaddy.labels" . | nindent 4 }}
+data:
+  config.toml: |
+    # Rendered by the cachedaddy chart from the release's `config` value.
+    {{- include "cachedaddy.configToml" . | nindent 4 }}

@@ -1,0 +1,7 @@
+# Must fail: replicas on shared storage, but with the volume still on.
+# expect: replicaCount 2 with persistence.enabled
+replicaCount: 2
+config:
+  blob: {type: s3, bucket: b}
+  metadata: {type: postgres}
+  coordination: {type: postgres}
