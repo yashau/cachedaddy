@@ -256,21 +256,48 @@ impl<'de> SeqAccess<'de> for Seq<'_> {
 }
 
 /// A secret read from a file, for a [`Secret`] alone: it is handed over as the marked table
-/// [`Secret`]'s deserialisation takes, so the secret remembers its file.
+/// [`Secret`]'s deserialisation takes, so the secret remembers its file. A reader that takes any
+/// value (a plugin that reads its section into a table first, as the PostgreSQL coordinator
+/// does) gets that table too, and its own later deserialisation of a [`Secret`] reads it; a
+/// reader that wants a string or another plain value is told only a secret comes from a file.
 struct SecretFile {
     key: String,
     path: String,
     secret: String,
 }
 
-impl<'de> Deserializer<'de> for SecretFile {
-    type Error = toml::de::Error;
+impl SecretFile {
+    fn marked(self) -> Value {
+        let mut marked = Table::new();
+        marked.insert(Secret::FILE_VALUE.to_owned(), Value::String(self.secret));
+        marked.insert(Secret::FILE_PATH.to_owned(), Value::String(self.path));
+        Value::Table(marked)
+    }
 
-    fn deserialize_any<V: Visitor<'de>>(self, _visitor: V) -> Result<V::Value, Self::Error> {
+    fn refused<T>(&self) -> Result<T, toml::de::Error> {
         Err(error(format!(
             "{}: only a secret can be read from a file",
             self.key
         )))
+    }
+}
+
+/// Plain values a [`SecretFile`] refuses.
+macro_rules! refuse {
+    ($($method:ident)*) => {
+        $(
+            fn $method<V: Visitor<'de>>(self, _visitor: V) -> Result<V::Value, Self::Error> {
+                self.refused()
+            }
+        )*
+    };
+}
+
+impl<'de> Deserializer<'de> for SecretFile {
+    type Error = toml::de::Error;
+
+    fn deserialize_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+        self.marked().deserialize_any(visitor)
     }
 
     fn deserialize_newtype_struct<V: Visitor<'de>>(
@@ -279,20 +306,64 @@ impl<'de> Deserializer<'de> for SecretFile {
         visitor: V,
     ) -> Result<V::Value, Self::Error> {
         if name != Secret::NEWTYPE {
-            return self.deserialize_any(visitor);
+            return self.refused();
         }
-        let mut marked = Table::new();
-        marked.insert(Secret::FILE_VALUE.to_owned(), Value::String(self.secret));
-        marked.insert(Secret::FILE_PATH.to_owned(), Value::String(self.path));
-        Value::Table(marked).deserialize_any(visitor)
+        self.marked().deserialize_any(visitor)
     }
 
     fn deserialize_option<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
         visitor.visit_some(self)
     }
 
-    serde::forward_to_deserialize_any! {
-        bool u8 u16 u32 u64 i8 i16 i32 i64 f32 f64 char str string unit seq
-        bytes byte_buf map unit_struct struct tuple_struct tuple enum ignored_any identifier
+    refuse! {
+        deserialize_bool deserialize_u8 deserialize_u16 deserialize_u32 deserialize_u64
+        deserialize_i8 deserialize_i16 deserialize_i32 deserialize_i64 deserialize_f32
+        deserialize_f64 deserialize_char deserialize_str deserialize_string deserialize_unit
+        deserialize_seq deserialize_bytes deserialize_byte_buf deserialize_identifier
     }
+
+    fn deserialize_unit_struct<V: Visitor<'de>>(
+        self,
+        _name: &'static str,
+        _visitor: V,
+    ) -> Result<V::Value, Self::Error> {
+        self.refused()
+    }
+
+    fn deserialize_tuple<V: Visitor<'de>>(
+        self,
+        _len: usize,
+        _visitor: V,
+    ) -> Result<V::Value, Self::Error> {
+        self.refused()
+    }
+
+    fn deserialize_tuple_struct<V: Visitor<'de>>(
+        self,
+        _name: &'static str,
+        _len: usize,
+        _visitor: V,
+    ) -> Result<V::Value, Self::Error> {
+        self.refused()
+    }
+
+    fn deserialize_struct<V: Visitor<'de>>(
+        self,
+        _name: &'static str,
+        _fields: &'static [&'static str],
+        _visitor: V,
+    ) -> Result<V::Value, Self::Error> {
+        self.refused()
+    }
+
+    fn deserialize_enum<V: Visitor<'de>>(
+        self,
+        _name: &'static str,
+        _variants: &'static [&'static str],
+        _visitor: V,
+    ) -> Result<V::Value, Self::Error> {
+        self.refused()
+    }
+
+    serde::forward_to_deserialize_any! { map ignored_any }
 }

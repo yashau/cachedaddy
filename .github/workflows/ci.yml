@@ -60,3 +60,7 @@ jobs:
       # mise.toml) with a bucket that lasts as long as the job. After the gate, so it reuses the
       # gate's build; the gate's own run of these tests skips them.
       - run: mise run test:s3
+      # The PostgreSQL metadata store and coordinator against a real server: one PostgreSQL 18
+      # (pinned in mise.toml) on a scratch directory, gone with the job; each test has a schema of
+      # its own. After the gate, so it reuses the gate's build.
+      - run: mise run test:pg

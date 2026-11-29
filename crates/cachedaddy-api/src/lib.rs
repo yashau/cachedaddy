@@ -25,6 +25,7 @@ mod config;
 mod coordination;
 mod digest;
 mod dns01;
+pub mod dump;
 mod error;
 mod eviction;
 mod export;

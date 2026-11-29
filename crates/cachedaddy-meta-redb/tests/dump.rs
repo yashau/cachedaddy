@@ -221,9 +221,15 @@ async fn a_bad_dump_is_refused_and_leaves_nothing() {
     swapped.swap(1, 4);
     refused(&swapped.join("\n"), "out of order");
     // The same entry twice.
+    // The same entry twice, with an end record that counts it twice too, so only the store can
+    // tell.
     let mut doubled = lines.clone();
     doubled.insert(5, lines[4]);
-    refused(&doubled.join("\n"), "appears twice");
+    let doubled = doubled
+        .join("\n")
+        .replace("\"entries\":3}}", "\"entries\":4}}");
+    refused(&doubled, "dump line 6: the entry npm/");
+    refused(&doubled, "appears twice");
     refused(
         &dump.replace("\"cache\":\"npm\"", "\"cache\":\"Not A Name\""),
         "cache name",

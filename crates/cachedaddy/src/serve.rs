@@ -207,9 +207,7 @@ mod tests {
     async fn serves_with_real_storage() {
         use std::sync::Arc;
 
-        use cachedaddy_core::{
-            Fetcher, InProcessCoordinator, Inherited, Metrics, Options, Server, connection_memory,
-        };
+        use cachedaddy_core::{Fetcher, Inherited, Metrics, Options, Server, connection_memory};
         use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
         let scratch = tempfile::tempdir().unwrap();
@@ -252,7 +250,7 @@ mod tests {
             Fetcher::new(
                 Arc::clone(&instances.blob),
                 Arc::clone(&instances.metadata),
-                Arc::new(InProcessCoordinator::new()),
+                Arc::clone(&instances.coordinator),
                 &metrics,
                 Options {
                     spool: config.spool.path.clone(),
