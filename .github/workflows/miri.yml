@@ -1,0 +1,71 @@
+name: Miri
+
+# Undefined-behaviour check of the pure unit tests (`mise run test:miri`), apart from the gate so
+# the gate stays fast. Miri interprets the tests, 10 to 100 times slower than native.
+#
+# Runs on every push to main, and on a pull request only when it touches what Miri runs: the
+# crates in the task's scope, the lockfile, the pinned toolchain or this workflow. The workspace
+# forbids unsafe code, so what Miri can find is UB in dependencies' unsafe code (and in how this
+# code uses them) and in the pure logic; that changes with a dependency or toolchain bump and
+# with the crates it runs, not with every PR, so a PR that touches none of them skips the
+# minutes. Not a required check (the ruleset requires `ci` alone), so a skipped run blocks no one.
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+    paths:
+      - ".github/workflows/miri.yml"
+      - "Cargo.lock"
+      - "mise.toml"
+      - "mise.lock"
+      - "rust-toolchain.toml"
+      - "crates/cachedaddy-api/**"
+      - "crates/cachedaddy-core/**"
+      - "crates/cachedaddy-proto-*/**"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: miri-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+env:
+  # The same pin as ci.yml; see the comment there.
+  PINNED_MISE_VERSION: "2026.11.14"
+  CARGO_INCREMENTAL: "0"
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: "1"
+
+jobs:
+  miri:
+    name: miri
+    runs-on: ubuntu-24.04
+    # Miri is slow and a runaway test would sit on a runner for six hours.
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: jdx/mise-action@d5574b52816a478f9d4e6529a3f6ff17a8a36785 # v5.2.8
+        with:
+          version: ${{ env.PINNED_MISE_VERSION }}
+          # Only the Rust toolchains (stable and the pinned nightly with miri), not the other
+          # tools the gate uses.
+          install_args: rust
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: miri
+          # Only main writes the cache; PRs read it.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      # The Miri sysroot (the standard library built for Miri), keyed on the toolchain pin so it
+      # is rebuilt only when the nightly moves. rust-cache does not cover it.
+      - id: sysroot
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/miri
+          key: miri-sysroot-${{ runner.os }}-${{ hashFiles('mise.lock') }}
+      - run: mise run miri:setup
+        if: steps.sysroot.outputs.cache-hit != 'true'
+      - run: mise run test:miri
