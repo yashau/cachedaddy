@@ -211,7 +211,7 @@ async fn run(path: &Path, registry: &Registry, loaded: Loaded, inherited: Inheri
             return ExitCode::FAILURE;
         }
     };
-    let spec = match serve::spec(&config, &instances.caches) {
+    let spec = match serve::spec(&config, &instances.caches, &instances.validators) {
         Ok(spec) => spec,
         Err(error) => {
             error!(%error, "cannot route the caches");
@@ -384,7 +384,14 @@ async fn reload(running: &Running<'_>, loaded: Loaded, grace: &mut Duration) {
             return;
         }
     };
-    let spec = match serve::spec(&config, &protocols) {
+    let validators = match config::build_validators(plugins.validators).await {
+        Ok(validators) => validators,
+        Err(error) => {
+            error!(%error, "SIGHUP: reload rejected; the running configuration stays");
+            return;
+        }
+    };
+    let spec = match serve::spec(&config, &protocols, &validators) {
         Ok(spec) => spec,
         Err(error) => {
             error!(%error, "SIGHUP: reload rejected; the running configuration stays");

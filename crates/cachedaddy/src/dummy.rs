@@ -23,6 +23,7 @@ pub(crate) fn registry() -> Registry {
     registry.metadata.add(Metadata);
     registry.coordinator.add(cachedaddy_core::InProcessFactory);
     registry.exporter.add(Exporter);
+    registry.validator.add(Validator);
     registry
 }
 
@@ -138,6 +139,12 @@ impl api::MetadataStore for Dummy {
     }
 }
 
+impl api::JobTokenValidator for Dummy {
+    fn validate(&self, _: String) -> BoxFuture<'_, Result<api::JobScope>> {
+        fail()
+    }
+}
+
 impl api::Exporter for Dummy {
     fn export(&self, _: Vec<Signal>) -> BoxFuture<'_, ()> {
         Box::pin(async {})
@@ -170,3 +177,4 @@ factory!(Other, Protocol, "other");
 factory!(Blob, BlobStore, "dummy");
 factory!(Metadata, MetadataStore, "dummy");
 factory!(Exporter, Exporter, "dummy");
+factory!(Validator, JobTokenValidator, "dummy");
