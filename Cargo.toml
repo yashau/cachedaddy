@@ -20,6 +20,7 @@ cachedaddy-blob-s3 = { path = "crates/cachedaddy-blob-s3" }
 cachedaddy-conformance = { path = "crates/cachedaddy-conformance" }
 cachedaddy-coord-pg = { path = "crates/cachedaddy-coord-pg" }
 cachedaddy-core = { path = "crates/cachedaddy-core" }
+cachedaddy-dns-rfc2136 = { path = "crates/cachedaddy-dns-rfc2136" }
 cachedaddy-meta-pg = { path = "crates/cachedaddy-meta-pg" }
 cachedaddy-meta-redb = { path = "crates/cachedaddy-meta-redb" }
 cachedaddy-proto-apt = { path = "crates/cachedaddy-proto-apt" }
@@ -36,9 +37,13 @@ cachedaddy-proto-tuf = { path = "crates/cachedaddy-proto-tuf" }
 async-compression = { version = "0.4.54", default-features = false }
 bytes = "1.12.2"
 clap = { version = "4.6.10", features = ["derive"] }
+# Base64 for TSIG secrets; already in the build through hickory-proto.
+data-encoding = "2.11.1"
 # gzip, for git's coded request bodies; the pure-Rust backend (no C library, so Miri runs it).
 flate2 = { version = "1.1.11", default-features = false, features = ["rust_backend"] }
 futures-core = "0.3.34"
+# DNS messages: queries for ACME's challenge checks, RFC 2136 updates and their TSIG signer.
+hickory-proto = { version = "0.26.4", default-features = false }
 http = "1.5.0"
 http-body = "1.1.0"
 http-body-util = "0.1.5"
