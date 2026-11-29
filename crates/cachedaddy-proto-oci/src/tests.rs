@@ -109,6 +109,21 @@ fn a_tag_is_mutable_and_fetched_with_every_manifest_type() {
         upstream(&narrow).1,
         Some("application/vnd.docker.distribution.manifest.v2+json")
     );
+    // containers/image sends one Accept field per type, an index's last: all of them count.
+    let mut podman = request(Method::Get, "/v2/ghcr.io/a/b/manifests/v1", None);
+    for media in [
+        "application/vnd.oci.image.manifest.v1+json",
+        "application/vnd.docker.distribution.manifest.v2+json",
+        "application/vnd.docker.distribution.manifest.v1+prettyjws",
+        "application/vnd.docker.distribution.manifest.v1+json",
+        "application/vnd.docker.distribution.manifest.list.v2+json",
+        "application/vnd.oci.image.index.v1+json",
+    ] {
+        podman.headers.append("accept", media);
+    }
+    let plan = oci.classify(&podman).unwrap();
+    assert_eq!(plan.key.as_str(), "ghcr.io/a/b/manifests/v1#all");
+    assert_eq!(upstream(&plan).1, Some(ALL));
 }
 
 #[test]

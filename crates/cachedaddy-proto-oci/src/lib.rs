@@ -206,7 +206,15 @@ impl Oci {
         let base = format!("{}/{}", repository.registry, repository.name);
         let (key, class, upstream, expected_digest) = match object {
             Object::Tag(tag) => {
-                let (variant, media) = accept::variant(request.headers.get("accept"));
+                // containers/image (podman, skopeo) sends one `Accept` field per type: all count.
+                let fields: Vec<&str> = request
+                    .headers
+                    .iter()
+                    .filter(|(name, _)| *name == "accept")
+                    .map(|(_, value)| value)
+                    .collect();
+                let wanted = (!fields.is_empty()).then(|| fields.join(", "));
+                let (variant, media) = accept::variant(wanted.as_deref());
                 (
                     format!("{base}/manifests/{tag}#{variant}"),
                     Class::Mutable {
