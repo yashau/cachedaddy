@@ -59,7 +59,7 @@ registry line. Nothing in the core changes.
 | Auth scheme | static bearer, basic; protocol schemes registered by their protocol plugin | runs it after the address allowlist, before the protocol; logs no secret | turn request credentials into allow or deny (and a principal) without upstream calls on the hot path |
 | Job-token validator | GitHub Actions | runs it on every Actions cache call that carries a token; a cache without one refuses every token | verify the token's signature against cached published keys and its expiry, and return its repository id and its refs, each readable, writable or both |
 | DNS-01 provider | cloudflare, rfc2136 | asks for one TXT record per challenge and removes it after | create the record, returning once it is visible; delete it |
-| Exporter | otlp, loki, sentry (Prometheus `/metrics` is not one: it is pulled from the core on each scrape, with no queue to bound, see *Observability*) | feeds it through a bounded queue off the request path | never block; drop and count when its endpoint is down (logs so far; metric points and spans join with the metrics and OTLP exporters) |
+| Exporter | otlp, loki, sentry (Prometheus `/metrics` is not one: it is pulled from the core on each scrape, with no queue to bound, see *Observability*) | collects the logs, spans and metric collections it `takes` into a bounded queue per signal, off the request path; batches them; sends each `Push` it encodes with its timeout and TLS settings; drops and counts (`cachedaddy.exporter.dropped`) on a full queue or a failed push, never retrying; sends what is queued at shutdown within the grace period | encode a batch into the HTTP requests that ship it, without I/O (`encode`); say which signals it takes (`takes`) and whether an answer means accepted (`accepted`); keep secrets out of errors |
 | Eviction policy | global budget (`budget`), per-cache max size (`max-size`), per-cache idle age (`idle-age`) | runs every configured policy in order, applying each one's choice before the next reads the view; calls it again until it chooses nothing; leaves out what is in use; applies reference counts and the orphan grace | choose at most `Victims::MAX` entries or blobs a call from the metadata store's view (`EvictionView`); delete nothing itself |
 
 The in-process coordinator and the three eviction policies are built into the core, since every
@@ -2709,8 +2709,9 @@ npm cannot be pointed at a mirror (above), so it was not run.
 | Traces | off | OTLP, sampling configurable; W3C context sent upstream |
 | Errors | logged | Sentry, with module, upstream and trace id; panics caught |
 
-Nothing leaves the machine unless configured (R37); standard `OTEL_*` variables are honoured.
-Exporters sit behind bounded queues and drop with a counter when full.
+Nothing leaves the machine unless configured (R37); the OTLP exporter honours the standard
+`OTEL_*` variables (see *Exporters*). Exporters sit behind bounded queues and drop with a counter
+when full.
 
 **Metric names.** OpenTelemetry semantic conventions where they exist:
 `http.server.request.duration` and, for upstream calls, `http.client.request.duration`
@@ -2765,6 +2766,97 @@ the router answers itself `no_route`, `not_allowed` (a path no rule of the cache
 resolved address) and `trace_id`: the incoming W3C `traceparent`'s trace id when valid, else a
 fresh one.
 
+### Exporters
+
+Each `[[exporter]]` is a plugin that only encodes; the core collects, queues, batches and sends,
+so every exporter runs on one bounded path (R37):
+
+- **Collection.** A `tracing` layer beside the stdout one turns events into log records and the
+  core's own spans (target `cachedaddy::span`) into span records; it sees what stdout sees, after
+  `[log] level`. Spans are never created unless an exporter is configured, and never reach
+  stdout, whose lines stay as they are. Metrics come from an OpenTelemetry periodic reader per
+  exporter that takes them, on the same instruments as `/metrics`, cumulative, at the exporter's
+  interval. The layer and the readers only `try_send` into the exporter's queue for that signal;
+  a full queue drops the record and counts it. Nothing on a request's path waits on an exporter.
+- **Sending.** One task per exporter and signal takes up to `batch_size` records, or what has
+  arrived after `batch_interval`, has the plugin encode them, and posts each push with the core's
+  own HTTP client (rustls, the Mozilla roots plus `ca_file`; HTTP/2 by prior knowledge or ALPN
+  when the push asks, as gRPC does), within `timeout`. A batch that fails to encode, cannot be
+  sent, or is not accepted is dropped and counted (`reason="failed"`); there are no retries, so a
+  dead endpoint costs one queue per signal at most (`queue_size` records; two metric collections,
+  since each is cumulative). The first failure is logged, and the recovery; not every batch.
+- **Never feeding itself.** The exporters' own logs (target `cachedaddy::export`) and, below
+  `WARN`, the HTTP and TLS stacks' (`hyper`, `h2`, `rustls`) are never exported.
+- **Counted.** `cachedaddy.exporter.exported` (by `exporter`, `signal`) and
+  `cachedaddy.exporter.dropped` (by `exporter`, `signal`, `reason`: `queue_full`, `failed`,
+  `shutdown`), on `/metrics` and to every metrics exporter.
+- **Shutdown.** After the drain and the last touches, the metrics are collected once more and
+  every queue is sent, until the end of `shutdown.grace` from SIGTERM (at least one second);
+  whatever is still queued then is dropped and counted (`reason="shutdown"`).
+
+**Traces.** A request's span (kind server) joins the client's trace when it sent a valid W3C
+`traceparent` (its trace id, its span as parent, its sampled flag), else starts one with the
+trace id the access line already logs. Its children are `lookup` (the hot index and metadata
+store), `fetch` (the coalesced fetch a leader starts, which may outlive the response), one span
+per upstream call (kind client, named by the method, as OpenTelemetry's HTTP conventions say) and
+`write` (the blob put and the entry's commit). Log lines in a span carry its trace and span ids,
+the access line among them. Sampling is per exporter: `sample_ratio` of traces by trace id (as
+OpenTelemetry's `TraceIdRatioBased`, so whole traces are kept), and with `parent_based` the
+client's sampled flag wins.
+
+| Span | Attributes |
+|---|---|
+| request (`GET npm`: the method and the cache) | `http.request.method`, `url.path` (no query), `url.scheme`, `server.address`, `client.address`, `network.protocol.version`, `http.response.status_code`, `http.response.body.size`, `error.type` (5xx, `client_gone`), `cachedaddy.cache`, `cachedaddy.ecosystem`, `cachedaddy.class` (`immutable`, `mutable`, `synthesised`, `pass-through`, `write`, `dependent`), `cachedaddy.result` (the access line's `result`: `hit`, `miss`, `stale`, `coalesced`...), `cachedaddy.complete` |
+| `lookup` | `cachedaddy.cache`, `cachedaddy.found` (`entry`, `negative`, `none`) |
+| `fetch` | `cachedaddy.cache`, `cachedaddy.key`, `cachedaddy.revalidation` |
+| upstream (`GET`) | `http.request.method`, `url.full` (no query: signed URLs carry signatures), `server.address`, `server.port`, `http.response.status_code`, `error.type`, `cachedaddy.cache` |
+| `write` | `cachedaddy.cache`, `cachedaddy.bytes`, `cachedaddy.digest` |
+
+Paths, keys and digests are span attributes only: metric attributes stay those of *Metric names*,
+so no request mints a series.
+
+**Trace context upstream** (R36) is opt-in per cache: `fetch.trace_context = true` sends the
+upstream span's `traceparent` to the upstream's own origin (never on a redirect to another, as
+with credentials). Off by default, because a cache's upstreams are mostly third parties
+(registry.npmjs.org, pypi.org, Docker Hub): the header would tell them the cache's trace ids and
+sampling decisions, and a client's own `traceparent` is a forwarding header R22 keeps from them;
+and a fetch coalesced from many clients belongs to the first client's trace alone. It is for an
+upstream the operator also traces (an internal mirror, a CI artefact store). It needs an exporter
+that takes spans.
+
+**OTLP** (`type = "otlp"`): traces, metrics and logs as OTLP protobuf, over HTTP (`http/protobuf`,
+to `<endpoint>/v1/traces`, `/v1/metrics`, `/v1/logs`) or gRPC (unary calls over HTTP/2 to the
+collector services, `grpc-status` read from the trailers); no tonic, only the message types of
+opentelemetry-proto. Settings left out fall back on `OTEL_EXPORTER_OTLP_ENDPOINT`,
+`OTEL_EXPORTER_OTLP_PROTOCOL` and `OTEL_EXPORTER_OTLP_HEADERS`, then OpenTelemetry's defaults
+(`http://localhost:4318`, `:4317` for gRPC). The resource is `service.name` (`cachedaddy`),
+`service.version` and `host.name`, then `OTEL_RESOURCE_ATTRIBUTES`, `OTEL_SERVICE_NAME` and the
+`resource` table over them. Log records are grouped by target, each target an instrumentation
+scope (as OpenTelemetry's `tracing` bridge does), with severity, body, fields and trace context.
+Process metrics stay on `/metrics` only: they come from the Prometheus client, not OpenTelemetry
+instruments.
+
+```toml
+[[exporter]]
+type = "otlp"
+endpoint = "https://otel.example.org:4318"   # or OTEL_EXPORTER_OTLP_ENDPOINT
+protocol = "http/protobuf"                    # or "grpc" (endpoint :4317)
+headers = { authorization_file = "/run/credentials/cachedaddy.service/otlp" }
+compression = "gzip"                          # default "none"
+signals = ["traces", "metrics", "logs"]       # the default
+log_level = "info"                            # the default; `[log] level` filters first
+sample_ratio = 0.1                            # default 1.0
+parent_based = true                           # the default
+metrics_interval = "60s"                      # the default
+resource = { "service.instance.id" = "cache-1", "deployment.environment.name" = "prod" }
+# The core's keys, every exporter:
+queue_size = 2048                             # per signal
+batch_size = 512
+batch_interval = "5s"
+timeout = "10s"
+# ca_file = "/etc/cachedaddy/collector-ca.pem"
+```
+
 **Stats history** (R38). Each request adds to an in-memory accumulator keyed by hour, cache,
 group and named client prefix. It is flushed every minute as upserts through the metadata trait;
 daily buckets are derived, and buckets past retention are pruned. The JSON stats API reads only
@@ -2786,11 +2878,11 @@ secrets as `"<redacted>"` (or `"<redacted, read from /path>"`, see *Secrets from
 | `[spool]` | `path`: a directory on local disk for bodies in flight (default `/var/lib/cachedaddy/spool`) |
 | `[touches]` | `interval`: how often last-used times are written (default `60s`) |
 | `[eviction]` | `interval`: how often the evictor runs (default `5m`, at least `1s`); `low_water`: the percentage of a size limit usage is brought down to once past it (default `95`, 1 to 100); `orphan_grace`: how long an unreferenced blob is kept before it is deleted (default `10m`). The limits are `[limits] max_size` and each cache's `max_size` and `max_idle` |
-| `[[cache]]` | `name`; `type`: the protocol plugin; `hosts`: at least one, the rest aliases; `path_prefix` (default `/`); `allow`; `max_size`; `max_idle`; `max_request_body` (default `1MiB`); `fetch`, a table: `connect_timeout` (`10s`), `response_timeout` (`30s`), `read_timeout` (`60s`), `max_redirects` (`5`, at most 20), `redirect_hosts` (none), `redirect_private` (none: address prefixes a redirect or token realm on another host may reach although not public, see *The fetcher*), `negative_ttl` (the protocol's), `stale_if_error` (`1d`), `headers` (upstream credentials, secrets); `job_token`, a table: the cache's job-token validator, `type` and its keys (see below). Every other key is the plugin's |
+| `[[cache]]` | `name`; `type`: the protocol plugin; `hosts`: at least one, the rest aliases; `path_prefix` (default `/`); `allow`; `max_size`; `max_idle`; `max_request_body` (default `1MiB`); `fetch`, a table: `connect_timeout` (`10s`), `response_timeout` (`30s`), `read_timeout` (`60s`), `max_redirects` (`5`, at most 20), `redirect_hosts` (none), `redirect_private` (none: address prefixes a redirect or token realm on another host may reach although not public, see *The fetcher*), `negative_ttl` (the protocol's), `stale_if_error` (`1d`), `headers` (upstream credentials, secrets), `trace_context` (`false`: send `traceparent` to the upstream's own origin, see *Exporters*); `job_token`, a table: the cache's job-token validator, `type` and its keys (see below). Every other key is the plugin's |
 | `[cache.job_token]`, `type = "github"` | the Actions cache's job-token validator (`cachedaddy-auth-github`): `issuer` (`https://token.actions.githubusercontent.com`, which a runtime token's `iss` must equal exactly); `jwks_url` (none: the issuer's discovery document names it); `jwks_file` (none: a pinned key set for a site without internet access, never fetched, valid until the issuer rotates its keys); `leeway` (`60s`, the clock skew allowed on `exp` and `nbf`); `refresh` (`1h`); `cooldown` (`30s`, the least time between fetches for tokens naming unknown keys); `timeout` (`10s`) |
 | `[blob]`, `[metadata]` | `type`, then the plugin's keys. Both required. `type = "fs"`: `path`. `type = "s3"`: see *Blob store*, *S3*. `type = "redb"`: `path`; `cache_size` (default `64MiB`). `type = "postgres"`: `url` (a secret) or `host`, `hostaddr`, `port`, `user`, `password` (a secret), `database`, each else from libpq's `PG*` variables; `schema` (default `cachedaddy`); `tls` (`verify-full`, `verify-ca`, `require`, `disable`; default `verify-full`); `ca_file`; `pool` (`max_connections` 16, `min_connections` 0, `acquire_timeout` `10s`, `idle_timeout` `10m`, `max_lifetime` `30m`, `statement_timeout` `30s`): see *Metadata store* |
 | `[coordination]` | `type`: `in-process` (the default when the section is left out; no keys) or `postgres`: `lease` (default `30s`, at least `1s`), `owner` (what other replicas are told holds a lease; default the host name and process id), and the connection keys of `[metadata] type = "postgres"`: see *Coalescing* |
-| `[[exporter]]` | `name` (default: the `type`); `type`; then the plugin's keys |
+| `[[exporter]]` | `name` (default: the `type`); `type`; `queue_size` (default 2048, per signal), `batch_size` (512), `batch_interval` (`5s`), `timeout` (`10s`, per push), `ca_file` (PEM certificates trusted besides the Mozilla roots); then the plugin's keys (see *Exporters*) |
 
 Sizes are bytes or a whole number with a unit (`B`, `KiB` to `TiB`, `KB` to `TB`); durations a
 whole number with `ms`, `s`, `m`, `h` or `d`. Names are 1 to 63 of `a-z`, `0-9` and `-`, starting
@@ -3492,7 +3584,9 @@ docs.rs page or repository. Only what is listed here was verified.
 | serde_json | 1.0.154 (2026-10-11) | serde's JSON, one value per call (`to_writer`, `from_str`) | the metadata dump |
 | tempfile | 3.27.0 (2026-03-11) | `tempdir()` under `TMPDIR`, removed on drop; `tempfile_in(dir)`, a file unlinked at once (`O_TMPFILE` on Linux) | test directories; spool files |
 | tracing, tracing-subscriber | 0.1.44 (2025-12-18), 0.3.23 (2026-03-13) | `json`, `env-filter`, `fmt` features | logs |
-| opentelemetry, opentelemetry-otlp, tracing-opentelemetry | 0.33.1, 0.33.1 (2026-10-09), 0.34.0 (2026-09-23) | OTLP over gRPC (`grpc-tonic`) and HTTP (`http-proto`, `http-json`); traces, metrics, logs | OTLP |
+| opentelemetry, opentelemetry-otlp, tracing-opentelemetry, opentelemetry-appender-tracing | 0.33.1, 0.33.1 (2026-10-09), 0.34.0 (2026-09-23), 0.33.1 | the SDK's own pipeline: batch processors with their own bounded queues and threads, whose drops are logged, not counted; exporters with their own HTTP clients (reqwest, or tonic for gRPC, a second HTTP/2 stack and its build time) | not used: the core's own queues count every drop, send through its hyper client, and keep plugins free of I/O |
+| opentelemetry-proto | 0.33.1 | the OTLP protobuf messages as prost structs (`gen-tonic-messages` without `gen-tonic`: no tonic) | OTLP's encoding |
+| prost | 0.14.6 | protobuf encoding of those messages | OTLP |
 | opentelemetry_sdk | 0.33.1 (2026-10-09) | `SdkMeterProvider` with several readers; histogram `with_boundaries` | the instruments |
 | opentelemetry-prometheus | 0.33.1 (2026-10-09) | exports OTel instruments to a Prometheus registry; tested: dots to underscores, unit suffixes (`s` -> `_seconds`, `By` -> `_bytes`), `_total` on counters, an `otel_scope_name` label, a `target_info` gauge; its README suggests OTLP for new projects | `/metrics` |
 | prometheus | 0.14.0 (2025-03-27) | the registry opentelemetry-prometheus writes to; `process` feature: a Linux process collector (procfs) | `/metrics` encoding, process metrics |
