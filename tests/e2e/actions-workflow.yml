@@ -1,0 +1,168 @@
+# The Actions cache's end-to-end workflow, run by tests/e2e/actions.sh on a patched self-hosted
+# runner (label __LABEL__) on a throwaway branch: never on a GitHub-hosted runner. The harness
+# copies it to .github/workflows/ of that branch and deletes the branch afterwards.
+#   a branch ending in -a: save (whole and in blocks), restore by key and by restore key, 16
+#     parallel restores through the toolkit's own API, a forged token refused, an artifact
+#     uploaded and downloaded through the cache's forwarding, and a short-lived token kept for
+#     the harness's expiry check.
+#   a branch ending in -b: a sibling branch: none of the -a branch's caches may be found.
+name: actions-e2e
+
+on:
+  push:
+    branches: ["tmp/actions-e2e-**"]
+
+permissions:
+  contents: read
+
+jobs:
+  save:
+    if: endsWith(github.ref_name, '-a')
+    runs-on: [self-hosted, __LABEL__]
+    timeout-minutes: 15
+    outputs:
+      prefix: ${{ steps.keys.outputs.prefix }}
+    steps:
+      - id: keys
+        run: |
+          echo "prefix=e2e-${{ github.run_id }}-${{ github.run_attempt }}-" >> "$GITHUB_OUTPUT"
+          mkdir -p small big
+          head -c 3000000 /dev/urandom > small/data
+          # Past 128 MiB, the toolkit uploads in 64 MiB blocks.
+          head -c 150000000 /dev/urandom > big/data
+          sha256sum small/data big/data > "$RUNNER_TEMP/../e2e-sums"
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: small
+          key: ${{ steps.keys.outputs.prefix }}small
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: big
+          key: ${{ steps.keys.outputs.prefix }}big
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: small
+          key: e2e-isolated-${{ github.run_id }}
+      - run: echo artifact-through-the-cache > artifact.txt
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: e2e-artifact
+          path: artifact.txt
+          retention-days: 1
+
+  restore:
+    needs: save
+    runs-on: [self-hosted, __LABEL__]
+    timeout-minutes: 15
+    steps:
+      - run: rm -rf small big
+      - id: exact
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: small
+          key: ${{ needs.save.outputs.prefix }}small
+          fail-on-cache-miss: true
+      - id: prefix
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: big
+          key: ${{ needs.save.outputs.prefix }}nothing-has-this-key
+          restore-keys: ${{ needs.save.outputs.prefix }}b
+      - env:
+          EXACT_HIT: ${{ steps.exact.outputs.cache-hit }}
+          MATCHED: ${{ steps.prefix.outputs.cache-matched-key }}
+          WANT: ${{ needs.save.outputs.prefix }}big
+        run: |
+          echo "exact cache-hit=$EXACT_HIT; restore-key matched $MATCHED"
+          test "$EXACT_HIT" = true
+          test "$MATCHED" = "$WANT"
+          sha256sum -c "$RUNNER_TEMP/../e2e-sums"
+          echo "E2E-CHECK restore-exact-and-prefix PASS"
+      - uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          PREFIX: ${{ needs.save.outputs.prefix }}
+        with:
+          script: |
+            // The toolkit's own v2 calls, sixteen at once, then the downloads, compared by hash.
+            const crypto = require('crypto');
+            const base = process.env.ACTIONS_RESULTS_URL;
+            const token = process.env.ACTIONS_RUNTIME_TOKEN;
+            const crypto256 = b => crypto.createHash('sha256').update(b).digest('hex');
+            const version = crypto.createHash('sha256').update(['big', 'zstd-without-long', '1.0'].join('|')).digest('hex');
+            const call = (method, body, bearer = token) => fetch(new URL(`/twirp/github.actions.results.api.v1.CacheService/${method}`, base), {
+              method: 'POST',
+              headers: { 'content-type': 'application/json', authorization: `Bearer ${bearer}` },
+              body: JSON.stringify(body),
+            });
+            // Whatever version the action used, find the entry by its key prefix and any version
+            // the save step wrote: list it through a lookup of the exact key with each candidate.
+            const candidates = ['zstd-without-long', 'zstd', 'gzip'].map(c =>
+              crypto.createHash('sha256').update(['big', c, '1.0'].join('|')).digest('hex'));
+            let found;
+            for (const v of candidates) {
+              const r = await (await call('GetCacheEntryDownloadURL', { key: `${process.env.PREFIX}big`, restore_keys: [], version: v })).json();
+              if (r.ok) { found = v; break; }
+            }
+            if (!found) { core.setFailed('the big entry is not found under any version'); return; }
+            const started = Date.now();
+            const results = await Promise.all([...Array(16)].map(async () => {
+              const r = await (await call('GetCacheEntryDownloadURL', { key: `${process.env.PREFIX}big`, restore_keys: [], version: found })).json();
+              const body = Buffer.from(await (await fetch(r.signed_download_url)).arrayBuffer());
+              return crypto256(body) + ':' + body.length;
+            }));
+            const distinct = new Set(results);
+            console.log(`16 parallel restores in ${Date.now() - started} ms: ${[...distinct].join(', ')}`);
+            if (distinct.size !== 1) { core.setFailed('the parallel restores differ'); return; }
+            console.log('E2E-CHECK parallel-restores PASS');
+            // A forged token: its signature altered.
+            const parts = token.split('.');
+            const sig = Buffer.from(parts[2], 'base64url');
+            sig[0] ^= 0xff;
+            const forged = [parts[0], parts[1], sig.toString('base64url')].join('.');
+            const refused = await call('GetCacheEntryDownloadURL', { key: 'x', restore_keys: [], version }, forged);
+            const text = await refused.text();
+            console.log(`forged token: ${refused.status} ${text}`);
+            if (refused.status !== 401) { core.setFailed('a forged token was not refused'); return; }
+            console.log('E2E-CHECK forged-token-refused PASS');
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: e2e-artifact
+          path: downloaded
+      - run: |
+          test "$(cat downloaded/artifact.txt)" = artifact-through-the-cache
+          echo "E2E-CHECK artifact-forwarding PASS"
+
+  # A token that expires soon after the job (timeout-minutes + 10 minutes), kept on the runner's
+  # disk (never printed) for the harness's expiry check, which removes it.
+  token:
+    if: endsWith(github.ref_name, '-a')
+    runs-on: [self-hosted, __LABEL__]
+    timeout-minutes: 1
+    steps:
+      - uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        with:
+          script: |
+            const fs = require('fs');
+            const path = require('path');
+            const file = path.join(process.env.RUNNER_TEMP, '..', 'e2e-expiring-token');
+            fs.writeFileSync(file, process.env.ACTIONS_RUNTIME_TOKEN, { mode: 0o600 });
+            const exp = JSON.parse(Buffer.from(process.env.ACTIONS_RUNTIME_TOKEN.split('.')[1], 'base64url')).exp;
+            console.log(`E2E-TOKEN-EXP ${exp}`);
+
+  isolated:
+    if: endsWith(github.ref_name, '-b')
+    runs-on: [self-hosted, __LABEL__]
+    timeout-minutes: 10
+    steps:
+      - id: sibling
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: small
+          key: e2e-isolated-none
+          restore-keys: e2e-isolated-
+      - env:
+          MATCHED: ${{ steps.sibling.outputs.cache-matched-key }}
+        run: |
+          echo "sibling branch matched: '${MATCHED}'"
+          test -z "$MATCHED"
+          echo "E2E-CHECK branch-isolation PASS"

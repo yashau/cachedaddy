@@ -10,7 +10,7 @@ publish.workspace = true
 
 # One feature per plugin crate, each gating its registry line; the default build has them all.
 [features]
-default = ["auth-github", "blob-fs", "blob-s3", "coord-pg", "export-loki", "export-otlp", "export-sentry", "meta-pg", "meta-redb", "proto-apt", "proto-composer", "proto-crates", "proto-git", "proto-go", "proto-http", "proto-maven", "proto-npm", "proto-oci", "proto-pypi", "proto-tuf"]
+default = ["auth-github", "blob-fs", "blob-s3", "coord-pg", "export-loki", "export-otlp", "export-sentry", "meta-pg", "meta-redb", "proto-actions", "proto-apt", "proto-composer", "proto-crates", "proto-git", "proto-go", "proto-http", "proto-maven", "proto-npm", "proto-oci", "proto-pypi", "proto-tuf"]
 auth-github = ["dep:cachedaddy-auth-github"]
 blob-fs = ["dep:cachedaddy-blob-fs"]
 blob-s3 = ["dep:cachedaddy-blob-s3"]
@@ -20,6 +20,7 @@ export-otlp = ["dep:cachedaddy-export-otlp"]
 export-sentry = ["dep:cachedaddy-export-sentry"]
 meta-pg = ["dep:cachedaddy-meta-pg"]
 meta-redb = ["dep:cachedaddy-meta-redb"]
+proto-actions = ["dep:cachedaddy-proto-actions"]
 proto-apt = ["dep:cachedaddy-proto-apt"]
 proto-composer = ["dep:cachedaddy-proto-composer"]
 proto-crates = ["dep:cachedaddy-proto-crates"]
@@ -44,6 +45,7 @@ cachedaddy-export-sentry = { workspace = true, optional = true }
 cachedaddy-core.workspace = true
 cachedaddy-meta-pg = { workspace = true, optional = true }
 cachedaddy-meta-redb = { workspace = true, optional = true }
+cachedaddy-proto-actions = { workspace = true, optional = true }
 cachedaddy-proto-apt = { workspace = true, optional = true }
 cachedaddy-proto-composer = { workspace = true, optional = true }
 cachedaddy-proto-crates = { workspace = true, optional = true }
@@ -66,6 +68,7 @@ tracing.workspace = true
 tracing-subscriber = { workspace = true, features = ["ansi", "env-filter", "fmt", "json"] }
 
 [dev-dependencies]
+base64.workspace = true
 bytes.workspace = true
 cachedaddy-conformance.workspace = true
 flate2.workspace = true
@@ -73,6 +76,8 @@ http.workspace = true
 http-body-util.workspace = true
 hyper = { workspace = true, features = ["client", "http1", "server"] }
 hyper-util = { workspace = true, features = ["tokio"] }
+# Signs the Actions cache tests' runtime tokens.
+ring.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 tempfile.workspace = true

@@ -1,0 +1,46 @@
+# The GitHub Actions cache (cache service v2) on one node: filesystem blobs, redb metadata.
+# `cachedaddy check-config --config docs/examples/actions.toml` prints it resolved, defaults filled in.
+# The reference is design.md, "GitHub Actions cache".
+#
+# Self-hosted runners reach it through `ACTIONS_RESULTS_URL`, which the stock runner overwrites
+# on every step: run the runner patched as design.md describes ("Pointing runners at the cache"),
+# with ACTIONS_RESULTS_URL=https://actions-cache.example.org/ in the runner's environment. The
+# cache must answer at the root of its own host: the toolkit drops any path in the URL.
+
+[[listener]]
+address = "[::]:443"
+tls = { cert = "/etc/cachedaddy/cert.pem", key = "/etc/cachedaddy/key.pem" }
+
+[[cache]]
+name = "actions"
+type = "actions"
+hosts = ["actions-cache.example.org"]
+# A Put Block List names every block of an upload (50,000 at most, about 150 bytes each).
+max_request_body = "16MiB"
+# Signs the upload and download URLs: at least 32 bytes, the same on every replica
+# (`openssl rand -base64 48`). Better kept in a file only the service can read, such as a systemd
+# credential, instead of `signing_key`:
+# signing_key_file = "/run/credentials/cachedaddy.service/actions-signing-key"
+signing_key = "replace-me-with-48-random-bytes-in-base64-from-openssl"
+
+# GitHub's defaults, spelled out: 7 days unused, 10 GiB per repository, outside the global
+# budget (the data cannot be refetched), entries up to 10 GiB.
+idle = "7d"
+max_size_per_repository = "10GiB"
+in_global_budget = false
+max_entry_size = "10GiB"
+
+# Every job's runtime token is verified against GitHub's published keys.
+[cache.job_token]
+type = "github"
+# For a site without internet access, a pinned copy of
+# https://token.actions.githubusercontent.com/.well-known/jwks (valid until GitHub rotates):
+# jwks_file = "/etc/cachedaddy/github-actions-jwks.json"
+
+[blob]
+type = "fs"
+path = "/var/lib/cachedaddy/blobs"
+
+[metadata]
+type = "redb"
+path = "/var/lib/cachedaddy/metadata.redb"

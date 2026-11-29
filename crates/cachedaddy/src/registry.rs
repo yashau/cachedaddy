@@ -75,6 +75,8 @@ impl Registry {
         registry.metadata.add(cachedaddy_meta_redb::Factory);
         #[cfg(feature = "coord-pg")]
         registry.coordinator.add(cachedaddy_coord_pg::Factory);
+        #[cfg(feature = "proto-actions")]
+        registry.protocol.add(cachedaddy_proto_actions::Factory);
         #[cfg(feature = "proto-apt")]
         registry.protocol.add(cachedaddy_proto_apt::Factory);
         #[cfg(feature = "proto-composer")]
