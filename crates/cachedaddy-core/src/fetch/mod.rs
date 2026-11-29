@@ -38,9 +38,9 @@ use std::time::{Duration, SystemTime};
 
 use bytes::{Bytes, BytesMut};
 use cachedaddy_api::{
-    Acquired, BlobStore, BoxFuture, ByteRange, ByteStream, CacheKey, CacheName, Class, Coordinator,
-    Digest, Document, Entry, EntryKey, Error, Freshness, Headers, Lease, LeaseKey, MetadataStore,
-    Method, Plan, Request, Result, UpstreamRequest, Validators,
+    Acquired, Algorithm, BlobStore, BoxFuture, ByteRange, ByteStream, CacheKey, CacheName,
+    Checksum, Class, Coordinator, Digest, Document, Entry, EntryKey, Error, Freshness, Headers,
+    Lease, LeaseKey, MetadataStore, Method, Plan, Request, Result, UpstreamRequest, Validators,
 };
 use http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header};
 use opentelemetry::KeyValue;
@@ -423,18 +423,78 @@ fn with_kept(mut headers: Headers, kept: &Headers) -> Headers {
     headers
 }
 
-/// The digest a fetched body must hash to: the plan's, else the one the protocol reads from the
-/// answer's fields ([`cachedaddy_api::Protocol::answer_digest`]).
-fn expected_digest(job: &Job, answer: &HeaderMap) -> Option<Digest> {
-    job.plan.expected_digest.or_else(|| {
-        let mut fields = Headers::new();
-        for (name, value) in answer {
-            if let Ok(value) = value.to_str() {
-                fields.append(name.as_str(), value);
-            }
+/// Every digest a fetched body must match: the plan's SHA-256, the job's (from the request and
+/// a checksum file), and those the protocol reads from the answer's fields
+/// ([`cachedaddy_api::Protocol::answer_checksums`]).
+fn expected_checksums(job: &Job, answer: &HeaderMap) -> Vec<Checksum> {
+    let mut fields = Headers::new();
+    for (name, value) in answer {
+        if let Ok(value) = value.to_str() {
+            fields.append(name.as_str(), value);
         }
-        job.route.protocol.answer_digest(&job.plan, &fields)
-    })
+    }
+    let mut all: Vec<Checksum> = job
+        .plan
+        .expected_digest
+        .map(Checksum::from)
+        .into_iter()
+        .collect();
+    for checksum in job
+        .checksums
+        .iter()
+        .cloned()
+        .chain(job.route.protocol.answer_checksums(&job.plan, &fields))
+    {
+        if !all.contains(&checksum) {
+            all.push(checksum);
+        }
+    }
+    all
+}
+
+/// The body's hashes in every algorithm some expected checksum is in, as it streams: SHA-256
+/// always (the content address), SHA-1 and SHA-512 only when asked for.
+struct Hashes {
+    sha256: Sha256,
+    sha1: Option<sha1::Sha1>,
+    sha512: Option<sha2::Sha512>,
+}
+
+impl Hashes {
+    fn new(expected: &[Checksum]) -> Self {
+        let wants = |algorithm| expected.iter().any(|c| c.algorithm == algorithm);
+        Self {
+            sha256: Sha256::new(),
+            sha1: wants(Algorithm::Sha1).then(sha1::Sha1::new),
+            sha512: wants(Algorithm::Sha512).then(sha2::Sha512::new),
+        }
+    }
+
+    fn update(&mut self, chunk: &[u8]) {
+        self.sha256.update(chunk);
+        if let Some(sha1) = &mut self.sha1 {
+            sha1.update(chunk);
+        }
+        if let Some(sha512) = &mut self.sha512 {
+            sha512.update(chunk);
+        }
+    }
+
+    /// The content address, and the first expected checksum the body does not match.
+    fn finish(self, expected: &[Checksum]) -> (Digest, Option<Checksum>) {
+        let digest = Digest::from_bytes(self.sha256.finalize().into());
+        let sha1 = self.sha1.map(|h| h.finalize().to_vec());
+        let sha512 = self.sha512.map(|h| h.finalize().to_vec());
+        let wrong = expected.iter().find(|checksum| {
+            let actual = match checksum.algorithm {
+                Algorithm::Sha256 => Some(digest.as_bytes().to_vec()),
+                Algorithm::Sha1 => sha1.clone(),
+                Algorithm::Sha512 => sha512.clone(),
+            };
+            actual.as_deref() != Some(checksum.value.as_slice())
+        });
+        (digest, wrong.cloned())
+    }
 }
 
 fn validators(headers: &HeaderMap) -> Validators {
@@ -702,6 +762,9 @@ struct Job {
     plan: Plan,
     key: EntryKey,
     stale: Option<Entry>,
+    /// Digests the body must match besides the plan's SHA-256: the request's
+    /// ([`cachedaddy_api::Protocol::request_checksums`]) and a checksum file's.
+    checksums: Vec<Checksum>,
     /// The key, and the stale entry's blob, pinned while the fetch runs.
     _pin: Pin,
 }
@@ -939,6 +1002,7 @@ impl Inner {
                 request: request.clone(),
                 plan: plan.clone(),
                 key: key.clone(),
+                checksums: route.protocol.request_checksums(&request, &plan),
                 stale,
                 _pin: pin,
             };
@@ -1294,8 +1358,11 @@ impl Inner {
                         let latest = Arc::clone(&held.latest);
                         async move { inner.renew(&latest).await }
                     }));
-                    if job.stale.is_none() && job.plan.expected_digest.is_none() {
-                        job.plan.expected_digest = self.published_checksum(&job).await;
+                    if job.stale.is_none()
+                        && job.plan.expected_digest.is_none()
+                        && let Some(checksum) = self.published_checksum(&job).await
+                    {
+                        job.checksums.push(checksum);
                     }
                     self.fetch(&flight, &job).await;
                     drop(renewing);
@@ -1475,7 +1542,7 @@ impl Inner {
     /// its protocol names ([`cachedaddy_api::Protocol::checksum_request`]), if it does: the
     /// expected digest of the fetch that follows. A missing file, a failure or a file the
     /// protocol cannot read leaves the object unverified; the last two are logged.
-    async fn published_checksum(&self, job: &Job) -> Option<Digest> {
+    async fn published_checksum(&self, job: &Job) -> Option<Checksum> {
         let route = &job.route;
         let request = route.protocol.checksum_request(&job.plan)?;
         let url = request.url.clone();
@@ -1512,7 +1579,7 @@ impl Inner {
         };
         let digest = route.protocol.checksum(&body);
         if digest.is_none() {
-            warn!(cache = %route.name, key = %job.key.key, %url, "the checksum file holds no SHA-256; the object is not verified");
+            warn!(cache = %route.name, key = %job.key.key, %url, "the checksum file holds no digest; the object is not verified by it");
         }
         digest
     }
@@ -1733,7 +1800,7 @@ impl Inner {
             .and_then(|v| v.to_str().ok())
             .and_then(|v| v.parse::<u64>().ok());
         let upstream_headers = answer.headers.clone();
-        let expected = expected_digest(job, &upstream_headers);
+        let expected = expected_checksums(job, &upstream_headers);
         if publish {
             flight.state.send_replace(State::Streaming(Streaming {
                 head: Arc::new(streaming_head(
@@ -1758,7 +1825,7 @@ impl Inner {
             }
         };
         let mut body = answer.into_stream(route.fetch.read_timeout.0, &self.metrics);
-        let mut hasher = Sha256::new();
+        let mut hasher = Hashes::new(&expected);
         let mut written = 0u64;
         while let Some(chunk) = next(&mut body).await {
             let chunk = match chunk {
@@ -1781,16 +1848,14 @@ impl Inner {
                 flight.wrote(len);
             }
         }
-        let digest = Digest::from_bytes(hasher.finalize().into());
+        let (digest, wrong) = hasher.finish(&expected);
         let mismatch = if declared.is_some_and(|declared| declared != written) {
             Some(format!(
                 "{written} bytes arrived, not the {} upstream declared",
                 declared.unwrap_or_default()
             ))
         } else {
-            expected
-                .filter(|expected| *expected != digest)
-                .map(|expected| format!("the body hashes to {digest:?}, not {expected:?}"))
+            wrong.map(|expected| format!("the body does not hash to {expected:?}"))
         };
         if let Some(reason) = mismatch {
             self.metrics

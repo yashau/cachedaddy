@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use bytes::Bytes;
 
-use crate::{CacheKey, Digest, Error, Headers, Method, Request, Result, Secret};
+use crate::{CacheKey, Checksum, Digest, Error, Headers, Method, Request, Result, Secret};
 
 /// One ecosystem (npm, OCI, apt, generic HTTP...): it maps a client request to a cache key, a
 /// class and the upstream request that fills it, and rewrites or synthesises the few documents
@@ -134,31 +134,42 @@ pub trait Protocol: Send + Sync + Debug {
         &[]
     }
 
-    /// The SHA-256 an upstream's answer names for its own body in its header fields (a Maven
-    /// repository's `x-checksum-sha256`), for a fetch whose plan names no expected digest: the
-    /// body must hash to it, exactly as to [`Plan::expected_digest`], or nothing is stored and
-    /// every client gets an aborted body. Called with the answer's fields, names lowercase.
-    /// The default names none.
-    fn answer_digest(&self, plan: &Plan, headers: &Headers) -> Option<Digest> {
+    /// Digests the client's request names for the object of `plan`, in any [`Algorithm`](crate::Algorithm)
+    /// (pacote's `pacote-integrity`, the SRI of an npm tarball the client already knows from
+    /// its packument or lockfile). The body of the fetch the request starts must match each, as
+    /// [`Plan::expected_digest`]. A wrong one fails that fetch for every client waiting on it,
+    /// so only digests a client could not have reason to forge belong here: the client verifies
+    /// the same one itself. The default names none.
+    fn request_checksums(&self, request: &Request, plan: &Plan) -> Vec<Checksum> {
+        let _ = (request, plan);
+        Vec::new()
+    }
+
+    /// Digests an upstream's answer names for its own body in its header fields, in any
+    /// [`Algorithm`](crate::Algorithm) (a Maven repository's `x-checksum-sha1`, which Maven Central sends with every
+    /// file, and `x-checksum-sha256`): the body must match each, exactly as
+    /// [`Plan::expected_digest`], or nothing is stored and every client gets an aborted body.
+    /// Called with the answer's fields, names lowercase. The default names none.
+    fn answer_checksums(&self, plan: &Plan, headers: &Headers) -> Vec<Checksum> {
         let _ = (plan, headers);
-        None
+        Vec::new()
     }
 
     /// A checksum file the upstream publishes beside the object of `plan` (a Maven
-    /// repository's `.sha256`), fetched before the object when a fetch that is not a
-    /// revalidation starts and the plan names no expected digest. A `200` answer of at most
-    /// 4 KiB goes to [`Protocol::checksum`], and the digest it reads becomes the fetch's
-    /// expected digest. Any other answer, a failure, or a document `checksum` cannot read
-    /// leaves the object unverified (a missing file is the usual case). It is not stored. The
-    /// default names none, so nothing is fetched first.
+    /// repository's `.sha256` or `.sha512`), fetched before the object when a fetch that is not
+    /// a revalidation starts and the plan names no expected digest. A `200` answer of at most
+    /// 4 KiB goes to [`Protocol::checksum`], and the digest it reads joins the fetch's expected
+    /// digests. Any other answer, a failure, or a document `checksum` cannot read leaves the
+    /// object unverified by it (a missing file is the usual case). It is not stored. The default
+    /// names none, so nothing is fetched first.
     fn checksum_request(&self, plan: &Plan) -> Option<UpstreamRequest> {
         let _ = plan;
         None
     }
 
-    /// Reads the SHA-256 out of the document a [`Protocol::checksum_request`] fetched, or
-    /// `None` if it holds none. The default reads none.
-    fn checksum(&self, document: &[u8]) -> Option<Digest> {
+    /// Reads the digest out of the document a [`Protocol::checksum_request`] fetched, or `None`
+    /// if it holds none. The default reads none.
+    fn checksum(&self, document: &[u8]) -> Option<Checksum> {
         let _ = document;
         None
     }

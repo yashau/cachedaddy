@@ -3,7 +3,9 @@
 
 use std::time::Duration;
 
-use cachedaddy_api::{Bytes, Class, Digest, Error, Headers, Method, Plan, Protocol as _, Request};
+use cachedaddy_api::{
+    Bytes, Checksum, Class, Digest, Error, Headers, Method, Plan, Protocol as _, Request,
+};
 
 use crate::{Maven, MavenConfig};
 
@@ -311,7 +313,7 @@ fn mirrors_are_tried_in_order() {
 }
 
 #[test]
-fn the_checksum_fields_are_kept_and_sha256_is_the_answers_digest() {
+fn the_checksum_fields_are_kept_and_name_the_answers_digests() {
     let maven = cache("");
     assert!(maven.stored_fields().contains(&"x-checksum-sha1"));
     assert!(maven.stored_fields().contains(&"x-checksum-md5"));
@@ -322,15 +324,21 @@ fn the_checksum_fields_are_kept_and_sha256_is_the_answers_digest() {
         "x-checksum-sha1",
         "5982501ade69454365a21174d638b193a388f91d",
     );
-    assert_eq!(maven.answer_digest(&plan, &headers), None);
+    let sha1 = Checksum::from_hex("5982501ade69454365a21174d638b193a388f91d").unwrap();
+    assert_eq!(
+        maven.answer_checksums(&plan, &headers),
+        std::slice::from_ref(&sha1)
+    );
     headers.append("x-checksum-sha256", format!(" {} ", SHA256.to_uppercase()));
     assert_eq!(
-        maven.answer_digest(&plan, &headers),
-        Some(SHA256.parse::<Digest>().unwrap())
+        maven.answer_checksums(&plan, &headers),
+        [sha1, Checksum::from(SHA256.parse::<Digest>().unwrap())]
     );
     let mut bad = Headers::new();
     bad.append("x-checksum-sha256", "not-a-digest");
-    assert_eq!(maven.answer_digest(&plan, &bad), None);
+    // A digest of another algorithm under a field is no digest of that field's.
+    bad.append("x-checksum-sha512", SHA256);
+    assert_eq!(maven.answer_checksums(&plan, &bad), []);
 }
 
 #[test]
@@ -374,13 +382,13 @@ fn checksum_files_are_read_in_every_common_form() {
     ] {
         assert_eq!(
             maven.checksum(document.as_bytes()),
-            Some(digest),
+            Some(Checksum::from(digest)),
             "{document:?}"
         );
     }
     for document in [
         "",
-        "5982501ade69454365a21174d638b193a388f91d",
+        "5982501ade69454365a21174d638b193a388f91",
         "<html>not found</html>",
         "\u{ff}",
     ] {

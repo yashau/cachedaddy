@@ -11,9 +11,9 @@ use std::time::{Duration, SystemTime};
 
 use bytes::Bytes;
 use cachedaddy_api::{
-    Acquired, BlobStore, ByteSize, CacheKey, CacheName, Challenge, Class, Coordinator, Digest,
-    Document, EntryKey, Error, Headers, HumanDuration, Lease, LeaseKey, MetadataStore, Method,
-    Plan, Protocol, Refusal, Request, Result, Secret, Token, TokenRequest, UpstreamRequest,
+    Acquired, BlobStore, ByteSize, CacheKey, CacheName, Challenge, Checksum, Class, Coordinator,
+    Digest, Document, EntryKey, Error, Headers, HumanDuration, Lease, LeaseKey, MetadataStore,
+    Method, Plan, Protocol, Refusal, Request, Result, Secret, Token, TokenRequest, UpstreamRequest,
 };
 use cachedaddy_blob_fs::FsBlobStore;
 use cachedaddy_meta_redb::RedbMetadataStore;
@@ -446,6 +446,33 @@ async fn upstream_answer(
                 "summed body",
             )
         }
+        // A body naming its SHA-1 and SHA-512, each right or wrong.
+        ["multisummed", sha1, sha512] => {
+            use sha1::Digest as _;
+            let body = b"multisummed body";
+            let other = b"another body";
+            let pick = |right: &str| {
+                if right == "right" {
+                    &body[..]
+                } else {
+                    &other[..]
+                }
+            };
+            let to_hex = |bytes: Vec<u8>| {
+                bytes
+                    .iter()
+                    .map(|b| format!("{b:02x}"))
+                    .collect::<Vec<_>>()
+                    .concat()
+            };
+            let sha1 = to_hex(sha1::Sha1::digest(pick(sha1)).to_vec());
+            let sha512 = to_hex(sha2::Sha512::digest(pick(sha512)).to_vec());
+            text(
+                200,
+                &[("x-sum-sha1", &sha1), ("x-sum-sha512", &sha512)],
+                "multisummed body",
+            )
+        }
         // A mebibyte, so the head and the first bytes reach the client before the mismatch.
         ["missummed"] => reply(
             200,
@@ -651,8 +678,21 @@ impl Protocol for Proto {
         &["x-sum-sha1"]
     }
 
-    fn answer_digest(&self, _plan: &Plan, headers: &Headers) -> Option<Digest> {
-        headers.get("x-sum-sha256")?.parse().ok()
+    fn answer_checksums(&self, _plan: &Plan, headers: &Headers) -> Vec<Checksum> {
+        ["x-sum-sha256", "x-sum-sha1", "x-sum-sha512"]
+            .iter()
+            .filter_map(|name| Checksum::from_hex(headers.get(name)?))
+            .collect()
+    }
+
+    /// pacote's way: the client names the digest it expects (here in hex).
+    fn request_checksums(&self, request: &Request, _plan: &Plan) -> Vec<Checksum> {
+        request
+            .headers
+            .get("x-integrity")
+            .and_then(Checksum::from_hex)
+            .into_iter()
+            .collect()
     }
 
     fn checksum_request(&self, plan: &Plan) -> Option<UpstreamRequest> {
@@ -663,13 +703,13 @@ impl Protocol for Proto {
         })
     }
 
-    fn checksum(&self, document: &[u8]) -> Option<Digest> {
-        std::str::from_utf8(document)
-            .ok()?
-            .split_whitespace()
-            .next()?
-            .parse()
-            .ok()
+    fn checksum(&self, document: &[u8]) -> Option<Checksum> {
+        Checksum::from_hex(
+            std::str::from_utf8(document)
+                .ok()?
+                .split_whitespace()
+                .next()?,
+        )
     }
 
     fn digest_key(&self, plan: &Plan, digest: &Digest) -> Option<CacheKey> {
@@ -869,6 +909,38 @@ impl Harness {
             metadata,
             metrics,
         }
+    }
+
+    /// A GET whose answer may end before its head (a small body refused before its first byte
+    /// went out); `Err` then. Waits for the fetch to finish, as [`Self::get_with`] does.
+    pub(crate) async fn try_get_with(
+        &self,
+        path: &str,
+        headers: &[(&str, &str)],
+    ) -> std::result::Result<Reply, String> {
+        let stream = TcpStream::connect(self.address).await.unwrap();
+        let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+            .await
+            .unwrap();
+        tokio::spawn(connection);
+        let mut request = http::Request::builder()
+            .uri(path)
+            .header("host", "cache.test");
+        for (name, value) in headers {
+            request = request.header(*name, *value);
+        }
+        let sent = sender
+            .send_request(request.body(Empty::<Bytes>::new()).unwrap())
+            .await;
+        let reply = match sent {
+            Ok(response) => {
+                let reply = Reply::read(response).await;
+                reply.body.clone().map(|_| reply)
+            }
+            Err(error) => Err(error.to_string()),
+        };
+        self.fetcher.idle().await;
+        reply
     }
 
     /// Sends a request and returns the response with its body unread.
@@ -1563,6 +1635,56 @@ fn reason(status: &str) -> &'static str {
     } else {
         "Forbidden"
     }
+}
+
+#[tokio::test]
+async fn every_expected_digest_is_verified_whatever_its_algorithm() {
+    use sha1::Digest as _;
+    let h = Harness::new().await;
+    let good = h.get("/i/multisummed/right/right").await;
+    assert_eq!(good.text(), "multisummed body");
+    let stored = h
+        .metadata
+        .get_entry(Harness::key("/i/multisummed/right/right"))
+        .await
+        .unwrap()
+        .expect("stored");
+    // The content address is still the body's SHA-256.
+    assert_eq!(
+        stored.digest,
+        Digest::from_bytes(Sha256::digest(b"multisummed body").into())
+    );
+    for path in ["/i/multisummed/wrong/right", "/i/multisummed/right/wrong"] {
+        let bad = h.try_get_with(path, &[]).await;
+        assert!(bad.is_err(), "{path}: {bad:?}");
+        let entry = h.metadata.get_entry(Harness::key(path)).await.unwrap();
+        assert!(entry.is_none(), "{path}: stored");
+    }
+    // A digest the request names, in SHA-512 (pacote's `pacote-integrity`).
+    let sha512 = |body: &[u8]| {
+        sha2::Sha512::digest(body)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<Vec<_>>()
+            .concat()
+    };
+    let right = h
+        .get_with("/i/n/5", &[("x-integrity", &sha512(b"5"))])
+        .await;
+    assert_eq!(right.text(), "5");
+    let wrong = h
+        .try_get_with("/i/n/6", &[("x-integrity", &sha512(b"5"))])
+        .await;
+    assert!(wrong.is_err(), "{wrong:?}");
+    assert!(
+        h.metadata
+            .get_entry(Harness::key("/i/n/6"))
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(h.metric("cachedaddy_verification_failures_total"), 3);
+    h.stop().await;
 }
 
 #[tokio::test]

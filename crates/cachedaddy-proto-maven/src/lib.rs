@@ -25,7 +25,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use cachedaddy_api::{
-    BoxFuture, CacheKey, Class, Digest, Error, Headers, Method, Plan, Request, Result,
+    Algorithm, BoxFuture, CacheKey, Checksum, Class, Error, Headers, Method, Plan, Request, Result,
     UpstreamRequest,
 };
 
@@ -112,13 +112,13 @@ impl Maven {
 
 /// Reads a checksum file: the hex digest alone (what Maven and Gradle write), followed by
 /// whitespace and a file name (`sha256sum`'s form), or after `=` (BSD's `SHA256 (file) = hex`).
-fn read_checksum(document: &[u8]) -> Option<Digest> {
+fn read_checksum(document: &[u8]) -> Option<Checksum> {
     let text = std::str::from_utf8(document).ok()?.trim();
     let hex = match text.rsplit_once('=') {
         Some((_, hex)) => hex.trim(),
         None => text.split_whitespace().next()?,
     };
-    hex.parse().ok()
+    Checksum::from_hex(hex)
 }
 
 impl cachedaddy_api::Protocol for Maven {
@@ -153,9 +153,20 @@ impl cachedaddy_api::Protocol for Maven {
         &CHECKSUM_FIELDS
     }
 
-    fn answer_digest(&self, _plan: &Plan, headers: &Headers) -> Option<Digest> {
-        // The field names the answer's own body, whatever the file is.
-        headers.get("x-checksum-sha256")?.trim().parse().ok()
+    /// `x-checksum-sha1` (Maven Central sends it with every file), `-sha256` (Artifactory) and
+    /// `-sha512`, each only if it reads as a digest of its own algorithm. The fields name the
+    /// answer's own body, whatever the file is.
+    fn answer_checksums(&self, _plan: &Plan, headers: &Headers) -> Vec<Checksum> {
+        [
+            ("x-checksum-sha1", Algorithm::Sha1),
+            ("x-checksum-sha256", Algorithm::Sha256),
+            ("x-checksum-sha512", Algorithm::Sha512),
+        ]
+        .into_iter()
+        .filter_map(|(name, algorithm)| {
+            Checksum::from_hex(headers.get(name)?.trim()).filter(|c| c.algorithm == algorithm)
+        })
+        .collect()
     }
 
     fn checksum_request(&self, plan: &Plan) -> Option<UpstreamRequest> {
@@ -175,7 +186,7 @@ impl cachedaddy_api::Protocol for Maven {
         Some(request)
     }
 
-    fn checksum(&self, document: &[u8]) -> Option<Digest> {
+    fn checksum(&self, document: &[u8]) -> Option<Checksum> {
         read_checksum(document)
     }
 }

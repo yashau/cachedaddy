@@ -46,7 +46,7 @@ pub use auth::{AuthDecision, AuthScheme, JobScope, JobTokenValidator, Principal,
 pub use blob::{BlobStore, ByteRange};
 pub use config::{ByteSize, HumanDuration, Secret};
 pub use coordination::{Acquired, Coordinator, Lease, LeaseKey};
-pub use digest::Digest;
+pub use digest::{Algorithm, Checksum, Digest};
 pub use dns01::{Dns01Provider, RecordId, TxtRecord};
 pub use error::{Error, Result};
 pub use eviction::{EvictionPolicy, Victims};

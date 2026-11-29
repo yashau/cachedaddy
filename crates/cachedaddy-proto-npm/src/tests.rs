@@ -3,7 +3,8 @@
 use std::time::Duration;
 
 use cachedaddy_api::{
-    Bytes, Class, Document, Error, Headers, Method, Plan, Protocol as _, Request,
+    Algorithm, Bytes, Checksum, Class, Document, Error, Headers, Method, Plan, Protocol as _,
+    Request,
 };
 
 use crate::{Npm, NpmConfig};
@@ -53,6 +54,39 @@ fn accept(plan: &Plan) -> Option<&str> {
 const THIRTY_MINUTES: Class = Class::Mutable {
     ttl: Duration::from_mins(30),
 };
+
+#[test]
+fn a_tarball_is_verified_against_the_integrity_pacote_sends() {
+    let npm = npm("");
+    let integrity = "sha512-z4PhNX7vuL3xVChQ1m2AB9Yg5AULVxXcg/SpIdNs6c5H0NE8XYXysP+DGNKHfuwvY7kxvUdBeoGlODJ6+SfaPg==";
+    let mut request = request(Method::Get, "/typescript/-/typescript-5.0.0.tgz", None);
+    request.headers.append("pacote-integrity", integrity);
+    let plan = npm.classify(&request).unwrap();
+    let checksums = npm.request_checksums(&request, &plan);
+    assert_eq!(checksums, Checksum::from_sri(integrity));
+    assert_eq!(checksums[0].algorithm, Algorithm::Sha512);
+    // Without the field, or on a packument, none.
+    let bare = request_without(&request);
+    assert_eq!(npm.request_checksums(&bare, &plan), []);
+    let mut packument = request_without(&request);
+    packument.path = "/typescript".to_owned();
+    packument.headers.append("pacote-integrity", integrity);
+    let plan = npm.classify(&packument).unwrap();
+    assert_eq!(npm.request_checksums(&packument, &plan), []);
+}
+
+fn request_without(request: &Request) -> Request {
+    let mut headers = Headers::new();
+    for (name, value) in request.headers.iter() {
+        if name != "pacote-integrity" {
+            headers.append(name, value);
+        }
+    }
+    Request {
+        headers,
+        ..request.clone()
+    }
+}
 
 #[test]
 fn the_json_documents_are_compressible_and_tarballs_never() {
