@@ -27,6 +27,9 @@ rust = [
 # actionlint runs shellcheck over every `run:` step when it finds one on PATH. Pinned here so
 # that is this version everywhere, not whatever the runner image or the machine happens to have.
 "aqua:koalaman/shellcheck" = "0.11.0"
+# Schema check of the Kubernetes manifests in docs/examples (lint:k8s), which no CI job applies to
+# a cluster.
+"aqua:yannh/kubeconform" = "0.8.0"
 # The S3-compatible server the S3 blob store's tests run against in CI (not in the aqua registry;
 # mise's github backend with the checksum locked). The same release as the test VMs' RustFS.
 "github:rustfs/rustfs" = "1.0.6"
@@ -205,6 +208,10 @@ fi
 description = "Fail if any action is not pinned to a full commit SHA"
 run = "pinact run --check"
 
+[tasks."lint:k8s"]
+description = "Check the Kubernetes manifests in docs/examples against the Kubernetes schemas"
+run = "kubeconform -strict -summary -kubernetes-version 1.34.0 docs/examples/*.yaml"
+
 [tasks."ci"]
 description = "The gate: everything CI runs"
-depends = ["fmt:check", "lint", "lint:features", "lint:actions", "lint:zizmor", "lint:pinact", "test"]
+depends = ["fmt:check", "lint", "lint:features", "lint:actions", "lint:zizmor", "lint:pinact", "lint:k8s", "test"]

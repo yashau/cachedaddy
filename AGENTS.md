@@ -27,7 +27,8 @@ The gate is `mise run ci`; every commit passes it and CI runs it. It covers `fmt
 (rustfmt), `lint` (clippy, workspace lints in `Cargo.toml`), `lint:features` (clippy for no features,
 each plugin feature alone and the default set), `test` (cargo test), and the
 workflow linters `lint:actions` (actionlint, with shellcheck), `lint:zizmor` and `lint:pinact`
-(every action pinned to a commit SHA).
+(every action pinned to a commit SHA), and `lint:k8s` (kubeconform over the Kubernetes manifests
+in `docs/examples`).
 Miri is not part of the gate (it is slow): `mise run test:miri` runs the pure unit tests under
 Miri on a date-pinned nightly (`mise.toml`, carrying `miri` and `rust-src`; stable stays the
 default for everything else), and `.github/workflows/miri.yml` runs it once a day on main

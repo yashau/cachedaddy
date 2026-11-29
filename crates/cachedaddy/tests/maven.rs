@@ -299,18 +299,8 @@ impl Cache {
             .header("authorization", "Basic dXNlcjpwYXNz")
             .body(Full::new(Bytes::new()))
             .unwrap();
-        let response = match sender.send_request(request).await {
-            Ok(response) => response,
-            // A body that fails verification before its head was written: the connection is
-            // closed with no answer, which the client sees as an aborted download too.
-            Err(error) => {
-                return Reply {
-                    status: 0,
-                    headers: HeaderMap::new(),
-                    body: Err(error.to_string()),
-                };
-            }
-        };
+        // The head always arrives, also before a body that fails verification.
+        let response = sender.send_request(request).await.expect("a response head");
         let (parts, body) = response.into_parts();
         Reply {
             status: parts.status.as_u16(),
@@ -525,6 +515,7 @@ async fn an_artefact_is_verified_against_the_upstreams_sha256() {
     );
     assert!(cache.committed("central", JAR).await);
     let bad = cache.get("/central/org/example/bad/1.0/bad-1.0.jar").await;
+    assert_eq!(bad.status, 200, "{bad:?}");
     assert!(bad.body.is_err(), "a mismatch is an aborted body: {bad:?}");
     assert!(
         !cache
@@ -554,6 +545,7 @@ async fn an_artefact_is_verified_against_the_upstreams_sha256() {
     );
     let aar = "/androidx/core/core/1.15.0/core-1.15.0.aar";
     let tampered = cache.get(&format!("/google{aar}")).await;
+    assert_eq!(tampered.status, 200, "{tampered:?}");
     assert!(tampered.body.is_err(), "{tampered:?}");
     assert!(!cache.committed("google", aar).await);
     // The checksum file itself is served as a file of its own, unverified.

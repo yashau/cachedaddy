@@ -2741,9 +2741,12 @@ how secrets reach the server without being in the configuration file or the envi
   unit (or `LoadCredentialEncrypted=`, or a credential from `/etc/credstore`), then
   `password_file = "/run/credentials/cachedaddy.service/dockerhub"`. systemd copies the file into
   `$CREDENTIALS_DIRECTORY`, `/run/credentials/<unit>` for a system service, a read-only directory
-  only the unit's `User=` (and root) can open, the file mode `0400` (systemd 259 on the test VMs);
-  the source file need be readable by the service manager alone. `systemd-creds` makes encrypted
-  ones. The path must be written out (the configuration does not expand `$CREDENTIALS_DIRECTORY`).
+  only the unit's `User=` (and root) can open, each file owned by root and readable by `User=`
+  through an ACL (`stat` shows `0440`: the group bits are the ACL's mask; systemd 259 on the test
+  VMs); the source file need be readable by the service manager alone. `systemd-creds` makes
+  encrypted ones. The path must be written out (the configuration does not expand
+  `$CREDENTIALS_DIRECTORY`), or set in the unit with `%d`, which names the directory: see
+  *Secrets managers*.
 - **Kubernetes:** a Secret mounted as a volume, with `defaultMode: 0400` (or `0440` with the
   pod's `fsGroup`); the default, `0644`, is refused. Each key is a file under the mount path.
 - **Docker:** Compose and swarm secrets appear under `/run/secrets/<name>`, mode `0444` unless
@@ -2811,6 +2814,271 @@ path = "/var/lib/cachedaddy/blobs"
 type = "redb"
 path = "/var/lib/cachedaddy/metadata.redb"
 ```
+
+### Secrets managers
+
+cachedaddy has no secrets-manager plugins, by design. A secrets manager hands a process its
+secrets in one of two ways, and cachedaddy takes both: as environment variables, read as
+`CACHEDADDY_*` overrides (*Environment overrides*), or as files, read by `<key>_file` (*Secrets
+from files*). So OpenBao, Vault, Infisical, prick, systemd, Kubernetes and the rest need no code
+in cachedaddy; what follows is their configuration, not cachedaddy's.
+
+- **Environment variables** are the least setup. They are fixed for the life of the process
+  (`/proc/<pid>/environ` shows them to root and the same user), so a new value takes a restart,
+  which a manager's runner may do itself (OpenBao Agent's exec mode does).
+- **Files** are re-read on every reload (SIGHUP), so a rotated `fetch.headers` value or plugin
+  token takes effect without a restart; a restart-only section's secret (`[blob]`, `[metadata]`,
+  `[coordination]`) still takes one.
+- **Spelling a variable.** The name is the key path: `fetch.headers.authorization` of the cache
+  named `origin` is `CACHEDADDY_CACHE__ORIGIN__FETCH__HEADERS__AUTHORIZATION`, and a `<key>_file`
+  works the same way (`..._AUTHORIZATION_FILE=/path`). A header name with a `-` cannot be spelled
+  as a segment (`PRIVATE_TOKEN` names `private_token`), so give the whole table as one TOML
+  value: `CACHEDADDY_CACHE__ORIGIN__FETCH__HEADERS={ "private-token" = "..." }`. A value that
+  reads as a TOML number or boolean is taken as one unless the file has a string at that key, so
+  a token of digits alone needs a placeholder string in the file, or a file.
+
+Every example below ran on the test VMs (Ubuntu 26.04, systemd 259) except Kubernetes, which says
+what was checked instead. Each run gave the cache named `origin` (`type = "http"`) an upstream
+credential, `fetch.headers.authorization`, and a fake upstream logged the `Authorization` header
+the cache sent it: the value from the manager. Where an example also gives S3 keys, the cache
+stored its blobs in RustFS with them. The examples use the usual install paths and
+`cachedaddy.service`; the runs used their own names and the managers' development servers, as
+each says.
+
+**prick** (`prk run`). prick stores the secret under the override's name; `prk run` puts the
+environment's secrets in the command's environment and `exec`s it, so cachedaddy is the unit's
+main process and gets reload and stop signals directly. The service token's secret is a systemd
+credential, so it is in neither the unit nor the environment (`%d` is the unit's credentials
+directory):
+
+```sh
+printf 'Bearer ...' | prk secrets set CACHEDADDY_CACHE__ORIGIN__FETCH__HEADERS__AUTHORIZATION \
+  --stdin -P cachedaddy -E production
+```
+
+```ini
+[Service]
+User=cachedaddy
+Environment=PRK_API_URL=https://secrets.example.org PRK_PROJECT=cachedaddy PRK_ENV=production
+Environment=PRK_ACCESS_CLIENT_ID=<the service token's client id>
+LoadCredential=prick-secret:/etc/cachedaddy/prick-client-secret
+ExecStart=/usr/local/bin/prk run --no-input --access-client-secret-file %d/prick-secret -- /usr/local/bin/cachedaddy serve --config /etc/cachedaddy/config.toml
+ExecReload=/bin/kill -HUP $MAINPID
+```
+
+Run with prk 2026.1031.1 against prick's own local server (`mise run demo` in prick's
+repository at that release), not a deployed Worker: that server's harness stands where Cloudflare
+Access would and signs every request in, so the service token itself was not checked.
+
+**Infisical** (`infisical run`). A machine identity with Universal Auth logs in, and
+`infisical run` starts cachedaddy with the environment's secrets. It stays the parent process
+and passes SIGHUP and SIGTERM on to cachedaddy (both checked), so `ExecReload` works as usual. Its
+access token is in cachedaddy's environment too (`INFISICAL_TOKEN`); the client secret is not:
+
+```ini
+[Service]
+User=cachedaddy
+Environment=INFISICAL_DOMAIN=https://infisical.example.org INFISICAL_DISABLE_TELEMETRY=1
+Environment=INFISICAL_PROJECT_ID=<project id>
+Environment=INFISICAL_UNIVERSAL_AUTH_CLIENT_ID=<the identity's client id>
+LoadCredential=infisical-client-secret:/etc/cachedaddy/infisical-client-secret
+ExecStart=/bin/sh -c 'INFISICAL_UNIVERSAL_AUTH_CLIENT_SECRET=$(cat "$CREDENTIALS_DIRECTORY/infisical-client-secret") && export INFISICAL_UNIVERSAL_AUTH_CLIENT_SECRET && INFISICAL_TOKEN=$(/usr/local/bin/infisical login --method=universal-auth --silent --plain) && export INFISICAL_TOKEN && unset INFISICAL_UNIVERSAL_AUTH_CLIENT_SECRET && exec /usr/local/bin/infisical run --silent --env=prod -- /usr/local/bin/cachedaddy serve --config /etc/cachedaddy/config.toml'
+ExecReload=/bin/kill -HUP $MAINPID
+```
+
+Run with Infisical CLI 0.45.8 against a self-hosted Infisical v0.167.10 (its container with
+PostgreSQL and Redis, set up with `infisical bootstrap`), the identity holding the project's
+viewer role.
+
+**OpenBao Agent, exec mode.** The agent logs in (AppRole here), renders each `env_template`
+into an environment variable and runs cachedaddy as its child; when a secret changes it restarts
+the child with the new value. Vault Agent takes the same configuration.
+
+```hcl
+# /etc/cachedaddy/bao-agent.hcl
+vault {
+  address = "https://bao.example.org:8200"
+}
+
+auto_auth {
+  method "approle" {
+    config = {
+      role_id_file_path                   = "/run/credentials/cachedaddy.service/role-id"
+      secret_id_file_path                 = "/run/credentials/cachedaddy.service/secret-id"
+      remove_secret_id_file_after_reading = false
+    }
+  }
+}
+
+env_template "CACHEDADDY_CACHE__ORIGIN__FETCH__HEADERS__AUTHORIZATION" {
+  contents             = "{{ with secret \"secret/data/cachedaddy\" }}{{ .Data.data.authorization }}{{ end }}"
+  error_on_missing_key = true
+}
+
+exec {
+  command                   = ["/usr/local/bin/cachedaddy", "serve", "--config", "/etc/cachedaddy/config.toml"]
+  restart_on_secret_changes = "always"
+  restart_stop_signal       = "SIGTERM"
+}
+```
+
+```ini
+[Service]
+User=cachedaddy
+LoadCredential=role-id:/etc/cachedaddy/bao-role-id
+LoadCredential=secret-id:/etc/cachedaddy/bao-secret-id
+ExecStart=/usr/local/bin/bao agent -config=/etc/cachedaddy/bao-agent.hcl
+KillMode=mixed
+# SIGHUP to the agent reloads the agent; send cachedaddy its own.
+ExecReload=/usr/bin/pkill -HUP --parent $MAINPID -x cachedaddy
+```
+
+The agent re-reads a KV secret every `template_config { static_secret_render_interval }`
+(default 5 minutes). Run with OpenBao 2.7.2 against `bao server -dev`, the render interval set to
+10 s: a changed secret restarted cachedaddy with the new header within it; `systemctl reload`
+reloaded cachedaddy, and `systemctl stop` drained it.
+
+**OpenBao Agent, template mode.** The agent runs as its own service and writes each secret to a
+file, which `<key>_file` names; cachedaddy waits for the files, and a rotated header is applied
+by a reload, not a restart. The agent runs as root to give the files to cachedaddy's user and to
+reload it.
+
+```hcl
+# /etc/cachedaddy/bao-agent.hcl (vault and auto_auth as above, with the credentials of
+# cachedaddy-bao-agent.service)
+template {
+  contents             = "{{ with secret \"secret/data/cachedaddy\" }}{{ .Data.data.authorization }}{{ end }}"
+  destination          = "/run/cachedaddy/authorization"
+  user                 = "cachedaddy"
+  perms                = "0400"
+  error_on_missing_key = true
+  exec {
+    command = ["/bin/sh", "-c", "if systemctl -q is-active cachedaddy.service; then systemctl reload cachedaddy.service; fi"]
+  }
+}
+
+# The S3 keys: [blob] is restart-only, so a new key takes effect on the next restart.
+template {
+  contents             = "{{ with secret \"secret/data/cachedaddy\" }}{{ .Data.data.s3_access_key_id }}{{ end }}"
+  destination          = "/run/cachedaddy/s3-access-key-id"
+  user                 = "cachedaddy"
+  perms                = "0400"
+  error_on_missing_key = true
+}
+
+template {
+  contents             = "{{ with secret \"secret/data/cachedaddy\" }}{{ .Data.data.s3_secret_access_key }}{{ end }}"
+  destination          = "/run/cachedaddy/s3-secret-access-key"
+  user                 = "cachedaddy"
+  perms                = "0400"
+  error_on_missing_key = true
+}
+```
+
+```ini
+# /etc/systemd/system/cachedaddy-bao-agent.service
+[Service]
+RuntimeDirectory=cachedaddy
+LoadCredential=role-id:/etc/cachedaddy/bao-role-id
+LoadCredential=secret-id:/etc/cachedaddy/bao-secret-id
+ExecStart=/usr/local/bin/bao agent -config=/etc/cachedaddy/bao-agent.hcl
+Restart=on-failure
+
+# /etc/systemd/system/cachedaddy.service
+[Unit]
+Wants=cachedaddy-bao-agent.service
+After=cachedaddy-bao-agent.service
+
+[Service]
+User=cachedaddy
+# The agent renders its templates after it starts; wait for the last one.
+ExecStartPre=/bin/sh -c 'until [ -s /run/cachedaddy/s3-secret-access-key ]; do sleep 1; done'
+TimeoutStartSec=60
+ExecStart=/usr/local/bin/cachedaddy serve --config /etc/cachedaddy/config.toml
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=on-failure
+```
+
+```toml
+[[cache]]
+name = "origin"
+# ...
+fetch = { headers = { authorization_file = "/run/cachedaddy/authorization" } }
+
+[blob]
+type = "s3"
+# ...
+access_key_id_file = "/run/cachedaddy/s3-access-key-id"
+secret_access_key_file = "/run/cachedaddy/s3-secret-access-key"
+```
+
+The reload is guarded, and the server waits for the files, because the agent runs a template's
+`exec` on its first render too: a reload or restart sent while cachedaddy is still starting stops
+it. Run against `bao server -dev` as above, with S3 against RustFS: the cache stored the
+upstream's body under its SHA-256 in the bucket, and a changed header was re-rendered and applied
+by a reload, the process id unchanged.
+
+**systemd credentials.** systemd copies each credential into the unit's credentials directory
+when it starts (see *Secrets from files*); `%d` names that directory in the unit, so a `_file`
+override need not spell it out. `LoadCredential=` reads a file only root can read,
+`LoadCredentialEncrypted=` one `systemd-creds encrypt` made (bound to the host's key, or its TPM),
+and `SetCredential=` takes the value written in the unit itself, so it suits only what is not
+secret from whoever can read the unit:
+
+```sh
+printf %s "$SECRET_ACCESS_KEY" | systemd-creds encrypt --name=s3-secret-access-key - \
+  /etc/cachedaddy/s3-secret-access-key.cred
+```
+
+```ini
+[Service]
+User=cachedaddy
+LoadCredential=authorization:/etc/cachedaddy/authorization
+LoadCredentialEncrypted=s3-secret-access-key:/etc/cachedaddy/s3-secret-access-key.cred
+SetCredential=s3-access-key-id:<access key id>
+Environment=CACHEDADDY_CACHE__ORIGIN__FETCH__HEADERS__AUTHORIZATION_FILE=%d/authorization
+ExecStart=/usr/local/bin/cachedaddy serve --config /etc/cachedaddy/config.toml
+ExecReload=/bin/kill -HUP $MAINPID
+```
+
+```toml
+[blob]
+type = "s3"
+# ...
+access_key_id_file = "/run/credentials/cachedaddy.service/s3-access-key-id"
+secret_access_key_file = "/run/credentials/cachedaddy.service/s3-secret-access-key"
+```
+
+Run as written (both the `Environment=` form and `authorization_file` in the configuration): the
+header and S3 against RustFS worked. A credential is copied only at start, so after its source
+file changed a reload still sent the old header and a restart the new one.
+
+**Kubernetes.** A Secret reaches the pod as an environment variable (`env[].valueFrom.secretKeyRef`
+naming the override) or as files in a mounted `secret` volume (`<key>_file`, with
+`defaultMode: 0440` and the pod's `fsGroup`, since the default `0644` is refused).
+[examples/kubernetes.yaml](examples/kubernetes.yaml) does both: the npm cache's upstream header
+from the environment, the S3 keys from files.
+
+```yaml
+env:
+  - name: CACHEDADDY_CACHE__NPM__FETCH__HEADERS__AUTHORIZATION
+    valueFrom:
+      secretKeyRef:
+        name: cachedaddy
+        key: npm-authorization
+# ...
+volumes:
+  - name: secrets
+    secret:
+      secretName: cachedaddy
+      defaultMode: 0440
+```
+
+Not run on a cluster (none is available to the tests). `mise run lint:k8s` (kubeconform, in the
+gate) checks the manifests against the Kubernetes 1.34 schemas, and on a test VM the
+configuration in it passed `check-config` with the Secret's files laid out as the kubelet lays
+them out (each key a symlink through `..data` to a file of mode `0440`, owned by root and the
+pod's group) and the override set, and was refused with the files at `0644`.
 
 ## Shutdown, restart and health
 

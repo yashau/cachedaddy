@@ -360,18 +360,11 @@ async fn send(
     for (name, value) in headers {
         request = request.header(*name, *value);
     }
+    // The head always arrives, also before a body that fails verification.
     let response = sender
         .send_request(request.body(Full::new(Bytes::new())).unwrap())
-        .await;
-    // A body that fails verification can close the connection before its head is flushed.
-    let Ok(response) = response else {
-        return Reply {
-            status: 0,
-            headers: HeaderMap::new(),
-            body: Vec::new(),
-            aborted: true,
-        };
-    };
+        .await
+        .expect("a response head");
     let (parts, body) = response.into_parts();
     let (body, aborted) = match body.collect().await {
         Ok(body) => (body.to_bytes().to_vec(), false),
@@ -586,7 +579,7 @@ async fn a_client_naming_a_wrong_checksum_never_fails_one_naming_the_right_one()
     assert_eq!((honest.status, honest.body.as_slice()), (200, CRATE));
     assert!(!honest.aborted);
     let forged = forged.await.unwrap();
-    assert!(forged.status == 502 || forged.aborted, "{forged:?}");
+    assert_eq!((forged.status, forged.aborted), (200, true), "{forged:?}");
     cache.stop().await;
 }
 
@@ -605,7 +598,7 @@ async fn a_crate_that_does_not_match_its_checksum_is_refused_and_not_kept() {
     let path = format!("/crates/evil/1.0.0/{}/download", sha256(CRATE));
     let reply = cache.get("crates.test", &path, &[]).await;
     // Verified before the last byte: the client never gets the whole wrong body.
-    assert!(reply.status == 502 || reply.aborted, "{reply:?}");
+    assert_eq!((reply.status, reply.aborted), (200, true), "{reply:?}");
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert!(
         cache
@@ -613,7 +606,7 @@ async fn a_crate_that_does_not_match_its_checksum_is_refused_and_not_kept() {
             .await
     );
     let again = cache.get("crates.test", &path, &[]).await;
-    assert!(again.status == 502 || again.aborted, "{again:?}");
+    assert_eq!((again.status, again.aborted), (200, true), "{again:?}");
     assert_eq!(cache.registry.requests("/dl/evil/1.0.0/download").len(), 2);
     cache.stop().await;
 }
