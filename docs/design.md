@@ -3514,9 +3514,9 @@ attestations.
   a body was written into the socket, and Docker then removed the port mapping and the container's
   interface, so the kernel could not send what was still queued: the socket was left in FIN-WAIT-1
   with 1,289,001 bytes unacknowledged, the host reset the client 38 ms after the exit, and curl
-  came up short (exit 56; 5 of 13 drained downloads at 16 MiB/s; under systemd and on k3s nothing
+  came up short (exit 56; 6 of 15 drained downloads at 16 MiB/s; under systemd and on k3s nothing
   was lost, since the network outlives the process there). The drain now waits for each
-  connection's send queue (see *Shutdown, restart and health*): 10 of 10 such downloads complete,
+  connection's send queue (see *Shutdown, restart and health*): 11 of 11 such downloads complete,
   each close waiting 45 to 500 ms for up to 3.7 MB to be acknowledged.
 
 ### Helm chart
