@@ -10,7 +10,7 @@ publish.workspace = true
 
 # One feature per plugin crate, each gating its registry line; the default build has them all.
 [features]
-default = ["blob-fs", "blob-s3", "coord-pg", "meta-pg", "meta-redb", "proto-apt", "proto-composer", "proto-crates", "proto-go", "proto-http", "proto-maven", "proto-npm", "proto-oci", "proto-pypi"]
+default = ["blob-fs", "blob-s3", "coord-pg", "meta-pg", "meta-redb", "proto-apt", "proto-composer", "proto-crates", "proto-git", "proto-go", "proto-http", "proto-maven", "proto-npm", "proto-oci", "proto-pypi"]
 blob-fs = ["dep:cachedaddy-blob-fs"]
 blob-s3 = ["dep:cachedaddy-blob-s3"]
 coord-pg = ["dep:cachedaddy-coord-pg"]
@@ -19,6 +19,7 @@ meta-redb = ["dep:cachedaddy-meta-redb"]
 proto-apt = ["dep:cachedaddy-proto-apt"]
 proto-composer = ["dep:cachedaddy-proto-composer"]
 proto-crates = ["dep:cachedaddy-proto-crates"]
+proto-git = ["dep:cachedaddy-proto-git"]
 proto-go = ["dep:cachedaddy-proto-go"]
 proto-http = ["dep:cachedaddy-proto-http"]
 proto-maven = ["dep:cachedaddy-proto-maven"]
@@ -37,6 +38,7 @@ cachedaddy-meta-redb = { workspace = true, optional = true }
 cachedaddy-proto-apt = { workspace = true, optional = true }
 cachedaddy-proto-composer = { workspace = true, optional = true }
 cachedaddy-proto-crates = { workspace = true, optional = true }
+cachedaddy-proto-git = { workspace = true, optional = true }
 cachedaddy-proto-go = { workspace = true, optional = true }
 cachedaddy-proto-http = { workspace = true, optional = true }
 cachedaddy-proto-maven = { workspace = true, optional = true }
@@ -55,6 +57,7 @@ tracing-subscriber = { workspace = true, features = ["ansi", "env-filter", "fmt"
 [dev-dependencies]
 bytes.workspace = true
 cachedaddy-conformance.workspace = true
+flate2.workspace = true
 http.workspace = true
 http-body-util.workspace = true
 hyper = { workspace = true, features = ["client", "http1", "server"] }

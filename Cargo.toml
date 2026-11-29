@@ -25,6 +25,7 @@ cachedaddy-meta-redb = { path = "crates/cachedaddy-meta-redb" }
 cachedaddy-proto-apt = { path = "crates/cachedaddy-proto-apt" }
 cachedaddy-proto-composer = { path = "crates/cachedaddy-proto-composer" }
 cachedaddy-proto-crates = { path = "crates/cachedaddy-proto-crates" }
+cachedaddy-proto-git = { path = "crates/cachedaddy-proto-git" }
 cachedaddy-proto-go = { path = "crates/cachedaddy-proto-go" }
 cachedaddy-proto-http = { path = "crates/cachedaddy-proto-http" }
 cachedaddy-proto-maven = { path = "crates/cachedaddy-proto-maven" }
@@ -34,6 +35,8 @@ cachedaddy-proto-pypi = { path = "crates/cachedaddy-proto-pypi" }
 async-compression = { version = "0.4.54", default-features = false }
 bytes = "1.12.2"
 clap = { version = "4.6.10", features = ["derive"] }
+# gzip, for git's coded request bodies; the pure-Rust backend (no C library, so Miri runs it).
+flate2 = { version = "1.1.11", default-features = false, features = ["rust_backend"] }
 futures-core = "0.3.34"
 http = "1.5.0"
 http-body = "1.1.0"

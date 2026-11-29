@@ -654,6 +654,16 @@ impl cachedaddy_api::Stream for Held {
     }
 }
 
+/// The body a cached fetch sends upstream: a `POST`'s own (git's `upload-pack`, which the
+/// protocol keys by its body, so every request one fetch serves asked the same), else none.
+fn upstream_body(request: &Request) -> Bytes {
+    if request.method == Method::Post {
+        request.body.clone()
+    } else {
+        Bytes::new()
+    }
+}
+
 /// A body of one chunk.
 fn once(bytes: Bytes) -> ByteStream {
     unfold(Some(bytes), |chunk: Option<Bytes>| async move {
@@ -1475,7 +1485,7 @@ impl Inner {
                 route,
                 &job.plan.upstreams,
                 stale.map(|entry| &entry.validators),
-                &Bytes::new(),
+                &upstream_body(&job.request),
                 Self::accept_encoding(route, &job.plan),
             )
             .await;

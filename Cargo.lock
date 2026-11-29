@@ -274,6 +274,7 @@ dependencies = [
  "cachedaddy-proto-apt",
  "cachedaddy-proto-composer",
  "cachedaddy-proto-crates",
+ "cachedaddy-proto-git",
  "cachedaddy-proto-go",
  "cachedaddy-proto-http",
  "cachedaddy-proto-maven",
@@ -281,6 +282,7 @@ dependencies = [
  "cachedaddy-proto-oci",
  "cachedaddy-proto-pypi",
  "clap",
+ "flate2",
  "http",
  "http-body-util",
  "hyper",
@@ -461,6 +463,18 @@ dependencies = [
  "http",
  "serde",
  "serde_json",
+ "toml",
+]
+
+[[package]]
+name = "cachedaddy-proto-git"
+version = "0.0.0"
+dependencies = [
+ "cachedaddy-api",
+ "flate2",
+ "http",
+ "serde",
+ "sha2",
  "toml",
 ]
 

@@ -310,6 +310,37 @@ podman `registries.conf` mirror; `push` checks pushes get `UNSUPPORTED`; `parall
 cold `crane pull`s of one image and counts upstream fetches per blob; `ratelimit` prints Docker
 Hub's rate-limit headers for the address (a `HEAD`, which is not counted).
 
+## The git cache
+
+[git.sh](git.sh) runs on its own unit (`cachedaddy-git`, plain HTTP on port 18109, admin on
+`127.0.0.1:28109`, data in `/var/lib/cachedaddy-git`): three `git` caches, `github` at `/github`
+(refs fresh for 30 minutes, so warm runs ask nothing upstream), `gitlab` at `/gitlab`, and
+`origin` at `/origin` in front of a git server the script runs on the client (git's
+`http-backend` behind a small Python CGI server, port `E2E_GIT_ORIGIN_PORT`, default 18190, which
+the server reaches at `E2E_CLIENT_ADDR`, default the host part of `E2E_CLIENT`), with short TTLs so a push can be watched arriving. It needs
+`E2E_SERVER`, `E2E_CLIENT`, the binary, and git, python3, curl and bc on the client;
+`E2E_GIT_*` at its top change the port, the repositories and the parallel run. About 1.2 GB
+from the internet (git/git, about 320 MB, cloned directly and through the cache):
+
+```sh
+./git.sh setup origin direct fresh cold warm v0 shallow parallel moved extras stop
+```
+
+Every clone through the cache rewrites `https://github.com/` and `https://gitlab.com/` with
+`url.<cache>.insteadOf` (in `GIT_CONFIG_*`) and sets `HTTPS_PROXY` to a closed port, so git
+reaches nothing but the cache. `direct` clones octocat/Hello-World, BurntSushi/ripgrep and
+git/git straight from GitHub; `cold` and `warm` clone them through the cache (protocol v2) and
+compare HEAD and every ref with the direct clone, with `git fsck --full`, and the warm run must
+make no upstream request; `v0` does the same with `protocol.version=0`; `shallow` runs
+`--depth=1`, `--filter=blob:none` and actions/checkout's fetch of one commit into an empty
+repository, cold then warm; `parallel` runs 16 cold clones of one repository on an empty store
+and expects three upstream requests (the v2 capabilities, `ls-refs` and the pack); `moved`
+pushes to the client's own server and fetches through the cache before and after the refs TTL,
+then asks for a commit before it is pushed (`not our ref`, kept for the pack TTL) and again after;
+`extras` checks a missing repository ("not found", no credential prompt), a push (405), push
+URLs with `pushInsteadOf`, a GitLab clone and the dumb protocol's paths (404); `stop` stops the
+client's server, disables the unit and deletes its data.
+
 The scripts change the server: they restart cachedaddy, add and remove a systemd drop-in, edit
 the github cache's `max_size` in the configuration, and add nftables tables (`e2e_block`, removed
 after the test, and `e2e_acct`, a counter). Use hosts that exist for this.
