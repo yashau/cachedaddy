@@ -3727,8 +3727,8 @@ attestations.
   checksum), which links a `.dep-v0` section into the binary: zlib-compressed JSON naming every
   crate compiled in, with its version, source (crates.io, git or local) and whether it is a runtime
   or build-time dependency. That is the crates actually built for that binary's features and
-  target: 279 in each of the amd64 and arm64 binaries (249 runtime, 30 build-time), against 372
-  in `Cargo.lock`. The section is about 4 KiB and does nothing at run time. Scanners read it from
+  target: when measured (before client auth landed), 279 in each of the amd64 and arm64 binaries
+  (249 runtime, 30 build-time), against 372 in `Cargo.lock`. The section is about 4 KiB and does nothing at run time. Scanners read it from
   the binary or the image with no other file (tried on the test VMs: `cargo audit bin` reports
   every crate; syft 1.57, Trivy 0.76 and Grype 0.122 skip the build-time ones):
 
