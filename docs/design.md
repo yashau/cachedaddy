@@ -211,7 +211,10 @@ by offset, following a watermark on a watch channel, 64 KiB at a time. **A reade
 the last byte of what it serves (the body or a range) until the body is verified**, and without
 an upstream length it never ends the body before then: a body that fails reaches every client
 as an aborted stream (HTTP/1 closes without the last byte or the final chunk), never as a
-complete one. Verified means: as long as upstream's `Content-Length`, and matching every expected
+complete one, and always after its head: hyper flushes what it has buffered only once a body is
+pending, so a streamed body's error is held for one turn (`Body::stream`), and a small body that
+failed before its first read is not a connection closed with no answer (which it was about one
+time in four, by timing). Verified means: as long as upstream's `Content-Length`, and matching every expected
 digest, in SHA-256, SHA-1 or SHA-512 (`Checksum`; the fetcher hashes the body with every
 algorithm one of them uses while it streams, and the content address stays the SHA-256): the
 plan's, the ones the client's request names (`Protocol::request_checksums`: npm's
