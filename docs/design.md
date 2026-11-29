@@ -3198,8 +3198,48 @@ requests to caches with auth by `cache`, `ecosystem` and `result` (`allowed`, `m
 `refused`, `limited`), and `principal` for `allowed` only: principals come from the
 configuration, so the series are bounded; a name a client sent is never an attribute.
 
-**Admin.** The admin listener (`/livez`, `/readyz`, `/startupz`, `/metrics`) is local by
-default and has its own `allow`; there is no admin API to protect (R43).
+**Admin (R43).** The admin listener (`/livez`, `/readyz`, `/startupz`, `/metrics`, `/stats`,
+`/stats/top`) is local by default and has its own `allow`. `[admin] auth` names `[[auth]]`
+schemes, as a cache does; with it, `/metrics` and the stats API need a credential one of them
+allows, read and checked as above (the same three forms, a `Basic` challenge with realm
+`cachedaddy-admin`, refusals limited per address by `[admin] auth_failures`), while the probes
+stay open: the kubelet and systemd send no credentials, and they reveal only up or down. `allow`
+still comes first, probes included. Without `auth` (the default) the admin listener is as before,
+guarded by its address and `allow` alone. `[admin]` is restart-only; a reload rebuilds its
+schemes from the same names, so a rotated token or password file applies to it as to the caches.
+
+```toml
+[[auth]]
+name = "ops"
+type = "static"
+
+[[auth.principals]]
+name = "prometheus"
+token_file = "/run/credentials/cachedaddy.service/metrics-token"
+
+[admin]
+address = "[::]:9464"
+allow = ["10.0.0.0/8"]
+auth = ["ops"]
+```
+
+Prometheus sends the token as `Authorization: Bearer` with a scrape job's `authorization`
+section (`type` defaults to `Bearer`), reading it from a file it rereads on each scrape; or a
+user and password with `basic_auth`:
+
+```yaml
+scrape_configs:
+  - job_name: cachedaddy
+    authorization:
+      credentials_file: /etc/prometheus/cachedaddy-token
+    static_configs:
+      - targets: ["cache-1.example.org:9464"]
+```
+
+The Prometheus Operator's ServiceMonitor takes the same from a Secret (`authorization: {type:
+Bearer, credentials: {name, key}}`; the chart's `serviceMonitor.authorization`). Admin requests
+are not access-logged or counted in `cachedaddy.auth` (whose series are per cache); a refusal is
+logged at `info` with the client address.
 
 **Client settings,** each tested with the real client by `tests/e2e/auth.sh` (2026-11-29, on the
 test VMs: pip 25.1, uv 0.13.9, npm 11.20, podman 5.7, crane 0.22.1, apt 3.2.1, Maven 3.9.12,
@@ -3433,7 +3473,8 @@ sample_rate = 1.0                   # the default; panics are always sent
 R38: per cache, per stats group and per named client address prefix, hourly and daily, kept in
 the metadata store, so the history needs no other service and replicas sharing a store see one
 history. The admin listener serves it as JSON (`/stats`, `/stats/top`); it is read-only and, like
-everything on that listener, behind `[admin] allow` (local only by default).
+everything on that listener, behind `[admin] allow` (local only by default) and, when set,
+`[admin] auth` (see *Client authentication*).
 
 **What is counted.** One row per bucket, cache and dimension: the cache as a whole, one of its
 stats groups (the protocol's `Plan::group`: a package, image, module, crate, repository), or one
@@ -3550,7 +3591,7 @@ secrets as `"<redacted>"` (or `"<redacted, read from /path>"`, see *Secrets from
 |---|---|
 | `[log]` | `format`: `json` (default) or `pretty`, overridden by `serve --log-format`; `level`: `info` (default) or `tracing` filter directives |
 | `[limits]` | `memory`: the memory cap (default `1GiB`); `max_size`: the global storage budget (optional) |
-| `[admin]` | `address` (default `127.0.0.1:9464`, local only); `allow`. Serves `/livez`, `/readyz`, `/startupz`, `/metrics`, `/stats`, `/stats/top`; never a client listener's address |
+| `[admin]` | `address` (default `127.0.0.1:9464`, local only); `allow`; `auth` (`[[auth]]` names: credentials for all but the probes) and `auth_failures` (as a listener's). Serves `/livez`, `/readyz`, `/startupz`, `/metrics`, `/stats`, `/stats/top`; never a client listener's address |
 | `[shutdown]` | `grace`: how long in-flight requests may run after SIGTERM (default `30s`) |
 | `[[listener]]` | `address`; `allow` and `trusted_proxies`: address prefixes; `forwarded_headers`: the family the trusted proxies set, `x-forwarded` (default) or `forwarded`, the other ignored; `tls = { cert, key }`: PEM files, or `tls = { certificate = "<name>" }`: a `[[certificate]]` ACME keeps; plain HTTP without. `max_connections` (default 1024), `max_header_size` (default `64KiB`, 1 KiB to 1 MiB), `header_timeout` (default `30s`), `body_timeout` (default `60s`), `idle_timeout` (default `2m`); `auth_failures = { max, per }`: refused client credentials per address (default 10 per `1m`, see *Client authentication*) |
 | `[spool]` | `path`: a directory on local disk for bodies in flight (default `/var/lib/cachedaddy/spool`) |

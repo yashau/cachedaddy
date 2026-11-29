@@ -311,8 +311,9 @@ impl Write {
                 listeners: vec![Listener::new(SocketAddr::from(([127, 0, 0, 1], 0)))],
                 admin: Admin {
                     address: SocketAddr::from(([127, 0, 0, 1], 0)),
-                    allow: Vec::new(),
+                    ..Admin::default()
                 },
+                admin_auth: Vec::new(),
                 routes: RouteTable::new(vec![route]).unwrap(),
                 certificates: crate::Certificates::new(),
             },
