@@ -140,6 +140,7 @@ fn route(name: &str, hosts: &[&str], prefix: &str) -> Route {
         max_request_body: 1024,
         protocol: Arc::new(Echo),
         auth: Vec::new(),
+        validator: None,
         fetch: crate::settings::Fetch::default(),
     }
 }

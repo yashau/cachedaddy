@@ -158,32 +158,8 @@ async fn serve(
             "forbidden: your address may not use this listener",
         );
     }
-    let method = match parts.method {
-        http::Method::GET => Method::Get,
-        http::Method::HEAD => Method::Head,
-        http::Method::POST => Method::Post,
-        http::Method::PUT => Method::Put,
-        _ => {
-            let mut response = plain(
-                StatusCode::METHOD_NOT_ALLOWED,
-                "rejected",
-                format!(
-                    "method {} not allowed: a cache serves GET, HEAD, POST and PUT",
-                    parts.method
-                ),
-            );
-            response.headers_mut().insert(
-                header::ALLOW,
-                HeaderValue::from_static("GET, HEAD, POST, PUT"),
-            );
-            // Refused whatever the path; a cache that answers there words the refusal.
-            if let Some(host) = &record.host
-                && let Some((route, rest)) = routes.route(host, parts.uri.path())
-            {
-                return dress(route, rest, response);
-            }
-            return response;
-        }
+    let Some(method) = method(&parts.method) else {
+        return refuse_method(routes, &parts, record);
     };
     let (Some(authority), Some(host)) = (authority, record.host.clone()) else {
         return plain(StatusCode::BAD_REQUEST, "rejected", "bad request: no Host");
@@ -221,6 +197,17 @@ async fn serve(
         };
         if let Some(denied) = authenticate(route, &request) {
             return denied;
+        }
+        // An upload's body is streamed to the handler, any size, never read whole.
+        if route.protocol.streams_body(&request) {
+            return upload(
+                route,
+                handler,
+                request,
+                streamed(body, body_timeout),
+                record,
+            )
+            .await;
         }
         request.body =
             match read_body(body, &parts.headers, route.max_request_body, body_timeout).await {
@@ -343,6 +330,89 @@ async fn read_body(
             "request timeout: the request body did not arrive in time".to_owned(),
         )),
     }
+}
+
+/// The cache method for an HTTP method a cache serves.
+fn method(method: &http::Method) -> Option<Method> {
+    Some(match *method {
+        http::Method::GET => Method::Get,
+        http::Method::HEAD => Method::Head,
+        http::Method::POST => Method::Post,
+        http::Method::PUT => Method::Put,
+        _ => return None,
+    })
+}
+
+/// The 405 for a method no cache serves, worded by the cache at the path, if any.
+fn refuse_method(routes: &RouteTable, parts: &http::request::Parts, record: &Record) -> Response {
+    let mut response = plain(
+        StatusCode::METHOD_NOT_ALLOWED,
+        "rejected",
+        format!(
+            "method {} not allowed: a cache serves GET, HEAD, POST and PUT",
+            parts.method
+        ),
+    );
+    response.headers_mut().insert(
+        header::ALLOW,
+        HeaderValue::from_static("GET, HEAD, POST, PUT"),
+    );
+    // Refused whatever the path; a cache that answers there words the refusal.
+    if let Some(host) = &record.host
+        && let Some((route, rest)) = routes.route(host, parts.uri.path())
+    {
+        return dress(route, rest, response);
+    }
+    response
+}
+
+/// Classifies an upload and hands it and its streamed body to the handler.
+async fn upload(
+    route: &Arc<Route>,
+    handler: &dyn Handler,
+    request: Request,
+    body: cachedaddy_api::ByteStream,
+    record: &Record,
+) -> Response {
+    let plan = match route.protocol.classify(&request) {
+        Ok(plan) => plan,
+        Err(error) => return failure(route, &error, "not_allowed", record),
+    };
+    match handler.upload(Arc::clone(route), request, plan, body).await {
+        Ok(response) => response,
+        Err(error) => failure(route, &error, "not_found", record),
+    }
+}
+
+/// A request body as a stream of its data chunks, each within `idle` of the one before; an
+/// error ends it.
+fn streamed(body: hyper::body::Incoming, idle: Duration) -> cachedaddy_api::ByteStream {
+    crate::fetch::stream::unfold(Some(body), move |body| async move {
+        let mut body = body?;
+        loop {
+            match tokio::time::timeout(idle, body.frame()).await {
+                Ok(None) => return None,
+                Ok(Some(Ok(frame))) => {
+                    // Trailers carry nothing a cache stores.
+                    if let Ok(data) = frame.into_data()
+                        && !data.is_empty()
+                    {
+                        return Some((Ok(data), Some(body)));
+                    }
+                }
+                Ok(Some(Err(error))) => return Some((Err(std::io::Error::other(error)), None)),
+                Err(_) => {
+                    return Some((
+                        Err(std::io::Error::new(
+                            std::io::ErrorKind::TimedOut,
+                            "the request body stalled",
+                        )),
+                        None,
+                    ));
+                }
+            }
+        }
+    })
 }
 
 /// The response for a plugin's error; a [`Error::NotFound`] is logged as `not_found`.

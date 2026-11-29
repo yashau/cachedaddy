@@ -41,6 +41,7 @@ fn route() -> Route {
         max_request_body: 0,
         protocol: Arc::new(Nothing),
         auth: Vec::new(),
+        validator: None,
         fetch: crate::settings::Fetch::default(),
     }
 }
