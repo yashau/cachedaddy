@@ -2,7 +2,7 @@
 //! configuration loaded with the compiled-in registry (the `actions` protocol and the `github`
 //! job-token validator with a pinned key set), every plugin built (fs and redb on a scratch
 //! directory), the fetcher and the server. The requests are the ones `@actions/cache`'s v2
-//! client and BuildKit's go-actions-cache send: twirp calls with a runtime token, Azure Blob
+//! client and `BuildKit`'s go-actions-cache send: twirp calls with a runtime token, Azure Blob
 //! uploads to the signed URL, downloads with `Range` or `x-ms-range`. Tokens are shaped like
 //! GitHub's (decoded from a real run) and signed by a throwaway test key. No network.
 #![cfg(all(
@@ -13,6 +13,7 @@
 ))]
 
 use std::ffi::OsString;
+use std::fmt::Write as _;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -298,7 +299,7 @@ impl Cache {
             )
             .await;
         assert_eq!(put.status, 201, "{}", put.text());
-        assert!(!put.header("x-ms-request-id").is_empty());
+        assert_ne!(put.header("x-ms-request-id"), "");
         let finalized = self.finalize(token, key, data.len()).await;
         assert_eq!(finalized.status, 200, "{}", finalized.text());
         assert_eq!(finalized.json()["ok"], true);
@@ -355,7 +356,7 @@ impl Reply {
 
 fn data(seed: u8, len: usize) -> Vec<u8> {
     (0..len)
-        .map(|i| seed.wrapping_add((i % 253) as u8))
+        .map(|i| seed.wrapping_add(u8::try_from(i % 253).unwrap()))
         .collect()
 }
 
@@ -427,10 +428,10 @@ async fn blocks_are_joined_in_the_listed_order() {
         let put = put.await.unwrap();
         assert_eq!(put.status, 201, "{}", put.text());
     }
-    let list: String = blocks
-        .iter()
-        .map(|(id, _)| format!("<Latest>{id}</Latest>"))
-        .collect();
+    let list = blocks.iter().fold(String::new(), |mut list, (id, _)| {
+        let _ = write!(list, "<Latest>{id}</Latest>");
+        list
+    });
     let committed = c
         .send(
             "PUT",
