@@ -37,6 +37,10 @@ env:
   CARGO_INCREMENTAL: "0"
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: "1"
+  # `mise run` installs every missing tool in mise.toml before it runs a task, though this job
+  # installed only Rust on purpose: without this it fetched RustFS, PostgreSQL and the workflow
+  # linters (11 s in run 46250921203) for a task that uses none of them.
+  MISE_TASK_RUN_AUTO_INSTALL: "false"
 
 jobs:
   miri:
