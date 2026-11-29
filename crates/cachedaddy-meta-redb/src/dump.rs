@@ -8,11 +8,16 @@ use std::io::{BufRead, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-use cachedaddy_api::dump::{Counts, DumpBlob, DumpEntry, DumpReader, DumpWriter, Record};
-use cachedaddy_api::{CacheKey, Digest, Error, Result};
+use cachedaddy_api::dump::{
+    Counts, DumpBlob, DumpEntry, DumpReader, DumpState, DumpStats, DumpWriter, Record,
+};
+use cachedaddy_api::{CacheKey, Digest, Dimension, Error, Period, Result, StatsCounts};
 use redb::{Database, Durability, ReadableDatabase, ReadableTable};
 
-use crate::tables::{BLOBS, ENTRIES, StoredBlob, StoredEntry, Tables, backend, nanos};
+use crate::tables::{
+    BLOBS, ENTRIES, STATE, STATS_DAILY, STATS_HOURLY, StoredBlob, StoredEntry, Tables, backend,
+    corrupt, nanos,
+};
 use crate::{Config, cache_name, open_database};
 
 /// Records written to a write transaction at a time during an import.
@@ -114,7 +119,41 @@ pub(crate) fn export_from(db: &Database, out: impl Write) -> Result<Counts> {
             last_modified: entry.last_modified,
             fetched_at_ns: entry.fetched_at,
             last_used_ns: entry.last_used,
+            group: entry.group,
         })?;
+    }
+    for row in txn
+        .open_table(STATE)
+        .map_err(backend)?
+        .range(..)
+        .map_err(backend)?
+    {
+        let (key, value) = row.map_err(backend)?;
+        dump.state(&DumpState {
+            key: key.value().to_owned(),
+            value: value.value().to_vec(),
+        })?;
+    }
+    // Hourly rows, then daily, each in key order: (start, cache, kind, name), by bytes.
+    for (period, table) in [(Period::Hour, STATS_HOURLY), (Period::Day, STATS_DAILY)] {
+        for row in txn
+            .open_table(table)
+            .map_err(backend)?
+            .range(..)
+            .map_err(backend)?
+        {
+            let (key, value) = row.map_err(backend)?;
+            let (start_s, cache, kind, name) = key.value();
+            let (counts, storage) = value.value();
+            dump.stats(&DumpStats {
+                period,
+                start_s,
+                cache: cache_name(cache)?,
+                dimension: Dimension::from_stored(kind, name)
+                    .ok_or_else(|| corrupt("a stats row of an unknown kind"))?,
+                counts: StatsCounts::from_counts(counts, storage),
+            })?;
+        }
     }
     dump.finish()
 }
@@ -138,7 +177,7 @@ fn import_into(db: &Database, input: impl BufRead) -> Result<Counts> {
     Ok(reader.counts())
 }
 
-/// Writes a batch of blob and entry records in one transaction.
+/// Writes a batch of records in one transaction.
 fn apply(db: &Database, batch: &mut Vec<(usize, Record)>, durability: Durability) -> Result<()> {
     if batch.is_empty() {
         return Ok(());
@@ -180,11 +219,27 @@ fn apply(db: &Database, batch: &mut Vec<(usize, Record)>, durability: Durability
                         etag: entry.etag,
                         last_modified: entry.last_modified,
                         headers: entry.headers,
+                        group: entry.group,
                     };
                     tables
                         .put_entry(cache.as_str(), key.as_str(), &stored)
                         .map_err(at)?;
                 }
+                Record::State(state) => {
+                    tables.insert_state(&state.key, &state.value).map_err(at)?;
+                }
+                Record::Stats(row) => tables
+                    .insert_stats(
+                        row.period == Period::Day,
+                        (
+                            row.start_s,
+                            row.cache.as_str(),
+                            row.dimension.kind().as_str(),
+                            row.dimension.name(),
+                        ),
+                        (row.counts.counts(), row.counts.storage_bytes),
+                    )
+                    .map_err(at)?,
             }
         }
     }

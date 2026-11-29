@@ -1,6 +1,7 @@
 //! In-process tests of the listeners, router and admin endpoints, on 127.0.0.1 ephemeral ports.
 
 mod access;
+mod admin;
 mod auth;
 
 use std::fmt::Write as _;
@@ -205,7 +206,7 @@ fn local() -> SocketAddr {
 fn admin() -> Admin {
     Admin {
         address: local(),
-        allow: Vec::new(),
+        ..Admin::default()
     }
 }
 
@@ -214,6 +215,7 @@ async fn start_with(listener: Listener, routes: Vec<Route>, handler: Arc<dyn Han
         Spec {
             listeners: vec![listener],
             admin: admin(),
+            admin_auth: Vec::new(),
             routes: RouteTable::new(routes).unwrap(),
             certificates: crate::Certificates::new(),
         },
@@ -789,6 +791,7 @@ async fn the_stats_api_counts_routed_requests() {
         Spec {
             listeners: vec![Listener::new(local())],
             admin: admin(),
+            admin_auth: Vec::new(),
             routes: RouteTable::new(caches()).unwrap(),
             certificates: crate::Certificates::new(),
         },
@@ -1216,6 +1219,7 @@ async fn reload_swaps_routes_and_keeps_unchanged_listeners() {
         .reload(
             vec![Listener::new(local())],
             &admin(),
+            Vec::new(),
             routes,
             Duration::from_secs(1),
         )
@@ -1253,6 +1257,7 @@ async fn reload_moves_listeners_and_refuses_a_bad_configuration() {
         .reload(
             vec![broken],
             &admin(),
+            Vec::new(),
             RouteTable::default(),
             Duration::from_secs(1),
         )
@@ -1276,6 +1281,7 @@ async fn reload_moves_listeners_and_refuses_a_bad_configuration() {
         .reload(
             vec![Listener::new(moved)],
             &changed_admin,
+            Vec::new(),
             RouteTable::new(caches()).unwrap(),
             Duration::from_secs(1),
         )
@@ -1399,6 +1405,7 @@ async fn inherited_sockets_are_used_for_their_address() {
         Spec {
             listeners: vec![Listener::new(address)],
             admin: admin(),
+            admin_auth: Vec::new(),
             routes: RouteTable::new(caches()).unwrap(),
             certificates: crate::Certificates::new(),
         },

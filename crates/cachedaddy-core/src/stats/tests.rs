@@ -14,7 +14,9 @@ use cachedaddy_api::{
 use cachedaddy_meta_redb::RedbMetadataStore;
 use serde_json::Value;
 
-use super::{Clock, Finished, OTHER_GROUP, Params, Stats, parse_time, rfc3339};
+use super::{
+    Clock, Finished, MAX_GROUP_NAME, OTHER_GROUP, Params, Stats, memory_bound, parse_time, rfc3339,
+};
 use crate::Metrics;
 use crate::net::AddrPrefix;
 use crate::settings;
@@ -76,6 +78,23 @@ impl EvictionView for Store {
 }
 
 impl MetadataStore for Store {
+    fn cache_objects(&self, cache: CacheName) -> BoxFuture<'_, Result<u64>> {
+        self.inner.cache_objects(cache)
+    }
+    fn top_groups(
+        &self,
+        cache: Option<CacheName>,
+        order: cachedaddy_api::UsageOrder,
+        limit: usize,
+    ) -> BoxFuture<'_, Result<Vec<cachedaddy_api::GroupUsage>>> {
+        self.inner.top_groups(cache, order, limit)
+    }
+    fn group_usage(
+        &self,
+        groups: Vec<(CacheName, String)>,
+    ) -> BoxFuture<'_, Result<Vec<cachedaddy_api::GroupUsage>>> {
+        self.inner.group_usage(groups)
+    }
     fn get_entry(&self, key: EntryKey) -> BoxFuture<'_, Result<Option<Entry>>> {
         self.inner.get_entry(key)
     }
@@ -274,8 +293,8 @@ async fn requests_count_per_cache_group_and_named_client() {
     h.request_status("npm", None, "192.0.2.1", "error", Some(502), 0);
     h.request_status("npm", None, "192.0.2.1", "client_gone", None, 0);
     h.request("pypi", Some("numpy"), "192.0.2.1", "pass", 5);
-    h.metrics.stats.upstream("npm", 4096, false);
-    h.metrics.stats.upstream("npm", 0, true);
+    h.metrics.stats.upstream("npm", None, 4096, false);
+    h.metrics.stats.upstream("npm", None, 0, true);
     h.metrics.stats.evicted("npm", 3);
     h.at_flush(t(10, 1, 0)).await;
 
@@ -311,7 +330,7 @@ async fn requests_count_per_cache_group_and_named_client() {
     );
     assert_eq!(
         lodash.upstream_bytes, 0,
-        "upstream bytes are per cache only"
+        "a fetch without a group counts in the cache only"
     );
     let react = h.row(Period::Hour, hour, "npm", &group("react")).await;
     assert_eq!((react.requests, react.coalesced, react.stale), (3, 1, 1));
@@ -726,6 +745,7 @@ async fn top_lists_the_most_first() {
         ("by=package", "by must be group or client"),
         ("window=1y", "window must be"),
         ("sort=fun", "sort must be one of"),
+        ("sort=storage_bytes&by=client", "needs by=group"),
         ("limit=0", "limit must be"),
     ] {
         let failed = h.stats.top(&params(query)).await.unwrap_err();
@@ -734,6 +754,204 @@ async fn top_lists_the_most_first() {
             "{query}: {failed}"
         );
     }
+}
+
+#[tokio::test]
+#[cfg_attr(miri, ignore = "a redb store in a scratch directory")]
+async fn upstream_bytes_count_in_the_group_of_the_fetch() {
+    let settings = settings::Stats {
+        max_groups: 2,
+        ..settings::Stats::default()
+    };
+    let h = harness(settings, t(10, 0, 0)).await;
+    h.request("npm", Some("lodash"), "192.0.2.1", "miss", 10);
+    h.metrics.stats.upstream("npm", Some("lodash"), 4096, false);
+    h.metrics.stats.upstream("npm", Some("lodash"), 0, true);
+    // A group the requests have not named yet in this bucket is made by its fetch; past the cap,
+    // a fetch's group is `~other` as a request's is.
+    h.metrics.stats.upstream("npm", Some("react"), 100, false);
+    h.metrics.stats.upstream("npm", Some("vue"), 7, false);
+    h.metrics.stats.upstream("npm", None, 1, false);
+    h.at_flush(t(10, 1, 0)).await;
+
+    let hour = t(10, 0, 0);
+    let lodash = h.row(Period::Hour, hour, "npm", &group("lodash")).await;
+    assert_eq!(
+        (
+            lodash.requests,
+            lodash.upstream_bytes,
+            lodash.upstream_errors
+        ),
+        (1, 4096, 1)
+    );
+    let react = h.row(Period::Hour, hour, "npm", &group("react")).await;
+    assert_eq!((react.requests, react.upstream_bytes), (0, 100));
+    let other = h.row(Period::Hour, hour, "npm", &group(OTHER_GROUP)).await;
+    assert_eq!(other.upstream_bytes, 7);
+    let npm = h.row(Period::Hour, hour, "npm", &Dimension::Cache).await;
+    assert_eq!(
+        (npm.upstream_bytes, npm.upstream_errors),
+        (4096 + 100 + 7 + 1, 1),
+        "the cache counts every fetch, grouped or not"
+    );
+    let day = h
+        .row(Period::Day, t(0, 0, 0), "npm", &group("lodash"))
+        .await;
+    assert_eq!(day.upstream_bytes, 4096);
+}
+
+#[tokio::test]
+#[cfg_attr(miri, ignore = "a redb store in a scratch directory")]
+async fn a_group_name_past_the_longest_counts_as_other() {
+    let h = harness(settings::Stats::default(), t(10, 0, 0)).await;
+    let long = "x".repeat(MAX_GROUP_NAME + 1);
+    let longest = "y".repeat(MAX_GROUP_NAME);
+    h.request("npm", Some(&long), "192.0.2.1", "hit", 1);
+    h.request("npm", Some(&longest), "192.0.2.1", "hit", 1);
+    h.metrics.stats.upstream("npm", Some(&long), 5, false);
+    h.at_flush(t(10, 1, 0)).await;
+    let hour = t(10, 0, 0);
+    let other = h.row(Period::Hour, hour, "npm", &group(OTHER_GROUP)).await;
+    assert_eq!((other.requests, other.upstream_bytes), (1, 5));
+    assert_eq!(
+        h.row(Period::Hour, hour, "npm", &group(&longest))
+            .await
+            .requests,
+        1
+    );
+    assert_eq!(
+        h.row(Period::Hour, hour, "npm", &group(&long))
+            .await
+            .requests,
+        0
+    );
+}
+
+#[test]
+fn the_accumulator_s_memory_bound_grows_with_groups_clients_and_caches() {
+    let defaults = settings::Stats::default();
+    // A cache's totals and 1000 groups at 2 KiB each: about 2 MiB a cache.
+    assert_eq!(memory_bound(&defaults, 1), 1001 * 2048);
+    assert_eq!(memory_bound(&defaults, 20), 20 * 1001 * 2048);
+    assert_eq!(memory_bound(&office(), 2), 2 * 1003 * 2048);
+    assert_eq!(memory_bound(&defaults, 0), 0);
+}
+
+/// An entry of `cache` at `key` in blob `n` of `size` bytes, in `group`.
+async fn store_entry(h: &Harness, cache: &str, key: &str, n: u8, size: u64, group: Option<&str>) {
+    h.store
+        .put_entry(
+            EntryKey {
+                cache: name(cache),
+                key: CacheKey::new(key),
+            },
+            Entry {
+                digest: Digest::from_bytes([n; 32]),
+                size,
+                headers: cachedaddy_api::Headers::new(),
+                validators: cachedaddy_api::Validators::default(),
+                fetched_at: t(9, 0, 0),
+                last_used: t(9, 0, 0),
+                group: group.map(str::to_owned),
+            },
+        )
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+#[cfg_attr(miri, ignore = "a redb store in a scratch directory")]
+async fn top_and_the_summary_show_what_groups_and_caches_hold() {
+    let h = harness(office(), t(10, 0, 0)).await;
+    // big: one 900-byte blob under two keys; many: three small blobs; pypi's b: one.
+    store_entry(&h, "npm", "/big/1", 1, 900, Some("big")).await;
+    store_entry(&h, "npm", "/big/2", 1, 900, Some("big")).await;
+    for (i, key) in ["/many/1", "/many/2", "/many/3"].into_iter().enumerate() {
+        store_entry(
+            &h,
+            "npm",
+            key,
+            10 + u8::try_from(i).unwrap(),
+            30,
+            Some("many"),
+        )
+        .await;
+    }
+    store_entry(&h, "npm", "/loose", 20, 5, None).await;
+    store_entry(&h, "pypi", "/b", 30, 50, Some("b")).await;
+    for _ in 0..4 {
+        h.request("npm", Some("big"), "10.0.0.1", "hit", 900);
+    }
+    h.request("npm", Some("many"), "10.0.0.1", "hit", 30);
+    h.at_flush(t(10, 1, 0)).await;
+
+    let items = |top: &Value| -> Vec<(String, u64, u64, u64)> {
+        top["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|i| {
+                (
+                    format!(
+                        "{}/{}",
+                        i["cache"].as_str().unwrap(),
+                        i["name"].as_str().unwrap()
+                    ),
+                    i["storage_bytes"].as_u64().unwrap(),
+                    i["objects"].as_u64().unwrap(),
+                    i["requests"].as_u64().unwrap(),
+                )
+            })
+            .collect()
+    };
+    let by_storage = h.stats.top(&params("sort=storage_bytes")).await.unwrap();
+    assert_eq!(get(&by_storage, "sort"), "storage_bytes");
+    assert_eq!(
+        items(&by_storage),
+        [
+            ("npm/big".to_owned(), 900, 2, 4),
+            ("npm/many".to_owned(), 90, 3, 1),
+            ("pypi/b".to_owned(), 50, 1, 0),
+        ],
+        "each blob once per group; the window's counts beside, zero for a quiet group"
+    );
+    let by_objects = h
+        .stats
+        .top(&params("sort=objects&cache=npm&limit=1"))
+        .await
+        .unwrap();
+    assert_eq!(items(&by_objects), [("npm/many".to_owned(), 90, 3, 1)]);
+    // Ranked by a count, groups still carry what they hold.
+    let by_requests = h.stats.top(&params("cache=npm")).await.unwrap();
+    assert_eq!(
+        items(&by_requests),
+        [
+            ("npm/big".to_owned(), 900, 2, 4),
+            ("npm/many".to_owned(), 90, 3, 1),
+        ]
+    );
+    // Clients hold nothing.
+    let clients = h.stats.top(&params("by=client")).await.unwrap();
+    assert!(
+        clients["items"][0].get("storage_bytes").is_none(),
+        "{clients}"
+    );
+    let failed = h
+        .stats
+        .top(&params("by=client&sort=objects"))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&failed, Error::Invalid(message) if message.contains("needs by=group")),
+        "{failed}"
+    );
+
+    let summary = h.stats.summary().await.unwrap();
+    assert_eq!(get(&summary, "caches.0.cache"), "npm");
+    assert_eq!(get(&summary, "caches.0.storage_bytes"), 900 + 90 + 5);
+    assert_eq!(get(&summary, "caches.0.objects"), 6);
+    assert_eq!(get(&summary, "caches.1.objects"), 1);
+    assert_eq!(get(&summary, "total.objects"), 7);
 }
 
 #[test]

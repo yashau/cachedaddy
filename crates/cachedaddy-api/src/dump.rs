@@ -5,18 +5,25 @@
 //! JSON Lines, UTF-8, one record per line, each an object with one key naming its kind:
 //!
 //! ```text
-//! {"dump":{"version":1}}
+//! {"dump":{"version":2}}
 //! {"blob":{"digest":"<64 hex>","size":1234,"last_used_ns":…,"orphaned_at_ns":null}}
 //! …every blob record, then…
-//! {"entry":{"cache":"npm","key":"…","digest":"<64 hex>","size":1234,"headers":[["content-type","…"]],"etag":"\"abc\"","last_modified":null,"fetched_at_ns":…,"last_used_ns":…}}
+//! {"entry":{"cache":"npm","key":"…","digest":"<64 hex>","size":1234,"headers":[["content-type","…"]],"etag":"\"abc\"","last_modified":null,"fetched_at_ns":…,"last_used_ns":…,"group":"left-pad"}}
 //! …every entry, then…
-//! {"end":{"blobs":<count>,"entries":<count>}}
+//! {"state":{"key":"acme/certificate/main","value":"<base64>"}}
+//! …every state document, then…
+//! {"stats":{"period":"hour","start_s":…,"cache":"npm","kind":"group","name":"lodash","counts":{"requests":…,…,"storage_bytes":null}}}
+//! …every stats row, then…
+//! {"end":{"blobs":<count>,"entries":<count>,"state":<count>,"stats":<count>}}
 //! ```
 //!
-//! Times are nanoseconds since the Unix epoch. Reference counts, cache sizes and indexes are not
-//! in the dump: an import derives them from the entries, so they cannot disagree with them, and a
-//! blob the dump calls referenced that no entry refers to is orphaned by the import. The `end`
-//! record's counts make a truncated dump an error rather than a smaller store.
+//! Times are nanoseconds since the Unix epoch, a stats bucket's start seconds. State documents
+//! (the ACME account and certificates, `MetadataStore::state`) are bytes, in standard base64.
+//! Stats rows (R38) carry every count by name and the storage level (`null` when the row has
+//! none). Reference counts, cache sizes and indexes are not in the dump: an import derives them
+//! from the entries, so they cannot disagree with them, and a blob the dump calls referenced that
+//! no entry refers to is orphaned by the import. The `end` record's counts make a truncated dump
+//! an error rather than a smaller store.
 //!
 //! A backend writes with [`DumpWriter`] and reads with [`DumpReader`], which checks the order,
 //! the version, the counts and every field, naming the line of the first problem; a backend
@@ -24,12 +31,17 @@
 
 use std::io::{BufRead, Write};
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
 use serde::{Deserialize, Serialize};
 
-use crate::{CacheKey, CacheName, Digest, Error, Result};
+use crate::{
+    CacheKey, CacheName, Digest, Dimension, DimensionKind, Error, Period, Result, StatsCounts,
+};
 
-/// The version of the dump format this build writes and reads.
-pub const DUMP_VERSION: u32 = 1;
+/// The version of the dump format this build writes and reads. Version 1 had no state documents
+/// and no stats rows; it is not read (no release wrote one).
+pub const DUMP_VERSION: u32 = 2;
 
 /// What a dump holds.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -39,6 +51,10 @@ pub struct Counts {
     pub blobs: u64,
     /// Entries.
     pub entries: u64,
+    /// State documents.
+    pub state: u64,
+    /// Stats rows, hourly and daily.
+    pub stats: u64,
 }
 
 /// One blob record.
@@ -75,6 +91,32 @@ pub struct DumpEntry {
     pub fetched_at_ns: u64,
     /// When it was last used, in nanoseconds since the Unix epoch.
     pub last_used_ns: u64,
+    /// Its stats group, if any.
+    pub group: Option<String>,
+}
+
+/// One state document (`MetadataStore::state`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DumpState {
+    /// Its key, such as `acme/certificate/main`.
+    pub key: String,
+    /// The document.
+    pub value: Vec<u8>,
+}
+
+/// One stats row (R38).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DumpStats {
+    /// Hourly or daily.
+    pub period: Period,
+    /// The bucket's start, in seconds since the Unix epoch.
+    pub start_s: u64,
+    /// The cache.
+    pub cache: CacheName,
+    /// What the row counts within the cache.
+    pub dimension: Dimension,
+    /// The counts and the storage level.
+    pub counts: StatsCounts,
 }
 
 /// A record of a dump, as [`DumpReader`] yields it with its line number.
@@ -82,8 +124,12 @@ pub struct DumpEntry {
 pub enum Record {
     /// A blob record; every one comes before the first entry.
     Blob(DumpBlob),
-    /// An entry.
+    /// An entry; every one comes before the first state document.
     Entry(DumpEntry),
+    /// A state document; every one comes before the first stats row.
+    State(DumpState),
+    /// A stats row.
+    Stats(DumpStats),
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -92,7 +138,94 @@ enum Line {
     Dump(Header),
     Blob(BlobLine),
     Entry(EntryLine),
+    State(StateLine),
+    Stats(StatsLine),
     End(Counts),
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StateLine {
+    key: String,
+    value: String,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StatsLine {
+    period: String,
+    start_s: u64,
+    cache: String,
+    kind: String,
+    name: String,
+    counts: CountsLine,
+}
+
+/// A stats row's counts, every one by name: nothing defaults, so a field left out is an error.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CountsLine {
+    requests: u64,
+    hits: u64,
+    misses: u64,
+    revalidated: u64,
+    stale: u64,
+    coalesced: u64,
+    negative: u64,
+    errors: u64,
+    bytes_served: u64,
+    upstream_bytes: u64,
+    upstream_errors: u64,
+    evictions: u64,
+    storage_bytes: Option<u64>,
+}
+
+impl From<&StatsCounts> for CountsLine {
+    fn from(c: &StatsCounts) -> Self {
+        Self {
+            requests: c.requests,
+            hits: c.hits,
+            misses: c.misses,
+            revalidated: c.revalidated,
+            stale: c.stale,
+            coalesced: c.coalesced,
+            negative: c.negative,
+            errors: c.errors,
+            bytes_served: c.bytes_served,
+            upstream_bytes: c.upstream_bytes,
+            upstream_errors: c.upstream_errors,
+            evictions: c.evictions,
+            storage_bytes: c.storage_bytes,
+        }
+    }
+}
+
+impl From<CountsLine> for StatsCounts {
+    fn from(c: CountsLine) -> Self {
+        Self {
+            requests: c.requests,
+            hits: c.hits,
+            misses: c.misses,
+            revalidated: c.revalidated,
+            stale: c.stale,
+            coalesced: c.coalesced,
+            negative: c.negative,
+            errors: c.errors,
+            bytes_served: c.bytes_served,
+            upstream_bytes: c.upstream_bytes,
+            upstream_errors: c.upstream_errors,
+            evictions: c.evictions,
+            storage_bytes: c.storage_bytes,
+        }
+    }
+}
+
+/// A period as dumped.
+const fn period_name(period: Period) -> &'static str {
+    match period {
+        Period::Hour => "hour",
+        Period::Day => "day",
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -122,11 +255,12 @@ struct EntryLine {
     last_modified: Option<String>,
     fetched_at_ns: u64,
     last_used_ns: u64,
+    group: Option<String>,
 }
 
-/// Writes a dump: the header when made, then every blob, then every entry, then
-/// [`DumpWriter::finish`] writes the end record. Blobs after the first entry are refused, so a
-/// writer cannot produce a dump a reader refuses.
+/// Writes a dump: the header when made, then every blob, every entry, every state document and
+/// every stats row, then [`DumpWriter::finish`] writes the end record. A record of an earlier
+/// kind after one of a later kind is refused, so a writer cannot produce a dump a reader refuses.
 #[derive(Debug)]
 pub struct DumpWriter<W: Write> {
     out: W,
@@ -158,7 +292,7 @@ impl<W: Write> DumpWriter<W> {
     ///
     /// Writing fails, or an entry was written already.
     pub fn blob(&mut self, blob: &DumpBlob) -> Result<()> {
-        if self.counts.entries > 0 {
+        if self.counts.entries + self.counts.state + self.counts.stats > 0 {
             return Err(Error::Invalid(
                 "a dump lists every blob before the first entry".to_owned(),
             ));
@@ -180,8 +314,13 @@ impl<W: Write> DumpWriter<W> {
     ///
     /// # Errors
     ///
-    /// Writing fails.
+    /// Writing fails, or a state document or stats row was written already.
     pub fn entry(&mut self, entry: DumpEntry) -> Result<()> {
+        if self.counts.state + self.counts.stats > 0 {
+            return Err(Error::Invalid(
+                "a dump lists every entry before the first state document".to_owned(),
+            ));
+        }
         write_line(
             &mut self.out,
             &Line::Entry(EntryLine {
@@ -194,9 +333,53 @@ impl<W: Write> DumpWriter<W> {
                 last_modified: entry.last_modified,
                 fetched_at_ns: entry.fetched_at_ns,
                 last_used_ns: entry.last_used_ns,
+                group: entry.group,
             }),
         )?;
         self.counts.entries += 1;
+        Ok(())
+    }
+
+    /// Writes a state document.
+    ///
+    /// # Errors
+    ///
+    /// Writing fails, or a stats row was written already.
+    pub fn state(&mut self, state: &DumpState) -> Result<()> {
+        if self.counts.stats > 0 {
+            return Err(Error::Invalid(
+                "a dump lists every state document before the first stats row".to_owned(),
+            ));
+        }
+        write_line(
+            &mut self.out,
+            &Line::State(StateLine {
+                key: state.key.clone(),
+                value: STANDARD.encode(&state.value),
+            }),
+        )?;
+        self.counts.state += 1;
+        Ok(())
+    }
+
+    /// Writes a stats row.
+    ///
+    /// # Errors
+    ///
+    /// Writing fails.
+    pub fn stats(&mut self, row: &DumpStats) -> Result<()> {
+        write_line(
+            &mut self.out,
+            &Line::Stats(StatsLine {
+                period: period_name(row.period).to_owned(),
+                start_s: row.start_s,
+                cache: row.cache.as_str().to_owned(),
+                kind: row.dimension.kind().as_str().to_owned(),
+                name: row.dimension.name().to_owned(),
+                counts: CountsLine::from(&row.counts),
+            }),
+        )?;
+        self.counts.stats += 1;
         Ok(())
     }
 
@@ -224,6 +407,8 @@ enum Section {
     Header,
     Blobs,
     Entries,
+    State,
+    Stats,
     Ended,
 }
 
@@ -294,7 +479,17 @@ impl<R: BufRead> DumpReader<R> {
                 }
                 (Section::Blobs, Line::Blob(_)) => Section::Blobs,
                 (Section::Blobs | Section::Entries, Line::Entry(_)) => Section::Entries,
-                (Section::Blobs | Section::Entries, Line::End(end)) => {
+                (Section::Blobs | Section::Entries | Section::State, Line::State(_)) => {
+                    Section::State
+                }
+                (
+                    Section::Blobs | Section::Entries | Section::State | Section::Stats,
+                    Line::Stats(_),
+                ) => Section::Stats,
+                (
+                    Section::Blobs | Section::Entries | Section::State | Section::Stats,
+                    Line::End(end),
+                ) => {
                     if *end != self.counts {
                         return Some(Err(bad(format!(
                             "the dump says it holds {end:?}, but it holds {:?}",
@@ -306,23 +501,8 @@ impl<R: BufRead> DumpReader<R> {
                 (Section::Ended, _) => return Some(Err(bad("records after the end".to_owned()))),
                 (_, other) => return Some(Err(bad(format!("{other:?} is out of order")))),
             };
-            let record = match record {
-                Line::Blob(blob) => {
-                    self.counts.blobs += 1;
-                    parse_digest(&blob.digest).map(|digest| {
-                        Record::Blob(DumpBlob {
-                            digest,
-                            size: blob.size,
-                            last_used_ns: blob.last_used_ns,
-                            orphaned_at_ns: blob.orphaned_at_ns,
-                        })
-                    })
-                }
-                Line::Entry(entry) => {
-                    self.counts.entries += 1;
-                    entry_record(entry)
-                }
-                Line::Dump(_) | Line::End(_) => continue,
+            let Some(record) = self.record(record) else {
+                continue;
             };
             return Some(
                 record
@@ -333,6 +513,46 @@ impl<R: BufRead> DumpReader<R> {
                     }),
             );
         }
+    }
+}
+
+impl<R: BufRead> DumpReader<R> {
+    /// A record line as a record, counted; `None` for the header and the end.
+    fn record(&mut self, line: Line) -> Option<Result<Record>> {
+        Some(match line {
+            Line::Blob(blob) => {
+                self.counts.blobs += 1;
+                parse_digest(&blob.digest).map(|digest| {
+                    Record::Blob(DumpBlob {
+                        digest,
+                        size: blob.size,
+                        last_used_ns: blob.last_used_ns,
+                        orphaned_at_ns: blob.orphaned_at_ns,
+                    })
+                })
+            }
+            Line::Entry(entry) => {
+                self.counts.entries += 1;
+                entry_record(entry)
+            }
+            Line::State(state) => {
+                self.counts.state += 1;
+                STANDARD
+                    .decode(&state.value)
+                    .map(|value| {
+                        Record::State(DumpState {
+                            key: state.key,
+                            value,
+                        })
+                    })
+                    .map_err(|error| Error::Invalid(format!("state value: {error}")))
+            }
+            Line::Stats(stats) => {
+                self.counts.stats += 1;
+                stats_record(stats)
+            }
+            Line::Dump(_) | Line::End(_) => return None,
+        })
     }
 }
 
@@ -364,6 +584,41 @@ fn entry_record(entry: EntryLine) -> Result<Record> {
         last_modified: entry.last_modified,
         fetched_at_ns: entry.fetched_at_ns,
         last_used_ns: entry.last_used_ns,
+        group: entry.group,
+    }))
+}
+
+fn stats_record(stats: StatsLine) -> Result<Record> {
+    let period = match stats.period.as_str() {
+        "hour" => Period::Hour,
+        "day" => Period::Day,
+        other => {
+            return Err(Error::Invalid(format!(
+                "stats period {other:?}; it is hour or day"
+            )));
+        }
+    };
+    let cache = CacheName::new(stats.cache.as_str())
+        .map_err(|_| Error::Invalid(format!("cache name {:?}", stats.cache)))?;
+    let dimension = Dimension::from_stored(&stats.kind, &stats.name).ok_or_else(|| {
+        Error::Invalid(format!(
+            "stats kind {:?}; it is cache, group or client",
+            stats.kind
+        ))
+    })?;
+    // The whole cache's row has no name; a group's or a client's has one.
+    if (dimension.kind() == DimensionKind::Cache) != stats.name.is_empty() {
+        return Err(Error::Invalid(format!(
+            "a stats row of kind {} named {:?}",
+            stats.kind, stats.name
+        )));
+    }
+    Ok(Record::Stats(DumpStats {
+        period,
+        start_s: stats.start_s,
+        cache,
+        dimension,
+        counts: stats.counts.into(),
     }))
 }
 
@@ -378,6 +633,13 @@ fn parse_digest(hex: &str) -> Result<Digest> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const ALL: Counts = Counts {
+        blobs: 1,
+        entries: 1,
+        state: 1,
+        stats: 2,
+    };
 
     fn blob() -> DumpBlob {
         DumpBlob {
@@ -399,7 +661,45 @@ mod tests {
             last_modified: None,
             fetched_at_ns: 1,
             last_used_ns: 2,
+            group: Some("left-pad".to_owned()),
         }
+    }
+
+    fn state() -> DumpState {
+        DumpState {
+            key: "acme/certificate/main".to_owned(),
+            // Not UTF-8, so only base64 carries it.
+            value: vec![0, 159, 146, 150, b'{', b'}'],
+        }
+    }
+
+    fn stats() -> [DumpStats; 2] {
+        [
+            DumpStats {
+                period: Period::Hour,
+                start_s: 1_764_403_200,
+                cache: CacheName::new("npm").unwrap(),
+                dimension: Dimension::Cache,
+                counts: StatsCounts {
+                    requests: 3,
+                    hits: 2,
+                    upstream_bytes: 99,
+                    storage_bytes: Some(1000),
+                    ..StatsCounts::default()
+                },
+            },
+            DumpStats {
+                period: Period::Day,
+                start_s: 1_764_374_400,
+                cache: CacheName::new("npm").unwrap(),
+                dimension: Dimension::Group("left-pad".to_owned()),
+                counts: StatsCounts {
+                    requests: 3,
+                    evictions: 1,
+                    ..StatsCounts::default()
+                },
+            },
+        ]
     }
 
     fn written() -> Vec<u8> {
@@ -407,48 +707,66 @@ mod tests {
         let mut writer = DumpWriter::new(&mut out).unwrap();
         writer.blob(&blob()).unwrap();
         writer.entry(entry()).unwrap();
-        assert_eq!(
-            writer.finish().unwrap(),
-            Counts {
-                blobs: 1,
-                entries: 1
-            }
-        );
+        writer.state(&state()).unwrap();
+        for row in stats() {
+            writer.stats(&row).unwrap();
+        }
+        assert_eq!(writer.finish().unwrap(), ALL);
         out
     }
 
     #[test]
     fn a_written_dump_reads_back() {
         let out = written();
+        let text = String::from_utf8(out.clone()).unwrap();
+        assert!(text.starts_with("{\"dump\":{\"version\":2}}\n"), "{text}");
+        assert!(
+            text.contains("{\"state\":{\"key\":\"acme/certificate/main\",\"value\":\"AJ+Slnt9\"}}"),
+            "{text}"
+        );
+        assert!(
+            text.contains(
+                "{\"stats\":{\"period\":\"day\",\"start_s\":1764374400,\"cache\":\"npm\",\
+                 \"kind\":\"group\",\"name\":\"left-pad\",\"counts\":{\"requests\":3,"
+            ),
+            "{text}"
+        );
         let mut reader = DumpReader::new(out.as_slice());
         let records: Vec<_> = reader.by_ref().collect::<Result<_>>().unwrap();
+        let [hourly, daily] = stats();
         assert_eq!(
             records,
-            [(2, Record::Blob(blob())), (3, Record::Entry(entry()))]
+            [
+                (2, Record::Blob(blob())),
+                (3, Record::Entry(entry())),
+                (4, Record::State(state())),
+                (5, Record::Stats(hourly)),
+                (6, Record::Stats(daily)),
+            ]
         );
-        assert_eq!(
-            reader.counts(),
-            Counts {
-                blobs: 1,
-                entries: 1
-            }
-        );
+        assert_eq!(reader.counts(), ALL);
     }
 
     #[test]
-    fn a_writer_refuses_a_blob_after_an_entry() {
+    fn a_writer_refuses_records_out_of_order() {
         let mut writer = DumpWriter::new(Vec::new()).unwrap();
         writer.entry(entry()).unwrap();
+        assert!(matches!(writer.blob(&blob()), Err(Error::Invalid(_))));
+        writer.state(&state()).unwrap();
+        assert!(matches!(writer.entry(entry()), Err(Error::Invalid(_))));
+        writer.stats(&stats()[0]).unwrap();
+        assert!(matches!(writer.state(&state()), Err(Error::Invalid(_))));
         assert!(matches!(writer.blob(&blob()), Err(Error::Invalid(_))));
     }
 
     #[test]
     fn a_reader_stops_at_the_first_problem() {
         let text = String::from_utf8(written()).unwrap();
-        let truncated = text.lines().take(3).collect::<Vec<_>>().join("\n");
+        let truncated = text.lines().take(5).collect::<Vec<_>>().join("\n");
         let mut reader = DumpReader::new(truncated.as_bytes());
-        assert!(reader.next().unwrap().is_ok());
-        assert!(reader.next().unwrap().is_ok());
+        for _ in 0..4 {
+            assert!(reader.next().unwrap().is_ok());
+        }
         let error = reader.next().unwrap().unwrap_err();
         assert!(error.to_string().contains("truncated"), "{error}");
         assert!(reader.next().is_none());
@@ -461,5 +779,70 @@ mod tests {
             error.to_string().contains("dump line 2") && error.to_string().contains("lowercase"),
             "{error}"
         );
+    }
+
+    /// The first error a reader yields for `text`.
+    fn refusal(text: &str) -> String {
+        DumpReader::new(text.as_bytes())
+            .find_map(Result::err)
+            .unwrap()
+            .to_string()
+    }
+
+    #[test]
+    fn a_reader_checks_state_and_stats() {
+        let text = String::from_utf8(written()).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        // A state document after a stats row, or an entry after a state document.
+        let swapped = [lines[0], lines[1], lines[2], lines[4], lines[3]].join("\n");
+        let error = refusal(&swapped);
+        assert!(
+            error.contains("dump line 5") && error.contains("out of order"),
+            "{error}"
+        );
+        let swapped = [lines[0], lines[1], lines[3], lines[2]].join("\n");
+        assert!(refusal(&swapped).contains("dump line 4"), "{swapped}");
+        for (from, to, expect) in [
+            (
+                "\"AJ+Slnt9\"",
+                "\"not base64!\"",
+                "dump line 4: state value",
+            ),
+            (
+                "\"period\":\"day\"",
+                "\"period\":\"week\"",
+                "dump line 6: stats period",
+            ),
+            (
+                "\"kind\":\"group\"",
+                "\"kind\":\"package\"",
+                "dump line 6: stats kind",
+            ),
+            (
+                "\"name\":\"left-pad\"",
+                "\"name\":\"\"",
+                "dump line 6: a stats row of kind group",
+            ),
+            (
+                "\"kind\":\"cache\",\"name\":\"\"",
+                "\"kind\":\"cache\",\"name\":\"x\"",
+                "dump line 5",
+            ),
+            (
+                "\"evictions\":1,",
+                "",
+                "dump line 6: missing field `evictions`",
+            ),
+            ("\"stats\":2}", "\"stats\":3}", "it holds"),
+            (
+                "{\"dump\":{\"version\":2}}",
+                "{\"dump\":{\"version\":1}}",
+                "version 1",
+            ),
+        ] {
+            assert!(text.contains(from), "{from}");
+            let error = refusal(&text.replace(from, to));
+            assert!(error.contains(expect), "{from} -> {to}: {error}");
+        }
     }
 }

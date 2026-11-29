@@ -1418,6 +1418,47 @@ fn auth_problems_are_named_by_their_key() {
     assert!(found[0].starts_with("auth.staff.type: "), "{found:?}");
 }
 
+#[test]
+fn the_admin_listener_names_auth_schemes() {
+    let text = format!("{AUTH}\n[admin]\nauth = [\"staff\"]\nauth_failures = {{ max = 3 }}\n");
+    let loaded = loaded_with(&text);
+    let admin = &loaded.config.admin;
+    assert_eq!(admin.auth.len(), 1);
+    assert_eq!(admin.auth[0].as_str(), "staff");
+    assert_eq!(admin.auth_failures.max, 3);
+    assert!(
+        render(&loaded.config)
+            .unwrap()
+            .contains("auth = [\"staff\"]")
+    );
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let instances = runtime.block_on(loaded.plugins.build()).unwrap();
+    let spec = crate::serve::spec_of(&loaded.config, &instances).unwrap();
+    assert_eq!(
+        spec.admin_auth.len(),
+        1,
+        "the admin listener checks with it"
+    );
+    // Unset, as before: no schemes, `allow` alone.
+    let instances = runtime.block_on(loaded_with(AUTH).plugins.build()).unwrap();
+    let spec = crate::serve::spec_of(&loaded_with(AUTH).config, &instances).unwrap();
+    assert!(spec.admin_auth.is_empty());
+
+    let found = problems(
+        &format!("{AUTH}\n[admin]\nauth = [\"nobody\"]\nauth_failures = {{ max = 0 }}\n"),
+        &[],
+    );
+    assert_eq!(
+        found,
+        [
+            "admin.auth_failures.max: must be at least 1",
+            "admin.auth[0]: no `[[auth]]` is named \"nobody\"; there are staff, dummy",
+        ]
+    );
+}
+
 /// The static scheme's secrets come from files and the environment like every secret.
 #[cfg(feature = "auth-static")]
 #[test]

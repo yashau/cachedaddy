@@ -1,18 +1,22 @@
 //! The admin listener's endpoints: `/livez`, `/readyz`, `/startupz` (R40), `/metrics` and the
-//! stats API, `/stats` and `/stats/top` (R38; see `crate::stats`).
+//! stats API, `/stats` and `/stats/top` (R38; see `crate::stats`). With `[admin] auth`, every
+//! endpoint but the probes needs a credential one of those schemes allows (R43).
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, OnceLock, RwLock};
 use std::time::Duration;
 
-use cachedaddy_api::{BlobStore, BoxFuture};
+use cachedaddy_api::{AuthDecision, AuthScheme, BlobStore, BoxFuture};
 use http::{HeaderValue, Method, StatusCode, header};
 use hyper::body::Incoming;
+use tokio::time::Instant;
 
+use crate::auth::{self, Failures};
 use crate::body::Body;
 use crate::handler::Response;
 use crate::listener::{Conn, Service};
 use crate::net::allowed;
+use crate::settings::AuthFailures;
 
 /// How long `/readyz` waits for the blob store's probe before it answers 503.
 pub const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
@@ -81,8 +85,118 @@ impl Health {
 /// Serves the admin endpoints.
 #[derive(Debug)]
 pub(crate) struct Admin {
-    pub(crate) health: Arc<Health>,
-    pub(crate) metrics: Arc<crate::metrics::Metrics>,
+    health: Arc<Health>,
+    metrics: Arc<crate::metrics::Metrics>,
+    /// The schemes `[admin] auth` names; empty leaves the endpoints to `allow` alone. A reload
+    /// swaps in the rebuilt instances (rotated secrets), never other schemes: `[admin]` itself
+    /// needs a restart.
+    auth: RwLock<Arc<[Arc<dyn AuthScheme>]>>,
+    /// The limit on refused credentials per client address.
+    auth_failures: AuthFailures,
+    failures: Arc<Failures>,
+}
+
+impl Admin {
+    pub(crate) fn new(
+        health: Arc<Health>,
+        metrics: Arc<crate::metrics::Metrics>,
+        auth: Vec<Arc<dyn AuthScheme>>,
+        auth_failures: AuthFailures,
+    ) -> Self {
+        Self {
+            health,
+            metrics,
+            auth: RwLock::new(auth.into()),
+            auth_failures,
+            failures: Arc::default(),
+        }
+    }
+
+    /// Replaces the auth schemes' instances (a reload's, rebuilt from the same names).
+    pub(crate) fn set_auth(&self, auth: Vec<Arc<dyn AuthScheme>>) {
+        *self
+            .auth
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = auth.into();
+    }
+
+    fn schemes(&self) -> Arc<[Arc<dyn AuthScheme>]> {
+        Arc::clone(
+            &self
+                .auth
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        )
+    }
+}
+
+/// The admin listener's 401: a `Basic` challenge, which Prometheus, curl and browsers answer.
+fn unauthorized(message: &'static str) -> Response {
+    let mut response = plain(StatusCode::UNAUTHORIZED, message);
+    response.headers_mut().insert(
+        header::WWW_AUTHENTICATE,
+        HeaderValue::from_static("Basic realm=\"cachedaddy-admin\", charset=\"UTF-8\""),
+    );
+    response
+}
+
+/// Checks the request's credential against `schemes` (R43), as a cache does (R42): none is
+/// 401, a refused one 401 and counted against the client's address, which past `limit` gets 429
+/// without its credential being checked. `None` when allowed (or when there are no schemes).
+async fn authenticate(
+    schemes: &[Arc<dyn AuthScheme>],
+    (limit, failures): (AuthFailures, &Failures),
+    client: std::net::IpAddr,
+    authorization: Option<&HeaderValue>,
+) -> Option<Response> {
+    if schemes.is_empty() {
+        return None;
+    }
+    let Some(value) = authorization else {
+        return Some(unauthorized(
+            "unauthorized: the admin listener needs credentials\n",
+        ));
+    };
+    if let Some(wait) = failures.retry_after(limit, client, Instant::now()) {
+        let mut response = plain(
+            StatusCode::TOO_MANY_REQUESTS,
+            "too many refused credentials from this address\n",
+        );
+        let seconds = wait.as_secs() + u64::from(wait.subsec_nanos() > 0);
+        response
+            .headers_mut()
+            .insert(header::RETRY_AFTER, HeaderValue::from(seconds));
+        return Some(response);
+    }
+    let mut unavailable = false;
+    if let Some(credential) = value.to_str().ok().and_then(auth::credential) {
+        for scheme in schemes {
+            match scheme.authenticate(&credential).await {
+                AuthDecision::Allow(principal) => {
+                    tracing::debug!(principal = principal.name, "admin request allowed");
+                    return None;
+                }
+                AuthDecision::Unavailable(reason) => {
+                    tracing::warn!(%client, %reason, "admin credentials not checked");
+                    unavailable = true;
+                }
+                AuthDecision::Deny => {}
+            }
+        }
+    }
+    // As on a cache: a credential no scheme could judge now (its issuer's keys out of reach) may
+    // be good, so 503 rather than 401, and no refusal counted against the address.
+    if unavailable {
+        return Some(plain(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "service unavailable: the admin listener cannot check the credentials now; try again later\n",
+        ));
+    }
+    failures.refused(limit, client, Instant::now());
+    tracing::info!(%client, "admin request refused: wrong credentials");
+    Some(unauthorized(
+        "unauthorized: the admin listener refused the credentials\n",
+    ))
 }
 
 fn text(status: StatusCode, body: impl Into<bytes::Bytes>, content_type: &'static str) -> Response {
@@ -106,51 +220,71 @@ fn probe(ok: bool) -> Response {
     }
 }
 
+fn ready(response: Response) -> BoxFuture<'static, Response> {
+    Box::pin(async move { response })
+}
+
 impl Service for Admin {
     fn call(&self, conn: &Conn, request: http::Request<Incoming>) -> BoxFuture<'static, Response> {
-        let response = if !allowed(&conn.settings.allow, conn.peer.ip()) {
-            plain(StatusCode::FORBIDDEN, "forbidden\n")
-        } else if request.method() != Method::GET && request.method() != Method::HEAD {
+        if !allowed(&conn.settings.allow, conn.peer.ip()) {
+            return ready(plain(StatusCode::FORBIDDEN, "forbidden\n"));
+        }
+        if request.method() != Method::GET && request.method() != Method::HEAD {
             let mut response = plain(StatusCode::METHOD_NOT_ALLOWED, "method not allowed\n");
             response
                 .headers_mut()
                 .insert(header::ALLOW, HeaderValue::from_static("GET, HEAD"));
-            response
-        } else {
-            match request.uri().path() {
-                "/livez" => probe(true),
-                "/readyz" => {
-                    let health = Arc::clone(&self.health);
-                    return Box::pin(async move { probe(health.check().await) });
-                }
-                "/startupz" => probe(self.health.started()),
-                "/metrics" => match self.metrics.render() {
-                    Ok(body) => text(
-                        StatusCode::OK,
-                        body,
-                        "text/plain; version=0.0.4; charset=utf-8",
-                    ),
-                    Err(error) => {
-                        tracing::error!(%error, "cannot render /metrics");
-                        plain(StatusCode::INTERNAL_SERVER_ERROR, "cannot render metrics\n")
-                    }
-                },
-                path @ ("/stats" | "/stats/top") => {
-                    let stats = self.metrics.stats();
-                    let query = request.uri().query().map(str::to_owned);
-                    let top = path == "/stats/top";
-                    return Box::pin(
-                        async move { stats_answer(stats, top, query.as_deref()).await },
-                    );
-                }
-                _ => plain(
-                    StatusCode::NOT_FOUND,
-                    "not found: the admin listener serves /livez, /readyz, /startupz, /metrics, \
-                     /stats and /stats/top\n",
-                ),
+            return ready(response);
+        }
+        // The probes never need credentials: the kubelet and systemd send none.
+        match request.uri().path() {
+            "/livez" => return ready(probe(true)),
+            "/readyz" => {
+                let health = Arc::clone(&self.health);
+                return Box::pin(async move { probe(health.check().await) });
             }
-        };
-        Box::pin(async move { response })
+            "/startupz" => return ready(probe(self.health.started())),
+            _ => {}
+        }
+        let schemes = self.schemes();
+        let metrics = Arc::clone(&self.metrics);
+        let path = request.uri().path().to_owned();
+        let query = request.uri().query().map(str::to_owned);
+        let failures = Arc::clone(&self.failures);
+        let limit = self.auth_failures;
+        let client = conn.peer.ip();
+        let authorization = request.headers().get(header::AUTHORIZATION).cloned();
+        Box::pin(async move {
+            if let Some(refusal) =
+                authenticate(&schemes, (limit, &failures), client, authorization.as_ref()).await
+            {
+                return refusal;
+            }
+            endpoint(&metrics, &path, query.as_deref()).await
+        })
+    }
+}
+
+/// `/metrics`, the stats API, or 404.
+async fn endpoint(metrics: &crate::metrics::Metrics, path: &str, query: Option<&str>) -> Response {
+    match path {
+        "/metrics" => match metrics.render() {
+            Ok(body) => text(
+                StatusCode::OK,
+                body,
+                "text/plain; version=0.0.4; charset=utf-8",
+            ),
+            Err(error) => {
+                tracing::error!(%error, "cannot render /metrics");
+                plain(StatusCode::INTERNAL_SERVER_ERROR, "cannot render metrics\n")
+            }
+        },
+        "/stats" | "/stats/top" => stats_answer(metrics.stats(), path == "/stats/top", query).await,
+        _ => plain(
+            StatusCode::NOT_FOUND,
+            "not found: the admin listener serves /livez, /readyz, /startupz, /metrics, /stats \
+             and /stats/top\n",
+        ),
     }
 }
 
