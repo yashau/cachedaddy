@@ -207,6 +207,10 @@ pub(crate) struct Call<'a> {
     /// The `Accept-Encoding` sent: `identity`, or for a compressible document the codings the
     /// cache stores.
     pub(crate) accept_encoding: &'static str,
+    /// The client's own `Authorization`, forwarded to the upstream's own origin only (never to a
+    /// redirect's), for a protocol that must ([`cachedaddy_api::Protocol::forwards_authorization`]:
+    /// the Actions cache's artifact calls to GitHub's results service, R22's one exception).
+    pub(crate) authorization: Option<&'a Secret>,
 }
 
 /// The shared client: one connection pool per distinct connect timeout, tokens by challenge.
@@ -535,6 +539,21 @@ impl Client {
         body: &Bytes,
         accept_encoding: &'static str,
     ) -> Result<Answer, Failure> {
+        self.first_as(route, upstreams, validators, body, accept_encoding, None)
+            .await
+    }
+
+    /// As [`Client::first`], sending `authorization` (the client's own) to each upstream's own
+    /// origin.
+    pub(crate) async fn first_as(
+        &self,
+        route: &Route,
+        upstreams: &[UpstreamRequest],
+        validators: Option<&Validators>,
+        body: &Bytes,
+        accept_encoding: &'static str,
+        authorization: Option<&Secret>,
+    ) -> Result<Answer, Failure> {
         let mut last = Err(Failure::Refused(
             "the protocol named no upstream for this request".to_owned(),
         ));
@@ -545,6 +564,7 @@ impl Client {
                 validators,
                 body,
                 accept_encoding,
+                authorization,
             };
             let answer = self.send(call).await;
             let retry = match &answer {
@@ -599,7 +619,7 @@ impl Client {
                 credentials: own,
                 validators: if own { call.validators } else { None },
                 bearer: if own { bearer.as_ref() } else { None },
-                authorization: None,
+                authorization: if own { call.authorization } else { None },
                 accept_encoding: call.accept_encoding,
             };
             // A redirect to another host may reach no private address (SSRF): checked by the

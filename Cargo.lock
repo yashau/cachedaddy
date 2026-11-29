@@ -262,6 +262,7 @@ checksum = "776dfebd015e2d8732c684a2c71003674ccb49457b539b9e82151ba38e96dd7c"
 name = "cachedaddy"
 version = "0.0.0"
 dependencies = [
+ "base64 0.23.1",
  "bytes",
  "cachedaddy-api",
  "cachedaddy-auth-github",
@@ -272,6 +273,7 @@ dependencies = [
  "cachedaddy-core",
  "cachedaddy-meta-pg",
  "cachedaddy-meta-redb",
+ "cachedaddy-proto-actions",
  "cachedaddy-proto-apt",
  "cachedaddy-proto-composer",
  "cachedaddy-proto-crates",
@@ -289,6 +291,7 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
+ "ring",
  "serde",
  "serde_json",
  "serde_path_to_error",
@@ -453,6 +456,18 @@ dependencies = [
  "serde",
  "tempfile",
  "tokio",
+]
+
+[[package]]
+name = "cachedaddy-proto-actions"
+version = "0.0.0"
+dependencies = [
+ "base64 0.23.1",
+ "cachedaddy-api",
+ "serde",
+ "serde_json",
+ "sha2",
+ "toml",
 ]
 
 [[package]]
