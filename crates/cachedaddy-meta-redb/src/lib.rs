@@ -160,24 +160,146 @@ impl RedbMetadataStore {
 fn open_database(path: &Path, cache_size: usize, create: bool) -> Result<Database> {
     let mut builder = Database::builder();
     builder.set_cache_size(cache_size);
-    let opened = if create {
-        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-            fs::create_dir_all(parent)?;
+    if create {
+        remove_partial_stores(path)?;
+        // `None`: another process created it first, so that one is opened.
+        if !exists(path)?
+            && let Some(db) = create_database(&builder, path)?
+        {
+            return Ok(db);
         }
-        builder.create(path)
-    } else {
-        builder.open(path)
+    }
+    let db = builder
+        .open(path)
+        .map_err(|error| open_error(path, error))?;
+    prepare(&db, path)?;
+    Ok(db)
+}
+
+/// Creates a new store at `path`, so that an interruption at any point (a kill, a crash, a power
+/// cut) leaves at `path` either nothing or the whole new store. redb's own create sizes the file
+/// before it writes the header, so a create cut short there leaves a file every later open
+/// refuses. Here the store is made beside `path`, under a name of this process's own
+/// ([`partial_store`]), committed (fsynced), and only then linked into place, which fails rather
+/// than replace a store another process put there first: `None` then.
+fn create_database(builder: &redb::Builder, path: &Path) -> Result<Option<Database>> {
+    let directory = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    fs::create_dir_all(directory)?;
+    let partial = partial_store(path, std::process::id());
+    let db = builder
+        .create(&partial)
+        .map_err(|error| open_error(&partial, error))?;
+    let linked = prepare(&db, &partial).and_then(|()| Ok(fs::hard_link(&partial, path)?));
+    remove_if_present(&partial)?;
+    match linked {
+        Ok(()) => {}
+        // Already there, or the partial store removed by another process that created it.
+        Err(Error::Io(error))
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::AlreadyExists | std::io::ErrorKind::NotFound
+            ) =>
+        {
+            return Ok(None);
+        }
+        Err(error) => return Err(error),
+    }
+    fs::File::open(directory)?.sync_all()?;
+    Ok(Some(db))
+}
+
+/// Where this process builds a new store for `path`: `<path>.creating.<pid>`.
+fn partial_store(path: &Path, pid: u32) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(format!("{PARTIAL}{pid}"));
+    PathBuf::from(name)
+}
+
+/// What [`partial_store`] adds to the store's file name, before the process id.
+const PARTIAL: &str = ".creating.";
+
+/// Removes the partial stores beside `path` that a create cut short left behind. One never holds
+/// data: it is never written to once linked into place, and a store linked into place keeps its
+/// data under `path`. One a create running in another process right now is building goes too,
+/// and that create then opens the store at `path` instead.
+fn remove_partial_stores(path: &Path) -> Result<()> {
+    let (Some(directory), Some(name)) = (path.parent(), path.file_name()) else {
+        return Ok(());
     };
-    let db = opened.map_err(|error| match error {
+    let directory = if directory.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        directory
+    };
+    let mut prefix = name.to_owned();
+    prefix.push(PARTIAL);
+    let prefix = prefix.as_encoded_bytes();
+    let entries = match fs::read_dir(directory) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.into()),
+    };
+    for entry in entries {
+        let entry = entry?;
+        let name = entry.file_name();
+        let rest = name.as_encoded_bytes().strip_prefix(prefix);
+        if rest.is_some_and(|pid| !pid.is_empty() && pid.iter().all(u8::is_ascii_digit)) {
+            remove_if_present(&entry.path())?;
+        }
+    }
+    Ok(())
+}
+
+fn remove_if_present(path: &Path) -> Result<()> {
+    match fs::remove_file(path) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error.into()),
+        _ => Ok(()),
+    }
+}
+
+/// Whether anything is at `path` (a dangling link counts).
+fn exists(path: &Path) -> Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// redb's error opening `path`, as the plugin error.
+fn open_error(path: &Path, error: DatabaseError) -> Error {
+    match error {
         DatabaseError::UpgradeRequired(format) => {
             version_error(path, None, Some(u64::from(format)))
         }
         DatabaseError::DatabaseAlreadyOpen => {
             Error::Unavailable(format!("{} is open in another process", path.display()))
         }
+        // redb's "not a redb database": the file is empty, or its header has no redb magic
+        // number.
+        DatabaseError::Storage(redb::StorageError::Io(error))
+            if error.kind() == std::io::ErrorKind::InvalidData =>
+        {
+            Error::Invalid(format!(
+                "{} is not a redb database ({error}), so it is left as it is. This build \
+                 creates its stores whole, so the file was written by something else or \
+                 damaged since. If it holds metadata you need, restore it from a backup or a \
+                 dump (`cachedaddy meta import`); otherwise move it aside or delete it and \
+                 start again, and a new, empty store is created (the blobs already stored are \
+                 adopted as orphans and swept)",
+                path.display()
+            ))
+        }
         error => backend(error),
-    })?;
+    }
+}
 
+/// Checks the versions `db` records, or, for a new store, records this build's and creates
+/// every table.
+fn prepare(db: &Database, path: &Path) -> Result<()> {
     let txn = db.begin_write().map_err(backend)?;
     let new = {
         // Only `meta`, whose layout never changes, is opened before the versions are known: a
@@ -205,7 +327,7 @@ fn open_database(path: &Path, cache_size: usize, create: bool) -> Result<Databas
     } else {
         txn.abort().map_err(backend)?;
     }
-    Ok(db)
+    Ok(())
 }
 
 fn version_error(path: &Path, schema: Option<u64>, format: Option<u64>) -> Error {

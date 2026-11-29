@@ -702,6 +702,18 @@ each call runs again alone. Readers run beside the writer on their own snapshots
 cache is set by `cache_size` (default 64 MiB), since redb's own default is 1 GiB, the whole
 memory cap.
 
+*Creating the file.* redb's own create sizes the file before it writes the header and its magic
+number, so a create cut short in between (a kill during startup did it) leaves a file every
+later open refuses ("not a redb database"). So a new store is built beside its path, at
+`<path>.creating.<pid>`: created, given its versions and tables in one committed (fsynced)
+transaction, hard-linked into place, which fails rather than replace a store another process
+linked first (that one is then opened), and the directory fsynced. An interruption at any point
+leaves nothing at the path or the whole store: tested by killing a create at moments spread over
+its run, 120 times. A partial store left beside the path never holds data (it is never written
+once linked, and a linked store keeps its data under the path), so each open that may create
+removes them. A file at the path that is not a redb database is never removed or rewritten: the
+open is refused, naming the file and what to do (restore it, or move it aside for a new store).
+
 **PostgreSQL** (`cachedaddy-meta-pg`, `type = "postgres"`), on sqlx: one schema of one database
 (`schema`, default `cachedaddy`, created if absent), so several stores can share a database.
 Shared by every replica.
@@ -2961,7 +2973,7 @@ template {
   perms                = "0400"
   error_on_missing_key = true
   exec {
-    command = ["/bin/sh", "-c", "if systemctl -q is-active cachedaddy.service; then systemctl reload cachedaddy.service; fi"]
+    command = ["systemctl", "try-reload-or-restart", "cachedaddy.service"]
   }
 }
 
@@ -2998,6 +3010,8 @@ Wants=cachedaddy-bao-agent.service
 After=cachedaddy-bao-agent.service
 
 [Service]
+# Started once cachedaddy is executing, not merely forked: see below.
+Type=exec
 User=cachedaddy
 # The agent renders its templates after it starts; wait for the last one.
 ExecStartPre=/bin/sh -c 'until [ -s /run/cachedaddy/s3-secret-access-key ]; do sleep 1; done'
@@ -3020,11 +3034,23 @@ access_key_id_file = "/run/cachedaddy/s3-access-key-id"
 secret_access_key_file = "/run/cachedaddy/s3-secret-access-key"
 ```
 
-The reload is guarded, and the server waits for the files, because the agent runs a template's
-`exec` on its first render too: a reload or restart sent while cachedaddy is still starting stops
-it. Run against `bao server -dev` as above, with S3 against RustFS: the cache stored the
-upstream's body under its SHA-256 in the bucket, and a changed header was re-rendered and applied
-by a reload, the process id unchanged.
+The server waits for the files because it reads them as it starts, and the agent writes them
+only once it is running. The agent runs a template's `exec` on its first render too, while
+cachedaddy may still be waiting for the files or starting: `try-reload-or-restart` does nothing
+until the service is running and reloads it from then on (it never restarts cachedaddy, which
+has a reload), and a SIGHUP that reaches cachedaddy while it starts is applied once it has
+started (*Shutdown, restart and health*). A plain `systemctl reload` would fail while the service
+is stopped, and while it waits for the files, wait with it and then not reload. `Type=exec`
+matters here: with the default `Type=simple` the service counts as running as soon as systemd
+has forked its process, so a reload in the next few milliseconds sends SIGHUP before cachedaddy
+is executing, which ends it, and systemd takes an end by SIGHUP for a clean exit, so
+`Restart=on-failure` does not start it again (on the test VMs, a reload sent 0 to 40 ms after
+`systemctl start` stopped the service in 14 of 100 starts with `Type=simple`, and in none of 250
+with `Type=exec`). Run against `bao server -dev` as above, with S3 against RustFS: the cache
+stored the upstream's body under its SHA-256 in the bucket, and a changed header was re-rendered
+and applied by a reload, the process id unchanged. Run again with the reload as here, without S3:
+20 cold starts of both units, each on a new metadata store, each served with the agent's header
+and none restarted, then a rotation applied by a reload.
 
 **systemd credentials.** systemd copies each credential into the unit's credentials directory
 when it starts (see *Secrets from files*); `%d` names that directory in the unit, so a `_file`
@@ -3101,6 +3127,20 @@ pod's group) and the override set, and was refused with the files at `0644`.
   admin listener stops last (so probes see the whole drain, `/readyz` 503 throughout), the
   evictor stops, touches and stats are flushed after the last commit, then the stores close and
   the process exits (R39).
+- Signals during startup. SIGTERM, SIGINT and SIGHUP are caught from the moment the async
+  runtime exists, before the configuration is read and long before a store opens; only the
+  first instant of the process (before the runtime has started, well under a millisecond) is left
+  to a signal's default action, which ends it. Under systemd that instant is longer with the
+  default `Type=simple`, which counts the service as started once forked, before it executes:
+  a unit that may be reloaded right after it starts takes `Type=exec` (see *Secrets managers*,
+  OpenBao Agent's template mode). Closing the instant altogether needs `Type=notify` (sd_notify),
+  not built. SIGTERM or SIGINT during startup stops the startup
+  where it is: what it has opened closes (a store being opened on the blocking pool finishes
+  opening and is closed, as the runtime waits for blocking work when it stops), nothing listens
+  yet, and the process exits with the normal shutdown code, 0. A SIGHUP during startup is kept
+  and applied once started (logged when it arrives), rather than ignored: what it asks to read
+  again (`_file` secrets, the configuration) may have changed after the startup read it, as when
+  a secrets manager renders a file and reloads the service while it starts.
 - Binary upgrade: under systemd, sockets come from socket activation (`LISTEN_FDS`, with
   `LISTEN_PID` checked): each passed TCP socket is matched to the listener (or `[admin]`) whose
   configured address it is bound to; a listener with no passed socket binds its own, and a
