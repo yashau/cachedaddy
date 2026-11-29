@@ -22,6 +22,7 @@
 //!   with 416, and a ranged body that ends short, which `object_store` passes as complete.
 
 mod config;
+mod uploads;
 
 use std::fmt;
 use std::io;
@@ -34,7 +35,8 @@ use cachedaddy_api::{
     self as api, BlobStore, BoxFuture, BoxStream, ByteRange, ByteStream, Bytes, Digest, Error,
     Result, Stream,
 };
-use object_store::aws::{AmazonS3, AmazonS3Builder};
+use object_store::aws::{AmazonS3, AmazonS3Builder, AmazonS3ConfigKey};
+use object_store::client::{HttpConnector as _, ReqwestConnector};
 use object_store::path::Path;
 use object_store::{
     Certificate, ClientOptions, GetOptions, GetRange, ObjectStore, ObjectStoreExt as _, PutPayload,
@@ -44,8 +46,8 @@ use sha2::{Digest as _, Sha256};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 
 pub use config::{
-    Config, DEFAULT_PART_SIZE, DEFAULT_UPLOAD_MEMORY, MAX_PART_SIZE, MAX_PARTS, MIN_PART_SIZE,
-    UrlStyle,
+    Config, DEFAULT_ABORT_UPLOADS_AFTER, DEFAULT_PART_SIZE, DEFAULT_UPLOAD_MEMORY, MAX_PART_SIZE,
+    MAX_PARTS, MIN_ABORT_UPLOADS_AFTER, MIN_PART_SIZE, UrlStyle,
 };
 
 /// Upload memory is counted in units of this many bytes, so a put's share fits a `u32`.
@@ -76,6 +78,8 @@ pub struct S3BlobStore {
     upload_memory: u64,
     /// Units of [`MEMORY_UNIT`] bytes of `upload_memory` not held by a put.
     memory: Arc<Semaphore>,
+    /// Lists and aborts what crashed puts left.
+    uploads: uploads::Uploads,
 }
 
 impl fmt::Debug for S3BlobStore {
@@ -145,6 +149,17 @@ impl S3BlobStore {
                 builder = builder.with_token(token.expose());
             }
         }
+        let uploads = uploads::Uploads {
+            client: ReqwestConnector::default()
+                .connect(&options)
+                .map_err(backend)?,
+            bucket_url: bucket_url(&builder, config),
+            region: builder
+                .get_config_value(&AmazonS3ConfigKey::Region)
+                .unwrap_or_else(|| "us-east-1".to_owned()),
+            prefix: format!("{}sha256/", config.prefix),
+            older_than: config.abort_uploads_after.0,
+        };
         let s3 = builder
             .with_client_options(options)
             .build()
@@ -163,6 +178,7 @@ impl S3BlobStore {
             part_size: config.part_size.0,
             upload_memory: config.upload_memory.0,
             memory: Arc::new(Semaphore::new(units)),
+            uploads,
         })
     }
 
@@ -353,6 +369,33 @@ impl BlobStore for S3BlobStore {
 
     fn memory(&self) -> u64 {
         self.upload_memory
+    }
+
+    fn clean(&self) -> BoxFuture<'_, Result<u64>> {
+        Box::pin(self.uploads.clean(&self.s3))
+    }
+}
+
+/// The bucket's URL, as `object_store` builds it from the same settings: the endpoint (the
+/// configuration's, else the environment's) and the bucket in the path, or the endpoint alone for
+/// virtual-hosted requests (it already names the bucket); AWS's endpoint for the region if none.
+fn bucket_url(builder: &AmazonS3Builder, config: &Config) -> String {
+    let virtual_hosted = config.url_style == UrlStyle::VirtualHosted;
+    if let Some(endpoint) = builder.get_config_value(&AmazonS3ConfigKey::Endpoint) {
+        let endpoint = endpoint.trim_end_matches('/');
+        return if virtual_hosted {
+            endpoint.to_owned()
+        } else {
+            format!("{endpoint}/{}", config.bucket)
+        };
+    }
+    let region = builder
+        .get_config_value(&AmazonS3ConfigKey::Region)
+        .unwrap_or_else(|| "us-east-1".to_owned());
+    if virtual_hosted {
+        format!("https://{}.s3.{region}.amazonaws.com", config.bucket)
+    } else {
+        format!("https://s3.{region}.amazonaws.com/{}", config.bucket)
     }
 }
 

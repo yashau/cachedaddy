@@ -27,6 +27,8 @@ use crate::fetch::tests::{Harness, Reply, Setup, read_some};
 use crate::fetch::{Fetcher, Options};
 use crate::{InProcessCoordinator, Metrics, settings};
 
+mod replicas;
+
 // ---------------------------------------------------------------------------------------------
 // Helpers.
 

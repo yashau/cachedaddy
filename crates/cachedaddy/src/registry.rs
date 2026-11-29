@@ -386,7 +386,7 @@ mod tests {
         assert_eq!(
             resolved,
             settings(
-                "bucket = 'cache'\nprefix = 'a/'\naccess_key_id = '<redacted>'\nsecret_access_key = '<redacted>'\nurl_style = 'path'\npart_size = '16MiB'\nupload_memory = '64MiB'"
+                "bucket = 'cache'\nprefix = 'a/'\naccess_key_id = '<redacted>'\nsecret_access_key = '<redacted>'\nurl_style = 'path'\npart_size = '16MiB'\nupload_memory = '64MiB'\nabort_uploads_after = '1d'"
             )
         );
     }

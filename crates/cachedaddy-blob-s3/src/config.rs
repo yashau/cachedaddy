@@ -1,8 +1,9 @@
 //! The configuration of `[blob] type = "s3"`.
 
 use std::path::PathBuf;
+use std::time::Duration;
 
-use cachedaddy_api::{ByteSize, Secret};
+use cachedaddy_api::{ByteSize, HumanDuration, Secret};
 use serde::{Deserialize, Serialize};
 
 /// The smallest part S3 accepts in a multipart upload, other than the last.
@@ -19,6 +20,14 @@ pub const DEFAULT_PART_SIZE: ByteSize = ByteSize(16 << 20);
 
 /// The default bound on the upload buffers of every put together.
 pub const DEFAULT_UPLOAD_MEMORY: ByteSize = ByteSize(64 << 20);
+
+/// How long an incomplete multipart upload is kept before the store aborts it, by default: a
+/// day, as long as the shortest lifecycle rule S3 allows.
+pub const DEFAULT_ABORT_UPLOADS_AFTER: HumanDuration = HumanDuration(Duration::from_hours(24));
+
+/// The shortest `abort_uploads_after`, for tests; a deployment keeps it far above its longest put,
+/// whose upload it would otherwise abort.
+pub const MIN_ABORT_UPLOADS_AFTER: Duration = Duration::from_mins(1);
 
 /// How requests name the bucket.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -76,6 +85,10 @@ pub struct Config {
     /// `part_size`): a single put holds its object, a multipart put two parts (one filling, one
     /// sending), and a put waits for its share. Counted in `[limits] memory`.
     pub upload_memory: ByteSize,
+    /// Incomplete multipart uploads under the prefix started longer ago than this (default
+    /// `1d`, at least `1m`) are aborted, from one replica at a time, hourly: what a crashed put
+    /// left. Keep it far above the longest put, whose upload would otherwise be aborted under it.
+    pub abort_uploads_after: HumanDuration,
 }
 
 /// What a configuration table says, before it is checked.
@@ -95,6 +108,7 @@ struct Raw {
     ca_file: Option<PathBuf>,
     part_size: Option<ByteSize>,
     upload_memory: Option<ByteSize>,
+    abort_uploads_after: Option<HumanDuration>,
 }
 
 impl TryFrom<Raw> for Config {
@@ -145,6 +159,14 @@ impl TryFrom<Raw> for Config {
                 "upload_memory {upload_memory} is below twice part_size {part_size}: a multipart put holds two parts, one filling and one sending"
             ));
         }
+        let abort_uploads_after = raw
+            .abort_uploads_after
+            .unwrap_or(DEFAULT_ABORT_UPLOADS_AFTER);
+        if abort_uploads_after.0 < MIN_ABORT_UPLOADS_AFTER {
+            return Err(format!(
+                "abort_uploads_after {abort_uploads_after} is below 1m: a running put's upload could be aborted"
+            ));
+        }
         Ok(Self {
             endpoint: raw.endpoint,
             region: raw.region,
@@ -157,6 +179,7 @@ impl TryFrom<Raw> for Config {
             ca_file: raw.ca_file,
             part_size,
             upload_memory,
+            abort_uploads_after,
         })
     }
 }
@@ -177,6 +200,7 @@ impl Config {
             ca_file: None,
             part_size: DEFAULT_PART_SIZE,
             upload_memory: DEFAULT_UPLOAD_MEMORY,
+            abort_uploads_after: DEFAULT_ABORT_UPLOADS_AFTER,
         }
     }
 }

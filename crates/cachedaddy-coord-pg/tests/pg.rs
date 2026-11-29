@@ -10,7 +10,7 @@ use cachedaddy_coord_pg::{Config, PgCoordinator};
 use cachedaddy_meta_pg::testing::{Scratch, skip};
 
 fn key() -> LeaseKey {
-    LeaseKey {
+    LeaseKey::Fetch {
         entry: EntryKey {
             cache: CacheName::new("npm").unwrap(),
             key: CacheKey::new("/lodash"),

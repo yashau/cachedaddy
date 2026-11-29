@@ -31,7 +31,7 @@ use cachedaddy_api::{self as api, BoxFuture, Error, MetadataStore, Result};
 use sqlx::migrate::{MigrateError, Migrator};
 use sqlx::{AssertSqlSafe, PgPool};
 
-pub use config::{Connection, DEFAULT_SCHEMA, Pool, Tls};
+pub use config::{Connection, DEFAULT_SCHEMA, Pool, RawConnection, Tls};
 pub use dump::{export, export_from, import, import_into};
 pub use store::{PgMetadataStore, check_counts, retried};
 
