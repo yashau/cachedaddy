@@ -990,38 +990,6 @@ impl Harness {
         }
     }
 
-    /// A GET whose answer may end before its head (a small body refused before its first byte
-    /// went out); `Err` then. Waits for the fetch to finish, as [`Self::get_with`] does.
-    pub(crate) async fn try_get_with(
-        &self,
-        path: &str,
-        headers: &[(&str, &str)],
-    ) -> std::result::Result<Reply, String> {
-        let stream = TcpStream::connect(self.address).await.unwrap();
-        let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
-            .await
-            .unwrap();
-        tokio::spawn(connection);
-        let mut request = http::Request::builder()
-            .uri(path)
-            .header("host", "cache.test");
-        for (name, value) in headers {
-            request = request.header(*name, *value);
-        }
-        let sent = sender
-            .send_request(request.body(Empty::<Bytes>::new()).unwrap())
-            .await;
-        let reply = match sent {
-            Ok(response) => {
-                let reply = Reply::read(response).await;
-                reply.body.clone().map(|_| reply)
-            }
-            Err(error) => Err(error.to_string()),
-        };
-        self.fetcher.idle().await;
-        reply
-    }
-
     /// Sends a request and returns the response with its body unread.
     pub(crate) async fn send(
         &self,
@@ -1753,8 +1721,10 @@ async fn every_expected_digest_is_verified_whatever_its_algorithm() {
         Digest::from_bytes(Sha256::digest(b"multisummed body").into())
     );
     for path in ["/i/multisummed/wrong/right", "/i/multisummed/right/wrong"] {
-        let bad = h.try_get_with(path, &[]).await;
-        assert!(bad.is_err(), "{path}: {bad:?}");
+        // The head goes out whenever the body fails: an aborted body after a 200.
+        let bad = h.get(path).await;
+        assert_eq!(bad.status, 200, "{path}");
+        assert!(bad.body.is_err(), "{path}: an aborted body");
         let entry = h.metadata.get_entry(Harness::key(path)).await.unwrap();
         assert!(entry.is_none(), "{path}: stored");
     }
@@ -1771,9 +1741,10 @@ async fn every_expected_digest_is_verified_whatever_its_algorithm() {
         .await;
     assert_eq!(right.text(), "5");
     let wrong = h
-        .try_get_with("/i/n/6", &[("x-integrity", &sha512(b"5"))])
+        .get_with("/i/n/6", &[("x-integrity", &sha512(b"5"))])
         .await;
-    assert!(wrong.is_err(), "{wrong:?}");
+    assert_eq!(wrong.status, 200);
+    assert!(wrong.body.is_err(), "an aborted body");
     assert!(
         h.metadata
             .get_entry(Harness::key("/i/n/6"))
