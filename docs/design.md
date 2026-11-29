@@ -626,6 +626,64 @@ against 2.1 GB/s from the filesystem; 32 parallel warm downloads 1.1 to 3.3 GB/s
 RustFS's two cores at 100%, against 3.0 to 3.2 GB/s from the filesystem; a cold download about
 240 MB/s on both (the test's origin is the limit).
 
+#### Ceph RGW
+
+Tested on 2026-11-29 against Ceph Object Gateway "tentacle" (Ceph 20; RGW names only the
+release in its `Server` header), through an HTTPS reverse proxy with a public certificate, from
+a test VM: a bucket of its own, owned by a user with one key and a 100 GB quota. Nothing in
+cachedaddy needed changing. The settings:
+
+- `url_style = "path"` (the default): virtual-hosted requests need a wildcard DNS name for the
+  buckets, which an RGW behind one name does not have.
+- `region`: RGW checks the signature but not the region in it (requests signed for `default`,
+  `us-east-1` and a made-up region were all accepted, and the bucket's location answers
+  `us-east-1`), so any value works; use the zonegroup's name for clarity.
+- `ca_file` only when talking to RGW directly with a private CA; through a proxy with a public
+  certificate the system's roots are enough.
+- `part_size` as the default, 16 MiB: RGW enforces S3's 5 MiB minimum for every part but the
+  last (`EntityTooSmall` at `CompleteMultipartUpload`, which leaves the upload in place, as on
+  AWS), and `MIN_PART_SIZE` already keeps the configuration above it.
+- A lifecycle rule for crashed uploads (below), set on the bucket by its owner.
+
+**The S3 suite** (`test:s3`'s tests, the blob store conformance cases and the S3 crate's own:
+12 tests) passed on four runs, under a prefix of their own, each in under 2 s. **Behaviour
+probed by hand** beside it, and how it compares with what the store relies on: a single put's
+`ETag` is the body's MD5 and a multipart one's `<md5>-<parts>` (RGW adds
+`x-amz-mp-parts-count`); `If-None-Match: *` on an existing key and `If-Match` with another ETag
+answer 412 `PreconditionFailed`; `DeleteObject` of a missing key answers 204, and bulk
+`DeleteObjects` and `CopyObject` work (the store uses neither); a range starting at the end, and
+any range of an empty object, answer 416 `InvalidRange`, and a range past the end is clipped
+(206), which the store's edge handling expects; a wrong `Content-MD5` is refused (`BadDigest`)
+and so is a wrong `x-amz-content-sha256` (`XAmzContentSHA256Mismatch`), while
+`UNSIGNED-PAYLOAD` is accepted; a new object is listed at once. The one difference from AWS:
+the flexible checksum headers (`x-amz-checksum-crc32`, `-crc64nvme`, `-sha256`,
+`x-amz-checksum-algorithm` on `CreateMultipartUpload`) are neither checked nor stored (a wrong
+CRC32 is accepted, `GetObjectAttributes` returns an empty `Checksum`) on this endpoint; whether
+the proxy or RGW drops them was not settled (user metadata headers do pass through it).
+`object_store` 0.14 sends none of them, and the store's own SHA-256 is what verifies a body.
+
+**End to end** ([tests/e2e/s3-rgw.sh](../tests/e2e/README.md), redb metadata, the single-node
+default): `npm install` of the e2e project (365 packages) cold in 183 to 191 s with 612
+upstream requests, the registry's packument sizes being the limit, leaving 1,581 objects
+(598 MB) in the bucket, and `npm ci` warm from an empty npm cache in 3.9 to 4.1 s with none;
+`crane pull` of nginx and python:3.13-slim cold in 4 to 6 s and warm in 0.24 to 0.33 s, with
+the registry's digests; 16 parallel cold pulls of python:3.13-slim in 5.6 to 6.1 s, one upstream
+fetch per blob (5 blobs, 14 upstream requests in all with tokens and redirects, the other 105
+blob requests coalesced); a 1 GiB file cold at 244 to 262 MB/s (the test's origin) and warm at
+204 to 1,033 MB/s, stored as a 64-part upload; a restart, after which all of it came warm with
+nothing upstream and the same 1,600 objects in the bucket; a budget below what was stored,
+whose sweep deleted exactly as many objects as it counted orphans (1,600 of 1,601, and 19 of
+20 on a smaller run). No warning or error was logged.
+
+**A crash during an upload** (the server killed with SIGKILL as a 1 GiB object's multipart
+upload began) leaves that upload and the parts it sent (one 16 MiB part here), listed by
+`ListMultipartUploads` and still there after the restart; startup reconciliation does not
+touch uploads, the object is absent, and the entry is fetched again on its next request. The
+bucket's owner can set a lifecycle configuration: RGW accepted, returned and deleted a rule
+`AbortIncompleteMultipartUpload` with `DaysAfterInitiation` 1 under a prefix. Its effect was
+not watched: a day is the smallest age, and RGW runs lifecycle in a daily window
+(`rgw_lifecycle_work_time`, by default 00:00 to 06:00).
+
 Other backends (Azure Blob, GCS, WebDAV) fit the same trait later.
 
 ## Metadata store
@@ -3137,7 +3195,7 @@ behind features; conformance suites are one crate every plugin's tests use.
   `CACHEDADDY_TEST_PG_CA_FILE` for TLS): CI and the test VMs. Elsewhere they pass after printing
   why they skipped (`skip` on the harness). CI's PostgreSQL is plain TCP on loopback; TLS with a
   private CA (`verify-full`) is covered on the test VMs. Before a release the S3 suite also runs
-  against a Ceph RGW.
+  against a Ceph RGW (last on 2026-11-29: every test passed; see *Blob store*, *Ceph RGW*).
 - **Integration and end-to-end tests** (real clients: docker, apt, npm, pip, mvn, go, cargo,
   composer, git, the Actions runner) run on dedicated test VMs, never on the development machine.
   The harness is [tests/e2e](../tests/e2e/README.md): shell scripts run over SSH against a server
