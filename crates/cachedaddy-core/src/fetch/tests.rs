@@ -3206,7 +3206,8 @@ async fn past_the_grace_period_fetches_stop_and_store_nothing() {
     }
 }
 
-/// An in-process coordinator that records every lease it grants, renews and is asked to release.
+/// An in-process coordinator that records every fetch's lease it grants, renews and is asked to
+/// release (not blobs' leases, which commits take too).
 #[derive(Debug)]
 struct Recording {
     inner: InProcessCoordinator,
@@ -3234,7 +3235,9 @@ impl Coordinator for Recording {
     fn acquire(&self, key: LeaseKey) -> cachedaddy_api::BoxFuture<'_, Result<Acquired>> {
         Box::pin(async move {
             let acquired = self.inner.acquire(key).await?;
-            if let Acquired::Granted(lease) = &acquired {
+            if let Acquired::Granted(lease) = &acquired
+                && matches!(lease.key, LeaseKey::Fetch { .. })
+            {
                 self.granted.lock().unwrap().push(lease.clone());
             }
             Ok(acquired)
@@ -3244,7 +3247,9 @@ impl Coordinator for Recording {
     fn renew(&self, lease: Lease) -> cachedaddy_api::BoxFuture<'_, Result<Option<Lease>>> {
         Box::pin(async move {
             let renewed = self.inner.renew(lease).await?;
-            if let Some(lease) = &renewed {
+            if let Some(lease) = &renewed
+                && matches!(lease.key, LeaseKey::Fetch { .. })
+            {
                 self.renewed.lock().unwrap().push(lease.clone());
             }
             Ok(renewed)
@@ -3252,8 +3257,14 @@ impl Coordinator for Recording {
     }
 
     fn release(&self, lease: Lease) -> cachedaddy_api::BoxFuture<'_, Result<()>> {
-        self.released.lock().unwrap().push(lease.clone());
+        if matches!(lease.key, LeaseKey::Fetch { .. }) {
+            self.released.lock().unwrap().push(lease.clone());
+        }
         self.inner.release(lease)
+    }
+
+    fn reading(&self, digest: Digest) -> cachedaddy_api::BoxFuture<'_, Result<bool>> {
+        self.inner.reading(digest)
     }
 }
 
@@ -3307,18 +3318,15 @@ async fn a_fetch_stopped_past_the_grace_period_releases_its_lease() {
         Recording::list(&coordinator.granted),
         "the stopped fetch's lease is released"
     );
-    let key = LeaseKey {
-        entry: Harness::key(&path),
-        part: None,
-    };
+    let key = LeaseKey::fetch(Harness::key(&path));
     assert!(matches!(
         coordinator.acquire(key).await.unwrap(),
         Acquired::Granted(_)
     ));
 }
 
-/// A coordinator in front of which another replica holds every key until `give_up` (with its
-/// commit done or not, as the test arranges), as a shared PostgreSQL lease table would say.
+/// A coordinator in front of which another replica holds every fetch's key until `give_up` (with
+/// its commit done or not, as the test arranges), as a shared PostgreSQL lease table would say.
 #[derive(Debug)]
 struct Elsewhere {
     inner: InProcessCoordinator,
@@ -3342,6 +3350,9 @@ impl Elsewhere {
 
 impl Coordinator for Elsewhere {
     fn acquire(&self, key: LeaseKey) -> cachedaddy_api::BoxFuture<'_, Result<Acquired>> {
+        if !matches!(key, LeaseKey::Fetch { .. }) {
+            return self.inner.acquire(key);
+        }
         self.asked.fetch_add(1, Ordering::Relaxed);
         if *self.other.lock().unwrap() {
             return Box::pin(async {
@@ -3359,6 +3370,10 @@ impl Coordinator for Elsewhere {
 
     fn release(&self, lease: Lease) -> cachedaddy_api::BoxFuture<'_, Result<()>> {
         self.inner.release(lease)
+    }
+
+    fn reading(&self, digest: Digest) -> cachedaddy_api::BoxFuture<'_, Result<bool>> {
+        self.inner.reading(digest)
     }
 }
 

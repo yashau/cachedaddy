@@ -63,6 +63,7 @@ use self::stream::{next, unfold};
 use self::upstream::{Answer, Client, Failure};
 use crate::body::Body;
 use crate::handler::{Handler, Outcome, Response, Verbatim};
+use crate::leases::{Holding, ReadMark};
 use crate::metrics::{CacheMetrics, Metrics};
 use crate::pins::{Pin, Pins};
 use crate::route::Route;
@@ -80,6 +81,9 @@ const MAX_MISSING: usize = 4 * 1024;
 /// How long a shutdown past its grace waits for the leases of the fetches it stopped to be
 /// released.
 const RELEASE_WAIT: Duration = Duration::from_secs(5);
+
+/// The longest the hot index serves an entry without reading the metadata store again.
+const RECHECK_MAX: Duration = Duration::from_mins(1);
 
 /// How soon a fetch whose lease another replica holds asks again, at first; the wait doubles up
 /// to [`HELD_POLL_MAX`].
@@ -146,6 +150,7 @@ pub struct Options {
 pub(crate) struct EvictionParts {
     pub(crate) blob: Arc<dyn BlobStore>,
     pub(crate) metadata: Arc<dyn MetadataStore>,
+    pub(crate) coordinator: Arc<dyn Coordinator>,
     pub(crate) pins: Arc<Pins>,
     pub(crate) memory: Arc<Memory>,
 }
@@ -283,6 +288,7 @@ impl Fetcher {
         EvictionParts {
             blob: Arc::clone(&self.inner.blob),
             metadata: Arc::clone(&self.inner.metadata),
+            coordinator: Arc::clone(&self.inner.coordinator),
             pins: Arc::clone(&self.inner.pins),
             memory: Arc::clone(&self.inner.memory),
         }
@@ -726,6 +732,8 @@ fn io_full(error: &(dyn std::error::Error + 'static)) -> bool {
 struct Held {
     stream: ByteStream,
     _pin: Pin,
+    /// Marks the read where every replica's sweep sees it, once it has lasted long.
+    _read: Option<ReadMark>,
 }
 
 impl cachedaddy_api::Stream for Held {
@@ -851,6 +859,18 @@ impl Drop for HeldLease {
     }
 }
 
+/// How a revalidation ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Renewal {
+    /// The flight is settled: renewed, or failed with the stale copy served.
+    Settled,
+    /// Upstream has something else: the usual `GET` follows.
+    Changed,
+    /// Upstream confirmed the stale copy, but its bytes are gone from the blob store: nothing is
+    /// settled, and a `GET` without validators follows.
+    Gone,
+}
+
 /// What the fetch task needs.
 struct Job {
     route: Arc<Route>,
@@ -870,6 +890,24 @@ struct Job {
 }
 
 impl Inner {
+    /// How long the hot index serves an entry before reading the metadata store again: a
+    /// quarter of the orphan grace, at most a minute. Another replica's eviction reaches this
+    /// one's index within it, so no read here starts on a blob orphaned longer ago than this
+    /// (design.md, *Eviction*, *Across replicas*).
+    fn recheck(&self) -> Duration {
+        (self.pins.orphan_grace() / 4).min(RECHECK_MAX)
+    }
+
+    /// A read of `digest` from the blob store, to be marked where every replica's sweep sees it
+    /// once it has lasted half the orphan grace ([`ReadMark`]).
+    fn read_mark(&self, digest: Digest) -> ReadMark {
+        ReadMark::start(
+            Arc::clone(&self.coordinator),
+            digest,
+            self.pins.orphan_grace() / 2,
+        )
+    }
+
     async fn serve(
         self: Arc<Self>,
         route: Arc<Route>,
@@ -969,9 +1007,10 @@ impl Inner {
 
     /// The index's value for `key`, falling through to the metadata store. An entry read from
     /// the store joins the index only if no eviction ran meanwhile, so an entry read just before
-    /// its eviction never outlives it in the index.
+    /// its eviction never outlives it in the index. One the index has held for longer than
+    /// [`Inner::recheck`] is read from the store again: another replica may have evicted it.
     async fn lookup(&self, key: &EntryKey) -> Result<Option<Cached>> {
-        if let Some(cached) = self.memory.get(key) {
+        if let Some(cached) = self.memory.get_within(key, self.recheck()) {
             return Ok(Some(cached));
         }
         let epoch = self.pins.epoch();
@@ -1393,7 +1432,11 @@ impl Inner {
             }
         } else {
             match self.blob.get(entry.digest, byte_range).await {
-                Ok(stream) => Body::stream(ByteStream::new(Held { stream, _pin: pin })),
+                Ok(stream) => Body::stream(ByteStream::new(Held {
+                    stream,
+                    _pin: pin,
+                    _read: Some(self.read_mark(entry.digest)),
+                })),
                 Err(Error::NotFound) => return Ok(None),
                 Err(error) => return Err(error),
             }
@@ -1469,10 +1512,7 @@ impl Inner {
             flight: Arc::clone(&flight),
         };
         let guard = Guard(Arc::clone(&flight));
-        let lease_key = LeaseKey {
-            entry: job.key.clone(),
-            part: None,
-        };
+        let lease_key = LeaseKey::fetch(job.key.clone());
         // Another replica holding the lease is fetching the key. Until replicas stream from each
         // other, this fetch waits for that lease to be released (the owner releases only after
         // its commit) or to lapse, then takes it: if the owner committed, the entry is served
@@ -1608,16 +1648,34 @@ impl Inner {
             ));
             return;
         };
-        let stale = job.stale.as_ref();
+        let mut stale = job.stale.as_ref();
         if stale.is_some() {
             self.metrics.revalidations.add(1, &attributes);
         }
         if let Some(old) = stale
             && let Some(field) = route.protocol.head_validator(&job.plan)
-            && self.renewed_by_head(flight, job, old, field).await
         {
-            return;
+            match self.renewed_by_head(flight, job, old, field).await {
+                Renewal::Settled => return,
+                Renewal::Changed => {}
+                Renewal::Gone => stale = None,
+            }
         }
+        loop {
+            // A 304 for a copy whose bytes turn out to be gone asks again without validators.
+            if self.fetch_once(flight, job, stale).await {
+                return;
+            }
+            stale = None;
+        }
+    }
+
+    /// One `GET` of the plan's upstreams, with `stale`'s validators, settled; `false` only for a
+    /// 304 whose stale copy's bytes are gone from the blob store (another replica's sweep
+    /// deleted them), so nothing is settled and the caller asks again without validators.
+    async fn fetch_once(&self, flight: &Arc<Flight>, job: &Job, stale: Option<&Entry>) -> bool {
+        let route = &job.route;
+        let attributes = attributes(route);
         let answer = self
             .client
             .first(
@@ -1643,7 +1701,7 @@ impl Inner {
                     // A lagging upstream: the newer entry stays, served as stale, not renewed.
                     info!(cache = %route.name, key = %job.key.key, "upstream answered with an older document than the cached one; keeping the cached one");
                     flight.settle(Settled::Stale(old.clone()));
-                    return;
+                    return true;
                 }
                 self.metrics.misses.add(1, &attributes);
                 if job.plan.rewrite {
@@ -1654,8 +1712,10 @@ impl Inner {
             }
             Ok(answer) if answer.status == StatusCode::NOT_MODIFIED && stale.is_some() => {
                 self.metrics.not_modified.add(1, &attributes);
-                if let Some(old) = stale {
-                    self.renew_entry(flight, job, old, &answer.headers).await;
+                if let Some(old) = stale
+                    && self.renew_entry(flight, job, old, &answer.headers).await == Renewal::Gone
+                {
+                    return false;
                 }
             }
             Ok(answer) if matches!(answer.status, StatusCode::NOT_FOUND | StatusCode::GONE) => {
@@ -1698,15 +1758,22 @@ impl Inner {
                 ));
             }
         }
+        true
     }
 
     /// Asks the plan's upstreams with `HEAD` whether a stale entry still holds, for a protocol
     /// whose upstream counts `GET`s ([`cachedaddy_api::Protocol::head_validator`]): a `304`, or
     /// a `200` whose `field` equals the entry's, renews it; an unreachable upstream or a 5xx
-    /// fails it as a `GET` would (the stale copy is served). Either way `true`: the flight is
-    /// settled. Otherwise (it changed, a 404, a refused token flow) `false`, and the usual `GET`
-    /// follows.
-    async fn renewed_by_head(&self, flight: &Flight, job: &Job, old: &Entry, field: &str) -> bool {
+    /// fails it as a `GET` would (the stale copy is served). Either way the flight is settled.
+    /// Otherwise (it changed, a 404, a refused token flow) the usual `GET` follows; and if the
+    /// stale copy's bytes are gone, a `GET` without its validators.
+    async fn renewed_by_head(
+        &self,
+        flight: &Flight,
+        job: &Job,
+        old: &Entry,
+        field: &str,
+    ) -> Renewal {
         let route = &job.route;
         let heads: Vec<UpstreamRequest> = job
             .plan
@@ -1731,7 +1798,7 @@ impl Inner {
             Ok(answer) if answer.status.is_server_error() => {
                 let failure = format!("upstream answered {}", answer.status);
                 self.failed(flight, job, &failure, StatusCode::BAD_GATEWAY);
-                return true;
+                return Renewal::Settled;
             }
             Ok(answer) => answer,
             // Unreachable: a GET would fare no better, so the stale copy is served now.
@@ -1742,9 +1809,9 @@ impl Inner {
                     StatusCode::BAD_GATEWAY
                 };
                 self.failed(flight, job, &message, status);
-                return true;
+                return Renewal::Settled;
             }
-            Err(Failure::Refused(_)) => return false,
+            Err(Failure::Refused(_)) => return Renewal::Changed,
         };
         let unchanged = answer.status == StatusCode::NOT_MODIFIED
             || (answer.status == StatusCode::OK
@@ -1754,7 +1821,7 @@ impl Inner {
                     .and_then(|v| v.to_str().ok())
                     .is_some_and(|value| old.headers.get(field) == Some(value)));
         if !unchanged {
-            return false;
+            return Renewal::Changed;
         }
         let _ = flight.upstream.set(answer.elapsed);
         let headers = answer.headers.clone();
@@ -1763,12 +1830,21 @@ impl Inner {
             .read_whole(0, route.fetch.read_timeout.0, &self.metrics)
             .await;
         self.metrics.not_modified.add(1, &attributes(route));
-        self.renew_entry(flight, job, old, &headers).await;
-        true
+        self.renew_entry(flight, job, old, &headers).await
     }
 
-    /// A 304: the stale entry is fresh again, with any validators the answer brought.
-    async fn renew_entry(&self, flight: &Flight, job: &Job, old: &Entry, headers: &HeaderMap) {
+    /// A 304: the stale entry is fresh again, with any validators the answer brought; or, if its
+    /// bytes are gone from the blob store, [`Renewal::Gone`] and nothing settled. The renewal
+    /// refers to the bytes again, so it is recorded under the blob's lease once they are seen to
+    /// be there, as a commit is: another replica may have evicted the stale entry, and its sweep
+    /// may be deleting them.
+    async fn renew_entry(
+        &self,
+        flight: &Flight,
+        job: &Job,
+        old: &Entry,
+        headers: &HeaderMap,
+    ) -> Renewal {
         let fresh = validators(headers);
         let now = SystemTime::now();
         let entry = Entry {
@@ -1782,12 +1858,28 @@ impl Inner {
             last_used: now,
             ..old.clone()
         };
-        if let Err(error) = self
-            .metadata
-            .put_entry(job.key.clone(), entry.clone())
-            .await
-        {
-            error!(cache = %job.route.name, key = %job.key.key, %error, "cannot renew an entry");
+        let recorded = async {
+            let blob = Holding::acquire(&self.coordinator, LeaseKey::Blob(entry.digest)).await?;
+            if self.blob.head(entry.digest).await?.is_none() {
+                return Ok(false);
+            }
+            self.metadata
+                .put_entry(job.key.clone(), entry.clone())
+                .await?;
+            blob.release().await;
+            Ok::<_, Error>(true)
+        }
+        .await;
+        match recorded {
+            Ok(true) => {}
+            Ok(false) => {
+                info!(cache = %job.route.name, key = %job.key.key, "the copy upstream confirmed is gone from the blob store; fetching it whole");
+                self.memory.remove(&job.key);
+                return Renewal::Gone;
+            }
+            Err(error) => {
+                error!(cache = %job.route.name, key = %job.key.key, %error, "cannot renew an entry");
+            }
         }
         self.memory
             .insert(job.key.clone(), Cached::Entry(entry.clone()));
@@ -1795,6 +1887,7 @@ impl Inner {
             entry,
             result: "revalidated",
         });
+        Renewal::Settled
     }
 
     /// A 401 or 403 that remains after the token flow: the protocol says what the client is
@@ -2149,7 +2242,8 @@ impl Inner {
     /// The digest is pinned from before the put until the entry is in the index, so the orphan
     /// sweep cannot delete the bytes between a put that found them already stored and the
     /// `put_entry` that refers to them again; if the sweep is deleting them right now, the pin
-    /// waits for it and the put writes them anew.
+    /// waits for it and the put writes them anew. The blob's lease on the coordinator does the
+    /// same against every other replica's sweep.
     async fn commit(
         &self,
         route: &Route,
@@ -2186,6 +2280,15 @@ impl Inner {
         also: Option<CacheKey>,
     ) -> bool {
         let (_pin, _) = self.pins.pin(None, Some(entry.digest)).await;
+        // Held until the entry refers to the bytes, so no replica's sweep deletes them between a
+        // put that finds them stored and the `put_entry`; dropped (released) on every return.
+        let _blob = match Holding::acquire(&self.coordinator, LeaseKey::Blob(entry.digest)).await {
+            Ok(held) => held,
+            Err(error) => {
+                error!(cache = %route.name, key = %at.key, %error, "cannot store the blob: no lease on it");
+                return false;
+            }
+        };
         if let Err(error) = self.blob.put(entry.digest, entry.size, body).await {
             if disk_full(&error) {
                 self.disk_full(route, "blob", &error);

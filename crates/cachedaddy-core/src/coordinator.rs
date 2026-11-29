@@ -4,15 +4,18 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime};
 
-use cachedaddy_api::{self as api, Acquired, BoxFuture, Coordinator, Lease, LeaseKey, Result};
+use cachedaddy_api::{
+    self as api, Acquired, BoxFuture, Coordinator, Digest, Lease, LeaseKey, Result,
+};
 use serde::{Deserialize, Serialize};
 
 /// How long a lease lasts unless renewed.
 pub const LEASE: Duration = Duration::from_secs(30);
 
 /// Leases within one process. The fetcher already coalesces in process, so a second live lease on
-/// a key is never asked for; it is still refused, as the trait requires, and a lease whose holder
-/// stopped renewing lapses and is taken over. Tokens count up from 1 across every key.
+/// a fetch's key is never asked for; a blob's can be (two commits of the same bytes under
+/// different keys, or a commit and the sweep), and is refused, as the trait requires. A lease whose
+/// holder stopped renewing lapses and is taken over. Tokens count up from 1 across every key.
 #[derive(Debug)]
 pub struct InProcessCoordinator {
     lease: Duration,
@@ -102,6 +105,14 @@ impl Coordinator for InProcessCoordinator {
             state.held.remove(&lease.key);
         }
         Box::pin(async { Ok(()) })
+    }
+
+    fn reading(&self, digest: Digest) -> BoxFuture<'_, Result<bool>> {
+        let now = SystemTime::now();
+        let reading = self.state().held.iter().any(|(key, (_, expires))| {
+            matches!(key, LeaseKey::Read { digest: read, .. } if *read == digest) && *expires > now
+        });
+        Box::pin(async move { Ok(reading) })
     }
 }
 

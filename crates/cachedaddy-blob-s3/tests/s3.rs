@@ -166,3 +166,45 @@ async fn the_probe_needs_the_bucket_and_the_keys() {
         .unwrap_err();
     assert!(error.to_string().contains(&no_bucket.bucket), "{error}");
 }
+
+/// What a crashed put leaves (an upload begun, a part sent, never completed nor aborted) is
+/// aborted by `clean` once older than `abort_uploads_after`, and not before; an upload under the
+/// prefix but outside the store's objects is not the store's, and is left alone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn clean_aborts_only_the_stores_own_stale_uploads() {
+    use object_store::PutPayload;
+    use object_store::multipart::MultipartStore as _;
+
+    skip_unless_configured!();
+    let scratch = common::Scratch::new();
+    let digest = sha256(b"interrupted");
+    let ours = Path::from(format!("{}{}", scratch.prefix, digest.object_key()));
+    let theirs = Path::from(format!("{}elsewhere/upload", scratch.prefix));
+    let ours_id = scratch.raw.create_multipart(&ours).await.unwrap();
+    scratch
+        .raw
+        .put_part(&ours, &ours_id, 0, PutPayload::from(data(1 << 20, 9)))
+        .await
+        .unwrap();
+    let theirs_id = scratch.raw.create_multipart(&theirs).await.unwrap();
+    assert_eq!(scratch.uploads().await, 2);
+
+    let patient = S3BlobStore::open(&scratch.config()).unwrap();
+    assert_eq!(patient.clean().await.unwrap(), 0, "a day has not passed");
+    assert_eq!(scratch.uploads().await, 2);
+
+    // Initiated times are to the second.
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let mut config = scratch.config();
+    config.abort_uploads_after = cachedaddy_api::HumanDuration(Duration::ZERO);
+    let eager = S3BlobStore::open(&config).unwrap();
+    assert_eq!(eager.clean().await.unwrap(), 1);
+    assert_eq!(scratch.uploads().await, 1, "the other upload is left");
+    assert_eq!(eager.clean().await.unwrap(), 0, "nothing more");
+    scratch
+        .raw
+        .abort_multipart(&theirs, &theirs_id)
+        .await
+        .unwrap();
+    assert_eq!(scratch.uploads().await, 0);
+}
