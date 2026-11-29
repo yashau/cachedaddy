@@ -70,7 +70,8 @@ impl Service for Router {
             method: parts.method.as_str().to_owned(),
             host: authority.as_deref().and_then(host_name),
             path: parts.uri.path().to_owned(),
-            status: 0,
+            status: None,
+            length: None,
             bytes: 0,
             cache: None,
             client: origin.client,
@@ -80,6 +81,7 @@ impl Service for Router {
             started,
             metrics,
             outcome: None,
+            written: false,
         };
         let allow = conn.settings.allow.clone();
         let body_timeout = conn.settings.body_timeout;
@@ -92,9 +94,16 @@ impl Service for Router {
                 listener_allow: allow,
                 body_timeout,
             };
+            // Dropped here (the client left before the response head), the record still writes
+            // its line and point.
             let response = serve(&routes, handler.as_ref(), request, &mut record).await;
-            record.status = response.status().as_u16();
+            record.status = Some(response.status().as_u16());
             record.outcome = response.extensions().get::<Outcome>().copied();
+            record.length = response
+                .headers()
+                .get(header::CONTENT_LENGTH)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.parse().ok());
             let (parts, body) = response.into_parts();
             http::Response::from_parts(parts, body.tapped(Box::new(record)))
         })
@@ -111,7 +120,8 @@ struct Arrival {
     body_timeout: Duration,
 }
 
-fn plain(status: StatusCode, message: impl Into<String>) -> Response {
+/// A plain-text response the router gives itself, with `result` for its access line.
+fn plain(status: StatusCode, result: &'static str, message: impl Into<String>) -> Response {
     let mut message = message.into();
     message.push('\n');
     let mut response = Response::new(Body::full(message));
@@ -120,6 +130,10 @@ fn plain(status: StatusCode, message: impl Into<String>) -> Response {
         header::CONTENT_TYPE,
         HeaderValue::from_static("text/plain; charset=utf-8"),
     );
+    response.extensions_mut().insert(Outcome {
+        result,
+        upstream: None,
+    });
     response
 }
 
@@ -140,6 +154,7 @@ async fn serve(
     if !allowed(&listener_allow, record.client) {
         return plain(
             StatusCode::FORBIDDEN,
+            "forbidden",
             "forbidden: your address may not use this listener",
         );
     }
@@ -151,6 +166,7 @@ async fn serve(
         _ => {
             let mut response = plain(
                 StatusCode::METHOD_NOT_ALLOWED,
+                "rejected",
                 format!(
                     "method {} not allowed: a cache serves GET, HEAD, POST and PUT",
                     parts.method
@@ -164,12 +180,13 @@ async fn serve(
         }
     };
     let (Some(authority), Some(host)) = (authority, record.host.clone()) else {
-        return plain(StatusCode::BAD_REQUEST, "bad request: no Host");
+        return plain(StatusCode::BAD_REQUEST, "rejected", "bad request: no Host");
     };
     let path = parts.uri.path();
     let Some((route, rest)) = routes.route(&host, path) else {
         return plain(
             StatusCode::NOT_FOUND,
+            "no_route",
             format!("not found: no cache answers at {host}{path}"),
         );
     };
@@ -177,6 +194,7 @@ async fn serve(
     if !allowed(&route.allow, record.client) {
         return plain(
             StatusCode::FORBIDDEN,
+            "forbidden",
             format!("forbidden: your address may not use cache {}", route.name),
         );
     }
@@ -198,15 +216,16 @@ async fn serve(
     request.body = match read_body(body, &parts.headers, route.max_request_body, body_timeout).await
     {
         Ok(body) => body,
-        Err((status, message)) => return plain(status, message),
+        Err((status, message)) => return plain(status, "rejected", message),
     };
     let plan = match route.protocol.classify(&request) {
         Ok(plan) => plan,
-        Err(error) => return failure(route, &error, record),
+        // A path no rule allows is the protocol's 404 (R13).
+        Err(error) => return failure(route, &error, "not_allowed", record),
     };
     match handler.serve(Arc::clone(route), request, plan).await {
         Ok(response) => response,
-        Err(error) => failure(route, &error, record),
+        Err(error) => failure(route, &error, "not_found", record),
     }
 }
 
@@ -224,6 +243,7 @@ fn authenticate(route: &Route, request: &Request) -> Option<Response> {
     }
     let mut response = plain(
         StatusCode::UNAUTHORIZED,
+        "unauthorized",
         format!("unauthorized: cache {} needs credentials", route.name),
     );
     for challenge in route.auth.iter().filter_map(|scheme| scheme.challenge()) {
@@ -275,15 +295,21 @@ async fn read_body(
     }
 }
 
-/// The response for a plugin's error.
-fn failure(route: &Route, error: &Error, record: &Record) -> Response {
+/// The response for a plugin's error; a [`Error::NotFound`] is logged as `not_found`.
+fn failure(route: &Route, error: &Error, not_found: &'static str, record: &Record) -> Response {
     match error {
-        Error::NotFound => plain(StatusCode::NOT_FOUND, "not found"),
-        Error::Invalid(message) => {
-            plain(StatusCode::BAD_REQUEST, format!("bad request: {message}"))
-        }
+        Error::NotFound => plain(StatusCode::NOT_FOUND, not_found, "not found"),
+        Error::Invalid(message) => plain(
+            StatusCode::BAD_REQUEST,
+            "rejected",
+            format!("bad request: {message}"),
+        ),
         Error::Unauthenticated(message) => {
-            let mut response = plain(StatusCode::UNAUTHORIZED, format!("unauthorized: {message}"));
+            let mut response = plain(
+                StatusCode::UNAUTHORIZED,
+                "unauthorized",
+                format!("unauthorized: {message}"),
+            );
             for challenge in route.auth.iter().filter_map(|scheme| scheme.challenge()) {
                 if let Ok(value) = HeaderValue::try_from(challenge) {
                     response
@@ -295,11 +321,16 @@ fn failure(route: &Route, error: &Error, record: &Record) -> Response {
         }
         Error::Unavailable(message) => plain(
             StatusCode::SERVICE_UNAVAILABLE,
+            "unavailable",
             format!("service unavailable: {message}"),
         ),
         Error::Io(_) | Error::Other(_) => {
             error!(cache = %route.name, trace_id = %record.trace_id, %error, "request failed");
-            plain(StatusCode::INTERNAL_SERVER_ERROR, "internal server error")
+            plain(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "error",
+                "internal server error",
+            )
         }
     }
 }
@@ -348,12 +379,16 @@ fn trace_id(headers: &HeaderMap) -> String {
     })
 }
 
-/// One request's access line and metric point, written when its response body ends.
+/// One request's access line and metric point, written once: when its response body ends, or,
+/// if the client leaves before the response head, when the request is dropped.
 struct Record {
     method: String,
     host: Option<String>,
     path: String,
-    status: u16,
+    /// The response's status; `None` while there is no response.
+    status: Option<u16>,
+    /// The response's `Content-Length`, if it has one.
+    length: Option<u64>,
     bytes: u64,
     cache: Option<Arc<Route>>,
     client: IpAddr,
@@ -362,8 +397,25 @@ struct Record {
     trace_id: String,
     started: Instant,
     metrics: Arc<Metrics>,
-    /// What the handler did, if it said.
+    /// What the router or the handler did, if it said.
     outcome: Option<Outcome>,
+    /// The line and the point are written.
+    written: bool,
+}
+
+/// The result of a request whose client left before the response head.
+const CLIENT_GONE: &str = "client_gone";
+
+impl Drop for Record {
+    fn drop(&mut self) {
+        if !self.written {
+            self.outcome = Some(Outcome {
+                result: CLIENT_GONE,
+                upstream: None,
+            });
+            self.finished(false);
+        }
+    }
 }
 
 /// The `http.request.method` value: known methods by name, the rest `_OTHER`, as the semantic
@@ -384,9 +436,16 @@ impl Tap for Record {
     }
 
     fn finished(&mut self, complete: bool) {
+        if std::mem::replace(&mut self.written, true) {
+            return;
+        }
+        // HTTP/1 stops polling a body once its `Content-Length` is sent, so it never sees the
+        // end: a body that sent that many bytes went out whole.
+        let complete = complete || self.length.is_some_and(|length| self.bytes == length);
         let elapsed = self.started.elapsed();
         let cache = self.cache.as_ref().map(|route| route.name.as_str());
-        let result = self.outcome.map_or("", |outcome| outcome.result);
+        // A handler that does not say what it did.
+        let result = self.outcome.map_or("unknown", |outcome| outcome.result);
         let upstream_ms = self
             .outcome
             .and_then(|outcome| outcome.upstream)
@@ -416,12 +475,20 @@ impl Tap for Record {
         };
         let mut attributes = vec![
             KeyValue::new("http.request.method", method_attribute(&self.method)),
-            KeyValue::new("http.response.status_code", i64::from(self.status)),
             KeyValue::new("url.scheme", self.scheme),
             KeyValue::new("network.protocol.version", version),
         ];
-        if self.status >= 500 {
-            attributes.push(KeyValue::new("error.type", self.status.to_string()));
+        match self.status {
+            Some(status) => {
+                attributes.push(KeyValue::new(
+                    "http.response.status_code",
+                    i64::from(status),
+                ));
+                if status >= 500 {
+                    attributes.push(KeyValue::new("error.type", status.to_string()));
+                }
+            }
+            None => attributes.push(KeyValue::new("error.type", CLIENT_GONE)),
         }
         // Only routed requests name their host and cache: an unknown Host must not mint series.
         if let Some(route) = &self.cache {

@@ -1,5 +1,7 @@
 //! In-process tests of the listeners, router and admin endpoints, on 127.0.0.1 ephemeral ports.
 
+mod access;
+
 use std::fmt::Write as _;
 use std::net::SocketAddr;
 use std::path::PathBuf;
