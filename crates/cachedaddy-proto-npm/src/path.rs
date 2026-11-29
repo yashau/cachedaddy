@@ -21,6 +21,11 @@ impl Name {
         }
     }
 
+    /// The name without its scope: `node` of `@types/node`, as a tarball's file name starts.
+    pub(crate) fn bare(&self) -> &str {
+        &self.name
+    }
+
     /// The name as npm puts it in a packument URL: the scope's `/` encoded, `@types%2fnode`
     /// (npm-package-arg's `escapedName`).
     pub(crate) fn escaped(&self) -> String {
