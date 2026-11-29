@@ -24,8 +24,12 @@ const CONFIG: &str = r#"
     paths = ["/**"]
 "#;
 
-fn apt() -> Apt {
-    Apt::new(toml::from_str::<AptConfig>(CONFIG).unwrap())
+/// The protocol of every test, built once: parsing the configuration for each request was most
+/// of these tests' time under Miri.
+fn apt() -> &'static Apt {
+    static APT: std::sync::LazyLock<Apt> =
+        std::sync::LazyLock::new(|| Apt::new(toml::from_str::<AptConfig>(CONFIG).unwrap()));
+    &APT
 }
 
 fn request(method: Method, base: &str, path: &str) -> Request {

@@ -94,7 +94,8 @@ set -eu
 started=$(date +%s)
 cargo miri test --locked --lib -p cachedaddy-api \\
   -p cachedaddy-proto-apt -p cachedaddy-proto-git -p cachedaddy-proto-http -p cachedaddy-proto-maven \\
-  -p cachedaddy-proto-npm -p cachedaddy-proto-oci -p cachedaddy-proto-pypi
+  -p cachedaddy-proto-npm -p cachedaddy-proto-oci -p cachedaddy-proto-pypi \\
+  -p cachedaddy-proto-go -p cachedaddy-proto-crates
 echo "test:miri: api and protocol crates done at $(( $(date +%s) - started ))s"
 cargo miri test --locked --lib -p cachedaddy-core -- \\
   forwarded:: evict::policy:: fetch::range:: fetch::coding:: fetch::hygiene:: fetch::memory:: \\

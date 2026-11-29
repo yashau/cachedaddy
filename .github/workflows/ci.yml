@@ -25,6 +25,11 @@ env:
   PINNED_MISE_VERSION: "2026.11.14"
   # Incremental artefacts are never reused across CI runs and only bloat the cache.
   CARGO_INCREMENTAL: "0"
+  # Line tables only, not full debug info: backtraces keep their files and lines, while the
+  # target directory (the cache that every run restores) and the linking of the dozens of test
+  # binaries shrink. The gate's time is mostly codegen and linking of the workspace's own test
+  # binaries, which no cache holds.
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: "1"
 

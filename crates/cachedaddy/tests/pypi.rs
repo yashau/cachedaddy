@@ -29,6 +29,13 @@ use tokio::net::{TcpListener, TcpStream};
 // ---------------------------------------------------------------------------------------------
 // The fake index.
 
+/// The TTLs of a test that waits for an entry to expire ([`Cache::start_with_ttl`]).
+const TTL: Duration = Duration::from_millis(1500);
+
+/// The TTLs of every other test: no test asserts freshness on a clock that a slow runner can
+/// outrun.
+const HOUR: Duration = Duration::from_secs(3600);
+
 const WHEEL: &[u8] = b"a wheel's bytes";
 const METADATA: &[u8] = b"Metadata-Version: 2.1\nName: six\nVersion: 1.0\n";
 const SDIST: &[u8] = b"an sdist's bytes";
@@ -232,7 +239,13 @@ struct Cache {
 }
 
 impl Cache {
+    /// A cache whose entries stay fresh for the whole test.
     async fn start() -> Self {
+        Self::start_with_ttl(HOUR).await
+    }
+
+    /// A cache whose TTLs are `ttl`, for a test that waits for an entry to expire.
+    async fn start_with_ttl(ttl: Duration) -> Self {
         let (upstream_address, upstream) = start_upstream().await;
         let scratch = tempfile::tempdir().unwrap();
         let text = format!(
@@ -253,8 +266,8 @@ impl Cache {
             hosts = ["pypi.test", "alias.test"]
             path_prefix = "/pypi"
             upstream = "http://{upstream_address}/simple/"
-            ttl = "1s"
-            negative_ttl = "1s"
+            ttl = "{ttl}ms"
+            negative_ttl = "{ttl}ms"
             fetch = {{ connect_timeout = "2s", response_timeout = "5s" }}
 
             [blob]
@@ -269,6 +282,7 @@ impl Cache {
             [spool]
             path = "{spool}"
             "#,
+            ttl = ttl.as_millis(),
             blobs = scratch.path().join("blobs").display(),
             metadata = scratch.path().join("metadata.redb").display(),
             spool = scratch.path().join("spool").display(),
@@ -561,12 +575,12 @@ async fn links_follow_the_alias_the_client_used() {
 
 #[tokio::test]
 async fn a_page_is_revalidated_after_its_ttl() {
-    let cache = Cache::start().await;
+    let cache = Cache::start_with_ttl(TTL).await;
     let first = cache.get("/pypi/simple/six/", HTML).await;
     cache
         .committed("/simple/six/#html#base=http://pypi.test/pypi")
         .await;
-    tokio::time::sleep(Duration::from_millis(1300)).await;
+    tokio::time::sleep(TTL + Duration::from_millis(300)).await;
     let again = cache.get("/pypi/simple/six/", HTML).await;
     assert_eq!((again.status, &again.body), (200, &first.body));
     let asked = cache.upstream.requests("/simple/six/");
@@ -577,7 +591,7 @@ async fn a_page_is_revalidated_after_its_ttl() {
 
 #[tokio::test]
 async fn a_page_older_than_the_cached_one_is_refused() {
-    let cache = Cache::start().await;
+    let cache = Cache::start_with_ttl(TTL).await;
     let key = "/simple/lagging/#html#base=http://pypi.test/pypi";
     let first = cache.get("/pypi/simple/lagging/", HTML).await;
     assert_eq!(first.status, 200);
@@ -586,7 +600,7 @@ async fn a_page_older_than_the_cached_one_is_refused() {
     cache.committed(key).await;
     // Past its TTL, a node behind the first answers serial 9: the cached page stays, served as
     // a stale copy, and is not renewed.
-    tokio::time::sleep(Duration::from_millis(1300)).await;
+    tokio::time::sleep(TTL + Duration::from_millis(300)).await;
     let lagging = cache.get("/pypi/simple/lagging/", HTML).await;
     assert_eq!(lagging.status, 200);
     let body = String::from_utf8_lossy(&lagging.body).into_owned();
