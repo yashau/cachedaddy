@@ -41,6 +41,7 @@ use crate::settings;
 pub(crate) struct Settings {
     pub(crate) allow: Vec<AddrPrefix>,
     pub(crate) trusted_proxies: Vec<AddrPrefix>,
+    pub(crate) forwarded_headers: settings::ForwardedHeaders,
     pub(crate) tls: Option<TlsAcceptor>,
     pub(crate) max_header_size: usize,
     pub(crate) header_timeout: Duration,
@@ -53,6 +54,7 @@ impl std::fmt::Debug for Settings {
         f.debug_struct("Settings")
             .field("allow", &self.allow)
             .field("trusted_proxies", &self.trusted_proxies)
+            .field("forwarded_headers", &self.forwarded_headers)
             .field("tls", &self.tls.is_some())
             .field("max_header_size", &self.max_header_size)
             .field("header_timeout", &self.header_timeout)
@@ -86,6 +88,7 @@ impl Settings {
         Self {
             allow: listener.allow.clone(),
             trusted_proxies: listener.trusted_proxies.clone(),
+            forwarded_headers: listener.forwarded_headers,
             tls,
             max_header_size: usize::try_from(listener.max_header_size.0).unwrap_or(usize::MAX),
             header_timeout: listener.header_timeout.0,

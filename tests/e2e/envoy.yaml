@@ -46,9 +46,10 @@ static_resources:
                   virtual_hosts:
                     - name: cachedaddy
                       domains: ["*"]
-                      # Envoy passes these through from the client untouched, and cachedaddy
-                      # believes them from a trusted proxy (Forwarded wins over X-Forwarded-*).
-                      request_headers_to_remove: ["forwarded", "x-forwarded-host"] #@scrub
+                      # Envoy passes a client's X-Forwarded-Host through untouched (it sets none
+                      # itself), and cachedaddy believes it from a trusted proxy. A client's
+                      # Forwarded needs no removal: forwarded_headers = "x-forwarded" ignores it.
+                      request_headers_to_remove: ["x-forwarded-host"] #@scrub
                       routes:
                         - match: { prefix: "/" }
                           route:
