@@ -263,6 +263,13 @@ impl cachedaddy_api::Protocol for Git {
         self.config.negative_ttl.0
     }
 
+    /// git's client follows a redirected `upload-pack` `POST` as a `POST` with its body
+    /// (`CURL_REDIR_POST_ALL`), and the cache hides the `info/refs` redirect from which git would
+    /// otherwise learn a renamed repository's new name: so the cache follows it as git would.
+    fn redirect_keeps_post(&self, _upstream: &UpstreamRequest) -> bool {
+        true
+    }
+
     /// An upstream's 401 (GitHub's answer for a repository that does not exist or is private,
     /// to anyone without its credentials) is answered 404: a 401 would send git to its
     /// credential helpers and prompt for credentials the cache never passes on. A 403 stays a

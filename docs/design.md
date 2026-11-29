@@ -52,7 +52,7 @@ registry line. Nothing in the core changes.
 
 | Trait | Plugins | The core guarantees | A plugin must |
 |---|---|---|---|
-| Protocol | oci, apt, npm, pypi, maven, go, crates, composer, http, git, actions, tuf | routing, access, storage, coalescing, freshness bookkeeping, revalidation, stale-on-failure, ranges, eviction, stats, metrics; every response streamed | map a request to a cache key, a class (immutable, mutable with TTL, synthesised, pass-through, write) and an upstream request; give expected digests where known; rewrite or synthesise documents (pure, bounded by the memory cap); plan a request from another cached document (`Class::Dependent`: `dependency`, `resolve`); name its stats group; optionally set its negative TTL, name an upstream's redirect hosts (`redirect_hosts`), answer an upstream's token challenge (`token_request`, `token`, `token_scope`), revalidate by `HEAD` (`head_validator`), record an object under its digest too (`digest_key`), answer an upstream's final 401 or 403 (`upstream_refused`), keep upstream fields of its own with an entry (`stored_fields`), name the digests (SHA-256, SHA-1, SHA-512) a request, an answer or a checksum file gives (`request_checksums`, `answer_checksums`, `checksum_request`, `checksum`), word the core's errors (`error_document`), the `Cache-Control` clients get (`cache_control`), which documents may travel coded (`compressible`) and which upstream fields mark an older answer (`kept_headers`, `older`); never touch storage or the network directly |
+| Protocol | oci, apt, npm, pypi, maven, go, crates, composer, http, git, actions, tuf | routing, access, storage, coalescing, freshness bookkeeping, revalidation, stale-on-failure, ranges, eviction, stats, metrics; every response streamed | map a request to a cache key, a class (immutable, mutable with TTL, synthesised, pass-through, write) and an upstream request; give expected digests where known; rewrite or synthesise documents (pure, bounded by the memory cap); plan a request from another cached document (`Class::Dependent`: `dependency`, `resolve`); name its stats group; optionally set its negative TTL, name an upstream's redirect hosts (`redirect_hosts`), keep a POST through a 301 or 302 (`redirect_keeps_post`), answer an upstream's token challenge (`token_request`, `token`, `token_scope`), revalidate by `HEAD` (`head_validator`), record an object under its digest too (`digest_key`), answer an upstream's final 401 or 403 (`upstream_refused`), keep upstream fields of its own with an entry (`stored_fields`), name the digests (SHA-256, SHA-1, SHA-512) a request, an answer or a checksum file gives (`request_checksums`, `answer_checksums`, `checksum_request`, `checksum`), word the core's errors (`error_document`), the `Cache-Control` clients get (`cache_control`), which documents may travel coded (`compressible`) and which upstream fields mark an older answer (`kept_headers`, `older`); never touch storage or the network directly |
 | Blob store | fs, s3 | calls `put` only with a verified hash and the exact bytes; never reads an object it has not committed | the five operations in *Blob store*; idempotent `put`; check each body against its digest and size; never show a partial object; ranged reads; durable once `put` returns |
 | Metadata store | redb, postgres | reference-changing writes go through one call each; touches arrive in batches | atomic transactions over entries, blobs and counts; the eviction queries and `evict` returning what it dropped; reconciliation's `known_blobs` and `adopt_orphans` (stats, Actions, ACME and export queries join with those features); safe for concurrent callers; report the memory it keeps (`memory`), counted in the cap |
 | Coordination | in-process, postgres | asks for a lease before an upstream fetch, renews it while fetching and releases the latest renewal when the fetch ends (also when it is stopped at shutdown) | grant at most one live lease per key; expire leases of a dead owner, by one clock for every replica; give every grant a fencing token larger than any before it for the key, and renew or release only by key and token; report the owner's address |
@@ -316,7 +316,9 @@ without a body byte). The plan's upstreams are tried in order on a connect error
 `max_redirects` (5; one more is 502), each hop to the upstream's own host, one of
 `redirect_hosts` (exact names, or `*.example.com` for names below it) or one of the protocol's
 for that upstream (`Protocol::redirect_hosts`: OCI names each well-known registry's storage
-hosts), never from HTTPS to plain HTTP; a 303, and a 301 or 302 of a POST, continue as GET. The
+hosts), never from HTTPS to plain HTTP; a 303, and a 301 or 302 of a POST, continue as GET without a
+body (RFC 9110's historical rule, which browsers, fetch, Go's and Python's clients follow), unless
+the protocol's client keeps a POST through them (`Protocol::redirect_keeps_post`: git). The
 result is keyed by the client's URL.
 
 **No redirect reaches a private address (SSRF).** An allowlist of names is not enough: a name on
@@ -2334,9 +2336,15 @@ unknown want with `ERR` in a `200`; GitHub answers a missing or private reposito
 **Not done.** A fetch with haves is never served from the cache: serving one needs a repository
 to compute the pack against (Google's goblet keeps a local mirror per repository and runs
 `upload-pack` on it, forwarding `ls-refs` upstream), which is stateful, runs git, and does I/O a
-protocol plugin may not. git's dumb HTTP protocol, SSH and `git://` are not served. A renamed
-repository's `POST` that the upstream redirects (`301`) is followed as a `GET` (RFC 9110; the
-core's rule), which a git server refuses: clients use the new name.
+protocol plugin may not. git's dumb HTTP protocol, SSH and `git://` are not served.
+
+**Renamed repositories.** git follows the redirect of its first request (`info/refs`) and then
+sends its `POST`s to the new name (`http.followRedirects=initial`, `update_url_from_redirect`
+in `http.c`); with `http.followRedirects=true` it follows a redirected `POST` as a `POST`, since
+`http.c` sets `CURLOPT_POSTREDIR` to `CURL_REDIR_POST_ALL`. Through the cache git never sees the
+`info/refs` redirect (the core follows it), so its `POST` names the old name, and the cache
+follows its `301` or `302` keeping the method and body, as git would
+(`Protocol::redirect_keeps_post`). Followed as a `GET`, the core's default, it would fail.
 
 **Checked against:** gitprotocol-http, gitprotocol-v2, gitprotocol-pack, gitprotocol-common
 (pkt-lines, `LARGE_PACKET_MAX`); git's `remote-curl.c` (`post_rpc`: gzip over 1 KiB, the probe,
