@@ -598,7 +598,7 @@ async fn an_abandoned_reservation_is_taken_over_once_expired() {
         .await
         .unwrap()
         .unwrap();
-    entry.fetched_at = SystemTime::now() - Duration::from_secs(2 * 60 * 60);
+    entry.fetched_at = SystemTime::now() - Duration::from_hours(2);
     w.metadata.put_entry(reserved, entry).await.unwrap();
 
     let new = w.reserve("main", "k").await;
