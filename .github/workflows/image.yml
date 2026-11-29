@@ -87,7 +87,7 @@ jobs:
       # matches a binary (the owner's prick release workflow shipped exactly that bug, failing on
       # every binary, in a step that had never run). If cargo-audit changes the wording, this
       # fails closed and the pattern moves with the pin. Ignores live in .cargo/audit.toml, each
-      # with its reason; vulnerabilities fail, warnings (unmaintained, yanked) are printed.
+      # with its reason; vulnerabilities and warnings (unmaintained, unsound, yanked) both fail.
       - name: Verify embedded audit data
         env:
           ROOTFS: ${{ runner.temp }}/rootfs

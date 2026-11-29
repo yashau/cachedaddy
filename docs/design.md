@@ -3743,17 +3743,20 @@ attestations.
   shell.) **Release gate:** before pushing, the image workflow exports both platforms'
   filesystems and runs `cargo audit bin` on each binary; it fails unless the output has the line
   `Found 'cargo auditable' data in … (N dependencies)` with N of at least 100, and fails on any
-  known vulnerability. Matching that exact line matters: on a binary without the section,
-  `cargo audit bin` guesses about 100 crates from panic messages, warns that the report is
-  incomplete and exits 0, which looks like a clean result. Ignores live in `.cargo/audit.toml`
-  (none today), each with its reason. **The gate** (`mise run ci`) also runs `mise run audit`,
-  `cargo audit` over `Cargo.lock`, so an advisory against a locked crate shows on the next pull
-  request rather than at release time. It takes a few seconds and needs the advisory database, a
-  git clone cargo audit keeps in `~/.cargo/advisory-db` and updates on each run. If the update
-  fails, it audits against the cached copy only if that was updated within three days, and says
-  so; otherwise it fails. Vulnerabilities fail; warnings (unmaintained, unsound, yanked) are
-  printed and pass. CI fetches the database fresh on each run (a few seconds, from GitHub to
-  GitHub) rather than caching it.
+  known vulnerability or warning (unmaintained, unsound, yanked), as the owner's prick does.
+  Matching that exact line matters: on a binary without the section, `cargo audit bin` guesses about
+  100 crates from panic messages, warns that the report is incomplete and exits 0, which looks like
+  a clean result. Ignores live in `.cargo/audit.toml`, each with why, what pulls the crate in, what
+  replacing it would take and a revisit date: today chrono and humantime (unmaintained,
+  RUSTSEC-2026-0543 and -0542), both pulled in only by `object_store`, the S3 client, non-optionally
+  (chrono is in its public API); upstream has issue #909 and pull request #908 open, and dropping
+  them here would mean replacing the S3 client. **The gate** (`mise run ci`) also runs `mise run
+  audit`, `cargo audit` over `Cargo.lock`, so an advisory against a locked crate shows on the next
+  pull request rather than at release time. It takes a few seconds and needs the advisory database,
+  a git clone cargo audit keeps in `~/.cargo/advisory-db` and updates on each run. If the update
+  fails, it audits against the cached copy only if that was updated within three days, and says so;
+  otherwise it fails. Vulnerabilities and warnings fail alike. CI fetches the database fresh on each
+  run (a few seconds, from GitHub to GitHub) rather than caching it.
 - **Contract (R47):** runs as 65532 with a read-only root filesystem; the only writable path is
   `/var/lib/cachedaddy` (spool, and the default place for fs blobs and redb), a volume. The
   default command is `serve --config /etc/cachedaddy/config.toml`; ports 8080 (client) and 9464

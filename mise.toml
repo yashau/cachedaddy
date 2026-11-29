@@ -273,13 +273,13 @@ run = "hadolint Dockerfile"
 
 [tasks."audit"]
 description = "RustSec advisories against Cargo.lock (fetches the advisory database)"
-# A known vulnerability in any locked crate fails; warnings (unmaintained, unsound, yanked) are
-# printed and pass. Ignores go in .cargo/audit.toml, each with its reason. The database is a git
-# clone that cargo audit keeps in ~/.cargo/advisory-db and updates on each run (about half a
+# A known vulnerability or warning (unmaintained, unsound, yanked) in any locked crate fails
+# (.cargo/audit.toml denies warnings). Ignores go there too, each with its reason. The database is a
+# git clone that cargo audit keeps in ~/.cargo/advisory-db and updates on each run (about half a
 # second; a first clone takes a few seconds). If the update fails, the copy is used only if an
 # update succeeded in the last three days (the stamp beside it), and the run says so; with an older
-# copy or none it fails rather than pass against advisories it cannot see. A failure to fetch
-# never passes for a clean result: the fallback runs the full audit against the cached copy.
+# copy or none it fails rather than pass against advisories it cannot see. A failure to fetch never
+# passes for a clean result: the fallback runs the full audit against the cached copy.
 run = """
 set -eu
 db="${CARGO_HOME:-$HOME/.cargo}/advisory-db"

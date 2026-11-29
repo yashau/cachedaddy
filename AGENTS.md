@@ -29,10 +29,11 @@ each plugin feature alone and the default set), `test` (cargo test), the
 workflow linters `lint:actions` (actionlint, with shellcheck), `lint:zizmor` and `lint:pinact`
 (every action pinned to a commit SHA), `lint:k8s` (kubeconform and `helm lint` over the
 Kubernetes manifests in `docs/examples` and the Helm chart), `lint:docker` (hadolint over the
-`Dockerfile`), and `audit` (cargo audit over `Cargo.lock`: a known vulnerability fails, ignores
-go in `.cargo/audit.toml` with their reason; it fetches the advisory database, falling back to a
-copy updated within three days). `mise run audit:bin <path>` checks a built binary's embedded
-dependency list (cargo auditable); the image workflow runs it as its release gate.
+`Dockerfile`), and `audit` (cargo audit over `Cargo.lock`: a known vulnerability or warning fails,
+ignores go in `.cargo/audit.toml` with their reason and a revisit date; it fetches the advisory
+database, falling back to a copy updated within three days). `mise run audit:bin <path>` checks a
+built binary's embedded dependency list (cargo auditable); the image workflow runs it as its
+release gate.
 Miri is not part of the gate (it is slow): `mise run test:miri` runs the pure unit tests under
 Miri on a date-pinned nightly (`mise.toml`, carrying `miri` and `rust-src`; stable stays the
 default for everything else), and `.github/workflows/miri.yml` runs it once a day on main
