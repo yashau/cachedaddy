@@ -450,6 +450,44 @@ async fn put_entry(conn: &mut PgConnection, key: &EntryKey, row: &Row) -> Result
     }
 }
 
+/// Records an entry only if its key has none: `insert_entry` in one transaction. Whether it did.
+async fn insert_entry(conn: &mut PgConnection, key: &EntryKey, row: &Row) -> Result<bool, Fail> {
+    let cache = key.cache.as_str();
+    let inserted = sqlx::query(
+        "insert into entries (cache, key, digest, size, fetched_at, last_used, etag, \
+         last_modified, header_names, header_values) \
+         values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) on conflict (cache, key) do nothing",
+    )
+    .bind(cache)
+    .bind(key.key.as_str())
+    .bind(row.digest.as_slice())
+    .bind(row.size)
+    .bind(row.fetched_at)
+    .bind(row.last_used)
+    .bind(row.etag.as_deref())
+    .bind(row.last_modified.as_deref())
+    .bind(&row.names)
+    .bind(&row.values)
+    .execute(&mut *conn)
+    .await?
+    .rows_affected();
+    if inserted == 0 {
+        return Ok(false);
+    }
+    let mut deltas = Deltas::default();
+    add_ref(
+        conn,
+        &row.digest,
+        row.size,
+        row.last_used,
+        cache,
+        &mut deltas,
+    )
+    .await?;
+    deltas.apply(conn).await?;
+    Ok(true)
+}
+
 /// One more reference to a blob, from an entry of `cache`: its record made if absent (with the
 /// entry's size), its orphaned mark cleared, its last use raised.
 async fn add_ref(
@@ -814,6 +852,91 @@ impl MetadataStore for PgMetadataStore {
                 Box::pin(async move { put_entry(conn, &key, &row).await })
             })
             .await
+        })
+    }
+
+    fn insert_entry(&self, key: EntryKey, entry: Entry) -> BoxFuture<'_, Result<bool>> {
+        Box::pin(async move {
+            let row = Row::of(&entry)?;
+            self.write(move |conn| {
+                let (key, row) = (key.clone(), row.clone());
+                Box::pin(async move { insert_entry(conn, &key, &row).await })
+            })
+            .await
+        })
+    }
+
+    fn entries_with_prefix(
+        &self,
+        cache: CacheName,
+        prefix: String,
+    ) -> BoxStream<'_, Result<(CacheKey, Entry)>> {
+        self.paged(move |pool, cursor: Option<String>| {
+            let (cache, prefix) = (cache.clone(), prefix.clone());
+            Box::pin(async move {
+                // Keys collate by bytes ("C"), so the ones with the prefix are together, from it
+                // on: an index range, read until a key without it.
+                let rows: Vec<(
+                    String,
+                    Vec<u8>,
+                    i64,
+                    i64,
+                    i64,
+                    Option<String>,
+                    Option<String>,
+                    Vec<String>,
+                    Vec<String>,
+                )> = sqlx::query_as(
+                    "select key, digest, size, fetched_at, last_used, etag, last_modified, \
+                         header_names, header_values from entries \
+                         where cache = $1 and key >= $2 and ($3::text is null or key > $3) \
+                         order by key limit $4",
+                )
+                .bind(cache.as_str())
+                .bind(prefix.as_str())
+                .bind(cursor.as_deref())
+                .bind(PAGE_LIMIT)
+                .fetch_all(&pool)
+                .await
+                .map_err(db)?;
+                let full = rows.len() == PAGE;
+                let mut items = Vec::with_capacity(rows.len());
+                for (
+                    key,
+                    digest_bytes,
+                    stored,
+                    fetched_at,
+                    last_used,
+                    etag,
+                    last_modified,
+                    names,
+                    values,
+                ) in rows
+                {
+                    if !key.starts_with(prefix.as_str()) {
+                        return Ok((items, None));
+                    }
+                    let entry = entry_of((
+                        digest_bytes,
+                        stored,
+                        fetched_at,
+                        last_used,
+                        etag,
+                        last_modified,
+                        names,
+                        values,
+                    ))?;
+                    items.push((CacheKey::new(key), entry));
+                }
+                let next = full
+                    .then(|| {
+                        items
+                            .last()
+                            .map(|(key, _): &(CacheKey, Entry)| key.as_str().to_owned())
+                    })
+                    .flatten();
+                Ok((items, next))
+            })
         })
     }
 

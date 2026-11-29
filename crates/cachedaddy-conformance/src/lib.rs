@@ -117,6 +117,9 @@ macro_rules! metadata_store_tests {
             shared_blob_kept_while_referenced,
             orphans_are_forgotten_in_two_steps,
             concurrent_writers_keep_counts,
+            insert_never_replaces,
+            concurrent_inserts_insert_once,
+            entries_listed_by_prefix,
             schema_version_checked_on_open,
         );
     };

@@ -9,9 +9,9 @@ use crate::{BoxFuture, BoxStream, CacheKey, CacheName, Digest, Headers, Result, 
 /// queries eviction needs. redb on a single node, PostgreSQL for replicas.
 ///
 /// **The core guarantees:** every write that changes references is one call
-/// ([`MetadataStore::put_entry`], [`MetadataStore::evict`]); last-used times arrive in batches
-/// ([`MetadataStore::touch`], about once a minute), not per request; a blob is committed to the
-/// blob store before the entry that refers to it.
+/// ([`MetadataStore::put_entry`], [`MetadataStore::insert_entry`], [`MetadataStore::evict`]);
+/// last-used times arrive in batches ([`MetadataStore::touch`], about once a minute), not per
+/// request; a blob is committed to the blob store before the entry that refers to it.
 ///
 /// **A plugin must:** run each call as one atomic transaction, so a reference count never drifts;
 /// be safe for concurrent callers, including other replicas on a shared backend; record its schema
@@ -34,6 +34,26 @@ pub trait MetadataStore: EvictionView {
     ///
     /// The backend's error; then nothing changed.
     fn put_entry(&self, key: EntryKey, entry: Entry) -> BoxFuture<'_, Result<()>>;
+
+    /// Records `entry` under `key` only if no entry is there, in one transaction, and says
+    /// whether it did. When it does, the blob's count goes up as [`Self::put_entry`]'s does;
+    /// when an entry is already there, nothing changes. Two concurrent inserts of one key, from
+    /// any replica, insert once. For writes that must not replace (the Actions cache's
+    /// reservations and committed entries, which are immutable).
+    ///
+    /// # Errors
+    ///
+    /// The backend's error; then nothing changed.
+    fn insert_entry(&self, key: EntryKey, entry: Entry) -> BoxFuture<'_, Result<bool>>;
+
+    /// The entries of `cache` whose keys start with `prefix` (compared byte by byte), in key
+    /// order (bytes), with their keys. For lookups by key prefix (the Actions cache's restore
+    /// keys); read as far as needed.
+    fn entries_with_prefix(
+        &self,
+        cache: CacheName,
+        prefix: String,
+    ) -> BoxStream<'_, Result<(CacheKey, Entry)>>;
 
     /// Raises the last-used times of entries, and of their blobs, to the times given (never
     /// lowers them). Keys with no entry are skipped.
