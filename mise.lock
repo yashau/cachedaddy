@@ -287,3 +287,12 @@ specifiers = ["1.100.0"]
 [tools.rust.options]
 components = "clippy,rustfmt"
 profile = "minimal"
+
+[[tools.rust]]
+version = "nightly-2026-09-29"
+backend = "core:rust"
+specifiers = ["nightly-2026-09-29"]
+
+[tools.rust.options]
+components = "miri,rust-src"
+profile = "minimal"

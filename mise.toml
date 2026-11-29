@@ -11,7 +11,15 @@ not_found_auto_install = false
 output = "prefix"
 
 [tools]
-rust = { version = "1.100.0", components = "rustfmt,clippy", profile = "minimal" }
+# Stable does the work; the date-pinned nightly exists only to carry miri (the `test:miri` task
+# activates it for that task alone, so `cargo` stays stable everywhere else). Pinning the date
+# keeps the miri job from breaking on unrelated PRs when a rolling nightly regresses. It is
+# newer than the 1.100 branch point (2026-09-28), so the workspace's `rust-version = "1.100"`
+# holds. `rust-src` is required by `cargo miri setup`.
+rust = [
+  { version = "1.100.0", components = "rustfmt,clippy", profile = "minimal" },
+  { version = "nightly-2026-09-29", components = "miri,rust-src", profile = "minimal" },
+]
 # Workflow linters, run by the lint:actions, lint:zizmor and lint:pinact tasks.
 "aqua:rhysd/actionlint" = "1.7.12"
 "aqua:zizmorcore/zizmor" = "1.32.0"
@@ -59,6 +67,42 @@ clippy
 [tasks."test"]
 description = "Unit and in-process tests"
 run = "cargo test --workspace --locked"
+
+[tasks."miri:setup"]
+description = "Build the standard library Miri runs against (once; test:miri would do it on first use)"
+# Split from test:miri so CI can cache the sysroot (~/.cache/miri) and skip this step on a hit.
+tools = { rust = "nightly-2026-09-29" }
+run = "cargo miri setup"
+
+[tasks."test:miri"]
+description = "The pure unit tests under Miri, which reports undefined behaviour (nightly; slow, not part of the gate)"
+# Miri interprets the tests and cannot run real I/O: no sockets, no mkdir/open/stat (its isolation
+# refuses them), no C libraries (zstd), no clock. So this runs only what is pure, chosen by trying
+# each crate and module: the `--lib` tests of the API crate and of every protocol crate (classify
+# and rewrite logic), and the pure modules of the core crate and of the binary crate
+# (configuration parsing). The core and binary filters are an allow-list: a new module's tests are
+# not run under Miri until it is added here. A test that cannot run in a listed module carries
+# `#[cfg_attr(miri, ignore = "why")]`. The workspace forbids unsafe code, so what Miri finds is
+# undefined behaviour in dependencies' unsafe code and in how they are used. The nightly is
+# activated for this task only, so `cargo` stays stable everywhere else. Strict provenance also
+# fails integer-to-pointer casts. No -Zmiri-disable-isolation: nothing here reads the clock, files
+# or the network.
+tools = { rust = "nightly-2026-09-29" }
+env = { MIRIFLAGS = "-Zmiri-strict-provenance" }
+run = """
+set -eu
+started=$(date +%s)
+cargo miri test --locked --lib -p cachedaddy-api \\
+  -p cachedaddy-proto-apt -p cachedaddy-proto-http -p cachedaddy-proto-maven \\
+  -p cachedaddy-proto-npm -p cachedaddy-proto-oci -p cachedaddy-proto-pypi
+echo "test:miri: api and protocol crates done at $(( $(date +%s) - started ))s"
+cargo miri test --locked --lib -p cachedaddy-core -- \\
+  forwarded:: evict::policy:: fetch::range:: fetch::coding:: fetch::hygiene:: fetch::memory:: \\
+  fetch::upstream::tests:: route:: router:: pins:: net::
+echo "test:miri: core done at $(( $(date +%s) - started ))s"
+cargo miri test --locked --lib -p cachedaddy -- config_tests:: overrides::
+echo "test:miri took $(( $(date +%s) - started ))s"
+"""
 
 [tasks."test:s3"]
 description = "The S3 blob store's tests against a local RustFS (CI only: it starts a server)"

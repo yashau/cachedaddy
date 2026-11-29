@@ -28,6 +28,15 @@ The gate is `mise run ci`; every commit passes it and CI runs it. It covers `fmt
 each plugin feature alone and the default set), `test` (cargo test), and the
 workflow linters `lint:actions` (actionlint, with shellcheck), `lint:zizmor` and `lint:pinact`
 (every action pinned to a commit SHA).
+Miri is not part of the gate (it is slow): `mise run test:miri` runs the pure unit tests under
+Miri on a date-pinned nightly (`mise.toml`, carrying `miri` and `rust-src`; stable stays the
+default for everything else), and `.github/workflows/miri.yml` runs it on pushes to main and on
+pull requests that touch the crates it covers, the lockfiles or the toolchain pins. It covers the
+`--lib` tests of `cachedaddy-api` and every protocol crate, plus an allow-list of pure modules of
+`cachedaddy-core` and of the binary's configuration tests; Miri cannot run sockets, files, C
+libraries or the clock. A test that cannot run under Miri in a covered module gets
+`#[cfg_attr(miri, ignore = "why")]`; a new pure module of core is added to the filter list in the
+task. Run it, one run at a time, under the shared lock like the gate.
 Warnings fail the gate. Every new test is seen to fail first (break the behaviour on a
 throwaway `<branch>-failfirst` branch, watch it fail, delete the branch).
 

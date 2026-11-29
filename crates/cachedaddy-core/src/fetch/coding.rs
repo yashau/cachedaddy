@@ -251,6 +251,8 @@ mod tests {
         })
     }
 
+    // Miri cannot call the C code of zstd (a foreign function) that this encodes through.
+    #[cfg_attr(miri, ignore = "calls zstd's C library, which Miri cannot run")]
     #[tokio::test]
     async fn every_coding_round_trips_as_it_streams() {
         let document: Vec<u8> = (0..20_000u32)

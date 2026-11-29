@@ -645,6 +645,7 @@ fn override_problems_name_the_variable() {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "opens a file, which Miri's isolation refuses")]
 fn load_names_the_file() {
     let registry = dummy::registry();
     let missing = std::path::Path::new("/nonexistent/cachedaddy.toml");
@@ -728,6 +729,10 @@ fn dummy_cache(extra: &str) -> String {
 }
 
 #[test]
+#[cfg_attr(
+    miri,
+    ignore = "makes a temporary directory and files, which Miri's isolation refuses"
+)]
 fn secrets_are_read_from_files() {
     let dir = tempfile::tempdir().unwrap();
     let header = secret_file(&dir, "authorization", "Bearer from-a-file\n", 0o400);
@@ -769,6 +774,10 @@ fn secrets_are_read_from_files() {
 }
 
 #[test]
+#[cfg_attr(
+    miri,
+    ignore = "makes a temporary directory and files, which Miri's isolation refuses"
+)]
 fn a_secret_file_is_refused_when_others_may_use_it_or_it_is_unusable() {
     let dir = tempfile::tempdir().unwrap();
     let open = secret_file(&dir, "open", "s3cret", 0o644);
@@ -808,6 +817,10 @@ fn a_secret_file_is_refused_when_others_may_use_it_or_it_is_unusable() {
 }
 
 #[test]
+#[cfg_attr(
+    miri,
+    ignore = "makes a temporary directory and files, which Miri's isolation refuses"
+)]
 fn a_secret_is_given_once_and_only_a_secret_comes_from_a_file() {
     let dir = tempfile::tempdir().unwrap();
     let token = secret_file(&dir, "token", "s3cret", 0o400);
@@ -833,6 +846,10 @@ fn a_secret_is_given_once_and_only_a_secret_comes_from_a_file() {
 }
 
 #[test]
+#[cfg_attr(
+    miri,
+    ignore = "makes a temporary directory and files, which Miri's isolation refuses"
+)]
 fn a_reload_counts_a_changed_secret_file_of_a_restart_only_section() {
     let dir = tempfile::tempdir().unwrap();
     let token = secret_file(&dir, "token", "first", 0o600);
