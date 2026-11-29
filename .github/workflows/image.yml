@@ -80,7 +80,7 @@ jobs:
       # VMs). So the check is keyed on the line that attests the list was found, as
       # `cargo audit bin` (0.23) prints it:
       #
-      #   Found 'cargo auditable' data in .../cachedaddy (278 dependencies)
+      #   Found 'cargo auditable' data in .../cachedaddy (279 dependencies)
       #
       # and not on any count in brackets: the line above has one too, as does `cargo audit` on a
       # Cargo.lock ("(N crate dependencies)"), and a check written against that wording never
