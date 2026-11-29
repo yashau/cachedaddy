@@ -54,6 +54,7 @@ cachedaddy-proto-oci = { workspace = true, optional = true }
 cachedaddy-proto-pypi = { workspace = true, optional = true }
 cachedaddy-proto-tuf = { workspace = true, optional = true }
 clap.workspace = true
+rustix = { workspace = true, features = ["time"] }
 serde.workspace = true
 serde_path_to_error.workspace = true
 thiserror.workspace = true
