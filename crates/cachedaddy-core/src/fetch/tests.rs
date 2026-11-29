@@ -11,9 +11,10 @@ use std::time::{Duration, SystemTime};
 
 use bytes::Bytes;
 use cachedaddy_api::{
-    Acquired, BlobStore, ByteSize, CacheKey, CacheName, Challenge, Checksum, Class, Coordinator,
-    Digest, Document, EntryKey, Error, Headers, HumanDuration, Lease, LeaseKey, MetadataStore,
-    Method, Plan, Protocol, Refusal, Request, Result, Secret, Token, TokenRequest, UpstreamRequest,
+    Acquired, BlobStore, ByteSize, CacheKey, CacheName, Challenge, Checksum, ChecksumDocument,
+    Class, Coordinator, Digest, Document, EntryKey, Error, Headers, HumanDuration, Lease, LeaseKey,
+    MetadataStore, Method, Plan, Protocol, Refusal, Request, Result, Secret, Token, TokenRequest,
+    UpstreamRequest,
 };
 use cachedaddy_blob_fs::FsBlobStore;
 use cachedaddy_meta_redb::RedbMetadataStore;
@@ -539,8 +540,13 @@ async fn upstream_answer(
         ),
         ["checked"] => text(200, &[], "checked body"),
         ["checked.sha256"] => text(200, &[], &format!("{}  checked\n", hex(b"checked body"))),
-        ["wrongsum.sha256"] => text(200, &[], &hex(b"another body")),
+        ["wrongsum.sha256" | "storedwrong.sum" | "unstored.sum"] => {
+            text(200, &[], &hex(b"another body"))
+        }
         ["nosum"] => text(200, &[], "unsummed body"),
+        ["stored" | "storedwrong"] => text(200, &[], "stored body"),
+        ["stored.sum"] => text(200, &[], &hex(b"stored body")),
+        ["unstored"] => text(200, &[], "unstored body"),
         // Documents naming the path of another object, for requests planned from them.
         ["pointer", rest @ ..] => text(200, &[], &format!("/{}", rest.join("/"))),
         ["gzpointer", rest @ ..] => {
@@ -642,8 +648,9 @@ impl Protocol for Proto {
         };
         match kind {
             // `j`: its errors are worded by the protocol; `q`: so are they, and a final 401 or
-            // 403 is answered as a 404; `c`: checked against the checksum file beside it.
-            "i" | "j" | "q" | "c" => {}
+            // 403 is answered as a 404; `c` and `n`: checked against a checksum document
+            // ([`Proto::checksum_documents`]).
+            "i" | "j" | "q" | "c" | "n" => {}
             // `k`: the protocol names `localhost` as a redirect host for it; `y`: a POST keeps
             // its method and body through a 301 or 302.
             "k" | "y" => {
@@ -800,21 +807,38 @@ impl Protocol for Proto {
             .collect()
     }
 
-    fn checksum_request(&self, plan: &Plan) -> Option<UpstreamRequest> {
-        plan.key.as_str().starts_with("c/").then(|| {
-            let mut request = plan.upstreams[0].clone();
-            request.url.push_str(".sha256");
-            request
-        })
+    /// `c/<path>`: checked against `/i/<path>.sha256`, fetched through the cache when it is
+    /// not; `n/<path>`: against `/h/<path>.sum`, only when that is cached.
+    fn checksum_documents(&self, request: &Request, _plan: &Plan) -> Vec<ChecksumDocument> {
+        let document = |path: String, fetch| ChecksumDocument {
+            path,
+            headers: Headers::new(),
+            fetch,
+        };
+        if let Some(rest) = request.path.strip_prefix("/c/") {
+            vec![document(format!("/i/{rest}.sha256"), true)]
+        } else if let Some(rest) = request.path.strip_prefix("/n/") {
+            vec![
+                document(format!("/h/{rest}.none"), false),
+                document(format!("/h/{rest}.sum"), false),
+            ]
+        } else {
+            Vec::new()
+        }
     }
 
-    fn checksum(&self, document: &[u8]) -> Option<Checksum> {
-        Checksum::from_hex(
-            std::str::from_utf8(document)
-                .ok()?
-                .split_whitespace()
-                .next()?,
-        )
+    fn document_checksums(
+        &self,
+        _request: &Request,
+        _source: &ChecksumDocument,
+        document: Document,
+    ) -> Vec<Checksum> {
+        std::str::from_utf8(&document.body)
+            .ok()
+            .and_then(|text| text.split_whitespace().next())
+            .and_then(Checksum::from_hex)
+            .into_iter()
+            .collect()
     }
 
     fn digest_key(&self, plan: &Plan, digest: &Digest) -> Option<CacheKey> {
@@ -1992,8 +2016,8 @@ async fn a_published_checksum_file_is_fetched_first_and_verifies_the_body() {
     for _ in 0..2 {
         assert_eq!(h.get("/c/checked").await.text(), "checked body");
     }
-    // Asked once, before the body; a hit asks for neither.
-    let order: Vec<String> = h
+    // Asked once, beside the body; a hit asks for neither.
+    let mut order: Vec<String> = h
         .upstream
         .seen
         .lock()
@@ -2001,7 +2025,8 @@ async fn a_published_checksum_file_is_fetched_first_and_verifies_the_body() {
         .iter()
         .map(|seen| seen.path.clone())
         .collect();
-    assert_eq!(order, ["/checked.sha256", "/checked"]);
+    order.sort();
+    assert_eq!(order, ["/checked", "/checked.sha256"]);
 
     let wrong = h.get("/c/wrongsum").await;
     assert!(wrong.body.is_err(), "a mismatch is an aborted stream");
@@ -2027,6 +2052,77 @@ async fn a_published_checksum_file_is_fetched_first_and_verifies_the_body() {
     // Objects of other plans never ask for one.
     assert_eq!(h.get("/i/checked").await.text(), "checked body");
     assert_eq!(h.upstream.count("/checked.sha256"), 1);
+
+    // Fetched through the cache: the checksum file is the entry its clients get, and its 404 is
+    // remembered, so neither goes upstream again.
+    let file = h.get("/i/checked.sha256").await;
+    assert_eq!(file.text(), format!("{}  checked\n", hex(b"checked body")));
+    assert_eq!(h.get("/i/nosum.sha256").await.status, 404);
+    assert_eq!(h.upstream.count("/checked.sha256"), 1);
+    assert_eq!(h.upstream.count("/nosum.sha256"), 1);
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn a_checksum_document_only_read_when_stored_is_waited_for_while_a_client_fetches_it() {
+    let gate = Arc::new(Semaphore::new(0));
+    let h = Harness::with(slow_puts(&gate)).await;
+    // The document's client has every byte; its commit is held, so it is still being fetched.
+    // (Not `get`, which waits for the fetch to end.)
+    let document = Reply::read(h.send("GET", "/h/storedwrong.sum", &[]).await).await;
+    assert_eq!(document.status, 200);
+    let wrong = Reply::read(h.send("GET", "/n/storedwrong", &[]).await).await;
+    assert!(
+        wrong.body.is_err(),
+        "verified against the document in flight"
+    );
+    assert_eq!(h.metric("cachedaddy_verification_failures_total"), 1);
+    assert_eq!(h.upstream.count("/storedwrong.sum"), 1);
+    gate.add_permits(16);
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn a_checksum_document_only_read_when_stored_never_goes_upstream() {
+    let h = Harness::new().await;
+    // Not cached: the object is stored unverified, and the document is never fetched for it.
+    assert_eq!(h.get("/n/unstored").await.text(), "unstored body");
+    assert_eq!(h.upstream.count("/unstored.sum"), 0);
+    assert!(
+        h.metadata
+            .get_entry(Harness::key("/n/unstored"))
+            .await
+            .unwrap()
+            .is_some()
+    );
+
+    // Cached (by a client's request for it): the object is verified against it.
+    assert_eq!(h.get("/h/stored.sum").await.status, 200);
+    assert_eq!(h.get("/n/stored").await.text(), "stored body");
+    assert_eq!(h.upstream.count("/stored.sum"), 1);
+
+    assert_eq!(h.get("/h/storedwrong.sum").await.status, 200);
+    let wrong = h.get("/n/storedwrong").await;
+    assert!(wrong.body.is_err(), "a mismatch is an aborted stream");
+    assert!(
+        h.metadata
+            .get_entry(Harness::key("/n/storedwrong"))
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(h.metric("cachedaddy_verification_failures_total"), 1);
+
+    // A digest the client names comes first: the document is not read.
+    let named = h
+        .send(
+            "GET",
+            "/n/storedwrong",
+            &[("x-integrity", &hex(b"stored body"))],
+        )
+        .await;
+    assert_eq!(Reply::read(named).await.text(), "stored body");
+    assert_eq!(h.metric("cachedaddy_verification_failures_total"), 1);
     h.stop().await;
 }
 
@@ -3110,7 +3206,8 @@ async fn past_the_grace_period_fetches_stop_and_store_nothing() {
     }
 }
 
-/// An in-process coordinator that records every lease it grants, renews and is asked to release.
+/// An in-process coordinator that records every fetch's lease it grants, renews and is asked to
+/// release (not blobs' leases, which commits take too).
 #[derive(Debug)]
 struct Recording {
     inner: InProcessCoordinator,
@@ -3138,7 +3235,9 @@ impl Coordinator for Recording {
     fn acquire(&self, key: LeaseKey) -> cachedaddy_api::BoxFuture<'_, Result<Acquired>> {
         Box::pin(async move {
             let acquired = self.inner.acquire(key).await?;
-            if let Acquired::Granted(lease) = &acquired {
+            if let Acquired::Granted(lease) = &acquired
+                && matches!(lease.key, LeaseKey::Fetch { .. })
+            {
                 self.granted.lock().unwrap().push(lease.clone());
             }
             Ok(acquired)
@@ -3148,7 +3247,9 @@ impl Coordinator for Recording {
     fn renew(&self, lease: Lease) -> cachedaddy_api::BoxFuture<'_, Result<Option<Lease>>> {
         Box::pin(async move {
             let renewed = self.inner.renew(lease).await?;
-            if let Some(lease) = &renewed {
+            if let Some(lease) = &renewed
+                && matches!(lease.key, LeaseKey::Fetch { .. })
+            {
                 self.renewed.lock().unwrap().push(lease.clone());
             }
             Ok(renewed)
@@ -3156,8 +3257,14 @@ impl Coordinator for Recording {
     }
 
     fn release(&self, lease: Lease) -> cachedaddy_api::BoxFuture<'_, Result<()>> {
-        self.released.lock().unwrap().push(lease.clone());
+        if matches!(lease.key, LeaseKey::Fetch { .. }) {
+            self.released.lock().unwrap().push(lease.clone());
+        }
         self.inner.release(lease)
+    }
+
+    fn reading(&self, digest: Digest) -> cachedaddy_api::BoxFuture<'_, Result<bool>> {
+        self.inner.reading(digest)
     }
 }
 
@@ -3211,18 +3318,15 @@ async fn a_fetch_stopped_past_the_grace_period_releases_its_lease() {
         Recording::list(&coordinator.granted),
         "the stopped fetch's lease is released"
     );
-    let key = LeaseKey {
-        entry: Harness::key(&path),
-        part: None,
-    };
+    let key = LeaseKey::fetch(Harness::key(&path));
     assert!(matches!(
         coordinator.acquire(key).await.unwrap(),
         Acquired::Granted(_)
     ));
 }
 
-/// A coordinator in front of which another replica holds every key until `give_up` (with its
-/// commit done or not, as the test arranges), as a shared PostgreSQL lease table would say.
+/// A coordinator in front of which another replica holds every fetch's key until `give_up` (with
+/// its commit done or not, as the test arranges), as a shared PostgreSQL lease table would say.
 #[derive(Debug)]
 struct Elsewhere {
     inner: InProcessCoordinator,
@@ -3246,6 +3350,9 @@ impl Elsewhere {
 
 impl Coordinator for Elsewhere {
     fn acquire(&self, key: LeaseKey) -> cachedaddy_api::BoxFuture<'_, Result<Acquired>> {
+        if !matches!(key, LeaseKey::Fetch { .. }) {
+            return self.inner.acquire(key);
+        }
         self.asked.fetch_add(1, Ordering::Relaxed);
         if *self.other.lock().unwrap() {
             return Box::pin(async {
@@ -3263,6 +3370,10 @@ impl Coordinator for Elsewhere {
 
     fn release(&self, lease: Lease) -> cachedaddy_api::BoxFuture<'_, Result<()>> {
         self.inner.release(lease)
+    }
+
+    fn reading(&self, digest: Digest) -> cachedaddy_api::BoxFuture<'_, Result<bool>> {
+        self.inner.reading(digest)
     }
 }
 

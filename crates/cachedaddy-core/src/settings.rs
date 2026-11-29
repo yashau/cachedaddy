@@ -443,8 +443,9 @@ pub struct Eviction {
     /// commits do not each evict again. From 1 to 100 (100: just under the limit).
     pub low_water: u8,
     /// How long an unreferenced blob is kept before it is deleted, if nothing refers to it again
-    /// by then. Covers readers outside this process (other replicas streaming from a shared
-    /// store).
+    /// by then. With replicas it also bounds reads: a read from the blob store that lasts half
+    /// of it is leased where every replica's sweep sees it, and the hot index serves an entry for
+    /// at most a quarter of it (and a minute) before reading the metadata store again.
     pub orphan_grace: HumanDuration,
 }
 

@@ -52,7 +52,7 @@ registry line. Nothing in the core changes.
 
 | Trait | Plugins | The core guarantees | A plugin must |
 |---|---|---|---|
-| Protocol | oci, apt, npm, pypi, maven, go, crates, composer, http, git, actions, tuf | routing, access, storage, coalescing, freshness bookkeeping, revalidation, stale-on-failure, ranges, eviction, stats, metrics; every response streamed | map a request to a cache key, a class (immutable, mutable with TTL, synthesised, pass-through, write) and an upstream request; give expected digests where known; rewrite or synthesise documents (pure, bounded by the memory cap); plan a request from another cached document (`Class::Dependent`: `dependency`, `resolve`); parse a client write and word what came of it (`Class::Write`: `write_call`, `write_answer`, `streams_body`); name its stats group; optionally set its negative TTL, name an upstream's redirect hosts (`redirect_hosts`), keep a POST through a 301 or 302 (`redirect_keeps_post`), answer an upstream's token challenge (`token_request`, `token`, `token_scope`), revalidate by `HEAD` (`head_validator`), record an object under its digest too (`digest_key`), answer an upstream's final 401 or 403 (`upstream_refused`), keep upstream fields of its own with an entry (`stored_fields`), name the digests (SHA-256, SHA-1, SHA-512) a request, an answer or a checksum file gives (`request_checksums`, `answer_checksums`, `checksum_request`, `checksum`), word the core's errors (`error_document`), the `Cache-Control` clients get (`cache_control`), which documents may travel coded (`compressible`) and which upstream fields mark an older answer (`kept_headers`, `older`); never touch storage or the network directly |
+| Protocol | oci, apt, npm, pypi, maven, go, crates, composer, http, git, actions, tuf | routing, access, storage, coalescing, freshness bookkeeping, revalidation, stale-on-failure, ranges, eviction, stats, metrics; every response streamed | map a request to a cache key, a class (immutable, mutable with TTL, synthesised, pass-through, write) and an upstream request; give expected digests where known; rewrite or synthesise documents (pure, bounded by the memory cap); plan a request from another cached document (`Class::Dependent`: `dependency`, `resolve`); parse a client write and word what came of it (`Class::Write`: `write_call`, `write_answer`, `streams_body`); name its stats group; optionally set its negative TTL, name an upstream's redirect hosts (`redirect_hosts`), keep a POST through a 301 or 302 (`redirect_keeps_post`), answer an upstream's token challenge (`token_request`, `token`, `token_scope`), revalidate by `HEAD` (`head_validator`), record an object under its digest too (`digest_key`), answer an upstream's final 401 or 403 (`upstream_refused`), keep upstream fields of its own with an entry (`stored_fields`), name the digests (SHA-256, SHA-1, SHA-512) a request, an answer or another document of the cache gives (`request_checksums`, `answer_checksums`, `checksum_documents`, `document_checksums`), word the core's errors (`error_document`), the `Cache-Control` clients get (`cache_control`), which documents may travel coded (`compressible`) and which upstream fields mark an older answer (`kept_headers`, `older`); never touch storage or the network directly |
 | Blob store | fs, s3 | calls `put` only with a verified hash and the exact bytes; never reads an object it has not committed | the five operations in *Blob store*; idempotent `put`; check each body against its digest and size; never show a partial object; ranged reads; durable once `put` returns |
 | Metadata store | redb, postgres | reference-changing writes go through one call each; touches arrive in batches | atomic transactions over entries, blobs and counts; the eviction queries and `evict` returning what it dropped; reconciliation's `known_blobs` and `adopt_orphans` (stats, Actions, ACME and export queries join with those features); safe for concurrent callers; report the memory it keeps (`memory`), counted in the cap |
 | Coordination | in-process, postgres | asks for a lease before an upstream fetch, renews it while fetching and releases the latest renewal when the fetch ends (also when it is stopped at shutdown) | grant at most one live lease per key; expire leases of a dead owner, by one clock for every replica; give every grant a fencing token larger than any before it for the key, and renew or release only by key and token; report the owner's address |
@@ -260,14 +260,40 @@ algorithm one of them uses while it streams, and the content address stays the S
 plan's, the ones the client's request names (`Protocol::request_checksums`: npm's
 `pacote-integrity`), the ones the protocol reads from the answer's fields
 (`Protocol::answer_checksums`, a Maven repository's `x-checksum-sha1` and `-sha256`), and, for a
-fetch that is not a revalidation and whose plan names none, the one it reads from a checksum file
-the upstream publishes beside the object (`Protocol::checksum_request`, fetched first, at most 4
-KiB, never stored; a missing file leaves the object unverified by it). A wrong digest a client
+fetch that is not a revalidation and that neither the plan nor the request names one for, those
+another document of the same cache names (see *Checksum documents*). A wrong digest a client
 names fails the fetch it started for every client waiting on it, as a wrong upstream digest does;
 only a digest the client verifies itself belongs there. A mismatch commits nothing, is logged, and counts in
 `cachedaddy.verification_failures`. Then the blob is put from the spool, then `put_entry`, then
 the index; clients do not wait for the commit, and a commit that fails is logged (they already
 have verified bytes; the next request fetches again).
+
+**Checksum documents.** Some digests are in another document of the cache, not in the request:
+a Maven repository's `.sha512` file beside an artefact, the packument holding an npm tarball's
+`dist.integrity` (`crates/cachedaddy-core/src/fetch/checksums.rs`).
+`Protocol::checksum_documents(request, plan)` names them in order, each a path below the cache's
+prefix with the fields it is classified with (npm's `Accept` for the abbreviated packument), and
+whether it is *fetched* or only *read when stored*. The core takes the first one at hand:
+- *Fetched* (Maven): served to the core as to a client, as a dependency is (looked up,
+  coalesced with clients' own requests for it, revalidated past its TTL, a 404 remembered for the
+  negative TTL), so the file is the entry a client asking for it next gets, and a repository
+  without it costs one 404 per artefact miss, remembered.
+- *Read when stored* (npm): only an entry already stored, fresh or stale, is read, or the one a
+  fetch already under way for a client is bringing in (joined, as another client would join
+  it); upstream is never asked for it. For a document that is at hand when it matters and whose
+  digests never change.
+A document not at hand (not cached, not found upstream, failed, held in a coding, or larger than
+the memory cap leaves room for: it is reserved as it is read, its size, since the protocol reads
+it without a copy of its own) is skipped. The one found goes whole to
+`Protocol::document_checksums(request, source, document)` on the blocking pool, and its digests
+join the fetch's expected ones; none at hand, or one naming nothing, leaves the object unverified
+by them. This runs only on a miss, once per fetch, beside the object's own request: while it
+runs the body is hashed in every algorithm, and only its last byte waits for the digests (on the
+test VMs, a cold Maven resolve of 865 files took 38.5 s with the `.sha512` fetched first and 22.8
+s without; fetched beside, 21.8 s against 18.7 s, see *Maven*). A hit never reads them. Why not `Class::Dependent`, which also plans from another document: that runs for
+every request, hits included (a warm tarball would parse its packument each time), always fetches
+its document, and plans one object from one document; a digest is wanted only when the object
+is fetched, and only if the document is to hand.
 
 **Rewritten documents.** Spooled and verified, then read whole within the memory cap (three
 times the document's size is reserved as it is read, decoded if it is a compressible document
@@ -568,8 +594,8 @@ needs:
   parts of `size / 10000`, rounded up to a MiB. S3 shows an object only once `PutObject` or
   `CompleteMultipartUpload` succeeds, so no partial object is ever visible. A put dropped part
   way (cancelled, or stopped at the end of a shutdown's grace) aborts its upload from a task of
-  its own, once the parts in flight have stopped. A process that dies leaves the parts it sent,
-  so the bucket wants a lifecycle rule that aborts incomplete multipart uploads after a day.
+  its own, once the parts in flight have stopped. A process that dies leaves the upload and the
+  parts it sent; the store aborts them later (*Interrupted uploads*, below).
 - **Memory.** Every put's buffers come out of one budget, `upload_memory`: a single put holds
   its object, a multipart put two parts. A put waits for its share, so commits queue rather
   than grow memory. `BlobStore::memory` reports the budget, and the core sets it aside from
@@ -587,40 +613,40 @@ needs:
 - **The probe** is one `ListObjectsV2` page at the prefix. It fails for a missing bucket and for
   refused credentials; a `HeadObject` of a missing key would answer 404 for a missing bucket too.
 
-The credentials need `s3:ListBucket` on the bucket and `s3:GetObject`, `s3:PutObject`,
-`s3:DeleteObject` and `s3:AbortMultipartUpload` on its objects.
+- **Interrupted uploads.** `BlobStore::clean`, which the evictor calls hourly from the replica
+  holding the sweep's lease (*Eviction*), lists the multipart uploads under
+  `<prefix>sha256/` (`ListMultipartUploads`, signed with `object_store`'s signer, since
+  `object_store` has no call for it) and aborts every one started more than
+  `abort_uploads_after` ago (default `1d`): what a killed process left. A running put is never
+  that old; one that were would fail at `CompleteMultipartUpload` and be fetched again, never
+  stored wrong. Uploads elsewhere in the bucket are not the store's and are left alone. A
+  bucket lifecycle rule (`AbortIncompleteMultipartUpload`) does the same job and may be set as
+  well, but is not needed: not every S3-compatible store has one, its smallest age is a day,
+  RGW applies it only in a daily window, and whoever runs cachedaddy under a prefix of a shared
+  bucket may not own the bucket's lifecycle.
+
+The credentials need `s3:ListBucket` and `s3:ListBucketMultipartUploads` on the bucket and
+`s3:GetObject`, `s3:PutObject`, `s3:DeleteObject` and `s3:AbortMultipartUpload` on its objects
+(without the listing permission the hourly cleanup logs a warning and nothing else changes).
 
 Not built: streaming the upload beside the download when the digest is known in advance (OCI,
 PyPI, Maven). The core puts from the spool after verification, so a cold object reaches S3 after
 its last byte reaches the clients (they do not wait for it).
 
 **Eviction on S3.** A deleted object fails a read in progress if the read is resumed: the
-ranged `GetObject` answers 404. On RustFS 1.0.6 a `GetObject` already streaming finishes whole
-after a delete (tested: 200 MiB read at 20 MB/s, deleted 2 s in), but S3 promises neither, so
-nothing like the filesystem's open-file grace can be relied on. On a single node the existing pins cover it: a
-client streaming from the blob store pins the entry and its blob until its body ends or it
-leaves, the sweep leaves pinned blobs alone, and a commit pins its digest from before its
-`HeadObject` until the entry is in the index, so a put that found the object (a no-op) cannot
-lose it to the sweep before `put_entry` (see *Eviction*). Tested on the test VMs: a client
-reading one blob at 20 MB/s while a commit pushed the store past its budget got the whole
-object, the budget evicted the next least recently used blob instead, and the sweep deleted
-that blob's object.
-
-**Replicas will need more** (open question 5), since one replica's pins mean nothing to another
-sharing the bucket:
-
-- a read on replica B can outlast the grace after replica A evicts its blob: the grace must
-  exceed the longest read, or reads must be pinned where every replica sees them (rows in
-  PostgreSQL that `forget_orphan` honours);
-- replica B's `put` can find the object (a no-op) just before replica A's sweep deletes it, and
-  B's `put_entry` then refers to bytes that are gone: one sweeper (a lease), a `put` that always
-  rewrites, or a "committing" mark in PostgreSQL that the sweep honours (the records cannot
-  disagree, since the PostgreSQL store serialises `put_entry` and `forget_orphan` on the blob's
-  row; only the bytes can go; the lease table can hold either mark, see open question 5);
-- reconciliation on one replica adopts as strays the objects another replica has put but not
-  yet recorded: the grace covers it, as long as it exceeds a commit's time from `put` to
-  `put_entry`;
-- a crashed replica's multipart parts: the lifecycle rule above.
+ranged `GetObject` answers 404. A `GetObject` already streaming is another matter, and S3 does not
+say: tested on 2026-11-29 with a 200 MiB object read at 8 MB/s and deleted 3 s in, RustFS 1.0.6 and
+Ceph RGW 20 both sent the whole body (RGW deletes an object's tail data later, in its garbage
+collection, by default no sooner than two hours after), while a fresh or ranged `GetObject` after
+the delete answered 404 on both; AWS documents nothing. So nothing like the filesystem's open-file
+grace is relied on. On a single node the pins cover it: a client streaming from the blob store
+pins the entry and its blob until its body ends or it leaves, the sweep leaves pinned blobs alone,
+and a commit pins its digest from before its `HeadObject` until the entry is in the index, so a put
+that found the object (a no-op) cannot lose it to the sweep before `put_entry` (see *Eviction*).
+Tested on the test VMs: a client reading one blob at 20 MB/s while a commit pushed the store past
+its budget got the whole object, the budget evicted the next least recently used blob instead,
+and the sweep deleted that blob's object. Replicas sharing the bucket do not see each other's pins;
+what keeps their commits and reads whole is in *Eviction*, *Across replicas*.
 
 A lost object costs a refetch, never wrong bytes: its next read answers not found, and the entry
 is fetched again.
@@ -639,6 +665,7 @@ is fetched again.
 | `ca_file` | none | a PEM file of CA certificates trusted besides the system's, for a private endpoint |
 | `part_size` | `16MiB` | the single-put limit and the multipart part size, 5 MiB to 5 GiB |
 | `upload_memory` | `64MiB`, at least twice `part_size` | the memory every put's buffers share, counted in `[limits] memory` |
+| `abort_uploads_after` | `1d`, at least `1m` | incomplete multipart uploads under the prefix older than this are aborted (*Interrupted uploads*); keep it far above the longest put |
 
 With no keys, `object_store`'s chain reads `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` and
 `AWS_SESSION_TOKEN`, then web identity (`AWS_WEB_IDENTITY_TOKEN_FILE` with `AWS_ROLE_ARN`), the
@@ -686,7 +713,9 @@ cachedaddy needed changing. The settings:
 - `part_size` as the default, 16 MiB: RGW enforces S3's 5 MiB minimum for every part but the
   last (`EntityTooSmall` at `CompleteMultipartUpload`, which leaves the upload in place, as on
   AWS), and `MIN_PART_SIZE` already keeps the configuration above it.
-- A lifecycle rule for crashed uploads (below), set on the bucket by its owner.
+- No lifecycle rule is needed for crashed uploads: the store aborts its own (*Interrupted
+  uploads*); the cleanup needs `s3:ListBucketMultipartUploads`, which RGW grants a bucket's
+  owner.
 
 **The S3 suite** (`test:s3`'s tests, the blob store conformance cases and the S3 crate's own:
 12 tests) passed on four runs, under a prefix of their own, each in under 2 s. **Behaviour
@@ -945,7 +974,10 @@ accounting is in *The fetcher*.
   A failed fetch fails its waiters; none is retried behind the client's back (R17). The
   cancellation rules are in *The fetcher*.
 - **Across replicas.** `[coordination] type = "postgres"` (`cachedaddy-coord-pg`): leases in the
-  metadata schema's `leases` table, one row per key being fetched. A lease table is used rather
+  metadata schema's `leases` table, one row per key being fetched (and, for eviction across
+  replicas, one per blob being committed or swept, one per long read, and one for the sweep:
+  *Eviction*, *Across replicas*; their rows have the cache `""`, which no cache can be named,
+  and the key `blob/<hex>`, `read/<hex>` with the reader as the part, or `sweep`). A lease table is used rather
   than advisory locks, because an advisory lock belongs to one session, and a pooled connection is
   not one fetch's. Every decision is one statement, judged by the database's clock
   (`clock_timestamp()`), never a replica's:
@@ -1032,9 +1064,12 @@ while its fetch runs or a client streams it, and an entry read from the store ju
 eviction is not put back in the hot index (a block raises an epoch the lookup checks).
 
 **The orphan sweep.** Dropping an entry decrements its blob's count; a blob at zero is marked
-orphaned. The sweep lists `orphans(now - orphan_grace)` (default `10m`) and for each blob not
-pinned: blocks it, asks `forget_orphan`, and only on `true` deletes the bytes, then lifts the
-block. The race with a commit that refers to the blob again cannot lose bytes:
+orphaned. The sweep, on the replica holding the sweep's lease, lists
+`orphans(now - orphan_grace)` (default `10m`) and for each blob not pinned: blocks it, takes the
+blob's lease (skipping it if held), skips it if a long read anywhere holds a read lease of it,
+asks `forget_orphan`, and only on `true` deletes the bytes, then lifts the block and releases the
+lease (*Across replicas*, below). The race with a commit that refers to the blob again cannot
+lose bytes:
 
 - a commit that pinned the digest first keeps the sweep away from it;
 - a commit whose `put_entry` lands before `forget_orphan` makes it answer `false`, so nothing is
@@ -1043,12 +1078,88 @@ block. The race with a commit that refers to the blob again cannot lose bytes:
   the bytes anew (it is not the no-op it would have been), before `put_entry` refers to them.
 
 A delete that fails records the blob as an orphan again (`adopt_orphans`) for the next sweep.
-The grace is what covers readers outside this process; within it, pins do.
+Within one process pins cover readers; across replicas the read leases and the hot index's
+bound do (below).
 
 **On the filesystem store** a client already reading a blob is safe even without its pin: the
 read holds the file open, and on Linux an open file outlives its unlink (tested in
-`cachedaddy-blob-fs`). **On S3** the pins are what keep a read whole, and replicas need more
-(*Blob store*, *S3*; open question 5).
+`cachedaddy-blob-fs`). **On S3** the pins are what keep a read whole on one node; across replicas,
+below.
+
+**Across replicas** (settled open question 5, 2026-11-29). Replicas share the blob store and the
+PostgreSQL metadata, but each has its own pins, hot index and evictor. The metadata cannot
+disagree (`put_entry` and `forget_orphan` serialise on the blob's row, so a record is forgotten
+only while nothing refers to it); only the bytes can go while another replica still needs them.
+Every way that happened, each shown by a two-replica test (`evict::tests::replicas`) that fails
+without its fix:
+
+1. *A commit's no-op put.* Replica B fetches bytes that replica A evicted. B's put finds the object
+   still stored (on S3 a no-op; on a filesystem a rewrite) and, before B's `put_entry`, A's sweep
+   forgets the orphaned record and deletes the object; B's entry then refers to nothing. **Fix:
+   a blob's lease** on the coordinator (`LeaseKey::Blob`, a row of the lease table): a commit
+   takes it (waiting while another holder has it) before its put and holds it until its entries
+   are recorded; the sweep takes it before `forget_orphan` and holds it until the delete, and
+   skips a blob whose lease is held (a later pass tries again). The two exclude each other, so
+   either the sweep is done first and the put finds nothing and writes the bytes, or the commit
+   is, and `forget_orphan` answers `false`. Two commits of the same bytes on two replicas take
+   turns, and the second's put is then a no-op rather than a second upload. The sweep deletes
+   only while more than 5 s are left of its lease, so a lapse between `forget_orphan` and the
+   delete (the one gap the fencing token cannot close, since S3 cannot check a token) needs a
+   stall of tens of seconds; the cost even then is one refetch.
+2. *A renewal of evicted bytes.* Replica B revalidates a stale entry that replica A evicted and
+   swept (B's hot index still held it); upstream answers 304 and B renews an entry whose bytes
+   are gone, and its clients get a 502. **Fix:** a 304 is recorded under the blob's lease, after
+   a `head` shows the bytes are there; if they are not, the object is fetched again without
+   validators, as a miss.
+3. *A long read.* A client on replica B reads an entry slowly; replica A evicts it, and once the
+   orphan grace has passed A's sweep deletes the bytes. An open S3 read survived that on RustFS
+   and RGW (above), but a read that `object_store` resumes after a dropped connection does not,
+   and AWS promises nothing. "A grace longer than the longest read" cannot be had: nothing
+   bounds how long a client takes (`idle_timeout` only bounds a stall, so 1 byte every 119 s is a
+   live read of a gigabyte for years), and enforcing a minimum rate would cut off slow clients.
+   **Fix: a read lease** (`LeaseKey::Read`, one per read, any number per blob): a body streamed
+   from the blob store for half the orphan grace takes one, renews it while it streams and
+   releases it when it ends or its client leaves; the sweep, holding the blob's lease, skips a
+   blob any replica has a live read lease of (`Coordinator::reading`). Short reads, nearly all of
+   them, cost nothing.
+4. *A read that starts late.* The read lease is taken half a grace in, so it must be in place
+   before any sweep may delete: an orphan is deleted no sooner than `orphan_grace` after it was
+   orphaned, so a read must not start long after the eviction. Replica B's hot index could serve
+   an entry A evicted for as long as B kept it. **Fix:** the hot index serves an entry for at most
+   a quarter of the orphan grace (at most a minute) after it last read it from (or wrote it to)
+   the metadata store, then reads the store again. So a read on any replica starts within a
+   quarter grace after the eviction, takes its lease within half a grace of starting, and the
+   lease is there by three quarters of the grace; the quarter left covers the round trip and the
+   replicas' clock skew (the orphaned-at time is the evicting replica's clock, the cutoff the
+   sweeper's). A hot key costs one metadata read per quarter grace; an entry another replica
+   replaced is also seen within it.
+5. *A stray adopted while committing.* Replica B's startup reconciliation lists an object replica
+   A has put but not yet recorded and adopts it as an orphan. A's commit holds the blob's lease
+   (1), so however long the commit takes, no sweep deletes it before A's `put_entry` refers to it.
+6. *Two sweeps at once* are harmless (each forget is answered once) but double the work, and the
+   upload cleanup wants one runner: **the sweep's lease** (`LeaseKey::Sweep`) lets one replica at
+   a time sweep and clean; another replica's pass skips the sweep while the lease is held. A
+   sweep lease alone would not have fixed (1), which is a commit racing a sweep, not two sweeps.
+7. *A crashed replica's upload*: the S3 store's hourly cleanup, under the sweep's lease (*Blob
+   store*, *S3*, *Interrupted uploads*).
+
+The block and pin of a single process stay as they were and still order the local cases; the
+leases add the replicas. With the in-process coordinator (one replica) they are a lock in memory.
+What is not covered, by choice: reads inside the core (a coded variant's derivation, the Actions
+cache's assembly of blocks) are not leased; they read bytes an entry referred to moments before,
+and take far less than a grace. And a replica whose coordinator cannot be reached stops committing
+(it cannot take a blob's lease; its clients still get their bytes) and stops sweeping, and its long
+reads go unmarked: logged.
+
+Tested on the test VMs (2026-11-30, `tests/e2e/replicas.sh`): two replicas sharing RustFS 1.0.6 and
+PostgreSQL 18.6, orphan grace 20 s. Six 256 MiB files read at 4 MB/s from replica 2 (about 67 s
+each) while replica 1, pushed past a 2 GiB budget, evicted four of them: five read leases appeared
+in the lease table about 10 s into the reads, the orphans waited until the reads ended (the one
+deleted earlier was a file whose read had joined replica 2's own fetch and streamed from its spool),
+and all six downloads were whole and right; then the sweep deleted the rest. A replica killed with
+SIGKILL during a 1 GiB multipart upload left the upload listed; restarted once the upload was older
+than `abort_uploads_after` (`1m` for the test), its first sweep aborted it. The S3 store's own tests,
+the cleanup's included, also passed against Ceph RGW 20.
 
 **Startup reconciliation**, in the background so serving starts at once (R39): every referenced
 blob is looked up with `BlobStore::head`, and those whose object is gone are evicted with their
@@ -1244,18 +1355,41 @@ verifies; attestations are fetched by npm from the configured registry, so their
 rewrite. A document that is not JSON (or nests deeper than 128) is answered 502.
 
 **Integrity.** npm publishes SHA-512 (`dist.integrity`) and SHA-1 (`dist.shasum`), never SHA-256,
-and a tarball request names neither unless the client is pacote: npm sends the integrity it has
-from the packument or its lockfile as `pacote-integrity` (an SRI), and the cache verifies the
-tarball against it (`request_checksums`) before storing it. For a client that sends
-none, a tarball is checked by length against upstream's `Content-Length`, and every client
-verifies the `integrity` itself. Not built: reading the integrity from the cached packument for
-those (a protocol naming a cached document its digests are in, and the core reading it on a
-tarball miss), which costs a parse of the packument per tarball fetched.
+and a tarball request names neither unless the client is pacote: npm 7 and later send the
+integrity they have from the packument or the lockfile as `pacote-integrity` (an SRI, pacote's
+`remote.js`), and the cache verifies the tarball against it (`request_checksums`) before storing
+it. npm 6 (pacote 9) sends none, nor do Yarn 1, Yarn 2+, pnpm and bun (none of their sources
+names it). For those, a tarball miss reads its package's packument from the cache
+(`checksum_documents`, read when stored: the abbreviated one, else the full one, through the
+alias the request came by, fresh or stale, or being fetched for a client already) and verifies
+the tarball against
+`versions.<version>.dist.integrity`, or `dist.shasum` for a version older than integrity; the
+version is the file name's (`<name>-<version>.tgz`), and only when that version's `dist.tarball`
+is the file asked for. The packument is scanned once without being built (every other member
+skipped as it is read), within its size of the memory cap: typescript's 8.8 MB abbreviated one
+costs one pass, on a miss only. It is never fetched for this: an install without a lockfile has
+the packument cached by then, while one from a lockfile asks for none first (Yarn 1 and bun ask
+for none at all; pnpm 12's frozen install sends its `HEAD /<name>` per package seconds after the
+tarballs), and fetching one per tarball would cost the registry more than the tarball (on the
+test VMs packuments were most of a cold install's bytes). Such a tarball is checked by length,
+as before, and every client verifies the `integrity` itself. On the test VMs (the e2e project,
+an empty cache each run): pnpm, Yarn 1 and bun without a lockfile had every tarball verified
+from its packument (290, 341 and 290), with the same server CPU as without the check (16.5 s
+against 16.1 s for pnpm); npm sent `pacote-integrity` for all 289; from a lockfile, Yarn 1 and
+bun had none verified and pnpm 58 of 294. A published version's integrity never changes (the registry never lets a
+name and version be published twice), so a stale packument names it as well as a fresh one.
 
 **Compression.** Packuments, version documents, dist-tags, the signing keys and attestations
 are compressible (`compressible`: every mutable plan); tarballs never are. The registry answers
 in the coding it picks from `zstd, br, gzip`; npm, which accepts only `gzip,deflate`, gets gzip,
-stored or derived, and pnpm 12, which accepts zstd, gets zstd (see *The fetcher*, *Compression*).
+stored or derived, and pnpm 12, which accepts zstd, gets zstd (see *The fetcher*, *Compression*). What it costs npm, measured on the test VMs (a 40 Gbit/s link between them; 10 warm runs each,
+interleaved with the same build serving packuments plain): a warm `npm install` without a
+lockfile (365 packages, an empty client cache) took a median of 10.6 s (9.8 to 11.7) against
+9.4 s (8.5 to 10.5), because npm spent 1.9 s more CPU inflating 435 MB of gzip (11.2 s against
+9.4 s of user time); the server spent less (0.41 s against 0.68 s of CPU, and no decoding in its
+profile: it serves the stored gzip variant as it is). The coded answers moved 111 MB instead of
+435 MB, so below about 1.4 Gbit/s between client and cache they are the faster ones as well, and
+`npm ci` from a lockfile, which asks for no packument, took 3.4 s either way.
 
 **Clients**, with only the registry URL set:
 
@@ -1423,19 +1557,38 @@ file; Gradle reads `x-checksum-sha1` (or the Nexus `ETag`) before fetching `.sha
 file it already has. An artefact is verified against every digest the repository gives for it:
 its answer's `x-checksum-sha1` (Central sends it with every file), `-sha256` (Artifactory) and
 `-sha512` (`Protocol::answer_checksums`, each only if it reads as a digest of its own algorithm),
-and, with `sha256_files = true`, its `.sha256` file, fetched first on a miss
-(`Protocol::checksum_request`; a file holding the hex alone, `sha256sum`'s `<hex>  <file>` or
-BSD's `SHA256 (<file>) = <hex>`; a 40- or 128-digit hex is read as SHA-1 or SHA-512). A mismatch
-is stored nowhere and every client gets an aborted body. MD5 is not checked. Central publishes no
-`.sha256` or `.sha512` for the files checked (its
-requirements make `.md5` and `.sha1` mandatory and the others optional), so `sha256_files` is
-off by default: on Central it would add a 404 to every artefact miss. On the test VMs
+and a release artefact also against the first of its `checksum_files` (on Maven Central by
+default `.sha512`, elsewhere none unless set) the repository has, fetched through the cache beside it on a miss (`Protocol::checksum_documents`,
+fetched: see *The fetcher*, *Checksum documents*; a file holding the hex alone, `sha256sum`'s
+`<hex>  <file>` or BSD's `SHA256 (<file>) = <hex>`, counting only in the algorithm of its
+extension). The file is so the entry a client asking for it next gets, and a missing one (a 404)
+is remembered for `negative_ttl` and never fails the artefact. A mismatch is stored nowhere and
+every client gets an aborted body. MD5 is not checked. Central's requirements make `.md5` and
+`.sha1` mandatory and `.sha256` and `.sha512` optional; many artefacts published lately have
+both (guava 33.5.0, jackson-core 2.20.1, JUnit 6.0.0, micrometer 1.16.0), others neither
+(spring-boot 4.0.0, maven-core 4.0.0-rc-5, guava 33.3.1), and Central names neither in its
+answers' fields. So on Central `.sha512`, the strongest, is fetched by default, and on an
+artefact without one costs a 404 (one request, remembered). Another repository checks none
+unless its cache sets `checksum_files`, since a repository's checksum files need not match its
+own files: the Gradle plugin portal serves plugin marker POMs it makes itself (Spring Boot's
+`org.springframework.boot.gradle.plugin-4.0.10.pom`, 682 bytes, its `.sha1` matching) but answers
+their `.sha256` and `.sha512` with a 303 to Central's, which are of the different POM Central
+holds under that name; checked against it, every Gradle build applying the plugin failed (seen
+on the test VMs). Google's repository publishes `.sha256` for every file: `["sha256"]`. A SNAPSHOT's files are not checked against their
+files: a repository may replace them between the artefact's fetch and its checksum file's, each
+fresh for its own TTL, and the artefact would fail against an older file. On the test VMs
 (`tests/e2e/maven.sh`), Apache's Maven 3.9.12 resolving a Spring Boot application (865 files)
 through the cache made 875 requests and asked for no `.sha1`; Ubuntu's `maven` package of the
 same version, which ships without Maven Resolver's HTTP transporter and falls back to Wagon (it
 reads no checksum fields), made 1750, a `.sha1` for every file. Gradle 9.8 asked for no `.sha1`
 either: it sent `HEAD`s for the files it already had from the plugin portal and took the
-replayed `x-checksum-sha1` for them.
+replayed `x-checksum-sha1` for them. Neither asks for a `.sha256` or `.sha512` (Maven 3.9.12 and
+Gradle 9.8.2 through the cache, 2026-11-30), so the cache's own check is the only one against
+them. Its cost on the same resolve, on an empty cache each time (three runs each, alternating):
+a median of 21.8 s (20.2 to 22.0) with Central's default `.sha512` fetched beside each
+artefact, against 18.7 s (18.2 to 19.2) with `checksum_files = []`, and 1740 upstream requests
+against 875; warm, none either way. Sixteen parallel cold resolves still fetched each object
+and each `.sha512` once.
 
 **Metadata checksums.** `maven-metadata.xml` and its `.sha1` are two entries, each fresh for
 `metadata_ttl`, so across an upstream change a client can get the new metadata with the old
@@ -1452,7 +1605,7 @@ with, so Maven, which reads it first, does not ask for the `.sha1` at all.
 | `negative_ttl` | `2m` | an upstream 404 or 410; the core's `fetch.negative_ttl` overrides it |
 | `versions` | `mixed` | `mixed`, `release` or `snapshot` |
 | `layout` | `strict` | `strict` or `permissive` |
-| `sha256_files` | `false` | fetch each artefact's `.sha256` first and verify the artefact against it |
+| `checksum_files` | `["sha512"]` on Maven Central (every upstream `repo.maven.apache.org/maven2` or `repo1.maven.org/maven2`), else `[]` | the checksum files (`sha512`, `sha256`, `sha1`) a release artefact is verified against, tried in order on its miss, the first the repository has counting; `[]` for none. Google's repository publishes `.sha256` alone: `["sha256"]` |
 
 A repository that redirects (the plugin portal answers with 303 to `plugins-artifacts.gradle.org`
 or to Central; `maven.google.com` with 301 to `dl.google.com`) needs those hosts in
@@ -3415,7 +3568,7 @@ secrets as `"<redacted>"` (or `"<redacted, read from /path>"`, see *Secrets from
 | `[spool]` | `path`: a directory on local disk for bodies in flight (default `/var/lib/cachedaddy/spool`) |
 | `[touches]` | `interval`: how often last-used times are written (default `60s`) |
 | `[stats]` | `interval`: how often counts are flushed to the metadata store (default `60s`, at least `1s`); `hourly_retention` (default `7d`), `daily_retention` (default `90d`); `max_groups`: groups counted on their own per cache and bucket (default `1000`, the rest `~other`); `clients`: named address prefixes, `{ ci = ["10.1.0.0/16"] }`; `bucket`: an hour's length (default `1h`; shorter only for tests). See *Stats history* |
-| `[eviction]` | `interval`: how often the evictor runs (default `5m`, at least `1s`); `low_water`: the percentage of a size limit usage is brought down to once past it (default `95`, 1 to 100); `orphan_grace`: how long an unreferenced blob is kept before it is deleted (default `10m`). The limits are `[limits] max_size` and each cache's `max_size` and `max_idle` |
+| `[eviction]` | `interval`: how often the evictor runs (default `5m`, at least `1s`); `low_water`: the percentage of a size limit usage is brought down to once past it (default `95`, 1 to 100); `orphan_grace`: how long an unreferenced blob is kept before it is deleted (default `10m`); with replicas it also sets when a read is leased (after half of it) and how long the hot index serves an entry before reading the store again (a quarter, at most a minute), so keep it well above a coordinator round trip and the replicas' clock skew. The limits are `[limits] max_size` and each cache's `max_size` and `max_idle` |
 | `[[cache]]` | `name`; `type`: the protocol plugin; `hosts`: at least one, the rest aliases; `path_prefix` (default `/`); `allow`; `max_size`; `max_idle`; `max_request_body` (default `1MiB`); `fetch`, a table: `connect_timeout` (`10s`), `response_timeout` (`30s`), `read_timeout` (`60s`), `max_redirects` (`5`, at most 20), `redirect_hosts` (none), `redirect_private` (none: address prefixes a redirect or token realm on another host may reach although not public, see *The fetcher*), `negative_ttl` (the protocol's), `stale_if_error` (`1d`), `headers` (upstream credentials, secrets), `trace_context` (`false`: send `traceparent` to the upstream's own origin, see *Exporters*); `job_token`, a table: the cache's job-token validator, `type` and its keys (see below); `auth`: the `[[auth]]` schemes whose principals may use it (none: anonymous). Every other key is the plugin's |
 | `[cache.job_token]`, `type = "github"` | the Actions cache's job-token validator (`cachedaddy-auth-github`): `issuer` (`https://token.actions.githubusercontent.com`, which a runtime token's `iss` must equal exactly); `jwks_url` (none: the issuer's discovery document names it); `jwks_file` (none: a pinned key set for a site without internet access, never fetched, valid until the issuer rotates its keys); `leeway` (`60s`, the clock skew allowed on `exp` and `nbf`); `refresh` (`1h`); `cooldown` (`30s`, the least time between fetches for tokens naming unknown keys); `timeout` (`10s`) |
 | `[blob]`, `[metadata]` | `type`, then the plugin's keys. Both required. `type = "fs"`: `path`. `type = "s3"`: see *Blob store*, *S3*. `type = "redb"`: `path`; `cache_size` (default `64MiB`). `type = "postgres"`: `url` (a secret) or `host`, `hostaddr`, `port`, `user`, `password` (a secret), `database`, each else from libpq's `PG*` variables; `schema` (default `cachedaddy`); `tls` (`verify-full`, `verify-ca`, `require`, `disable`; default `verify-full`); `ca_file`; `pool` (`max_connections` 16, `min_connections` 0, `acquire_timeout` `10s`, `idle_timeout` `10m`, `max_lifetime` `30m`, `statement_timeout` `30s`): see *Metadata store* |
