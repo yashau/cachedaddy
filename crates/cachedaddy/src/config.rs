@@ -72,6 +72,47 @@ pub struct Config {
     pub metadata: Backend,
     /// `[[exporter]]`.
     pub exporter: Vec<Named>,
+    /// `[blob]`, `[metadata]` and `[[exporter]]` as written, after the environment overrides:
+    /// their printed settings hide secrets, so a reload compares these too.
+    #[serde(skip)]
+    pub plugin_sections: Table,
+}
+
+/// The sections a reload does not apply, as [`restart_only_changes`] names them.
+pub const RESTART_ONLY: [&str; 8] = [
+    "log", "limits", "spool", "touches", "eviction", "blob", "metadata", "exporter",
+];
+
+/// The sections of [`RESTART_ONLY`] in which `reloaded` differs from `running`: their values,
+/// defaults filled in; for the plugin sections also as written, so a changed secret counts.
+#[must_use]
+pub fn restart_only_changes(running: &Config, reloaded: &Config) -> Vec<&'static str> {
+    let plugin =
+        |name: &str| running.plugin_sections.get(name) != reloaded.plugin_sections.get(name);
+    let backend = |a: &Backend, b: &Backend| a.type_name == b.type_name && a.settings == b.settings;
+    let exporters = running.exporter.len() == reloaded.exporter.len()
+        && running
+            .exporter
+            .iter()
+            .zip(&reloaded.exporter)
+            .all(|(a, b)| {
+                a.name == b.name && a.type_name == b.type_name && a.settings == b.settings
+            });
+    let changed = [
+        running.log != reloaded.log,
+        running.limits != reloaded.limits,
+        running.spool != reloaded.spool,
+        running.touches != reloaded.touches,
+        running.eviction != reloaded.eviction,
+        !backend(&running.blob, &reloaded.blob) || plugin("blob"),
+        !backend(&running.metadata, &reloaded.metadata) || plugin("metadata"),
+        !exporters || plugin("exporter"),
+    ];
+    RESTART_ONLY
+        .into_iter()
+        .zip(changed)
+        .filter_map(|(name, changed)| changed.then_some(name))
+        .collect()
 }
 
 /// `[log]`: logs to stdout.
@@ -423,7 +464,11 @@ fn sections(table: Table, registry: &Registry, p: &mut Problems) -> Option<Loade
     let mut blob = None;
     let mut metadata = None;
     let mut exporters = Vec::new();
+    let mut plugin_sections = Table::new();
     for (key, value) in table {
+        if matches!(key.as_str(), "blob" | "metadata" | "exporter") {
+            plugin_sections.insert(key.clone(), value.clone());
+        }
         match key.as_str() {
             "log" => log = p.parse(value, "log").unwrap_or_default(),
             "limits" => limits = p.parse(value, "limits").unwrap_or_default(),
@@ -509,6 +554,7 @@ fn sections(table: Table, registry: &Registry, p: &mut Problems) -> Option<Loade
             blob,
             metadata,
             exporter,
+            plugin_sections,
         },
         plugins: Plugins {
             caches: cache_builders,

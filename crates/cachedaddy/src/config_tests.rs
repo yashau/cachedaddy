@@ -5,7 +5,9 @@ use std::time::Duration;
 
 use cachedaddy_api::{ByteSize, HumanDuration};
 
-use crate::config::{Eviction, LoadError, Loaded, LogFormat, Problem, load, parse, render};
+use crate::config::{
+    Eviction, LoadError, Loaded, LogFormat, Problem, load, parse, render, restart_only_changes,
+};
 use crate::dummy;
 
 /// Every section, every core key.
@@ -641,5 +643,47 @@ fn load_names_the_file() {
     assert_eq!(
         invalid.to_string(),
         "the configuration /nonexistent/cachedaddy.toml is invalid:\n  log.level: bad"
+    );
+}
+
+#[test]
+fn a_reload_names_only_the_restart_only_sections_that_changed() {
+    let running = loaded(FULL, &[]).config;
+    let changes = |text: &str, env: &[(&str, &str)]| {
+        restart_only_changes(&running, &loaded(text, env).config)
+    };
+    assert_eq!(changes(FULL, &[]), Vec::<&str>::new(), "nothing changed");
+    // Caches, listeners and the grace period are applied by a reload.
+    let applied = FULL
+        .replace("grace = \"2m\"", "grace = \"3m\"")
+        .replace("max_connections = 10000", "max_connections = 20000")
+        .replace(
+            "https://download.pytorch.org/whl/",
+            "https://example.org/whl/",
+        );
+    assert_eq!(changes(&applied, &[]), Vec::<&str>::new());
+    assert_eq!(
+        changes(&FULL.replace("memory = \"2GiB\"", "memory = \"3GiB\""), &[]),
+        ["limits"]
+    );
+    assert_eq!(
+        changes(&FULL.replace("low_water = 90", "low_water = 80"), &[]),
+        ["eviction"]
+    );
+    assert_eq!(
+        changes(FULL, &[("CACHEDADDY_LOG__LEVEL", "debug")]),
+        ["log"]
+    );
+    assert_eq!(
+        changes(
+            &FULL.replace("/var/lib/cachedaddy/blobs", "/srv/blobs"),
+            &[]
+        ),
+        ["blob"]
+    );
+    // A secret is printed redacted, and still counts.
+    assert_eq!(
+        changes(&FULL.replace("exporter-secret", "another"), &[]),
+        ["exporter"]
     );
 }
