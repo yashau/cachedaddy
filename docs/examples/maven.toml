@@ -18,7 +18,8 @@ tls = { cert = "/etc/cachedaddy/cert.pem", key = "/etc/cachedaddy/key.pem" }
 # Maven Central, its two hosts as mirrors of one repository. Central publishes no SNAPSHOTs, so a
 # `mirrorOf = "*"` mirror's requests for other repositories' SNAPSHOTs are 404 without asking it.
 # Every other default: metadata fresh for 10 minutes, release files kept until evicted, a 404
-# remembered for 2 minutes, only the Maven 2 layout served.
+# remembered for 2 minutes, only the Maven 2 layout served, each release artefact verified
+# against its .sha512 when Central has one (the default for Central alone).
 [[cache]]
 name = "maven-central"
 type = "maven"
@@ -30,7 +31,9 @@ max_size = "200GiB"
 
 # The Gradle plugin portal. It answers each file with a 303 to plugins-artifacts.gradle.org (a
 # plugin's own files) or to Maven Central (everything else), which the cache follows; the
-# result is kept under the portal's URL.
+# result is kept under the portal's URL. No checksum files (the default off Central): the portal
+# serves plugin marker POMs of its own but redirects their .sha256 and .sha512 to Central's, which
+# are of other POMs.
 [[cache]]
 name = "gradle-plugins"
 type = "maven"
@@ -41,14 +44,15 @@ fetch = { redirect_hosts = ["plugins-artifacts.gradle.org", "repo.maven.apache.o
 
 # Google's Maven repository (maven.google.com answers every path with a 301 to this one). It
 # publishes a .sha256 file beside each file, and no checksum fields, so each artefact miss fetches
-# its .sha256 first and the artefact is verified against it.
+# its .sha256 too (Central's caches fetch the .sha512, the default) and the artefact is verified
+# against it.
 [[cache]]
 name = "google"
 type = "maven"
 hosts = ["cache.example.org"]
 path_prefix = "/google"
 upstream = "https://dl.google.com/dl/android/maven2"
-sha256_files = true
+checksum_files = ["sha256"]
 
 # A SNAPSHOT repository: SNAPSHOT files and their metadata revalidated every 2 minutes.
 [[cache]]
