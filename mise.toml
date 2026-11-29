@@ -92,8 +92,11 @@ fi
 curl -sfS -X PUT --aws-sigv4 "aws:amz:us-east-1:s3" \\
   --user "$AWS_ACCESS_KEY_ID:$AWS_SECRET_ACCESS_KEY" http://127.0.0.1:9000/cachedaddy-ci
 echo "RustFS up with a bucket after $(( $(date +%s) - started ))s"
+# The S3 crate's integration tests (the conformance suite and its own), selected across the
+# workspace so cargo resolves features as the gate did and reuses its build. The fs and redb
+# conformance suites run again with them, in under a second.
 CACHEDADDY_TEST_S3=1 CACHEDADDY_TEST_S3_ENDPOINT=http://127.0.0.1:9000 \\
-  CACHEDADDY_TEST_S3_BUCKET=cachedaddy-ci cargo test -p cachedaddy-blob-s3 --locked
+  CACHEDADDY_TEST_S3_BUCKET=cachedaddy-ci cargo test --workspace --locked --test conformance --test s3
 echo "test:s3 took $(( $(date +%s) - started ))s"
 """
 
