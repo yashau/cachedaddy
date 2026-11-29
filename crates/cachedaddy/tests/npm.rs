@@ -93,6 +93,32 @@ fn packument(registry: SocketAddr, name: &str, file: &str, abbreviated: bool) ->
     )
 }
 
+/// The SRI of `good tarball`, of `scoped tarball` and of `evil tarball`, and the SHA-1 of `good
+/// tarball`.
+const GOOD_SRI: &str = "sha512-F6vZTjJToh7mRDVQu1YtRfzD6J2winTu/eka2kRJeNM2TiONYxRFe7dz2dxXd4vkL7v0z5aQc2HayEcw7uaT4w==";
+const SCOPED_SRI: &str = "sha512-JBYtXUOXdzhAPg8ZwxlQHHRoK+CPbZRAaZgVsCTCrcKOaqb1/gGlqcPgRsDF0Z617SJ5XQ8f1t+z/8bO9bE6JQ==";
+const EVIL_SRI: &str = "sha512-9L750v62GyVXujqNGd0keW3zXwaeqJe5IXu4ezdX1NF49AFMP84SZ7z1wxL9wiv4dDlK2dizfZvEtjC49EJvYA==";
+const GOOD_SHA1: &str = "acbc68c4b62ac2a1d038dbab38ed6d17192a054b";
+
+/// A packument of one version whose `dist.integrity` is `integrity`.
+fn verified(
+    registry: SocketAddr,
+    name: &str,
+    file: &str,
+    integrity: &str,
+    abbreviated: bool,
+) -> http::Response<Full<Bytes>> {
+    let content_type = if abbreviated {
+        "application/vnd.npm.install-v1+json"
+    } else {
+        "application/json"
+    };
+    let body = format!(
+        r#"{{"name":"{name}","versions":{{"0.9.0":{{"dist":{{"integrity":"sha512-x","tarball":"t"}}}},"1.0.0":{{"dist":{{"integrity":"{integrity}","shasum":"x","tarball":"http://{registry}/{name}/-/{file}"}}}}}}}}"#
+    );
+    reply(200, &[("content-type", content_type)], body)
+}
+
 async fn answer(
     state: Arc<FakeRegistry>,
     request: http::Request<Incoming>,
@@ -140,6 +166,29 @@ async fn answer(
             "react tarball",
         ),
         "/@types/node/-/node-1.0.0.tgz" => reply(200, &[], "node tarball"),
+        // Packuments whose `dist` names real digests: `good` and `@scope/pkg` their tarballs',
+        // `bad`, `evil` and `old` (a SHA-1 alone, as versions from before 2017) another body's.
+        "/good" => verified(registry, "good", "good-1.0.0.tgz", GOOD_SRI, abbreviated),
+        "/bad" => verified(registry, "bad", "bad-1.0.0.tgz", GOOD_SRI, abbreviated),
+        "/evil" => verified(registry, "evil", "evil-1.0.0.tgz", GOOD_SRI, abbreviated),
+        "/@scope%2fpkg" => verified(
+            registry,
+            "@scope/pkg",
+            "pkg-1.0.0.tgz",
+            SCOPED_SRI,
+            abbreviated,
+        ),
+        "/old" => {
+            let body = format!(
+                r#"{{"name":"old","versions":{{"1.0.0":{{"dist":{{"shasum":"{GOOD_SHA1}","tarball":"http://{registry}/old/-/old-1.0.0.tgz"}}}}}}}}"#
+            );
+            reply(200, &[("content-type", "application/json")], body)
+        }
+        "/good/-/good-1.0.0.tgz" => reply(200, &[], "good tarball"),
+        "/bad/-/bad-1.0.0.tgz" => reply(200, &[], "bad tarball"),
+        "/@scope/pkg/-/pkg-1.0.0.tgz" => reply(200, &[], "scoped tarball"),
+        "/old/-/old-1.0.0.tgz" => reply(200, &[], "old tarball"),
+        "/evil/-/evil-1.0.0.tgz" => reply(200, &[], "evil tarball"),
         "/-/npm/v1/security/advisories/bulk" => reply(
             200,
             &[("content-type", "application/json")],
@@ -303,10 +352,12 @@ impl Cache {
             .await
             .unwrap();
         let (parts, body) = response.into_parts();
+        let body = body.collect().await;
         Reply {
             status: parts.status.as_u16(),
             headers: parts.headers,
-            body: body.collect().await.unwrap().to_bytes().to_vec(),
+            aborted: body.is_err(),
+            body: body.map_or_else(|_| Vec::new(), |body| body.to_bytes().to_vec()),
         }
     }
 
@@ -343,6 +394,20 @@ impl Cache {
         panic!("{key:?} was never committed");
     }
 
+    /// Whether an entry is stored under `key`.
+    async fn stored(&self, key: &str) -> bool {
+        let key = EntryKey {
+            cache: CacheName::new("npm").unwrap(),
+            key: CacheKey::new(key),
+        };
+        self.instances
+            .metadata
+            .get_entry(key)
+            .await
+            .unwrap()
+            .is_some()
+    }
+
     async fn stop(mut self) {
         if let Some(server) = self.server.take() {
             server.shutdown(Duration::from_secs(1)).await;
@@ -356,6 +421,8 @@ struct Reply {
     status: u16,
     headers: HeaderMap,
     body: Vec<u8>,
+    /// The body ended in an error, not at its end.
+    aborted: bool,
 }
 
 impl Reply {
@@ -453,6 +520,73 @@ async fn tarballs_come_through_the_rewritten_url_and_are_kept() {
     );
     // The packument went upstream encoded, as npm sends it.
     assert_eq!(cache.registry.requests("/@types%2fnode").len(), 1);
+    cache.stop().await;
+}
+
+#[tokio::test]
+async fn a_tarball_no_client_digest_names_is_verified_against_the_cached_packument() {
+    let cache = Cache::start().await;
+    // No packument cached: the tarball is kept unverified, and no packument is fetched for it.
+    let unchecked = cache.get("npm.test", "/bad/-/bad-1.0.0.tgz", None).await;
+    assert_eq!(
+        (unchecked.status, unchecked.body.as_slice()),
+        (200, &b"bad tarball"[..])
+    );
+    cache.committed("/bad/-/bad-1.0.0.tgz").await;
+    assert!(cache.registry.requests("/bad").is_empty());
+
+    // The abbreviated packument cached, as an installer leaves it: its integrity is checked.
+    assert_eq!(
+        cache.get("npm.test", "/good", Some(CORGI)).await.status,
+        200
+    );
+    let good = cache.get("npm.test", "/good/-/good-1.0.0.tgz", None).await;
+    assert_eq!(
+        (good.status, good.body.as_slice()),
+        (200, &b"good tarball"[..])
+    );
+    cache.committed("/good/-/good-1.0.0.tgz").await;
+
+    // Scoped, through the full packument; the scope written plainly in the tarball's path.
+    assert_eq!(
+        cache.get("npm.test", "/@scope%2Fpkg", None).await.status,
+        200
+    );
+    let scoped = cache
+        .get("npm.test", "/@scope/pkg/-/pkg-1.0.0.tgz", None)
+        .await;
+    assert_eq!(scoped.body, b"scoped tarball");
+    cache.committed("/@scope/pkg/-/pkg-1.0.0.tgz").await;
+
+    // A tarball that does not match its packument's integrity (or, for a version from before
+    // integrity, its shasum) reaches the client as an aborted body and is never kept.
+    for (packument, path) in [
+        ("/evil", "/evil/-/evil-1.0.0.tgz"),
+        ("/old", "/old/-/old-1.0.0.tgz"),
+    ] {
+        assert_eq!(
+            cache.get("npm.test", packument, Some(CORGI)).await.status,
+            200
+        );
+        let wrong = cache.get("npm.test", path, None).await;
+        assert!(wrong.aborted, "{path}: an aborted body, not a complete one");
+        assert!(!cache.stored(path).await, "{path} was kept");
+    }
+    // A client that names the tarball's digest itself (pacote) is checked against that alone.
+    let named = cache
+        .send(
+            "GET",
+            "npm.test",
+            "/evil/-/evil-1.0.0.tgz",
+            &[("pacote-integrity", EVIL_SRI)],
+            b"",
+        )
+        .await;
+    assert_eq!(
+        (named.aborted, named.body.as_slice()),
+        (false, &b"evil tarball"[..])
+    );
+    cache.committed("/evil/-/evil-1.0.0.tgz").await;
     cache.stop().await;
 }
 
