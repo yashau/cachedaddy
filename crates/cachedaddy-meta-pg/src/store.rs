@@ -444,6 +444,10 @@ fn entry_of(columns: EntryColumns) -> Result<Entry> {
 }
 
 /// Records an entry: `put_entry` in one transaction.
+#[expect(
+    clippy::too_many_lines,
+    reason = "the entry's row locked or made, then its references moved in the lock order"
+)]
 async fn put_entry(conn: &mut PgConnection, key: &EntryKey, row: &Row) -> Result<(), Fail> {
     let (cache, k) = (key.cache.as_str(), key.key.as_str());
     // Lock the entry's row, or make it; a concurrent insert of the same key wins the race once,
