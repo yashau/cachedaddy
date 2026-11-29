@@ -399,3 +399,33 @@ and crane, apt, Maven, Gradle, go, cargo, Composer, git (URL and credential help
 `Proxy-Authorization` or `Cookie` field or any client secret; `metrics` reads
 `cachedaddy_auth_total`; `stop` removes the units, files and the client's host names. The test
 token and password live in `$E2E_OUT/auth-secrets` until `stop`.
+
+## The GitHub Actions cache
+
+[actions.sh](actions.sh) runs on its own unit (`cachedaddy-actions`, plain HTTP on port 18111,
+admin on `127.0.0.1:28111`, data in `/var/lib/cachedaddy-actions`): one `actions` cache at the
+root of `E2E_ACTIONS_HOST` with a fresh signing key and the `github` job-token validator, which
+fetches GitHub's real keys. The client runs a real self-hosted runner, patched with
+[scripts/patch-actions-runner.sh](../../scripts/patch-actions-runner.sh), as its own user
+(`E2E_ACTIONS_RUNNER_USER`) in its own directory, registered to `E2E_ACTIONS_REPO` with a
+unique label and `--disableupdate`; GitHub runs [actions-workflow.yml](actions-workflow.yml) on
+it from throwaway branches, so every token is a real runtime token. It needs `E2E_SERVER`,
+`E2E_CLIENT`, the binary, `gh` authenticated as an admin of the repository (to mint the runner's
+registration and removal tokens, push the branches and read the runs) and a clone of it on the
+orchestrating machine (`E2E_ACTIONS_REPO_DIR`, by default the one the script is in). About 300 MB
+of cache traffic on the local network and the runner release (about 200 MB) from GitHub:
+
+```sh
+E2E_ACTIONS_REPO=owner/name ./actions.sh setup runner run expired cleanup stop
+```
+
+`run` pushes `<branch>-a`: it saves a 3 MB and a 150 MB cache (past 128 MiB the toolkit uploads
+in 64 MiB blocks, so `Put Block` and `Put Block List` are exercised), restores them by key and
+by restore key and checks their hashes, makes 16 lookups and downloads at once through the
+cache service's own calls and compares them, has a token with a forged signature refused, and
+uploads and downloads an artifact through the cache's forwarding to GitHub; then `<branch>-b`, a
+sibling branch, which must find none of `-a`'s caches. A short job of `-a` keeps its token on
+the runner's disk (never in a log); `expired` waits until it is past its `exp` and the 60 s
+leeway (the job's one-minute timeout plus ten minutes after it was issued) and has it refused.
+`cleanup` deletes the branches and their runs (their artifact with them), unregisters the runner
+and deletes its user and directory; `stop` disables the unit and deletes its data.

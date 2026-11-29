@@ -1077,7 +1077,7 @@ grouping for stats (package, image, module...). Defaults below are configurable 
 | crates | crate files, verified by the `cksum` in their path | `config.json`, index files (1 min) | `config.json` rewritten (`dl`, `api`; see *crates*) |
 | composer | dists (GitHub archives by commit, from codeload; others verified by their `shasum`), asked of the cache as the preferred dist mirror and planned from `/p2/` | `packages.json`, `/p2/`, filter lists (10 min); 404s (1 min) | `packages.json`, with the cache as dist mirror (see *Composer*) |
 | git | none: a pack for wants and no haves is keyed by its request, mutable (1 h, see *git*) | `info/refs`, v2 `ls-refs` (1 min); clone-shaped packs (1 h); other `upload-pack` requests forwarded | none |
-| actions | committed entries | n/a (written by CI) | none; JWT validation |
+| actions | committed entries (written by CI, never refetched; see *GitHub Actions cache*) | none | twirp answers and signed URLs; job tokens verified |
 | tuf | metadata by version (`<N>.root.json`, a consistent snapshot's `<N>.<role>.json`), hashed targets (verified by the digest in their name) | `timestamp.json`, files by a plain name, never older than the timestamp (1 min); 404s (1 min) | none (see *TUF repositories*) |
 | http | per pattern; by preset (see *Generic HTTP*) | per pattern (10 min) | none |
 
@@ -2659,6 +2659,119 @@ npm cannot be pointed at a mirror (above), so it was not run.
   and the delegated roles with hashes, `14.targets.json` (11 targets, the delegated role
   `registry.npmjs.org`), `targets/<sha256>.trusted_root.json` hashing to its name;
   tuf-repo-cdn.sigstage.dev the same; tuf-repo.github.com from GitHub Pages with `max-age=600`.
+
+## GitHub Actions cache
+
+`cachedaddy-proto-actions`, `type = "actions"` (R11): the cache service v2 that `actions/cache`,
+the `setup-*` actions' caches, every tool built on `@actions/cache` and BuildKit's `type=gha`
+cache talk to at `ACTIONS_RESULTS_URL`. Its clients write, and its data cannot be refetched
+(R46). The core does the writes (see *Client writes*); the plugin speaks the wire formats, signs
+URLs and words answers. Its job tokens are verified by the cache's `[cache.job_token]`
+validator, `cachedaddy-auth-github` (see below), never trusted unverified. Cache service v1
+(`ACTIONS_CACHE_URL`, `_apis/artifactcache`), retired on github.com from 2025-02-01, and GHES
+(whose toolkit still uses v1) are out of scope. [examples/actions.toml](examples/actions.toml)
+is a complete configuration, checked by `check-config` in the tests.
+
+**The cache answers at the root of its own host.** The toolkit builds its calls with
+`new URL('/twirp/...', ACTIONS_RESULTS_URL)`, which drops any path, so the cache needs its own
+hostname (`path_prefix = "/"`, the default).
+
+| Request | What it is | Answer |
+|---|---|---|
+| `POST /twirp/github.actions.results.api.v1.CacheService/CreateCacheEntry` | reserve a key and version in the token's writable scope | `{"ok":true,"signed_upload_url":...}`; twirp `already_exists` (409) if reserved or committed, as GitHub answers (BuildKit tolerates only that); `permission_denied` (403) `cache write denied: ...` for a read-only token (a low-trust trigger's) |
+| `POST .../FinalizeCacheEntryUpload` | commit the upload, `size_bytes` checked | `{"ok":true,"entry_id":"<n>"}`; `not_found` with no upload, `invalid_argument` on a size mismatch, `already_exists` |
+| `POST .../GetCacheEntryDownloadURL` | match the key and restore keys | `{"ok":true,"signed_download_url":...,"matched_key":...}`, or `{"ok":false,...}` for a miss; `permission_denied` `cache read denied: ...` for a write-only token |
+| `POST /twirp/<any other service>/...` | the artifact service and anything else on the results URL | forwarded to `results_upstream` with the job's token (R22's one exception), streamed back |
+| `PUT /upload/<payload>?sig=...` | Azure `Put Blob` (no `comp`), `Put Block` (`comp=block&blockid=`), `Put Block List` (`comp=blocklist`, XML) | `201 Created` with `ETag`, `Last-Modified`, `x-ms-request-id`, `x-ms-version`; Azure's XML errors (`InvalidBlockList` for a block never uploaded, `BlobNotFound` for an expired or committed upload, `RequestBodyTooLarge` past `max_entry_size`, `AuthenticationFailed` for a bad or expired URL) |
+| `GET`/`HEAD /download/<payload>?sig=...` | the committed entry's bytes | `200`, or `206` for `x-ms-range` (preferred, as Azure does: BuildKit resumes with it alone) or `Range` |
+
+Requests are read as both clients send them: protobuf JSON with proto field names (the
+toolkit's protobuf-ts, which also reads lowerCamelCase) and go-actions-cache's snake_case, with
+`size_bytes` as a string or a number, a `null` restore list as empty, and the primary key
+repeated among the restore keys; answers use snake_case and `int64` as strings. Keys and
+versions are 1 to 512 characters, at most 10 keys a lookup (the toolkit's limits). Only JSON is
+taken (both clients send it).
+
+**Uploads.** The toolkit's v2 save always uploads with Azure's SDK, whatever the URL's host:
+`Put Blob` up to 128 MiB, else 64 MiB `Put Block`s eight at once and a `Put Block List`;
+go-actions-cache uses blocks too. Blocks are stored by their id, any order, any replica, and
+joined in the list's order (an id may repeat). Bodies stream; a `Put Block List` is read whole,
+within `max_request_body` (50,000 blocks at most, so `16MiB` is set in the example).
+**Downloads** are plain `GET`s for the toolkit (it uses the Azure SDK only for hosts ending in
+`.blob.core.windows.net`) and the Azure SDK's ranged `GET`s for BuildKit.
+
+**Signed URLs.** `/<upload|download>/<payload>?sig=<signature>`: the payload is the base64url
+JSON of the record (repository, scope, version, key), the upload's id and an expiry; the
+signature the base64url HMAC-SHA256 of the kind and the payload under `signing_key`. The toolkit
+masks `sig` in job logs, as it does an Azure SAS. An upload URL works for `upload_url_ttl`, a
+download URL for `download_url_ttl` (go-actions-cache asks for a new one when one stops
+working). The URLs name the cache by the alias the client used.
+
+| Key | Default | Meaning |
+|---|---|---|
+| `signing_key` | required | at least 32 bytes, the same on every replica; a secret (`signing_key_file`) |
+| `upload_url_ttl` | `6h` | how long an upload URL works |
+| `download_url_ttl` | `1h` | how long a download URL works |
+| `max_entry_size` | `10GiB` | the largest entry |
+| `idle` | `7d` | entries unused for longer go (GitHub's), unless the cache's `max_idle` is set |
+| `max_size_per_repository` | `10GiB` | past it, a repository's least recently used entries go (GitHub's) |
+| `in_global_budget` | `false` | whether `[limits] max_size` may evict the cache too; by default only its own limits do, since the data cannot be refetched |
+| `results_upstream` | `https://results-receiver.actions.githubusercontent.com` | where the other twirp calls go: `https` on `*.actions.githubusercontent.com` only, the one host the token may reach |
+
+**Job tokens** (`[cache.job_token] type = "github"`). What a runtime token is, decoded from a
+real run on 2026-11-29: `RS256` with a `kid`; `iss` exactly `https://token.actions.githubusercontent.com`
+(also for enterprises with a custom OIDC issuer), whose discovery document names the key set
+that verifies it; one token for the whole job, never refreshed per step, valid from 5 minutes
+before it is issued until the job's `timeout-minutes` plus 10 minutes after; `aud` a per-run
+`vso:<guid>`, so not checked; `repository_id`; and `ac`, a JSON string of
+`[{"Scope":"refs/heads/main","Permission":3}]`, bit 1 read, bit 2 write, in the issuer's order
+(the job's own ref, then its base and default branches; a pull request's own ref is
+`refs/pull/<n>/merge`; a low-trust trigger, `pull_request_target`, `issue_comment` or a fork's
+`workflow_run`, gets the default branch read-only unless the job declares `cache-mode: write`).
+The validator checks the signature against the key the `kid` names (a token without one is
+refused when the set has several keys; a key published for another `alg` or `use` is not used),
+`iss` exactly, `exp` and `nbf` with `leeway`, and requires `ac` scopes and `repository_id`.
+Keys come from OIDC discovery (whose `jwks_uri` must be on the issuer's origin), `jwks_url`, or
+a pinned `jwks_file` for a site without internet access, valid until GitHub rotates its keys.
+Fetched keys are refreshed every `refresh`, and fetched again for a token naming a key not seen
+yet, once for any number of such requests and at most once a `cooldown`; meanwhile, and while
+the issuer is unreachable with no keys yet, the answer is `unavailable` (503, which the toolkit
+retries), never acceptance.
+
+**Matching** follows GitHub's: for each readable scope in the token's order, each key in order
+(the primary key, then the restore keys), the exact key, then the newest entry the key prefixes,
+the version always exact and the repository the token's. A pull request finds its own caches,
+then its base branch's and the default branch's; a branch never finds a child's or a sibling's,
+nor another repository's. Entries are immutable: a second save of a key, version and scope is
+`already_exists`.
+
+**Retention.** GitHub's defaults (7 days unused; 10 GB a repository, least recently used first),
+outside the global budget unless `in_global_budget` (see *Eviction*). On a single node the data
+lives on its disk: losing it is an accepted loss (R46), only cache misses for the next jobs, with
+no repair. Replicated, it lives in the shared blob store and PostgreSQL.
+
+**Pointing runners at the cache.** The stock runner writes `ACTIONS_RESULTS_URL` from the job's
+system connection into each action's environment after the step's own (`NodeScriptActionHandler`
+and `ContainerActionHandler` in actions/runner), so neither a workflow's `env:`, `$GITHUB_ENV`,
+the runner's `.env` nor a hook can change it. A self-hosted runner is patched instead:
+[scripts/patch-actions-runner.sh](../scripts/patch-actions-runner.sh) renames that one string in
+`bin/Runner.Worker.dll` (UTF-16, `ACTIONS_RESULTS_URL` to `ACTIONS_RESULTS_ORL`, the change
+falcondev's github-actions-cache-server documents), so the runner writes GitHub's URL to an
+unused name and the variable comes from the runner's own environment, set in its `.env`:
+`ACTIONS_RESULTS_URL=https://actions-cache.example.org/`. Checked against actions/runner
+v2.338.2 (2026-10-26). Register the runner with `./config.sh --disableupdate`, since a
+self-update would bring back the stock binary (and send caches to GitHub again); patch each new
+release. Container actions (`runs: using: docker`) get only the variables the runner passes, so
+they lose the cache (falcondev's issue #126 reports it; not checked here); JavaScript and composite actions, and BuildKit through
+`docker/setup-buildx-action`, keep it. The runner sets `ACTIONS_CACHE_SERVICE_V2` from the job
+(github.com set it in the runs checked on 2026-11-29); without it the toolkit falls back to v1,
+which the cache does not serve.
+
+| Client | Setting |
+|---|---|
+| `actions/cache`, `actions/cache/restore`, `actions/cache/save`, `setup-node`, `setup-python`, `setup-go`, `setup-java` and every `@actions/cache` user | the patched runner with `ACTIONS_RESULTS_URL` in its `.env`; nothing in workflows |
+| BuildKit `type=gha` (`docker/build-push-action` with `cache-from`/`cache-to: type=gha`) | the same; `docker/setup-buildx-action` passes the runner's variables to BuildKit |
+| `upload-artifact`, `download-artifact` | the same; their calls are forwarded to GitHub (`results_upstream`) |
 
 ## TLS and access
 
