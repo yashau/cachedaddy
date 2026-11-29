@@ -7,10 +7,10 @@ address = "[::]:443"
 tls = { cert = "/etc/cachedaddy/cert.pem", key = "/etc/cachedaddy/key.pem" }
 
 # Packagist, with every default: packages.json and each package's metadata fresh for ten
-# minutes, then revalidated with Last-Modified; GitHub archives by commit fetched from
-# codeload.github.com and kept until evicted. Search, providers, install notifications and
-# `composer audit` are forwarded to packagist.org. The second name is an alias: the
-# packages.json and metadata it serves name it.
+# minutes, then revalidated with Last-Modified; the cache is Composer's preferred dist mirror,
+# and GitHub archives by commit are fetched from codeload.github.com and kept until evicted.
+# Search, providers, install notifications and `composer audit` are forwarded to packagist.org.
+# The second name is an alias: the packages.json it serves names it.
 # Client: composer config -g repos.packagist composer https://composer.cache.example.org
 [[cache]]
 name = "composer"

@@ -1,24 +1,36 @@
-//! The paths a `composer` cache serves, and the cache's own URLs for dist archives.
+//! The paths a `composer` cache serves, and where a dist mirror request's archive comes from.
 //!
-//! A dist archive is served at one of two shapes, each naming its origin, so a request is
-//! planned with no lookup (the protocol does no I/O):
+//! `packages.json` names the cache as the repository's preferred dist mirror, so Composer asks
+//! the cache for every archive first, at
 //!
 //! ```text
-//! <base>/dists/<vendor>/<name>/github/<owner>/<repo>/<commit>.zip
-//! <base>/dists/<vendor>/<name>/url/<sha1 | ->/<scheme>/<authority><path>[?<query>]
+//! <base>/dists/<vendor>/<name>/<version>/<reference>.<type>
 //! ```
 //!
-//! The first is a GitHub archive by commit, Packagist's `api.github.com/repos/<owner>/<repo>/
-//! zipball/<commit>`, fetched from `codeload.github.com/<owner>/<repo>/legacy.zip/<commit>`
-//! (where the API redirects), so no request counts against GitHub's API rate limit. The second
-//! is an archive on one of the configured `dist_hosts`, with the `shasum` the metadata gave (or
-//! `-`). The package name is there for the stats group; the key leaves it out, so packages built
-//! from one repository share their archives.
+//! (`<base>/dists/%package%/%version%/%reference%.%type%`, filled by Composer's
+//! `ComposerMirror::processUrl`: the normalized version, hashed with MD5 when it holds a `/`;
+//! the dist reference, hashed with MD5 unless it is lowercase hex). The request does not say
+//! where the archive is: that is the `dist.url` of the version with that reference in the
+//! package's metadata, `/p2/<vendor>/<name>.json`, or `~dev.json` for a dev version, which the
+//! request is planned from ([`cachedaddy_api::Class::Dependent`]). Its origin ([`origin`]) is
+//! one of:
+//!
+//! - a GitHub archive by commit, Packagist's `api.github.com/repos/<owner>/<repo>/zipball/
+//!   <commit>`, fetched from `codeload.github.com/<owner>/<repo>/legacy.zip/<commit>` (where
+//!   the API redirects), so no request counts against GitHub's API rate limit;
+//! - an archive on one of the configured `dist_hosts`, verified against the metadata's `shasum`
+//!   when it gives one.
+//!
+//! The keys leave out the package and the version, so packages built from one repository share
+//! their archives.
 
 use cachedaddy_api::{Error, Result};
 
 /// The longest package name taken (Packagist's names are far shorter).
 const MAX_NAME: usize = 256;
+
+/// The longest version segment taken: a branch name can be long, a hashed one is 32.
+const MAX_VERSION: usize = 256;
 
 /// What a request below the cache's prefix names.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -30,13 +42,11 @@ pub enum Target<'a> {
     Metadata {
         /// `<vendor>/<name>`.
         name: &'a str,
-        /// Whether it is the `~dev` file.
-        dev: bool,
     },
     /// `/lists/<list>/<file>.json`: a filter list's file (Packagist's malware summary).
     List,
-    /// A dist archive.
-    Dist(Dist),
+    /// A dist mirror request.
+    Mirror(Mirror<'a>),
     /// One of the API's online endpoints.
     Online(Online),
 }
@@ -69,43 +79,58 @@ impl Online {
     }
 }
 
-/// A dist archive request, read back from its path.
+/// A dist mirror request, read back from its path.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Dist {
-    /// The package, for the stats group.
-    pub package: String,
-    /// The upstream URL.
-    pub url: String,
-    /// The cache key.
-    pub key: String,
-    /// The SHA-1 the metadata's `shasum` gave, if any, in lowercase hex.
-    pub sha1: Option<String>,
+pub struct Mirror<'a> {
+    /// `<vendor>/<name>`.
+    pub package: &'a str,
+    /// The normalized version, or its MD5.
+    pub version: &'a str,
+    /// The dist reference: lowercase hex.
+    pub reference: &'a str,
+    /// The dist type (`zip`, `tar`...).
+    pub kind: &'a str,
 }
 
-/// What `path` (with `query`) names.
+impl Mirror<'_> {
+    /// The metadata file the version is in: `~dev.json` for a dev version (a branch), which
+    /// Packagist keeps apart from tagged releases. Composer's normalized dev versions start
+    /// with `dev-` or end with `-dev` (composer/semver's `VersionParser::parseStability`); only
+    /// a branch name holds a `/`, so a version Composer hashed (32 hex digits, no dot) is one.
+    pub fn metadata(&self) -> String {
+        let version = self.version;
+        let hashed = version.len() == 32 && version.bytes().all(|b| b.is_ascii_hexdigit());
+        let dev = version.starts_with("dev-")
+            || version
+                .strip_suffix("dev")
+                .is_some_and(|rest| rest.ends_with(['-', '.']))
+            || hashed;
+        format!(
+            "/p2/{}{}",
+            self.package,
+            if dev { "~dev.json" } else { ".json" }
+        )
+    }
+}
+
+/// What `path` names.
 ///
 /// # Errors
 ///
-/// [`Error::NotFound`] for a path of no shape the cache serves, or a dist host not in
-/// `allowed`; [`Error::Invalid`] for a dist path the cache will not send upstream.
-pub fn target<'a>(
-    path: &'a str,
-    query: Option<&str>,
-    codeload: &str,
-    allowed: impl Fn(&str) -> bool,
-) -> Result<Target<'a>> {
+/// [`Error::NotFound`] for a path of no shape the cache serves.
+pub fn target(path: &str) -> Result<Target<'_>> {
     if path == "/packages.json" {
         return Ok(Target::Root);
     }
     if let Some(file) = path.strip_prefix("/p2/") {
-        let (name, dev) = match file.strip_suffix("~dev.json") {
-            Some(name) => (name, true),
-            None => (file.strip_suffix(".json").ok_or(Error::NotFound)?, false),
-        };
+        let name = file
+            .strip_suffix("~dev.json")
+            .or_else(|| file.strip_suffix(".json"))
+            .ok_or(Error::NotFound)?;
         if !package_name(name) {
             return Err(Error::NotFound);
         }
-        return Ok(Target::Metadata { name, dev });
+        return Ok(Target::Metadata { name });
     }
     if let Some(file) = path.strip_prefix("/lists/") {
         let ok = file.strip_suffix(".json").is_some_and(|stem| {
@@ -119,7 +144,7 @@ pub fn target<'a>(
         };
     }
     if let Some(rest) = path.strip_prefix("/dists/") {
-        return dist(rest, query, codeload, allowed).map(Target::Dist);
+        return mirror(rest).map(Target::Mirror).ok_or(Error::NotFound);
     }
     if let Some(file) = path.strip_prefix(Online::Providers.path()) {
         let name = file.strip_suffix(".json").ok_or(Error::NotFound)?;
@@ -142,112 +167,77 @@ pub fn target<'a>(
     Err(Error::NotFound)
 }
 
-/// `<vendor>/<name>/github/...` or `<vendor>/<name>/url/...`.
-fn dist(
-    rest: &str,
-    query: Option<&str>,
-    codeload: &str,
-    allowed: impl Fn(&str) -> bool,
-) -> Result<Dist> {
-    let mut parts = rest.splitn(4, '/');
-    let (Some(vendor), Some(name), Some(kind), Some(tail)) =
-        (parts.next(), parts.next(), parts.next(), parts.next())
-    else {
-        return Err(Error::NotFound);
+/// `<vendor>/<name>/<version>/<reference>.<type>`.
+fn mirror(rest: &str) -> Option<Mirror<'_>> {
+    let segments: Vec<&str> = rest.split('/').collect();
+    let [vendor, name, version, file] = segments[..] else {
+        return None;
     };
-    let package = format!("{vendor}/{name}");
-    if !package_name(&package) {
-        return Err(Error::NotFound);
-    }
-    match kind {
-        "github" => {
-            let segments: Vec<&str> = tail.split('/').collect();
-            let [owner, repo, file] = segments[..] else {
-                return Err(Error::NotFound);
-            };
-            let commit = file.strip_suffix(".zip").ok_or(Error::NotFound)?;
-            if !github_name(owner) || !github_name(repo) || !commit_hash(commit) {
-                return Err(Error::NotFound);
-            }
-            let commit = commit.to_ascii_lowercase();
-            Ok(Dist {
-                package,
-                url: format!("{codeload}/{owner}/{repo}/legacy.zip/{commit}"),
-                key: format!(
-                    "/dists/github/{}/{}/{commit}",
-                    owner.to_ascii_lowercase(),
-                    repo.to_ascii_lowercase()
-                ),
-                sha1: None,
-            })
-        }
-        "url" => {
-            let mut parts = tail.splitn(4, '/');
-            let (Some(sha1), Some(scheme), Some(authority), Some(below)) =
-                (parts.next(), parts.next(), parts.next(), parts.next())
-            else {
-                return Err(Error::NotFound);
-            };
-            // A client may quote a port's `:`.
-            let authority = authority.to_ascii_lowercase().replace("%3a", ":");
-            if !matches!(scheme, "http" | "https") || !allowed(&authority) {
-                return Err(Error::NotFound);
-            }
-            let sha1 = if sha1 == "-" {
-                None
-            } else if sha1.len() == 40 && sha1.bytes().all(|b| b.is_ascii_hexdigit()) {
-                Some(sha1.to_ascii_lowercase())
-            } else {
-                return Err(Error::NotFound);
-            };
-            let path = format!("/{below}");
-            check_path(&path)?;
-            let query = query.filter(|query| !query.is_empty());
-            if query.is_some_and(|query| !visible(query)) {
-                return Err(Error::Invalid(
-                    "the query has a character a URL may not hold".to_owned(),
-                ));
-            }
-            let target = match query {
-                Some(query) => format!("{path}?{query}"),
-                None => path,
-            };
-            let digest = sha1.as_deref().unwrap_or("-");
-            Ok(Dist {
-                package,
-                url: format!("{scheme}://{authority}{target}"),
-                key: format!("/dists/url/{digest}/{scheme}/{authority}{target}"),
-                sha1,
-            })
-        }
-        _ => Err(Error::NotFound),
-    }
+    let package = &rest[..vendor.len() + 1 + name.len()];
+    let (reference, kind) = file.rsplit_once('.')?;
+    let version_ok = !version.is_empty()
+        && version.len() <= MAX_VERSION
+        && version != "."
+        && version != ".."
+        && visible(version);
+    let reference_ok = (1..=128).contains(&reference.len())
+        && reference
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+    let kind_ok = (1..=16).contains(&kind.len())
+        && kind
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit());
+    (package_name(package) && version_ok && reference_ok && kind_ok).then_some(Mirror {
+        package,
+        version,
+        reference,
+        kind,
+    })
 }
 
-/// The cache's URL for a dist at `url` of `package`, with the metadata's `shasum`; `None` when
-/// the cache does not serve it (another host, a URL it would refuse), so the dist keeps its own.
-pub fn link(
-    base: &str,
-    package: &str,
+/// Where an archive at a version's `dist.url` is fetched from, and its key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Origin {
+    /// The upstream URL.
+    pub url: String,
+    /// The cache key.
+    pub key: String,
+}
+
+/// The origin of the archive at `url` (a version's `dist.url`, with its `shasum`), or `None`
+/// when the cache does not serve it: another host, or a URL it would refuse.
+///
+/// ```text
+/// /dists/github/<owner>/<repo>/<commit>                 <codeload>/<owner>/<repo>/legacy.zip/<commit>
+/// /dists/url/<sha1 | ->/<scheme>/<authority><path>[?q]  the URL, on one of dist_hosts
+/// ```
+///
+/// A GitHub key is lowercase (GitHub's names are case-insensitive). A `dist_hosts` key holds
+/// the SHA-1 the archive is verified against, so a wrong one can only fail its own fetch.
+pub fn origin(
     url: &str,
     shasum: Option<&str>,
+    codeload: &str,
     allowed: impl Fn(&str) -> bool,
-) -> Option<String> {
-    if !package_name(package) {
-        return None;
-    }
+) -> Option<Origin> {
     if let Some(rest) = url.strip_prefix("https://api.github.com/repos/") {
         let segments: Vec<&str> = rest.split('/').collect();
-        if let [owner, repo, "zipball", commit] = segments[..]
-            && github_name(owner)
-            && github_name(repo)
-            && commit_hash(commit)
-        {
-            return Some(format!(
-                "{base}/dists/{package}/github/{owner}/{repo}/{commit}.zip"
-            ));
+        let [owner, repo, "zipball", commit] = segments[..] else {
+            return None;
+        };
+        if !github_name(owner) || !github_name(repo) || !commit_hash(commit) {
+            return None;
         }
-        return None;
+        let commit = commit.to_ascii_lowercase();
+        return Some(Origin {
+            url: format!("{codeload}/{owner}/{repo}/legacy.zip/{commit}"),
+            key: format!(
+                "/dists/github/{}/{}/{commit}",
+                owner.to_ascii_lowercase(),
+                repo.to_ascii_lowercase()
+            ),
+        });
     }
     let (scheme, rest) = url.split_once("://")?;
     if !matches!(scheme, "http" | "https") || url.contains('#') {
@@ -263,7 +253,7 @@ pub fn link(
         Some((path, query)) => (path, Some(query)),
         None => (target, None),
     };
-    if !path.starts_with('/') || path.len() < 2 || check_path(path).is_err() {
+    if !path.starts_with('/') || path.len() < 2 || !visible(path) {
         return None;
     }
     if query.is_some_and(|query| !visible(query)) {
@@ -272,9 +262,16 @@ pub fn link(
     let sha1 = shasum
         .filter(|sha| sha.len() == 40 && sha.bytes().all(|b| b.is_ascii_hexdigit()))
         .map_or_else(|| "-".to_owned(), str::to_ascii_lowercase);
-    Some(format!(
-        "{base}/dists/{package}/url/{sha1}/{scheme}/{authority}{target}"
-    ))
+    Some(Origin {
+        url: format!("{scheme}://{authority}{target}"),
+        key: format!("/dists/url/{sha1}/{scheme}/{authority}{target}"),
+    })
+}
+
+/// The SHA-1 a `dist_hosts` archive's key names, if any, in lowercase hex.
+pub fn key_sha1(key: &str) -> Option<&str> {
+    let sha1 = key.strip_prefix("/dists/url/")?.split('/').next()?;
+    (sha1.len() == 40).then_some(sha1)
 }
 
 /// A Composer package name: `<vendor>/<name>`, each lowercase letters and digits, with `_`,
@@ -310,38 +307,6 @@ fn github_name(text: &str) -> bool {
 /// A full git commit hash, SHA-1 (40 hex) or SHA-256 (64 hex).
 fn commit_hash(text: &str) -> bool {
     matches!(text.len(), 40 | 64) && text.bytes().all(|b| b.is_ascii_hexdigit())
-}
-
-/// Refuses a path the cache will not send upstream as given: a `.` or `..` segment, plain or
-/// encoded; an encoded `/`, `\` or NUL; a raw `\`; a `%` without two hex digits; anything but
-/// visible ASCII.
-fn check_path(path: &str) -> Result<()> {
-    let invalid = |why: &str| Err(Error::Invalid(format!("the dist path {why}")));
-    if !visible(path) {
-        return invalid("has a character a URL may not hold");
-    }
-    if path.contains('\\') {
-        return invalid("has a \\");
-    }
-    let bytes = path.as_bytes();
-    for (i, _) in path.match_indices('%') {
-        let hex = bytes
-            .get(i + 1..i + 3)
-            .and_then(|hex| std::str::from_utf8(hex).ok())
-            .and_then(|hex| u8::from_str_radix(hex, 16).ok());
-        match hex {
-            None => return invalid("has a % not followed by two hex digits"),
-            Some(b'/' | b'\\' | 0) => return invalid("has an encoded /, \\ or NUL"),
-            Some(_) => {}
-        }
-    }
-    for segment in path.split('/') {
-        let decoded = segment.replace("%2e", ".").replace("%2E", ".");
-        if decoded == "." || decoded == ".." {
-            return invalid("has a . or .. segment");
-        }
-    }
-    Ok(())
 }
 
 /// Visible ASCII: what a URL may hold unescaped.

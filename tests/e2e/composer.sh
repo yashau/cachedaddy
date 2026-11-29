@@ -3,9 +3,9 @@
 # dependency tree (laravel/framework and friends) from Packagist through its own unit on the
 # server, so it can run beside the other e2e caches.
 #   setup     installs the binary as unit E2E_COMPOSER_UNIT with its own user, configuration (two
-#             caches: Packagist at /composer, and at /composer-offline with the online endpoints
-#             refused) and data directory; plain HTTP on E2E_COMPOSER_PORT; starts it on an
-#             empty store.
+#             caches: Packagist at /composer, with E2E_COMPOSER_DIST_HOSTS as its dist_hosts, and
+#             at /composer-offline with the online endpoints refused) and data directory; plain
+#             HTTP on E2E_COMPOSER_PORT; starts it on an empty store.
 #   client    installs PHP's CLI from the distribution's archive and Composer's versioned phar,
 #             its sha256 checked, in a client directory, and writes the project.
 #   direct    `composer update` straight from Packagist with an empty COMPOSER_HOME and cache:
@@ -13,8 +13,14 @@
 #             runs must equal.
 #   fresh     restarts the unit on an empty store.
 #   install   through the cache, each with an empty COMPOSER_HOME and cache: cold (`composer
-#             update`, resolving: its lock must equal the direct run's but for the URLs that name
-#             the cache), then warm (`composer install` from that lock, nothing fetched upstream).
+#             update`, resolving: its lock must equal the direct run's, dist URLs included, but
+#             for the cache's dist mirror and notification-url), then warm (`composer install`
+#             from that lock, nothing fetched upstream), then resolving again warm.
+#   unreachable `composer install` from the cache's lock with the cache stopped: every archive
+#             from its dist URL (none from source), equal to the direct run's.
+#   lockmove  `composer update --lock` through the cache on the direct run's lock: the cache's
+#             mirror is added to every package, nothing else changes; then `composer install`
+#             from it takes every archive through the cache.
 #   parallel  on an empty store, E2E_COMPOSER_PARALLEL `composer update` runs at once, each with
 #             its own COMPOSER_HOME and cache: upstream fetches counted against the objects.
 #   revalidate one COMPOSER_HOME resolving twice: the second revalidates every metadata file
@@ -41,10 +47,15 @@ OFFLINE="http://$HOST:$PORT/composer-offline"
 DIR=${E2E_COMPOSER_CLIENT_DIR:-e2e-composer} # on the client, under its home
 COMPOSER_VERSION=${E2E_COMPOSER_VERSION:-2.11.3}
 COMPOSER_SHA256=${E2E_COMPOSER_SHA256:-04f8b003da4e3a2459056591fbfebd02b4dc3e5adeb158616b90cf55a65113ec}
-# The project's requirements, as composer.json's `require`.
-REQUIRE=${E2E_COMPOSER_REQUIRE:-'{"laravel/framework": "^12.0", "guzzlehttp/guzzle": "^7.9", "monolog/monolog": "^3.9"}'}
+# The project's requirements, as composer.json's `require`: haydenpierce/class-finder's archives
+# are on GitLab (its API's archive.zip), the rest on GitHub.
+REQUIRE=${E2E_COMPOSER_REQUIRE:-'{"laravel/framework": "^12.0", "guzzlehttp/guzzle": "^7.9", "monolog/monolog": "^3.9", "haydenpierce/class-finder": "^0.5"}'}
+# The dist hosts besides GitHub the cache serves, as a TOML list.
+DIST_HOSTS=${E2E_COMPOSER_DIST_HOSTS:-'["gitlab.com"]'}
 PARALLEL=${E2E_COMPOSER_PARALLEL:-16}
 DATA=/var/lib/$E2E_UNIT
+# A lock without what names the cache: each package's dist mirrors and notification-url.
+NORM='del(.packages[].dist.mirrors, .packages[]."notification-url", ."packages-dev"[]?.dist.mirrors, ."packages-dev"[]?."notification-url")'
 
 upstream_fetches() { # upstream requests so far
   metrics | metric_sum http_client_request_duration_seconds_count 'cache="composer"'
@@ -68,9 +79,9 @@ EOF
 # run's name, the repository (`direct` for Packagist itself, else the cache's URL), and `update`
 # (resolve, writing a lock) or `install:<lock>` (install from the run <lock>'s lock).
 composer_run() {
-  on_client "$DIR" "$1" "$2" "$3" <<'EOF'
+  on_client "$DIR" "$1" "$2" "$3" "$NORM" <<'EOF'
 set -euo pipefail
-base=$HOME/$1 run=$2 repo=$3 mode=$4
+base=$HOME/$1 run=$2 repo=$3 mode=$4 NORM=$5
 cd "$base"
 home=$base/home-$run work=$base/work-$run
 for path in "$home" "$work"; do if [ -d "$path" ]; then rm -r -- "$path"; fi; done
@@ -103,15 +114,20 @@ if [ "$repo" != direct ]; then
   else
     echo "  archives differ from the direct run's:"; diff direct.sha256 "$run.sha256" | head; exit 1
   fi
-  # The lock with the URLs that name the cache (dist.url, notification-url) taken out.
-  norm='del(.packages[].dist.url, .packages[]."notification-url", ."packages-dev"[]?.dist.url, ."packages-dev"[]?."notification-url")'
-  if diff <(jq -S "$norm" direct.lock) <(jq -S "$norm" "$run.lock") >/dev/null; then
-    echo "  composer.lock equals the direct run's but for the dist URLs and notification-url"
+  # The lock with what names the cache (the dist mirror, notification-url) taken out: the
+  # dist URLs stay upstream's.
+  if diff <(jq -S "$NORM" direct.lock) <(jq -S "$NORM" "$run.lock") >/dev/null; then
+    echo "  composer.lock equals the direct run's, dist URLs included, but for dist.mirrors and notification-url"
   else
     echo "  composer.lock differs from the direct run's:"
-    diff <(jq -S "$norm" direct.lock) <(jq -S "$norm" "$run.lock") | head -20; exit 1
+    diff <(jq -S "$NORM" direct.lock) <(jq -S "$NORM" "$run.lock") | head -20; exit 1
   fi
+  mirror="$repo/dists/%package%/%version%/%reference%.%type%"
+  unmirrored=$(jq --arg m "$mirror" '[.packages[] | select(.dist and .dist.mirrors != [{url: $m, preferred: true}])] | length' "$run.lock")
   echo "  dist hosts in the lock: $(jq -r '.packages[].dist.url' "$run.lock" | cut -d/ -f3 | sort | uniq -c | tr '\n' ' ')"
+  echo "  notification-url: $(jq -r '[.packages[]."notification-url"] | unique | join(" ")' "$run.lock")"
+  echo "  packages without the cache as their preferred dist mirror: $unmirrored"
+  [ "$unmirrored" = 0 ] || exit 1
 fi
 rm -r -- "$home" "$work"
 EOF
@@ -129,7 +145,9 @@ measured() { # <label> -- <command>...
   lines=$(access_since "$since" | jq -c 'select(.cache == "composer")')
   FETCHED=$((after - before))
   # Fetches of metadata and archives, not counting the online endpoints passed through (each
-  # run's install notification) or the filter list's summary, which only `install` reads.
+  # run's install notification) or the filter list's summary, which only `install` reads. A
+  # dist mirror request's metadata is fetched for it with no line of its own: its miss shows as
+  # the archive's.
   STORED=$(jq -r 'select(.result == "miss" and (.path | test("^/composer/(p2|dists)/"))) | .path' <<<"$lines" | grep -c .)
   echo "  $label: requests $(grep -c . <<<"$lines"), upstream $FETCHED; by kind and result:"
   jq -r '(.path | split("/")[2]) + " " + .result + " " + (.status | tostring)' \
@@ -141,9 +159,9 @@ for step in "$@"; do
   echo "== $step"
   case $step in
   setup)
-    on_server "$E2E_BINARY" "$E2E_UNIT" "$PORT" "$E2E_ADMIN" "$HOST" <<'EOF'
+    on_server "$E2E_BINARY" "$E2E_UNIT" "$PORT" "$E2E_ADMIN" "$HOST" "$DIST_HOSTS" <<'EOF'
 set -eu
-binary=$HOME/$1 unit=$2 port=$3 admin=$4 host=$5
+binary=$HOME/$1 unit=$2 port=$3 admin=$4 host=$5 dist_hosts=$6
 user=$unit
 id "$user" >/dev/null 2>&1 ||
   sudo useradd --system --home-dir "/var/lib/$unit" --no-create-home --shell /usr/sbin/nologin "$user"
@@ -176,6 +194,7 @@ name = "composer"
 type = "composer"
 hosts = ["$host"]
 path_prefix = "/composer"
+dist_hosts = $dist_hosts
 
 [[cache]]
 name = "composer-offline"
@@ -281,9 +300,9 @@ EOF
     fresh_store
     since=$(server_now)
     before=$(upstream_fetches)
-    on_client "$DIR" "$PARALLEL" "$BASE" <<'EOF'
+    on_client "$DIR" "$PARALLEL" "$BASE" "$NORM" <<'EOF'
 set -euo pipefail
-base=$HOME/$1 n=$2 repo=$3
+base=$HOME/$1 n=$2 repo=$3 norm=$4
 cd "$base"
 for i in $(seq 1 "$n"); do
   for path in "home-par-$i" "work-par-$i"; do if [ -d "$path" ]; then rm -r -- "$path"; fi; done
@@ -304,7 +323,6 @@ fail=0
 for pid in "${pids[@]}"; do wait "$pid" || fail=1; done
 end=$(date +%s.%N)
 printf '  %s parallel cold composer update runs: %.1f s\n' "$n" "$(echo "$end - $start" | bc)"
-norm='del(.packages[].dist.url, .packages[]."notification-url", ."packages-dev"[]?.dist.url, ."packages-dev"[]?."notification-url")'
 for i in $(seq 1 "$n"); do
   (cd "home-par-$i/cache/files" 2>/dev/null && find . -type f -exec sha256sum {} + |
     sed -E 's| \./([^/]+/[^/]+)/[^/]+$| \1|' | sort -k2) >"par-$i.sha256" || true
@@ -319,6 +337,9 @@ EOF
     after=$(upstream_fetches)
     lines=$(access_since "$since" | jq -c 'select(.cache == "composer")')
     echo "  access lines by result:"; by_result <<<"$lines" | sed 's/^/    /'
+    for kind in p2 dists; do
+      echo "  $kind: $(jq -r --arg k "/composer/$kind/" 'select(.path | startswith($k)) | .path' <<<"$lines" | sort -u | wc -l) distinct paths, $(jq -r --arg k "/composer/$kind/" 'select((.path | startswith($k)) and .result == "miss") | .path' <<<"$lines" | wc -l) misses"
+    done
     distinct=$(jq -r 'select(.result == "miss") | .path' <<<"$lines" | sort -u | wc -l)
     misses=$(jq -r 'select(.result == "miss") | .path' <<<"$lines" | wc -l)
     notfound=$(jq -r 'select(.status == 404) | .path' <<<"$lines" | sort -u | wc -l)
@@ -355,6 +376,106 @@ EOF
     check $? "composer: two resolutions with one COMPOSER_HOME"
     ;;
 
+  unreachable)
+    on_server "$E2E_UNIT" <<'EOF'
+set -eu
+sudo systemctl stop "$1"
+EOF
+    on_client "$DIR" "$BASE" <<'EOF'
+set -euo pipefail
+base=$HOME/$1 repo=$2
+cd "$base"
+code=$(curl -sS -o /dev/null -w '%{http_code}' "$repo/packages.json" 2>/dev/null || true)
+echo "  the cache answers: ${code:-nothing}"
+home=$base/home-unreachable work=$base/work-unreachable
+for path in "$home" "$work"; do if [ -d "$path" ]; then rm -r -- "$path"; fi; done
+mkdir -p "$home" "$work"
+cp project/composer.json "$work/"
+cp cold.lock "$work/composer.lock"
+export COMPOSER_HOME=$home COMPOSER_CACHE_DIR=$home/cache COMPOSER_NO_INTERACTION=1
+php composer.phar config -g secure-http false 2>/dev/null
+php composer.phar config -g repos.packagist composer "$repo" 2>/dev/null
+start=$(date +%s.%N)
+(cd "$work" && php "$base/composer.phar" install --no-scripts --no-plugins --no-autoloader \
+  --no-progress --ignore-platform-reqs 2>"$base/unreachable.err" >/dev/null) ||
+  { tail -20 "$base/unreachable.err"; exit 1; }
+printf '  install with the cache stopped: %.1f s\n' "$(echo "$(date +%s.%N) - $start" | bc)"
+grep -c 'trying the next URL' "$base/unreachable.err" | sed 's/^/  "trying the next URL" lines: /'
+grep -i 'trying the next URL' "$base/unreachable.err" | head -2 | sed 's/^ */  composer: /'
+cloned=$(find "$work/vendor" -mindepth 3 -maxdepth 3 -name .git | wc -l)
+echo "  packages installed from source (a .git directory): $cloned"
+(cd "$home/cache/files" && find . -type f -exec sha256sum {} + |
+  sed -E 's| \./([^/]+/[^/]+)/[^/]+$| \1|' | sort -k2) >unreachable.sha256
+fail=0
+[ "$cloned" = 0 ] || fail=1
+if cmp -s direct.sha256 unreachable.sha256; then
+  echo "  every archive came from its dist URL, each sha256 equal to the direct run's"
+else
+  echo "  archives differ from the direct run's:"; diff direct.sha256 unreachable.sha256 | head; fail=1
+fi
+rm -r -- "$home" "$work"
+rm -f -- unreachable.sha256
+exit "$fail"
+EOF
+    check $? "composer: install from the cache's lock with the cache unreachable, every archive from upstream dist"
+    on_server "$E2E_UNIT" <<'EOF'
+set -eu
+sudo systemctl start "$1"
+EOF
+    wait_ready
+    ;;
+
+  lockmove)
+    move() {
+      on_client "$DIR" "$BASE" "$NORM" <<'EOF'
+set -euo pipefail
+base=$HOME/$1 repo=$2 norm=$3
+cd "$base"
+home=$base/home-lockmove work=$base/work-lockmove
+for path in "$home" "$work"; do if [ -d "$path" ]; then rm -r -- "$path"; fi; done
+mkdir -p "$home" "$work"
+cp project/composer.json "$work/"
+cp direct.lock "$work/composer.lock"
+export COMPOSER_HOME=$home COMPOSER_CACHE_DIR=$home/cache COMPOSER_NO_INTERACTION=1
+php composer.phar config -g secure-http false 2>/dev/null
+php composer.phar config -g repos.packagist composer "$repo" 2>/dev/null
+echo "  direct.lock: $(jq '[.packages[] | select(.dist.mirrors)] | length' direct.lock) packages with dist mirrors"
+(cd "$work" && php "$base/composer.phar" update --lock --no-install --no-scripts --no-plugins \
+  --ignore-platform-reqs 2>"$base/lockmove.err" >/dev/null) || { tail -20 "$base/lockmove.err"; exit 1; }
+mirror="$repo/dists/%package%/%version%/%reference%.%type%"
+moved=$(jq --arg m "$mirror" '[.packages[] | select(.dist.mirrors == [{url: $m, preferred: true}])] | length' "$work/composer.lock")
+echo "  after update --lock through the cache: $moved of $(jq '.packages | length' "$work/composer.lock") packages have the cache as dist mirror"
+fail=0
+[ "$moved" = "$(jq '.packages | length' "$work/composer.lock")" ] || fail=1
+# Nothing else moves: versions, references, dist URLs, shasums.
+if diff <(jq -S "$norm" direct.lock) <(jq -S "$norm" "$work/composer.lock") >/dev/null; then
+  echo "  the lock is otherwise the direct run's, dist URLs included"
+else
+  echo "  the lock changed:"; diff <(jq -S "$norm" direct.lock) <(jq -S "$norm" "$work/composer.lock") | head -20; fail=1
+fi
+cp "$work/composer.lock" moved.lock
+rm -r -- "$home/cache"
+start=$(date +%s.%N)
+(cd "$work" && php "$base/composer.phar" install --no-scripts --no-plugins \
+  --no-autoloader --no-progress --ignore-platform-reqs 2>"$base/lockmove.err" >/dev/null) ||
+  { tail -20 "$base/lockmove.err"; exit 1; }
+printf '  install from the moved lock: %.1f s\n' "$(echo "$(date +%s.%N) - $start" | bc)"
+grep -c 'trying the next URL' "$base/lockmove.err" | sed 's/^/  "trying the next URL" lines: /' || true
+rm -r -- "$home" "$work"
+exit "$fail"
+EOF
+    }
+    since=$(server_now)
+    move
+    check $? "composer: update --lock through the cache added its mirror to the direct lock and nothing else"
+    lines=$(access_since "$since" | jq -c 'select(.cache == "composer")')
+    dists=$(jq -r 'select(.path | startswith("/composer/dists/")) | "\(.status)"' <<<"$lines" | sort | uniq -c | tr '\n' ' ')
+    echo "  the install's dist mirror requests by status: $dists"
+    [ "$(jq -r 'select(.path | startswith("/composer/dists/")) | .status' <<<"$lines" | grep -vc '^200$')" = 0 ] &&
+      [ "$(jq -r 'select(.path | startswith("/composer/dists/")) | .path' <<<"$lines" | wc -l)" -gt 0 ]
+    check $? "composer: the install from the moved lock took every archive through the cache"
+    ;;
+
   extras)
     before=$(upstream_fetches)
     on_client "$DIR" "$BASE" "$OFFLINE" <<'EOF'
@@ -363,8 +484,17 @@ base=$HOME/$1 repo=$2 offline=$3
 cd "$base"
 fail=0
 root=$(curl -fsS "$repo/packages.json")
-echo "  packages.json: $(jq -c '{"metadata-url", search, "notify-batch", "providers-api", "security-advisories", filter}' <<<"$root")"
+echo "  packages.json: $(jq -c '{"metadata-url", mirrors, search, "notify-batch", "providers-api", "security-advisories", filter}' <<<"$root")"
 [ "$(jq -r '."metadata-url"' <<<"$root")" = "$repo/p2/%package%.json" ] || fail=1
+[ "$(jq -c '.mirrors' <<<"$root")" = "[{\"dist-url\":\"$repo/dists/%package%/%version%/%reference%.%type%\",\"preferred\":true}]" ] || fail=1
+# A metadata file is upstream's, byte for byte.
+if cmp -s <(curl -fsS --compressed "$repo/p2/monolog/monolog.json") <(curl -fsS --compressed https://repo.packagist.org/p2/monolog/monolog.json); then
+  echo "  /p2/monolog/monolog.json is Packagist's, byte for byte"
+else
+  echo "  /p2/monolog/monolog.json differs from Packagist's (or Packagist changed it meanwhile)"; fail=1
+fi
+code=$(curl -sS -o /dev/null -w '%{http_code}' "$repo/dists/monolog/monolog/3.9.0.0/$(printf 'f%.0s' $(seq 40)).zip")
+echo "  a mirror request for a reference no version has: $code"; [ "$code" = 404 ] || fail=1
 grep -q 'packagist\.org' <<<"$root" && { echo "  packages.json still names packagist.org"; fail=1; }
 home=$base/home-extras work=$base/work-extras
 for path in "$home" "$work"; do if [ -d "$path" ]; then rm -r -- "$path"; fi; done

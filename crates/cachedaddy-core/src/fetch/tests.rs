@@ -33,6 +33,8 @@ use crate::net::{Host, PathPrefix};
 use crate::settings::{Admin, Fetch, Listener};
 use crate::{Drained, InProcessCoordinator, Metrics, Route, RouteTable, Server, Spec};
 
+mod dependent;
+
 // ---------------------------------------------------------------------------------------------
 // The fake upstream.
 
@@ -509,6 +511,28 @@ async fn upstream_answer(
         ["checked.sha256"] => text(200, &[], &format!("{}  checked\n", hex(b"checked body"))),
         ["wrongsum.sha256"] => text(200, &[], &hex(b"another body")),
         ["nosum"] => text(200, &[], "unsummed body"),
+        // Documents naming the path of another object, for requests planned from them.
+        ["pointer", rest @ ..] => text(200, &[], &format!("/{}", rest.join("/"))),
+        ["gzpointer", rest @ ..] => {
+            let body = encoded(
+                Some(Coding::Gzip),
+                format!("/{}", rest.join("/")).into_bytes(),
+            )
+            .await;
+            let length = body.len().to_string();
+            reply(
+                200,
+                &[("content-length", &length), ("content-encoding", "gzip")],
+                Body::full(body),
+            )
+        }
+        ["flakypointer"] => {
+            if state.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                text(200, &[("etag", "\"p1\"")], "/i/hello")
+            } else {
+                text(503, &[], "down")
+            }
+        }
         _ => text(404, &[], "no such path"),
     }
 }
@@ -635,6 +659,11 @@ impl Protocol for Proto {
                 plan.upstreams
                     .insert(0, upstream(format!("{}/{rest}", self.dead)));
             }
+            // `x/<path>`: planned from the document at `/<path>`, which names the object's path.
+            "x" => {
+                plan.class = Class::Dependent;
+                plan.upstreams.clear();
+            }
             "w" => return Err(Error::Unsupported("this cache is read-only".to_owned())),
             "z" => plan.upstreams = vec![upstream(format!("{}/{rest}", self.dead))],
             _ => return Err(Error::NotFound),
@@ -648,6 +677,27 @@ impl Protocol for Proto {
         Ok(Document {
             headers: document.headers,
             body: Bytes::from(text.replace("{{BASE}}", &request.base_url)),
+        })
+    }
+
+    fn dependency(&self, request: &Request) -> Result<String> {
+        let rest = request.path.strip_prefix("/x/").ok_or(Error::NotFound)?;
+        Ok(format!("/{rest}"))
+    }
+
+    /// The document is the object's path; `unreadable` cannot be read, anything else that is
+    /// not a path names nothing.
+    fn resolve(&self, request: &Request, dependency: Document) -> Result<Plan> {
+        let text = String::from_utf8_lossy(&dependency.body).into_owned();
+        if text == "unreadable" {
+            return Err(Error::Invalid("not a path".to_owned()));
+        }
+        if !text.starts_with('/') {
+            return Err(Error::NotFound);
+        }
+        self.classify(&Request {
+            path: text,
+            ..request.clone()
         })
     }
 

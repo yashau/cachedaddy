@@ -1,0 +1,115 @@
+//! Requests planned from another document of their cache (`Class::Dependent`): the test
+//! protocol's `x/<path>` is planned from the document at `/<path>`, which names the object.
+
+use std::sync::Arc;
+
+use super::{Harness, Reply, data};
+
+#[tokio::test]
+async fn a_request_planned_from_another_document_shares_its_entry_and_the_objects() {
+    let h = Harness::new().await;
+    let reply = h.get("/x/h/pointer/i/hello").await;
+    assert_eq!(reply.status, 200);
+    assert_eq!(reply.text(), "hello world");
+    assert_eq!(h.upstream.count("/pointer/i/hello"), 1);
+    assert_eq!(h.upstream.count("/hello"), 1);
+    // Both cached: asked again, nothing goes upstream.
+    assert_eq!(h.get("/x/h/pointer/i/hello").await.text(), "hello world");
+    // The document and the object are the entries a client's own requests for them find.
+    assert_eq!(h.get("/h/pointer/i/hello").await.text(), "/i/hello");
+    assert_eq!(h.get("/i/hello").await.text(), "hello world");
+    assert_eq!(h.upstream.count("/pointer/i/hello"), 1);
+    assert_eq!(h.upstream.count("/hello"), 1);
+    // A HEAD is planned the same way.
+    let head = Reply::read(h.send("HEAD", "/x/h/pointer/i/hello", &[]).await).await;
+    assert_eq!(head.status, 200);
+    assert_eq!(head.header("content-length"), "11");
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn a_missing_document_or_object_is_404_and_an_unreadable_one_502() {
+    let h = Harness::new().await;
+    // The document is not upstream: remembered, like any 404.
+    assert_eq!(h.get("/x/h/missing").await.status, 404);
+    assert_eq!(h.get("/x/h/missing").await.status, 404);
+    assert_eq!(h.upstream.count("/missing"), 1);
+    // The document names no such object.
+    assert_eq!(h.get("/x/h/n/7").await.status, 404);
+    // It names one upstream does not have.
+    assert_eq!(h.get("/x/h/pointer/i/missing").await.status, 404);
+    // It cannot be read.
+    let unreadable = h.get("/x/h/n/unreadable").await;
+    assert_eq!(unreadable.status, 502);
+    assert!(
+        unreadable.text().contains("/h/n/unreadable"),
+        "{}",
+        unreadable.text()
+    );
+    // Its upstream is down and nothing is cached.
+    assert_eq!(h.get("/x/z/pointer/i/hello").await.status, 502);
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn one_document_may_be_depended_on_never_a_chain() {
+    let h = Harness::new().await;
+    // The dependency is itself planned from another document.
+    assert_eq!(h.get("/x/x/h/pointer/i/hello").await.status, 500);
+    // The plan made from the document depends on another.
+    assert_eq!(h.get("/x/h/pointer/x/h/n/1").await.status, 500);
+    // The dependency is not a cached document.
+    assert_eq!(h.get("/x/p/pointer/i/hello").await.status, 500);
+    assert_eq!(h.upstream.count("/n/1"), 0);
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn a_coded_document_is_read_decoded() {
+    let h = Harness::new().await;
+    let reply = h.get("/x/g/gzpointer/i/hello").await;
+    assert_eq!(reply.status, 200);
+    assert_eq!(reply.text(), "hello world");
+    // Stored coded, and read decoded again from storage.
+    assert_eq!(h.get("/x/g/gzpointer/i/hello").await.text(), "hello world");
+    assert_eq!(h.upstream.count("/gzpointer/i/hello"), 1);
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn a_stale_document_still_plans_the_request_when_upstream_fails() {
+    let h = Harness::new().await;
+    // `m`: revalidated on every request; the second answer is a 503.
+    assert_eq!(h.get("/x/m/flakypointer").await.text(), "hello world");
+    let reply = h.get("/x/m/flakypointer").await;
+    assert_eq!(reply.status, 200);
+    assert_eq!(reply.text(), "hello world");
+    assert_eq!(h.upstream.count("/flakypointer"), 2);
+    assert_eq!(h.upstream.count("/hello"), 1);
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn sixteen_clients_on_one_cold_dependent_request_fetch_each_document_once() {
+    let h = Arc::new(Harness::new().await);
+    let len = 1 << 20;
+    let path = format!("/x/h/pointer/i/delayed/{len}");
+    let mut clients = Vec::new();
+    for _ in 0..16 {
+        let h = Arc::clone(&h);
+        let path = path.clone();
+        clients.push(tokio::spawn(async move { h.get(&path).await }));
+    }
+    let expected = data(len);
+    for client in clients {
+        let reply = client.await.unwrap();
+        assert_eq!(reply.status, 200);
+        assert!(
+            reply.body.as_ref().unwrap() == &expected,
+            "identical bodies"
+        );
+    }
+    assert_eq!(h.upstream.count(&format!("/pointer/i/delayed/{len}")), 1);
+    assert_eq!(h.upstream.count(&format!("/delayed/{len}")), 1);
+    Arc::into_inner(h).unwrap().stop().await;
+}
