@@ -24,6 +24,7 @@ mod route;
 mod router;
 mod server;
 pub mod settings;
+pub mod stats;
 pub mod telemetry;
 
 #[cfg(test)]
@@ -39,4 +40,5 @@ pub use listener::Certificates;
 pub use metrics::Metrics;
 pub use route::{Authority, Route, RouteTable};
 pub use server::{Drained, Inherited, Reloaded, Server, Spec, StartError};
+pub use stats::{Clock, Stats, SystemClock};
 pub use telemetry::{ExporterSpec, Telemetry};

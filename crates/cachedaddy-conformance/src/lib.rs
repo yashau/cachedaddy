@@ -19,6 +19,7 @@
 
 pub mod blob;
 pub mod coordination;
+pub mod dns01;
 pub mod metadata;
 pub mod support;
 
@@ -52,6 +53,41 @@ macro_rules! __coordinator_cases {
                     return;
                 }
                 $crate::coordination::$case::<$harness>().await;
+            }
+        )*
+    };
+}
+
+/// Declares one test per case of the DNS-01 provider suite ([`dns01`]) for a
+/// [`dns01::Dns01Harness`].
+#[macro_export]
+macro_rules! dns01_provider_tests {
+    ($harness:ty) => {
+        $crate::__dns01_cases!(
+            $harness;
+            present_then_clean_up,
+            presenting_twice_is_idempotent,
+            cleaning_up_a_missing_record_succeeds,
+            records_at_one_name_are_independent,
+            concurrent_names,
+            refused_credentials_are_unauthenticated,
+            a_service_that_went_away_is_unavailable,
+        );
+    };
+}
+
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __dns01_cases {
+    ($harness:ty; $($case:ident),* $(,)?) => {
+        $(
+            #[::tokio::test(flavor = "multi_thread", worker_threads = 2)]
+            async fn $case() {
+                if let Some(reason) = <$harness as $crate::dns01::Dns01Harness>::skip() {
+                    println!("skipped: {reason}");
+                    return;
+                }
+                $crate::dns01::$case::<$harness>().await;
             }
         )*
     };
@@ -123,6 +159,10 @@ macro_rules! metadata_store_tests {
             state_documents,
             blob_caches_name_who_refers,
             schema_version_checked_on_open,
+            stats_flushes_add_up,
+            stats_queries_filter_and_order,
+            stats_pruned_by_period,
+            concurrent_stats_flushes_sum,
         );
     };
 }

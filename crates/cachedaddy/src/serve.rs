@@ -212,6 +212,7 @@ pub async fn acme(
             providers: instances.dns.iter().cloned().collect(),
             metadata: Arc::clone(&instances.metadata),
             coordinator: Arc::clone(&instances.coordinator),
+            pick_up: cachedaddy_acme::PICK_UP,
         },
         metrics.meter(),
     )

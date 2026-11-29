@@ -295,10 +295,20 @@ impl Rfc2136 {
                 .as_ref()
                 .and_then(|sig| sig.data.error.as_ref())
                 .map_or_else(String::new, |error| format!(" (TSIG {error:?})"));
-            return Err(Error::Unavailable(format!(
+            let message = format!(
                 "{server} refused to {what}: {} ({code}){tsig}",
                 mnemonic(code)
-            )));
+            );
+            return Err(match code {
+                // The key is wrong, unknown or out of time (NOTAUTH with a TSIG error), or not
+                // allowed to change the zone (REFUSED: the server's update policy).
+                ResponseCode::NotAuth | ResponseCode::Refused => Error::Unauthenticated(message),
+                // An update the server will never take as sent.
+                ResponseCode::FormErr | ResponseCode::NotZone | ResponseCode::NotImp => {
+                    Error::Invalid(message)
+                }
+                _ => Error::Unavailable(message),
+            });
         }
         if let Some(verifier) = verifier.as_mut() {
             verifier.verify(&answer).map_err(|error| {
@@ -413,3 +423,6 @@ impl Dns01Provider for Rfc2136 {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod conformance;

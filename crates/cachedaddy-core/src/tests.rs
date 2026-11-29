@@ -43,7 +43,8 @@ impl Protocol for Echo {
                 upstreams: Vec::new(),
                 expected_digest: None,
                 rewrite: false,
-                group: None,
+                // The first segment, as a package name would be.
+                group: path.split('/').nth(1).map(str::to_owned),
                 fresh_after: Vec::new(),
             }),
         }
@@ -730,6 +731,109 @@ async fn health_endpoints() {
     server.health().set_draining();
     assert_eq!(send(admin, &get("localhost", "/readyz")).await.status, 503);
     assert_eq!(send(admin, &get("localhost", "/livez")).await.status, 200);
+}
+
+/// Requests reach the stats history from the router, with their cache, group and named client,
+/// and the admin listener serves it as JSON, flushed or not.
+#[tokio::test]
+async fn the_stats_api_counts_routed_requests() {
+    let dir = tempfile::tempdir().unwrap();
+    let store: Arc<dyn cachedaddy_api::MetadataStore> = Arc::new(
+        cachedaddy_meta_redb::RedbMetadataStore::open(
+            dir.path().join("meta.redb"),
+            cachedaddy_api::ByteSize(1 << 20),
+        )
+        .await
+        .unwrap(),
+    );
+    let metrics = Arc::new(Metrics::new().unwrap());
+    let mut settings = crate::settings::Stats::default();
+    settings
+        .clients
+        .insert("local".to_owned(), prefixes(&["127.0.0.0/8"]));
+    let stats = crate::Stats::new(
+        &metrics,
+        Arc::clone(&store),
+        settings,
+        vec![(CacheName::new("npm").unwrap(), "echo".to_owned())],
+        Arc::new(crate::SystemClock),
+    );
+    let server = Server::start(
+        Spec {
+            listeners: vec![Listener::new(local())],
+            admin: admin(),
+            routes: RouteTable::new(caches()).unwrap(),
+            certificates: crate::Certificates::new(),
+        },
+        Arc::new(PlanStub),
+        Arc::clone(&metrics),
+        Inherited::default(),
+    )
+    .await
+    .unwrap();
+    let address = server.addresses().await[0];
+    let admin = server.admin_address();
+    for path in ["/lodash/-/lodash-4.tgz", "/lodash", "/react"] {
+        assert_eq!(
+            send(address, &get("npm.example.org", path)).await.status,
+            501
+        );
+    }
+    let mut tries = 0;
+    let top = loop {
+        // The record is written when the response body ends, just after the client has it.
+        let reply = send(admin, &get("localhost", "/stats/top?cache=npm")).await;
+        assert_eq!(reply.status, 200, "{reply:?}");
+        assert!(
+            reply.head.contains("content-type: application/json"),
+            "{reply:?}"
+        );
+        let top: serde_json::Value = serde_json::from_str(&reply.body).unwrap();
+        tries += 1;
+        if top["items"][1]["requests"] == 1 || tries == 50 {
+            break top;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    assert_eq!(top["items"][0]["name"], "lodash");
+    assert_eq!(top["items"][0]["requests"], 2);
+    assert_eq!(top["items"][0]["errors"], 2, "the stub answers 501");
+    assert_eq!(top["items"][1]["name"], "react");
+    stats.flush().await.unwrap();
+    let reply = send(admin, &get("localhost", "/stats")).await;
+    let summary: serde_json::Value = serde_json::from_str(&reply.body).unwrap();
+    assert_eq!(summary["caches"][0]["cache"], "npm");
+    assert_eq!(summary["caches"][0]["24h"]["requests"], 3, "{summary}");
+    assert!(
+        summary["caches"][0]["24h"]["bytes_served"]
+            .as_u64()
+            .unwrap()
+            > 0
+    );
+    let reply = send(admin, &get("localhost", "/stats?period=hour&client=local")).await;
+    let series: serde_json::Value = serde_json::from_str(&reply.body).unwrap();
+    assert_eq!(series["points"][23]["requests"], 3, "{series}");
+    for (path, status) in [
+        ("/stats?cache=npm", 400),
+        ("/stats/top?bogus=1", 400),
+        ("/stats?period=hour&from=%zz", 400),
+        ("/stats/top?by=package", 400),
+    ] {
+        let reply = send(admin, &get("localhost", path)).await;
+        assert_eq!(reply.status, status, "{path}: {reply:?}");
+        let error: serde_json::Value = serde_json::from_str(&reply.body).unwrap();
+        assert!(error["error"].is_string(), "{path}: {reply:?}");
+    }
+    server.shutdown(Duration::from_secs(1)).await;
+}
+
+/// Without a stats history, the stats API says so.
+#[tokio::test]
+async fn the_stats_api_needs_a_history() {
+    let (server, _) = start(Listener::new(local())).await;
+    let reply = send(server.admin_address(), &get("localhost", "/stats")).await;
+    assert_eq!(reply.status, 404, "{reply:?}");
+    assert!(reply.body.contains("not running"), "{reply:?}");
 }
 
 /// A blob store whose probe answers as a test sets it: fine, failing, or never.

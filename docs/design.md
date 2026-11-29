@@ -157,8 +157,8 @@ a loader would add factories without changing a trait.
    written under its hash, a no-op if it already exists, then one metadata transaction records
    the entry and the reference.
 10. **Record.** When the response body ends (or the client leaves), the access log line and the
-    request's metric point are written; trace spans and the stats accumulator are updated off
-    the request path (R35-R38).
+    request's metric point are written, and the stats accumulator gets its counts (atomics; see
+    *Stats history*); trace spans are updated off the request path (R35-R38).
 
 ## The fetcher
 
@@ -752,7 +752,7 @@ and the orphaned size is that part of it.
 
 | Table | Key | Value |
 |---|---|---|
-| `meta` | name | `schema` (2), `format` (the redb major that wrote the file), `total_size`, `orphaned_size` |
+| `meta` | name | `schema` (3), `format` (the redb major that wrote the file), `total_size`, `orphaned_size` |
 | `entries` | (cache, key) | digest, size, fetched-at, last-used, ETag, Last-Modified, headers |
 | `entries_by_last_used` | (cache, last-used, key) | none: each cache's LRU order |
 | `blobs` | digest | size, reference count, last-used, orphaned-at |
@@ -761,6 +761,7 @@ and the orphaned size is that part of it.
 | `cache_blobs` | (cache, digest) | how many of the cache's entries refer to the blob |
 | `cache_sizes` | cache | bytes of the distinct blobs the cache refers to |
 | `orphans` | (orphaned-at, digest) | none: unreferenced blobs, oldest first |
+| `stats_hourly`, `stats_daily` | (bucket start in seconds, cache, kind, name) | the twelve counts, the storage level (see *Stats history*) |
 
 Times are nanoseconds since the Unix epoch. Every index changes in the transaction that changes
 its rows. Listings read 256 rows a page, each page its own snapshot, so a policy that stops early
@@ -791,13 +792,14 @@ Shared by every replica.
 
 | Table | Key | Columns |
 |---|---|---|
-| `meta` | name | `schema` (1): the version the store was last migrated to |
+| `meta` | name | `schema` (3): the version the store was last migrated to |
 | `entries` | (cache, key) | digest, size, fetched-at, last-used, ETag, Last-Modified, header names and values (two arrays, in order) |
 | `blobs` | digest | size, reference count, last-used, orphaned-at (set exactly while the count is zero) |
 | `cache_blobs` | (cache, digest) | how many of the cache's entries refer to the blob |
 | `cache_sizes` | (cache, shard) | bytes of the distinct blobs the cache refers to, in 16 shards |
 | `sizes` | shard | bytes of every blob with a record and of the orphaned ones, in 16 shards |
 | `leases` | (cache, key, part) | the coordinator's: fencing token, owner, holder, expires-at (see *Coalescing*) |
+| `stats_hourly`, `stats_daily` | (start, cache, kind, name) | the twelve counts and `storage_bytes` (see *Stats history*) |
 
 Indexes: `entries (cache, last_used, key)` for each cache's LRU order, `entries (digest)` to evict a
 blob with every entry referring to it, and two partial indexes on `blobs`: `(last_used, digest)
@@ -828,7 +830,7 @@ unrelated keys.
 
 *No deadlocks*, by one lock order: entry rows by (cache, key), then blob rows by digest, then
 `cache_blobs` rows (taken only under their blob's lock, so never waited for), then `cache_sizes`
-rows by (cache, shard), then `sizes` rows by shard; several rows of a table are locked by one
+rows by (cache, shard), then `sizes` rows by shard (a stats flush locks only stats rows, in key order, in a transaction of its own); several rows of a table are locked by one
 `select ... order by ... for update`. PostgreSQL's deadlock (40P01) and serialization (40001)
 aborts are still retried, up to five times, but logged as warnings and counted (`retried()`),
 since they mean the order is broken; the concurrency test requires none.
@@ -2851,14 +2853,17 @@ which the cache does not serve.
     `acme`/`certificate/<name>` (part `i64::MAX`, the largest PostgreSQL's lease table stores,
     which no fetch reaches), renews it halfway to each
     expiry while it orders, and abandons the order if the lease is lost. A replica finding the
-    lease held looks again 15 s later and picks the new certificate up from the store, as every
-    task does on each look.
+    lease held looks again 15 s later and picks the new certificate up from the store. Every task
+    also re-reads the store at least once a minute (`PICK_UP`) between its own looks, so a
+    certificate another replica renewed is served everywhere within about a minute: behind a
+    load balancer, replicas do not serve different certificates for hours.
   - *An order.* For each authorisation: the challenge name `_acme-challenge.<name>` is followed
     through its CNAMEs (`follow_cname`, on by default) through the `resolvers` (else
     `/etc/resolv.conf`), the zone found from the SOA, the record created by the certificate's
     provider beside any at that name (a name and its wildcard share one), and every
     authoritative nameserver of the zone (its NS records, or `nameservers`) asked without
-    recursion until it serves the value, for `propagation_timeout`. Only then is the CA asked to
+    recursion until it serves the value, for `propagation_timeout`, unless the provider declares
+    that it reports propagation itself (`Dns01Needs::reports_propagation`, as Route 53's `INSYNC`). Only then is the CA asked to
     validate. instant-acme makes the key and CSR with rcgen (ECDSA P-256), and every record
     created is deleted afterwards, whether the order passed, failed or was abandoned at shutdown (for up to
     10 s).
@@ -2872,6 +2877,12 @@ which the cache does not serve.
     authorisations per name per hour). Metrics: `cachedaddy.acme.orders` (by certificate and
     `result`), `cachedaddy.acme.failures` (in a row) and `cachedaddy.certificate.not_after`.
   - `[acme]`, `[[certificate]]` and `[[dns]]` are restart-only.
+  - *Providers* are plugins on `Dns01Provider` (`cachedaddy-api`): only the API calls, typed
+    errors, and what they declare (`needs`). One crate and one cargo feature each, registered by
+    one line; each passes the `dns01` conformance suite against a fake of its service.
+    docs/dns-providers.md is the guide to writing one.
+  - *Production's DNS credential* (owner, 2026-11-29): production reuses infra's Cloudflare token
+    for now. A delegated challenge zone (below) is the hardening option, to follow.
   - *Delegating `_acme-challenge`.* A cache need not hold a credential for its whole zone. Delegate
     a small zone for challenges to an authoritative server the cache may update (BIND or Knot by
     RFC 2136 with a key scoped to that zone, or acme-dns), and point the challenge name at it with
@@ -3303,10 +3314,117 @@ level = "error"                     # the default; or "warn"
 sample_rate = 1.0                   # the default; panics are always sent
 ```
 
-**Stats history** (R38). Each request adds to an in-memory accumulator keyed by hour, cache,
-group and named client prefix. It is flushed every minute as upserts through the metadata trait;
-daily buckets are derived, and buckets past retention are pruned. The JSON stats API reads only
-these roll-ups and the storage counters, so history needs no other service.
+### Stats history
+
+R38: per cache, per stats group and per named client address prefix, hourly and daily, kept in
+the metadata store, so the history needs no other service and replicas sharing a store see one
+history. The admin listener serves it as JSON (`/stats`, `/stats/top`); it is read-only and, like
+everything on that listener, behind `[admin] allow` (local only by default).
+
+**What is counted.** One row per bucket, cache and dimension: the cache as a whole, one of its
+stats groups (the protocol's `Plan::group`: a package, image, module, crate, repository), or one
+named client (`[stats] clients`). Each row has `requests` (routed to the cache, whatever the
+result), `hits`, `misses`, `revalidated`, `stale`, `coalesced`, `negative` (the access line's
+`result` of each), `errors` (5xx answers), `bytes_served`; and, on the cache row only,
+`upstream_bytes`, `upstream_errors` (calls that got no connection, no answer in time, a 5xx, a
+broken body), `evictions` and `storage_bytes`. Upstream counts are per cache only because a fetch
+is made below the request that names a group (a coalesced fetch serves many requests);
+`storage_bytes` is a level (each blob the cache refers to, once), recorded at every flush, and
+summed across caches in a series point. A client in several named prefixes counts under the
+longest; one in none counts in the totals only.
+
+**On the request path, atomics only.** The router adds a finished request to an in-memory
+accumulator when it writes the access line: a read lock on a map of caches, a hash lookup of the
+group and the named client, and a few relaxed atomic adds; the write lock is taken only the
+first time a group or client is seen in a bucket. The upstream body adds its bytes when it ends,
+the evictor what each pass dropped. Groups are capped per cache and bucket (`max_groups`, default
+1000): past it, a new group counts as `~other`, so a client cannot fill memory or the store with
+made-up names, and the cache's totals still count every request.
+
+**The same events as the metrics, never counted twice.** The accumulator is fed at the call sites
+of the OpenTelemetry instruments (`http.server.request.duration`, `cachedaddy.bytes_served`,
+`cachedaddy.upstream_bytes`, `http.client.request.duration`'s errors, `cachedaddy.evictions`),
+from the same values. `/metrics` and the OTLP exporters read the instruments; the stats rows are
+never exported as metrics, so nothing reaches Prometheus twice. The two differ where they should:
+`/metrics` is cumulative since the process started and per process; the history survives restarts
+and is summed across replicas. Where the instruments count at decision time (`cachedaddy.hits`
+when the handler chooses to serve from storage) the history counts the access line's result, so
+a request whose client left before the response head is `client_gone` there, not a hit.
+
+**Flushes.** Every `[stats] interval` (default `60s`), at every bucket's end, and at shutdown
+(after the drain and the evictor, before the store closes), the counts are taken (swapped to zero
+under the write lock) and added to the store in one `add_stats` call, to the hourly bucket and to
+its day. A flush's counts belong to the bucket in which the previous flush happened: every bucket
+ends with a flush, so the counts of one interval lie in one bucket, and a flush a moment late
+(`23:00:00.4`) still lands in the bucket it counted (`22:00`). A flush the store refuses puts its
+counts back for the next one, so a database outage loses nothing while the process lives; a
+crash or a kill loses at most one interval. Each replica flushes its own counts, adding to the
+same rows (redb: one write transaction; PostgreSQL: `insert ... on conflict do update set x = x +
+excluded.x`, rows in key order), so no leaseholder is needed and nothing is double counted.
+
+**Retention.** Once per bucket, the flush deletes hourly rows older than `hourly_retention`
+(default `7d`) and daily rows older than `daily_retention` (default `90d`), each from the bucket
+boundary. Daily rows are written by the same flushes as hourly ones, so there is no compaction
+job: a day's row is complete when the day ends, and nothing is lost when the hourly rows go.
+Rows are small (twelve counters): with the defaults, a cache with 1000 groups a bucket has at most
+about 168,000 hourly and 90,000 daily group rows.
+
+**Buckets.** An hour is `[stats] bucket` (`1h`), a day 24 of them from midnight UTC. A shorter
+bucket (it must divide an hour into whole seconds) only exists to watch buckets roll over in a
+test: with `bucket = "1m"`, a "day" is 24 minutes.
+
+**The API.** On the admin listener; JSON, `Cache-Control: no-store`. Every answer adds the counts
+not flushed yet to the current bucket, so it is live. Times are RFC 3339 in UTC to the second
+(`2026-11-29T10:00:00Z`); `from` and `to` also take a date (`2026-11-29`) or seconds since the
+Unix epoch, and are rounded down to their bucket. A bad parameter is 400 with
+`{"error": "..."}`; an unknown parameter too.
+
+- `GET /stats`: every configured cache (and any other with rows in range, `configured: false`)
+  with its `ecosystem`, `storage_bytes` now, and its counts over `24h` (the last 24 hourly
+  buckets, the current one included), `7d` and `30d` (daily buckets, today included); `total`
+  sums them and adds `storage_bytes` (every blob once, orphans included) and
+  `storage_bytes_cached` (the caches' sizes added up).
+- `GET /stats?period=hour|day[&from=][&to=][&cache=][&group=|&client=]`: a series, one point per
+  bucket from `from` to `to` inclusive, zeros included (default: the last 24 hours or 30 days; at
+  most 10,000 points). Without `cache`, every cache's rows are summed; with `group` or `client`,
+  that dimension's rows instead of the caches'.
+- `GET /stats/top?by=group|client[&cache=][&window=24h|7d|30d][&sort=<count>][&limit=]`: the
+  groups or named clients with the most of one count (default `requests`; any count above) over
+  the window, most first, ties by cache and name (default limit 20, at most 1000).
+
+```json
+{
+  "generated_at": "2026-11-29T10:15:02Z",
+  "bucket_seconds": 3600,
+  "caches": [
+    {
+      "cache": "npm", "ecosystem": "npm", "configured": true, "storage_bytes": 734003200,
+      "24h": { "requests": 18211, "hits": 16020, "misses": 1803, "revalidated": 310,
+               "stale": 0, "coalesced": 41, "negative": 37, "errors": 0,
+               "bytes_served": 9321000000, "upstream_bytes": 812000000,
+               "upstream_errors": 2, "evictions": 0 },
+      "7d": { "...": "..." }, "30d": { "...": "..." }
+    }
+  ],
+  "total": { "24h": { "...": "..." }, "7d": { "...": "..." }, "30d": { "...": "..." },
+             "storage_bytes": 901000000, "storage_bytes_cached": 734003200 }
+}
+```
+
+**Why built in, when Prometheus can keep this.** Prometheus recording rules over `/metrics`
+(`increase(cachedaddy_hits_total[1h])` recorded hourly, or `sum by (cache)` across replicas) are
+the usual answer, and they stay the answer for alerting and dashboards. But they need a
+Prometheus with long retention that someone runs; per-group counts cannot be Prometheus labels
+(each package a series: unbounded cardinality, which is why the instruments have none); counters
+reset on restart and are summed by the query; and "what used the cache this month, and which
+packages" should be one request to the cache itself (R37: nothing leaves the machine by default;
+R38: no extra service). Verdaccio has no download counts of its own (plugins add them, writing to
+PostgreSQL, Redis or Elasticsearch); Nexus Repository counts requests per day for its usage page,
+with no per-component counts or API (people parse its request log); Zot's metrics extension keeps
+per-repository download counters in memory, reset on restart, with no history; apt-cacher-ng's
+report page shows hits and misses since its logs began, read from its logs. The history here is
+the small part of those that a cache needs: counts by bucket, per cache and per group, kept by
+the store it already has.
 
 ## Configuration
 
@@ -3318,11 +3436,12 @@ secrets as `"<redacted>"` (or `"<redacted, read from /path>"`, see *Secrets from
 |---|---|
 | `[log]` | `format`: `json` (default) or `pretty`, overridden by `serve --log-format`; `level`: `info` (default) or `tracing` filter directives |
 | `[limits]` | `memory`: the memory cap (default `1GiB`); `max_size`: the global storage budget (optional) |
-| `[admin]` | `address` (default `127.0.0.1:9464`, local only); `allow`. Serves `/livez`, `/readyz`, `/startupz`, `/metrics`; never a client listener's address |
+| `[admin]` | `address` (default `127.0.0.1:9464`, local only); `allow`. Serves `/livez`, `/readyz`, `/startupz`, `/metrics`, `/stats`, `/stats/top`; never a client listener's address |
 | `[shutdown]` | `grace`: how long in-flight requests may run after SIGTERM (default `30s`) |
 | `[[listener]]` | `address`; `allow` and `trusted_proxies`: address prefixes; `forwarded_headers`: the family the trusted proxies set, `x-forwarded` (default) or `forwarded`, the other ignored; `tls = { cert, key }`: PEM files, or `tls = { certificate = "<name>" }`: a `[[certificate]]` ACME keeps; plain HTTP without. `max_connections` (default 1024), `max_header_size` (default `64KiB`, 1 KiB to 1 MiB), `header_timeout` (default `30s`), `body_timeout` (default `60s`), `idle_timeout` (default `2m`); `auth_failures = { max, per }`: refused client credentials per address (default 10 per `1m`, see *Client authentication*) |
 | `[spool]` | `path`: a directory on local disk for bodies in flight (default `/var/lib/cachedaddy/spool`) |
 | `[touches]` | `interval`: how often last-used times are written (default `60s`) |
+| `[stats]` | `interval`: how often counts are flushed to the metadata store (default `60s`, at least `1s`); `hourly_retention` (default `7d`), `daily_retention` (default `90d`); `max_groups`: groups counted on their own per cache and bucket (default `1000`, the rest `~other`); `clients`: named address prefixes, `{ ci = ["10.1.0.0/16"] }`; `bucket`: an hour's length (default `1h`; shorter only for tests). See *Stats history* |
 | `[eviction]` | `interval`: how often the evictor runs (default `5m`, at least `1s`); `low_water`: the percentage of a size limit usage is brought down to once past it (default `95`, 1 to 100); `orphan_grace`: how long an unreferenced blob is kept before it is deleted (default `10m`). The limits are `[limits] max_size` and each cache's `max_size` and `max_idle` |
 | `[[cache]]` | `name`; `type`: the protocol plugin; `hosts`: at least one, the rest aliases; `path_prefix` (default `/`); `allow`; `max_size`; `max_idle`; `max_request_body` (default `1MiB`); `fetch`, a table: `connect_timeout` (`10s`), `response_timeout` (`30s`), `read_timeout` (`60s`), `max_redirects` (`5`, at most 20), `redirect_hosts` (none), `redirect_private` (none: address prefixes a redirect or token realm on another host may reach although not public, see *The fetcher*), `negative_ttl` (the protocol's), `stale_if_error` (`1d`), `headers` (upstream credentials, secrets), `trace_context` (`false`: send `traceparent` to the upstream's own origin, see *Exporters*); `job_token`, a table: the cache's job-token validator, `type` and its keys (see below); `auth`: the `[[auth]]` schemes whose principals may use it (none: anonymous); `anonymous_from`: address prefixes admitted without a credential on a cache with `auth` (none; see *Client authentication*). Every other key is the plugin's |
 | `[cache.job_token]`, `type = "github"` | the Actions cache's job-token validator (`cachedaddy-auth-github`): `issuer` (`https://token.actions.githubusercontent.com`, which a runtime token's `iss` must equal exactly); `jwks_url` (none: the issuer's discovery document names it); `jwks_file` (none: a pinned key set for a site without internet access, never fetched, valid until the issuer rotates its keys); `leeway` (`60s`, the clock skew allowed on `exp` and `nbf`); `refresh` (`1h`); `cooldown` (`30s`, the least time between fetches for tokens naming unknown keys); `timeout` (`10s`) |
@@ -3395,7 +3514,7 @@ removed ones stop accepting and drain within the grace period in the background;
 `shutdown.grace` applies; the caches' `max_size` and `max_idle` apply to the evictor's next pass
 (a size limit's hysteresis starts afresh). A reload cannot change, and logs as needing a
 restart: a kept listener's `max_connections`, `[admin]`, `[log]`, `[limits]`, `[spool]`,
-`[touches]`, `[eviction]`, `[blob]`, `[metadata]`, `[coordination]` and the exporters. It warns only of those that
+`[touches]`, `[eviction]`, `[stats]`, `[blob]`, `[metadata]`, `[coordination]` and the exporters. It warns only of those that
 differ from the configuration the process started with (the plugin sections compared as written
 too, since their printed form hides secrets), naming each.
 
@@ -4138,7 +4257,7 @@ removed with a `RequestHeaderModifier` filter (`remove: ["X-Forwarded-Host"]`).
 | `cachedaddy` | the binary and its library: configuration loading, the plugin registry (one feature-gated line per plugin), logging, signals |
 | `cachedaddy-api` | every plugin trait and the owned types they exchange |
 | `cachedaddy-conformance` | the shared test suite for each trait |
-| `cachedaddy-core` | listeners, router, request pipeline, admin endpoints, metrics, the fetcher (coalescer, upstream client, spool, freshness, hot index, memory budget, touches), the pins, the evictor with the built-in policies, the orphan sweep and startup reconciliation, and the in-process coordinator, and the `Certificates` resolvers listeners take; then the stats accumulator |
+| `cachedaddy-core` | listeners, router, request pipeline, admin endpoints, metrics, the fetcher (coalescer, upstream client, spool, freshness, hot index, memory budget, touches), the pins, the evictor with the built-in policies, the orphan sweep and startup reconciliation, the in-process coordinator, the stats history, and the `Certificates` resolvers listeners take |
 | `cachedaddy-acme` | ACME: the manager (one task per certificate), orders, the DNS lookups around a challenge, its state in the metadata store; in every build, beside the core |
 | `cachedaddy-proto-{http,oci,apt,npm,pypi,maven,go,crates,composer,git,actions,tuf}` | protocol plugins, one per ecosystem |
 | `cachedaddy-blob-{fs,s3}` | blob stores |
