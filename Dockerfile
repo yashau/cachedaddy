@@ -12,15 +12,29 @@
 #
 # Every input is pinned: the Dockerfile frontend, both base images by digest, the Rust toolchain
 # (the build image is the toolchain pinned in mise.toml and rust-toolchain.toml: the three move
-# together), the cross C compiler from the Debian snapshot the build image was made from, and the
-# crates by Cargo.lock. With SOURCE_DATE_EPOCH set (as the image workflow does) BuildKit also
-# fixes the timestamps, so the same commit builds the same image.
+# together), the cross C compiler from the Debian snapshot the build image was made from,
+# cargo-auditable by checksum, and the crates by Cargo.lock. With SOURCE_DATE_EPOCH set (as the
+# image workflow does) BuildKit also fixes the timestamps, so the same commit builds the same image.
 #
 # Nothing in the image writes outside /var/lib/cachedaddy (the spool, and the default place for
 # fs blobs and the redb file), so it runs with a read-only root filesystem and a volume there.
 
 ARG RUST_IMAGE=docker.io/library/rust:1.100.0-slim-trixie@sha256:24516ae4487ab804e3db145c93f7240e58e225587ab9b7c62ea31a218727bf67
 ARG RUNTIME_IMAGE=gcr.io/distroless/cc-debian13:nonroot@sha256:29ee70762214fe8190cea04ef1c0a84a8365879e047ce8f911ae5a5ab2355fa2
+
+# cargo-auditable, the release mise.toml pins, prebuilt for the builder's own architecture and
+# checked against its SHA-256 (the same checksums mise.lock records). It builds the binary below
+# with its dependency list embedded (a `.dep-v0` section), which `cargo audit bin`, Trivy, Grype
+# and syft read; the image workflow fails a release whose binaries lack it. Move the version and
+# both checksums with mise.toml.
+FROM scratch AS cargo-auditable-amd64
+ADD --unpack=true --checksum=sha256:b45933cd4e6ad7be0b70bf62de81efd7ff33c6d254bfba059137aa0a6a9b6783 \
+    https://github.com/rust-secure-code/cargo-auditable/releases/download/v0.7.8/cargo-auditable-x86_64-unknown-linux-gnu.tar.xz /
+FROM scratch AS cargo-auditable-arm64
+ADD --unpack=true --checksum=sha256:a5c316bafde3585b85c55c568dbb9153f144f7dbbaa6c663c2a9037e3df66fe9 \
+    https://github.com/rust-secure-code/cargo-auditable/releases/download/v0.7.8/cargo-auditable-aarch64-unknown-linux-gnu.tar.xz /
+# hadolint ignore=DL3006
+FROM cargo-auditable-${BUILDARCH} AS cargo-auditable
 
 FROM --platform=$BUILDPLATFORM ${RUST_IMAGE} AS build
 ARG TARGETARCH
@@ -55,15 +69,17 @@ RUN set -eu; \
     else \
       : > /cross.env; \
     fi
+COPY --from=cargo-auditable /*/cargo-auditable /usr/local/cargo/bin/cargo-auditable
 WORKDIR /src
 COPY . .
-# Cached registry and target directory: they speed up a rebuild and never reach the image.
+# Cached registry and target directory: they speed up a rebuild and never reach the image. The
+# target cache's id names auditable so that one filled by a plain `cargo build` is never reused.
 RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
-    --mount=type=cache,target=/src/target,sharing=locked,id=cachedaddy-target-$TARGETARCH \
+    --mount=type=cache,target=/src/target,sharing=locked,id=cachedaddy-target-auditable-$TARGETARCH \
     set -eu; \
     . /cross.env; \
     triple="$(cat /triple)"; \
-    cargo build --release --locked --target "$triple" -p cachedaddy; \
+    cargo auditable build --release --locked --target "$triple" -p cachedaddy; \
     mkdir -p /out/var/lib/cachedaddy; \
     cp "target/$triple/release/cachedaddy" /out/cachedaddy
 
