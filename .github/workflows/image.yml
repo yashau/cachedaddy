@@ -1,0 +1,67 @@
+name: Image
+
+# Builds the container image (Dockerfile) for amd64 and arm64 and pushes it to GHCR, with
+# BuildKit's provenance and SBOM attestations beside it. Only on a release tag or by hand, never
+# on pull requests: CI minutes are metered, and the gate already builds the code. The arm64 image
+# is cross-compiled on the amd64 runner (no emulation).
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions: {}
+
+# One publish per ref at a time; a newer one waits rather than cancelling a push half done.
+concurrency:
+  group: image-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  image:
+    name: image
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # The commit's time fixes every timestamp in the image (BuildKit reads SOURCE_DATE_EPOCH),
+      # so the same commit builds the same image.
+      - name: Commit time
+        run: echo "SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)" >> "$GITHUB_ENV"
+      # buildx and BuildKit pinned, rather than whatever the runner image or the action picks.
+      # Nothing is cached: a release build reads no cache another workflow could have written.
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        with:
+          version: v0.39.1
+          cache-binary: false
+          driver-opts: image=moby/buildkit:v0.35.1@sha256:baf6138eb8c37644800c7c913fba051e840ebb9ba13eaf92d92ef9a1712d0b4c
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      # Tags: on v1.2.3, `1.2.3` and `1.2`; by hand, `sha-<commit>`. Labels and annotations carry
+      # the version, the commit and the source.
+      - id: meta
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          images: ghcr.io/${{ github.repository }}
+          tags: |
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=sha,format=long
+      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          annotations: ${{ steps.meta.outputs.annotations }}
+          # Pushed, with the layers' timestamps rewritten to SOURCE_DATE_EPOCH too.
+          outputs: type=registry,rewrite-timestamp=true
+          provenance: mode=max
+          sbom: true

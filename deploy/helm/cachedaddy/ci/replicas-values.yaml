@@ -1,0 +1,49 @@
+# Replicas on shared storage: S3 blobs, PostgreSQL metadata and leases, no volume. Nothing of
+# the single-node stores' defaults may reach the rendered S3 and PostgreSQL tables.
+# config-lacks: /var/lib/cachedaddy/blobs
+# config-lacks: metadata.redb
+replicaCount: 3
+persistence:
+  enabled: false
+config:
+  shutdown:
+    grace: 2m
+  cache:
+    - name: pypi
+      type: pypi
+      hosts: ["pypi.cache.example.org"]
+      upstream: "https://pypi.org/simple/"
+  blob:
+    type: s3
+    endpoint: "https://s3.example.org"
+    bucket: cachedaddy
+    access_key_id_file: /run/secrets/cachedaddy/s3/access-key-id
+    secret_access_key_file: /run/secrets/cachedaddy/s3/secret-access-key
+  metadata:
+    type: postgres
+    host: postgres.example.org
+    user: cachedaddy
+    database: cachedaddy
+  coordination:
+    type: postgres
+    host: postgres.example.org
+    user: cachedaddy
+    database: cachedaddy
+secretEnv:
+  - name: PGPASSWORD
+    secretName: cachedaddy-pg
+    key: password
+secretFiles:
+  - secretName: cachedaddy-s3
+    mountPath: /run/secrets/cachedaddy/s3
+terminationGracePeriodSeconds: 180
+service:
+  type: LoadBalancer
+  externalTrafficPolicy: Local
+topologySpreadConstraints:
+  - maxSkew: 1
+    topologyKey: kubernetes.io/hostname
+    whenUnsatisfiable: ScheduleAnyway
+    labelSelector:
+      matchLabels:
+        app.kubernetes.io/name: cachedaddy

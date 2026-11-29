@@ -1,0 +1,8 @@
+# Must fail: replicas on S3 and PostgreSQL metadata but in-process coordination.
+# expect: (have "s3", "postgres", "in-process")
+replicaCount: 2
+persistence:
+  enabled: false
+config:
+  blob: {type: s3, bucket: b}
+  metadata: {type: postgres}

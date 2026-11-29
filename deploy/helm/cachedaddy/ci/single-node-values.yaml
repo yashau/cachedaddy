@@ -1,0 +1,57 @@
+# One pod on a volume (the chart's default shape) with caches, secrets from existing Secrets as
+# an environment variable and as files, an Ingress and the ServiceMonitor. `mise run lint:k8s`
+# renders the chart with each file in this directory and checks the result.
+image:
+  digest: sha256:0000000000000000000000000000000000000000000000000000000000000000
+config:
+  limits:
+    memory: 1GiB
+    max_size: 100GiB
+  listener:
+    - address: "[::]:8080"
+      trusted_proxies: ["10.42.0.0/16"]
+      max_connections: 2048
+  cache:
+    - name: npm
+      type: npm
+      hosts: ["npm.cache.example.org"]
+      upstream: "https://registry.npmjs.org/"
+      max_size: 21474836480
+    - name: oci
+      type: oci
+      hosts: ["oci.cache.example.org"]
+      registries:
+        docker.io:
+          upstream: "https://registry-1.docker.io"
+          username: someone
+          password_file: /run/secrets/cachedaddy/dockerhub/token
+secretEnv:
+  - name: CACHEDADDY_CACHE__NPM__FETCH__HEADERS__AUTHORIZATION
+    secretName: cachedaddy
+    key: npm-authorization
+secretFiles:
+  - secretName: cachedaddy-dockerhub
+    mountPath: /run/secrets/cachedaddy/dockerhub
+    items:
+      - key: token
+        path: token
+persistence:
+  size: 200Gi
+  storageClass: fast
+  keep: true
+ingress:
+  enabled: true
+  className: nginx
+  hosts:
+    - host: npm.cache.example.org
+    - host: oci.cache.example.org
+      paths:
+        - path: /
+          pathType: Prefix
+  tls:
+    - secretName: cache-example-org-tls
+      hosts: [npm.cache.example.org, oci.cache.example.org]
+serviceMonitor:
+  enabled: true
+  labels:
+    release: prometheus
