@@ -302,7 +302,11 @@ async fn publish(
     let zone = dns::find_zone(resolvers, &name)
         .await
         .map_err(|error| format!("cannot find the zone of {name}: {error}"))?;
-    let servers = if acme.nameservers.is_empty() {
+    // A provider that reports propagation itself returns from `create` only once its service has
+    // the record everywhere: nothing to ask.
+    let servers = if provider.needs().reports_propagation {
+        Vec::new()
+    } else if acme.nameservers.is_empty() {
         dns::nameservers(resolvers, &zone)
             .await
             .map_err(|error| format!("cannot find {zone}'s nameservers: {error}"))?
