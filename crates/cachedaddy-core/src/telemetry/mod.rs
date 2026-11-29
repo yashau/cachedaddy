@@ -44,6 +44,33 @@ pub(crate) use layer::{end, random, traceparent};
 use layer::OWN;
 use send::Sender;
 
+/// The target of the error line a panic is logged as.
+pub const PANIC: &str = "cachedaddy::panic";
+
+/// Logs every panic as an error line (target [`PANIC`], with `location`, `thread` and
+/// `backtrace` fields) before the previous hook runs: stdout gets it as JSON, and every exporter
+/// taking errors ships it (Sentry as an unhandled exception). A panic in a request's task does
+/// not stop the process, so the line is sent like any other.
+pub fn log_panics() {
+    let previous = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let payload = info.payload();
+        let message = payload
+            .downcast_ref::<&str>()
+            .map(|text| (*text).to_owned())
+            .or_else(|| payload.downcast_ref::<String>().cloned())
+            .unwrap_or_else(|| "panic".to_owned());
+        let location = info.location().map_or_default(ToString::to_string);
+        let thread = std::thread::current()
+            .name()
+            .unwrap_or("unnamed")
+            .to_owned();
+        let backtrace = std::backtrace::Backtrace::force_capture();
+        tracing::error!(target: PANIC, location, thread, backtrace = %backtrace, "{message}");
+        previous(info);
+    }));
+}
+
 /// Collections of metrics held per exporter at most: each is cumulative, so a newer one carries
 /// everything an older one would.
 const METRIC_QUEUE: usize = 2;

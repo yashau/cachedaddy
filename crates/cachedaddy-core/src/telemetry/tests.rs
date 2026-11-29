@@ -406,6 +406,32 @@ async fn metrics_collections_reach_the_exporter() {
 }
 
 #[tokio::test]
+async fn a_panic_is_an_error_line_with_its_location_and_backtrace() {
+    let receiver = Receiver::start(Answer::Take).await;
+    let recorder = Recorder::new(&receiver, ALL);
+    let (telemetry, _guard) = install(recorder.clone(), held(64));
+    super::log_panics();
+    let caught = std::panic::catch_unwind(|| panic!("index {} out of bounds", 7));
+    assert!(caught.is_err());
+    let _ = std::panic::take_hook();
+    telemetry.shutdown(soon()).await;
+    let logs = recorder.logs();
+    let panic = logs
+        .iter()
+        .find(|log| log.target == super::PANIC)
+        .expect("the panic's line");
+    assert_eq!(panic.level, Level::Error);
+    assert_eq!(panic.message, "index 7 out of bounds");
+    let text = |key| field(&panic.fields, key).map_or_default(ToString::to_string);
+    assert!(text("location").contains("telemetry/tests.rs"), "{panic:?}");
+    assert_ne!(text("thread"), "");
+    assert!(
+        text("backtrace").contains("a_panic_is_an_error_line"),
+        "{panic:?}"
+    );
+}
+
+#[tokio::test]
 async fn the_level_an_exporter_takes_filters_its_logs() {
     let receiver = Receiver::start(Answer::Take).await;
     let errors = Takes {

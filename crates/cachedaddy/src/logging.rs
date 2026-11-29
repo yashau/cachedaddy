@@ -14,7 +14,8 @@ use crate::config::LogFormat;
 /// `tracing` filter directives, already validated with the configuration), and `telemetry`'s
 /// layer for the exporters, which sees the same events. `exporters` says whether any exporter is
 /// configured: without one, the core's spans are never created. The spans never reach stdout,
-/// whose lines stay as they are.
+/// whose lines stay as they are. Panics are logged too, as error lines (target
+/// `cachedaddy::panic`).
 ///
 /// # Errors
 ///
@@ -47,5 +48,7 @@ pub fn init(
         .with(stdout)
         .with(telemetry.layer(filter()?, exporters))
         .try_init()
-        .map_err(|error| error.to_string())
+        .map_err(|error| error.to_string())?;
+    cachedaddy_core::telemetry::log_panics();
+    Ok(())
 }
