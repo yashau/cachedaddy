@@ -2906,7 +2906,11 @@ bucket: raise `max` on the listener they use.
 
 **R22.** A client's credential never goes upstream: the fetcher strips `authorization`,
 `proxy-authorization` and `cookie` from every upstream request whatever the protocol copied, and
-sends only the cache's own `fetch.headers` and its token flow's.
+sends only the cache's own `fetch.headers` and its token flow's. The one protocol that forwards a
+client's `Authorization` (`Protocol::forwards_authorization`: the Actions cache's artifact calls,
+with the job's runtime token) never does so on a cache with auth schemes, whose `Authorization`
+is a credential of this cache. The Actions cache authenticates by job tokens (R11, its
+`job_token` validator), not by `auth`: naming `auth` on it would refuse every job token.
 
 **Logs and metrics.** The access line carries `principal` (the name) when a scheme allowed the
 request; `result` is `unauthorized` for a 401 and `limited` for a 429. No credential, user name

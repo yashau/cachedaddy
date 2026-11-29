@@ -902,6 +902,8 @@ pub(crate) struct Setup {
     pub(crate) coordinator: Option<Arc<dyn Coordinator>>,
     /// The exporters' telemetry, started, whose readers the metrics feed.
     pub(crate) telemetry: Option<crate::Telemetry>,
+    /// The cache's auth schemes; none by default.
+    pub(crate) auth: Vec<Arc<dyn cachedaddy_api::AuthScheme>>,
 }
 
 impl Default for Setup {
@@ -929,6 +931,7 @@ impl Default for Setup {
             wrap: None,
             coordinator: None,
             telemetry: None,
+            auth: Vec::new(),
         }
     }
 }
@@ -997,7 +1000,7 @@ impl Harness {
                 dead: format!("http://{dead}"),
                 redirect_hosts: vec!["localhost".to_owned()],
             }),
-            auth: Vec::new(),
+            auth: setup.auth,
             validator: None,
             fetch: setup.fetch,
         };
@@ -1498,6 +1501,41 @@ async fn a_protocol_may_forward_the_clients_authorization_to_its_own_origin_only
     assert_eq!(h.get_with("/p/echo", &job).await.status, 200);
     assert_eq!(
         h.upstream.seen("/echo")[1].headers["authorization"],
+        "Basic dXNlcjpwYXNz"
+    );
+    h.stop().await;
+}
+
+/// Allows every credential, as `client`.
+#[derive(Debug)]
+struct AnyCredential;
+
+impl cachedaddy_api::AuthScheme for AnyCredential {
+    fn authenticate<'a>(
+        &'a self,
+        _: &'a cachedaddy_api::Credential,
+    ) -> cachedaddy_api::BoxFuture<'a, cachedaddy_api::AuthDecision> {
+        Box::pin(async {
+            cachedaddy_api::AuthDecision::Allow(cachedaddy_api::Principal("client".to_owned()))
+        })
+    }
+}
+
+#[tokio::test]
+async fn a_cache_with_auth_never_forwards_the_clients_authorization() {
+    let h = Harness::with(Setup {
+        auth: vec![Arc::new(AnyCredential)],
+        ..Setup::default()
+    })
+    .await;
+    // On a cache with auth schemes, `Authorization` is this cache's credential: even a protocol
+    // that forwards it (the Actions cache's artifact calls) sends the cache's own instead.
+    let reply = h
+        .get_with("/f/echo", &[("authorization", "Bearer cache-credential")])
+        .await;
+    assert_eq!(reply.status, 200);
+    assert_eq!(
+        h.upstream.seen("/echo")[0].headers["authorization"],
         "Basic dXNlcjpwYXNz"
     );
     h.stop().await;
