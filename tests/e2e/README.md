@@ -159,6 +159,38 @@ at once, each with its own local repository, and counts the upstream fetches aga
 objects; `extras` checks the replayed checksum fields against Central's, a remembered 404, the
 strict layout and a refused deploy; `stop` disables the unit and deletes its data.
 
+## The crates cache
+
+[crates.sh](crates.sh) runs on its own unit (`cachedaddy-crates`, plain HTTP on port 18107,
+admin on `127.0.0.1:28107`, data in `/var/lib/cachedaddy-crates`): crates.io at `/crates`. It
+needs `E2E_SERVER`, `E2E_CLIENT` and the binary, plus mise on the client (rust through it, the
+minimal profile). `E2E_CRATES_*` at its top change the port, the pinned rust, the project's
+dependencies, the target fetched, the parallel run and the index TTL waited out. About 0.3 GB
+from the internet, the toolchain included:
+
+```sh
+./crates.sh setup client direct fresh fetch parallel forms extras stop
+```
+
+- `direct` runs `cargo fetch` for a project depending on tokio, serde, clap and reqwest, straight
+  from crates.io, into an empty `CARGO_HOME`.
+- `fetch` runs `cargo fetch` through the cache with source replacement, three times, and
+  compares every `.crate`'s sha256 and the `Cargo.lock` with the direct run's:
+  - cold, resolving with no lockfile;
+  - warm at once, with `--locked`, which must make no upstream request;
+  - warm again past the index TTL, which may only revalidate index files.
+- `parallel` runs 16 cold `cargo fetch --locked` at once, each with its own `CARGO_HOME`, and
+  counts the upstream fetches against the objects.
+- `forms` fetches through the index at the cache's root and through the `[registries]` form.
+- `extras` checks:
+  - the rewritten `config.json`;
+  - a crate with build metadata, verified against its index `cksum`;
+  - a wrong checksum, refused;
+  - a missing crate's remembered 404;
+  - `cargo search`;
+  - a refused `cargo publish`.
+- `stop` disables the unit and deletes its data.
+
 ## The apt cache
 
 [apt.sh](apt.sh) runs on its own unit (`cachedaddy-apt`, plain HTTP on port 18104 and HTTPS on

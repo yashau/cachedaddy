@@ -272,6 +272,7 @@ dependencies = [
  "cachedaddy-meta-pg",
  "cachedaddy-meta-redb",
  "cachedaddy-proto-apt",
+ "cachedaddy-proto-crates",
  "cachedaddy-proto-http",
  "cachedaddy-proto-maven",
  "cachedaddy-proto-npm",
@@ -435,6 +436,17 @@ dependencies = [
  "cachedaddy-api",
  "http",
  "serde",
+ "toml",
+]
+
+[[package]]
+name = "cachedaddy-proto-crates"
+version = "0.0.0"
+dependencies = [
+ "cachedaddy-api",
+ "http",
+ "serde",
+ "serde_json",
  "toml",
 ]
 

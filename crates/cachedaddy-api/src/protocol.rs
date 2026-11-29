@@ -45,8 +45,8 @@ pub trait Protocol: Send + Sync + Debug {
         ))
     }
 
-    /// Builds the document for a request classified [`Class::Synthesised`], such as crates'
-    /// `config.json`.
+    /// Builds the document for a request classified [`Class::Synthesised`], such as Go's
+    /// `/sumdb/<name>/supported`.
     ///
     /// # Errors
     ///
