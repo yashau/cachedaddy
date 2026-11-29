@@ -1046,10 +1046,13 @@ impl Harness {
             .await
             .unwrap();
         tokio::spawn(connection);
-        let mut request = http::Request::builder()
-            .method(method)
-            .uri(path)
-            .header("host", "cache.test");
+        let mut request = http::Request::builder().method(method).uri(path);
+        if !headers
+            .iter()
+            .any(|(name, _)| name.eq_ignore_ascii_case("host"))
+        {
+            request = request.header("host", "cache.test");
+        }
         for (name, value) in headers {
             request = request.header(*name, *value);
         }
@@ -2569,6 +2572,41 @@ async fn synthesised_pass_through_and_rewritten_documents() {
     assert_eq!(doc.header("content-type"), "text/plain");
     assert_eq!(h.get("/r/doc").await.text(), "see http://cache.test/file");
     assert_eq!(h.upstream.count("/doc"), 1);
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn spellings_of_one_host_share_one_rewritten_entry() {
+    let h = Harness::new().await;
+    // The five spellings of one Host the Envoy run sent: one fetch, one entry.
+    for host in [
+        "cache.test",
+        "CACHE.TEST",
+        "cache.test:80",
+        "cache.test.",
+        "Cache.Test.:80",
+    ] {
+        let doc = h.get_with("/r/doc", &[("host", host)]).await;
+        assert_eq!(doc.text(), "see http://cache.test/file", "{host}");
+    }
+    assert_eq!(h.upstream.count("/doc"), 1);
+    let entries = || async {
+        let mut entries = h
+            .metadata
+            .entries_by_last_used(CacheName::new("test").unwrap());
+        let mut count = 0;
+        while let Some(entry) = next(&mut entries).await {
+            entry.unwrap();
+            count += 1;
+        }
+        count
+    };
+    assert_eq!(entries().await, 1);
+    // Another port is another endpoint, with its own entry.
+    let doc = h.get_with("/r/doc", &[("host", "cache.test:8080")]).await;
+    assert_eq!(doc.text(), "see http://cache.test:8080/file");
+    assert_eq!(h.upstream.count("/doc"), 2);
+    assert_eq!(entries().await, 2);
     h.stop().await;
 }
 
