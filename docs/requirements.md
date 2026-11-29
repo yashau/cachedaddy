@@ -75,7 +75,9 @@ artefact's bytes.
   one. It also checks what it can (a digest in the URL, a Maven checksum, an OCI digest) and
   refuses to store a mismatch.
 - **R22. Upstream hygiene:** client credentials, cookies and forwarding headers are never sent
-  upstream; upstream TLS is verified; per-upstream connect and read timeouts; per-upstream
+  upstream, with one exception: the Actions cache forwards the calls it does not implement
+  (artifacts) to GitHub's results service with the job's runtime token, the credential that
+  service needs, to that host's own origin only (never to a redirect elsewhere); upstream TLS is verified; per-upstream connect and read timeouts; per-upstream
   credentials from configuration or files, never logged. A redirect from an upstream reaches
   only allowed hosts, and neither it nor a token request to a realm the upstream names on
   another host reaches a loopback, link-local or private address unless configured.
