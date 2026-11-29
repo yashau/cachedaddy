@@ -398,6 +398,7 @@ impl Protocol for Proto {
                 plan.upstreams
                     .insert(0, upstream(format!("{}/{rest}", self.dead)));
             }
+            "z" => plan.upstreams = vec![upstream(format!("{}/{rest}", self.dead))],
             _ => return Err(Error::NotFound),
         }
         Ok(plan)
@@ -1194,6 +1195,19 @@ async fn a_range_of_an_entry_still_arriving_follows_the_spool() {
 }
 
 #[tokio::test]
+async fn a_cold_body_advertises_ranges_with_or_without_a_length() {
+    let h = Harness::new().await;
+    // Ranges of either are served, from the spool or once the body is whole (above).
+    for path in ["/i/data/300000", "/i/chunked/300000"] {
+        let reply = h.get(path).await;
+        assert_eq!(reply.status, 200);
+        assert_eq!(reply.header("accept-ranges"), "bytes", "{path}");
+        assert_eq!(reply.body.unwrap(), data(300_000));
+    }
+    h.stop().await;
+}
+
+#[tokio::test]
 async fn synthesised_pass_through_and_rewritten_documents() {
     let h = Harness::new().await;
     let made = h.get("/s/config").await;
@@ -1333,6 +1347,43 @@ async fn large_body_child() {
     println!("a {LEN}-byte body, missed and hit, grew peak resident memory by {grown} bytes");
     assert!(grown < BOUND, "peak resident memory grew by {grown} bytes");
     assert_eq!(h.upstream.count(&format!("/data/{LEN}")), 1);
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn an_unreachable_upstream_with_nothing_cached_is_warned_of_once_a_minute() {
+    let captured = crate::tests::Captured::default();
+    let writer = captured.clone();
+    let _second = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+    let _logging = tracing::subscriber::set_default(
+        tracing_subscriber::fmt()
+            .json()
+            .with_writer(move || writer.clone())
+            .finish(),
+    );
+    let h = Harness::new().await;
+    for n in 0..3 {
+        assert_eq!(h.get(&format!("/z/{n}")).await.status, 502);
+    }
+    let text = String::from_utf8(captured.0.lock().unwrap().clone()).unwrap();
+    let warnings: Vec<&str> = text
+        .lines()
+        .filter(|l| l.contains("nothing is cached to serve instead"))
+        .collect();
+    assert_eq!(warnings.len(), 1, "one per host a minute: {warnings:#?}");
+    for field in [
+        "\"level\":\"WARN\"",
+        "\"cache\":\"test\"",
+        "\"host\":\"127.0.0.1\"",
+        "\"status\":502",
+        "Connection refused",
+    ] {
+        assert!(
+            warnings[0].contains(field),
+            "{field} missing from {}",
+            warnings[0]
+        );
+    }
     h.stop().await;
 }
 
