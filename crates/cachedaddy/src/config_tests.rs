@@ -1321,6 +1321,60 @@ fn caches_name_their_auth_schemes() {
     assert_eq!(npm.auth.len(), 2, "the route checks with both");
     let (open, _) = table.route("open.example.org", "/").unwrap();
     assert_eq!(open.auth.len(), 0);
+    assert_eq!(npm.anonymous_from, []);
+}
+
+#[test]
+fn anonymous_prefixes_go_with_auth() {
+    let text = AUTH.replace(
+        "auth = [\"staff\", \"dummy\"]",
+        "auth = [\"staff\", \"dummy\"]\nanonymous_from = [\"10.0.0.0/8\", \"2001:db8::/32\"]",
+    );
+    let loaded = loaded(&text, &[]);
+    let printed = render(&loaded.config).unwrap();
+    assert!(
+        printed.contains("anonymous_from = [\"10.0.0.0/8\", \"2001:db8::/32\"]"),
+        "{printed}"
+    );
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let instances = runtime.block_on(loaded.plugins.build()).unwrap();
+    let table = crate::serve::routes(
+        &loaded.config,
+        &instances.caches,
+        &instances.validators,
+        &instances.auth,
+    )
+    .unwrap();
+    let (npm, _) = table.route("npm.example.org", "/").unwrap();
+    let inside: std::net::IpAddr = "10.1.2.3".parse().unwrap();
+    assert!(npm.anonymous_from.iter().any(|p| p.contains(inside)));
+    assert_eq!(npm.anonymous_from.len(), 2);
+    // A cache without auth admits everyone already: the setting would mean nothing.
+    let found = problems(
+        &AUTH.replace(
+            "hosts = [\"open.example.org\"]",
+            "hosts = [\"open.example.org\"]\nanonymous_from = [\"10.0.0.0/8\"]",
+        ),
+        &[],
+    );
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert!(
+        found[0].starts_with("cache.open.anonymous_from: a cache without `auth`"),
+        "{found:?}"
+    );
+    let found = problems(
+        &AUTH.replace(
+            "hosts = [\"open.example.org\"]",
+            "hosts = [\"open.example.org\"]\nanonymous_from = [\"not-a-prefix\"]",
+        ),
+        &[],
+    );
+    assert!(
+        found[0].starts_with("cache.open.anonymous_from"),
+        "{found:?}"
+    );
 }
 
 fn loaded_with(text: &str) -> Loaded {
