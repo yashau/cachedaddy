@@ -1,0 +1,5 @@
+# Must fail: Kubernetes would kill the pod before the drain (2m) ends.
+# expect: terminationGracePeriodSeconds (60) must be longer
+config:
+  shutdown: {grace: 2m}
+terminationGracePeriodSeconds: 60

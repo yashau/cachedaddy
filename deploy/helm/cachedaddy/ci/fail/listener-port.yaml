@@ -1,0 +1,5 @@
+# Must fail: no listener on ports.http.
+# expect: no config.listener address uses ports.http
+config:
+  listener:
+    - address: "[::]:3142"

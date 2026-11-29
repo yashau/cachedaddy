@@ -3130,6 +3130,73 @@ pod's group) and the override set, and was refused with the files at `0644`.
   pseudo-headers, but no doc or test shows `:path`); it is a fact to check on a test VM, not a
   dependency, since the lease makes affinity optional.
 
+### Container image
+
+The `Dockerfile` at the repository's root builds `ghcr.io/yashau/cachedaddy` for amd64 and
+arm64; `.github/workflows/image.yml` pushes it, with BuildKit's provenance and SBOM
+attestations, on a `v*` tag or by hand, never on a pull request.
+
+- **Base: distroless `cc` (Debian 13), the binary linked dynamically against glibc.** The binary
+  needs only glibc, libm and libgcc_s: TLS is rustls with `ring` (no OpenSSL), and the only C it
+  carries is ring's and zstd's, compiled in. `cc` adds those to distroless's `base` (CA
+  certificates, tzdata, `/etc/passwd` with `nonroot`, 65532), with no shell or package manager.
+  The CA bundle matters: the S3 client verifies with the platform's roots
+  (`rustls-platform-verifier`), the fetcher and PostgreSQL with the roots built in.
+- **Not a static musl build, though one works.** `x86_64-unknown-linux-musl` builds unchanged
+  (Alpine's toolchain; tested on a test VM: a static-pie binary, an image of 13 MB compressed on
+  distroless `static`, against 22 MB) but it is slower: musl's allocator and memcpy are slower
+  under many threads, and cachedaddy is a multi-threaded server moving bodies. Measured on the
+  test VMs (oha from one VM, both images on another with 4 cores, hot hits, 15 s each): 64 KiB
+  hits at 64 connections 12,100 requests/s with glibc and 6,900 with musl (43% fewer, and more
+  CPU per request); 1 MiB hits at 16 connections 1,950 against 1,340; at 64 connections both hit
+  the network's limit (about 2.8 GB/s). Making musl fast means bringing an allocator (mimalloc or
+  jemalloc, a dependency and C code of their own); the 9 MB saved is not worth that.
+- **Reproducible:** both base images and the Dockerfile frontend pinned by digest, the build image
+  is the Rust toolchain pinned in `mise.toml` (they move together), the arm64 cross compiler comes
+  from the Debian snapshot the build image was made from (`DEBIAN_SNAPSHOT`), crates by
+  `Cargo.lock`, and the workflow sets `SOURCE_DATE_EPOCH` to the commit's time with
+  `rewrite-timestamp`. The arm64 image is cross-compiled on the build host, never emulated.
+- **Contract (R47):** runs as 65532 with a read-only root filesystem; the only writable path is
+  `/var/lib/cachedaddy` (spool, and the default place for fs blobs and redb), a volume. The
+  default command is `serve --config /etc/cachedaddy/config.toml`; ports 8080 (client) and 9464
+  (admin) are the convention, and the configuration must move `[admin] address` off loopback for
+  probes to reach it. No `HEALTHCHECK`: the binary has no check command and the image no HTTP
+  client; orchestrators probe `/livez`, `/readyz` and `/startupz`. Signing (cosign) is not done
+  yet.
+- **Run on the test VMs** (Docker 29, `--read-only --cap-drop ALL --security-opt
+  no-new-privileges`, a named volume): the process is uid 65532 with no capabilities, seccomp on;
+  HashiCorp release files fetched from another VM matched their published SHA-256 and hit after
+  a restart. SIGTERM (`docker stop`) dropped `/readyz` to 503 at once and exited 0 when the
+  download in flight finished, or cut it at `shutdown.grace`. Two builds from scratch with the
+  same `SOURCE_DATE_EPOCH` gave identical image manifests for both platforms (only BuildKit's
+  provenance attestation differs). **A gap:** under Docker the client of a drained download lost
+  its last 3.5 MB (curl exit 56): cachedaddy exits once the body is written to the socket, and
+  Docker removes the container's network namespace, kernel send buffers with it. The same binary
+  under systemd, and the chart's pod on k3s, delivered every byte. The drain should wait for each
+  connection's send queue to empty (or for the client to close) before the process exits.
+
+### Helm chart
+
+`deploy/helm/cachedaddy` (its README and `values.yaml` are the reference): a Deployment, a
+Service, optionally an Ingress, an admin Service and a ServiceMonitor; the configuration as YAML
+rendered to TOML in a ConfigMap; secrets from existing Secrets as `secretKeyRef` variables or
+files mounted for `<key>_file`; a PersistentVolumeClaim at `/var/lib/cachedaddy` for the
+single-node stores. One workload kind for both shapes: a Deployment with `Recreate` for one pod
+on its own volume, a rolling update for replicas. It refuses more than one replica unless blobs
+are in S3 and metadata and leases in PostgreSQL, refuses an admin listener the probes cannot
+reach, and derives the termination grace period from `shutdown.grace` plus the preStop sleep.
+`mise run lint:k8s` lints it, renders it with each values file in its `ci/` directory, checks the
+renderings against the Kubernetes 1.30 and 1.34 schemas, and checks that each file in
+`ci/fail/` is refused with the expected reason.
+
+Run on k3s 1.34 on a test VM: the single-node shape (local-path volume, a NodePort, a header
+from a Secret file and an override from `secretKeyRef`) served misses and hits to another VM,
+ran as 65532 with a read-only root, no capabilities and seccomp, and on deletion slept, drained
+and delivered a download in flight whole; the replicated shape (two pods, RustFS and PostgreSQL)
+answered 20 concurrent requests for one new file, spread over both pods, with one upstream fetch.
+A Secret mounted with `defaultMode: 0400` was readable too: the kubelet adds the group's read
+bit for the pod's `fsGroup`, so the files are `0440`, owned by root and that group.
+
 ## Workspace layout
 
 | Crate | Holds |
