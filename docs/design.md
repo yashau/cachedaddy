@@ -3300,7 +3300,8 @@ pod's group) and the override set, and was refused with the files at `0644`.
 
 The `Dockerfile` at the repository's root builds `ghcr.io/yashau/cachedaddy` for amd64 and
 arm64; `.github/workflows/image.yml` pushes it, with BuildKit's provenance and SBOM
-attestations, on a `v*` tag or by hand, never on a pull request.
+attestations, on a `v*` tag or by hand, never on a pull request, and signs it with GitHub artifact
+attestations.
 
 - **Base: distroless `cc` (Debian 13), the binary linked dynamically against glibc.** The binary
   needs only glibc, libm and libgcc_s: TLS is rustls with `ring` (no OpenSSL), and the only C it
@@ -3327,8 +3328,32 @@ attestations, on a `v*` tag or by hand, never on a pull request.
   default command is `serve --config /etc/cachedaddy/config.toml`; ports 8080 (client) and 9464
   (admin) are the convention, and the configuration must move `[admin] address` off loopback for
   probes to reach it. No `HEALTHCHECK`: the binary has no check command and the image no HTTP
-  client; orchestrators probe `/livez`, `/readyz` and `/startupz`. Signing (cosign) is not done
-  yet.
+  client; orchestrators probe `/livez`, `/readyz` and `/startupz`.
+- **Signed with GitHub artifact attestations**, each signed with a short-lived Sigstore
+  certificate issued to the workflow and pushed to GHCR beside the image as an OCI referrer of the
+  image index: SLSA build provenance (`actions/attest-build-provenance`), and an SPDX SBOM of the
+  source's dependency tree (syft over the checkout, through `anchore/sbom-action`, attested with
+  `actions/attest`'s `sbom-path`), which BuildKit's SBOM of the image cannot list since the binary
+  carries no record of its crates. Both name the index's digest, and the index names each
+  platform's manifest and BuildKit's SBOM and provenance manifests by digest, so those are covered
+  too. A dispatched run attests as well: its `sha-<commit>` image is pushed and can be pulled.
+  Users verify with the GitHub CLI (`--repo yashau/cachedaddy` pins the repository rather than
+  the owner; add `--predicate-type https://spdx.dev/Document/v2.3` for the SBOM; for a private
+  image, `docker login ghcr.io` first):
+
+  ```sh
+  gh attestation verify oci://ghcr.io/yashau/cachedaddy:<tag> --owner yashau
+  ```
+
+  **Attestations work only once the repository is public.** On GitHub Free, Pro and Team they are
+  available for public repositories only; private ones need Enterprise Cloud. The owner's account
+  is Pro and the repository goes public before the first `v*` tag; until then a run of the
+  workflow is expected to fail at the attestation step, after the image is pushed (not tried:
+  the workflow has not run). A public repository's attestations are signed by Sigstore's
+  public-good instance and logged in its public transparency log (Rekor). The job also holds
+  `artifact-metadata: write` for storage records (the linked-artifacts page), as GitHub's example
+  does, though `actions/attest` creates them only for organisation-owned repositories and skips
+  them here.
 - **Run on the test VMs** (Docker 29, `--read-only --cap-drop ALL --security-opt
   no-new-privileges`, a named volume): the process is uid 65532 with no capabilities, seccomp on;
   HashiCorp release files fetched from another VM matched their published SHA-256 and hit after
