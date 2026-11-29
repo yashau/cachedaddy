@@ -31,6 +31,14 @@ pub trait BlobHarness: Send + Sync + Sized + 'static {
 
     /// The store.
     fn store(&self) -> Arc<dyn BlobStore>;
+
+    /// Why the suite cannot run here, or `None` (the default) if it can: a backend whose server
+    /// is only on CI and the test machines says so, and each case then passes after printing
+    /// the reason.
+    #[must_use]
+    fn skip() -> Option<String> {
+        None
+    }
 }
 
 /// Puts `data` in chunks of 16 KiB, panicking on failure, and returns its digest.
@@ -359,7 +367,7 @@ pub async fn large_streamed_put<H: BlobHarness>() {
     const CHUNK: usize = 64 * 1024;
     let harness = H::new().await;
     let store = harness.store();
-    let chunk = Bytes::from(data(CHUNK, 7));
+    let chunk = data(CHUNK, 7);
     let count = usize::try_from(LARGE).unwrap() / CHUNK;
     let mut hasher = Sha256::new();
     for _ in 0..count {
@@ -368,8 +376,12 @@ pub async fn large_streamed_put<H: BlobHarness>() {
     let digest = Digest::from_bytes(hasher.finalize().into());
     let before = resident_memory();
 
+    // Each chunk is a buffer of its own, made as the store asks for it, as a body read from
+    // the network or a spool is: a store that kept the chunks it was given would hold the whole
+    // object, where clones of one buffer would cost it nothing.
+    let chunks = std::iter::repeat_n(chunk, count).map(Bytes::from);
     store
-        .put(digest, LARGE, body(std::iter::repeat_n(chunk, count)))
+        .put(digest, LARGE, body(chunks))
         .await
         .expect("the large put");
     let mut read = store.get(digest, ByteRange::FULL).await.unwrap();

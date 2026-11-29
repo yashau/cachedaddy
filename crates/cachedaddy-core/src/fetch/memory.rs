@@ -118,7 +118,7 @@ impl Memory {
     pub(crate) fn new(limit: u64, fixed: u64) -> Result<Arc<Self>, String> {
         if fixed >= limit {
             return Err(format!(
-                "the memory cap of {limit} bytes is not above the {fixed} bytes set aside for the metadata store's cache and the listeners' connection buffers"
+                "the memory cap of {limit} bytes is not above the {fixed} bytes set aside for the stores' own memory (the metadata store's cache, the blob store's upload buffers) and the listeners' connection buffers"
             ));
         }
         Ok(Arc::new(Self {
