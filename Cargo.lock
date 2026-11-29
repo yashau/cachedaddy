@@ -402,6 +402,7 @@ dependencies = [
 name = "cachedaddy-api"
 version = "0.0.0"
 dependencies = [
+ "base64 0.23.1",
  "bytes",
  "futures-core",
  "serde",

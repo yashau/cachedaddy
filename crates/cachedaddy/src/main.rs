@@ -168,8 +168,8 @@ fn meta_command(command: MetaCommand) -> ExitCode {
         Ok(counts) => {
             // Standard error: an export's standard output is the dump.
             eprintln!(
-                "{done} {} blobs and {} entries",
-                counts.blobs, counts.entries
+                "{done} {} blobs, {} entries, {} state documents and {} stats rows",
+                counts.blobs, counts.entries, counts.state, counts.stats
             );
             ExitCode::SUCCESS
         }
