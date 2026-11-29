@@ -5,18 +5,20 @@
 //! - **`packages.json`** is fetched and rewritten so every URL Composer reads from it names the
 //!   cache, through the alias the client used: `metadata-url`, the online endpoints (`search`,
 //!   `list`, `providers-api`, `notify-batch`, `security-advisories.api-url`) and the filter
-//!   list's `summary-url`. Upstream dist `mirrors` and the Composer 1 keys are dropped. Mutable,
-//!   fresh for `metadata_ttl` (ten minutes).
+//!   list's `summary-url`; and the cache becomes the repository's preferred dist mirror
+//!   (`mirrors`), in place of upstream's. The Composer 1 keys are dropped. Mutable, fresh for
+//!   `metadata_ttl` (ten minutes).
 //! - **Package metadata** (`/p2/<vendor>/<name>.json` and `~dev.json`) is mutable like
 //!   `packages.json`, revalidated with upstream's `Last-Modified` (Composer's own
-//!   `If-Modified-Since` is answered by the cache), and rewritten so the `dist.url` of each
-//!   version the cache serves names the cache: GitHub archives by commit, and archives on the
-//!   configured `dist_hosts`. Every other byte stays. An answer older than the cached file (a
-//!   lagging CDN node, which Packagist warns mirrors about) is not taken.
-//! - **Dist archives** (`/dists/...`) are immutable: a GitHub archive is by commit, fetched from
-//!   `codeload.github.com` (never the API, so no rate limit or token applies); an archive on
-//!   another allowed host is verified against the `shasum` its URL carries, when the metadata
-//!   gave one.
+//!   `If-Modified-Since` is answered by the cache), and served as upstream sent it: every
+//!   `dist.url` stays upstream's. An answer older than the cached file (a lagging CDN node, which
+//!   Packagist warns mirrors about) is not taken.
+//! - **Dist mirror requests** (`/dists/<vendor>/<name>/<version>/<reference>.<type>`) are
+//!   planned from the package's metadata ([`Class::Dependent`]): the version with that reference
+//!   names the archive. A GitHub archive by commit is fetched from `codeload.github.com` (never
+//!   the API, so no rate limit or token applies); an archive on one of `dist_hosts` is verified
+//!   against the metadata's `shasum`, when it gives one. Both are immutable. Any other archive,
+//!   or a reference the metadata does not have, is 404, and Composer goes on to the `dist.url`.
 //! - **Online endpoints** (search, the package list, providers, install notifications, the
 //!   security advisory API) are forwarded uncached to the API, or refused with `online =
 //!   "refuse"`. Any other write is 405, any other path 404, without asking upstream (R43).
@@ -32,11 +34,11 @@ use cachedaddy_api::{
     BoxFuture, Bytes, CacheKey, Checksum, Class, Document, Error, Headers, Method, Plan, Request,
     Result, UpstreamRequest,
 };
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 
 pub use config::{Base, ComposerConfig, DistHost, Online as OnlineMode};
 
-use path::{Online, Target};
+use path::{Mirror, Online, Target};
 
 /// The factory, registered as `type = "composer"`.
 #[derive(Debug, Clone, Copy, Default)]
@@ -58,12 +60,11 @@ pub struct Composer {
     config: ComposerConfig,
 }
 
-/// The keys of `packages.json` dropped: upstream's own dist and source mirrors (a preferred one
-/// would send Composer around the cache), and Composer 1's provider listings, which Packagist
-/// no longer serves and Composer 2 ignores once `metadata-url` is set. `metadata-changes-url`
-/// is the feed mirrors poll, which the cache cannot keep the promise of.
-const DROPPED: [&str; 5] = [
-    "mirrors",
+/// The keys of `packages.json` dropped: Composer 1's provider listings, which Packagist no
+/// longer serves and Composer 2 ignores once `metadata-url` is set. `metadata-changes-url` is
+/// the feed mirrors poll, which the cache cannot keep the promise of. (Upstream's `mirrors` are
+/// replaced by the cache's own.)
+const DROPPED: [&str; 4] = [
     "providers-url",
     "provider-includes",
     "providers-lazy-url",
@@ -98,13 +99,31 @@ impl Composer {
             .any(|host| host.as_str() == authority)
     }
 
-    fn target<'a>(&self, request: &'a Request) -> Result<Target<'a>> {
-        path::target(
-            &request.path,
-            request.query.as_deref(),
+    /// The plan for the archive of `mirror`, from its package's metadata.
+    fn archive(&self, mirror: &Mirror<'_>, metadata: &[u8]) -> Result<Plan> {
+        let dist = json::find(metadata, mirror.package, mirror.reference)
+            .map_err(|error| Error::Invalid(format!("the package metadata: {error}")))?
+            .ok_or(Error::NotFound)?;
+        // The type is in the URL Composer built; another one is not the archive it wants.
+        if dist.kind.as_deref().is_some_and(|kind| kind != mirror.kind) {
+            return Err(Error::NotFound);
+        }
+        let origin = path::origin(
+            &dist.url,
+            dist.shasum.as_deref(),
             self.config.codeload.as_str(),
             |authority| self.allowed(authority),
         )
+        .ok_or(Error::NotFound)?;
+        Ok(Plan {
+            key: CacheKey::new(origin.key),
+            class: Class::Immutable,
+            upstreams: vec![Self::get(origin.url)],
+            expected_digest: None,
+            rewrite: false,
+            group: Some(mirror.package.to_owned()),
+            fresh_after: Vec::new(),
+        })
     }
 
     /// Whether the online endpoints go upstream.
@@ -201,6 +220,15 @@ impl Composer {
         for key in DROPPED {
             root.remove(key);
         }
+        // Composer tries a preferred mirror before each archive's own URL, and that URL next
+        // (`Package::getUrls`, `FileDownloader`).
+        root.insert(
+            "mirrors".to_owned(),
+            json!([{
+                "dist-url": format!("{base}/dists/%package%/%version%/%reference%.%type%"),
+                "preferred": true,
+            }]),
+        );
         let online = self.online().is_some();
         for (key, below) in ONLINE_KEYS {
             if online && root.contains_key(key) {
@@ -259,8 +287,7 @@ impl Composer {
     fn list_path<'u>(&self, url: &'u str) -> Option<&'u str> {
         let upstream = self.config.upstream.as_str();
         let path = url.strip_prefix(upstream).unwrap_or(url);
-        let ok = path.starts_with("/lists/")
-            && matches!(path::target(path, None, "", |_| false), Ok(Target::List));
+        let ok = path.starts_with("/lists/") && matches!(path::target(path), Ok(Target::List));
         ok.then_some(path)
     }
 }
@@ -277,41 +304,49 @@ fn read_only() -> Error {
 impl cachedaddy_api::Protocol for Composer {
     fn classify(&self, request: &Request) -> Result<Plan> {
         let read = matches!(request.method, Method::Get | Method::Head);
-        Ok(match self.target(request)? {
+        Ok(match path::target(&request.path)? {
             Target::Online(online) => return self.online_plan(request, online),
             _ if !read => return Err(read_only()),
             Target::Root => self.document("/packages.json", true, None),
-            Target::Metadata { name, .. } => {
-                self.document(&request.path, true, Some(name.to_owned()))
-            }
+            Target::Metadata { name } => self.document(&request.path, false, Some(name.to_owned())),
             Target::List => self.document(&request.path, false, None),
-            Target::Dist(dist) => Plan {
-                key: CacheKey::new(dist.key),
-                class: Class::Immutable,
-                upstreams: vec![Self::get(dist.url)],
+            Target::Mirror(mirror) => Plan {
+                key: CacheKey::new(request.path.as_str()),
+                class: Class::Dependent,
+                upstreams: Vec::new(),
                 expected_digest: None,
                 rewrite: false,
-                group: Some(dist.package),
+                group: Some(mirror.package.to_owned()),
                 fresh_after: Vec::new(),
             },
         })
     }
 
+    /// A dist mirror request's package metadata: `~dev.json` for a dev version.
+    fn dependency(&self, request: &Request) -> Result<String> {
+        match path::target(&request.path)? {
+            Target::Mirror(mirror) => Ok(mirror.metadata()),
+            _ => Err(Error::NotFound),
+        }
+    }
+
+    /// The archive of the version whose dist reference the request names. A reference the
+    /// metadata does not have is 404, whether it is newer than the cached file or was never
+    /// there: Composer goes on to the archive's own URL, and the next revalidation of the file
+    /// (within `metadata_ttl`) brings a new release in. Revalidating on a miss would let any
+    /// client send the cache upstream at will.
+    fn resolve(&self, request: &Request, dependency: Document) -> Result<Plan> {
+        match path::target(&request.path)? {
+            Target::Mirror(mirror) => self.archive(&mirror, &dependency.body),
+            _ => Err(Error::NotFound),
+        }
+    }
+
     fn rewrite(&self, request: &Request, document: Document) -> Result<Document> {
         let base = request.base_url.as_str();
-        let body = match self.target(request)? {
+        let body = match path::target(&request.path)? {
             Target::Root => self.rewrite_root(base, &document.body)?,
-            Target::Metadata { .. } => json::rewrite_dists(&document.body, |package, dist| {
-                let url = dist.get("url")?.as_str()?;
-                let shasum = dist.get("shasum").and_then(Value::as_str);
-                path::link(base, &package.to_ascii_lowercase(), url, shasum, |a| {
-                    self.allowed(a)
-                })
-            })
-            .map_err(|error| {
-                Error::Invalid(format!("the package metadata is not JSON: {error}"))
-            })?,
-            _ => return Err(Error::Invalid("only metadata is rewritten".to_owned())),
+            _ => return Err(Error::Invalid("only packages.json is rewritten".to_owned())),
         };
         let mut headers = Headers::new();
         headers.append("content-type", "application/json");
@@ -330,20 +365,17 @@ impl cachedaddy_api::Protocol for Composer {
         self.config.negative_ttl.0
     }
 
-    /// The SHA-1 a dist path names (the metadata's `shasum`). It is part of the key, so a
-    /// request naming a wrong one fails only its own fetch.
+    /// The SHA-1 of an archive on one of `dist_hosts` (the metadata's `shasum`), which its key
+    /// names.
     fn request_checksums(&self, request: &Request, plan: &Plan) -> Vec<Checksum> {
+        let _ = request;
         if plan.class != Class::Immutable {
             return Vec::new();
         }
-        match self.target(request) {
-            Ok(Target::Dist(dist)) => dist
-                .sha1
-                .and_then(|sha1| Checksum::from_hex(&sha1))
-                .into_iter()
-                .collect(),
-            _ => Vec::new(),
-        }
+        path::key_sha1(plan.key.as_str())
+            .and_then(Checksum::from_hex)
+            .into_iter()
+            .collect()
     }
 
     /// `packages.json`, the metadata files and the filter lists: JSON. Never a dist archive.

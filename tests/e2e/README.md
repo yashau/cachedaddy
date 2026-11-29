@@ -197,33 +197,41 @@ from the internet, most of it the toolchain (each fetch of the project is 12 MB)
 
 [composer.sh](composer.sh) runs on its own unit (`cachedaddy-composer`, plain HTTP on port
 18108, admin on `127.0.0.1:28108`, data in `/var/lib/cachedaddy-composer`): Packagist at
-`/composer` with every default, and again at `/composer-offline` with `online = "refuse"`. It
-needs `E2E_SERVER`, `E2E_CLIENT` and the binary, plus sudo on the client (PHP's CLI from the
-distribution's archive). Composer is its versioned phar, its sha256 checked. `E2E_COMPOSER_*` at
-its top change the port, Composer's version and sha256, the project's requirements and the
-parallel run. About 0.1 GB from the internet (each resolution of the project is 74 packages,
-8 MB):
+`/composer` with `dist_hosts = ["gitlab.com"]` (`E2E_COMPOSER_DIST_HOSTS`), and again at
+`/composer-offline` with `online = "refuse"`. It needs `E2E_SERVER`, `E2E_CLIENT` and the
+binary, plus sudo on the client (PHP's CLI from the distribution's archive). Composer is its
+versioned phar, its sha256 checked. `E2E_COMPOSER_*` at its top change the port, Composer's
+version and sha256, the project's requirements, the dist hosts and the parallel run. About
+0.2 GB from the internet (each resolution of the project is about 75 packages, 8 MB):
 
 ```sh
-./composer.sh setup client direct fresh install parallel revalidate extras stop
+./composer.sh setup client direct fresh install unreachable lockmove parallel revalidate extras stop
 ```
 
-- `direct` runs `composer update` for a project requiring laravel/framework, guzzle and monolog,
-  straight from Packagist, with an empty `COMPOSER_HOME` and cache.
+- `direct` runs `composer update` for a project requiring laravel/framework, guzzle, monolog and
+  haydenpierce/class-finder (its archives on GitLab), straight from Packagist, with an empty
+  `COMPOSER_HOME` and cache.
 - `install` goes through the cache (`composer config -g repos.packagist composer ...` and
   `secure-http false`), each with an empty `COMPOSER_HOME` and cache, and compares every
-  archive's sha256 and the lock with the direct run's (the lock but for the dist URLs and
-  `notification-url`, which name the cache):
+  archive's sha256 and the lock with the direct run's: the lock must be the same, dist URLs
+  included, but for each package's `dist.mirrors` (which must be the cache's mirror) and
+  `notification-url`:
   - cold, `composer update`, resolving;
   - warm, `composer install` from that lock, which must make no upstream request;
   - warm again, resolving, which must make none inside the metadata TTL.
+- `unreachable` stops the unit and runs `composer install` from the cache's lock: every archive
+  must come from its `dist.url` (no package from source), equal to the direct run's.
+- `lockmove` runs `composer update --lock` through the cache on the direct run's lock: every
+  package must gain the cache's mirror and nothing else may change; then `composer install`
+  from it must take every archive through the cache.
 - `parallel` runs 16 cold `composer update` at once, each with its own `COMPOSER_HOME` and
   cache, and counts the upstream fetches against the objects.
 - `revalidate` resolves twice with one `COMPOSER_HOME`: Composer asks every metadata file again
   with `If-Modified-Since`, and the cache answers 304.
-- `extras` checks the rewritten `packages.json`, `composer search`, `composer audit`, a missing
-  package's 404, a refused write, a resolution and an audit through the offline cache, and which
-  hosts the locks' dist URLs name.
+- `extras` checks the rewritten `packages.json` (its mirror), a metadata file equal to
+  Packagist's byte for byte, a mirror request for an unknown reference (404), `composer search`,
+  `composer audit`, a missing package's 404, a refused write, a resolution and an audit through
+  the offline cache, and which hosts the locks' dist URLs name.
 - `stop` disables the unit and deletes its data.
 
 ## The Go module cache

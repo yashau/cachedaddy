@@ -52,7 +52,7 @@ registry line. Nothing in the core changes.
 
 | Trait | Plugins | The core guarantees | A plugin must |
 |---|---|---|---|
-| Protocol | oci, apt, npm, pypi, maven, go, crates, composer, http, git, actions, tuf | routing, access, storage, coalescing, freshness bookkeeping, revalidation, stale-on-failure, ranges, eviction, stats, metrics; every response streamed | map a request to a cache key, a class (immutable, mutable with TTL, synthesised, pass-through, write) and an upstream request; give expected digests where known; rewrite or synthesise documents (pure, bounded by the memory cap); name its stats group; optionally set its negative TTL, name an upstream's redirect hosts (`redirect_hosts`), answer an upstream's token challenge (`token_request`, `token`, `token_scope`), revalidate by `HEAD` (`head_validator`), record an object under its digest too (`digest_key`), answer an upstream's final 401 or 403 (`upstream_refused`), keep upstream fields of its own with an entry (`stored_fields`), name the digests (SHA-256, SHA-1, SHA-512) a request, an answer or a checksum file gives (`request_checksums`, `answer_checksums`, `checksum_request`, `checksum`), word the core's errors (`error_document`), the `Cache-Control` clients get (`cache_control`), which documents may travel coded (`compressible`) and which upstream fields mark an older answer (`kept_headers`, `older`); never touch storage or the network directly |
+| Protocol | oci, apt, npm, pypi, maven, go, crates, composer, http, git, actions, tuf | routing, access, storage, coalescing, freshness bookkeeping, revalidation, stale-on-failure, ranges, eviction, stats, metrics; every response streamed | map a request to a cache key, a class (immutable, mutable with TTL, synthesised, pass-through, write) and an upstream request; give expected digests where known; rewrite or synthesise documents (pure, bounded by the memory cap); plan a request from another cached document (`Class::Dependent`: `dependency`, `resolve`); name its stats group; optionally set its negative TTL, name an upstream's redirect hosts (`redirect_hosts`), answer an upstream's token challenge (`token_request`, `token`, `token_scope`), revalidate by `HEAD` (`head_validator`), record an object under its digest too (`digest_key`), answer an upstream's final 401 or 403 (`upstream_refused`), keep upstream fields of its own with an entry (`stored_fields`), name the digests (SHA-256, SHA-1, SHA-512) a request, an answer or a checksum file gives (`request_checksums`, `answer_checksums`, `checksum_request`, `checksum`), word the core's errors (`error_document`), the `Cache-Control` clients get (`cache_control`), which documents may travel coded (`compressible`) and which upstream fields mark an older answer (`kept_headers`, `older`); never touch storage or the network directly |
 | Blob store | fs, s3 | calls `put` only with a verified hash and the exact bytes; never reads an object it has not committed | the five operations in *Blob store*; idempotent `put`; check each body against its digest and size; never show a partial object; ranged reads; durable once `put` returns |
 | Metadata store | redb, postgres | reference-changing writes go through one call each; touches arrive in batches | atomic transactions over entries, blobs and counts; the eviction queries and `evict` returning what it dropped; reconciliation's `known_blobs` and `adopt_orphans` (stats, Actions, ACME and export queries join with those features); safe for concurrent callers; report the memory it keeps (`memory`), counted in the cap |
 | Coordination | in-process, postgres | asks for a lease before an upstream fetch, renews it while fetching and releases the latest renewal when the fetch ends (also when it is stopped at shutdown) | grant at most one live lease per key; expire leases of a dead owner, by one clock for every replica; give every grant a fencing token larger than any before it for the key, and renew or release only by key and token; report the owner's address |
@@ -121,7 +121,9 @@ a loader would add factories without changing a trait.
    `Allow: GET, HEAD` for a write to a read-only cache):
    *immutable* (kept until evicted), *mutable* (fresh for a TTL, then revalidated), *synthesised*
    (built by the module, e.g. Go's `/sumdb/<name>/supported`), *pass-through* (forwarded uncached, e.g.
-   `npm audit`, Actions artifacts) or *write* (Actions cache uploads). A path no rule allows is 404
+   `npm audit`, Actions artifacts), *write* (Actions cache uploads) or *dependent* (planned from
+   another document of the cache, e.g. a Composer dist mirror's archive from its package's
+   metadata; see *The fetcher*). A path no rule allows is 404
    (R13). The admitted request and its plan then go to the core's `Handler`
    (`cachedaddy_core::Handler::serve(route, request, plan)`), which does steps 5 to 9: the
    `Fetcher` (see *The fetcher*).
@@ -160,6 +162,27 @@ fetched (a new copy reaches the index only at its commit, after its clients have
 least one is cached, else it is revalidated too. *Synthesised* is `Protocol::synthesise`, served whole with its length. *Pass-through*
 is forwarded with the client's (already bounded) body and streamed back with upstream's status,
 never stored or coalesced. *Write* answers 501 until the Actions cache exists.
+
+*Dependent* is a request whose upstream is named by another document of the same cache: a
+Composer dist mirror request carries only a package, version, reference and type, and the
+archive's origin is the `dist.url` in the package's metadata. Protocols do no I/O, so the core
+does the lookup in two pure steps around it (`crates/cachedaddy-core/src/fetch/dependent.rs`):
+1. `Protocol::dependency(request)` names the document, as a path below the cache's prefix. The
+   core classifies a `GET` of that path (no query, no client fields, the request's `base_url`)
+   and serves it to itself exactly as to a client: looked up, coalesced with clients' own
+   requests for it, revalidated past its TTL, served stale when upstream fails, a 404
+   remembered. So the dependency is the same entry clients read, and a request costs it nothing
+   when it is fresh. Its plan must be immutable or mutable: anything else, a dependency that is
+   itself dependent included, is a protocol bug, answered 500.
+2. The document's whole body (decoded: the request names no coding), read within the memory cap
+   as a rewrite's is, and its fields go to `Protocol::resolve(request, document)` on the
+   blocking pool. The plan it returns is served as if `classify` had returned it; a dependent
+   one is refused (500): one level, never a chain.
+
+A dependency upstream does not have (404, 410) and a document that names no such object
+(`Error::NotFound`) answer 404; a dependency upstream fails with nothing cached, or that cannot be
+read (`Error::Invalid`), 502; one too large for the memory cap, 503. The dependent request itself
+is never stored: its access line is the final plan's.
 
 **Look up.** The hot index, then `MetadataStore::get_entry` (the entry then joins the index,
 unless an eviction ran meanwhile). A fresh entry whose blob is gone from the blob store is
@@ -927,7 +950,7 @@ grouping for stats (package, image, module...). Defaults below are configurable 
 | maven | release artefacts and checksums | `maven-metadata.xml`, SNAPSHOT files (10 min); 404s (2 min) | none |
 | go | canonical `.info/.mod/.zip`, sumdb tiles and lookups | lists, `@latest`, queries, sumdb `latest` (10 min); 404s (1 min) | `/sumdb/<name>/supported` (see *Go modules*) |
 | crates | crate files, verified by the `cksum` in their path | `config.json`, index files (1 min) | `config.json` rewritten (`dl`, `api`; see *crates*) |
-| composer | dists (GitHub archives by commit, from codeload; others verified by their `shasum`) | `packages.json`, `/p2/`, filter lists (10 min); 404s (1 min) | `packages.json` and the `dist.url`s of `/p2/` (see *Composer*) |
+| composer | dists (GitHub archives by commit, from codeload; others verified by their `shasum`), asked of the cache as the preferred dist mirror and planned from `/p2/` | `packages.json`, `/p2/`, filter lists (10 min); 404s (1 min) | `packages.json`, with the cache as dist mirror (see *Composer*) |
 | git | packs for a given want/have set | `info/refs` (1 min) | none |
 | actions | committed entries | n/a (written by CI) | none; JWT validation |
 | tuf | versioned metadata, targets | `timestamp.json` etc., never past `expires` | none |
@@ -1965,8 +1988,9 @@ plain-HTTP cache it took 9.2 s cold and 0.9 s warm (`tests/e2e/crates.sh`).
 repository's metadata v2 and of the dist archives it names, R8. By default it fronts Packagist
 (`repo.packagist.org`, with its API on `packagist.org`); it can front any Composer 2 repository
 (one whose `packages.json` has a `metadata-url`). The plugin is pure configuration,
-classification and rewriting; the core does revalidation, stale on failure, coalescing,
-negative caching and verification. [examples/composer.toml](examples/composer.toml) is a
+classification, the `packages.json` rewrite and the dist mirror's lookup in a metadata file; the
+core does revalidation, stale on failure, coalescing, negative caching, verification and the
+fetch of the metadata a mirror request depends on. [examples/composer.toml](examples/composer.toml) is a
 complete configuration, checked by `check-config` in the tests.
 
 | Key | Default | Meaning |
@@ -1985,10 +2009,11 @@ complete configuration, checked by `check-config` in the tests.
 | Request | Class | Key | Upstream |
 |---|---|---|---|
 | `GET /packages.json` | mutable (`metadata_ttl`), rewritten | `/packages.json` | `<upstream>/packages.json` |
-| `GET /p2/<vendor>/<name>.json`, `~dev.json` | mutable (`metadata_ttl`), rewritten, `older` by `Last-Modified` | the path | `<upstream>/p2/...` |
+| `GET /p2/<vendor>/<name>.json`, `~dev.json` | mutable (`metadata_ttl`), `older` by `Last-Modified` | the path | `<upstream>/p2/...` |
 | `GET /lists/<list>/<file>.json` (the filter list's `summary-url`) | mutable (`metadata_ttl`) | the path | `<upstream>/lists/...` |
-| `GET /dists/<vendor>/<name>/github/<owner>/<repo>/<commit>.zip` | immutable | `/dists/github/<owner>/<repo>/<commit>`, lowercase | `<codeload>/<owner>/<repo>/legacy.zip/<commit>` |
-| `GET /dists/<vendor>/<name>/url/<sha1 or ->/<scheme>/<host>/<path>[?query]` | immutable, verified against the SHA-1 when given | `/dists/url/<sha1>/<scheme>/<host>/<path>[?query]` | `<scheme>://<host>/<path>[?query]`, only for `dist_hosts` |
+| `GET /dists/<vendor>/<name>/<version>/<reference>.<type>` (the dist mirror) | dependent on `/p2/<vendor>/<name>.json`, or `~dev.json` for a dev version | | the archive the metadata names, below |
+| ... a GitHub archive by commit | immutable | `/dists/github/<owner>/<repo>/<commit>`, lowercase | `<codeload>/<owner>/<repo>/legacy.zip/<commit>` |
+| ... an archive on one of `dist_hosts` | immutable, verified against the metadata's `shasum` when it gives one | `/dists/url/<sha1 or ->/<scheme>/<host>/<path>[?query]` | the version's `dist.url` |
 | `GET /search.json`, `/packages/list.json`, `/providers/<vendor>/<name>.json` | pass-through (404 with `online = "refuse"` or no `api`) | | `<api>/...`, with the query |
 | `POST /downloads/` (install notifications), `GET` or `POST /api/security-advisories/` (`composer audit`) | pass-through, with the client's `Content-Type` | | `<api>/...` |
 | any other write | 405 (R43) | | |
@@ -1999,6 +2024,9 @@ the client used:
   resolves a root-relative URL against the repository's origin only, which would lose a
   `path_prefix` (`ComposerRepository::canonicalizeUrl`; Satis prefixes its own path for the same
   reason).
+- `mirrors` becomes the cache alone, as the preferred dist mirror:
+  `[{"dist-url": "<base_url>/dists/%package%/%version%/%reference%.%type%", "preferred": true}]`.
+  Upstream's mirrors are dropped: one of them preferred would be tried before the cache.
 - `notify-batch`, `search`, `list`, `providers-api` and `security-advisories.api-url` become the
   cache's, when the upstream has them and `online` is `pass-through`; with `refuse` they are
   removed. Composer refuses `security-advisories` without an `api-url` unless the repository
@@ -2006,48 +2034,88 @@ the client used:
   every package: advisories still come with each package's metadata.
 - `filter.summary-url` (Packagist's malware list summary) becomes the cache's when it is a
   `/lists/` file of the upstream, and is removed otherwise; `filter.api-url` is removed.
-- `mirrors` is removed: a preferred dist mirror would send Composer around the cache. The
-  Composer 1 keys (`providers-url`, `provider-includes`, `providers-lazy-url`) and
-  `metadata-changes-url` (the feed mirrors poll) are removed too. Packagist stopped serving
+- The Composer 1 keys (`providers-url`, `provider-includes`, `providers-lazy-url`) and
+  `metadata-changes-url` (the feed mirrors poll) are removed. Packagist stopped serving
   Composer 1 in September 2025.
 
 Every other key is kept. A `packages.json` that is not a JSON object with a `metadata-url` is
 answered 502.
 
-**Metadata rewrite.** In `/p2/` files only the `dist.url` of each version changes; every other
-byte stays as upstream sent it, minified form included (`json::rewrite_dists`). A URL becomes the
-cache's when the cache serves it:
-- `https://api.github.com/repos/<owner>/<repo>/zipball/<commit>`, Packagist's URL for every
-  GitHub package (Composer's `GitHubDriver`), with a full commit hash;
-- a URL on one of `dist_hosts`, with the version's `shasum` in the path when it has one.
+**Metadata.** `/p2/` files are served as upstream sent them, byte for byte: every `dist.url` and
+`source` stays upstream's. Nothing in them names the cache, so every alias shares one entry.
 
-Anything else keeps its own URL, and Composer fetches it itself. `source` stays as it is.
+**The dist mirror.** How Composer uses it (Composer 2.11.3's source):
+- `ComposerRepository` reads the root `mirrors` once, and `createPackages` sets that list on
+  every package of the repository, replacing any per-version `dist.mirrors`.
+- `Package::getUrls` lists `dist.url` first and puts a preferred mirror before it;
+  `FileDownloader` tries them in order. An HTTP 4xx moves on to the next URL at once, printing
+  `Failed downloading <package>, trying the next URL (404: ...)`; a connection failure or a 500,
+  502, 503 or 504 is retried three times, half a second apart, first. When every dist URL fails,
+  Composer falls back to the package's `source` (a git clone). The `shasum`, when the metadata
+  gives one, is checked whichever URL served the file.
+- `Util/ComposerMirror::processUrl` fills the placeholders: `%package%` the name; `%version%`
+  the normalized version (`3.9.0.0`, `dev-main`, `3.9999999.9999999.9999999-dev`), its MD5 when
+  it holds a `/` (only a branch name does); `%reference%` the dist reference, its MD5 unless it
+  is lowercase hex, empty when there is none; `%type%` the dist type.
+
+So a mirror request names a version but not its origin. The protocol classifies it dependent
+(see *The fetcher*): its dependency is the package's metadata file, `~dev.json` when the version
+is a dev one (it starts with `dev-` or ends with `-dev` or `.dev`, composer/semver's
+`parseStability`, or is a hashed branch name), since Packagist keeps branches apart from tagged
+releases. `resolve` takes the first version whose `dist.reference` is the request's and whose
+`dist.type` is its type (in a minified file a version without a `dist` of its own has the
+previous version's, so the first match is the one). That version's `dist.url` is served when it
+is a GitHub archive by commit (`https://api.github.com/repos/<owner>/<repo>/zipball/<commit>`,
+Packagist's URL for every GitHub package, Composer's `GitHubDriver`) or a URL on one of
+`dist_hosts`. Anything else is 404, and Composer fetches the `dist.url` itself: an archive on a
+host the cache does not serve, a reference no version has (a hashed one included), a dependency
+that is not there.
+
+The metadata file is the entry Composer itself just read through the cache, so a cold install
+costs one extra request per package only when a lock is installed with nothing cached yet. Where
+the lookup leaves room, the choices:
+- **A fresh metadata file without the reference** is 404, not revalidated first: a newer release
+  than the cached file shows within `metadata_ttl`, and meanwhile Composer takes the `dist.url`.
+  Revalidating on a miss would let any client send the cache upstream at will with made-up
+  references.
+- **Dev versions** are looked up in `~dev.json` only; a branch's reference moves on as it gets
+  commits, and a lock naming an old one falls back to the `dist.url` (GitHub's archive of that
+  commit) like any reference the metadata no longer has.
+- **Upstream down**: a stale metadata file still resolves the request (stale on failure); with
+  nothing cached the answer is 502, which Composer retries and then leaves for the `dist.url`.
 
 **Dists.** A GitHub archive is fetched from `codeload.github.com/<owner>/<repo>/legacy.zip/
 <commit>`, where `api.github.com`'s `zipball` redirects (checked 2026-11-29: the same file), so
 no request goes to GitHub's API and no token or rate limit applies. An archive by commit never
-changes, so it is immutable. Its key leaves out the package name and is lowercase (GitHub's
-names are case-insensitive), so packages built from one repository share it. Packagist gives no
-`shasum` for GitHub archives (Composer checks none, with or without the cache); an archive on
-another host is verified against the SHA-1 the metadata gave, which is part of its key, so a
-request naming a wrong one fails alone.
+changes, so it is immutable. Its key leaves out the package name and the version and is
+lowercase (GitHub's names are case-insensitive), so packages built from one repository share it.
+Packagist gives no `shasum` for GitHub archives (Composer checks none, with or without the
+cache); an archive on another host is verified against the SHA-1 the metadata gave, which is
+part of its key, so a wrong one fails alone.
 
-**Why the dist URL is rewritten, not mirrored.** R8 and an nginx proxy in front of Packagist put a preferred
-dist mirror (`/dists/%package%/%reference%.%type%`) in `packages.json` and find each archive's
-origin by reading the package's metadata on every miss. A plan does no I/O, so the cache cannot
-do that lookup. Per-version `dist.mirrors` in the metadata do not work either: Composer replaces
-every package's mirrors with the repository's own (`ComposerRepository::createPackages`). So the
-cache rewrites `dist.url`, as Satis does for the archives it builds. The consequences:
-- a `composer.lock` resolved through the cache records the cache's dist URLs and
-  `notification-url`. Everything else in it (versions, references, `shasum`s, the content hash)
-  equals a direct resolution's. Those URLs must stay stable (R15).
-- `composer update --lock` does not move a lock resolved directly onto the cache: Composer only
-  updates a locked dist URL that is on GitHub, GitLab or Bitbucket
-  (`LockTransaction::updateMirrorAndUrls`). A project re-resolves through the cache once.
-- a lock resolved through the cache, used where the cache is unreachable, falls back to each
-  package's `source` (a git clone), Composer's own fallback.
+**Why a mirror, not a rewritten dist URL** (the owner's decision, 2026-11-29; the first version
+rewrote every `dist.url` in `/p2/` to the cache, as Satis does for the archives it builds). With
+the mirror, a lock records upstream's URLs and the cache only as a mirror, so the cache is never
+a package's only way in. The consequences, each seen with Composer 2.11.3 on the test VMs:
+- a `composer.lock` resolved through the cache has the same `dist.url`, versions, references,
+  `shasum`s and content hash as a direct resolution's; it adds `dist.mirrors` naming the cache
+  (`ArrayDumper`) and a `notification-url` naming the cache (`notify-batch`).
+- `composer install` from that lock with the cache unreachable takes every archive from its
+  `dist.url`, not from `source`; each costs Composer's three retries against the cache first.
+- `composer update --lock` through the cache adds the cache's mirror to a lock resolved directly:
+  `LockTransaction::updateMirrorAndUrls` copies the repository's mirrors onto each locked package
+  of the same name and version (whatever its dist host), so an existing project moves onto the
+  cache without re-resolving.
+- every archive the cache does not serve costs a 404 from the cache and one warning line before
+  Composer fetches it itself.
+- the mirror template in `packages.json` and in locks must stay stable (R15); a lock naming an
+  old one still installs, from the `dist.url`.
 
-The mirror design would need a core change: a plan that depends on another cached document.
+An nginx proxy can do the same lookup (`/dists/%package%/%reference%.%type%`, metadata then
+`~dev.json`, as two subrequests); Aliyun's public Composer mirror serves the same shape of
+`mirrors` (checked 2026-11-29: `dist-url` `.../dists/%package%/%reference%.%type%`, preferred,
+`dist.url` left upstream's, an unknown reference answered 404). The cache adds `%version%` so one
+lookup finds the right file.
 
 **Freshness.** Composer stores each metadata file with its `Last-Modified` and asks again with
 `If-Modified-Since` on every run; within `metadata_ttl` the cache answers that 304 itself.
@@ -2087,13 +2155,22 @@ archive; the cache's names only the cache, so no request through it reaches GitH
   `list`, `filter` and its `summary-url`, `notify-batch`), *Config* (`secure-http`, no
   environment variable for it), *CLI* (`config -g`, `repos`).
 - Composer 2.11.3's source:
-  - `ComposerRepository`: the `packages.json` keys it reads, `canonicalizeUrl`, the
-    `security-advisories` check, `createPackages` replacing every package's mirrors, and
-    `asyncFetchFile` sending `If-Modified-Since` and taking 404 as no package;
-  - `FileDownloader`: `shasum` checked only when not empty, its cache keyed by the URL's SHA-1,
-    the dist mirror list;
-  - `LockTransaction::updateMirrorAndUrls`, `ArrayDumper` (what the lock records),
-    `Util/ComposerMirror::processUrl` (a mirror's placeholders);
+  - `ComposerRepository`: the `packages.json` keys it reads (`mirrors` with `dist-url` and
+    `preferred`, read once), `canonicalizeUrl`, the `security-advisories` check,
+    `createPackages` setting the repository's mirrors on every package (per-version mirrors
+    replaced), and `asyncFetchFile` sending `If-Modified-Since` and taking 404 as no package;
+  - `Package::getUrls` (`dist.url` first, a preferred mirror put before it);
+  - `FileDownloader`: the URLs tried in order, a 4xx moving on at once and a connection failure
+    or 5xx retried three times first, the warning it prints (and `DownloadManager` falling back
+    to `source` when every dist URL failed),
+    `shasum` checked only when not empty whichever URL served the file, its cache keyed by the
+    URL's SHA-1;
+  - `LockTransaction::updateMirrorAndUrls` (`update --lock` copies the repository's mirrors onto
+    each locked package of the same name and version; it changes a dist URL only on GitHub,
+    GitLab or Bitbucket), `UpdateCommand` (`--lock` sets it), `ArrayDumper` (`dist.mirrors` in
+    the lock), `Locker` (drops `version_normalized` from the lock),
+    `Util/ComposerMirror::processUrl` (the placeholders, and when a version or reference is
+    hashed with MD5);
   - `Config` (`repositories.packagist` is `packagist.org`; no environment variable for
     `secure-http`), `CurlDownloader` (HTTP/2 only for `https`, `CURLOPT_ENCODING ""`),
     `HttpDownloader` (12 parallel requests);
@@ -2103,9 +2180,21 @@ archive; the cache's names only the cache, so no request through it reaches GitH
   the change feed's "make sure `Last-Modified` is at least the change's time", the security
   advisory API, and its limits (at most 10 concurrent requests, 20 for static files, an
   identifying `User-Agent`).
-- composer/mirror (Packagist's mirroring code): it revalidates with `If-Modified-Since` and
-  retries a file older than the change it knows of. Satis: `ArchiveBuilder` sets each dist URL to
-  its own archive, with a SHA-1; `PackagesBuilder` writes `metadata-url` with its own path.
+- composer/semver 3.6.0 (the version Composer 2.11.3 locks): `VersionParser::parseStability`,
+  a version starting with `dev-` or ending with `-dev` or `.dev` is a dev one. composer/
+  metadata-minifier: `expand` takes a version's missing keys from the version before.
+  Packagist's `V2Dumper`: development versions (branches) go to `~dev.json`, tags to `.json`.
+- composer/mirror (Packagist's mirroring code): it mirrors metadata only (no archives), revalidates
+  with `If-Modified-Since` and retries a file older than the change it knows of. Satis:
+  `ArchiveBuilder` sets each dist URL to its own archive, with a SHA-1, and writes no `mirrors`;
+  `PackagesBuilder` writes `metadata-url` with its own path.
+- Public mirrors' `packages.json` (2026-11-29): Aliyun's names a preferred `dist-url`
+  `https://mirrors.aliyun.com/composer/dists/%package%/%reference%.%type%`, leaves each
+  `dist.url` upstream's in its `/p2/` files, serves an archive by reference and answers 404 for
+  an unknown one; Tencent's names no mirror. An nginx proxy can do the same lookup in two
+  subrequests (njs).
+- A GitLab-hosted package on Packagist (haydenpierce/class-finder): its `dist.url` is GitLab's
+  `api/v4/projects/<owner>%2F<project>/repository/archive.zip?sha=<commit>`, with no `shasum`.
 - repo.packagist.org: `packages.json` and `/p2/monolog/monolog.json` (`Last-Modified`, a weak
   `ETag`, `max-age=900`, gzip); `api.github.com/.../zipball/<commit>` answers 302 to
   `codeload.github.com/<owner>/<repo>/legacy.zip/<commit>`, which serves the archive for any

@@ -49,7 +49,7 @@ const TEN_MINUTES: Class = Class::Mutable {
 };
 
 #[test]
-fn metadata_is_mutable_rewritten_compressible_and_grouped_by_package() {
+fn metadata_is_mutable_compressible_and_grouped_by_package() {
     let composer = composer("");
     let plan = get(&composer, "/packages.json").unwrap();
     assert_eq!(plan.key.as_str(), "/packages.json");
@@ -66,7 +66,8 @@ fn metadata_is_mutable_rewritten_compressible_and_grouped_by_package() {
         let plan = get(&composer, path).unwrap();
         assert_eq!(plan.key.as_str(), path);
         assert_eq!(plan.class, TEN_MINUTES);
-        assert!(plan.rewrite, "{path}");
+        // Served as upstream sent it: one entry for every alias of the cache.
+        assert!(!plan.rewrite, "{path}");
         assert_eq!(plan.group.as_deref(), Some(name));
         assert_eq!(url(&plan), format!("https://repo.packagist.org{path}"));
         assert!(composer.compressible(&plan));
@@ -112,14 +113,23 @@ fn paths_of_no_shape_the_cache_serves_are_404() {
         "/lists/a/b/c.json",
         "/packages/monolog/monolog.json",
         "/providers/x.json",
-        "/dists/monolog/monolog/github/Seldaek/monolog/abc.zip",
-        "/dists/monolog/monolog/github/Seldaek/monolog/{SHA}",
-        "/dists/monolog/monolog/github/../monolog/{SHA}.zip",
-        "/dists/monolog/monolog/svn/x/y/z",
-        "/dists/monolog/monolog/url/-/https/gitlab.com/a.zip",
-        "/dists/Monolog/monolog/github/Seldaek/monolog/{SHA}.zip",
+        // Dist mirror requests: `<vendor>/<name>/<version>/<reference>.<type>`.
+        "/dists/monolog/monolog/{SHA}.zip",
+        "/dists/monolog/monolog/3.0.0.0/{SHA}",
+        "/dists/monolog/monolog/3.0.0.0/.zip",
+        "/dists/monolog/monolog/3.0.0.0/{SHA}.",
+        "/dists/monolog/monolog/3.0.0.0/{SHA_UPPER}.zip",
+        "/dists/monolog/monolog/3.0.0.0/xyz.zip",
+        "/dists/monolog/monolog/3.0.0.0/{SHA}.ZIP",
+        "/dists/monolog/monolog/../{SHA}.zip",
+        "/dists/monolog/monolog//{SHA}.zip",
+        "/dists/Monolog/monolog/3.0.0.0/{SHA}.zip",
+        "/dists/monolog/monolog/3.0.0.0/x/{SHA}.zip",
+        "/dists/monolog/monolog/github/Seldaek/monolog/{SHA}.zip",
     ] {
-        let path = path.replace("{SHA}", SHA);
+        let path = path
+            .replace("{SHA_UPPER}", &SHA.to_uppercase())
+            .replace("{SHA}", SHA);
         assert!(
             matches!(get(&composer, &path), Err(Error::NotFound)),
             "{path}"
@@ -127,11 +137,78 @@ fn paths_of_no_shape_the_cache_serves_are_404() {
     }
 }
 
+/// A dist mirror request for `version` with `reference`, as Composer builds it from the
+/// cache's `dist-url`.
+fn mirror(version: &str, reference: &str) -> Request {
+    request(
+        Method::Get,
+        &format!("/dists/monolog/monolog/{version}/{reference}.zip"),
+    )
+}
+
 #[test]
-fn a_github_dist_is_immutable_from_codeload_by_commit() {
+fn a_mirror_request_is_planned_from_its_packages_metadata() {
     let composer = composer("");
-    let path = format!("/dists/monolog/monolog/github/Seldaek/monolog/{SHA}.zip");
-    let plan = get(&composer, &path).unwrap();
+    let request = mirror("3.9.0.0", SHA);
+    let plan = composer.classify(&request).unwrap();
+    assert_eq!(plan.class, Class::Dependent);
+    assert_eq!(plan.upstreams, []);
+    assert_eq!(plan.group.as_deref(), Some("monolog/monolog"));
+    assert_eq!(
+        composer.dependency(&request).unwrap(),
+        "/p2/monolog/monolog.json"
+    );
+    // Dev versions are in `~dev.json`: branches, normalized or hashed (a `/` in the name).
+    for version in [
+        "dev-main",
+        "3.x-dev",
+        "3.9999999.9999999.9999999-dev",
+        "0123456789abcdef0123456789abcdef",
+    ] {
+        assert_eq!(
+            composer.dependency(&mirror(version, SHA)).unwrap(),
+            "/p2/monolog/monolog~dev.json",
+            "{version}"
+        );
+    }
+    for version in ["1.0.0.0", "2.0.0.0-beta1", "20250101", "1.0.0.0-RC2"] {
+        assert_eq!(
+            composer.dependency(&mirror(version, SHA)).unwrap(),
+            "/p2/monolog/monolog.json",
+            "{version}"
+        );
+    }
+    // The dependency is a metadata file the cache serves, cached.
+    let metadata = get(&composer, "/p2/monolog/monolog~dev.json").unwrap();
+    assert_eq!(metadata.class, TEN_MINUTES);
+    // Any other request depends on nothing.
+    assert!(matches!(
+        composer.dependency(&request_for("/p2/monolog/monolog.json")),
+        Err(Error::NotFound)
+    ));
+}
+
+fn request_for(path: &str) -> Request {
+    request(Method::Get, path)
+}
+
+/// A minified metadata file of monolog/monolog: a GitHub archive by commit, one not by commit,
+/// one on GitLab with a SHA-1, one on another host, and a tarball.
+fn metadata() -> Document {
+    let body = format!(
+        r#"{{"minified":"composer/2.0","packages":{{"monolog/monolog":[{{"name":"monolog/monolog","version":"3.9.0","version_normalized":"3.9.0.0","source":{{"url":"https://github.com/Seldaek/monolog.git","type":"git","reference":"{SHA}"}},"dist":{{"url":"https://api.github.com/repos/Seldaek/monolog/zipball/{SHA}","type":"zip","shasum":"","reference":"{SHA}"}}}},{{"version":"3.8.0","dist":{{"url":"https://api.github.com/repos/Seldaek/monolog/zipball/main","type":"zip","reference":"aaaa"}}}},{{"version":"3.7.0","dist":{{"url":"https://gitlab.com/api/v4/projects/vendor%2Fproject/repository/archive.zip?sha=bbbb","type":"zip","shasum":"0123456789ABCDEF0123456789abcdef01234567","reference":"bbbb"}}}},{{"version":"3.6.0","dist":{{"url":"https://example.net/m.zip","type":"zip","reference":"cccc"}}}},{{"version":"3.5.0","dist":{{"url":"https://gitlab.com/m.tar","type":"tar","reference":"dddd"}}}},{{"version":"3.4.0","dist":{{"url":"http://u:p@dl.example.org:8443/m.zip","type":"zip","reference":"eeee"}}}}]}},"security-advisories":[]}}"#
+    );
+    Document {
+        headers: Headers::new(),
+        body: Bytes::from(body),
+    }
+}
+
+#[test]
+fn a_github_archive_is_fetched_from_codeload_by_commit() {
+    let composer = composer("");
+    let request = mirror("3.9.0.0", SHA);
+    let plan = composer.resolve(&request, metadata()).unwrap();
     assert_eq!(plan.class, Class::Immutable);
     assert!(!plan.rewrite);
     assert!(!composer.compressible(&plan));
@@ -139,82 +216,91 @@ fn a_github_dist_is_immutable_from_codeload_by_commit() {
         url(&plan),
         format!("https://codeload.github.com/Seldaek/monolog/legacy.zip/{SHA}")
     );
+    // Without the package: packages built from one repository share it; lowercase, as GitHub's
+    // names are case-insensitive.
     assert_eq!(
         plan.key.as_str(),
         format!("/dists/github/seldaek/monolog/{SHA}")
     );
     assert_eq!(plan.group.as_deref(), Some("monolog/monolog"));
+    assert_eq!(composer.request_checksums(&request, &plan), []);
+    // The version in the path only picks the file: the reference names the archive.
+    let other = composer
+        .resolve(&mirror("dev-main", SHA), metadata())
+        .unwrap();
+    assert_eq!(other.key, plan.key);
+    let custom =
+        crate::Composer::new(toml::from_str("codeload = 'https://codeload.example.org/'").unwrap());
     assert_eq!(
-        composer.request_checksums(&request(Method::Get, &path), &plan),
-        []
+        url(&custom.resolve(&request, metadata()).unwrap()),
+        format!("https://codeload.example.org/Seldaek/monolog/legacy.zip/{SHA}")
     );
-    // Another package of the same repository, or another spelling, is the same archive.
-    let other = format!(
-        "/dists/seld/fork/github/seldaek/MONOLOG/{}.zip",
-        SHA.to_uppercase()
-    );
-    assert_eq!(get(&composer, &other).unwrap().key, plan.key);
 }
 
 #[test]
-fn a_dist_on_an_allowed_host_is_verified_by_its_shasum_in_its_key() {
-    let composer = composer("dist_hosts = ['gitlab.com', 'dl.example.org:8443']");
-    let shasum = "0123456789abcdef0123456789abcdef01234567";
-    let path = format!(
-        "/dists/a/b/url/{}/https/gitlab.com/api/v4/projects/a%2Fb/repository/archive.zip",
-        shasum.to_uppercase()
+fn an_archive_the_cache_does_not_serve_is_404_so_composer_takes_its_own_url() {
+    let composer = composer("");
+    for (reference, why) in [
+        ("ffff", "no version has the reference"),
+        ("aaaa", "a GitHub archive by branch, not by commit"),
+        ("bbbb", "a host not in dist_hosts"),
+        ("cccc", "a host not in dist_hosts"),
+    ] {
+        assert!(
+            matches!(
+                composer.resolve(&mirror("1.0.0.0", reference), metadata()),
+                Err(Error::NotFound)
+            ),
+            "{why}"
+        );
+    }
+    let gitlab = crate::Composer::new(
+        toml::from_str("dist_hosts = ['gitlab.com', 'dl.example.org:8443']").unwrap(),
     );
-    // GitLab's project id `a%2Fb` is one segment upstream: an encoded `/` is refused.
-    assert!(matches!(get(&composer, &path), Err(Error::Invalid(_))));
-    let path = format!(
-        "/dists/a/b/url/{shasum}/https/gitlab.com/api/v4/projects/12/repository/archive.zip"
-    );
-    let request = request(Method::Get, &format!("{path}?sha={SHA}"));
-    let plan = composer.classify(&request).unwrap();
+    // Another type than the one asked for.
+    assert!(matches!(
+        gitlab.resolve(&mirror("3.5.0.0", "dddd"), metadata()),
+        Err(Error::NotFound)
+    ));
+    // A URL with credentials in it.
+    assert!(matches!(
+        gitlab.resolve(&mirror("3.4.0.0", "eeee"), metadata()),
+        Err(Error::NotFound)
+    ));
+    // Not a metadata file: 502 in the core.
+    let garbage = Document {
+        headers: Headers::new(),
+        body: Bytes::from_static(b"<html>"),
+    };
+    assert!(matches!(
+        composer.resolve(&mirror("1.0.0.0", SHA), garbage),
+        Err(Error::Invalid(_))
+    ));
+}
+
+#[test]
+fn an_archive_on_an_allowed_host_is_verified_by_its_shasum_in_its_key() {
+    let composer = composer("dist_hosts = ['gitlab.com']");
+    let request = mirror("3.7.0.0", "bbbb");
+    let plan = composer.resolve(&request, metadata()).unwrap();
     assert_eq!(plan.class, Class::Immutable);
     assert_eq!(
         url(&plan),
-        format!("https://gitlab.com/api/v4/projects/12/repository/archive.zip?sha={SHA}")
+        "https://gitlab.com/api/v4/projects/vendor%2Fproject/repository/archive.zip?sha=bbbb"
     );
     assert_eq!(
         plan.key.as_str(),
-        format!(
-            "/dists/url/{shasum}/https/gitlab.com/api/v4/projects/12/repository/archive.zip?sha={SHA}"
-        )
+        "/dists/url/0123456789abcdef0123456789abcdef01234567/https/gitlab.com/api/v4/projects/vendor%2Fproject/repository/archive.zip?sha=bbbb"
     );
     let checksums = composer.request_checksums(&request, &plan);
     assert_eq!(checksums.len(), 1);
     assert_eq!(checksums[0].algorithm, Algorithm::Sha1);
-    let plan = get(
-        &composer,
-        "/dists/a/b/url/-/http/dl.example.org%3A8443/x/b-1.0.tgz",
-    )
-    .unwrap();
-    assert_eq!(url(&plan), "http://dl.example.org:8443/x/b-1.0.tgz");
-    assert_eq!(
-        plan.key.as_str(),
-        "/dists/url/-/http/dl.example.org:8443/x/b-1.0.tgz"
-    );
-    for path in [
-        "/dists/a/b/url/-/https/bitbucket.org/o/r/get/x.zip",
-        "/dists/a/b/url/-/ftp/gitlab.com/x.zip",
-        "/dists/a/b/url/xyz/https/gitlab.com/x.zip",
-    ] {
-        assert!(
-            matches!(get(&composer, path), Err(Error::NotFound)),
-            "{path}"
-        );
-    }
-    for path in [
-        "/dists/a/b/url/-/https/gitlab.com/a/../x.zip",
-        "/dists/a/b/url/-/https/gitlab.com/a/%2e%2E/x.zip",
-        "/dists/a/b/url/-/https/gitlab.com/a%5cb/x.zip",
-    ] {
-        assert!(
-            matches!(get(&composer, path), Err(Error::Invalid(_))),
-            "{path}"
-        );
-    }
+    // Without a shasum: kept unverified, under `-`.
+    let tar = crate::Composer::new(toml::from_str("dist_hosts = ['gitlab.com']").unwrap());
+    let request = request_for("/dists/monolog/monolog/3.5.0.0/dddd.tar");
+    let plan = tar.resolve(&request, metadata()).unwrap();
+    assert_eq!(plan.key.as_str(), "/dists/url/-/https/gitlab.com/m.tar");
+    assert_eq!(tar.request_checksums(&request, &plan), []);
 }
 
 #[test]
@@ -350,7 +436,15 @@ fn packages_json_names_the_cache_for_everything_composer_reads() {
         format!("{BASE}/lists/all/summary.json")
     );
     assert_eq!(root["filter"]["lists"]["malware"]["enabled"], true);
-    for dropped in ["mirrors", "providers-url", "metadata-changes-url"] {
+    // The cache is the preferred dist mirror, in place of upstream's.
+    assert_eq!(
+        root["mirrors"],
+        serde_json::json!([{
+            "dist-url": format!("{BASE}/dists/%package%/%version%/%reference%.%type%"),
+            "preferred": true,
+        }])
+    );
+    for dropped in ["providers-url", "metadata-changes-url"] {
         assert!(root.get(dropped).is_none(), "{dropped}");
     }
     assert_eq!(root["packages"], Value::Array(Vec::new()));
@@ -359,6 +453,17 @@ fn packages_json_names_the_cache_for_everything_composer_reads() {
     // Every URL left names the cache.
     let text = root.to_string();
     assert!(!text.contains("packagist.org"), "{text}");
+    assert!(!text.contains("m.example"), "{text}");
+    // Every mirror request Composer makes from it, the cache plans.
+    let template = root["mirrors"][0]["dist-url"].as_str().unwrap();
+    let target = template
+        .strip_prefix(BASE)
+        .unwrap()
+        .replace("%package%", "monolog/monolog")
+        .replace("%version%", "3.9.0.0")
+        .replace("%reference%", SHA)
+        .replace("%type%", "zip");
+    assert_eq!(get(&composer(""), &target).unwrap().class, Class::Dependent);
 }
 
 #[test]
@@ -398,54 +503,13 @@ fn a_root_file_that_is_not_metadata_v2_is_refused() {
 }
 
 #[test]
-fn metadata_dists_name_the_cache_only_where_the_cache_serves_them() {
-    let body = format!(
-        r#"{{"minified":"composer/2.0","packages":{{"monolog/monolog":[{{"name":"monolog/monolog","version":"3.13.0","source":{{"url":"https://github.com/Seldaek/monolog.git","type":"git","reference":"{SHA}"}},"dist":{{"url":"https://api.github.com/repos/Seldaek/monolog/zipball/{SHA}","type":"zip","shasum":"","reference":"{SHA}"}}}},{{"version":"3.12.0","dist":{{"url":"https://api.github.com/repos/Seldaek/monolog/zipball/main","type":"zip"}}}},{{"version":"3.11.0","dist":{{"url":"https://gitlab.com/api/v4/projects/1/repository/archive.zip?sha={SHA}","type":"zip","shasum":"0123456789ABCDEF0123456789abcdef01234567"}}}},{{"version":"3.10.0","dist":{{"url":"https://example.net/m.zip","type":"zip"}}}}]}},"security-advisories":[]}}"#
+fn package_metadata_is_never_rewritten() {
+    let composer = composer("");
+    let result = composer.rewrite(
+        &request(Method::Get, "/p2/monolog/monolog.json"),
+        metadata(),
     );
-    let packagist = rewrite(&composer(""), "/p2/monolog/monolog.json", &body).unwrap();
-    let versions = &packagist["packages"]["monolog/monolog"];
-    assert_eq!(
-        versions[0]["dist"]["url"],
-        format!("{BASE}/dists/monolog/monolog/github/Seldaek/monolog/{SHA}.zip")
-    );
-    assert_eq!(
-        versions[0]["source"]["url"],
-        "https://github.com/Seldaek/monolog.git"
-    );
-    // Not by commit, or on a host not allowed: left as it is, so Composer fetches it itself.
-    assert_eq!(
-        versions[1]["dist"]["url"],
-        "https://api.github.com/repos/Seldaek/monolog/zipball/main"
-    );
-    assert_eq!(
-        versions[2]["dist"]["url"],
-        format!("https://gitlab.com/api/v4/projects/1/repository/archive.zip?sha={SHA}")
-    );
-    assert_eq!(versions[3]["dist"]["url"], "https://example.net/m.zip");
-    let gitlab = composer("dist_hosts = ['gitlab.com']");
-    let allowed = rewrite(&gitlab, "/p2/monolog/monolog~dev.json", &body).unwrap();
-    let link = allowed["packages"]["monolog/monolog"][2]["dist"]["url"]
-        .as_str()
-        .unwrap()
-        .to_owned();
-    assert_eq!(
-        link,
-        format!(
-            "{BASE}/dists/monolog/monolog/url/0123456789abcdef0123456789abcdef01234567/https/gitlab.com/api/v4/projects/1/repository/archive.zip?sha={SHA}"
-        )
-    );
-    // Every link the cache writes, it serves.
-    for version in allowed["packages"]["monolog/monolog"].as_array().unwrap() {
-        let url = version["dist"]["url"].as_str().unwrap();
-        if let Some(target) = url.strip_prefix(BASE) {
-            let plan = get(&gitlab, target).unwrap();
-            assert_eq!(plan.class, Class::Immutable, "{url}");
-        }
-    }
-    assert!(matches!(
-        rewrite(&gitlab, "/p2/monolog/monolog.json", "{"),
-        Err(Error::Invalid(_))
-    ));
+    assert!(matches!(result, Err(Error::Invalid(_))));
 }
 
 #[test]
@@ -465,7 +529,9 @@ fn an_older_metadata_file_is_not_taken() {
     assert!(!composer.older(&plan, &new, &new));
     assert!(!composer.older(&plan, &new, &Headers::new()));
     assert!(!composer.older(&plan, &new, &at("garbage")));
-    let dist = get(&composer, &format!("/dists/a/b/github/o/r/{SHA}.zip")).unwrap();
+    let dist = composer
+        .resolve(&mirror("3.9.0.0", SHA), metadata())
+        .unwrap();
     assert!(!composer.older(&dist, &new, &old));
     assert_eq!(composer.kept_headers(&dist), [""; 0]);
 }

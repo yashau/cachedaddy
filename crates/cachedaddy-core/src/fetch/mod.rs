@@ -19,6 +19,7 @@
 
 mod coded;
 mod coding;
+mod dependent;
 mod flight;
 pub(crate) mod hygiene;
 pub(crate) mod memory;
@@ -776,7 +777,17 @@ impl Inner {
         request: Request,
         plan: Plan,
     ) -> Result<Response> {
+        let plan = if plan.class == Class::Dependent {
+            match self.resolve(&route, &request).await? {
+                Ok(plan) => plan,
+                Err(response) => return Ok(response),
+            }
+        } else {
+            plan
+        };
         match plan.class {
+            // Refused by `resolve`: one dependency, never a chain.
+            Class::Dependent => Err(Error::NotFound),
             Class::Synthesised => Self::synthesised(&route, &request),
             Class::PassThrough => Ok(self.pass_through(&route, &request, &plan).await),
             Class::Write => Ok(with_outcome(

@@ -15,8 +15,9 @@ use crate::{CacheKey, Checksum, Digest, Error, Headers, Method, Request, Result,
 /// revalidation, stale-on-failure, ranges, eviction, stats and metrics; every response streamed.
 /// It strips client credentials, cookies and forwarding headers before going upstream, follows
 /// redirects itself, verifies [`Plan::expected_digest`], calls [`Protocol::rewrite`] on a
-/// blocking-task pool with a document that fits the memory cap, and never alters an artefact's
-/// bytes.
+/// blocking-task pool with a document that fits the memory cap, fetches the document a
+/// [`Class::Dependent`] request is planned from as it would for a client, and never alters an
+/// artefact's bytes.
 ///
 /// **A plugin must:** be pure. It never touches storage or the network; every method is a
 /// function of its configuration and its arguments. Keys are stable across releases (R15).
@@ -54,6 +55,39 @@ pub trait Protocol: Send + Sync + Debug {
     /// refuses, for protocols that synthesise nothing.
     fn synthesise(&self, request: &Request) -> Result<Document> {
         let _ = request;
+        Err(Error::NotFound)
+    }
+
+    /// The document a request classified [`Class::Dependent`] is planned from, as a path below
+    /// the cache's prefix: a Composer package's `/p2/<vendor>/<name>.json`, which names the
+    /// origin of the archive a dist mirror request asks for. The core classifies a `GET` of it
+    /// (no query, no fields, the request's `base_url`) and serves it to itself as it would to a
+    /// client: cached, coalesced, revalidated, stale on upstream failure, the same entry as
+    /// clients' own requests for it. That plan must be [`Class::Immutable`] or
+    /// [`Class::Mutable`]: one document, never a chain.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::NotFound`] or [`Error::Invalid`] as for [`Protocol::classify`]. The default
+    /// refuses, for protocols that plan nothing from another document.
+    fn dependency(&self, request: &Request) -> Result<String> {
+        let _ = request;
+        Err(Error::NotFound)
+    }
+
+    /// The plan for a request classified [`Class::Dependent`], made from its
+    /// [`Protocol::dependency`]'s document: the fields it is served with and its whole body,
+    /// never coded. Any class but [`Class::Dependent`]; the core then serves it as if
+    /// [`Protocol::classify`] had returned it. Called on a blocking-task pool with a document
+    /// that fits the memory cap.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::NotFound`] when the document names no such object: the client gets 404, as it
+    /// does when the dependency itself is not found upstream. [`Error::Invalid`] when the
+    /// document cannot be read: 502. The default refuses.
+    fn resolve(&self, request: &Request, dependency: Document) -> Result<Plan> {
+        let _ = (request, dependency);
         Err(Error::NotFound)
     }
 
@@ -359,12 +393,14 @@ pub struct Token {
 /// What the core does with one request.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Plan {
-    /// The object's key within this cache. Unused for [`Class::PassThrough`].
+    /// The object's key within this cache. Unused for [`Class::PassThrough`] and
+    /// [`Class::Dependent`].
     pub key: CacheKey,
     /// How the object is cached.
     pub class: Class,
     /// The upstream requests that fetch it, tried in order on an upstream error (apt's ordered
-    /// mirrors, R2); usually one. Empty for [`Class::Synthesised`] and [`Class::Write`].
+    /// mirrors, R2); usually one. Empty for [`Class::Synthesised`], [`Class::Write`] and
+    /// [`Class::Dependent`].
     pub upstreams: Vec<UpstreamRequest>,
     /// The object's digest when the request already names it (an OCI digest, a `#sha256=`
     /// fragment, a checksum file). The core refuses to store or serve a mismatch (R21).
@@ -398,6 +434,11 @@ pub enum Class {
     PassThrough,
     /// A client upload the core stores (the Actions cache); it cannot be refetched.
     Write,
+    /// Planned from another document of the same cache, which names what the request fetches
+    /// (a Composer dist mirror's archive is found in its package's metadata). The core fetches
+    /// [`Protocol::dependency`]'s document and serves the plan [`Protocol::resolve`] makes from
+    /// it. The plan's other fields are unused.
+    Dependent,
 }
 
 /// One request to an upstream.

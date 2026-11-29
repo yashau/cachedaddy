@@ -1185,6 +1185,7 @@ fn describe(route: &Route, request: &Request, plan: &Plan) -> String {
         Class::Synthesised => "synthesised".to_owned(),
         Class::PassThrough => "pass-through".to_owned(),
         Class::Write => "write".to_owned(),
+        Class::Dependent => "dependent".to_owned(),
     };
     let mut text = String::from("not served yet: this build routes and classifies only\n");
     let _ = writeln!(text, "cache: {}", route.name);
