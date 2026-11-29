@@ -241,7 +241,11 @@ site-local and multicast, and an IPv4 address mapped (`::ffff:0:0/96`) or transl
 the fetch fails as refused (502, not failed over to the next upstream, not served stale), the
 error naming each address and why. The plan's own upstreams are not checked, since the
 configuration names them (an internal registry on `10.0.0.5` is fine), and neither are
-redirects that stay on the upstream's own host. hyper-util's connector has no hook between
+redirects that stay on the upstream's own host. A token request (see *Bearer tokens*) is guarded
+the same way: its URL is built from the challenge's `realm`, which the upstream chooses, so a
+realm on a host other than the upstream's goes through the same dialer, with the same
+`fetch.redirect_private` escape hatch for an internal registry whose token server sits on another
+private host; refused, the fetch fails as refused, before anything is sent to the realm. A realm on the upstream's own host is not checked. hyper-util's connector has no hook between
 resolution and connecting (a custom resolver sees names, not literals, and its `HttpInfo` comes
 after the connection), which is one reason the core dials itself (see *Upstream client*).
 
@@ -1369,7 +1373,7 @@ secrets as `"<redacted>"` (or `"<redacted, read from /path>"`, see *Secrets from
 | `[spool]` | `path`: a directory on local disk for bodies in flight (default `/var/lib/cachedaddy/spool`) |
 | `[touches]` | `interval`: how often last-used times are written (default `60s`) |
 | `[eviction]` | `interval`: how often the evictor runs (default `5m`, at least `1s`); `low_water`: the percentage of a size limit usage is brought down to once past it (default `95`, 1 to 100); `orphan_grace`: how long an unreferenced blob is kept before it is deleted (default `10m`). The limits are `[limits] max_size` and each cache's `max_size` and `max_idle` |
-| `[[cache]]` | `name`; `type`: the protocol plugin; `hosts`: at least one, the rest aliases; `path_prefix` (default `/`); `allow`; `max_size`; `max_idle`; `max_request_body` (default `1MiB`); `fetch`, a table: `connect_timeout` (`10s`), `response_timeout` (`30s`), `read_timeout` (`60s`), `max_redirects` (`5`, at most 20), `redirect_hosts` (none), `redirect_private` (none: address prefixes a redirect to another host may reach although not public, see *The fetcher*), `negative_ttl` (the protocol's), `stale_if_error` (`1d`), `headers` (upstream credentials, secrets). Every other key is the plugin's |
+| `[[cache]]` | `name`; `type`: the protocol plugin; `hosts`: at least one, the rest aliases; `path_prefix` (default `/`); `allow`; `max_size`; `max_idle`; `max_request_body` (default `1MiB`); `fetch`, a table: `connect_timeout` (`10s`), `response_timeout` (`30s`), `read_timeout` (`60s`), `max_redirects` (`5`, at most 20), `redirect_hosts` (none), `redirect_private` (none: address prefixes a redirect or token realm on another host may reach although not public, see *The fetcher*), `negative_ttl` (the protocol's), `stale_if_error` (`1d`), `headers` (upstream credentials, secrets). Every other key is the plugin's |
 | `[blob]`, `[metadata]` | `type`, then the plugin's keys. Both required. `type = "fs"`: `path`. `type = "s3"`: see *Blob store*, *S3*. `type = "redb"`: `path`; `cache_size` (default `64MiB`). `type = "postgres"`: `url` (a secret) or `host`, `hostaddr`, `port`, `user`, `password` (a secret), `database`, each else from libpq's `PG*` variables; `schema` (default `cachedaddy`); `tls` (`verify-full`, `verify-ca`, `require`, `disable`; default `verify-full`); `ca_file`; `pool` (`max_connections` 16, `min_connections` 0, `acquire_timeout` `10s`, `idle_timeout` `10m`, `max_lifetime` `30m`, `statement_timeout` `30s`): see *Metadata store* |
 | `[coordination]` | `type`: `in-process` (the default when the section is left out; no keys) or `postgres`: `lease` (default `30s`, at least `1s`), `owner` (what other replicas are told holds a lease; default the host name and process id), and the connection keys of `[metadata] type = "postgres"`: see *Coalescing* |
 | `[[exporter]]` | `name` (default: the `type`); `type`; then the plugin's keys |

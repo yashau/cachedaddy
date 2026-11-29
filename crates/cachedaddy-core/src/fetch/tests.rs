@@ -243,7 +243,7 @@ async fn upstream_answer(
             Body::empty(),
         ),
         ["echo"] => text(200, &[], "echoed"),
-        [kind @ ("protected" | "scoped" | "own"), _] => {
+        [kind @ ("protected" | "scoped" | "own" | "far-realm"), _] => {
             let valid = if state.revoked.load(Ordering::SeqCst) {
                 "Bearer tok999"
             } else {
@@ -253,8 +253,14 @@ async fn upstream_answer(
                 text(200, &[], "secret")
             } else {
                 let realm = if *kind == "own" { "token-own" } else { "token" };
+                // `far-realm`: the token server is on another host (a name for loopback).
+                let host = if *kind == "far-realm" {
+                    "localhost"
+                } else {
+                    "127.0.0.1"
+                };
                 let challenge = format!(
-                    "Bearer realm=\"http://127.0.0.1:{port}/{realm}\",service=\"test\",scope=\"repo:pull\""
+                    "Bearer realm=\"http://{host}:{port}/{realm}\",service=\"test\",scope=\"repo:pull\""
                 );
                 reply(401, &[("www-authenticate", &challenge)], Body::empty())
             }
@@ -1020,8 +1026,8 @@ async fn a_redirect_to_another_host_reaches_no_private_address_unless_allowed() 
         assert!(text.contains("cannot connect to localhost: "), "{text}");
         assert!(
             text.contains(
-                "not tried: a loopback address, which a redirect reaches only when \
-                 fetch.redirect_private allows it"
+                "not tried: a loopback address, which another host's redirect or token realm reaches \
+                 only when fetch.redirect_private allows it"
             ),
             "{text}"
         );
@@ -1034,6 +1040,37 @@ async fn a_redirect_to_another_host_reaches_no_private_address_unless_allowed() 
     );
     // The upstream itself is on loopback, and reached as configured.
     assert_eq!(h.get("/i/redirect/1").await.text(), "landed");
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn a_token_realm_on_another_host_reaches_no_private_address_unless_allowed() {
+    let mut setup = Setup::default();
+    setup.fetch.redirect_private.clear();
+    let h = Harness::with(setup).await;
+    let refused = h.get("/i/far-realm/a").await;
+    assert_eq!(refused.status, 502, "{refused:?}");
+    let text = refused.text();
+    assert!(text.contains("the upstream's token flow failed"), "{text}");
+    assert!(text.contains("cannot connect to localhost: "), "{text}");
+    assert!(
+        text.contains(
+            "not tried: a loopback address, which another host's redirect or token realm reaches \
+             only when fetch.redirect_private allows it"
+        ),
+        "{text}"
+    );
+    assert_eq!(h.upstream.count("/token?scope=repo:pull"), 0, "never sent");
+    // A realm on the upstream's own host is not guarded, as its redirects are not.
+    assert_eq!(h.get("/i/protected/a").await.text(), "secret");
+    h.stop().await;
+
+    // `fetch.redirect_private` lets it through.
+    let h = Harness::new().await;
+    let allowed = h.get("/i/far-realm/a").await;
+    assert_eq!(allowed.status, 200, "{allowed:?}");
+    assert_eq!(allowed.text(), "secret");
+    assert_eq!(h.upstream.count("/token?scope=repo:pull"), 1);
     h.stop().await;
 }
 

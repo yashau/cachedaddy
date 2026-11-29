@@ -75,7 +75,8 @@ artefact's bytes.
 - **R22. Upstream hygiene:** client credentials, cookies and forwarding headers are never sent
   upstream; upstream TLS is verified; per-upstream connect and read timeouts; per-upstream
   credentials from configuration or files, never logged. A redirect from an upstream reaches
-  only allowed hosts, and never a loopback, link-local or private address unless configured.
+  only allowed hosts, and neither it nor a token request to a realm the upstream names on
+  another host reaches a loopback, link-local or private address unless configured.
 
 ## Performance and coalescing
 

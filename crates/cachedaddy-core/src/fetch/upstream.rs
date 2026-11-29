@@ -824,12 +824,20 @@ impl Client {
         let uri: Uri = request.url.parse().map_err(|_| {
             Failure::Refused(format!("a token URL that is not one: {}", request.url))
         })?;
-        if origin(&uri).is_none() {
+        let Some(realm) = origin(&uri) else {
             return Err(Failure::Refused(format!(
                 "a token URL that is not http or https: {}",
                 request.url
             )));
-        }
+        };
+        // The realm is the upstream's to choose: one on another host reaches no private
+        // address unless `fetch.redirect_private` allows it, as a redirect would (SSRF).
+        let guarded = upstream
+            .url
+            .parse::<Uri>()
+            .ok()
+            .and_then(|uri| origin(&uri))
+            .is_none_or(|home| home.host != realm.host);
         let extra = Extra {
             credentials: token_request.credentials,
             validators: None,
@@ -844,7 +852,7 @@ impl Client {
                 &uri,
                 &Bytes::new(),
                 &extra,
-                false,
+                guarded,
             )
             .await?;
         if answer.status != StatusCode::OK {

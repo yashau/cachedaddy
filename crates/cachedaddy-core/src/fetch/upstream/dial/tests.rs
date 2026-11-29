@@ -203,8 +203,8 @@ async fn a_guarded_dialer_connects_to_no_private_address_unless_allowed() {
         ("[fd00::1]:80", "unique local"),
     ] {
         let expected = format!(
-            "{address} not tried: a {kind} address, which a redirect reaches only when \
-             fetch.redirect_private allows it"
+            "{address} not tried: a {kind} address, which another host's redirect or token realm reaches \
+             only when fetch.redirect_private allows it"
         );
         assert!(text.contains(&expected), "{expected:?} not in {text:?}");
     }
