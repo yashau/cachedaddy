@@ -43,6 +43,7 @@ use cachedaddy_api::{
 use http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header};
 use opentelemetry::KeyValue;
 use sha2::{Digest as _, Sha256};
+use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 use tracing::{error, warn};
@@ -137,6 +138,8 @@ struct Inner {
     client: Client,
     memory: Arc<Memory>,
     flights: Mutex<HashMap<EntryKey, Arc<Flight>>>,
+    /// Told each time a fetch leaves `flights`.
+    left: watch::Sender<()>,
     pins: Arc<Pins>,
     spool: PathBuf,
     metrics: CacheMetrics,
@@ -175,6 +178,7 @@ impl Fetcher {
             client: Client::new(metrics.cache.clone(), options.upstream_roots),
             memory,
             flights: Mutex::new(HashMap::new()),
+            left: watch::Sender::new(()),
             pins: Pins::new(),
             spool: options.spool,
             metrics: metrics.cache.clone(),
@@ -217,15 +221,7 @@ impl Fetcher {
     /// Waits until no fetch is in flight: every body committed or refused.
     #[cfg(test)]
     pub(crate) async fn idle(&self) {
-        while !self
-            .inner
-            .flights
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .is_empty()
-        {
-            tokio::time::sleep(Duration::from_millis(2)).await;
-        }
+        self.inner.idle().await;
     }
 
     /// The hot index's size: entries, bytes, and entries evicted so far.
@@ -283,6 +279,18 @@ impl Handler for Fetcher {
     ) -> BoxFuture<'static, Result<Response>> {
         let inner = Arc::clone(&self.inner);
         Box::pin(async move { inner.serve(route, request, plan).await })
+    }
+
+    /// Every fetch in flight finished: committed, refused or failed. A fetch runs on after its
+    /// clients have left or have every byte, until its entry is recorded.
+    fn idle(&self) -> BoxFuture<'static, ()> {
+        let inner = Arc::clone(&self.inner);
+        Box::pin(async move { inner.idle().await })
+    }
+
+    fn abort(&self) -> BoxFuture<'static, usize> {
+        let inner = Arc::clone(&self.inner);
+        Box::pin(async move { inner.abort().await })
     }
 }
 
@@ -434,6 +442,41 @@ fn spool_body(spool: Spool, size: u64) -> ByteStream {
         let offset = offset + read.as_ref().map_or(size, |chunk| chunk.len() as u64);
         Some((read, (spool, offset)))
     })
+}
+
+/// Takes a fetch out of the in-flight map when its task ends, however it ends, and says so.
+struct Leave {
+    inner: Arc<Inner>,
+    key: EntryKey,
+    flight: Arc<Flight>,
+}
+
+impl Drop for Leave {
+    fn drop(&mut self) {
+        {
+            let mut flights = self
+                .inner
+                .flights
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if flights
+                .get(&self.key)
+                .is_some_and(|f| Arc::ptr_eq(f, &self.flight))
+            {
+                flights.remove(&self.key);
+            }
+        }
+        self.inner.left.send_replace(());
+    }
+}
+
+/// A task stopped when this is dropped: a fetch's lease renewal, with the fetch.
+struct AbortOnDrop<T>(JoinHandle<T>);
+
+impl<T> Drop for AbortOnDrop<T> {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
 }
 
 /// What the fetch task needs.
@@ -637,7 +680,8 @@ impl Inner {
                 stale,
                 _pin: pin,
             };
-            tokio::spawn(Arc::clone(&self).run(Arc::clone(&flight), job));
+            let task = tokio::spawn(Arc::clone(&self).run(Arc::clone(&flight), job));
+            let _ = flight.task.set(task.abort_handle());
         } else {
             self.metrics.coalesced.add(1, &attributes);
         }
@@ -874,8 +918,57 @@ impl Inner {
         Ok(Some(response))
     }
 
-    /// The fetch task: lease, fetch, settle, release, and leave the in-flight map.
+    /// Waits until no fetch is in flight.
+    async fn idle(&self) {
+        let mut left = self.left.subscribe();
+        while !self
+            .flights
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_empty()
+        {
+            // The sender lives in `self`: this only waits.
+            let _ = left.changed().await;
+        }
+    }
+
+    /// Stops every fetch in flight and waits until each has left: past the shutdown's grace
+    /// period. A stopped fetch stores nothing: its spool file is already unlinked and closes
+    /// with it, and a blob put it was making removes its temporary file. Returns how many were
+    /// stopped.
+    async fn abort(&self) -> usize {
+        let mut left = self.left.subscribe();
+        let mut stopped = 0;
+        loop {
+            let flights: Vec<Arc<Flight>> = self
+                .flights
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .values()
+                .cloned()
+                .collect();
+            if flights.is_empty() {
+                return stopped;
+            }
+            stopped = stopped.max(flights.len());
+            for flight in &flights {
+                if let Some(task) = flight.task.get() {
+                    task.abort();
+                }
+            }
+            // A fetch whose task handle is not set yet is caught on the next round.
+            let _ = tokio::time::timeout(Duration::from_millis(10), left.changed()).await;
+        }
+    }
+
+    /// The fetch task: lease, fetch, settle, release, and leave the in-flight map (also when
+    /// it panics or is stopped at shutdown).
     async fn run(self: Arc<Self>, flight: Arc<Flight>, job: Job) {
+        let _leave = Leave {
+            inner: Arc::clone(&self),
+            key: job.key.clone(),
+            flight: Arc::clone(&flight),
+        };
         let guard = Guard(Arc::clone(&flight));
         let lease_key = LeaseKey {
             entry: job.key.clone(),
@@ -883,14 +976,14 @@ impl Inner {
         };
         match self.coordinator.acquire(lease_key).await {
             Ok(Acquired::Granted(lease)) => {
-                let renewing = tokio::spawn({
+                let mut renewing = AbortOnDrop(tokio::spawn({
                     let inner = Arc::clone(&self);
                     let lease = lease.clone();
                     async move { inner.renew(lease).await }
-                });
+                }));
                 self.fetch(&flight, &job).await;
-                renewing.abort();
-                let current = renewing.await.ok().flatten().unwrap_or(lease);
+                renewing.0.abort();
+                let current = (&mut renewing.0).await.ok().flatten().unwrap_or(lease);
                 if let Err(error) = self.coordinator.release(current).await {
                     warn!(cache = %job.route.name, %error, "cannot release the fetch's lease");
                 }
@@ -905,13 +998,6 @@ impl Inner {
             )),
         }
         drop(guard);
-        let mut flights = self.flights.lock().unwrap_or_else(PoisonError::into_inner);
-        if flights
-            .get(&job.key)
-            .is_some_and(|f| Arc::ptr_eq(f, &flight))
-        {
-            flights.remove(&job.key);
-        }
     }
 
     /// Renews a lease well before it lapses, until aborted; returns the latest lease.

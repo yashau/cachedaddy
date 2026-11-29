@@ -33,6 +33,21 @@ pub trait Handler: Send + Sync + fmt::Debug + 'static {
         request: Request,
         plan: Plan,
     ) -> BoxFuture<'static, Result<Response>>;
+
+    /// Resolves once the work the handler runs apart from its requests is done: for the
+    /// [`crate::Fetcher`], every fetch in flight, including those whose clients have left or
+    /// already have every byte, run to its commit. A shutdown waits for it within the grace
+    /// period, once every connection has finished (so no new work starts). None by default.
+    fn idle(&self) -> BoxFuture<'static, ()> {
+        Box::pin(std::future::ready(()))
+    }
+
+    /// Stops that work at once and resolves when it has stopped, storing nothing half done: a
+    /// shutdown calls it when the grace period runs out. Returns how many pieces of work it
+    /// stopped.
+    fn abort(&self) -> BoxFuture<'static, usize> {
+        Box::pin(std::future::ready(0))
+    }
 }
 
 /// What a handler did with a request, for its access line: a response extension.

@@ -273,10 +273,7 @@ async fn run(path: &Path, registry: &Registry, loaded: Loaded, inherited: Inheri
         }
     };
     info!(signal, grace = ?grace, "stopping: draining in-flight requests");
-    let drained = server.shutdown(grace).await;
-    if drained.cut > 0 {
-        warn!(cut = drained.cut, "connections cut after the grace period");
-    }
+    drain(server, grace).await;
     evictor.shutdown().await;
     drop(evictor);
     // The last touches go to the metadata store before it closes.
@@ -285,6 +282,20 @@ async fn run(path: &Path, registry: &Registry, loaded: Loaded, inherited: Inheri
     drop(instances);
     info!("stopped");
     ExitCode::SUCCESS
+}
+
+/// Drains the server within `grace` (see [`Server::shutdown`]) and says what it had to cut.
+async fn drain(server: Server, grace: Duration) {
+    let drained = server.shutdown(grace).await;
+    if drained.cut > 0 {
+        warn!(cut = drained.cut, "connections cut after the grace period");
+    }
+    if drained.stopped > 0 {
+        warn!(
+            stopped = drained.stopped,
+            "fetches stopped after the grace period; nothing of them is stored"
+        );
+    }
 }
 
 /// Waits for SIGTERM or SIGINT and names it. On SIGHUP, loads the configuration again and, if it
