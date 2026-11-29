@@ -1,0 +1,716 @@
+//! The `composer` protocol end to end, in process, through the binary's own path: the
+//! configuration loaded with the compiled-in registry, every plugin built (fs and redb on a
+//! scratch directory), the fetcher and the server; against a fake Composer repository, its API
+//! and a fake codeload on 127.0.0.1 inside the test. No other network.
+#![cfg(all(feature = "proto-composer", feature = "blob-fs", feature = "meta-redb"))]
+
+use std::convert::Infallible;
+use std::ffi::OsString;
+use std::net::SocketAddr;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use bytes::Bytes;
+use cachedaddy::config::{self, Instances};
+use cachedaddy::registry::Registry;
+use cachedaddy_api::{CacheKey, CacheName, EntryKey};
+use cachedaddy_core::{
+    Fetcher, InProcessCoordinator, Inherited, Metrics, Options, Server, connection_memory,
+};
+use http::{HeaderMap, StatusCode};
+use http_body_util::{BodyExt as _, Full};
+use hyper::body::Incoming;
+use hyper_util::rt::TokioIo;
+use tokio::net::{TcpListener, TcpStream};
+
+/// The commit of acme/lib 1.0.0, its GitHub archive's name.
+const SHA: &str = "1f5f55bb4a9a230ff6d8a4ceccea31d10b0142ac";
+const ZIP: &[u8] = b"acme/lib 1.0.0, a zip from codeload in real life";
+/// acme/lib 1.1.0's archive, on another host, and the SHA-1 the metadata gives for it.
+const OTHER: &[u8] = b"acme/lib 1.1.0, a zip on another host in real life";
+const OTHER_SHA1: &str = "724c3fd560573d798c840aea41ed6921c947b699";
+const LAST_MODIFIED: &str = "Mon, 16 Nov 2026 10:45:39 GMT";
+
+/// acme/lib's metadata, minified as Packagist serves it, with three archives: on GitHub, on
+/// another host with its `shasum`, and on that host with a `shasum` it does not match. Long
+/// enough to be stored coded too.
+fn metadata(host: &str) -> String {
+    let filler = (0..40).fold(String::new(), |mut filler, n| {
+        use std::fmt::Write as _;
+        let _ = write!(
+            filler,
+            r#",{{"version":"0.{n}.0","dist":{{"url":"https://example.net/acme-lib-0.{n}.zip","type":"zip","shasum":"","reference":"0.{n}"}}}}"#
+        );
+        filler
+    });
+    format!(
+        r#"{{"minified":"composer/2.0","packages":{{"acme/lib":[{{"name":"acme/lib","version":"1.0.0","source":{{"url":"https://github.com/Acme/lib.git","type":"git","reference":"{SHA}"}},"dist":{{"url":"https://api.github.com/repos/Acme/lib/zipball/{SHA}","type":"zip","shasum":"","reference":"{SHA}"}}}},{{"version":"1.1.0","dist":{{"url":"http://{host}/files/acme-lib-1.1.0.zip","type":"zip","shasum":"{OTHER_SHA1}","reference":"1.1.0"}}}},{{"version":"1.2.0","dist":{{"url":"http://{host}/files/bad.zip","type":"zip","shasum":"{OTHER_SHA1}","reference":"1.2.0"}}}}{filler}]}},"security-advisories":[]}}"#
+    )
+}
+
+/// The repository's `packages.json`, its URLs absolute as Packagist's are.
+fn root(host: &str) -> String {
+    format!(
+        r#"{{"packages":[],"notify-batch":"http://{host}/web/downloads/","providers-url":"/p/%package%$%hash%.json","metadata-url":"http://{host}/repo/p2/%package%.json","metadata-changes-url":"http://{host}/web/metadata/changes.json","search":"http://{host}/web/search.json?q=%query%&type=%type%","security-advisories":{{"metadata":true,"api-url":"http://{host}/web/api/security-advisories/"}},"providers":[],"filter":{{"metadata":true,"lists":{{"malware":{{"enabled":true}}}},"summary-url":"http://{host}/repo/lists/all/summary.json"}}}}"#
+    )
+}
+
+// ---------------------------------------------------------------------------------------------
+// The fake repository: metadata under /repo, the API under /web, codeload under /cl, other
+// archives under /files.
+
+async fn answer(
+    state: Arc<FakeRepository>,
+    request: http::Request<Incoming>,
+) -> http::Response<Full<Bytes>> {
+    let target = request
+        .uri()
+        .path_and_query()
+        .map_or("/", |p| p.as_str())
+        .to_owned();
+    let headers = request.headers().clone();
+    state.seen.lock().unwrap().push(Seen {
+        target: target.clone(),
+        headers: headers.clone(),
+    });
+    let host = headers
+        .get("host")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default()
+        .to_owned();
+    let json = ("content-type", "application/json");
+    match target.as_str() {
+        "/repo/packages.json" => reply(200, &[json, ("last-modified", LAST_MODIFIED)], root(&host)),
+        "/repo/p2/acme/lib.json" => {
+            if headers
+                .get("if-modified-since")
+                .is_some_and(|v| v == LAST_MODIFIED)
+            {
+                reply(304, &[("last-modified", LAST_MODIFIED)], "")
+            } else {
+                reply(
+                    200,
+                    &[
+                        json,
+                        ("last-modified", LAST_MODIFIED),
+                        ("cache-control", "public, max-age=900"),
+                    ],
+                    metadata(&host),
+                )
+            }
+        }
+        "/repo/lists/all/summary.json" => reply(
+            200,
+            &[json, ("last-modified", LAST_MODIFIED)],
+            r#"{"filter":{"malware":{"evil/pkg":"*"}}}"#,
+        ),
+        _ if target == format!("/cl/Acme/lib/legacy.zip/{SHA}") => {
+            // Slow enough that parallel clients all arrive while it is in flight.
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            reply(200, &[("content-type", "application/zip")], ZIP)
+        }
+        "/files/acme-lib-1.1.0.zip" => reply(200, &[("content-type", "application/zip")], OTHER),
+        "/files/bad.zip" => reply(200, &[], "not the archive the metadata names"),
+        "/web/search.json?q=lib&type=" => reply(
+            200,
+            &[json],
+            r#"{"results":[{"name":"acme/lib"}],"total":1}"#,
+        ),
+        "/web/downloads/" if request.method() == http::Method::POST => {
+            reply(201, &[json], r#"{"status":"success"}"#)
+        }
+        _ => reply(404, &[], "Not Found"),
+    }
+}
+
+#[derive(Debug, Clone)]
+struct Seen {
+    target: String,
+    headers: HeaderMap,
+}
+
+#[derive(Debug, Default)]
+struct FakeRepository {
+    seen: Mutex<Vec<Seen>>,
+}
+
+impl FakeRepository {
+    fn requests(&self, target: &str) -> Vec<Seen> {
+        self.seen
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|seen| seen.target == target)
+            .cloned()
+            .collect()
+    }
+
+    fn total(&self) -> usize {
+        self.seen.lock().unwrap().len()
+    }
+}
+
+fn reply(
+    status: u16,
+    headers: &[(&str, &str)],
+    body: impl Into<Bytes>,
+) -> http::Response<Full<Bytes>> {
+    let mut response = http::Response::new(Full::new(body.into()));
+    *response.status_mut() = StatusCode::from_u16(status).unwrap();
+    for (name, value) in headers {
+        response.headers_mut().append(
+            http::HeaderName::from_bytes(name.as_bytes()).unwrap(),
+            http::HeaderValue::from_str(value).unwrap(),
+        );
+    }
+    response
+}
+
+async fn start_repository() -> (SocketAddr, Arc<FakeRepository>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let state = Arc::new(FakeRepository::default());
+    let shared = Arc::clone(&state);
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let state = Arc::clone(&shared);
+            tokio::spawn(async move {
+                let service = hyper::service::service_fn(move |request| {
+                    let state = Arc::clone(&state);
+                    async move { Ok::<_, Infallible>(answer(state, request).await) }
+                });
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(TokioIo::new(stream), service)
+                    .await;
+            });
+        }
+    });
+    (address, state)
+}
+
+// ---------------------------------------------------------------------------------------------
+// The cache.
+
+struct Cache {
+    upstream: Arc<FakeRepository>,
+    upstream_address: SocketAddr,
+    address: SocketAddr,
+    server: Option<Server>,
+    fetcher: Arc<Fetcher>,
+    instances: Instances,
+    _scratch: tempfile::TempDir,
+}
+
+impl Cache {
+    async fn start() -> Self {
+        let (repository_address, upstream) = start_repository().await;
+        let scratch = tempfile::tempdir().unwrap();
+        let text = format!(
+            r#"
+            [admin]
+            address = "127.0.0.1:0"
+
+            [limits]
+            memory = "64MiB"
+
+            [[listener]]
+            address = "127.0.0.1:0"
+            max_connections = 64
+
+            [[cache]]
+            name = "composer"
+            type = "composer"
+            hosts = ["composer.test", "packagist.test"]
+            upstream = "http://{repository_address}/repo"
+            api = "http://{repository_address}/web"
+            codeload = "http://{repository_address}/cl"
+            dist_hosts = ["{repository_address}"]
+            metadata_ttl = "1s"
+            fetch = {{ headers = {{ authorization = "upstream-token" }} }}
+
+            [blob]
+            type = "fs"
+            path = "{blobs}"
+
+            [metadata]
+            type = "redb"
+            path = "{metadata}"
+            cache_size = "1MiB"
+
+            [spool]
+            path = "{spool}"
+            "#,
+            blobs = scratch.path().join("blobs").display(),
+            metadata = scratch.path().join("metadata.redb").display(),
+            spool = scratch.path().join("spool").display(),
+        );
+        let loaded = config::parse(
+            &text,
+            Vec::<(OsString, OsString)>::new(),
+            &Registry::compiled_in(),
+        )
+        .unwrap();
+        let instances = loaded.plugins.build().await.unwrap();
+        let spec = cachedaddy::serve::spec(&loaded.config, &instances.caches).unwrap();
+        let metrics = Arc::new(Metrics::new().unwrap());
+        let config = &loaded.config;
+        let fetcher = Arc::new(
+            Fetcher::new(
+                Arc::clone(&instances.blob),
+                Arc::clone(&instances.metadata),
+                Arc::new(InProcessCoordinator::new()),
+                &metrics,
+                Options {
+                    spool: config.spool.path.clone(),
+                    memory: config.limits.memory.0,
+                    set_aside: connection_memory(&config.listener),
+                    touch_interval: config.touches.interval.0,
+                    upstream_roots: None,
+                },
+            )
+            .unwrap(),
+        );
+        let server = Server::start(
+            spec,
+            Arc::clone(&fetcher) as _,
+            metrics,
+            Inherited::default(),
+        )
+        .await
+        .unwrap();
+        let address = server.addresses().await[0];
+        Self {
+            upstream,
+            upstream_address: repository_address,
+            address,
+            server: Some(server),
+            fetcher,
+            instances,
+            _scratch: scratch,
+        }
+    }
+
+    async fn send(
+        &self,
+        method: &str,
+        host: &str,
+        target: &str,
+        headers: &[(&str, &str)],
+        body: &'static str,
+    ) -> Reply {
+        send(self.address, method, host, target, headers, body).await
+    }
+
+    /// A GET as Composer sends it, with a token of the client's own, which must never go
+    /// upstream.
+    async fn get(&self, host: &str, target: &str, extra: &[(&str, &str)]) -> Reply {
+        let mut headers = vec![
+            ("authorization", "Bearer client-token"),
+            ("user-agent", "Composer/2.11.3 (Linux; PHP 8.3)"),
+        ];
+        headers.extend_from_slice(extra);
+        self.send("GET", host, target, &headers, "").await
+    }
+
+    async fn committed(&self, key: &str) {
+        let key = EntryKey {
+            cache: CacheName::new("composer").unwrap(),
+            key: CacheKey::new(key),
+        };
+        for _ in 0..500 {
+            if self
+                .instances
+                .metadata
+                .get_entry(key.clone())
+                .await
+                .unwrap()
+                .is_some()
+            {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("{key:?} was never committed");
+    }
+
+    async fn absent(&self, key: &str) -> bool {
+        let key = EntryKey {
+            cache: CacheName::new("composer").unwrap(),
+            key: CacheKey::new(key),
+        };
+        self.instances
+            .metadata
+            .get_entry(key)
+            .await
+            .unwrap()
+            .is_none()
+    }
+
+    async fn stop(mut self) {
+        if let Some(server) = self.server.take() {
+            server.shutdown(Duration::from_secs(1)).await;
+        }
+        self.fetcher.shutdown().await;
+    }
+}
+
+async fn send(
+    address: SocketAddr,
+    method: &str,
+    host: &str,
+    target: &str,
+    headers: &[(&str, &str)],
+    body: &'static str,
+) -> Reply {
+    let stream = TcpStream::connect(address).await.unwrap();
+    let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+        .await
+        .unwrap();
+    tokio::spawn(connection);
+    let mut request = http::Request::builder()
+        .method(method)
+        .uri(target)
+        .header("host", host);
+    for (name, value) in headers {
+        request = request.header(*name, *value);
+    }
+    let response = sender
+        .send_request(
+            request
+                .body(Full::new(Bytes::from_static(body.as_bytes())))
+                .unwrap(),
+        )
+        .await;
+    // A body that fails verification can close the connection before its head is flushed.
+    let Ok(response) = response else {
+        return Reply {
+            status: 0,
+            headers: HeaderMap::new(),
+            body: Vec::new(),
+            aborted: true,
+        };
+    };
+    let (parts, body) = response.into_parts();
+    let (body, aborted) = match body.collect().await {
+        Ok(body) => (body.to_bytes().to_vec(), false),
+        Err(_) => (Vec::new(), true),
+    };
+    Reply {
+        status: parts.status.as_u16(),
+        headers: parts.headers,
+        body,
+        aborted,
+    }
+}
+
+#[derive(Debug)]
+struct Reply {
+    status: u16,
+    headers: HeaderMap,
+    body: Vec<u8>,
+    /// The body ended before its end: how a failed verification reaches a client.
+    aborted: bool,
+}
+
+impl Reply {
+    fn header(&self, name: &str) -> &str {
+        self.headers
+            .get(name)
+            .map_or("", |v| v.to_str().unwrap_or(""))
+    }
+
+    fn json(&self) -> serde_json::Value {
+        serde_json::from_slice(&self.body)
+            .unwrap_or_else(|e| panic!("{e}: {:?}", String::from_utf8_lossy(&self.body)))
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+
+impl Cache {
+    /// The fake upstream's `host:port`, as the dist paths name it.
+    fn upstream_host(&self) -> String {
+        self.upstream_address.to_string()
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The tests.
+
+#[tokio::test]
+async fn packages_json_names_the_cache_for_each_alias() {
+    let cache = Cache::start().await;
+    let reply = cache.get("composer.test", "/packages.json", &[]).await;
+    assert_eq!(reply.status, 200);
+    assert_eq!(reply.header("content-type"), "application/json");
+    assert_eq!(reply.header("last-modified"), LAST_MODIFIED);
+    let root = reply.json();
+    assert_eq!(
+        root["metadata-url"],
+        "http://composer.test/p2/%package%.json"
+    );
+    assert_eq!(root["notify-batch"], "http://composer.test/downloads/");
+    assert_eq!(
+        root["search"],
+        "http://composer.test/search.json?q=%query%&type=%type%"
+    );
+    assert_eq!(
+        root["security-advisories"]["api-url"],
+        "http://composer.test/api/security-advisories/"
+    );
+    assert_eq!(
+        root["filter"]["summary-url"],
+        "http://composer.test/lists/all/summary.json"
+    );
+    assert!(root.get("providers-url").is_none());
+    assert!(root.get("metadata-changes-url").is_none());
+    let text = root.to_string();
+    assert!(!text.contains("127.0.0.1"), "{text}");
+    let old = cache.get("packagist.test", "/packages.json", &[]).await;
+    assert_eq!(
+        old.json()["metadata-url"],
+        "http://packagist.test/p2/%package%.json"
+    );
+    let summary = cache
+        .get("composer.test", "/lists/all/summary.json", &[])
+        .await;
+    assert_eq!(summary.json()["filter"]["malware"]["evil/pkg"], "*");
+    for seen in cache.upstream.requests("/repo/packages.json") {
+        assert_eq!(seen.headers["authorization"], "upstream-token");
+    }
+    cache.stop().await;
+}
+
+#[tokio::test]
+async fn metadata_is_rewritten_kept_and_answered_304_on_if_modified_since() {
+    let cache = Cache::start().await;
+    let reply = cache.get("composer.test", "/p2/acme/lib.json", &[]).await;
+    assert_eq!(reply.status, 200);
+    assert_eq!(reply.header("last-modified"), LAST_MODIFIED);
+    let doc = reply.json();
+    let versions = &doc["packages"]["acme/lib"];
+    assert_eq!(
+        versions[0]["dist"]["url"],
+        format!("http://composer.test/dists/acme/lib/github/Acme/lib/{SHA}.zip")
+    );
+    assert_eq!(
+        versions[0]["source"]["url"],
+        "https://github.com/Acme/lib.git"
+    );
+    let host = cache.upstream_host();
+    assert_eq!(
+        versions[1]["dist"]["url"],
+        format!(
+            "http://composer.test/dists/acme/lib/url/{OTHER_SHA1}/http/{host}/files/acme-lib-1.1.0.zip"
+        )
+    );
+    // A host the cache does not serve keeps its own URL.
+    assert_eq!(
+        versions[3]["dist"]["url"],
+        "https://example.net/acme-lib-0.0.zip"
+    );
+    assert_eq!(doc["minified"], "composer/2.0");
+    cache
+        .committed("/p2/acme/lib.json#base=http://composer.test")
+        .await;
+    // Composer revalidates what it holds with If-Modified-Since: the cache answers it itself.
+    let again = cache
+        .get(
+            "composer.test",
+            "/p2/acme/lib.json",
+            &[("if-modified-since", LAST_MODIFIED)],
+        )
+        .await;
+    assert_eq!(again.status, 304);
+    assert_eq!(cache.upstream.requests("/repo/p2/acme/lib.json").len(), 1);
+    // Coded for a client that accepts it.
+    let coded = cache
+        .get(
+            "composer.test",
+            "/p2/acme/lib.json",
+            &[("accept-encoding", "gzip")],
+        )
+        .await;
+    assert_eq!(coded.status, 200);
+    assert_eq!(coded.header("content-encoding"), "gzip");
+    // Past its TTL it is revalidated upstream with the stored Last-Modified.
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    let stale = cache.get("composer.test", "/p2/acme/lib.json", &[]).await;
+    assert_eq!(stale.status, 200);
+    let seen = cache.upstream.requests("/repo/p2/acme/lib.json");
+    assert_eq!(seen.len(), 2);
+    assert_eq!(seen[1].headers["if-modified-since"], LAST_MODIFIED);
+    // A package the repository does not have is 404, remembered.
+    for _ in 0..3 {
+        let missing = cache.get("composer.test", "/p2/acme/none.json", &[]).await;
+        assert_eq!(missing.status, 404);
+    }
+    assert_eq!(cache.upstream.requests("/repo/p2/acme/none.json").len(), 1);
+    cache.stop().await;
+}
+
+async fn parallel(cache: &Cache, path: &str, n: usize) -> Vec<Reply> {
+    let mut clients = Vec::new();
+    for _ in 0..n {
+        let address = cache.address;
+        let path = path.to_owned();
+        clients.push(tokio::spawn(async move {
+            send(address, "GET", "composer.test", &path, &[], "").await
+        }));
+    }
+    let mut replies = Vec::new();
+    for client in clients {
+        replies.push(client.await.unwrap());
+    }
+    replies
+}
+
+#[tokio::test]
+async fn a_github_archive_comes_from_codeload_once_and_is_kept() {
+    let cache = Cache::start().await;
+    let path = format!("/dists/acme/lib/github/Acme/lib/{SHA}.zip");
+    for reply in parallel(&cache, &path, 16).await {
+        assert_eq!(reply.status, 200);
+        assert_eq!(reply.body, ZIP);
+        assert_eq!(reply.header("content-encoding"), "");
+    }
+    let upstream = format!("/cl/Acme/lib/legacy.zip/{SHA}");
+    assert_eq!(cache.upstream.requests(&upstream).len(), 1);
+    cache
+        .committed(&format!("/dists/github/acme/lib/{SHA}"))
+        .await;
+    let again = cache
+        .get(
+            "composer.test",
+            &format!("/dists/other/pkg/github/acme/LIB/{SHA}.zip"),
+            &[("accept-encoding", "gzip")],
+        )
+        .await;
+    assert_eq!(again.status, 200);
+    assert_eq!(again.body, ZIP);
+    assert_eq!(again.header("content-encoding"), "");
+    assert!(again.header("cache-control").contains("immutable"));
+    assert_eq!(cache.upstream.requests(&upstream).len(), 1);
+    for seen in cache.upstream.requests(&upstream) {
+        assert_eq!(seen.headers["authorization"], "upstream-token");
+    }
+    cache.stop().await;
+}
+
+#[tokio::test]
+async fn an_archive_on_another_host_is_verified_by_its_shasum() {
+    let cache = Cache::start().await;
+    let host = cache.upstream_host();
+    let good = format!("/dists/acme/lib/url/{OTHER_SHA1}/http/{host}/files/acme-lib-1.1.0.zip");
+    let reply = cache.get("composer.test", &good, &[]).await;
+    assert_eq!(reply.status, 200);
+    assert_eq!(reply.body, OTHER);
+    cache
+        .committed(&format!(
+            "/dists/url/{OTHER_SHA1}/http/{host}/files/acme-lib-1.1.0.zip"
+        ))
+        .await;
+    let bad = format!("/dists/acme/lib/url/{OTHER_SHA1}/http/{host}/files/bad.zip");
+    let reply = cache.get("composer.test", &bad, &[]).await;
+    assert!(
+        reply.aborted || reply.status >= 500,
+        "a mismatch was served: {reply:?}"
+    );
+    assert!(
+        cache
+            .absent(&format!(
+                "/dists/url/{OTHER_SHA1}/http/{host}/files/bad.zip"
+            ))
+            .await
+    );
+    // A host not allowed is 404, never asked.
+    let other = cache
+        .get(
+            "composer.test",
+            "/dists/acme/lib/url/-/https/example.net/acme-lib-0.0.zip",
+            &[],
+        )
+        .await;
+    assert_eq!(other.status, 404);
+    assert_eq!(cache.upstream.requests("/acme-lib-0.0.zip").len(), 0);
+    cache.stop().await;
+}
+
+#[tokio::test]
+async fn online_endpoints_are_forwarded_and_writes_refused() {
+    let cache = Cache::start().await;
+    let search = cache
+        .get("composer.test", "/search.json?q=lib&type=", &[])
+        .await;
+    assert_eq!(search.status, 200);
+    assert_eq!(search.json()["total"], 1);
+    let notify = cache
+        .send(
+            "POST",
+            "composer.test",
+            "/downloads/",
+            &[("content-type", "application/json")],
+            r#"{"downloads":[{"name":"acme/lib","version":"1.0.0.0"}]}"#,
+        )
+        .await;
+    assert_eq!(notify.status, 201);
+    let seen = cache.upstream.requests("/web/downloads/");
+    assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0].headers["content-type"], "application/json");
+    let before = cache.upstream.total();
+    for (method, target, status) in [
+        ("POST", "/packages.json", 405),
+        ("PUT", "/p2/acme/lib.json", 405),
+        ("GET", "/downloads/", 405),
+        ("GET", "/p/acme/lib$abc.json", 404),
+        ("GET", "/packages/acme/lib.json", 404),
+        ("GET", "/api/create-package", 404),
+        ("POST", "/api/create-package", 404),
+    ] {
+        let reply = cache
+            .send(
+                method,
+                "composer.test",
+                target,
+                &[("authorization", "Bearer client-token")],
+                "",
+            )
+            .await;
+        assert_eq!(reply.status, status, "{method} {target}");
+    }
+    assert_eq!(cache.upstream.total(), before, "upstream was asked");
+    cache.stop().await;
+}
+
+/// The shipped example configuration is valid, and check-config prints every default.
+#[test]
+fn check_config_accepts_the_example() {
+    let example = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../docs/examples/composer.toml"
+    );
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_cachedaddy"))
+        .args(["check-config", "--config", example])
+        .env_clear()
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    for printed in [
+        r#"upstream = "https://repo.packagist.org""#,
+        r#"api = "https://packagist.org""#,
+        r#"metadata_ttl = "10m""#,
+        r#"negative_ttl = "1m""#,
+        r#"online = "pass-through""#,
+        r"dist_hosts = []",
+        r#"codeload = "https://codeload.github.com""#,
+        r#"dist_hosts = ["gitlab.com"]"#,
+        r#"online = "refuse""#,
+    ] {
+        assert!(stdout.contains(printed), "{printed} not in:\n{stdout}");
+    }
+}

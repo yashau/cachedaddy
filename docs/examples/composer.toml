@@ -1,0 +1,38 @@
+# Composer repository caches on one node: filesystem blobs, redb metadata.
+# `cachedaddy check-config --config docs/examples/composer.toml` prints it resolved, defaults filled in.
+# The reference is design.md, "Composer".
+
+[[listener]]
+address = "[::]:443"
+tls = { cert = "/etc/cachedaddy/cert.pem", key = "/etc/cachedaddy/key.pem" }
+
+# Packagist, with every default: packages.json and each package's metadata fresh for ten
+# minutes, then revalidated with Last-Modified; GitHub archives by commit fetched from
+# codeload.github.com and kept until evicted. Search, providers, install notifications and
+# `composer audit` are forwarded to packagist.org. The second name is an alias: the
+# packages.json and metadata it serves name it.
+# Client: composer config -g repos.packagist composer https://composer.cache.example.org
+[[cache]]
+name = "composer"
+type = "composer"
+hosts = ["composer.cache.example.org", "packagist.cache.example.org"]
+max_size = "50GiB"
+
+# Packagist again, under a path, for a network without the internet: archives on gitlab.com
+# go through the cache too, and the online endpoints are left out of packages.json.
+# Client: composer config -g repos.packagist composer https://cache.example.org/composer-offline
+[[cache]]
+name = "composer-offline"
+type = "composer"
+hosts = ["cache.example.org"]
+path_prefix = "/composer-offline"
+dist_hosts = ["gitlab.com"]
+online = "refuse"
+
+[blob]
+type = "fs"
+path = "/var/lib/cachedaddy/blobs"
+
+[metadata]
+type = "redb"
+path = "/var/lib/cachedaddy/metadata.redb"
