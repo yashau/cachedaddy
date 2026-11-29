@@ -364,6 +364,53 @@ url = "https://github.com/zizmorcore/zizmor/releases/download/v1.32.0/zizmor-x86
 url_api = "https://api.github.com/repos/zizmorcore/zizmor/releases/assets/703541929"
 provenance = "github-attestations"
 
+[[tools."github:letsencrypt/pebble"]]
+version = "2.10.3"
+backend = "github:letsencrypt/pebble"
+specifiers = ["2.10.3"]
+
+[tools."github:letsencrypt/pebble"."platforms.linux-arm64"]
+checksum = "sha256:1dc8fa9b1dd68529eb62fe685d3a40d5929cea8a17fefbff0940aed0901a1a47"
+checksum_source = "mise-versions"
+url = "https://github.com/letsencrypt/pebble/releases/download/v2.10.3/pebble-linux-arm64.tar.gz"
+url_api = "https://api.github.com/repos/letsencrypt/pebble/releases/assets/733657960"
+
+[tools."github:letsencrypt/pebble"."platforms.linux-arm64-musl"]
+checksum = "sha256:1dc8fa9b1dd68529eb62fe685d3a40d5929cea8a17fefbff0940aed0901a1a47"
+checksum_source = "mise-versions"
+url = "https://github.com/letsencrypt/pebble/releases/download/v2.10.3/pebble-linux-arm64.tar.gz"
+url_api = "https://api.github.com/repos/letsencrypt/pebble/releases/assets/733657960"
+
+[tools."github:letsencrypt/pebble"."platforms.linux-x64"]
+checksum = "sha256:7e33cf3e426b67e9e647c44e8cc91683caa8ab331f7a99e5e27fcee291c4c7e2"
+checksum_source = "mise-versions"
+url = "https://github.com/letsencrypt/pebble/releases/download/v2.10.3/pebble-linux-amd64.tar.gz"
+url_api = "https://api.github.com/repos/letsencrypt/pebble/releases/assets/733657866"
+
+[tools."github:letsencrypt/pebble"."platforms.linux-x64-musl"]
+checksum = "sha256:7e33cf3e426b67e9e647c44e8cc91683caa8ab331f7a99e5e27fcee291c4c7e2"
+checksum_source = "mise-versions"
+url = "https://github.com/letsencrypt/pebble/releases/download/v2.10.3/pebble-linux-amd64.tar.gz"
+url_api = "https://api.github.com/repos/letsencrypt/pebble/releases/assets/733657866"
+
+[tools."github:letsencrypt/pebble"."platforms.macos-arm64"]
+checksum = "sha256:4d829e2bcb4541e6d4ecd0a9cf3d1350e83699d8929a51bba5cb500aef599096"
+checksum_source = "mise-versions"
+url = "https://github.com/letsencrypt/pebble/releases/download/v2.10.3/pebble-darwin-arm64.tar.gz"
+url_api = "https://api.github.com/repos/letsencrypt/pebble/releases/assets/733657806"
+
+[tools."github:letsencrypt/pebble"."platforms.macos-x64"]
+checksum = "sha256:bc1bbf5f923e355ee7f4f3ca88b9eb606e95ec7c326787ce09e83330bb8480b2"
+checksum_source = "mise-versions"
+url = "https://github.com/letsencrypt/pebble/releases/download/v2.10.3/pebble-darwin-amd64.tar.gz"
+url_api = "https://api.github.com/repos/letsencrypt/pebble/releases/assets/733657746"
+
+[tools."github:letsencrypt/pebble"."platforms.windows-x64"]
+checksum = "sha256:1c1daa3fc386cef5e37ad25e8fbb08d0b5d90a39d07aa23543a2d713fc2a2f1a"
+checksum_source = "mise-versions"
+url = "https://github.com/letsencrypt/pebble/releases/download/v2.10.3/pebble-windows-amd64.zip"
+url_api = "https://api.github.com/repos/letsencrypt/pebble/releases/assets/733658035"
+
 [[tools."github:rust-secure-code/cargo-auditable"]]
 version = "0.7.8"
 backend = "github:rust-secure-code/cargo-auditable"

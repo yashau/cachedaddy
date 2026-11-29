@@ -114,6 +114,12 @@ impl MetadataStore for Store {
     ) -> BoxFuture<'_, Result<u64>> {
         self.inner.adopt_orphans(blobs, now)
     }
+    fn state(&self, key: String) -> BoxFuture<'_, Result<Option<cachedaddy_api::Bytes>>> {
+        self.inner.state(key)
+    }
+    fn put_state(&self, key: String, value: cachedaddy_api::Bytes) -> BoxFuture<'_, Result<()>> {
+        self.inner.put_state(key, value)
+    }
     fn add_stats(&self, flush: StatsFlush) -> BoxFuture<'_, Result<()>> {
         if self.fail.load(Ordering::SeqCst) {
             return Box::pin(async { Err(Error::Unavailable("the database is down".to_owned())) });

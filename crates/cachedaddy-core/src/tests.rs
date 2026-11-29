@@ -182,6 +182,7 @@ async fn start_with(listener: Listener, routes: Vec<Route>, handler: Arc<dyn Han
             listeners: vec![listener],
             admin: admin(),
             routes: RouteTable::new(routes).unwrap(),
+            certificates: crate::Certificates::new(),
         },
         handler,
         Arc::new(Metrics::new().unwrap()),
@@ -616,6 +617,7 @@ async fn the_stats_api_counts_routed_requests() {
             listeners: vec![Listener::new(local())],
             admin: admin(),
             routes: RouteTable::new(caches()).unwrap(),
+            certificates: crate::Certificates::new(),
         },
         Arc::new(PlanStub),
         Arc::clone(&metrics),
@@ -1070,10 +1072,10 @@ async fn reload_moves_listeners_and_refuses_a_bad_configuration() {
     let old = server.addresses().await[0];
 
     let mut broken = Listener::new(local());
-    broken.tls = Some(Tls {
-        cert: PathBuf::from("/nonexistent/cert.pem"),
-        key: PathBuf::from("/nonexistent/key.pem"),
-    });
+    broken.tls = Some(Tls::files(
+        PathBuf::from("/nonexistent/cert.pem"),
+        PathBuf::from("/nonexistent/key.pem"),
+    ));
     let error = server
         .reload(
             vec![broken],
@@ -1152,10 +1154,10 @@ async fn tls_serves_both_protocols_by_alpn() {
     let certified = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).unwrap();
     let mut scratch = Scratch::new();
     let mut listener = Listener::new(local());
-    listener.tls = Some(Tls {
-        cert: scratch.write("cert.pem", &certified.cert.pem()),
-        key: scratch.write("key.pem", &certified.signing_key.serialize_pem()),
-    });
+    listener.tls = Some(Tls::files(
+        scratch.write("cert.pem", &certified.cert.pem()),
+        scratch.write("key.pem", &certified.signing_key.serialize_pem()),
+    ));
     let server = start_with(
         listener,
         vec![route("local", &["localhost"], "/")],
@@ -1225,6 +1227,7 @@ async fn inherited_sockets_are_used_for_their_address() {
             listeners: vec![Listener::new(address)],
             admin: admin(),
             routes: RouteTable::new(caches()).unwrap(),
+            certificates: crate::Certificates::new(),
         },
         Arc::new(PlanStub),
         Arc::new(Metrics::new().unwrap()),

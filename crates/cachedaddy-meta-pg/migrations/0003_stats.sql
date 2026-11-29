@@ -1,4 +1,4 @@
--- Schema version 2: the stats history (R38), hourly and daily buckets.
+-- Schema version 3: the stats history (R38), hourly and daily buckets.
 --
 -- One row per bucket, cache and dimension: `kind` is `cache` (the whole cache, `name` empty),
 -- `group` (a stats group) or `client` (a named client address prefix). `start` is the bucket's
@@ -28,4 +28,4 @@ create table stats_hourly (
 
 create table stats_daily (like stats_hourly including all);
 
-update meta set value = 2 where name = 'schema';
+update meta set value = 3 where name = 'schema';

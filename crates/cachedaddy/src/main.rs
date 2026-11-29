@@ -309,6 +309,7 @@ impl Signals {
 /// What a startup built: what serves, and what stops with it.
 struct Started {
     instances: Instances,
+    acme: cachedaddy_acme::Manager,
     fetcher: Arc<Fetcher>,
     evictor: Evictor,
     limits: Limits,
@@ -368,6 +369,7 @@ async fn run(
     };
     let Started {
         instances,
+        acme,
         fetcher,
         evictor,
         limits,
@@ -408,6 +410,7 @@ async fn run(
         "{signal}: draining in-flight requests (grace {grace:?})"
     ));
     drain(server, grace).await;
+    acme.shutdown().await;
     evictor.shutdown().await;
     drop(evictor);
     // The last requests' and evictions' counts go to the metadata store before it closes.
@@ -447,7 +450,7 @@ async fn start(
             return None;
         }
     };
-    let spec = match serve::spec(
+    let mut spec = match serve::spec(
         config,
         &instances.caches,
         &instances.validators,
@@ -459,6 +462,8 @@ async fn start(
             return None;
         }
     };
+    let acme = acme(config, &instances, &metrics).await?;
+    spec.certificates = acme.certificates();
     let fetcher = match Fetcher::new(
         Arc::clone(&instances.blob),
         Arc::clone(&instances.metadata),
@@ -507,6 +512,7 @@ async fn start(
     info!(address = %server.admin_address(), "admin listener serving /livez, /readyz, /startupz, /metrics, /stats");
     Some(Started {
         instances,
+        acme,
         fetcher,
         evictor,
         limits,
@@ -514,6 +520,18 @@ async fn start(
         metrics,
         stats,
     })
+}
+
+/// ACME for `config`'s certificates (see [`serve::acme`]); `None` (logged) if it cannot start.
+async fn acme(
+    config: &config::Config,
+    instances: &config::Instances,
+    metrics: &Metrics,
+) -> Option<cachedaddy_acme::Manager> {
+    serve::acme(config, instances, metrics)
+        .await
+        .map_err(|error| error!(%error, "cannot start ACME"))
+        .ok()
 }
 
 /// Drains the server within `grace` (see [`Server::shutdown`]) and says what it had to cut.

@@ -23,6 +23,7 @@ pub(crate) fn registry() -> Registry {
     registry.metadata.add(Metadata);
     registry.coordinator.add(cachedaddy_core::InProcessFactory);
     registry.exporter.add(Exporter);
+    registry.dns.add(Dns);
     registry.validator.add(Validator);
     registry.auth.add(Auth);
     registry
@@ -150,6 +151,21 @@ impl api::MetadataStore for Dummy {
     fn prune_stats(&self, _: SystemTime, _: SystemTime) -> BoxFuture<'_, Result<u64>> {
         fail()
     }
+    fn state(&self, _: String) -> BoxFuture<'_, Result<Option<api::Bytes>>> {
+        fail()
+    }
+    fn put_state(&self, _: String, _: api::Bytes) -> BoxFuture<'_, Result<()>> {
+        fail()
+    }
+}
+
+impl api::Dns01Provider for Dummy {
+    fn create(&self, _: api::TxtRecord) -> BoxFuture<'_, Result<api::RecordId>> {
+        fail()
+    }
+    fn delete(&self, _: api::TxtRecord, _: api::RecordId) -> BoxFuture<'_, Result<()>> {
+        fail()
+    }
 }
 
 impl api::JobTokenValidator for Dummy {
@@ -207,5 +223,6 @@ factory!(Other, Protocol, "other");
 factory!(Blob, BlobStore, "dummy");
 factory!(Metadata, MetadataStore, "dummy");
 factory!(Exporter, Exporter, "dummy");
+factory!(Dns, Dns01Provider, "dummy");
 factory!(Validator, JobTokenValidator, "dummy");
 factory!(Auth, AuthScheme, "dummy");
