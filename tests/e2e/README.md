@@ -193,6 +193,32 @@ from the internet, most of it the toolchain (each fetch of the project is 12 MB)
   - a refused `cargo publish`.
 - `stop` disables the unit and deletes its data.
 
+## The Go module cache
+
+[go.sh](go.sh) runs on its own unit (`cachedaddy-go`, plain HTTP on port 18106, admin on
+`127.0.0.1:28106`, data in `/var/lib/cachedaddy-go`): one `go` cache at `/go` with every default
+(proxy.golang.org, sum.golang.org proxied). It needs `E2E_SERVER`, `E2E_CLIENT`, the binary and
+mise on the client (Go through it); `E2E_GO_*` at its top change the port, the pinned Go, the
+program's requirements, the toolchain asked for and the parallel run. About 0.4 GB from the
+internet:
+
+```sh
+./go.sh setup client direct cold warm parallel extras toolchain stop
+```
+
+`direct` runs `go mod tidy` and `go build` for a program depending on cobra, viper, gin,
+BurntSushi/toml and the AWS SDK v2 (config and S3) straight from proxy.golang.org; `cold` and
+`warm` run `go mod tidy` (no `go.sum`, so every module is looked up in the checksum database),
+`go build` and `go mod download` with `GOPROXY` set to the cache alone, `GOSUMDB` and
+`GONOSUMDB` untouched and `HTTPS_PROXY` at a closed port, so the go command can reach nothing but
+the cache: `go.sum` must equal the direct run's, lookups must go through the cache, and the warm
+run must make no upstream request; `parallel` runs 16 cold `go mod download`s at once on an empty
+store, each with its own module cache, and counts the upstream fetches against the objects;
+`extras` runs `go get` of `@latest` and of a branch, `go list -m -versions`, a module that does
+not exist (a 404 error), refused paths and a write, and compares lookups and tiles with
+sum.golang.org's; `toolchain` has `GOTOOLCHAIN=auto` download a newer Go through the cache;
+`stop` disables the unit and deletes its data.
+
 ## The apt cache
 
 [apt.sh](apt.sh) runs on its own unit (`cachedaddy-apt`, plain HTTP on port 18104 and HTTPS on
