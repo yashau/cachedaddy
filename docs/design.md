@@ -1105,7 +1105,13 @@ checked here (the core hashes SHA-256 only): the length is checked against upstr
 `Content-Length`, and the client checks the checksum itself, from the replayed field or the
 `.sha1` file. Central publishes no `.sha256` or `.sha512` for the files checked (its
 requirements make `.md5` and `.sha1` mandatory and the others optional), so `sha256_files` is
-off by default: on Central it would add a 404 to every artefact miss.
+off by default: on Central it would add a 404 to every artefact miss. On the test VMs
+(`tests/e2e/maven.sh`), Apache's Maven 3.9.12 resolving a Spring Boot application (865 files)
+through the cache made 875 requests and asked for no `.sha1`; Ubuntu's `maven` package of the
+same version, which ships without Maven Resolver's HTTP transporter and falls back to Wagon (it
+reads no checksum fields), made 1750, a `.sha1` for every file. Gradle 9.8 asked for no `.sha1`
+either: it sent `HEAD`s for the files it already had from the plugin portal and took the
+replayed `x-checksum-sha1` for them.
 
 **Metadata checksums.** `maven-metadata.xml` and its `.sha1` are two entries, each fresh for
 `metadata_ttl`, so across an upstream change a client can get the new metadata with the old
