@@ -2950,8 +2950,9 @@ ExecStart=/usr/local/bin/prk run --no-input --access-client-secret-file %d/prick
 Run with prk 2026.1119.0 against prick's own local server (`mise run demo` in prick's
 repository at that release): `systemctl start` returned with the listeners serving, the main
 process was cachedaddy, the upstream got the header, and `systemctl reload` returned once the
-reload was applied, the process id unchanged. That server is not a deployed Worker: that server's harness stands where Cloudflare
-Access would and signs every request in, so the service token itself was not checked.
+reload was applied, the process id unchanged. That server is not a deployed Worker: its harness
+stands where Cloudflare Access would and signs every request in, so the service token itself was
+not checked.
 
 **Infisical** (`infisical run`). A machine identity with Universal Auth logs in, and
 `infisical run` starts cachedaddy with the environment's secrets. It stays the parent process
@@ -3236,9 +3237,9 @@ pod's group) and the override set, and was refused with the files at `0644`.
     `STATUS=serving N caches`. Under `Type=notify` or `Type=notify-reload` systemd counts the
     service started only then: `systemctl start` returns once it serves, units ordered `After=`
     it start once it serves. systemd merges a reload asked for while the service is starting
-    into the start, so no SIGHUP is sent then: nothing reaches cachedaddy in the instant before it catches signals. The
-    flip side: a file that changes after the startup read it, while the start is still running,
-    is picked up by the next reload, not this one.
+    into the start, so no SIGHUP is sent then: nothing reaches cachedaddy in the instant before
+    it catches signals. The flip side: a file that changes after the startup read it, while the
+    start is still running, is picked up by the next reload, not this one.
   - On SIGHUP, `RELOADING=1` with `MONOTONIC_USEC` (`CLOCK_MONOTONIC`, read after the signal
     arrived, so after systemd sent it), then `READY=1` once the reload is applied or rejected.
     This is `Type=notify-reload` (systemd 253 or later), where systemd sends the SIGHUP itself
