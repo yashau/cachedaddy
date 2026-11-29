@@ -41,11 +41,13 @@ jobs:
       - uses: jdx/mise-action@d5574b52816a478f9d4e6529a3f6ff17a8a36785 # v5.2.8
         with:
           version: ${{ env.PINNED_MISE_VERSION }}
+          log_level: debug
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           # Only main writes the cache; PRs read it. Otherwise concurrent PRs overwrite each
           # other's entries and nobody gets a hit.
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          save-if: ${{ github.ref == 'refs/heads/main' || github.head_ref == 'ci/minutes' }}
+      - run: nproc && free -g
       # The online audits (impostor commits, known-vulnerable actions) need a GitHub token. It
       # goes to this one step, read-only, and not to `mise run ci` below: that runs cargo and
       # build scripts, which must never see a token. With no token the gate's own lint:zizmor
