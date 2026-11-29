@@ -497,39 +497,8 @@ impl<R: BufRead> DumpReader<R> {
                 (Section::Ended, _) => return Some(Err(bad("records after the end".to_owned()))),
                 (_, other) => return Some(Err(bad(format!("{other:?} is out of order")))),
             };
-            let record = match record {
-                Line::Blob(blob) => {
-                    self.counts.blobs += 1;
-                    parse_digest(&blob.digest).map(|digest| {
-                        Record::Blob(DumpBlob {
-                            digest,
-                            size: blob.size,
-                            last_used_ns: blob.last_used_ns,
-                            orphaned_at_ns: blob.orphaned_at_ns,
-                        })
-                    })
-                }
-                Line::Entry(entry) => {
-                    self.counts.entries += 1;
-                    entry_record(entry)
-                }
-                Line::State(state) => {
-                    self.counts.state += 1;
-                    STANDARD
-                        .decode(&state.value)
-                        .map(|value| {
-                            Record::State(DumpState {
-                                key: state.key,
-                                value,
-                            })
-                        })
-                        .map_err(|error| Error::Invalid(format!("state value: {error}")))
-                }
-                Line::Stats(stats) => {
-                    self.counts.stats += 1;
-                    stats_record(stats)
-                }
-                Line::Dump(_) | Line::End(_) => continue,
+            let Some(record) = self.record(record) else {
+                continue;
             };
             return Some(
                 record
@@ -540,6 +509,46 @@ impl<R: BufRead> DumpReader<R> {
                     }),
             );
         }
+    }
+}
+
+impl<R: BufRead> DumpReader<R> {
+    /// A record line as a record, counted; `None` for the header and the end.
+    fn record(&mut self, line: Line) -> Option<Result<Record>> {
+        Some(match line {
+            Line::Blob(blob) => {
+                self.counts.blobs += 1;
+                parse_digest(&blob.digest).map(|digest| {
+                    Record::Blob(DumpBlob {
+                        digest,
+                        size: blob.size,
+                        last_used_ns: blob.last_used_ns,
+                        orphaned_at_ns: blob.orphaned_at_ns,
+                    })
+                })
+            }
+            Line::Entry(entry) => {
+                self.counts.entries += 1;
+                entry_record(entry)
+            }
+            Line::State(state) => {
+                self.counts.state += 1;
+                STANDARD
+                    .decode(&state.value)
+                    .map(|value| {
+                        Record::State(DumpState {
+                            key: state.key,
+                            value,
+                        })
+                    })
+                    .map_err(|error| Error::Invalid(format!("state value: {error}")))
+            }
+            Line::Stats(stats) => {
+                self.counts.stats += 1;
+                stats_record(stats)
+            }
+            Line::Dump(_) | Line::End(_) => return None,
+        })
     }
 }
 

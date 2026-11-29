@@ -224,7 +224,7 @@ fn apply(db: &Database, batch: &mut Vec<(usize, Record)>, durability: Durability
                         .map_err(at)?;
                 }
                 Record::State(state) => {
-                    tables.insert_state(&state.key, &state.value).map_err(at)?
+                    tables.insert_state(&state.key, &state.value).map_err(at)?;
                 }
                 Record::Stats(row) => tables
                     .insert_stats(
