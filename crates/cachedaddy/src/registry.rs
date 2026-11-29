@@ -51,6 +51,8 @@ impl Registry {
         registry.blob.add(cachedaddy_blob_s3::Factory);
         #[cfg(feature = "meta-redb")]
         registry.metadata.add(cachedaddy_meta_redb::Factory);
+        #[cfg(feature = "proto-apt")]
+        registry.protocol.add(cachedaddy_proto_apt::Factory);
         #[cfg(feature = "proto-http")]
         registry.protocol.add(cachedaddy_proto_http::Factory);
         #[cfg(feature = "proto-npm")]

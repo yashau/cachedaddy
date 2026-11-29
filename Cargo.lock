@@ -185,6 +185,7 @@ dependencies = [
  "cachedaddy-conformance",
  "cachedaddy-core",
  "cachedaddy-meta-redb",
+ "cachedaddy-proto-apt",
  "cachedaddy-proto-http",
  "cachedaddy-proto-npm",
  "cachedaddy-proto-pypi",
@@ -303,6 +304,16 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tokio",
+]
+
+[[package]]
+name = "cachedaddy-proto-apt"
+version = "0.0.0"
+dependencies = [
+ "cachedaddy-api",
+ "http",
+ "serde",
+ "toml",
 ]
 
 [[package]]

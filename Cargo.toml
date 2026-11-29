@@ -20,6 +20,7 @@ cachedaddy-blob-s3 = { path = "crates/cachedaddy-blob-s3" }
 cachedaddy-conformance = { path = "crates/cachedaddy-conformance" }
 cachedaddy-core = { path = "crates/cachedaddy-core" }
 cachedaddy-meta-redb = { path = "crates/cachedaddy-meta-redb" }
+cachedaddy-proto-apt = { path = "crates/cachedaddy-proto-apt" }
 cachedaddy-proto-http = { path = "crates/cachedaddy-proto-http" }
 cachedaddy-proto-npm = { path = "crates/cachedaddy-proto-npm" }
 cachedaddy-proto-pypi = { path = "crates/cachedaddy-proto-pypi" }
