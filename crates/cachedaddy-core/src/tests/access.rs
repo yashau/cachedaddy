@@ -17,7 +17,7 @@ use crate::{Body, Handler, Response, Route};
 
 /// Logs JSON into memory for as long as the guard lives. The tests run on a current-thread
 /// runtime, so the server's tasks log under it.
-pub(super) fn capture() -> (Captured, impl Sized) {
+pub(crate) fn capture() -> (Captured, impl Sized) {
     let captured = Captured::default();
     let writer = captured.clone();
     // See `every_request_gets_one_access_line`: a second dispatcher keeps callsite interest from
@@ -33,7 +33,7 @@ pub(super) fn capture() -> (Captured, impl Sized) {
 }
 
 /// The access lines so far, waiting up to a second for `count` of them.
-pub(super) async fn access_lines(captured: &Captured, count: usize) -> Vec<String> {
+pub(crate) async fn access_lines(captured: &Captured, count: usize) -> Vec<String> {
     let mut lines = Vec::new();
     for _ in 0..50 {
         let text = String::from_utf8(captured.0.lock().unwrap().clone()).unwrap();

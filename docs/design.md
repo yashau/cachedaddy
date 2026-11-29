@@ -1349,7 +1349,16 @@ core's text.
 The two packument forms are two entries because they are two documents at one URL; each is
 served with `Vary: Accept` (as the registry does), so a client's HTTP cache (npm's
 make-fetch-happen) keeps them apart and `npm view` after an install still sees the full
-document. Package paths take no query. The stats group is the package name.
+document. Which form a client asks for: pnpm, Yarn and bun the abbreviated one; npm 11 the full
+one as it resolves (Arborist's `#fetchManifest` passes `fullMetadata: true` to pacote, so
+typescript costs it 16 MB plain, 2 MB gzipped, against 8.8 MB and 1.7 MB) and the abbreviated
+one only to fill in a lockfile entry that lacks metadata. A cache that npm 11 filled so holds
+no abbreviated packument: the first request for one is a first fetch, not a refetch. That was
+the "fresh packument fetched again" seen on the test VMs (2026-11-29): a `curl` asking for
+typescript's abbreviated form after npm had cached only the full one. Each access line names
+the entry it is about (`key`) and when it was fetched (`fetched_at_ms`), and a miss that
+replaced a stale entry when that one was (`stale_fetched_at_ms`; absent for a first fetch), so
+the two cases read apart. Package paths take no query. The stats group is the package name.
 
 **Rewrite.** Packuments' `versions.*.dist.tarball` and a version document's `dist.tarball` are
 the only strings changed; every other byte (layout, key order, `integrity`, `shasum`,
@@ -1375,7 +1384,7 @@ the tarball against
 version is the file name's (`<name>-<version>.tgz`), and only when that version's `dist.tarball`
 is the file asked for. The packument is scanned once without being built (every other member
 skipped as it is read), within its size of the memory cap: typescript's 8.8 MB abbreviated one
-costs one pass, on a miss only. It is never fetched for this: an install without a lockfile has
+costs one pass, on a miss only. It is never fetched for this (the owner's decision, 2026-11-30): an install without a lockfile has
 the packument cached by then, while one from a lockfile asks for none first (Yarn 1 and bun ask
 for none at all; pnpm 12's frozen install sends its `HEAD /<name>` per package seconds after the
 tarballs), and fetching one per tarball would cost the registry more than the tarball (on the
@@ -1577,7 +1586,7 @@ both (guava 33.5.0, jackson-core 2.20.1, JUnit 6.0.0, micrometer 1.16.0), others
 (spring-boot 4.0.0, maven-core 4.0.0-rc-5, guava 33.3.1), and Central names neither in its
 answers' fields. So on Central `.sha512`, the strongest, is fetched by default, and on an
 artefact without one costs a 404 (one request, remembered). Another repository checks none
-unless its cache sets `checksum_files`, since a repository's checksum files need not match its
+(the owner's decision, 2026-11-30) unless its cache sets `checksum_files`, since a repository's checksum files need not match its
 own files: the Gradle plugin portal serves plugin marker POMs it makes itself (Spring Boot's
 `org.springframework.boot.gradle.plugin-4.0.10.pom`, 682 bytes, its `.sha1` matching) but answers
 their `.sha256` and `.sha512` with a 303 to Central's, which are of the different POM Central
@@ -3348,7 +3357,12 @@ the router answers itself `no_route`, `not_allowed` (a path no rule of the cache
 `forbidden`, `unauthorized`, `limited` (refused credentials, 429), `rejected` (method, `Host`, request body), `unavailable` or `error`;
 `client_gone` when the client left before the response head, a line with no `status`; and
 `unknown` from a handler that does not say),
-`upstream_ms` (to the upstream response head, absent when upstream was not asked), `principal`
+`upstream_ms` (to the upstream response head, absent when upstream was not asked), for a cached
+answer `key` (the entry's key: two requests for one path can be two entries, such as an npm
+packument's two forms or a rewritten document's aliases), `fetched_at_ms` (when the entry served
+was fetched, in milliseconds since the epoch; absent for one streamed from its own fetch) and
+`stale_fetched_at_ms` (when the stale entry a fetch revalidated was fetched; absent for a first
+fetch, so a refetch and a first fetch read apart), `principal`
 (who a cache's auth schemes allowed, absent otherwise), `client` (the resolved address) and `trace_id`: the incoming W3C `traceparent`'s trace id when valid, else a
 fresh one.
 

@@ -20,7 +20,7 @@ use tracing::{Instrument as _, Span, error, info, info_span};
 use crate::auth::{self, Failures};
 use crate::body::{Body, Tap};
 use crate::forwarded;
-use crate::handler::{Handler, Outcome, Response, Verbatim};
+use crate::handler::{Handler, Outcome, Response, Served, Verbatim};
 use crate::listener::{Conn, Service, Settings};
 use crate::metrics::Metrics;
 use crate::net::allowed;
@@ -118,6 +118,7 @@ impl Service for Router {
             started,
             metrics,
             outcome: None,
+            served: None,
             group: std::sync::OnceLock::new(),
             principal: None,
             written: false,
@@ -137,13 +138,7 @@ impl Service for Router {
                 // Dropped here (the client left before the response head), the record still writes
                 // its line and point.
                 let response = serve(&routes, handler.as_ref(), request, &mut record).await;
-                record.status = Some(response.status().as_u16());
-                record.outcome = response.extensions().get::<Outcome>().copied();
-                record.length = response
-                    .headers()
-                    .get(header::CONTENT_LENGTH)
-                    .and_then(|v| v.to_str().ok())
-                    .and_then(|v| v.parse().ok());
+                record.head(&response);
                 let (parts, body) = response.into_parts();
                 http::Response::from_parts(parts, body.tapped(Box::new(record)))
             }
@@ -700,12 +695,34 @@ struct Record {
     metrics: Arc<Metrics>,
     /// What the router or the handler did, if it said.
     outcome: Option<Outcome>,
+    /// The entry a cached answer is about, if the handler named one.
+    served: Option<Served>,
     /// The stats group the protocol named for the request, once classified.
     group: std::sync::OnceLock<String>,
     /// Who the cache's auth schemes allowed the request as, if it has schemes.
     principal: Option<String>,
     /// The line and the point are written.
     written: bool,
+}
+
+impl Record {
+    /// What the response head says, for the line: its status, length, and what the handler did.
+    fn head(&mut self, response: &Response) {
+        self.status = Some(response.status().as_u16());
+        self.outcome = response.extensions().get::<Outcome>().copied();
+        self.served = response.extensions().get::<Served>().cloned();
+        self.length = response
+            .headers()
+            .get(header::CONTENT_LENGTH)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.parse().ok());
+    }
+}
+
+/// Milliseconds since the Unix epoch, for an access line.
+fn unix_ms(at: std::time::SystemTime) -> Option<u64> {
+    let since = at.duration_since(std::time::UNIX_EPOCH).ok()?;
+    u64::try_from(since.as_millis()).ok()
 }
 
 /// The result of a request whose client left before the response head.
@@ -755,6 +772,10 @@ impl Tap for Record {
             .outcome
             .and_then(|outcome| outcome.upstream)
             .map(|upstream| upstream.as_secs_f64() * 1000.0);
+        let served = self.served.as_ref();
+        let key = served.map(|served| served.key.as_str());
+        let fetched_at_ms = served.and_then(|served| unix_ms(served.fetched_at?));
+        let stale_fetched_at_ms = served.and_then(|served| unix_ms(served.stale_fetched_at?));
         let span = &self.span;
         if !span.is_disabled() {
             let method = method_attribute(&self.method);
@@ -791,6 +812,9 @@ impl Tap for Record {
             cache = cache.unwrap_or(""),
             result,
             upstream_ms,
+            key,
+            fetched_at_ms,
+            stale_fetched_at_ms,
             principal = self.principal.as_deref(),
             client = %self.client,
             trace_id = %self.trace_id,

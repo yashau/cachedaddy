@@ -1,6 +1,6 @@
 //! In-process tests of the listeners, router and admin endpoints, on 127.0.0.1 ephemeral ports.
 
-mod access;
+pub(crate) mod access;
 mod admin;
 mod auth;
 
