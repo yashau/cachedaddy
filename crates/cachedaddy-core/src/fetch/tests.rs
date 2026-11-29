@@ -12,8 +12,8 @@ use std::time::{Duration, SystemTime};
 use bytes::Bytes;
 use cachedaddy_api::{
     BlobStore, ByteSize, CacheKey, CacheName, Challenge, Class, Digest, Document, EntryKey, Error,
-    Headers, HumanDuration, MetadataStore, Method, Plan, Protocol, Request, Result, Secret, Token,
-    TokenRequest, UpstreamRequest,
+    Headers, HumanDuration, MetadataStore, Method, Plan, Protocol, Refusal, Request, Result,
+    Secret, Token, TokenRequest, UpstreamRequest,
 };
 use cachedaddy_blob_fs::FsBlobStore;
 use cachedaddy_meta_redb::RedbMetadataStore;
@@ -259,6 +259,17 @@ async fn upstream_answer(
                 reply(401, &[("www-authenticate", &challenge)], Body::empty())
             }
         }
+        // Refused whatever the token: a repository that does not exist, or is private.
+        ["denied", status, ..] => {
+            let challenge = format!(
+                "Bearer realm=\"http://127.0.0.1:{port}/token\",service=\"test\",scope=\"repo:pull\""
+            );
+            reply(
+                status.parse().unwrap(),
+                &[("www-authenticate", &challenge)],
+                Body::empty(),
+            )
+        }
         [token] if token.starts_with("token") => {
             if headers
                 .get("authorization")
@@ -392,8 +403,9 @@ impl Protocol for Proto {
             group: None,
         };
         match kind {
-            // `j`: its errors are worded by the protocol.
-            "i" | "j" => {}
+            // `j`: its errors are worded by the protocol; `q`: so are they, and a final 401 or
+            // 403 is answered as a 404.
+            "i" | "j" | "q" => {}
             // `v`: revalidated with a HEAD by `docker-content-digest`.
             "m" | "v" => {
                 plan.class = Class::Mutable {
@@ -488,8 +500,15 @@ impl Protocol for Proto {
         Some(CacheKey::new(format!("d/{digest}/{rest}")))
     }
 
+    fn upstream_refused(&self, plan: &Plan, status: u16) -> Option<Refusal> {
+        plan.key.as_str().starts_with("q/").then(|| Refusal {
+            status: 404,
+            message: format!("name unknown: upstream answered {status}"),
+        })
+    }
+
     fn error_document(&self, path: &str, status: u16, message: &str) -> Option<Document> {
-        if !path.starts_with("/j/") {
+        if !path.starts_with("/j/") && !path.starts_with("/q/") {
             return None;
         }
         let mut headers = Headers::new();
@@ -1181,6 +1200,68 @@ async fn unsupported_requests_are_405_and_errors_may_be_worded_by_the_protocol()
         "text/plain; charset=utf-8"
     );
     h.stop().await;
+}
+
+#[tokio::test]
+async fn a_final_401_or_403_is_502_unless_the_protocol_answers_it_and_never_a_challenge() {
+    let h = Harness::new().await;
+    for status in ["401", "403"] {
+        let path = format!("/denied/{status}/i");
+        for asked in 1..=2 {
+            let reply = h.get(&format!("/i{path}")).await;
+            assert_eq!(reply.status, 502, "{reply:?}");
+            assert_eq!(
+                reply.text(),
+                format!(
+                    "bad gateway: upstream answered {status} {}\n",
+                    reason(status)
+                )
+            );
+            assert!(reply.headers.get("www-authenticate").is_none(), "{reply:?}");
+            assert_eq!(
+                h.upstream.count(&path),
+                if status == "401" { 2 * asked } else { asked },
+                "a 502 is not remembered; a 401 has its token flow and one retry"
+            );
+        }
+    }
+    let tries = h.upstream.seen("/denied/401/i");
+    assert_eq!(
+        tries[1].headers["authorization"], "Bearer tok123",
+        "the token flow ran"
+    );
+
+    for status in ["401", "403"] {
+        let path = format!("/denied/{status}/q");
+        for _ in 0..3 {
+            let reply = h.get(&format!("/q{path}")).await;
+            assert_eq!(reply.status, 404, "{reply:?}");
+            assert!(reply.headers.get("www-authenticate").is_none(), "{reply:?}");
+            assert_eq!(reply.header("content-type"), "application/json");
+            assert_eq!(
+                reply.text(),
+                format!(
+                    "{{\"status\":404,\"message\":\"name unknown: upstream answered {status}\"}}"
+                ),
+                "worded by the protocol, and the same once remembered"
+            );
+        }
+        assert_eq!(
+            h.upstream.count(&path),
+            if status == "401" { 2 } else { 1 },
+            "remembered like a 404"
+        );
+    }
+    assert_eq!(h.metric("cachedaddy_negative_hits_total"), 4);
+    h.stop().await;
+}
+
+fn reason(status: &str) -> &'static str {
+    if status == "401" {
+        "Unauthorized"
+    } else {
+        "Forbidden"
+    }
 }
 
 #[tokio::test]

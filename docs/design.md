@@ -52,7 +52,7 @@ registry line. Nothing in the core changes.
 
 | Trait | Plugins | The core guarantees | A plugin must |
 |---|---|---|---|
-| Protocol | oci, apt, npm, pypi, maven, go, crates, composer, http, git, actions, tuf | routing, access, storage, coalescing, freshness bookkeeping, revalidation, stale-on-failure, ranges, eviction, stats, metrics; every response streamed | map a request to a cache key, a class (immutable, mutable with TTL, synthesised, pass-through, write) and an upstream request; give expected digests where known; rewrite or synthesise documents (pure, bounded by the memory cap); name its stats group; optionally set its negative TTL, answer an upstream's token challenge (`token_request`, `token`, `token_scope`), revalidate by `HEAD` (`head_validator`), record an object under its digest too (`digest_key`) and word the core's errors (`error_document`); never touch storage or the network directly |
+| Protocol | oci, apt, npm, pypi, maven, go, crates, composer, http, git, actions, tuf | routing, access, storage, coalescing, freshness bookkeeping, revalidation, stale-on-failure, ranges, eviction, stats, metrics; every response streamed | map a request to a cache key, a class (immutable, mutable with TTL, synthesised, pass-through, write) and an upstream request; give expected digests where known; rewrite or synthesise documents (pure, bounded by the memory cap); name its stats group; optionally set its negative TTL, answer an upstream's token challenge (`token_request`, `token`, `token_scope`), revalidate by `HEAD` (`head_validator`), record an object under its digest too (`digest_key`), answer an upstream's final 401 or 403 (`upstream_refused`) and word the core's errors (`error_document`); never touch storage or the network directly |
 | Blob store | fs, s3 | calls `put` only with a verified hash and the exact bytes; never reads an object it has not committed | the five operations in *Blob store*; idempotent `put`; check each body against its digest and size; never show a partial object; ranged reads; durable once `put` returns |
 | Metadata store | redb, pg | reference-changing writes go through one call each; touches arrive in batches | atomic transactions over entries, blobs and counts; the eviction queries and `evict` returning what it dropped; reconciliation's `known_blobs` and `adopt_orphans` (stats, Actions, ACME and export queries join with those features); safe for concurrent callers; report the memory it keeps (`memory`), counted in the cap |
 | Coordination | in-process, pg | asks for a lease before an upstream fetch and renews it while fetching | grant at most one live lease per key; expire leases of a dead owner; report the owner's address |
@@ -232,6 +232,16 @@ is not held. A protocol may give the token request credentials of its own
 (`TokenRequest::authorization`, for a cache fronting several registries with an account each);
 they go to the token URL only, never to a redirect.
 
+**A final 401 or 403.** An upstream that still answers 401 or 403 once the token flow has run
+(or with no challenge the protocol answers) is answered 502 by default, uncached: the cache, not
+the client, lacks what the upstream wants. A protocol may answer it otherwise
+(`Protocol::upstream_refused`, a 4xx status and a message): OCI answers 404 `NAME_UNKNOWN`,
+since that is Docker Hub's answer for a repository that does not exist or is private. That
+answer is remembered for the negative TTL like a 404, message and all, so a missing repository
+does not go upstream on every pull. The upstream's `WWW-Authenticate` never reaches the client
+(no upstream field does, on an answer the core makes), so no client starts a login against the
+cache.
+
 **Revalidation by HEAD.** For an upstream that counts `GET`s (Docker Hub's pull limit counts
 manifest `GET`s, not `HEAD`s), a protocol may name a stored field a stale entry is revalidated by
 (`Protocol::head_validator`, OCI's `docker-content-digest`): the plan's upstreams are asked with
@@ -245,7 +255,8 @@ conditional `GET`.
 manifest of its digest, so the commit records the same entry under both keys, and the request by
 digest that follows (containerd resolves a tag with `HEAD`, then fetches by digest) is a hit.
 
-**Negative and stale caching.** An upstream 404 or 410 is remembered in the hot index for the
+**Negative and stale caching.** An upstream 404 or 410 (or a final 401 or 403 a protocol answers
+with a 4xx) is remembered in the hot index for the
 cache's `fetch.negative_ttl`, else `Protocol::negative_ttl()` (default 1 min; `0ms` turns it off),
 and answered with the same status. Memory only: a restart forgets them. A mutable entry whose
 revalidation fails (every upstream unreachable, timed out or 5xx) is served stale, with `Warning:
@@ -1018,8 +1029,11 @@ their `Link` pagination header is not kept (the core stores no `Link`), so a cli
 `n` sees the first page (Docker Hub and ghcr.io answered the whole list without `n` for the
 repositories tried). ghcr.io answers the referrers API 404, which clients take as the cue to use
 the referrers tag schema, served as an ordinary tag. An upstream
-`401` that survives the token flow (Docker Hub's answer for a repository that does not exist or
-is private) is the core's 502 (`UNAVAILABLE`), not a 404.
+`401` or `403` that survives the token flow (Docker Hub's answer for a repository that does not
+exist or is private: `401` with `insufficient_scope`, even to a fresh anonymous token) is a 404
+`NAME_UNKNOWN` (`Protocol::upstream_refused`), remembered for `negative_ttl`, never the
+registry's challenge: a client sent a `WWW-Authenticate` would start its own token flow against
+the cache, which has none.
 
 **Checked** on 2026-11-29 against the OCI Distribution Specification (endpoints, the name, tag
 and digest grammar, `Docker-Content-Digest` and `Content-Length` on `HEAD`, the error codes, the

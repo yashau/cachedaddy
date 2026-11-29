@@ -477,3 +477,25 @@ fn errors_are_in_the_specifications_format() {
         "TOOMANYREQUESTS"
     );
 }
+
+#[test]
+fn a_repository_the_registry_still_refuses_is_name_unknown() {
+    let oci = cache("");
+    for (path, status) in [
+        ("/v2/library/alpine/manifests/3.20", 401),
+        (&*format!("/v2/library/alpine/blobs/sha256:{HEX}"), 403),
+    ] {
+        let plan = plan(&oci, path).unwrap();
+        let refusal = oci.upstream_refused(&plan, status).unwrap();
+        assert_eq!(refusal.status, 404, "{path}");
+        assert!(
+            refusal.message.contains(&format!("answered {status}")),
+            "{refusal:?}"
+        );
+        let document = oci
+            .error_document(path, refusal.status, &refusal.message)
+            .unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&document.body).unwrap();
+        assert_eq!(value["errors"][0]["code"], "NAME_UNKNOWN", "{path}");
+    }
+}

@@ -709,10 +709,10 @@ async fn an_account_registry_sends_its_credentials_to_the_token_endpoint_only() 
         );
     }
     // Anonymous access to the private repository through the default registry fails: its
-    // token has no access.
+    // token has no access, so to that client the name is unknown.
     let anonymous = cache.get("/v2/private/app/manifests/v1").await;
-    assert_eq!(anonymous.status, 502);
-    assert_eq!(anonymous.code(), "UNAVAILABLE");
+    assert_eq!(anonymous.status, 404);
+    assert_eq!(anonymous.code(), "NAME_UNKNOWN");
     cache.stop().await;
 }
 
@@ -744,6 +744,38 @@ async fn pushes_are_refused_and_errors_are_the_specifications() {
         .await;
     assert_eq!(elsewhere.status, 404, "a registry not configured");
     assert_eq!(elsewhere.code(), "MANIFEST_UNKNOWN");
+    cache.stop().await;
+}
+
+/// Docker Hub answers a repository that does not exist, or is private, with a 401 even to a
+/// fresh token: the client is told `NAME_UNKNOWN`, never challenged, and it is remembered.
+#[tokio::test]
+async fn a_repository_the_registry_refuses_is_name_unknown_and_remembered() {
+    let cache = Cache::start().await;
+    let layer = sha256(LAYER);
+    for (target, upstream) in [
+        (
+            "/v2/private/app/manifests/v1".to_owned(),
+            "/v2/private/app/manifests/v1".to_owned(),
+        ),
+        (
+            format!("/v2/private/app/blobs/{layer}"),
+            format!("/v2/private/app/blobs/{layer}"),
+        ),
+    ] {
+        for _ in 0..3 {
+            let refused = cache.get(&target).await;
+            assert_eq!(refused.status, 404, "{target}: {}", refused.text());
+            assert_eq!(refused.code(), "NAME_UNKNOWN", "{target}");
+            assert_eq!(refused.header("www-authenticate"), "", "{target}");
+            assert_eq!(refused.header("content-type"), "application/json");
+        }
+        assert_eq!(
+            cache.upstream.count(&Method::GET, &upstream),
+            2,
+            "{target}: the first try and the token's retry, then remembered"
+        );
+    }
     cache.stop().await;
 }
 
