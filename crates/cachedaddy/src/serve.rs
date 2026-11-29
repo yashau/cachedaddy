@@ -1,10 +1,12 @@
 //! From a loaded configuration and its built plugins to what the core serves.
 
 use std::sync::Arc;
+use std::time::Duration;
 
-use cachedaddy_api::{CacheName, JobTokenValidator, Protocol};
+use cachedaddy_api::{CacheName, Exporter, InstanceName, JobTokenValidator, Protocol};
 use cachedaddy_core::evict::{CacheLimits, Limits};
-use cachedaddy_core::{Route, RouteTable, Spec};
+use cachedaddy_core::{ExporterSpec, Metrics, Route, RouteTable, Spec, Telemetry};
+use tokio::time::Instant;
 
 use crate::config::Config;
 
@@ -92,6 +94,50 @@ pub fn eviction_caches(config: &Config) -> Vec<(CacheName, String)> {
         .cache
         .iter()
         .map(|cache| (cache.common.name.clone(), cache.common.type_name.clone()))
+        .collect()
+}
+
+/// Starts the configured exporters on `telemetry` and the metrics they read too.
+///
+/// # Errors
+///
+/// If an exporter's `ca_file` cannot be read, or the metrics cannot start.
+pub fn telemetry(
+    telemetry: &Telemetry,
+    config: &Config,
+    built: &[(InstanceName, Arc<dyn Exporter>)],
+) -> Result<Arc<Metrics>, String> {
+    telemetry.start(exporters(config, built))?;
+    for exporter in &config.exporter {
+        tracing::info!(name = %exporter.name, r#type = exporter.type_name, "exporter ready");
+    }
+    Metrics::with_telemetry(telemetry).map(Arc::new)
+}
+
+/// At shutdown: the last metrics collection, then what the exporters hold, sent by `deadline`
+/// (the end of the grace period), given a second at least.
+pub async fn flush(telemetry: &Telemetry, metrics: &Metrics, deadline: Instant) {
+    metrics.flush().await;
+    telemetry
+        .shutdown(deadline.max(Instant::now() + Duration::from_secs(1)))
+        .await;
+}
+
+/// The configured exporters, built, as the core's telemetry starts them.
+#[must_use]
+pub fn exporters(
+    config: &Config,
+    built: &[(InstanceName, Arc<dyn Exporter>)],
+) -> Vec<ExporterSpec> {
+    config
+        .exporter
+        .iter()
+        .zip(built)
+        .map(|(section, (name, plugin))| ExporterSpec {
+            name: name.as_str().to_owned(),
+            plugin: Arc::clone(plugin),
+            settings: section.export.clone(),
+        })
         .collect()
 }
 

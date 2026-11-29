@@ -63,6 +63,12 @@ impl Registry {
         registry.blob.add(cachedaddy_blob_fs::Factory);
         #[cfg(feature = "blob-s3")]
         registry.blob.add(cachedaddy_blob_s3::Factory);
+        #[cfg(feature = "export-loki")]
+        registry.exporter.add(cachedaddy_export_loki::Factory);
+        #[cfg(feature = "export-otlp")]
+        registry.exporter.add(cachedaddy_export_otlp::Factory);
+        #[cfg(feature = "export-sentry")]
+        registry.exporter.add(cachedaddy_export_sentry::Factory);
         #[cfg(feature = "meta-pg")]
         registry.metadata.add(cachedaddy_meta_pg::Factory);
         #[cfg(feature = "meta-redb")]

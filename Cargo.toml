@@ -20,6 +20,9 @@ cachedaddy-blob-fs = { path = "crates/cachedaddy-blob-fs" }
 cachedaddy-blob-s3 = { path = "crates/cachedaddy-blob-s3" }
 cachedaddy-conformance = { path = "crates/cachedaddy-conformance" }
 cachedaddy-coord-pg = { path = "crates/cachedaddy-coord-pg" }
+cachedaddy-export-loki = { path = "crates/cachedaddy-export-loki" }
+cachedaddy-export-otlp = { path = "crates/cachedaddy-export-otlp" }
+cachedaddy-export-sentry = { path = "crates/cachedaddy-export-sentry" }
 cachedaddy-core = { path = "crates/cachedaddy-core" }
 cachedaddy-meta-pg = { path = "crates/cachedaddy-meta-pg" }
 cachedaddy-meta-redb = { path = "crates/cachedaddy-meta-redb" }
@@ -52,8 +55,12 @@ listenfd = "1.0.2"
 object_store = { version = "0.14.2", default-features = false }
 opentelemetry = { version = "0.33.1", default-features = false }
 opentelemetry-prometheus = { version = "0.33.1", default-features = false }
+# The OTLP messages alone (prost structs), without tonic: the core sends them over its own HTTP
+# client, gRPC included.
+opentelemetry-proto = { version = "0.33.1", default-features = false }
 opentelemetry_sdk = { version = "0.33.1", default-features = false }
 prometheus = { version = "0.14.0", default-features = false }
+prost = { version = "0.14.6", default-features = false, features = ["std"] }
 rcgen = { version = "0.14.10", default-features = false }
 # The major version is the file format: redb promises none across majors, so a new major is an
 # offline export, upgrade, import (design.md, "Format upgrades").

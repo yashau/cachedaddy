@@ -25,6 +25,8 @@ use hyper_util::client::legacy::connect::{Connected, Connection};
 use hyper_util::rt::{TokioExecutor, TokioTimer};
 use opentelemetry::KeyValue;
 use tokio::time::{Instant, Sleep};
+use tracing::Instrument as _;
+use tracing::field::Empty;
 
 use self::dial::Dialer;
 use super::hygiene::{USER_AGENT, stripped};
@@ -32,6 +34,7 @@ use crate::metrics::CacheMetrics;
 use crate::net::AddrPrefix;
 use crate::route::Route;
 use crate::settings::host_matches;
+use crate::telemetry::{self, SPANS};
 
 /// The most of a token endpoint's answer the core reads.
 const MAX_TOKEN_ANSWER: usize = 64 * 1024;
@@ -691,11 +694,58 @@ impl Client {
         extra: &Extra<'_>,
         guarded: bool,
     ) -> Result<Answer, Failure> {
+        // The query is left out: a signed URL's carries its signature.
+        let url = format!(
+            "{}://{}{}",
+            uri.scheme_str().unwrap_or("http"),
+            uri.authority().map_or("", |a| a.as_str()),
+            uri.path()
+        );
+        let span = tracing::info_span!(
+            target: SPANS,
+            "upstream",
+            otel.name = verb.as_str(),
+            otel.kind = "client",
+            otel.status_message = Empty,
+            http.request.method = verb.as_str(),
+            url.full = url,
+            server.address = uri.host(),
+            server.port = uri.port_u16(),
+            http.response.status_code = Empty,
+            error.type = Empty,
+            cachedaddy.cache = route.name.as_str(),
+        );
+        let mut headers = outgoing_headers(route, request, extra);
+        // Only to the upstream's own origin, as its credentials, and only when configured.
+        if route.fetch.trace_context
+            && extra.credentials
+            && let Some(value) = telemetry::traceparent(&span)
+            && let Ok(value) = HeaderValue::from_str(&value)
+        {
+            headers.insert(HeaderName::from_static("traceparent"), value);
+        }
         let mut outgoing = http::Request::new(Full::new(body.clone()));
         *outgoing.method_mut() = verb.clone();
         *outgoing.uri_mut() = uri.clone();
-        *outgoing.headers_mut() = outgoing_headers(route, request, extra);
-        self.exchange(route, outgoing, guarded).await
+        *outgoing.headers_mut() = headers;
+        let answer = self
+            .exchange(route, outgoing, guarded)
+            .instrument(span.clone())
+            .await;
+        match &answer {
+            Ok(answer) => {
+                span.record("http.response.status_code", answer.status.as_u16());
+                if answer.status.is_server_error() {
+                    span.record("error.type", answer.status.as_u16().to_string());
+                    span.record("otel.status_message", format!("answered {}", answer.status));
+                }
+            }
+            Err(failure) => {
+                span.record("error.type", "request");
+                span.record("otel.status_message", failure.message());
+            }
+        }
+        answer
     }
 
     /// Sends one request and waits for its head, within the cache's timeouts, recording its
