@@ -25,6 +25,13 @@ use hyper::body::Incoming;
 use hyper_util::rt::TokioIo;
 use tokio::net::{TcpListener, TcpStream};
 
+/// The TTLs of a test that waits for an entry to expire ([`Cache::start_with_ttl`]).
+const TTL: Duration = Duration::from_millis(1500);
+
+/// The TTLs of every other test: no test asserts freshness on a clock that a slow runner can
+/// outrun.
+const HOUR: Duration = Duration::from_secs(3600);
+
 // ---------------------------------------------------------------------------------------------
 // The fake upstream.
 
@@ -173,7 +180,13 @@ struct Cache {
 }
 
 impl Cache {
+    /// A cache whose entries stay fresh for the whole test.
     async fn start() -> Self {
+        Self::start_with_ttl(HOUR).await
+    }
+
+    /// A cache whose TTLs are `ttl`, for a test that waits for an entry to expire.
+    async fn start_with_ttl(ttl: Duration) -> Self {
         let (upstream_address, upstream) = start_upstream().await;
         let scratch = tempfile::tempdir().unwrap();
         let text = format!(
@@ -202,8 +215,8 @@ impl Cache {
             upstream = "http://{upstream_address}"
             paths = ["/files/**", "/lists/**"]
             deny_paths = ["/files/private/**"]
-            ttl = "1s"
-            negative_ttl = "1s"
+            ttl = "{ttl}ms"
+            negative_ttl = "{ttl}ms"
             rules = [
                 {{ path = "/files/latest/**", class = "mutable", ttl = "1h" }},
                 {{ path = "/files/**", class = "immutable" }},
@@ -223,6 +236,7 @@ impl Cache {
             [spool]
             path = "{spool}"
             "#,
+            ttl = ttl.as_millis(),
             blobs = scratch.path().join("blobs").display(),
             metadata = scratch.path().join("metadata.redb").display(),
             spool = scratch.path().join("spool").display(),
@@ -384,15 +398,22 @@ async fn a_miss_then_a_hit() {
 }
 
 #[tokio::test]
-async fn a_mutable_file_is_revalidated_with_its_etag() {
+async fn a_fresh_mutable_file_is_served_from_storage() {
     let cache = Cache::start().await;
     assert_eq!(cache.get("/lists/index.json").await.text(), "index");
     cache.committed("/lists/index.json").await;
-    // Fresh: no upstream call.
     assert_eq!(cache.get("/lists/index.json").await.text(), "index");
     assert_eq!(cache.upstream.count("/lists/index.json"), 1);
-    // Past the cache's 1 s ttl: revalidated, answered 304, served from storage.
-    tokio::time::sleep(Duration::from_millis(1300)).await;
+    cache.stop().await;
+}
+
+#[tokio::test]
+async fn a_mutable_file_is_revalidated_with_its_etag() {
+    let cache = Cache::start_with_ttl(TTL).await;
+    assert_eq!(cache.get("/lists/index.json").await.text(), "index");
+    cache.committed("/lists/index.json").await;
+    // Past the cache's ttl: revalidated, answered 304, served from storage.
+    tokio::time::sleep(TTL + Duration::from_millis(300)).await;
     let again = cache.get("/lists/index.json").await;
     assert_eq!((again.status, again.text().as_str()), (200, "index"));
     let requests = cache.upstream.requests("/lists/index.json");
@@ -403,11 +424,11 @@ async fn a_mutable_file_is_revalidated_with_its_etag() {
 
 #[tokio::test]
 async fn an_immutable_file_is_never_revalidated() {
-    let cache = Cache::start().await;
+    let cache = Cache::start_with_ttl(TTL).await;
     cache.get("/files/v1/tool.tar.gz").await;
     cache.committed("/files/v1/tool.tar.gz").await;
     // Well past the ttl mutable paths get.
-    tokio::time::sleep(Duration::from_millis(1300)).await;
+    tokio::time::sleep(TTL + Duration::from_millis(300)).await;
     let later = cache.get("/files/v1/tool.tar.gz").await;
     assert_eq!((later.status, later.text().as_str()), (200, "tool v1"));
     assert_eq!(cache.upstream.count("/files/v1/tool.tar.gz"), 1);
@@ -486,13 +507,20 @@ async fn ranges_and_head_are_served() {
 }
 
 #[tokio::test]
-async fn a_404_is_remembered_for_the_negative_ttl() {
+async fn a_404_is_remembered() {
     let cache = Cache::start().await;
     assert_eq!(cache.get("/files/v1/missing.tar.gz").await.status, 404);
     assert_eq!(cache.get("/files/v1/missing.tar.gz").await.status, 404);
     assert_eq!(cache.upstream.count("/files/v1/missing.tar.gz"), 1);
-    // The cache's negative_ttl is 1 s.
-    tokio::time::sleep(Duration::from_millis(1300)).await;
+    cache.stop().await;
+}
+
+#[tokio::test]
+async fn a_404_is_asked_again_past_the_negative_ttl() {
+    let cache = Cache::start_with_ttl(TTL).await;
+    assert_eq!(cache.get("/files/v1/missing.tar.gz").await.status, 404);
+    // Past the cache's negative_ttl.
+    tokio::time::sleep(TTL + Duration::from_millis(300)).await;
     assert_eq!(cache.get("/files/v1/missing.tar.gz").await.status, 404);
     assert_eq!(cache.upstream.count("/files/v1/missing.tar.gz"), 2);
     cache.stop().await;
@@ -500,13 +528,13 @@ async fn a_404_is_remembered_for_the_negative_ttl() {
 
 #[tokio::test]
 async fn a_stale_copy_is_served_when_the_upstream_fails() {
-    let cache = Cache::start().await;
+    let cache = Cache::start_with_ttl(TTL).await;
     assert_eq!(
         cache.get("/lists/flaky.json").await.text(),
         "flaky but fine"
     );
     cache.committed("/lists/flaky.json").await;
-    tokio::time::sleep(Duration::from_millis(1300)).await;
+    tokio::time::sleep(TTL + Duration::from_millis(300)).await;
     let stale = cache.get("/lists/flaky.json").await;
     assert_eq!(
         (stale.status, stale.text().as_str()),
