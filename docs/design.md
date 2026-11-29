@@ -52,7 +52,7 @@ registry line. Nothing in the core changes.
 
 | Trait | Plugins | The core guarantees | A plugin must |
 |---|---|---|---|
-| Protocol | oci, apt, npm, pypi, maven, go, crates, composer, http, git, actions, tuf | routing, access, storage, coalescing, freshness bookkeeping, revalidation, stale-on-failure, ranges, eviction, stats, metrics; every response streamed | map a request to a cache key, a class (immutable, mutable with TTL, synthesised, pass-through, write) and an upstream request; give expected digests where known; rewrite or synthesise documents (pure, bounded by the memory cap); name its stats group; optionally set its negative TTL, answer an upstream's token challenge (`token_request`, `token`, `token_scope`), revalidate by `HEAD` (`head_validator`), record an object under its digest too (`digest_key`), keep upstream fields of its own with an entry (`stored_fields`), name the SHA-256 an answer or a checksum file gives (`answer_digest`, `checksum_request`, `checksum`) and word the core's errors (`error_document`); never touch storage or the network directly |
+| Protocol | oci, apt, npm, pypi, maven, go, crates, composer, http, git, actions, tuf | routing, access, storage, coalescing, freshness bookkeeping, revalidation, stale-on-failure, ranges, eviction, stats, metrics; every response streamed | map a request to a cache key, a class (immutable, mutable with TTL, synthesised, pass-through, write) and an upstream request; give expected digests where known; rewrite or synthesise documents (pure, bounded by the memory cap); name its stats group; optionally set its negative TTL, name an upstream's redirect hosts (`redirect_hosts`), answer an upstream's token challenge (`token_request`, `token`, `token_scope`), revalidate by `HEAD` (`head_validator`), record an object under its digest too (`digest_key`), answer an upstream's final 401 or 403 (`upstream_refused`), keep upstream fields of its own with an entry (`stored_fields`), name the SHA-256 an answer or a checksum file gives (`answer_digest`, `checksum_request`, `checksum`) and word the core's errors (`error_document`); never touch storage or the network directly |
 | Blob store | fs, s3 | calls `put` only with a verified hash and the exact bytes; never reads an object it has not committed | the five operations in *Blob store*; idempotent `put`; check each body against its digest and size; never show a partial object; ranged reads; durable once `put` returns |
 | Metadata store | redb, postgres | reference-changing writes go through one call each; touches arrive in batches | atomic transactions over entries, blobs and counts; the eviction queries and `evict` returning what it dropped; reconciliation's `known_blobs` and `adopt_orphans` (stats, Actions, ACME and export queries join with those features); safe for concurrent callers; report the memory it keeps (`memory`), counted in the cap |
 | Coordination | in-process, postgres | asks for a lease before an upstream fetch, renews it while fetching and releases the latest renewal when the fetch ends (also when it is stopped at shutdown) | grant at most one live lease per key; expire leases of a dead owner, by one clock for every replica; give every grant a fencing token larger than any before it for the key, and renew or release only by key and token; report the owner's address |
@@ -154,7 +154,10 @@ What it settles:
 
 **By class.** *Immutable* is fresh until evicted; an entry whose digest differs from the plan's
 expected digest is fetched again. *Mutable { ttl }* is fresh while `now < fetched_at + ttl`, then
-revalidated. *Synthesised* is `Protocol::synthesise`, served whole with its length. *Pass-through*
+revalidated; a plan's `fresh_after` keys (apt's index files name their suite's `InRelease`) add
+that the entry is no older than each of those entries that is cached, that none of them is being
+fetched (a new copy reaches the index only at its commit, after its clients have it), and that at
+least one is cached, else it is revalidated too. *Synthesised* is `Protocol::synthesise`, served whole with its length. *Pass-through*
 is forwarded with the client's (already bounded) body and streamed back with upstream's status,
 never stored or coalesced. *Write* answers 501 until the Actions cache exists.
 
@@ -206,17 +209,48 @@ upstream closes (an idle timeout, a GOAWAY) just as the pool hands it out, fails
 was already written, which hyper-util does not resend: so a GET or HEAD that fails on a
 connection made before it was sent, before any of a response arrived, is sent once more on a
 new connection (R17). Each connection carries when it was made, in its `Connected` extras, to
-tell the two apart. A failure is logged and answered with its whole chain of causes, not only
+tell the two apart. TCP connections are the core's own dialer's, not hyper-util's
+`HttpConnector`: that tries well (the first address's family first, its addresses in turn with
+an equal share of `connect_timeout`, the other family started 300 ms in, `set_happy_eyeballs_timeout`,
+or as soon as the first gives up) but keeps one error, so a host whose IPv4 path was blocked and
+that has no IPv6 route was reported as "Network unreachable", the IPv6 attempt's (e2e round 2,
+N1). The dialer tries the same way and fails with every address and what became of it (`cannot
+connect to <host>: <address> <error>; ...`), each attempt also logged at DEBUG. Before trying, it
+asks the routing table about each address (a UDP socket's `connect`, which sends nothing) and
+leaves out those with no route, noting them as `not tried, no route`: a host with no global IPv6
+route never waits on an AAAA record, in the spirit of RFC 8305. A failure is logged and answered with its whole chain of causes, not only
 hyper's first ("http2 error"). When it leaves a client with a 502 or 504 and nothing cached to
 serve, it is a WARN with the cache, upstream host and error, at most once per cache and host a
 minute (with the count left out). Per cache, `fetch`:
 `connect_timeout` (10 s), `response_timeout` (30 s, to the response head), `read_timeout` (60 s
 without a body byte). The plan's upstreams are tried in order on a connect error, a timeout or a
 5xx; the last answer stands. Redirects (301, 302, 303, 307, 308) are followed up to
-`max_redirects` (5; one more is 502), each hop to the upstream's own host or one of
-`redirect_hosts` (exact names, or `*.example.com` for names below it), never from HTTPS to plain
-HTTP; a 303, and a 301 or 302 of a POST, continue as GET. The result is keyed by the client's
-URL.
+`max_redirects` (5; one more is 502), each hop to the upstream's own host, one of
+`redirect_hosts` (exact names, or `*.example.com` for names below it) or one of the protocol's
+for that upstream (`Protocol::redirect_hosts`: OCI names each well-known registry's storage
+hosts), never from HTTPS to plain HTTP; a 303, and a 301 or 302 of a POST, continue as GET. The
+result is keyed by the client's URL.
+
+**No redirect reaches a private address (SSRF).** An allowlist of names is not enough: a name on
+it (or any name, through a wildcard) can resolve to the cache's own network, and an upstream
+that is compromised, or simply trusted too far, could aim the cache at a metadata service or an
+internal API, and a blob's digest check does not help, since the request has already gone. So
+a hop to a host other than the plan's upstream's goes through a pool whose dialer checks every
+address after resolution, on the very addresses it then connects to, so neither a name that
+resolves privately nor one rebound between two lookups gets past it; an address literal in the
+`Location` is checked the same way. It refuses, unless `fetch.redirect_private` lists a prefix
+holding it: this network (`0.0.0.0/8`), loopback, RFC 1918 private, shared (`100.64.0.0/10`,
+carrier NAT and some clouds' metadata), link-local (`169.254.0.0/16`, most clouds' metadata),
+`192.0.0.0/24`, benchmarking (`198.18.0.0/15`), multicast, reserved and broadcast (`240.0.0.0/4`);
+in IPv6 unspecified, loopback, unique local (`fc00::/7`, AWS's `fd00:ec2::254`), link-local,
+site-local and multicast, and an IPv4 address mapped (`::ffff:0:0/96`) or translated
+(`64:ff9b::/96`) as that address. Of a name's addresses only the allowed are tried; when none is,
+the fetch fails as refused (502, not failed over to the next upstream, not served stale), the
+error naming each address and why. The plan's own upstreams are not checked, since the
+configuration names them (an internal registry on `10.0.0.5` is fine), and neither are
+redirects that stay on the upstream's own host. hyper-util's connector has no hook between
+resolution and connecting (a custom resolver sees names, not literals, and its `HttpInfo` comes
+after the connection), which is one reason the core dials itself (see *Upstream client*).
 
 **Hygiene (R22).** From a protocol's fields, whatever it copied, the core strips `authorization`,
 `proxy-authorization`, `cookie`, `forwarded`, `via`, `x-forwarded-*`, `x-real-ip`,
@@ -240,6 +274,16 @@ is not held. A protocol may give the token request credentials of its own
 (`TokenRequest::authorization`, for a cache fronting several registries with an account each);
 they go to the token URL only, never to a redirect.
 
+**A final 401 or 403.** An upstream that still answers 401 or 403 once the token flow has run
+(or with no challenge the protocol answers) is answered 502 by default, uncached: the cache, not
+the client, lacks what the upstream wants. A protocol may answer it otherwise
+(`Protocol::upstream_refused`, a 4xx status and a message): OCI answers 404 `NAME_UNKNOWN`,
+since that is Docker Hub's answer for a repository that does not exist or is private. That
+answer is remembered for the negative TTL like a 404, message and all, so a missing repository
+does not go upstream on every pull. The upstream's `WWW-Authenticate` never reaches the client
+(no upstream field does, on an answer the core makes), so no client starts a login against the
+cache.
+
 **Revalidation by HEAD.** For an upstream that counts `GET`s (Docker Hub's pull limit counts
 manifest `GET`s, not `HEAD`s), a protocol may name a stored field a stale entry is revalidated by
 (`Protocol::head_validator`, OCI's `docker-content-digest`): the plan's upstreams are asked with
@@ -253,7 +297,8 @@ conditional `GET`.
 manifest of its digest, so the commit records the same entry under both keys, and the request by
 digest that follows (containerd resolves a tag with `HEAD`, then fetches by digest) is a hit.
 
-**Negative and stale caching.** An upstream 404 or 410 is remembered in the hot index for the
+**Negative and stale caching.** An upstream 404 or 410 (or a final 401 or 403 a protocol answers
+with a 4xx) is remembered in the hot index for the
 cache's `fetch.negative_ttl`, else `Protocol::negative_ttl()` (default 1 min; `0ms` turns it off),
 and answered with the same status. Memory only: a restart forgets them. A mutable entry whose
 revalidation fails (every upstream unreachable, timed out or 5xx) is served stale, with `Warning:
@@ -424,7 +469,8 @@ With no keys, `object_store`'s chain reads `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCE
 ECS and EKS container endpoints, then the instance metadata service; it does not read
 `~/.aws/credentials` or profiles. Keys left out of the table are also taken from the `AWS_*`
 variables (`AWS_REGION`, `AWS_ENDPOINT`), and cachedaddy's own overrides work as for any key
-(`CACHEDADDY_BLOB__SECRET_ACCESS_KEY`).
+(`CACHEDADDY_BLOB__SECRET_ACCESS_KEY`), as do files (`secret_access_key_file`, see
+*Configuration*).
 
 ```toml
 [blob]
@@ -434,7 +480,7 @@ region = "us-east-1"
 bucket = "cachedaddy"
 prefix = "cache/"
 # Or leave both keys out for the AWS environment and credential chain; or set the secret with
-# CACHEDADDY_BLOB__SECRET_ACCESS_KEY.
+# CACHEDADDY_BLOB__SECRET_ACCESS_KEY, or read it from a file with secret_access_key_file.
 access_key_id = "AKIA..."
 secret_access_key = "..."
 # url_style = "virtual-hosted"
@@ -782,7 +828,7 @@ grouping for stats (package, image, module...). Defaults below are configurable 
 | Module | Immutable | Mutable (default TTL) | Synthesised or rewritten |
 |---|---|---|---|
 | oci | blobs and manifests by digest | tags (10 min, revalidated with `HEAD`), tag lists and referrers (10 min) | `/v2/`; digests preserved (see *OCI registries*) |
-| apt | `pool/` files | indexes (2 min), fetched whole, ordered upstream failover | none |
+| apt | `pool/` files, `by-hash` indexes (a SHA-256 one verified) | `InRelease`, `Release`, indexes by name (2 min, each index never older than its release), fetched whole, ordered upstream failover | none |
 | npm | tarballs | packuments, version documents, dist-tags, signing keys, attestations (30 min, ETag) | tarball URLs (see *npm*) |
 | pypi | files and their metadata, verified by the page's sha256 | project pages (10 min), the project list (1 day) | file links to the cache, every other byte (fragments, `data-*`, upload times) kept (see *PyPI*) |
 | maven | release artefacts and checksums | `maven-metadata.xml`, SNAPSHOT files (10 min); 404s (2 min) | none |
@@ -808,7 +854,7 @@ allowlist with 404 outside it, freshness per pattern, redirects followed and key
 client's URL) and, for these caches, the client side of R14 (`MISE_URL_REPLACEMENTS`, tool
 mirror URLs pointed at a cache); the core's fetcher meets R18 to R20, R22 and R25 for them.
 
-**A request.** Only GET and HEAD (anything else 400). The path below the cache's prefix is put
+**A request.** Only GET and HEAD (POST and PUT 405, `Error::Unsupported`, with `Allow: GET, HEAD`). The path below the cache's prefix is put
 in normal form, then matched:
 
 1. *Normal form.* Empty segments collapse (`/a//b` is `/a/b`; a trailing `/` stays);
@@ -863,8 +909,8 @@ requests only, its answers:
 | `mise-versions` | `https://mise-versions.jdx.dev` | `/data/**`, `/api/github/**` | mutable `5m`. Group: the first two segments | mise reads `data/<tool>.toml` (mise's `version_list_url`), `data/index.v1.json`, `data/github/<owner>/<repo>/{releases,tags}.json` and `data/<python index>.gz`; the mise-versions docs name `/api/github/...` as the older listings. Answers carry `Cache-Control: max-age=0, must-revalidate` and an `ETag` (revalidated with 304); the data is rebuilt every 15 minutes and mise keeps its own copy an hour; an unknown tool is 404. Its `/t` usage report is outside the paths (404) |
 | `github-releases` | `https://github.com` | `/<owner>/<repo>/releases/download/**`, `/<owner>/<repo>/releases/latest/download/**` | a tag's files immutable; `latest/download` mutable `10m`. Group `<owner>/<repo>` | GitHub's docs name `releases/latest` and `releases/latest/download/<asset>`; `latest/download/<f>` answers 302 to `releases/download/<tag>/<f>` on github.com, which answers 302 to a signed `release-assets.githubusercontent.com` URL (GitHub's runner docs name that host for release assets). The cache needs `fetch.redirect_hosts = ["release-assets.githubusercontent.com"]` (the example adds `objects.githubusercontent.com`, the older asset host): a preset cannot set the core's keys. A release's assets can be deleted and uploaded again under the same name; the cache keeps the first |
 
-**Choices.** POST and PUT are 400 (the read-only surface, R43; chosen before the protocol trait had
-`Error::Unsupported`, the 405 the OCI cache answers pushes with). The query is kept in the key by default, since keying is never wrong
+**Choices.** POST and PUT are 405 (the read-only surface, R43): the method is what is refused,
+not the request's form, and it is the status the OCI cache answers pushes with. The query is kept in the key by default, since keying is never wrong
 and stripping can be. An empty query (`?` alone) is no query. `paths` is required rather than
 defaulting to everything, so a cache states what it serves. Patterns are globs, not regular
 expressions (no new dependency, no pathological matching), with `{sha}` for the one shape globs
@@ -908,8 +954,17 @@ not a package path is 404.
 | `GET /-/package/<name>/dist-tags` | mutable | `/-/package/<name>/dist-tags` | `/-/package/<escaped name>/dist-tags` |
 | `GET /-/npm/v1/keys`, `GET /-/npm/v1/attestations/<name>@<version>` | mutable | the path, scope decoded | the path, scope `%2f` |
 | `POST /-/npm/v1/security/advisories/bulk`, `…/audits/quick`, `…/audits`; `GET /-/v1/search`, `GET /-/ping` | pass-through (or 404 with `online = "refuse"`) | | the path and query, with the client's `Accept`, `Content-Type` and `Content-Encoding` (npm gzips audit bodies) |
-| `PUT`/`POST` anything else (publish, login, `dist-tag add`, deprecate, unpublish's `PUT`) | 400, never asked upstream (R43) | | |
+| `PUT`/`POST` anything else (publish, login, `dist-tag add`, deprecate, unpublish's `PUT`) | 405 with `Allow: GET, HEAD` and `{"error": "unsupported: this npm cache is read-only: ..."}`, never asked upstream (R43) | | |
 | any other `/-/` path (whoami, tokens, orgs, teams, hooks, `/-/all`) | 404, never asked upstream | | |
+
+Writes are 405 rather than 400 for npm's own sake. npm-registry-fetch prints a failed request as
+`<status> <reason> - <METHOD> <url>`, then ` - <error>` when the body is JSON with an `error` (or
+`message`), and nothing of a plain-text body, so a refused `npm publish` reads `405 Method Not
+Allowed - PUT https://npm.cache.example.org/<name> - unsupported: this npm cache is read-only: ...`.
+A 400 misled: npm-profile's legacy login turns an `E400` from `PUT /-/user/org.couchdb.user:<name>`
+into `There is no user with the username "<name>"`; its web login takes any 4xx as "not
+supported" and falls back to that `PUT`. Only the 405 is worded as JSON; other errors keep the
+core's text.
 
 The two packument forms are two entries because they are two documents at one URL; each is
 served with `Vary: Accept` (as the registry does), so a client's HTTP cache (npm's
@@ -984,7 +1039,7 @@ index, devpi, a private one) is another cache; any number run side by side.
 | the same with `.metadata` appended | its core metadata (PEP 658, 714) | immutable, verified against the second |
 | the same with `.asc` appended | its signature (`data-gpg-sig`) | immutable |
 
-Anything else is 404, a method other than GET or HEAD 400. A digest the page did not publish
+Anything else is 404, a method other than GET or HEAD 405 (twine reports it as an HTTP error, as it does pypi.org's own 405 for a wrong upload URL). A digest the page did not publish
 (no `#sha256=`, `data-core-metadata="true"`) is `-`, and that object is stored unverified.
 
 **Project pages.** The name is put in normal form (PEP 503: lowercase, runs of `-`, `_` and `.`
@@ -1172,6 +1227,141 @@ present), plugins.gradle.org/m2 (303s, `x-checksum-sha1` on metadata), maven.goo
 dl.google.com, `.sha256` files, no checksum fields), repo.spring.io (Artifactory:
 `x-checksum-sha256`), repository.apache.org (Nexus 2: `ETag: "{SHA1{...}}"`).
 
+## apt
+
+`cachedaddy-proto-apt`, `type = "apt"`: a mirror by path of any number of Debian-format
+repositories (R2): the Ubuntu and Debian archives, their security archives, third-party
+repositories (Docker's, PostgreSQL's, a vendor's flat repository), each under its own path below
+the cache, with its own upstream mirrors and path allowlist. Pure configuration and
+classification; the core does revalidation, stale on failure, coalescing and negative caching.
+[examples/apt.toml](examples/apt.toml) is a complete configuration, checked by `check-config` in
+the tests.
+
+| Key | Default | Meaning |
+|---|---|---|
+| `release_ttl` | `2m` | how long `InRelease`, `Release`, `Release.gpg` and the index files fetched by name are fresh |
+| `negative_ttl` | `1m` | how long an upstream 404 or 410 is remembered; the core's `fetch.negative_ttl` overrides it |
+| `[[cache.repository]]` | at least one | a repository: |
+| &nbsp;&nbsp;`path` | required | where it is served below the cache: `/ubuntu`, `/docker/ubuntu`, or `/` for a cache that is one repository; segments of letters, digits and `-._~+` |
+| &nbsp;&nbsp;`upstream` | required | the repository's root (the directory holding `dists/` and `pool/`), `http` or `https`, no query, fragment or credentials; or a list of mirrors, tried in order on a connect error, a timeout or a 5xx |
+| &nbsp;&nbsp;`paths` | `["/dists/**", "/pool/**"]` | patterns below the repository it serves (segments, `*` and `?` within one, `**` any number); anything else is 404 without asking upstream. A flat repository wants `["/**"]`; `["/dists/noble*/**", "/pool/**"]` serves only some suites |
+| &nbsp;&nbsp;`release_ttl` | the cache's | this repository's |
+
+Credentials for a private repository go in the core's `fetch.headers`, sent only to the
+upstream's own origin (one origin per cache: a cache of private repositories on several hosts is
+several caches).
+
+**Requests.** Only GET and HEAD (POST and PUT 405, `Error::Unsupported`, with `Allow: GET, HEAD`). The path is put in one spelling: empty
+segments collapse; an escape of a character valid unencoded in a path (RFC 3986 `pchar`) is
+decoded, every other escape kept in uppercase hex; `.` and `..` segments, an encoded `/` or `\`,
+a raw `\`, `%00` and a bad `%` are 400. apt encodes `+`, `~` and space in every path it sends
+(`Acquire::URIEncode`, default `+~ `, for an S3 bug), so `g%2b%2b` and curl's `g++` are one entry;
+upstream gets `+` and `~` encoded, as apt sends them. The query is dropped. The longest
+repository `path` that is a prefix (by whole segments) picks the repository; the rest is matched
+against its `paths`; a path naming a directory (ending in `/`) is 404.
+
+| Path below the repository | Class | Fresh after |
+|---|---|---|
+| `…/InRelease`, `…/Release` | mutable, `release_ttl` | |
+| `…/Release.gpg` | mutable, `release_ttl` | its `Release` |
+| `…/by-hash/<MD5Sum, SHA1, SHA256 or SHA512>/<hex of that length>` | immutable; a `SHA256` one verified against its name (R21) | |
+| `pool/**` (`.deb`, `.udeb`, `.dsc`, `.tar.*`, `.diff.gz`, `.asc`, everything there) | immutable | |
+| `dists/<suite>/**/<name>.diff/<patch>` (pdiff patches, each with its own name) | immutable | |
+| anything else under `dists/<suite>/` (`Packages`, `Sources`, `Contents-*`, `Translation-*`, `i18n/Index`, `Components-*.yml`, `Commands-*`, installer files; every compressed form) | mutable, `release_ttl` | `dists/<suite>/InRelease` and `dists/<suite>/Release` |
+| outside `dists/` and `pool/` (flat repositories): `Packages*`, `Sources*`, `Translation-*`, `Contents-*`, `Index*` | mutable, `release_ttl` | `InRelease` and `Release` beside it |
+| outside them, a package or source file by its suffix | immutable | |
+| outside them, anything else (a key file) | mutable, `release_ttl` | |
+
+The key is the repository's `path` plus the path below it; each upstream gets its base plus the
+path below. The stats group is the repository (`ubuntu`), and for `pool/<component>/<prefix>/<source>/…`
+the source package (`ubuntu/gcc-13`). No document is rewritten or synthesised: a release file is
+served as the archive signed it.
+
+**Consistency, apt's "Hash Sum mismatch".** A client reads a suite's `InRelease` (the signed list
+of every index's size and hashes), then its index files; a cache that serves an index from
+another moment than the release it served makes apt refuse it. Repositories that set
+`Acquire-By-Hash: yes` (the Ubuntu and Debian archives and security archives, checked on
+2026-11-29) are safe by construction: apt asks for `…/by-hash/SHA256/<digest>` with the digest
+from the release it holds (apt's `acquire-item.cc`, falling back to the plain name only if that
+fails), those paths are immutable and verified, and the format keeps the current and two or more
+previous versions of each file there. Repositories without it (Docker's and PostgreSQL's, checked
+the same day) are read by name, so each index by name is bound to its suite's release files
+(`Plan::fresh_after`, see *The fetcher*): it is fresh only while it was fetched at or after the
+cached `InRelease` (and `Release`), so revalidating the release, even with a 304, revalidates its
+indexes on their next request, and an index is never older than the release the cache serves. On
+the test VMs a repository republished every 33 s behind a 20 s `release_ttl`, with clients in a
+loop, gave 53 mismatches in 319 `apt-get update`s with the bond compiled out and none in 395 with
+it (`tests/e2e/apt.sh republish`). What is left is the race every client has against the archive
+itself: an index fetched cold while the cached release is still fresh, after the archive has
+published a newer one, is the newer one. approx avoids that too by checking each cached index
+against the cached release's hashes, which needs the protocol to read stored documents; with
+by-hash it does not arise.
+
+**GPG.** The cache never re-signs and never rewrites a release file: `InRelease`, `Release` and
+`Release.gpg` are stored and served as upstream sent them, so apt checks the archive's own
+signature against the client's keyring (apt-secure), or a repository's `Signed-By` key. That is
+also why plain HTTP is safe (R2).
+
+**Proxy mode.** apt's `Acquire::http::Proxy "http://cache.example.org/";` sends
+`GET http://archive.ubuntu.com/ubuntu/dists/… HTTP/1.1` to the cache. The router routes by the
+request's authority, so it works when a cache with `path_prefix = "/"` lists the upstream hosts in
+its `hosts`; the protocol then sees a base URL naming an upstream's host and matches the path
+against that upstream's own path (longest first), never against the repositories' `path`s, and
+the key is the same as by path, so both kinds of client share every entry. A request for any
+other host, or another path on an upstream's host, is 404; a cache below a path prefix is never a
+proxy; `CONNECT` is 405 (the core's), so `https://` sources need `Acquire::https::Proxy "DIRECT";`
+or the cache's URL in their sources. This is not a forward proxy in R2's sense: the host is one
+the configuration names, never the client's choice. The same matching serves a client that
+resolves an archive's name to the cache (a DNS override).
+
+**Clients**, with only the source changed (the cache at `apt.cache.example.org`):
+
+| Client | Setting |
+|---|---|
+| apt, deb822 (`/etc/apt/sources.list.d/*.sources`, Ubuntu 24.04+, Debian 12+) | `URIs: http://apt.cache.example.org/ubuntu` (and `/ubuntu-security`, `/debian`, `/debian-security`); `Suites`, `Components`, `Signed-By` unchanged |
+| apt, one-line (`sources.list`) | `deb http://apt.cache.example.org/ubuntu noble main` |
+| a third-party repository | its own `URIs: http://apt.cache.example.org/docker/ubuntu`, keeping the vendor's `Signed-By` keyring |
+| over HTTPS | `https://` URIs; a private CA by `Acquire::https::CAInfo` |
+| as a proxy | `Acquire::http::Proxy "http://apt.cache.example.org/";` in `/etc/apt/apt.conf.d/`, sources unchanged, plus `Acquire::https::Proxy "DIRECT";` for any `https://` source |
+| `apt-get source` | `Types: deb deb-src` on the same URIs |
+
+**Choices.** `release_ttl` defaults to two minutes (apt-cacher-ng holds index files 27 s,
+`FreshIndexMaxAge`; approx 60 min, `$interval`): a burst of `apt-get update`s asks upstream once,
+and a security update shows two minutes late at most. Index files by name take the release's TTL
+rather than their own, since the bond decides when they are revalidated. Everything in `pool/` is
+immutable, as the format forbids two contents under one name, version and architecture, and
+apt-cacher-ng, approx and squid-deb-proxy all keep pool files without revalidating. A `by-hash`
+path of a known hash with the wrong length is 404, not fetched. Proxy mode is matching only, no
+new listener or method: it is what apt-cacher-ng's users configure, and refusing it would make
+every such client rewrite its sources.
+
+**Not built:** answering apt's `If-Modified-Since` with a 304. apt sends no `If-None-Match`, and
+the core answers only that, so a warm `apt-get update` gets each `InRelease` whole again (on the
+test VMs, four of about 135 KB, nothing fetched upstream); apt then finds it unchanged and asks
+for no index.
+
+**Checked** on 2026-11-29: Debian's repository format (wiki `DebianRepository/Format`: the
+`dists/` layout, flat repositories, `Acquire-By-Hash` and `by-hash/<field name>/<hash>`, "the
+current version must and two or more previous versions should be available", SHA256 required,
+one content per name and version); apt 3.3.7's source (`acquire-item.cc`: by-hash URIs from the
+best expected hash with the plain URI as the last resort; `methods/http.cc` and `aptmethod.h`:
+absolute URIs to a proxy, `Cache-Control: max-age=0` on index files, `If-Modified-Since`,
+`Range` with `If-Range` to resume, `Acquire::URIEncode` `+~ `) and its man pages (`apt.conf(5)`
+`Acquire::By-Hash`; `sources.list(5)` `By-Hash`, `Signed-By`; `apt-transport-http(1)` proxies and
+`DIRECT`; `apt-transport-https(1)`: its options default to `Acquire::http`'s, `CAInfo`;
+`apt-secure(8)`); apt-cacher-ng 3.7.5's defaults and source (`acfg_defaults.cc`: package files
+(`.deb`, `.dsc`, `.tar.*`) and by-hash files as never changing, `InRelease`, `Release`,
+`Packages`, `Sources`, `Contents`, `Translation` as volatile; `acng.conf`: `FreshIndexMaxAge` 27 s, `VfileUseRangeOps` for upstreams that answer
+ranges of changed files wrongly, `PassThroughPattern` for `CONNECT`, `Remap-` path mappings,
+`AllowUserPorts`; `job.cc`: proxy-form requests and `/host/path` URLs); approx 5.13's source
+(`release.ml`: a release file per `dists/<suite>`, index files served from the cache only while
+they match the cached release's checksums, `.deb`, `.dsc`, `.tar.*` and pdiffs immutable;
+`approx.conf(5)` `$interval` 60 min); squid-deb-proxy 1.1's `squid-deb-proxy.conf`
+(`.deb`, `/pool/`, `/by-hash/` kept 90 days, everything else revalidated, a destination
+allowlist). The Ubuntu archive and security archive, Debian and Debian security, Docker's and
+PostgreSQL's `InRelease` were read on the test VMs: `Acquire-By-Hash: yes` on the first four
+(SHA256 their strongest hash), absent on Docker's and PostgreSQL's (which list SHA512).
+
 ## OCI registries
 
 `cachedaddy-proto-oci`, `type = "oci"`: a read-only pull-through cache of the OCI Distribution
@@ -1247,19 +1437,35 @@ specification's format (`Protocol::error_document`): `MANIFEST_UNKNOWN`, `BLOB_U
 |---|---|---|
 | `registries` | the five above | a table per registry, keyed by its name as references spell it; naming any replaces the default list |
 | `registries.<name>.upstream` | `https://<name>`; `https://registry-1.docker.io` for `docker.io` | the API root (`http` or `https`, a host and port, no path); each registry its own |
-| `registries.<name>.username`, `password` | none | the account the cache pulls as (`password` a secret) |
+| `registries.<name>.username`, `password` | none | the account the cache pulls as (`password` a secret; `password_file` names a file holding it, the way to keep it out of the configuration, since no environment override can name a registry spelled with dots: see *Configuration*, *Secrets from files*) |
 | `registries.<name>.library` | true for `docker.io` | one-component names mean `library/<name>` |
+| `registries.<name>.redirect_hosts` | a well-known registry's storage hosts, by its upstream (below); else none | hosts its redirects may lead to besides its own and `fetch.redirect_hosts`; `[]` turns the defaults off |
 | `default_registry` | `docker.io` when configured, else `""` (none: 404) | the registry of a request that names none |
 | `ttl` | `10m` | manifests by tag |
 | `list_ttl` | `10m` | tag lists and referrers |
 | `negative_ttl` | `1m` | an upstream 404 |
 
-Registries redirect blobs (and registry.k8s.io its manifests) to storage hosts, which the cache
-follows only when named in the core's `fetch.redirect_hosts` (blobs are verified whichever host
-serves them). Seen on 2026-11-29: `production.cloudfront.docker.com` (Docker Hub, also in
-Docker's allowlist docs), `pkg-containers.githubusercontent.com` (ghcr.io), `cdn01.quay.io`,
-`<region>-docker.pkg.dev` and `cdn.registry.k8s.io` (registry.k8s.io); gcr.io redirects to its
-own host. [examples/oci.toml](examples/oci.toml) has them all.
+Registries redirect blobs (and registry.k8s.io its manifests) to storage hosts. The cache
+follows a registry's own (`Protocol::redirect_hosts`): by default, for a registry whose upstream
+is a well-known one's, the hosts below, merged with the core's `fetch.redirect_hosts`; a
+registry's `redirect_hosts` replaces them, and `[]` turns them off. Following any HTTPS redirect
+was rejected: blobs are verified whichever host serves them, but an upstream could still point
+the cache at an internal address, and the core's check that no redirect reaches a private
+address (*The fetcher*) is a second fence, not the only one. Checked on 2026-11-29 by following
+one small public blob (the image config, under 4 KB) from each registry with `curl -L`, from
+the development machine and from a test VM, which leave by different networks (the same hosts
+both times), and against each registry's docs:
+
+| Registry (upstream) | Default `redirect_hosts` | Seen, and from where |
+|---|---|---|
+| `docker.io` (`registry-1.docker.io`) | `production.cloudfront.docker.com` | blob `307` to it; Docker's allowlist docs name it, with `registry-1.docker.io`, for pulls |
+| `ghcr.io` | `pkg-containers.githubusercontent.com` | blob `307` to it |
+| `quay.io` | `*.quay.io` | blob `302` to `cdn01.quay.io`; Red Hat's firewall docs name `cdn.quay.io` and `cdn01` to `cdn06.quay.io` |
+| `registry.k8s.io` | `*.pkg.dev`, `cdn.registry.k8s.io`, `*.amazonaws.com` | manifests `307` to `<region>-docker.pkg.dev` (`asia-east1` from here; its own debugging docs show `us-west1`); blobs `307` to `cdn.registry.k8s.io`, or, for a client in AWS, to `prod-registry-k8s-io-<region>.s3.dualstack.<region>.amazonaws.com` (archeio's `buckets.go` lists 31 `prod-registry-k8s-io-<region>` buckets and one more for `eu-west-2`; its default is `cdn.registry.k8s.io`) |
+| `gcr.io`, Artifact Registry (`<region>-docker.pkg.dev`) | none | a layer `GET` answers `302` to a path on its own host (`/artifacts-downloads/...`); a `HEAD` answers `200` without redirecting, so only a `GET` shows it |
+
+`*.amazonaws.com` is wide, but it applies to registry.k8s.io's redirects alone and to public
+addresses alone; the 32 bucket hosts would be exact but go stale with the next region.
 
 **Clients**, with the cache at `cache.example.org` (plain HTTP needs each client's insecure
 switch, shown in brackets):
@@ -1282,8 +1488,11 @@ their `Link` pagination header is not kept (the core stores no `Link`), so a cli
 `n` sees the first page (Docker Hub and ghcr.io answered the whole list without `n` for the
 repositories tried). ghcr.io answers the referrers API 404, which clients take as the cue to use
 the referrers tag schema, served as an ordinary tag. An upstream
-`401` that survives the token flow (Docker Hub's answer for a repository that does not exist or
-is private) is the core's 502 (`UNAVAILABLE`), not a 404.
+`401` or `403` that survives the token flow (Docker Hub's answer for a repository that does not
+exist or is private: `401` with `insufficient_scope`, even to a fresh anonymous token) is a 404
+`NAME_UNKNOWN` (`Protocol::upstream_refused`), remembered for `negative_ttl`, never the
+registry's challenge: a client sent a `WWW-Authenticate` would start its own token flow against
+the cache, which has none.
 
 **Checked** on 2026-11-29 against the OCI Distribution Specification (endpoints, the name, tag
 and digest grammar, `Docker-Content-Digest` and `Content-Length` on `HEAD`, the error codes, the
@@ -1405,7 +1614,7 @@ these roll-ups and the storage counters, so history needs no other service.
 
 TOML, one file, with environment overrides for secrets and containers. `cachedaddy check-config
 --config <path>` validates it and prints it resolved: defaults filled in, overrides applied,
-secrets as `"<redacted>"`.
+secrets as `"<redacted>"` (or `"<redacted, read from /path>"`, see *Secrets from files*).
 
 | Section | Keys |
 |---|---|
@@ -1417,7 +1626,7 @@ secrets as `"<redacted>"`.
 | `[spool]` | `path`: a directory on local disk for bodies in flight (default `/var/lib/cachedaddy/spool`) |
 | `[touches]` | `interval`: how often last-used times are written (default `60s`) |
 | `[eviction]` | `interval`: how often the evictor runs (default `5m`, at least `1s`); `low_water`: the percentage of a size limit usage is brought down to once past it (default `95`, 1 to 100); `orphan_grace`: how long an unreferenced blob is kept before it is deleted (default `10m`). The limits are `[limits] max_size` and each cache's `max_size` and `max_idle` |
-| `[[cache]]` | `name`; `type`: the protocol plugin; `hosts`: at least one, the rest aliases; `path_prefix` (default `/`); `allow`; `max_size`; `max_idle`; `max_request_body` (default `1MiB`); `fetch`, a table: `connect_timeout` (`10s`), `response_timeout` (`30s`), `read_timeout` (`60s`), `max_redirects` (`5`, at most 20), `redirect_hosts` (none), `negative_ttl` (the protocol's), `stale_if_error` (`1d`), `headers` (upstream credentials, secrets). Every other key is the plugin's |
+| `[[cache]]` | `name`; `type`: the protocol plugin; `hosts`: at least one, the rest aliases; `path_prefix` (default `/`); `allow`; `max_size`; `max_idle`; `max_request_body` (default `1MiB`); `fetch`, a table: `connect_timeout` (`10s`), `response_timeout` (`30s`), `read_timeout` (`60s`), `max_redirects` (`5`, at most 20), `redirect_hosts` (none), `redirect_private` (none: address prefixes a redirect to another host may reach although not public, see *The fetcher*), `negative_ttl` (the protocol's), `stale_if_error` (`1d`), `headers` (upstream credentials, secrets). Every other key is the plugin's |
 | `[blob]`, `[metadata]` | `type`, then the plugin's keys. Both required. `type = "fs"`: `path`. `type = "s3"`: see *Blob store*, *S3*. `type = "redb"`: `path`; `cache_size` (default `64MiB`). `type = "postgres"`: `url` (a secret) or `host`, `hostaddr`, `port`, `user`, `password` (a secret), `database`, each else from libpq's `PG*` variables; `schema` (default `cachedaddy`); `tls` (`verify-full`, `verify-ca`, `require`, `disable`; default `verify-full`); `ca_file`; `pool` (`max_connections` 16, `min_connections` 0, `acquire_timeout` `10s`, `idle_timeout` `10m`, `max_lifetime` `30m`, `statement_timeout` `30s`): see *Metadata store* |
 | `[coordination]` | `type`: `in-process` (the default when the section is left out; no keys) or `postgres`: `lease` (default `30s`, at least `1s`), `owner` (what other replicas are told holds a lease; default the host name and process id), and the connection keys of `[metadata] type = "postgres"`: see *Coalescing* |
 | `[[exporter]]` | `name` (default: the `type`); `type`; then the plugin's keys |
@@ -1433,6 +1642,36 @@ index or by name (an unnamed exporter's `type`), `_` standing for `-`:
 `CACHEDADDY_CACHE__PYPI_TORCH__TOKEN`. The value is read as one TOML value, or as a string if it
 is not one; where the file has a string at that key it is always a string, so a numeric token
 stays text.
+
+**Secrets from files.** Every secret setting `<key>` (a `fetch.headers` value, an S3 key, a
+registry's `password`, PostgreSQL's `password` or `url` in `[metadata]` and `[coordination]`, a
+plugin's token) may instead be given as `<key>_file = "/path"`, an
+absolute path; setting both is an error. The file is read at startup and on every reload, one
+trailing newline (`\n` or `\r\n`) is trimmed, and it is refused, naming the key, the path and its
+mode, if other users may read or write it (any of the mode's `0o006` bits) or if it is empty.
+Only a secret takes a value from a file (`upstream_file` is an error). `check-config` prints such
+a secret as `"<redacted, read from /path>"`, never its value. A reload that finds a restart-only
+section's file changed names that section, as it does for a changed secret in the file. This is
+how secrets reach the server without being in the configuration file or the environment:
+
+- **systemd credentials:** `LoadCredential=dockerhub:/etc/cachedaddy/dockerhub-token` in the
+  unit (or `LoadCredentialEncrypted=`, or a credential from `/etc/credstore`), then
+  `password_file = "/run/credentials/cachedaddy.service/dockerhub"`. systemd copies the file into
+  `$CREDENTIALS_DIRECTORY`, `/run/credentials/<unit>` for a system service, a read-only directory
+  only the unit's `User=` (and root) can open, the file mode `0400` (systemd 259 on the test VMs);
+  the source file need be readable by the service manager alone. `systemd-creds` makes encrypted
+  ones. The path must be written out (the configuration does not expand `$CREDENTIALS_DIRECTORY`).
+- **Kubernetes:** a Secret mounted as a volume, with `defaultMode: 0400` (or `0440` with the
+  pod's `fsGroup`); the default, `0644`, is refused. Each key is a file under the mount path.
+- **Docker:** Compose and swarm secrets appear under `/run/secrets/<name>`, mode `0444` unless
+  set, which is refused: give the secret `mode: 0400` (with `uid`), or for a secret from a host
+  file, which Compose bind-mounts keeping its mode and owner, make that file `0400` or `0440` and
+  readable by the container's user.
+
+It is also the way to give a secret that no environment override can reach: a registry named
+with dots, as OCI's are, is a key the override's `__` segments cannot spell
+(`CACHEDADDY_CACHE__OCI__REGISTRIES__DOCKER_IO__PASSWORD` names `docker_io`), so its password goes
+in `password_file`, in the configuration file, and the token in the file it names.
 
 **Validated in full before use:** every section is checked and every problem reported, named by
 its key (`cache.npm.max_size`, `listener[0].tls`, `cache.npm.type` for a type this build lacks,
@@ -1614,7 +1853,7 @@ docs.rs page or repository. Only what is listed here was verified.
 | thiserror | 2.0.21 (2026-09-23) | `derive(Error)` | error types |
 | clap | 4.6.10 (2026-11-24) | `derive`; subcommands, value enums | command line |
 | hyper | 1.13.0 (2026-11-23) | features `server`, `client`, `http1`, `http2`; HTTP/1 `header_read_timeout` restarts for every request head, keep-alive included; `max_header_size` answers 431; both connection types have `graceful_shutdown` | HTTP servers; the upstream client's connections |
-| hyper-util | 0.1.21 (2026-09-24) | `tokio` feature: `TokioIo`, `TokioTimer`, `TokioExecutor`. Its auto builder reads the HTTP/2 preface with no timeout and does not expose HTTP/1's `max_header_size`, so the listener chooses the protocol itself; its `server-graceful` is not needed, since hyper's own `graceful_shutdown` is used. `client-legacy`: the pooled `Client` with `HttpConnector` (`set_connect_timeout`, `enforce_http(false)`), `pool_idle_timeout` with a `pool_timer` | tokio glue; the upstream connection pool |
+| hyper-util | 0.1.21 (2026-09-24) | `tokio` feature: `TokioIo`, `TokioTimer`, `TokioExecutor`. Its auto builder reads the HTTP/2 preface with no timeout and does not expose HTTP/1's `max_header_size`, so the listener chooses the protocol itself; its `server-graceful` is not needed, since hyper's own `graceful_shutdown` is used. `client-legacy`: the pooled `Client` (`pool_idle_timeout` with a `pool_timer`) over the core's own TCP dialer, since `HttpConnector` reports only one address's error (see *The fetcher*, *Upstream client*) | tokio glue; the upstream connection pool |
 | hyper-rustls | 0.27.10 (2026-09-20) | `HttpsConnectorBuilder::with_tls_config`, `https_or_http`, `enable_all_versions` (ALPN `h2`, `http/1.1`); features `ring`, `http1`, `http2`, `tls12`, default features (aws-lc-rs) off | upstream TLS |
 | webpki-roots | 1.0.12 (2026-11-10) | Mozilla's root certificates as `TLS_SERVER_ROOTS` | upstream trust, built in |
 | http, http-body, http-body-util | 1.5.0 (2026-07-29), 1.1.0 (2026-07-13), 0.1.5 (2026-08-12) | `Limited` (a body size cap with `LengthLimitError`), `collect` | request and response types, the bounded request body |

@@ -5,9 +5,11 @@ use std::fmt;
 use std::sync::Arc;
 
 use cachedaddy_api::{
-    BlobStore, BoxFuture, Coordinator, Exporter, Factory, MetadataStore, Protocol, Result,
+    BlobStore, BoxFuture, Coordinator, Exporter, Factory, MetadataStore, Protocol, Result, Secret,
 };
 use toml::{Table, Value};
+
+use crate::secrets::Files;
 
 /// Every factory compiled into this binary, one slot per plugin kind the configuration
 /// instantiates.
@@ -61,6 +63,8 @@ impl Registry {
         registry.metadata.add(cachedaddy_meta_redb::Factory);
         #[cfg(feature = "coord-pg")]
         registry.coordinator.add(cachedaddy_coord_pg::Factory);
+        #[cfg(feature = "proto-apt")]
+        registry.protocol.add(cachedaddy_proto_apt::Factory);
         #[cfg(feature = "proto-http")]
         registry.protocol.add(cachedaddy_proto_http::Factory);
         #[cfg(feature = "proto-maven")]
@@ -115,10 +119,22 @@ impl<P: ?Sized + 'static> Slot<P> {
 
     /// Deserialises `settings` for the factory of `type_name`: the resolved settings (secrets
     /// redacted) and a builder that starts the instance later.
+    #[cfg(test)]
     pub(crate) fn prepare(
         &self,
         type_name: &str,
         settings: Table,
+    ) -> Result<(Table, Builder<P>), PrepareError> {
+        self.prepare_reading(type_name, settings, &mut Vec::new())
+    }
+
+    /// [`Slot::prepare`], reading each secret given as `<key>_file` and adding its file and what
+    /// it held to `read`.
+    pub(crate) fn prepare_reading(
+        &self,
+        type_name: &str,
+        settings: Table,
+        read: &mut Vec<(String, Secret)>,
     ) -> Result<(Table, Builder<P>), PrepareError> {
         let factory = self.factories.get(type_name).ok_or_else(|| {
             let types = self.types();
@@ -132,7 +148,7 @@ impl<P: ?Sized + 'static> Slot<P> {
                 }
             ))
         })?;
-        factory.prepare(settings)
+        factory.prepare(settings, read)
     }
 }
 
@@ -187,20 +203,28 @@ impl<P: ?Sized> fmt::Debug for Builder<P> {
 
 /// A factory with its configuration type erased.
 trait Prepare<P: ?Sized>: Send + Sync {
-    fn prepare(&self, settings: Table) -> Result<(Table, Builder<P>), PrepareError>;
+    fn prepare(
+        &self,
+        settings: Table,
+        read: &mut Vec<(String, Secret)>,
+    ) -> Result<(Table, Builder<P>), PrepareError>;
 }
 
 struct Erased<F>(Arc<F>);
 
 impl<F: Factory> Prepare<F::Plugin> for Erased<F> {
-    fn prepare(&self, settings: Table) -> Result<(Table, Builder<F::Plugin>), PrepareError> {
+    fn prepare(
+        &self,
+        settings: Table,
+        read: &mut Vec<(String, Secret)>,
+    ) -> Result<(Table, Builder<F::Plugin>), PrepareError> {
         let config: F::Config =
-            serde_path_to_error::deserialize(Value::Table(settings)).map_err(|error| {
-                PrepareError::Settings {
+            serde_path_to_error::deserialize(Files::new(Value::Table(settings), read)).map_err(
+                |error| PrepareError::Settings {
                     path: error.path().to_string(),
                     message: error.inner().message().to_owned(),
-                }
-            })?;
+                },
+            )?;
         let resolved = match Value::try_from(&config) {
             Ok(Value::Table(resolved)) => resolved,
             Ok(_) => Table::new(),
@@ -360,6 +384,34 @@ mod tests {
             .unwrap();
         assert_eq!(resolved["url"].as_str(), Some("<redacted>"));
         assert_eq!(resolved["lease"].as_str(), Some("20s"));
+        // The coordinator reads its keys through a table of its own first: a secret file still
+        // reaches its connection's password, for it and for the metadata store alike.
+        let dir = tempfile::tempdir().unwrap();
+        let password = dir.path().join("password");
+        std::fs::write(&password, "hunter2\n").unwrap();
+        std::fs::set_permissions(
+            &password,
+            std::os::unix::fs::PermissionsExt::from_mode(0o400),
+        )
+        .unwrap();
+        let text = format!(
+            "host = 'db'\npassword_file = {:?}",
+            password.to_str().unwrap()
+        );
+        let shown = format!("<redacted, read from {}>", password.display());
+        let mut read = Vec::new();
+        let (resolved, _) = registry
+            .coordinator
+            .prepare_reading("postgres", settings(&text), &mut read)
+            .unwrap();
+        assert_eq!(resolved["password"].as_str(), Some(shown.as_str()));
+        let (resolved, _) = registry
+            .metadata
+            .prepare_reading("postgres", settings(&text), &mut read)
+            .unwrap();
+        assert_eq!(resolved["password"].as_str(), Some(shown.as_str()));
+        assert_eq!(read.len(), 2);
+        assert!(read.iter().all(|(_, secret)| secret.expose() == "hunter2"));
         let error = registry
             .coordinator
             .prepare("postgres", settings("lease = '1s'\nhots = 'db'"))

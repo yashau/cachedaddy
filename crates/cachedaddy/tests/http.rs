@@ -208,7 +208,8 @@ impl Cache {
                 {{ path = "/files/latest/**", class = "mutable", ttl = "1h" }},
                 {{ path = "/files/**", class = "immutable" }},
             ]
-            fetch = {{ redirect_hosts = ["localhost"], connect_timeout = "2s", response_timeout = "5s" }}
+            # The test's CDN is on loopback, which a redirect reaches only when allowed.
+            fetch = {{ redirect_hosts = ["localhost"], redirect_private = ["127.0.0.0/8", "::1"], connect_timeout = "2s", response_timeout = "5s" }}
 
             [blob]
             type = "fs"
@@ -427,6 +428,11 @@ async fn paths_outside_the_allowlist_are_404_and_never_asked() {
     ] {
         let reply = cache.get(target).await;
         assert_eq!(reply.status, 400, "{target}");
+    }
+    for method in ["POST", "PUT"] {
+        let reply = cache.send(method, "/files/tool.tar.gz", &[]).await;
+        assert_eq!(reply.status, 405, "{method}");
+        assert_eq!(reply.header("allow"), "GET, HEAD", "{method}");
     }
     assert_eq!(cache.upstream.total(), 0, "the upstream was asked");
     cache.stop().await;

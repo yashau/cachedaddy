@@ -685,6 +685,41 @@ impl Inner {
         }))
     }
 
+    /// Whether an entry fetched at `fetched_at` is no older than every entry of `keys` that is
+    /// cached ([`Plan::fresh_after`]): true for no keys, false when none of them is cached, and
+    /// false while one of them is being fetched: its new copy reaches the index only once it is
+    /// committed, after its clients already have it, and a client that has the new release may
+    /// ask for its index before that.
+    async fn after(
+        &self,
+        route: &Route,
+        keys: &[CacheKey],
+        fetched_at: SystemTime,
+    ) -> Result<bool> {
+        let mut any = keys.is_empty();
+        for key in keys {
+            let key = EntryKey {
+                cache: route.name.clone(),
+                key: key.clone(),
+            };
+            if self
+                .flights
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .contains_key(&key)
+            {
+                return Ok(false);
+            }
+            if let Some(Cached::Entry(other)) = self.lookup(&key).await? {
+                if other.fetched_at > fetched_at {
+                    return Ok(false);
+                }
+                any = true;
+            }
+        }
+        Ok(any)
+    }
+
     async fn cached(
         self: Arc<Self>,
         route: Arc<Route>,
@@ -710,14 +745,15 @@ impl Inner {
             let mut stale = None;
             let mut current = None;
             match found {
-                Some(Cached::Negative { status, .. }) => {
+                Some(Cached::Negative {
+                    status, message, ..
+                }) => {
                     self.metrics.negative_hits.add(1, &attributes);
                     let status = StatusCode::from_u16(status).unwrap_or(StatusCode::NOT_FOUND);
-                    return Ok(with_outcome(
-                        plain(status, "not found upstream (remembered)"),
-                        "negative",
-                        None,
-                    ));
+                    let message = message
+                        .as_deref()
+                        .unwrap_or("not found upstream (remembered)");
+                    return Ok(with_outcome(plain(status, message), "negative", None));
                 }
                 Some(Cached::Entry(entry))
                     if plan
@@ -725,10 +761,15 @@ impl Inner {
                         .is_none_or(|digest| digest == entry.digest) =>
                 {
                     let fresh = match plan.class {
-                        Class::Mutable { ttl } => entry
-                            .fetched_at
-                            .checked_add(ttl)
-                            .is_some_and(|until| now < until),
+                        Class::Mutable { ttl } => {
+                            entry
+                                .fetched_at
+                                .checked_add(ttl)
+                                .is_some_and(|until| now < until)
+                                && self
+                                    .after(&route, &plan.fresh_after, entry.fetched_at)
+                                    .await?
+                        }
                         _ => true,
                     };
                     if fresh {
@@ -1243,7 +1284,16 @@ impl Inner {
                 }
             }
             Ok(answer) if matches!(answer.status, StatusCode::NOT_FOUND | StatusCode::GONE) => {
-                self.remember_missing(flight, job, answer.status);
+                self.remember_missing(flight, job, answer.status, None);
+            }
+            // Still refused once the token flow ran.
+            Ok(answer)
+                if matches!(
+                    answer.status,
+                    StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
+                ) =>
+            {
+                self.refused(flight, job, answer.status);
             }
             Ok(answer) if answer.status.is_server_error() => {
                 let failure = format!("upstream answered {}", answer.status);
@@ -1404,8 +1454,38 @@ impl Inner {
         });
     }
 
-    /// A 404 or 410: remembered for the negative TTL (R5), and answered.
-    fn remember_missing(&self, flight: &Flight, job: &Job, status: StatusCode) {
+    /// A 401 or 403 that remains after the token flow: the protocol says what the client is
+    /// told ([`cachedaddy_api::Protocol::upstream_refused`]), remembered like a 404; by default
+    /// a 502. Never the upstream's challenge, which would send the client to log in to the cache.
+    fn refused(&self, flight: &Flight, job: &Job, upstream: StatusCode) {
+        let refusal = job
+            .route
+            .protocol
+            .upstream_refused(&job.plan, upstream.as_u16())
+            .and_then(|refusal| {
+                StatusCode::from_u16(refusal.status)
+                    .ok()
+                    .filter(StatusCode::is_client_error)
+                    .map(|status| (status, refusal.message))
+            });
+        match refusal {
+            Some((status, message)) => self.remember_missing(flight, job, status, Some(message)),
+            None => flight.settle(Settled::Status(
+                StatusCode::BAD_GATEWAY,
+                format!("bad gateway: upstream answered {upstream}").into(),
+            )),
+        }
+    }
+
+    /// A 404 or 410, or a protocol's answer to a final 401 or 403 (with its `message`):
+    /// remembered for the negative TTL (R5), and answered.
+    fn remember_missing(
+        &self,
+        flight: &Flight,
+        job: &Job,
+        status: StatusCode,
+        message: Option<String>,
+    ) {
         let route = &job.route;
         let ttl = route
             .fetch
@@ -1418,15 +1498,18 @@ impl Inner {
                 job.key.clone(),
                 Cached::Negative {
                     status: status.as_u16(),
+                    message: message.as_deref().map(Arc::from),
                     until,
                 },
             );
         }
-        let message = format!(
-            "{}: upstream has no such object",
-            status.canonical_reason().unwrap_or("not found")
-        )
-        .to_lowercase();
+        let message = message.unwrap_or_else(|| {
+            format!(
+                "{}: upstream has no such object",
+                status.canonical_reason().unwrap_or("not found")
+            )
+            .to_lowercase()
+        });
         flight.settle(Settled::Status(status, message.into()));
     }
 

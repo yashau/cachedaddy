@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 use cachedaddy_api::{
     BlobStore, ByteSize, CacheName, Coordinator, Exporter, HumanDuration, InstanceName,
-    MetadataStore, Protocol,
+    MetadataStore, Protocol, Secret,
 };
 pub use cachedaddy_core::net::{AddrPrefix, Host, PathPrefix};
 pub use cachedaddy_core::settings::{
@@ -23,6 +23,7 @@ use tracing_subscriber::EnvFilter;
 
 use crate::overrides;
 use crate::registry::{Builder, PrepareError, Registry, Slot};
+use crate::secrets::Files;
 
 /// The top-level sections.
 const SECTIONS: [&str; 13] = [
@@ -96,6 +97,9 @@ pub struct Config {
     pub plugin_sections: Table,
 }
 
+/// The suffix of the [`Config::plugin_sections`] entry holding what a section's secret files held.
+const FILES: &str = "#files";
+
 /// The sections a reload does not apply, as [`restart_only_changes`] names them.
 pub const RESTART_ONLY: [&str; 9] = [
     "log",
@@ -113,8 +117,11 @@ pub const RESTART_ONLY: [&str; 9] = [
 /// defaults filled in; for the plugin sections also as written, so a changed secret counts.
 #[must_use]
 pub fn restart_only_changes(running: &Config, reloaded: &Config) -> Vec<&'static str> {
-    let plugin =
-        |name: &str| running.plugin_sections.get(name) != reloaded.plugin_sections.get(name);
+    let plugin = |name: &str| {
+        let files = format!("{name}{FILES}");
+        running.plugin_sections.get(name) != reloaded.plugin_sections.get(name)
+            || running.plugin_sections.get(&files) != reloaded.plugin_sections.get(&files)
+    };
     let backend = |a: &Backend, b: &Backend| a.type_name == b.type_name && a.settings == b.settings;
     let exporters = running.exporter.len() == reloaded.exporter.len()
         && running
@@ -504,12 +511,14 @@ fn sections(table: Table, registry: &Registry, p: &mut Problems) -> Option<Loade
     let mut exporters = Vec::new();
     let mut plugin_sections = Table::new();
     for (key, value) in table {
-        if matches!(
+        let plugin_section = matches!(
             key.as_str(),
             "blob" | "metadata" | "coordination" | "exporter"
-        ) {
+        );
+        if plugin_section {
             plugin_sections.insert(key.clone(), value.clone());
         }
+        let reads = p.1.len();
         match key.as_str() {
             "log" => log = p.parse(value, "log").unwrap_or_default(),
             "limits" => limits = p.parse(value, "limits").unwrap_or_default(),
@@ -559,6 +568,14 @@ fn sections(table: Table, registry: &Registry, p: &mut Problems) -> Option<Loade
                 &key,
                 format!("unknown section; the sections are {}", SECTIONS.join(", ")),
             ),
+        }
+        // What its secret files held counts as written, so a changed file is a changed section.
+        if plugin_section && p.1.len() > reads {
+            let files = p.1[reads..]
+                .iter()
+                .map(|(path, secret)| (path.clone(), Value::String(secret.expose().to_owned())))
+                .collect();
+            plugin_sections.insert(format!("{key}{FILES}"), Value::Table(files));
         }
     }
     if touches.interval.0.is_zero() {
@@ -808,7 +825,7 @@ fn plugin<P: ?Sized + 'static>(
             return None;
         }
     };
-    match slot.prepare(type_name, settings) {
+    match slot.prepare_reading(type_name, settings, &mut p.1) {
         Ok(prepared) => Some(prepared),
         Err(PrepareError::UnknownType(message)) => {
             p.push(&key, message);
@@ -848,9 +865,9 @@ enum Naming {
     NameOrType,
 }
 
-/// The problems found so far.
+/// The problems found so far, and the secret files read.
 #[derive(Debug, Default)]
-pub(crate) struct Problems(Vec<Problem>);
+pub(crate) struct Problems(Vec<Problem>, Vec<(String, Secret)>);
 
 impl Problems {
     pub(crate) fn push(&mut self, key: &str, message: impl Into<String>) {
@@ -868,7 +885,7 @@ impl Problems {
 
     /// Deserialises `value`, reporting a failure under `key` plus the path within it.
     fn parse<T: DeserializeOwned>(&mut self, value: Value, key: &str) -> Option<T> {
-        match serde_path_to_error::deserialize(value) {
+        match serde_path_to_error::deserialize(Files::new(value, &mut self.1)) {
             Ok(parsed) => Some(parsed),
             Err(error) => {
                 let path = error.path().to_string();

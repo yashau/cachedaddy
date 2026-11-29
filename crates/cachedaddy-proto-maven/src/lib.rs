@@ -141,6 +141,7 @@ impl cachedaddy_api::Protocol for Maven {
             expected_digest: None,
             rewrite: false,
             group: path.group(kind),
+            fresh_after: Vec::new(),
         })
     }
 

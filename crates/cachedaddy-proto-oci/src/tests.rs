@@ -477,3 +477,59 @@ fn errors_are_in_the_specifications_format() {
         "TOOMANYREQUESTS"
     );
 }
+
+#[test]
+fn a_registrys_redirects_may_reach_its_storage_hosts() {
+    let oci = cache("");
+    let hosts = |target: &str| {
+        let plan = plan(&oci, target).unwrap();
+        oci.redirect_hosts(&plan.upstreams[0]).to_vec()
+    };
+    assert_eq!(
+        hosts(&format!("/v2/library/alpine/blobs/sha256:{HEX}")),
+        ["production.cloudfront.docker.com"]
+    );
+    assert_eq!(
+        hosts(&format!("/v2/ghcr.io/oras-project/oras/blobs/sha256:{HEX}")),
+        ["pkg-containers.githubusercontent.com"]
+    );
+    assert_eq!(
+        hosts("/v2/registry.k8s.io/pause/manifests/3.10"),
+        ["*.pkg.dev", "cdn.registry.k8s.io", "*.amazonaws.com"]
+    );
+    assert_eq!(
+        hosts("/v2/gcr.io/distroless/static/manifests/latest"),
+        Vec::<String>::new()
+    );
+    let other = UpstreamRequest {
+        method: Method::Get,
+        url: "https://ghcr.io.example.org/v2/x/manifests/1".to_owned(),
+        headers: Headers::new(),
+    };
+    assert!(
+        oci.redirect_hosts(&other).is_empty(),
+        "an upstream that only starts like a registry's is not it"
+    );
+}
+
+#[test]
+fn a_repository_the_registry_still_refuses_is_name_unknown() {
+    let oci = cache("");
+    for (path, status) in [
+        ("/v2/library/alpine/manifests/3.20", 401),
+        (&*format!("/v2/library/alpine/blobs/sha256:{HEX}"), 403),
+    ] {
+        let plan = plan(&oci, path).unwrap();
+        let refusal = oci.upstream_refused(&plan, status).unwrap();
+        assert_eq!(refusal.status, 404, "{path}");
+        assert!(
+            refusal.message.contains(&format!("answered {status}")),
+            "{refusal:?}"
+        );
+        let document = oci
+            .error_document(path, refusal.status, &refusal.message)
+            .unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&document.body).unwrap();
+        assert_eq!(value["errors"][0]["code"], "NAME_UNKNOWN", "{path}");
+    }
+}

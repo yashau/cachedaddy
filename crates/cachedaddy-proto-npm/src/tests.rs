@@ -332,10 +332,10 @@ fn writes_and_account_endpoints_are_refused() {
         (Method::Get, "/-/npm/v1/security/advisories/bulk"),
     ] {
         let result = npm.classify(&request(method, path, None));
-        let expected_invalid = method != Method::Get;
+        let write = method != Method::Get;
         assert!(
-            matches!(result, Err(Error::Invalid(_))) == expected_invalid
-                && matches!(result, Err(Error::NotFound)) != expected_invalid,
+            matches!(result, Err(Error::Unsupported(_))) == write
+                && matches!(result, Err(Error::NotFound)) != write,
             "{method:?} {path}: {result:?}"
         );
     }

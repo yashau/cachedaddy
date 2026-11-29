@@ -10,12 +10,13 @@ publish.workspace = true
 
 # One feature per plugin crate, each gating its registry line; the default build has them all.
 [features]
-default = ["blob-fs", "blob-s3", "coord-pg", "meta-pg", "meta-redb", "proto-http", "proto-maven", "proto-npm", "proto-oci", "proto-pypi"]
+default = ["blob-fs", "blob-s3", "coord-pg", "meta-pg", "meta-redb", "proto-apt", "proto-http", "proto-maven", "proto-npm", "proto-oci", "proto-pypi"]
 blob-fs = ["dep:cachedaddy-blob-fs"]
 blob-s3 = ["dep:cachedaddy-blob-s3"]
 coord-pg = ["dep:cachedaddy-coord-pg"]
 meta-pg = ["dep:cachedaddy-meta-pg"]
 meta-redb = ["dep:cachedaddy-meta-redb"]
+proto-apt = ["dep:cachedaddy-proto-apt"]
 proto-http = ["dep:cachedaddy-proto-http"]
 proto-maven = ["dep:cachedaddy-proto-maven"]
 proto-npm = ["dep:cachedaddy-proto-npm"]
@@ -30,6 +31,7 @@ cachedaddy-coord-pg = { workspace = true, optional = true }
 cachedaddy-core.workspace = true
 cachedaddy-meta-pg = { workspace = true, optional = true }
 cachedaddy-meta-redb = { workspace = true, optional = true }
+cachedaddy-proto-apt = { workspace = true, optional = true }
 cachedaddy-proto-http = { workspace = true, optional = true }
 cachedaddy-proto-maven = { workspace = true, optional = true }
 cachedaddy-proto-npm = { workspace = true, optional = true }

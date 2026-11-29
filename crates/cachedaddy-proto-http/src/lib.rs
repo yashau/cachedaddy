@@ -81,7 +81,7 @@ impl Http {
 impl cachedaddy_api::Protocol for Http {
     fn classify(&self, request: &Request) -> Result<Plan> {
         if !matches!(request.method, Method::Get | Method::Head) {
-            return Err(Error::Invalid(
+            return Err(Error::Unsupported(
                 "an http cache serves GET and HEAD only".to_owned(),
             ));
         }
@@ -126,6 +126,7 @@ impl cachedaddy_api::Protocol for Http {
             expected_digest: None,
             rewrite: false,
             group: self.group(&normal),
+            fresh_after: Vec::new(),
         })
     }
 
