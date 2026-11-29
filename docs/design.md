@@ -52,7 +52,7 @@ registry line. Nothing in the core changes.
 
 | Trait | Plugins | The core guarantees | A plugin must |
 |---|---|---|---|
-| Protocol | oci, apt, npm, pypi, maven, go, crates, composer, http, git, actions, tuf | routing, access, storage, coalescing, freshness bookkeeping, revalidation, stale-on-failure, ranges, eviction, stats, metrics; every response streamed | map a request to a cache key, a class (immutable, mutable with TTL, synthesised, pass-through, write) and an upstream request; give expected digests where known; rewrite or synthesise documents (pure, bounded by the memory cap); plan a request from another cached document (`Class::Dependent`: `dependency`, `resolve`); name its stats group; optionally set its negative TTL, name an upstream's redirect hosts (`redirect_hosts`), answer an upstream's token challenge (`token_request`, `token`, `token_scope`), revalidate by `HEAD` (`head_validator`), record an object under its digest too (`digest_key`), answer an upstream's final 401 or 403 (`upstream_refused`), keep upstream fields of its own with an entry (`stored_fields`), name the digests (SHA-256, SHA-1, SHA-512) a request, an answer or a checksum file gives (`request_checksums`, `answer_checksums`, `checksum_request`, `checksum`), word the core's errors (`error_document`), the `Cache-Control` clients get (`cache_control`), which documents may travel coded (`compressible`) and which upstream fields mark an older answer (`kept_headers`, `older`); never touch storage or the network directly |
+| Protocol | oci, apt, npm, pypi, maven, go, crates, composer, http, git, actions, tuf | routing, access, storage, coalescing, freshness bookkeeping, revalidation, stale-on-failure, ranges, eviction, stats, metrics; every response streamed | map a request to a cache key, a class (immutable, mutable with TTL, synthesised, pass-through, write) and an upstream request; give expected digests where known; rewrite or synthesise documents (pure, bounded by the memory cap); plan a request from another cached document (`Class::Dependent`: `dependency`, `resolve`); name its stats group; optionally set its negative TTL, name an upstream's redirect hosts (`redirect_hosts`), keep a POST through a 301 or 302 (`redirect_keeps_post`), answer an upstream's token challenge (`token_request`, `token`, `token_scope`), revalidate by `HEAD` (`head_validator`), record an object under its digest too (`digest_key`), answer an upstream's final 401 or 403 (`upstream_refused`), keep upstream fields of its own with an entry (`stored_fields`), name the digests (SHA-256, SHA-1, SHA-512) a request, an answer or a checksum file gives (`request_checksums`, `answer_checksums`, `checksum_request`, `checksum`), word the core's errors (`error_document`), the `Cache-Control` clients get (`cache_control`), which documents may travel coded (`compressible`) and which upstream fields mark an older answer (`kept_headers`, `older`); never touch storage or the network directly |
 | Blob store | fs, s3 | calls `put` only with a verified hash and the exact bytes; never reads an object it has not committed | the five operations in *Blob store*; idempotent `put`; check each body against its digest and size; never show a partial object; ranged reads; durable once `put` returns |
 | Metadata store | redb, postgres | reference-changing writes go through one call each; touches arrive in batches | atomic transactions over entries, blobs and counts; the eviction queries and `evict` returning what it dropped; reconciliation's `known_blobs` and `adopt_orphans` (stats, Actions, ACME and export queries join with those features); safe for concurrent callers; report the memory it keeps (`memory`), counted in the cap |
 | Coordination | in-process, postgres | asks for a lease before an upstream fetch, renews it while fetching and releases the latest renewal when the fetch ends (also when it is stopped at shutdown) | grant at most one live lease per key; expire leases of a dead owner, by one clock for every replica; give every grant a fencing token larger than any before it for the key, and renew or release only by key and token; report the owner's address |
@@ -211,7 +211,10 @@ by offset, following a watermark on a watch channel, 64 KiB at a time. **A reade
 the last byte of what it serves (the body or a range) until the body is verified**, and without
 an upstream length it never ends the body before then: a body that fails reaches every client
 as an aborted stream (HTTP/1 closes without the last byte or the final chunk), never as a
-complete one. Verified means: as long as upstream's `Content-Length`, and matching every expected
+complete one, and always after its head: hyper flushes what it has buffered only once a body is
+pending, so a streamed body's error is held for one turn (`Body::stream`), and a small body that
+failed before its first read is not a connection closed with no answer (which it was about one
+time in four, by timing). Verified means: as long as upstream's `Content-Length`, and matching every expected
 digest, in SHA-256, SHA-1 or SHA-512 (`Checksum`; the fetcher hashes the body with every
 algorithm one of them uses while it streams, and the content address stays the SHA-256): the
 plan's, the ones the client's request names (`Protocol::request_checksums`: npm's
@@ -316,7 +319,9 @@ without a body byte). The plan's upstreams are tried in order on a connect error
 `max_redirects` (5; one more is 502), each hop to the upstream's own host, one of
 `redirect_hosts` (exact names, or `*.example.com` for names below it) or one of the protocol's
 for that upstream (`Protocol::redirect_hosts`: OCI names each well-known registry's storage
-hosts), never from HTTPS to plain HTTP; a 303, and a 301 or 302 of a POST, continue as GET. The
+hosts), never from HTTPS to plain HTTP; a 303, and a 301 or 302 of a POST, continue as GET without a
+body (RFC 9110's historical rule, which browsers, fetch, Go's and Python's clients follow), unless
+the protocol's client keeps a POST through them (`Protocol::redirect_keeps_post`: git). The
 result is keyed by the client's URL.
 
 **No redirect reaches a private address (SSRF).** An allowlist of names is not enough: a name on
@@ -965,7 +970,7 @@ grouping for stats (package, image, module...). Defaults below are configurable 
 | composer | dists (GitHub archives by commit, from codeload; others verified by their `shasum`), asked of the cache as the preferred dist mirror and planned from `/p2/` | `packages.json`, `/p2/`, filter lists (10 min); 404s (1 min) | `packages.json`, with the cache as dist mirror (see *Composer*) |
 | git | none: a pack for wants and no haves is keyed by its request, mutable (1 h, see *git*) | `info/refs`, v2 `ls-refs` (1 min); clone-shaped packs (1 h); other `upload-pack` requests forwarded | none |
 | actions | committed entries | n/a (written by CI) | none; JWT validation |
-| tuf | versioned metadata, targets | `timestamp.json` etc., never past `expires` | none |
+| tuf | metadata by version (`<N>.root.json`, a consistent snapshot's `<N>.<role>.json`), hashed targets (verified by the digest in their name) | `timestamp.json`, files by a plain name, never older than the timestamp (1 min); 404s (1 min) | none (see *TUF repositories*) |
 | http | per pattern; by preset (see *Generic HTTP*) | per pattern (10 min) | none |
 
 Codeload tarballs, mise's version lists and GitHub release downloads are presets of the generic
@@ -1941,10 +1946,16 @@ itself as `api` and implements none of it, so `cargo publish` against it fails c
 as a sparse registry. Plain `http` works too: cargo 1.100.0 took `sparse+http://` without a flag
 on the test VMs. Over plain HTTP, though, cargo asks to upgrade to HTTP/2 (`Upgrade: h2c`),
 which the core's listeners do not do (they speak HTTP/2 on plain TCP only from its connection
-preface), so it stays on HTTP/1.1, without multiplexing. Serve cargo over HTTPS where cold
-resolutions matter. On the test VMs, a direct cold fetch of a
-132-crate tree took 2.4 s with HTTP/2 and 7.7 s with `CARGO_HTTP_MULTIPLEXING=false`; through the
-plain-HTTP cache it took 9.2 s cold and 0.9 s warm (`tests/e2e/crates.sh`).
+preface; see *TLS and access* for why there is no upgrade), so it stays on HTTP/1.1, without
+multiplexing. Serve cargo over HTTPS where cold resolutions matter. On the test VMs, a direct
+cold fetch of a 132-crate tree took 2.4 s with HTTP/2 and 7.7 s with
+`CARGO_HTTP_MULTIPLEXING=false`; through the plain-HTTP cache it took 9.2 s cold and 0.9 s warm
+(`tests/e2e/crates.sh`). The protocol is the difference, not the cache: cargo's HTTP client
+allows two connections per host (`set_max_host_connections(2)` in `http_async.rs`), so over
+HTTP/1.1 at most two of the cold run's 304 requests are in flight at once, each waiting for an
+upstream round trip through the cache (9.2 s over 152 pairs is about 60 ms each). Over HTTP/2
+they share one connection without that limit. The warm run is the same HTTP/1.1 with no
+upstream behind each request, and takes 0.9 s.
 
 | Client | Setting |
 |---|---|
@@ -2343,9 +2354,15 @@ unknown want with `ERR` in a `200`; GitHub answers a missing or private reposito
 **Not done.** A fetch with haves is never served from the cache: serving one needs a repository
 to compute the pack against (Google's goblet keeps a local mirror per repository and runs
 `upload-pack` on it, forwarding `ls-refs` upstream), which is stateful, runs git, and does I/O a
-protocol plugin may not. git's dumb HTTP protocol, SSH and `git://` are not served. A renamed
-repository's `POST` that the upstream redirects (`301`) is followed as a `GET` (RFC 9110; the
-core's rule), which a git server refuses: clients use the new name.
+protocol plugin may not. git's dumb HTTP protocol, SSH and `git://` are not served.
+
+**Renamed repositories.** git follows the redirect of its first request (`info/refs`) and then
+sends its `POST`s to the new name (`http.followRedirects=initial`, `update_url_from_redirect`
+in `http.c`); with `http.followRedirects=true` it follows a redirected `POST` as a `POST`, since
+`http.c` sets `CURLOPT_POSTREDIR` to `CURL_REDIR_POST_ALL`. Through the cache git never sees the
+`info/refs` redirect (the core follows it), so its `POST` names the old name, and the cache
+follows its `301` or `302` keeping the method and body, as git would
+(`Protocol::redirect_keeps_post`). Followed as a `GET`, the core's default, it would fail.
 
 **Checked against:** gitprotocol-http, gitprotocol-v2, gitprotocol-pack, gitprotocol-common
 (pkt-lines, `LARGE_PACKET_MAX`); git's `remote-curl.c` (`post_rpc`: gzip over 1 KiB, the probe,
@@ -2357,6 +2374,184 @@ dropped identity fields that split identical requests); goblet (its v2 handler: 
 forwarded, `fetch` served from a local mirror); git-cache-http-server (local mirrors, client
 basic credentials checked upstream).
 
+## TUF repositories
+
+`cachedaddy-proto-tuf`, `type = "tuf"`: a read-only pull-through cache of a repository of The
+Update Framework (R12), Sigstore's public-good trust root (`tuf-repo-cdn.sigstore.dev`) by
+default, which cosign, sigstore-go, sigstore-python and sigstore-js refresh before they verify a
+signature, and any other TUF repository by configuration (Sigstore's staging one, GitHub's). The
+plugin is classification alone: no rewrite, no dependent plan; the core does revalidation, stale
+on failure, coalescing, negative caching and verification.
+[examples/tuf.toml](examples/tuf.toml) is a complete configuration, checked by `check-config` in
+the tests.
+
+| Key | Default | Meaning |
+|---|---|---|
+| `upstream` | `https://tuf-repo-cdn.sigstore.dev` | the repository's metadata base URL, or a list of its mirrors tried in order on a connect error, a timeout or a 5xx (credentials go in `fetch.headers`) |
+| `targets` | each `upstream` with `/targets` after it | where its target files are; the cache serves them below its own `/targets/` |
+| `metadata_ttl` | `1m` | how long `timestamp.json`, and any metadata or target file asked for by its plain name, is fresh |
+| `negative_ttl` | `1m` | how long an upstream 404 or 410 is remembered (the next root's probe); the core's `fetch.negative_ttl` overrides it |
+| `verify_target_hashes` | `true` | check a target file named `<hex>.<name>` against that digest (SHA-256 for 64 digits, SHA-512 for 128) |
+
+**Requests.** What the clients ask (python-tuf's and go-tuf's `Updater`, which sigstore-python
+and sigstore-go wrap, and tuf-js's, which sigstore-js wraps), below the cache's prefix:
+
+| Request | Class | Upstream |
+|---|---|---|
+| `<N>.root.json` | immutable | `<upstream>/<N>.root.json` |
+| `<N>.<role>.json` (a consistent snapshot's `snapshot`, `targets` and delegated roles, `9.registry.npmjs.org.json`) | immutable | `<upstream>/...` |
+| `timestamp.json` | mutable (`metadata_ttl`), `older` by `Last-Modified` | `<upstream>/timestamp.json` |
+| `<role>.json` (a repository without consistent snapshots) | mutable (`metadata_ttl`), fresh only after the cached `timestamp.json`, `older` by `Last-Modified` | `<upstream>/<role>.json` |
+| `targets/<dir>/<hex>.<name>` (a consistent snapshot's target, `<sha256>.trusted_root.json`) | immutable, verified against `<hex>` | `<targets>/<dir>/<hex>.<name>` |
+| `targets/<path>` by its plain name | mutable (`metadata_ttl`), fresh only after the cached `timestamp.json` | `<targets>/<path>` |
+| any other path (`/`, a nested path outside `targets/`, a version `0` or with a leading zero) | 404, never asked upstream | |
+| `POST`, `PUT` | 405 | |
+
+A version is the integer the clients write (`f"{version}"`, `strconv.FormatInt`): digits from 1,
+no leading zero. A role is one path segment, decoded and written as python-tuf escapes it
+(`parse.quote(role, "")`: only letters, digits and `-._~` kept), so go-tuf's `url.PathEscape`
+spelling (which keeps `:` and `@`) is the same entry. A target path is put in the generic
+cache's normal form (unreserved escapes decoded, others in uppercase hex; `.`, `..`, an encoded
+`/` or `\`, `%00` refused with 404). The query is dropped: the clients send none. The stats group
+is the role, or the target's path without its digest.
+
+**Why these classes.** The specification names every file of a consistent snapshot by what it
+holds: metadata as `VERSION_NUMBER.FILENAME.EXT`, "the integer version number listed in the
+metadata file", and targets as `HASH.FILENAME.EXT`, one copy per hash the targets metadata
+lists; and "all released versions of root metadata files MUST always be provided", whether or
+not the repository uses consistent snapshots. So every versioned file and every hashed target
+is one object for good. `timestamp.json` is "the only metadata file that may be requested
+without known version numbers", written in place on every signing; a repository without
+consistent snapshots writes its other roles in place too.
+
+**Freshness, and what bounds staleness.** Each refresh (spec 5.3 to 5.6) probes for the next
+root (`<N+1>.root.json`, until a 404), fetches `timestamp.json`, and fetches the snapshot and
+targets it names only when they are newer than the client's own copies. The client rejects a
+timestamp older than the one it holds (a rollback, "New timestamp version X must be >= Y") and
+one past its `expires` (a freeze); an equal one is kept as it is. So:
+
+- *Fresh.* A cached `timestamp.json` is at most `metadata_ttl` (1 minute) behind the
+  repository. A client that saw a newer one elsewhere within that minute (directly, then through
+  the cache) is refused once, and right on its next refresh. Sigstore's timestamp is valid for 7
+  days and signed anew once less than 6 remain (its root's `x-tuf-on-ci-expiry-period` and
+  `-signing-period`; tuf-on-ci's online signing runs every six hours), so about once a day, and
+  the minute costs nothing in practice; a warm refresh within it asks upstream nothing. Its revalidation is a conditional `GET` (`If-None-Match`; tuf-repo-cdn
+  answers 304).
+- *Never rolled back.* A revalidation answered with a `Last-Modified` older than the cached
+  copy's (a CDN node behind the one asked before) is not taken (`Protocol::older`): the cached
+  timestamp is served as a stale copy and asked again on the next request. GitHub's repository
+  is served by GitHub Pages with `max-age=600`; Sigstore's own lost a release to its CDN keeping
+  an old `snapshot.json` an hour (sigstore/root-signing#166), which is why it now serves every
+  file `no-store`.
+- *Consistent.* A file asked for by its plain name is fresh only while it was fetched no earlier
+  than the cached `timestamp.json` (`Plan::fresh_after`, as an apt index follows its
+  `InRelease`), so the cache never serves a `snapshot.json` older than the timestamp naming its
+  version; a repository writing non-consistent snapshots in place still has the race the
+  specification's consistent snapshots exist to remove (root-signing#171), no wider than
+  directly. Sigstore uploads `timestamp.json` last (root-signing's `deploy-to-gcs.yml`), so a
+  timestamp never names a version not yet there.
+- *The next root.* Its 404 is remembered for `negative_ttl` (1 minute), so a rotation is seen at
+  most a minute late; in that minute a client still trusting the old root may meet metadata
+  signed with new keys and fail its refresh, as it would directly between the repository's
+  uploads of the new root and the new timestamp. Rotations are rare (Sigstore's is at version 16
+  after four years).
+- *Upstream down.* A stale `timestamp.json` is served for `fetch.stale_if_error` past its TTL
+  (default a day). The core reads no body to compare a document's own `expires` with the clock,
+  so the cache does not stop at it: a copy served past its `expires` is refused by every client
+  as a freeze, as its own expired copy would be, and nothing past that point verifies. A
+  Sigstore timestamp has at least about five and a half days left when it is fetched, so a day
+  of stale serving stays inside it. A cache that must never
+  serve an expired timestamp sets `fetch.stale_if_error` below the repository's signing period.
+
+**Verification.** A consistent snapshot's target is checked against the digest in its own name:
+64 hex digits as SHA-256 (the plan's expected digest), 128 as SHA-512 (`request_checksums`, which
+every request for that key names alike). The specification lets a repository name targets by any
+algorithm, and leaves the algorithm out of the name; go-tuf picks SHA-256, then SHA-512, then the
+first by name, python-tuf and tuf-js the first listed. A repository whose names carry a BLAKE2b
+digest of those lengths sets `verify_target_hashes = false`. Metadata is not verified by the
+cache: what names its hashes is the snapshot (and the timestamp, for the snapshot), which
+Sigstore gives only versions for its top-level roles, and finding the right snapshot would need a
+chain of two dependent documents (the core plans one level). The cache holds no key and checks no
+signature; every client verifies every file against the root it already trusts, and the cache
+never alters a byte.
+
+**Refusals.** An upstream 401 or 403 is answered 404 and remembered like one
+(`Protocol::upstream_refused`): S3 and GCS answer 403 for a missing object when listing is
+denied, and go-tuf (so sigstore-go and cosign) ends its walk of root versions only on a 404,
+treating any other status as a failed refresh, while python-tuf and tuf-js take 403 too.
+
+**Compression.** Nothing is coded: the documents are a few KB (Sigstore's largest, a root, 5 KB;
+its `trusted_root.json` 7 KB), and the clients check every length against the metadata.
+
+**Clients**, with the cache at `https://cache.example.org/tuf`:
+
+| Client | Setting |
+|---|---|
+| cosign 3 | `cosign initialize --mirror https://cache.example.org/tuf` once (its embedded root is the public-good repository's, which the cache serves); it writes `remote.json` in its TUF cache (`TUF_ROOT`, default `~/.sigstore/root`), which every later command reads. Or, per command, `TUF_MIRROR=https://cache.example.org/tuf TUF_ROOT_JSON=<root.json>` |
+| sigstore-go | `tuf.DefaultOptions().WithRepositoryBaseURL("https://cache.example.org/tuf")`, the embedded root kept; targets are `<base>/targets` |
+| sigstore-python | `sigstore --instance https://cache.example.org/tuf trust-instance <root.json>` once, then `--instance https://cache.example.org/tuf` on each command (it bundles roots for its two known URLs only) |
+| sigstore-js | `tufMirrorURL: "https://cache.example.org/tuf"` with `tufRootPath` (its seeds are keyed by the mirror URL) |
+| python-tuf, go-tuf, tuf-js | the cache as the metadata base URL and `<cache>/targets/` as the targets base URL |
+| npm (`npm audit signatures`, provenance) | none: pacote passes sigstore only `tufCachePath` and `tufForceCache`, never a mirror |
+
+Plain HTTP works: every byte is signed or hashed, and the client verifies it. Each client keeps
+its own TUF cache per repository URL (sigstore-go and sigstore-python name the directory after
+it), so moving a client onto the cache starts from its trusted root again: one walk of root
+versions and a fresh snapshot, all hits once any client has asked.
+
+**On the test VMs** (`tests/e2e/tuf.sh`, cosign 3.1.4 and sigstore-python 4.5.1, plain HTTP,
+`HTTPS_PROXY` at a closed port so the clients could reach nothing but the cache). cosign's
+embedded root is version 14, so a new TUF cache walks 15 and 16, probes 17 (404), and fetches the
+timestamp, snapshot 166, targets 14, `signing_config.v0.2.json` and `trusted_root.json`; and
+every cosign command refreshes twice (sigstore-go's client for the signing config, then for the
+trusted root). `cosign initialize --mirror` and `cosign verify-blob` of cosign's own release
+binary against its Sigstore bundle: directly 5.7 s; cold through the cache 3.2 s, 8 upstream
+fetches for 8 objects, the metadata and `trusted_root.json` byte for byte the direct run's; warm
+(a new TUF cache, within the minute) 0.9 s and nothing upstream, as for a second verify with the
+same TUF cache. Past the TTL and the negative TTL, a verify sent two requests upstream: the
+timestamp, revalidated (304), and root 17's probe; both refreshes of the command were served by
+those. Sixteen cold initialisations and verifies at once, each with its own TUF cache: 224
+requests, 8 upstream fetches, the rest coalesced, hits or remembered 404s, in 11 s (16 cosign
+processes on 2 cores). sigstore-python trusting the cache from root 5 (`trust-instance`; the
+first it takes: roots 1 to 3 write `expires` with fractions or an offset, which python-tuf does
+not parse, and root 4's own signatures do not verify under it, directly as through the cache) walked
+roots 6 to 16 through it and verified the same binary, its `trusted_root.json` equal to cosign's.
+npm cannot be pointed at a mirror (above), so it was not run.
+
+**Checked** on 2026-11-29:
+- The TUF specification (theupdateframework/specification, 2026-10-08): the client workflow
+  (5.3 the root's `N+1` probe "if this file is not available", 5.4 `timestamp.json` "of the
+  fixed form FILENAME.EXT", rollback and freeze checks, 5.5 and 5.6 `VERSION_NUMBER.FILENAME.EXT`
+  under consistent snapshots, 5.7 "Fetch target" `HASH.FILENAME.EXT` with "one of the hashes"),
+  and *Consistent snapshots* (one copy per listed hash, the algorithm not in the name, the
+  timestamp written without a version, every root version kept).
+- python-tuf's `ngclient` (`updater.py`: the URLs, `parse.quote(rolename, "")`, the first hash as
+  the prefix, 403 and 404 ending the root walk, `max_root_rotations` 256, the snapshot and
+  targets downloaded only when the local copy is not valid for the new timestamp;
+  `trusted_metadata_set.py`: the rollback, equal-version and expiry checks; `urllib3_fetcher.py`).
+- go-tuf v2 (`metadata/updater/updater.go`: `url.PathEscape` of the role, only 404 ending the root
+  walk, `selectTargetHashAlgorithm` preferring SHA-256 then SHA-512); sigstore-go's `pkg/tuf`
+  (`DefaultMirror`, the targets at `<base>/targets`, the local cache named after the URL, a refresh
+  on every client unless `CacheValidity` or `ForceCache`).
+- cosign 3 (`cmd/cosign/cli/initialize`, `pkg/cosign/tuf.go`, `pkg/cosign/env`: `--mirror`,
+  `remote.json`, `TUF_ROOT`, `TUF_MIRROR`, `TUF_ROOT_JSON`, the embedded root for the default
+  mirror only); sigstore-python (`_internal/tuf.py`: the Updater's URLs, the bundled roots for its
+  two URLs, `bootstrap_root`; `_cli.py`: `--instance`, `trust-instance`); sigstore-js
+  (`@sigstore/tuf`: `mirrorURL`, `rootPath`, seeds keyed by mirror URL, `<mirror>/targets`) and
+  tuf-js (403 and 404 ending the root walk); pacote's `lib/registry.js` (no mirror option).
+- sigstore/root-signing issues #166 (a CDN's hour-old `snapshot.json`, hence `no-store`) and #171
+  (non-consistent uploads racing clients; consistent snapshots adopted), its `online-sign.yml`
+  (every six hours) and `deploy-to-gcs.yml` (everything `no-store`, `timestamp.json` uploaded
+  last), and `16.root.json` (consistent snapshots; the timestamp's 7-day expiry and 6-day signing
+  period, the snapshot's 10 years).
+- Answers of tuf-repo-cdn.sigstore.dev: `cache-control: no-store`, an MD5 `ETag` and
+  `Last-Modified` on every file, 304 for `If-None-Match`, 404 for a missing object (roots 17 on,
+  plain `snapshot.json`, `targets/trusted_root.json`), roots 1 to 16, `timestamp.json` version 847
+  naming snapshot 166 by version alone, `166.snapshot.json` naming `targets.json` 14 by version
+  and the delegated roles with hashes, `14.targets.json` (11 targets, the delegated role
+  `registry.npmjs.org`), `targets/<sha256>.trusted_root.json` hashing to its name;
+  tuf-repo-cdn.sigstage.dev the same; tuf-repo.github.com from GitHub Pages with `max-age=600`.
+
 ## TLS and access
 
 - **TLS** with rustls via tokio-rustls, from certificate files or ACME. ACME uses instant-acme,
@@ -2367,8 +2562,14 @@ basic credentials checked upstream).
   TLS uses rustls's `ring` provider (no C toolchain or CMake to build), with ALPN offering `h2`
   and `http/1.1`.
 - **Listeners** are hyper 1 servers, HTTP/1.1 and HTTP/2 on every listener: by ALPN over TLS,
-  by HTTP/2's connection preface on plain TCP. Each connection is served by hyper's own
-  HTTP/1 or HTTP/2 builder rather than hyper-util's auto builder, whose protocol sniffing has no
+  by HTTP/2's connection preface on plain TCP (prior knowledge). The HTTP/1.1 upgrade to HTTP/2
+  (`Upgrade: h2c`, which cargo and other libcurl clients asking for HTTP/2 send over plain HTTP)
+  is ignored, and the request is answered over HTTP/1.1, as RFC 7540 allows. Taking it would mean
+  answering the upgraded request on HTTP/2 stream 1, which neither hyper nor h2 can do: h2's
+  server takes streams only from HEADERS frames it receives, and hyper-util's auto builder
+  only sniffs the preface. RFC 9113 dropped the upgrade, and HTTPS gives every client HTTP/2 by
+  ALPN, so HTTPS is the recommendation where it matters (see *crates*). Each connection is
+  served by hyper's own HTTP/1 or HTTP/2 builder rather than hyper-util's auto builder, whose protocol sniffing has no
   timeout and which does not expose HTTP/1's header size limit. Per listener: `max_connections`
   (past it the listener stops accepting, so clients wait in the kernel's backlog rather than
   being refused); `max_header_size` (431 for HTTP/1, HTTP/2's header list limit);

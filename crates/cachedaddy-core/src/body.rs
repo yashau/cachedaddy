@@ -18,7 +18,13 @@ pub struct Body {
 
 enum Kind {
     Full(Option<Bytes>),
-    Stream(ByteStream),
+    Stream {
+        stream: ByteStream,
+        /// Whether the last poll of the stream was pending.
+        paused: bool,
+        /// An error the stream gave, held for the next poll.
+        held: Option<io::Error>,
+    },
 }
 
 /// Watches a body as it is sent: the router's access log and request metrics.
@@ -43,17 +49,22 @@ impl Body {
         Self::from_kind(Kind::Full((!bytes.is_empty()).then_some(bytes)))
     }
 
-    /// A streamed body: each chunk is sent as it arrives. An error item aborts the response.
+    /// A streamed body: each chunk is sent as it arrives. An error item aborts the response,
+    /// after the head and every chunk before it went out.
     #[must_use]
     pub fn stream(stream: ByteStream) -> Self {
-        Self::from_kind(Kind::Stream(stream))
+        Self::from_kind(Kind::Stream {
+            stream,
+            paused: false,
+            held: None,
+        })
     }
 
     /// The bytes of a body held whole (empty for none); `None` for a stream.
     pub(crate) fn whole(&self) -> Option<Bytes> {
         match &self.kind {
             Kind::Full(bytes) => Some(bytes.clone().unwrap_or_default()),
-            Kind::Stream(_) => None,
+            Kind::Stream { .. } => None,
         }
     }
 
@@ -85,7 +96,7 @@ impl fmt::Debug for Body {
                 .debug_tuple("Body::full")
                 .field(&bytes.as_ref().map_or(0, Bytes::len))
                 .finish(),
-            Kind::Stream(_) => f.write_str("Body::stream"),
+            Kind::Stream { .. } => f.write_str("Body::stream"),
         }
     }
 }
@@ -101,7 +112,35 @@ impl http_body::Body for Body {
         let this = &mut *self;
         let polled = match &mut this.kind {
             Kind::Full(bytes) => Poll::Ready(bytes.take().map(Ok)),
-            Kind::Stream(stream) => Pin::new(stream).poll_next(cx),
+            Kind::Stream {
+                stream,
+                paused,
+                held,
+            } => {
+                if let Some(error) = held.take() {
+                    Poll::Ready(Some(Err(error)))
+                } else {
+                    let polled = Pin::new(stream).poll_next(cx);
+                    match polled {
+                        // hyper writes what it is given into a buffer and flushes it only once
+                        // the body is pending, so an error in the same turn would close the
+                        // connection with the head (and the chunks before) unsent: a small body
+                        // that failed verification before its first read reached the client as
+                        // a connection closed before any answer. An error is held for one turn,
+                        // so it always aborts a body whose head went out.
+                        Poll::Ready(Some(Err(error))) if !*paused => {
+                            *paused = true;
+                            *held = Some(error);
+                            cx.waker().wake_by_ref();
+                            return Poll::Pending;
+                        }
+                        polled => {
+                            *paused = polled.is_pending();
+                            polled
+                        }
+                    }
+                }
+            }
         };
         let chunk = ready!(polled);
         match &chunk {
@@ -127,7 +166,103 @@ impl http_body::Body for Body {
     fn size_hint(&self) -> SizeHint {
         match &self.kind {
             Kind::Full(bytes) => SizeHint::with_exact(bytes.as_ref().map_or(0, |b| b.len() as u64)),
-            Kind::Stream(_) => SizeHint::default(),
+            Kind::Stream { .. } => SizeHint::default(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::VecDeque;
+    use std::convert::Infallible;
+    use std::io;
+    use std::pin::Pin;
+    use std::sync::{Arc, Mutex};
+    use std::task::{Context, Poll};
+
+    use bytes::Bytes;
+    use cachedaddy_api::{ByteStream, Stream};
+    use http_body_util::{BodyExt, Empty};
+    use hyper_util::rt::TokioIo;
+
+    use super::Body;
+
+    /// A stream of items all ready at once.
+    struct Items(VecDeque<io::Result<Bytes>>);
+
+    impl Stream for Items {
+        type Item = io::Result<Bytes>;
+
+        fn poll_next(mut self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+            Poll::Ready(self.0.pop_front())
+        }
+    }
+
+    /// A streamed body of these items, in order.
+    fn items(items: Vec<io::Result<&'static str>>) -> Body {
+        let items = items
+            .into_iter()
+            .map(|item| item.map(Bytes::from))
+            .collect();
+        Body::stream(ByteStream::new(Items(items)))
+    }
+
+    /// Serves `body`, declared `length` bytes long, on one HTTP/1.1 connection and asks for it:
+    /// the status if the head arrived, and the body or why it failed.
+    async fn served(body: Body, length: u64) -> (Option<u16>, Result<Bytes, String>) {
+        let (client, server) = tokio::io::duplex(64 * 1024);
+        let body = Arc::new(Mutex::new(Some(body)));
+        let service = hyper::service::service_fn(move |_| {
+            let body = body.lock().unwrap().take().unwrap_or_else(Body::empty);
+            async move {
+                let mut response = http::Response::new(body);
+                response
+                    .headers_mut()
+                    .insert(http::header::CONTENT_LENGTH, length.into());
+                Ok::<_, Infallible>(response)
+            }
+        });
+        tokio::spawn(
+            hyper::server::conn::http1::Builder::new()
+                .serve_connection(TokioIo::new(server), service),
+        );
+        let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(client))
+            .await
+            .unwrap();
+        tokio::spawn(connection);
+        let request = http::Request::get("/x")
+            .header("host", "cache.test")
+            .body(Empty::<Bytes>::new())
+            .unwrap();
+        match sender.send_request(request).await {
+            Err(error) => (None, Err(error.to_string())),
+            Ok(response) => {
+                let status = response.status().as_u16();
+                let body = response.into_body().collect().await;
+                (
+                    Some(status),
+                    body.map(http_body_util::Collected::to_bytes)
+                        .map_err(|e| e.to_string()),
+                )
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_stream_that_fails_sends_its_head_then_aborts() {
+        // At its first read (a small body that failed verification before a reader got to it):
+        // the head still goes out, then the body is aborted.
+        let failed = || Err(io::Error::other("bad digest"));
+        let (status, body) = served(items(vec![failed()]), 10).await;
+        assert_eq!(status, Some(200), "the head arrived: {body:?}");
+        assert!(body.is_err(), "an aborted body");
+        // After some bytes: the same.
+        let (status, body) = served(items(vec![Ok("012345678"), failed()]), 10).await;
+        assert_eq!(status, Some(200), "the head arrived: {body:?}");
+        assert!(body.is_err(), "an aborted body, not a complete one");
+
+        let (status, body) = served(items(vec![Ok("0123456789")]), 10).await;
+        assert_eq!(status, Some(200));
+        assert_eq!(body.unwrap(), Bytes::from_static(b"0123456789"));
     }
 }
