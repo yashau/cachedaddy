@@ -2851,6 +2851,55 @@ which the cache does not serve.
     authorisations per name per hour). Metrics: `cachedaddy.acme.orders` (by certificate and
     `result`), `cachedaddy.acme.failures` (in a row) and `cachedaddy.certificate.not_after`.
   - `[acme]`, `[[certificate]]` and `[[dns]]` are restart-only.
+  - *Delegating `_acme-challenge`.* A cache need not hold a credential for its whole zone. Delegate
+    a small zone for challenges to an authoritative server the cache may update (BIND or Knot by
+    RFC 2136 with a key scoped to that zone, or acme-dns), and point the challenge name at it with
+    a CNAME. For `cache.example.org` and `*.cache.example.org`, in the parent zone:
+
+    ```
+    acme.cache.example.org.            NS     ns-acme.example.org.
+    ns-acme.example.org.               A      203.0.113.53
+    _acme-challenge.cache.example.org. CNAME  cache.acme.cache.example.org.
+    ```
+
+    and in the delegated zone `acme.cache.example.org` (on 203.0.113.53) the key may change TXT
+    records only:
+
+    ```
+    zone "acme.cache.example.org" {
+      type primary; file "acme.cache.example.org.zone";
+      update-policy { grant cachedaddy-acme zonesub TXT; };
+    };
+    ```
+
+    ```toml
+    [[certificate]]
+    name = "main"
+    names = ["cache.example.org", "*.cache.example.org"]
+    dns = "challenges"
+
+    [[dns]]
+    name = "challenges"
+    type = "rfc2136"
+    server = "203.0.113.53:53"
+    tsig_key = "cachedaddy-acme"
+    tsig_secret_file = "/run/credentials/cachedaddy.service/tsig"
+    ```
+
+    The name and its wildcard share the one challenge name, so one CNAME serves both. The core
+    follows the CNAME (`follow_cname`, on by default), finds `acme.cache.example.org` from its
+    SOA, has the provider write `cache.acme.cache.example.org`, and waits for that zone's own
+    nameservers (its NS records), not the parent's. Notes:
+    - The NS delegation wins over a `*.cache.example.org` wildcard in the parent: a wildcard never
+      matches below a delegation point, and the explicit CNAME wins over it for the challenge name.
+    - The delegated server must answer on port 53, UDP and TCP, from the internet: the CA
+      validates from several public vantage points through recursive resolvers. The cache itself
+      can stay internal; it needs to reach only the server it updates, its resolvers and the CA.
+    - Cloudflare API tokens cannot be narrower than a zone, so a token there can change every
+      record of `example.org`; delegating keeps such a credential off the cache.
+    - Checked on the test VMs: BIND serving `example.test` with the CNAME and NS above and the
+      delegated zone, unbound as the CA's recursive resolver, Pebble validating through it; the
+      record went to the delegated zone and the wait asked its nameservers.
 - **Access**: anonymous by default; allowlists of address prefixes per listener and per cache
   (an IPv4 client seen through a dual-stack socket matches its IPv4 prefix); optional per-cache
   client authentication, below. A request must pass the allowlists *and* the cache's auth.
