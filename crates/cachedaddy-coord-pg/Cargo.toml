@@ -14,13 +14,12 @@ cachedaddy-api.workspace = true
 cachedaddy-meta-pg.workspace = true
 serde.workspace = true
 sqlx = { workspace = true, features = ["postgres", "runtime-tokio"] }
-# The section's own keys are split from the connection's, which are read as the metadata store's.
-toml.workspace = true
 
 [dev-dependencies]
 cachedaddy-conformance.workspace = true
 cachedaddy-meta-pg = { workspace = true, features = ["testing"] }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }
+toml.workspace = true
 
 [lints]
 workspace = true

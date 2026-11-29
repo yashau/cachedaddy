@@ -75,6 +75,8 @@ opentelemetry-proto = { version = "0.33.1", default-features = false }
 opentelemetry_sdk = { version = "0.33.1", default-features = false }
 prometheus = { version = "0.14.0", default-features = false }
 prost = { version = "0.14.6", default-features = false, features = ["std"] }
+# The S3 store's ListMultipartUploads answer; the version object_store already uses.
+quick-xml = { version = "0.41.0", default-features = false }
 rcgen = { version = "0.14.10", default-features = false }
 # The major version is the file format: redb promises none across majors, so a new major is an
 # offline export, upgrade, import (design.md, "Format upgrades").

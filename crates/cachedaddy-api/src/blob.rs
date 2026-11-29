@@ -71,6 +71,19 @@ pub trait BlobStore: Send + Sync + Debug {
     fn memory(&self) -> u64 {
         0
     }
+
+    /// Removes what puts interrupted by a crash left behind and that no running put can still
+    /// be using, by the store's own rule (S3: incomplete multipart uploads older than
+    /// `abort_uploads_after`), and says how many it removed. The core calls it now and then,
+    /// from one replica at a time. The default removes nothing (the filesystem store cleans its
+    /// temporary files when it opens).
+    ///
+    /// # Errors
+    ///
+    /// The backend's error; what was removed before it stays removed.
+    fn clean(&self) -> BoxFuture<'_, Result<u64>> {
+        Box::pin(std::future::ready(Ok(0)))
+    }
 }
 
 /// A byte range of an object: from `start` to `end` (exclusive), or to the object's end.

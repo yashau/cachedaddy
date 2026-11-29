@@ -10,9 +10,11 @@ publish.workspace = true
 
 [dependencies]
 cachedaddy-api.workspace = true
+http.workspace = true
 # S3 only, signing with ring like the rest of the binary. reqwest is named only to give
 # object_store's client rustls without a provider of its own: it uses ring, installed here.
 object_store = { workspace = true, features = ["aws-base", "reqwest", "ring", "tokio"] }
+quick-xml = { workspace = true, features = ["serialize"] }
 reqwest = { workspace = true, features = ["rustls-no-provider"] }
 rustls = { workspace = true, features = ["ring", "std", "tls12"] }
 serde.workspace = true
@@ -21,7 +23,6 @@ tokio = { workspace = true, features = ["rt", "sync"] }
 tracing.workspace = true
 
 [dev-dependencies]
-http.workspace = true
 cachedaddy-conformance.workspace = true
 rcgen = { workspace = true, features = ["crypto", "pem", "ring"] }
 tempfile.workspace = true
