@@ -23,6 +23,7 @@ tokio = { workspace = true, features = ["io-util", "net", "rt", "time"] }
 tracing.workspace = true
 
 [dev-dependencies]
+cachedaddy-conformance.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 toml.workspace = true
 

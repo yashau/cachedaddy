@@ -152,6 +152,14 @@ impl FakeDns {
         }
     }
 
+    /// Stops answering, as a server that went away: every later query and update fails to
+    /// connect or times out.
+    pub fn halt(&self) {
+        for task in &self.tasks {
+            task.abort();
+        }
+    }
+
     /// The TXT values at `name` now.
     #[must_use]
     pub fn txt(&self, name: &str) -> Vec<String> {

@@ -2852,14 +2852,17 @@ which the cache does not serve.
     `acme`/`certificate/<name>` (part `i64::MAX`, the largest PostgreSQL's lease table stores,
     which no fetch reaches), renews it halfway to each
     expiry while it orders, and abandons the order if the lease is lost. A replica finding the
-    lease held looks again 15 s later and picks the new certificate up from the store, as every
-    task does on each look.
+    lease held looks again 15 s later and picks the new certificate up from the store. Every task
+    also re-reads the store at least once a minute (`PICK_UP`) between its own looks, so a
+    certificate another replica renewed is served everywhere within about a minute: behind a
+    load balancer, replicas do not serve different certificates for hours.
   - *An order.* For each authorisation: the challenge name `_acme-challenge.<name>` is followed
     through its CNAMEs (`follow_cname`, on by default) through the `resolvers` (else
     `/etc/resolv.conf`), the zone found from the SOA, the record created by the certificate's
     provider beside any at that name (a name and its wildcard share one), and every
     authoritative nameserver of the zone (its NS records, or `nameservers`) asked without
-    recursion until it serves the value, for `propagation_timeout`. Only then is the CA asked to
+    recursion until it serves the value, for `propagation_timeout`, unless the provider declares
+    that it reports propagation itself (`Dns01Needs::reports_propagation`, as Route 53's `INSYNC`). Only then is the CA asked to
     validate. instant-acme makes the key and CSR with rcgen (ECDSA P-256), and every record
     created is deleted afterwards, whether the order passed, failed or was abandoned at shutdown (for up to
     10 s).
@@ -2873,6 +2876,12 @@ which the cache does not serve.
     authorisations per name per hour). Metrics: `cachedaddy.acme.orders` (by certificate and
     `result`), `cachedaddy.acme.failures` (in a row) and `cachedaddy.certificate.not_after`.
   - `[acme]`, `[[certificate]]` and `[[dns]]` are restart-only.
+  - *Providers* are plugins on `Dns01Provider` (`cachedaddy-api`): only the API calls, typed
+    errors, and what they declare (`needs`). One crate and one cargo feature each, registered by
+    one line; each passes the `dns01` conformance suite against a fake of its service.
+    docs/dns-providers.md is the guide to writing one.
+  - *Production's DNS credential* (owner, 2026-11-29): production reuses infra's Cloudflare token
+    for now. A delegated challenge zone (below) is the hardening option, to follow.
   - *Delegating `_acme-challenge`.* A cache need not hold a credential for its whole zone. Delegate
     a small zone for challenges to an authoritative server the cache may update (BIND or Knot by
     RFC 2136 with a key scoped to that zone, or acme-dns), and point the challenge name at it with
