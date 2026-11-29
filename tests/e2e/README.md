@@ -135,6 +135,31 @@ must make no upstream request); `parallel` runs 16 cold `uv pip install`s at onc
 upstream fetches against the objects; `clients` checks `[[tool.uv.index]]`, poetry, pipx and
 `--extra-index-url` across two caches; `stop` disables the unit and deletes its data.
 
+## The apt cache
+
+[apt.sh](apt.sh) runs on its own unit (`cachedaddy-apt`, plain HTTP on port 18104 and HTTPS on
+18114 with a test CA it makes, admin on `127.0.0.1:28104`, data in `/var/lib/cachedaddy-apt`):
+one apt cache with the Ubuntu and Debian archives and security archives, PostgreSQL's and
+Docker's repositories, and a repository the client serves itself, each under its own path, and
+the archives' host names as aliases for proxy mode. It needs `E2E_SERVER`, `E2E_CLIENT`, the
+binary (`E2E_BINARY`), podman on an Ubuntu client, and the client reachable from the server on
+`E2E_APT_REPO_PORT` (18199); `E2E_APT_*` at its top change the set, the images and the timings.
+About 450 MB from the internet:
+
+```sh
+./apt.sh setup point update proxy https install parallel debian thirdparty republish restore stop
+```
+
+`point` backs up the client's own sources and lists and points them at the cache, and `restore`
+puts both back; `update` is `apt-get update` cold then warm (nothing upstream); `proxy` and
+`https` read the same entries through `Acquire::http::Proxy` and the TLS listener; `install` is
+`apt-get install` of the set in Ubuntu containers, cold then warm, with every `.deb` checked
+against the archive's index and some downloaded directly; `parallel` runs 16 Debian containers'
+`update` and `install --download-only` at once on the cold Debian archive and counts upstream
+fetches against the objects; `debian` adds `apt-get download` and `apt-get source`;
+`thirdparty` uses the vendors' `Signed-By` keys; `republish` republishes a by-name signed
+repository while clients loop `apt-get update`, through the cache and directly, and counts Hash
+Sum mismatches; `stop` disables the unit and deletes its data.
 ## The OCI registry cache
 
 [oci.sh](oci.sh) runs on its own unit (`cachedaddy-oci`, plain HTTP on port 18103, admin on

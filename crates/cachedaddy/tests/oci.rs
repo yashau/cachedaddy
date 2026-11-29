@@ -304,8 +304,15 @@ struct Cache {
 
 impl Cache {
     /// A cache fronting the fake registry twice: as `docker.io` (anonymous, the default
-    /// registry) and as `private.test` (an account), at two spellings of its address.
+    /// registry) and as `private.test` (an account), at two spellings of its address. Its tags
+    /// stay fresh for an hour, longer than any test runs, however slow the machine.
     async fn start() -> Self {
+        Self::start_with_ttl("1h").await
+    }
+
+    /// The same cache with the tags' ttl given: a test that waits for a tag to go stale sets a
+    /// short one, and asserts nothing that needs it to stay fresh.
+    async fn start_with_ttl(ttl: &str) -> Self {
         let (upstream_address, upstream) = start_upstream().await;
         let port = upstream_address.port();
         let scratch = tempfile::tempdir().unwrap();
@@ -325,7 +332,7 @@ impl Cache {
             name = "oci"
             type = "oci"
             hosts = ["registry.test"]
-            ttl = "1s"
+            ttl = "{ttl}"
             # The fake CDN is on loopback, which a redirect reaches only when allowed; it is
             # named as the registry's own storage host, as a well-known registry's are by default.
             fetch = {{ connect_timeout = "2s", response_timeout = "5s", redirect_private = ["127.0.0.0/8", "::1"] }}
@@ -614,6 +621,16 @@ async fn a_containerd_pull_cold_then_warm() {
         cold,
         "the warm pull asked upstream nothing"
     );
+    cache.stop().await;
+}
+
+#[tokio::test]
+async fn a_tag_past_its_ttl_is_revalidated_with_a_head() {
+    let cache = Cache::start_with_ttl("1s").await;
+    let index = index(1);
+    let tag = "/v2/library/alpine/manifests/3.20";
+    assert_eq!(cache.get(tag).await.text(), index);
+    let cold = cache.upstream.total();
 
     // Past the ttl, the tag is revalidated with a HEAD alone (Docker Hub counts GETs).
     tokio::time::sleep(Duration::from_millis(1100)).await;

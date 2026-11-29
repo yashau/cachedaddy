@@ -502,6 +502,7 @@ impl Protocol for Proto {
             expected_digest: None,
             rewrite: false,
             group: None,
+            fresh_after: Vec::new(),
         };
         match kind {
             // `j`: its errors are worded by the protocol; `q`: so are they, and a final 401 or
@@ -525,6 +526,15 @@ impl Protocol for Proto {
                 plan.class = Class::Mutable {
                     ttl: Duration::from_hours(1),
                 }
+            }
+            // `b/<anchor>/<path>`: fresh for an hour, but never older than `m/<anchor>`.
+            "b" => {
+                let (anchor, rest) = rest.split_once('/').ok_or(Error::NotFound)?;
+                plan.class = Class::Mutable {
+                    ttl: Duration::from_hours(1),
+                };
+                plan.fresh_after = vec![CacheKey::new(format!("m/{anchor}"))];
+                plan.upstreams = vec![upstream(format!("{}/{rest}", self.upstream))];
             }
             "d" => {
                 let (hex, rest) = rest.split_once('/').ok_or(Error::NotFound)?;
@@ -988,6 +998,26 @@ async fn a_304_renews_the_entry() {
     assert!(after.fetched_at > before.fetched_at, "renewed");
     assert_eq!(h.metric("cachedaddy_revalidations_total"), 1);
     assert_eq!(h.metric("cachedaddy_not_modified_total"), 1);
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn an_entry_is_fresh_only_while_no_older_than_its_anchor() {
+    let h = Harness::new().await;
+    // No anchor cached: revalidated whatever its TTL.
+    assert_eq!(h.get("/b/absent/changing").await.text(), "version 1");
+    assert_eq!(h.get("/b/absent/changing").await.text(), "version 2");
+    // Fetched after its anchor: fresh for its TTL.
+    assert_eq!(h.get("/m/revalidate").await.status, 200);
+    assert_eq!(h.get("/b/revalidate/changing").await.text(), "version 3");
+    assert_eq!(h.get("/b/revalidate/changing").await.text(), "version 3");
+    assert_eq!(h.upstream.count("/changing"), 3);
+    // The anchor revalidated (a 304 renews it): the entry is older, so it is revalidated too.
+    assert_eq!(h.get("/m/revalidate").await.status, 200);
+    assert_eq!(h.upstream.count("/revalidate"), 2);
+    assert_eq!(h.get("/b/revalidate/changing").await.text(), "version 4");
+    assert_eq!(h.get("/b/revalidate/changing").await.text(), "version 4");
+    assert_eq!(h.upstream.count("/changing"), 4);
     h.stop().await;
 }
 

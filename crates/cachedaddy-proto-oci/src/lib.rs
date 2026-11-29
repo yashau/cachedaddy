@@ -282,6 +282,7 @@ impl Oci {
             expected_digest,
             rewrite: false,
             group,
+            fresh_after: Vec::new(),
         })
     }
 
@@ -356,6 +357,7 @@ impl cachedaddy_api::Protocol for Oci {
                 expected_digest: None,
                 rewrite: false,
                 group: None,
+                fresh_after: Vec::new(),
             }),
             Some(Target::Object { name, object }) => self.plan(request, &name, object),
         }

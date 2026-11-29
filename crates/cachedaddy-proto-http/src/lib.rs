@@ -126,6 +126,7 @@ impl cachedaddy_api::Protocol for Http {
             expected_digest: None,
             rewrite: false,
             group: self.group(&normal),
+            fresh_after: Vec::new(),
         })
     }
 
