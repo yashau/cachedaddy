@@ -428,6 +428,11 @@ async fn paths_outside_the_allowlist_are_404_and_never_asked() {
         let reply = cache.get(target).await;
         assert_eq!(reply.status, 400, "{target}");
     }
+    for method in ["POST", "PUT"] {
+        let reply = cache.send(method, "/files/tool.tar.gz", &[]).await;
+        assert_eq!(reply.status, 405, "{method}");
+        assert_eq!(reply.header("allow"), "GET, HEAD", "{method}");
+    }
     assert_eq!(cache.upstream.total(), 0, "the upstream was asked");
     cache.stop().await;
 }

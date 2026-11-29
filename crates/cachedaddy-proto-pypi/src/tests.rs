@@ -170,7 +170,7 @@ fn other_paths_and_methods_are_refused() {
     for method in [Method::Post, Method::Put] {
         assert!(matches!(
             pypi.classify(&request(method, "/simple/six/", None)),
-            Err(Error::Invalid(_))
+            Err(Error::Unsupported(_))
         ));
     }
     assert!(matches!(

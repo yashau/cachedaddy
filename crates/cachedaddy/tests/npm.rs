@@ -466,8 +466,9 @@ async fn a_stale_packument_is_revalidated_with_its_etag() {
 async fn audit_is_forwarded_and_writes_are_refused_without_asking_upstream() {
     let cache = Cache::start().await;
     for (method, target, status) in [
-        ("PUT", "/react", 400),
-        ("PUT", "/-/user/org.couchdb.user:someone", 400),
+        ("PUT", "/react", 405),
+        ("PUT", "/-/user/org.couchdb.user:someone", 405),
+        ("POST", "/-/v1/login", 405),
         ("GET", "/-/whoami", 404),
         ("GET", "/-/npm/v1/tokens", 404),
     ] {
@@ -481,6 +482,16 @@ async fn audit_is_forwarded_and_writes_are_refused_without_asking_upstream() {
             )
             .await;
         assert_eq!(reply.status, status, "{method} {target}");
+        if status == 405 {
+            // npm prints a JSON error's `error` after the status line.
+            assert_eq!(reply.header("allow"), "GET, HEAD", "{method} {target}");
+            assert_eq!(reply.header("content-type"), "application/json");
+            let body: serde_json::Value = serde_json::from_slice(&reply.body).unwrap();
+            assert!(
+                body["error"].as_str().unwrap().contains("read-only"),
+                "{body}"
+            );
+        }
     }
     assert_eq!(cache.registry.total(), 0, "upstream was asked");
 

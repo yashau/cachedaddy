@@ -233,8 +233,8 @@ fn is_json(document: &Document) -> bool {
 impl cachedaddy_api::Protocol for Pypi {
     fn classify(&self, request: &Request) -> Result<Plan> {
         if !matches!(request.method, Method::Get | Method::Head) {
-            return Err(Error::Invalid(
-                "a pypi cache serves GET and HEAD only".to_owned(),
+            return Err(Error::Unsupported(
+                "a pypi cache serves GET and HEAD only: uploads go to the index itself".to_owned(),
             ));
         }
         if let Some(page) = Self::page(&request.path)? {

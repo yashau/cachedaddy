@@ -16,8 +16,8 @@
 //! - **Online endpoints** (audit, search, ping) are forwarded uncached, or refused with
 //!   `online = "refuse"`.
 //! - **Everything else** is refused: writes (publish, login, dist-tag changes, deprecate) with
-//!   400, other `/-/` endpoints (whoami, tokens, orgs, teams, hooks) with 404, without asking
-//!   upstream (R43).
+//!   405 and a JSON `error`, which npm prints; other `/-/` endpoints (whoami, tokens, orgs,
+//!   teams, hooks) with 404; without asking upstream (R43).
 
 mod config;
 mod json;
@@ -264,14 +264,30 @@ fn wants_abbreviated(method: Method, headers: &Headers) -> bool {
     }
 }
 
+/// A write: answered 405, worded `{"error": ...}` so npm prints the reason after the status.
 fn read_only() -> Error {
-    Error::Invalid(
+    Error::Unsupported(
         "this npm cache is read-only: publish, login and other writes go to the registry itself"
             .to_owned(),
     )
 }
 
 impl cachedaddy_api::Protocol for Npm {
+    /// A refused write (405) is worded as the registry words its errors, `{"error": ...}`, which
+    /// npm prints after the status line (`405 Method Not Allowed - PUT <url> - <error>`); it
+    /// prints nothing of a plain-text body. Other errors keep the core's text.
+    fn error_document(&self, _path: &str, status: u16, message: &str) -> Option<Document> {
+        if status != 405 {
+            return None;
+        }
+        let mut headers = Headers::new();
+        headers.append("content-type", "application/json");
+        Some(Document {
+            headers,
+            body: Bytes::from(serde_json::json!({ "error": message }).to_string()),
+        })
+    }
+
     fn classify(&self, request: &Request) -> Result<Plan> {
         if request.path.starts_with("/-/") || request.path == "/-" {
             return self.special(request);

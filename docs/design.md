@@ -669,7 +669,7 @@ allowlist with 404 outside it, freshness per pattern, redirects followed and key
 client's URL) and, for these caches, the client side of R14 (`MISE_URL_REPLACEMENTS`, tool
 mirror URLs pointed at a cache); the core's fetcher meets R18 to R20, R22 and R25 for them.
 
-**A request.** Only GET and HEAD (anything else 400). The path below the cache's prefix is put
+**A request.** Only GET and HEAD (POST and PUT 405, `Error::Unsupported`, with `Allow: GET, HEAD`). The path below the cache's prefix is put
 in normal form, then matched:
 
 1. *Normal form.* Empty segments collapse (`/a//b` is `/a/b`; a trailing `/` stays);
@@ -724,8 +724,8 @@ requests only, its answers:
 | `mise-versions` | `https://mise-versions.jdx.dev` | `/data/**`, `/api/github/**` | mutable `5m`. Group: the first two segments | mise reads `data/<tool>.toml` (mise's `version_list_url`), `data/index.v1.json`, `data/github/<owner>/<repo>/{releases,tags}.json` and `data/<python index>.gz`; the mise-versions docs name `/api/github/...` as the older listings. Answers carry `Cache-Control: max-age=0, must-revalidate` and an `ETag` (revalidated with 304); the data is rebuilt every 15 minutes and mise keeps its own copy an hour; an unknown tool is 404. Its `/t` usage report is outside the paths (404) |
 | `github-releases` | `https://github.com` | `/<owner>/<repo>/releases/download/**`, `/<owner>/<repo>/releases/latest/download/**` | a tag's files immutable; `latest/download` mutable `10m`. Group `<owner>/<repo>` | GitHub's docs name `releases/latest` and `releases/latest/download/<asset>`; `latest/download/<f>` answers 302 to `releases/download/<tag>/<f>` on github.com, which answers 302 to a signed `release-assets.githubusercontent.com` URL (GitHub's runner docs name that host for release assets). The cache needs `fetch.redirect_hosts = ["release-assets.githubusercontent.com"]` (the example adds `objects.githubusercontent.com`, the older asset host): a preset cannot set the core's keys. A release's assets can be deleted and uploaded again under the same name; the cache keeps the first |
 
-**Choices.** POST and PUT are 400 (the read-only surface, R43; chosen before the protocol trait had
-`Error::Unsupported`, the 405 the OCI cache answers pushes with). The query is kept in the key by default, since keying is never wrong
+**Choices.** POST and PUT are 405 (the read-only surface, R43): the method is what is refused,
+not the request's form, and it is the status the OCI cache answers pushes with. The query is kept in the key by default, since keying is never wrong
 and stripping can be. An empty query (`?` alone) is no query. `paths` is required rather than
 defaulting to everything, so a cache states what it serves. Patterns are globs, not regular
 expressions (no new dependency, no pathological matching), with `{sha}` for the one shape globs
@@ -769,8 +769,17 @@ not a package path is 404.
 | `GET /-/package/<name>/dist-tags` | mutable | `/-/package/<name>/dist-tags` | `/-/package/<escaped name>/dist-tags` |
 | `GET /-/npm/v1/keys`, `GET /-/npm/v1/attestations/<name>@<version>` | mutable | the path, scope decoded | the path, scope `%2f` |
 | `POST /-/npm/v1/security/advisories/bulk`, `…/audits/quick`, `…/audits`; `GET /-/v1/search`, `GET /-/ping` | pass-through (or 404 with `online = "refuse"`) | | the path and query, with the client's `Accept`, `Content-Type` and `Content-Encoding` (npm gzips audit bodies) |
-| `PUT`/`POST` anything else (publish, login, `dist-tag add`, deprecate, unpublish's `PUT`) | 400, never asked upstream (R43) | | |
+| `PUT`/`POST` anything else (publish, login, `dist-tag add`, deprecate, unpublish's `PUT`) | 405 with `Allow: GET, HEAD` and `{"error": "unsupported: this npm cache is read-only: ..."}`, never asked upstream (R43) | | |
 | any other `/-/` path (whoami, tokens, orgs, teams, hooks, `/-/all`) | 404, never asked upstream | | |
+
+Writes are 405 rather than 400 for npm's own sake. npm-registry-fetch prints a failed request as
+`<status> <reason> - <METHOD> <url>`, then ` - <error>` when the body is JSON with an `error` (or
+`message`), and nothing of a plain-text body, so a refused `npm publish` reads `405 Method Not
+Allowed - PUT https://npm.cache.example.org/<name> - unsupported: this npm cache is read-only: ...`.
+A 400 misled: npm-profile's legacy login turns an `E400` from `PUT /-/user/org.couchdb.user:<name>`
+into `There is no user with the username "<name>"`; its web login takes any 4xx as "not
+supported" and falls back to that `PUT`. Only the 405 is worded as JSON; other errors keep the
+core's text.
 
 The two packument forms are two entries because they are two documents at one URL; each is
 served with `Vary: Accept` (as the registry does), so a client's HTTP cache (npm's
@@ -845,7 +854,7 @@ index, devpi, a private one) is another cache; any number run side by side.
 | the same with `.metadata` appended | its core metadata (PEP 658, 714) | immutable, verified against the second |
 | the same with `.asc` appended | its signature (`data-gpg-sig`) | immutable |
 
-Anything else is 404, a method other than GET or HEAD 400. A digest the page did not publish
+Anything else is 404, a method other than GET or HEAD 405 (twine reports it as an HTTP error, as it does pypi.org's own 405 for a wrong upload URL). A digest the page did not publish
 (no `#sha256=`, `data-core-metadata="true"`) is `-`, and that object is stored unverified.
 
 **Project pages.** The name is put in normal form (PEP 503: lowercase, runs of `-`, `_` and `.`
