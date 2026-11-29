@@ -477,6 +477,7 @@ dependencies = [
  "cachedaddy-conformance",
  "http",
  "object_store",
+ "quick-xml",
  "rcgen",
  "reqwest",
  "rustls",
