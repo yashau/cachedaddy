@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::fmt;
 use std::sync::Arc;
 
-use cachedaddy_api::{AuthScheme, CacheName, Protocol};
+use cachedaddy_api::{AuthScheme, CacheName, JobTokenValidator, Protocol};
 
 use crate::net::{AddrPrefix, Host, PathPrefix};
 use crate::settings::Fetch;
@@ -27,6 +27,9 @@ pub struct Route {
     pub protocol: Arc<dyn Protocol>,
     /// Its auth schemes; empty for anonymous access. A request passes when any allows it.
     pub auth: Vec<Arc<dyn AuthScheme>>,
+    /// Verifies the job tokens of its writes (the Actions cache); `None` refuses every write
+    /// that carries a token, since tokens are never trusted unverified.
+    pub validator: Option<Arc<dyn JobTokenValidator>>,
     /// How it talks to its upstreams.
     pub fetch: Fetch,
 }
