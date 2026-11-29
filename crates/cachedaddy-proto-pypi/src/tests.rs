@@ -62,6 +62,22 @@ fn rewrite(pypi: &Pypi, target: &str, content_type: &str, body: &str) -> (String
 }
 
 #[test]
+fn pages_are_compressible_and_files_never() {
+    let pypi = cache("");
+    let file = format!("/files/https/files.pythonhosted.org/{A}/{B}/packages/ab/cd/six-1.0.tar.gz");
+    for (target, accept, compressible) in [
+        ("/simple/six/", None, true),
+        ("/simple/six/", Some(PIP_ACCEPT), true),
+        ("/simple/", None, true),
+        (file.as_str(), None, false),
+        (&format!("{file}.metadata"), None, false),
+    ] {
+        let plan = plan(&pypi, target, accept).unwrap();
+        assert_eq!(pypi.compressible(&plan), compressible, "{target}");
+    }
+}
+
+#[test]
 fn project_pages_are_normalised_negotiated_and_mutable() {
     let pypi = cache("");
     let json = plan(&pypi, "/simple/Foo_Bar", Some(PIP_ACCEPT)).unwrap();

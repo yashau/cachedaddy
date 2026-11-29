@@ -204,6 +204,9 @@ pub(crate) struct Call<'a> {
     pub(crate) validators: Option<&'a Validators>,
     /// A body to send (a pass-through POST); empty for none.
     pub(crate) body: &'a Bytes,
+    /// The `Accept-Encoding` sent: `identity`, or for a compressible document the codings the
+    /// cache stores.
+    pub(crate) accept_encoding: &'static str,
 }
 
 /// The shared client: one connection pool per distinct connect timeout, tokens by challenge.
@@ -364,11 +367,11 @@ fn outgoing_headers(route: &Route, request: &UpstreamRequest, extra: &Extra<'_>)
         }
     }
     headers.insert(header::USER_AGENT, HeaderValue::from_static(USER_AGENT));
-    // The stored bytes are the upstream's bytes; asking for no encoding keeps them the bytes
-    // every client gets.
+    // The stored bytes are the upstream's bytes: `identity` for every object but a compressible
+    // document, which the cache stores in the coding the upstream chose.
     headers.insert(
         header::ACCEPT_ENCODING,
-        HeaderValue::from_static("identity"),
+        HeaderValue::from_static(extra.accept_encoding),
     );
     if extra.credentials {
         for (name, value) in &route.fetch.headers {
@@ -464,6 +467,8 @@ struct Extra<'a> {
     bearer: Option<&'a Secret>,
     /// A protocol's own `Authorization` value, for a token request.
     authorization: Option<&'a Secret>,
+    /// The `Accept-Encoding` sent.
+    accept_encoding: &'static str,
 }
 
 impl Client {
@@ -524,6 +529,7 @@ impl Client {
         upstreams: &[UpstreamRequest],
         validators: Option<&Validators>,
         body: &Bytes,
+        accept_encoding: &'static str,
     ) -> Result<Answer, Failure> {
         let mut last = Err(Failure::Refused(
             "the protocol named no upstream for this request".to_owned(),
@@ -534,6 +540,7 @@ impl Client {
                 request,
                 validators,
                 body,
+                accept_encoding,
             };
             let answer = self.send(call).await;
             let retry = match &answer {
@@ -589,6 +596,7 @@ impl Client {
                 validators: if own { call.validators } else { None },
                 bearer: if own { bearer.as_ref() } else { None },
                 authorization: None,
+                accept_encoding: call.accept_encoding,
             };
             // A redirect to another host may reach no private address (SSRF): checked by the
             // pool's dialer after resolution, on the addresses it connects to.
@@ -843,6 +851,7 @@ impl Client {
             validators: None,
             bearer: None,
             authorization: token_request.authorization.as_ref(),
+            accept_encoding: "identity",
         };
         let answer = self
             .hop(

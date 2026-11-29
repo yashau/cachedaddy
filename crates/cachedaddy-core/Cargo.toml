@@ -9,6 +9,7 @@ repository.workspace = true
 publish.workspace = true
 
 [dependencies]
+async-compression = { workspace = true, features = ["brotli", "gzip", "tokio", "zstd"] }
 bytes.workspace = true
 cachedaddy-api.workspace = true
 futures-core.workspace = true
@@ -31,6 +32,7 @@ tempfile.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "sync", "time"] }
 tokio-rustls = { workspace = true, features = ["ring", "tls12"] }
+tokio-util = { workspace = true, features = ["io"] }
 tower-service.workspace = true
 tracing.workspace = true
 webpki-roots.workspace = true

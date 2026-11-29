@@ -87,6 +87,11 @@ artefact's bytes.
   concurrently.
 - **R24. Stream everything:** bodies go to the client and to storage at once; no whole file is
   buffered in memory.
+- **R50. Metadata travels compressed:** documents a protocol marks compressible (packuments,
+  index pages, JSON and text listings; never an archive or a blob) are fetched in any of zstd,
+  brotli and gzip, stored once per coding, and served to each client in the best coding it
+  accepts, or decoded as they stream for one that accepts none. An artefact's bytes are never
+  coded.
 - **R25. Coalesce misses:** concurrent requests for one object make one upstream fetch, and
   waiters stream what has arrived. A waiting client gets its first bytes within seconds (pip
   gives up after 15 s with no byte, uv after 30 s).

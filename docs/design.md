@@ -52,7 +52,7 @@ registry line. Nothing in the core changes.
 
 | Trait | Plugins | The core guarantees | A plugin must |
 |---|---|---|---|
-| Protocol | oci, apt, npm, pypi, maven, go, crates, composer, http, git, actions, tuf | routing, access, storage, coalescing, freshness bookkeeping, revalidation, stale-on-failure, ranges, eviction, stats, metrics; every response streamed | map a request to a cache key, a class (immutable, mutable with TTL, synthesised, pass-through, write) and an upstream request; give expected digests where known; rewrite or synthesise documents (pure, bounded by the memory cap); name its stats group; optionally set its negative TTL, name an upstream's redirect hosts (`redirect_hosts`), answer an upstream's token challenge (`token_request`, `token`, `token_scope`), revalidate by `HEAD` (`head_validator`), record an object under its digest too (`digest_key`), answer an upstream's final 401 or 403 (`upstream_refused`), word the core's errors (`error_document`) and the `Cache-Control` clients get (`cache_control`); never touch storage or the network directly |
+| Protocol | oci, apt, npm, pypi, maven, go, crates, composer, http, git, actions, tuf | routing, access, storage, coalescing, freshness bookkeeping, revalidation, stale-on-failure, ranges, eviction, stats, metrics; every response streamed | map a request to a cache key, a class (immutable, mutable with TTL, synthesised, pass-through, write) and an upstream request; give expected digests where known; rewrite or synthesise documents (pure, bounded by the memory cap); name its stats group; optionally set its negative TTL, name an upstream's redirect hosts (`redirect_hosts`), answer an upstream's token challenge (`token_request`, `token`, `token_scope`), revalidate by `HEAD` (`head_validator`), record an object under its digest too (`digest_key`), answer an upstream's final 401 or 403 (`upstream_refused`), word the core's errors (`error_document`), the `Cache-Control` clients get (`cache_control`) and which documents may travel coded (`compressible`); never touch storage or the network directly |
 | Blob store | fs, s3 | calls `put` only with a verified hash and the exact bytes; never reads an object it has not committed | the five operations in *Blob store*; idempotent `put`; check each body against its digest and size; never show a partial object; ranged reads; durable once `put` returns |
 | Metadata store | redb, postgres | reference-changing writes go through one call each; touches arrive in batches | atomic transactions over entries, blobs and counts; the eviction queries and `evict` returning what it dropped; reconciliation's `known_blobs` and `adopt_orphans` (stats, Actions, ACME and export queries join with those features); safe for concurrent callers; report the memory it keeps (`memory`), counted in the cap |
 | Coordination | in-process, postgres | asks for a lease before an upstream fetch, renews it while fetching and releases the latest renewal when the fetch ends (also when it is stopped at shutdown) | grant at most one live lease per key; expire leases of a dead owner, by one clock for every replica; give every grant a fencing token larger than any before it for the key, and renew or release only by key and token; report the owner's address |
@@ -189,10 +189,67 @@ the index; clients do not wait for the commit, and a commit that fails is logged
 have verified bytes; the next request fetches again).
 
 **Rewritten documents.** Spooled and verified, then read whole within the memory cap (three
-times the document's size is reserved; past it, 503), rewritten on the blocking pool, stored
-under the result's digest and served from the blob store. The rewrite names the cache as the
+times the document's size is reserved as it is read, decoded if it is a compressible document
+upstream sent coded; past the cap, 503), rewritten on the blocking pool, stored under the
+result's digest and served from the blob store. The rewrite names the cache as the
 client reached it, so the entry's key is the plan's key plus `#base=` and the request's
 `base_url`: each alias has its own entry.
+
+**Compression.** Metadata documents are most of what a cold install moves: on the test VMs a
+cold npm install of about 350 packages took 430 MB from the registry, of which 52 MB were
+tarballs, and typescript's abbreviated packument is 8.8 MB plain, 1.7 MB gzipped. So a protocol
+marks the documents that may travel coded (`Protocol::compressible`, default none: npm's JSON
+documents, PyPI's pages, the generic cache's mutable JSON and text by extension), and for those:
+
+- *Upstream.* Asked with `Accept-Encoding: zstd, br, gzip`; what upstream sends is stored as it
+  came (its digest is of those bytes, as for every entry), and served at once from the spool:
+  as sent to a client that accepts that coding, decoded as it streams to one that does not.
+  Every other object is asked with `identity`, and an upstream `Content-Encoding` on it is
+  neither stored nor served: the bytes are the object (a static server labelling `.tar.gz` as
+  gzip-coded made proxpi serve sdists that uv and Poetry unpacked into hash mismatches). A plan
+  with an expected digest is never coded, since the digest pins the bytes.
+- *Variants.* Once committed, a document of at least 1 KiB (below it the coded answer saves no
+  round trip) has the other two codings derived, on the blocking pool, at most half the CPUs at
+  once, each within 32 MiB of the memory cap (skipped when there is no room), streamed through
+  a spool. Each is an entry of its own under `<key>#coding=<token>`, content-addressed by its
+  own digest, naming the digest of the entry it came from (`cachedaddy-variant-of`, never
+  served); one naming another digest is stale and ignored, and the next fetch replaces it. A
+  variant no smaller than the plain document is not kept. A rewritten document is stored plain
+  (its digest names what the rewrite made) and all three codings are derived before its waiters
+  are served, so a cold client gets a coding too. So metadata stores, eviction and export need
+  nothing new; an evicted variant is served by decoding until the next fetch derives it again.
+- *Clients.* Each gets the best coding its `Accept-Encoding` accepts, by quality and on a tie
+  zstd, then brotli, then gzip (`*` stands for those it does not name; `q=0` refuses), with
+  `Content-Encoding`, `Content-Length` and `Vary: Accept-Encoding`; a client that accepts none,
+  or sends no `Accept-Encoding` (apt), gets the document decoded as it streams, from the gzip
+  variant when there is one (32 KiB of window, against zstd's 8 MiB and brotli's 16 MiB, each
+  reserved from the memory cap while it decodes), without a length. A decoded body ends only when
+  its source does, so a body that fails verification still reaches the client as an aborted
+  stream. Each representation has its own `ETag`: a variant's is the entry's with `-<coding>`
+  inside its quotes, a decoded one's the stored one made weak (as nginx's coding filters do), and
+  `If-None-Match` is checked against the one served.
+- *Ranges.* A compressible document is always served whole, with no `Accept-Ranges`: a range of
+  one coding is not a range of another (RFC 9110 14.2 lets a server ignore `Range`), and the
+  clients do not ask documents by range (apt resumes a partial index with `Range` and `If-Range`
+  and takes a whole answer instead).
+- *Levels*, from measurements of real documents on the test server (typescript's 8.8 MB
+  abbreviated packument; boto3's 2.3 MB PyPI JSON page; requests' 83 KB HTML page): gzip 6 (1.71
+  MB, 175 ms; level 9 saves 0.1 % for 57 % more time), zstd 3 (1.66 MB, 18 ms; 19 saves 3 % for
+  1.3 s), brotli 4 (1.65 MB, 75 ms; 11 saves 4 % for 6.5 s, and on boto3 levels 5 to 9 came out
+  larger than 4). Documents change with every publish, and each version is coded once.
+
+What the clients send, from their source: npm (minipass-fetch) `gzip,deflate` and decodes `br`
+only when it asked for it; pnpm 12 (reqwest with its gzip and zstd features) gzip and zstd, and uv
+(gzip, deflate and zstd) those three; pip (requests over its vendored urllib3 2.8) `gzip, deflate`, plus `zstd` on Python
+3.14; apt none (and it decodes nothing); containerd `zstd;q=1.0, gzip;q=0.8, deflate;q=0.5` for
+layers, which are never coded here. pip asks files with `identity` and reads them undecoded; uv
+and Poetry decode whatever `Content-Encoding` says, hence the rule above. Verdaccio compresses
+every JSON answer on the fly per request (and had to stop re-gzipping tarballs, which mime-db
+called compressible); nginx's `gzip_static` serves a stored `.gz` and its `gunzip` filter decodes
+for clients without gzip, clearing `Content-Length` and `Accept-Ranges` and weakening the
+`ETag`; squid keeps one object per `Vary` value; Zot never codes blobs or manifests. This
+design stores each coding once, like `gzip_static`, decodes like `gunzip`, and keeps one entry
+per key with its variants beside it rather than one object per `Accept-Encoding` value.
 
 **Upstream client.** hyper-util's pooled client over hyper-rustls (`ring`, Mozilla's roots built
 in through webpki-roots, so a minimal image needs no CA bundle), HTTP/1.1 and HTTP/2 by ALPN; a
@@ -253,7 +310,7 @@ after the connection), which is one reason the core dials itself (see *Upstream 
 `proxy-authorization`, `cookie`, `forwarded`, `via`, `x-forwarded-*`, `x-real-ip`,
 `true-client-ip`, `x-client-ip`, `cf-connecting-ip`, hop-by-hop and framing fields, and the
 fields it sets itself: `user-agent` (`cachedaddy/<version>`), `accept-encoding` (`identity`, so
-the stored bytes are upstream's bytes), `range` (never sent, R20) and the conditionals. The
+the stored bytes are upstream's bytes; `zstd, br, gzip` for a compressible document, see *Compression*), `range` (never sent, R20) and the conditionals. The
 cache's `fetch.headers` (secrets, printed redacted) and the validators go only to the origin
 (scheme, host, port) of the plan's upstream URL, never to a redirect's other origin.
 
@@ -309,7 +366,8 @@ revalidation is not a failure: it is answered and remembered. Immutable entries 
 unchanged; `"sha256-<hex>"` when upstream gave none or the document was rewritten),
 `Last-Modified`, `Accept-Ranges: bytes` (also on a cold answer streamed without upstream's
 length, since a range of it is served too, once the body is whole). A client's `If-None-Match` matching the ETag gets 304. Without `If-None-Match` (which takes precedence, RFC 9110 13.2.2), a GET or HEAD whose `If-Modified-Since` is at or after the entry's `Last-Modified` gets 304 too (13.1.3): apt sends only that, so a warm `apt-get update` downloads no unchanged `InRelease`. A rewritten document keeps the `Last-Modified` of the upstream document it came from. A date that is not an HTTP-date (IMF-fixdate, or the obsolete RFC 850 and asctime forms), or is later than now, is ignored, as is an entry with no `Last-Modified`.
-One `bytes=` range gets 206 with `Content-Range`, or 416 with `bytes */<size>`; several ranges,
+One `bytes=` range gets 206 with `Content-Range`, or 416 with `bytes */<size>` (a compressible
+document excepted: always whole, see *Compression*); several ranges,
 another unit, bad syntax or an `If-Range` that does not match get the whole object (RFC 9110
 allows it). **A range of an object still arriving:** with upstream's length known, it is served
 from the spool as the bytes land (its last byte after verification); without one, it waits for
@@ -914,6 +972,12 @@ the preset expanded and every mutable rule's TTL filled in; reading the printed 
 the same settings. [examples/http.toml](examples/http.toml) is a complete configuration (fs
 and redb, every preset, one cache written out in full), checked by `check-config` in the tests.
 
+**Compression.** A mutable path whose file name ends in a text extension (`.json`, `.txt`,
+`.toml`, `.yaml`, `.yml`, `.xml`, `.html`, `.htm`, `.csv`, `.tsv`, `.md`, either case) is
+compressible: version lists, conda's `repodata.json`. An immutable path, a name without an
+extension (a release's `latest/download/<binary>`) or any other extension (`.gz`, `.zip`, even
+mutable) never is.
+
 **Presets.** Checked on 2026-11-29 against each upstream's documentation and, with HEAD
 requests only, its answers:
 
@@ -1004,11 +1068,10 @@ all do). Verifying here would need two core changes: a plan carrying SHA-512 or 
 with a list of `(algorithm, bytes)` and the fetcher hashing each), and a way to know the digest
 when a tarball is asked for (pacote sends `pacote-integrity`; other clients send nothing).
 
-**Compression.** The core fetches with `Accept-Encoding: identity` and serves bodies as stored,
-so packuments travel uncompressed both ways: typescript's abbreviated packument is 8.8 MB, 1.7
-MB gzipped. On the test VMs a cold install of about 350 packages took 430 MB from the registry,
-of which 52 MB were tarballs. Compressing JSON documents (stored compressed, or compressed on the
-way out) is a core change left for later.
+**Compression.** Packuments, version documents, dist-tags, the signing keys and attestations
+are compressible (`compressible`: every mutable plan); tarballs never are. The registry answers
+in the coding it picks from `zstd, br, gzip`; npm, which accepts only `gzip,deflate`, gets gzip,
+stored or derived, and pnpm 12, which accepts zstd, gets zstd (see *The fetcher*, *Compression*).
 
 **Clients**, with only the registry URL set:
 
@@ -1110,6 +1173,10 @@ filename.
 | uv | `UV_DEFAULT_INDEX=<url>` (or the older `UV_INDEX_URL`), `--default-index`, or `[[tool.uv.index]]` with `url = "<url>"` and `default = true`; `uv.lock` then records the cache's file URLs |
 | poetry | `poetry source add --priority=primary <name> <url>` (`[[tool.poetry.source]]`, `priority = "primary"`), which leaves pypi.org out |
 | pipx | `PIP_INDEX_URL=<url>` (it runs pip), or `pipx install --index-url <url>` |
+
+**Compression.** Pages (project pages and the project list, HTML or JSON) are compressible; files
+and their `.metadata` never are, since the client checks them against the page's digest. pip
+gets gzip (or zstd on Python 3.14), uv zstd.
 
 **Choices.** The project list (about 49 MB of HTML, 47 MB of JSON on pypi.org) is cached for a day
 rather than refused or passed through: no installer reads it, but `poetry search` does, and
@@ -1623,6 +1690,7 @@ docs.rs page or repository. Only what is listed here was verified.
 | webpki-roots | 1.0.12 (2026-11-10) | Mozilla's root certificates as `TLS_SERVER_ROOTS` | upstream trust, built in |
 | http, http-body, http-body-util | 1.5.0 (2026-07-29), 1.1.0 (2026-07-13), 0.1.5 (2026-08-12) | `Limited` (a body size cap with `LengthLimitError`), `collect` | request and response types, the bounded request body |
 | httpdate | 1.0.3 (2023-08-13), already in the build through hyper | `parse_http_date` reads all three HTTP-date forms (IMF-fixdate, RFC 850, asctime) to a `SystemTime` | `If-Modified-Since` against an entry's `Last-Modified` |
+| async-compression | 0.4.54 (2026-11-24), MIT or Apache-2.0, Nullus157 | features `tokio`, `gzip`, `zstd`, `brotli` (default features off): `tokio::bufread` encoders (`with_quality`, `Level::Precise`) and decoders over an `AsyncBufRead`; `GzipDecoder::multiple_members`; `ZstdDecoder::new_for_http` (the window bounded as RFC 8878 asks of HTTP). Its codecs are `compression-codecs` 0.4.49 over flate2 1.1.11 (miniz_oxide 0.9.1, pure Rust), zstd 0.14.5 (zstd-sys 2.2.0, libzstd 1.6.0, built with `cc`; BSD-3-Clause) and brotli 9.1.3 with brotli-decompressor 6.4.0 (Dropbox, pure Rust; BSD-3-Clause and MIT) | compressible documents: decoding as they stream, deriving variants (see *The fetcher*, *Compression*) |
 | listenfd | 1.0.2 (2025-01-19) | reads `LISTEN_FDS` (and `LISTEN_PID`), validates each descriptor as a TCP socket, marks it close-on-exec; the `unsafe` stays in that crate (cachedaddy forbids its own) | systemd socket activation |
 | tower, tower-http | 0.5.3 (2026-01-12), 0.7.1 (2026-08-31) | `timeout`, `limit`, `trace`, `sensitive-headers` features | not used: the few layers needed are written directly |
 | axum | 0.8.9 (2026-04-14) | maintained (tokio-rs); `json`, `query` features | not used for the admin endpoints (four fixed paths); maybe for the stats API |
@@ -1638,7 +1706,7 @@ docs.rs page or repository. Only what is listed here was verified.
 | reqwest | 0.13.5 (2026-09-08) | object_store's HTTP client; with `rustls-no-provider` it uses the process's default crypto provider, which the S3 store installs (`ring`) | S3 blob backend |
 | opendal | 0.59.5 (2026-10-18) | fs and s3 services, `read_with().range()`, chunked concurrent writers; docs.rs build of 0.59.5 failed | alternative |
 | sha2 | 0.11.2 (2026-11-25) | RustCrypto, maintained | SHA-256; built with `opt-level = 3` in test builds too, where unoptimised hashing is slow |
-| tokio-util | 0.7.20 (2026-10-09) | `io::ReaderStream::with_capacity` turns an `AsyncRead` into a stream of `Bytes` | ranged reads of the filesystem store |
+| tokio-util | 0.7.20 (2026-10-09) | `io::ReaderStream::with_capacity` turns an `AsyncRead` into a stream of `Bytes`; `io::StreamReader` the reverse | ranged reads of the filesystem store; the coders of compressible documents |
 | serde_json | 1.0.154 (2026-10-11) | serde's JSON, one value per call (`to_writer`, `from_str`) | the metadata dump |
 | tempfile | 3.27.0 (2026-03-11) | `tempdir()` under `TMPDIR`, removed on drop; `tempfile_in(dir)`, a file unlinked at once (`O_TMPFILE` on Linux) | test directories; spool files |
 | tracing, tracing-subscriber | 0.1.44 (2025-12-18), 0.3.23 (2026-03-13) | `json`, `env-filter`, `fmt` features | logs |

@@ -17,6 +17,8 @@
 //!   the hot index, so the evictor leaves them alone ([`crate::pins`]). A write that finds the
 //!   disk full fails that fetch's commit, is counted, and wakes the evictor.
 
+mod coded;
+mod coding;
 mod flight;
 pub(crate) mod hygiene;
 pub(crate) mod memory;
@@ -170,6 +172,8 @@ struct Inner {
     stop: tokio::sync::Notify,
     /// How many leases of stopped fetches are being released on tasks of their own.
     releasing: watch::Sender<usize>,
+    /// Derivations of coded variants that may run at once: half the CPUs, at least one.
+    derivations: tokio::sync::Semaphore,
     /// Makes every spool write fail with this error, to test a full disk.
     #[cfg(test)]
     spool_fault: Mutex<Option<std::io::ErrorKind>>,
@@ -214,6 +218,9 @@ impl Fetcher {
             warned: Mutex::new(HashMap::new()),
             stop: tokio::sync::Notify::new(),
             releasing: watch::Sender::new(0),
+            derivations: tokio::sync::Semaphore::new(
+                std::thread::available_parallelism().map_or(1, |n| (n.get() / 2).max(1)),
+            ),
             #[cfg(test)]
             spool_fault: Mutex::new(None),
         });
@@ -371,6 +378,20 @@ fn stored_headers(headers: &HeaderMap) -> Headers {
     stored
 }
 
+/// The upstream fields an entry of a plan keeps: [`stored_headers`], without `content-encoding`
+/// unless the plan is a compressible document. The cache asked for no coding, so the bytes are
+/// the object itself, and a client that decoded them by a wrong `Content-Encoding` (a static
+/// file server's for `.tar.gz`) would unpack the file it asked for.
+fn entry_headers(headers: &HeaderMap, coded: bool) -> Headers {
+    let mut stored = Headers::new();
+    for (name, value) in stored_headers(headers).iter() {
+        if coded || name != "content-encoding" {
+            stored.append(name, value);
+        }
+    }
+    stored
+}
+
 fn validators(headers: &HeaderMap) -> Validators {
     let text = |name| {
         headers
@@ -419,6 +440,31 @@ fn set_cache_control(headers: &mut HeaderMap, route: &Route, plan: &Plan, fetche
         .and_then(|value| HeaderValue::from_str(&value).ok())
     {
         headers.insert(header::CACHE_CONTROL, value);
+    }
+}
+
+/// The head a body streamed from its spool is served with, from upstream's fields.
+fn streaming_head(route: &Route, plan: &Plan, upstream: &HeaderMap, length: Option<u64>) -> Head {
+    let coded = Inner::coded(route, plan);
+    let mut headers = header_map(&entry_headers(upstream, coded));
+    set_cache_control(&mut headers, route, plan, SystemTime::now());
+    for name in [header::ETAG, header::LAST_MODIFIED] {
+        if let Some(value) = upstream.get(&name) {
+            headers.insert(name, value.clone());
+        }
+    }
+    if coded {
+        // Served in a coding each client accepts, whole.
+        headers.append(header::VARY, HeaderValue::from_static("accept-encoding"));
+    } else {
+        // A range of this body is served with or without upstream's length: from the spool as
+        // it lands, or once the whole body has arrived.
+        headers.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+    }
+    Head {
+        headers,
+        length,
+        coded,
     }
 }
 
@@ -652,7 +698,7 @@ impl Inner {
     async fn pass_through(&self, route: &Route, request: &Request, plan: &Plan) -> Response {
         let answer = self
             .client
-            .first(route, &plan.upstreams, None, &request.body)
+            .first(route, &plan.upstreams, None, &request.body, "identity")
             .await;
         let answer = match answer {
             Ok(answer) => answer,
@@ -830,11 +876,12 @@ impl Inner {
         let response = match state {
             State::Pending => plain(StatusCode::BAD_GATEWAY, "bad gateway: the fetch stopped"),
             State::Streaming(streaming) => {
-                return Ok(with_outcome(
-                    Self::spool_response(request, flight, streaming).await,
-                    result("miss"),
-                    upstream,
-                ));
+                let response = if streaming.head.coded {
+                    self.coded_spool_response(request, flight, streaming).await
+                } else {
+                    Self::spool_response(request, flight, streaming).await
+                };
+                return Ok(with_outcome(response, result("miss"), upstream));
             }
             State::Settled(Settled::Entry { entry, result: own }) => {
                 let (pin, _) = self.pins.pin(Some(key), Some(entry.digest)).await;
@@ -958,6 +1005,11 @@ impl Inner {
         warning: Option<&'static str>,
         pin: Pin,
     ) -> Result<Option<Response>> {
+        if Self::coded(route, plan) {
+            return self
+                .serve_coded(route, request, plan, key, entry, warning, pin)
+                .await;
+        }
         let etag = served_etag(entry, plan.rewrite);
         let mut headers = header_map(&entry.headers);
         set_cache_control(&mut headers, route, plan, entry.fetched_at);
@@ -1252,6 +1304,7 @@ impl Inner {
                 &job.plan.upstreams,
                 stale.map(|entry| &entry.validators),
                 &Bytes::new(),
+                Self::accept_encoding(route, &job.plan),
             )
             .await;
         if let Ok(answer) = &answer {
@@ -1331,7 +1384,13 @@ impl Inner {
             .collect();
         let answer = match self
             .client
-            .first(route, &heads, Some(&old.validators), &Bytes::new())
+            .first(
+                route,
+                &heads,
+                Some(&old.validators),
+                &Bytes::new(),
+                Self::accept_encoding(route, &job.plan),
+            )
             .await
         {
             Ok(answer) if answer.status.is_server_error() => {
@@ -1523,21 +1582,13 @@ impl Inner {
             .and_then(|v| v.parse::<u64>().ok());
         let upstream_headers = answer.headers.clone();
         if publish {
-            let mut headers = header_map(&stored_headers(&upstream_headers));
-            set_cache_control(&mut headers, route, &job.plan, SystemTime::now());
-            for name in [header::ETAG, header::LAST_MODIFIED] {
-                if let Some(value) = upstream_headers.get(&name) {
-                    headers.insert(name, value.clone());
-                }
-            }
-            // A range of this body is served with or without upstream's length: from the
-            // spool as it lands, or once the whole body has arrived.
-            headers.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
             flight.state.send_replace(State::Streaming(Streaming {
-                head: Arc::new(Head {
-                    headers,
-                    length: declared,
-                }),
+                head: Arc::new(streaming_head(
+                    route,
+                    &job.plan,
+                    &upstream_headers,
+                    declared,
+                )),
                 spool: spool.clone(),
                 written: 0,
                 end: End::Open,
@@ -1666,16 +1717,34 @@ impl Inner {
             return;
         };
         let now = SystemTime::now();
+        let coded = Self::coded(&job.route, &job.plan);
         let entry = Entry {
             digest,
             size,
-            headers: stored_headers(&headers),
+            headers: entry_headers(&headers, coded),
             validators: validators(&headers),
             fetched_at: now,
             last_used: now,
         };
         let also = job.route.protocol.digest_key(&job.plan, &digest);
-        self.commit(job, entry, spool_body(spool, size), also).await;
+        let committed = self
+            .commit(
+                &job.route,
+                &job.key,
+                entry.clone(),
+                spool_body(spool.clone(), size),
+                also,
+            )
+            .await;
+        if committed && coded {
+            self.derive(
+                &job.route,
+                &job.key,
+                &entry,
+                coded::Source::Spool(spool, size),
+            )
+            .await;
+        }
     }
 
     /// Stores the blob, then the entry (and under `also`, the protocol's
@@ -1688,30 +1757,26 @@ impl Inner {
     /// waits for it and the put writes them anew.
     async fn commit(
         &self,
-        job: &Job,
+        route: &Route,
+        at: &EntryKey,
         entry: Entry,
         body: ByteStream,
         also: Option<CacheKey>,
     ) -> bool {
-        let route = &job.route;
         let (_pin, _) = self.pins.pin(None, Some(entry.digest)).await;
         if let Err(error) = self.blob.put(entry.digest, entry.size, body).await {
             if disk_full(&error) {
                 self.disk_full(route, "blob", &error);
             } else {
-                error!(cache = %route.name, key = %job.key.key, %error, "cannot store the blob");
+                error!(cache = %route.name, key = %at.key, %error, "cannot store the blob");
             }
             return false;
         }
-        if let Err(error) = self
-            .metadata
-            .put_entry(job.key.clone(), entry.clone())
-            .await
-        {
-            error!(cache = %route.name, key = %job.key.key, %error, "cannot record the entry");
+        if let Err(error) = self.metadata.put_entry(at.clone(), entry.clone()).await {
+            error!(cache = %route.name, key = %at.key, %error, "cannot record the entry");
             return false;
         }
-        if let Some(key) = also.filter(|key| *key != job.key.key) {
+        if let Some(key) = also.filter(|key| *key != at.key) {
             let key = EntryKey {
                 cache: route.name.clone(),
                 key,
@@ -1723,7 +1788,7 @@ impl Inner {
                 }
             }
         }
-        self.memory.insert(job.key.clone(), Cached::Entry(entry));
+        self.memory.insert(at.clone(), Cached::Entry(entry));
         self.pins.committed();
         true
     }
@@ -1741,35 +1806,89 @@ impl Inner {
 
     /// Downloads a document, rewrites it on the blocking pool within the memory cap, commits the
     /// result and settles the waiters on it.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "download, decode, rewrite, commit and derive, each with its failure"
+    )]
     async fn rewrite(&self, flight: &Arc<Flight>, job: &Job, answer: Answer) {
         let Some((spool, _, size, upstream_headers)) =
             self.download(flight, job, answer, false).await
         else {
             return;
         };
-        let Some(_held) = self.memory.try_reserve(size.saturating_mul(REWRITE_FACTOR)) else {
-            flight.settle(Settled::Status(
-                StatusCode::SERVICE_UNAVAILABLE,
-                format!("service unavailable: a {size}-byte document is too large to rewrite within the memory cap").into(),
-            ));
-            return;
-        };
-        let mut whole = BytesMut::with_capacity(usize::try_from(size).unwrap_or(0));
-        let mut body = spool_body(spool, size);
-        while let Some(chunk) = next(&mut body).await {
-            match chunk {
-                Ok(chunk) => whole.extend_from_slice(&chunk),
-                Err(error) => {
+        let coded = Self::coded(&job.route, &job.plan);
+        // A compressible document is rewritten decoded; the result is stored plain, and its
+        // codings derived from it.
+        let coding = if coded {
+            let value = upstream_headers
+                .get(header::CONTENT_ENCODING)
+                .and_then(|v| v.to_str().ok());
+            match coding::Form::of(value) {
+                coding::Form::Identity => None,
+                coding::Form::Coded(coding) => Some(coding),
+                coding::Form::Other => {
                     flight.settle(Settled::Status(
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        format!("internal server error: reading the spool: {error}").into(),
+                        StatusCode::BAD_GATEWAY,
+                        format!(
+                            "bad gateway: the upstream document is in a coding the cache does not decode ({})",
+                            value.unwrap_or_default()
+                        )
+                        .into(),
                     ));
                     return;
                 }
             }
+        } else {
+            None
+        };
+        let mut body = spool_body(spool, size);
+        if let Some(coding) = coding {
+            body = coding::decode(coding, body);
+        }
+        // Reserved as the document grows: three times its decoded size.
+        let mut held = Vec::new();
+        let mut reserved = 0u64;
+        let mut whole = BytesMut::with_capacity(usize::try_from(size).unwrap_or(0));
+        while let Some(chunk) = next(&mut body).await {
+            let chunk = match chunk {
+                Ok(chunk) => chunk,
+                Err(error) => {
+                    let (status, what) = if coding.is_some() {
+                        (
+                            StatusCode::BAD_GATEWAY,
+                            "bad gateway: decoding the upstream document",
+                        )
+                    } else {
+                        (
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            "internal server error: reading the spool",
+                        )
+                    };
+                    flight.settle(Settled::Status(status, format!("{what}: {error}").into()));
+                    return;
+                }
+            };
+            let needed = ((whole.len() + chunk.len()) as u64).saturating_mul(REWRITE_FACTOR);
+            if needed > reserved {
+                let more = (needed - reserved).max(size.saturating_mul(REWRITE_FACTOR));
+                let Some(reservation) = self.memory.try_reserve(more) else {
+                    flight.settle(Settled::Status(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        format!(
+                            "service unavailable: a document of more than {} bytes is too large to rewrite within the memory cap",
+                            whole.len()
+                        )
+                        .into(),
+                    ));
+                    return;
+                };
+                held.push(reservation);
+                reserved += more;
+            }
+            whole.extend_from_slice(&chunk);
         }
         let document = Document {
-            headers: stored_headers(&upstream_headers),
+            headers: entry_headers(&upstream_headers, false),
             body: whole.freeze(),
         };
         let protocol = Arc::clone(&job.route.protocol);
@@ -1804,9 +1923,27 @@ impl Inner {
             last_used: now,
         };
         if self
-            .commit(job, entry.clone(), once(document.body), None)
+            .commit(
+                &job.route,
+                &job.key,
+                entry.clone(),
+                once(document.body.clone()),
+                None,
+            )
             .await
         {
+            drop(held);
+            // Derived before the waiters are served, so a cold client gets a coding it accepts
+            // too; a document's codings take milliseconds (design.md, *Compression*).
+            if coded {
+                self.derive(
+                    &job.route,
+                    &job.key,
+                    &entry,
+                    coded::Source::Bytes(document.body),
+                )
+                .await;
+            }
             flight.settle(Settled::Entry {
                 entry,
                 result: "miss",

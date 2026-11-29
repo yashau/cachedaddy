@@ -173,6 +173,20 @@ pub trait Protocol: Send + Sync + Debug {
         let _ = plan;
         Some(cache_control(freshness, upstream))
     }
+
+    /// Whether the object `plan` fetches is a metadata document the core may store and serve
+    /// with a content coding (zstd, brotli, gzip): a packument, an index page, a JSON or text
+    /// listing. The core then asks upstream for any of them, keeps what upstream sent, derives
+    /// the others once, and serves each client the best it accepts, decoding for a client that
+    /// accepts none. Its digest is of the bytes stored, as always; a plan with an expected
+    /// digest is never coded. Never mark an archive, a package or a blob: a client that decodes
+    /// a `Content-Encoding` would unpack the file it asked for (proxpi served `.tar.gz` sdists
+    /// as gzip-coded tars, and uv and Poetry decoded them into hash mismatches). The default,
+    /// `false`, fetches and serves every object as upstream's identity bytes.
+    fn compressible(&self, plan: &Plan) -> bool {
+        let _ = plan;
+        false
+    }
 }
 
 /// How fresh the cache holds an object it serves, for [`Protocol::cache_control`].
@@ -187,7 +201,7 @@ pub enum Freshness {
 
 /// A year, the longest `max-age` worth sending (RFC 9111 5.2.2.1 lets a cache treat anything
 /// larger as this much), for immutable objects.
-pub const IMMUTABLE_MAX_AGE: Duration = Duration::from_secs(365 * 24 * 60 * 60);
+pub const IMMUTABLE_MAX_AGE: Duration = Duration::from_hours(365 * 24);
 
 /// The default `Cache-Control`: the upstream's `public`, `private` and `no-transform`
 /// directives, which say who may keep the object and whether it may be transformed, followed by

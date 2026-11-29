@@ -361,6 +361,13 @@ impl cachedaddy_api::Protocol for Npm {
     fn negative_ttl(&self) -> Duration {
         self.config.negative_ttl.0
     }
+
+    /// The JSON documents: packuments, version documents, dist-tags, the signing keys and
+    /// attestations, all mutable. Never a tarball, which every client verifies by its
+    /// `integrity`.
+    fn compressible(&self, plan: &Plan) -> bool {
+        matches!(plan.class, Class::Mutable { .. })
+    }
 }
 
 #[cfg(test)]

@@ -293,6 +293,13 @@ impl cachedaddy_api::Protocol for Pypi {
     fn negative_ttl(&self) -> Duration {
         self.config.negative_ttl.0
     }
+
+    /// The pages: project pages and the project list, HTML or JSON, each rewritten. Never a
+    /// file or its `.metadata`, which the client checks against the page's digest (proxpi's
+    /// coded `.tar.gz` made uv and Poetry unpack an sdist into a hash mismatch).
+    fn compressible(&self, plan: &Plan) -> bool {
+        plan.rewrite
+    }
 }
 
 #[cfg(test)]

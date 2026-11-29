@@ -62,6 +62,9 @@ pub(crate) struct CacheMetrics {
     /// `cachedaddy.disk_full`: writes that found the disk full, by `stage` (`spool` or
     /// `blob`); each failed its fetch's commit and woke the evictor.
     pub(crate) disk_full: Counter<u64>,
+    /// `cachedaddy.variants`: coded variants of a compressible document derived and stored, by
+    /// `coding` (`zstd`, `br`, `gzip`).
+    pub(crate) variants: Counter<u64>,
 }
 
 /// The evictor's instruments.
@@ -177,6 +180,10 @@ impl CacheMetrics {
                 "Fetched bodies refused for a wrong digest or size.",
             ),
             disk_full: counter("cachedaddy.disk_full", "Writes that found the disk full."),
+            variants: counter(
+                "cachedaddy.variants",
+                "Coded variants of compressible documents derived and stored.",
+            ),
         }
     }
 }

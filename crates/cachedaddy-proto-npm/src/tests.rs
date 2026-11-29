@@ -55,6 +55,25 @@ const THIRTY_MINUTES: Class = Class::Mutable {
 };
 
 #[test]
+fn the_json_documents_are_compressible_and_tarballs_never() {
+    let npm = npm("");
+    for (target, compressible) in [
+        ("/typescript", true),
+        ("/@types%2fnode", true),
+        ("/typescript/5.0.0", true),
+        ("/-/package/typescript/dist-tags", true),
+        ("/-/npm/v1/keys", true),
+        ("/-/npm/v1/attestations/typescript@5.0.0", true),
+        ("/typescript/-/typescript-5.0.0.tgz", false),
+        ("/@types/node/-/node-20.0.0.tgz", false),
+        ("/-/ping", false),
+    ] {
+        let plan = get(&npm, target).unwrap();
+        assert_eq!(npm.compressible(&plan), compressible, "{target}");
+    }
+}
+
+#[test]
 fn a_packument_is_mutable_rewritten_and_its_two_forms_are_two_entries() {
     let npm = npm("");
     let full = get(&npm, "/react").unwrap();
