@@ -132,7 +132,7 @@ pub async fn export_from(pool: &PgPool, out: impl Write) -> Result<Counts> {
         let mut rows =
             sqlx::query_as::<_, StatsColumns>(sqlx::AssertSqlSafe(query)).fetch(&mut *tx);
         while let Some(row) = next(&mut rows).await {
-            dump.stats(&stats_of(period, row.map_err(db)?)?)?;
+            dump.stats(&stats_of(period, &row.map_err(db)?)?)?;
         }
     }
     tx.commit().await.map_err(db)?;
@@ -161,7 +161,7 @@ struct StatsColumns {
     storage_bytes: Option<i64>,
 }
 
-fn stats_of(period: Period, row: StatsColumns) -> Result<DumpStats> {
+fn stats_of(period: Period, row: &StatsColumns) -> Result<DumpStats> {
     let count = |stored: i64| {
         u64::try_from(stored).map_err(|_| crate::store::corrupt("a negative stats count"))
     };
