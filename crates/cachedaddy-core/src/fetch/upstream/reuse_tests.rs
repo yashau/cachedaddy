@@ -169,6 +169,7 @@ async fn status(client: &Client, method: Method, url: &str) -> std::result::Resu
         body: &body,
         accept_encoding: "identity",
         authorization: None,
+        group: None,
     };
     match client.send(call).await {
         Ok(answer) => Ok(answer.status.as_u16()),

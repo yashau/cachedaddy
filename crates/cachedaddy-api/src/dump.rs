@@ -8,7 +8,7 @@
 //! {"dump":{"version":2}}
 //! {"blob":{"digest":"<64 hex>","size":1234,"last_used_ns":…,"orphaned_at_ns":null}}
 //! …every blob record, then…
-//! {"entry":{"cache":"npm","key":"…","digest":"<64 hex>","size":1234,"headers":[["content-type","…"]],"etag":"\"abc\"","last_modified":null,"fetched_at_ns":…,"last_used_ns":…}}
+//! {"entry":{"cache":"npm","key":"…","digest":"<64 hex>","size":1234,"headers":[["content-type","…"]],"etag":"\"abc\"","last_modified":null,"fetched_at_ns":…,"last_used_ns":…,"group":"left-pad"}}
 //! …every entry, then…
 //! {"state":{"key":"acme/certificate/main","value":"<base64>"}}
 //! …every state document, then…
@@ -91,6 +91,8 @@ pub struct DumpEntry {
     pub fetched_at_ns: u64,
     /// When it was last used, in nanoseconds since the Unix epoch.
     pub last_used_ns: u64,
+    /// Its stats group, if any.
+    pub group: Option<String>,
 }
 
 /// One state document (`MetadataStore::state`).
@@ -253,6 +255,7 @@ struct EntryLine {
     last_modified: Option<String>,
     fetched_at_ns: u64,
     last_used_ns: u64,
+    group: Option<String>,
 }
 
 /// Writes a dump: the header when made, then every blob, every entry, every state document and
@@ -330,6 +333,7 @@ impl<W: Write> DumpWriter<W> {
                 last_modified: entry.last_modified,
                 fetched_at_ns: entry.fetched_at_ns,
                 last_used_ns: entry.last_used_ns,
+                group: entry.group,
             }),
         )?;
         self.counts.entries += 1;
@@ -580,6 +584,7 @@ fn entry_record(entry: EntryLine) -> Result<Record> {
         last_modified: entry.last_modified,
         fetched_at_ns: entry.fetched_at_ns,
         last_used_ns: entry.last_used_ns,
+        group: entry.group,
     }))
 }
 
@@ -656,6 +661,7 @@ mod tests {
             last_modified: None,
             fetched_at_ns: 1,
             last_used_ns: 2,
+            group: Some("left-pad".to_owned()),
         }
     }
 

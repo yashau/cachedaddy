@@ -3471,6 +3471,7 @@ async fn a_key_another_replica_is_fetching_is_served_from_its_commit() {
             validators: cachedaddy_api::Validators::default(),
             fetched_at: now,
             last_used: now,
+            group: None,
         };
         h.metadata
             .put_entry(Harness::key(&path), entry)

@@ -453,8 +453,17 @@ lines of the unit's run (requests by result), that every package the clients fet
 in `/stats/top`, and that the named client made every request; `restart` checks the history is
 unchanged across a SIGTERM and start (the last counts are flushed at shutdown), `kill9` that a
 SIGKILL after a flush loses none of it; `rollover` makes traffic in two consecutive buckets and
-finds two points in the series, and the day holding both; `stop` disables the unit and deletes
-its data. With `E2E_STATS_ADMIN_TOKEN` set before `setup`, the admin listener needs that token
-(`[admin] auth`, R43; every step sends it) and `adminauth` checks that the probes answer without
-credentials while `/metrics` and the stats API refuse none or a wrong one with the `Basic`
-challenge and take the token as `Bearer` and as `Basic`.
+finds two points in the series, and the day holding both; `storage` stops the unit, exports its
+store and measures, in the blob directory, each group's distinct blobs and entries, each cache's
+and every blob, against what `/stats` and `/stats/top?sort=storage_bytes` said, and checks the
+groups' upstream bytes add up to no more than the cache's; `dump` exports, imports into a new
+store and exports again (the same bytes, stats rows included) and finds `/stats` and
+`/stats/top` unchanged on the new store; `stop` disables the unit and deletes its data. With
+`E2E_STATS_ADMIN_TOKEN` set before `setup`, the admin listener needs that token (`[admin] auth`,
+R43; every step sends it) and `adminauth` checks that the probes answer without credentials
+while `/metrics` and the stats API refuse none or a wrong one with the `Basic` challenge and take
+the token as `Bearer` and as `Basic`:
+
+```sh
+./stats.sh setup traffic totals storage dump adminauth restart kill9 rollover stop
+```

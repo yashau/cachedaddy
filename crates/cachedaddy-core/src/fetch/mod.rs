@@ -973,7 +973,7 @@ impl Inner {
         let answer = self
             .client
             .first_as(
-                route,
+                (route, plan.group.as_deref()),
                 &plan.upstreams,
                 None,
                 &request.body,
@@ -1713,7 +1713,7 @@ impl Inner {
         let answer = self
             .client
             .first(
-                route,
+                (route, job.plan.group.as_deref()),
                 &job.plan.upstreams,
                 stale.map(|entry| &entry.validators),
                 &upstream_body(&job.request),
@@ -1821,7 +1821,7 @@ impl Inner {
         let answer = match self
             .client
             .first(
-                route,
+                (route, job.plan.group.as_deref()),
                 &heads,
                 Some(&old.validators),
                 &Bytes::new(),
@@ -2247,6 +2247,7 @@ impl Inner {
             validators: validators(&headers),
             fetched_at: now,
             last_used: now,
+            group: job.plan.group.clone(),
         };
         let also = job.route.protocol.digest_key(&job.plan, &digest);
         let committed = self
@@ -2483,6 +2484,7 @@ impl Inner {
             validators: validators(&upstream_headers),
             fetched_at: now,
             last_used: now,
+            group: job.plan.group.clone(),
         };
         if self
             .commit(

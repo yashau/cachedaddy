@@ -54,7 +54,7 @@ registry line. Nothing in the core changes.
 |---|---|---|---|
 | Protocol | oci, apt, npm, pypi, maven, go, crates, composer, http, git, actions, tuf | routing, access, storage, coalescing, freshness bookkeeping, revalidation, stale-on-failure, ranges, eviction, stats, metrics; every response streamed | map a request to a cache key, a class (immutable, mutable with TTL, synthesised, pass-through, write) and an upstream request; give expected digests where known; rewrite or synthesise documents (pure, bounded by the memory cap); plan a request from another cached document (`Class::Dependent`: `dependency`, `resolve`); parse a client write and word what came of it (`Class::Write`: `write_call`, `write_answer`, `streams_body`); name its stats group; optionally set its negative TTL, name an upstream's redirect hosts (`redirect_hosts`), keep a POST through a 301 or 302 (`redirect_keeps_post`), answer an upstream's token challenge (`token_request`, `token`, `token_scope`), revalidate by `HEAD` (`head_validator`), record an object under its digest too (`digest_key`), answer an upstream's final 401 or 403 (`upstream_refused`), keep upstream fields of its own with an entry (`stored_fields`), name the digests (SHA-256, SHA-1, SHA-512) a request, an answer or another document of the cache gives (`request_checksums`, `answer_checksums`, `checksum_documents`, `document_checksums`), word the core's errors (`error_document`), the `Cache-Control` clients get (`cache_control`), which documents may travel coded (`compressible`) and which upstream fields mark an older answer (`kept_headers`, `older`); never touch storage or the network directly |
 | Blob store | fs, s3 | calls `put` only with a verified hash and the exact bytes; never reads an object it has not committed | the five operations in *Blob store*; idempotent `put`; check each body against its digest and size; never show a partial object; ranged reads; durable once `put` returns |
-| Metadata store | redb, postgres | reference-changing writes go through one call each; touches arrive in batches | atomic transactions over entries, blobs and counts; the eviction queries and `evict` returning what it dropped; reconciliation's `known_blobs` and `adopt_orphans` (stats, Actions, ACME and export queries join with those features); safe for concurrent callers; report the memory it keeps (`memory`), counted in the cap |
+| Metadata store | redb, postgres | reference-changing writes go through one call each; touches arrive in batches | atomic transactions over entries, blobs and counts; the eviction queries and `evict` returning what it dropped; reconciliation's `known_blobs` and `adopt_orphans`; per cache its entries and per stats group its bytes and entries, kept with the entries (stats, Actions, ACME and export queries join with those features); safe for concurrent callers; report the memory it keeps (`memory`), counted in the cap |
 | Coordination | in-process, postgres | asks for a lease before an upstream fetch, renews it while fetching and releases the latest renewal when the fetch ends (also when it is stopped at shutdown) | grant at most one live lease per key; expire leases of a dead owner, by one clock for every replica; give every grant a fencing token larger than any before it for the key, and renew or release only by key and token; report the owner's address |
 | Auth scheme | static bearer, basic; protocol schemes registered by their protocol plugin | runs it after the address allowlist, before the protocol; logs no secret | turn request credentials into allow or deny (and a principal) without upstream calls on the hot path |
 | Job-token validator | GitHub Actions | runs it on every Actions cache call that carries a token; a cache without one refuses every token | verify the token's signature against cached published keys and its expiry, and return its repository id and its refs, each readable, writable or both |
@@ -523,8 +523,10 @@ integrity anyway; uv honours `max-age` and `immutable` (RFC 8246) in its HTTP ca
 Maven and the OCI clients keep no HTTP cache of these responses.
 
 **Memory cap.** Set aside first: the metadata store's own cache (`MetadataStore::memory`, redb's
-`cache_size`) and, per listener, `max_connections` times (`max_header_size` + 128 KiB) for
-connection buffers; the server refuses to start if that is not below `[limits] memory`. A fetch
+`cache_size`), per listener, `max_connections` times (`max_header_size` + 128 KiB) for
+connection buffers, and the stats accumulator's bound (`caches × (1 + max_groups + clients) ×
+2 KiB`, see *Stats history*); the server refuses to start if that is not below `[limits]
+memory`. A fetch
 reserves 512 KiB while its body arrives (waiting while none is free, so the cap is
 backpressure, never an allocation past it); a rewrite reserves three times its document; pending
 touches count too. The hot index (entries and remembered 404s, about 200 bytes plus key and
@@ -764,7 +766,7 @@ One trait, two backends: **redb** for a single node, **PostgreSQL** for replicas
 
 | Data | Notes |
 |---|---|
-| Entries | cache id + key -> blob hash, headers, validators, fetched-at, last-used; put (replacing) or inserted only where absent (`insert_entry`), listed by key prefix in byte order (`entries_with_prefix`) |
+| Entries | cache id + key -> blob hash, headers, validators, fetched-at, last-used, stats group; put (replacing) or inserted only where absent (`insert_entry`), listed by key prefix in byte order (`entries_with_prefix`) |
 | Blobs | hash -> size, reference count, last-used, orphaned-at |
 | Leases | key -> fencing token, owner replica (its internal address), holder, expires-at on the database's clock (PostgreSQL only) |
 | Stats roll-ups | hourly and daily buckets (see *Stats history*) |
@@ -774,20 +776,27 @@ One trait, two backends: **redb** for a single node, **PostgreSQL** for replicas
 Each write that changes references (add an entry, replace it, evict it) is one transaction that
 adjusts reference counts, so a count cannot drift. A cache's size counts each blob it refers to
 once, however many of its entries share it; the total counts orphans until they are forgotten,
-and the orphaned size is that part of it.
+and the orphaned size is that part of it. The same transactions keep, per cache, its entries
+(`cache_objects`) and, per stats group (R38: the protocol's `Plan::group` of the request that
+stored the entry, kept on the entry), its entries and the bytes of the distinct blobs they refer
+to (`top_groups`, `group_usage`), by a count per (cache, group, blob) as a cache's size is kept by
+a count per (cache, blob).
 
 **redb** (`cachedaddy-meta-redb`), one file:
 
 | Table | Key | Value |
 |---|---|---|
-| `meta` | name | `schema` (3), `format` (the redb major that wrote the file), `total_size`, `orphaned_size` |
-| `entries` | (cache, key) | digest, size, fetched-at, last-used, ETag, Last-Modified, headers |
+| `meta` | name | `schema` (4), `format` (the redb major that wrote the file), `total_size`, `orphaned_size` |
+| `entries` | (cache, key) | digest, size, fetched-at, last-used, ETag, Last-Modified, headers, stats group |
 | `entries_by_last_used` | (cache, last-used, key) | none: each cache's LRU order |
 | `blobs` | digest | size, reference count, last-used, orphaned-at |
 | `blobs_by_last_used` | (last-used, digest) | none: referenced blobs in LRU order |
 | `blob_entries` | (digest, cache, key) | none: who refers to a blob, to evict it whole |
 | `cache_blobs` | (cache, digest) | how many of the cache's entries refer to the blob |
 | `cache_sizes` | cache | bytes of the distinct blobs the cache refers to |
+| `cache_objects` | cache | how many entries the cache has |
+| `group_blobs` | (cache, group, digest) | how many of the group's entries refer to the blob |
+| `group_sizes` | (cache, group) | bytes of the distinct blobs the group refers to, its entries |
 | `orphans` | (orphaned-at, digest) | none: unreferenced blobs, oldest first |
 | `stats_hourly`, `stats_daily` | (bucket start in seconds, cache, kind, name) | the twelve counts, the storage level (see *Stats history*) |
 
@@ -820,11 +829,13 @@ Shared by every replica.
 
 | Table | Key | Columns |
 |---|---|---|
-| `meta` | name | `schema` (3): the version the store was last migrated to |
-| `entries` | (cache, key) | digest, size, fetched-at, last-used, ETag, Last-Modified, header names and values (two arrays, in order) |
+| `meta` | name | `schema` (4): the version the store was last migrated to |
+| `entries` | (cache, key) | digest, size, fetched-at, last-used, ETag, Last-Modified, header names and values (two arrays, in order), stats group (`grp`) |
 | `blobs` | digest | size, reference count, last-used, orphaned-at (set exactly while the count is zero) |
 | `cache_blobs` | (cache, digest) | how many of the cache's entries refer to the blob |
-| `cache_sizes` | (cache, shard) | bytes of the distinct blobs the cache refers to, in 16 shards |
+| `cache_sizes` | (cache, shard) | bytes of the distinct blobs the cache refers to and its entries, in 16 shards |
+| `group_blobs` | (cache, grp, digest) | how many of the group's entries refer to the blob |
+| `group_sizes` | (cache, grp, shard) | bytes of the distinct blobs the group refers to and its entries, in 16 shards |
 | `sizes` | shard | bytes of every blob with a record and of the orphaned ones, in 16 shards |
 | `leases` | (cache, key, part) | the coordinator's: fencing token, owner, holder, expires-at (see *Coalescing*) |
 | `stats_hourly`, `stats_daily` | (start, cache, kind, name) | the twelve counts and `storage_bytes` (see *Stats history*) |
@@ -857,15 +868,18 @@ but every conflict would abort and retry a transaction, and its predicate locks 
 unrelated keys.
 
 *No deadlocks*, by one lock order: entry rows by (cache, key), then blob rows by digest, then
-`cache_blobs` rows (taken only under their blob's lock, so never waited for), then `cache_sizes`
-rows by (cache, shard), then `sizes` rows by shard (a stats flush locks only stats rows, in key order, in a transaction of its own); several rows of a table are locked by one
+`cache_blobs` and `group_blobs` rows (taken only under their blob's lock, so never waited for),
+then `group_sizes` rows by (cache, group, shard), then `cache_sizes` rows by (cache, shard), then
+`sizes` rows by shard (a stats flush locks only stats rows, in key order, in a transaction of its own); several rows of a table are locked by one
 `select ... order by ... for update`. PostgreSQL's deadlock (40P01) and serialization (40001)
 aborts are still retried, up to five times, but logged as warnings and counted (`retried()`),
 since they mean the order is broken; the concurrency test requires none.
 
 *Counters in shards.* A blob's bytes count in shard `digest[0] % 16` of `sizes` and of its caches'
-`cache_sizes`, and a reader sums the 16: commits of different blobs on different replicas rarely
-wait on the same counter row, which one total row would make every commit do.
+`cache_sizes` and groups' `group_sizes` (an entry counts as an object in its blob's shard), and a
+reader sums the 16: commits of different blobs on different replicas rarely wait on the same
+counter row, which one total row would make every commit do. That matters for groups too: the
+layers of one image, or the files of one package, are committed at once.
 
 Tested against PostgreSQL 18.6 on a test VM: four replicas (pools of their own) with twelve writers each,
 7200 random calls over 48 keys and 10 blobs racing on the same rows (puts, renewals and
@@ -943,8 +957,8 @@ a failed import leaves the store as empty as it found it.
 
 The dump is JSON Lines: a header `{"dump":{"version":2}}`; every blob record
 (`{"blob":{"digest","size","last_used_ns","orphaned_at_ns"}}`); every entry
-(`{"entry":{"cache","key","digest","size","headers","etag","last_modified","fetched_at_ns","last_used_ns"}}`,
-headers as `[name, value]` pairs in order); every state document (`{"state":{"key","value"}}`,
+(`{"entry":{"cache","key","digest","size","headers","etag","last_modified","fetched_at_ns","last_used_ns","group"}}`,
+headers as `[name, value]` pairs in order, `group` the stats group or `null`); every state document (`{"state":{"key","value"}}`,
 the value in standard base64: the ACME account, certificates and failure counts, so a restored
 store serves its certificates without ordering again); every stats row (`{"stats":{"period",
 "start_s","cache","kind","name","counts"}}`, hourly rows then daily, the counts by name with
@@ -953,7 +967,8 @@ store serves its certificates without ordering again); every stats row (`{"stats
 smaller store. Version 1 (blobs and entries only) is not read: no release wrote one, and a
 format upgrade that dropped the history and the certificates would lose what R49 promises to
 keep. Times are nanoseconds since the Unix epoch, a bucket's start seconds. Reference
-counts, cache sizes and indexes are not in it: an import derives them from the entries, so they
+counts, cache and group sizes and objects, and indexes are not in it: an import derives them from
+the entries, so they
 cannot disagree, and a blob the dump calls referenced that no entry refers to is orphaned by the
 import. The format, its writer and its checking reader (order, version, counts, every field,
 naming the line of the first problem) are `cachedaddy_api::dump`, shared by both backends; a
@@ -3514,10 +3529,16 @@ everything on that listener, behind `[admin] allow` (local only by default) and,
 stats groups (the protocol's `Plan::group`: a package, image, module, crate, repository), or one
 named client (`[stats] clients`). Each row has `requests` (routed to the cache, whatever the
 result), `hits`, `misses`, `revalidated`, `stale`, `coalesced`, `negative` (the access line's
-`result` of each), `errors` (5xx answers), `bytes_served`; and, on the cache row only,
-`upstream_bytes`, `upstream_errors` (calls that got no connection, no answer in time, a 5xx, a
-broken body), `evictions` and `storage_bytes`. Upstream counts are per cache only because a fetch
-is made below the request that names a group (a coalesced fetch serves many requests);
+`result` of each), `errors` (5xx answers), `bytes_served`, `upstream_bytes` and `upstream_errors`
+(calls that got no connection, no answer in time, a 5xx, a broken body); and, on the cache row
+only, `evictions` and `storage_bytes`. A fetch's upstream counts go to its cache and to the group
+of the request it fetches for, carried down to the upstream client with the plan (a token
+request's to the cache only, as the cache's own). A coalesced fetch counts once, against the
+group of the request that started it: requests coalesce only on the same key of the same cache,
+and a protocol derives the group from the key, so every request sharing the fetch names that
+group. Splitting the bytes among them would count each request's share of one transfer, which is
+not what came from upstream, and a group's upstream bytes would then depend on how many clients
+happened to ask at once. Client rows have no upstream counts: a fetch belongs to no client.
 `storage_bytes` is a level (each blob the cache refers to, once), recorded at every flush, and
 summed across caches in a series point. A client in several named prefixes counts under the
 longest; one in none counts in the totals only.
@@ -3527,8 +3548,17 @@ accumulator when it writes the access line: a read lock on a map of caches, a ha
 group and the named client, and a few relaxed atomic adds; the write lock is taken only the
 first time a group or client is seen in a bucket. The upstream body adds its bytes when it ends,
 the evictor what each pass dropped. Groups are capped per cache and bucket (`max_groups`, default
-1000): past it, a new group counts as `~other`, so a client cannot fill memory or the store with
-made-up names, and the cache's totals still count every request.
+1000): past it, a new group counts as `~other`, as does a name longer than 512 bytes (longer than
+any name a protocol makes), so a client cannot fill memory or the store with made-up names, and
+the cache's totals still count every request.
+
+**Memory (R28).** The accumulator is bounded: per cache its totals, at most `max_groups` groups
+and one row per named client, each at most 2 KiB (a name of at most 512 bytes, the map's slot of
+a `String` and twelve atomics at its load factor, and the copies a flush and a live answer take).
+That bound, `caches × (1 + max_groups + clients) × 2 KiB`, is set aside from `[limits] memory`
+at startup like the connection buffers, so the hot index never counts on it: about 2 MiB a cache
+with the defaults, 40 MiB for 20 caches, against a 1 GiB cap. A reload that adds caches is not
+set aside again until a restart (the cap's other set-asides are restart-only too).
 
 **The same events as the metrics, never counted twice.** The accumulator is fed at the call sites
 of the OpenTelemetry instruments (`http.server.request.duration`, `cachedaddy.bytes_served`,
@@ -3558,6 +3588,34 @@ job: a day's row is complete when the day ends, and nothing is lost when the hou
 Rows are small (twelve counters): with the defaults, a cache with 1000 groups a bucket has at most
 about 168,000 hourly and 90,000 daily group rows.
 
+**What groups and caches hold.** Storage per group is not a history but a level: the metadata
+store keeps, per group, the bytes of the distinct blobs its entries refer to (each blob once, as
+a cache's size) and its entries, and per cache its entries, in the same transaction as every
+change to the entries (`put_entry`, `insert_entry`, `evict`; an import derives them from the
+entries), by a count per (cache, group, blob) like the one per (cache, blob) behind a cache's
+size. So they cannot drift from the entries, whoever changes them:
+
+- *Eviction*, by any policy (a cache's size or age, the global budget, an Actions retention), goes
+  through `evict`, which gives up each dropped entry's group and cache counts with its blob's,
+  in one transaction (PostgreSQL: one statement per table, rows in the lock order).
+- *Replicas* sharing PostgreSQL move the counters only by deltas, under the documented lock order
+  (`group_blobs` under the blob's row lock, `group_sizes` rows by (cache, group, shard) before
+  `cache_sizes`), so concurrent commits add up whatever their order; the counters are sharded by
+  blob like `cache_sizes`, so the layers of one image committed at once on several replicas
+  rarely wait on one row.
+- *The orphan sweep and reconciliation* touch only blobs no entry refers to (`forget_orphan`,
+  `adopt_orphans`), which no group or cache counts.
+- *Coalescing* stores one entry per key, so a shared fetch is counted once.
+
+The conformance suite checks it on both stores (`group_usage_follows_the_entries`: puts sharing
+blobs within and across groups and caches, replacements, an entry moving between groups, inserts,
+evictions of entries and of blobs, the sweep, each step against the sums worked out from the
+entries; `concurrent_group_writers_keep_counts`), and PostgreSQL's `check_counts` recomputes the
+group and object counts after its concurrency test of four replicas. The cost is two more rows
+written per new blob of a group and a counter delta per entry change, in transactions that
+already write the cache's; the ranking (`top_groups`) reads every group of the cache, which only
+the admin API asks for.
+
 **Buckets.** An hour is `[stats] bucket` (`1h`), a day 24 of them from midnight UTC. A shorter
 bucket (it must divide an hour into whole seconds) only exists to watch buckets roll over in a
 test: with `bucket = "1m"`, a "day" is 24 minutes.
@@ -3569,17 +3627,20 @@ Unix epoch, and are rounded down to their bucket. A bad parameter is 400 with
 `{"error": "..."}`; an unknown parameter too.
 
 - `GET /stats`: every configured cache (and any other with rows in range, `configured: false`)
-  with its `ecosystem`, `storage_bytes` now, and its counts over `24h` (the last 24 hourly
-  buckets, the current one included), `7d` and `30d` (daily buckets, today included); `total`
-  sums them and adds `storage_bytes` (every blob once, orphans included) and
-  `storage_bytes_cached` (the caches' sizes added up).
+  with its `ecosystem`, `storage_bytes` and `objects` (entries) now, and its counts over `24h`
+  (the last 24 hourly buckets, the current one included), `7d` and `30d` (daily buckets, today
+  included); `total` sums them and adds `storage_bytes` (every blob once, orphans included),
+  `storage_bytes_cached` (the caches' sizes added up) and `objects`.
 - `GET /stats?period=hour|day[&from=][&to=][&cache=][&group=|&client=]`: a series, one point per
   bucket from `from` to `to` inclusive, zeros included (default: the last 24 hours or 30 days; at
   most 10,000 points). Without `cache`, every cache's rows are summed; with `group` or `client`,
   that dimension's rows instead of the caches'.
 - `GET /stats/top?by=group|client[&cache=][&window=24h|7d|30d][&sort=<count>][&limit=]`: the
   groups or named clients with the most of one count (default `requests`; any count above) over
-  the window, most first, ties by cache and name (default limit 20, at most 1000).
+  the window, most first, ties by cache and name (default limit 20, at most 1000). Groups also
+  carry `storage_bytes` and `objects` now, and `sort=storage_bytes` or `sort=objects` (groups
+  only) ranks them by what they hold now, with their counts over the window beside (zero for a
+  group nobody asked for in it).
 
 ```json
 {
@@ -3588,6 +3649,7 @@ Unix epoch, and are rounded down to their bucket. A bad parameter is 400 with
   "caches": [
     {
       "cache": "npm", "ecosystem": "npm", "configured": true, "storage_bytes": 734003200,
+      "objects": 5120,
       "24h": { "requests": 18211, "hits": 16020, "misses": 1803, "revalidated": 310,
                "stale": 0, "coalesced": 41, "negative": 37, "errors": 0,
                "bytes_served": 9321000000, "upstream_bytes": 812000000,
@@ -3596,7 +3658,8 @@ Unix epoch, and are rounded down to their bucket. A bad parameter is 400 with
     }
   ],
   "total": { "24h": { "...": "..." }, "7d": { "...": "..." }, "30d": { "...": "..." },
-             "storage_bytes": 901000000, "storage_bytes_cached": 734003200 }
+             "storage_bytes": 901000000, "storage_bytes_cached": 734003200,
+             "objects": 5120 }
 }
 ```
 
