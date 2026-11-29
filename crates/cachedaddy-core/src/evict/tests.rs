@@ -184,6 +184,7 @@ impl Store {
             validators: Validators::default(),
             fetched_at: at,
             last_used: at,
+            group: None,
         };
         self.metadata.put_entry(key(cache, k), entry).await.unwrap();
     }
@@ -829,6 +830,23 @@ impl EvictionView for Gated {
 }
 
 impl MetadataStore for Gated {
+    fn cache_objects(&self, cache: CacheName) -> BoxFuture<'_, Result<u64>> {
+        self.inner.cache_objects(cache)
+    }
+    fn top_groups(
+        &self,
+        cache: Option<CacheName>,
+        order: cachedaddy_api::UsageOrder,
+        limit: usize,
+    ) -> BoxFuture<'_, Result<Vec<cachedaddy_api::GroupUsage>>> {
+        self.inner.top_groups(cache, order, limit)
+    }
+    fn group_usage(
+        &self,
+        groups: Vec<(CacheName, String)>,
+    ) -> BoxFuture<'_, Result<Vec<cachedaddy_api::GroupUsage>>> {
+        self.inner.group_usage(groups)
+    }
     fn get_entry(&self, key: EntryKey) -> BoxFuture<'_, Result<Option<Entry>>> {
         Box::pin(async move {
             let entry = self.inner.get_entry(key).await;

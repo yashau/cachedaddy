@@ -556,6 +556,8 @@ impl Inner {
             validators: primary.validators.clone(),
             fetched_at: primary.fetched_at,
             last_used: SystemTime::now(),
+            // A variant counts in its primary's group: its bytes are stored too.
+            group: primary.group.clone(),
         };
         let key = variant_key(key, to);
         Ok(self

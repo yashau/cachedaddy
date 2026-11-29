@@ -79,10 +79,11 @@ pub async fn export_from(pool: &PgPool, out: impl Write) -> Result<Counts> {
             Option<String>,
             Vec<String>,
             Vec<String>,
+            Option<String>,
         );
         let mut entries = sqlx::query_as::<_, Columns>(
             "select cache, key, digest, size, fetched_at, last_used, etag, last_modified, \
-             header_names, header_values from entries order by cache, key",
+             header_names, header_values, grp from entries order by cache, key",
         )
         .fetch(&mut *tx);
         while let Some(row) = next(&mut entries).await {
@@ -97,6 +98,7 @@ pub async fn export_from(pool: &PgPool, out: impl Write) -> Result<Counts> {
                 last_modified,
                 names,
                 values,
+                group,
             ) = row.map_err(db)?;
             dump.entry(DumpEntry {
                 cache: cache_name(&cache)?,
@@ -108,6 +110,7 @@ pub async fn export_from(pool: &PgPool, out: impl Write) -> Result<Counts> {
                 last_modified,
                 fetched_at_ns: ns(fetched_at)?,
                 last_used_ns: ns(last_used)?,
+                group,
             })?;
         }
     }
@@ -229,8 +232,8 @@ pub async fn import_into(pool: &PgPool, input: impl BufRead, schema: &str) -> Re
     let mut tx = pool.begin().await.map_err(db)?;
     // Writers wait until the import is done; readers see the empty store meanwhile.
     sqlx::query(
-        "lock table entries, blobs, cache_blobs, cache_sizes, sizes, state, stats_hourly, \
-         stats_daily in exclusive mode",
+        "lock table entries, blobs, cache_blobs, cache_sizes, group_blobs, group_sizes, sizes, \
+         state, stats_hourly, stats_daily in exclusive mode",
     )
     .execute(&mut *tx)
     .await
@@ -390,6 +393,7 @@ struct Entries {
     modified: Vec<Option<String>>,
     // Header pairs as one JSON array each: PostgreSQL has no array of arrays of varying length.
     headers: Vec<String>,
+    groups: Vec<Option<String>>,
 }
 
 impl Entries {
@@ -410,6 +414,7 @@ impl Entries {
             .collect();
         self.headers
             .push(serde_json::to_string(&pairs).map_err(|error| Error::Other(Box::new(error)))?);
+        self.groups.push(entry.group);
         Ok(())
     }
 
@@ -417,17 +422,18 @@ impl Entries {
     async fn insert(self, conn: &mut PgConnection) -> Result<()> {
         let inserted: Vec<(String, String)> = sqlx::query_as(
             "insert into entries (cache, key, digest, size, fetched_at, last_used, etag, \
-             last_modified, header_names, header_values) \
+             last_modified, header_names, header_values, grp) \
              select cache, key, digest, size, fetched_at, last_used, etag, last_modified, \
                array(select h->>0 from jsonb_array_elements(headers::jsonb) with ordinality as x(h, i) \
                      order by i), \
                array(select h->>1 from jsonb_array_elements(headers::jsonb) with ordinality as x(h, i) \
-                     order by i) \
+                     order by i), \
+               grp \
              from unnest($1::text[], $2::text[], $3::bytea[], $4::int8[], $5::int8[], \
-                         $6::int8[], $7::text[], $8::text[], $9::text[]) \
+                         $6::int8[], $7::text[], $8::text[], $9::text[], $10::text[]) \
                with ordinality \
                as t(cache, key, digest, size, fetched_at, last_used, etag, last_modified, \
-                    headers, n) \
+                    headers, grp, n) \
              order by n \
              on conflict (cache, key) do nothing returning cache, key",
         )
@@ -440,6 +446,7 @@ impl Entries {
         .bind(&self.etags)
         .bind(&self.modified)
         .bind(&self.headers)
+        .bind(&self.groups)
         .fetch_all(&mut *conn)
         .await
         .map_err(db)?;
@@ -465,8 +472,8 @@ impl Entries {
 
 /// Derives every count from the entries, as `put_entry` would have kept them: a blob no record
 /// named gets one (the size and latest use of its entries); a referenced blob its count, no
-/// orphan mark, and the latest use of its entries if later; then the caches' counts and sizes and
-/// the totals.
+/// orphan mark, and the latest use of its entries if later; then the caches' and groups' counts,
+/// sizes and objects, and the totals.
 async fn derive(conn: &mut PgConnection) -> std::result::Result<(), sqlx::Error> {
     for statement in [
         "insert into blobs (digest, size, refs, last_used, orphaned_at) \
@@ -481,6 +488,18 @@ async fn derive(conn: &mut PgConnection) -> std::result::Result<(), sqlx::Error>
         "insert into cache_sizes (cache, shard, size) \
          select c.cache, get_byte(c.digest, 0) % 16, sum(b.size) \
          from cache_blobs c join blobs b using (digest) group by 1, 2",
+        // Every entry's blob is in its cache's (and group's) blobs, so each shard an entry counts
+        // in already has a row.
+        "update cache_sizes s set objects = t.n \
+         from (select cache, get_byte(digest, 0) % 16 shard, count(*) n from entries \
+               group by 1, 2) t \
+         where s.cache = t.cache and s.shard = t.shard",
+        "insert into group_blobs (cache, grp, digest, count) \
+         select cache, grp, digest, count(*) from entries where grp is not null \
+         group by cache, grp, digest",
+        "insert into group_sizes (cache, grp, shard, size, objects) \
+         select g.cache, g.grp, get_byte(g.digest, 0) % 16, sum(b.size), sum(g.count) \
+         from group_blobs g join blobs b using (digest) group by 1, 2, 3",
         "update sizes s set total = t.total, orphaned = t.orphaned \
          from (select get_byte(digest, 0) % 16 shard, sum(size) total, \
                       coalesce(sum(size) filter (where refs = 0), 0) orphaned \

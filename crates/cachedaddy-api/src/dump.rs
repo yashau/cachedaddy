@@ -8,7 +8,7 @@
 //! {"dump":{"version":2}}
 //! {"blob":{"digest":"<64 hex>","size":1234,"last_used_ns":…,"orphaned_at_ns":null}}
 //! …every blob record, then…
-//! {"entry":{"cache":"npm","key":"…","digest":"<64 hex>","size":1234,"headers":[["content-type","…"]],"etag":"\"abc\"","last_modified":null,"fetched_at_ns":…,"last_used_ns":…}}
+//! {"entry":{"cache":"npm","key":"…","digest":"<64 hex>","size":1234,"headers":[["content-type","…"]],"etag":"\"abc\"","last_modified":null,"fetched_at_ns":…,"last_used_ns":…,"group":"left-pad"}}
 //! …every entry, then…
 //! {"state":{"key":"acme/certificate/main","value":"<base64>"}}
 //! …every state document, then…
@@ -91,6 +91,8 @@ pub struct DumpEntry {
     pub fetched_at_ns: u64,
     /// When it was last used, in nanoseconds since the Unix epoch.
     pub last_used_ns: u64,
+    /// Its stats group, if any.
+    pub group: Option<String>,
 }
 
 /// One state document (`MetadataStore::state`).
@@ -253,6 +255,7 @@ struct EntryLine {
     last_modified: Option<String>,
     fetched_at_ns: u64,
     last_used_ns: u64,
+    group: Option<String>,
 }
 
 /// Writes a dump: the header when made, then every blob, every entry, every state document and
@@ -330,6 +333,7 @@ impl<W: Write> DumpWriter<W> {
                 last_modified: entry.last_modified,
                 fetched_at_ns: entry.fetched_at_ns,
                 last_used_ns: entry.last_used_ns,
+                group: entry.group,
             }),
         )?;
         self.counts.entries += 1;
@@ -497,39 +501,8 @@ impl<R: BufRead> DumpReader<R> {
                 (Section::Ended, _) => return Some(Err(bad("records after the end".to_owned()))),
                 (_, other) => return Some(Err(bad(format!("{other:?} is out of order")))),
             };
-            let record = match record {
-                Line::Blob(blob) => {
-                    self.counts.blobs += 1;
-                    parse_digest(&blob.digest).map(|digest| {
-                        Record::Blob(DumpBlob {
-                            digest,
-                            size: blob.size,
-                            last_used_ns: blob.last_used_ns,
-                            orphaned_at_ns: blob.orphaned_at_ns,
-                        })
-                    })
-                }
-                Line::Entry(entry) => {
-                    self.counts.entries += 1;
-                    entry_record(entry)
-                }
-                Line::State(state) => {
-                    self.counts.state += 1;
-                    STANDARD
-                        .decode(&state.value)
-                        .map(|value| {
-                            Record::State(DumpState {
-                                key: state.key,
-                                value,
-                            })
-                        })
-                        .map_err(|error| Error::Invalid(format!("state value: {error}")))
-                }
-                Line::Stats(stats) => {
-                    self.counts.stats += 1;
-                    stats_record(stats)
-                }
-                Line::Dump(_) | Line::End(_) => continue,
+            let Some(record) = self.record(record) else {
+                continue;
             };
             return Some(
                 record
@@ -540,6 +513,46 @@ impl<R: BufRead> DumpReader<R> {
                     }),
             );
         }
+    }
+}
+
+impl<R: BufRead> DumpReader<R> {
+    /// A record line as a record, counted; `None` for the header and the end.
+    fn record(&mut self, line: Line) -> Option<Result<Record>> {
+        Some(match line {
+            Line::Blob(blob) => {
+                self.counts.blobs += 1;
+                parse_digest(&blob.digest).map(|digest| {
+                    Record::Blob(DumpBlob {
+                        digest,
+                        size: blob.size,
+                        last_used_ns: blob.last_used_ns,
+                        orphaned_at_ns: blob.orphaned_at_ns,
+                    })
+                })
+            }
+            Line::Entry(entry) => {
+                self.counts.entries += 1;
+                entry_record(entry)
+            }
+            Line::State(state) => {
+                self.counts.state += 1;
+                STANDARD
+                    .decode(&state.value)
+                    .map(|value| {
+                        Record::State(DumpState {
+                            key: state.key,
+                            value,
+                        })
+                    })
+                    .map_err(|error| Error::Invalid(format!("state value: {error}")))
+            }
+            Line::Stats(stats) => {
+                self.counts.stats += 1;
+                stats_record(stats)
+            }
+            Line::Dump(_) | Line::End(_) => return None,
+        })
     }
 }
 
@@ -571,6 +584,7 @@ fn entry_record(entry: EntryLine) -> Result<Record> {
         last_modified: entry.last_modified,
         fetched_at_ns: entry.fetched_at_ns,
         last_used_ns: entry.last_used_ns,
+        group: entry.group,
     }))
 }
 
@@ -647,6 +661,7 @@ mod tests {
             last_modified: None,
             fetched_at_ns: 1,
             last_used_ns: 2,
+            group: Some("left-pad".to_owned()),
         }
     }
 

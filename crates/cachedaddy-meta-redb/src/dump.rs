@@ -119,6 +119,7 @@ pub(crate) fn export_from(db: &Database, out: impl Write) -> Result<Counts> {
             last_modified: entry.last_modified,
             fetched_at_ns: entry.fetched_at,
             last_used_ns: entry.last_used,
+            group: entry.group,
         })?;
     }
     for row in txn
@@ -218,13 +219,14 @@ fn apply(db: &Database, batch: &mut Vec<(usize, Record)>, durability: Durability
                         etag: entry.etag,
                         last_modified: entry.last_modified,
                         headers: entry.headers,
+                        group: entry.group,
                     };
                     tables
                         .put_entry(cache.as_str(), key.as_str(), &stored)
                         .map_err(at)?;
                 }
                 Record::State(state) => {
-                    tables.insert_state(&state.key, &state.value).map_err(at)?
+                    tables.insert_state(&state.key, &state.value).map_err(at)?;
                 }
                 Record::Stats(row) => tables
                     .insert_stats(

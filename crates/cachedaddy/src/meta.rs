@@ -248,6 +248,7 @@ mod tests {
             validators: Validators::default(),
             fetched_at: UNIX_EPOCH + Duration::from_secs(secs),
             last_used: UNIX_EPOCH + Duration::from_secs(secs),
+            group: None,
         }
     }
 
