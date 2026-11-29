@@ -342,6 +342,14 @@ async fn upstream_answer(
             })),
         ),
         ["doc"] => text(200, &[("content-type", "text/plain")], "see {{BASE}}/file"),
+        ["cc"] => text(
+            200,
+            &[
+                ("cache-control", "public, max-age=300"),
+                ("cache-control", "must-revalidate, no-transform"),
+            ],
+            "cache-controlled",
+        ),
         ["dated"] => text(
             200,
             &[
@@ -1529,6 +1537,46 @@ async fn the_fetch_completes_after_the_last_client_leaves() {
     assert_eq!(stored.expect("committed").size, len);
     assert_eq!(h.get(&path).await.body.unwrap(), data(len));
     assert_eq!(h.upstream.count(&format!("/gated/{len}/alone")), 1);
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn cache_control_is_the_caches_own_freshness() {
+    let h = Harness::new().await;
+    let max_age = |reply: &Reply| -> u64 {
+        let value = reply.header("cache-control");
+        let rest = value
+            .strip_prefix("public, no-transform, max-age=")
+            .unwrap_or_else(|| panic!("{value:?}"));
+        rest.parse().unwrap()
+    };
+    // Mutable for an hour: the upstream's `max-age=300` and `must-revalidate` give way to what
+    // is left of the cache's TTL, on the miss and on the hit; `public` and `no-transform` stay.
+    let miss = h.get("/h/cc").await;
+    assert!((3590..=3600).contains(&max_age(&miss)), "{miss:?}");
+    let hit = h.get("/h/cc").await;
+    assert!((3590..=3600).contains(&max_age(&hit)), "{hit:?}");
+    // Immutable: a year, and `immutable`.
+    for path in ["/i/cc", "/i/cc"] {
+        let reply = h.get(path).await;
+        assert_eq!(
+            reply.header("cache-control"),
+            "public, no-transform, max-age=31536000, immutable",
+            "{reply:?}"
+        );
+    }
+    assert_eq!(
+        h.get("/i/hello").await.header("cache-control"),
+        "max-age=31536000, immutable",
+        "without the upstream's"
+    );
+    // Past its TTL, an entry is fresh for no time at all, served stale too.
+    h.get("/m/cc").await;
+    let again = h.get("/m/cc").await;
+    assert_eq!(max_age(&again), 0, "{again:?}");
+    // A pass-through answer is the upstream's own.
+    let passed = h.get("/p/cc").await;
+    assert_eq!(passed.header("cache-control"), "public, max-age=300");
     h.stop().await;
 }
 

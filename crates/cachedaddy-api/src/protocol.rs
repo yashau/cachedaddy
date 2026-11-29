@@ -159,6 +159,64 @@ pub trait Protocol: Send + Sync + Debug {
         let _ = (path, status, message);
         None
     }
+
+    /// The `Cache-Control` a client is served with a cached object of `plan`, given how fresh
+    /// the cache holds it and the upstream's own `Cache-Control`, if it sent one. Freshness is
+    /// the cache's, never the upstream's (R18): a client's HTTP cache keeps the object no longer
+    /// than this cache would. `None` serves none. The default is [`cache_control`].
+    fn cache_control(
+        &self,
+        plan: &Plan,
+        freshness: Freshness,
+        upstream: Option<&str>,
+    ) -> Option<String> {
+        let _ = plan;
+        Some(cache_control(freshness, upstream))
+    }
+}
+
+/// How fresh the cache holds an object it serves, for [`Protocol::cache_control`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Freshness {
+    /// [`Class::Immutable`]: kept until evicted.
+    Immutable,
+    /// [`Class::Mutable`]: fresh for this much longer; zero when it is served stale or after its
+    /// time.
+    Remaining(Duration),
+}
+
+/// A year, the longest `max-age` worth sending (RFC 9111 5.2.2.1 lets a cache treat anything
+/// larger as this much), for immutable objects.
+pub const IMMUTABLE_MAX_AGE: Duration = Duration::from_secs(365 * 24 * 60 * 60);
+
+/// The default `Cache-Control`: the upstream's `public`, `private` and `no-transform`
+/// directives, which say who may keep the object and whether it may be transformed, followed by
+/// the cache's own freshness: `max-age=<seconds left>` for a mutable object, `max-age=31536000,
+/// immutable` for an immutable one. The upstream's own freshness directives (`max-age`,
+/// `s-maxage`, `no-cache`, `must-revalidate`, `stale-while-revalidate`...) are dropped, since
+/// the cache revalidates on its own schedule.
+#[must_use]
+pub fn cache_control(freshness: Freshness, upstream: Option<&str>) -> String {
+    let mut directives: Vec<String> = upstream
+        .into_iter()
+        .flat_map(|value| value.split(','))
+        .filter_map(|directive| {
+            let name = directive.split('=').next().unwrap_or_default().trim();
+            ["public", "private", "no-transform"]
+                .iter()
+                .find(|kept| name.eq_ignore_ascii_case(kept))
+                .map(|kept| (*kept).to_owned())
+        })
+        .collect();
+    directives.dedup();
+    match freshness {
+        Freshness::Immutable => {
+            directives.push(format!("max-age={}", IMMUTABLE_MAX_AGE.as_secs()));
+            directives.push("immutable".to_owned());
+        }
+        Freshness::Remaining(left) => directives.push(format!("max-age={}", left.as_secs())),
+    }
+    directives.join(", ")
 }
 
 /// A `WWW-Authenticate` challenge from an upstream, parsed: the scheme and its parameters
@@ -272,4 +330,35 @@ pub struct Document {
     pub headers: Headers,
     /// The bytes.
     pub body: Bytes,
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::{Freshness, cache_control};
+
+    #[test]
+    fn cache_control_keeps_who_may_store_and_replaces_freshness() {
+        let left = Freshness::Remaining(Duration::from_millis(90_900));
+        assert_eq!(cache_control(left, None), "max-age=90");
+        assert_eq!(
+            cache_control(
+                left,
+                Some("Public, max-age=300, s-maxage=600, must-revalidate, no-transform")
+            ),
+            "public, no-transform, max-age=90"
+        );
+        assert_eq!(
+            cache_control(
+                Freshness::Immutable,
+                Some("private, no-cache=\"set-cookie\"")
+            ),
+            "private, max-age=31536000, immutable"
+        );
+        assert_eq!(
+            cache_control(Freshness::Remaining(Duration::ZERO), Some("no-store")),
+            "max-age=0"
+        );
+    }
 }

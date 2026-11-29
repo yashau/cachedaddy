@@ -52,7 +52,7 @@ registry line. Nothing in the core changes.
 
 | Trait | Plugins | The core guarantees | A plugin must |
 |---|---|---|---|
-| Protocol | oci, apt, npm, pypi, maven, go, crates, composer, http, git, actions, tuf | routing, access, storage, coalescing, freshness bookkeeping, revalidation, stale-on-failure, ranges, eviction, stats, metrics; every response streamed | map a request to a cache key, a class (immutable, mutable with TTL, synthesised, pass-through, write) and an upstream request; give expected digests where known; rewrite or synthesise documents (pure, bounded by the memory cap); name its stats group; optionally set its negative TTL, name an upstream's redirect hosts (`redirect_hosts`), answer an upstream's token challenge (`token_request`, `token`, `token_scope`), revalidate by `HEAD` (`head_validator`), record an object under its digest too (`digest_key`), answer an upstream's final 401 or 403 (`upstream_refused`) and word the core's errors (`error_document`); never touch storage or the network directly |
+| Protocol | oci, apt, npm, pypi, maven, go, crates, composer, http, git, actions, tuf | routing, access, storage, coalescing, freshness bookkeeping, revalidation, stale-on-failure, ranges, eviction, stats, metrics; every response streamed | map a request to a cache key, a class (immutable, mutable with TTL, synthesised, pass-through, write) and an upstream request; give expected digests where known; rewrite or synthesise documents (pure, bounded by the memory cap); name its stats group; optionally set its negative TTL, name an upstream's redirect hosts (`redirect_hosts`), answer an upstream's token challenge (`token_request`, `token`, `token_scope`), revalidate by `HEAD` (`head_validator`), record an object under its digest too (`digest_key`), answer an upstream's final 401 or 403 (`upstream_refused`), word the core's errors (`error_document`) and the `Cache-Control` clients get (`cache_control`); never touch storage or the network directly |
 | Blob store | fs, s3 | calls `put` only with a verified hash and the exact bytes; never reads an object it has not committed | the five operations in *Blob store*; idempotent `put`; check each body against its digest and size; never show a partial object; ranged reads; durable once `put` returns |
 | Metadata store | redb, postgres | reference-changing writes go through one call each; touches arrive in batches | atomic transactions over entries, blobs and counts; the eviction queries and `evict` returning what it dropped; reconciliation's `known_blobs` and `adopt_orphans` (stats, Actions, ACME and export queries join with those features); safe for concurrent callers; report the memory it keeps (`memory`), counted in the cap |
 | Coordination | in-process, postgres | asks for a lease before an upstream fetch, renews it while fetching and releases the latest renewal when the fetch ends (also when it is stopped at shutdown) | grant at most one live lease per key; expire leases of a dead owner, by one clock for every replica; give every grant a fencing token larger than any before it for the key, and renew or release only by key and token; report the owner's address |
@@ -303,7 +303,7 @@ revalidation fails (every upstream unreachable, timed out or 5xx) is served stal
 fetched_at + ttl + fetch.stale_if_error` (default `1d`; `0ms` never serves stale). A 404 on
 revalidation is not a failure: it is answered and remembered. Immutable entries are never stale.
 
-**Responses.** Stored with an entry and replayed: `content-type`, `content-encoding`,
+**Responses.** Stored with an entry and replayed: `cache-control` (reworded, below), `content-type`, `content-encoding`,
 `content-language`, `content-disposition`, `docker-content-digest`,
 `docker-distribution-api-version`. Served: `Content-Length`, `ETag` (upstream's for bytes stored
 unchanged; `"sha256-<hex>"` when upstream gave none or the document was rewritten),
@@ -315,6 +315,24 @@ allows it). **A range of an object still arriving:** with upstream's length know
 from the spool as the bytes land (its last byte after verification); without one, it waits for
 the whole body. HEAD answers the same head without a body; a HEAD that misses starts (or joins)
 the full fetch and answers at its head, so it fills the cache.
+
+**Cache-Control.** A cached object is served with a `Cache-Control` that is the cache's own view
+of its freshness (R18), worded by `Protocol::cache_control` from the class, the time left and
+the upstream's stored `Cache-Control`. The default keeps the upstream's `public`, `private` and
+`no-transform` (who may keep it, whether it may be transformed) and drops its freshness
+directives (`max-age`, `s-maxage`, `no-cache`, `must-revalidate`, `stale-while-revalidate`...),
+then adds `max-age=<seconds left of the TTL>` for a mutable object (`0` once it is past its TTL or
+served stale) or `max-age=31536000, immutable` for an immutable one. A client's own HTTP cache so
+never keeps an object longer than this cache would, and needs no heuristic from `Last-Modified`.
+`public` is never added, so a shared cache in front still stores nothing asked with
+`Authorization` (RFC 9111 3.5). A pass-through answer keeps the upstream's `Cache-Control` as
+sent; a synthesised or negative answer has none. What the clients do with it: npm's
+make-fetch-happen serves a packument from its own cache while `max-age` lasts (the registry sends
+`public, max-age=300`; the cache's `metadata_ttl` is 30 minutes, so npm may keep one up to what
+is left of that, never longer than the cache itself would) and keeps immutable tarballs by
+integrity anyway; uv honours `max-age` and `immutable` (RFC 8246) in its HTTP cache; pip sends
+`Cache-Control: max-age=0` for index pages, so it revalidates every time, with the ETag; apt,
+Maven and the OCI clients keep no HTTP cache of these responses.
 
 **Memory cap.** Set aside first: the metadata store's own cache (`MetadataStore::memory`, redb's
 `cache_size`) and, per listener, `max_connections` times (`max_header_size` + 128 KiB) for

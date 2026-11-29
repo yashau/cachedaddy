@@ -37,8 +37,8 @@ use std::time::{Duration, SystemTime};
 use bytes::{Bytes, BytesMut};
 use cachedaddy_api::{
     Acquired, BlobStore, BoxFuture, ByteRange, ByteStream, CacheKey, CacheName, Class, Coordinator,
-    Digest, Document, Entry, EntryKey, Error, Headers, Lease, LeaseKey, MetadataStore, Method,
-    Plan, Request, Result, UpstreamRequest, Validators,
+    Digest, Document, Entry, EntryKey, Error, Freshness, Headers, Lease, LeaseKey, MetadataStore,
+    Method, Plan, Request, Result, UpstreamRequest, Validators,
 };
 use http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header};
 use opentelemetry::KeyValue;
@@ -92,8 +92,10 @@ const WARN_EVERY: Duration = Duration::from_mins(1);
 const REWRITE_FACTOR: u64 = 3;
 
 /// Upstream fields stored with an entry and replayed to clients. Validators are kept apart, and
-/// lengths and ranges are the core's.
-const STORED: [&str; 6] = [
+/// lengths and ranges are the core's. `cache-control` is served as the protocol words it from
+/// the cache's own freshness ([`cachedaddy_api::Protocol::cache_control`]).
+const STORED: [&str; 7] = [
+    "cache-control",
     "content-type",
     "content-encoding",
     "content-language",
@@ -388,6 +390,35 @@ fn served_etag(entry: &Entry, rewritten: bool) -> String {
     match &entry.validators.etag {
         Some(etag) if !rewritten => etag.clone(),
         _ => format!("\"sha256-{}\"", entry.digest),
+    }
+}
+
+/// Replaces the upstream's `Cache-Control` in `headers` with the protocol's for an object of
+/// `plan` fetched or revalidated at `fetched_at`: a mutable one is fresh for what is left of its
+/// TTL (none when stale), an immutable one for good.
+fn set_cache_control(headers: &mut HeaderMap, route: &Route, plan: &Plan, fetched_at: SystemTime) {
+    let upstream: Vec<&str> = headers
+        .get_all(header::CACHE_CONTROL)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .collect();
+    let upstream = (!upstream.is_empty()).then(|| upstream.join(", "));
+    headers.remove(header::CACHE_CONTROL);
+    let freshness = match plan.class {
+        Class::Mutable { ttl } => Freshness::Remaining(
+            fetched_at
+                .checked_add(ttl)
+                .and_then(|until| until.duration_since(SystemTime::now()).ok())
+                .unwrap_or_default(),
+        ),
+        _ => Freshness::Immutable,
+    };
+    if let Some(value) = route
+        .protocol
+        .cache_control(plan, freshness, upstream.as_deref())
+        .and_then(|value| HeaderValue::from_str(&value).ok())
+    {
+        headers.insert(header::CACHE_CONTROL, value);
     }
 }
 
@@ -929,6 +960,7 @@ impl Inner {
     ) -> Result<Option<Response>> {
         let etag = served_etag(entry, plan.rewrite);
         let mut headers = header_map(&entry.headers);
+        set_cache_control(&mut headers, route, plan, entry.fetched_at);
         if let Ok(value) = HeaderValue::from_str(&etag) {
             headers.insert(header::ETAG, value);
         }
@@ -1014,7 +1046,6 @@ impl Inner {
                 Err(error) => return Err(error),
             }
         };
-        let _ = route;
         let mut response = Response::new(body);
         *response.status_mut() = status;
         *response.headers_mut() = headers;
@@ -1493,6 +1524,7 @@ impl Inner {
         let upstream_headers = answer.headers.clone();
         if publish {
             let mut headers = header_map(&stored_headers(&upstream_headers));
+            set_cache_control(&mut headers, route, &job.plan, SystemTime::now());
             for name in [header::ETAG, header::LAST_MODIFIED] {
                 if let Some(value) = upstream_headers.get(&name) {
                     headers.insert(name, value.clone());

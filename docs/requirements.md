@@ -61,7 +61,9 @@ artefact's bytes.
 - **R18. Freshness from the protocol**, not from upstream cache headers: immutable artefacts kept
   until evicted; indexes and metadata for a per-cache, per-pattern time; expired entries
   revalidated with ETag or Last-Modified. Defaults follow each ecosystem (minutes, not seconds:
-  a metadata freshness that is too short makes every install wait on upstream).
+  a metadata freshness that is too short makes every install wait on upstream). Clients are
+  served a `Cache-Control` of the cache's own freshness: what is left of a mutable entry's time,
+  and `immutable` for an immutable one.
 - **R19. Stale on failure:** when upstream errors or times out, the last good copy of an index is
   served, and the response says so.
 - **R20. Ranges:** client `Range` requests served from storage, including while the object is
