@@ -506,6 +506,7 @@ impl Object<'_> {
                         authorization: None,
                         at: Some(&self.url),
                         range: Some((&range, self.shape.validator.value())),
+                        group: self.job.plan.group.as_deref(),
                     };
                     match inner.client.send(call).await {
                         Ok(answer) if answer.status == StatusCode::PARTIAL_CONTENT => {

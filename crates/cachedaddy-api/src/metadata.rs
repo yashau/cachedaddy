@@ -159,6 +159,39 @@ pub trait MetadataStore: EvictionView {
         days_before: SystemTime,
     ) -> BoxFuture<'_, Result<u64>>;
 
+    /// How many entries `cache` has.
+    ///
+    /// # Errors
+    ///
+    /// The backend's error.
+    fn cache_objects(&self, cache: CacheName) -> BoxFuture<'_, Result<u64>>;
+
+    /// The stats groups (R38) with the most bytes or entries, most first, ties by cache then
+    /// group (by bytes); of one cache, or of every cache. A group's bytes count each blob its
+    /// entries refer to once, as [`EvictionView::cache_size`] does for a cache; its objects are
+    /// its entries. Entries without a group are in no group. Kept by the store in the same
+    /// transactions as the entries, so they are always the entries' sums.
+    ///
+    /// # Errors
+    ///
+    /// The backend's error.
+    fn top_groups(
+        &self,
+        cache: Option<CacheName>,
+        order: UsageOrder,
+        limit: usize,
+    ) -> BoxFuture<'_, Result<Vec<GroupUsage>>>;
+
+    /// The usage of each of these groups that has entries, in the order given.
+    ///
+    /// # Errors
+    ///
+    /// The backend's error.
+    fn group_usage(
+        &self,
+        groups: Vec<(CacheName, String)>,
+    ) -> BoxFuture<'_, Result<Vec<GroupUsage>>>;
+
     /// The memory the store keeps for itself (a page cache), in bytes, which the core counts
     /// against the memory cap (R28). The default is none.
     fn memory(&self) -> u64 {
@@ -218,6 +251,50 @@ pub struct EntryKey {
     pub key: CacheKey,
 }
 
+/// What one stats group (R38) holds now: [`MetadataStore::top_groups`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GroupUsage {
+    /// The cache.
+    pub cache: CacheName,
+    /// The group, as the protocol names it ([`crate::Plan::group`]).
+    pub group: String,
+    /// The bytes of the distinct blobs its entries refer to.
+    pub bytes: u64,
+    /// Its entries.
+    pub objects: u64,
+}
+
+/// Ranks groups as [`MetadataStore::top_groups`] answers: most bytes or entries first, ties by
+/// cache then group (by bytes), at most `limit`. For backends that rank in memory.
+#[must_use]
+pub fn rank_groups(
+    mut groups: Vec<GroupUsage>,
+    order: UsageOrder,
+    limit: usize,
+) -> Vec<GroupUsage> {
+    let key = |usage: &GroupUsage| match order {
+        UsageOrder::Bytes => usage.bytes,
+        UsageOrder::Objects => usage.objects,
+    };
+    groups.sort_by(|a, b| {
+        key(b)
+            .cmp(&key(a))
+            .then_with(|| a.cache.as_str().cmp(b.cache.as_str()))
+            .then_with(|| a.group.cmp(&b.group))
+    });
+    groups.truncate(limit);
+    groups
+}
+
+/// What [`MetadataStore::top_groups`] ranks by.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UsageOrder {
+    /// [`GroupUsage::bytes`].
+    Bytes,
+    /// [`GroupUsage::objects`].
+    Objects,
+}
+
 /// One cached object of one cache.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Entry {
@@ -233,6 +310,9 @@ pub struct Entry {
     pub fetched_at: SystemTime,
     /// When a client last used it, as of the last flush of touches.
     pub last_used: SystemTime,
+    /// The stats group it counts in ([`crate::Plan::group`] of the request that stored it), if
+    /// any: what [`MetadataStore::top_groups`] adds up.
+    pub group: Option<String>,
 }
 
 /// The upstream validators of an entry.

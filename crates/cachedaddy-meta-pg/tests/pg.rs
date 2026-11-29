@@ -48,6 +48,7 @@ fn entry(digest: Digest, size: u64, secs: u64) -> Entry {
         },
         fetched_at: UNIX_EPOCH + Duration::from_secs(secs),
         last_used: UNIX_EPOCH + Duration::from_secs(secs) + Duration::from_nanos(5),
+        group: Some("left-pad".to_owned()),
     }
 }
 
