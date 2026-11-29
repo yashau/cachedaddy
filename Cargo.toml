@@ -21,6 +21,7 @@ cachedaddy-conformance = { path = "crates/cachedaddy-conformance" }
 cachedaddy-core = { path = "crates/cachedaddy-core" }
 cachedaddy-meta-redb = { path = "crates/cachedaddy-meta-redb" }
 cachedaddy-proto-http = { path = "crates/cachedaddy-proto-http" }
+cachedaddy-proto-npm = { path = "crates/cachedaddy-proto-npm" }
 cachedaddy-proto-oci = { path = "crates/cachedaddy-proto-oci" }
 cachedaddy-proto-pypi = { path = "crates/cachedaddy-proto-pypi" }
 bytes = "1.12.2"

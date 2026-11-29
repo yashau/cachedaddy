@@ -89,6 +89,30 @@ upstreams low (the 64-client tests hit the cache, which makes one upstream fetch
 | `09-logs.sh` | every WARN and ERROR of the run, and the health endpoints through a drain |
 | `blob-s3.sh` | the S3 blob store, on its own unit (`cachedaddy-blob-s3`, port 18120) in front of an origin it starts on the client (no internet): a 1 GiB file cold, warm and 32 parallel, on S3 and on the filesystem for comparison; eviction and the orphan sweep deleting objects while a client reads a pinned one; a stray object adopted and swept; a deleted object fetched again. It names the S3 store by an environment file on the server (`E2E_S3_ENV`: `S3_ENDPOINT`, `S3_BUCKET`, `S3_REGION`, `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`), which only the unit and curl read, and uses the key prefix `E2E_S3_PREFIX` (default `blob-s3-test/`), emptied by its `clean` step. Its other variables are at its top. `blob-s3.sh origin s3 fs evict clean` |
 
+## The npm cache
+
+`npm.sh` runs its own instance beside the generic ones (unit `cachedaddy-npm`, plain HTTP on
+`E2E_NPM_PORT`, default 18101, admin on `127.0.0.1:28101`, data in `/var/lib/cachedaddy-npm`),
+in front of `E2E_NPM_UPSTREAM` (registry.npmjs.org). On the client it pins npm (with node), pnpm,
+Yarn 1, Yarn 2+ and bun through mise, one directory each, and installs
+[npm/package.json](npm/package.json) (about 350 packages, scoped and platform-specific ones
+among them):
+
+```sh
+E2E_BINARY=src-npm/target/release/cachedaddy ./npm.sh server clients
+./npm.sh cold-warm      # per client: direct, then cold, warm and warm again through an empty cache
+./npm.sh parallel       # 16 npm ci of one cold set at once: upstream fetches per distinct object
+./npm.sh extras         # npm view, dist-tag, audit, search, ping, publish refused, an alias
+./npm.sh cleanup        # stops and disables the unit, deletes its data and the hosts line
+```
+
+The lockfiles are compared with the direct install's, with the registry's URL normalised (npm,
+Yarn 1 and bun record tarball URLs). Each check is a `PASS` or `FAIL` line in `checks.txt`.
+`E2E_NPM_CLIENTS`, `E2E_NPM_PARALLEL`, the pinned versions (`E2E_NODE`, `E2E_PNPM`, `E2E_YARN1`,
+`E2E_BERRY`, `E2E_BUN`) and `E2E_NPM_PACKAGE_JSON` change what runs; sixteen npm processes need
+`E2E_NPM_PARALLEL_NODE_OPTIONS` (a small heap) to fit a 4 GB client. It fetches about 2.5 GB
+from the registry in all (packuments arrive uncompressed, see design.md, *npm*).
+
 Each script prints what it measured and `PASS` or `FAIL` lines, and appends them to
 `$E2E_OUT/checks.txt`. A FAIL is a finding to chase, not something to rerun until it passes.
 

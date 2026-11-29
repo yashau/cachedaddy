@@ -1,0 +1,351 @@
+//! The npm registry protocol of cachedaddy (`type = "npm"`, R3): a read-only pull-through cache
+//! of an npm registry (registry.npmjs.org by default, or any registry speaking its API).
+//!
+//! - **Packuments** (`/<name>`, `/@scope%2fname`) are mutable, fresh for `metadata_ttl` (30
+//!   minutes) and then revalidated with upstream's `ETag`. The abbreviated form (`Accept:
+//!   application/vnd.npm.install-v1+json`, what installers ask for) and the full form are two
+//!   entries. Each is rewritten so every `dist.tarball` on the upstream names the cache, through
+//!   the alias the client used.
+//! - **Version documents** (`/<name>/<version or tag>`) likewise, their one `dist.tarball`
+//!   rewritten.
+//! - **Tarballs** (`/<name>/-/<file>`) are immutable: npm never lets a name and version be
+//!   published twice.
+//! - **dist-tags** (`/-/package/<name>/dist-tags`), the registry's signing keys
+//!   (`/-/npm/v1/keys`) and a version's attestations (`/-/npm/v1/attestations/<name>@<version>`)
+//!   are mutable like packuments, not rewritten.
+//! - **Online endpoints** (audit, search, ping) are forwarded uncached, or refused with
+//!   `online = "refuse"`.
+//! - **Everything else** is refused: writes (publish, login, dist-tag changes, deprecate) with
+//!   400, other `/-/` endpoints (whoami, tokens, orgs, teams, hooks) with 404, without asking
+//!   upstream (R43).
+
+mod config;
+mod json;
+mod path;
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use cachedaddy_api::{
+    BoxFuture, Bytes, CacheKey, Class, Document, Error, Headers, Method, Plan, Request, Result,
+    UpstreamRequest,
+};
+
+pub use config::{NpmConfig, Online, Upstream};
+
+use json::Step;
+use path::Target;
+
+/// The media type of the abbreviated ("corgi") packument.
+pub const ABBREVIATED: &str = "application/vnd.npm.install-v1+json";
+
+/// What is asked of upstream for an abbreviated packument: npm's own `Accept` (pacote's
+/// `corgiDoc`), so a registry without the abbreviated form answers with the full one.
+const ABBREVIATED_ACCEPT: &str =
+    "application/vnd.npm.install-v1+json; q=1.0, application/json; q=0.8, */*";
+
+/// Where tarball URLs are in a packument, and in a version document.
+const PACKUMENT_TARBALLS: [Step; 4] = [
+    Step::Key("versions"),
+    Step::Any,
+    Step::Key("dist"),
+    Step::Key("tarball"),
+];
+const VERSION_TARBALL: [Step; 2] = [Step::Key("dist"), Step::Key("tarball")];
+
+/// The audit endpoints: npm's bulk advisories (npm 7 and later) and the older quick audit.
+const AUDIT: [&str; 3] = [
+    "/-/npm/v1/security/advisories/bulk",
+    "/-/npm/v1/security/audits/quick",
+    "/-/npm/v1/security/audits",
+];
+
+/// The factory, registered as `type = "npm"`.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Factory;
+
+impl cachedaddy_api::Factory for Factory {
+    type Plugin = dyn cachedaddy_api::Protocol;
+    type Config = NpmConfig;
+    const TYPE: &'static str = "npm";
+
+    fn build(&self, config: NpmConfig) -> BoxFuture<'static, Result<Arc<Self::Plugin>>> {
+        Box::pin(async move { Ok(Arc::new(Npm::new(config)) as Arc<Self::Plugin>) })
+    }
+}
+
+/// One `npm` cache.
+#[derive(Debug)]
+pub struct Npm {
+    config: NpmConfig,
+}
+
+impl Npm {
+    /// A cache with these settings.
+    #[must_use]
+    pub const fn new(config: NpmConfig) -> Self {
+        Self { config }
+    }
+
+    const fn metadata(&self) -> Class {
+        Class::Mutable {
+            ttl: self.config.metadata_ttl.0,
+        }
+    }
+
+    fn upstream(&self, method: Method, path: &str, query: Option<&str>) -> UpstreamRequest {
+        let url = match query {
+            Some(query) => format!("{}{path}?{query}", self.config.upstream.as_str()),
+            None => format!("{}{path}", self.config.upstream.as_str()),
+        };
+        UpstreamRequest {
+            method,
+            url,
+            headers: Headers::new(),
+        }
+    }
+
+    /// A request under `/-/`: the registry's own endpoints.
+    fn special(&self, request: &Request) -> Result<Plan> {
+        let path = request.path.as_str();
+        let online = self.config.online == Online::PassThrough;
+        let read = matches!(request.method, Method::Get | Method::Head);
+        if let Some(below) = path.strip_prefix("/-/package") {
+            // `npm dist-tag ls`: `/-/package/<escaped name>/dist-tags`; `add` and `rm` write.
+            if !read {
+                return Err(read_only());
+            }
+            return match path::package_target(below)? {
+                Target::Version(name, tags) if tags == "dist-tags" => {
+                    let mut upstream = self.upstream(
+                        Method::Get,
+                        &format!("/-/package/{}/dist-tags", name.escaped()),
+                        None,
+                    );
+                    upstream.headers.append("accept", "application/json");
+                    Ok(plan(
+                        format!("/-/package/{}/dist-tags", name.full()),
+                        self.metadata(),
+                        upstream,
+                        false,
+                        Some(name.full()),
+                    ))
+                }
+                _ => Err(Error::NotFound),
+            };
+        }
+        if path == "/-/npm/v1/keys" && read {
+            let mut upstream = self.upstream(Method::Get, path, None);
+            upstream.headers.append("accept", "application/json");
+            return Ok(plan(
+                path.to_owned(),
+                self.metadata(),
+                upstream,
+                false,
+                None,
+            ));
+        }
+        if let Some(spec) = path.strip_prefix("/-/npm/v1/attestations/") {
+            // `<name>@<version>`, the scope's `/` encoded, as npm and pnpm send it. A version's
+            // attestations are read on every install by pnpm 12 (seen on the test VMs) and by
+            // `npm audit signatures`, so they are kept like the signing keys.
+            let decoded = path::decode(spec)?;
+            let valid = !spec.contains('/')
+                && decoded.split('/').count() <= 2
+                && decoded.split('/').all(path::valid_file);
+            if !read || !valid {
+                return Err(if read { Error::NotFound } else { read_only() });
+            }
+            let escaped = decoded.replacen('/', "%2f", 1);
+            let mut upstream = self.upstream(
+                Method::Get,
+                &format!("/-/npm/v1/attestations/{escaped}"),
+                None,
+            );
+            upstream.headers.append("accept", "application/json");
+            let key = format!("/-/npm/v1/attestations/{decoded}");
+            return Ok(plan(key, self.metadata(), upstream, false, None));
+        }
+        let pass = if AUDIT.contains(&path) {
+            request.method == Method::Post
+        } else if path == "/-/v1/search" || path == "/-/ping" {
+            read
+        } else {
+            false
+        };
+        if !pass {
+            return Err(if read { Error::NotFound } else { read_only() });
+        }
+        if !online {
+            return Err(Error::NotFound);
+        }
+        let query = request.query.as_deref().filter(|query| !query.is_empty());
+        let mut upstream = self.upstream(request.method, path, query);
+        for name in ["accept", "content-type", "content-encoding"] {
+            if let Some(value) = request.headers.get(name) {
+                upstream.headers.append(name, value);
+            }
+        }
+        Ok(plan(
+            path.to_owned(),
+            Class::PassThrough,
+            upstream,
+            false,
+            None,
+        ))
+    }
+
+    /// The cache's URL for a tarball URL, if it is a tarball on the upstream: the same path
+    /// below `base_url`. Anything else (another host, a query, a path that is not a tarball's)
+    /// is left as it is, and the client fetches it from where it points.
+    fn tarball_url(&self, base_url: &str, url: &str) -> Option<String> {
+        let below = self.config.upstream.below(url)?;
+        if below.contains(['?', '#']) {
+            return None;
+        }
+        matches!(path::package_target(below), Ok(Target::Tarball(..)))
+            .then(|| format!("{base_url}{below}"))
+    }
+}
+
+/// A plan with one upstream and no expected digest (npm publishes none in SHA-256, design.md
+/// *npm*).
+fn plan(
+    key: String,
+    class: Class,
+    upstream: UpstreamRequest,
+    rewrite: bool,
+    group: Option<String>,
+) -> Plan {
+    Plan {
+        key: CacheKey::new(key),
+        class,
+        upstreams: vec![upstream],
+        expected_digest: None,
+        rewrite,
+        group,
+    }
+}
+
+/// Which packument a request gets. A GET gets the abbreviated one when its `Accept` names
+/// `application/vnd.npm.install-v1+json` with a quality above zero, as the registry answers.
+///
+/// A HEAD has no body to choose by, so it gets the abbreviated one whenever its `Accept` allows
+/// it (none, `*/*` or `application/*` count too): pnpm 12 sends `HEAD /<name>` with `Accept:
+/// */*` for every package of a frozen install, seen on the test VMs, and answering it from the
+/// abbreviated entry the install already filled saves fetching every full packument for a head.
+fn wants_abbreviated(method: Method, headers: &Headers) -> bool {
+    // The quality of the abbreviated type named outright, and whether a wildcard accepting it
+    // has a quality above zero.
+    let mut named = None;
+    let mut wildcard = false;
+    let mut any = false;
+    for range in headers
+        .iter()
+        .filter(|(name, _)| *name == "accept")
+        .flat_map(|(_, value)| value.split(','))
+    {
+        any = true;
+        let mut parts = range.split(';');
+        let media = parts.next().unwrap_or_default().trim();
+        let q = parts
+            .filter_map(|param| param.split_once('='))
+            .find(|(name, _)| name.trim().eq_ignore_ascii_case("q"))
+            .map_or(1.0, |(_, q)| q.trim().parse::<f32>().unwrap_or(0.0));
+        if media.eq_ignore_ascii_case(ABBREVIATED) {
+            named = Some(q);
+        } else if media == "*/*" || media.eq_ignore_ascii_case("application/*") {
+            wildcard |= q > 0.0;
+        }
+    }
+    match named {
+        Some(q) => q > 0.0,
+        None => method == Method::Head && (wildcard || !any),
+    }
+}
+
+fn read_only() -> Error {
+    Error::Invalid(
+        "this npm cache is read-only: publish, login and other writes go to the registry itself"
+            .to_owned(),
+    )
+}
+
+impl cachedaddy_api::Protocol for Npm {
+    fn classify(&self, request: &Request) -> Result<Plan> {
+        if request.path.starts_with("/-/") || request.path == "/-" {
+            return self.special(request);
+        }
+        if !matches!(request.method, Method::Get | Method::Head) {
+            return Err(read_only());
+        }
+        // Package paths take no query: none of npm's clients send one, and it would not change
+        // what the registry answers.
+        let target = path::package_target(&request.path)?;
+        let metadata = self.metadata();
+        Ok(match target {
+            Target::Packument(name) => {
+                let abbreviated = wants_abbreviated(request.method, &request.headers);
+                let mut upstream =
+                    self.upstream(Method::Get, &format!("/{}", name.escaped()), None);
+                let (key, accept) = if abbreviated {
+                    (format!("/{}#install-v1", name.full()), ABBREVIATED_ACCEPT)
+                } else {
+                    (format!("/{}", name.full()), "application/json")
+                };
+                upstream.headers.append("accept", accept);
+                plan(key, metadata, upstream, true, Some(name.full()))
+            }
+            Target::Version(name, version) => {
+                let mut upstream =
+                    self.upstream(Method::Get, &format!("/{}/{version}", name.escaped()), None);
+                upstream.headers.append("accept", "application/json");
+                plan(
+                    format!("/{}/{version}", name.full()),
+                    metadata,
+                    upstream,
+                    true,
+                    Some(name.full()),
+                )
+            }
+            Target::Tarball(name, file) => {
+                let path = format!("/{}/-/{file}", name.full());
+                let upstream = self.upstream(Method::Get, &path, None);
+                plan(path, Class::Immutable, upstream, false, Some(name.full()))
+            }
+        })
+    }
+
+    fn rewrite(&self, request: &Request, document: Document) -> Result<Document> {
+        let (steps, packument): (&[Step], bool) = match path::package_target(&request.path)? {
+            Target::Packument(_) => (&PACKUMENT_TARBALLS, true),
+            Target::Version(..) => (&VERSION_TARBALL, false),
+            Target::Tarball(..) => {
+                return Err(Error::Invalid("a tarball is never rewritten".to_owned()));
+            }
+        };
+        let base = request.base_url.as_str();
+        let body = json::rewrite_strings(&document.body, steps, |url| self.tarball_url(base, url))
+            .map_err(|error| {
+                Error::Invalid(format!("the registry's answer is not JSON: {error}"))
+            })?;
+        let mut headers = document.headers;
+        if packument {
+            // One URL, two representations by `Accept`: a client's HTTP cache (npm's
+            // make-fetch-happen, a proxy in front) must not hand one out for the other, so `npm
+            // view` after `npm install` still sees the full document.
+            headers.append("vary", "accept");
+        }
+        Ok(Document {
+            headers,
+            body: Bytes::from(body),
+        })
+    }
+
+    fn negative_ttl(&self) -> Duration {
+        self.config.negative_ttl.0
+    }
+}
+
+#[cfg(test)]
+mod tests;

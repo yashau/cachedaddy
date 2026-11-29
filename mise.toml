@@ -46,7 +46,7 @@ run = """
 set -eu
 clippy() { cargo clippy -p cachedaddy --all-targets --locked "$@" -- -D warnings; }
 clippy --no-default-features
-for feature in blob-fs blob-s3 meta-redb proto-http proto-oci proto-pypi; do
+for feature in blob-fs blob-s3 meta-redb proto-http proto-npm proto-oci proto-pypi; do
   clippy --no-default-features --features "$feature"
 done
 clippy
