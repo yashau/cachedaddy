@@ -38,6 +38,7 @@ use crate::{Drained, InProcessCoordinator, Metrics, Route, RouteTable, Server, S
 /// A request the upstream saw.
 #[derive(Debug, Clone)]
 struct Seen {
+    method: http::Method,
     path: String,
     headers: HeaderMap,
 }
@@ -47,6 +48,8 @@ pub(crate) struct UpstreamState {
     seen: Mutex<Vec<Seen>>,
     port: Mutex<u16>,
     calls: AtomicUsize,
+    /// When set, `tok123` is refused and the token endpoint hands out `tok999` instead.
+    revoked: std::sync::atomic::AtomicBool,
     /// `/gated` waits here halfway through its body.
     pub(crate) gate: Semaphore,
 }
@@ -57,6 +60,7 @@ impl Default for UpstreamState {
             seen: Mutex::default(),
             port: Mutex::default(),
             calls: AtomicUsize::default(),
+            revoked: std::sync::atomic::AtomicBool::default(),
             gate: Semaphore::new(0),
         }
     }
@@ -174,6 +178,7 @@ async fn upstream_answer(
         .map_or("/", |p| p.as_str())
         .to_owned();
     state.seen.lock().unwrap().push(Seen {
+        method: request.method().clone(),
         path: path.clone(),
         headers: request.headers().clone(),
     });
@@ -238,15 +243,18 @@ async fn upstream_answer(
             Body::empty(),
         ),
         ["echo"] => text(200, &[], "echoed"),
-        ["protected", _] => {
-            if headers
-                .get("authorization")
-                .is_some_and(|v| v == "Bearer tok123")
-            {
+        [kind @ ("protected" | "scoped" | "own"), _] => {
+            let valid = if state.revoked.load(Ordering::SeqCst) {
+                "Bearer tok999"
+            } else {
+                "Bearer tok123"
+            };
+            if headers.get("authorization").is_some_and(|v| v == valid) {
                 text(200, &[], "secret")
             } else {
+                let realm = if *kind == "own" { "token-own" } else { "token" };
                 let challenge = format!(
-                    "Bearer realm=\"http://127.0.0.1:{port}/token\",service=\"test\",scope=\"repo:pull\""
+                    "Bearer realm=\"http://127.0.0.1:{port}/{realm}\",service=\"test\",scope=\"repo:pull\""
                 );
                 reply(401, &[("www-authenticate", &challenge)], Body::empty())
             }
@@ -256,10 +264,27 @@ async fn upstream_answer(
                 .get("authorization")
                 .is_some_and(|v| v == "Basic dXNlcjpwYXNz")
             {
-                text(200, &[], "tok123 300")
+                if state.revoked.load(Ordering::SeqCst) {
+                    text(200, &[], "tok999 300")
+                } else {
+                    text(200, &[], "tok123 300")
+                }
             } else {
                 text(401, &[], "who are you")
             }
+        }
+        ["digested"] => text(
+            200,
+            &[("docker-content-digest", "sha256:one"), ("etag", "\"d1\"")],
+            "digested body",
+        ),
+        ["redigested"] => {
+            let n = state.calls.fetch_add(1, Ordering::SeqCst) + 1;
+            text(
+                200,
+                &[("docker-content-digest", &format!("sha256:n{n}"))],
+                &format!("redigested {n}"),
+            )
         }
         ["data", len] => {
             let len: u64 = len.parse().unwrap();
@@ -367,13 +392,16 @@ impl Protocol for Proto {
             group: None,
         };
         match kind {
-            "i" => {}
-            "m" => {
+            // `j`: its errors are worded by the protocol.
+            "i" | "j" => {}
+            // `v`: revalidated with a HEAD by `docker-content-digest`.
+            "m" | "v" => {
                 plan.class = Class::Mutable {
                     ttl: Duration::ZERO,
                 }
             }
-            "h" => {
+            // `t`: recorded under its digest too, as `d/<digest>/<rest>`.
+            "h" | "t" => {
                 plan.class = Class::Mutable {
                     ttl: Duration::from_hours(1),
                 }
@@ -398,6 +426,7 @@ impl Protocol for Proto {
                 plan.upstreams
                     .insert(0, upstream(format!("{}/{rest}", self.dead)));
             }
+            "w" => return Err(Error::Unsupported("this cache is read-only".to_owned())),
             "z" => plan.upstreams = vec![upstream(format!("{}/{rest}", self.dead))],
             _ => return Err(Error::NotFound),
         }
@@ -422,16 +451,52 @@ impl Protocol for Proto {
         })
     }
 
-    fn token_request(&self, challenge: &Challenge) -> Option<TokenRequest> {
+    fn token_request(
+        &self,
+        upstream: &UpstreamRequest,
+        challenge: &Challenge,
+    ) -> Option<TokenRequest> {
         let realm = challenge.param("realm")?;
         let scope = challenge.param("scope")?;
+        // `/own/` objects take the protocol's own credentials, not the cache's.
+        let own = upstream.url.contains("/own/");
         Some(TokenRequest {
             request: UpstreamRequest {
                 method: Method::Get,
                 url: format!("{realm}?scope={scope}"),
                 headers: Headers::new(),
             },
-            credentials: true,
+            credentials: !own,
+            authorization: own.then(|| Secret::new("Basic dXNlcjpwYXNz")),
+        })
+    }
+
+    fn token_scope(&self, upstream: &UpstreamRequest) -> Option<String> {
+        (upstream.url.contains("/scoped/") || upstream.url.contains("/own/"))
+            .then(|| "repo:pull".to_owned())
+    }
+
+    fn head_validator(&self, plan: &Plan) -> Option<&'static str> {
+        plan.key
+            .as_str()
+            .starts_with("v/")
+            .then_some("docker-content-digest")
+    }
+
+    fn digest_key(&self, plan: &Plan, digest: &Digest) -> Option<CacheKey> {
+        let rest = plan.key.as_str().strip_prefix("t/")?;
+        Some(CacheKey::new(format!("d/{digest}/{rest}")))
+    }
+
+    fn error_document(&self, path: &str, status: u16, message: &str) -> Option<Document> {
+        if !path.starts_with("/j/") {
+            return None;
+        }
+        let mut headers = Headers::new();
+        headers.append("content-type", "application/json");
+        Some(Document {
+            headers,
+            body: Bytes::from(format!("{{\"status\":{status},\"message\":{message:?}}}")),
         })
     }
 
@@ -956,6 +1021,165 @@ async fn a_bearer_challenge_is_answered_with_the_protocols_token_flow() {
     // Another object under the same challenge reuses the token.
     assert_eq!(h.get("/i/protected/b").await.text(), "secret");
     assert_eq!(h.upstream.count("/token?scope=repo:pull"), 1);
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn a_token_held_for_a_scope_is_tried_before_any_challenge() {
+    let h = Harness::new().await;
+    assert_eq!(h.get("/i/scoped/a").await.text(), "secret");
+    assert_eq!(
+        h.upstream.count("/scoped/a"),
+        2,
+        "the first meets the challenge"
+    );
+    assert_eq!(h.get("/i/scoped/b").await.text(), "secret");
+    let tries = h.upstream.seen("/scoped/b");
+    assert_eq!(
+        tries.len(),
+        1,
+        "no 401 round trip: the held token goes first"
+    );
+    assert_eq!(tries[0].headers["authorization"], "Bearer tok123");
+    assert_eq!(h.upstream.count("/token?scope=repo:pull"), 1);
+
+    // Refused (revoked), the held token is dropped and the challenge answered afresh.
+    h.upstream
+        .revoked
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(h.get("/i/scoped/c").await.text(), "secret");
+    let tries = h.upstream.seen("/scoped/c");
+    assert_eq!(tries.len(), 2, "the held token's 401 is the challenge");
+    assert_eq!(tries[0].headers["authorization"], "Bearer tok123");
+    assert_eq!(tries[1].headers["authorization"], "Bearer tok999");
+    assert_eq!(h.upstream.count("/token?scope=repo:pull"), 2);
+    // The new one is held in its place.
+    assert_eq!(h.get("/i/scoped/d").await.text(), "secret");
+    assert_eq!(h.upstream.count("/scoped/d"), 1);
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn a_token_request_carries_the_protocols_own_credentials() {
+    let mut setup = Setup::default();
+    // No cache-wide credentials: only the protocol's reach the token endpoint.
+    setup.fetch.headers.clear();
+    let h = Harness::with(setup).await;
+    let reply = h.get("/i/own/a").await;
+    assert_eq!(reply.text(), "secret", "{reply:?}");
+    let token = h.upstream.seen("/token-own?scope=repo:pull");
+    assert_eq!(token.len(), 1);
+    assert_eq!(token[0].headers["authorization"], "Basic dXNlcjpwYXNz");
+    let tries = h.upstream.seen("/own/a");
+    assert!(
+        tries[0].headers.get("authorization").is_none(),
+        "the token's credentials go to the token endpoint only"
+    );
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn a_protocol_may_revalidate_with_a_head_by_a_stored_field() {
+    let h = Harness::new().await;
+    assert_eq!(h.get("/v/digested").await.text(), "digested body");
+    let again = h.get("/v/digested").await;
+    assert_eq!(again.text(), "digested body");
+    assert_eq!(again.header("docker-content-digest"), "sha256:one");
+    let methods: Vec<_> = h
+        .upstream
+        .seen("/digested")
+        .iter()
+        .map(|seen| seen.method.clone())
+        .collect();
+    assert_eq!(methods, [http::Method::GET, http::Method::HEAD]);
+    assert_eq!(h.metric("cachedaddy_not_modified_total"), 1);
+
+    // A changed field: the HEAD, then the GET.
+    assert_eq!(h.get("/v/redigested").await.text(), "redigested 1");
+    assert_eq!(h.get("/v/redigested").await.text(), "redigested 3");
+    let methods: Vec<_> = h
+        .upstream
+        .seen("/redigested")
+        .iter()
+        .map(|seen| seen.method.clone())
+        .collect();
+    assert_eq!(
+        methods,
+        [http::Method::GET, http::Method::HEAD, http::Method::GET]
+    );
+    // Other protocols' revalidations stay a conditional GET.
+    assert_eq!(h.get("/m/revalidate").await.status, 200);
+    assert_eq!(h.get("/m/revalidate").await.status, 200);
+    assert!(
+        h.upstream
+            .seen("/revalidate")
+            .iter()
+            .all(|seen| seen.method == http::Method::GET)
+    );
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn a_head_revalidation_that_fails_serves_the_stale_copy_without_a_get() {
+    let h = Harness::new().await;
+    assert_eq!(h.get("/v/flaky").await.text(), "fresh copy");
+    let stale = h.get("/v/flaky").await;
+    assert_eq!(stale.text(), "fresh copy");
+    assert!(stale.header("warning").starts_with("110 "), "{stale:?}");
+    let methods: Vec<_> = h
+        .upstream
+        .seen("/flaky")
+        .iter()
+        .map(|seen| seen.method.clone())
+        .collect();
+    assert_eq!(methods, [http::Method::GET, http::Method::HEAD]);
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn a_protocol_may_record_an_object_under_its_digest_too() {
+    let h = Harness::new().await;
+    assert_eq!(h.get("/t/hello").await.text(), "hello world");
+    let digest = Digest::from_bytes(Sha256::digest(b"hello world").into());
+    let by_digest = h.get(&format!("/d/{digest}/hello")).await;
+    assert_eq!(by_digest.status, 200);
+    assert_eq!(by_digest.text(), "hello world");
+    assert_eq!(by_digest.header("content-type"), "text/plain");
+    assert_eq!(h.upstream.count("/hello"), 1, "the digest's entry is a hit");
+    assert!(
+        h.metadata
+            .get_entry(Harness::key(&format!("/d/{digest}/hello")))
+            .await
+            .unwrap()
+            .is_some(),
+        "recorded in the store, not only the index"
+    );
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn unsupported_requests_are_405_and_errors_may_be_worded_by_the_protocol() {
+    let h = Harness::new().await;
+    let refused = h.get("/w/anything").await;
+    assert_eq!(refused.status, 405);
+    assert_eq!(refused.header("allow"), "GET, HEAD");
+
+    let missing = h.get("/j/missing").await;
+    assert_eq!(missing.status, 404);
+    assert_eq!(missing.header("content-type"), "application/json");
+    assert!(
+        missing.text().starts_with("{\"status\":404,"),
+        "{missing:?}"
+    );
+    let delete = Reply::read(h.send("DELETE", "/j/x", &[]).await).await;
+    assert_eq!(delete.status, 405);
+    assert_eq!(delete.header("allow"), "GET, HEAD, POST, PUT");
+    assert!(delete.text().starts_with("{\"status\":405,"), "{delete:?}");
+    // Paths the protocol leaves alone keep the core's text.
+    assert_eq!(
+        h.get("/i/missing").await.header("content-type"),
+        "text/plain; charset=utf-8"
+    );
     h.stop().await;
 }
 

@@ -52,7 +52,7 @@ registry line. Nothing in the core changes.
 
 | Trait | Plugins | The core guarantees | A plugin must |
 |---|---|---|---|
-| Protocol | oci, apt, npm, pypi, maven, go, crates, composer, http, git, actions, tuf | routing, access, storage, coalescing, freshness bookkeeping, revalidation, stale-on-failure, ranges, eviction, stats, metrics; every response streamed | map a request to a cache key, a class (immutable, mutable with TTL, synthesised, pass-through, write) and an upstream request; give expected digests where known; rewrite or synthesise documents (pure, bounded by the memory cap); name its stats group; optionally set its negative TTL and answer an upstream's token challenge (`token_request`, `token`); never touch storage or the network directly |
+| Protocol | oci, apt, npm, pypi, maven, go, crates, composer, http, git, actions, tuf | routing, access, storage, coalescing, freshness bookkeeping, revalidation, stale-on-failure, ranges, eviction, stats, metrics; every response streamed | map a request to a cache key, a class (immutable, mutable with TTL, synthesised, pass-through, write) and an upstream request; give expected digests where known; rewrite or synthesise documents (pure, bounded by the memory cap); name its stats group; optionally set its negative TTL, answer an upstream's token challenge (`token_request`, `token`, `token_scope`), revalidate by `HEAD` (`head_validator`), record an object under its digest too (`digest_key`) and word the core's errors (`error_document`); never touch storage or the network directly |
 | Blob store | fs, s3 | calls `put` only with a verified hash and the exact bytes; never reads an object it has not committed | the five operations in *Blob store*; idempotent `put`; check each body against its digest and size; never show a partial object; ranged reads; durable once `put` returns |
 | Metadata store | redb, pg | reference-changing writes go through one call each; touches arrive in batches | atomic transactions over entries, blobs and counts; the eviction queries and `evict` returning what it dropped; reconciliation's `known_blobs` and `adopt_orphans` (stats, Actions, ACME and export queries join with those features); safe for concurrent callers; report the memory it keeps (`memory`), counted in the cap |
 | Coordination | in-process, pg | asks for a lease before an upstream fetch and renews it while fetching | grant at most one live lease per key; expire leases of a dead owner; report the owner's address |
@@ -103,14 +103,19 @@ a loader would add factories without changing a trait.
    prefix, matched by whole segments (`/pypi` matches `/pypi/x`, not `/pypix`). Unknown names and
    paths get 404 naming the host and path. Aliases are extra names on the same cache (R16); the
    request's `base_url` is the scheme, the authority exactly as the client sent it and the
-   prefix, so rewritten documents follow the alias the client used.
+   prefix, so rewritten documents follow the alias the client used. Every error the core answers
+   for a request routed to a cache (a 405 for its method included) may be worded by its protocol
+   (`Protocol::error_document`, an OCI registry's `{"errors":[...]}`); the status and the other
+   fields stay, and an upstream's answer passed through is left alone.
 3. **Admit.** The listener's allowlist, then the cache's (both against the resolved client
    address; 403), then the cache's auth schemes if it has any: any scheme allowing is enough,
    otherwise 401 with every scheme's challenge (R42). Only then is the request body read whole,
    up to the cache's `max_request_body` (413 past it, 408 if it is slower than `body_timeout`):
    git's `upload-pack` negotiation and the Actions cache API classify by it. Response bodies are
    never collected.
-4. **Classify.** The protocol module turns the request into a cache key and a class:
+4. **Classify.** The protocol module turns the request into a cache key and a class (or refuses
+   it: `Error::NotFound` 404, `Error::Invalid` 400, `Error::Unsupported` 405 with
+   `Allow: GET, HEAD` for a write to a read-only cache):
    *immutable* (kept until evicted), *mutable* (fresh for a TTL, then revalidated), *synthesised*
    (built by the module, e.g. crates' `config.json`), *pass-through* (forwarded uncached, e.g.
    `npm audit`, Actions artifacts) or *write* (Actions cache uploads). A path no rule allows is 404
@@ -218,8 +223,27 @@ parsed (`Challenge`: scheme and parameters) and handed to `Protocol::token_reque
 protocol answers, the core sends that request (with the cache's credentials when the protocol
 asks), reads at most 64 KiB of the answer, gets the token from `Protocol::token`, and retries the
 request once with `Authorization: Bearer`. A token with an `expires_in` is reused for the same
-challenge until a tenth of its life (at most a minute) before it lapses. A request still pays one
-401 round trip before a cached token is used, since the challenge names the scope.
+challenge until a tenth of its life (at most a minute) before it lapses. A protocol that can name
+a request's scope before sending it (`Protocol::token_scope`: for OCI, the repository, the action
+and the account) has the token held for that scope too, per cache and upstream origin, and tried
+first, so only the first request of a scope pays the 401 round trip; a held token the upstream
+refuses is dropped and the challenge answered afresh, and a token whose retry is still refused
+is not held. A protocol may give the token request credentials of its own
+(`TokenRequest::authorization`, for a cache fronting several registries with an account each);
+they go to the token URL only, never to a redirect.
+
+**Revalidation by HEAD.** For an upstream that counts `GET`s (Docker Hub's pull limit counts
+manifest `GET`s, not `HEAD`s), a protocol may name a stored field a stale entry is revalidated by
+(`Protocol::head_validator`, OCI's `docker-content-digest`): the plan's upstreams are asked with
+`HEAD` and the entry's validators, and a 304, or a 200 whose field equals the stored one, renews
+the entry without a `GET`. An unreachable upstream or a 5xx fails the revalidation as a `GET`
+would (the stale copy is served); any other answer (a changed field, a 404) goes on to the usual
+conditional `GET`.
+
+**Recorded under its digest too.** A protocol may name a second key for an object it fetched
+(`Protocol::digest_key`, given the body's digest): an OCI manifest fetched by tag is also the
+manifest of its digest, so the commit records the same entry under both keys, and the request by
+digest that follows (containerd resolves a tag with `HEAD`, then fetches by digest) is a hit.
 
 **Negative and stale caching.** An upstream 404 or 410 is remembered in the hot index for the
 cache's `fetch.negative_ttl`, else `Protocol::negative_ttl()` (default 1 min; `0ms` turns it off),
@@ -568,8 +592,8 @@ requests only, its answers:
 | `mise-versions` | `https://mise-versions.jdx.dev` | `/data/**`, `/api/github/**` | mutable `5m`. Group: the first two segments | mise reads `data/<tool>.toml` (mise's `version_list_url`), `data/index.v1.json`, `data/github/<owner>/<repo>/{releases,tags}.json` and `data/<python index>.gz`; the mise-versions docs name `/api/github/...` as the older listings. Answers carry `Cache-Control: max-age=0, must-revalidate` and an `ETag` (revalidated with 304); the data is rebuilt every 15 minutes and mise keeps its own copy an hour; an unknown tool is 404. Its `/t` usage report is outside the paths (404) |
 | `github-releases` | `https://github.com` | `/<owner>/<repo>/releases/download/**`, `/<owner>/<repo>/releases/latest/download/**` | a tag's files immutable; `latest/download` mutable `10m`. Group `<owner>/<repo>` | GitHub's docs name `releases/latest` and `releases/latest/download/<asset>`; `latest/download/<f>` answers 302 to `releases/download/<tag>/<f>` on github.com, which answers 302 to a signed `release-assets.githubusercontent.com` URL (GitHub's runner docs name that host for release assets). The cache needs `fetch.redirect_hosts = ["release-assets.githubusercontent.com"]` (the example adds `objects.githubusercontent.com`, the older asset host): a preset cannot set the core's keys. A release's assets can be deleted and uploaded again under the same name; the cache keeps the first |
 
-**Choices.** POST and PUT are 400 (the read-only surface, R43; a 405 would need an error kind
-the protocol trait lacks). The query is kept in the key by default, since keying is never wrong
+**Choices.** POST and PUT are 400 (the read-only surface, R43; chosen before the protocol trait had
+`Error::Unsupported`, the 405 the OCI cache answers pushes with). The query is kept in the key by default, since keying is never wrong
 and stripping can be. An empty query (`?` alone) is no query. `paths` is required rather than
 defaulting to everything, so a cache states what it serves. Patterns are globs, not regular
 expressions (no new dependency, no pathological matching), with `{sha}` for the one shape globs
