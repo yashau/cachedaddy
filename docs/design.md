@@ -146,7 +146,10 @@ What it settles:
 
 **By class.** *Immutable* is fresh until evicted; an entry whose digest differs from the plan's
 expected digest is fetched again. *Mutable { ttl }* is fresh while `now < fetched_at + ttl`, then
-revalidated. *Synthesised* is `Protocol::synthesise`, served whole with its length. *Pass-through*
+revalidated; a plan's `fresh_after` keys (apt's index files name their suite's `InRelease`) add
+that the entry is no older than each of those entries that is cached, that none of them is being
+fetched (a new copy reaches the index only at its commit, after its clients have it), and that at
+least one is cached, else it is revalidated too. *Synthesised* is `Protocol::synthesise`, served whole with its length. *Pass-through*
 is forwarded with the client's (already bounded) body and streamed back with upstream's status,
 never stored or coalesced. *Write* answers 501 until the Actions cache exists.
 
@@ -607,7 +610,7 @@ grouping for stats (package, image, module...). Defaults below are configurable 
 | Module | Immutable | Mutable (default TTL) | Synthesised or rewritten |
 |---|---|---|---|
 | oci | blobs and manifests by digest | tags (10 min) | none; digests preserved |
-| apt | `pool/` files | indexes (2 min), fetched whole, ordered upstream failover | none |
+| apt | `pool/` files, `by-hash` indexes (a SHA-256 one verified) | `InRelease`, `Release`, indexes by name (2 min, each index never older than its release), fetched whole, ordered upstream failover | none |
 | npm | tarballs | packuments, version documents, dist-tags, signing keys, attestations (30 min, ETag) | tarball URLs (see *npm*) |
 | pypi | files and their metadata, verified by the page's sha256 | project pages (10 min), the project list (1 day) | file links to the cache, every other byte (fragments, `data-*`, upload times) kept (see *PyPI*) |
 | maven | release artefacts and checksums | `maven-metadata.xml`, SNAPSHOT files (10 min); 404s (2 min) | none |
@@ -882,6 +885,141 @@ older page for one TTL.
 658, 691, 700, 714, 740, 792), pypi.org's answers (headers and pages), the PyTorch and NVIDIA
 indexes' pages, and the request code of pip, uv and Poetry; proxpi's, devpi's and bandersnatch's
 handling and issue trackers, and warehouse's negotiation, were read for their quirks.
+
+## apt
+
+`cachedaddy-proto-apt`, `type = "apt"`: a mirror by path of any number of Debian-format
+repositories (R2): the Ubuntu and Debian archives, their security archives, third-party
+repositories (Docker's, PostgreSQL's, a vendor's flat repository), each under its own path below
+the cache, with its own upstream mirrors and path allowlist. Pure configuration and
+classification; the core does revalidation, stale on failure, coalescing and negative caching.
+[examples/apt.toml](examples/apt.toml) is a complete configuration, checked by `check-config` in
+the tests.
+
+| Key | Default | Meaning |
+|---|---|---|
+| `release_ttl` | `2m` | how long `InRelease`, `Release`, `Release.gpg` and the index files fetched by name are fresh |
+| `negative_ttl` | `1m` | how long an upstream 404 or 410 is remembered; the core's `fetch.negative_ttl` overrides it |
+| `[[cache.repository]]` | at least one | a repository: |
+| &nbsp;&nbsp;`path` | required | where it is served below the cache: `/ubuntu`, `/docker/ubuntu`, or `/` for a cache that is one repository; segments of letters, digits and `-._~+` |
+| &nbsp;&nbsp;`upstream` | required | the repository's root (the directory holding `dists/` and `pool/`), `http` or `https`, no query, fragment or credentials; or a list of mirrors, tried in order on a connect error, a timeout or a 5xx |
+| &nbsp;&nbsp;`paths` | `["/dists/**", "/pool/**"]` | patterns below the repository it serves (segments, `*` and `?` within one, `**` any number); anything else is 404 without asking upstream. A flat repository wants `["/**"]`; `["/dists/noble*/**", "/pool/**"]` serves only some suites |
+| &nbsp;&nbsp;`release_ttl` | the cache's | this repository's |
+
+Credentials for a private repository go in the core's `fetch.headers`, sent only to the
+upstream's own origin (one origin per cache: a cache of private repositories on several hosts is
+several caches).
+
+**Requests.** Only GET and HEAD (anything else 400). The path is put in one spelling: empty
+segments collapse; an escape of a character valid unencoded in a path (RFC 3986 `pchar`) is
+decoded, every other escape kept in uppercase hex; `.` and `..` segments, an encoded `/` or `\`,
+a raw `\`, `%00` and a bad `%` are 400. apt encodes `+`, `~` and space in every path it sends
+(`Acquire::URIEncode`, default `+~ `, for an S3 bug), so `g%2b%2b` and curl's `g++` are one entry;
+upstream gets `+` and `~` encoded, as apt sends them. The query is dropped. The longest
+repository `path` that is a prefix (by whole segments) picks the repository; the rest is matched
+against its `paths`; a path naming a directory (ending in `/`) is 404.
+
+| Path below the repository | Class | Fresh after |
+|---|---|---|
+| `…/InRelease`, `…/Release` | mutable, `release_ttl` | |
+| `…/Release.gpg` | mutable, `release_ttl` | its `Release` |
+| `…/by-hash/<MD5Sum, SHA1, SHA256 or SHA512>/<hex of that length>` | immutable; a `SHA256` one verified against its name (R21) | |
+| `pool/**` (`.deb`, `.udeb`, `.dsc`, `.tar.*`, `.diff.gz`, `.asc`, everything there) | immutable | |
+| `dists/<suite>/**/<name>.diff/<patch>` (pdiff patches, each with its own name) | immutable | |
+| anything else under `dists/<suite>/` (`Packages`, `Sources`, `Contents-*`, `Translation-*`, `i18n/Index`, `Components-*.yml`, `Commands-*`, installer files; every compressed form) | mutable, `release_ttl` | `dists/<suite>/InRelease` and `dists/<suite>/Release` |
+| outside `dists/` and `pool/` (flat repositories): `Packages*`, `Sources*`, `Translation-*`, `Contents-*`, `Index*` | mutable, `release_ttl` | `InRelease` and `Release` beside it |
+| outside them, a package or source file by its suffix | immutable | |
+| outside them, anything else (a key file) | mutable, `release_ttl` | |
+
+The key is the repository's `path` plus the path below it; each upstream gets its base plus the
+path below. The stats group is the repository (`ubuntu`), and for `pool/<component>/<prefix>/<source>/…`
+the source package (`ubuntu/gcc-13`). No document is rewritten or synthesised: a release file is
+served as the archive signed it.
+
+**Consistency, apt's "Hash Sum mismatch".** A client reads a suite's `InRelease` (the signed list
+of every index's size and hashes), then its index files; a cache that serves an index from
+another moment than the release it served makes apt refuse it. Repositories that set
+`Acquire-By-Hash: yes` (the Ubuntu and Debian archives and security archives, checked on
+2026-11-29) are safe by construction: apt asks for `…/by-hash/SHA256/<digest>` with the digest
+from the release it holds (apt's `acquire-item.cc`, falling back to the plain name only if that
+fails), those paths are immutable and verified, and the format keeps the current and two or more
+previous versions of each file there. Repositories without it (Docker's and PostgreSQL's, checked
+the same day) are read by name, so each index by name is bound to its suite's release files
+(`Plan::fresh_after`, see *The fetcher*): it is fresh only while it was fetched at or after the
+cached `InRelease` (and `Release`), so revalidating the release, even with a 304, revalidates its
+indexes on their next request, and an index is never older than the release the cache serves. On
+the test VMs a repository republished every 33 s behind a 20 s `release_ttl`, with clients in a
+loop, gave 53 mismatches in 319 `apt-get update`s with the bond compiled out and none in 395 with
+it (`tests/e2e/apt.sh republish`). What is left is the race every client has against the archive
+itself: an index fetched cold while the cached release is still fresh, after the archive has
+published a newer one, is the newer one. approx avoids that too by checking each cached index
+against the cached release's hashes, which needs the protocol to read stored documents; with
+by-hash it does not arise.
+
+**GPG.** The cache never re-signs and never rewrites a release file: `InRelease`, `Release` and
+`Release.gpg` are stored and served as upstream sent them, so apt checks the archive's own
+signature against the client's keyring (apt-secure), or a repository's `Signed-By` key. That is
+also why plain HTTP is safe (R2).
+
+**Proxy mode.** apt's `Acquire::http::Proxy "http://cache.example.org/";` sends
+`GET http://archive.ubuntu.com/ubuntu/dists/… HTTP/1.1` to the cache. The router routes by the
+request's authority, so it works when a cache with `path_prefix = "/"` lists the upstream hosts in
+its `hosts`; the protocol then sees a base URL naming an upstream's host and matches the path
+against that upstream's own path (longest first), never against the repositories' `path`s, and
+the key is the same as by path, so both kinds of client share every entry. A request for any
+other host, or another path on an upstream's host, is 404; a cache below a path prefix is never a
+proxy; `CONNECT` is 405 (the core's), so `https://` sources need `Acquire::https::Proxy "DIRECT";`
+or the cache's URL in their sources. This is not a forward proxy in R2's sense: the host is one
+the configuration names, never the client's choice. The same matching serves a client that
+resolves an archive's name to the cache (a DNS override).
+
+**Clients**, with only the source changed (the cache at `apt.cache.example.org`):
+
+| Client | Setting |
+|---|---|
+| apt, deb822 (`/etc/apt/sources.list.d/*.sources`, Ubuntu 24.04+, Debian 12+) | `URIs: http://apt.cache.example.org/ubuntu` (and `/ubuntu-security`, `/debian`, `/debian-security`); `Suites`, `Components`, `Signed-By` unchanged |
+| apt, one-line (`sources.list`) | `deb http://apt.cache.example.org/ubuntu noble main` |
+| a third-party repository | its own `URIs: http://apt.cache.example.org/docker/ubuntu`, keeping the vendor's `Signed-By` keyring |
+| over HTTPS | `https://` URIs; a private CA by `Acquire::https::CAInfo` |
+| as a proxy | `Acquire::http::Proxy "http://apt.cache.example.org/";` in `/etc/apt/apt.conf.d/`, sources unchanged, plus `Acquire::https::Proxy "DIRECT";` for any `https://` source |
+| `apt-get source` | `Types: deb deb-src` on the same URIs |
+
+**Choices.** `release_ttl` defaults to two minutes (apt-cacher-ng holds index files 27 s,
+`FreshIndexMaxAge`; approx 60 min, `$interval`): a burst of `apt-get update`s asks upstream once,
+and a security update shows two minutes late at most. Index files by name take the release's TTL
+rather than their own, since the bond decides when they are revalidated. Everything in `pool/` is
+immutable, as the format forbids two contents under one name, version and architecture, and
+apt-cacher-ng, approx and squid-deb-proxy all keep pool files without revalidating. A `by-hash`
+path of a known hash with the wrong length is 404, not fetched. Proxy mode is matching only, no
+new listener or method: it is what apt-cacher-ng's users configure, and refusing it would make
+every such client rewrite its sources.
+
+**Not built:** answering apt's `If-Modified-Since` with a 304. apt sends no `If-None-Match`, and
+the core answers only that, so a warm `apt-get update` gets each `InRelease` whole again (on the
+test VMs, four of about 135 KB, nothing fetched upstream); apt then finds it unchanged and asks
+for no index.
+
+**Checked** on 2026-11-29: Debian's repository format (wiki `DebianRepository/Format`: the
+`dists/` layout, flat repositories, `Acquire-By-Hash` and `by-hash/<field name>/<hash>`, "the
+current version must and two or more previous versions should be available", SHA256 required,
+one content per name and version); apt 3.3.7's source (`acquire-item.cc`: by-hash URIs from the
+best expected hash with the plain URI as the last resort; `methods/http.cc` and `aptmethod.h`:
+absolute URIs to a proxy, `Cache-Control: max-age=0` on index files, `If-Modified-Since`,
+`Range` with `If-Range` to resume, `Acquire::URIEncode` `+~ `) and its man pages (`apt.conf(5)`
+`Acquire::By-Hash`; `sources.list(5)` `By-Hash`, `Signed-By`; `apt-transport-http(1)` proxies and
+`DIRECT`; `apt-transport-https(1)`: its options default to `Acquire::http`'s, `CAInfo`;
+`apt-secure(8)`); apt-cacher-ng 3.7.5's defaults and source (`acfg_defaults.cc`: package files
+(`.deb`, `.dsc`, `.tar.*`) and by-hash files as never changing, `InRelease`, `Release`,
+`Packages`, `Sources`, `Contents`, `Translation` as volatile; `acng.conf`: `FreshIndexMaxAge` 27 s, `VfileUseRangeOps` for upstreams that answer
+ranges of changed files wrongly, `PassThroughPattern` for `CONNECT`, `Remap-` path mappings,
+`AllowUserPorts`; `job.cc`: proxy-form requests and `/host/path` URLs); approx 5.13's source
+(`release.ml`: a release file per `dists/<suite>`, index files served from the cache only while
+they match the cached release's checksums, `.deb`, `.dsc`, `.tar.*` and pdiffs immutable;
+`approx.conf(5)` `$interval` 60 min); squid-deb-proxy 1.1's `squid-deb-proxy.conf`
+(`.deb`, `/pool/`, `/by-hash/` kept 90 days, everything else revalidated, a destination
+allowlist). The Ubuntu archive and security archive, Debian and Debian security, Docker's and
+PostgreSQL's `InRelease` were read on the test VMs: `Acquire-By-Hash: yes` on the first four
+(SHA256 their strongest hash), absent on Docker's and PostgreSQL's (which list SHA512).
 
 ## TLS and access
 
