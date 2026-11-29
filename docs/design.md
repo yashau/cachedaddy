@@ -3003,8 +3003,13 @@ anonymous_from = ["10.20.0.0/16", "2001:db8:20::/48"]
   `allow` lists still apply first: `anonymous_from` admits without a credential, it never admits
   an address the allowlists refuse.
 - **The address** is the client address the listener resolved: the socket's, or the client a
-  trusted proxy's forwarded fields name (*TLS and access*), the same address the allowlists
-  and the refusal limit see. A proxy's own address is the client only for what it sends itself.
+  trusted proxy's forwarded fields name, read only in the listener's `forwarded_headers` family
+  (*TLS and access*); the same address the allowlists and the refusal limit see. A client
+  cannot claim a place in an anonymous prefix: forwarded fields from an untrusted peer, the other
+  family's fields, and addresses a client wrote left of its proxy's entry are never read (tested
+  in `forwarded_fields_place_no_one_in_an_anonymous_prefix_unless_trusted`). A proxy's own
+  address is the client only for what it sends itself, so list a proxy in `anonymous_from` only
+  if everything it forwards may skip credentials.
 - **A credential sent from an anonymous prefix is checked** like any other: allowed, the request
   is logged and counted as its principal; refused, it gets 401 (and counts toward
   `auth_failures`), never admitted as anonymous instead. A client that sends a credential means

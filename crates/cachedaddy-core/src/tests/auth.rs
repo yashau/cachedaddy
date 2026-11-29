@@ -262,3 +262,42 @@ async fn anonymous_prefixes_skip_credentials_and_check_any_sent() {
     }
     assert!(anonymous[0].ends_with(" 1"), "{}", anonymous[0]);
 }
+
+#[tokio::test]
+async fn forwarded_fields_place_no_one_in_an_anonymous_prefix_unless_trusted() {
+    // No trusted proxy: the peer is the client, and its forwarded fields claim nothing.
+    let (_server, address) = start(Listener::new(local())).await;
+    for spoofed in [
+        FROM_LAB,
+        "Forwarded: for=192.0.2.7\r\n",
+        "X-Real-IP: 192.0.2.7\r\n",
+    ] {
+        let reply = send(address, &lab(spoofed)).await;
+        assert_eq!(reply.status, 401, "{spoofed}: {reply:?}");
+    }
+    // Behind a trusted proxy that speaks X-Forwarded-For (the default), a client's own
+    // `Forwarded` is not read, and an address it put left of the proxy's in X-Forwarded-For is
+    // not reached: the walk stops at the first untrusted address, the proxy's view of the client.
+    let mut listener = Listener::new(local());
+    listener.trusted_proxies = prefixes(&["127.0.0.1"]);
+    let (_server, address) = start(listener).await;
+    for spoofed in [
+        "Forwarded: for=192.0.2.7\r\n",
+        "X-Forwarded-For: 192.0.2.7, 198.51.100.7\r\n",
+    ] {
+        let reply = send(address, &lab(spoofed)).await;
+        assert_eq!(reply.status, 401, "{spoofed}: {reply:?}");
+    }
+    // A proxy speaking `Forwarded`: X-Forwarded-For is not read.
+    let mut listener = Listener::new(local());
+    listener.trusted_proxies = prefixes(&["127.0.0.1"]);
+    listener.forwarded_headers = crate::settings::ForwardedHeaders::Forwarded;
+    let (_server, address) = start(listener).await;
+    assert_eq!(send(address, &lab(FROM_LAB)).await.status, 401);
+    assert_eq!(
+        send(address, &lab("Forwarded: for=192.0.2.7\r\n"))
+            .await
+            .status,
+        501
+    );
+}
