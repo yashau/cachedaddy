@@ -116,23 +116,26 @@ pub struct Connection {
     pub pool: Pool,
 }
 
-/// The connection keys, before they are checked.
-#[derive(Deserialize)]
+/// The connection keys, before they are checked: what a section that adds keys of its own to
+/// the connection's (the coordinator's) reads them into, as struct fields, before
+/// `Connection::try_from` checks them.
+#[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct RawConnection {
-    url: Option<Secret>,
-    host: Option<String>,
-    hostaddr: Option<IpAddr>,
-    port: Option<u16>,
-    user: Option<String>,
-    password: Option<Secret>,
-    database: Option<String>,
-    schema: Option<String>,
+#[allow(missing_docs, reason = "each is the Connection field of the same name")]
+pub struct RawConnection {
+    pub url: Option<Secret>,
+    pub host: Option<String>,
+    pub hostaddr: Option<IpAddr>,
+    pub port: Option<u16>,
+    pub user: Option<String>,
+    pub password: Option<Secret>,
+    pub database: Option<String>,
+    pub schema: Option<String>,
     #[serde(default)]
-    tls: Tls,
-    ca_file: Option<PathBuf>,
+    pub tls: Tls,
+    pub ca_file: Option<PathBuf>,
     #[serde(default)]
-    pool: Pool,
+    pub pool: Pool,
 }
 
 /// The schema when none is given.

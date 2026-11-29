@@ -19,13 +19,16 @@
 //! answer arrives, so a replica's clock skew only moves when it renews, never who holds a lease.
 
 use std::fmt;
+use std::net::IpAddr;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use cachedaddy_api::{
-    self as api, Acquired, BoxFuture, Coordinator, Error, HumanDuration, Lease, LeaseKey, Result,
+    self as api, Acquired, BoxFuture, Coordinator, Digest, Error, HumanDuration, Lease, LeaseKey,
+    Result, Secret,
 };
-use cachedaddy_meta_pg::{Connection, connect};
+use cachedaddy_meta_pg::{Connection, Pool, RawConnection, Tls, connect};
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
 
@@ -45,43 +48,57 @@ pub struct Config {
     pub connection: Connection,
 }
 
-/// The keys this section adds to the connection's.
-const OWN_KEYS: [&str; 2] = ["lease", "owner"];
-
 impl<'de> Deserialize<'de> for Config {
+    /// The section's own keys and the connection's, read as one struct's fields (not as a map,
+    /// so a `<key>_file` the binary reads secrets from is told apart from `ca_file`, a path).
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         use serde::de::Error as _;
 
         #[derive(Deserialize)]
         #[serde(deny_unknown_fields)]
-        struct Own {
+        struct Raw {
             lease: Option<HumanDuration>,
             owner: Option<String>,
+            url: Option<Secret>,
+            host: Option<String>,
+            hostaddr: Option<IpAddr>,
+            port: Option<u16>,
+            user: Option<String>,
+            password: Option<Secret>,
+            database: Option<String>,
+            schema: Option<String>,
+            #[serde(default)]
+            tls: Tls,
+            ca_file: Option<PathBuf>,
+            #[serde(default)]
+            pool: Pool,
         }
 
-        let mut table = toml::Table::deserialize(deserializer)?;
-        let mut own = toml::Table::new();
-        for key in OWN_KEYS {
-            if let Some(value) = table.remove(key) {
-                own.insert(key.to_owned(), value);
-            }
-        }
-        let own: Own = toml::Value::Table(own)
-            .try_into()
-            .map_err(D::Error::custom)?;
-        let connection: Connection = toml::Value::Table(table)
-            .try_into()
-            .map_err(D::Error::custom)?;
-        let lease = own.lease.unwrap_or(HumanDuration(DEFAULT_LEASE));
+        let raw = Raw::deserialize(deserializer)?;
+        let connection = Connection::try_from(RawConnection {
+            url: raw.url,
+            host: raw.host,
+            hostaddr: raw.hostaddr,
+            port: raw.port,
+            user: raw.user,
+            password: raw.password,
+            database: raw.database,
+            schema: raw.schema,
+            tls: raw.tls,
+            ca_file: raw.ca_file,
+            pool: raw.pool,
+        })
+        .map_err(D::Error::custom)?;
+        let lease = raw.lease.unwrap_or(HumanDuration(DEFAULT_LEASE));
         if lease.0 < Duration::from_secs(1) {
             return Err(D::Error::custom("lease must be at least 1s"));
         }
-        if own.owner.as_deref().is_some_and(str::is_empty) {
+        if raw.owner.as_deref().is_some_and(str::is_empty) {
             return Err(D::Error::custom("owner must not be empty"));
         }
         Ok(Self {
             lease,
-            owner: own.owner,
+            owner: raw.owner,
             connection,
         })
     }
@@ -175,16 +192,25 @@ fn db(error: sqlx::Error) -> Error {
     }
 }
 
-/// A key's columns.
-fn columns(key: &LeaseKey) -> Result<(&str, &str, i64)> {
-    let part = match key.part {
-        None => -1,
-        Some(part) => {
-            i64::try_from(part).map_err(|_| Error::Invalid(format!("part {part} is too large")))?
-        }
-    };
-    Ok((key.entry.cache.as_str(), key.entry.key.as_str(), part))
+/// A key's columns: a fetch's cache, key and part (-1 for the whole entry); the other leases
+/// under the cache `""`, which no cache can be named: `blob/<hex>`, `read/<hex>` with the reader
+/// as the part, and `sweep`.
+fn columns(key: &LeaseKey) -> Result<(&str, String, i64)> {
+    let part = |n: u64| i64::try_from(n).map_err(|_| Error::Invalid(format!("{n} is too large")));
+    Ok(match key {
+        LeaseKey::Fetch { entry, part: p } => (
+            entry.cache.as_str(),
+            entry.key.as_str().to_owned(),
+            p.map_or(Ok(-1), part)?,
+        ),
+        LeaseKey::Blob(digest) => (INTERNAL, format!("blob/{digest}"), -1),
+        LeaseKey::Read { digest, reader } => (INTERNAL, format!("read/{digest}"), part(*reader)?),
+        LeaseKey::Sweep => (INTERNAL, "sweep".to_owned(), -1),
+    })
 }
+
+/// The `cache` column of the leases that are not a fetch's.
+const INTERNAL: &str = "";
 
 /// A token as stored.
 fn token(stored: i64) -> Result<u64> {
@@ -214,7 +240,7 @@ impl Coordinator for PgCoordinator {
                        (extract(epoch from expires_at - clock_timestamp()) * 1000000)::bigint",
                 )
                 .bind(cache)
-                .bind(k)
+                .bind(&k)
                 .bind(part)
                 .bind(&self.owner)
                 .bind(&self.holder)
@@ -233,7 +259,7 @@ impl Coordinator for PgCoordinator {
                     "select owner from leases where cache = $1 and key = $2 and part = $3",
                 )
                 .bind(cache)
-                .bind(k)
+                .bind(&k)
                 .bind(part)
                 .fetch_optional(&self.pool)
                 .await
@@ -263,7 +289,7 @@ impl Coordinator for PgCoordinator {
                  returning (extract(epoch from expires_at - clock_timestamp()) * 1000000)::bigint",
             )
             .bind(cache)
-            .bind(k)
+            .bind(&k)
             .bind(part)
             .bind(stored)
             .bind(self.lease.as_secs_f64())
@@ -288,13 +314,27 @@ impl Coordinator for PgCoordinator {
                 "delete from leases where cache = $1 and key = $2 and part = $3 and token = $4",
             )
             .bind(cache)
-            .bind(k)
+            .bind(&k)
             .bind(part)
             .bind(stored)
             .execute(&self.pool)
             .await
             .map_err(db)?;
             Ok(())
+        })
+    }
+
+    fn reading(&self, digest: Digest) -> BoxFuture<'_, Result<bool>> {
+        Box::pin(async move {
+            sqlx::query_scalar(
+                "select exists (select 1 from leases where cache = $1 and key = $2 \
+                 and expires_at > clock_timestamp())",
+            )
+            .bind(INTERNAL)
+            .bind(format!("read/{digest}"))
+            .fetch_one(&self.pool)
+            .await
+            .map_err(db)
         })
     }
 }

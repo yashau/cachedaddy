@@ -8,10 +8,14 @@
 //! policy reads the view; after a full disk, one emergency round; then the orphan sweep; then
 //! the storage gauges.
 //!
-//! **The orphan sweep** lists `orphans(now - grace)` and for each blob not in use blocks it,
-//! asks `forget_orphan`, and only on `true` deletes the bytes, then lifts the block. A commit
-//! that refers to the blob again either pinned it first, so the sweep skipped it, or waits for
-//! the block and then puts the bytes again; either way no entry refers to bytes that are gone.
+//! **The orphan sweep**, on one replica at a time (the coordinator's [`LeaseKey::Sweep`]), lists
+//! `orphans(now - grace)` and for each blob not in use blocks it, takes the blob's lease on the
+//! coordinator (skipping it if a commit anywhere holds it), skips it if a long read anywhere has
+//! marked it, asks `forget_orphan`, and only on `true` deletes the bytes, then lifts the block
+//! and releases the lease. A commit that refers to the blob again, on any replica, either holds
+//! the lease first, so the sweep skips it, or waits for the lease and then puts the bytes again;
+//! either way no entry refers to bytes that are gone. The same pass, at most hourly, has the
+//! blob store clean what crashed puts left (`BlobStore::clean`).
 
 mod policy;
 mod reconcile;
@@ -26,13 +30,13 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use cachedaddy_api::{
-    BlobStore, CacheName, EntryKey, EvictionPolicy, EvictionView, MetadataStore, Result, Stream,
-    Victims,
+    BlobStore, CacheName, Coordinator, EntryKey, EvictionPolicy, EvictionView, LeaseKey,
+    MetadataStore, Result, Stream, Victims,
 };
 use opentelemetry::KeyValue;
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 pub use self::policy::{
     Budget, BudgetConfig, BudgetFactory, CacheLimits, IdleAge, IdleAgeConfig, IdleAgeFactory,
@@ -41,6 +45,7 @@ pub use self::policy::{
 pub use self::reconcile::Reconciled;
 use crate::fetch::memory::Memory;
 use crate::fetch::{EvictionParts, Fetcher};
+use crate::leases::Holding;
 use crate::metrics::{EvictionMetrics, Metrics};
 use crate::pins::Pins;
 use crate::settings;
@@ -51,6 +56,15 @@ const MAX_ROUNDS: usize = 64;
 
 /// The least time between two passes a commit or a full disk asks for.
 const WAKE_SPACING: Duration = Duration::from_secs(1);
+
+/// How often a replica has the blob store clean what crashed puts left (`BlobStore::clean`),
+/// starting with its first sweep.
+const CLEAN_EVERY: Duration = Duration::from_hours(1);
+
+/// What must be left of a blob's lease for the sweep to forget and delete the blob under it: far
+/// more than the two calls take, so the lease cannot lapse (and a commit elsewhere take it and
+/// find the bytes) between them.
+const LEASE_MARGIN: Duration = Duration::from_secs(5);
 
 /// The next item of a stream.
 pub(crate) async fn next<S: Stream + Unpin + ?Sized>(stream: &mut S) -> Option<S::Item> {
@@ -92,6 +106,7 @@ struct Config {
 struct Inner {
     blob: Arc<dyn BlobStore>,
     metadata: Arc<dyn MetadataStore>,
+    coordinator: Arc<dyn Coordinator>,
     pins: Arc<Pins>,
     memory: Arc<Memory>,
     metrics: EvictionMetrics,
@@ -100,6 +115,8 @@ struct Inner {
     /// One pass at a time.
     passing: tokio::sync::Mutex<()>,
     last_emergency: Mutex<Option<Instant>>,
+    /// When this replica last had the blob store cleaned.
+    last_clean: Mutex<Option<Instant>>,
     stop: tokio::sync::Notify,
 }
 
@@ -117,13 +134,17 @@ impl Evictor {
         let EvictionParts {
             blob,
             metadata,
+            coordinator,
             pins,
             memory,
         } = fetcher.eviction_parts();
+        // The fetcher's bounds for reads other replicas' sweeps must not cut derive from it.
+        pins.set_orphan_grace(settings.orphan_grace.0);
         Self {
             inner: Arc::new(Inner {
                 blob,
                 metadata,
+                coordinator,
                 pins,
                 memory,
                 metrics: metrics.eviction.clone(),
@@ -134,6 +155,7 @@ impl Evictor {
                 })),
                 passing: tokio::sync::Mutex::new(()),
                 last_emergency: Mutex::new(None),
+                last_clean: Mutex::new(None),
                 stop: tokio::sync::Notify::new(),
             }),
             tasks: Mutex::new(Vec::new()),
@@ -379,13 +401,28 @@ impl Inner {
     }
 
     /// Deletes the blobs orphaned before the grace period that are still unreferenced and not
-    /// in use. Returns how many it deleted.
+    /// in use, here or on another replica; then, at most hourly, has the blob store clean what
+    /// crashed puts left. Only while this replica holds the sweep's lease: another replica
+    /// sweeping now skips it. Returns how many blobs it deleted.
     async fn sweep(&self, now: SystemTime) -> Result<u64> {
+        let Some(sweeping) = Holding::try_acquire(&self.coordinator, LeaseKey::Sweep).await? else {
+            debug!("another replica is sweeping orphans; this pass leaves them to it");
+            return Ok(0);
+        };
+        let deleted = self.sweep_orphans(now, &sweeping).await;
+        if deleted.is_ok() && sweeping.holds_for(LEASE_MARGIN) {
+            self.clean().await;
+        }
+        sweeping.release().await;
+        deleted
+    }
+
+    async fn sweep_orphans(&self, now: SystemTime, sweeping: &Holding) -> Result<u64> {
         let before = now
             .checked_sub(self.settings.orphan_grace.0)
             .unwrap_or(UNIX_EPOCH);
         let mut deleted = 0;
-        for _ in 0..MAX_ROUNDS {
+        'rounds: for _ in 0..MAX_ROUNDS {
             let mut batch = Vec::new();
             {
                 let mut orphans = self.metadata.orphans(before);
@@ -399,10 +436,24 @@ impl Inner {
             let full = batch.len() == Victims::MAX;
             let mut forgotten = 0;
             for digest in batch {
+                if !sweeping.holds_for(LEASE_MARGIN) {
+                    warn!("the sweep's lease is running out; the rest waits for a later pass");
+                    break 'rounds;
+                }
                 // In use: a commit or a reader has it, so it waits for a later pass.
                 let Some(block) = self.pins.block_digest(digest) else {
                     continue;
                 };
+                // A commit on some replica holds it, and may have found the bytes stored.
+                let Some(lease) =
+                    Holding::try_acquire(&self.coordinator, LeaseKey::Blob(digest)).await?
+                else {
+                    continue;
+                };
+                // A long read on some replica.
+                if self.coordinator.reading(digest).await? || !lease.holds_for(LEASE_MARGIN) {
+                    continue;
+                }
                 if !self.metadata.forget_orphan(digest).await? {
                     continue;
                 }
@@ -413,6 +464,7 @@ impl Inner {
                 } else {
                     deleted += 1;
                 }
+                lease.release().await;
                 drop(block);
             }
             if !full || forgotten == 0 {
@@ -423,6 +475,27 @@ impl Inner {
             self.metrics.orphans_deleted.add(deleted, &[]);
         }
         Ok(deleted)
+    }
+
+    /// Has the blob store clean what crashed puts left, if this replica has not for an hour.
+    async fn clean(&self) {
+        {
+            let mut last = self
+                .last_clean
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if last.is_some_and(|at| at.elapsed() < CLEAN_EVERY) {
+                return;
+            }
+            *last = Some(Instant::now());
+        }
+        match self.blob.clean().await {
+            Ok(0) => {}
+            Ok(removed) => info!(removed, "removed what interrupted blob uploads left behind"),
+            Err(error) => {
+                warn!(%error, "cannot clean up after interrupted blob uploads; the next hour tries again");
+            }
+        }
     }
 
     /// Records again a blob whose record was forgotten but whose bytes could not be deleted, so
