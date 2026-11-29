@@ -366,6 +366,7 @@ impl Inner {
         }
         for (cache, count) in by_cache {
             let ecosystem = config.caches.get(cache).cloned().unwrap_or_default();
+            self.metrics.stats.evicted(cache.as_str(), count);
             self.metrics.evictions.add(
                 count,
                 &[

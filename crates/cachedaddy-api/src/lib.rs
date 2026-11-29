@@ -34,6 +34,7 @@ mod metadata;
 mod names;
 mod protocol;
 mod request;
+mod stats;
 mod stream;
 mod write;
 
@@ -68,6 +69,7 @@ pub use protocol::{
     Token, TokenRequest, UpstreamRequest, cache_control,
 };
 pub use request::{Headers, Method, Request};
+pub use stats::{Dimension, DimensionKind, Period, StatsCounts, StatsFlush, StatsQuery, StatsRow};
 pub use stream::ByteStream;
 pub use write::{JobToken, Record, Upload, WriteAnswer, WriteCall, WriteOutcome};
 

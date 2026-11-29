@@ -159,6 +159,10 @@ macro_rules! metadata_store_tests {
             state_documents,
             blob_caches_name_who_refers,
             schema_version_checked_on_open,
+            stats_flushes_add_up,
+            stats_queries_filter_and_order,
+            stats_pruned_by_period,
+            concurrent_stats_flushes_sum,
         );
     };
 }

@@ -26,6 +26,7 @@ use crate::metrics::Metrics;
 use crate::net::allowed;
 use crate::route::{Authority, Route, RouteTable};
 use crate::settings::AuthFailures;
+use crate::stats::Finished;
 use crate::telemetry::{self, SPANS};
 
 /// The route table every client listener reads; a reload replaces it whole.
@@ -117,6 +118,7 @@ impl Service for Router {
             started,
             metrics,
             outcome: None,
+            group: std::sync::OnceLock::new(),
             principal: None,
             written: false,
         };
@@ -274,6 +276,9 @@ async fn serve(
         record
             .span
             .record("cachedaddy.class", class_name(&plan.class));
+        if let Some(group) = &plan.group {
+            let _ = record.group.set(group.clone());
+        }
         match handler.serve(Arc::clone(route), request, plan).await {
             Ok(response) => response,
             Err(error) => failure(route, &error, "not_found", record),
@@ -506,6 +511,9 @@ async fn upload(
     record
         .span
         .record("cachedaddy.class", class_name(&plan.class));
+    if let Some(group) = &plan.group {
+        let _ = record.group.set(group.clone());
+    }
     match handler.upload(Arc::clone(route), request, plan, body).await {
         Ok(response) => response,
         Err(error) => failure(route, &error, "not_found", record),
@@ -692,6 +700,8 @@ struct Record {
     metrics: Arc<Metrics>,
     /// What the router or the handler did, if it said.
     outcome: Option<Outcome>,
+    /// The stats group the protocol named for the request, once classified.
+    group: std::sync::OnceLock<String>,
     /// Who the cache's auth schemes allowed the request as, if it has schemes.
     principal: Option<String>,
     /// The line and the point are written.
@@ -815,6 +825,14 @@ impl Tap for Record {
             attributes.push(KeyValue::new("ecosystem", route.ecosystem.clone()));
             let cache = &attributes[attributes.len() - 2..];
             self.metrics.cache.bytes_served.add(self.bytes, cache);
+            self.metrics.stats.request(&Finished {
+                cache: route.name.as_str(),
+                group: self.group.get().map(String::as_str),
+                client: self.client,
+                result,
+                status: self.status,
+                bytes: self.bytes,
+            });
         }
         self.metrics.request(elapsed.as_secs_f64(), &attributes);
     }
