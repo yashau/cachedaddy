@@ -2049,8 +2049,9 @@ answered 502.
   every package of the repository, replacing any per-version `dist.mirrors`.
 - `Package::getUrls` lists `dist.url` first and puts a preferred mirror before it;
   `FileDownloader` tries them in order. An HTTP 4xx moves on to the next URL at once, printing
-  `Failed downloading <package>, trying the next URL (404: ...)`; a connection failure or a 500,
-  502, 503 or 504 is retried three times, half a second apart, first. When every dist URL fails,
+  `Failed downloading <package>, trying the next URL (404: ...)`; a 500, 502, 503 or 504 is
+  retried three times, half a second apart, first. A refused connection is retried by the HTTP
+  client (`CurlDownloader`, with a delay) and then moves on the same way. When every dist URL fails,
   Composer falls back to the package's `source` (a git clone). The `shasum`, when the metadata
   gives one, is checked whichever URL served the file.
 - `Util/ComposerMirror::processUrl` fills the placeholders: `%package%` the name; `%version%`
@@ -2096,12 +2097,15 @@ part of its key, so a wrong one fails alone.
 **Why a mirror, not a rewritten dist URL** (the owner's decision, 2026-11-29; the first version
 rewrote every `dist.url` in `/p2/` to the cache, as Satis does for the archives it builds). With
 the mirror, a lock records upstream's URLs and the cache only as a mirror, so the cache is never
-a package's only way in. The consequences, each seen with Composer 2.11.3 on the test VMs:
+a package's only way in. The consequences (the first three seen with Composer 2.11.3 on the test
+VMs):
 - a `composer.lock` resolved through the cache has the same `dist.url`, versions, references,
   `shasum`s and content hash as a direct resolution's; it adds `dist.mirrors` naming the cache
   (`ArrayDumper`) and a `notification-url` naming the cache (`notify-batch`).
 - `composer install` from that lock with the cache unreachable takes every archive from its
-  `dist.url`, not from `source`; each costs Composer's three retries against the cache first.
+  `dist.url`, not from `source`, after its HTTP client's retries against the cache and one
+  warning line per package: 13.3 s for the test project's 75 packages, against 1.4 s warm through
+  the cache.
 - `composer update --lock` through the cache adds the cache's mirror to a lock resolved directly:
   `LockTransaction::updateMirrorAndUrls` copies the repository's mirrors onto each locked package
   of the same name and version (whatever its dist host), so an existing project moves onto the
@@ -2133,15 +2137,18 @@ best coding it accepts (Composer's curl accepts every coding its libcurl has). A
 travel coded.
 
 **Clients.** Composer 2 (2.11.3, with PHP 8.5 from Ubuntu's archive, on the test VMs;
-`tests/e2e/composer.sh`). Resolving a project requiring laravel/framework, guzzle and monolog
-(74 packages, 8 MB of archives) took 7.8 s straight from Packagist and 7.7 to 8.7 s cold through
-the plain-HTTP cache, 1.2 s to install warm from the lock, and 2.4 s to resolve again warm. A
-cold resolution is 158 requests (packages.json, 82 metadata files, 74 archives and the install
-notification), each fetched upstream once; 16 parallel cold resolutions with their own
-`COMPOSER_HOME` made 2528 requests and 173 upstream fetches: one per object (157) and the 16
-notifications. A second resolution with the same `COMPOSER_HOME` asks every metadata file with
-`If-Modified-Since`, answered 304 by the cache. The direct lock names `api.github.com` for every
-archive; the cache's names only the cache, so no request through it reaches GitHub's API.
+`tests/e2e/composer.sh`). A project requiring laravel/framework, guzzle, monolog and
+haydenpierce/class-finder (75 packages, 8 MB of archives, one of them on GitLab, served with
+`dist_hosts = ["gitlab.com"]`) resolved and installed in 7.5 s straight from Packagist and 7.8 s
+cold through the plain-HTTP cache; it installed warm from the lock in 1.4 s and resolved again
+warm in 2.9 s. A cold resolution is 160 requests (packages.json, 83 metadata files, 75 mirror
+requests and the install notification) and 160 upstream fetches: each mirror request found its
+metadata file already cached, from Composer's own read of it. 16 parallel cold resolutions with
+their own `COMPOSER_HOME` made 2560 requests and 175 upstream fetches: one per object (159) and
+the 16 notifications. A second resolution with the same `COMPOSER_HOME` asks every metadata file
+with `If-Modified-Since`, answered 304 by the cache. The locks through the cache name
+`api.github.com` (74) and `gitlab.com` (1) as the direct one does; no request through the cache
+reaches GitHub's API.
 
 | Client | Setting |
 |---|---|
@@ -2160,8 +2167,8 @@ archive; the cache's names only the cache, so no request through it reaches GitH
     `createPackages` setting the repository's mirrors on every package (per-version mirrors
     replaced), and `asyncFetchFile` sending `If-Modified-Since` and taking 404 as no package;
   - `Package::getUrls` (`dist.url` first, a preferred mirror put before it);
-  - `FileDownloader`: the URLs tried in order, a 4xx moving on at once and a connection failure
-    or 5xx retried three times first, the warning it prints (and `DownloadManager` falling back
+  - `FileDownloader`: the URLs tried in order, a 4xx moving on at once and a 5xx retried three
+    times first, the warning it prints; `CurlDownloader` retrying a refused connection itself (and `DownloadManager` falling back
     to `source` when every dist URL failed),
     `shasum` checked only when not empty whichever URL served the file, its cache keyed by the
     URL's SHA-1;
