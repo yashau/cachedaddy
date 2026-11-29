@@ -52,12 +52,12 @@ registry line. Nothing in the core changes.
 
 | Trait | Plugins | The core guarantees | A plugin must |
 |---|---|---|---|
-| Protocol | oci, apt, npm, pypi, maven, go, crates, composer, http, git, actions, tuf | routing, access, storage, coalescing, freshness bookkeeping, revalidation, stale-on-failure, ranges, eviction, stats, metrics; every response streamed | map a request to a cache key, a class (immutable, mutable with TTL, synthesised, pass-through, write) and an upstream request; give expected digests where known; rewrite or synthesise documents (pure, bounded by the memory cap); plan a request from another cached document (`Class::Dependent`: `dependency`, `resolve`); name its stats group; optionally set its negative TTL, name an upstream's redirect hosts (`redirect_hosts`), keep a POST through a 301 or 302 (`redirect_keeps_post`), answer an upstream's token challenge (`token_request`, `token`, `token_scope`), revalidate by `HEAD` (`head_validator`), record an object under its digest too (`digest_key`), answer an upstream's final 401 or 403 (`upstream_refused`), keep upstream fields of its own with an entry (`stored_fields`), name the digests (SHA-256, SHA-1, SHA-512) a request, an answer or a checksum file gives (`request_checksums`, `answer_checksums`, `checksum_request`, `checksum`), word the core's errors (`error_document`), the `Cache-Control` clients get (`cache_control`), which documents may travel coded (`compressible`) and which upstream fields mark an older answer (`kept_headers`, `older`); never touch storage or the network directly |
+| Protocol | oci, apt, npm, pypi, maven, go, crates, composer, http, git, actions, tuf | routing, access, storage, coalescing, freshness bookkeeping, revalidation, stale-on-failure, ranges, eviction, stats, metrics; every response streamed | map a request to a cache key, a class (immutable, mutable with TTL, synthesised, pass-through, write) and an upstream request; give expected digests where known; rewrite or synthesise documents (pure, bounded by the memory cap); plan a request from another cached document (`Class::Dependent`: `dependency`, `resolve`); parse a client write and word what came of it (`Class::Write`: `write_call`, `write_answer`, `streams_body`); name its stats group; optionally set its negative TTL, name an upstream's redirect hosts (`redirect_hosts`), keep a POST through a 301 or 302 (`redirect_keeps_post`), answer an upstream's token challenge (`token_request`, `token`, `token_scope`), revalidate by `HEAD` (`head_validator`), record an object under its digest too (`digest_key`), answer an upstream's final 401 or 403 (`upstream_refused`), keep upstream fields of its own with an entry (`stored_fields`), name the digests (SHA-256, SHA-1, SHA-512) a request, an answer or a checksum file gives (`request_checksums`, `answer_checksums`, `checksum_request`, `checksum`), word the core's errors (`error_document`), the `Cache-Control` clients get (`cache_control`), which documents may travel coded (`compressible`) and which upstream fields mark an older answer (`kept_headers`, `older`); never touch storage or the network directly |
 | Blob store | fs, s3 | calls `put` only with a verified hash and the exact bytes; never reads an object it has not committed | the five operations in *Blob store*; idempotent `put`; check each body against its digest and size; never show a partial object; ranged reads; durable once `put` returns |
 | Metadata store | redb, postgres | reference-changing writes go through one call each; touches arrive in batches | atomic transactions over entries, blobs and counts; the eviction queries and `evict` returning what it dropped; reconciliation's `known_blobs` and `adopt_orphans` (stats, Actions, ACME and export queries join with those features); safe for concurrent callers; report the memory it keeps (`memory`), counted in the cap |
 | Coordination | in-process, postgres | asks for a lease before an upstream fetch, renews it while fetching and releases the latest renewal when the fetch ends (also when it is stopped at shutdown) | grant at most one live lease per key; expire leases of a dead owner, by one clock for every replica; give every grant a fencing token larger than any before it for the key, and renew or release only by key and token; report the owner's address |
 | Auth scheme | static bearer, basic; protocol schemes registered by their protocol plugin | runs it after the address allowlist, before the protocol; logs no secret | turn request credentials into allow or deny (and a principal) without upstream calls on the hot path |
-| Job-token validator | GitHub Actions | runs it on every Actions cache request | verify the token's signature against cached published keys and return its repository and branch scope |
+| Job-token validator | GitHub Actions | runs it on every Actions cache call that carries a token; a cache without one refuses every token | verify the token's signature against cached published keys and its expiry, and return its repository id and its refs, each readable, writable or both |
 | DNS-01 provider | cloudflare, rfc2136 | asks for one TXT record per challenge and removes it after | create the record, returning once it is visible; delete it |
 | Exporter | otlp, loki, sentry (Prometheus `/metrics` is not one: it is pulled from the core on each scrape, with no queue to bound, see *Observability*) | feeds it through a bounded queue off the request path | never block; drop and count when its endpoint is down (logs so far; metric points and spans join with the metrics and OTLP exporters) |
 | Eviction policy | global budget (`budget`), per-cache max size (`max-size`), per-cache idle age (`idle-age`) | runs every configured policy in order, applying each one's choice before the next reads the view; calls it again until it chooses nothing; leaves out what is in use; applies reference counts and the orphan grace | choose at most `Victims::MAX` entries or blobs a call from the metadata store's view (`EvictionView`); delete nothing itself |
@@ -114,8 +114,9 @@ a loader would add factories without changing a trait.
    address; 403), then the cache's auth schemes if it has any: any scheme allowing is enough,
    otherwise 401 with every scheme's challenge (R42). Only then is the request body read whole,
    up to the cache's `max_request_body` (413 past it, 408 if it is slower than `body_timeout`):
-   git's `upload-pack` negotiation and the Actions cache API classify by it. Response bodies are
-   never collected.
+   git's `upload-pack` negotiation and the Actions cache API classify by it. An upload whose
+   protocol streams it (`Protocol::streams_body`, see *Client writes*) is not read here: its
+   body goes to the handler as it arrives. Response bodies are never collected.
 4. **Classify.** The protocol module turns the request into a cache key and a class (or refuses
    it: `Error::NotFound` 404, `Error::Invalid` 400, `Error::Unsupported` 405 with
    `Allow: GET, HEAD` for a write to a read-only cache):
@@ -161,10 +162,40 @@ that the entry is no older than each of those entries that is cached, that none 
 fetched (a new copy reaches the index only at its commit, after its clients have it), and that at
 least one is cached, else it is revalidated too. *Synthesised* is `Protocol::synthesise`, served whole with its length. *Pass-through*
 is forwarded with the client's (already bounded) body and streamed back with upstream's status,
-never stored or coalesced. *Write* answers 501 until the Actions cache exists. A cached class
+never stored or coalesced. *Write* is a client write the core does itself: see *Client writes*. A cached class
 requested by `POST` (git's `upload-pack`, keyed by its body) sends the body of the request that
 leads the fetch, on a miss and on every revalidation; the key names the body, so every request
 the fetch serves asked the same. Any other cached fetch sends none.
+
+**Client writes.** The Actions cache (R11) is the one cache clients write to, and its data cannot
+be refetched (R46). Its protocol parses each request into a `WriteCall`
+(`Protocol::write_call`, pure: twirp calls, Azure Blob uploads, signed URLs) and words the
+`WriteOutcome` (`Protocol::write_answer`); the core does the call
+(`crates/cachedaddy-core/src/fetch/write.rs`). An upload's body is streamed: the protocol says so
+from the request's head (`Protocol::streams_body`), the router hands the body to
+`Handler::upload` unread, any size, each chunk within the listener's `body_timeout`, and the core
+spools and hashes it, then stores it as a blob, as a fetch's commit does. Everything is an
+ordinary entry of the cache, so reference counts, eviction, reconciliation and export need
+nothing new; the fields of a key are percent-encoded where they could hold a `/`, the client's
+key last so restore keys match by prefix:
+
+| Key | What |
+|---|---|
+| `e/<repository>/<version>/<scope>/<key>` | a committed entry, inserted only where absent (`insert_entry`): immutable, a second save is `Exists` |
+| `r/<repository>/<version>/<scope>/<key>` | its reservation while it uploads: an empty entry naming a random upload id, inserted only where absent; one older than an hour (an upload abandoned by a cancelled job) is taken over |
+| `p/<upload>/whole`, `p/<upload>/block/<id>` | the upload's bytes, whole or one block, each its own blob, so blocks may reach any replica |
+
+Scopes come only from the job token the route's validator verified (`JobScope`: the repository
+id and its refs, each readable, writable or both); a route without a validator refuses every
+token, never trusting one unverified. A save goes to the token's first writable ref. Joining
+blocks (`Assemble`) checks each listed block exists, reads them in list order once to hash them
+and once more to store the result under its digest (one blob per entry, every invariant kept; a
+single block is the whole upload as it is), then drops the blocks. A finalize checks the
+uploaded size, inserts the committed entry and drops the reservation and upload. A lookup tries,
+for each readable ref in the token's order and each key in order, the exact key and then the
+newest entry the key prefixes (GitHub's matching); an entry whose blob is gone is dropped and the
+search goes on, since a download URL promises bytes. A download is served from the blob store
+like any hit, with the range the protocol chose (Azure clients send `x-ms-range`).
 
 *Dependent* is a request whose upstream is named by another document of the same cache: a
 Composer dist mirror request carries only a package, version, reference and type, and the
