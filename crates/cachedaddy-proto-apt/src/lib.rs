@@ -15,7 +15,7 @@
 //! - **`pool/`** files (`.deb`, `.dsc`, `.tar.*`, everything there) are immutable: an archive
 //!   never publishes two contents under one name and version.
 //! - Anything outside a configured repository, or outside its `paths`, is 404 without asking
-//!   upstream. Only GET and HEAD.
+//!   upstream. Only GET and HEAD; a write is 405.
 //!
 //! A request whose host is one of the repositories' upstream hosts (apt's
 //! `Acquire::http::Proxy`, which sends `GET http://archive.ubuntu.com/ubuntu/...`, or a name
@@ -231,7 +231,7 @@ impl Apt {
 }
 
 fn read_only() -> Error {
-    Error::Invalid("an apt cache serves GET and HEAD only".to_owned())
+    Error::Unsupported("an apt cache is read-only: it serves GET and HEAD".to_owned())
 }
 
 impl cachedaddy_api::Protocol for Apt {

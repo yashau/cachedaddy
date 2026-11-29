@@ -626,13 +626,13 @@ async fn apt_as_a_proxy_client_reaches_the_same_entries() {
 #[tokio::test]
 async fn writes_and_paths_outside_a_repository_are_refused_without_asking_upstream() {
     let cache = Cache::start().await;
-    assert_eq!(
-        cache
-            .send("POST", "apt.test", "/fake/dists/stable/InRelease")
-            .await
-            .status,
-        400
-    );
+    for method in ["POST", "PUT"] {
+        let write = cache
+            .send(method, "apt.test", "/fake/dists/stable/InRelease")
+            .await;
+        assert_eq!(write.status, 405, "{method}");
+        assert_eq!(write.header("allow"), "GET, HEAD", "{method}");
+    }
     assert_eq!(cache.get("/fake/README").await.status, 404);
     assert_eq!(cache.get("/other/dists/stable/InRelease").await.status, 404);
     assert_eq!(cache.get("/fake/dists/%2e%2e/pool/x.deb").await.status, 400);

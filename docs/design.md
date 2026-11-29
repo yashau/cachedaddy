@@ -1132,7 +1132,7 @@ Credentials for a private repository go in the core's `fetch.headers`, sent only
 upstream's own origin (one origin per cache: a cache of private repositories on several hosts is
 several caches).
 
-**Requests.** Only GET and HEAD (anything else 400). The path is put in one spelling: empty
+**Requests.** Only GET and HEAD (POST and PUT 405, `Error::Unsupported`, with `Allow: GET, HEAD`). The path is put in one spelling: empty
 segments collapse; an escape of a character valid unencoded in a path (RFC 3986 `pchar`) is
 decoded, every other escape kept in uppercase hex; `.` and `..` segments, an encoded `/` or `\`,
 a raw `\`, `%00` and a bad `%` are 400. apt encodes `+`, `~` and space in every path it sends

@@ -257,7 +257,7 @@ fn only_get_and_head_are_served() {
                 "/ubuntu/dists/noble/InRelease",
             ))
             .unwrap_err();
-        assert!(matches!(error, Error::Invalid(_)));
+        assert!(matches!(error, Error::Unsupported(_)));
     }
 }
 
