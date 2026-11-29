@@ -6,6 +6,7 @@
 
 pub mod config;
 pub mod logging;
+pub mod notify;
 mod overrides;
 pub mod registry;
 mod secrets;
