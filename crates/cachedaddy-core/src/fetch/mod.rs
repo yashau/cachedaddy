@@ -23,6 +23,7 @@ mod dependent;
 mod flight;
 pub(crate) mod hygiene;
 pub(crate) mod memory;
+mod parts;
 mod range;
 mod spool;
 pub(crate) mod stream;
@@ -2088,30 +2089,52 @@ impl Inner {
                 ));
             }
         };
-        let mut body = answer.into_stream(route.fetch.read_timeout.0, &self.metrics);
-        let mut hasher = Hashes::new(&expected);
-        let mut written = 0u64;
-        while let Some(chunk) = next(&mut body).await {
-            let chunk = match chunk {
-                Ok(chunk) => chunk,
-                Err(error) => {
-                    warn!(cache = %route.name, key = %job.key.key, %error, "upstream body failed");
-                    fail(error.to_string());
+        // A large object whose upstream offers ranges is fetched in parts (R20), over as many
+        // connections as the memory cap has room for besides this one.
+        let shape = publish.then(|| parts::eligible(job, &answer)).flatten();
+        let reserved = shape
+            .as_ref()
+            .map_or_else(Vec::new, |_| self.reserve_parts(&route.fetch));
+        let (hasher, written) = if let Some(shape) = shape.filter(|_| !reserved.is_empty()) {
+            let connections = 1 + reserved.len();
+            match self
+                .fetch_parts(flight, job, answer, &shape, &spool, &expected, connections)
+                .await
+            {
+                Ok(done) => done,
+                Err(reason) => {
+                    fail(reason);
                     return None;
                 }
-            };
-            hasher.update(&chunk);
-            let len = chunk.len() as u64;
-            if let Err(error) = self.spool_write(&spool, written, chunk).await {
-                self.spool_failed(route, &error, "cannot write the spool");
-                fail(format!("cannot spool: {error}"));
-                return None;
             }
-            written += len;
-            if publish {
-                flight.wrote(len);
+        } else {
+            let mut body = answer.into_stream(route.fetch.read_timeout.0, &self.metrics);
+            let mut hasher = Hashes::new(&expected);
+            let mut written = 0u64;
+            while let Some(chunk) = next(&mut body).await {
+                let chunk = match chunk {
+                    Ok(chunk) => chunk,
+                    Err(error) => {
+                        warn!(cache = %route.name, key = %job.key.key, %error, "upstream body failed");
+                        fail(error.to_string());
+                        return None;
+                    }
+                };
+                hasher.update(&chunk);
+                let len = chunk.len() as u64;
+                if let Err(error) = self.spool_write(&spool, written, chunk).await {
+                    self.spool_failed(route, &error, "cannot write the spool");
+                    fail(format!("cannot spool: {error}"));
+                    return None;
+                }
+                written += len;
+                if publish {
+                    flight.wrote(len);
+                }
             }
-        }
+            (hasher, written)
+        };
+        drop(reserved);
         let (digest, wrong) = hasher.finish(&expected);
         let mismatch = if declared.is_some_and(|declared| declared != written) {
             Some(format!(

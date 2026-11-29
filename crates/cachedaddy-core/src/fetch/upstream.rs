@@ -196,6 +196,11 @@ pub(crate) struct Answer {
     recorded: bool,
     /// From the first request to this answer's head, redirects and token flow included.
     pub(crate) elapsed: Duration,
+    /// The URL that gave it: the last hop's, after redirects. A part of the same object is
+    /// asked there (see [`Call::at`]).
+    pub(crate) url: Uri,
+    /// Which of the plan's upstreams gave it ([`Client::first`]).
+    pub(crate) upstream: usize,
 }
 
 /// One logical upstream request: what to send and with what.
@@ -214,6 +219,12 @@ pub(crate) struct Call<'a> {
     /// redirect's), for a protocol that must ([`cachedaddy_api::Protocol::forwards_authorization`]:
     /// the Actions cache's artifact calls to GitHub's results service, R22's one exception).
     pub(crate) authorization: Option<&'a Secret>,
+    /// Where to send the request instead of `request.url`, which still names the upstream's own
+    /// origin (for credentials and the redirect guard): the URL an earlier answer for the same
+    /// object came from, after its redirects, for a part of it.
+    pub(crate) at: Option<&'a Uri>,
+    /// A part of the object: the `Range` and the `If-Range` sent, to every hop.
+    pub(crate) range: Option<(&'a str, &'a str)>,
 }
 
 /// The shared client: one connection pool per distinct connect timeout, tokens by challenge.
@@ -411,6 +422,15 @@ fn outgoing_headers(route: &Route, request: &UpstreamRequest, extra: &Extra<'_>)
             headers.insert(header::IF_MODIFIED_SINCE, date);
         }
     }
+    if let Some((range, if_range)) = extra.range
+        && let (Ok(range), Ok(if_range)) = (
+            HeaderValue::from_str(range),
+            HeaderValue::from_str(if_range),
+        )
+    {
+        headers.insert(header::RANGE, range);
+        headers.insert(header::IF_RANGE, if_range);
+    }
     if let Some(authorization) = extra.authorization
         && let Ok(mut value) = HeaderValue::from_str(authorization.expose())
     {
@@ -480,6 +500,8 @@ struct Extra<'a> {
     authorization: Option<&'a Secret>,
     /// The `Accept-Encoding` sent.
     accept_encoding: &'static str,
+    /// The `Range` and `If-Range` of a part.
+    range: Option<(&'a str, &'a str)>,
 }
 
 impl Client {
@@ -568,8 +590,13 @@ impl Client {
                 body,
                 accept_encoding,
                 authorization,
+                at: None,
+                range: None,
             };
-            let answer = self.send(call).await;
+            let mut answer = self.send(call).await;
+            if let Ok(answer) = &mut answer {
+                answer.upstream = i;
+            }
             let retry = match &answer {
                 Ok(answer) => answer.status.is_server_error(),
                 Err(Failure::Unreachable(_)) => true,
@@ -587,6 +614,10 @@ impl Client {
     }
 
     /// One logical request: redirects followed, a bearer challenge answered once.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "redirects, the token flow and what each hop sends, in one loop"
+    )]
     pub(crate) async fn send(&self, call: Call<'_>) -> Result<Answer, Failure> {
         let started = Instant::now();
         let first: Uri = call
@@ -599,7 +630,7 @@ impl Client {
         })?;
         let fetch = &call.route.fetch;
         let protocol_hosts = call.route.protocol.redirect_hosts(call.request);
-        let mut uri = first;
+        let mut uri = call.at.cloned().unwrap_or(first);
         let mut verb = method(call.request.method);
         let mut body = call.body.clone();
         let mut hops = 0;
@@ -624,6 +655,7 @@ impl Client {
                 bearer: if own { bearer.as_ref() } else { None },
                 authorization: if own { call.authorization } else { None },
                 accept_encoding: call.accept_encoding,
+                range: call.range,
             };
             // A redirect to another host may reach no private address (SSRF): checked by the
             // pool's dialer after resolution, on the addresses it connects to.
@@ -861,9 +893,9 @@ impl Client {
             ));
             self.metrics.stats.upstream(route.name.as_str(), 0, true);
         }
-        // An answer other than 200 is a redirect, a challenge or a status: its duration ends at
-        // its head. A 200's ends with its body.
-        let recorded = parts.status != StatusCode::OK;
+        // An answer other than 200 or 206 is a redirect, a challenge or a status: its duration
+        // ends at its head. A 200's (or a part's) ends with its body.
+        let recorded = !matches!(parts.status, StatusCode::OK | StatusCode::PARTIAL_CONTENT);
         if recorded {
             self.metrics
                 .client_duration
@@ -877,6 +909,8 @@ impl Client {
             attributes,
             recorded,
             elapsed: started.elapsed(),
+            url: uri,
+            upstream: 0,
         })
     }
 
@@ -929,6 +963,7 @@ impl Client {
             bearer: None,
             authorization: token_request.authorization.as_ref(),
             accept_encoding: "identity",
+            range: None,
         };
         let answer = self
             .hop(

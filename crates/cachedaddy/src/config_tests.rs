@@ -442,6 +442,8 @@ fn fetch_settings_are_checked() {
 
         [cache.fetch]
         connect_timeout = "0ms"
+        parts = 17
+        part_size = "512KiB"
         max_redirects = 21
         redirect_hosts = ["Upper.example.org", "*.", "ok.example.org"]
         headers = { Authorization = "x", x-forwarded-for = "y", x-api-key = "bad\nvalue" }
@@ -452,6 +454,8 @@ fn fetch_settings_are_checked() {
         [
             "touches.interval: must be longer than 0ms",
             "cache.npm.fetch.connect_timeout: must be longer than 0ms",
+            "cache.npm.fetch.parts: must be from 1 (every object whole) to 16",
+            "cache.npm.fetch.part_size: must be at least 1MiB",
             "cache.npm.fetch.max_redirects: must be at most 20",
             "cache.npm.fetch.redirect_hosts[0]: \"Upper.example.org\" is not a lowercase host name, or `*.` and one (`*.example.com`)",
             "cache.npm.fetch.redirect_hosts[1]: \"*.\" is not a lowercase host name, or `*.` and one (`*.example.com`)",
