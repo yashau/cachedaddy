@@ -1,0 +1,26 @@
+[package]
+name = "cachedaddy-coord-pg"
+description = "The PostgreSQL coordinator of cachedaddy: leases shared by replicas"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+cachedaddy-api.workspace = true
+# The connection settings, the pool and the schema (the lease table is one of its tables).
+cachedaddy-meta-pg.workspace = true
+serde.workspace = true
+sqlx = { workspace = true, features = ["postgres", "runtime-tokio"] }
+# The section's own keys are split from the connection's, which are read as the metadata store's.
+toml.workspace = true
+
+[dev-dependencies]
+cachedaddy-conformance.workspace = true
+cachedaddy-meta-pg = { workspace = true, features = ["testing"] }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }
+
+[lints]
+workspace = true

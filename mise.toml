@@ -22,6 +22,10 @@ rust = { version = "1.100.0", components = "rustfmt,clippy", profile = "minimal"
 # The S3-compatible server the S3 blob store's tests run against in CI (not in the aqua registry;
 # mise's github backend with the checksum locked). The same release as the test VMs' RustFS.
 "github:rustfs/rustfs" = "1.0.6"
+# The PostgreSQL server the PostgreSQL metadata store's and coordinator's tests run against in CI:
+# theseus-rs's prebuilt release of PostgreSQL itself (PostgreSQL licence; not in the aqua
+# registry, so mise's github backend with the checksum locked). PostgreSQL 18, as on the test VMs.
+"github:theseus-rs/postgresql-binaries" = "18.7.0"
 
 [tasks."fmt"]
 description = "Format all Rust code"
@@ -46,7 +50,7 @@ run = """
 set -eu
 clippy() { cargo clippy -p cachedaddy --all-targets --locked "$@" -- -D warnings; }
 clippy --no-default-features
-for feature in blob-fs blob-s3 meta-redb proto-http proto-pypi; do
+for feature in blob-fs blob-s3 coord-pg meta-pg meta-redb proto-http proto-pypi; do
   clippy --no-default-features --features "$feature"
 done
 clippy

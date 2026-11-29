@@ -1,0 +1,1089 @@
+//! The [`MetadataStore`] on PostgreSQL.
+//!
+//! **Isolation and locking.** Every call is one transaction at READ COMMITTED (set for every
+//! session, whatever the server's default). Under it each statement reads the latest committed
+//! rows, and a row a statement locks (`for update`, `update`, `delete`) is re-read once the lock is
+//! granted, so:
+//!
+//! - every read that a write depends on is made under a row lock the transaction holds to its
+//!   end: an entry's row before it is replaced or dropped, a blob's row before its count, orphan
+//!   mark or last use change; and a cache's count of a blob only while its blob's row is locked;
+//! - the counters (`cache_sizes`, `sizes`) are only ever moved by a delta (`size = size + $1`),
+//!   never read and written back, so concurrent commits add up whatever their order.
+//!
+//! Two transactions touching the same rows therefore run as if one after the other, and a
+//! reference count, a cache's size or a total cannot drift, from any number of replicas. What
+//! READ COMMITTED does not give, a snapshot across statements, no call needs: an eviction that
+//! misses an entry committed after it listed a blob's referrers is the same as that entry being
+//! committed after the eviction.
+//!
+//! **No deadlocks**, by one lock order every transaction follows: entry rows (by cache and key),
+//! then blob rows (by digest), then `cache_blobs` rows (taken only while their blob's row is held,
+//! so nobody ever waits for one), then `cache_sizes` rows (by cache, then shard), then `sizes`
+//! rows (by shard). Several rows of one table are locked by one statement with `order by` first.
+//! A deadlock (40P01) or a serialization failure (40001), which this order should make
+//! impossible, is still retried, up to five times.
+//!
+//! **Counters in shards.** A blob's bytes count in shard `digest[0] % 16` of `sizes` and of its
+//! caches' `cache_sizes`, so commits of different blobs rarely wait on one counter row; a reader
+//! sums the shards.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fmt;
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use cachedaddy_api::{
+    BlobSummary, BoxFuture, BoxStream, CacheKey, CacheName, Digest, Entry, EntryKey, EntrySummary,
+    Error, EvictionView, Headers, MetadataStore, Result, Touch, Validators, Victims,
+};
+use sqlx::{PgConnection, PgPool};
+
+use crate::paged::{PAGE, PAGE_LIMIT, Page, Paged};
+use crate::{Connection, connect, db};
+
+/// How many times a transaction is tried when PostgreSQL aborts it for a deadlock or a
+/// serialization failure.
+const ATTEMPTS: u32 = 5;
+
+/// The memory the store counts per pooled connection: its buffers and statement cache. An
+/// allowance, not a measurement; the server's memory is the server's.
+const PER_CONNECTION: u64 = 1 << 20;
+
+/// The metadata store in a PostgreSQL schema.
+pub struct PgMetadataStore {
+    pool: PgPool,
+    schema: String,
+    memory: u64,
+}
+
+impl fmt::Debug for PgMetadataStore {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PgMetadataStore")
+            .field("schema", &self.schema)
+            .finish_non_exhaustive()
+    }
+}
+
+impl PgMetadataStore {
+    /// Connects, creates or migrates the schema, and checks its version.
+    ///
+    /// # Errors
+    ///
+    /// See [`connect`].
+    pub async fn open(connection: &Connection) -> Result<Self> {
+        Ok(Self {
+            pool: connect(connection).await?,
+            schema: connection.schema.clone(),
+            memory: u64::from(connection.pool.max_connections) * PER_CONNECTION,
+        })
+    }
+
+    /// The pool, for the dump and for tests.
+    #[must_use]
+    pub fn pool(&self) -> &PgPool {
+        &self.pool
+    }
+
+    /// Runs `op` in a transaction and commits it, trying again from the start (`op` is called
+    /// afresh) when PostgreSQL aborts it for a deadlock or a serialization failure.
+    async fn write<T, F>(&self, mut op: F) -> Result<T>
+    where
+        F: for<'c> FnMut(&'c mut PgConnection) -> BoxFuture<'c, Result<T, Fail>>,
+    {
+        let mut attempt = 1;
+        loop {
+            let mut tx = self.pool.begin().await.map_err(db)?;
+            let failed = match op(&mut tx).await {
+                Ok(value) => match tx.commit().await {
+                    Ok(()) => return Ok(value),
+                    Err(error) => Fail::Db(error),
+                },
+                Err(fail) => {
+                    // Dropping the transaction rolls it back.
+                    drop(tx);
+                    fail
+                }
+            };
+            match failed {
+                Fail::Db(error) if retryable(&error) && attempt < ATTEMPTS => {
+                    tracing::debug!(%error, attempt, "metadata transaction retried");
+                    tokio::time::sleep(Duration::from_millis(10 << attempt)).await;
+                    attempt += 1;
+                }
+                Fail::Db(error) => return Err(db(error)),
+                Fail::Api(error) => return Err(error),
+            }
+        }
+    }
+
+    fn paged<T, C>(
+        &self,
+        read: impl Fn(PgPool, Option<C>) -> BoxFuture<'static, Result<Page<T, C>>>
+        + Send
+        + Sync
+        + 'static,
+    ) -> BoxStream<'_, Result<T>>
+    where
+        T: Send + Unpin + 'static,
+        C: Send + Unpin + 'static,
+    {
+        let pool = self.pool.clone();
+        Box::pin(Paged::new(Arc::new(move |cursor| {
+            read(pool.clone(), cursor)
+        })))
+    }
+}
+
+/// Why a transaction's work failed: PostgreSQL's error (maybe worth another try), or the store's.
+pub(crate) enum Fail {
+    Db(sqlx::Error),
+    Api(Error),
+}
+
+impl From<sqlx::Error> for Fail {
+    fn from(error: sqlx::Error) -> Self {
+        Self::Db(error)
+    }
+}
+
+impl From<Error> for Fail {
+    fn from(error: Error) -> Self {
+        Self::Api(error)
+    }
+}
+
+/// A deadlock or a serialization failure: the transaction did nothing and may succeed again.
+fn retryable(error: &sqlx::Error) -> bool {
+    error
+        .as_database_error()
+        .and_then(sqlx::error::DatabaseError::code)
+        .is_some_and(|code| code == "40001" || code == "40P01")
+}
+
+/// A broken invariant of the tables: a bug or damage, never a caller's mistake.
+pub(crate) fn corrupt(what: &str) -> Error {
+    Error::Other(format!("the metadata store is inconsistent: {what}").into())
+}
+
+/// A time as stored: nanoseconds since the Unix epoch.
+pub(crate) fn nanos(time: SystemTime) -> Result<i64> {
+    time.duration_since(UNIX_EPOCH)
+        .ok()
+        .and_then(|since| i64::try_from(since.as_nanos()).ok())
+        .ok_or_else(|| Error::Invalid(format!("{time:?} is outside the years 1970 to 2262")))
+}
+
+/// A stored time.
+pub(crate) fn time(nanos: i64) -> SystemTime {
+    UNIX_EPOCH + Duration::from_nanos(u64::try_from(nanos).unwrap_or(0))
+}
+
+/// A size as stored.
+pub(crate) fn stored_size(size: u64) -> Result<i64> {
+    i64::try_from(size).map_err(|_| Error::Invalid(format!("a size of {size} bytes is too large")))
+}
+
+/// A stored size.
+pub(crate) fn size(stored: i64) -> Result<u64> {
+    u64::try_from(stored).map_err(|_| corrupt("a negative size"))
+}
+
+/// A stored digest.
+pub(crate) fn digest(bytes: &[u8]) -> Result<Digest> {
+    <[u8; 32]>::try_from(bytes)
+        .map(Digest::from_bytes)
+        .map_err(|_| corrupt("a digest is not 32 bytes"))
+}
+
+/// A stored cache name.
+pub(crate) fn cache_name(name: &str) -> Result<CacheName> {
+    CacheName::new(name).map_err(|_| corrupt("a stored cache name is invalid"))
+}
+
+/// The counter shard a blob counts in.
+fn shard(digest: &[u8]) -> i16 {
+    i16::from(digest[0] % 16)
+}
+
+/// The counter changes a transaction makes, applied at its end in the lock order.
+#[derive(Debug, Default)]
+struct Deltas {
+    /// (cache, shard) to bytes.
+    caches: BTreeMap<(String, i16), i64>,
+    /// Shard to (total, orphaned) bytes.
+    sizes: BTreeMap<i16, (i64, i64)>,
+}
+
+impl Deltas {
+    fn cache(&mut self, cache: &str, digest: &[u8], bytes: i64) {
+        *self
+            .caches
+            .entry((cache.to_owned(), shard(digest)))
+            .or_default() += bytes;
+    }
+
+    fn total(&mut self, digest: &[u8], bytes: i64) {
+        self.sizes.entry(shard(digest)).or_default().0 += bytes;
+    }
+
+    fn orphaned(&mut self, digest: &[u8], bytes: i64) {
+        self.sizes.entry(shard(digest)).or_default().1 += bytes;
+    }
+
+    async fn apply(self, conn: &mut PgConnection) -> Result<(), Fail> {
+        for ((cache, shard), bytes) in self.caches {
+            if bytes == 0 {
+                continue;
+            }
+            sqlx::query(
+                "insert into cache_sizes (cache, shard, size) values ($1, $2, $3) \
+                 on conflict (cache, shard) do update set size = cache_sizes.size + excluded.size",
+            )
+            .bind(cache)
+            .bind(shard)
+            .bind(bytes)
+            .execute(&mut *conn)
+            .await?;
+        }
+        for (shard, (total, orphaned)) in self.sizes {
+            if total == 0 && orphaned == 0 {
+                continue;
+            }
+            sqlx::query(
+                "update sizes set total = total + $2, orphaned = orphaned + $3 where shard = $1",
+            )
+            .bind(shard)
+            .bind(total)
+            .bind(orphaned)
+            .execute(&mut *conn)
+            .await?;
+        }
+        Ok(())
+    }
+}
+
+/// An entry as stored.
+#[derive(Debug, Clone)]
+pub(crate) struct Row {
+    pub(crate) digest: [u8; 32],
+    pub(crate) size: i64,
+    pub(crate) fetched_at: i64,
+    pub(crate) last_used: i64,
+    pub(crate) etag: Option<String>,
+    pub(crate) last_modified: Option<String>,
+    pub(crate) names: Vec<String>,
+    pub(crate) values: Vec<String>,
+}
+
+impl Row {
+    fn of(entry: &Entry) -> Result<Self> {
+        let (names, values) = entry
+            .headers
+            .iter()
+            .map(|(name, value)| (name.to_owned(), value.to_owned()))
+            .unzip();
+        Ok(Self {
+            digest: *entry.digest.as_bytes(),
+            size: stored_size(entry.size)?,
+            fetched_at: nanos(entry.fetched_at)?,
+            last_used: nanos(entry.last_used)?,
+            etag: entry.validators.etag.clone(),
+            last_modified: entry.validators.last_modified.clone(),
+            names,
+            values,
+        })
+    }
+}
+
+/// The columns of an entry, in `Row`'s order.
+type EntryColumns = (
+    Vec<u8>,
+    i64,
+    i64,
+    i64,
+    Option<String>,
+    Option<String>,
+    Vec<String>,
+    Vec<String>,
+);
+
+fn entry_of(columns: EntryColumns) -> Result<Entry> {
+    let (digest_bytes, stored, fetched_at, last_used, etag, last_modified, names, values) = columns;
+    if names.len() != values.len() {
+        return Err(corrupt(
+            "an entry's header names and values differ in number",
+        ));
+    }
+    let mut headers = Headers::new();
+    for (name, value) in names.iter().zip(values) {
+        headers.append(name, value);
+    }
+    Ok(Entry {
+        digest: digest(&digest_bytes)?,
+        size: size(stored)?,
+        headers,
+        validators: Validators {
+            etag,
+            last_modified,
+        },
+        fetched_at: time(fetched_at),
+        last_used: time(last_used),
+    })
+}
+
+/// Records an entry: `put_entry` in one transaction.
+async fn put_entry(conn: &mut PgConnection, key: &EntryKey, row: &Row) -> Result<(), Fail> {
+    let (cache, k) = (key.cache.as_str(), key.key.as_str());
+    // Lock the entry's row, or make it; a concurrent insert of the same key wins the race once,
+    // and then its row is locked like any other.
+    let old: Option<Vec<u8>> = loop {
+        let existing: Option<Vec<u8>> = sqlx::query_scalar(
+            "select digest from entries where cache = $1 and key = $2 for update",
+        )
+        .bind(cache)
+        .bind(k)
+        .fetch_optional(&mut *conn)
+        .await?;
+        if let Some(old) = existing {
+            sqlx::query(
+                "update entries set digest = $3, size = $4, fetched_at = $5, last_used = $6, \
+                 etag = $7, last_modified = $8, header_names = $9, header_values = $10 \
+                 where cache = $1 and key = $2",
+            )
+            .bind(cache)
+            .bind(k)
+            .bind(row.digest.as_slice())
+            .bind(row.size)
+            .bind(row.fetched_at)
+            .bind(row.last_used)
+            .bind(row.etag.as_deref())
+            .bind(row.last_modified.as_deref())
+            .bind(&row.names)
+            .bind(&row.values)
+            .execute(&mut *conn)
+            .await?;
+            break Some(old);
+        }
+        let inserted = sqlx::query(
+            "insert into entries (cache, key, digest, size, fetched_at, last_used, etag, \
+             last_modified, header_names, header_values) \
+             values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) on conflict (cache, key) do nothing",
+        )
+        .bind(cache)
+        .bind(k)
+        .bind(row.digest.as_slice())
+        .bind(row.size)
+        .bind(row.fetched_at)
+        .bind(row.last_used)
+        .bind(row.etag.as_deref())
+        .bind(row.last_modified.as_deref())
+        .bind(&row.names)
+        .bind(&row.values)
+        .execute(&mut *conn)
+        .await?
+        .rows_affected();
+        if inserted == 1 {
+            break None;
+        }
+    };
+    let new = row.digest;
+    match old {
+        // A renewal: the same blob, so the counts stay; its last use may only rise.
+        Some(old) if old.as_slice() == new.as_slice() => {
+            sqlx::query("update blobs set last_used = greatest(last_used, $2) where digest = $1")
+                .bind(new.as_slice())
+                .bind(row.last_used)
+                .execute(&mut *conn)
+                .await?;
+            Ok(())
+        }
+        old => {
+            let mut deltas = Deltas::default();
+            let old = old.map(|old| digest(&old)).transpose()?;
+            // Blob rows in digest order.
+            let mut steps = vec![(new, true)];
+            if let Some(old) = old {
+                steps.push((*old.as_bytes(), false));
+            }
+            steps.sort_unstable();
+            for (blob, add) in steps {
+                if add {
+                    add_ref(conn, &blob, row.size, row.last_used, cache, &mut deltas).await?;
+                } else {
+                    remove_refs(conn, &blob, 1, cache, row.fetched_at, &mut deltas).await?;
+                }
+            }
+            deltas.apply(conn).await
+        }
+    }
+}
+
+/// One more reference to a blob, from an entry of `cache`: its record made if absent (with the
+/// entry's size), its orphaned mark cleared, its last use raised.
+async fn add_ref(
+    conn: &mut PgConnection,
+    blob: &[u8; 32],
+    entry_size: i64,
+    last_used: i64,
+    cache: &str,
+    deltas: &mut Deltas,
+) -> Result<(), Fail> {
+    let blob_size = loop {
+        let inserted: Option<i64> = sqlx::query_scalar(
+            "insert into blobs (digest, size, refs, last_used, orphaned_at) \
+             values ($1, $2, 1, $3, null) on conflict (digest) do nothing returning size",
+        )
+        .bind(blob.as_slice())
+        .bind(entry_size)
+        .bind(last_used)
+        .fetch_optional(&mut *conn)
+        .await?;
+        if let Some(size) = inserted {
+            deltas.total(blob, size);
+            break size;
+        }
+        let existing: Option<(i64, Option<i64>)> =
+            sqlx::query_as("select size, orphaned_at from blobs where digest = $1 for update")
+                .bind(blob.as_slice())
+                .fetch_optional(&mut *conn)
+                .await?;
+        // Forgotten between the two statements: insert it again.
+        let Some((size, orphaned_at)) = existing else {
+            continue;
+        };
+        if orphaned_at.is_some() {
+            deltas.orphaned(blob, -size);
+        }
+        sqlx::query(
+            "update blobs set refs = refs + 1, orphaned_at = null, \
+             last_used = greatest(last_used, $2) where digest = $1",
+        )
+        .bind(blob.as_slice())
+        .bind(last_used)
+        .execute(&mut *conn)
+        .await?;
+        break size;
+    };
+    let count: i64 = sqlx::query_scalar(
+        "insert into cache_blobs (cache, digest, count) values ($1, $2, 1) \
+         on conflict (cache, digest) do update set count = cache_blobs.count + 1 returning count",
+    )
+    .bind(cache)
+    .bind(blob.as_slice())
+    .fetch_one(&mut *conn)
+    .await?;
+    if count == 1 {
+        deltas.cache(cache, blob, blob_size);
+    }
+    Ok(())
+}
+
+/// `n` references fewer to a blob, from entries of `cache`; at zero it is orphaned at `now`.
+async fn remove_refs(
+    conn: &mut PgConnection,
+    blob: &[u8; 32],
+    n: i64,
+    cache: &str,
+    now: i64,
+    deltas: &mut Deltas,
+) -> Result<(), Fail> {
+    let changed: Option<(i64, i64)> = sqlx::query_as(
+        "update blobs set refs = refs - $2, \
+         orphaned_at = case when refs = $2 then $3 else orphaned_at end \
+         where digest = $1 returning refs, size",
+    )
+    .bind(blob.as_slice())
+    .bind(n)
+    .bind(now)
+    .fetch_optional(&mut *conn)
+    .await?;
+    let Some((refs, blob_size)) = changed else {
+        return Err(corrupt("an entry refers to a blob with no record").into());
+    };
+    if refs == 0 {
+        deltas.orphaned(blob, blob_size);
+    }
+    let left: Option<i64> = sqlx::query_scalar(
+        "with gone as (delete from cache_blobs where cache = $1 and digest = $2 and count = $3 \
+                       returning 0::bigint as count), \
+              kept as (update cache_blobs set count = count - $3 \
+                       where cache = $1 and digest = $2 and count > $3 returning count) \
+         select count from gone union all select count from kept",
+    )
+    .bind(cache)
+    .bind(blob.as_slice())
+    .bind(n)
+    .fetch_optional(&mut *conn)
+    .await?;
+    match left {
+        None => Err(corrupt("a cache's count of a blob it refers to is too small").into()),
+        Some(0) => {
+            deltas.cache(cache, blob, -blob_size);
+            Ok(())
+        }
+        Some(_) => Ok(()),
+    }
+}
+
+/// Raises last-used times: `touch` in one transaction, given the latest time per entry.
+async fn touch(conn: &mut PgConnection, latest: &[(String, String, i64)]) -> Result<(), Fail> {
+    let caches: Vec<&str> = latest.iter().map(|(c, _, _)| c.as_str()).collect();
+    let keys: Vec<&str> = latest.iter().map(|(_, k, _)| k.as_str()).collect();
+    let ats: Vec<i64> = latest.iter().map(|(_, _, at)| *at).collect();
+    // The entries, locked in order; a key with no entry is skipped.
+    let found: Vec<(String, String, Vec<u8>)> = sqlx::query_as(
+        "select e.cache, e.key, e.digest from entries e \
+         join unnest($1::text[], $2::text[]) as t(cache, key) \
+           on e.cache = t.cache and e.key = t.key \
+         order by e.cache, e.key for update of e",
+    )
+    .bind(&caches)
+    .bind(&keys)
+    .fetch_all(&mut *conn)
+    .await?;
+    if found.is_empty() {
+        return Ok(());
+    }
+    sqlx::query(
+        "update entries e set last_used = t.at \
+         from unnest($1::text[], $2::text[], $3::int8[]) as t(cache, key, at) \
+         where e.cache = t.cache and e.key = t.key and t.at > e.last_used",
+    )
+    .bind(&caches)
+    .bind(&keys)
+    .bind(&ats)
+    .execute(&mut *conn)
+    .await?;
+    // Each blob to the latest touch of any of its entries.
+    let at: HashMap<(&str, &str), i64> = latest
+        .iter()
+        .map(|(c, k, at)| ((c.as_str(), k.as_str()), *at))
+        .collect();
+    let mut blobs: BTreeMap<Vec<u8>, i64> = BTreeMap::new();
+    for (cache, key, digest) in &found {
+        let time = at[&(cache.as_str(), key.as_str())];
+        let slot = blobs.entry(digest.clone()).or_insert(time);
+        *slot = (*slot).max(time);
+    }
+    let (digests, times): (Vec<Vec<u8>>, Vec<i64>) = blobs.into_iter().unzip();
+    sqlx::query("select 1 from blobs where digest = any($1) order by digest for update")
+        .bind(&digests)
+        .execute(&mut *conn)
+        .await?;
+    sqlx::query(
+        "update blobs b set last_used = t.at \
+         from unnest($1::bytea[], $2::int8[]) as t(digest, at) \
+         where b.digest = t.digest and t.at > b.last_used",
+    )
+    .bind(&digests)
+    .bind(&times)
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
+}
+
+/// Drops entries, and every entry referring to the blobs: `evict` in one transaction. Returns the
+/// entries dropped.
+async fn evict(
+    conn: &mut PgConnection,
+    caches: &[String],
+    keys: &[String],
+    blobs: &[Vec<u8>],
+    now: i64,
+) -> Result<Vec<EntryKey>, Fail> {
+    // Every entry to drop, locked in order: the victims, and whoever refers to a victim blob.
+    let dropped: Vec<(String, String, Vec<u8>)> = sqlx::query_as(
+        "select e.cache, e.key, e.digest from entries e \
+         where (e.cache, e.key) in (select * from unnest($1::text[], $2::text[])) \
+            or e.digest = any($3) \
+         order by e.cache, e.key for update of e",
+    )
+    .bind(caches)
+    .bind(keys)
+    .bind(blobs)
+    .fetch_all(&mut *conn)
+    .await?;
+    if dropped.is_empty() {
+        return Ok(Vec::new());
+    }
+    let (gone_caches, gone_keys): (Vec<&str>, Vec<&str>) = dropped
+        .iter()
+        .map(|(c, k, _)| (c.as_str(), k.as_str()))
+        .unzip();
+    sqlx::query(
+        "delete from entries e using unnest($1::text[], $2::text[]) as t(cache, key) \
+         where e.cache = t.cache and e.key = t.key",
+    )
+    .bind(&gone_caches)
+    .bind(&gone_keys)
+    .execute(&mut *conn)
+    .await?;
+    lose_refs(conn, &dropped, now).await?;
+    dropped
+        .into_iter()
+        .map(|(cache, key, _)| {
+            Ok(EntryKey {
+                cache: cache_name(&cache)?,
+                key: CacheKey::new(key),
+            })
+        })
+        .collect::<Result<_>>()
+        .map_err(Fail::Api)
+}
+
+/// The references the dropped entries held, given up: each blob's count and each cache's count
+/// of it, orphaning blobs at `now` and moving the sizes.
+async fn lose_refs(
+    conn: &mut PgConnection,
+    dropped: &[(String, String, Vec<u8>)],
+    now: i64,
+) -> Result<(), Fail> {
+    // References lost per blob, and per cache and blob.
+    let mut per_blob: BTreeMap<[u8; 32], i64> = BTreeMap::new();
+    let mut per_cache: BTreeMap<([u8; 32], String), i64> = BTreeMap::new();
+    for (cache, _, blob) in dropped {
+        let blob = *digest(blob)?.as_bytes();
+        *per_blob.entry(blob).or_default() += 1;
+        *per_cache.entry((blob, cache.clone())).or_default() += 1;
+    }
+    let mut deltas = Deltas::default();
+    let digests: Vec<&[u8]> = per_blob.keys().map(<[u8; 32]>::as_slice).collect();
+    let counts: Vec<i64> = per_blob.values().copied().collect();
+    sqlx::query("select 1 from blobs where digest = any($1) order by digest for update")
+        .bind(&digests)
+        .execute(&mut *conn)
+        .await?;
+    let changed: Vec<(Vec<u8>, i64, i64)> = sqlx::query_as(
+        "update blobs b set refs = b.refs - t.n, \
+         orphaned_at = case when b.refs = t.n then $3 else b.orphaned_at end \
+         from unnest($1::bytea[], $2::int8[]) as t(digest, n) \
+         where b.digest = t.digest returning b.digest, b.refs, b.size",
+    )
+    .bind(&digests)
+    .bind(&counts)
+    .bind(now)
+    .fetch_all(&mut *conn)
+    .await?;
+    if changed.len() != per_blob.len() {
+        return Err(corrupt("an entry refers to a blob with no record").into());
+    }
+    let mut sizes = HashMap::new();
+    for (blob, refs, blob_size) in &changed {
+        if *refs == 0 {
+            deltas.orphaned(blob, *blob_size);
+        }
+        sizes.insert(blob.clone(), *blob_size);
+    }
+    let cb_caches: Vec<&str> = per_cache.keys().map(|(_, c)| c.as_str()).collect();
+    let cb_digests: Vec<&[u8]> = per_cache.keys().map(|(d, _)| d.as_slice()).collect();
+    let cb_counts: Vec<i64> = per_cache.values().copied().collect();
+    let cb: Vec<(bool, String, Vec<u8>)> = sqlx::query_as(
+        "with t as (select * from unnest($1::text[], $2::bytea[], $3::int8[]) \
+                    as t(cache, digest, n)), \
+              gone as (delete from cache_blobs c using t \
+                       where c.cache = t.cache and c.digest = t.digest and c.count = t.n \
+                       returning c.cache, c.digest), \
+              kept as (update cache_blobs c set count = c.count - t.n from t \
+                       where c.cache = t.cache and c.digest = t.digest and c.count > t.n \
+                       returning c.cache, c.digest) \
+         select true, cache, digest from gone union all select false, cache, digest from kept",
+    )
+    .bind(&cb_caches)
+    .bind(&cb_digests)
+    .bind(&cb_counts)
+    .fetch_all(&mut *conn)
+    .await?;
+    if cb.len() != per_cache.len() {
+        return Err(corrupt("a cache's count of a blob it refers to is too small").into());
+    }
+    for (gone, cache, blob) in &cb {
+        if *gone {
+            let blob_size = sizes
+                .get(blob)
+                .copied()
+                .ok_or_else(|| corrupt("a cache refers to a blob it has no count for"))?;
+            deltas.cache(cache, blob, -blob_size);
+        }
+    }
+    deltas.apply(conn).await
+}
+
+async fn forget_orphan(conn: &mut PgConnection, blob: &[u8; 32]) -> Result<bool, Fail> {
+    let forgotten: Option<i64> =
+        sqlx::query_scalar("delete from blobs where digest = $1 and refs = 0 returning size")
+            .bind(blob.as_slice())
+            .fetch_optional(&mut *conn)
+            .await?;
+    let Some(blob_size) = forgotten else {
+        return Ok(false);
+    };
+    let mut deltas = Deltas::default();
+    deltas.total(blob, -blob_size);
+    deltas.orphaned(blob, -blob_size);
+    deltas.apply(conn).await?;
+    Ok(true)
+}
+
+async fn adopt_orphans(
+    conn: &mut PgConnection,
+    digests: &[Vec<u8>],
+    sizes: &[i64],
+    now: i64,
+) -> Result<u64, Fail> {
+    let adopted: Vec<(Vec<u8>, i64)> = sqlx::query_as(
+        "insert into blobs (digest, size, refs, last_used, orphaned_at) \
+         select digest, size, 0, $3, $3 from unnest($1::bytea[], $2::int8[]) as t(digest, size) \
+         order by digest on conflict (digest) do nothing returning digest, size",
+    )
+    .bind(digests)
+    .bind(sizes)
+    .bind(now)
+    .fetch_all(&mut *conn)
+    .await?;
+    let mut deltas = Deltas::default();
+    for (blob, blob_size) in &adopted {
+        deltas.total(blob, *blob_size);
+        deltas.orphaned(blob, *blob_size);
+    }
+    deltas.apply(conn).await?;
+    Ok(u64::try_from(adopted.len()).expect("a count fits in u64"))
+}
+
+impl MetadataStore for PgMetadataStore {
+    fn get_entry(&self, key: EntryKey) -> BoxFuture<'_, Result<Option<Entry>>> {
+        Box::pin(async move {
+            let columns: Option<EntryColumns> = sqlx::query_as(
+                "select digest, size, fetched_at, last_used, etag, last_modified, header_names, \
+                 header_values from entries where cache = $1 and key = $2",
+            )
+            .bind(key.cache.as_str())
+            .bind(key.key.as_str())
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(db)?;
+            columns.map(entry_of).transpose()
+        })
+    }
+
+    fn put_entry(&self, key: EntryKey, entry: Entry) -> BoxFuture<'_, Result<()>> {
+        Box::pin(async move {
+            let row = Row::of(&entry)?;
+            self.write(move |conn| {
+                let (key, row) = (key.clone(), row.clone());
+                Box::pin(async move { put_entry(conn, &key, &row).await })
+            })
+            .await
+        })
+    }
+
+    fn touch(&self, touches: Vec<Touch>) -> BoxFuture<'_, Result<()>> {
+        Box::pin(async move {
+            // The latest time per entry: one update each, however many times it was touched.
+            let mut latest: BTreeMap<(String, String), i64> = BTreeMap::new();
+            for touch in touches {
+                let at = nanos(touch.at)?;
+                let slot = latest
+                    .entry((
+                        touch.key.cache.as_str().to_owned(),
+                        touch.key.key.as_str().to_owned(),
+                    ))
+                    .or_insert(at);
+                *slot = (*slot).max(at);
+            }
+            if latest.is_empty() {
+                return Ok(());
+            }
+            let latest: Arc<Vec<(String, String, i64)>> = Arc::new(
+                latest
+                    .into_iter()
+                    .map(|((cache, key), at)| (cache, key, at))
+                    .collect(),
+            );
+            self.write(move |conn| {
+                let latest = Arc::clone(&latest);
+                Box::pin(async move { touch(conn, &latest).await })
+            })
+            .await
+        })
+    }
+
+    fn evict(&self, victims: Victims, now: SystemTime) -> BoxFuture<'_, Result<Vec<EntryKey>>> {
+        Box::pin(async move {
+            let now = nanos(now)?;
+            let (caches, keys): (Vec<String>, Vec<String>) = victims
+                .entries
+                .into_iter()
+                .map(|key| (key.cache.as_str().to_owned(), key.key.as_str().to_owned()))
+                .unzip();
+            let blobs: Vec<Vec<u8>> = victims
+                .blobs
+                .iter()
+                .map(|digest| digest.as_bytes().to_vec())
+                .collect();
+            if caches.is_empty() && blobs.is_empty() {
+                return Ok(Vec::new());
+            }
+            let victims = Arc::new((caches, keys, blobs));
+            self.write(move |conn| {
+                let victims = Arc::clone(&victims);
+                Box::pin(async move {
+                    let (caches, keys, blobs) = &*victims;
+                    evict(conn, caches, keys, blobs, now).await
+                })
+            })
+            .await
+        })
+    }
+
+    fn orphans(&self, before: SystemTime) -> BoxStream<'_, Result<Digest>> {
+        let before = match nanos(before) {
+            Ok(before) => before,
+            // Before the epoch nothing was orphaned; past 2262 everything was.
+            Err(_) if before < UNIX_EPOCH => 0,
+            Err(_) => i64::MAX,
+        };
+        self.paged(move |pool, cursor: Option<(i64, Vec<u8>)>| {
+            Box::pin(async move {
+                let (at, after) = cursor.unwrap_or((i64::MIN, Vec::new()));
+                let rows: Vec<(i64, Vec<u8>)> = sqlx::query_as(
+                    "select orphaned_at, digest from blobs \
+                     where orphaned_at is not null and orphaned_at < $1 \
+                       and (orphaned_at, digest) > ($2, $3) \
+                     order by orphaned_at, digest limit $4",
+                )
+                .bind(before)
+                .bind(at)
+                .bind(after)
+                .bind(PAGE_LIMIT)
+                .fetch_all(&pool)
+                .await
+                .map_err(db)?;
+                let next = (rows.len() == PAGE).then(|| rows.last().cloned()).flatten();
+                let items = rows
+                    .iter()
+                    .map(|(_, blob)| digest(blob))
+                    .collect::<Result<_>>()?;
+                Ok((items, next))
+            })
+        })
+    }
+
+    fn forget_orphan(&self, blob: Digest) -> BoxFuture<'_, Result<bool>> {
+        Box::pin(
+            self.write(move |conn| {
+                Box::pin(async move { forget_orphan(conn, blob.as_bytes()).await })
+            }),
+        )
+    }
+
+    fn known_blobs(&self, digests: Vec<Digest>) -> BoxFuture<'_, Result<Vec<bool>>> {
+        Box::pin(async move {
+            if digests.is_empty() {
+                return Ok(Vec::new());
+            }
+            let asked: Vec<&[u8]> = digests.iter().map(|d| d.as_bytes().as_slice()).collect();
+            let known: Vec<Vec<u8>> =
+                sqlx::query_scalar("select digest from blobs where digest = any($1)")
+                    .bind(&asked)
+                    .fetch_all(&self.pool)
+                    .await
+                    .map_err(db)?;
+            let known: HashSet<Vec<u8>> = known.into_iter().collect();
+            Ok(asked.iter().map(|d| known.contains(*d)).collect())
+        })
+    }
+
+    fn adopt_orphans(
+        &self,
+        blobs: Vec<(Digest, u64)>,
+        now: SystemTime,
+    ) -> BoxFuture<'_, Result<u64>> {
+        Box::pin(async move {
+            let now = nanos(now)?;
+            // In digest order, once each.
+            let blobs: BTreeMap<[u8; 32], u64> =
+                blobs.into_iter().map(|(d, s)| (*d.as_bytes(), s)).collect();
+            if blobs.is_empty() {
+                return Ok(0);
+            }
+            let digests: Vec<Vec<u8>> = blobs.keys().map(|d| d.to_vec()).collect();
+            let sizes: Vec<i64> = blobs
+                .values()
+                .map(|s| stored_size(*s))
+                .collect::<Result<_>>()?;
+            let adopted = Arc::new((digests, sizes));
+            self.write(move |conn| {
+                let adopted = Arc::clone(&adopted);
+                Box::pin(async move { adopt_orphans(conn, &adopted.0, &adopted.1, now).await })
+            })
+            .await
+        })
+    }
+
+    fn memory(&self) -> u64 {
+        self.memory
+    }
+}
+
+impl EvictionView for PgMetadataStore {
+    fn cache_size(&self, cache: CacheName) -> BoxFuture<'_, Result<u64>> {
+        Box::pin(async move {
+            let total: i64 = sqlx::query_scalar(
+                "select coalesce(sum(size), 0)::bigint from cache_sizes where cache = $1",
+            )
+            .bind(cache.as_str())
+            .fetch_one(&self.pool)
+            .await
+            .map_err(db)?;
+            size(total)
+        })
+    }
+
+    fn total_size(&self) -> BoxFuture<'_, Result<u64>> {
+        Box::pin(async move {
+            let total: i64 =
+                sqlx::query_scalar("select coalesce(sum(total), 0)::bigint from sizes")
+                    .fetch_one(&self.pool)
+                    .await
+                    .map_err(db)?;
+            size(total)
+        })
+    }
+
+    fn orphaned_size(&self) -> BoxFuture<'_, Result<u64>> {
+        Box::pin(async move {
+            let orphaned: i64 =
+                sqlx::query_scalar("select coalesce(sum(orphaned), 0)::bigint from sizes")
+                    .fetch_one(&self.pool)
+                    .await
+                    .map_err(db)?;
+            size(orphaned)
+        })
+    }
+
+    fn entries_by_last_used(&self, cache: CacheName) -> BoxStream<'_, Result<EntrySummary>> {
+        self.paged(move |pool, cursor: Option<(i64, String)>| {
+            let cache = cache.clone();
+            Box::pin(async move {
+                let (at, after) = cursor.unwrap_or((i64::MIN, String::new()));
+                let rows: Vec<(String, Vec<u8>, i64, i64)> = sqlx::query_as(
+                    "select key, digest, size, last_used from entries \
+                     where cache = $1 and (cache, last_used, key) > ($1, $2, $3) \
+                     order by cache, last_used, key limit $4",
+                )
+                .bind(cache.as_str())
+                .bind(at)
+                .bind(after)
+                .bind(PAGE_LIMIT)
+                .fetch_all(&pool)
+                .await
+                .map_err(db)?;
+                let next = (rows.len() == PAGE)
+                    .then(|| rows.last().map(|(key, _, _, at)| (*at, key.clone())))
+                    .flatten();
+                let items = rows
+                    .into_iter()
+                    .map(|(key, blob, stored, last_used)| {
+                        Ok(EntrySummary {
+                            key: EntryKey {
+                                cache: cache.clone(),
+                                key: CacheKey::new(key),
+                            },
+                            digest: digest(&blob)?,
+                            size: size(stored)?,
+                            last_used: time(last_used),
+                        })
+                    })
+                    .collect::<Result<_>>()?;
+                Ok((items, next))
+            })
+        })
+    }
+
+    fn blobs_by_last_used(&self) -> BoxStream<'_, Result<BlobSummary>> {
+        self.paged(|pool, cursor: Option<(i64, Vec<u8>)>| {
+            Box::pin(async move {
+                let (at, after) = cursor.unwrap_or((i64::MIN, Vec::new()));
+                let rows: Vec<(Vec<u8>, i64, i64)> = sqlx::query_as(
+                    "select digest, size, last_used from blobs \
+                     where refs > 0 and (last_used, digest) > ($1, $2) \
+                     order by last_used, digest limit $3",
+                )
+                .bind(at)
+                .bind(after)
+                .bind(PAGE_LIMIT)
+                .fetch_all(&pool)
+                .await
+                .map_err(db)?;
+                let next = (rows.len() == PAGE)
+                    .then(|| rows.last().map(|(blob, _, at)| (*at, blob.clone())))
+                    .flatten();
+                let items = rows
+                    .into_iter()
+                    .map(|(blob, stored, last_used)| {
+                        Ok(BlobSummary {
+                            digest: digest(&blob)?,
+                            size: size(stored)?,
+                            last_used: time(last_used),
+                        })
+                    })
+                    .collect::<Result<_>>()?;
+                Ok((items, next))
+            })
+        })
+    }
+}
+
+/// Every count the store keeps, recomputed from the entries and blob records, against what it
+/// keeps: empty when they agree. For tests of concurrency, and a check an operator can run.
+///
+/// # Errors
+///
+/// The server's error.
+pub async fn check_counts(pool: &PgPool) -> Result<Vec<String>> {
+    let checks = [
+        (
+            "blobs whose reference count is not their number of entries",
+            "select count(*) from blobs b \
+             left join (select digest, count(*) n from entries group by digest) e using (digest) \
+             where b.refs <> coalesce(e.n, 0)",
+        ),
+        (
+            "entries whose blob has no record",
+            "select count(*) from entries e where not exists \
+             (select 1 from blobs b where b.digest = e.digest)",
+        ),
+        (
+            "cache_blobs rows that are not each cache's count of each blob",
+            "select count(*) from (select cache, digest, count(*) n from entries \
+             group by cache, digest) e full join cache_blobs c using (cache, digest) \
+             where e.n is distinct from c.count",
+        ),
+        (
+            "caches whose size is not the sum of their distinct blobs",
+            "select count(*) from (select c.cache, sum(b.size) s from cache_blobs c \
+             join blobs b using (digest) group by c.cache) w full join \
+             (select cache, sum(size) s from cache_sizes group by cache having sum(size) <> 0) k \
+             using (cache) where w.s is distinct from k.s",
+        ),
+        (
+            "a total that is not the sum of every blob",
+            "select count(*) from (select coalesce(sum(total), 0) t, coalesce(sum(orphaned), 0) o \
+             from sizes) k, (select coalesce(sum(size), 0) t, \
+             coalesce(sum(size) filter (where refs = 0), 0) o from blobs) w \
+             where k.t <> w.t or k.o <> w.o",
+        ),
+    ];
+    let mut wrong = Vec::new();
+    for (what, query) in checks {
+        let count: i64 = sqlx::query_scalar(query)
+            .fetch_one(pool)
+            .await
+            .map_err(db)?;
+        if count != 0 {
+            wrong.push(format!("{count} {what}"));
+        }
+    }
+    Ok(wrong)
+}

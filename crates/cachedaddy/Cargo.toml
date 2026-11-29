@@ -10,9 +10,11 @@ publish.workspace = true
 
 # One feature per plugin crate, each gating its registry line; the default build has them all.
 [features]
-default = ["blob-fs", "blob-s3", "meta-redb", "proto-http", "proto-pypi"]
+default = ["blob-fs", "blob-s3", "coord-pg", "meta-pg", "meta-redb", "proto-http", "proto-pypi"]
 blob-fs = ["dep:cachedaddy-blob-fs"]
 blob-s3 = ["dep:cachedaddy-blob-s3"]
+coord-pg = ["dep:cachedaddy-coord-pg"]
+meta-pg = ["dep:cachedaddy-meta-pg"]
 meta-redb = ["dep:cachedaddy-meta-redb"]
 proto-http = ["dep:cachedaddy-proto-http"]
 proto-pypi = ["dep:cachedaddy-proto-pypi"]
@@ -21,7 +23,9 @@ proto-pypi = ["dep:cachedaddy-proto-pypi"]
 cachedaddy-api.workspace = true
 cachedaddy-blob-fs = { workspace = true, optional = true }
 cachedaddy-blob-s3 = { workspace = true, optional = true }
+cachedaddy-coord-pg = { workspace = true, optional = true }
 cachedaddy-core.workspace = true
+cachedaddy-meta-pg = { workspace = true, optional = true }
 cachedaddy-meta-redb = { workspace = true, optional = true }
 cachedaddy-proto-http = { workspace = true, optional = true }
 cachedaddy-proto-pypi = { workspace = true, optional = true }
@@ -43,6 +47,8 @@ hyper = { workspace = true, features = ["client", "http1", "server"] }
 hyper-util = { workspace = true, features = ["tokio"] }
 sha2.workspace = true
 tempfile.workspace = true
+# The PostgreSQL tests' shared harness, for the dump commands between redb and PostgreSQL.
+cachedaddy-meta-pg = { workspace = true, features = ["testing"] }
 tokio = { workspace = true, features = ["io-util", "macros", "net", "rt-multi-thread", "time"] }
 
 [lints]
