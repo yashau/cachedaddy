@@ -26,6 +26,7 @@ cachedaddy-export-loki = { path = "crates/cachedaddy-export-loki" }
 cachedaddy-export-otlp = { path = "crates/cachedaddy-export-otlp" }
 cachedaddy-export-sentry = { path = "crates/cachedaddy-export-sentry" }
 cachedaddy-core = { path = "crates/cachedaddy-core" }
+cachedaddy-dns-cloudflare = { path = "crates/cachedaddy-dns-cloudflare" }
 cachedaddy-dns-rfc2136 = { path = "crates/cachedaddy-dns-rfc2136" }
 cachedaddy-meta-pg = { path = "crates/cachedaddy-meta-pg" }
 cachedaddy-meta-redb = { path = "crates/cachedaddy-meta-redb" }
