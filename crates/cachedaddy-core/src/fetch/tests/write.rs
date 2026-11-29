@@ -315,6 +315,7 @@ impl Write {
                     allow: Vec::new(),
                 },
                 routes: RouteTable::new(vec![route]).unwrap(),
+                certificates: crate::Certificates::new(),
             },
             fetcher as _,
             metrics,

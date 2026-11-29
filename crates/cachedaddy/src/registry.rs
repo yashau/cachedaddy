@@ -5,8 +5,8 @@ use std::fmt;
 use std::sync::Arc;
 
 use cachedaddy_api::{
-    AuthScheme, BlobStore, BoxFuture, Coordinator, Exporter, Factory, JobTokenValidator,
-    MetadataStore, Protocol, Result, Secret,
+    AuthScheme, BlobStore, BoxFuture, Coordinator, Dns01Provider, Exporter, Factory,
+    JobTokenValidator, MetadataStore, Protocol, Result, Secret,
 };
 use toml::{Table, Value};
 
@@ -26,6 +26,8 @@ pub struct Registry {
     pub coordinator: Slot<dyn Coordinator>,
     /// Exporters, one per `[[exporter]]`.
     pub exporter: Slot<dyn Exporter>,
+    /// DNS-01 providers, one per `[[dns]]`.
+    pub dns: Slot<dyn Dns01Provider>,
     /// Job-token validators, one per cache that names one (`[cache.job_token]`).
     pub validator: Slot<dyn JobTokenValidator>,
     /// Client auth schemes, one per `[[auth]]`.
@@ -42,6 +44,7 @@ impl Registry {
             metadata: Slot::new("metadata store"),
             coordinator: Slot::new("coordinator"),
             exporter: Slot::new("exporter"),
+            dns: Slot::new("DNS provider"),
             validator: Slot::new("job-token validator"),
             auth: Slot::new("auth scheme"),
         }
@@ -80,6 +83,8 @@ impl Registry {
         registry.metadata.add(cachedaddy_meta_redb::Factory);
         #[cfg(feature = "coord-pg")]
         registry.coordinator.add(cachedaddy_coord_pg::Factory);
+        #[cfg(feature = "dns-rfc2136")]
+        registry.dns.add(cachedaddy_dns_rfc2136::Factory);
         #[cfg(feature = "proto-actions")]
         registry.protocol.add(cachedaddy_proto_actions::Factory);
         #[cfg(feature = "proto-apt")]

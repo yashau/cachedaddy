@@ -11,6 +11,11 @@
 //! | `cache_blobs` | (cache, digest) | how many of the cache's entries refer to the blob |
 //! | `cache_sizes` | cache | bytes of the distinct blobs the cache refers to |
 //! | `orphans` | (orphaned-at, digest) | none: unreferenced blobs, oldest first |
+//! | `state` | key | a state document (ACME accounts and certificates) |
+//!
+//! `state` joined after schema version 2 without raising it: it is created by the first write
+//! transaction that opens it, a read finds a store without it empty, and a build that does not
+//! know it leaves it alone.
 //!
 //! Times are nanoseconds since the Unix epoch. Every index is maintained in the same
 //! transaction as the rows it indexes, so none can drift from them.
@@ -56,6 +61,7 @@ pub(crate) const CACHE_BLOBS: TableDefinition<(&str, [u8; 32]), u64> =
     TableDefinition::new("cache_blobs");
 pub(crate) const CACHE_SIZES: TableDefinition<&str, u64> = TableDefinition::new("cache_sizes");
 pub(crate) const ORPHANS: TableDefinition<(u64, [u8; 32]), ()> = TableDefinition::new("orphans");
+pub(crate) const STATE: TableDefinition<&str, &[u8]> = TableDefinition::new("state");
 
 pub(crate) const SCHEMA_KEY: &str = "schema";
 pub(crate) const FORMAT_KEY: &str = "format";
@@ -179,6 +185,7 @@ pub(crate) struct Tables<'t> {
     cache_blobs: Table<'t, (&'static str, [u8; 32]), u64>,
     cache_sizes: Table<'t, &'static str, u64>,
     orphans: Table<'t, (u64, [u8; 32]), ()>,
+    state: Table<'t, &'static str, &'static [u8]>,
 }
 
 impl<'t> Tables<'t> {
@@ -194,7 +201,14 @@ impl<'t> Tables<'t> {
             cache_blobs: txn.open_table(CACHE_BLOBS).map_err(backend)?,
             cache_sizes: txn.open_table(CACHE_SIZES).map_err(backend)?,
             orphans: txn.open_table(ORPHANS).map_err(backend)?,
+            state: txn.open_table(STATE).map_err(backend)?,
         })
+    }
+
+    /// Stores a state document, replacing any under `key`.
+    pub(crate) fn put_state(&mut self, key: &str, value: &[u8]) -> Result<()> {
+        self.state.insert(key, value).map_err(backend)?;
+        Ok(())
     }
 
     pub(crate) fn meta(&self, name: &str) -> Result<Option<u64>> {

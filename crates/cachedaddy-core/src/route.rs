@@ -94,7 +94,7 @@ impl RouteTable {
         Ok(Self { by_host, caches })
     }
 
-    /// The cache for `host` (a name as [`host_name`] gives it) and `path`, and the path below its
+    /// The cache for `host` (a name as [`Authority::host`] gives it) and `path`, and the path below its
     /// prefix.
     #[must_use]
     pub fn route<'p>(&self, host: &str, path: &'p str) -> Option<(&Arc<Route>, &'p str)> {
@@ -117,42 +117,159 @@ impl RouteTable {
     }
 }
 
-/// The host name in an authority or `Host` value: lowercase, without port, brackets or a
-/// trailing dot. `None` if it is empty.
-#[must_use]
-pub fn host_name(authority: &str) -> Option<String> {
-    let name = if let Some(rest) = authority.strip_prefix('[') {
-        rest.split_once(']')?.0
-    } else {
-        match authority.rsplit_once(':') {
-            Some((name, port)) if port.bytes().all(|b| b.is_ascii_digit()) => name,
-            _ => authority,
+/// A request's authority (its `Host`, HTTP/2 `:authority` or a trusted proxy's forwarded host),
+/// normalised once at the edge, for both the route and `base_url`, so that one name spelled
+/// several ways is one name: the host lowercase, without one trailing dot, an IPv6 address in
+/// its canonical form; the port dropped when it is the scheme's default (80 for `http`, 443 for
+/// `https`), kept otherwise, since another port can be another public endpoint.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Authority {
+    host: String,
+    port: Option<u16>,
+}
+
+impl Authority {
+    /// Parses and normalises `text` as the authority of a request made with `scheme`. `None` if
+    /// it has no host, a port that is not a number up to 65535, or an IPv6 address that does not
+    /// parse. A non-ASCII name never gets here: hyper refuses one in an HTTP/2 authority, and a
+    /// `Host` or forwarded host that is not visible ASCII is treated as absent; IDNs are routed
+    /// by their ASCII (`xn--`) form, which is what clients send and what `hosts` holds.
+    #[must_use]
+    pub fn parse(text: &str, scheme: &str) -> Option<Self> {
+        let (name, port) = if let Some(rest) = text.strip_prefix('[') {
+            let (address, rest) = rest.split_once(']')?;
+            let address: std::net::Ipv6Addr = address.parse().ok()?;
+            let port = match rest {
+                "" => None,
+                _ => Some(rest.strip_prefix(':')?),
+            };
+            (address.to_string(), port)
+        } else {
+            let (name, port) = match text.rsplit_once(':') {
+                Some((name, port)) => (name, Some(port)),
+                None => (text, None),
+            };
+            if name.contains(':') {
+                return None;
+            }
+            let name = name.strip_suffix('.').unwrap_or(name);
+            (name.to_ascii_lowercase(), port)
+        };
+        if name.is_empty() {
+            return None;
         }
-    };
-    let name = name.strip_suffix('.').unwrap_or(name);
-    (!name.is_empty()).then(|| name.to_ascii_lowercase())
+        let port = match port {
+            None | Some("") => None,
+            Some(port) if port.bytes().all(|b| b.is_ascii_digit()) => Some(port.parse().ok()?),
+            Some(_) => return None,
+        };
+        let default = match scheme {
+            "https" => 443,
+            _ => 80,
+        };
+        Some(Self {
+            host: name,
+            port: port.filter(|&port| port != default),
+        })
+    }
+
+    /// The host name, as the route table holds names: lowercase, without brackets.
+    #[must_use]
+    pub fn host(&self) -> &str {
+        &self.host
+    }
+}
+
+impl fmt::Display for Authority {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.host.contains(':') {
+            write!(f, "[{}]", self.host)?;
+        } else {
+            f.write_str(&self.host)?;
+        }
+        match self.port {
+            Some(port) => write!(f, ":{port}"),
+            None => Ok(()),
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::host_name;
+    use super::Authority;
+
+    fn normal(text: &str, scheme: &str) -> Option<String> {
+        Authority::parse(text, scheme).map(|a| a.to_string())
+    }
 
     #[test]
-    fn host_names_lose_port_brackets_case_and_trailing_dot() {
+    fn spellings_of_one_authority_are_one() {
+        for spelling in [
+            "npm.example.org",
+            "NPM.Example.ORG",
+            "npm.example.org.",
+            "npm.example.org:80",
+            "npm.example.org.:080",
+            "npm.example.org:",
+        ] {
+            assert_eq!(
+                normal(spelling, "http").as_deref(),
+                Some("npm.example.org"),
+                "{spelling}"
+            );
+        }
         assert_eq!(
-            host_name("NPM.example.org:8080").as_deref(),
+            normal("NPM.example.org.:443", "https").as_deref(),
             Some("npm.example.org")
         );
         assert_eq!(
-            host_name("npm.example.org.").as_deref(),
-            Some("npm.example.org")
+            normal("[2001:DB8:0:0::1]:443", "https").as_deref(),
+            Some("[2001:db8::1]")
         );
         assert_eq!(
-            host_name("[2001:DB8::1]:443").as_deref(),
-            Some("2001:db8::1")
+            Authority::parse("[2001:DB8::1]:8443", "https")
+                .unwrap()
+                .host(),
+            "2001:db8::1"
         );
-        assert_eq!(host_name("192.0.2.1").as_deref(), Some("192.0.2.1"));
-        assert_eq!(host_name(""), None);
-        assert_eq!(host_name(":80"), None);
+        assert_eq!(normal("192.0.2.1:80", "http").as_deref(), Some("192.0.2.1"));
+    }
+
+    #[test]
+    fn other_ports_stay_distinct() {
+        assert_eq!(
+            normal("npm.example.org:8080", "http").as_deref(),
+            Some("npm.example.org:8080")
+        );
+        assert_eq!(
+            normal("npm.example.org:443", "http").as_deref(),
+            Some("npm.example.org:443")
+        );
+        assert_eq!(
+            normal("npm.example.org:80", "https").as_deref(),
+            Some("npm.example.org:80")
+        );
+        assert_eq!(
+            normal("[2001:db8::1]:8443", "https").as_deref(),
+            Some("[2001:db8::1]:8443")
+        );
+    }
+
+    #[test]
+    fn malformed_authorities_are_none() {
+        for text in [
+            "",
+            ":80",
+            ".",
+            "npm.example.org:65536",
+            "npm.example.org:http",
+            "2001:db8::1",
+            "[2001:db8::1",
+            "[2001:db8::1]x",
+            "[fe80::1%25eth0]",
+            "[npm.example.org]",
+        ] {
+            assert_eq!(normal(text, "http"), None, "{text:?}");
+        }
     }
 }

@@ -4,6 +4,7 @@ use std::ffi::OsString;
 use std::time::Duration;
 
 use cachedaddy_api::{ByteSize, HumanDuration};
+use cachedaddy_core::settings::ForwardedHeaders;
 
 use crate::config::{
     Eviction, LoadError, Loaded, LogFormat, Problem, load, parse, render, restart_only_changes,
@@ -51,6 +52,7 @@ idle_timeout = "5m"
 [[listener]]
 address = "0.0.0.0:80"
 trusted_proxies = ["192.0.2.1"]
+forwarded_headers = "forwarded"
 
 [[cache]]
 name = "npm"
@@ -150,6 +152,15 @@ fn parses_every_section() {
     assert_eq!(
         String::from(config.listener[1].trusted_proxies[0]),
         "192.0.2.1/32"
+    );
+    assert_eq!(
+        config.listener[0].forwarded_headers,
+        ForwardedHeaders::XForwarded,
+        "the default"
+    );
+    assert_eq!(
+        config.listener[1].forwarded_headers,
+        ForwardedHeaders::Forwarded
     );
 
     let [npm, torch] = &config.cache[..] else {
@@ -548,12 +559,53 @@ fn errors_name_the_key_including_inside_plugin_settings() {
         "cache[3]: missing field `name`",
         "cache.prefix.path_prefix: invalid path prefix \"/x/\"",
         "limits.memory: invalid size \"lots\"",
-        "listener[0].tls: missing field `key`",
-        "logs: unknown section; the sections are log, limits, admin, shutdown, spool, touches, eviction, listener, cache, blob, metadata, coordination, exporter",
+        "logs: unknown section; the sections are log, limits, admin, shutdown, spool, touches, eviction, listener, cache, blob, metadata, coordination, exporter, acme, certificate, dns",
+        "listener[0].tls: `cert` needs `key`",
     ];
     assert_eq!(found.len(), expected.len(), "{found:#?}");
     for (found, want) in found.iter().zip(expected) {
         assert!(found.starts_with(want), "{found:?} is not {want:?}");
+    }
+}
+
+#[test]
+fn hosts_that_normalise_to_one_name_clash() {
+    // Requests' authorities are normalised (case, a trailing dot, an IPv6 address's spelling),
+    // so names that normalise alike would be one route: refused, in one cache or two.
+    let text = format!(
+        "{MINIMAL}\n{}",
+        r#"
+        [[cache]]
+        name = "a"
+        type = "dummy"
+        hosts = ["2001:db8::1", "x.example.org"]
+        [[cache]]
+        name = "b"
+        type = "dummy"
+        hosts = ["2001:DB8:0:0::1", "y.example.org", "Y.Example.org"]
+        "#
+    );
+    let found = problems(&text, &[]);
+    let expected = [
+        "cache.b.hosts: 2001:db8::1/ is also cache \"a\"",
+        "cache.b.hosts: y.example.org/ is also cache \"b\"",
+    ];
+    for want in expected {
+        assert!(
+            found.iter().any(|f| f.starts_with(want)),
+            "no {want:?} in {found:#?}"
+        );
+    }
+    assert_eq!(found.len(), expected.len(), "{found:#?}");
+    // A trailing dot or a port is not a host at all.
+    for host in ["x.example.org.", "x.example.org:8080", "[2001:db8::1]"] {
+        let text =
+            format!("{MINIMAL}\n[[cache]]\nname = \"a\"\ntype = \"dummy\"\nhosts = [\"{host}\"]\n");
+        let found = problems(&text, &[]);
+        assert!(
+            found.iter().any(|f| f.contains("invalid host")),
+            "{host}: {found:#?}"
+        );
     }
 }
 
@@ -866,6 +918,152 @@ fn a_reload_counts_a_changed_secret_file_of_a_restart_only_section() {
         restart_only_changes(&running, &loaded(&text, &[]).config),
         ["blob"],
         "the file is read again, and what it holds counts"
+    );
+}
+
+#[test]
+fn acme_certificates_and_providers_name_each_other() {
+    let text = format!(
+        "{MINIMAL}\n{}",
+        r#"
+        [acme]
+        directory = "https://acme.example.org/directory"
+        accept_terms = true
+        contact = ["mailto:ops@example.org"]
+        resolvers = ["192.0.2.53:53"]
+
+        [[certificate]]
+        name = "main"
+        names = ["cache.example.org", "*.cache.example.org"]
+        dns = "primary"
+        profile = "shortlived"
+
+        [[dns]]
+        name = "primary"
+        type = "dummy"
+        token = "dns-secret"
+
+        [[listener]]
+        address = "[::]:443"
+        tls = { certificate = "main" }
+        "#
+    );
+    let config = loaded(&text, &[]).config;
+    let acme = config.acme.as_ref().unwrap();
+    assert!(acme.accept_terms);
+    assert_eq!(
+        acme.propagation_timeout,
+        HumanDuration(Duration::from_secs(120))
+    );
+    assert!(acme.follow_cname);
+    assert_eq!(
+        config.certificate[0].identifiers(),
+        ["cache.example.org", "*.cache.example.org"]
+    );
+    assert_eq!(config.dns[0].name.as_str(), "primary");
+    assert_eq!(
+        config.listener[0]
+            .tls
+            .as_ref()
+            .unwrap()
+            .certificate
+            .as_deref(),
+        Some("main")
+    );
+    // The provider's secret is redacted like any other.
+    let rendered = render(&config).unwrap();
+    assert!(!rendered.contains("dns-secret"), "{rendered}");
+}
+
+#[test]
+fn acme_mistakes_are_named_by_key() {
+    let text = format!(
+        "{MINIMAL}\n{}",
+        r#"
+        [acme]
+        directory = "http://acme.example.org/directory"
+        contact = ["ops@example.org"]
+        propagation_timeout = "0s"
+
+        [[certificate]]
+        name = "main"
+        names = ["cache.example.org", "CACHE.example.org", "a.*.example.org", "localhost"]
+        dns = "missing"
+
+        [[certificate]]
+        name = "main"
+        names = []
+        dns = "primary"
+
+        [[dns]]
+        name = "primary"
+        type = "dummy"
+
+        [[dns]]
+        name = "primary"
+        type = "dummy"
+
+        [[listener]]
+        address = "[::]:443"
+        tls = { certificate = "other" }
+
+        [[listener]]
+        address = "[::]:8443"
+        tls = { certificate = "main", cert = "/c.pem", key = "/k.pem" }
+
+        [[listener]]
+        address = "[::]:9443"
+        tls = { key = "/k.pem" }
+
+        [[listener]]
+        address = "[::]:10443"
+        tls = {}
+        "#
+    );
+    let found = problems(&text, &[]);
+    let expected = [
+        "listener[0].tls.certificate: no [[certificate]] is named \"other\"",
+        "listener[1].tls: give either `certificate` or `cert` and `key`, not both",
+        "listener[2].tls: `key` needs `cert`",
+        "listener[3].tls: give `cert` and `key` (PEM files) or `certificate`",
+        "certificate.main.names: \"CACHE.example.org\" is listed twice",
+        "certificate.main.names: \"a.*.example.org\": a wildcard is only `*.` at the start",
+        "certificate.main.names: \"localhost\": needs at least two labels",
+        "certificate.main.dns: no [[dns]] provider is named \"missing\"",
+        "certificate.main.name: another certificate is named \"main\"",
+        "certificate.main.names: list at least one DNS name",
+        "dns.primary.name: another DNS provider is named \"primary\"",
+        "acme.accept_terms: must be true",
+        "acme.directory: must be an https:// URL",
+        "acme.contact: \"ops@example.org\" is not a URL; write mailto:ops@example.org",
+        "acme.propagation_timeout: must be at least 1s",
+    ];
+    assert_eq!(found.len(), expected.len(), "{found:#?}");
+    for (found, want) in found.iter().zip(expected) {
+        assert!(found.starts_with(want), "{found:?} is not {want:?}");
+    }
+}
+
+#[test]
+fn a_certificate_needs_acme() {
+    let text = format!(
+        "{MINIMAL}\n{}",
+        r#"
+        [[certificate]]
+        name = "main"
+        names = ["cache.example.org"]
+        dns = "primary"
+
+        [[dns]]
+        name = "primary"
+        type = "dummy"
+        "#
+    );
+    assert_eq!(
+        problems(&text, &[]),
+        [
+            "acme: missing: a [[certificate]] is ordered with the ACME server and account [acme] names"
+        ]
     );
 }
 

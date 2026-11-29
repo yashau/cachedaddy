@@ -1,8 +1,8 @@
 //! The PostgreSQL metadata store, shared by replicas: `type = "postgres"`.
 //!
-//! The tables (`migrations/0001_initial.sql`, and docs/design.md) live in one schema of one
-//! database: entries, blob records with their reference counts, the per-cache counts behind
-//! `cache_size`, sharded size counters, and the coordinator's lease table. Each
+//! The tables (`migrations/`, and docs/design.md) live in one schema of one database: entries,
+//! blob records with their reference counts, the per-cache counts behind `cache_size`, sharded
+//! size counters, the coordinator's lease table, and state documents (ACME). Each
 //! [`MetadataStore`] call is one transaction, so every count changes with the rows it describes or
 //! not at all, whichever replica makes the call (`src/store.rs` says how the locking keeps counts
 //! exact under concurrent writers).
@@ -39,7 +39,7 @@ pub type Config = Connection;
 
 /// This build's schema version: the number of its last migration. A store migrated further, by a
 /// newer build, is refused.
-pub const SCHEMA_VERSION: i64 = 1;
+pub const SCHEMA_VERSION: i64 = 2;
 
 /// The migrations, embedded at build time.
 pub static MIGRATOR: Migrator = sqlx::migrate!();
