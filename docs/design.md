@@ -2857,6 +2857,27 @@ timeout = "10s"
 # ca_file = "/etc/cachedaddy/collector-ca.pem"
 ```
 
+**Loki** (`type = "loki"`): log lines pushed as JSON to `<url>/loki/api/v1/push` (gzip if
+asked), with `X-Scope-OrgID` for a tenant. Labels stay few, since every label set is a stream:
+`service_name` (`cachedaddy`), `level`, and the static `labels` of the configuration, nothing per
+request. The line is a JSON object of the message, the target and the fields, which LogQL's
+`| json` reads; each line's `trace_id` and `span_id` are structured metadata (Loki 3, and
+`allow_structured_metadata`, its default since 3.0), which Grafana links to the trace. Not
+tracing-loki: it drops silently on a full channel, holds an unbounded queue per level while it
+backs off (up to 30 s before dropping), and brings a second reqwest and snappy; the push API
+needs neither protobuf nor snappy with JSON.
+
+```toml
+[[exporter]]
+type = "loki"
+url = "https://logs.example.org"          # /loki/api/v1/push is appended
+tenant = "cache-team"                     # X-Scope-OrgID, for a multi-tenant Loki
+headers = { authorization_file = "/run/credentials/cachedaddy.service/loki" }
+labels = { env = "prod", instance = "cache-1" }
+level = "info"                            # the default
+compression = "gzip"                      # default "none"
+```
+
 **Stats history** (R38). Each request adds to an in-memory accumulator keyed by hour, cache,
 group and named client prefix. It is flushed every minute as upserts through the metadata trait;
 daily buckets are derived, and buckets past retention are pruned. The JSON stats API reads only
@@ -3591,7 +3612,7 @@ docs.rs page or repository. Only what is listed here was verified.
 | opentelemetry-prometheus | 0.33.1 (2026-10-09) | exports OTel instruments to a Prometheus registry; tested: dots to underscores, unit suffixes (`s` -> `_seconds`, `By` -> `_bytes`), `_total` on counters, an `otel_scope_name` label, a `target_info` gauge; its README suggests OTLP for new projects | `/metrics` |
 | prometheus | 0.14.0 (2025-03-27) | the registry opentelemetry-prometheus writes to; `process` feature: a Linux process collector (procfs) | `/metrics` encoding, process metrics |
 | prometheus-client | 0.26.0 (2026-11-11) | official Prometheus client | not needed: opentelemetry-prometheus names correctly |
-| tracing-loki | 0.2.7 (2026-05-04) | tracing layer shipping to Loki from a background task; batching and drop behaviour not documented | Loki (to test) |
+| tracing-loki | 0.2.7 (2026-05-04) | tracing layer shipping to Loki from a background task: a 512-event channel that drops silently when full, then an unbounded queue per level while it backs off (up to 30 s, then drops); reqwest below 0.13 (a second copy here), snap, protobuf | not used: the Loki exporter is JSON on the core's queues (open question 2, settled) |
 | sentry | 0.49.6 (2026-11-16) | `panic` (default), `tracing`, `tower` features; `rustls` transport | errors |
 | jsonwebtoken | 12.0.0 (2026-11-13) | `DecodingKey::from_jwk`, `from_rsa_components`; `jwk` module | Actions job tokens |
 | oci-spec | 0.10.0 (2026-05-27) | `image` (`ImageManifest`, `ImageIndex`, `Descriptor`, `Digest`), `distribution` | OCI types |

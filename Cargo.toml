@@ -20,6 +20,7 @@ cachedaddy-blob-fs = { path = "crates/cachedaddy-blob-fs" }
 cachedaddy-blob-s3 = { path = "crates/cachedaddy-blob-s3" }
 cachedaddy-conformance = { path = "crates/cachedaddy-conformance" }
 cachedaddy-coord-pg = { path = "crates/cachedaddy-coord-pg" }
+cachedaddy-export-loki = { path = "crates/cachedaddy-export-loki" }
 cachedaddy-export-otlp = { path = "crates/cachedaddy-export-otlp" }
 cachedaddy-core = { path = "crates/cachedaddy-core" }
 cachedaddy-meta-pg = { path = "crates/cachedaddy-meta-pg" }
