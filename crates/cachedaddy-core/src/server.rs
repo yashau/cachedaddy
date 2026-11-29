@@ -10,7 +10,7 @@ use tracing::{info, warn};
 
 use crate::admin::{Admin, Health};
 use crate::handler::Handler;
-use crate::listener::{Running, Settings};
+use crate::listener::{Certificates, Running, Settings};
 use crate::metrics::Metrics;
 use crate::route::RouteTable;
 use crate::router::{Router, SharedRoutes};
@@ -108,6 +108,9 @@ pub struct Spec {
     pub admin: settings::Admin,
     /// The caches.
     pub routes: RouteTable,
+    /// The certificates ACME keeps, by name, for listeners whose `tls.certificate` names one.
+    /// They live as long as the server: a reload's listeners take them from here.
+    pub certificates: Certificates,
 }
 
 impl fmt::Debug for Spec {
@@ -116,6 +119,10 @@ impl fmt::Debug for Spec {
             .field("listeners", &self.listeners)
             .field("admin", &self.admin)
             .field("caches", &self.routes.len())
+            .field(
+                "certificates",
+                &self.certificates.keys().collect::<Vec<_>>(),
+            )
             .finish()
     }
 }
@@ -129,6 +136,7 @@ pub struct Server {
     routes: SharedRoutes,
     router: Arc<Router>,
     health: Arc<Health>,
+    certificates: Certificates,
 }
 
 async fn bind(address: SocketAddr, inherited: &mut Inherited) -> Result<TcpListener, StartError> {
@@ -161,6 +169,7 @@ impl Server {
             listeners,
             admin,
             routes,
+            certificates,
         } = spec;
         let health = Arc::new(Health::default());
         let shared: SharedRoutes = Arc::new(RwLock::new(Arc::new(routes)));
@@ -173,7 +182,7 @@ impl Server {
         for listener in &listeners {
             prepared.push((
                 listener,
-                Settings::client(listener).map_err(StartError::Tls)?,
+                Settings::client(listener, &certificates).map_err(StartError::Tls)?,
             ));
         }
         let admin_socket = bind(admin.address, &mut inherited).await?;
@@ -219,6 +228,7 @@ impl Server {
             routes: shared,
             router,
             health,
+            certificates,
         })
     }
 
@@ -269,7 +279,7 @@ impl Server {
         for listener in &listeners {
             prepared.push((
                 listener,
-                Settings::client(listener).map_err(StartError::Tls)?,
+                Settings::client(listener, &self.certificates).map_err(StartError::Tls)?,
             ));
         }
         let mut sockets = Vec::new();

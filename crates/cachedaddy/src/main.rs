@@ -211,13 +211,17 @@ async fn run(path: &Path, registry: &Registry, loaded: Loaded, inherited: Inheri
             return ExitCode::FAILURE;
         }
     };
-    let spec = match serve::spec(&config, &instances.caches) {
+    let mut spec = match serve::spec(&config, &instances.caches) {
         Ok(spec) => spec,
         Err(error) => {
             error!(%error, "cannot route the caches");
             return ExitCode::FAILURE;
         }
     };
+    let Some(acme) = acme(&config, &instances, &metrics).await else {
+        return ExitCode::FAILURE;
+    };
+    spec.certificates = acme.certificates();
     let fetcher = match Fetcher::new(
         Arc::clone(&instances.blob),
         Arc::clone(&instances.metadata),
@@ -275,6 +279,7 @@ async fn run(path: &Path, registry: &Registry, loaded: Loaded, inherited: Inheri
     };
     info!(signal, grace = ?grace, "stopping: draining in-flight requests");
     drain(server, grace).await;
+    acme.shutdown().await;
     evictor.shutdown().await;
     drop(evictor);
     // The last touches go to the metadata store before it closes.
@@ -283,6 +288,18 @@ async fn run(path: &Path, registry: &Registry, loaded: Loaded, inherited: Inheri
     drop(instances);
     info!("stopped");
     ExitCode::SUCCESS
+}
+
+/// ACME for `config`'s certificates (see [`serve::acme`]); `None` (logged) if it cannot start.
+async fn acme(
+    config: &config::Config,
+    instances: &config::Instances,
+    metrics: &Metrics,
+) -> Option<cachedaddy_acme::Manager> {
+    serve::acme(config, instances, metrics)
+        .await
+        .map_err(|error| error!(%error, "cannot start ACME"))
+        .ok()
 }
 
 /// Drains the server within `grace` (see [`Server::shutdown`]) and says what it had to cut.

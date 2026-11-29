@@ -14,6 +14,7 @@ publish = false
 # Every dependency's version, once; members name them with `workspace = true`. Each is in
 # design.md's "Crates considered" table.
 [workspace.dependencies]
+cachedaddy-acme = { path = "crates/cachedaddy-acme" }
 cachedaddy-api = { path = "crates/cachedaddy-api" }
 cachedaddy-blob-fs = { path = "crates/cachedaddy-blob-fs" }
 cachedaddy-blob-s3 = { path = "crates/cachedaddy-blob-s3" }
@@ -51,6 +52,8 @@ httpdate = "1.0.3"
 hyper = { version = "1.13.0", default-features = false }
 hyper-rustls = { version = "0.27.10", default-features = false }
 hyper-util = { version = "0.1.21", default-features = false }
+# The ACME client (RFC 8555, with renewal information, RFC 9773).
+instant-acme = { version = "0.8.5", default-features = false }
 listenfd = "1.0.2"
 object_store = { version = "0.14.2", default-features = false }
 opentelemetry = { version = "0.33.1", default-features = false }
@@ -80,6 +83,8 @@ toml = "1.2.3"
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", default-features = false }
 webpki-roots = "1.0.12"
+# A certificate's validity, for ACME renewal; the version instant-acme uses for ARI.
+x509-parser = "0.18.1"
 
 # Every member inherits these with `[lints] workspace = true`. The gate runs clippy with
 # `-D warnings`, so each `warn` here fails CI.

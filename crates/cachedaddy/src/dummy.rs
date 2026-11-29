@@ -23,6 +23,7 @@ pub(crate) fn registry() -> Registry {
     registry.metadata.add(Metadata);
     registry.coordinator.add(cachedaddy_core::InProcessFactory);
     registry.exporter.add(Exporter);
+    registry.dns.add(Dns);
     registry
 }
 
@@ -144,6 +145,15 @@ impl api::MetadataStore for Dummy {
     }
 }
 
+impl api::Dns01Provider for Dummy {
+    fn create(&self, _: api::TxtRecord) -> BoxFuture<'_, Result<api::RecordId>> {
+        fail()
+    }
+    fn delete(&self, _: api::TxtRecord, _: api::RecordId) -> BoxFuture<'_, Result<()>> {
+        fail()
+    }
+}
+
 impl api::Exporter for Dummy {
     fn export(&self, _: Vec<Signal>) -> BoxFuture<'_, ()> {
         Box::pin(async {})
@@ -176,3 +186,4 @@ factory!(Other, Protocol, "other");
 factory!(Blob, BlobStore, "dummy");
 factory!(Metadata, MetadataStore, "dummy");
 factory!(Exporter, Exporter, "dummy");
+factory!(Dns, Dns01Provider, "dummy");

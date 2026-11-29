@@ -8,13 +8,14 @@ use std::fmt::{self, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+pub use cachedaddy_acme::config::{Acme, Certificate};
 use cachedaddy_api::{
-    BlobStore, ByteSize, CacheName, Coordinator, Exporter, HumanDuration, InstanceName,
-    MetadataStore, Protocol, Secret,
+    BlobStore, ByteSize, CacheName, Coordinator, Dns01Provider, Exporter, HumanDuration,
+    InstanceName, MetadataStore, Protocol, Secret,
 };
 pub use cachedaddy_core::net::{AddrPrefix, Host, PathPrefix};
 pub use cachedaddy_core::settings::{
-    Admin, Eviction, Fetch, Listener, Shutdown, Spool, Tls, Touches,
+    Admin, Eviction, Fetch, Listener, Shutdown, Spool, Tls, TlsSource, Touches,
 };
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -26,7 +27,7 @@ use crate::registry::{Builder, PrepareError, Registry, Slot};
 use crate::secrets::Files;
 
 /// The top-level sections.
-const SECTIONS: [&str; 13] = [
+const SECTIONS: [&str; 16] = [
     "log",
     "limits",
     "admin",
@@ -40,6 +41,9 @@ const SECTIONS: [&str; 13] = [
     "metadata",
     "coordination",
     "exporter",
+    "acme",
+    "certificate",
+    "dns",
 ];
 
 /// The keys of a `[[cache]]` table the core reads; every other key is the protocol plugin's.
@@ -90,7 +94,16 @@ pub struct Config {
     pub coordination: Backend,
     /// `[[exporter]]`.
     pub exporter: Vec<Named>,
-    /// `[blob]`, `[metadata]`, `[coordination]` and `[[exporter]]` as written, after the
+    /// `[acme]`: the ACME server and account, needed by any `[[certificate]]`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub acme: Option<Acme>,
+    /// `[[certificate]]`: certificates ACME keeps.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub certificate: Vec<Certificate>,
+    /// `[[dns]]`: the DNS-01 providers certificates name.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub dns: Vec<Named>,
+    /// `[blob]`, `[metadata]`, `[coordination]`, `[[exporter]]` and `[[dns]]` as written, after the
     /// environment overrides: their printed settings hide secrets, so a reload compares these
     /// too.
     #[serde(skip)]
@@ -101,7 +114,7 @@ pub struct Config {
 const FILES: &str = "#files";
 
 /// The sections a reload does not apply, as [`restart_only_changes`] names them.
-pub const RESTART_ONLY: [&str; 9] = [
+pub const RESTART_ONLY: [&str; 12] = [
     "log",
     "limits",
     "spool",
@@ -111,6 +124,9 @@ pub const RESTART_ONLY: [&str; 9] = [
     "metadata",
     "coordination",
     "exporter",
+    "acme",
+    "certificate",
+    "dns",
 ];
 
 /// The sections of [`RESTART_ONLY`] in which `reloaded` differs from `running`: their values,
@@ -131,6 +147,10 @@ pub fn restart_only_changes(running: &Config, reloaded: &Config) -> Vec<&'static
             .all(|(a, b)| {
                 a.name == b.name && a.type_name == b.type_name && a.settings == b.settings
             });
+    let providers = running.dns.len() == reloaded.dns.len()
+        && running.dns.iter().zip(&reloaded.dns).all(|(a, b)| {
+            a.name == b.name && a.type_name == b.type_name && a.settings == b.settings
+        });
     let changed = [
         running.log != reloaded.log,
         running.limits != reloaded.limits,
@@ -141,6 +161,9 @@ pub fn restart_only_changes(running: &Config, reloaded: &Config) -> Vec<&'static
         !backend(&running.metadata, &reloaded.metadata) || plugin("metadata"),
         !backend(&running.coordination, &reloaded.coordination) || plugin("coordination"),
         !exporters || plugin("exporter"),
+        running.acme != reloaded.acme,
+        running.certificate != reloaded.certificate,
+        !providers || plugin("dns"),
     ];
     RESTART_ONLY
         .into_iter()
@@ -293,6 +316,8 @@ pub struct Plugins {
     pub coordinator: Builder<dyn Coordinator>,
     /// One per exporter, in configuration order.
     pub exporters: Vec<(InstanceName, Builder<dyn Exporter>)>,
+    /// One per DNS-01 provider, in configuration order.
+    pub dns: Vec<(InstanceName, Builder<dyn Dns01Provider>)>,
 }
 
 /// Every configured plugin instance, built.
@@ -308,6 +333,8 @@ pub struct Instances {
     pub coordinator: Arc<dyn Coordinator>,
     /// One per exporter, in configuration order.
     pub exporters: Vec<(InstanceName, Arc<dyn Exporter>)>,
+    /// One per DNS-01 provider, in configuration order.
+    pub dns: Vec<(InstanceName, Arc<dyn Dns01Provider>)>,
 }
 
 impl Plugins {
@@ -337,6 +364,14 @@ impl Plugins {
                 .map_err(failed(format!("exporter.{name}")))?;
             exporters.push((name, built));
         }
+        let mut dns = Vec::new();
+        for (name, builder) in self.dns {
+            let built = builder
+                .build()
+                .await
+                .map_err(failed(format!("dns.{name}")))?;
+            dns.push((name, built));
+        }
         let caches = build_caches(self.caches).await?;
         Ok(Instances {
             caches,
@@ -344,6 +379,7 @@ impl Plugins {
             metadata,
             coordinator,
             exporters,
+            dns,
         })
     }
 }
@@ -509,11 +545,14 @@ fn sections(table: Table, registry: &Registry, p: &mut Problems) -> Option<Loade
     let mut metadata = None;
     let mut coordination = None;
     let mut exporters = Vec::new();
+    let mut acme = None;
+    let mut certificates = Vec::new();
+    let mut providers = Vec::new();
     let mut plugin_sections = Table::new();
     for (key, value) in table {
         let plugin_section = matches!(
             key.as_str(),
-            "blob" | "metadata" | "coordination" | "exporter"
+            "blob" | "metadata" | "coordination" | "exporter" | "dns"
         );
         if plugin_section {
             plugin_sections.insert(key.clone(), value.clone());
@@ -564,6 +603,21 @@ fn sections(table: Table, registry: &Registry, p: &mut Problems) -> Option<Loade
                     }
                 }
             }
+            "acme" => acme = p.parse::<Acme>(value, "acme"),
+            "certificate" => {
+                for (label, item) in p.elements(value, "certificate", Naming::Name) {
+                    if let Some(certificate) = p.parse::<Certificate>(Value::Table(item), &label) {
+                        certificates.push((label, certificate));
+                    }
+                }
+            }
+            "dns" => {
+                for (label, item) in p.elements(value, "dns", Naming::NameOrType) {
+                    if let Some(provider) = named(item, &label, &registry.dns, p) {
+                        providers.push((label, provider));
+                    }
+                }
+            }
             _ => p.push(
                 &key,
                 format!("unknown section; the sections are {}", SECTIONS.join(", ")),
@@ -585,6 +639,7 @@ fn sections(table: Table, registry: &Registry, p: &mut Problems) -> Option<Loade
         p.push(&format!("eviction.{key}"), message);
     }
     check(&log, &admin, &listeners, &caches, &exporters, p);
+    check_tls(acme.as_ref(), &certificates, &providers, &listeners, p);
     let coordination = coordination.unwrap_or_else(|| {
         let mut table = Table::new();
         table.insert("type".to_owned(), Value::String(IN_PROCESS.to_owned()));
@@ -598,6 +653,13 @@ fn sections(table: Table, registry: &Registry, p: &mut Problems) -> Option<Loade
         .map(|(_, (cache, builder))| {
             let name = cache.common.name.clone();
             (cache, (name, builder))
+        })
+        .unzip();
+    let (dns, dns_builders): (Vec<_>, Vec<_>) = providers
+        .into_iter()
+        .map(|(_, (provider, builder))| {
+            let name = provider.name.clone();
+            (provider, (name, builder))
         })
         .unzip();
     let (exporter, exporter_builders): (Vec<_>, Vec<_>) = exporters
@@ -625,6 +687,12 @@ fn sections(table: Table, registry: &Registry, p: &mut Problems) -> Option<Loade
             metadata,
             coordination,
             exporter,
+            acme,
+            certificate: certificates
+                .into_iter()
+                .map(|(_, certificate)| certificate)
+                .collect(),
+            dns,
             plugin_sections,
         },
         plugins: Plugins {
@@ -633,12 +701,93 @@ fn sections(table: Table, registry: &Registry, p: &mut Problems) -> Option<Loade
             metadata: metadata_builder,
             coordinator: coordinator_builder,
             exporters: exporter_builders,
+            dns: dns_builders,
         },
     })
 }
 
 /// A parsed section with the label its problems are reported under.
 type Labelled<T> = (String, T);
+
+/// Checks TLS across sections: each listener's `tls`, and ACME's `[acme]`, `[[certificate]]` and
+/// `[[dns]]`, which name each other.
+fn check_tls(
+    acme: Option<&Acme>,
+    certificates: &[Labelled<Certificate>],
+    providers: &[Labelled<(Named, Builder<dyn Dns01Provider>)>],
+    listeners: &[Labelled<Listener>],
+    p: &mut Problems,
+) {
+    for (label, listener) in listeners {
+        let Some(tls) = &listener.tls else {
+            continue;
+        };
+        match tls.source() {
+            Err(message) => p.push(&format!("{label}.tls"), message),
+            Ok(TlsSource::Certificate(name)) => {
+                if !certificates.iter().any(|(_, c)| c.name.as_str() == name) {
+                    p.push(
+                        &format!("{label}.tls.certificate"),
+                        format!("no [[certificate]] is named {name:?}"),
+                    );
+                }
+            }
+            Ok(TlsSource::Files { .. }) => {}
+        }
+    }
+    for (i, (label, certificate)) in certificates.iter().enumerate() {
+        if certificates[..i]
+            .iter()
+            .any(|(_, c)| c.name == certificate.name)
+        {
+            p.push(
+                &format!("{label}.name"),
+                format!(
+                    "another certificate is named {:?}",
+                    certificate.name.as_str()
+                ),
+            );
+        }
+        for (key, message) in certificate.problems() {
+            p.push(&format!("{label}.{key}"), message);
+        }
+        if !providers
+            .iter()
+            .any(|(_, (d, _))| d.name == certificate.dns)
+        {
+            p.push(
+                &format!("{label}.dns"),
+                format!(
+                    "no [[dns]] provider is named {:?}",
+                    certificate.dns.as_str()
+                ),
+            );
+        }
+    }
+    for (i, (label, (provider, _))) in providers.iter().enumerate() {
+        if providers[..i]
+            .iter()
+            .any(|(_, (d, _))| d.name == provider.name)
+        {
+            p.push(
+                &format!("{label}.name"),
+                format!("another DNS provider is named {:?}", provider.name.as_str()),
+            );
+        }
+    }
+    match acme {
+        Some(acme) => {
+            for (key, message) in acme.problems() {
+                p.push(&format!("acme.{key}"), message);
+            }
+        }
+        None if !certificates.is_empty() => p.push(
+            "acme",
+            "missing: a [[certificate]] is ordered with the ACME server and account [acme] names",
+        ),
+        None => {}
+    }
+}
 
 /// Checks across sections, once each has parsed.
 fn check(

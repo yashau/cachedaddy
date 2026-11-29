@@ -993,6 +993,7 @@ impl Harness {
                     allow: Vec::new(),
                 },
                 routes: RouteTable::new(vec![route]).unwrap(),
+                certificates: crate::Certificates::new(),
             },
             Arc::clone(&fetcher) as _,
             Arc::clone(&metrics),

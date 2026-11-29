@@ -2,11 +2,12 @@
 
 use std::sync::Arc;
 
+use cachedaddy_acme::{Manager, Setup};
 use cachedaddy_api::{CacheName, Protocol};
 use cachedaddy_core::evict::{CacheLimits, Limits};
-use cachedaddy_core::{Route, RouteTable, Spec};
+use cachedaddy_core::{Certificates, Route, RouteTable, Spec};
 
-use crate::config::Config;
+use crate::config::{Config, Instances};
 
 /// The route table for `config`'s caches, each with its built protocol.
 ///
@@ -74,7 +75,8 @@ pub fn eviction_caches(config: &Config) -> Vec<(CacheName, String)> {
         .collect()
 }
 
-/// What the core serves for `config`.
+/// What the core serves for `config`. Listeners naming a certificate ACME keeps need its
+/// resolver in [`Spec::certificates`], which the caller sets from [`acme`]'s manager.
 ///
 /// # Errors
 ///
@@ -84,7 +86,34 @@ pub fn spec(config: &Config, protocols: &[(CacheName, Arc<dyn Protocol>)]) -> Re
         listeners: config.listener.clone(),
         admin: config.admin.clone(),
         routes: routes(config, protocols)?,
+        certificates: Certificates::new(),
     })
+}
+
+/// Starts ACME for `config`'s certificates: each stored certificate is served at once, and kept
+/// current in the background through the configured DNS providers, the metadata store (where
+/// certificates and the account live) and the coordinator (one replica orders at a time). With no
+/// `[[certificate]]` it does nothing.
+///
+/// # Errors
+///
+/// If ACME cannot start (see [`Manager::start`]).
+pub async fn acme(
+    config: &Config,
+    instances: &Instances,
+    metrics: &cachedaddy_core::Metrics,
+) -> Result<Manager, String> {
+    Manager::start(
+        Setup {
+            acme: config.acme.clone().unwrap_or_default(),
+            certificates: config.certificate.clone(),
+            providers: instances.dns.iter().cloned().collect(),
+            metadata: Arc::clone(&instances.metadata),
+            coordinator: Arc::clone(&instances.coordinator),
+        },
+        metrics.meter(),
+    )
+    .await
 }
 
 #[cfg(test)]

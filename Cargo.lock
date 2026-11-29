@@ -263,12 +263,14 @@ name = "cachedaddy"
 version = "0.0.0"
 dependencies = [
  "bytes",
+ "cachedaddy-acme",
  "cachedaddy-api",
  "cachedaddy-blob-fs",
  "cachedaddy-blob-s3",
  "cachedaddy-conformance",
  "cachedaddy-coord-pg",
  "cachedaddy-core",
+ "cachedaddy-dns-rfc2136",
  "cachedaddy-meta-pg",
  "cachedaddy-meta-redb",
  "cachedaddy-proto-apt",
@@ -298,6 +300,36 @@ dependencies = [
  "toml",
  "tracing",
  "tracing-subscriber",
+]
+
+[[package]]
+name = "cachedaddy-acme"
+version = "0.0.0"
+dependencies = [
+ "bytes",
+ "cachedaddy-api",
+ "cachedaddy-core",
+ "cachedaddy-dns-rfc2136",
+ "cachedaddy-meta-redb",
+ "hickory-proto",
+ "http",
+ "hyper-rustls",
+ "hyper-util",
+ "instant-acme",
+ "opentelemetry",
+ "opentelemetry_sdk",
+ "rcgen",
+ "rustls",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "tokio",
+ "tokio-rustls",
+ "tracing",
+ "tracing-subscriber",
+ "webpki-roots",
+ "x509-parser",
 ]
 
 [[package]]
@@ -827,6 +859,9 @@ name = "deranged"
 version = "0.5.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9e9de72ce2ad1f90dc62fa25f0f430ef85eb4b0d8fa0be4f30373bc40a21d28e"
+dependencies = [
+ "serde_core",
+]
 
 [[package]]
 name = "digest"
@@ -1271,6 +1306,8 @@ dependencies = [
  "hyper",
  "hyper-util",
  "rustls",
+ "rustls-native-certs",
+ "rustls-platform-verifier",
  "tokio",
  "tokio-rustls",
  "tower-service",
@@ -1436,6 +1473,31 @@ checksum = "cc4e190f5d26ca7051642629da2c52fc03bde85a03197c99408dcd291734c855"
 dependencies = [
  "equivalent",
  "hashbrown 0.17.2",
+]
+
+[[package]]
+name = "instant-acme"
+version = "0.8.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9f05ad37c421b962354c358d347d4a6130151df9407978372d3ad7f0c8f71a64"
+dependencies = [
+ "async-trait",
+ "base64 0.22.1",
+ "bytes",
+ "http",
+ "http-body",
+ "http-body-util",
+ "httpdate",
+ "hyper-rustls",
+ "rcgen",
+ "ring",
+ "rustls-pki-types",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "time",
+ "tokio",
+ "x509-parser",
 ]
 
 [[package]]
