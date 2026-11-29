@@ -200,7 +200,7 @@ impl api::AuthScheme for Dummy {
         let allowed = *credential == api::Credential::Token("dummy-token".to_owned());
         Box::pin(async move {
             if allowed {
-                api::AuthDecision::Allow(api::Principal("dummy".to_owned()))
+                api::AuthDecision::Allow(api::Principal::configured("dummy"))
             } else {
                 api::AuthDecision::Deny
             }

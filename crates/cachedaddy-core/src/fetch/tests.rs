@@ -927,7 +927,7 @@ pub(crate) struct Setup {
     /// The exporters' telemetry, started, whose readers the metrics feed.
     pub(crate) telemetry: Option<crate::Telemetry>,
     /// The cache's auth schemes; none by default.
-    pub(crate) auth: Vec<Arc<dyn cachedaddy_api::AuthScheme>>,
+    pub(crate) auth: Vec<(String, Arc<dyn cachedaddy_api::AuthScheme>)>,
 }
 
 impl Default for Setup {
@@ -1557,7 +1557,7 @@ impl cachedaddy_api::AuthScheme for AnyCredential {
         _: &'a cachedaddy_api::Credential,
     ) -> cachedaddy_api::BoxFuture<'a, cachedaddy_api::AuthDecision> {
         Box::pin(async {
-            cachedaddy_api::AuthDecision::Allow(cachedaddy_api::Principal("client".to_owned()))
+            cachedaddy_api::AuthDecision::Allow(cachedaddy_api::Principal::configured("client"))
         })
     }
 }
@@ -1565,7 +1565,7 @@ impl cachedaddy_api::AuthScheme for AnyCredential {
 #[tokio::test]
 async fn a_cache_with_auth_never_forwards_the_clients_authorization() {
     let h = Harness::with(Setup {
-        auth: vec![Arc::new(AnyCredential)],
+        auth: vec![("any".to_owned(), Arc::new(AnyCredential))],
         ..Setup::default()
     })
     .await;
