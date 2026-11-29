@@ -3,20 +3,24 @@ name: Miri
 # Undefined-behaviour check of the pure unit tests (`mise run test:miri`), apart from the gate so
 # the gate stays fast. Miri interprets the tests, 10 to 100 times slower than native.
 #
-# Runs on every push to main and by hand (workflow_dispatch: `gh workflow run miri.yml --ref
-# <branch>` checks a branch before it merges), never on pull requests: warm, with every
-# compilation cached, it still took 7.5 minutes on a pull request (run 46253020147), nearly all
-# of it Miri interpreting the tests, which no cache shortens. The workspace forbids unsafe code,
-# so what Miri can find is UB in dependencies' unsafe code (and in how this code uses them) and in
-# the pure logic; a main push catches it one merge later. Not a required check (the ruleset
-# requires `ci` alone).
+# Runs once a day on main, and by hand (workflow_dispatch: `gh workflow run miri.yml --ref
+# <branch>` checks a branch before it merges); never on pull requests or pushes. Warm, with every
+# compilation cached, it still took about five minutes (run 46255194656), nearly all of it Miri
+# interpreting the tests, which no cache shortens: on every pull request and every main push that
+# was most of the month's Actions minutes. The workspace forbids unsafe code, so what Miri can
+# find is UB in dependencies' unsafe code (and in how this code uses them) and in the pure logic;
+# a daily run catches it within a day of the merge. A scheduled run on a main that has not moved
+# since the last successful scheduled run stops at its first step. Not a required check (the
+# ruleset requires `ci` alone).
 on:
-  push:
-    branches: [main]
+  # 02:37 UTC: off the hour, and outside 06:00-09:00 Pacific, when scheduled runs start late.
+  schedule:
+    - cron: "37 2 * * *"
   workflow_dispatch:
 
 permissions:
   contents: read
+  actions: read # the skip check reads this workflow's earlier runs
 
 concurrency:
   group: miri-${{ github.workflow }}-${{ github.ref }}
@@ -40,27 +44,51 @@ jobs:
     # Miri is slow and a runaway test would sit on a runner for six hours.
     timeout-minutes: 30
     steps:
+      # Before anything is installed: a scheduled run whose commit already passed a scheduled
+      # run has nothing new to check. A run by hand always runs.
+      - id: changed
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT: ${{ github.event_name }}
+          REPOSITORY: ${{ github.repository }}
+          SHA: ${{ github.sha }}
+        run: |
+          run=true
+          if [ "$EVENT" = schedule ]; then
+            last=$(gh api "repos/$REPOSITORY/actions/workflows/miri.yml/runs?event=schedule&status=success&branch=main&per_page=1" \
+              --jq '.workflow_runs[0].head_sha // ""')
+            if [ "$last" = "$SHA" ]; then
+              echo "main is still at $SHA, which passed the scheduled run before: nothing to check"
+              run=false
+            fi
+          fi
+          echo "run=$run" >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: steps.changed.outputs.run == 'true'
         with:
           persist-credentials: false
       - uses: jdx/mise-action@d5574b52816a478f9d4e6529a3f6ff17a8a36785 # v5.2.8
+        if: steps.changed.outputs.run == 'true'
         with:
           version: ${{ env.PINNED_MISE_VERSION }}
           # Only the Rust toolchains (stable and the pinned nightly with miri), not the other
           # tools the gate uses.
           install_args: rust
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: steps.changed.outputs.run == 'true'
         with:
           shared-key: miri
-          # Only main writes the cache; PRs read it.
+          # Only main (the scheduled run) writes the cache; a run by hand on a branch reads it.
           save-if: ${{ github.ref == 'refs/heads/main' }}
       # The Miri sysroot (the standard library built for Miri), keyed on the toolchain pin so it
       # is rebuilt only when the nightly moves. rust-cache does not cover it.
       - id: sysroot
+        if: steps.changed.outputs.run == 'true'
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/miri
           key: miri-sysroot-${{ runner.os }}-${{ hashFiles('mise.lock') }}
       - run: mise run miri:setup
-        if: steps.sysroot.outputs.cache-hit != 'true'
+        if: steps.changed.outputs.run == 'true' && steps.sysroot.outputs.cache-hit != 'true'
       - run: mise run test:miri
+        if: steps.changed.outputs.run == 'true'
