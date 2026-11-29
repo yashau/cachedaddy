@@ -34,6 +34,7 @@ use tokio_rustls::TlsAcceptor;
 use tracing::{debug, warn};
 
 use crate::handler::Response;
+use crate::linger::Linger;
 use crate::net::{AddrPrefix, allowed};
 use crate::settings::{self, TlsSource};
 
@@ -400,7 +401,9 @@ impl Connection {
     async fn run(mut self) {
         let _ = self.stream.set_nodelay(true);
         let settings = Arc::clone(&self.settings);
-        let stream = IdleIo::new(self.stream, settings.idle_timeout);
+        // While draining, its close waits until the client has every byte (see `linger`).
+        let stream = Linger::new(self.stream, settings.idle_timeout, self.phase.clone());
+        let stream = IdleIo::new(stream, settings.idle_timeout);
         let setup = tokio::time::timeout(settings.header_timeout, setup(stream, &settings));
         let setup = tokio::select! {
             biased;
@@ -458,7 +461,7 @@ impl Connection {
 
 /// The TLS handshake, if any, and the protocol: by ALPN, or by the first bytes.
 async fn setup(
-    stream: IdleIo<TcpStream>,
+    stream: IdleIo<Linger>,
     settings: &Settings,
 ) -> io::Result<(Prefixed<Box<dyn Io>>, bool, bool)> {
     let (mut io, tls, alpn): (Box<dyn Io>, bool, Option<bool>) = match &settings.tls {
@@ -715,3 +718,6 @@ impl<T: AsyncWrite + Unpin> AsyncWrite for Prefixed<T> {
         Pin::new(&mut self.inner).poll_shutdown(cx)
     }
 }
+
+#[cfg(test)]
+mod tests;
