@@ -243,6 +243,7 @@ fn what_cannot_be_cached_is_forwarded() {
         "0001",
         &format!("want {OID}\n"),
         "have b1b3f9723831141a31a1a7252a213e216ea76e56\n",
+        "done\n",
         "0000",
     ]);
     for (headers, body) in [

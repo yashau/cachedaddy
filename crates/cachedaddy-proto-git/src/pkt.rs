@@ -437,7 +437,22 @@ pub(crate) mod tests {
 
     #[test]
     fn what_changes_the_answer_changes_the_name() {
-        let base = pack(&read(&v2_clone("a"), Coding::Identity));
+        // A clone with no agent, so only the line each variant changes differs.
+        let base = pack(&read(
+            &body(&[
+                "command=fetch\n",
+                "object-format=sha1\n",
+                "0001",
+                "thin-pack\n",
+                "no-progress\n",
+                "ofs-delta\n",
+                &format!("want {OID}\n"),
+                &format!("want {OID2}\n"),
+                "done\n",
+                "0000",
+            ]),
+            Coding::Identity,
+        ));
         // Fewer wants, a depth, a filter, progress wanted, another object format.
         let variants = [
             body(&[
