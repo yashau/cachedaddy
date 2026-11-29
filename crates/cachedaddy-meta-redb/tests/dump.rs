@@ -339,27 +339,27 @@ async fn a_bad_dump_is_refused_and_leaves_nothing() {
     refused(&doubled, "dump line 6: the entry npm/");
     refused(&doubled, "appears twice");
     // A state document or a stats row twice, counted twice by the end record too.
-    let state = lines
+    let state_at = lines
         .iter()
         .position(|l| l.starts_with("{\"state\""))
         .unwrap();
     let mut doubled = lines.clone();
-    doubled.insert(state + 1, lines[state]);
+    doubled.insert(state_at + 1, lines[state_at]);
     let doubled = doubled.join("\n").replace("\"state\":2,", "\"state\":3,");
     refused(
         &doubled,
-        &format!("dump line {}: the state document", state + 2),
+        &format!("dump line {}: the state document", state_at + 2),
     );
-    let stats = lines
+    let stats_at = lines
         .iter()
         .position(|l| l.starts_with("{\"stats\""))
         .unwrap();
     let mut doubled = lines.clone();
-    doubled.insert(stats + 1, lines[stats]);
+    doubled.insert(stats_at + 1, lines[stats_at]);
     let doubled = doubled.join("\n").replace("\"stats\":9}", "\"stats\":10}");
     refused(
         &doubled,
-        &format!("dump line {}: the stats row (hour", stats + 2),
+        &format!("dump line {}: the stats row (hour", stats_at + 2),
     );
     refused(
         &dump.replace("\"cache\":\"npm\"", "\"cache\":\"Not A Name\""),
