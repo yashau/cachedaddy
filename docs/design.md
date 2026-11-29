@@ -315,6 +315,15 @@ no room for at that moment are not used, and with none the object is fetched who
   multipart upload is unchanged; uploading each part as it lands would need the digest, which is
   known only at the end, to name the object.
 
+Measured on the test VMs (2026-11-30): a cold 3.3 GB Ubuntu ISO from releases.ubuntu.com, the
+same window, every copy matching Ubuntu's SHA-256: whole 94.1 s (35.1 MB/s); in parts with the
+defaults (16 MiB, 4 connections) 58.5 s (56.4 MB/s); 64 MiB parts 41.4 s (79.8 MB/s); 16 MiB parts
+over 8 connections 43.1 s (76.7 MB/s). That upstream gave one connection about 33 MB/s, so most
+of the gain is more connections; the rest of the gap is each part's own request, a round trip
+before its first byte (about half a second there), which longer parts or more of them hide.
+Three clients and a range request for the last mebibyte, all cold at once, made one fetch and got
+identical bytes.
+
 What others do: aria2 splits a download into pieces fetched over `-x` connections (default one
 per server) and checks each segment's `Content-Range` length; it resumes a failed segment from
 where it stopped. curl fetches one URL over one connection (`--parallel` runs several URLs, not
