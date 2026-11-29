@@ -1,4 +1,10 @@
 //! The DNS-01 provider trait, for ACME certificates by DNS challenge (wildcards).
+//!
+//! A provider is only the calls to one DNS service: put a TXT record, remove it. Everything
+//! around them is the core's and the same for every provider: following `_acme-challenge`
+//! CNAMEs, finding the zone, waiting for the record to propagate, timeouts, retries with
+//! backoff, cleaning up after a failure, metrics and logs. docs/dns-providers.md is the guide
+//! to writing one; `cachedaddy-conformance`'s `dns01` module is the test kit every provider runs.
 
 use std::fmt::Debug;
 
@@ -15,9 +21,20 @@ use crate::{BoxFuture, Result};
 /// its own record, created and deleted on its own.
 ///
 /// **A plugin must:** create the record beside any others at that name, never replacing them;
-/// delete exactly the record it created; and return from [`Dns01Provider::create`] once its
-/// service has accepted the record (the core waits for the nameservers).
+/// delete exactly the record it created; return from [`Dns01Provider::create`] once its
+/// service has accepted the record (or, if it declares [`Dns01Needs::reports_propagation`],
+/// once the service says every one of its nameservers has it); and map its service's errors:
+/// [`crate::Error::Unauthenticated`] for credentials refused or not allowed to change the zone,
+/// [`crate::Error::Unavailable`] for a service that did not answer or failed (a retry may
+/// succeed), [`crate::Error::Invalid`] for a record the service will never take. Each message
+/// names the service's own answer.
 pub trait Dns01Provider: Send + Sync + Debug {
+    /// What the provider declares about itself, which the core plans around. The default: the
+    /// core checks the zone's authoritative nameservers itself.
+    fn needs(&self) -> Dns01Needs {
+        Dns01Needs::new()
+    }
+
     /// Creates `record`, adding it to any TXT records already at its name, and returns once the
     /// service has accepted it, with what [`Dns01Provider::delete`] needs to remove it.
     ///
@@ -51,3 +68,30 @@ pub struct TxtRecord {
 /// the core.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RecordId(pub String);
+
+/// What a provider declares about itself. Built from [`Dns01Needs::new`]; more needs may be
+/// added, each off by default.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Dns01Needs {
+    /// The provider's `create` returns only once its service reports the record on every one of
+    /// its nameservers (Route 53's `INSYNC`), so the core does not ask the nameservers itself.
+    pub reports_propagation: bool,
+}
+
+impl Dns01Needs {
+    /// Nothing declared: the core checks propagation at the zone's nameservers.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            reports_propagation: false,
+        }
+    }
+
+    /// The provider reports propagation itself (see [`Dns01Needs::reports_propagation`]).
+    #[must_use]
+    pub const fn reports_propagation(mut self) -> Self {
+        self.reports_propagation = true;
+        self
+    }
+}
