@@ -26,7 +26,7 @@ pub(crate) mod memory;
 mod range;
 mod spool;
 pub(crate) mod stream;
-mod upstream;
+pub(crate) mod upstream;
 pub(crate) mod write;
 
 #[cfg(test)]
@@ -51,7 +51,8 @@ use sha2::{Digest as _, Sha256};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
-use tracing::{debug, error, info, warn};
+use tracing::field::Empty;
+use tracing::{Instrument as _, debug, error, info, info_span, warn};
 
 use self::flight::{End, Flight, Guard, Head, Settled, State, Streaming};
 use self::memory::{Cached, Memory, Missing};
@@ -65,6 +66,7 @@ use crate::metrics::{CacheMetrics, Metrics};
 use crate::pins::{Pin, Pins};
 use crate::route::Route;
 use crate::settings;
+use crate::telemetry::SPANS;
 
 /// Memory each fetch reserves while its body arrives: the client connection's read buffer and
 /// the chunk on its way to the spool.
@@ -956,6 +958,26 @@ impl Inner {
         }))
     }
 
+    /// [`Inner::lookup`] in a `lookup` span saying what it found.
+    async fn traced_lookup(&self, route: &Route, key: &EntryKey) -> Result<Option<Cached>> {
+        let span = info_span!(
+            target: SPANS,
+            "lookup",
+            cachedaddy.cache = route.name.as_str(),
+            cachedaddy.found = Empty,
+        );
+        let found = self.lookup(key).instrument(span.clone()).await?;
+        span.record(
+            "cachedaddy.found",
+            match &found {
+                Some(Cached::Entry(_)) => "entry",
+                Some(Cached::Negative { .. }) => "negative",
+                None => "none",
+            },
+        );
+        Ok(found)
+    }
+
     /// Whether an entry fetched at `fetched_at` is no older than every entry of `keys` that is
     /// cached ([`Plan::fresh_after`]): true for no keys, false when none of them is cached, and
     /// false while one of them is being fetched: its new copy reaches the index only once it is
@@ -1012,7 +1034,7 @@ impl Inner {
         // of it looks again, since what was found may be gone.
         let (stale, pin) = loop {
             let now = SystemTime::now();
-            let found = self.lookup(&key).await?;
+            let found = self.traced_lookup(&route, &key).await?;
             let mut stale = None;
             let mut current = None;
             match found {
@@ -1088,13 +1110,25 @@ impl Inner {
                 stale,
                 _pin: pin,
             };
-            let task = tokio::spawn(Arc::clone(&self).run(Arc::clone(&flight), job));
+            let task = Arc::clone(&self).spawn_fetch(Arc::clone(&flight), job);
             let _ = flight.task.set(task.abort_handle());
         } else {
             self.metrics.coalesced.add(1, &attributes);
         }
         self.serve_flight(&route, &request, &plan, &key, &flight, leader)
             .await
+    }
+
+    /// Starts the fetch `job` leads, in a `fetch` span, a child of the request's.
+    fn spawn_fetch(self: Arc<Self>, flight: Arc<Flight>, job: Job) -> JoinHandle<()> {
+        let span = info_span!(
+            target: SPANS,
+            "fetch",
+            cachedaddy.cache = job.route.name.as_str(),
+            cachedaddy.key = job.key.key.as_str(),
+            cachedaddy.revalidation = job.stale.is_some(),
+        );
+        tokio::spawn(self.run(flight, job).instrument(span))
     }
 
     /// Serves a request from the fetch it started or joined.
@@ -2113,6 +2147,33 @@ impl Inner {
     /// `put_entry` that refers to them again; if the sweep is deleting them right now, the pin
     /// waits for it and the put writes them anew.
     async fn commit(
+        &self,
+        route: &Route,
+        at: &EntryKey,
+        entry: Entry,
+        body: ByteStream,
+        also: Option<CacheKey>,
+    ) -> bool {
+        let span = info_span!(
+            target: SPANS,
+            "write",
+            cachedaddy.cache = route.name.as_str(),
+            cachedaddy.bytes = entry.size,
+            cachedaddy.digest = %entry.digest,
+            otel.status_message = Empty,
+        );
+        let stored = self
+            .commit_work(route, at, entry, body, also)
+            .instrument(span.clone())
+            .await;
+        if !stored {
+            span.record("otel.status_message", "not stored");
+        }
+        stored
+    }
+
+    /// [`Inner::commit`]'s work, in its span.
+    async fn commit_work(
         &self,
         route: &Route,
         at: &EntryKey,

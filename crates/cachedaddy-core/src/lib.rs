@@ -4,8 +4,8 @@
 //! behind it (hot index, coalescing, the upstream client, spooling, verification, freshness,
 //! negative and stale caching, the memory cap and touches), the in-process coordinator, the
 //! [`Evictor`] with the built-in eviction policies, the orphan sweep and startup
-//! reconciliation, the admin listener (health probes and `/metrics`), reload and graceful
-//! shutdown.
+//! reconciliation, the admin listener (health probes and `/metrics`), the exporters' telemetry
+//! (logs, spans and metrics queued off the request path), reload and graceful shutdown.
 
 mod admin;
 mod body;
@@ -14,6 +14,7 @@ pub mod evict;
 mod fetch;
 pub mod forwarded;
 mod handler;
+mod linger;
 mod listener;
 mod metrics;
 pub mod net;
@@ -22,6 +23,7 @@ mod route;
 mod router;
 mod server;
 pub mod settings;
+pub mod telemetry;
 
 #[cfg(test)]
 mod tests;
@@ -35,3 +37,4 @@ pub use handler::{Handler, Outcome, Response};
 pub use metrics::Metrics;
 pub use route::{Route, RouteTable, host_name};
 pub use server::{Drained, Inherited, Reloaded, Server, Spec, StartError};
+pub use telemetry::{ExporterSpec, Telemetry};

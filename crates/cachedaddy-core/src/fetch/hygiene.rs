@@ -6,7 +6,7 @@
 const CREDENTIALS: [&str; 3] = ["authorization", "proxy-authorization", "cookie"];
 
 /// Fields the core never sends as anyone gave them: forwarding, framing, and its own fields.
-const CORE: [&str; 24] = [
+const CORE: [&str; 27] = [
     // Forwarding: who the client is stays here.
     "forwarded",
     "via",
@@ -14,6 +14,11 @@ const CORE: [&str; 24] = [
     "true-client-ip",
     "x-client-ip",
     "cf-connecting-ip",
+    // The client's trace context: the core sends its own `traceparent` where configured
+    // (`fetch.trace_context`), never the client's.
+    "traceparent",
+    "tracestate",
+    "baggage",
     // Hop-by-hop and framing.
     "connection",
     "keep-alive",
@@ -70,6 +75,8 @@ mod tests {
             "x-real-ip",
             "range",
             "host",
+            "traceparent",
+            "baggage",
         ] {
             assert!(stripped(name), "{name}");
         }

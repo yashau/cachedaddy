@@ -1,0 +1,397 @@
+//! The `tracing` layer that turns events into [`LogRecord`]s and the core's spans into
+//! [`SpanRecord`]s for the exporters, with W3C trace context.
+//!
+//! Spans for export are the core's own, at target [`SPANS`]; nothing else's spans are kept. A span
+//! takes its trace from its parent span, or for a root (a request) from the fields the router
+//! gives it: `trace.id`, and `trace.parent` and `trace.sampled` when the client sent a valid
+//! `traceparent`. A span's other fields are its attributes, except `otel.name` (its name, instead
+//! of the static one), `otel.kind` (`server`, `client`, else internal) and `otel.status_message`
+//! (set when it failed).
+
+use std::fmt;
+use std::hash::{BuildHasher as _, RandomState};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::SystemTime;
+
+use cachedaddy_api::{
+    Attributes, Level, LogRecord, SpanId, SpanKind, SpanRecord, SpanStatus, TraceId, Value,
+};
+use tracing::field::{Field, Visit};
+use tracing::span::{Attributes as SpanAttributes, Id, Record};
+use tracing::subscriber::Interest;
+use tracing::{Event, Metadata, Subscriber};
+use tracing_subscriber::EnvFilter;
+use tracing_subscriber::filter::LevelFilter;
+use tracing_subscriber::layer::{Context, Filter, Layer};
+use tracing_subscriber::registry::LookupSpan;
+
+use super::Hub;
+
+/// The target of the core's spans, the only spans exported.
+pub const SPANS: &str = "cachedaddy::span";
+
+/// The target of the exporters' own logs, which are never exported: a failing exporter would
+/// otherwise feed itself.
+pub(crate) const OWN: &str = "cachedaddy::export";
+
+/// A span's place in its trace.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Place {
+    pub(crate) trace: TraceId,
+    pub(crate) span: SpanId,
+    /// The client's sampled flag for the trace, if it started it.
+    pub(crate) parent_sampled: Option<bool>,
+    /// Whether any exporter keeps the trace.
+    pub(crate) sampled: bool,
+}
+
+/// What the layer keeps of an open span, in its extensions.
+struct State {
+    context: Place,
+    parent: Option<SpanId>,
+    name: String,
+    kind: SpanKind,
+    start: SystemTime,
+    /// When it ended, if the code said so before it closed (see [`super::end`]).
+    end: Option<SystemTime>,
+    attributes: Attributes,
+    error: Option<String>,
+}
+
+impl State {
+    fn set(&mut self, key: &str, value: Value) {
+        match key {
+            "otel.name" => self.name = value.to_string(),
+            "otel.kind" => {
+                self.kind = match value.to_string().as_str() {
+                    "server" => SpanKind::Server,
+                    "client" => SpanKind::Client,
+                    _ => SpanKind::Internal,
+                };
+            }
+            "otel.status_message" => self.error = Some(value.to_string()),
+            "trace.id" | "trace.parent" | "trace.sampled" => {}
+            _ => {
+                if let Some(slot) = self.attributes.iter_mut().find(|(k, _)| k == key) {
+                    slot.1 = value;
+                } else {
+                    self.attributes.push((key.to_owned(), value));
+                }
+            }
+        }
+    }
+}
+
+/// A fresh random 64-bit number, never zero. Each `RandomState` is freshly keyed, so these are
+/// unpredictable; ids need no more.
+pub(crate) fn random() -> u64 {
+    static SEQUENCE: AtomicU64 = AtomicU64::new(0);
+    loop {
+        let value = RandomState::new().hash_one(SEQUENCE.fetch_add(1, Ordering::Relaxed));
+        if value != 0 {
+            return value;
+        }
+    }
+}
+
+/// Parses 2n lowercase hex digits into n bytes.
+fn unhex<const N: usize>(text: &str) -> Option<[u8; N]> {
+    if text.len() != 2 * N {
+        return None;
+    }
+    let mut bytes = [0; N];
+    for (i, byte) in bytes.iter_mut().enumerate() {
+        let pair = text.get(2 * i..2 * i + 2)?;
+        if !pair.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+            return None;
+        }
+        *byte = u8::from_str_radix(pair, 16).ok()?;
+    }
+    bytes.iter().any(|b| *b != 0).then_some(bytes)
+}
+
+/// A field visitor collecting typed values, and the message apart.
+#[derive(Default)]
+struct Fields {
+    message: Option<String>,
+    values: Attributes,
+}
+
+impl Fields {
+    fn push(&mut self, field: &Field, value: Value) {
+        if field.name() == "message" {
+            self.message = Some(value.to_string());
+        } else {
+            self.values.push((field.name().to_owned(), value));
+        }
+    }
+
+    fn get(&self, key: &str) -> Option<&Value> {
+        self.values.iter().find(|(k, _)| k == key).map(|(_, v)| v)
+    }
+}
+
+impl Visit for Fields {
+    fn record_f64(&mut self, field: &Field, value: f64) {
+        self.push(field, Value::F64(value));
+    }
+    fn record_i64(&mut self, field: &Field, value: i64) {
+        self.push(field, Value::I64(value));
+    }
+    fn record_u64(&mut self, field: &Field, value: u64) {
+        let value = i64::try_from(value).map_or_else(|_| Value::Str(value.to_string()), Value::I64);
+        self.push(field, value);
+    }
+    fn record_bool(&mut self, field: &Field, value: bool) {
+        self.push(field, Value::Bool(value));
+    }
+    fn record_str(&mut self, field: &Field, value: &str) {
+        self.push(field, Value::Str(value.to_owned()));
+    }
+    fn record_error(&mut self, field: &Field, value: &(dyn std::error::Error + 'static)) {
+        self.push(field, Value::Str(value.to_string()));
+    }
+    fn record_debug(&mut self, field: &Field, value: &dyn fmt::Debug) {
+        self.push(field, Value::Str(format!("{value:?}")));
+    }
+}
+
+/// The layer feeding the exporters.
+pub(crate) struct Export {
+    pub(crate) hub: Arc<Hub>,
+}
+
+impl<S> Layer<S> for Export
+where
+    S: Subscriber + for<'a> LookupSpan<'a>,
+{
+    fn on_new_span(&self, attrs: &SpanAttributes<'_>, id: &Id, ctx: Context<'_, S>) {
+        let Some(span) = ctx.span(id) else {
+            return;
+        };
+        let mut fields = Fields::default();
+        attrs.record(&mut fields);
+        let parent = span
+            .parent()
+            .and_then(|parent| parent.extensions().get::<State>().map(|s| s.context));
+        let (trace, parent_id, parent_sampled) = if let Some(parent) = parent {
+            (parent.trace, Some(parent.span), parent.parent_sampled)
+        } else {
+            let text = |key| match fields.get(key) {
+                Some(Value::Str(text)) => Some(text.as_str()),
+                _ => None,
+            };
+            let trace = text("trace.id").and_then(unhex::<16>).map(TraceId);
+            let remote = text("trace.parent").and_then(unhex::<8>).map(SpanId);
+            let sampled = match fields.get("trace.sampled") {
+                Some(Value::Bool(sampled)) => Some(*sampled),
+                _ => None,
+            };
+            let trace = trace.unwrap_or_else(|| {
+                let mut id = [0; 16];
+                id[..8].copy_from_slice(&random().to_be_bytes());
+                id[8..].copy_from_slice(&random().to_be_bytes());
+                TraceId(id)
+            });
+            (trace, remote, remote.and(sampled))
+        };
+        let mut state = State {
+            context: Place {
+                trace,
+                span: SpanId(random().to_be_bytes()),
+                parent_sampled,
+                sampled: self.hub.keeps(trace, parent_sampled),
+            },
+            parent: parent_id,
+            name: attrs.metadata().name().to_owned(),
+            kind: SpanKind::Internal,
+            start: SystemTime::now(),
+            end: None,
+            attributes: Vec::new(),
+            error: None,
+        };
+        for (key, value) in fields.values {
+            state.set(&key, value);
+        }
+        span.extensions_mut().insert(state);
+    }
+
+    fn on_record(&self, id: &Id, values: &Record<'_>, ctx: Context<'_, S>) {
+        let Some(span) = ctx.span(id) else {
+            return;
+        };
+        let mut fields = Fields::default();
+        values.record(&mut fields);
+        if let Some(state) = span.extensions_mut().get_mut::<State>() {
+            for (key, value) in fields.values {
+                state.set(&key, value);
+            }
+        }
+    }
+
+    fn on_close(&self, id: Id, ctx: Context<'_, S>) {
+        let Some(span) = ctx.span(&id) else {
+            return;
+        };
+        let Some(state) = span.extensions_mut().remove::<State>() else {
+            return;
+        };
+        if !state.context.sampled {
+            return;
+        }
+        let record = SpanRecord {
+            trace_id: state.context.trace,
+            span_id: state.context.span,
+            parent_id: state.parent,
+            name: state.name,
+            kind: state.kind,
+            start: state.start,
+            end: state.end.unwrap_or_else(SystemTime::now),
+            attributes: state.attributes,
+            status: state.error.map_or(SpanStatus::Unset, SpanStatus::Error),
+        };
+        self.hub.span(&record, state.context.parent_sampled);
+    }
+
+    fn on_event(&self, event: &Event<'_>, ctx: Context<'_, S>) {
+        let mut fields = Fields::default();
+        event.record(&mut fields);
+        let context = ctx
+            .event_span(event)
+            .and_then(|span| span.extensions().get::<State>().map(|s| s.context));
+        let meta = event.metadata();
+        let record = LogRecord {
+            time: SystemTime::now(),
+            level: level(*meta.level()),
+            target: meta.target().to_owned(),
+            message: fields.message.unwrap_or_default(),
+            fields: fields.values,
+            trace_id: context.map(|c| c.trace),
+            span_id: context.map(|c| c.span),
+        };
+        self.hub.log(&record);
+    }
+}
+
+fn level(level: tracing::Level) -> Level {
+    match level {
+        tracing::Level::ERROR => Level::Error,
+        tracing::Level::WARN => Level::Warn,
+        tracing::Level::INFO => Level::Info,
+        tracing::Level::DEBUG => Level::Debug,
+        tracing::Level::TRACE => Level::Trace,
+    }
+}
+
+/// Targets whose events are never exported: the exporters' own, and below `WARN` the HTTP and
+/// TLS stacks the exporters use themselves, so exporting at `debug` cannot feed itself.
+fn excluded(meta: &Metadata<'_>) -> bool {
+    let target = meta.target();
+    let crate_name = target.split("::").next().unwrap_or(target);
+    target.starts_with(OWN)
+        || (*meta.level() > tracing::Level::WARN
+            && matches!(
+                crate_name,
+                "hyper" | "hyper_util" | "hyper_rustls" | "h2" | "rustls" | "tokio_rustls"
+            ))
+}
+
+/// Which events and spans reach the exporters' layer: events the `[log] level` filter passes,
+/// at a level some exporter takes; the core's spans while some exporter takes spans. Decided per
+/// call, since exporters start after the layer is installed.
+pub(crate) struct Gate {
+    pub(crate) hub: Arc<Hub>,
+    pub(crate) events: EnvFilter,
+    /// Whether any exporter is configured, so spans may be wanted.
+    pub(crate) spans_possible: bool,
+}
+
+impl<S> Filter<S> for Gate
+where
+    S: Subscriber + for<'a> LookupSpan<'a>,
+{
+    fn enabled(&self, meta: &Metadata<'_>, cx: &Context<'_, S>) -> bool {
+        if meta.is_span() {
+            return meta.target() == SPANS && self.hub.takes_spans();
+        }
+        self.hub.takes_logs(level(*meta.level()))
+            && !excluded(meta)
+            && Filter::<S>::enabled(&self.events, meta, cx)
+    }
+
+    fn callsite_enabled(&self, meta: &'static Metadata<'static>) -> Interest {
+        if meta.is_span() {
+            return if meta.target() == SPANS && self.spans_possible {
+                Interest::sometimes()
+            } else {
+                Interest::never()
+            };
+        }
+        if excluded(meta) || Filter::<S>::callsite_enabled(&self.events, meta).is_never() {
+            Interest::never()
+        } else {
+            Interest::sometimes()
+        }
+    }
+
+    fn max_level_hint(&self) -> Option<LevelFilter> {
+        let events = Filter::<S>::max_level_hint(&self.events);
+        if self.spans_possible {
+            Some(events.map_or(LevelFilter::INFO, |hint| hint.max(LevelFilter::INFO)))
+        } else {
+            events
+        }
+    }
+
+    fn on_new_span(&self, attrs: &SpanAttributes<'_>, id: &Id, ctx: Context<'_, S>) {
+        Filter::<S>::on_new_span(&self.events, attrs, id, ctx);
+    }
+
+    fn on_record(&self, id: &Id, values: &Record<'_>, ctx: Context<'_, S>) {
+        Filter::<S>::on_record(&self.events, id, values, ctx);
+    }
+
+    fn on_enter(&self, id: &Id, ctx: Context<'_, S>) {
+        Filter::<S>::on_enter(&self.events, id, ctx);
+    }
+
+    fn on_exit(&self, id: &Id, ctx: Context<'_, S>) {
+        Filter::<S>::on_exit(&self.events, id, ctx);
+    }
+
+    fn on_close(&self, id: Id, ctx: Context<'_, S>) {
+        Filter::<S>::on_close(&self.events, id, ctx);
+    }
+}
+
+/// Reads or changes the layer's state of `span`, if it has one: through the registry the global
+/// subscriber is built on.
+fn with_state<T>(span: &tracing::Span, f: impl FnOnce(&mut State) -> T) -> Option<T> {
+    span.with_subscriber(|(id, dispatch)| {
+        let registry = dispatch.downcast_ref::<tracing_subscriber::Registry>()?;
+        let data = registry.span(id)?;
+        let mut extensions = data.extensions_mut();
+        extensions.get_mut::<State>().map(f)
+    })
+    .flatten()
+}
+
+/// The W3C `traceparent` naming `span`, if it is exported: `00-<trace>-<span>-<flags>`.
+pub(crate) fn traceparent(span: &tracing::Span) -> Option<String> {
+    with_state(span, |state| {
+        let c = state.context;
+        format!(
+            "00-{}-{}-{}",
+            c.trace,
+            c.span,
+            if c.sampled { "01" } else { "00" }
+        )
+    })
+}
+
+/// Marks `span` ended now, though it closes later (a request's span outlives its response while
+/// a fetch it started still runs).
+pub(crate) fn end(span: &tracing::Span) {
+    with_state(span, |state| state.end = Some(SystemTime::now()));
+}
