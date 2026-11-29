@@ -72,6 +72,10 @@ pub(crate) struct CacheMetrics {
     pub(crate) variants: Counter<u64>,
     /// The stats history's counts: upstream bytes and failed calls.
     pub(crate) stats: Arc<Accumulator>,
+    /// `cachedaddy.auth`: requests to a cache with auth schemes, by `result`: `allowed` (with
+    /// the `principal`, a name from the configuration), `missing` (no credential; answered with
+    /// the challenge), `refused` or `limited` (the address out of refusals).
+    pub(crate) auth: Counter<u64>,
 }
 
 /// The evictor's instruments.
@@ -194,6 +198,10 @@ impl CacheMetrics {
             variants: counter(
                 "cachedaddy.variants",
                 "Coded variants of compressible documents derived and stored.",
+            ),
+            auth: counter(
+                "cachedaddy.auth",
+                "Requests to caches that need credentials, by result and principal.",
             ),
         }
     }
