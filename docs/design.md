@@ -2804,7 +2804,8 @@ which the cache does not serve.
   (an `unknown` or obfuscated one stops the walk at the last trusted hop). The scheme and host
   are taken only from what trusted proxies added: in `Forwarded`, the walked element nearest the
   client that has them; `X-Forwarded-Proto` and `X-Forwarded-Host`, the last value. They set
-  the request's `base_url` and, for the host, its route.
+  the request's `base_url` and, for the host, its route. What the proxy must do (forwarded
+  fields, removing a client's, timeouts, buffering) is in *Behind a reverse proxy*.
 - **Access**: anonymous by default; allowlists of address prefixes per listener and per cache
   (an IPv4 client seen through a dual-stack socket matches its IPv4 prefix); optional per-cache
   auth (static bearer or basic tokens, and the protocol's own scheme: registry token login, npm
@@ -3653,6 +3654,125 @@ and delivered a download in flight whole; the replicated shape (two pods, RustFS
 answered 20 concurrent requests for one new file, spread over both pods, with one upstream fetch.
 A Secret mounted with `defaultMode: 0400` was readable too: the kubelet adds the group's read
 bit for the pod's `fsGroup`, so the files are `0440`, owned by root and that group.
+
+### Behind a reverse proxy
+
+A proxy terminating TLS in front of a plain listener (see *TLS and access*) needs five things
+from its configuration, whatever the proxy:
+
+- **Forwarded headers.** The listener names the proxy in `trusted_proxies`. The proxy appends
+  the peer's address to `X-Forwarded-For`, sets `X-Forwarded-Proto` to the scheme the client
+  used, and passes `Host` (HTTP/2's `:authority`) on exactly as the client sent it, port
+  included, since that is what `base_url` and every rewritten URL (npm tarballs, PyPI files,
+  crates' `dl`, Composer's mirror) are built from; a proxy that changes the Host sets
+  `X-Forwarded-Host` to the client's instead. Without `trusted_proxies` the documents name the
+  socket's scheme: behind a TLS proxy, `http://<public name>:<TLS port>`, which clients cannot
+  use.
+- **Client-sent forwarding fields removed.** cachedaddy believes `Forwarded` and
+  `X-Forwarded-Host` from a trusted peer, and `Forwarded` wins over `X-Forwarded-*`. A proxy that
+  passes on what the client sent in a field it does not set itself (Envoy does, for both) lets
+  any client choose its own address (which allowlists then judge) and the scheme and host of
+  `base_url`. The proxy removes both, unless it sets them itself.
+- **No response deadline.** A layer or a large file streams for as long as it takes; only a
+  stream on which nothing moves for a while should be stopped. An overall deadline (Envoy's route
+  timeout, 15 s by default) resets every response that lasts longer, after its status has gone
+  out, so the client sees a truncated body.
+- **No buffering** of responses or requests: bodies stream both ways (cachedaddy never collects a
+  response; git's negotiation and uploads are read as they arrive).
+- **Request bodies** up to the largest `max_request_body` of a cache behind it (git's
+  negotiation; Actions cache uploads stream past it and need the proxy's limit off or above the
+  largest upload).
+
+The listener takes HTTP/1.1 and HTTP/2 with prior knowledge (h2c) from the proxy alike.
+
+**Envoy, tested.** [tests/e2e/envoy.yaml](../tests/e2e/envoy.yaml) is the configuration
+`envoy.sh` runs (Envoy 1.40.2, the official release binary); the parts that matter:
+
+```yaml
+- name: envoy.filters.network.http_connection_manager
+  typed_config:
+    "@type": type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager
+    codec_type: AUTO
+    use_remote_address: true      # append the peer to XFF, overwrite the client's X-Forwarded-Proto
+    stream_idle_timeout: 300s     # stop only a stream on which nothing moves
+    route_config:
+      virtual_hosts:
+        - name: cachedaddy
+          domains: ["*"]
+          request_headers_to_remove: ["forwarded", "x-forwarded-host"]
+          routes:
+            - match: { prefix: "/" }
+              route: { cluster: cachedaddy, timeout: 0s }   # no overall deadline
+    http_filters:                 # no buffer filter
+      - name: envoy.filters.http.router
+        typed_config:
+          "@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router
+# the cluster, to the listener's address; h2c, or http_protocol_options: {} for HTTP/1.1
+typed_extension_protocol_options:
+  envoy.extensions.upstreams.http.v3.HttpProtocolOptions:
+    "@type": type.googleapis.com/envoy.extensions.upstreams.http.v3.HttpProtocolOptions
+    explicit_http_config: { http2_protocol_options: {} }
+```
+
+with `trusted_proxies = ["127.0.0.1/32"]` on cachedaddy's loopback listener. Envoy keeps the
+client's `:authority` and has no request body limit without a buffer filter (its
+`per_connection_buffer_limit_bytes`, 1 MiB by default, is a flow-control watermark, not a cap).
+
+Run on two test VMs (Envoy and cachedaddy on one, the clients on the other, the test CA in the
+client's system store), with HTTP/1.1 and with h2c between Envoy and cachedaddy: npm, pip, uv,
+cargo (sparse), Composer, Go (`GOPROXY` alone, sum.golang.org through the cache), crane pulling
+python:3.13-slim, apt (`apt-get update` and `download` over HTTPS), a git clone (protocol v2, its
+second POST gzipped, 7 KiB) and a 102 MiB GitHub release file, each cold and then warm into empty
+client caches: every run succeeded, every warm run made no upstream request (Composer's install
+notification is passed through each time), and every URL the clients recorded (npm's lockfile,
+pip's report, uv's downloads, crates' `config.json`, Composer's lock mirrors) and every rewritten
+document named `https://<name>:<port>`, never cachedaddy's own address. Envoy took HTTP/2 from
+uv, cargo, Composer, Go, crane, git and curl and HTTP/1.1 from npm, pip and apt. Through
+Envoy's defaults, a 102 MiB file and a 28 MiB layer read at 1 MiB/s were reset at 15.0 s (curl:
+`HTTP/2 stream 1 was not closed cleanly: INTERNAL_ERROR`, Envoy's `UT` response flag and
+`upstream_rq_timeout` counter); with `timeout: 0s` both completed. A client's `Forwarded`,
+`X-Forwarded-Host`, `X-Forwarded-Proto: http` and `X-Forwarded-For: 127.0.0.1` sent through
+Envoy changed nothing (the access log named the client's own address); without
+`request_headers_to_remove`, its `Forwarded: for=192.0.2.66;proto=http;host=...` set both the
+logged client address and `base_url`. `X-Forwarded-Host` sent straight to cachedaddy's port from
+an address outside `trusted_proxies` was ignored, and from the proxy's address believed. Without
+`trusted_proxies`, the documents named `http://<name>:<port>` and `npm install` failed
+(`ECONNRESET`: plain HTTP to the TLS port).
+
+**nginx, not run.** `$host` drops the port, so the Host is `$http_host`; nginx passes the
+client's other fields on, so the forwarding ones it does not set are blanked:
+
+```nginx
+location / {
+    proxy_pass http://127.0.0.1:8080;
+    proxy_http_version 1.1;
+    proxy_set_header Connection "";
+    proxy_set_header Host $http_host;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    proxy_set_header X-Forwarded-Proto $scheme;
+    proxy_set_header X-Forwarded-Host "";
+    proxy_set_header Forwarded "";
+    proxy_buffering off;
+    proxy_request_buffering off;
+    proxy_read_timeout 300s;    # between two reads, not the whole response
+    proxy_send_timeout 300s;
+    client_max_body_size 0;     # or at least the largest max_request_body
+}
+```
+
+**Caddy, not run.** `reverse_proxy 127.0.0.1:8080` passes the Host on and sets
+`X-Forwarded-For`, `-Proto` and `-Host`, replacing a client's unless Caddy's own
+`trusted_proxies` names it; it has no response deadline or body limit by default. Add
+`header_up -Forwarded` (Caddy does not set it) and `flush_interval -1` (write each chunk as it
+arrives).
+
+**A Kubernetes ingress, not run.** With ingress-nginx, the annotations
+`nginx.ingress.kubernetes.io/proxy-body-size: "0"`, `proxy-buffering: "off"`,
+`proxy-request-buffering: "off"`, `proxy-read-timeout: "300"` and `proxy-send-timeout: "300"`,
+and `trusted_proxies` naming the controller pods' range; check that the controller removes a
+client's `Forwarded`. With the Gateway API (Envoy Gateway and others), an HTTPRoute rule's
+`timeouts.request: 0s` disables the overall deadline, and the client-sent fields are removed with
+a `RequestHeaderModifier` filter (`remove: ["Forwarded", "X-Forwarded-Host"]`).
 
 ## Workspace layout
 
