@@ -371,3 +371,31 @@ the paths; `python` has sigstore-python trust the cache from the repository's ro
 python-tuf takes: roots 1 to 3 write `expires` in a form it does not parse, and root 4's own
 signatures do not verify under it), walking every root after it, and verify the same binary;
 `stop` disables the unit and deletes its data.
+
+## Client authentication
+
+[auth.sh](auth.sh) runs on its own unit (`cachedaddy-auth`, TLS on port 18140 with the
+certificate `00-setup.sh` made, admin on `127.0.0.1:28140`, data in `/var/lib/cachedaddy-auth`).
+One process serves two layers: a cache of every ecosystem at `https://auth.<domain>:18140/<eco>`
+(OCI at `oci-auth.<domain>`), each needing the principals of one `static` scheme (`ci` with a
+token from `cachedaddy new-token`, `alice` with a password hashed by `cachedaddy hash-password`);
+and, behind them through a logging proxy ([auth-logger.py](auth-logger.py), a unit of its own
+that records every request's fields), anonymous caches of the same protocols on a loopback
+listener in front of the real upstreams. So the logger sees exactly what the caches under test
+send upstream. A few tens of MB from the internet:
+
+```sh
+./auth.sh setup challenge http pypi npm oci apt maven gradle go crates composer git tuf limit upstream metrics stop
+```
+
+`challenge` asks every cache with curl: no credentials and a wrong token get 401 with a `Basic`
+challenge; the token as `Bearer`, as `Basic` (`ci:<token>`) and bare (cargo's form) gets 200.
+Each ecosystem step runs the real client three ways (no credentials, a wrong token: both must
+fail; the token, and for pypi, npm, oci, composer, git and gradle also alice's password: must
+succeed), configured as design.md's *Client authentication* table says: pip and uv, npm, podman
+and crane, apt, Maven, Gradle, go, cargo, Composer, git (URL and credential helper), cosign.
+`limit` sends twelve wrong passwords (ten refused, then 429) and the token (429 with
+`Retry-After`); `upstream` checks that no request the logger saw has an `Authorization`,
+`Proxy-Authorization` or `Cookie` field or any client secret; `metrics` reads
+`cachedaddy_auth_total`; `stop` removes the units, files and the client's host names. The test
+token and password live in `$E2E_OUT/auth-secrets` until `stop`.

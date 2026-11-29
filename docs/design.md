@@ -2805,24 +2805,29 @@ configuration, so the series are bounded; a name a client sent is never an attri
 **Admin.** The admin listener (`/livez`, `/readyz`, `/startupz`, `/metrics`) is local by
 default and has its own `allow`; there is no admin API to protect (R43).
 
-**Client settings,** each tested with the real client (`tests/e2e/auth.sh`), with `ci` and its
-token `$TOKEN`, the cache at `https://cache.example.org/<prefix>`:
+**Client settings,** each tested with the real client by `tests/e2e/auth.sh` (2026-11-29, on the
+test VMs: pip 25.1, uv 0.13.9, npm 11.20, podman 5.7, crane 0.22.1, apt 3.2.1, Maven 3.9.12,
+Gradle 9.8.2, go 1.27.3, cargo 1.100, Composer 2.11.3, git 2.53, cosign 3.1.4), with the
+principal `ci` and its token `$TOKEN` (or a user and password), the cache at
+`https://cache.example.org/<prefix>`. Where a client matches credentials by host, a cache on a
+port other than 443 is named with its port (`cache.example.org:8443`) by go's `.netrc`,
+Composer's `auth.json` and apt's `auth.conf`; curl, pip and uv match the host name alone.
 
-| Ecosystem | Client | Setting | Sends |
-|---|---|---|---|
-| http | curl | `curl -u ci:$TOKEN`, `--oauth2-bearer $TOKEN`, or `machine cache.example.org login ci password $TOKEN` in `~/.netrc` with `--netrc` | unasked |
-| pypi | pip | `PIP_INDEX_URL=https://ci:$TOKEN@cache.example.org/pypi/simple/`, or the bare index URL and a `~/.netrc` entry | unasked |
-| pypi | uv | `UV_DEFAULT_INDEX=https://ci:$TOKEN@cache.example.org/pypi/simple/`, or `UV_INDEX_<NAME>_USERNAME` and `_PASSWORD` for a named `[[tool.uv.index]]`, or `~/.netrc` | unasked |
-| npm | npm, pnpm | `.npmrc`: `registry=https://cache.example.org/npm/` and `//cache.example.org/npm/:_authToken=$TOKEN` (`Bearer`), or `:_auth=` base64 of `ci:$TOKEN` (`Basic`) | unasked |
-| oci | podman, docker, crane, oras | `podman login cache.example.org` (and `docker login`, `crane auth login`, `oras login`) with `ci` and `$TOKEN` | after the challenge |
-| apt | apt | `/etc/apt/auth.conf.d/cachedaddy.conf` (mode 0600): `machine cache.example.org/apt login ci password $TOKEN` | unasked |
-| maven | Maven | `settings.xml`: a `<server>` with the `<mirror>`'s `<id>`, `<username>ci</username>`, `<password>$TOKEN</password>` | after the challenge |
-| maven | Gradle | `credentials { username = "ci"; password = "$TOKEN" }` in the `maven { url = ... }` block | after the challenge |
-| go | go | `~/.netrc`: `machine cache.example.org login ci password $TOKEN` (`GOAUTH`'s default, `netrc`) | unasked |
-| crates | cargo | the cache's `auth_required = true`; `[registries.cache] index = "sparse+https://cache.example.org/crates/index/"`, `[source.crates-io] replace-with = "cache"`, `[registry] global-credential-providers = ["cargo:token"]`, and `CARGO_REGISTRIES_CACHE_TOKEN=$TOKEN` (or `cargo login --registry cache`) | after `config.json`'s 401 |
-| composer | Composer | `auth.json`: `{"http-basic": {"cache.example.org": {"username": "ci", "password": "$TOKEN"}}}` or `{"bearer": {"cache.example.org": "$TOKEN"}}` (or `COMPOSER_AUTH`) | unasked |
-| git | git | `https://ci:$TOKEN@cache.example.org/git/...` in the `insteadOf` base, or a credential helper (`git credential approve`) | after the challenge |
-| tuf | cosign, sigstore-python | `--mirror https://ci:$TOKEN@cache.example.org/tuf` | unasked |
+| Ecosystem | Client | Setting |
+|---|---|---|
+| http | curl | `curl -u ci:$TOKEN`, `-H "Authorization: Bearer $TOKEN"`, or a `~/.netrc` entry with `--netrc` |
+| pypi | pip | `PIP_INDEX_URL=https://ci:$TOKEN@cache.example.org/pypi/simple/` (or `--index-url`) |
+| pypi | uv | the bare index URL (`UV_DEFAULT_INDEX`, `--index-url`) and `machine cache.example.org login ci password $TOKEN` in `~/.netrc`; or the user and token in the URL, or `UV_INDEX_<NAME>_USERNAME` and `_PASSWORD` for a named `[[tool.uv.index]]` (these two not tested) |
+| npm | npm, pnpm | `.npmrc`: `registry=https://cache.example.org/npm/` and `//cache.example.org/npm/:_authToken=$TOKEN` (sent as `Bearer`), or `//cache.example.org/npm/:_auth=` base64 of `user:password` (`Basic`) |
+| oci | podman, crane | `podman login cache.example.org` (`crane auth login`; docker's and oras's `login` work the same way, not tested) with `ci` and `$TOKEN`, or a user and password; the client takes `/v2/`'s `Basic` challenge |
+| apt | apt | `/etc/apt/auth.conf.d/cachedaddy.conf`, mode 0600: `machine cache.example.org/apt login ci password $TOKEN` |
+| maven | Maven | `settings.xml`: a `<server>` whose `<id>` is the `<mirror>`'s, with `<username>ci</username>` and `<password>$TOKEN</password>`. Maven answers challenges, so many of its requests come twice, first without credentials: 211 of 681 in the test |
+| maven | Gradle | `credentials { username = "ci"; password = "$TOKEN" }` in the `maven { url = uri(...) }` block |
+| go | go | `~/.netrc` (go's default `GOAUTH=netrc`): `machine cache.example.org login ci password $TOKEN`, the port included when there is one; go sends credentials only over HTTPS |
+| crates | cargo | the cache's `auth_required = true`; `.cargo/config.toml`: `[registries.cache] index = "sparse+https://cache.example.org/crates/"`, `[source.crates-io] replace-with = "cache"`, `[registry] global-credential-providers = ["cargo:token"]`; and `CARGO_REGISTRIES_CACHE_TOKEN=$TOKEN` (or `cargo login --registry cache`). cargo asks for `config.json` without the token, takes the 401, and sends the token from then on |
+| composer | Composer | `auth.json` (or `COMPOSER_AUTH`): `{"bearer": {"cache.example.org": "$TOKEN"}}`, or `{"http-basic": {"cache.example.org": {"username": "ci", "password": "$TOKEN"}}}` |
+| git | git | the user and token in the URL (`https://ci:$TOKEN@cache.example.org/git/...`, or an `insteadOf` base), or a credential helper (`git credential approve`); git answers the challenge |
+| tuf | cosign | `cosign initialize --mirror https://ci:$TOKEN@cache.example.org/tuf` |
 
 ## Observability
 
