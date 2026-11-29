@@ -570,7 +570,7 @@ async fn an_entry_whose_fetch_is_in_flight_is_kept() {
     h.stop().await;
 }
 
-/// Whether a GET of `path` fails, before its head (the connection closed) or in its body.
+/// Whether a GET of `path` is answered 200 and its body then fails: the head always arrives.
 async fn aborted(h: &Harness, path: &str) -> bool {
     let stream = tokio::net::TcpStream::connect(h.address).await.unwrap();
     let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
@@ -581,10 +581,8 @@ async fn aborted(h: &Harness, path: &str) -> bool {
         .header("host", "cache.test")
         .body(Empty::<Bytes>::new())
         .unwrap();
-    match sender.send_request(request).await {
-        Err(_) => true,
-        Ok(response) => response.into_body().collect().await.is_err(),
-    }
+    let response = sender.send_request(request).await.expect("a response head");
+    response.status() == 200 && response.into_body().collect().await.is_err()
 }
 
 /// `/data/<len>`'s body.

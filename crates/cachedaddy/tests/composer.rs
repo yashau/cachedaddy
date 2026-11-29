@@ -392,22 +392,15 @@ async fn send(
     for (name, value) in headers {
         request = request.header(*name, *value);
     }
+    // The head always arrives, also before a body that fails verification.
     let response = sender
         .send_request(
             request
                 .body(Full::new(Bytes::from_static(body.as_bytes())))
                 .unwrap(),
         )
-        .await;
-    // A body that fails verification can close the connection before its head is flushed.
-    let Ok(response) = response else {
-        return Reply {
-            status: 0,
-            headers: HeaderMap::new(),
-            body: Vec::new(),
-            aborted: true,
-        };
-    };
+        .await
+        .expect("a response head");
     let (parts, body) = response.into_parts();
     let (body, aborted) = match body.collect().await {
         Ok(body) => (body.to_bytes().to_vec(), false),
@@ -639,9 +632,10 @@ async fn a_mirror_request_for_an_archive_on_another_host_is_verified_by_its_shas
         .await;
     let bad = format!("/dists/acme/lib/1.2.0.0/{REF_1_2}.zip");
     let reply = cache.get("composer.test", &bad, &[]).await;
-    assert!(
-        reply.aborted || reply.status >= 500,
-        "a mismatch was served: {reply:?}"
+    assert_eq!(
+        (reply.status, reply.aborted),
+        (200, true),
+        "a mismatch is an aborted body: {reply:?}"
     );
     assert!(
         cache
