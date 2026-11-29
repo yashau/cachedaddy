@@ -2086,12 +2086,6 @@ impl Inner {
                 ));
             }
         };
-        // A large object whose upstream offers ranges is fetched in parts (R20), over as many
-        // connections as the memory cap has room for besides this one.
-        let shape = publish.then(|| parts::eligible(job, &answer)).flatten();
-        let reserved = shape
-            .as_ref()
-            .map_or_else(Vec::new, |_| self.reserve_parts(&route.fetch));
         // Checksum documents still being read may name any algorithm: every one is hashed.
         let later = job
             .later
@@ -2099,20 +2093,8 @@ impl Inner {
             .unwrap_or_else(PoisonError::into_inner)
             .take();
         let all = later.is_some();
-        let fetched = if let Some(shape) = shape.filter(|_| !reserved.is_empty()) {
-            let connections = 1 + reserved.len();
-            self.fetch_parts(
-                flight,
-                job,
-                answer,
-                &shape,
-                &spool,
-                (expected.as_slice(), all),
-                connections,
-            )
-            .await
-        } else {
-            self.fetch_whole(
+        let fetched = self
+            .fetch_body(
                 flight,
                 job,
                 answer,
@@ -2120,8 +2102,7 @@ impl Inner {
                 (expected.as_slice(), all),
                 publish,
             )
-            .await
-        };
+            .await;
         let (hasher, written) = match fetched {
             Ok(fetched) => fetched,
             Err(reason) => {
@@ -2129,7 +2110,6 @@ impl Inner {
                 return None;
             }
         };
-        drop(reserved);
         let expected = with_later(job, expected, later).await;
         let (digest, wrong) = hasher.finish(&expected);
         let mismatch = if declared.is_some_and(|declared| declared != written) {

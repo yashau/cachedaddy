@@ -128,7 +128,7 @@ pub(crate) fn shape(fetch: &settings::Fetch, headers: &HeaderMap) -> Option<Shap
 
 /// The shape of the object `answer` (a `200`) begins, if `job` may fetch it in parts: a
 /// `GET` its protocol allows ([`cachedaddy_api::Protocol::fetch_in_parts`]), not coded.
-pub(crate) fn eligible(job: &Job, answer: &Answer) -> Option<Shape> {
+fn eligible(job: &Job, answer: &Answer) -> Option<Shape> {
     let route = &job.route;
     let get = job
         .plan
@@ -276,10 +276,40 @@ async fn hash_spool(
 impl Inner {
     /// Reserves a connection's buffers for each part fetched at once beyond the first, as many
     /// of `fetch.parts` as the memory cap has room for now; none leaves the object whole.
-    pub(super) fn reserve_parts(&self, fetch: &settings::Fetch) -> Vec<Reservation> {
+    fn reserve_parts(&self, fetch: &settings::Fetch) -> Vec<Reservation> {
         (1..fetch.parts)
             .map_while(|_| self.memory.try_reserve(FETCH_BUFFER))
             .collect()
+    }
+
+    /// Reads the body `answer` begins into `spool`: in parts when it is large and its upstream
+    /// offers ranges (R20), over as many connections as the memory cap has room for besides
+    /// this one; otherwise whole ([`Inner::fetch_whole`]). Its hashes and length, or why it
+    /// failed (logged).
+    pub(super) async fn fetch_body(
+        &self,
+        flight: &Arc<Flight>,
+        job: &Job,
+        answer: Answer,
+        spool: &Spool,
+        expected: (&[Checksum], bool),
+        publish: bool,
+    ) -> Result<(Hashes, u64), String> {
+        let shape = publish.then(|| eligible(job, &answer)).flatten();
+        let reserved = shape
+            .as_ref()
+            .map_or_else(Vec::new, |_| self.reserve_parts(&job.route.fetch));
+        match shape {
+            Some(shape) if !reserved.is_empty() => {
+                let connections = 1 + reserved.len();
+                self.fetch_parts(flight, job, answer, &shape, spool, expected, connections)
+                    .await
+            }
+            _ => {
+                self.fetch_whole(flight, job, answer, spool, expected, publish)
+                    .await
+            }
+        }
     }
 
     /// Fetches the object `answer` began in parts over `connections` at once into `spool`,
@@ -291,7 +321,7 @@ impl Inner {
         clippy::too_many_lines,
         reason = "one fetch's every part and its every ending, in one loop"
     )]
-    pub(super) async fn fetch_parts(
+    async fn fetch_parts(
         &self,
         flight: &Arc<Flight>,
         job: &Job,
