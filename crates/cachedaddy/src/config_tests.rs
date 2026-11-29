@@ -235,6 +235,29 @@ fn fills_in_defaults() {
         config.eviction.orphan_grace,
         HumanDuration(Duration::from_mins(10))
     );
+    assert_eq!(config.coordination.type_name, "in-process");
+    assert!(config.coordination.settings.is_empty());
+}
+
+#[test]
+fn the_coordinator_is_chosen_by_type() {
+    let explicit = format!("{MINIMAL}\n[coordination]\ntype = \"in-process\"\n");
+    assert_eq!(
+        loaded(&explicit, &[]).config.coordination.type_name,
+        "in-process"
+    );
+    let unknown = format!("{MINIMAL}\n[coordination]\ntype = \"etcd\"\n");
+    assert_eq!(
+        problems(&unknown, &[]),
+        ["coordination.type: unknown coordinator type \"etcd\"; this build has: in-process"]
+    );
+    let extra = format!("{MINIMAL}\n[coordination]\ntype = \"in-process\"\nlease = \"1s\"\n");
+    assert_eq!(
+        problems(&extra, &[]).len(),
+        1,
+        "{:?}",
+        problems(&extra, &[])
+    );
 }
 
 #[test]
@@ -526,7 +549,7 @@ fn errors_name_the_key_including_inside_plugin_settings() {
         "cache.prefix.path_prefix: invalid path prefix \"/x/\"",
         "limits.memory: invalid size \"lots\"",
         "listener[0].tls: missing field `key`",
-        "logs: unknown section; the sections are log, limits, admin, shutdown, spool, touches, eviction, listener, cache, blob, metadata, exporter",
+        "logs: unknown section; the sections are log, limits, admin, shutdown, spool, touches, eviction, listener, cache, blob, metadata, coordination, exporter",
     ];
     assert_eq!(found.len(), expected.len(), "{found:#?}");
     for (found, want) in found.iter().zip(expected) {

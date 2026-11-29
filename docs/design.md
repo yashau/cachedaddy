@@ -38,7 +38,7 @@ the configuration looks up each section's `type` and deserialises its settings, 
 covers every plugin without starting one; `serve` then builds as many instances as are
 configured: two `npm` caches with different upstreams, several `http` caches, one blob store
 shared by all. The slots so far are the kinds the configuration instantiates (protocols, blob and
-metadata stores, exporters); the others join with the sections that name them.
+metadata stores, coordinators, exporters); the others join with the sections that name them.
 
 **Two levels.**
 - *Compile time:* every plugin crate sits behind a Cargo feature of the binary, and its registry
@@ -54,8 +54,8 @@ registry line. Nothing in the core changes.
 |---|---|---|---|
 | Protocol | oci, apt, npm, pypi, maven, go, crates, composer, http, git, actions, tuf | routing, access, storage, coalescing, freshness bookkeeping, revalidation, stale-on-failure, ranges, eviction, stats, metrics; every response streamed | map a request to a cache key, a class (immutable, mutable with TTL, synthesised, pass-through, write) and an upstream request; give expected digests where known; rewrite or synthesise documents (pure, bounded by the memory cap); name its stats group; optionally set its negative TTL, answer an upstream's token challenge (`token_request`, `token`, `token_scope`), revalidate by `HEAD` (`head_validator`), record an object under its digest too (`digest_key`) and word the core's errors (`error_document`); never touch storage or the network directly |
 | Blob store | fs, s3 | calls `put` only with a verified hash and the exact bytes; never reads an object it has not committed | the five operations in *Blob store*; idempotent `put`; check each body against its digest and size; never show a partial object; ranged reads; durable once `put` returns |
-| Metadata store | redb, pg | reference-changing writes go through one call each; touches arrive in batches | atomic transactions over entries, blobs and counts; the eviction queries and `evict` returning what it dropped; reconciliation's `known_blobs` and `adopt_orphans` (stats, Actions, ACME and export queries join with those features); safe for concurrent callers; report the memory it keeps (`memory`), counted in the cap |
-| Coordination | in-process, pg | asks for a lease before an upstream fetch and renews it while fetching | grant at most one live lease per key; expire leases of a dead owner; report the owner's address |
+| Metadata store | redb, postgres | reference-changing writes go through one call each; touches arrive in batches | atomic transactions over entries, blobs and counts; the eviction queries and `evict` returning what it dropped; reconciliation's `known_blobs` and `adopt_orphans` (stats, Actions, ACME and export queries join with those features); safe for concurrent callers; report the memory it keeps (`memory`), counted in the cap |
+| Coordination | in-process, postgres | asks for a lease before an upstream fetch, renews it while fetching and releases the latest renewal when the fetch ends (also when it is stopped at shutdown) | grant at most one live lease per key; expire leases of a dead owner, by one clock for every replica; give every grant a fencing token larger than any before it for the key, and renew or release only by key and token; report the owner's address |
 | Auth scheme | static bearer, basic; protocol schemes registered by their protocol plugin | runs it after the address allowlist, before the protocol; logs no secret | turn request credentials into allow or deny (and a principal) without upstream calls on the hot path |
 | Job-token validator | GitHub Actions | runs it on every Actions cache request | verify the token's signature against cached published keys and return its repository and branch scope |
 | DNS-01 provider | cloudflare, rfc2136 | asks for one TXT record per challenge and removes it after | create the record, returning once it is visible; delete it |
@@ -78,13 +78,16 @@ correct, rewrites leave artefact bytes alone, no direct I/O).
 A suite is a set of async cases generic over a *harness*, the one backend-specific part: it makes
 a fresh, empty instance (a temporary directory, a bucket, a database schema) and, for metadata,
 reopens it and records a newer schema version. A backend's tests implement the harness and invoke
-the suite's macro (`blob_store_tests!`, `metadata_store_tests!`), which declares one test per
-case, so the S3 and PostgreSQL backends run the same cases against RustFS and PostgreSQL.
+the suite's macro (`blob_store_tests!`, `metadata_store_tests!`, `coordinator_tests!`), which
+declares one test per case, so the S3 and PostgreSQL backends run the same cases against RustFS and
+PostgreSQL, and the in-process and PostgreSQL coordinators the same coordinator cases. A harness
+with no server to run against skips (`skip`), and each case passes after printing why.
 
 | Suite | Cases |
 |---|---|
 | Blob store | put, get, head, delete; absent objects; list by every prefix length; ranges at every edge (first and last byte, across chunk boundaries, end clamped, empty, start at the end; start past the end or end before start refused); put idempotent; a body of another digest, or shorter or longer than its size, refused with nothing stored; eight concurrent puts of one digest; no partial object visible during a put, after its body fails, after it is cancelled, or after a short body; a 64 MiB streamed put and read growing resident memory by under a quarter of the object, measured in a child process so no other test disturbs it |
 | Metadata store | entries put, get and replace (exact to the nanosecond, headers in order); renewal keeps one reference; touches in one batch (latest wins in any order, never lowered, missing keys skipped, a blob's last use the latest of its entries'); the eviction views (cache size counts each blob once and in full, total, both LRU orders); listings longer than a page after a burst of concurrent puts and a large touch batch, and one dropped early; evicting entries and blobs (every referring entry, in any cache), idempotently, returning each entry dropped once; the orphaned size through evictions, re-references, replacements and forgets; reconciliation (`known_blobs` per digest, `adopt_orphans` recording only blobs with no record, as orphans counted in both sizes, a commit before or after keeping its reference); a shared blob kept while any cache refers to it; the orphan two-step (`orphans` strictly before a time, then `forget_orphan` only if still unreferenced; a blob referred to again in between is kept); 64 concurrent writers keeping counts; data kept across a reopen, and a newer schema version refused, naming the version |
+| Coordinator | 48 concurrent acquires of one key from three replicas grant exactly one, every other answer naming its owner; other keys, and other parts of one entry, are independent; a renewal keeps the key and token and moves the expiry on; a token never granted is neither renewed nor released; a lease that lapses is taken over with a larger token, after which its old holder can neither renew it nor release the new holder's; a lapsed lease nobody took over still renews; a release frees the key at once, every later grant's token is larger, and releasing twice or a key never held succeeds |
 
 **In-tree only.** Plugins are Rust crates compiled in, chosen by Cargo features and
 configuration; there is no dynamic or WASM loading. To keep a later out-of-tree loader (for
@@ -165,9 +168,10 @@ and a commit its digest, so eviction leaves them alone (see *Eviction*).
 
 **Coalescing and cancellation.** One fetch per (cache, key) at a time, in a map of in-flight
 fetches. The first request starts it on its own task; it asks the `Coordinator` for a lease first
-(the in-process `InProcessCoordinator`: 30 s leases, renewed every third of what is left,
-released when the fetch ends). A lease another replica holds answers 503 for now; streaming from
-the owner joins with replicas. Every later request joins until the entry is committed and the
+(`[coordination]`, see *Coalescing*: 30 s leases, renewed every third of what is left, at least
+every 250 ms apart, and the latest renewal released when the fetch ends, or, for a fetch stopped
+at the end of a shutdown's grace, from a task of its own that the shutdown waits for up to 5 s).
+A lease another replica holds is waited for, not answered with a 503: see *Coalescing*. Every later request joins until the entry is committed and the
 fetch leaves the map, and reads the spool from byte 0. No client leaving cancels the fetch, and
 when the last one leaves it still runs to completion and commits, so a retry hits and a shutdown
 drain finishes it. A failure reaches every waiter: before the response head as a status (502,
@@ -387,7 +391,9 @@ sharing the bucket:
   PostgreSQL that `forget_orphan` honours);
 - replica B's `put` can find the object (a no-op) just before replica A's sweep deletes it, and
   B's `put_entry` then refers to bytes that are gone: one sweeper (a lease), a `put` that always
-  rewrites, or a "committing" mark in PostgreSQL that the sweep honours;
+  rewrites, or a "committing" mark in PostgreSQL that the sweep honours (the records cannot
+  disagree, since the PostgreSQL store serialises `put_entry` and `forget_orphan` on the blob's
+  row; only the bytes can go; the lease table can hold either mark, see open question 5);
 - reconciliation on one replica adopts as strays the objects another replica has put but not
   yet recorded: the grace covers it, as long as it exceeds a commit's time from `put` to
   `put_entry`;
@@ -449,7 +455,7 @@ One trait, two backends: **redb** for a single node, **PostgreSQL** for replicas
 |---|---|
 | Entries | cache id + key -> blob hash, headers, validators, fetched-at, last-used |
 | Blobs | hash -> size, reference count, last-used, orphaned-at |
-| Leases | key -> owner replica, its internal address, expires-at (PostgreSQL only) |
+| Leases | key -> fencing token, owner replica (its internal address), holder, expires-at on the database's clock (PostgreSQL only) |
 | Stats roll-ups | hourly and daily buckets (see *Stats history*) |
 | Actions cache | cache records, scopes, upload state |
 | ACME state | account key and certificates, so replicas share one certificate |
@@ -484,24 +490,131 @@ each call runs again alone. Readers run beside the writer on their own snapshots
 cache is set by `cache_size` (default 64 MiB), since redb's own default is 1 GiB, the whole
 memory cap.
 
-**One conformance test suite** lives with the trait and runs against every backend, so redb and
-PostgreSQL cannot drift: transactions and reference counts, eviction queries, leases, stats
-roll-ups and retention, Actions cache records.
+**PostgreSQL** (`cachedaddy-meta-pg`, `type = "postgres"`), on sqlx: one schema of one database
+(`schema`, default `cachedaddy`, created if absent), so several stores can share a database.
+Shared by every replica.
+
+| Table | Key | Columns |
+|---|---|---|
+| `meta` | name | `schema` (1): the version the store was last migrated to |
+| `entries` | (cache, key) | digest, size, fetched-at, last-used, ETag, Last-Modified, header names and values (two arrays, in order) |
+| `blobs` | digest | size, reference count, last-used, orphaned-at (set exactly while the count is zero) |
+| `cache_blobs` | (cache, digest) | how many of the cache's entries refer to the blob |
+| `cache_sizes` | (cache, shard) | bytes of the distinct blobs the cache refers to, in 16 shards |
+| `sizes` | shard | bytes of every blob with a record and of the orphaned ones, in 16 shards |
+| `leases` | (cache, key, part) | the coordinator's: fencing token, owner, holder, expires-at (see *Coalescing*) |
+
+Indexes: `entries (cache, last_used, key)` for each cache's LRU order, `entries (digest)` to evict a
+blob with every entry referring to it, and two partial indexes on `blobs`: `(last_used, digest)
+where refs > 0` for the referenced blobs' LRU order and `(orphaned_at, digest) where orphaned_at
+is not null` for the orphans. Text keys use the `"C"` collation and digests are `bytea`, so every
+order is by bytes, as redb's is. Times are nanoseconds since the Unix epoch in `bigint` (the years
+1970 to 2262). Check constraints hold what the code relies on (counts and sizes never below zero,
+the orphan mark set exactly while unreferenced, a shard's orphaned bytes within its total), so a
+bug fails its transaction instead of corrupting a count. Listings read 256 rows a page, keyset
+paginated, each page its own query; touches and evictions are one batched statement per step
+(`unnest` of arrays), puts a handful of single-row statements.
+
+*Isolation and locking.* Every call is one transaction at READ COMMITTED, set for every session
+whatever the server's default. Each statement then reads the latest committed rows, and a row a
+statement locks (`for update`, `update`, `delete`) is read again once the lock is granted. Every
+read that a write depends on is made under a row lock held to commit: an entry's row before it is
+replaced or dropped, a blob's row before its count, orphan mark or last use change, and a cache's
+count of a blob only while that blob's row is held. The sizes only ever move by a delta (`size =
+size + $1`), never read and written back. So two transactions on the same rows, from any
+replicas, run as if one after the other, and no count can drift. What READ COMMITTED does not
+give, a snapshot across statements, no call needs: an eviction that misses an entry committed after
+it listed a blob's referrers is that entry being committed after the eviction. A statement after a
+lock touches only the rows the lock returned: an `update` reads a later snapshot, in which a row
+committed meanwhile would match too and be locked out of order (found on the test VMs as
+deadlocks between touches and evictions, and fixed). SERIALIZABLE was the alternative: as safe,
+but every conflict would abort and retry a transaction, and its predicate locks make conflicts of
+unrelated keys.
+
+*No deadlocks*, by one lock order: entry rows by (cache, key), then blob rows by digest, then
+`cache_blobs` rows (taken only under their blob's lock, so never waited for), then `cache_sizes`
+rows by (cache, shard), then `sizes` rows by shard; several rows of a table are locked by one
+`select ... order by ... for update`. PostgreSQL's deadlock (40P01) and serialization (40001)
+aborts are still retried, up to five times, but logged as warnings and counted (`retried()`),
+since they mean the order is broken; the concurrency test requires none.
+
+*Counters in shards.* A blob's bytes count in shard `digest[0] % 16` of `sizes` and of its caches'
+`cache_sizes`, and a reader sums the 16: commits of different blobs on different replicas rarely
+wait on the same counter row, which one total row would make every commit do.
+
+Tested against PostgreSQL 18.6 on a test VM: four replicas (pools of their own) with twelve writers each,
+7200 random calls over 48 keys and 10 blobs racing on the same rows (puts, renewals and
+replacements, touches, evictions of entries and blobs, forgets, adoptions), then every count
+recomputed from the rows (`check_counts`): exact, no retry, no deadlock, 3.5 s.
+
+*Connection.* `url` (a `postgres://` URL, a secret as a whole, without `sslmode`) or the separate
+keys `host`, `hostaddr` (connect to this address, check the certificate for `host`), `port`,
+`user`, `password` (a secret) and `database`. What is left out comes from libpq's environment
+(`PGHOST`, `PGHOSTADDR`, `PGPORT`, `PGUSER`, `PGPASSWORD`, `PGDATABASE`, `PGAPPNAME`), then
+`~/.pgpass`, then libpq's defaults, so a password can live in the service's environment file.
+`tls`: `verify-full` (default: the certificate checked against the trusted roots and its name
+against `host`), `verify-ca`, `require` (encrypted, not checked) or `disable`; rustls on `ring`,
+Mozilla's roots built in, and `ca_file` (PEM) trusted besides them. `pool`: `max_connections`
+(16), `min_connections` (0), `acquire_timeout` (`10s`), `idle_timeout` (`10m`), `max_lifetime`
+(`30m`), `statement_timeout` (`30s`, sent as the session's `statement_timeout`). The store counts
+1 MiB per pooled connection against the memory cap (an allowance for buffers and the statement
+cache).
+
+*Versions.* Schema changes are `sqlx::migrate!` migrations embedded in the binary and run when a
+store opens, one replica at a time (sqlx holds an advisory lock while it migrates); `meta` records
+the version, and a store migrated further by a newer build is refused, naming both versions.
+PostgreSQL's own on-disk format is PostgreSQL's (`pg_upgrade`), so there is no format version.
+
+```toml
+[metadata]
+type = "postgres"
+host = "db.example.org"
+user = "cachedaddy"
+database = "cachedaddy"
+# password = "..."           # or PGPASSWORD in the service's environment, or the whole
+# url = "postgres://..."     # connection as one secret URL instead of the keys
+schema = "cachedaddy"
+tls = "verify-full"
+ca_file = "/etc/cachedaddy/db-ca.pem"
+pool = { max_connections = 16, statement_timeout = "30s" }
+
+# Leases for replicas, in the same schema (see *Coalescing*): the same connection keys, and these.
+[coordination]
+type = "postgres"
+host = "db.example.org"
+user = "cachedaddy"
+database = "cachedaddy"
+schema = "cachedaddy"
+ca_file = "/etc/cachedaddy/db-ca.pem"
+lease = "30s"
+owner = "replica-1.internal:9090"
+```
+
+**One conformance test suite** lives with the trait and runs against every backend (redb in the
+gate, PostgreSQL in CI and on the test VMs), so redb and PostgreSQL cannot drift: transactions and
+reference counts, eviction queries; stats roll-ups and retention and Actions cache records join
+with those features. The leases have a suite of their own, with the coordinator.
 
 **Format upgrades** (R49). redb promises no stable file format, so its major version is pinned
 and each store records a schema and format version, checked at open: a store of any other
 version is refused with what to do. `cachedaddy meta export` and `cachedaddy meta import` write
 and read a portable dump (any backend to any backend), so a redb major upgrade is offline:
-export, upgrade, import. Schema changes within a backend are migrations run at startup.
+export, upgrade, import. Schema changes within a backend are migrations run at startup
+(PostgreSQL's, above).
 
-The commands are offline, with the server stopped (a running server holds the store's file
-lock, and the command says so): `cachedaddy meta export --config <path> [--output <file>|-]`
-writes the store `[metadata]` names (standard output by default; a file is never overwritten),
-and `cachedaddy meta import --config <path> --input <file>|-` builds a new store at that path
-and refuses if one exists. They are generic over the backend, but only redb implements the dump
-today; another `type` fails with "export/import not implemented for <type>". The
-`MetadataStore` trait does not carry the dump: each backend crate provides `export` and `import`
-beside its store, and the binary dispatches on `type`.
+`cachedaddy meta export --config <path> [--output <file>|-]` writes the store `[metadata]` names
+(standard output by default; a file is never overwritten, and one an export fails to finish is
+removed), and `cachedaddy meta import --config <path> --input <file>|-` reads a dump into a new
+store and refuses one that exists. They are generic over the backend: the `MetadataStore` trait
+does not carry the dump; each backend crate provides `export` and `import` beside its store, and
+the binary dispatches on `type`; another `type` fails with "export/import not implemented for
+<type>". For redb both are offline, with the server stopped (a running server holds the file's
+lock, and the command says so); an export reads one snapshot, and an import builds the store
+beside its path and renames it into place only once the whole dump has been read and checked.
+For PostgreSQL an export is one `repeatable read`, read-only transaction, so it is consistent
+even beside running servers; an import runs in one transaction that locks the tables against
+writers and refuses a store holding any blob or entry ("exists"), so a failed import leaves the
+store as empty as it found it.
 
 The dump is JSON Lines: a header `{"dump":{"version":1}}`; every blob record
 (`{"blob":{"digest","size","last_used_ns","orphaned_at_ns"}}`); every entry
@@ -510,11 +623,11 @@ headers as `[name, value]` pairs in order); and `{"end":{"blobs":n,"entries":n}}
 dump is an error, not a smaller store. Times are nanoseconds since the Unix epoch. Reference
 counts, cache sizes and indexes are not in it: an import derives them from the entries, so they
 cannot disagree, and a blob the dump calls referenced that no entry refers to is orphaned by the
-import. An export reads one snapshot of a store no server has open; an import builds the new
-store beside its path and renames it into place only once the whole dump has been read and
-checked, and never replaces a store. `cachedaddy-meta-redb` provides `export` and `import`; the
-dump's types move to `cachedaddy-api` when the PostgreSQL backend writes the same dump, and the
-`meta` subcommands wiring them to the command line are a follow-up.
+import. The format, its writer and its checking reader (order, version, counts, every field,
+naming the line of the first problem) are `cachedaddy_api::dump`, shared by both backends; a
+backend checks only what needs its store (an entry or a blob twice). Both list blobs by digest and
+entries by (cache, key), by bytes, so one store dumps to the same bytes from either backend:
+tested redb to PostgreSQL and back, byte for byte, through the commands too.
 
 **Hot index.** An in-memory, bounded map of recently used entries answers most hits without
 touching the store. The store mostly sees misses and periodic flushes. It is an LRU map sized
@@ -535,11 +648,44 @@ accounting is in *The fetcher*.
   others subscribe and read the spool from the start, following a watermark of bytes written.
   A failed fetch fails its waiters; none is retried behind the client's back (R17). The
   cancellation rules are in *The fetcher*.
-- **Across replicas.** The first replica to miss inserts a lease row (key, owner, internal
-  address, expiry of about 30 s) and renews it while fetching. A replica that finds a live lease
-  streams the object from the owner's internal endpoint while it is in flight, or from the blob
-  store once committed. An expired lease is taken over. A lease table is used rather than
-  advisory locks, because an advisory lock is tied to one pooled connection.
+- **Across replicas.** `[coordination] type = "postgres"` (`cachedaddy-coord-pg`): leases in the
+  metadata schema's `leases` table, one row per key being fetched. A lease table is used rather
+  than advisory locks, because an advisory lock belongs to one session, and a pooled connection is
+  not one fetch's. Every decision is one statement, judged by the database's clock
+  (`clock_timestamp()`), never a replica's:
+  - *acquire* inserts the key's row, or takes over a row whose `expires_at` has passed, with a new
+    fencing token from the `lease_tokens` sequence (so larger than any earlier grant's), the
+    owner other replicas are told (`owner`, default the holder) and the holder (host name,
+    process id, start time); a live row is answered as held, naming its owner;
+  - *renew* moves `expires_at` on for the row with the lease's key **and token**;
+  - *release* deletes the row with the lease's key and token.
+
+  A holder is told how long its lease has left, which it turns into a time on its own clock when
+  the answer arrives, so a replica's clock skew only moves when it renews, never who holds a
+  lease. **Fencing:** once a lapsed lease is taken over the row has a larger token, so the old
+  holder's renewal finds nothing (it learns it lost; its fetch carries on and commits, harmlessly:
+  the same bytes under the same digest) and its release deletes nothing, however stale the lease
+  it names; a lapsed lease nobody took over still has its token and renews. The fetcher keeps the
+  latest renewal and releases it when the fetch ends, also when the fetch is stopped at the end
+  of a shutdown's grace (from a task of its own, which the shutdown waits for up to 5 s), so other
+  replicas never wait for a stopped fetch's lease to lapse. Leases that lapsed more than an hour
+  ago are deleted when a coordinator starts. `lease` (default `30s`, at least `1s`) and `owner`
+  are the section's keys besides the connection's, which are `[metadata] type = "postgres"`'s
+  (normally the same database and schema; they are given again, since each section configures
+  its own plugin). The in-process coordinator (`type = "in-process"`, the default) keeps the same
+  tokens in memory.
+
+  A replica that finds a live lease would stream the object from the owner's internal endpoint
+  while it is in flight; that is not built yet. Until it is, the fetch waits: it asks for the
+  lease again (after 50 ms, doubling to 1 s) until the owner releases it (after its commit) or it
+  lapses, then holds it, and if the metadata store has an entry for the key that the plan accepts
+  (and newer than the stale one it would have revalidated) serves that from the shared blob store
+  (result `coalesced`) and releases; otherwise (the owner failed, or died) it fetches itself. So a
+  key is fetched once across replicas and its clients get the same bytes, never a 503 for it; they
+  wait for the whole fetch on the other replica before their first byte. Tested on the test VMs:
+  two instances sharing PostgreSQL and an S3 bucket, 32 clients on each for one cold 256 MiB file,
+  one upstream fetch, 64 identical bodies; before this, the second instance's 32 clients all got
+  503 ("<owner> is fetching this already; try again").
 - **The replica endpoint** listens on its own internal listener, never on a client listener.
   Requests carry an HMAC signature over method, path and time made with a shared cluster
   secret, valid for a short window (default 60 s); mTLS can be added.
@@ -1291,7 +1437,8 @@ secrets as `"<redacted>"`.
 | `[touches]` | `interval`: how often last-used times are written (default `60s`) |
 | `[eviction]` | `interval`: how often the evictor runs (default `5m`, at least `1s`); `low_water`: the percentage of a size limit usage is brought down to once past it (default `95`, 1 to 100); `orphan_grace`: how long an unreferenced blob is kept before it is deleted (default `10m`). The limits are `[limits] max_size` and each cache's `max_size` and `max_idle` |
 | `[[cache]]` | `name`; `type`: the protocol plugin; `hosts`: at least one, the rest aliases; `path_prefix` (default `/`); `allow`; `max_size`; `max_idle`; `max_request_body` (default `1MiB`); `fetch`, a table: `connect_timeout` (`10s`), `response_timeout` (`30s`), `read_timeout` (`60s`), `max_redirects` (`5`, at most 20), `redirect_hosts` (none), `negative_ttl` (the protocol's), `stale_if_error` (`1d`), `headers` (upstream credentials, secrets). Every other key is the plugin's |
-| `[blob]`, `[metadata]` | `type`, then the plugin's keys. Both required. `type = "fs"`: `path`. `type = "s3"`: see *Blob store*, *S3*. `type = "redb"`: `path`; `cache_size` (default `64MiB`) |
+| `[blob]`, `[metadata]` | `type`, then the plugin's keys. Both required. `type = "fs"`: `path`. `type = "s3"`: see *Blob store*, *S3*. `type = "redb"`: `path`; `cache_size` (default `64MiB`). `type = "postgres"`: `url` (a secret) or `host`, `hostaddr`, `port`, `user`, `password` (a secret), `database`, each else from libpq's `PG*` variables; `schema` (default `cachedaddy`); `tls` (`verify-full`, `verify-ca`, `require`, `disable`; default `verify-full`); `ca_file`; `pool` (`max_connections` 16, `min_connections` 0, `acquire_timeout` `10s`, `idle_timeout` `10m`, `max_lifetime` `30m`, `statement_timeout` `30s`): see *Metadata store* |
+| `[coordination]` | `type`: `in-process` (the default when the section is left out; no keys) or `postgres`: `lease` (default `30s`, at least `1s`), `owner` (what other replicas are told holds a lease; default the host name and process id), and the connection keys of `[metadata] type = "postgres"`: see *Coalescing* |
 | `[[exporter]]` | `name` (default: the `type`); `type`; then the plugin's keys |
 
 Sizes are bytes or a whole number with a unit (`B`, `KiB` to `TiB`, `KB` to `TB`); durations a
@@ -1322,7 +1469,7 @@ removed ones stop accepting and drain within the grace period in the background;
 `shutdown.grace` applies; the caches' `max_size` and `max_idle` apply to the evictor's next pass
 (a size limit's hysteresis starts afresh). A reload cannot change, and logs as needing a
 restart: a kept listener's `max_connections`, `[admin]`, `[log]`, `[limits]`, `[spool]`,
-`[touches]`, `[eviction]`, `[blob]`, `[metadata]` and the exporters. It warns only of those that
+`[touches]`, `[eviction]`, `[blob]`, `[metadata]`, `[coordination]` and the exporters. It warns only of those that
 differ from the configuration the process started with (the plugin sections compared as written
 too, since their printed form hides secrets), naming each.
 
@@ -1419,7 +1566,7 @@ path = "/var/lib/cachedaddy/metadata.redb"
 | `cachedaddy` | the binary and its library: configuration loading, the plugin registry (one feature-gated line per plugin), logging, signals |
 | `cachedaddy-api` | every plugin trait and the owned types they exchange |
 | `cachedaddy-conformance` | the shared test suite for each trait |
-| `cachedaddy-core` | listeners, router, request pipeline, admin endpoints, metrics, the fetcher (coalescer, upstream client, spool, freshness, hot index, memory budget, touches), the pins, the evictor with the built-in policies, the orphan sweep and startup reconciliation, and the in-process coordinator (so far); then the stats accumulator, ACME |
+| `cachedaddy-core` | listeners, router, request pipeline, admin endpoints, metrics, the fetcher (coalescer, upstream client, spool, freshness, hot index, memory budget, touches), the pins, the evictor with the built-in policies, the orphan sweep and startup reconciliation, and the in-process coordinator; then the stats accumulator, ACME |
 | `cachedaddy-proto-{http,oci,apt,npm,pypi,maven,go,crates,composer,git,actions,tuf}` | protocol plugins, one per ecosystem |
 | `cachedaddy-blob-{fs,s3}` | blob stores |
 | `cachedaddy-meta-{redb,pg}` | metadata stores |
@@ -1437,17 +1584,27 @@ behind features; conformance suites are one crate every plugin's tests use.
 
 - **Unit and in-process tests** in every crate, in the gate (`mise run ci`).
 - **Conformance suites** against every plugin on every PR: every protocol plugin in process;
-  blob stores filesystem and S3; metadata stores redb and PostgreSQL; the PostgreSQL
-  coordinator. CI starts RustFS (local S3-compatible server), pinned through mise's `github:`
-  backend with a locked checksum (`mise run test:s3`, after the gate: one process and one
-  bucket, gone with the job), and a pinned PostgreSQL on GitHub's runners. The S3 tests run only
-  where `CACHEDADDY_TEST_S3=1` points them at a server (CI and the test VMs), and elsewhere pass
-  after printing why they skipped (`BlobHarness::skip`). Before a release the S3 suite also runs against a Ceph RGW.
+  blob stores filesystem and S3; metadata stores redb and PostgreSQL; the in-process and
+  PostgreSQL coordinators. CI starts RustFS (local S3-compatible server), pinned through mise's
+  `github:` backend with a locked checksum (`mise run test:s3`, after the gate: one process and
+  one bucket, gone with the job), and PostgreSQL 18 the same way (`mise run test:pg`: theseus-rs's
+  prebuilt PostgreSQL binaries, `initdb` on a scratch directory with a throwaway password, loopback
+  only, without fsync; each test makes and drops a schema of its own). A pinned service container
+  (an image by digest) was the alternative; mise keeps one way of pinning every tool, needs no
+  image pull, and its server is up in about a second. The S3 tests run only where
+  `CACHEDADDY_TEST_S3=1` points them at a server, and the PostgreSQL tests only where
+  `CACHEDADDY_TEST_PG=1` does (with libpq's `PG*` variables; `CACHEDADDY_TEST_PG_TLS` and
+  `CACHEDADDY_TEST_PG_CA_FILE` for TLS): CI and the test VMs. Elsewhere they pass after printing
+  why they skipped (`skip` on the harness). CI's PostgreSQL is plain TCP on loopback; TLS with a
+  private CA (`verify-full`) is covered on the test VMs. Before a release the S3 suite also runs
+  against a Ceph RGW.
 - **Integration and end-to-end tests** (real clients: docker, apt, npm, pip, mvn, go, cargo,
   composer, git, the Actions runner) run on dedicated test VMs, never on the development machine.
   The harness is [tests/e2e](../tests/e2e/README.md): shell scripts run over SSH against a server
-  and a client host, so far for the generic HTTP caches (correctness, real clients, coalescing,
-  freshness, ranges, restarts, eviction, throughput, logs). It is not part of the gate or CI.
+  and a client host: the generic HTTP caches (correctness, real clients, coalescing, freshness,
+  ranges, restarts, eviction, throughput, logs), each ecosystem's real clients, the S3 store, and
+  the PostgreSQL store and coordinator (`meta-pg.sh`: one instance, then two sharing PostgreSQL and
+  S3). It is not part of the gate or CI.
 
 ## Build order
 
@@ -1489,7 +1646,7 @@ docs.rs page or repository. Only what is listed here was verified.
 | rustls-acme | 0.15.4 (2026-08-11) | TLS-ALPN-01 or HTTP-01 only, no DNS-01 | rejected: no wildcards |
 | hickory-proto | 0.26.4 (2026-11-24) | `op::update_message`: create, append, delete; `rr::TSigner` (RFC 8945) with `sign_message`, behind `dnssec-ring` or `dnssec-aws-lc-rs`; HMAC-SHA256, -384, -512 usable | RFC 2136 with TSIG |
 | redb | 5.0.0 (2026-11-18) | pure Rust, ACID, MVCC readers beside a writer, crash-safe; no file-format stability promise; one write transaction at a time; tuple, array and `Option` keys and values; `Durability::None` commits made durable by the next `Immediate` one; the default `ExclusiveWriter` mode locks the file against every other process (`DatabaseAlreadyOpen`); page cache 1 GiB unless `set_cache_size` | single-node metadata; major pinned (`5.0.0`, so below 6) |
-| sqlx | 0.9.1 (2026-11-18) | PostgreSQL, `runtime-tokio`, `tls-rustls`, `PgPool`, `migrate!` | shared metadata |
+| sqlx | 0.9.1 (2026-11-18), still the latest on 2026-11-29 | features `postgres`, `runtime-tokio`, `tls-rustls-ring-webpki` (rustls on ring with webpki's roots; `ssl_root_cert` adds a CA beside them), `migrate`, `macros` (for `migrate!`, which embeds the migrations); default features off (no `any`, `json`, other databases). `PgConnectOptions::new` reads libpq's `PG*` variables and `~/.pgpass`; `hostaddr` connects to an address while the certificate is checked for `host`; `options` sends session settings at startup. Dynamic SQL must be wrapped in `AssertSqlSafe`. `Migrator::run` holds an advisory lock while it migrates. | the PostgreSQL metadata store and coordinator |
 | tokio-postgres | 0.7.18 (2026-06-12) | maintained; lower level | alternative to sqlx |
 | object_store | 0.14.2 (2026-09-15), still the latest on 2026-11-29 | features `aws-base`, `reqwest`, `ring`, `tokio` (no aws-lc-rs); `AmazonS3Builder::from_env` (the credential chain), `with_endpoint`, `with_virtual_hosted_style_request`, `with_disable_bulk_delete`; `ClientOptions` timeouts, `with_root_certificate`, `with_allow_http`; `WriteMultipart` (`wait_for_capacity`; `abort` stops the parts, then aborts); ranged `get_opts`, a failed body resumed only while the `ETag` is unchanged; `list` pages itself. Its issues: a ranged body that ends short comes back complete (#902), a 200 to a ranged GET is an error (#806, #846), every list error is `Generic` (#851), `delete` sends a bulk `DeleteObjects` unless that is turned off (#731) | S3 blob backend |
 | reqwest | 0.13.5 (2026-09-08) | object_store's HTTP client; with `rustls-no-provider` it uses the process's default crypto provider, which the S3 store installs (`ring`) | S3 blob backend |
@@ -1515,6 +1672,7 @@ Also checked on 2026-11-29:
 
 | Subject | Verified |
 |---|---|
+| PostgreSQL for CI | theseus-rs/postgresql-binaries: PostgreSQL's own sources, built for each platform and released on GitHub with SHA-256 digests and build attestations, under the PostgreSQL licence; 18.7.0 released 2026-11-12 (19.0.0 on 2026-11-22). `mise lock` resolves `github:theseus-rs/postgresql-binaries` 18.7.0 for linux-x64 to the gnu tarball with a checksum equal to GitHub's digest and `provenance = "github-attestations"`. On a test VM (Ubuntu): installed by mise in 6 s; `initdb` and `pg_ctl start` in 0.6 s. |
 | RustFS (local S3 for CI) | Apache-2.0; releases 1.0.0 (2026-09-16) to 1.0.7 (2026-11-26), every one to three weeks; versioned linux x86_64 gnu and musl zips with a SHA-256 digest on GitHub; not in the aqua registry. mise 2026.11.12's `github:rustfs/rustfs` lists 1.0.0-1.0.7, and `mise lock` for linux-x64 resolves the gnu zip with a checksum equal to GitHub's digest. Its S3 compatibility matrix lists ListObjectsV2, multipart create/upload/complete/abort, range and conditional reads, conditional writes as supported; its tests cover `If-None-Match: *` on PutObject and CompleteMultipartUpload. Uploads slower than 64 KiB per 60 s are refused. |
 | OpenTelemetry HTTP metrics | `http.server.request.duration` and `http.client.request.duration` are stable histograms in `s`; the other HTTP metrics are in development |
 | OTel to Prometheus | unit suffix added (`s` -> `seconds`), `_total` on monotonic sums, invalid characters to `_`; opentelemetry-prometheus 0.33.1 does all three (tested, see *Observability*) |

@@ -232,6 +232,53 @@ checksum_source = "mise-versions"
 url = "https://github.com/rustfs/rustfs/releases/download/1.0.6/rustfs-windows-x86_64-v1.0.6.zip"
 url_api = "https://api.github.com/repos/rustfs/rustfs/releases/assets/752704095"
 
+[[tools."github:theseus-rs/postgresql-binaries"]]
+version = "18.7.0"
+backend = "github:theseus-rs/postgresql-binaries"
+specifiers = ["18.7.0"]
+
+[tools."github:theseus-rs/postgresql-binaries"."platforms.linux-arm64"]
+checksum = "sha256:6fcf45163aa044fe58597885b0e27c4b1614c53ad088d4d0ebbbfdf5df510eaf"
+url = "https://github.com/theseus-rs/postgresql-binaries/releases/download/18.7.0/postgresql-18.7.0-aarch64-unknown-linux-gnu.tar.gz"
+url_api = "https://api.github.com/repos/theseus-rs/postgresql-binaries/releases/assets/740757683"
+provenance = "github-attestations"
+
+[tools."github:theseus-rs/postgresql-binaries"."platforms.linux-arm64-musl"]
+checksum = "sha256:5bb1730daec296f2162ab32f7f6ac418920a565ce9110675103c70d1f25d47a0"
+url = "https://github.com/theseus-rs/postgresql-binaries/releases/download/18.7.0/postgresql-18.7.0-aarch64-unknown-linux-musl.tar.gz"
+url_api = "https://api.github.com/repos/theseus-rs/postgresql-binaries/releases/assets/740737960"
+provenance = "github-attestations"
+
+[tools."github:theseus-rs/postgresql-binaries"."platforms.linux-x64"]
+checksum = "sha256:53ca01952cb581145e4fb16b6b3b675da345a82879f350707b9f65863a0642f4"
+url = "https://github.com/theseus-rs/postgresql-binaries/releases/download/18.7.0/postgresql-18.7.0-x86_64-unknown-linux-gnu.tar.gz"
+url_api = "https://api.github.com/repos/theseus-rs/postgresql-binaries/releases/assets/740680306"
+provenance = "github-attestations"
+
+[tools."github:theseus-rs/postgresql-binaries"."platforms.linux-x64-musl"]
+checksum = "sha256:d1aa6f1a7bd9b746897562e73e99c0e66a099038faeda69d60c3cb00c157faa1"
+url = "https://github.com/theseus-rs/postgresql-binaries/releases/download/18.7.0/postgresql-18.7.0-x86_64-unknown-linux-musl.tar.gz"
+url_api = "https://api.github.com/repos/theseus-rs/postgresql-binaries/releases/assets/740827246"
+provenance = "github-attestations"
+
+[tools."github:theseus-rs/postgresql-binaries"."platforms.macos-arm64"]
+checksum = "sha256:86456c0ed99d2466524eaa074db6580cf7d748b91042e252c83eaca9a9d216e7"
+url = "https://github.com/theseus-rs/postgresql-binaries/releases/download/18.7.0/postgresql-18.7.0-aarch64-apple-darwin.tar.gz"
+url_api = "https://api.github.com/repos/theseus-rs/postgresql-binaries/releases/assets/740414325"
+provenance = "github-attestations"
+
+[tools."github:theseus-rs/postgresql-binaries"."platforms.macos-x64"]
+checksum = "sha256:9cd649259d6bf4af60a235e772c83853df215b63f4c1967c2eed7f9376aefb89"
+url = "https://github.com/theseus-rs/postgresql-binaries/releases/download/18.7.0/postgresql-18.7.0-x86_64-apple-darwin.tar.gz"
+url_api = "https://api.github.com/repos/theseus-rs/postgresql-binaries/releases/assets/740441727"
+provenance = "github-attestations"
+
+[tools."github:theseus-rs/postgresql-binaries"."platforms.windows-x64"]
+checksum = "sha256:64948bd862b2f9c253067d3476e971b8b31291376fb004c5c7d5d016509401f7"
+url = "https://github.com/theseus-rs/postgresql-binaries/releases/download/18.7.0/postgresql-18.7.0-x86_64-pc-windows-msvc.zip"
+url_api = "https://api.github.com/repos/theseus-rs/postgresql-binaries/releases/assets/740514333"
+provenance = "github-attestations"
+
 [[tools.rust]]
 version = "1.100.0"
 backend = "core:rust"

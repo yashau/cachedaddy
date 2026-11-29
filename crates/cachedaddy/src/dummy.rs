@@ -21,6 +21,7 @@ pub(crate) fn registry() -> Registry {
     registry.protocol.add(Protocol);
     registry.blob.add(Blob);
     registry.metadata.add(Metadata);
+    registry.coordinator.add(cachedaddy_core::InProcessFactory);
     registry.exporter.add(Exporter);
     registry
 }

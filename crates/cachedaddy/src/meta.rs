@@ -1,11 +1,11 @@
-//! `cachedaddy meta export` and `cachedaddy meta import`: the portable metadata dump (R49),
-//! offline, with the server stopped.
+//! `cachedaddy meta export` and `cachedaddy meta import`: the portable metadata dump (R49).
 //!
-//! The commands are generic over the `[metadata]` backend, but the dump is implemented by redb
-//! alone today: any other `type` is refused with "export/import not implemented for <type>". The
-//! `MetadataStore` trait is not extended for it; a backend's dump lives beside its store (the
-//! dump format is the same for all), and the match in `store_path` gains an arm when the next
-//! one has it.
+//! The commands are generic over the `[metadata]` backend: each backend crate provides `export`
+//! and `import` beside its store (the dump format, `cachedaddy_api::dump`, is the same for all),
+//! and [`Store`] dispatches on `type`; the `MetadataStore` trait does not carry the dump. A
+//! backend without one is refused with "export/import not implemented for <type>". redb's are
+//! offline (a running server holds the file's lock); PostgreSQL's export reads one snapshot, so it
+//! may run beside servers, and its import needs a store that holds nothing.
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Write};
@@ -20,12 +20,21 @@ pub struct Counts {
     pub entries: u64,
 }
 
+impl From<cachedaddy_api::dump::Counts> for Counts {
+    fn from(counts: cachedaddy_api::dump::Counts) -> Self {
+        Self {
+            blobs: counts.blobs,
+            entries: counts.entries,
+        }
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     #[error("export/import not implemented for {0}")]
     NotImplemented(String),
-    // Only the redb backend parses settings today, so the variant exists with it.
-    #[cfg(feature = "meta-redb")]
+    // Only backends that dump parse settings here, so the variant exists with them.
+    #[cfg(any(feature = "meta-redb", feature = "meta-pg"))]
     #[error("cannot read the [metadata] settings: {0}")]
     Settings(String),
     #[error("{0}")]
@@ -52,67 +61,105 @@ impl Target {
     }
 }
 
-/// The path of the store a `[metadata]` section names, if its backend can dump.
-fn store_path(backend: &Backend) -> Result<PathBuf, Error> {
-    match backend.type_name.as_str() {
-        #[cfg(feature = "meta-redb")]
-        "redb" => {
-            let config: cachedaddy_meta_redb::Config = backend
-                .settings
-                .clone()
-                .try_into()
-                .map_err(|error: toml::de::Error| Error::Settings(error.to_string()))?;
-            Ok(config.path)
+/// The store a `[metadata]` section names, if its backend can dump.
+enum Store {
+    #[cfg(feature = "meta-redb")]
+    Redb(PathBuf),
+    #[cfg(feature = "meta-pg")]
+    Postgres(Box<cachedaddy_meta_pg::Config>),
+}
+
+#[cfg(any(feature = "meta-redb", feature = "meta-pg"))]
+fn settings<T: serde::de::DeserializeOwned>(backend: &Backend) -> Result<T, Error> {
+    backend
+        .settings
+        .clone()
+        .try_into()
+        .map_err(|error: toml::de::Error| Error::Settings(error.message().to_owned()))
+}
+
+impl Store {
+    fn of(backend: &Backend) -> Result<Self, Error> {
+        match backend.type_name.as_str() {
+            #[cfg(feature = "meta-redb")]
+            "redb" => Ok(Self::Redb(
+                settings::<cachedaddy_meta_redb::Config>(backend)?.path,
+            )),
+            #[cfg(feature = "meta-pg")]
+            "postgres" => Ok(Self::Postgres(Box::new(settings(backend)?))),
+            other => Err(Error::NotImplemented(other.to_owned())),
         }
-        other => Err(Error::NotImplemented(other.to_owned())),
     }
+
+    /// Writes the store as a dump to `out`. Blocking.
+    #[cfg_attr(
+        not(any(feature = "meta-redb", feature = "meta-pg")),
+        expect(
+            unused_variables,
+            clippy::needless_pass_by_value,
+            reason = "with no dumping backend compiled in, nothing uses `out`"
+        )
+    )]
+    fn export(&self, out: impl Write) -> Result<Counts, Error> {
+        match *self {
+            #[cfg(feature = "meta-redb")]
+            Self::Redb(ref path) => Ok(cachedaddy_meta_redb::export(path, out)?.into()),
+            #[cfg(feature = "meta-pg")]
+            Self::Postgres(ref config) => {
+                Ok(block_on(cachedaddy_meta_pg::export(config, out))??.into())
+            }
+        }
+    }
+
+    /// Reads a dump into a new store. Blocking.
+    #[cfg_attr(
+        not(any(feature = "meta-redb", feature = "meta-pg")),
+        expect(
+            unused_variables,
+            clippy::needless_pass_by_value,
+            reason = "with no dumping backend compiled in, nothing uses `input`"
+        )
+    )]
+    fn import(&self, input: impl BufRead) -> Result<Counts, Error> {
+        match *self {
+            #[cfg(feature = "meta-redb")]
+            Self::Redb(ref path) => Ok(cachedaddy_meta_redb::import(input, path)?.into()),
+            #[cfg(feature = "meta-pg")]
+            Self::Postgres(ref config) => {
+                Ok(block_on(cachedaddy_meta_pg::import(input, config))??.into())
+            }
+        }
+    }
+}
+
+/// Runs a backend's async dump on a runtime of its own: the command line has none.
+#[cfg(feature = "meta-pg")]
+fn block_on<T>(work: impl Future<Output = T>) -> Result<T, Error> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|source| Error::File {
+            path: PathBuf::from("<runtime>"),
+            source,
+        })?;
+    Ok(runtime.block_on(work))
 }
 
 /// Writes the store as a dump to `out`. Blocking.
 pub fn export(backend: &Backend, out: impl Write) -> Result<Counts, Error> {
-    let path = store_path(backend)?;
-    dump(&path, out)
-}
-
-#[cfg(feature = "meta-redb")]
-fn dump(path: &Path, out: impl Write) -> Result<Counts, Error> {
-    let counts = cachedaddy_meta_redb::export(path, out)?;
-    Ok(Counts {
-        blobs: counts.blobs,
-        entries: counts.entries,
-    })
-}
-
-#[cfg(not(feature = "meta-redb"))]
-fn dump(_: &Path, _: impl Write) -> Result<Counts, Error> {
-    unreachable!("store_path only returns a path for a compiled-in backend")
+    Store::of(backend)?.export(out)
 }
 
 /// Reads a dump into a new store; an existing one is never overwritten. Blocking.
 pub fn import(backend: &Backend, input: impl BufRead) -> Result<Counts, Error> {
-    let path = store_path(backend)?;
-    load(input, &path)
-}
-
-#[cfg(feature = "meta-redb")]
-fn load(input: impl BufRead, path: &Path) -> Result<Counts, Error> {
-    let counts = cachedaddy_meta_redb::import(input, path)?;
-    Ok(Counts {
-        blobs: counts.blobs,
-        entries: counts.entries,
-    })
-}
-
-#[cfg(not(feature = "meta-redb"))]
-fn load(_: impl BufRead, _: &Path) -> Result<Counts, Error> {
-    unreachable!("store_path only returns a path for a compiled-in backend")
+    Store::of(backend)?.import(input)
 }
 
 /// Exports to a file or standard output. A file is made new (an existing one is never
 /// overwritten) and removed again if the export fails, so a dump on disk is a whole one.
 pub fn export_to(backend: &Backend, target: &Target) -> Result<Counts, Error> {
     // Refuse before touching the output: an unsupported backend leaves no empty file.
-    store_path(backend)?;
+    Store::of(backend)?;
     match target {
         Target::Stdio => {
             let mut stdout = io::stdout().lock();
@@ -146,7 +193,7 @@ pub fn export_to(backend: &Backend, target: &Target) -> Result<Counts, Error> {
 
 /// Imports from a file or standard input.
 pub fn import_from(backend: &Backend, target: &Target) -> Result<Counts, Error> {
-    store_path(backend)?;
+    Store::of(backend)?;
     match target {
         Target::Stdio => import(backend, io::stdin().lock()),
         Target::File(path) => {
@@ -321,17 +368,66 @@ mod tests {
     fn another_backend_is_refused_by_name() {
         let dir = tempfile::tempdir().unwrap();
         let dump = dir.path().join("dump.jsonl");
-        let postgres = backend("postgres", &dir.path().join("x"));
-        let error = export_to(&postgres, &Target::File(dump.clone())).unwrap_err();
+        let sqlite = backend("sqlite", &dir.path().join("x"));
+        let error = export_to(&sqlite, &Target::File(dump.clone())).unwrap_err();
         assert_eq!(
             error.to_string(),
-            "export/import not implemented for postgres"
+            "export/import not implemented for sqlite"
         );
         assert!(!dump.exists());
-        let error = import(&postgres, io::empty()).unwrap_err();
+        let error = import(&sqlite, io::empty()).unwrap_err();
         assert_eq!(
             error.to_string(),
-            "export/import not implemented for postgres"
+            "export/import not implemented for sqlite"
         );
+    }
+
+    /// Through the commands: redb exported to a file, imported into PostgreSQL (`type =
+    /// "postgres"`), exported from it and imported into a new redb store, which then answers as
+    /// the first did; the PostgreSQL store, now holding entries, refuses a second import. Needs a
+    /// server, as `cachedaddy_meta_pg::testing` says.
+    #[cfg(feature = "meta-pg")]
+    #[test]
+    fn a_dump_moves_from_redb_to_postgres_and_back() {
+        use cachedaddy_meta_pg::testing::{Scratch, skip};
+
+        if let Some(reason) = skip() {
+            println!("skipped: {reason}");
+            return;
+        }
+        let runtime = || tokio::runtime::Runtime::new().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let from = dir.path().join("from.redb");
+        runtime().block_on(populate(&from));
+        let scratch = Scratch::new();
+        let pg = Backend {
+            type_name: "postgres".to_owned(),
+            settings: match toml::Value::try_from(scratch.connection()).unwrap() {
+                toml::Value::Table(table) => table,
+                other => panic!("{other:?}"),
+            },
+        };
+        let first = dir.path().join("first.jsonl");
+        assert_eq!(
+            export_to(&backend("redb", &from), &Target::File(first.clone())).unwrap(),
+            FULL
+        );
+        assert_eq!(
+            import_from(&pg, &Target::File(first.clone())).unwrap(),
+            FULL
+        );
+        let second = dir.path().join("second.jsonl");
+        assert_eq!(export_to(&pg, &Target::File(second.clone())).unwrap(), FULL);
+        assert_eq!(fs::read(&first).unwrap(), fs::read(&second).unwrap());
+        let to = dir.path().join("to.redb");
+        assert_eq!(
+            import_from(&backend("redb", &to), &Target::File(second.clone())).unwrap(),
+            FULL
+        );
+        let (before, after) =
+            runtime().block_on(async { (observe(&from).await, observe(&to).await) });
+        assert_eq!(before, after);
+        let error = import_from(&pg, &Target::File(second)).unwrap_err();
+        assert!(error.to_string().contains("exists"), "{error}");
     }
 }

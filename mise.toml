@@ -22,6 +22,10 @@ rust = { version = "1.100.0", components = "rustfmt,clippy", profile = "minimal"
 # The S3-compatible server the S3 blob store's tests run against in CI (not in the aqua registry;
 # mise's github backend with the checksum locked). The same release as the test VMs' RustFS.
 "github:rustfs/rustfs" = "1.0.6"
+# The PostgreSQL server the PostgreSQL metadata store's and coordinator's tests run against in CI:
+# theseus-rs's prebuilt release of PostgreSQL itself (PostgreSQL licence; not in the aqua
+# registry, so mise's github backend with the checksum locked). PostgreSQL 18, as on the test VMs.
+"github:theseus-rs/postgresql-binaries" = "18.7.0"
 
 [tasks."fmt"]
 description = "Format all Rust code"
@@ -46,7 +50,7 @@ run = """
 set -eu
 clippy() { cargo clippy -p cachedaddy --all-targets --locked "$@" -- -D warnings; }
 clippy --no-default-features
-for feature in blob-fs blob-s3 meta-redb proto-apt proto-http proto-npm proto-oci proto-pypi; do
+for feature in blob-fs blob-s3 coord-pg meta-pg meta-redb proto-apt proto-http proto-npm proto-oci proto-pypi; do
   clippy --no-default-features --features "$feature"
 done
 clippy
@@ -99,6 +103,39 @@ echo "RustFS up with a bucket after $(( $(date +%s) - started ))s"
 CACHEDADDY_TEST_S3=1 CACHEDADDY_TEST_S3_ENDPOINT=http://127.0.0.1:9000 \\
   CACHEDADDY_TEST_S3_BUCKET=cachedaddy-ci cargo test --workspace --locked --test conformance --test s3
 echo "test:s3 took $(( $(date +%s) - started ))s"
+"""
+
+[tasks."test:pg"]
+description = "The PostgreSQL metadata store's and coordinator's tests against a local PostgreSQL (CI only: it starts a server)"
+# Not part of the gate: it starts a server, which never runs on the development machine. CI runs
+# it after the gate; elsewhere the PostgreSQL tests skip unless pointed at a server (see
+# crates/cachedaddy-meta-pg/src/testing.rs). One PostgreSQL 18 (pinned in [tools]) on a scratch
+# directory, a throwaway password, loopback only, without fsync (nothing here needs to survive a
+# crash), gone with the job. Each test makes and drops a schema of its own.
+run = """
+set -eu
+if [ "${CI:-}" != "true" ]; then
+  echo "test:pg starts a PostgreSQL server, so it runs only in CI (CI=true)" >&2
+  exit 1
+fi
+started=$(date +%s)
+data=$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/var/tmp}}/postgres.XXXXXX")
+password="ci-$(od -An -N24 -tx8 /dev/urandom | tr -d ' \\n')"
+printf '%s\\n' "$password" > "$data/password"
+initdb -D "$data/db" -U cachedaddy --pwfile="$data/password" --auth=scram-sha-256 -E UTF8 \\
+  --no-sync > "$data/initdb.log" 2>&1 || { cat "$data/initdb.log" >&2; exit 1; }
+trap 'pg_ctl -D "$data/db" -m fast -w stop > /dev/null 2>&1 || true; rm -r -- "$data"' EXIT
+pg_ctl -D "$data/db" -l "$data/postgres.log" -w -t 30 \\
+  -o "-c listen_addresses=127.0.0.1 -c port=5432 -c unix_socket_directories=$data -c fsync=off -c max_connections=200" \\
+  start > /dev/null || { cat "$data/postgres.log" >&2; exit 1; }
+echo "PostgreSQL up after $(( $(date +%s) - started ))s"
+# The PostgreSQL crates' integration tests (the conformance suites and their own) and the binary's
+# (the dump commands), selected across the workspace so cargo resolves features as the gate did
+# and reuses its build. The other conformance suites run again with them, in under a second.
+PGHOST=127.0.0.1 PGPORT=5432 PGUSER=cachedaddy PGPASSWORD="$password" PGDATABASE=postgres \\
+  CACHEDADDY_TEST_PG=1 CACHEDADDY_TEST_PG_TLS=disable \\
+  cargo test --workspace --locked --test conformance --test pg --bin cachedaddy
+echo "test:pg took $(( $(date +%s) - started ))s"
 """
 
 [tasks."lint:actions"]

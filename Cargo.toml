@@ -18,7 +18,9 @@ cachedaddy-api = { path = "crates/cachedaddy-api" }
 cachedaddy-blob-fs = { path = "crates/cachedaddy-blob-fs" }
 cachedaddy-blob-s3 = { path = "crates/cachedaddy-blob-s3" }
 cachedaddy-conformance = { path = "crates/cachedaddy-conformance" }
+cachedaddy-coord-pg = { path = "crates/cachedaddy-coord-pg" }
 cachedaddy-core = { path = "crates/cachedaddy-core" }
+cachedaddy-meta-pg = { path = "crates/cachedaddy-meta-pg" }
 cachedaddy-meta-redb = { path = "crates/cachedaddy-meta-redb" }
 cachedaddy-proto-apt = { path = "crates/cachedaddy-proto-apt" }
 cachedaddy-proto-http = { path = "crates/cachedaddy-proto-http" }
@@ -50,6 +52,8 @@ serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 serde_path_to_error = "0.1.20"
 sha2 = "0.11.2"
+# PostgreSQL for the shared metadata store and the lease table; features are chosen per crate.
+sqlx = { version = "0.9.1", default-features = false }
 tempfile = "3.27.0"
 thiserror = "2.0.21"
 tokio = { version = "1.54.1", default-features = false }

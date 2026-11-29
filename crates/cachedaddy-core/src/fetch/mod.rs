@@ -37,8 +37,8 @@ use std::time::{Duration, SystemTime};
 use bytes::{Bytes, BytesMut};
 use cachedaddy_api::{
     Acquired, BlobStore, BoxFuture, ByteRange, ByteStream, CacheKey, CacheName, Class, Coordinator,
-    Digest, Document, Entry, EntryKey, Error, Headers, LeaseKey, MetadataStore, Method, Plan,
-    Request, Result, UpstreamRequest, Validators,
+    Digest, Document, Entry, EntryKey, Error, Headers, Lease, LeaseKey, MetadataStore, Method,
+    Plan, Request, Result, UpstreamRequest, Validators,
 };
 use http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header};
 use opentelemetry::KeyValue;
@@ -46,7 +46,7 @@ use sha2::{Digest as _, Sha256};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
-use tracing::{error, warn};
+use tracing::{debug, error, warn};
 
 use self::flight::{End, Flight, Guard, Head, Settled, State, Streaming};
 use self::memory::{Cached, Memory};
@@ -64,6 +64,21 @@ use crate::settings;
 /// Memory each fetch reserves while its body arrives: the client connection's read buffer and
 /// the chunk on its way to the spool.
 const FETCH_BUFFER: u64 = 512 * 1024;
+
+/// How long a shutdown past its grace waits for the leases of the fetches it stopped to be
+/// released.
+const RELEASE_WAIT: Duration = Duration::from_secs(5);
+
+/// How soon a fetch whose lease another replica holds asks again, at first; the wait doubles up
+/// to [`HELD_POLL_MAX`].
+const HELD_POLL: Duration = Duration::from_millis(50);
+
+/// The longest wait between two asks for a lease another replica holds.
+const HELD_POLL_MAX: Duration = Duration::from_secs(1);
+
+/// The shortest wait between two renewals of a lease, so a coordinator that keeps failing is not
+/// asked in a tight loop once the lease's expiry has passed.
+const RENEW_FLOOR: Duration = Duration::from_millis(250);
 
 /// Memory each client connection may hold, set aside for every listener's connection cap: its
 /// request head, and a chunk of response body read and another queued to send.
@@ -151,6 +166,8 @@ struct Inner {
     /// there have been in that period (the first, and those left out).
     warned: Mutex<HashMap<(CacheName, String), (Instant, u64)>>,
     stop: tokio::sync::Notify,
+    /// How many leases of stopped fetches are being released on tasks of their own.
+    releasing: watch::Sender<usize>,
     /// Makes every spool write fail with this error, to test a full disk.
     #[cfg(test)]
     spool_fault: Mutex<Option<std::io::ErrorKind>>,
@@ -194,6 +211,7 @@ impl Fetcher {
             metrics: metrics.cache.clone(),
             warned: Mutex::new(HashMap::new()),
             stop: tokio::sync::Notify::new(),
+            releasing: watch::Sender::new(0),
             #[cfg(test)]
             spool_fault: Mutex::new(None),
         });
@@ -487,6 +505,54 @@ struct AbortOnDrop<T>(JoinHandle<T>);
 impl<T> Drop for AbortOnDrop<T> {
     fn drop(&mut self) {
         self.0.abort();
+    }
+}
+
+/// A fetch's lease while the fetch runs. The renewal task keeps `latest` the latest renewal, and
+/// that is what is released (the coordinator names a lease by its token, so the grant itself
+/// would do too, but nothing relies on it): when the fetch ends, or, when its task is stopped (a
+/// shutdown past its grace, a panic) before it released, from a task of its own that the shutdown
+/// waits for. So another replica never waits for a stopped fetch's lease to lapse.
+struct HeldLease {
+    inner: Arc<Inner>,
+    latest: Arc<Mutex<Lease>>,
+    released: bool,
+}
+
+impl HeldLease {
+    fn latest(&self) -> Lease {
+        self.latest
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    async fn release(mut self, cache: &CacheName) {
+        let result = self.inner.coordinator.release(self.latest()).await;
+        self.released = true;
+        if let Err(error) = result {
+            warn!(%cache, %error, "cannot release the fetch's lease");
+        }
+    }
+}
+
+impl Drop for HeldLease {
+    fn drop(&mut self) {
+        if self.released {
+            return;
+        }
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let lease = self.latest();
+        let inner = Arc::clone(&self.inner);
+        inner.releasing.send_modify(|n| *n += 1);
+        runtime.spawn(async move {
+            if let Err(error) = inner.coordinator.release(lease).await {
+                warn!(%error, "cannot release a stopped fetch's lease");
+            }
+            inner.releasing.send_modify(|n| *n -= 1);
+        });
     }
 }
 
@@ -1001,7 +1067,7 @@ impl Inner {
                 .cloned()
                 .collect();
             if flights.is_empty() {
-                return stopped;
+                break;
             }
             stopped = stopped.max(flights.len());
             for flight in &flights {
@@ -1012,6 +1078,19 @@ impl Inner {
             // A fetch whose task handle is not set yet is caught on the next round.
             let _ = tokio::time::timeout(Duration::from_millis(10), left.changed()).await;
         }
+        // A stopped fetch's lease is released from a task of its own, so other replicas need not
+        // wait for it to lapse; the process stays up for those, within a bound.
+        let mut releasing = self.releasing.subscribe();
+        if tokio::time::timeout(RELEASE_WAIT, releasing.wait_for(|n| *n == 0))
+            .await
+            .is_err()
+        {
+            warn!(
+                left = *self.releasing.borrow(),
+                "the leases of stopped fetches were not all released; they lapse instead"
+            );
+        }
+        stopped
     }
 
     /// The fetch task: lease, fetch, settle, release, and leave the in-flight map (also when
@@ -1027,43 +1106,104 @@ impl Inner {
             entry: job.key.clone(),
             part: None,
         };
-        match self.coordinator.acquire(lease_key).await {
-            Ok(Acquired::Granted(lease)) => {
-                let mut renewing = AbortOnDrop(tokio::spawn({
-                    let inner = Arc::clone(&self);
-                    let lease = lease.clone();
-                    async move { inner.renew(lease).await }
-                }));
-                self.fetch(&flight, &job).await;
-                renewing.0.abort();
-                let current = (&mut renewing.0).await.ok().flatten().unwrap_or(lease);
-                if let Err(error) = self.coordinator.release(current).await {
-                    warn!(cache = %job.route.name, %error, "cannot release the fetch's lease");
+        // Another replica holding the lease is fetching the key. Until replicas stream from each
+        // other, this fetch waits for that lease to be released (the owner releases only after
+        // its commit) or to lapse, then takes it: if the owner committed, the entry is served
+        // from the shared stores; if it did not (its fetch failed, or it died), this replica
+        // fetches. So a key is fetched once across replicas, and no client gets a 503 for it.
+        let mut waited = false;
+        let mut pause = HELD_POLL;
+        loop {
+            match self.coordinator.acquire(lease_key.clone()).await {
+                Ok(Acquired::Granted(lease)) => {
+                    // Declared first, so dropped last: a stopped task's renewal stops before
+                    // its lease is released.
+                    let held = HeldLease {
+                        inner: Arc::clone(&self),
+                        latest: Arc::new(Mutex::new(lease)),
+                        released: false,
+                    };
+                    if waited && let Some(entry) = self.committed_elsewhere(&job).await {
+                        held.release(&job.route.name).await;
+                        flight.settle(Settled::Entry {
+                            entry,
+                            result: "coalesced",
+                        });
+                        break;
+                    }
+                    let renewing = AbortOnDrop(tokio::spawn({
+                        let inner = Arc::clone(&self);
+                        let latest = Arc::clone(&held.latest);
+                        async move { inner.renew(&latest).await }
+                    }));
+                    self.fetch(&flight, &job).await;
+                    drop(renewing);
+                    held.release(&job.route.name).await;
+                    break;
+                }
+                Ok(Acquired::Held { owner }) => {
+                    if !waited {
+                        debug!(cache = %job.route.name, key = %job.key.key, %owner, "another replica is fetching this; waiting for its commit");
+                    }
+                    waited = true;
+                    tokio::time::sleep(pause).await;
+                    pause = (pause * 2).min(HELD_POLL_MAX);
+                }
+                Err(error) => {
+                    flight.settle(Settled::Status(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        format!("service unavailable: no lease: {error}").into(),
+                    ));
+                    break;
                 }
             }
-            Ok(Acquired::Held { owner }) => flight.settle(Settled::Status(
-                StatusCode::SERVICE_UNAVAILABLE,
-                format!("service unavailable: {owner} is fetching this already; try again").into(),
-            )),
-            Err(error) => flight.settle(Settled::Status(
-                StatusCode::SERVICE_UNAVAILABLE,
-                format!("service unavailable: no lease: {error}").into(),
-            )),
         }
         drop(guard);
     }
 
-    /// Renews a lease well before it lapses, until aborted; returns the latest lease.
-    async fn renew(&self, mut lease: cachedaddy_api::Lease) -> Option<cachedaddy_api::Lease> {
+    /// The entry another replica committed for the job while this one waited for its lease, if
+    /// it did: one the job's plan accepts (its expected digest), newer than the stale entry the
+    /// job would have revalidated.
+    async fn committed_elsewhere(&self, job: &Job) -> Option<Entry> {
+        let entry = match self.metadata.get_entry(job.key.clone()).await {
+            Ok(entry) => entry?,
+            Err(error) => {
+                warn!(cache = %job.route.name, %error, "cannot look up another replica's commit; fetching");
+                return None;
+            }
+        };
+        let expected = job
+            .plan
+            .expected_digest
+            .is_none_or(|digest| digest == entry.digest);
+        let newer = job
+            .stale
+            .as_ref()
+            .is_none_or(|stale| entry.fetched_at > stale.fetched_at);
+        (expected && newer).then_some(entry)
+    }
+
+    /// Renews a lease well before it lapses, until aborted or the lease is lost, keeping `latest`
+    /// the latest renewal.
+    async fn renew(&self, latest: &Mutex<Lease>) {
         loop {
+            let lease = latest
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone();
             let left = lease
                 .expires_at
                 .duration_since(SystemTime::now())
                 .unwrap_or_default();
-            tokio::time::sleep(left / 3).await;
-            match self.coordinator.renew(lease.clone()).await {
-                Ok(Some(renewed)) => lease = renewed,
-                Ok(None) => return None,
+            tokio::time::sleep((left / 3).max(RENEW_FLOOR)).await;
+            match self.coordinator.renew(lease).await {
+                Ok(Some(renewed)) => {
+                    *latest.lock().unwrap_or_else(PoisonError::into_inner) = renewed;
+                }
+                Ok(None) => {
+                    warn!("a fetch's lease was lost: it lapsed and another replica took it over");
+                    return;
+                }
                 Err(error) => warn!(%error, "cannot renew a fetch's lease"),
             }
         }
