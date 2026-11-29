@@ -57,7 +57,7 @@ pub use metadata::{
 };
 pub use names::{CacheKey, CacheName, InstanceName, InvalidName};
 pub use protocol::{
-    Challenge, Class, Document, Plan, Protocol, Token, TokenRequest, UpstreamRequest,
+    Challenge, Class, Document, Plan, Protocol, Refusal, Token, TokenRequest, UpstreamRequest,
 };
 pub use request::{Headers, Method, Request};
 pub use stream::ByteStream;

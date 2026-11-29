@@ -235,10 +235,10 @@ async fn a_failure_names_every_cause() {
     let failed = status(&client(None), Method::Get, &format!("http://{dead}/x"))
         .await
         .unwrap_err();
-    // hyper-util's error, its connect error, and the system's below them.
+    // hyper-util's error, the dialer's with each address, and the system's within it.
     for cause in [
         "client error (Connect)",
-        "tcp connect error",
+        &format!("cannot connect to 127.0.0.1: {dead} "),
         "Connection refused",
     ] {
         assert!(failed.contains(cause), "{cause} missing from {failed:?}");

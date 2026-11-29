@@ -32,7 +32,7 @@ use std::time::Duration;
 
 use cachedaddy_api::{
     BoxFuture, Bytes, CacheKey, Challenge, Class, Digest, Document, Error, Headers, Method, Plan,
-    Request, Result, Token, TokenRequest, UpstreamRequest,
+    Refusal, Request, Result, Token, TokenRequest, UpstreamRequest,
 };
 
 pub use config::{OciConfig, Registry};
@@ -41,6 +41,9 @@ use crate::path::{Object, Target};
 
 /// The media type of an image index, which the referrers API answers.
 const INDEX: &str = "application/vnd.oci.image.index.v1+json";
+
+/// How the message of a refused repository starts, so its error is `NAME_UNKNOWN`.
+const NAME_UNKNOWN: &str = "name unknown";
 
 /// The field a manifest fetched by tag is revalidated by: it names the manifest's bytes.
 const DIGEST_FIELD: &str = "docker-content-digest";
@@ -327,6 +330,7 @@ fn error_code(path: &str, status: u16, message: &str) -> &'static str {
         400 => "NAME_INVALID",
         401 => "UNAUTHORIZED",
         403 => "DENIED",
+        404 if lower.starts_with(NAME_UNKNOWN) => "NAME_UNKNOWN",
         404 if path.contains("/manifests/") => "MANIFEST_UNKNOWN",
         404 if path.contains("/blobs/") => "BLOB_UNKNOWN",
         404 => "NAME_UNKNOWN",
@@ -431,6 +435,35 @@ impl cachedaddy_api::Protocol for Oci {
         let (_, settings, name) = self.upstream_repository(&upstream.url)?;
         let account = settings.username.as_deref().unwrap_or("");
         Some(format!("repository:{name}:pull\naccount={account}"))
+    }
+
+    /// The registry's own storage hosts (`registries.<name>.redirect_hosts`, by default those of
+    /// a well-known registry), for a request to its API.
+    fn redirect_hosts(&self, upstream: &UpstreamRequest) -> &[String] {
+        self.config
+            .registries
+            .values()
+            .find(|registry| {
+                upstream
+                    .url
+                    .strip_prefix(&registry.upstream)
+                    .is_some_and(|rest| rest.starts_with('/'))
+            })
+            .map_or(&[], |registry| registry.redirect_hosts.as_slice())
+    }
+
+    /// A registry that still refuses once the token flow ran answers so for a repository that
+    /// does not exist or is private (Docker Hub's 401 `insufficient_scope`): the client is told
+    /// the name is unknown, as the specification's `NAME_UNKNOWN` 404, and never sent a
+    /// challenge, which would start its own login against the cache.
+    fn upstream_refused(&self, _plan: &Plan, status: u16) -> Option<Refusal> {
+        Some(Refusal {
+            status: 404,
+            message: format!(
+                "{NAME_UNKNOWN}: the registry answered {status}: the repository does not exist, \
+                 or is private to an account this cache does not pull as"
+            ),
+        })
     }
 
     fn head_validator(&self, plan: &Plan) -> Option<&'static str> {

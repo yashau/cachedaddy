@@ -13,7 +13,7 @@ use bytes::Bytes;
 use cachedaddy_api::{
     Acquired, BlobStore, ByteSize, CacheKey, CacheName, Challenge, Class, Coordinator, Digest,
     Document, EntryKey, Error, Headers, HumanDuration, Lease, LeaseKey, MetadataStore, Method,
-    Plan, Protocol, Request, Result, Secret, Token, TokenRequest, UpstreamRequest,
+    Plan, Protocol, Refusal, Request, Result, Secret, Token, TokenRequest, UpstreamRequest,
 };
 use cachedaddy_blob_fs::FsBlobStore;
 use cachedaddy_meta_redb::RedbMetadataStore;
@@ -259,6 +259,17 @@ async fn upstream_answer(
                 reply(401, &[("www-authenticate", &challenge)], Body::empty())
             }
         }
+        // Refused whatever the token: a repository that does not exist, or is private.
+        ["denied", status, ..] => {
+            let challenge = format!(
+                "Bearer realm=\"http://127.0.0.1:{port}/token\",service=\"test\",scope=\"repo:pull\""
+            );
+            reply(
+                status.parse().unwrap(),
+                &[("www-authenticate", &challenge)],
+                Body::empty(),
+            )
+        }
         [token] if token.starts_with("token") => {
             if headers
                 .get("authorization")
@@ -363,6 +374,8 @@ async fn start_upstream() -> (SocketAddr, Arc<UpstreamState>) {
 struct Proto {
     upstream: String,
     dead: String,
+    /// The redirect hosts it names for `k` requests.
+    redirect_hosts: Vec<String>,
 }
 
 impl Protocol for Proto {
@@ -393,8 +406,15 @@ impl Protocol for Proto {
             fresh_after: Vec::new(),
         };
         match kind {
-            // `j`: its errors are worded by the protocol.
-            "i" | "j" => {}
+            // `j`: its errors are worded by the protocol; `q`: so are they, and a final 401 or
+            // 403 is answered as a 404.
+            "i" | "j" | "q" => {}
+            // `k`: the protocol names `localhost` as a redirect host for it.
+            "k" => {
+                for upstream in &mut plan.upstreams {
+                    upstream.headers.append("x-kind", "k");
+                }
+            }
             // `v`: revalidated with a HEAD by `docker-content-digest`.
             "m" | "v" => {
                 plan.class = Class::Mutable {
@@ -498,8 +518,23 @@ impl Protocol for Proto {
         Some(CacheKey::new(format!("d/{digest}/{rest}")))
     }
 
+    fn redirect_hosts(&self, upstream: &UpstreamRequest) -> &[String] {
+        if upstream.headers.get("x-kind") == Some("k") {
+            &self.redirect_hosts
+        } else {
+            &[]
+        }
+    }
+
+    fn upstream_refused(&self, plan: &Plan, status: u16) -> Option<Refusal> {
+        plan.key.as_str().starts_with("q/").then(|| Refusal {
+            status: 404,
+            message: format!("name unknown: upstream answered {status}"),
+        })
+    }
+
     fn error_document(&self, path: &str, status: u16, message: &str) -> Option<Document> {
-        if !path.starts_with("/j/") {
+        if !path.starts_with("/j/") && !path.starts_with("/q/") {
             return None;
         }
         let mut headers = Headers::new();
@@ -557,6 +592,12 @@ impl Default for Setup {
     fn default() -> Self {
         let fetch = Fetch {
             redirect_hosts: vec!["localhost".to_owned()],
+            // The test upstreams are on loopback, which a redirect to another host may not
+            // reach unless allowed.
+            redirect_private: ["127.0.0.0/8", "::1"]
+                .into_iter()
+                .map(|prefix| prefix.to_owned().try_into().unwrap())
+                .collect(),
             headers: BTreeMap::from([(
                 "authorization".to_owned(),
                 Secret::new("Basic dXNlcjpwYXNz"),
@@ -631,6 +672,7 @@ impl Harness {
             protocol: Arc::new(Proto {
                 upstream: format!("http://{up}"),
                 dead: format!("http://{dead}"),
+                redirect_hosts: vec!["localhost".to_owned()],
             }),
             auth: Vec::new(),
             fetch: setup.fetch,
@@ -979,6 +1021,53 @@ async fn redirects_are_followed_within_the_hop_limit_and_the_allowlist() {
 }
 
 #[tokio::test]
+async fn a_protocol_may_name_redirect_hosts_for_an_upstream() {
+    let mut setup = Setup::default();
+    setup.fetch.redirect_hosts.clear();
+    let h = Harness::with(setup).await;
+    let refused = h.get("/i/away-allowed").await;
+    assert_eq!(refused.status, 502, "{refused:?}");
+    assert!(
+        refused.text().contains("a redirect to localhost"),
+        "{refused:?}"
+    );
+    let followed = h.get("/k/away-allowed").await;
+    assert_eq!(followed.status, 200, "{followed:?}");
+    assert_eq!(followed.text(), "hello world");
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn a_redirect_to_another_host_reaches_no_private_address_unless_allowed() {
+    let mut setup = Setup::default();
+    setup.fetch.redirect_private.clear();
+    let h = Harness::with(setup).await;
+    for _ in 0..2 {
+        let refused = h.get("/i/away-allowed").await;
+        assert_eq!(refused.status, 502, "{refused:?}");
+        let text = refused.text();
+        assert!(text.starts_with("bad gateway: "), "{text}");
+        assert!(text.contains("cannot connect to localhost: "), "{text}");
+        assert!(
+            text.contains(
+                "not tried: a loopback address, which a redirect reaches only when \
+                 fetch.redirect_private allows it"
+            ),
+            "{text}"
+        );
+    }
+    assert_eq!(h.upstream.count("/hello"), 0, "never sent");
+    assert_eq!(
+        h.upstream.count("/away-allowed"),
+        2,
+        "the upstream's own host is not guarded, and a refusal is not remembered"
+    );
+    // The upstream itself is on loopback, and reached as configured.
+    assert_eq!(h.get("/i/redirect/1").await.text(), "landed");
+    h.stop().await;
+}
+
+#[tokio::test]
 async fn client_credentials_cookies_and_forwarding_never_go_upstream() {
     let h = Harness::new().await;
     let reply = h
@@ -1216,6 +1305,68 @@ async fn unsupported_requests_are_405_and_errors_may_be_worded_by_the_protocol()
         "text/plain; charset=utf-8"
     );
     h.stop().await;
+}
+
+#[tokio::test]
+async fn a_final_401_or_403_is_502_unless_the_protocol_answers_it_and_never_a_challenge() {
+    let h = Harness::new().await;
+    for status in ["401", "403"] {
+        let path = format!("/denied/{status}/i");
+        for asked in 1..=2 {
+            let reply = h.get(&format!("/i{path}")).await;
+            assert_eq!(reply.status, 502, "{reply:?}");
+            assert_eq!(
+                reply.text(),
+                format!(
+                    "bad gateway: upstream answered {status} {}\n",
+                    reason(status)
+                )
+            );
+            assert!(reply.headers.get("www-authenticate").is_none(), "{reply:?}");
+            assert_eq!(
+                h.upstream.count(&path),
+                if status == "401" { 2 * asked } else { asked },
+                "a 502 is not remembered; a 401 has its token flow and one retry"
+            );
+        }
+    }
+    let tries = h.upstream.seen("/denied/401/i");
+    assert_eq!(
+        tries[1].headers["authorization"], "Bearer tok123",
+        "the token flow ran"
+    );
+
+    for status in ["401", "403"] {
+        let path = format!("/denied/{status}/q");
+        for _ in 0..3 {
+            let reply = h.get(&format!("/q{path}")).await;
+            assert_eq!(reply.status, 404, "{reply:?}");
+            assert!(reply.headers.get("www-authenticate").is_none(), "{reply:?}");
+            assert_eq!(reply.header("content-type"), "application/json");
+            assert_eq!(
+                reply.text(),
+                format!(
+                    "{{\"status\":404,\"message\":\"name unknown: upstream answered {status}\"}}"
+                ),
+                "worded by the protocol, and the same once remembered"
+            );
+        }
+        assert_eq!(
+            h.upstream.count(&path),
+            if status == "401" { 2 } else { 1 },
+            "remembered like a 404"
+        );
+    }
+    assert_eq!(h.metric("cachedaddy_negative_hits_total"), 4);
+    h.stop().await;
+}
+
+fn reason(status: &str) -> &'static str {
+    if status == "401" {
+        "Unauthorized"
+    } else {
+        "Forbidden"
+    }
 }
 
 #[tokio::test]

@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 
 /// A client address prefix, such as `10.0.0.0/8` or `2001:db8::/32`; a bare address is the
 /// prefix of that address alone.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
 pub struct AddrPrefix {
     /// The network address, its host bits zero.
@@ -30,6 +30,75 @@ impl AddrPrefix {
         };
         let shift = max - u32::from(self.len);
         bits.checked_shr(shift).unwrap_or(0) == network.checked_shr(shift).unwrap_or(0)
+    }
+}
+
+/// Why `address` is not a public unicast address, or `None` if it is one: what a redirect to
+/// another host may reach without `fetch.redirect_private`. IPv4: this network (`0.0.0.0/8`),
+/// loopback, private (RFC 1918), shared (`100.64.0.0/10`, carrier NAT and some clouds' metadata),
+/// link-local (`169.254.0.0/16`, cloud metadata), IETF protocol assignments (`192.0.0.0/24`),
+/// benchmarking (`198.18.0.0/15`), multicast, reserved (`240.0.0.0/4`) and broadcast. IPv6:
+/// unspecified, loopback, unique local (`fc00::/7`), link-local (`fe80::/10`), site-local
+/// (`fec0::/10`) and multicast; an IPv4 address inside IPv6 (mapped `::ffff:0:0/96`, NAT64
+/// `64:ff9b::/96`) counts as that IPv4 address.
+#[must_use]
+pub fn not_public(address: IpAddr) -> Option<&'static str> {
+    match address {
+        IpAddr::V4(v4) => {
+            let [a, b, ..] = v4.octets();
+            let reason = if a == 0 {
+                "this network"
+            } else if v4.is_loopback() {
+                "loopback"
+            } else if v4.is_private() {
+                "private"
+            } else if a == 100 && (64..128).contains(&b) {
+                "shared"
+            } else if v4.is_link_local() {
+                "link-local"
+            } else if a == 192 && b == 0 && v4.octets()[2] == 0 {
+                "IETF protocol assignment"
+            } else if a == 198 && (18..20).contains(&b) {
+                "benchmarking"
+            } else if v4.is_multicast() {
+                "multicast"
+            } else if a >= 240 {
+                "reserved"
+            } else {
+                return None;
+            };
+            Some(reason)
+        }
+        IpAddr::V6(v6) => {
+            let segments = v6.segments();
+            let embedded = match segments {
+                [0, 0, 0, 0, 0, 0xffff, ..] | [0x64, 0xff9b, 0, 0, 0, 0, ..] => {
+                    Some(std::net::Ipv4Addr::from(
+                        (u32::from(segments[6]) << 16) | u32::from(segments[7]),
+                    ))
+                }
+                _ => None,
+            };
+            if let Some(v4) = embedded {
+                return not_public(IpAddr::V4(v4));
+            }
+            let reason = if v6.is_unspecified() {
+                "unspecified"
+            } else if v6.is_loopback() {
+                "loopback"
+            } else if v6.is_unique_local() {
+                "unique local"
+            } else if v6.is_unicast_link_local() {
+                "link-local"
+            } else if segments[0] & 0xffc0 == 0xfec0 {
+                "site-local"
+            } else if v6.is_multicast() {
+                "multicast"
+            } else {
+                return None;
+            };
+            Some(reason)
+        }
     }
 }
 
@@ -203,7 +272,7 @@ impl fmt::Display for PathPrefix {
 mod tests {
     use std::net::IpAddr;
 
-    use super::{AddrPrefix, PathPrefix, allowed};
+    use super::{AddrPrefix, PathPrefix, allowed, not_public};
 
     fn prefix(text: &str) -> AddrPrefix {
         AddrPrefix::try_from(text.to_owned()).unwrap()
@@ -211,6 +280,56 @@ mod tests {
 
     fn ip(text: &str) -> IpAddr {
         text.parse().unwrap()
+    }
+
+    #[test]
+    fn only_public_unicast_addresses_are_public() {
+        for (address, kind) in [
+            ("0.0.0.0", "this network"),
+            ("0.1.2.3", "this network"),
+            ("127.0.0.1", "loopback"),
+            ("127.255.0.9", "loopback"),
+            ("10.1.2.3", "private"),
+            ("172.16.0.1", "private"),
+            ("172.31.255.255", "private"),
+            ("192.168.1.1", "private"),
+            ("100.64.0.1", "shared"),
+            ("100.100.100.200", "shared"),
+            ("169.254.169.254", "link-local"),
+            ("192.0.0.192", "IETF protocol assignment"),
+            ("198.18.0.1", "benchmarking"),
+            ("224.0.0.1", "multicast"),
+            ("240.0.0.1", "reserved"),
+            ("255.255.255.255", "reserved"),
+            ("::", "unspecified"),
+            ("::1", "loopback"),
+            ("fd00:ec2::254", "unique local"),
+            ("fc00::1", "unique local"),
+            ("fe80::1", "link-local"),
+            ("fec0::1", "site-local"),
+            ("ff02::1", "multicast"),
+            ("::ffff:169.254.169.254", "link-local"),
+            ("::ffff:127.0.0.1", "loopback"),
+            ("64:ff9b::a00:1", "private"),
+        ] {
+            assert_eq!(not_public(ip(address)), Some(kind), "{address}");
+        }
+        for address in [
+            "8.8.8.8",
+            "1.1.1.1",
+            "100.63.255.255",
+            "100.128.0.1",
+            "172.32.0.1",
+            "169.255.0.1",
+            "198.20.0.1",
+            "203.0.113.7",
+            "2600:1f18::1",
+            "2001:4860:4860::8888",
+            "::ffff:8.8.8.8",
+            "64:ff9b::808:808",
+        ] {
+            assert_eq!(not_public(ip(address)), None, "{address}");
+        }
     }
 
     #[test]
