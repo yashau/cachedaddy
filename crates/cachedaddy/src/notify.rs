@@ -184,8 +184,13 @@ mod tests {
     }
 
     fn receive(socket: &UnixDatagram) -> String {
+        socket
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
         let mut buffer = [0; 4096];
-        let length = socket.recv(&mut buffer).unwrap();
+        let length = socket
+            .recv(&mut buffer)
+            .expect("nothing received within 5 s");
         String::from_utf8(buffer[..length].to_vec()).unwrap()
     }
 
