@@ -197,7 +197,7 @@ if ! sudo test -f "$dir/config.sh"; then
   sudo -u "$user" tar -xzf "$tarball" -C "$dir"
   sudo rm -- "$tarball"
 fi
-sudo -u "$user" bash "$patch" "$dir" "$url"
+sudo -u "$user" bash -s "$dir" "$url" <"$patch"
 rm -- "$patch"
 sudo -u "$user" bash -c "cd $dir && ./config.sh --unattended --replace --disableupdate --url https://github.com/$repo --token $token --name $label --labels $label --work _work" >/dev/null
 sudo systemd-run --quiet --unit="$label" --uid="$user" --gid="$user" --working-directory="$dir" "$dir/run.sh"
@@ -226,13 +226,13 @@ echo "the runner is not listening" >&2; exit 1
     grep -q "E2E-CHECK branch-isolation PASS" "$E2E_OUT/actions-run-b.log"
     check $? "actions: a sibling branch finds none of the other's caches (run $run_b)"
     on_server "$E2E_UNIT" "$before" <<'EOF' | tee "$E2E_OUT/actions-access.txt"
-sudo journalctl -u "$1" --since "$2" -o cat | jq -rR 'fromjson? | select(.cache == "actions") | "\(.method) \(.status) \(.result) \(.path | split("?")[0] | sub("^/(?<k>upload|download)/.*"; "/\(.k)/*") | sub("^/twirp/github.actions.results.api.v1."; ""))"' |
+sudo journalctl -u "$1" --since "$2" -o cat | jq -rR 'fromjson? | .fields // empty | select(.cache == "actions") | "\(.method) \(.status) \(.result) \(.path | split("?")[0] | sub("^/(?<k>upload|download)/.*"; "/\(.k)/*") | sub("^/twirp/github.actions.results.api.v1."; ""))"' |
   sort | uniq -c | sort -rn | head -30
 EOF
     ;;
 
   expired)
-    exp=$(grep -o 'E2E-TOKEN-EXP [0-9]*' "$E2E_OUT/actions-run-a.log" | head -1 | cut -d' ' -f2)
+    exp=$(grep -oE 'E2E-TOKEN-EXP [0-9]+' "$E2E_OUT/actions-run-a.log" | head -1 | cut -d' ' -f2)
     if [ -z "$exp" ]; then check 1 "actions: no expiring token was kept"; continue; fi
     wait=$((exp + 75 - $(date +%s)))
     if [ "$wait" -gt 0 ]; then echo "    waiting ${wait}s for the token to expire (exp $exp, leeway 60s)"; sleep "$wait"; fi
