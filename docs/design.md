@@ -510,7 +510,7 @@ grouping for stats (package, image, module...). Defaults below are configurable 
 
 | Module | Immutable | Mutable (default TTL) | Synthesised or rewritten |
 |---|---|---|---|
-| oci | blobs and manifests by digest | tags (10 min) | none; digests preserved |
+| oci | blobs and manifests by digest | tags (10 min, revalidated with `HEAD`), tag lists and referrers (10 min) | `/v2/`; digests preserved (see *OCI registries*) |
 | apt | `pool/` files | indexes (2 min), fetched whole, ordered upstream failover | none |
 | npm | tarballs | packuments (30 min, ETag) | tarball URLs |
 | pypi | files and their metadata, verified by the page's sha256 | project pages (10 min), the project list (1 day) | file links to the cache, every other byte (fragments, `data-*`, upload times) kept (see *PyPI*) |
@@ -689,6 +689,131 @@ older page for one TTL.
 658, 691, 700, 714, 740, 792), pypi.org's answers (headers and pages), the PyTorch and NVIDIA
 indexes' pages, and the request code of pip, uv and Poetry; proxpi's, devpi's and bandersnatch's
 handling and issue trackers, and warehouse's negotiation, were read for their quirks.
+
+## OCI registries
+
+`cachedaddy-proto-oci`, `type = "oci"`: a read-only pull-through cache of the OCI Distribution
+API in front of any number of upstream registries, by default the five most images come from
+(Docker Hub, ghcr.io, quay.io, registry.k8s.io, gcr.io), each named as image references name
+it (R1). Bytes are upstream's: manifests keep their digest, `Content-Type` and
+`Docker-Content-Digest` exactly.
+
+**Routing.** A cache answers at the root of its name (`path_prefix = "/"`), since every client
+asks for `/v2/` there. A request `/v2/<name>/<object>` picks its registry by, in order:
+
+1. the name's first component, when it is a configured registry: `/v2/ghcr.io/oras-project/oras/...`
+   (crane, skopeo, oras and podman naming the cache in the image reference; podman's and
+   containerd's mirrors configured with that path);
+2. containerd's `ns` query parameter, which it adds for a mirror: `/v2/library/alpine/...?ns=docker.io`;
+   an `ns` naming a registry not configured is 404, so a client never picks the upstream host;
+3. else the default registry (`docker.io` when configured): dockerd's `registry-mirrors`, which
+   sends Docker Hub's names with no registry.
+
+Docker Hub's one-component names mean `library/<name>` (`registries.<name>.library`, on for
+`docker.io` only), so `/v2/alpine`, `/v2/library/alpine` and `/v2/docker.io/library/alpine` are
+one image. Names, tags and digests are checked against the specification's grammar (400 for one
+that breaks it). Zot and Harbor route the same way, a path per upstream (Zot's `destination`,
+Harbor's proxy-cache project); distribution's proxy fronts one upstream per instance. One
+cache serving every registry keeps one store, one memory cap and one set of tokens; a cache
+per registry also works, each at the root of its own name.
+
+| Object | Class | Key |
+|---|---|---|
+| `/v2/` | synthesised: `200 {}`, `Docker-Distribution-API-Version: registry/2.0` | |
+| `manifests/<tag>` | mutable, `ttl` (`10m`) | `<registry>/<name>/manifests/<tag>#<variant>` |
+| `manifests/sha256:<hex>` | immutable, verified against the digest | `<registry>/-/manifests/sha256:<hex>` |
+| `blobs/sha256:<hex>` | immutable, verified against the digest | `<registry>/-/blobs/sha256:<hex>` |
+| `tags/list` (`n`, `last`) | mutable, `list_ttl` (`10m`) | `<registry>/<name>/tags/list?n=..&last=..` |
+| `referrers/sha256:<hex>` (`artifactType`) | mutable, `list_ttl` | `<registry>/<name>/referrers/...` |
+
+Objects by digest are shared across a registry (`-`) when the cache pulls anonymously, since
+anything it holds anyone could fetch; with an account they are kept per repository, so a
+private repository's objects are never served under another name. A digest of another algorithm
+(`sha512:`) is refused as unsupported: only SHA-256 is verified. `_catalog` is not served.
+
+**Manifests by tag.** Negotiated by `Accept`: the four types the cache knows (OCI index and
+manifest, Docker manifest list and schema 2) are asked for together, and every current client
+accepts all four (containerd's resolver, containers/image, which sends one `Accept` field per
+type, crane, oras), so they share one entry, variant `all`; a client accepting fewer gets an
+entry of its own, fetched with its own set. Schema 1 is never asked for (Docker Hub no longer
+serves it, and its digests are not of its bytes). A tag's manifest is also recorded under its
+digest (`Protocol::digest_key`), so containerd's `HEAD` of the tag followed by a `GET` of the
+same digest asks upstream once. Past its ttl a tag is revalidated with a `HEAD`
+(`Protocol::head_validator`, by `Docker-Content-Digest`; quay.io and gcr.io send no `ETag`):
+Docker Hub counts manifest `GET`s against its pull limit, not `HEAD`s, so a warm cache's tags
+cost nothing there. On the test VMs a cold `podman pull` of three Docker Hub images made six
+manifest `GET`s (a tag and a platform's manifest each), the revalidations only `HEAD`s.
+
+**Upstream auth.** The bearer flow (`token_request`, `token`): on a `401` from the registry, a
+`GET` of the challenge's realm with `service` and each `scope` (the repository's pull scope when
+the challenge names none), read as `token` or `access_token` with `expires_in` (60 s when
+absent, as the token specification says); the token is held per registry, repository and
+account (`token_scope`) and tried first. A registry's `username` and `password` go to its token
+endpoint only (never to the registry or a redirect), over HTTPS, or in plain HTTP to the
+registry's own origin. Clients are anonymous (R42): podman and crane ping `/v2/` first, and
+neither they nor containerd ask a registry that answers `200` there for a token.
+
+**Writes** (`POST`, `PUT`, `PATCH`, `DELETE`) are 405 with the specification's `UNSUPPORTED`,
+the code and status distribution's proxy answers. Every error the cache answers is in the
+specification's format (`Protocol::error_document`): `MANIFEST_UNKNOWN`, `BLOB_UNKNOWN` or
+`NAME_UNKNOWN` for a 404, `DIGEST_INVALID`, `NAME_INVALID`, `UNSUPPORTED`, `UNAUTHORIZED`,
+`DENIED`, `TOOMANYREQUESTS`, and distribution's `UNAVAILABLE` and `UNKNOWN` for 5xx.
+
+**Settings.**
+
+| Key | Default | Meaning |
+|---|---|---|
+| `registries` | the five above | a table per registry, keyed by its name as references spell it; naming any replaces the default list |
+| `registries.<name>.upstream` | `https://<name>`; `https://registry-1.docker.io` for `docker.io` | the API root (`http` or `https`, a host and port, no path); each registry its own |
+| `registries.<name>.username`, `password` | none | the account the cache pulls as (`password` a secret) |
+| `registries.<name>.library` | true for `docker.io` | one-component names mean `library/<name>` |
+| `default_registry` | `docker.io` when configured, else `""` (none: 404) | the registry of a request that names none |
+| `ttl` | `10m` | manifests by tag |
+| `list_ttl` | `10m` | tag lists and referrers |
+| `negative_ttl` | `1m` | an upstream 404 |
+
+Registries redirect blobs (and registry.k8s.io its manifests) to storage hosts, which the cache
+follows only when named in the core's `fetch.redirect_hosts` (blobs are verified whichever host
+serves them). Seen on 2026-11-29: `production.cloudfront.docker.com` (Docker Hub, also in
+Docker's allowlist docs), `pkg-containers.githubusercontent.com` (ghcr.io), `cdn01.quay.io`,
+`<region>-docker.pkg.dev` and `cdn.registry.k8s.io` (registry.k8s.io); gcr.io redirects to its
+own host. [examples/oci.toml](examples/oci.toml) has them all.
+
+**Clients**, with the cache at `cache.example.org` (plain HTTP needs each client's insecure
+switch, shown in brackets):
+
+| Client | Setting |
+|---|---|
+| containerd, nerdctl | `config_path = "/etc/containerd/certs.d"` (containerd's CRI registry setting; nerdctl reads that directory, or `~/.config/containerd/certs.d` rootless); per registry, `/etc/containerd/certs.d/<registry>/hosts.toml`: `server = "https://registry-1.docker.io"` (the registry's own) and `[host."https://cache.example.org"]` with `capabilities = ["pull", "resolve"]` (`http://` for plain HTTP). containerd adds `?ns=<registry>`; the server stays the fallback. Leaving out `resolve` sends tags to the registry and only digests to the cache |
+| dockerd | `daemon.json`: `"registry-mirrors": ["https://cache.example.org"]` (`"insecure-registries"` for plain HTTP). Docker Hub only: moby applies mirrors to the default index alone and keeps Docker Hub last in the endpoint list. Other registries by reference: `docker pull cache.example.org/ghcr.io/<repository>:<tag>` |
+| podman, buildah, CRI-O | `registries.conf`: `[[registry]] prefix = "docker.io"`, `location = "docker.io"`, and `[[registry.mirror]] location = "cache.example.org/docker.io"` (`insecure = true`); the same per registry. The registry itself is tried last |
+| skopeo | `docker://cache.example.org/docker.io/library/alpine:3.20` (`--src-tls-verify=false`), or the podman `registries.conf` |
+| crane | `crane pull cache.example.org/docker.io/library/alpine:3.20 a.tar` (`--insecure`) |
+| oras | `oras pull` / `oras cp cache.example.org/ghcr.io/<repository>:<tag>` (`--plain-http`, `--from-plain-http`) |
+
+**Choices.** One cache for many registries, routed by the name's first component, `ns` or the
+default, rather than a cache per registry: the spellings clients use differ (containerd's `ns`,
+podman's location path, dockerd's bare names), and all three reach one store. Tags revalidate
+with `HEAD` rather than a conditional `GET` (Docker Hub answers `If-None-Match` with 304, but only
+`HEAD` is documented as not counted). `tags/list` and `referrers` are cached for `list_ttl`;
+their `Link` pagination header is not kept (the core stores no `Link`), so a client paging with
+`n` sees the first page (Docker Hub and ghcr.io answered the whole list without `n` for the
+repositories tried). ghcr.io answers the referrers API 404, which clients take as the cue to use
+the referrers tag schema, served as an ordinary tag. An upstream
+`401` that survives the token flow (Docker Hub's answer for a repository that does not exist or
+is private) is the core's 502 (`UNAVAILABLE`), not a 404.
+
+**Checked** on 2026-11-29 against the OCI Distribution Specification (endpoints, the name, tag
+and digest grammar, `Docker-Content-Digest` and `Content-Length` on `HEAD`, the error codes, the
+referrers API and its tag fallback, `tags/list` pagination, redirects), the OCI Image
+Specification's media types, Docker's token authentication specification, Docker Hub's pull
+limit docs (a `GET` counts, a `HEAD` does not; `ratelimit-limit` and `ratelimit-remaining`, seen
+as `100;w=3600` anonymously), the answers of Docker Hub, ghcr.io, quay.io, registry.k8s.io and
+gcr.io (`HEAD` and small `GET`s), containerd's resolver (`Accept`, `HEAD` then `GET`, `ns`, next
+host on 404 and on any status above 399) and `hosts.toml` docs, moby's mirror code, containers/image's
+`Accept` list and `registries.conf` docs, distribution's proxy and error codes, Zot's mirroring
+docs and Harbor's proxy cache docs (Harbor also checks a cached tag with `HEAD`, for the same
+reason).
 
 ## TLS and access
 

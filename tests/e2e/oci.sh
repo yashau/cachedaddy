@@ -280,9 +280,18 @@ EOF
       check $? "oci: the warm pulls asked upstream nothing"
       ;;
     revalidate)
-      ! grep -E '^(registry-1\.docker\.io|ghcr\.io) GET ' "$E2E_OUT/oci-upstream-$step.txt" &&
-        grep -q '^registry-1\.docker\.io HEAD ' "$E2E_OUT/oci-upstream-$step.txt"
-      check $? "oci: past the ttl, tags are revalidated with HEAD only"
+      # Every tag renewed (not modified), nothing fetched again (no miss), and no GET to Docker
+      # Hub's registry (its tokens come from auth.docker.io; ghcr.io's from ghcr.io/token).
+      tags=$(grep -c . <<<"$IMAGES")
+      moved() { # <counter>: its change over the step
+        echo $(($(metric_sum "$1" 'cache="oci"' <"$E2E_OUT/oci-after.txt") -
+          $(metric_sum "$1" 'cache="oci"' <"$E2E_OUT/oci-before.txt")))
+      }
+      renewed=$(moved cachedaddy_not_modified_total) missed=$(moved cachedaddy_misses_total)
+      echo "  tags $tags, renewed $renewed, missed $missed"
+      [ "$missed" = 0 ] && [ "$renewed" = "$tags" ] &&
+        ! grep -q '^registry-1\.docker\.io GET ' "$E2E_OUT/oci-upstream-$step.txt"
+      check $? "oci: past the ttl, every tag is revalidated with HEAD, no manifest GET"
       ;;
     esac
     ;;
@@ -363,12 +372,13 @@ set -uo pipefail
 base=$HOME/$1 cache=$2
 cd "$base"
 fail=0
-podman tag "$cache/docker.io/library/alpine:3.20" "$cache/docker.io/library/pushed:x"
-if podman push --tls-verify=false "$cache/docker.io/library/pushed:x" >push.log 2>&1; then
+# A new tag of an image the cache holds: podman finds every blob there, then PUTs the manifest.
+podman tag "$cache/docker.io/library/alpine:3.20" "$cache/docker.io/library/alpine:e2e-push"
+if podman push --tls-verify=false "$cache/docker.io/library/alpine:e2e-push" >push.log 2>&1; then
   echo "the push succeeded" >&2; fail=1
 fi
-grep -i -m1 -E 'unsupported|405' push.log || { echo "no UNSUPPORTED in:" >&2; tail -3 push.log >&2; fail=1; }
-podman rmi "$cache/docker.io/library/pushed:x" >/dev/null
+grep -i -m1 -E 'unsupported' push.log || { echo "no UNSUPPORTED in:" >&2; tail -3 push.log >&2; fail=1; }
+podman rmi "$cache/docker.io/library/alpine:e2e-push" >/dev/null
 rm -f push.log
 answer=$(curl -s -w ' %{http_code}' -X POST "http://$cache/v2/library/alpine/blobs/uploads/")
 echo "POST: $answer"

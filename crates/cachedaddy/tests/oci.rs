@@ -765,3 +765,32 @@ async fn a_blob_that_is_not_its_digest_is_never_stored() {
     );
     cache.stop().await;
 }
+
+/// The shipped example configuration is valid, and check-config prints it resolved, the
+/// password redacted.
+#[test]
+fn check_config_accepts_the_example() {
+    let example = concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/examples/oci.toml");
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_cachedaddy"))
+        .args(["check-config", "--config", example])
+        .env_clear()
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    for resolved in [
+        r#"upstream = "https://registry-1.docker.io""#,
+        r#"password = "<redacted>""#,
+        r#"upstream = "https://registry.k8s.io""#,
+        r#"upstream = "http://registry.internal.example.org:5000""#,
+        r#"default_registry = "docker.io""#,
+        r#"ttl = "10m""#,
+    ] {
+        assert!(stdout.contains(resolved), "{resolved} not in:\n{stdout}");
+    }
+    assert!(!stdout.contains("dckr_pat_example"), "{stdout}");
+}

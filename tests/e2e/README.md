@@ -109,6 +109,30 @@ must make no upstream request); `parallel` runs 16 cold `uv pip install`s at onc
 upstream fetches against the objects; `clients` checks `[[tool.uv.index]]`, poetry, pipx and
 `--extra-index-url` across two caches; `stop` disables the unit and deletes its data.
 
+## The OCI registry cache
+
+[oci.sh](oci.sh) runs on its own unit (`cachedaddy-oci`, plain HTTP on port 18103, admin on
+`127.0.0.1:28103`, data in `/var/lib/cachedaddy-oci`): one `oci` cache at the root of the
+listener in front of Docker Hub, ghcr.io, quay.io, registry.k8s.io and gcr.io, tags fresh for
+`E2E_OCI_TTL` (`90s`, so revalidation can be watched). It needs `E2E_SERVER`, `E2E_CLIENT` and
+the binary, plus podman, mise (oras and crane through it) and jq on the client; `E2E_OCI_*` at
+its top change the port, the images and the parallel pull. Under 0.5 GB from the internet, a
+few dozen Docker Hub manifest `GET`s:
+
+```sh
+./oci.sh ratelimit setup client direct cold warm revalidate containerd mirror push parallel ratelimit stop
+```
+
+`direct` reads each image's digests straight from its registry; `cold`, `warm` and `revalidate`
+pull alpine, nginx (a multi-arch index), python:3.13-slim and a ghcr.io image with podman through
+the cache and compare digests and image IDs with the direct ones (the warm run, with crane and
+oras too, must make no upstream request; past the ttl only `HEAD`s may go upstream);
+`containerd` sends containerd's requests (`HEAD` of the tag with `?ns=`, `GET` by digest) and
+dockerd's mirror path with curl, for registries podman does not pull from; `mirror` pulls with a
+podman `registries.conf` mirror; `push` checks pushes get `UNSUPPORTED`; `parallel` runs 16
+cold `crane pull`s of one image and counts upstream fetches per blob; `ratelimit` prints Docker
+Hub's rate-limit headers for the address (a `HEAD`, which is not counted).
+
 The scripts change the server: they restart cachedaddy, add and remove a systemd drop-in, edit
 the github cache's `max_size` in the configuration, and add nftables tables (`e2e_block`, removed
 after the test, and `e2e_acct`, a counter). Use hosts that exist for this.
