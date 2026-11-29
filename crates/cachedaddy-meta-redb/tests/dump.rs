@@ -34,6 +34,7 @@ fn entry(digest: Digest, size: u64, secs: u64) -> Entry {
         },
         fetched_at: UNIX_EPOCH + Duration::from_secs(secs),
         last_used: UNIX_EPOCH + Duration::from_secs(secs) + Duration::from_nanos(5),
+        group: Some("left-pad".to_owned()),
     }
 }
 
@@ -276,7 +277,7 @@ async fn the_dump_format_is_exactly_as_documented() {
             "{{\"blob\":{{\"digest\":\"{d}\",\"size\":10,\"last_used_ns\":100000000005,\"orphaned_at_ns\":null}}}}\n",
             "{{\"entry\":{{\"cache\":\"npm\",\"key\":\"/left-pad\",\"digest\":\"{d}\",\"size\":10,",
             "\"headers\":[[\"content-type\",\"application/json\"],[\"x-note\",\"a \\\"quoted\\\" value, ünïcode\"]],",
-            "\"etag\":\"\\\"abc\\\"\",\"last_modified\":null,\"fetched_at_ns\":100000000000,\"last_used_ns\":100000000005}}}}\n",
+            "\"etag\":\"\\\"abc\\\"\",\"last_modified\":null,\"fetched_at_ns\":100000000000,\"last_used_ns\":100000000005,\"group\":\"left-pad\"}}}}\n",
             "{{\"state\":{{\"key\":\"acme/x\",\"value\":\"e30=\"}}}}\n",
             "{{\"stats\":{{\"period\":\"hour\",\"start_s\":1764403200,\"cache\":\"npm\",\"kind\":\"cache\",",
             "\"name\":\"\",\"counts\":{{{c}}}}}}}\n",

@@ -23,16 +23,39 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError, RwLock, Weak};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use cachedaddy_api::{
-    CacheName, Dimension, DimensionKind, MetadataStore, Period, Result, StatsCounts, StatsFlush,
-    StatsQuery, StatsRow,
+    CacheName, Dimension, DimensionKind, GroupUsage, MetadataStore, Period, Result, StatsCounts,
+    StatsFlush, StatsQuery, StatsRow, UsageOrder,
 };
 use serde_json::{Map, Value, json};
 
 use crate::net::AddrPrefix;
 use crate::settings;
 
-/// The group the groups past `[stats] max_groups` count under, in a bucket.
+/// The group the groups past `[stats] max_groups` count under, in a bucket, and those whose names
+/// are longer than [`MAX_GROUP_NAME`].
 pub const OTHER_GROUP: &str = "~other";
+
+/// The longest group name counted under its own name, in bytes: longer than any package, image,
+/// module or crate name the protocols make (npm's 214, an OCI repository's 255 with its
+/// registry), so only made-up names count as [`OTHER_GROUP`]. With `max_groups` it bounds the
+/// accumulator's memory ([`memory_bound`]).
+pub const MAX_GROUP_NAME: usize = 512;
+
+/// What one row of the accumulator can take, at most, in bytes: its name (at most
+/// [`MAX_GROUP_NAME`]), the map's slot (a `String` and twelve `AtomicU64`s, 120 bytes, at the
+/// hash map's 7/8 load and its control byte), the allocator's rounding of the name, and the copy
+/// a flush takes (cache and row names, a [`Dimension`], the counts) and the API's live peek holds.
+const ROW_BOUND: u64 = 2048;
+
+/// The most memory the stats accumulator holds (R28), counted against the memory cap: per cache,
+/// its totals, at most `max_groups` groups and one row per named client, each at most
+/// [`ROW_BOUND`] bytes. With the defaults (1000 groups) that is about 2 MiB a cache; a reload
+/// that adds caches is not counted again until a restart.
+#[must_use]
+pub fn memory_bound(settings: &settings::Stats, caches: usize) -> u64 {
+    let rows = 1 + settings.max_groups as u64 + settings.clients.len() as u64;
+    caches as u64 * rows * ROW_BOUND
+}
 
 /// Where the time comes from: the system clock, or a test's.
 pub trait Clock: Send + Sync + fmt::Debug {
@@ -106,6 +129,21 @@ struct CacheCounters {
     total: Counters,
     groups: HashMap<String, Counters>,
     clients: HashMap<String, Counters>,
+}
+
+impl CacheCounters {
+    /// A group's counters, made if absent: past `max_groups` this bucket, or for a name longer
+    /// than [`MAX_GROUP_NAME`], those of [`OTHER_GROUP`].
+    fn group(&mut self, group: &str, max_groups: usize) -> &Counters {
+        let name = if self.groups.contains_key(group)
+            || (self.groups.len() < max_groups && group.len() <= MAX_GROUP_NAME)
+        {
+            group
+        } else {
+            OTHER_GROUP
+        };
+        self.groups.entry(name.to_owned()).or_default()
+    }
 }
 
 /// What the accumulator needs of the configuration.
@@ -188,7 +226,7 @@ impl Accumulator {
         };
         let shape = self.shape.get();
         let client = shape.and_then(|shape| shape.client(request.client));
-        let max_groups = shape.map_or(settings::Stats::default().max_groups, |s| s.max_groups);
+        let max_groups = self.max_groups();
         {
             let caches = self.read();
             if let Some(cache) = caches.get(request.cache) {
@@ -211,24 +249,47 @@ impl Accumulator {
         let cache = caches.entry(request.cache.to_owned()).or_default();
         add(&cache.total);
         if let Some(group) = request.group {
-            let name = if cache.groups.contains_key(group) || cache.groups.len() < max_groups {
-                group
-            } else {
-                OTHER_GROUP
-            };
-            add(cache.groups.entry(name.to_owned()).or_default());
+            add(cache.group(group, max_groups));
         }
         if let Some(client) = client {
             add(cache.clients.entry(client.to_owned()).or_default());
         }
     }
 
-    /// Adds an upstream body's bytes, and whether its call failed, to a cache.
-    pub(crate) fn upstream(&self, cache: &str, bytes: u64, failed: bool) {
-        self.total(cache, |counters| {
+    /// Adds an upstream body's bytes, and whether its call failed, to a cache and to the group
+    /// of the request whose fetch it is (a coalesced fetch's: the first request's, whose key the
+    /// others share, and so its group).
+    pub(crate) fn upstream(&self, cache: &str, group: Option<&str>, bytes: u64, failed: bool) {
+        let add = |counters: &Counters| {
             counters.add(slot::UPSTREAM_BYTES, bytes);
             counters.add(slot::UPSTREAM_ERRORS, u64::from(failed));
-        });
+        };
+        let Some(group) = group else {
+            self.total(cache, add);
+            return;
+        };
+        {
+            let caches = self.read();
+            if let Some(counters) = caches.get(cache)
+                && let Some(grouped) = counters.groups.get(group)
+            {
+                add(&counters.total);
+                add(grouped);
+                return;
+            }
+        }
+        let max_groups = self.max_groups();
+        let mut caches = self.write();
+        let counters = caches.entry(cache.to_owned()).or_default();
+        add(&counters.total);
+        add(counters.group(group, max_groups));
+    }
+
+    /// `[stats] max_groups`, or its default before a history is started.
+    fn max_groups(&self) -> usize {
+        self.shape
+            .get()
+            .map_or(settings::Stats::default().max_groups, |s| s.max_groups)
     }
 
     /// Adds evicted entries to a cache.
@@ -286,7 +347,7 @@ impl Accumulator {
             let cache = caches.entry(cache.clone()).or_default();
             let counters = match dimension {
                 Dimension::Cache => &cache.total,
-                Dimension::Group(name) => cache.groups.entry(name.clone()).or_default(),
+                Dimension::Group(name) => cache.group(name, usize::MAX),
                 Dimension::Client(name) => cache.clients.entry(name.clone()).or_default(),
             };
             counters.put_back(counts);
@@ -618,6 +679,7 @@ impl Stats {
             total.insert(window.to_owned(), json!(all));
         }
         let mut storage_total = 0u64;
+        let mut objects_total = 0u64;
         let mut listed = Vec::new();
         for (cache, mut fields) in per_cache {
             let configured = caches.iter().find(|(name, _)| name.as_str() == cache);
@@ -630,8 +692,11 @@ impl Stats {
             item.insert("configured".to_owned(), json!(configured.is_some()));
             if let Some((name, _)) = configured {
                 let size = self.store.cache_size(name.clone()).await?;
+                let objects = self.store.cache_objects(name.clone()).await?;
                 storage_total += size;
+                objects_total += objects;
                 item.insert("storage_bytes".to_owned(), json!(size));
+                item.insert("objects".to_owned(), json!(objects));
             }
             item.append(&mut fields);
             listed.push(Value::Object(item));
@@ -641,6 +706,7 @@ impl Stats {
             json!(self.store.total_size().await?),
         );
         total.insert("storage_bytes_cached".to_owned(), json!(storage_total));
+        total.insert("objects".to_owned(), json!(objects_total));
         Ok(json!({
             "generated_at": rfc3339(now),
             "bucket_seconds": bucket,
@@ -770,11 +836,16 @@ impl Stats {
     }
 
     /// `/stats/top`: the groups or named clients with the most of one count over the last 24
-    /// hours, 7 or 30 days, for every cache or one.
+    /// hours, 7 or 30 days, for every cache or one; or the groups holding the most storage or
+    /// objects now. Groups carry their storage and objects now beside their counts.
     ///
     /// # Errors
     ///
     /// [`cachedaddy_api::Error::Invalid`] for a bad parameter; the store's error.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "the parameters, the two rankings and the items, read in one place"
+    )]
     pub async fn top(&self, params: &Params) -> Result<Value> {
         let now = self.clock.now();
         let invalid = |message: String| cachedaddy_api::Error::Invalid(message);
@@ -800,12 +871,23 @@ impl Stats {
             }
         };
         let sort = params.get("sort").unwrap_or("requests");
-        let index = SORTS.iter().position(|name| *name == sort).ok_or_else(|| {
-            invalid(format!(
-                "sort must be one of {}, not {sort:?}",
+        let usage = match sort {
+            "storage_bytes" => Some(UsageOrder::Bytes),
+            "objects" => Some(UsageOrder::Objects),
+            _ => None,
+        };
+        let index = SORTS.iter().position(|name| *name == sort);
+        if index.is_none() && usage.is_none() {
+            return Err(invalid(format!(
+                "sort must be one of {}, storage_bytes, objects, not {sort:?}",
                 SORTS.join(", ")
-            ))
-        })?;
+            )));
+        }
+        if usage.is_some() && kind != DimensionKind::Group {
+            return Err(invalid(format!(
+                "sort={sort} ranks groups by what they hold: it needs by=group"
+            )));
+        }
         let limit = match params.get("limit") {
             Some(limit) => limit
                 .parse::<usize>()
@@ -840,24 +922,63 @@ impl Stats {
             .or_default()
             .add(&row.counts);
         }
-        let mut items: Vec<((String, String), StatsCounts)> = sums.into_iter().collect();
-        // Most first; ties by cache and name, so the order is stable.
-        items.sort_by(|a, b| {
-            b.1.counts()[index]
-                .cmp(&a.1.counts()[index])
-                .then(a.0.cmp(&b.0))
-        });
-        items.truncate(limit);
+        // Ranked by what the groups hold now (the store keeps it with the entries), or by a
+        // count over the window; most first, ties by cache and name, so the order is stable.
+        let (items, held): (Vec<Ranked>, Vec<GroupUsage>) = if let Some(order) = usage {
+            let held = self.store.top_groups(cache.clone(), order, limit).await?;
+            let items = held
+                .iter()
+                .map(|usage| {
+                    let key = (usage.cache.as_str().to_owned(), usage.group.clone());
+                    let counts = sums.get(&key).copied().unwrap_or_default();
+                    (key, counts)
+                })
+                .collect();
+            (items, held)
+        } else {
+            let index = index.unwrap_or_default();
+            let mut items: Vec<Ranked> = sums.into_iter().collect();
+            items.sort_by(|a, b| {
+                b.1.counts()[index]
+                    .cmp(&a.1.counts()[index])
+                    .then(a.0.cmp(&b.0))
+            });
+            items.truncate(limit);
+            let held = if kind == DimensionKind::Group {
+                let groups = items
+                    .iter()
+                    .filter_map(|((cache, name), _)| {
+                        Some((CacheName::new(cache).ok()?, name.clone()))
+                    })
+                    .collect();
+                self.store.group_usage(groups).await?
+            } else {
+                Vec::new()
+            };
+            (items, held)
+        };
         let items: Vec<Value> = items
             .into_iter()
             .map(|((cache, name), counts)| {
                 let mut item = Map::new();
-                item.insert("cache".to_owned(), json!(cache));
-                item.insert("name".to_owned(), json!(name));
                 if let Value::Object(mut fields) = json!(counts) {
                     item.append(&mut fields);
                 }
-                Value::Object(item)
+                if kind == DimensionKind::Group {
+                    let now = held
+                        .iter()
+                        .find(|u| u.cache.as_str() == cache && u.group == name);
+                    item.insert(
+                        "storage_bytes".to_owned(),
+                        json!(now.map_or(0, |u| u.bytes)),
+                    );
+                    item.insert("objects".to_owned(), json!(now.map_or(0, |u| u.objects)));
+                }
+                let mut named = Map::new();
+                named.insert("cache".to_owned(), json!(cache));
+                named.insert("name".to_owned(), json!(name));
+                named.append(&mut item);
+                Value::Object(named)
             })
             .collect();
         Ok(json!({
@@ -869,6 +990,9 @@ impl Stats {
         }))
     }
 }
+
+/// One item `/stats/top` ranks: (cache, group or client) and its counts over the window.
+type Ranked = ((String, String), StatsCounts);
 
 /// The counts `/stats/top` sorts by, in [`StatsCounts::counts`] order.
 const SORTS: [&str; 12] = [
