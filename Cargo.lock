@@ -218,6 +218,7 @@ dependencies = [
  "cachedaddy-meta-pg",
  "cachedaddy-meta-redb",
  "cachedaddy-proto-http",
+ "cachedaddy-proto-maven",
  "cachedaddy-proto-npm",
  "cachedaddy-proto-oci",
  "cachedaddy-proto-pypi",
@@ -370,6 +371,16 @@ dependencies = [
 
 [[package]]
 name = "cachedaddy-proto-http"
+version = "0.0.0"
+dependencies = [
+ "cachedaddy-api",
+ "http",
+ "serde",
+ "toml",
+]
+
+[[package]]
+name = "cachedaddy-proto-maven"
 version = "0.0.0"
 dependencies = [
  "cachedaddy-api",

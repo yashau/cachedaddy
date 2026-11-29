@@ -1,0 +1,183 @@
+//! The Maven repository protocol of cachedaddy (`type = "maven"`, R5): a read-only pull-through
+//! cache of one repository in the Maven 2 layout (Maven Central by default, or the Gradle plugin
+//! portal, Google's repository, `JitPack`, a vendor's), each repository its own cache.
+//!
+//! - **Release files** (jars, poms, `.module` files, aars, sources and javadoc jars, their
+//!   checksum files and `.asc` signatures) are immutable: a repository never lets a release be
+//!   deployed twice.
+//! - **`maven-metadata.xml`** at the group, artifact and SNAPSHOT version level, with its
+//!   checksum files, is mutable, fresh for `metadata_ttl` (10 minutes), as are
+//!   `archetype-catalog.xml` and `.meta/prefixes.txt` at the root.
+//! - **SNAPSHOT files** (`<version>-SNAPSHOT` directories, timestamped or not) are mutable,
+//!   fresh for `snapshot_ttl` (10 minutes).
+//! - **Anything else** is 404 without asking upstream (`layout = "strict"`), or mutable like
+//!   metadata (`layout = "permissive"`). Writes (`mvn deploy`'s `PUT`) are 405.
+//!
+//! Every file is stored as upstream sent it, with the repository's `x-checksum-*` fields, which
+//! Maven Resolver and Gradle read instead of fetching the `.sha1`. An artefact is verified
+//! against upstream's SHA-256 when the repository gives one: its `x-checksum-sha256` field, or
+//! with `sha256_files = true` its `.sha256` file, fetched first.
+
+mod config;
+mod path;
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use cachedaddy_api::{
+    BoxFuture, CacheKey, Class, Digest, Error, Headers, Method, Plan, Request, Result,
+    UpstreamRequest,
+};
+
+pub use config::{Layout, MavenConfig, Upstream, Upstreams, Versions};
+
+use path::{Kind, Path};
+
+/// The upstream fields kept with each file and replayed: the checksums repositories name in
+/// their answers. Maven Resolver reads `x-checksum-sha1` and `x-checksum-md5` ("Central
+/// style") or Google Cloud Storage's `x-goog-meta-checksum-*`, Gradle `x-checksum-sha1`;
+/// Artifactory also sends `x-checksum-sha256`.
+const CHECKSUM_FIELDS: [&str; 6] = [
+    "x-checksum-sha1",
+    "x-checksum-md5",
+    "x-checksum-sha256",
+    "x-checksum-sha512",
+    "x-goog-meta-checksum-sha1",
+    "x-goog-meta-checksum-md5",
+];
+
+/// The factory, registered as `type = "maven"`.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Factory;
+
+impl cachedaddy_api::Factory for Factory {
+    type Plugin = dyn cachedaddy_api::Protocol;
+    type Config = MavenConfig;
+    const TYPE: &'static str = "maven";
+
+    fn build(&self, config: MavenConfig) -> BoxFuture<'static, Result<Arc<Self::Plugin>>> {
+        Box::pin(async move { Ok(Arc::new(Maven::new(config)) as Arc<Self::Plugin>) })
+    }
+}
+
+/// One `maven` cache.
+#[derive(Debug)]
+pub struct Maven {
+    config: MavenConfig,
+}
+
+impl Maven {
+    /// A cache with these settings.
+    #[must_use]
+    pub const fn new(config: MavenConfig) -> Self {
+        Self { config }
+    }
+
+    /// The class of a path, or 404 for one the settings do not serve.
+    fn class(&self, kind: Kind) -> Result<Class> {
+        let metadata = Class::Mutable {
+            ttl: self.config.metadata_ttl.0,
+        };
+        let versions = self.config.versions;
+        Ok(match kind {
+            Kind::Release if versions == Versions::Snapshot => return Err(Error::NotFound),
+            Kind::Snapshot | Kind::Metadata { snapshot: true } if versions == Versions::Release => {
+                return Err(Error::NotFound);
+            }
+            Kind::Release => Class::Immutable,
+            Kind::Snapshot => Class::Mutable {
+                ttl: self.config.snapshot_ttl.0,
+            },
+            Kind::Metadata { .. } | Kind::Index => metadata,
+            Kind::Listing | Kind::Other => match self.config.layout {
+                Layout::Strict => return Err(Error::NotFound),
+                Layout::Permissive => metadata,
+            },
+        })
+    }
+
+    fn upstreams(&self, path: &str) -> Vec<UpstreamRequest> {
+        self.config
+            .upstream
+            .0
+            .iter()
+            .map(|upstream| UpstreamRequest {
+                method: Method::Get,
+                url: format!("{}{path}", upstream.as_str()),
+                headers: Headers::new(),
+            })
+            .collect()
+    }
+}
+
+/// Reads a checksum file: the hex digest alone (what Maven and Gradle write), followed by
+/// whitespace and a file name (`sha256sum`'s form), or after `=` (BSD's `SHA256 (file) = hex`).
+fn read_checksum(document: &[u8]) -> Option<Digest> {
+    let text = std::str::from_utf8(document).ok()?.trim();
+    let hex = match text.rsplit_once('=') {
+        Some((_, hex)) => hex.trim(),
+        None => text.split_whitespace().next()?,
+    };
+    hex.parse().ok()
+}
+
+impl cachedaddy_api::Protocol for Maven {
+    fn classify(&self, request: &Request) -> Result<Plan> {
+        if !matches!(request.method, Method::Get | Method::Head) {
+            return Err(Error::Unsupported(
+                "this Maven cache is read-only: deploy to the repository itself".to_owned(),
+            ));
+        }
+        // No Maven client sends a query, and a repository's file does not depend on one: it is
+        // left out of the key and of the upstream request.
+        let path = Path::parse(&request.path)?;
+        let kind = path.kind();
+        let class = self.class(kind)?;
+        Ok(Plan {
+            key: CacheKey::new(path.key()),
+            class,
+            upstreams: self.upstreams(&path.upstream()),
+            // Known only from the upstream's answer or its checksum file (below).
+            expected_digest: None,
+            rewrite: false,
+            group: path.group(kind),
+        })
+    }
+
+    fn negative_ttl(&self) -> Duration {
+        self.config.negative_ttl.0
+    }
+
+    fn stored_fields(&self) -> &'static [&'static str] {
+        &CHECKSUM_FIELDS
+    }
+
+    fn answer_digest(&self, _plan: &Plan, headers: &Headers) -> Option<Digest> {
+        // The field names the answer's own body, whatever the file is.
+        headers.get("x-checksum-sha256")?.trim().parse().ok()
+    }
+
+    fn checksum_request(&self, plan: &Plan) -> Option<UpstreamRequest> {
+        if !self.config.sha256_files {
+            return None;
+        }
+        // The key is a path already decoded and checked.
+        let path = Path::parse(plan.key.as_str()).ok()?;
+        let artefact = matches!(path.kind(), Kind::Release | Kind::Snapshot)
+            && path.checksum().is_none()
+            && !path.signature();
+        if !artefact {
+            return None;
+        }
+        let mut request = plan.upstreams.first()?.clone();
+        request.url.push_str(".sha256");
+        Some(request)
+    }
+
+    fn checksum(&self, document: &[u8]) -> Option<Digest> {
+        read_checksum(document)
+    }
+}
+
+#[cfg(test)]
+mod tests;
