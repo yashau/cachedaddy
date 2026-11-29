@@ -138,6 +138,7 @@ impl Pypi {
             expected_digest: None,
             rewrite: true,
             group,
+            fresh_after: Vec::new(),
         })
     }
 
@@ -158,6 +159,7 @@ impl Pypi {
             expected_digest: file.expected,
             rewrite: false,
             group: files::project_of(&file.filename),
+            fresh_after: Vec::new(),
         })
     }
 

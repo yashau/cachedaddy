@@ -145,6 +145,13 @@ pub struct Plan {
     pub rewrite: bool,
     /// The stats group the request counts under (a package, image, module or crate), if any.
     pub group: Option<String>,
+    /// Keys of entries in the same cache that a [`Class::Mutable`] entry must be no older than
+    /// to be fresh: an apt index file is fresh only while it was fetched at or after its
+    /// suite's `InRelease`, so revalidating the `InRelease` revalidates the index files, and a
+    /// client never gets an index older than the signed list of hashes it was served (apt's
+    /// "Hash Sum mismatch"). Empty for no such bond. When none of them is cached, the entry is
+    /// revalidated whatever its TTL. Other classes ignore it.
+    pub fresh_after: Vec<CacheKey>,
 }
 
 /// How an object is cached.
