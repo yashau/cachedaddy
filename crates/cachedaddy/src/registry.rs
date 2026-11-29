@@ -80,6 +80,8 @@ impl Registry {
         registry.coordinator.add(cachedaddy_coord_pg::Factory);
         #[cfg(feature = "dns-rfc2136")]
         registry.dns.add(cachedaddy_dns_rfc2136::Factory);
+        #[cfg(feature = "proto-actions")]
+        registry.protocol.add(cachedaddy_proto_actions::Factory);
         #[cfg(feature = "proto-apt")]
         registry.protocol.add(cachedaddy_proto_apt::Factory);
         #[cfg(feature = "proto-composer")]

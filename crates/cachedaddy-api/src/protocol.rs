@@ -70,6 +70,17 @@ pub trait Protocol: Send + Sync + Debug {
         false
     }
 
+    /// Whether a [`Class::PassThrough`] request's own `Authorization` goes to its upstream, to
+    /// that upstream's origin only (never to a redirect elsewhere). Client credentials never go
+    /// upstream (R22) but here: the Actions cache forwards the calls it does not implement
+    /// (artifacts) to GitHub's results service with the job's runtime token, which is the
+    /// credential that service needs. A protocol answering `true` must limit it to GitHub's
+    /// results host. The default is `false`.
+    fn forwards_authorization(&self, request: &Request, plan: &Plan) -> bool {
+        let _ = (request, plan);
+        false
+    }
+
     /// Eviction defaults for a cache whose data cannot be refetched (the Actions cache, R46),
     /// applied where its configuration sets none. The default is none: an ordinary cache.
     fn retention(&self) -> Option<Retention> {

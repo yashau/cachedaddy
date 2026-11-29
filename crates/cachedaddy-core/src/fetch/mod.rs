@@ -42,7 +42,8 @@ use bytes::{Bytes, BytesMut};
 use cachedaddy_api::{
     Acquired, Algorithm, BlobStore, BoxFuture, ByteRange, ByteStream, CacheKey, CacheName,
     Checksum, Class, Coordinator, Digest, Document, Entry, EntryKey, Error, Freshness, Headers,
-    Lease, LeaseKey, MetadataStore, Method, Plan, Request, Result, UpstreamRequest, Validators,
+    Lease, LeaseKey, MetadataStore, Method, Plan, Request, Result, Secret, UpstreamRequest,
+    Validators,
 };
 use http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header};
 use opentelemetry::KeyValue;
@@ -882,9 +883,23 @@ impl Inner {
 
     /// Forwards a request upstream and streams the answer back, storing nothing.
     async fn pass_through(&self, route: &Route, request: &Request, plan: &Plan) -> Response {
+        // Client credentials never go upstream (R22), but for a protocol that must forward them
+        // to its own upstream (the Actions cache's artifact calls), and then only to its origin.
+        let forwarded = route
+            .protocol
+            .forwards_authorization(request, plan)
+            .then(|| request.headers.get("authorization").map(Secret::new))
+            .flatten();
         let answer = self
             .client
-            .first(route, &plan.upstreams, None, &request.body, "identity")
+            .first_as(
+                route,
+                &plan.upstreams,
+                None,
+                &request.body,
+                "identity",
+                forwarded.as_ref(),
+            )
             .await;
         let answer = match answer {
             Ok(answer) => answer,

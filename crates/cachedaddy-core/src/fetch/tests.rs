@@ -610,6 +610,10 @@ struct Proto {
 }
 
 impl Protocol for Proto {
+    fn forwards_authorization(&self, request: &Request, _plan: &Plan) -> bool {
+        request.path.starts_with("/f/")
+    }
+
     fn classify(&self, request: &Request) -> Result<Plan> {
         let path = request.path.trim_start_matches('/');
         let (kind, rest) = path.split_once('/').unwrap_or((path, ""));
@@ -674,7 +678,9 @@ impl Protocol for Proto {
                 plan.expected_digest = Some(hex.parse()?);
                 plan.upstreams = vec![upstream(format!("{}/{rest}", self.upstream))];
             }
-            "p" => plan.class = Class::PassThrough,
+            // `f`: passed through with the client's own `Authorization`
+            // ([`Proto::forwards_authorization`]).
+            "p" | "f" => plan.class = Class::PassThrough,
             "s" => {
                 plan.class = Class::Synthesised;
                 plan.upstreams.clear();
@@ -1469,6 +1475,32 @@ async fn a_token_realm_on_another_host_reaches_no_private_address_unless_allowed
     assert_eq!(allowed.status, 200, "{allowed:?}");
     assert_eq!(allowed.text(), "secret");
     assert_eq!(h.upstream.count("/token?scope=repo:pull"), 1);
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn a_protocol_may_forward_the_clients_authorization_to_its_own_origin_only() {
+    let h = Harness::new().await;
+    let job = [("authorization", "Bearer job-token")];
+    assert_eq!(h.get_with("/f/echo", &job).await.status, 200);
+    assert_eq!(
+        h.upstream.seen("/echo")[0].headers["authorization"],
+        "Bearer job-token",
+        "the client's own, in place of the cache's"
+    );
+    // Not to another origin it is redirected to.
+    assert_eq!(
+        h.get_with("/f/away-allowed", &job).await.text(),
+        "hello world"
+    );
+    let landed = h.upstream.seen("/hello");
+    assert!(!landed[0].headers.contains_key("authorization"));
+    // And never for a protocol that does not ask.
+    assert_eq!(h.get_with("/p/echo", &job).await.status, 200);
+    assert_eq!(
+        h.upstream.seen("/echo")[1].headers["authorization"],
+        "Basic dXNlcjpwYXNz"
+    );
     h.stop().await;
 }
 
