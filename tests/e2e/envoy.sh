@@ -12,7 +12,7 @@
 #   proxy-h1 / proxy-h2 / proxy-defaults / proxy-noscrub
 #             renders envoy.yaml and restarts Envoy: the tuned configuration to cachedaddy over
 #             HTTP/1.1, the same over h2c, Envoy's default timeouts (HTTP/1.1), and the tuned
-#             one without removing the client's Forwarded and X-Forwarded-Host.
+#             one without removing the client's X-Forwarded-Host.
 #   fresh     restarts cachedaddy on an empty store.
 #   urls      every rewriting protocol's documents through Envoy name https://<name>:<port>,
 #             never cachedaddy's own address.
@@ -22,7 +22,9 @@
 #   timeout   a download throttled past 15 s through Envoy (the large file and an OCI layer):
 #             it must complete under the tuned configuration and is reset under the defaults.
 #   spoof     forwarding fields a client sends through Envoy, and straight to cachedaddy's
-#             port from an untrusted address: neither changes base_url or the client address.
+#             port from an untrusted address: neither changes base_url or the client address
+#             (under proxy-noscrub, the client's X-Forwarded-Host sets base_url's authority,
+#             and its Forwarded still changes nothing).
 #   untrusted cachedaddy without trusted_proxies behind the same Envoy: base_url falls back to
 #             the socket's scheme, and npm fails on the tarball URLs; trusted_proxies restored.
 #   cleanup   stops and removes both units, their data, configuration and binaries, the CA from
@@ -635,7 +637,7 @@ dl=$(curl -fsS "$cache/crates/index/config.json" -H "Forwarded: for=192.0.2.66;p
   -H "X-Forwarded-Host: $name:9998" -H 'X-Forwarded-Proto: http' -H 'X-Forwarded-For: 127.0.0.1' | jq -r .dl)
 echo "  through Envoy ($mode), with Forwarded, X-Forwarded-Host, -Proto and -For from the client: dl = $dl"
 case $mode:$dl in
-noscrub:"http://$name:9999/"*) exit 0 ;; # Forwarded wins, and Envoy passed it on
+noscrub:"https://$name:9998/"*) exit 0 ;; # Envoy passed X-Forwarded-Host on; Forwarded ignored
 noscrub:*) exit 1 ;;
 *:"$cache/"*) exit 0 ;;
 *) exit 1 ;;
@@ -643,19 +645,14 @@ esac
 EOF
     ok=$?
     if [ "$mode" = noscrub ]; then
-      check $ok "envoy: without removing them, a client's Forwarded through Envoy sets base_url"
+      check $ok "envoy: without removing it, a client's X-Forwarded-Host through Envoy sets base_url, its Forwarded nothing"
     else
       check $ok "envoy: a client's forwarding fields through Envoy change nothing ($mode)"
     fi
     client=$(access_since "$since" | jq -r 'select(.cache == "crates") | .client' | sort -u | xargs)
     echo "  client address in the access log: $client"
-    if [ "$mode" = noscrub ]; then
-      [ "$client" = 192.0.2.66 ]
-      check $? "envoy: without removing it, a client's Forwarded sets the client address"
-    else
-      [ "$client" = "${E2E_CLIENT_ADDR:-${E2E_CLIENT#*@}}" ]
-      check $? "envoy: the access log names the client's own address, not a claimed one"
-    fi
+    [ "$client" = "${E2E_CLIENT_ADDR:-${E2E_CLIENT#*@}}" ]
+    check $? "envoy: the access log names the client's own address, not a claimed one ($mode)"
     # Straight to cachedaddy's port, from an address that is not a trusted proxy (the server's
     # own non-loopback address), and from loopback (trusted) for contrast.
     on_server "$E2E_SERVER_ADDR" "$BACKEND_PORT" "$NAME:$PORT" "$NAME" <<'EOF'
