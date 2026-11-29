@@ -1193,6 +1193,13 @@ async fn a_miss_then_a_hit() {
     assert!(h.metric("cachedaddy_bytes_served_bytes_total") >= 22);
     assert!(h.metric("cachedaddy_upstream_bytes_bytes_total") >= 11);
     assert!(h.metric("http_client_request_duration_seconds_count") >= 1);
+    let stats = h.metrics.stats.totals("test");
+    assert_eq!(
+        stats.upstream_bytes,
+        h.metric("cachedaddy_upstream_bytes_bytes_total"),
+        "the stats history counts the upstream bytes the instrument does"
+    );
+    assert_eq!(stats.upstream_errors, 0);
     // A client's conditional request on a hit.
     let conditional = h.get_with("/i/hello", &[("if-none-match", "\"v1\"")]).await;
     assert_eq!(conditional.status, 304);
@@ -1279,6 +1286,10 @@ async fn upstream_failure_serves_the_stale_copy_marked_stale() {
     assert_eq!(stale.text(), "fresh copy");
     assert!(stale.header("warning").starts_with("110 "), "{stale:?}");
     assert_eq!(h.metric("cachedaddy_stale_total"), 1);
+    assert!(
+        h.metrics.stats.totals("test").upstream_errors >= 1,
+        "the failed upstream call is in the stats history"
+    );
     h.stop().await;
 
     // With no stale allowance, the failure is the client's.

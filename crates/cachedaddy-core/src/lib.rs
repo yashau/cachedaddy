@@ -23,6 +23,7 @@ mod route;
 mod router;
 mod server;
 pub mod settings;
+pub mod stats;
 pub mod telemetry;
 
 #[cfg(test)]
@@ -37,4 +38,5 @@ pub use handler::{Handler, Outcome, Response};
 pub use metrics::Metrics;
 pub use route::{Route, RouteTable, host_name};
 pub use server::{Drained, Inherited, Reloaded, Server, Spec, StartError};
+pub use stats::{Clock, Stats, SystemClock};
 pub use telemetry::{ExporterSpec, Telemetry};

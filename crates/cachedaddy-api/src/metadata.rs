@@ -3,7 +3,10 @@
 use std::fmt::Debug;
 use std::time::SystemTime;
 
-use crate::{BoxFuture, BoxStream, CacheKey, CacheName, Digest, Headers, Result, Victims};
+use crate::{
+    BoxFuture, BoxStream, CacheKey, CacheName, Digest, Headers, Result, StatsFlush, StatsQuery,
+    StatsRow, Victims,
+};
 
 /// What is cached: entries (a cache's key to a blob), blobs with their reference counts, and the
 /// queries eviction needs. redb on a single node, PostgreSQL for replicas.
@@ -106,6 +109,37 @@ pub trait MetadataStore: EvictionView {
         &self,
         blobs: Vec<(Digest, u64)>,
         now: SystemTime,
+    ) -> BoxFuture<'_, Result<u64>>;
+
+    /// Adds a flush of stats (R38) to its hourly and daily buckets, in one transaction: each
+    /// row's counts are added to the row of the same bucket, cache and dimension (created at zero
+    /// if absent), and its storage level, if it has one, replaces the stored one. Replicas
+    /// sharing the store each add their own flushes, from any number at once, and the rows hold
+    /// the sum.
+    ///
+    /// # Errors
+    ///
+    /// The backend's error; then nothing changed.
+    fn add_stats(&self, flush: StatsFlush) -> BoxFuture<'_, Result<()>>;
+
+    /// The stats rows `query` names, ordered by bucket start, then cache, then dimension (kind,
+    /// then name, by bytes).
+    ///
+    /// # Errors
+    ///
+    /// The backend's error.
+    fn stats(&self, query: StatsQuery) -> BoxFuture<'_, Result<Vec<StatsRow>>>;
+
+    /// Deletes the hourly rows whose bucket starts before `hours_before` and the daily rows
+    /// whose bucket starts before `days_before` (retention), and says how many it deleted.
+    ///
+    /// # Errors
+    ///
+    /// The backend's error; then nothing changed.
+    fn prune_stats(
+        &self,
+        hours_before: SystemTime,
+        days_before: SystemTime,
     ) -> BoxFuture<'_, Result<u64>>;
 
     /// The memory the store keeps for itself (a page cache), in bytes, which the core counts

@@ -8,12 +8,15 @@
 //! Prometheus client's process collector in the same registry.
 
 use std::fmt;
+use std::sync::Arc;
 
 use opentelemetry::KeyValue;
 use opentelemetry::metrics::{Counter, Gauge, Histogram, Meter, MeterProvider as _};
 use opentelemetry_sdk::Resource;
 use opentelemetry_sdk::metrics::SdkMeterProvider;
 use prometheus::{Encoder as _, TextEncoder};
+
+use crate::stats::Accumulator;
 
 /// The bucket boundaries of request durations, in seconds: OpenTelemetry's recommended ones for
 /// `http.server.request.duration`, then longer ones for big downloads.
@@ -30,6 +33,8 @@ pub struct Metrics {
     request_duration: Histogram<f64>,
     pub(crate) cache: CacheMetrics,
     pub(crate) eviction: EvictionMetrics,
+    /// The stats history's counts (R38), added to where the instruments are (see `stats`).
+    pub(crate) stats: Arc<Accumulator>,
 }
 
 /// The fetcher's instruments: upstream call durations and the `cachedaddy.*` counters, each
@@ -65,6 +70,8 @@ pub(crate) struct CacheMetrics {
     /// `cachedaddy.variants`: coded variants of a compressible document derived and stored, by
     /// `coding` (`zstd`, `br`, `gzip`).
     pub(crate) variants: Counter<u64>,
+    /// The stats history's counts: upstream bytes and failed calls.
+    pub(crate) stats: Arc<Accumulator>,
 }
 
 /// The evictor's instruments.
@@ -86,11 +93,14 @@ pub(crate) struct EvictionMetrics {
     /// `stray-blob` (an object no record names, adopted as an orphan) or `missing-blob` (a
     /// record whose object is gone; its entries are dropped).
     pub(crate) reconciled: Counter<u64>,
+    /// The stats history's counts: evictions.
+    pub(crate) stats: Arc<Accumulator>,
 }
 
 impl EvictionMetrics {
-    fn new(meter: &Meter) -> Self {
+    fn new(meter: &Meter, stats: Arc<Accumulator>) -> Self {
         Self {
+            stats,
             evictions: meter
                 .u64_counter("cachedaddy.evictions")
                 .with_description("Entries evicted.")
@@ -118,7 +128,7 @@ impl EvictionMetrics {
 }
 
 impl CacheMetrics {
-    fn new(meter: &Meter) -> Self {
+    fn new(meter: &Meter, stats: Arc<Accumulator>) -> Self {
         let counter = |name: &'static str, description: &'static str| {
             meter
                 .u64_counter(name)
@@ -133,6 +143,7 @@ impl CacheMetrics {
                 .build()
         };
         Self {
+            stats,
             client_duration: meter
                 .f64_histogram("http.client.request.duration")
                 .with_unit("s")
@@ -243,8 +254,9 @@ impl Metrics {
             .with_boundaries(DURATION_BUCKETS.to_vec())
             .build();
         telemetry.instrument(&meter);
-        let cache = CacheMetrics::new(&meter);
-        let eviction = EvictionMetrics::new(&meter);
+        let stats = Arc::new(Accumulator::default());
+        let cache = CacheMetrics::new(&meter, Arc::clone(&stats));
+        let eviction = EvictionMetrics::new(&meter, Arc::clone(&stats));
         Ok(Self {
             registry,
             provider,
@@ -252,6 +264,7 @@ impl Metrics {
             request_duration,
             cache,
             eviction,
+            stats,
         })
     }
 
@@ -266,6 +279,12 @@ impl Metrics {
     pub async fn flush(&self) {
         let provider = self.provider.clone();
         let _ = tokio::task::spawn_blocking(move || provider.force_flush()).await;
+    }
+
+    /// The stats history started on these metrics ([`crate::Stats::new`]), if it still runs.
+    #[must_use]
+    pub fn stats(&self) -> Option<Arc<crate::Stats>> {
+        self.stats.history()
     }
 
     /// Records one finished request.

@@ -238,6 +238,11 @@ async fn idle_age_drops_only_entries_unused_for_longer() {
     );
     assert_eq!(s.evictions("a", "idle-age"), 1);
     assert_eq!(
+        s.metrics.stats.totals("a").evictions,
+        1,
+        "the stats history counts what the instrument does"
+    );
+    assert_eq!(
         evictor.pass().await.unwrap().evicted,
         0,
         "nothing more is idle"
@@ -891,6 +896,22 @@ impl MetadataStore for Gated {
         now: SystemTime,
     ) -> BoxFuture<'_, Result<u64>> {
         self.inner.adopt_orphans(blobs, now)
+    }
+    fn add_stats(&self, flush: cachedaddy_api::StatsFlush) -> BoxFuture<'_, Result<()>> {
+        self.inner.add_stats(flush)
+    }
+    fn stats(
+        &self,
+        query: cachedaddy_api::StatsQuery,
+    ) -> BoxFuture<'_, Result<Vec<cachedaddy_api::StatsRow>>> {
+        self.inner.stats(query)
+    }
+    fn prune_stats(
+        &self,
+        hours_before: SystemTime,
+        days_before: SystemTime,
+    ) -> BoxFuture<'_, Result<u64>> {
+        self.inner.prune_stats(hours_before, days_before)
     }
 }
 

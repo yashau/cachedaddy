@@ -31,9 +31,9 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::SystemTime;
 
 use cachedaddy_api::{
-    self as api, BlobSummary, BoxFuture, BoxStream, ByteSize, CacheKey, CacheName, Digest, Entry,
-    EntryKey, EntrySummary, Error, EvictionView, Headers, MetadataStore, Result, Touch, Validators,
-    Victims,
+    self as api, BlobSummary, BoxFuture, BoxStream, ByteSize, CacheKey, CacheName, Digest,
+    Dimension, Entry, EntryKey, EntrySummary, Error, EvictionView, Headers, MetadataStore, Period,
+    Result, StatsCounts, StatsFlush, StatsQuery, StatsRow, Touch, Validators, Victims,
 };
 use redb::{Database, DatabaseError, ReadableDatabase, ReadableTable};
 use serde::{Deserialize, Serialize};
@@ -45,7 +45,7 @@ use paged::{PAGE, Paged, ReadPage};
 use tables::{
     BLOB_ENTRIES, BLOBS, BLOBS_BY_LAST_USED, CACHE_SIZES, ENTRIES, ENTRIES_BY_LAST_USED,
     FORMAT_KEY, FORMAT_VERSION, META, ORPHANED_SIZE_KEY, ORPHANS, SCHEMA_KEY, SCHEMA_VERSION,
-    StoredEntry, TOTAL_SIZE_KEY, Tables, backend, corrupt, nanos, time,
+    STATS_DAILY, STATS_HOURLY, StoredEntry, TOTAL_SIZE_KEY, Tables, backend, corrupt, nanos, time,
 };
 use writer::{Op, Writer};
 
@@ -580,9 +580,101 @@ impl MetadataStore for RedbMetadataStore {
         })
     }
 
+    fn add_stats(&self, flush: StatsFlush) -> BoxFuture<'_, Result<()>> {
+        Box::pin(async move {
+            let (hour, day) = (secs(flush.hour)?, secs(flush.day)?);
+            if flush.rows.is_empty() {
+                return Ok(());
+            }
+            self.write(move |tables| {
+                for row in &flush.rows {
+                    let kind = row.dimension.kind().as_str();
+                    let (cache, name) = (row.cache.as_str(), row.dimension.name());
+                    let (counts, storage) = (row.counts.counts(), row.counts.storage_bytes);
+                    tables.add_stats(false, (hour, cache, kind, name), counts, storage)?;
+                    tables.add_stats(true, (day, cache, kind, name), counts, storage)?;
+                }
+                Ok(false)
+            })
+            .await?;
+            Ok(())
+        })
+    }
+
+    fn stats(&self, query: StatsQuery) -> BoxFuture<'_, Result<Vec<StatsRow>>> {
+        Box::pin(async move {
+            // Whole seconds that cover the range; `matches` keeps exactly the rows in it.
+            let (from, to) = (secs_or_bound(query.from), secs_or_bound(query.to) + 1);
+            self.read(move |txn| {
+                let table = txn
+                    .open_table(match query.period {
+                        Period::Hour => STATS_HOURLY,
+                        Period::Day => STATS_DAILY,
+                    })
+                    .map_err(backend)?;
+                let mut rows = Vec::new();
+                if from >= to {
+                    return Ok(rows);
+                }
+                for row in table
+                    .range((from, "", "", "")..(to, "", "", ""))
+                    .map_err(backend)?
+                {
+                    let (key, value) = row.map_err(backend)?;
+                    let (start, cache, kind, name) = key.value();
+                    let (counts, storage) = value.value();
+                    let row = StatsRow {
+                        start: SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(start),
+                        cache: cache_name(cache)?,
+                        dimension: Dimension::from_stored(kind, name)
+                            .ok_or_else(|| corrupt("a stats row has an unknown kind"))?,
+                        counts: StatsCounts::from_counts(counts, storage),
+                    };
+                    if query.matches(&row) {
+                        rows.push(row);
+                    }
+                }
+                Ok(rows)
+            })
+            .await
+        })
+    }
+
+    fn prune_stats(
+        &self,
+        hours_before: SystemTime,
+        days_before: SystemTime,
+    ) -> BoxFuture<'_, Result<u64>> {
+        Box::pin(async move {
+            let (hours, days) = (secs_or_bound(hours_before), secs_or_bound(days_before));
+            let pruned = Arc::new(AtomicU64::new(0));
+            let count = Arc::clone(&pruned);
+            self.write(move |tables| {
+                let n = tables.prune_stats(false, hours)? + tables.prune_stats(true, days)?;
+                count.store(n, Ordering::Relaxed);
+                Ok(false)
+            })
+            .await?;
+            Ok(pruned.load(Ordering::Relaxed))
+        })
+    }
+
     fn memory(&self) -> u64 {
         self.cache_size
     }
+}
+
+/// A bucket's start as stored: whole seconds since the Unix epoch.
+fn secs(time: SystemTime) -> Result<u64> {
+    time.duration_since(SystemTime::UNIX_EPOCH)
+        .map(|since| since.as_secs())
+        .map_err(|_| Error::Invalid(format!("{time:?} is before 1970")))
+}
+
+/// A query's bound in seconds: before 1970 is 0.
+fn secs_or_bound(time: SystemTime) -> u64 {
+    time.duration_since(SystemTime::UNIX_EPOCH)
+        .map_or(0, |since| since.as_secs())
 }
 
 impl EvictionView for RedbMetadataStore {
