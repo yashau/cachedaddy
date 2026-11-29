@@ -387,9 +387,8 @@ impl cachedaddy_api::Protocol for Npm {
 
     /// For a tarball whose client names no integrity (npm 6, Yarn, pnpm, bun): its package's
     /// packument, abbreviated (what installers fetch) or else full, when one is cached through
-    /// the alias the request came by, fresh or stale, or being fetched for a client already
-    /// (pnpm's frozen install sends a `HEAD` of each packument beside its tarball requests). A published version's `integrity` never
-    /// changes (npm never lets a name and version be published twice), so a stale packument
+    /// the alias the request came by, fresh or stale, or being fetched for a client already. A
+    /// published version's `integrity` never changes (npm never lets a name and version be published twice), so a stale packument
     /// names it as well as a fresh one. Never fetched for it: a client installing from a
     /// lockfile asks for no packument, and fetching one per tarball would cost the registry
     /// more than the tarballs.

@@ -1269,11 +1269,15 @@ version is the file name's (`<name>-<version>.tgz`), and only when that version'
 is the file asked for. The packument is scanned once without being built (every other member
 skipped as it is read), within its size of the memory cap: typescript's 8.8 MB abbreviated one
 costs one pass, on a miss only. It is never fetched for this: an install without a lockfile has
-the packument cached by then, and pnpm's frozen install sends a `HEAD /<name>` per package beside
-its tarball requests, whose fetch is joined; a Yarn 1 or bun install from a lockfile asks for no
-packument, and fetching one per tarball would cost the registry more than the tarball (on the
+the packument cached by then, while one from a lockfile asks for none first (Yarn 1 and bun ask
+for none at all; pnpm 12's frozen install sends its `HEAD /<name>` per package seconds after the
+tarballs), and fetching one per tarball would cost the registry more than the tarball (on the
 test VMs packuments were most of a cold install's bytes). Such a tarball is checked by length,
-as before, and every client verifies the `integrity` itself. A published version's integrity never changes (the registry never lets a
+as before, and every client verifies the `integrity` itself. On the test VMs (the e2e project,
+an empty cache each run): pnpm, Yarn 1 and bun without a lockfile had every tarball verified
+from its packument (290, 341 and 290), with the same server CPU as without the check (16.5 s
+against 16.1 s for pnpm); npm sent `pacote-integrity` for all 289; from a lockfile, Yarn 1 and
+bun had none verified and pnpm 58 of 294. A published version's integrity never changes (the registry never lets a
 name and version be published twice), so a stale packument names it as well as a fresh one.
 
 **Compression.** Packuments, version documents, dist-tags, the signing keys and attestations

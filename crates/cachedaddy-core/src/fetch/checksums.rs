@@ -107,8 +107,7 @@ impl Inner {
             if let Some(found) = self.stored_document(cache, path, &key).await {
                 return Some(found);
             }
-            // Not stored, but perhaps on its way: a client asked for it a moment before (pnpm's
-            // frozen install sends a `HEAD` of each packument beside its tarball requests). That
+            // Not stored, but perhaps on its way: a client asked for it a moment before. That
             // fetch is joined, as a client would join it; none is started.
             let in_flight = self
                 .flights
