@@ -56,7 +56,7 @@ registry line. Nothing in the core changes.
 | Blob store | fs, s3 | calls `put` only with a verified hash and the exact bytes; never reads an object it has not committed | the five operations in *Blob store*; idempotent `put`; check each body against its digest and size; never show a partial object; ranged reads; durable once `put` returns |
 | Metadata store | redb, postgres | reference-changing writes go through one call each; touches arrive in batches | atomic transactions over entries, blobs and counts; the eviction queries and `evict` returning what it dropped; reconciliation's `known_blobs` and `adopt_orphans` (stats, Actions, ACME and export queries join with those features); safe for concurrent callers; report the memory it keeps (`memory`), counted in the cap |
 | Coordination | in-process, postgres | asks for a lease before an upstream fetch, renews it while fetching and releases the latest renewal when the fetch ends (also when it is stopped at shutdown) | grant at most one live lease per key; expire leases of a dead owner, by one clock for every replica; give every grant a fencing token larger than any before it for the key, and renew or release only by key and token; report the owner's address |
-| Auth scheme | static bearer, basic; protocol schemes registered by their protocol plugin | runs it after the address allowlist, before the protocol; logs no secret | turn request credentials into allow or deny (and a principal) without upstream calls on the hot path |
+| Auth scheme | static (bearer, basic), jwt (an OIDC issuer's tokens) | runs it after the address allowlist, before the protocol; logs no secret | turn request credentials into allow or deny (and a principal) without upstream calls on the hot path |
 | Job-token validator | GitHub Actions | runs it on every Actions cache call that carries a token; a cache without one refuses every token | verify the token's signature against cached published keys and its expiry, and return its repository id and its refs, each readable, writable or both |
 | DNS-01 provider | cloudflare, rfc2136 | asks for one TXT record per challenge and removes it after | create the record, returning once it is visible; delete it |
 | Exporter | otlp, loki, sentry (Prometheus `/metrics` is not one: it is pulled from the core on each scrape, with no queue to bound, see *Observability*) | collects the logs, spans and metric collections it `takes` into a bounded queue per signal, off the request path; batches them; sends each `Push` it encodes with its timeout and TLS settings; drops and counts (`cachedaddy.exporter.dropped`) on a full queue or a failed push, never retrying; sends what is queued at shutdown within the grace period | encode a batch into the HTTP requests that ship it, without I/O (`encode`); say which signals it takes (`takes`) and whether an answer means accepted (`accepted`); keep secrets out of errors |
@@ -121,7 +121,8 @@ a loader would add factories without changing a trait.
    fields stay, and an upstream's answer passed through is left alone.
 3. **Admit.** The listener's allowlist, then the cache's (both against the resolved client
    address; 403), then the cache's auth schemes if it has any: any scheme allowing is enough,
-   otherwise 401 with every scheme's challenge (R42); a request without a credential from one of
+   otherwise 503 if a scheme could not judge the credential (its issuer's keys out of reach), else
+   401 with every scheme's challenge (R42); a request without a credential from one of
    the cache's `anonymous_from` prefixes needs none. Only then is the request body read whole,
    up to the cache's `max_request_body` (413 past it, 408 if it is slower than `body_timeout`):
    git's `upload-pack` negotiation and the Actions cache API classify by it. An upload whose
@@ -2935,8 +2936,9 @@ read-only but the Actions cache, whose job tokens are R11's, not this). A cache 
 stays anonymous.
 
 **Configuration.** Auth schemes are plugins (`AuthScheme`), instantiated as named `[[auth]]`
-sections like exporters; a cache names the ones whose principals may use it. The one plugin so
-far, `static` (`cachedaddy-auth-static`), holds a list of principals:
+sections like exporters; a cache names the ones whose principals may use it. Two plugins:
+`static` (`cachedaddy-auth-static`) holds a list of principals, and `jwt`
+(`cachedaddy-auth-jwt`) takes an identity provider's tokens (*JWT and OIDC*, below):
 
 ```toml
 [[auth]]
@@ -3020,6 +3022,109 @@ anonymous_from = ["10.20.0.0/16", "2001:db8:20::/48"]
   (`cachedaddy_auth_total{result="allowed",principal="anonymous"}`); the name is reserved, so no
   scheme may allow a principal called `anonymous`.
 
+**JWT and OIDC (`jwt`).** The `jwt` scheme (`cachedaddy-auth-jwt`) admits clients that send a
+JWT from an identity provider: Keycloak, Dex, Authentik, Okta, Entra ID, Google, or a CI system's
+own ID tokens (GitHub Actions' `id-token: write`, GitLab's `id_tokens`). Access is per scheme, not
+per principal (owner, 2026-11-29): which tokens are admitted is said by the scheme's audience and
+required claims, and a cache names the schemes it takes.
+
+```toml
+[[auth]]
+name = "sso"
+type = "jwt"
+issuer = "https://sso.example.org/realms/corp"   # discovery: <issuer>/.well-known/openid-configuration
+audience = "cachedaddy"                          # `aud` must be or hold this
+# jwks_url = "https://sso.example.org/keys"      # instead of discovery
+# jwks_file = "/etc/cachedaddy/sso-jwks.json"    # pinned, never fetched (offline sites)
+algorithms = ["RS256", "ES256"]                  # default ["RS256"]; asymmetric only
+principal_claim = "preferred_username"           # default "sub"
+leeway = "60s"                                   # on exp and nbf
+# refresh = "1h", cooldown = "30s", timeout = "10s"
+
+[auth.require]                                   # every listed claim must match
+groups = "ci"                                    # equals, or an array claim holds it
+email_verified = true
+"realm_access.roles" = ["cache-reader", "cache-admin"]   # any one of these; a dotted path
+
+# CI jobs' own ID tokens: GitHub Actions, one owner's repositories only.
+[[auth]]
+name = "actions"
+type = "jwt"
+issuer = "https://token.actions.githubusercontent.com"
+audience = "https://cache.example.org"
+principal_claim = "repository"
+
+[auth.require]
+repository_owner = "example-org"
+
+[[cache]]
+name = "npm"
+type = "npm"
+hosts = ["npm.cache.example.org"]
+auth = ["staff", "sso", "actions"]
+```
+
+- **Verification.** A token is a compact JWS whose `alg` is one of `algorithms`: `RS256`,
+  `RS384`, `RS512`, `PS256`, `PS384`, `PS512`, `ES256`, `ES384` or `EdDSA` (Ed25519). `none` and
+  the HMAC algorithms cannot even be configured: a verifier that held the shared secret could
+  mint tokens. Its key is the issuer's key with its `kid` (a token without one is tried only
+  when exactly one key could have signed it), of the type the algorithm takes (RSA for `RS*` and
+  `PS*`, P-256 for `ES256`, P-384 for `ES384`, Ed25519 for `EdDSA`) and published for that
+  algorithm if the key names one, with `use` `sig` and `key_ops` holding `verify` where given.
+  A key is never read as an HMAC secret, so a token cannot pick how its key is used (RFC 8725
+  2.1). A token's own `jwk`, `jku`, `x5u` and `x5c` headers are ignored, and a `crit` header is
+  refused (RFC 7515 4.1.11: no extensions are understood). Then `iss` must equal the issuer
+  exactly, `aud` must be or hold the audience, `exp` must be present and not past (with the
+  leeway), and `nbf`, if present, not ahead.
+- **Admission.** Every `require` claim must match: a string, integer or boolean the claim
+  equals or, for an array claim (`groups`, `roles`), holds; or a list of such values, any one of
+  which will do. A claim name is looked up as itself first (namespaced claims like
+  `https://example.org/roles` have dots), then as a dotted path through nested objects
+  (Keycloak's `realm_access.roles`). The principal is the `principal_claim`, which must be a
+  string of 1 to 256 characters without control characters and is never `anonymous` (reserved,
+  see *Anonymous networks*); a token without one is refused.
+- **Keys** (shared with the Actions job-token validator in `cachedaddy-jwt`): from the issuer's
+  OIDC discovery document, which must name the issuer and keys on the issuer's own origin (a
+  discovery document cannot send the cache to another host for keys); or from `jwks_url`; or
+  pinned in `jwks_file`. Fetched at start, again every `refresh`, and again for a token naming
+  a key not seen yet, at most once a `cooldown` and once for any number of such tokens, so tokens
+  naming made-up keys cannot make the cache hammer the issuer. A failed fetch keeps the last good
+  set. Redirects are not followed. Discovery and keys go over HTTPS verified against the system's
+  roots; an `http://` issuer works (for a test bed) but is logged as a warning at start, since
+  anyone on the path could forge tokens. Verifying costs one signature check and no network,
+  unless the token names a new key.
+- **Unavailable, not refused.** A token naming a key not known yet when the keys cannot be
+  fetched (the issuer is down, or within the cooldown) is neither good nor bad: the scheme
+  answers `Unavailable` (`AuthDecision::Unavailable`). If no other scheme of the cache allows the
+  request, it gets 503 (`result="unavailable"` in the log and the metric), not 401: the client's
+  credential may be fine, and a 401 would tell it otherwise. It does not count toward
+  `auth_failures`.
+- **Refusal reasons** (wrong audience, expired, a required claim missing...) are logged by the
+  scheme at `info` with the issuer, naming claims, never their values or the token. They are
+  bounded by `auth_failures` like the refusals themselves.
+- **Logs and metrics.** A principal from a token is no name from the configuration, so there
+  can be many: the access line carries it as `principal`, and the metric counts it by `scheme`
+  (the `[[auth]]` name) without `principal`. Every allowed request's metric carries `scheme`;
+  `principal` only for configured names (the `static` scheme's) and `anonymous`.
+
+**Carrying a JWT.** Clients send it the way they send any token (*Credentials*), each tested
+with the real client and ID tokens from a Dex 2.46.1 dev instance by `tests/e2e/jwt.sh`
+(2026-11-29, on the test VMs: pip 25.1.1, uv 0.13.9, npm 11.20, cargo 1.100, curl 8.18):
+
+| Client | How | What the cache sees |
+|---|---|---|
+| npm, pnpm | `.npmrc`: `//cache.example.org/npm/:_authToken=${CACHE_JWT}` (npm expands environment variables in `.npmrc`) | `Bearer <jwt>` |
+| pip | the index URL `https://__token__:${CACHE_JWT}@cache.example.org/pypi/simple/` (pip.conf or `PIP_INDEX_URL`), or `.netrc` with the JWT as the password; any user name | `Basic` with the JWT as the password |
+| uv | `UV_INDEX_CACHE_USERNAME=__token__` and `UV_INDEX_CACHE_PASSWORD=$CACHE_JWT` | `Basic` |
+| cargo | the crates cache's `auth_required = true`, `[registry] global-credential-providers = ["cargo:token"]`, `CARGO_REGISTRIES_CACHE_TOKEN=$CACHE_JWT` | the bare token |
+| curl | `-H "Authorization: Bearer $CACHE_JWT"`, or `-u __token__:$CACHE_JWT` | either |
+
+The other ecosystems' clients take the JWT as the password of their `Basic` settings in the
+table above. A JWT has only base64url characters and dots, so it needs no escaping in a URL's
+user information or a `.netrc`. JWTs expire (an IdP's access tokens in minutes; GitHub's and
+GitLab's ID tokens with the job), so they suit CI jobs that mint one per run; a long-lived client
+uses a `static` token.
+
 **Credentials.** The core reads the `Authorization` field, the same for every protocol, since
 every ecosystem's standard client sends one of three forms; the schemes see only the parsed
 credential:
@@ -3067,11 +3172,14 @@ is a credential of this cache. The Actions cache authenticates by job tokens (R1
 `job_token` validator), not by `auth`: naming `auth` on it would refuse every job token.
 
 **Logs and metrics.** The access line carries `principal` (the name) when a scheme allowed the
-request; `result` is `unauthorized` for a 401 and `limited` for a 429. No credential, user name
+request (or `anonymous`); `result` is `unauthorized` for a 401, `limited` for a 429 and
+`unavailable` for a 503 when a scheme could not judge the credential. No credential, user name
 sent or token is ever logged. The counter `cachedaddy.auth` (`cachedaddy_auth_total`) counts
 requests to caches with auth by `cache`, `ecosystem` and `result` (`allowed`, `missing`,
-`refused`, `limited`), and `principal` for `allowed` only: principals come from the
-configuration, so the series are bounded; a name a client sent is never an attribute.
+`refused`, `limited`, `unavailable`); for `allowed`, by `scheme` (the `[[auth]]` name that
+allowed it) and by `principal` when the name comes from the configuration (a `static`
+principal, or `anonymous`): those series are bounded. A name a client sent is never an
+attribute, and neither is one a token names (a JWT's claim), which only the access line carries.
 
 **Admin.** The admin listener (`/livez`, `/readyz`, `/startupz`, `/metrics`) is local by
 default and has its own `allow`; there is no admin API to protect (R43).
@@ -3329,7 +3437,7 @@ secrets as `"<redacted>"` (or `"<redacted, read from /path>"`, see *Secrets from
 | `[blob]`, `[metadata]` | `type`, then the plugin's keys. Both required. `type = "fs"`: `path`. `type = "s3"`: see *Blob store*, *S3*. `type = "redb"`: `path`; `cache_size` (default `64MiB`). `type = "postgres"`: `url` (a secret) or `host`, `hostaddr`, `port`, `user`, `password` (a secret), `database`, each else from libpq's `PG*` variables; `schema` (default `cachedaddy`); `tls` (`verify-full`, `verify-ca`, `require`, `disable`; default `verify-full`); `ca_file`; `pool` (`max_connections` 16, `min_connections` 0, `acquire_timeout` `10s`, `idle_timeout` `10m`, `max_lifetime` `30m`, `statement_timeout` `30s`): see *Metadata store* |
 | `[coordination]` | `type`: `in-process` (the default when the section is left out; no keys) or `postgres`: `lease` (default `30s`, at least `1s`), `owner` (what other replicas are told holds a lease; default the host name and process id), and the connection keys of `[metadata] type = "postgres"`: see *Coalescing* |
 | `[[exporter]]` | `name` (default: the `type`); `type`; `queue_size` (default 2048, per signal), `batch_size` (512), `batch_interval` (`5s`), `timeout` (`10s`, per push), `ca_file` (PEM certificates trusted besides the Mozilla roots); then the plugin's keys (see *Exporters*) |
-| `[[auth]]` | `name` (default: the `type`); `type`; then the plugin's keys. `type = "static"`: `principals`, each `name` and one or both of a token (`token` or `token_sha256`, secrets) and `password_hash` (a secret): see *Client authentication* |
+| `[[auth]]` | `name` (default: the `type`); `type`; then the plugin's keys. `type = "static"`: `principals`, each `name` and one or both of a token (`token` or `token_sha256`, secrets) and `password_hash` (a secret). `type = "jwt"`: `issuer` and `audience` (required); `jwks_url` or `jwks_file` (none: discovery); `algorithms` (`["RS256"]`; asymmetric only); `principal_claim` (`sub`); `require` (none: a table of claim to value, or list of values any of which will do); `leeway` (`60s`); `refresh` (`1h`); `cooldown` (`30s`); `timeout` (`10s`). See *Client authentication* |
 | `[acme]` | Required by any `[[certificate]]`. `directory`: the CA's directory URL, `https://` (default Let's Encrypt's staging, `https://acme-staging-v02.api.letsencrypt.org/directory`); `accept_terms`: must be `true`; `contact`: URLs (`mailto:ops@example.org`); `ca_file`: PEM roots trusted for the CA's own HTTPS besides Mozilla's; `resolvers`: `address:port` recursive resolvers for CNAMEs, zones and nameservers (default `/etc/resolv.conf`'s); `nameservers`: `address:port` servers that must all serve a challenge record (default every NS of its zone, port 53); `propagation_timeout` (default `2m`, at least `1s`); `follow_cname` (default `true`) |
 | `[[certificate]]` | `name`; `names`: DNS names, the first the subject, `*.example.org` for a wildcard (IDNs as punycode); `dns`: the `[[dns]]` provider answering its challenges; `profile`: the CA's certificate profile (Let's Encrypt's `classic`, `tlsserver`, `shortlived`; default the CA's) |
 | `[[dns]]` | `name` (default: the `type`); `type`; then the plugin's keys. `type = "rfc2136"`: `server` (`host:port`, the zone's primary); `zone` (default: found from the SOA); `tsig_key`, `tsig_algorithm` (`hmac-sha256` default, `hmac-sha384`, `hmac-sha512`), `tsig_secret` (base64, a secret); or `unsigned = true` instead of a key; `ttl` (default `60`); `timeout` (default `10s`) |
@@ -4144,7 +4252,8 @@ removed with a `RequestHeaderModifier` filter (`remove: ["X-Forwarded-Host"]`).
 | `cachedaddy-blob-{fs,s3}` | blob stores |
 | `cachedaddy-meta-{redb,pg}` | metadata stores |
 | `cachedaddy-coord-pg` | PostgreSQL leases |
-| `cachedaddy-auth-static`, `cachedaddy-auth-github` | the `static` auth scheme; the Actions job-token validator |
+| `cachedaddy-auth-static`, `cachedaddy-auth-jwt`, `cachedaddy-auth-github` | the `static` and `jwt` auth schemes; the Actions job-token validator |
+| `cachedaddy-jwt` | JWT verification and issuer key sets (discovery, caching, rotation), shared by `cachedaddy-auth-jwt` and `cachedaddy-auth-github` |
 | `cachedaddy-dns-{cloudflare,rfc2136}` | DNS-01 providers |
 | `cachedaddy-export-{otlp,loki,sentry}` | exporters (`/metrics` is in the core) |
 
