@@ -21,14 +21,17 @@ use http_body_util::Full;
 use hyper::body::Incoming;
 use hyper_rustls::HttpsConnector;
 use hyper_util::client::legacy::Client as Pooled;
-use hyper_util::client::legacy::connect::{Connected, Connection, HttpConnector};
+use hyper_util::client::legacy::connect::{Connected, Connection};
 use hyper_util::rt::{TokioExecutor, TokioTimer};
 use opentelemetry::KeyValue;
 use tokio::time::{Instant, Sleep};
 
+use self::dial::Dialer;
 use super::hygiene::{USER_AGENT, stripped};
 use crate::metrics::CacheMetrics;
+use crate::net::AddrPrefix;
 use crate::route::Route;
+use crate::settings::host_matches;
 
 /// The most of a token endpoint's answer the core reads.
 const MAX_TOKEN_ANSWER: usize = 64 * 1024;
@@ -38,7 +41,7 @@ const MAX_TOKEN_ANSWER: usize = 64 * 1024;
 /// upstream is closing. The race left is covered by [`Client::exchange`]'s one resend.
 const POOL_IDLE: Duration = Duration::from_secs(15);
 
-type Connector = Stamping<HttpsConnector<HttpConnector>>;
+type Connector = Stamping<HttpsConnector<Dialer>>;
 
 /// When a pooled connection was made: kept in its [`Connected`] extras, so a failed request
 /// can tell a connection reused from the pool from one made for it.
@@ -206,12 +209,16 @@ pub(crate) struct Call<'a> {
 /// The shared client: one connection pool per distinct connect timeout, tokens by challenge.
 pub(crate) struct Client {
     tls: rustls::ClientConfig,
-    /// Per connect timeout: the pool, and a client that keeps no connection, for a resend that
-    /// must go on a new one.
-    pools: Mutex<HashMap<Duration, Pools>>,
+    /// Per connect timeout and redirect guard: the pool, and a client that keeps no
+    /// connection, for a resend that must go on a new one.
+    pools: Mutex<HashMap<PoolKey, Pools>>,
     tokens: Mutex<HashMap<String, (Secret, Instant)>>,
     metrics: CacheMetrics,
 }
+
+/// What a pool's connections are made with: the connect timeout, and for redirects to other
+/// hosts the non-public address prefixes they may reach (`None`: any address).
+type PoolKey = (Duration, Option<Vec<AddrPrefix>>);
 
 #[derive(Clone)]
 struct Pools {
@@ -328,6 +335,16 @@ fn method(method: Method) -> http::Method {
     }
 }
 
+/// The method and body the hop after a redirect of `status` sends: a 303, and a 301 or 302 of a
+/// POST, continue as a GET without a body.
+fn as_redirected(status: StatusCode, verb: &mut http::Method, body: &mut Bytes) {
+    let status = status.as_u16();
+    if status == 303 || (matches!(status, 301 | 302) && *verb == http::Method::POST) {
+        *verb = http::Method::GET;
+        *body = Bytes::new();
+    }
+}
+
 fn is_redirect(status: StatusCode) -> bool {
     matches!(status.as_u16(), 301 | 302 | 303 | 307 | 308)
 }
@@ -397,13 +414,15 @@ fn outgoing_headers(route: &Route, request: &UpstreamRequest, extra: &Extra<'_>)
 
 /// Where a redirect from `uri` (of origin `here`, on a request to `home`) to `location` leads,
 /// if it may be followed: an HTTP or HTTPS URL, never from HTTPS to plain HTTP, on the upstream's
-/// own host or one of `fetch.redirect_hosts`.
+/// own host, one of `fetch.redirect_hosts` or one of the protocol's for this upstream
+/// ([`Protocol::redirect_hosts`]).
 fn follow(
     uri: &Uri,
     here: &Origin,
     home: &Origin,
     location: &str,
     fetch: &crate::settings::Fetch,
+    protocol_hosts: &[String],
 ) -> Result<Uri, Failure> {
     let next = resolve(uri, location).ok_or_else(|| {
         Failure::Refused(format!("a redirect to an unreadable location {location:?}"))
@@ -415,9 +434,13 @@ fn follow(
             "a redirect from HTTPS to plain HTTP ({next})"
         )));
     }
-    if target.host != home.host && !fetch.redirect_allowed(&target.host) {
+    if target.host != home.host
+        && !fetch.redirect_allowed(&target.host)
+        && !host_matches(protocol_hosts, &target.host)
+    {
         return Err(Failure::Refused(format!(
-            "a redirect to {}, which is not in this cache's fetch.redirect_hosts",
+            "a redirect to {}, which is neither in this cache's fetch.redirect_hosts nor one \
+             of its protocol's hosts for this upstream",
             target.host
         )));
     }
@@ -464,15 +487,12 @@ impl Client {
         }
     }
 
-    fn pools(&self, connect_timeout: Duration) -> Pools {
+    fn pools(&self, connect_timeout: Duration, guard: Option<&[AddrPrefix]>) -> Pools {
         let mut pools = self.pools.lock().unwrap_or_else(PoisonError::into_inner);
         pools
-            .entry(connect_timeout)
+            .entry((connect_timeout, guard.map(<[AddrPrefix]>::to_vec)))
             .or_insert_with(|| {
-                let mut http = HttpConnector::new();
-                http.enforce_http(false);
-                http.set_nodelay(true);
-                http.set_connect_timeout(Some(connect_timeout));
+                let http = Dialer::new(connect_timeout, guard.map(Arc::from));
                 let https = Stamping(
                     hyper_rustls::HttpsConnectorBuilder::new()
                         .with_tls_config(self.tls.clone())
@@ -544,6 +564,7 @@ impl Client {
             Failure::Refused(format!("not an http or https URL: {}", call.request.url))
         })?;
         let fetch = &call.route.fetch;
+        let protocol_hosts = call.route.protocol.redirect_hosts(call.request);
         let mut uri = first;
         let mut verb = method(call.request.method);
         let mut body = call.body.clone();
@@ -569,8 +590,19 @@ impl Client {
                 bearer: if own { bearer.as_ref() } else { None },
                 authorization: None,
             };
+            // A redirect to another host may reach no private address (SSRF): checked by the
+            // pool's dialer after resolution, on the addresses it connects to.
+            let guarded = here.host != home.host;
             let mut answer = self
-                .hop(call.route, call.request, &verb, &uri, &body, &extra)
+                .hop(
+                    call.route,
+                    call.request,
+                    &verb,
+                    &uri,
+                    &body,
+                    &extra,
+                    guarded,
+                )
                 .await?;
             if is_redirect(answer.status)
                 && let Some(location) = answer
@@ -585,13 +617,8 @@ impl Client {
                         fetch.max_redirects, call.request.url
                     )));
                 }
-                let next = follow(&uri, &here, &home, location, fetch)?;
-                let status = answer.status.as_u16();
-                if status == 303 || (matches!(status, 301 | 302) && verb == http::Method::POST) {
-                    verb = http::Method::GET;
-                    body = Bytes::new();
-                }
-                uri = next;
+                uri = follow(&uri, &here, &home, location, fetch, protocol_hosts)?;
+                as_redirected(answer.status, &mut verb, &mut body);
                 continue;
             }
             if answer.status == StatusCode::UNAUTHORIZED && own && !challenged {
@@ -600,10 +627,7 @@ impl Client {
                 // offered again, and the challenge gets a fresh one.
                 let fresh = std::mem::take(&mut presented);
                 if fresh && let Some(key) = &scope {
-                    self.tokens
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .remove(key);
+                    self.tokens().remove(key);
                 }
                 if let Some(challenge) = answer
                     .headers
@@ -629,17 +653,22 @@ impl Client {
             if answer.status != StatusCode::UNAUTHORIZED
                 && let (Some(key), Some((token, Some(until)))) = (scope, fetched)
             {
-                self.tokens
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .insert(key, (token, until));
+                self.tokens().insert(key, (token, until));
             }
             answer.elapsed = started.elapsed();
             return Ok(answer);
         }
     }
 
-    /// One HTTP exchange, to the response head.
+    fn tokens(&self) -> std::sync::MutexGuard<'_, HashMap<String, (Secret, Instant)>> {
+        self.tokens.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// One HTTP exchange, to the response head; `guarded` for a redirect to another host.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "one hop's every part, from two callers"
+    )]
     async fn hop(
         &self,
         route: &Route,
@@ -648,12 +677,13 @@ impl Client {
         uri: &Uri,
         body: &Bytes,
         extra: &Extra<'_>,
+        guarded: bool,
     ) -> Result<Answer, Failure> {
         let mut outgoing = http::Request::new(Full::new(body.clone()));
         *outgoing.method_mut() = verb.clone();
         *outgoing.uri_mut() = uri.clone();
         *outgoing.headers_mut() = outgoing_headers(route, request, extra);
-        self.exchange(route, outgoing).await
+        self.exchange(route, outgoing, guarded).await
     }
 
     /// Sends one request and waits for its head, within the cache's timeouts, recording its
@@ -667,6 +697,7 @@ impl Client {
         &self,
         route: &Route,
         outgoing: http::Request<Full<Bytes>>,
+        guarded: bool,
     ) -> Result<Answer, Failure> {
         let verb = outgoing.method().clone();
         let uri = outgoing.uri().clone();
@@ -691,7 +722,8 @@ impl Client {
         let fetch = &route.fetch;
         let started = Instant::now();
         let deadline = started + fetch.response_timeout.0;
-        let pools = self.pools(fetch.connect_timeout.0);
+        let guard = guarded.then_some(fetch.redirect_private.as_slice());
+        let pools = self.pools(fetch.connect_timeout.0, guard);
         let mut sent = tokio::time::timeout_at(deadline, pools.pooled.request(outgoing)).await;
         if let (Ok(Err(error)), Some(again)) = (&sent, resend)
             && !error.is_connect()
@@ -713,10 +745,13 @@ impl Client {
                     .client_duration
                     .record(started.elapsed().as_secs_f64(), &attributes);
                 let cause = chain(&error);
-                return Err(Failure::Unreachable(format!(
-                    "{} {uri}: {kind} failed: {cause}",
-                    verb.as_str()
-                )));
+                let message = format!("{} {uri}: {kind} failed: {cause}", verb.as_str());
+                // The guard refused every address: no network fault, so not retried elsewhere.
+                return Err(if dial::refused(&error) {
+                    Failure::Refused(message)
+                } else {
+                    Failure::Unreachable(message)
+                });
             }
             Err(_) => {
                 attributes.push(KeyValue::new("error.type", "timeout"));
@@ -809,6 +844,7 @@ impl Client {
                 &uri,
                 &Bytes::new(),
                 &extra,
+                false,
             )
             .await?;
         if answer.status != StatusCode::OK {
@@ -977,6 +1013,8 @@ impl Stream for Upstream {
     }
 }
 
+mod dial;
+
 #[cfg(test)]
 mod reuse_tests;
 
@@ -995,8 +1033,9 @@ mod tests {
         };
         let base: Uri = "https://registry.example/a".parse().unwrap();
         let home = origin(&base).unwrap();
-        let check =
-            |location: &str| follow(&base, &home, &home, location, &fetch).map(|u| u.to_string());
+        let check = |location: &str| {
+            follow(&base, &home, &home, location, &fetch, &[]).map(|u| u.to_string())
+        };
         assert_eq!(check("/b").unwrap(), "https://registry.example/b");
         assert_eq!(
             check("https://x.cdn.example/blob").unwrap(),
@@ -1008,11 +1047,31 @@ mod tests {
             "the apex is not below itself"
         );
         assert!(check("https://elsewhere.example/").is_err());
+        let protocol = ["blobs.example".to_owned(), "*.storage.example".to_owned()];
+        for (location, allowed) in [
+            ("https://blobs.example/x", true),
+            ("https://eu.storage.example/x", true),
+            ("https://elsewhere.example/", false),
+        ] {
+            assert_eq!(
+                follow(&base, &home, &home, location, &fetch, &protocol).is_ok(),
+                allowed,
+                "{location}: the protocol's hosts are merged with fetch.redirect_hosts"
+            );
+        }
         assert!(check("ftp://registry.example/b").is_err());
         let plain: Uri = "http://registry.example/a".parse().unwrap();
         let here = origin(&plain).unwrap();
         assert!(
-            follow(&plain, &here, &home, "https://registry.example/b", &fetch).is_ok(),
+            follow(
+                &plain,
+                &here,
+                &home,
+                "https://registry.example/b",
+                &fetch,
+                &[]
+            )
+            .is_ok(),
             "an upgrade"
         );
     }

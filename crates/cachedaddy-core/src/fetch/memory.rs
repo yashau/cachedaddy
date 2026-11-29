@@ -25,10 +25,13 @@ const TOUCH_OVERHEAD: u64 = 96;
 pub(crate) enum Cached {
     /// A stored entry, as the metadata store has it.
     Entry(Entry),
-    /// Upstream answered this status (404 or 410); remembered until `until`.
+    /// Upstream answered this status (404 or 410, or a final 401 or 403 its protocol answers
+    /// with a 4xx); remembered until `until`.
     Negative {
-        /// The status.
+        /// The status the client is answered.
         status: u16,
+        /// The message it is answered with, if not the core's own.
+        message: Option<Arc<str>>,
         /// When it is forgotten.
         until: Instant,
     },
@@ -104,7 +107,7 @@ fn entry_bytes(key: &EntryKey, cached: &Cached) -> u64 {
                     .as_ref()
                     .map_or(0, String::len)
         }
-        Cached::Negative { .. } => 0,
+        Cached::Negative { message, .. } => message.as_deref().map_or(0, str::len),
     };
     ENTRY_OVERHEAD + (key.cache.as_str().len() + key.key.as_str().len() + fields) as u64
 }
@@ -363,7 +366,14 @@ mod tests {
         let until = Instant::now()
             .checked_sub(Duration::from_millis(1))
             .unwrap();
-        memory.insert(key(0), Cached::Negative { status: 404, until });
+        memory.insert(
+            key(0),
+            Cached::Negative {
+                status: 404,
+                message: None,
+                until,
+            },
+        );
         assert!(memory.get(&key(0)).is_none());
         assert_eq!(memory.index_stats().0, 0);
     }

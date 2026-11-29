@@ -124,6 +124,31 @@ pub trait Protocol: Send + Sync + Debug {
         None
     }
 
+    /// Hosts a redirect from `upstream` may lead to, besides the upstream's own and the cache's
+    /// `fetch.redirect_hosts`, written as those are (`cdn.example.com`, or `*.example.com` for
+    /// any name below it): the storage hosts a well-known upstream sends its objects to, such as
+    /// a registry's blob CDN. The core's other redirect rules still apply, and so does its check,
+    /// after the name is resolved, that a redirect reaches no private address. The default is
+    /// none.
+    fn redirect_hosts(&self, upstream: &UpstreamRequest) -> &[String] {
+        let _ = upstream;
+        &[]
+    }
+
+    /// How the cache answers an upstream `401` or `403` (`status`) that remains once the token
+    /// flow has run for `plan`: refused for an account the cache does not hold, or, as Docker
+    /// Hub answers for a repository that does not exist or is private, a name the upstream will
+    /// not admit to. `Some` answers the client with the refusal's 4xx status and message (worded
+    /// by [`Protocol::error_document`] like any error the core answers) and remembers it for the
+    /// negative TTL like a 404, so the next request does not ask upstream again. The core never
+    /// passes the upstream's `WWW-Authenticate` on, so a client is never sent into a token flow
+    /// against the cache. The default, `None`, answers 502, uncached: the cache, not the
+    /// client, lacks what the upstream wants.
+    fn upstream_refused(&self, plan: &Plan, status: u16) -> Option<Refusal> {
+        let _ = (plan, status);
+        None
+    }
+
     /// The body of an error the core answers for this cache, for clients that read errors in
     /// their ecosystem's own format (an OCI registry's `{"errors":[...]}`): given the request's
     /// path below the cache's prefix, the status and the core's message. Applied to every 4xx
@@ -169,6 +194,16 @@ pub struct TokenRequest {
     /// basic credentials when a cache fronts several registries. It goes only to the token
     /// request's URL, never to a redirect; the core strips `authorization` from `headers`.
     pub authorization: Option<Secret>,
+}
+
+/// What a client is answered for an upstream's final `401` or `403`
+/// ([`Protocol::upstream_refused`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Refusal {
+    /// A 4xx status; anything else is answered 502.
+    pub status: u16,
+    /// The message, worded by [`Protocol::error_document`] when the protocol has one.
+    pub message: String,
 }
 
 /// A token from a token endpoint.

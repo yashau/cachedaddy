@@ -151,7 +151,10 @@ fn only_get_and_head_are_served() {
     let http = cache(RELEASES);
     for method in [Method::Post, Method::Put] {
         let result = http.classify(&request(method, "/releases/v1/tool.tar.gz"));
-        assert!(is_invalid(&result), "{method:?} was served");
+        assert!(
+            matches!(result, Err(Error::Unsupported(_))),
+            "{method:?}: {result:?}"
+        );
     }
 }
 

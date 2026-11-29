@@ -22,6 +22,62 @@ pub const WELL_KNOWN: [&str; 5] = [
     "gcr.io",
 ];
 
+/// The hosts each well-known registry redirects to, by the host of its API root: its blob
+/// storage or CDN, and for registry.k8s.io the regional Artifact Registry its manifests are
+/// served from. Seen on 2026-11-29 (one small blob followed from each, from two networks) and
+/// in each registry's docs; design.md, *OCI registries*, has the evidence. gcr.io and Artifact
+/// Registry (`<region>-docker.pkg.dev`) send their layers to their own host, so need none.
+pub const DEFAULT_REDIRECT_HOSTS: [(&str, &[&str]); 4] = [
+    // Docker's allowlist docs name it for pulls.
+    (
+        "registry-1.docker.io",
+        &["production.cloudfront.docker.com"],
+    ),
+    ("ghcr.io", &["pkg-containers.githubusercontent.com"]),
+    // cdn01.quay.io seen; Red Hat's firewall docs name cdn and cdn01 to cdn06.
+    ("quay.io", &["*.quay.io"]),
+    // Manifests to `<region>-docker.pkg.dev`; blobs to cdn.registry.k8s.io, or for a client in
+    // AWS to `prod-registry-k8s-io-<region>.s3.dualstack.<region>.amazonaws.com` (archeio's
+    // bucket list).
+    (
+        "registry.k8s.io",
+        &["*.pkg.dev", "cdn.registry.k8s.io", "*.amazonaws.com"],
+    ),
+];
+
+/// The redirect hosts a registry at `upstream` gets by default.
+fn default_redirect_hosts(upstream: &str) -> Vec<String> {
+    let host = upstream
+        .split_once("://")
+        .map_or(upstream, |(_, rest)| rest);
+    DEFAULT_REDIRECT_HOSTS
+        .iter()
+        .find(|(known, _)| *known == host)
+        .map_or_else(Vec::new, |(_, hosts)| {
+            hosts.iter().map(|host| (*host).to_owned()).collect()
+        })
+}
+
+/// Checks a redirect host pattern as the core's `fetch.redirect_hosts` takes them: a lowercase
+/// host name, or `*.` and one.
+fn redirect_host(name: &str, pattern: &str) -> Result<(), String> {
+    let host = pattern.strip_prefix("*.").unwrap_or(pattern);
+    let valid = !host.is_empty()
+        && host.split('.').all(|label| {
+            !label.is_empty()
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        });
+    if valid {
+        Ok(())
+    } else {
+        Err(format!(
+            "registries.{name}.redirect_hosts: {pattern:?} is not a lowercase host name, or `*.` and one"
+        ))
+    }
+}
+
 /// How long a manifest fetched by tag is fresh (design.md, *Protocol modules*).
 pub const DEFAULT_TTL: Duration = Duration::from_mins(10);
 
@@ -39,6 +95,7 @@ struct WrittenRegistry {
     username: Option<String>,
     password: Option<Secret>,
     library: Option<bool>,
+    redirect_hosts: Option<Vec<String>>,
 }
 
 /// The settings as written: everything optional.
@@ -69,6 +126,10 @@ pub struct Registry {
     /// Whether a one-component name means `library/<name>`, as Docker Hub's official images do
     /// (default: true for `docker.io` only).
     pub library: bool,
+    /// Hosts its redirects may lead to besides its own and the cache's `fetch.redirect_hosts`
+    /// (exact names, or `*.example.com`): by default its storage hosts when its upstream is a
+    /// well-known registry's ([`DEFAULT_REDIRECT_HOSTS`]), else none. `[]` turns them off.
+    pub redirect_hosts: Vec<String>,
 }
 
 impl Registry {
@@ -187,6 +248,13 @@ impl TryFrom<Written> for OciConfig {
                     "registries.{name}: username and password go together"
                 ));
             }
+            let redirect_hosts = match registry.redirect_hosts {
+                Some(hosts) => hosts,
+                None => default_redirect_hosts(&upstream),
+            };
+            for pattern in &redirect_hosts {
+                redirect_host(&name, pattern)?;
+            }
             resolved.insert(
                 name.clone(),
                 Registry {
@@ -194,6 +262,7 @@ impl TryFrom<Written> for OciConfig {
                     username: registry.username,
                     password: registry.password,
                     library: registry.library.unwrap_or(name == DOCKER_HUB),
+                    redirect_hosts,
                 },
             );
         }
@@ -278,6 +347,41 @@ mod tests {
         assert_eq!(config.default_registry, "");
         let config = parse("[registries.'ghcr.io']\n").unwrap();
         assert_eq!(config.default_registry, "", "no docker.io, no default");
+    }
+
+    #[test]
+    fn well_known_registries_redirect_to_their_storage_hosts_by_default() {
+        let config = parse("").unwrap();
+        let hosts = |name: &str| config.registries[name].redirect_hosts.clone();
+        assert_eq!(hosts("docker.io"), ["production.cloudfront.docker.com"]);
+        assert_eq!(hosts("ghcr.io"), ["pkg-containers.githubusercontent.com"]);
+        assert_eq!(hosts("quay.io"), ["*.quay.io"]);
+        assert_eq!(
+            hosts("registry.k8s.io"),
+            ["*.pkg.dev", "cdn.registry.k8s.io", "*.amazonaws.com"]
+        );
+        assert!(
+            hosts("gcr.io").is_empty(),
+            "gcr.io serves from its own host"
+        );
+        // By upstream, not by name: a mirror of Docker Hub elsewhere gets none, and a registry
+        // named otherwise at Docker Hub's API gets Docker Hub's.
+        let config = parse(
+            "[registries.'docker.io']\nupstream = 'https://mirror.example.org'\n\
+             [registries.'hub.example']\nupstream = 'https://registry-1.docker.io'\n\
+             [registries.'quay.io']\nredirect_hosts = []\n\
+             [registries.'ghcr.io']\nredirect_hosts = ['blobs.example.org', '*.cdn.example.org']\n",
+        )
+        .unwrap();
+        let hosts = |name: &str| config.registries[name].redirect_hosts.clone();
+        assert_eq!(hosts("docker.io"), Vec::<String>::new());
+        assert_eq!(hosts("hub.example"), ["production.cloudfront.docker.com"]);
+        assert_eq!(hosts("quay.io"), Vec::<String>::new(), "turned off");
+        assert_eq!(hosts("ghcr.io"), ["blobs.example.org", "*.cdn.example.org"]);
+        for bad in ["'Upper.example'", "'*.'", "'a..b'", "'x/y'"] {
+            let text = format!("[registries.'ghcr.io']\nredirect_hosts = [{bad}]\n");
+            assert!(parse(&text).is_err(), "{bad} was accepted");
+        }
     }
 
     #[test]

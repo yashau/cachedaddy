@@ -8,6 +8,7 @@ pub mod config;
 pub mod logging;
 mod overrides;
 pub mod registry;
+mod secrets;
 pub mod serve;
 
 #[cfg(test)]
