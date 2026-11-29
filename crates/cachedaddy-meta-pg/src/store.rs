@@ -31,6 +31,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use cachedaddy_api::{
@@ -45,6 +46,18 @@ use crate::{Connection, connect, db};
 /// How many times a transaction is tried when PostgreSQL aborts it for a deadlock or a
 /// serialization failure.
 const ATTEMPTS: u32 = 5;
+
+/// How many transactions PostgreSQL aborted for a deadlock or a serialization failure, in this
+/// process.
+static RETRIED: AtomicU64 = AtomicU64::new(0);
+
+/// How many metadata transactions this process had to try again because PostgreSQL aborted them
+/// for a deadlock or a serialization failure. The lock order makes both impossible, so anything
+/// but zero is a bug; the tests check it.
+#[must_use]
+pub fn retried() -> u64 {
+    RETRIED.load(Ordering::Relaxed)
+}
 
 /// The memory the store counts per pooled connection: its buffers and statement cache. An
 /// allowance, not a measurement; the server's memory is the server's.
@@ -107,7 +120,9 @@ impl PgMetadataStore {
             };
             match failed {
                 Fail::Db(error) if retryable(&error) && attempt < ATTEMPTS => {
-                    tracing::debug!(%error, attempt, "metadata transaction retried");
+                    // The lock order should make this impossible: it is a bug to chase.
+                    RETRIED.fetch_add(1, Ordering::Relaxed);
+                    tracing::warn!(%error, attempt, "metadata transaction aborted by PostgreSQL; trying again");
                     tokio::time::sleep(Duration::from_millis(10 << attempt)).await;
                     attempt += 1;
                 }
@@ -546,7 +561,7 @@ async fn remove_refs(
 async fn touch(conn: &mut PgConnection, latest: &[(String, String, i64)]) -> Result<(), Fail> {
     let caches: Vec<&str> = latest.iter().map(|(c, _, _)| c.as_str()).collect();
     let keys: Vec<&str> = latest.iter().map(|(_, k, _)| k.as_str()).collect();
-    let ats: Vec<i64> = latest.iter().map(|(_, _, at)| *at).collect();
+
     // The entries, locked in order; a key with no entry is skipped.
     let found: Vec<(String, String, Vec<u8>)> = sqlx::query_as(
         "select e.cache, e.key, e.digest from entries e \
@@ -561,26 +576,35 @@ async fn touch(conn: &mut PgConnection, latest: &[(String, String, i64)]) -> Res
     if found.is_empty() {
         return Ok(());
     }
+    let at: HashMap<(&str, &str), i64> = latest
+        .iter()
+        .map(|(c, k, at)| ((c.as_str(), k.as_str()), *at))
+        .collect();
+    // Only the rows just locked: the update reads a later snapshot, in which an entry committed
+    // since would match too, and be locked out of order (seen as deadlocks with evictions).
+    let (locked_caches, locked_keys): (Vec<&str>, Vec<&str>) = found
+        .iter()
+        .map(|(c, k, _)| (c.as_str(), k.as_str()))
+        .unzip();
+    let locked_ats: Vec<i64> = found
+        .iter()
+        .map(|(c, k, _)| at[&(c.as_str(), k.as_str())])
+        .collect();
     sqlx::query(
         "update entries e set last_used = t.at \
          from unnest($1::text[], $2::text[], $3::int8[]) as t(cache, key, at) \
          where e.cache = t.cache and e.key = t.key and t.at > e.last_used",
     )
-    .bind(&caches)
-    .bind(&keys)
-    .bind(&ats)
+    .bind(&locked_caches)
+    .bind(&locked_keys)
+    .bind(&locked_ats)
     .execute(&mut *conn)
     .await?;
     // Each blob to the latest touch of any of its entries.
-    let at: HashMap<(&str, &str), i64> = latest
-        .iter()
-        .map(|(c, k, at)| ((c.as_str(), k.as_str()), *at))
-        .collect();
     let mut blobs: BTreeMap<Vec<u8>, i64> = BTreeMap::new();
-    for (cache, key, digest) in &found {
-        let time = at[&(cache.as_str(), key.as_str())];
-        let slot = blobs.entry(digest.clone()).or_insert(time);
-        *slot = (*slot).max(time);
+    for ((_, _, digest), time) in found.iter().zip(&locked_ats) {
+        let slot = blobs.entry(digest.clone()).or_insert(*time);
+        *slot = (*slot).max(*time);
     }
     let (digests, times): (Vec<Vec<u8>>, Vec<i64>) = blobs.into_iter().unzip();
     sqlx::query("select 1 from blobs where digest = any($1) order by digest for update")

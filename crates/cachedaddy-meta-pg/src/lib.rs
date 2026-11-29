@@ -32,7 +32,7 @@ use sqlx::{AssertSqlSafe, PgPool};
 
 pub use config::{Connection, DEFAULT_SCHEMA, Pool, Tls};
 pub use dump::{export, export_from, import, import_into};
-pub use store::{PgMetadataStore, check_counts};
+pub use store::{PgMetadataStore, check_counts, retried};
 
 /// The configuration of `[metadata] type = "postgres"`: the connection.
 pub type Config = Connection;

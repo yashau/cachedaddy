@@ -13,7 +13,7 @@ use cachedaddy_api::{
 };
 use cachedaddy_conformance::support::{collect, sha256};
 use cachedaddy_meta_pg::testing::{Scratch, skip};
-use cachedaddy_meta_pg::{PgMetadataStore, check_counts, export_from, import_into};
+use cachedaddy_meta_pg::{PgMetadataStore, check_counts, export_from, import_into, retried};
 use cachedaddy_meta_redb::RedbMetadataStore;
 
 macro_rules! skip_without_a_server {
@@ -219,6 +219,12 @@ async fn replicas_keep_counts_exact_under_concurrent_writers() {
         store.total_size().await.unwrap(),
         store.orphaned_size().await.unwrap(),
         deadlocks().await - deadlocks_before
+    );
+    // The lock order leaves PostgreSQL nothing to abort: no call needed its retry.
+    assert_eq!(
+        retried(),
+        0,
+        "transactions PostgreSQL aborted and that were retried"
     );
 }
 
