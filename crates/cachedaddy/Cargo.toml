@@ -10,11 +10,12 @@ publish.workspace = true
 
 # One feature per plugin crate, each gating its registry line; the default build has them all.
 [features]
-default = ["blob-fs", "blob-s3", "meta-redb", "proto-http"]
+default = ["blob-fs", "blob-s3", "meta-redb", "proto-http", "proto-pypi"]
 blob-fs = ["dep:cachedaddy-blob-fs"]
 blob-s3 = ["dep:cachedaddy-blob-s3"]
 meta-redb = ["dep:cachedaddy-meta-redb"]
 proto-http = ["dep:cachedaddy-proto-http"]
+proto-pypi = ["dep:cachedaddy-proto-pypi"]
 
 [dependencies]
 cachedaddy-api.workspace = true
@@ -23,6 +24,7 @@ cachedaddy-blob-s3 = { workspace = true, optional = true }
 cachedaddy-core.workspace = true
 cachedaddy-meta-redb = { workspace = true, optional = true }
 cachedaddy-proto-http = { workspace = true, optional = true }
+cachedaddy-proto-pypi = { workspace = true, optional = true }
 clap.workspace = true
 serde.workspace = true
 serde_path_to_error.workspace = true
@@ -39,6 +41,7 @@ http.workspace = true
 http-body-util.workspace = true
 hyper = { workspace = true, features = ["client", "http1", "server"] }
 hyper-util = { workspace = true, features = ["tokio"] }
+sha2.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "net", "rt-multi-thread", "time"] }
 
