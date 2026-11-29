@@ -233,18 +233,34 @@ impl Deltas {
 
     async fn apply(self, conn: &mut PgConnection) -> Result<(), Fail> {
         for ((cache, shard), bytes) in self.caches {
-            if bytes == 0 {
-                continue;
+            if bytes > 0 {
+                sqlx::query(
+                    "insert into cache_sizes (cache, shard, size) values ($1, $2, $3) \
+                     on conflict (cache, shard) do update \
+                     set size = cache_sizes.size + excluded.size",
+                )
+                .bind(&cache)
+                .bind(shard)
+                .bind(bytes)
+                .execute(&mut *conn)
+                .await?;
+            } else if bytes < 0 {
+                // An update, not an upsert: PostgreSQL checks the row an insert proposes (a
+                // negative size) before it finds the conflict. The row exists, since the bytes
+                // being taken away were added to it.
+                let changed = sqlx::query(
+                    "update cache_sizes set size = size + $3 where cache = $1 and shard = $2",
+                )
+                .bind(&cache)
+                .bind(shard)
+                .bind(bytes)
+                .execute(&mut *conn)
+                .await?
+                .rows_affected();
+                if changed != 1 {
+                    return Err(corrupt("a cache loses bytes it was never counted").into());
+                }
             }
-            sqlx::query(
-                "insert into cache_sizes (cache, shard, size) values ($1, $2, $3) \
-                 on conflict (cache, shard) do update set size = cache_sizes.size + excluded.size",
-            )
-            .bind(cache)
-            .bind(shard)
-            .bind(bytes)
-            .execute(&mut *conn)
-            .await?;
         }
         for (shard, (total, orphaned)) in self.sizes {
             if total == 0 && orphaned == 0 {

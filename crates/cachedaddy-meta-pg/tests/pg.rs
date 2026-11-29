@@ -159,6 +159,17 @@ async fn replicas_keep_counts_exact_under_concurrent_writers() {
     for opened in opening {
         replicas.push(Arc::new(opened.await.unwrap().unwrap()));
     }
+    let deadlocks = || async {
+        // The database's, so other sessions' count too; for the record, not asserted.
+        sqlx::query_scalar::<_, i64>(
+            "select deadlocks from pg_stat_database where datname = current_database()",
+        )
+        .fetch_one(replicas[0].pool())
+        .await
+        .unwrap()
+    };
+    let deadlocks_before = deadlocks().await;
+    let started = std::time::Instant::now();
     let clock = Arc::new(AtomicU64::new(1_000));
     let mut writers = Vec::new();
     for (r, replica) in (0u64..).zip(&replicas) {
@@ -199,10 +210,15 @@ async fn replicas_keep_counts_exact_under_concurrent_writers() {
             .len();
     }
     assert_eq!(listed, usize::try_from(entries).unwrap());
+    let elapsed = started.elapsed();
+    // Statistics reach the shared counters within a second or so.
+    tokio::time::sleep(Duration::from_millis(1500)).await;
     println!(
-        "{entries} entries, {} bytes, {} orphaned",
+        "7200 calls in {elapsed:?}; left {entries} entries, {} bytes, {} orphaned; deadlocks in \
+         the database meanwhile: {}",
         store.total_size().await.unwrap(),
-        store.orphaned_size().await.unwrap()
+        store.orphaned_size().await.unwrap(),
+        deadlocks().await - deadlocks_before
     );
 }
 
