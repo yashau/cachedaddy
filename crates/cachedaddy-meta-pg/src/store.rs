@@ -339,6 +339,19 @@ type EntryColumns = (
     Vec<String>,
 );
 
+/// An entry's key, then its columns in `Row`'s order.
+type KeyedEntryColumns = (
+    String,
+    Vec<u8>,
+    i64,
+    i64,
+    i64,
+    Option<String>,
+    Option<String>,
+    Vec<String>,
+    Vec<String>,
+);
+
 fn entry_of(columns: EntryColumns) -> Result<Entry> {
     let (digest_bytes, stored, fetched_at, last_used, etag, last_modified, names, values) = columns;
     if names.len() != values.len() {
@@ -876,17 +889,7 @@ impl MetadataStore for PgMetadataStore {
             Box::pin(async move {
                 // Keys collate by bytes ("C"), so the ones with the prefix are together, from it
                 // on: an index range, read until a key without it.
-                let rows: Vec<(
-                    String,
-                    Vec<u8>,
-                    i64,
-                    i64,
-                    i64,
-                    Option<String>,
-                    Option<String>,
-                    Vec<String>,
-                    Vec<String>,
-                )> = sqlx::query_as(
+                let rows: Vec<KeyedEntryColumns> = sqlx::query_as(
                     "select key, digest, size, fetched_at, last_used, etag, last_modified, \
                          header_names, header_values from entries \
                          where cache = $1 and key >= $2 and ($3::text is null or key > $3) \

@@ -695,7 +695,10 @@ pub async fn insert_never_replaces<H: MetadataHarness>() {
     assert_eq!(store.total_size().await.unwrap(), 100);
     assert_eq!(orphans(&*store, later()).await, BTreeSet::new());
 
-    assert_eq!(evict(&*store, &[k.clone()], &[], 3).await, [k.clone()]);
+    assert_eq!(
+        evict(&*store, std::slice::from_ref(&k), &[], 3).await,
+        std::slice::from_ref(&k)
+    );
     assert_eq!(orphans(&*store, later()).await, BTreeSet::from([blob(1)]));
     assert!(
         store
@@ -794,8 +797,8 @@ pub async fn entries_listed_by_prefix<H: MetadataHarness>() {
         keys.len(),
         "the empty prefix lists the cache"
     );
-    assert!(listed("abca").await.is_empty());
-    assert!(listed("zz").await.is_empty());
+    assert_eq!(listed("abca").await, []);
+    assert_eq!(listed("zz").await, []);
     assert_eq!(
         listed("\u{e9}").await.len(),
         1,
