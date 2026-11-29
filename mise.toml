@@ -69,7 +69,9 @@ if [ "${CI:-}" != "true" ]; then
   exit 1
 fi
 started=$(date +%s)
+# An absolute path; RustFS refuses to start (VolumeNotFound) unless its volume exists.
 data=$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/var/tmp}}/rustfs.XXXXXX")
+mkdir "$data/data"
 export AWS_ACCESS_KEY_ID="ci-$(od -An -N8 -tx8 /dev/urandom | tr -d ' ')"
 export AWS_SECRET_ACCESS_KEY="$(od -An -N24 -tx8 /dev/urandom | tr -d ' \\n')"
 RUSTFS_VOLUMES="$data/data" RUSTFS_ADDRESS=127.0.0.1:9000 RUSTFS_CONSOLE_ENABLE=false \\
@@ -77,11 +79,16 @@ RUSTFS_VOLUMES="$data/data" RUSTFS_ADDRESS=127.0.0.1:9000 RUSTFS_CONSOLE_ENABLE=
   RUSTFS_SECRET_KEY="$AWS_SECRET_ACCESS_KEY" rustfs server > "$data/rustfs.log" 2>&1 &
 rustfs=$!
 trap 'kill "$rustfs" 2>/dev/null || true' EXIT
+# Ready when its health endpoint answers; a server that exited or never answers fails the task
+# with its log.
 for _ in $(seq 100); do
   curl -sf http://127.0.0.1:9000/health > /dev/null && break
+  kill -0 "$rustfs" 2>/dev/null || break
   sleep 0.1
 done
-curl -sf http://127.0.0.1:9000/health > /dev/null || { cat "$data/rustfs.log"; exit 1; }
+if ! curl -sf http://127.0.0.1:9000/health > /dev/null; then
+  echo "RustFS did not start:" >&2; cat "$data/rustfs.log" >&2; exit 1
+fi
 curl -sfS -X PUT --aws-sigv4 "aws:amz:us-east-1:s3" \\
   --user "$AWS_ACCESS_KEY_ID:$AWS_SECRET_ACCESS_KEY" http://127.0.0.1:9000/cachedaddy-ci
 echo "RustFS up with a bucket after $(( $(date +%s) - started ))s"
