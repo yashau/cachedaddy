@@ -106,7 +106,7 @@ cargo miri test --locked --lib -p cachedaddy-api \\
 echo "test:miri: api and protocol crates done at $(( $(date +%s) - started ))s"
 cargo miri test --locked --lib -p cachedaddy-core -- \\
   forwarded:: evict::policy:: fetch::range:: fetch::coding:: fetch::hygiene:: fetch::memory:: \\
-  fetch::upstream::tests:: route:: router:: pins:: net::
+  fetch::upstream::tests:: route:: router:: pins:: net:: linger::
 echo "test:miri: core done at $(( $(date +%s) - started ))s"
 cargo miri test --locked --lib -p cachedaddy -- config_tests:: overrides::
 echo "test:miri took $(( $(date +%s) - started ))s"
