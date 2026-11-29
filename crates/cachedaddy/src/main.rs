@@ -9,13 +9,15 @@ use std::sync::Arc;
 use std::task::Poll;
 use std::time::Duration;
 
-use cachedaddy::config::{self, Loaded, LogFormat};
+use cachedaddy::config::{self, Instances, Loaded, LogFormat};
+use cachedaddy::notify::Notifier;
 use cachedaddy::registry::Registry;
 use cachedaddy::{banner, logging, serve};
+use cachedaddy_api::{CacheName, Protocol};
 use cachedaddy_core::evict::{Limits, built_in};
 use cachedaddy_core::{Evictor, Fetcher, Inherited, Metrics, Options, Server, connection_memory};
 use clap::{Parser, Subcommand};
-use tokio::signal::unix::{SignalKind, signal};
+use tokio::signal::unix::{Signal, SignalKind, signal};
 use tracing::{error, info, warn};
 
 #[derive(Debug, Parser)]
@@ -153,49 +155,213 @@ fn check_config(path: &Path) -> ExitCode {
 }
 
 fn serve(path: &Path, log_format: Option<LogFormat>) -> ExitCode {
-    let registry = Registry::compiled_in();
-    // Logging starts once the configuration says how; until then, errors go to stderr.
-    let loaded = match load(path, &registry) {
-        Ok(loaded) => loaded,
-        Err(error) => {
-            eprintln!("{error}");
-            return ExitCode::FAILURE;
-        }
-    };
-    let log = &loaded.config.log;
-    if let Err(error) = logging::init(log_format.unwrap_or(log.format), &log.level) {
-        eprintln!("cannot start logging: {error}");
-        return ExitCode::FAILURE;
-    }
-    // Socket activation changes the environment, so it is read before any thread starts.
-    let inherited = match Inherited::from_env() {
-        Ok(inherited) => inherited,
-        Err(error) => {
-            error!(%error, "cannot use the sockets systemd passed");
-            return ExitCode::FAILURE;
-        }
-    };
+    // Socket activation changes the environment, so it is read before any thread starts; an
+    // error is reported once logging is up.
+    let inherited = Inherited::from_env();
+    let notifier = Notifier::from_env();
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
     {
         Ok(runtime) => runtime,
         Err(error) => {
-            error!(%error, "cannot start the runtime");
+            eprintln!("cannot start the runtime: {error}");
             return ExitCode::FAILURE;
         }
     };
-    runtime.block_on(run(path, &registry, loaded, inherited))
+    // The runtime is dropped when this returns, which waits for blocking work still running: a
+    // store a stopped startup was opening finishes opening and is closed.
+    runtime.block_on(async {
+        // First, as soon as the runtime can take them: until then a signal's default action ends
+        // the process. From here on SIGTERM and SIGINT stop it cleanly at any point.
+        let signals = match Signals::new() {
+            Ok(signals) => signals,
+            Err(error) => {
+                eprintln!("cannot watch signals: {error}");
+                return ExitCode::FAILURE;
+            }
+        };
+        let registry = Registry::compiled_in();
+        // Logging starts once the configuration says how; until then, errors go to stderr.
+        let loaded = match load(path, &registry) {
+            Ok(loaded) => loaded,
+            Err(error) => {
+                eprintln!("{error}");
+                return ExitCode::FAILURE;
+            }
+        };
+        let log = &loaded.config.log;
+        if let Err(error) = logging::init(log_format.unwrap_or(log.format), &log.level) {
+            eprintln!("cannot start logging: {error}");
+            return ExitCode::FAILURE;
+        }
+        let inherited = match inherited {
+            Ok(inherited) => inherited,
+            Err(error) => {
+                error!(%error, "cannot use the sockets systemd passed");
+                return ExitCode::FAILURE;
+            }
+        };
+        let notifier = notifier.unwrap_or_else(|error| {
+            warn!(%error, "cannot tell systemd the service's state");
+            Notifier::default()
+        });
+        run(path, &registry, loaded, inherited, signals, notifier).await
+    })
 }
 
-async fn run(path: &Path, registry: &Registry, loaded: Loaded, inherited: Inherited) -> ExitCode {
+/// SIGTERM, SIGINT and SIGHUP, caught from the start of [`serve`] to its end.
+struct Signals {
+    terminate: Signal,
+    interrupt: Signal,
+    hangup: Signal,
+}
+
+impl Signals {
+    fn new() -> std::io::Result<Self> {
+        Ok(Self {
+            terminate: signal(SignalKind::terminate())?,
+            interrupt: signal(SignalKind::interrupt())?,
+            hangup: signal(SignalKind::hangup())?,
+        })
+    }
+
+    /// Waits for the next of them and names it.
+    async fn next(&mut self) -> &'static str {
+        poll_fn(|cx| {
+            if self.terminate.poll_recv(cx).is_ready() {
+                Poll::Ready("SIGTERM")
+            } else if self.interrupt.poll_recv(cx).is_ready() {
+                Poll::Ready("SIGINT")
+            } else if self.hangup.poll_recv(cx).is_ready() {
+                Poll::Ready("SIGHUP")
+            } else {
+                Poll::Pending
+            }
+        })
+        .await
+    }
+}
+
+/// What a startup built: what serves, and what stops with it.
+struct Started {
+    instances: Instances,
+    acme: cachedaddy_acme::Manager,
+    fetcher: Arc<Fetcher>,
+    evictor: Evictor,
+    limits: Limits,
+    server: Server,
+}
+
+async fn run(
+    path: &Path,
+    registry: &Registry,
+    loaded: Loaded,
+    inherited: Inherited,
+    mut signals: Signals,
+    notifier: Notifier,
+) -> ExitCode {
     let Loaded { config, plugins } = loaded;
     info!(version = env!("CARGO_PKG_VERSION"), config = %path.display(), "starting");
+    notifier.status("starting");
+    let notifier = Arc::new(notifier);
+    if let Some(interval) = notifier.watchdog() {
+        let notifier = Arc::clone(&notifier);
+        tokio::spawn(async move {
+            let mut ticks = tokio::time::interval(interval);
+            loop {
+                ticks.tick().await;
+                notifier.watchdog_ping();
+            }
+        });
+    }
+    // SIGTERM or SIGINT stops the startup where it is: it is dropped, so what it has opened
+    // closes. A SIGHUP is kept for once it has started, as the files it asks to read again may
+    // have changed after the startup read them.
+    let mut startup = Box::pin(start(&config, plugins, inherited));
+    let mut reload_pending = false;
+    let started = loop {
+        let signal = tokio::select! {
+            started = &mut startup => match started {
+                Some(started) => break started,
+                None => return ExitCode::FAILURE,
+            },
+            signal = signals.next() => signal,
+        };
+        if signal == "SIGHUP" {
+            if !reload_pending {
+                info!("SIGHUP during startup: the configuration is loaded again once started");
+            }
+            reload_pending = true;
+        } else {
+            info!(signal, "stopping during startup: closing what is open");
+            notifier.stopping(&format!("{signal} during startup: closing what is open"));
+            drop(startup);
+            info!("stopped");
+            return ExitCode::SUCCESS;
+        }
+    };
+    let Started {
+        instances,
+        acme,
+        fetcher,
+        evictor,
+        limits,
+        server,
+    } = started;
+    // Both in the background: serving starts at once (R39).
+    evictor.spawn();
+    evictor.spawn_reconcile();
+    info!(
+        caches = instances.caches.len(),
+        "running; waiting for SIGTERM or SIGINT"
+    );
+    notifier.ready(&serving(instances.caches.len()));
+    let mut grace = config.shutdown.grace.0;
+    let running = Running {
+        server: &server,
+        evictor: &evictor,
+        limits: &limits,
+        started: &config,
+        notifier: &notifier,
+    };
+    let signal = wait(
+        path,
+        registry,
+        &running,
+        &mut signals,
+        reload_pending,
+        &mut grace,
+    )
+    .await;
+    info!(signal, grace = ?grace, "stopping: draining in-flight requests");
+    notifier.stopping(&format!(
+        "{signal}: draining in-flight requests (grace {grace:?})"
+    ));
+    drain(server, grace).await;
+    acme.shutdown().await;
+    evictor.shutdown().await;
+    drop(evictor);
+    // The last touches go to the metadata store before it closes.
+    fetcher.shutdown().await;
+    drop(fetcher);
+    drop(instances);
+    info!("stopped");
+    ExitCode::SUCCESS
+}
+
+/// Opens the stores, builds every plugin and starts the server; `None` (logged) if any of it
+/// fails.
+async fn start(
+    config: &config::Config,
+    plugins: config::Plugins,
+    inherited: Inherited,
+) -> Option<Started> {
     let instances = match plugins.build().await {
         Ok(instances) => instances,
         Err(error) => {
             error!(%error, "cannot start");
-            return ExitCode::FAILURE;
+            return None;
         }
     };
     info!(r#type = config.blob.type_name, "blob store ready");
@@ -208,19 +374,17 @@ async fn run(path: &Path, registry: &Registry, loaded: Loaded, inherited: Inheri
         Ok(metrics) => Arc::new(metrics),
         Err(error) => {
             error!(%error, "cannot start metrics");
-            return ExitCode::FAILURE;
+            return None;
         }
     };
-    let mut spec = match serve::spec(&config, &instances.caches) {
+    let mut spec = match serve::spec(config, &instances.caches, &instances.validators) {
         Ok(spec) => spec,
         Err(error) => {
             error!(%error, "cannot route the caches");
-            return ExitCode::FAILURE;
+            return None;
         }
     };
-    let Some(acme) = acme(&config, &instances, &metrics).await else {
-        return ExitCode::FAILURE;
-    };
+    let acme = acme(config, &instances, &metrics).await?;
     spec.certificates = acme.certificates();
     let fetcher = match Fetcher::new(
         Arc::clone(&instances.blob),
@@ -238,17 +402,15 @@ async fn run(path: &Path, registry: &Registry, loaded: Loaded, inherited: Inheri
         Ok(fetcher) => Arc::new(fetcher),
         Err(error) => {
             error!(%error, "cannot start");
-            return ExitCode::FAILURE;
+            return None;
         }
     };
-    let Some((evictor, limits)) = evictor(&config, &fetcher, &metrics).await else {
-        return ExitCode::FAILURE;
-    };
+    let (evictor, limits) = evictor(config, &instances.caches, &fetcher, &metrics).await?;
     let server = match Server::start(spec, Arc::clone(&fetcher) as _, metrics, inherited).await {
         Ok(server) => server,
         Err(error) => {
             error!(%error, "cannot start");
-            return ExitCode::FAILURE;
+            return None;
         }
     };
     server.health().probe_blob(Arc::clone(&instances.blob));
@@ -256,38 +418,14 @@ async fn run(path: &Path, registry: &Registry, loaded: Loaded, inherited: Inheri
         info!(%address, "listening");
     }
     info!(address = %server.admin_address(), "admin listener serving /livez, /readyz, /startupz, /metrics");
-    // Both in the background: serving starts at once (R39).
-    evictor.spawn();
-    evictor.spawn_reconcile();
-    info!(
-        caches = instances.caches.len(),
-        "running; waiting for SIGTERM or SIGINT"
-    );
-    let mut grace = config.shutdown.grace.0;
-    let running = Running {
-        server: &server,
-        evictor: &evictor,
-        limits: &limits,
-        started: &config,
-    };
-    let signal = match wait(path, registry, &running, &mut grace).await {
-        Ok(signal) => signal,
-        Err(error) => {
-            error!(%error, "cannot watch signals");
-            return ExitCode::FAILURE;
-        }
-    };
-    info!(signal, grace = ?grace, "stopping: draining in-flight requests");
-    drain(server, grace).await;
-    acme.shutdown().await;
-    evictor.shutdown().await;
-    drop(evictor);
-    // The last touches go to the metadata store before it closes.
-    fetcher.shutdown().await;
-    drop(fetcher);
-    drop(instances);
-    info!("stopped");
-    ExitCode::SUCCESS
+    Some(Started {
+        instances,
+        acme,
+        fetcher,
+        evictor,
+        limits,
+        server,
+    })
 }
 
 /// ACME for `config`'s certificates (see [`serve::acme`]); `None` (logged) if it cannot start.
@@ -317,38 +455,38 @@ async fn drain(server: Server, grace: Duration) {
 }
 
 /// Waits for SIGTERM or SIGINT and names it. On SIGHUP, loads the configuration again and, if it
-/// is valid, applies it (see [`reload`]); a bad one is rejected and the running one stays.
+/// is valid, applies it (see [`reload`]); a bad one is rejected and the running one stays. With
+/// `reload_pending` (a SIGHUP came during startup), does that once first.
 async fn wait(
     path: &Path,
     registry: &Registry,
     running: &Running<'_>,
+    signals: &mut Signals,
+    mut reload_pending: bool,
     grace: &mut Duration,
-) -> std::io::Result<&'static str> {
-    let mut terminate = signal(SignalKind::terminate())?;
-    let mut interrupt = signal(SignalKind::interrupt())?;
-    let mut hangup = signal(SignalKind::hangup())?;
+) -> &'static str {
     loop {
-        let received = poll_fn(|cx| {
-            if terminate.poll_recv(cx).is_ready() {
-                Poll::Ready("SIGTERM")
-            } else if interrupt.poll_recv(cx).is_ready() {
-                Poll::Ready("SIGINT")
-            } else if hangup.poll_recv(cx).is_ready() {
-                Poll::Ready("SIGHUP")
-            } else {
-                Poll::Pending
+        if !std::mem::take(&mut reload_pending) {
+            let received = signals.next().await;
+            if received != "SIGHUP" {
+                return received;
             }
-        })
-        .await;
-        if received != "SIGHUP" {
-            return Ok(received);
         }
-        match load(path, registry) {
+        running
+            .notifier
+            .reloading("SIGHUP: reloading the configuration");
+        let applied = match load(path, registry) {
             Ok(loaded) => reload(running, loaded, grace).await,
             Err(error) => {
                 error!(%error, "SIGHUP: reload rejected; the running configuration stays");
+                None
             }
-        }
+        };
+        // systemd's reload succeeds either way; the status says which it was.
+        running.notifier.ready(&match applied {
+            Some(caches) => format!("{}; configuration reloaded", serving(caches)),
+            None => "reload rejected (see the log); the running configuration stays".to_owned(),
+        });
     }
 }
 
@@ -356,10 +494,11 @@ async fn wait(
 /// its policies cannot be built.
 async fn evictor(
     config: &config::Config,
+    protocols: &[(CacheName, Arc<dyn Protocol>)],
     fetcher: &Fetcher,
     metrics: &Metrics,
 ) -> Option<(Evictor, Limits)> {
-    let limits = serve::eviction_limits(config);
+    let limits = serve::eviction_limits(config, protocols);
     let policies = match built_in(&limits).await {
         Ok(policies) => policies,
         Err(error) => {
@@ -385,27 +524,44 @@ struct Running<'a> {
     limits: &'a Limits,
     /// The configuration started with, whose restart-only sections stay in force.
     started: &'a config::Config,
+    notifier: &'a Notifier,
+}
+
+/// The status line while serving.
+fn serving(caches: usize) -> String {
+    match caches {
+        1 => "serving 1 cache".to_owned(),
+        _ => format!("serving {caches} caches"),
+    }
 }
 
 /// Applies a reloaded configuration: the caches' protocols are built anew and the route table
 /// swapped; listeners follow (see [`Server::reload`]); the shutdown grace period is taken; the
 /// caches' own eviction limits (`max_size`, `max_idle`) apply. The rest (logging, `[limits]`,
 /// `[eviction]`, storage, exporters, `[admin]`) needs a restart.
-async fn reload(running: &Running<'_>, loaded: Loaded, grace: &mut Duration) {
+/// Returns the number of caches if it was applied, `None` (logged) if it was rejected.
+async fn reload(running: &Running<'_>, loaded: Loaded, grace: &mut Duration) -> Option<usize> {
     let server = running.server;
     let Loaded { config, plugins } = loaded;
     let protocols = match config::build_caches(plugins.caches).await {
         Ok(protocols) => protocols,
         Err(error) => {
             error!(%error, "SIGHUP: reload rejected; the running configuration stays");
-            return;
+            return None;
         }
     };
-    let spec = match serve::spec(&config, &protocols) {
+    let validators = match config::build_validators(plugins.validators).await {
+        Ok(validators) => validators,
+        Err(error) => {
+            error!(%error, "SIGHUP: reload rejected; the running configuration stays");
+            return None;
+        }
+    };
+    let spec = match serve::spec(&config, &protocols, &validators) {
         Ok(spec) => spec,
         Err(error) => {
             error!(%error, "SIGHUP: reload rejected; the running configuration stays");
-            return;
+            return None;
         }
     };
     let caches = spec.routes.len();
@@ -418,7 +574,7 @@ async fn reload(running: &Running<'_>, loaded: Loaded, grace: &mut Duration) {
             let limits = Limits {
                 max_size: running.limits.max_size,
                 low_water: running.limits.low_water,
-                ..serve::eviction_limits(&config)
+                ..serve::eviction_limits(&config, &protocols)
             };
             match built_in(&limits).await {
                 Ok(policies) => running
@@ -445,7 +601,11 @@ async fn reload(running: &Running<'_>, loaded: Loaded, grace: &mut Duration) {
                     "SIGHUP: these sections changed and apply only after a restart"
                 );
             }
+            Some(caches)
         }
-        Err(error) => error!(%error, "SIGHUP: reload rejected; the running configuration stays"),
+        Err(error) => {
+            error!(%error, "SIGHUP: reload rejected; the running configuration stays");
+            None
+        }
     }
 }

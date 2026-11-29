@@ -888,6 +888,51 @@ pub async fn state_documents<H: MetadataHarness>() {
     );
 }
 
+/// `blob_caches` names each cache whose entries refer to a blob, once, in name order, and
+/// follows replacements and evictions.
+pub async fn blob_caches_name_who_refers<H: MetadataHarness>() {
+    let harness = H::new().await;
+    let store = open(&harness).await;
+    let caches = |digest: Digest| {
+        let store = Arc::clone(&store);
+        async move {
+            store
+                .blob_caches(digest)
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|name| name.as_str().to_owned())
+                .collect::<Vec<_>>()
+        }
+    };
+    assert_eq!(
+        caches(blob(1)).await,
+        Vec::<String>::new(),
+        "a blob with no record"
+    );
+    put(&*store, &key("pypi", "a"), entry(blob(1), 10, 1)).await;
+    put(&*store, &key("actions", "x"), entry(blob(1), 10, 1)).await;
+    put(&*store, &key("actions", "y"), entry(blob(1), 10, 1)).await;
+    put(&*store, &key("npm", "b"), entry(blob(2), 10, 1)).await;
+    assert_eq!(caches(blob(1)).await, ["actions", "pypi"]);
+    assert_eq!(caches(blob(2)).await, ["npm"]);
+    put(&*store, &key("pypi", "a"), entry(blob(2), 10, 2)).await;
+    assert_eq!(
+        caches(blob(1)).await,
+        ["actions"],
+        "a replaced entry no longer refers"
+    );
+    assert_eq!(caches(blob(2)).await, ["npm", "pypi"]);
+    evict(&*store, &[key("actions", "x")], &[], 3).await;
+    assert_eq!(
+        caches(blob(1)).await,
+        ["actions"],
+        "one entry of the cache still refers"
+    );
+    evict(&*store, &[key("actions", "y")], &[], 3).await;
+    assert_eq!(caches(blob(1)).await, Vec::<String>::new(), "an orphan");
+}
+
 /// The store keeps its data across a close and an open, records its schema version, and refuses
 /// to open a store whose recorded version is newer than this build's, saying so (R49).
 pub async fn schema_version_checked_on_open<H: MetadataHarness>() {

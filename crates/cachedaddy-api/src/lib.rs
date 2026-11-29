@@ -58,8 +58,8 @@ pub use metadata::{
 };
 pub use names::{CacheKey, CacheName, InstanceName, InvalidName};
 pub use protocol::{
-    Challenge, Class, Document, Freshness, IMMUTABLE_MAX_AGE, Plan, Protocol, Refusal, Token,
-    TokenRequest, UpstreamRequest, cache_control,
+    Challenge, Class, Document, Freshness, IMMUTABLE_MAX_AGE, Plan, Protocol, Refusal, Retention,
+    Token, TokenRequest, UpstreamRequest, cache_control,
 };
 pub use request::{Headers, Method, Request};
 pub use stream::ByteStream;

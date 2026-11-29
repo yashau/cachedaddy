@@ -16,6 +16,7 @@ publish = false
 [workspace.dependencies]
 cachedaddy-acme = { path = "crates/cachedaddy-acme" }
 cachedaddy-api = { path = "crates/cachedaddy-api" }
+cachedaddy-auth-github = { path = "crates/cachedaddy-auth-github" }
 cachedaddy-blob-fs = { path = "crates/cachedaddy-blob-fs" }
 cachedaddy-blob-s3 = { path = "crates/cachedaddy-blob-s3" }
 cachedaddy-conformance = { path = "crates/cachedaddy-conformance" }
@@ -36,6 +37,7 @@ cachedaddy-proto-oci = { path = "crates/cachedaddy-proto-oci" }
 cachedaddy-proto-pypi = { path = "crates/cachedaddy-proto-pypi" }
 cachedaddy-proto-tuf = { path = "crates/cachedaddy-proto-tuf" }
 async-compression = { version = "0.4.54", default-features = false }
+base64 = "0.23.1"
 bytes = "1.12.2"
 clap = { version = "4.6.10", features = ["derive"] }
 # Base64 for TSIG secrets; already in the build through hickory-proto.
@@ -65,6 +67,10 @@ rcgen = { version = "0.14.10", default-features = false }
 # offline export, upgrade, import (design.md, "Format upgrades").
 redb = "5.0.0"
 reqwest = { version = "0.13.5", default-features = false }
+ring = "0.17.14"
+# CLOCK_MONOTONIC for sd_notify's MONOTONIC_USEC, without unsafe code of our own; already in the
+# build through tempfile.
+rustix = { version = "1.1.6", default-features = false }
 rustls = { version = "0.23.46", default-features = false }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"

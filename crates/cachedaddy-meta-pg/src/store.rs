@@ -1194,6 +1194,19 @@ impl EvictionView for PgMetadataStore {
         })
     }
 
+    fn blob_caches(&self, blob: Digest) -> BoxFuture<'_, Result<Vec<CacheName>>> {
+        Box::pin(async move {
+            let names: Vec<String> = sqlx::query_scalar(
+                "select distinct cache from entries where digest = $1 order by cache",
+            )
+            .bind(blob.as_bytes().as_slice())
+            .fetch_all(&self.pool)
+            .await
+            .map_err(db)?;
+            names.iter().map(|name| cache_name(name)).collect()
+        })
+    }
+
     fn blobs_by_last_used(&self) -> BoxStream<'_, Result<BlobSummary>> {
         self.paged(|pool, cursor: Option<(i64, Vec<u8>)>| {
             Box::pin(async move {

@@ -6,11 +6,11 @@ After=network-online.target
 Wants=network-online.target
 
 [Service]
-Type=exec
+# Started once every listener serves; systemd sends the reload's SIGHUP itself (systemd 253+).
+Type=notify-reload
 User=@USER@
 Group=@USER@
 ExecStart=/usr/local/bin/cachedaddy serve --config /etc/cachedaddy/config.toml
-ExecReload=/bin/kill -HUP $MAINPID
 KillSignal=SIGTERM
 TimeoutStopSec=45
 Restart=on-failure

@@ -1014,3 +1014,60 @@ fn a_certificate_needs_acme() {
         ]
     );
 }
+
+#[test]
+fn a_cache_names_its_job_token_validator() {
+    let text = FULL.replace(
+        "[[cache]]\nname = \"npm\"",
+        "[[cache]]\nname = \"actions\"\ntype = \"dummy\"\nhosts = [\"actions.cache.example.org\"]\n\n[cache.job_token]\ntype = \"dummy\"\nttl = \"1m\"\n\n[[cache]]\nname = \"npm\"",
+    );
+    let loaded = loaded(&text, &[]);
+    let actions = &loaded.config.cache[0];
+    assert_eq!(actions.common.name.as_str(), "actions");
+    assert_eq!(actions.job_token.as_ref().unwrap().type_name, "dummy");
+    assert!(loaded.config.cache[1].job_token.is_none());
+    let names: Vec<&str> = loaded
+        .plugins
+        .validators
+        .iter()
+        .map(|(name, _)| name.as_str())
+        .collect();
+    assert_eq!(names, ["actions"]);
+    // It prints back with the configuration.
+    assert!(
+        render(&loaded.config)
+            .unwrap()
+            .contains("[cache.job_token]")
+    );
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let instances = runtime.block_on(loaded.plugins.build()).unwrap();
+    let table =
+        crate::serve::routes(&loaded.config, &instances.caches, &instances.validators).unwrap();
+    let (route, _) = table.route("actions.cache.example.org", "/twirp").unwrap();
+    assert!(route.validator.is_some(), "the route verifies with it");
+    let (route, _) = table.route("npm.cache.example.org", "/").unwrap();
+    assert!(route.validator.is_none());
+    assert_eq!(instances.validators.len(), 1);
+
+    let wrong = FULL.replace(
+        "[[cache]]\nname = \"npm\"",
+        "[[cache]]\nname = \"actions\"\ntype = \"dummy\"\nhosts = [\"actions.cache.example.org\"]\njob_token = { type = \"nope\", audience = \"x\" }\n\n[[cache]]\nname = \"npm\"",
+    );
+    let found = problems(&wrong, &[]);
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert!(
+        found[0].starts_with("cache.actions.job_token.type: "),
+        "{found:?}"
+    );
+    let bad_key = FULL.replace(
+        "[[cache]]\nname = \"npm\"",
+        "[[cache]]\nname = \"actions\"\ntype = \"dummy\"\nhosts = [\"actions.cache.example.org\"]\njob_token = { type = \"dummy\", audience = \"x\" }\n\n[[cache]]\nname = \"npm\"",
+    );
+    let found = problems(&bad_key, &[]);
+    assert!(
+        found[0].starts_with("cache.actions.job_token.audience"),
+        "{found:?}"
+    );
+}

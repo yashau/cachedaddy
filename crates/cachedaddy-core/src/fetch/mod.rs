@@ -27,7 +27,7 @@ mod range;
 mod spool;
 pub(crate) mod stream;
 mod upstream;
-mod write;
+pub(crate) mod write;
 
 #[cfg(test)]
 pub(crate) mod tests;

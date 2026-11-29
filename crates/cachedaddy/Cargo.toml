@@ -10,7 +10,8 @@ publish.workspace = true
 
 # One feature per plugin crate, each gating its registry line; the default build has them all.
 [features]
-default = ["blob-fs", "blob-s3", "coord-pg", "dns-rfc2136", "meta-pg", "meta-redb", "proto-apt", "proto-composer", "proto-crates", "proto-git", "proto-go", "proto-http", "proto-maven", "proto-npm", "proto-oci", "proto-pypi", "proto-tuf"]
+default = ["auth-github", "blob-fs", "blob-s3", "coord-pg", "dns-rfc2136", "meta-pg", "meta-redb", "proto-apt", "proto-composer", "proto-crates", "proto-git", "proto-go", "proto-http", "proto-maven", "proto-npm", "proto-oci", "proto-pypi", "proto-tuf"]
+auth-github = ["dep:cachedaddy-auth-github"]
 blob-fs = ["dep:cachedaddy-blob-fs"]
 blob-s3 = ["dep:cachedaddy-blob-s3"]
 coord-pg = ["dep:cachedaddy-coord-pg"]
@@ -33,6 +34,7 @@ proto-tuf = ["dep:cachedaddy-proto-tuf"]
 # ACME is the core's, in every build; its DNS providers are plugins.
 cachedaddy-acme.workspace = true
 cachedaddy-api.workspace = true
+cachedaddy-auth-github = { workspace = true, optional = true }
 cachedaddy-blob-fs = { workspace = true, optional = true }
 cachedaddy-blob-s3 = { workspace = true, optional = true }
 cachedaddy-coord-pg = { workspace = true, optional = true }
@@ -52,10 +54,11 @@ cachedaddy-proto-oci = { workspace = true, optional = true }
 cachedaddy-proto-pypi = { workspace = true, optional = true }
 cachedaddy-proto-tuf = { workspace = true, optional = true }
 clap.workspace = true
+rustix = { workspace = true, features = ["time"] }
 serde.workspace = true
 serde_path_to_error.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["rt-multi-thread", "signal"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "signal", "time"] }
 toml.workspace = true
 tracing.workspace = true
 tracing-subscriber = { workspace = true, features = ["ansi", "env-filter", "fmt", "json"] }

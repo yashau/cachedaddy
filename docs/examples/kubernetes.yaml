@@ -4,7 +4,10 @@
 # file against the Kubernetes schemas; it has not been applied to a cluster.
 #
 # One replica: redb and the filesystem are single-node stores (shared ones are S3 and PostgreSQL,
-# see design.md). The image name is a placeholder: no image is published yet.
+# see design.md). This is the plain-manifest form of the secrets routes; the Helm chart in
+# deploy/helm/cachedaddy is the maintained way to deploy (probes, security context, checks). The
+# image is the one the repository's Dockerfile builds, published as ghcr.io/yashau/cachedaddy
+# (replace the tag with a released version).
 apiVersion: v1
 kind: Secret
 metadata:
@@ -69,7 +72,7 @@ spec:
         fsGroup: 10001
       containers:
         - name: cachedaddy
-          image: registry.example.org/cachedaddy:replace-me
+          image: ghcr.io/yashau/cachedaddy:0.0.0
           args: ["serve", "--config", "/etc/cachedaddy/config.toml"]
           ports:
             - name: http

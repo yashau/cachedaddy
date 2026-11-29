@@ -55,6 +55,8 @@ fn cache(cache: &str, max_size: Option<u64>, max_idle: Option<Duration>) -> Cach
         ecosystem: "proto".to_owned(),
         max_size,
         max_idle,
+        max_size_per_repository: None,
+        outside_budget: false,
     }
 }
 
@@ -263,6 +265,110 @@ async fn max_size_drops_the_least_recently_used_down_to_the_low_water_mark() {
     assert_eq!(s.keys("a").await, rest, "the least recently used went");
     assert_eq!(s.keys("b").await, ["big"]);
     assert_eq!(s.evictions("a", "max-size"), 2);
+}
+
+/// A writing cache's limits: per repository, and outside the global budget or not.
+fn writing(cache_name: &str, per_repository: Option<u64>, outside_budget: bool) -> CacheLimits {
+    CacheLimits {
+        max_size_per_repository: per_repository,
+        outside_budget,
+        ..cache(cache_name, None, None)
+    }
+}
+
+#[tokio::test]
+async fn a_repository_past_its_size_loses_its_least_recently_used_and_no_other_does() {
+    let s = Store::new().await;
+    // Repository 1: six entries of 100 bytes, committed and upload parts alike (the part counts
+    // too), oldest first; repository 2: two older ones, under the limit.
+    for i in 0..5 {
+        s.put(
+            "actions",
+            &format!("e/1/v/refs%2Fheads%2Fmain/k{i}"),
+            i,
+            100,
+            mins(30 - i),
+        )
+        .await;
+    }
+    s.put("actions", "p/1/upload/whole", 5, 100, mins(10)).await;
+    s.put("actions", "e/2/v/refs%2Fheads%2Fmain/old", 6, 100, mins(60))
+        .await;
+    s.put(
+        "actions",
+        "e/2/v/refs%2Fheads%2Fmain/older",
+        7,
+        100,
+        mins(90),
+    )
+    .await;
+    // Repository 1 holds 600, past its 500: down to 95% of it, 475, so two go.
+    let evictor = s
+        .evictor(
+            &limits(vec![writing("actions", Some(500), true)], None, 95),
+            mins(10),
+        )
+        .await;
+    assert_eq!(evictor.pass().await.unwrap().evicted, 2);
+    let mut left = s.keys("actions").await;
+    left.sort();
+    assert_eq!(
+        left,
+        [
+            "e/1/v/refs%2Fheads%2Fmain/k2",
+            "e/1/v/refs%2Fheads%2Fmain/k3",
+            "e/1/v/refs%2Fheads%2Fmain/k4",
+            "e/2/v/refs%2Fheads%2Fmain/old",
+            "e/2/v/refs%2Fheads%2Fmain/older",
+            "p/1/upload/whole",
+        ],
+        "repository 1's least recently used went; repository 2's older entries stayed"
+    );
+    assert_eq!(s.evictions("actions", "repository-size"), 2);
+    assert_eq!(evictor.pass().await.unwrap().evicted, 0);
+}
+
+#[tokio::test]
+async fn the_global_budget_leaves_a_cache_kept_outside_it_alone() {
+    let s = Store::new().await;
+    // The Actions cache's blobs are the least recently used of all, and alone exceed the budget.
+    s.put("actions", "e/1/v/s/a", 1, 600, mins(90)).await;
+    s.put("actions", "e/1/v/s/b", 2, 600, mins(80)).await;
+    let shared = s.put("npm", "shared", 3, 100, mins(70)).await;
+    s.entry("actions", "e/1/v/s/shared", shared, 100, mins(70))
+        .await;
+    s.put("npm", "x", 4, 300, mins(60)).await;
+    s.put("npm", "y", 5, 300, mins(50)).await;
+    // Budget 1000 over 1900 referenced, but the 1300 the Actions cache refers to do not count:
+    // 600 counted, within it.
+    let outside = limits(
+        vec![writing("actions", None, true), cache("npm", None, None)],
+        Some(1000),
+        90,
+    );
+    let evictor = s.evictor(&outside, mins(10)).await;
+    assert_eq!(evictor.pass().await.unwrap().evicted, 0);
+    s.put("npm", "z", 6, 500, mins(40)).await;
+    // Now 1100 counted, past 1000, down to 900: npm's x goes, the shared blob is skipped.
+    assert_eq!(evictor.pass().await.unwrap().evicted, 1);
+    assert_eq!(
+        s.keys("actions").await.len(),
+        3,
+        "nothing of the Actions cache went"
+    );
+    let mut npm = s.keys("npm").await;
+    npm.sort();
+    assert_eq!(npm, ["shared", "y", "z"]);
+
+    // Inside the budget (configured so), the Actions cache's old blobs go first.
+    let inside = limits(
+        vec![writing("actions", None, false), cache("npm", None, None)],
+        Some(1000),
+        90,
+    );
+    let evictor = s.evictor(&inside, mins(10)).await;
+    assert!(evictor.pass().await.unwrap().evicted >= 2);
+    assert!(!s.keys("actions").await.contains(&"e/1/v/s/a".to_owned()));
 }
 
 #[tokio::test]
@@ -711,6 +817,9 @@ impl EvictionView for Gated {
     }
     fn blobs_by_last_used(&self) -> BoxStream<'_, Result<BlobSummary>> {
         self.inner.blobs_by_last_used()
+    }
+    fn blob_caches(&self, blob: Digest) -> BoxFuture<'_, Result<Vec<CacheName>>> {
+        self.inner.blob_caches(blob)
     }
 }
 

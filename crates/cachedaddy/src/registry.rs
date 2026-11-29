@@ -5,8 +5,8 @@ use std::fmt;
 use std::sync::Arc;
 
 use cachedaddy_api::{
-    BlobStore, BoxFuture, Coordinator, Dns01Provider, Exporter, Factory, MetadataStore, Protocol,
-    Result, Secret,
+    BlobStore, BoxFuture, Coordinator, Dns01Provider, Exporter, Factory, JobTokenValidator,
+    MetadataStore, Protocol, Result, Secret,
 };
 use toml::{Table, Value};
 
@@ -28,6 +28,8 @@ pub struct Registry {
     pub exporter: Slot<dyn Exporter>,
     /// DNS-01 providers, one per `[[dns]]`.
     pub dns: Slot<dyn Dns01Provider>,
+    /// Job-token validators, one per cache that names one (`[cache.job_token]`).
+    pub validator: Slot<dyn JobTokenValidator>,
 }
 
 impl Registry {
@@ -41,6 +43,7 @@ impl Registry {
             coordinator: Slot::new("coordinator"),
             exporter: Slot::new("exporter"),
             dns: Slot::new("DNS provider"),
+            validator: Slot::new("job-token validator"),
         }
     }
 
@@ -57,6 +60,8 @@ impl Registry {
         let mut registry = Self::empty();
         // Built into the core: every build has it, and it is the default.
         registry.coordinator.add(cachedaddy_core::InProcessFactory);
+        #[cfg(feature = "auth-github")]
+        registry.validator.add(cachedaddy_auth_github::Factory);
         #[cfg(feature = "blob-fs")]
         registry.blob.add(cachedaddy_blob_fs::Factory);
         #[cfg(feature = "blob-s3")]

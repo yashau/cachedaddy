@@ -1,0 +1,4 @@
+# Must fail: the admin listener left on loopback, where no probe reaches it.
+# expect: config.admin.address ("127.0.0.1:9464") must listen on ports.admin
+config:
+  admin: {address: "127.0.0.1:9464"}

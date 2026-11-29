@@ -24,6 +24,7 @@ pub(crate) fn registry() -> Registry {
     registry.coordinator.add(cachedaddy_core::InProcessFactory);
     registry.exporter.add(Exporter);
     registry.dns.add(Dns);
+    registry.validator.add(Validator);
     registry
 }
 
@@ -100,6 +101,9 @@ impl EvictionView for Dummy {
     fn blobs_by_last_used(&self) -> BoxStream<'_, Result<BlobSummary>> {
         nothing()
     }
+    fn blob_caches(&self, _: Digest) -> BoxFuture<'_, Result<Vec<CacheName>>> {
+        fail()
+    }
 }
 
 impl api::MetadataStore for Dummy {
@@ -154,6 +158,12 @@ impl api::Dns01Provider for Dummy {
     }
 }
 
+impl api::JobTokenValidator for Dummy {
+    fn validate(&self, _: String) -> BoxFuture<'_, Result<api::JobScope>> {
+        fail()
+    }
+}
+
 impl api::Exporter for Dummy {
     fn export(&self, _: Vec<Signal>) -> BoxFuture<'_, ()> {
         Box::pin(async {})
@@ -187,3 +197,4 @@ factory!(Blob, BlobStore, "dummy");
 factory!(Metadata, MetadataStore, "dummy");
 factory!(Exporter, Exporter, "dummy");
 factory!(Dns, Dns01Provider, "dummy");
+factory!(Validator, JobTokenValidator, "dummy");

@@ -121,6 +121,7 @@ macro_rules! metadata_store_tests {
             concurrent_inserts_insert_once,
             entries_listed_by_prefix,
             state_documents,
+            blob_caches_name_who_refers,
             schema_version_checked_on_open,
         );
     };
