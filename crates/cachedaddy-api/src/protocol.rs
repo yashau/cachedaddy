@@ -124,6 +124,45 @@ pub trait Protocol: Send + Sync + Debug {
         None
     }
 
+    /// Upstream response fields stored with an entry and replayed to clients, besides the ones
+    /// the core always keeps (`content-type` and the rest), for clients that read an
+    /// ecosystem's own metadata from them: a Maven repository's `x-checksum-sha1`, which saves
+    /// Maven Resolver and Gradle a request for the `.sha1` file. Names lowercase. Kept only for
+    /// a body stored as upstream sent it: a rewritten document never gets them, and a
+    /// pass-through answer gets them as upstream sent them. The default names none.
+    fn stored_fields(&self) -> &'static [&'static str] {
+        &[]
+    }
+
+    /// The SHA-256 an upstream's answer names for its own body in its header fields (a Maven
+    /// repository's `x-checksum-sha256`), for a fetch whose plan names no expected digest: the
+    /// body must hash to it, exactly as to [`Plan::expected_digest`], or nothing is stored and
+    /// every client gets an aborted body. Called with the answer's fields, names lowercase.
+    /// The default names none.
+    fn answer_digest(&self, plan: &Plan, headers: &Headers) -> Option<Digest> {
+        let _ = (plan, headers);
+        None
+    }
+
+    /// A checksum file the upstream publishes beside the object of `plan` (a Maven
+    /// repository's `.sha256`), fetched before the object when a fetch that is not a
+    /// revalidation starts and the plan names no expected digest. A `200` answer of at most
+    /// 4 KiB goes to [`Protocol::checksum`], and the digest it reads becomes the fetch's
+    /// expected digest. Any other answer, a failure, or a document `checksum` cannot read
+    /// leaves the object unverified (a missing file is the usual case). It is not stored. The
+    /// default names none, so nothing is fetched first.
+    fn checksum_request(&self, plan: &Plan) -> Option<UpstreamRequest> {
+        let _ = plan;
+        None
+    }
+
+    /// Reads the SHA-256 out of the document a [`Protocol::checksum_request`] fetched, or
+    /// `None` if it holds none. The default reads none.
+    fn checksum(&self, document: &[u8]) -> Option<Digest> {
+        let _ = document;
+        None
+    }
+
     /// The body of an error the core answers for this cache, for clients that read errors in
     /// their ecosystem's own format (an OCI registry's `{"errors":[...]}`): given the request's
     /// path below the cache's prefix, the status and the core's message. Applied to every 4xx

@@ -65,6 +65,9 @@ use crate::settings;
 /// the chunk on its way to the spool.
 const FETCH_BUFFER: u64 = 512 * 1024;
 
+/// The longest checksum file read before a fetch ([`cachedaddy_api::Protocol::checksum_request`]).
+const MAX_CHECKSUM: usize = 4 * 1024;
+
 /// How long a shutdown past its grace waits for the leases of the fetches it stopped to be
 /// released.
 const RELEASE_WAIT: Duration = Duration::from_secs(5);
@@ -357,16 +360,32 @@ fn attributes(route: &Route) -> [KeyValue; 2] {
 }
 
 /// The upstream fields an entry keeps.
-fn stored_headers(headers: &HeaderMap) -> Headers {
+/// The fields of an upstream answer kept with an entry: the core's [`STORED`], then the
+/// protocol's own (`extra`, [`cachedaddy_api::Protocol::stored_fields`]).
+fn stored_headers(headers: &HeaderMap, extra: &[&str]) -> Headers {
     let mut stored = Headers::new();
-    for name in STORED {
-        for value in headers.get_all(name) {
+    for name in STORED.iter().chain(extra) {
+        for value in headers.get_all(*name) {
             if let Ok(value) = value.to_str() {
                 stored.append(name, value);
             }
         }
     }
     stored
+}
+
+/// The digest a fetched body must hash to: the plan's, else the one the protocol reads from the
+/// answer's fields ([`cachedaddy_api::Protocol::answer_digest`]).
+fn expected_digest(job: &Job, answer: &HeaderMap) -> Option<Digest> {
+    job.plan.expected_digest.or_else(|| {
+        let mut fields = Headers::new();
+        for (name, value) in answer {
+            if let Ok(value) = value.to_str() {
+                fields.append(name.as_str(), value);
+            }
+        }
+        job.route.protocol.answer_digest(&job.plan, &fields)
+    })
 }
 
 fn validators(headers: &HeaderMap) -> Validators {
@@ -626,7 +645,10 @@ impl Inner {
         };
         let upstream = Some(answer.elapsed);
         let status = answer.status;
-        let mut headers = header_map(&stored_headers(&answer.headers));
+        let mut headers = header_map(&stored_headers(
+            &answer.headers,
+            route.protocol.stored_fields(),
+        ));
         for name in [header::CONTENT_LENGTH, header::ETAG, header::LAST_MODIFIED] {
             if let Some(value) = answer.headers.get(&name) {
                 headers.insert(name, value.clone());
@@ -1055,7 +1077,7 @@ impl Inner {
 
     /// The fetch task: lease, fetch, settle, release, and leave the in-flight map (also when
     /// it panics or is stopped at shutdown).
-    async fn run(self: Arc<Self>, flight: Arc<Flight>, job: Job) {
+    async fn run(self: Arc<Self>, flight: Arc<Flight>, mut job: Job) {
         let _leave = Leave {
             inner: Arc::clone(&self),
             key: job.key.clone(),
@@ -1096,6 +1118,9 @@ impl Inner {
                         let latest = Arc::clone(&held.latest);
                         async move { inner.renew(&latest).await }
                     }));
+                    if job.stale.is_none() && job.plan.expected_digest.is_none() {
+                        job.plan.expected_digest = self.published_checksum(&job).await;
+                    }
                     self.fetch(&flight, &job).await;
                     drop(renewing);
                     held.release(&job.route.name).await;
@@ -1246,6 +1271,46 @@ impl Inner {
                 ));
             }
         }
+    }
+
+    /// The digest the upstream publishes beside the job's object, read from the checksum file
+    /// its protocol names ([`cachedaddy_api::Protocol::checksum_request`]), if it does: the
+    /// expected digest of the fetch that follows. A missing file, a failure or a file the
+    /// protocol cannot read leaves the object unverified; the last two are logged.
+    async fn published_checksum(&self, job: &Job) -> Option<Digest> {
+        let route = &job.route;
+        let request = route.protocol.checksum_request(&job.plan)?;
+        let url = request.url.clone();
+        let answer = self
+            .client
+            .first(route, std::slice::from_ref(&request), None, &Bytes::new())
+            .await;
+        let answer = match answer {
+            Ok(answer) if answer.status == StatusCode::OK => answer,
+            Ok(answer) => {
+                debug!(cache = %route.name, key = %job.key.key, %url, status = %answer.status, "no checksum file; the object is not verified");
+                return None;
+            }
+            Err(failure) => {
+                warn!(cache = %route.name, key = %job.key.key, %url, error = failure.message(), "cannot fetch the checksum file; the object is not verified");
+                return None;
+            }
+        };
+        let body = match answer
+            .read_whole(MAX_CHECKSUM, route.fetch.read_timeout.0, &self.metrics)
+            .await
+        {
+            Ok(body) => body,
+            Err(error) => {
+                warn!(cache = %route.name, key = %job.key.key, %url, %error, "cannot read the checksum file; the object is not verified");
+                return None;
+            }
+        };
+        let digest = route.protocol.checksum(&body);
+        if digest.is_none() {
+            warn!(cache = %route.name, key = %job.key.key, %url, "the checksum file holds no SHA-256; the object is not verified");
+        }
+        digest
     }
 
     /// Asks the plan's upstreams with `HEAD` whether a stale entry still holds, for a protocol
@@ -1425,8 +1490,12 @@ impl Inner {
             .and_then(|v| v.to_str().ok())
             .and_then(|v| v.parse::<u64>().ok());
         let upstream_headers = answer.headers.clone();
+        let expected = expected_digest(job, &upstream_headers);
         if publish {
-            let mut headers = header_map(&stored_headers(&upstream_headers));
+            let mut headers = header_map(&stored_headers(
+                &upstream_headers,
+                route.protocol.stored_fields(),
+            ));
             for name in [header::ETAG, header::LAST_MODIFIED] {
                 if let Some(value) = upstream_headers.get(&name) {
                     headers.insert(name, value.clone());
@@ -1486,8 +1555,7 @@ impl Inner {
                 declared.unwrap_or_default()
             ))
         } else {
-            job.plan
-                .expected_digest
+            expected
                 .filter(|expected| *expected != digest)
                 .map(|expected| format!("the body hashes to {digest:?}, not {expected:?}"))
         };
@@ -1571,7 +1639,7 @@ impl Inner {
         let entry = Entry {
             digest,
             size,
-            headers: stored_headers(&headers),
+            headers: stored_headers(&headers, job.route.protocol.stored_fields()),
             validators: validators(&headers),
             fetched_at: now,
             last_used: now,
@@ -1671,7 +1739,7 @@ impl Inner {
             }
         }
         let document = Document {
-            headers: stored_headers(&upstream_headers),
+            headers: stored_headers(&upstream_headers, &[]),
             body: whole.freeze(),
         };
         let protocol = Arc::clone(&job.route.protocol);
