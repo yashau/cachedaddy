@@ -733,6 +733,16 @@ impl MetadataStore for Gated {
             result
         })
     }
+    fn insert_entry(&self, key: EntryKey, entry: Entry) -> BoxFuture<'_, Result<bool>> {
+        self.inner.insert_entry(key, entry)
+    }
+    fn entries_with_prefix(
+        &self,
+        cache: CacheName,
+        prefix: String,
+    ) -> BoxStream<'_, Result<(CacheKey, Entry)>> {
+        self.inner.entries_with_prefix(cache, prefix)
+    }
     fn touch(&self, touches: Vec<Touch>) -> BoxFuture<'_, Result<()>> {
         self.inner.touch(touches)
     }

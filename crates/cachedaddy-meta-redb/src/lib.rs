@@ -284,6 +284,56 @@ impl MetadataStore for RedbMetadataStore {
         })
     }
 
+    fn insert_entry(&self, key: EntryKey, entry: Entry) -> BoxFuture<'_, Result<bool>> {
+        Box::pin(async move {
+            let entry = stored(&entry)?;
+            self.write(move |tables| {
+                if tables
+                    .entry(key.cache.as_str(), key.key.as_str())?
+                    .is_some()
+                {
+                    return Ok(false);
+                }
+                tables.put_entry(key.cache.as_str(), key.key.as_str(), &entry)?;
+                Ok(true)
+            })
+            .await
+        })
+    }
+
+    fn entries_with_prefix(
+        &self,
+        cache: CacheName,
+        prefix: String,
+    ) -> BoxStream<'_, Result<(CacheKey, Entry)>> {
+        self.paged(Arc::new(move |db: &Database, cursor: Option<String>| {
+            let txn = db.begin_read().map_err(backend)?;
+            let entries = txn.open_table(ENTRIES).map_err(backend)?;
+            let name = cache.as_str();
+            let start = match &cursor {
+                None => Bound::Included((name, prefix.as_str())),
+                Some(key) => Bound::Excluded((name, key.as_str())),
+            };
+            let mut items = Vec::new();
+            for row in entries.range((start, Bound::Unbounded)).map_err(backend)? {
+                let (row, value) = row.map_err(backend)?;
+                let (row_cache, key) = row.value();
+                // Keys order by bytes, so the ones with the prefix are together, from it on.
+                if row_cache != name || !key.starts_with(prefix.as_str()) {
+                    break;
+                }
+                items.push((
+                    CacheKey::new(key),
+                    entry_of(StoredEntry::from_row(value.value())),
+                ));
+                if items.len() == PAGE {
+                    return Ok((items, Some(key.to_owned())));
+                }
+            }
+            Ok((items, None))
+        }))
+    }
+
     fn touch(&self, touches: Vec<Touch>) -> BoxFuture<'_, Result<()>> {
         Box::pin(async move {
             // The latest time per entry: one update each, however many times it was touched.

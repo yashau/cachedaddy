@@ -7,9 +7,9 @@ use std::task::{Context, Poll};
 use std::time::SystemTime;
 
 use cachedaddy_api::{
-    self as api, BlobSummary, BoxFuture, BoxStream, ByteRange, ByteStream, CacheName, Digest,
-    Entry, EntryKey, EntrySummary, Error, EvictionView, Factory, HumanDuration, Plan, Request,
-    Result, Secret, Signal, Stream, Touch, Victims,
+    self as api, BlobSummary, BoxFuture, BoxStream, ByteRange, ByteStream, CacheKey, CacheName,
+    Digest, Entry, EntryKey, EntrySummary, Error, EvictionView, Factory, HumanDuration, Plan,
+    Request, Result, Secret, Signal, Stream, Touch, Victims,
 };
 use serde::{Deserialize, Serialize};
 
@@ -107,6 +107,16 @@ impl api::MetadataStore for Dummy {
     }
     fn put_entry(&self, _: EntryKey, _: Entry) -> BoxFuture<'_, Result<()>> {
         fail()
+    }
+    fn insert_entry(&self, _: EntryKey, _: Entry) -> BoxFuture<'_, Result<bool>> {
+        fail()
+    }
+    fn entries_with_prefix(
+        &self,
+        _: CacheName,
+        _: String,
+    ) -> BoxStream<'_, Result<(CacheKey, Entry)>> {
+        nothing()
     }
     fn touch(&self, _: Vec<Touch>) -> BoxFuture<'_, Result<()>> {
         fail()
