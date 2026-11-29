@@ -50,6 +50,11 @@ pub trait Handler: Send + Sync + fmt::Debug + 'static {
     }
 }
 
+/// Marks an error response that is the upstream's own answer, which the protocol's error
+/// wording ([`cachedaddy_api::Protocol::error_document`]) leaves alone: a response extension.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Verbatim;
+
 /// What a handler did with a request, for its access line: a response extension.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Outcome {
