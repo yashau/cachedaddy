@@ -41,6 +41,15 @@ rust = [
 # theseus-rs's prebuilt release of PostgreSQL itself (PostgreSQL licence; not in the aqua
 # registry, so mise's github backend with the checksum locked). PostgreSQL 18, as on the test VMs.
 "github:theseus-rs/postgresql-binaries" = "18.7.0"
+# RustSec's auditor: `audit` checks Cargo.lock against the advisory database, `audit:bin` a built
+# binary's embedded dependency list (the image workflow's gate runs it on both architectures).
+"aqua:rustsec/rustsec/cargo-audit" = "0.23.0"
+# Embeds the dependency list in the binary (a `.dep-v0` section), so `cargo audit bin`, Trivy,
+# Grype and syft can read it from the binary or the image. The Dockerfile installs the same
+# release by checksum; the two move together. Not in the aqua registry, so mise's github backend
+# with the checksum locked (prebuilt, rather than the cargo backend's source build). 0.7.8 rather
+# than 0.7.7: it stops counting proc macros that have test targets as runtime dependencies.
+"github:rust-secure-code/cargo-auditable" = "0.7.8"
 
 [tasks."fmt"]
 description = "Format all Rust code"
@@ -262,6 +271,44 @@ done
 description = "hadolint over the Dockerfile"
 run = "hadolint Dockerfile"
 
+[tasks."audit"]
+description = "RustSec advisories against Cargo.lock (fetches the advisory database)"
+# A known vulnerability or warning (unmaintained, unsound, yanked) in any locked crate fails
+# (.cargo/audit.toml denies warnings). Ignores go there too, each with its reason. The database is a
+# git clone that cargo audit keeps in ~/.cargo/advisory-db and updates on each run (about half a
+# second; a first clone takes a few seconds). If the update fails, the copy is used only if an
+# update succeeded in the last three days (the stamp beside it), and the run says so; with an older
+# copy or none it fails rather than pass against advisories it cannot see. A failure to fetch never
+# passes for a clean result: the fallback runs the full audit against the cached copy.
+run = """
+set -eu
+db="${CARGO_HOME:-$HOME/.cargo}/advisory-db"
+stamp="$db.fetched"
+status=0
+out=$(cargo audit 2>&1) || status=$?
+printf '%s\\n' "$out"
+case "$out" in
+  *"error: couldn't fetch advisory database"*)
+    if [ -n "$(find "$stamp" -mmin -4320 2>/dev/null)" ]; then
+      echo "audit: the advisory database could not be updated; auditing against the copy last updated $(date -u -r "$stamp" +%FT%TZ)" >&2
+      exec cargo audit --no-fetch
+    fi
+    echo "audit: the advisory database could not be updated and no copy was updated in the last three days" >&2
+    exit 1
+    ;;
+esac
+touch "$stamp"
+exit "$status"
+"""
+
+[tasks."audit:bin"]
+description = "RustSec advisories against the dependency list embedded in a built binary (cargo auditable)"
+# The image workflow's release gate runs this on each architecture's binary, and also checks for
+# the line that says the embedded list was found. Always fetches the current advisory database.
+# `cargo-audit audit` is `cargo audit` without needing cargo, which the release job does not install.
+usage = 'arg "<binary>" help="Path to a binary built with cargo auditable, e.g. one copied out of the image"'
+run = "cargo-audit audit bin \"{{ usage.binary }}\""
+
 [tasks."ci"]
 description = "The gate: everything CI runs"
-depends = ["fmt:check", "lint", "lint:features", "lint:actions", "lint:zizmor", "lint:pinact", "lint:k8s", "lint:docker", "test"]
+depends = ["fmt:check", "lint", "lint:features", "lint:actions", "lint:zizmor", "lint:pinact", "lint:k8s", "lint:docker", "audit", "test"]

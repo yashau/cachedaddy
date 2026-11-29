@@ -1,0 +1,29 @@
+# cargo audit's configuration, read by `mise run audit` (Cargo.lock, part of the gate) and
+# `mise run audit:bin` (a built binary; the image workflow's release gate). Run from the
+# repository's root.
+
+[advisories]
+# Each ignore says why, which crates pull the crate in, what replacing it would take, and when to
+# look again. Anything not listed here fails the gate and the release (see [output]).
+ignore = [
+  # chrono is unmaintained. Only object_store (the S3 blob store's client, cachedaddy-blob-s3)
+  # pulls it in, and not optionally: chrono is in object_store's public API (ObjectMeta's
+  # last_modified, GetOptions' if_modified_since), so dropping it upstream needs a breaking
+  # release (apache/arrow-rs-object-store#909, open). Replacing it here means replacing
+  # object_store as the S3 client (about 1,000 lines in cachedaddy-blob-s3 and its conformance
+  # run against RustFS). Not a vulnerability: no code path is known to be unsafe. Revisit
+  # 2027-03-01, or sooner when object_store releases without chrono.
+  "RUSTSEC-2026-0543",
+  # humantime is unmaintained. Only object_store pulls it in (parsing durations in its client
+  # options), not optionally; cachedaddy never calls it. Upstream has a pull request replacing it
+  # with jiff (apache/arrow-rs-object-store#908, open; issue #292); a release with it drops this
+  # line. Replacing it here means replacing object_store, as above. Revisit 2027-03-01, or sooner
+  # when object_store releases without humantime.
+  "RUSTSEC-2026-0542",
+]
+
+[output]
+# Warnings fail too, not only vulnerabilities: unmaintained, unsound and yanked crates (the
+# owner's decision, as in prick). Both tasks read this, so the gate and the release agree.
+deny = ["warnings"]
+quiet = false
