@@ -21,11 +21,12 @@ use http_body_util::Full;
 use hyper::body::Incoming;
 use hyper_rustls::HttpsConnector;
 use hyper_util::client::legacy::Client as Pooled;
-use hyper_util::client::legacy::connect::{Connected, Connection, HttpConnector};
+use hyper_util::client::legacy::connect::{Connected, Connection};
 use hyper_util::rt::{TokioExecutor, TokioTimer};
 use opentelemetry::KeyValue;
 use tokio::time::{Instant, Sleep};
 
+use self::dial::Dialer;
 use super::hygiene::{USER_AGENT, stripped};
 use crate::metrics::CacheMetrics;
 use crate::route::Route;
@@ -38,7 +39,7 @@ const MAX_TOKEN_ANSWER: usize = 64 * 1024;
 /// upstream is closing. The race left is covered by [`Client::exchange`]'s one resend.
 const POOL_IDLE: Duration = Duration::from_secs(15);
 
-type Connector = Stamping<HttpsConnector<HttpConnector>>;
+type Connector = Stamping<HttpsConnector<Dialer>>;
 
 /// When a pooled connection was made: kept in its [`Connected`] extras, so a failed request
 /// can tell a connection reused from the pool from one made for it.
@@ -469,10 +470,7 @@ impl Client {
         pools
             .entry(connect_timeout)
             .or_insert_with(|| {
-                let mut http = HttpConnector::new();
-                http.enforce_http(false);
-                http.set_nodelay(true);
-                http.set_connect_timeout(Some(connect_timeout));
+                let http = Dialer::new(connect_timeout);
                 let https = Stamping(
                     hyper_rustls::HttpsConnectorBuilder::new()
                         .with_tls_config(self.tls.clone())
@@ -976,6 +974,8 @@ impl Stream for Upstream {
         }
     }
 }
+
+mod dial;
 
 #[cfg(test)]
 mod reuse_tests;

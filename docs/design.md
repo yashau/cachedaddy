@@ -198,7 +198,16 @@ upstream closes (an idle timeout, a GOAWAY) just as the pool hands it out, fails
 was already written, which hyper-util does not resend: so a GET or HEAD that fails on a
 connection made before it was sent, before any of a response arrived, is sent once more on a
 new connection (R17). Each connection carries when it was made, in its `Connected` extras, to
-tell the two apart. A failure is logged and answered with its whole chain of causes, not only
+tell the two apart. TCP connections are the core's own dialer's, not hyper-util's
+`HttpConnector`: that tries well (the first address's family first, its addresses in turn with
+an equal share of `connect_timeout`, the other family started 300 ms in, `set_happy_eyeballs_timeout`,
+or as soon as the first gives up) but keeps one error, so a host whose IPv4 path was blocked and
+that has no IPv6 route was reported as "Network unreachable", the IPv6 attempt's (e2e round 2,
+N1). The dialer tries the same way and fails with every address and what became of it (`cannot
+connect to <host>: <address> <error>; ...`), each attempt also logged at DEBUG. Before trying, it
+asks the routing table about each address (a UDP socket's `connect`, which sends nothing) and
+leaves out those with no route, noting them as `not tried, no route`: a host with no global IPv6
+route never waits on an AAAA record, in the spirit of RFC 8305. A failure is logged and answered with its whole chain of causes, not only
 hyper's first ("http2 error"). When it leaves a client with a 502 or 504 and nothing cached to
 serve, it is a WARN with the cache, upstream host and error, at most once per cache and host a
 minute (with the count left out). Per cache, `fetch`:
@@ -1391,7 +1400,7 @@ docs.rs page or repository. Only what is listed here was verified.
 | thiserror | 2.0.21 (2026-09-23) | `derive(Error)` | error types |
 | clap | 4.6.10 (2026-11-24) | `derive`; subcommands, value enums | command line |
 | hyper | 1.13.0 (2026-11-23) | features `server`, `client`, `http1`, `http2`; HTTP/1 `header_read_timeout` restarts for every request head, keep-alive included; `max_header_size` answers 431; both connection types have `graceful_shutdown` | HTTP servers; the upstream client's connections |
-| hyper-util | 0.1.21 (2026-09-24) | `tokio` feature: `TokioIo`, `TokioTimer`, `TokioExecutor`. Its auto builder reads the HTTP/2 preface with no timeout and does not expose HTTP/1's `max_header_size`, so the listener chooses the protocol itself; its `server-graceful` is not needed, since hyper's own `graceful_shutdown` is used. `client-legacy`: the pooled `Client` with `HttpConnector` (`set_connect_timeout`, `enforce_http(false)`), `pool_idle_timeout` with a `pool_timer` | tokio glue; the upstream connection pool |
+| hyper-util | 0.1.21 (2026-09-24) | `tokio` feature: `TokioIo`, `TokioTimer`, `TokioExecutor`. Its auto builder reads the HTTP/2 preface with no timeout and does not expose HTTP/1's `max_header_size`, so the listener chooses the protocol itself; its `server-graceful` is not needed, since hyper's own `graceful_shutdown` is used. `client-legacy`: the pooled `Client` (`pool_idle_timeout` with a `pool_timer`) over the core's own TCP dialer, since `HttpConnector` reports only one address's error (see *The fetcher*, *Upstream client*) | tokio glue; the upstream connection pool |
 | hyper-rustls | 0.27.10 (2026-09-20) | `HttpsConnectorBuilder::with_tls_config`, `https_or_http`, `enable_all_versions` (ALPN `h2`, `http/1.1`); features `ring`, `http1`, `http2`, `tls12`, default features (aws-lc-rs) off | upstream TLS |
 | webpki-roots | 1.0.12 (2026-11-10) | Mozilla's root certificates as `TLS_SERVER_ROOTS` | upstream trust, built in |
 | http, http-body, http-body-util | 1.5.0 (2026-07-29), 1.1.0 (2026-07-13), 0.1.5 (2026-08-12) | `Limited` (a body size cap with `LengthLimitError`), `collect` | request and response types, the bounded request body |
