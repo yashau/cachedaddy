@@ -1,0 +1,652 @@
+//! Client writes ([`Class::Write`]): the GitHub Actions cache's saves, restores, uploads and
+//! downloads, which the protocol parses into a [`WriteCall`] and words from a [`WriteOutcome`].
+//!
+//! Everything is an ordinary entry of the cache, so reference counts, eviction, reconciliation
+//! and export are the ones every cache has. The keys, each field percent-encoded where it could
+//! hold a `/`, and the client's key last so restore keys match it by prefix:
+//!
+//! - `e/<repository>/<version>/<scope>/<key>`: a committed entry, immutable once inserted;
+//! - `r/<repository>/<version>/<scope>/<key>`: its reservation while it uploads, an empty entry
+//!   naming the upload's id; inserted only where absent, so a second reservation gets
+//!   [`WriteOutcome::Exists`], and taken over once older than [`RESERVATION_TTL`];
+//! - `p/<upload>/whole` and `p/<upload>/block/<block id>`: the upload's bytes, whole or a block
+//!   of them, each its own blob, so blocks may arrive at any replica.
+//!
+//! Scopes come only from the job token the route's validator verified: a call without a valid
+//! one is refused, and a cache without a validator refuses every token.
+
+use std::collections::{BTreeSet, VecDeque};
+use std::fmt::Write as _;
+use std::sync::Arc;
+use std::time::{Duration, SystemTime};
+
+use cachedaddy_api::{
+    ByteRange, ByteStream, CacheKey, Class, Digest, Entry, EntryKey, Error, Headers, JobScope,
+    JobToken, Plan, Record, Request, Result, Upload, Validators, Victims, WriteCall, WriteOutcome,
+};
+use http::{HeaderValue, StatusCode, header};
+use sha2::{Digest as _, Sha256};
+use tracing::warn;
+
+use super::memory::Cached;
+use super::spool::Spool;
+use super::stream::{next, unfold};
+use super::{Inner, spool_body, with_outcome};
+use crate::body::Body;
+use crate::handler::Response;
+use crate::route::Route;
+
+/// How long a reservation holds its record without being finalized before another save may take
+/// it over: an upload abandoned by a cancelled job must not block the key forever.
+pub(super) const RESERVATION_TTL: Duration = Duration::from_hours(1);
+
+/// The field of a reservation entry that names its upload.
+const UPLOAD_FIELD: &str = "x-cachedaddy-upload";
+
+/// A key field with `%` and `/` percent-encoded, so fields split unambiguously.
+fn field(value: &str) -> String {
+    value.replace('%', "%25").replace('/', "%2F")
+}
+
+/// The part of a record's keys before the client's key.
+fn record_prefix(kind: char, record: &Record) -> String {
+    format!(
+        "{kind}/{}/{}/{}/",
+        field(&record.repository),
+        field(&record.version),
+        field(&record.scope)
+    )
+}
+
+fn committed_key(record: &Record) -> CacheKey {
+    CacheKey::new(format!("{}{}", record_prefix('e', record), record.key))
+}
+
+fn reserved_key(record: &Record) -> CacheKey {
+    CacheKey::new(format!("{}{}", record_prefix('r', record), record.key))
+}
+
+fn whole_key(upload: &str) -> CacheKey {
+    CacheKey::new(format!("p/{}/whole", field(upload)))
+}
+
+fn block_key(upload: &str, block: &str) -> CacheKey {
+    CacheKey::new(format!("p/{}/block/{}", field(upload), field(block)))
+}
+
+/// The SHA-256 of nothing: the blob of a reservation, which holds no bytes.
+fn empty_digest() -> Digest {
+    Digest::from_bytes(Sha256::digest([]).into())
+}
+
+/// A fresh upload id: 128 random bits from the OS, in hex.
+fn upload_id() -> Result<String> {
+    let mut bytes = [0u8; 16];
+    getrandom(&mut bytes)?;
+    Ok(bytes
+        .iter()
+        .fold(String::with_capacity(32), |mut hex, byte| {
+            let _ = write!(hex, "{byte:02x}");
+            hex
+        }))
+}
+
+/// Fills `bytes` from the OS's random source.
+fn getrandom(bytes: &mut [u8]) -> Result<()> {
+    use std::io::Read as _;
+    std::fs::File::open("/dev/urandom")
+        .and_then(|mut file| file.read_exact(bytes))
+        .map_err(Error::Io)
+}
+
+/// An entry of `size` bytes in blob `digest`, made now.
+fn new_entry(digest: Digest, size: u64, headers: Headers, now: SystemTime) -> Entry {
+    Entry {
+        digest,
+        size,
+        headers,
+        validators: Validators::default(),
+        fetched_at: now,
+        last_used: now,
+    }
+}
+
+/// A positive id for a committed entry, from its blob: stable for the same bytes.
+fn entry_id(digest: &Digest) -> i64 {
+    let mut first = [0u8; 8];
+    first.copy_from_slice(&digest.as_bytes()[..8]);
+    let id = i64::from_be_bytes(first) & i64::MAX;
+    id.max(1)
+}
+
+impl Inner {
+    /// Serves a [`Class::Write`] request; `body` is its streamed body when it is an upload.
+    pub(super) async fn write(
+        self: Arc<Self>,
+        route: Arc<Route>,
+        request: Request,
+        body: Option<ByteStream>,
+    ) -> Result<Response> {
+        let call = route.protocol.write_call(&request)?;
+        let outcome = match &call {
+            WriteCall::Download { record, range } => {
+                return self
+                    .serve_record(&route, &request, record, range.as_deref())
+                    .await;
+            }
+            WriteCall::Upload {
+                upload,
+                block,
+                limit,
+            } => {
+                let body = body.ok_or_else(|| {
+                    Error::Invalid("an upload's body must be streamed".to_owned())
+                })?;
+                self.upload(&route, upload, block.as_deref(), *limit, body)
+                    .await?
+            }
+            WriteCall::Assemble { upload, blocks } => self.assemble(&route, upload, blocks).await?,
+            WriteCall::Reserve {
+                token,
+                key,
+                version,
+            } => match self.scope(&route, token).await? {
+                Ok(scope) => self.reserve(&route, &scope, key, version).await?,
+                Err(refused) => refused,
+            },
+            WriteCall::Finalize {
+                token,
+                key,
+                version,
+                size,
+            } => match self.scope(&route, token).await? {
+                Ok(scope) => self.finalize(&route, &scope, key, version, *size).await?,
+                Err(refused) => refused,
+            },
+            WriteCall::Lookup {
+                token,
+                keys,
+                version,
+            } => match self.scope(&route, token).await? {
+                Ok(scope) => self.find(&route, &scope, keys, version).await?,
+                Err(refused) => refused,
+            },
+        };
+        let answer = route.protocol.write_answer(&request, &call, outcome)?;
+        let status = StatusCode::from_u16(answer.status)
+            .map_err(|_| Error::Invalid(format!("status {} is not one", answer.status)))?;
+        let mut response = Response::new(Body::full(answer.document.body));
+        *response.status_mut() = status;
+        for (name, value) in answer.document.headers.iter() {
+            if let (Ok(name), Ok(value)) = (
+                http::HeaderName::from_bytes(name.as_bytes()),
+                HeaderValue::from_str(value),
+            ) {
+                response.headers_mut().append(name, value);
+            }
+        }
+        Ok(with_outcome(response, "write", None))
+    }
+
+    /// The token's scope, or the outcome refusing it. Never trusts a token unverified.
+    async fn scope(
+        &self,
+        route: &Route,
+        token: &JobToken,
+    ) -> Result<std::result::Result<JobScope, WriteOutcome>> {
+        let Some(validator) = &route.validator else {
+            return Ok(Err(WriteOutcome::Unauthenticated(
+                "this cache has no job-token validator configured".to_owned(),
+            )));
+        };
+        match validator.validate(token.0.clone()).await {
+            Ok(scope) => Ok(Ok(scope)),
+            Err(Error::Unauthenticated(reason)) => Ok(Err(WriteOutcome::Unauthenticated(reason))),
+            Err(Error::Unavailable(reason)) => Ok(Err(WriteOutcome::Unavailable(reason))),
+            Err(error) => Err(error),
+        }
+    }
+
+    fn key(route: &Route, key: CacheKey) -> EntryKey {
+        EntryKey {
+            cache: route.name.clone(),
+            key,
+        }
+    }
+
+    /// Drops entries this module owns (reservations, parts), and from the index too.
+    async fn drop_entries(&self, keys: Vec<EntryKey>) -> Result<()> {
+        if keys.is_empty() {
+            return Ok(());
+        }
+        let dropped = self
+            .metadata
+            .evict(
+                Victims {
+                    entries: keys,
+                    blobs: Vec::new(),
+                },
+                SystemTime::now(),
+            )
+            .await?;
+        for key in &dropped {
+            self.memory.remove(key);
+        }
+        Ok(())
+    }
+
+    /// The reservation of `record` and its upload id, if any.
+    async fn reservation(&self, route: &Route, record: &Record) -> Result<Option<(Entry, String)>> {
+        let entry = self
+            .metadata
+            .get_entry(Self::key(route, reserved_key(record)))
+            .await?;
+        Ok(entry.and_then(|entry| {
+            let id = entry.headers.get(UPLOAD_FIELD)?.to_owned();
+            Some((entry, id))
+        }))
+    }
+
+    /// Whether `upload` is still the live upload of its record.
+    async fn upload_live(&self, route: &Route, upload: &Upload) -> Result<bool> {
+        Ok(self
+            .reservation(route, &upload.record)
+            .await?
+            .is_some_and(|(_, id)| id == upload.id))
+    }
+
+    fn writable(scope: &JobScope, key: &str, version: &str) -> Option<Record> {
+        let git_ref = scope.refs.iter().find(|r| r.write)?;
+        Some(Record {
+            repository: scope.repository.clone(),
+            scope: git_ref.git_ref.clone(),
+            version: version.to_owned(),
+            key: key.to_owned(),
+        })
+    }
+
+    async fn reserve(
+        &self,
+        route: &Route,
+        scope: &JobScope,
+        key: &str,
+        version: &str,
+    ) -> Result<WriteOutcome> {
+        let Some(record) = Self::writable(scope, key, version) else {
+            return Ok(WriteOutcome::Denied { write: true });
+        };
+        if self
+            .metadata
+            .get_entry(Self::key(route, committed_key(&record)))
+            .await?
+            .is_some()
+        {
+            return Ok(WriteOutcome::Exists);
+        }
+        let reserved = Self::key(route, reserved_key(&record));
+        // Twice at most: once more after taking over an expired reservation.
+        for _ in 0..2 {
+            let id = upload_id()?;
+            let now = SystemTime::now();
+            let mut headers = Headers::new();
+            headers.append(UPLOAD_FIELD, id.clone());
+            let entry = new_entry(empty_digest(), 0, headers, now);
+            if self.metadata.insert_entry(reserved.clone(), entry).await? {
+                return Ok(WriteOutcome::Reserved(Upload { record, id }));
+            }
+            let Some((held, old)) = self.reservation(route, &record).await? else {
+                continue;
+            };
+            let expired = held
+                .fetched_at
+                .checked_add(RESERVATION_TTL)
+                .is_none_or(|until| until <= now);
+            if !expired {
+                return Ok(WriteOutcome::Exists);
+            }
+            self.drop_entries(vec![reserved.clone(), Self::key(route, whole_key(&old))])
+                .await?;
+        }
+        Ok(WriteOutcome::Exists)
+    }
+
+    /// Spools `body`, hashing it, then stores it as a blob and records it under `at`. `None`
+    /// when it is larger than `limit`.
+    async fn store(
+        &self,
+        route: &Route,
+        at: &EntryKey,
+        mut body: ByteStream,
+        limit: u64,
+    ) -> Result<Option<Entry>> {
+        let spool = Spool::create(&self.spool)?;
+        let mut hasher = Sha256::new();
+        let mut written = 0u64;
+        while let Some(chunk) = next(&mut body).await {
+            let chunk = chunk.map_err(|error| {
+                Error::Invalid(format!("the upload's body could not be read: {error}"))
+            })?;
+            written += chunk.len() as u64;
+            if written > limit {
+                return Ok(None);
+            }
+            hasher.update(&chunk);
+            spool.write_at(written - chunk.len() as u64, chunk).await?;
+        }
+        let digest = Digest::from_bytes(hasher.finalize().into());
+        let entry = new_entry(digest, written, Headers::new(), SystemTime::now());
+        if !self
+            .commit(route, at, entry.clone(), spool_body(spool, written), None)
+            .await
+        {
+            return Err(Error::Unavailable(
+                "the upload could not be stored".to_owned(),
+            ));
+        }
+        Ok(Some(entry))
+    }
+
+    async fn upload(
+        &self,
+        route: &Route,
+        upload: &Upload,
+        block: Option<&str>,
+        limit: u64,
+        body: ByteStream,
+    ) -> Result<WriteOutcome> {
+        if !self.upload_live(route, upload).await? {
+            return Ok(WriteOutcome::NoUpload);
+        }
+        let at = Self::key(
+            route,
+            block.map_or_else(|| whole_key(&upload.id), |b| block_key(&upload.id, b)),
+        );
+        Ok(match self.store(route, &at, body, limit).await? {
+            Some(_) => WriteOutcome::Stored,
+            None => WriteOutcome::TooLarge { limit },
+        })
+    }
+
+    /// Joins the blocks, in order, into the whole upload: one pass to hash them, one to store
+    /// the result under its digest. A single block is the whole upload as it is.
+    async fn assemble(
+        &self,
+        route: &Route,
+        upload: &Upload,
+        blocks: &[String],
+    ) -> Result<WriteOutcome> {
+        if !self.upload_live(route, upload).await? {
+            return Ok(WriteOutcome::NoUpload);
+        }
+        let mut parts = Vec::with_capacity(blocks.len());
+        let mut pins = Vec::with_capacity(blocks.len());
+        for block in blocks {
+            let key = Self::key(route, block_key(&upload.id, block));
+            let Some(entry) = self.metadata.get_entry(key.clone()).await? else {
+                return Ok(WriteOutcome::MissingBlock(block.clone()));
+            };
+            // Held while the blocks are read, so eviction leaves their bytes alone.
+            pins.push(self.pins.pin(Some(&key), Some(entry.digest)).await.0);
+            parts.push((key, entry));
+        }
+        let whole = Self::key(route, whole_key(&upload.id));
+        let entry = if let [(_, only)] = &parts[..] {
+            let entry = new_entry(only.digest, only.size, Headers::new(), SystemTime::now());
+            self.metadata
+                .put_entry(whole.clone(), entry.clone())
+                .await?;
+            entry
+        } else {
+            let digests: Vec<Digest> = parts.iter().map(|(_, entry)| entry.digest).collect();
+            let mut hasher = Sha256::new();
+            let mut size = 0u64;
+            let mut joined = self.joined(digests.clone());
+            while let Some(chunk) = next(&mut joined).await {
+                let chunk = chunk?;
+                size += chunk.len() as u64;
+                hasher.update(&chunk);
+            }
+            let digest = Digest::from_bytes(hasher.finalize().into());
+            let entry = new_entry(digest, size, Headers::new(), SystemTime::now());
+            if !self
+                .commit(route, &whole, entry.clone(), self.joined(digests), None)
+                .await
+            {
+                return Err(Error::Unavailable(
+                    "the joined upload could not be stored".to_owned(),
+                ));
+            }
+            entry
+        };
+        drop(pins);
+        let _ = entry;
+        let dropped: BTreeSet<EntryKey> = parts.into_iter().map(|(key, _)| key).collect();
+        self.drop_entries(dropped.into_iter().collect()).await?;
+        Ok(WriteOutcome::Stored)
+    }
+
+    /// The blobs `digests`, read in order as one stream.
+    fn joined(&self, digests: Vec<Digest>) -> ByteStream {
+        let blob = Arc::clone(&self.blob);
+        let queue: VecDeque<Digest> = digests.into();
+        unfold(
+            (blob, queue, None::<ByteStream>),
+            |(blob, mut queue, mut current)| async move {
+                loop {
+                    if let Some(stream) = current.as_mut()
+                        && let Some(item) = next(stream).await
+                    {
+                        return Some((item, (blob, queue, current)));
+                    }
+                    let digest = queue.pop_front()?;
+                    match blob.get(digest, ByteRange::FULL).await {
+                        Ok(stream) => current = Some(stream),
+                        Err(error) => {
+                            let error = std::io::Error::other(error.to_string());
+                            return Some((Err(error), (blob, VecDeque::new(), None)));
+                        }
+                    }
+                }
+            },
+        )
+    }
+
+    async fn finalize(
+        &self,
+        route: &Route,
+        scope: &JobScope,
+        key: &str,
+        version: &str,
+        size: u64,
+    ) -> Result<WriteOutcome> {
+        let Some(record) = Self::writable(scope, key, version) else {
+            return Ok(WriteOutcome::Denied { write: true });
+        };
+        let Some((_, id)) = self.reservation(route, &record).await? else {
+            return Ok(WriteOutcome::NoUpload);
+        };
+        let whole = Self::key(route, whole_key(&id));
+        let Some(uploaded) = self.metadata.get_entry(whole.clone()).await? else {
+            return Ok(WriteOutcome::NoUpload);
+        };
+        if uploaded.size != size {
+            return Ok(WriteOutcome::SizeMismatch {
+                claimed: size,
+                stored: uploaded.size,
+            });
+        }
+        let now = SystemTime::now();
+        let mut headers = Headers::new();
+        headers.append("content-type", "application/octet-stream");
+        let mut entry = new_entry(uploaded.digest, uploaded.size, headers, now);
+        entry.validators.etag = Some(format!("\"{}\"", uploaded.digest));
+        entry.validators.last_modified = Some(httpdate::fmt_http_date(now));
+        // The upload's blob is pinned until the entry refers to it, so the orphan sweep cannot
+        // take it between dropping the parts and the insert.
+        let (_pin, _) = self.pins.pin(None, Some(uploaded.digest)).await;
+        let committed = self
+            .metadata
+            .insert_entry(Self::key(route, committed_key(&record)), entry)
+            .await?;
+        self.drop_entries(vec![Self::key(route, reserved_key(&record)), whole])
+            .await?;
+        if !committed {
+            return Ok(WriteOutcome::Exists);
+        }
+        Ok(WriteOutcome::Committed {
+            id: entry_id(&uploaded.digest),
+        })
+    }
+
+    /// Restore matching: for each readable scope in the token's order, each key in order, an
+    /// exact match first, then the newest entry the key prefixes. An entry whose blob is gone is
+    /// dropped and the search goes on: a download URL promises bytes.
+    async fn find(
+        &self,
+        route: &Route,
+        scope: &JobScope,
+        keys: &[String],
+        version: &str,
+    ) -> Result<WriteOutcome> {
+        let readable: Vec<&str> = scope
+            .refs
+            .iter()
+            .filter(|r| r.read)
+            .map(|r| r.git_ref.as_str())
+            .collect();
+        if readable.is_empty() {
+            return Ok(WriteOutcome::Denied { write: false });
+        }
+        for git_ref in readable {
+            for key in keys {
+                let record = Record {
+                    repository: scope.repository.clone(),
+                    scope: git_ref.to_owned(),
+                    version: version.to_owned(),
+                    key: key.clone(),
+                };
+                if let Some(found) = self.exact(route, &record).await? {
+                    return Ok(found);
+                }
+                if let Some(found) = self.newest_with_prefix(route, &record).await? {
+                    return Ok(found);
+                }
+            }
+        }
+        Ok(WriteOutcome::Miss)
+    }
+
+    /// `entry` as a lookup's answer for `record`, if its blob is still there; else it is
+    /// dropped.
+    async fn present(
+        &self,
+        at: EntryKey,
+        record: Record,
+        entry: &Entry,
+    ) -> Result<Option<WriteOutcome>> {
+        if self.blob.head(entry.digest).await?.is_some() {
+            return Ok(Some(WriteOutcome::Found {
+                record,
+                size: entry.size,
+            }));
+        }
+        warn!(cache = %at.cache, key = %at.key, "an Actions cache entry's blob is gone; dropping the entry");
+        self.drop_entries(vec![at]).await?;
+        Ok(None)
+    }
+
+    async fn exact(&self, route: &Route, record: &Record) -> Result<Option<WriteOutcome>> {
+        let at = Self::key(route, committed_key(record));
+        let Some(Cached::Entry(entry)) = self.lookup(&at).await? else {
+            return Ok(None);
+        };
+        self.present(at, record.clone(), &entry).await
+    }
+
+    async fn newest_with_prefix(
+        &self,
+        route: &Route,
+        record: &Record,
+    ) -> Result<Option<WriteOutcome>> {
+        let prefix = record_prefix('e', record);
+        let mut listing = self
+            .metadata
+            .entries_with_prefix(route.name.clone(), format!("{prefix}{}", record.key));
+        let mut candidates: Vec<(CacheKey, Entry)> = Vec::new();
+        while let Some(item) = next(&mut listing).await {
+            candidates.push(item?);
+        }
+        drop(listing);
+        // Newest first; of two made at once, the later key, so the choice is stable.
+        candidates.sort_by(|(ka, a), (kb, b)| {
+            b.fetched_at
+                .cmp(&a.fetched_at)
+                .then_with(|| kb.as_str().cmp(ka.as_str()))
+        });
+        for (key, entry) in candidates {
+            let Some(matched) = key.as_str().strip_prefix(&prefix) else {
+                continue;
+            };
+            let found = Record {
+                key: matched.to_owned(),
+                ..record.clone()
+            };
+            if let Some(found) = self.present(Self::key(route, key), found, &entry).await? {
+                return Ok(Some(found));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Serves a committed entry from the blob store, ranges honoured.
+    async fn serve_record(
+        &self,
+        route: &Route,
+        request: &Request,
+        record: &Record,
+        range: Option<&str>,
+    ) -> Result<Response> {
+        let at = Self::key(route, committed_key(record));
+        let mut request = request.clone();
+        let mut headers = Headers::new();
+        for (name, value) in request.headers.iter() {
+            if name != "range" {
+                headers.append(name, value);
+            }
+        }
+        if let Some(range) = range {
+            headers.append("range", range);
+        }
+        request.headers = headers;
+        let plan = Plan {
+            key: at.key.clone(),
+            class: Class::Immutable,
+            upstreams: Vec::new(),
+            expected_digest: None,
+            rewrite: false,
+            group: None,
+            fresh_after: Vec::new(),
+        };
+        loop {
+            let Some(Cached::Entry(entry)) = self.lookup(&at).await? else {
+                return Err(Error::NotFound);
+            };
+            let (pin, waited) = self.pins.pin(Some(&at), Some(entry.digest)).await;
+            if waited {
+                continue;
+            }
+            let Some(mut response) = self
+                .serve_entry(route, &request, &plan, &at, &entry, None, pin)
+                .await?
+            else {
+                self.memory.remove(&at);
+                return Err(Error::NotFound);
+            };
+            response.headers_mut().insert(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("application/octet-stream"),
+            );
+            return Ok(with_outcome(response, "hit", None));
+        }
+    }
+}

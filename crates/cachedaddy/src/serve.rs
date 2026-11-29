@@ -36,6 +36,8 @@ pub fn routes(
             protocol,
             // No auth scheme plugin exists yet, so the configuration names none.
             auth: Vec::new(),
+            // No job-token validator plugin exists yet: a writing cache refuses every token.
+            validator: None,
             fetch: common.fetch.clone(),
         });
     }

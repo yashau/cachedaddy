@@ -34,6 +34,7 @@ use crate::settings::{Admin, Fetch, Listener};
 use crate::{Drained, InProcessCoordinator, Metrics, Route, RouteTable, Server, Spec};
 
 mod dependent;
+mod write;
 
 // ---------------------------------------------------------------------------------------------
 // The fake upstream.
@@ -981,6 +982,7 @@ impl Harness {
                 redirect_hosts: vec!["localhost".to_owned()],
             }),
             auth: Vec::new(),
+            validator: None,
             fetch: setup.fetch,
         };
         let server = Server::start(

@@ -37,10 +37,11 @@ pub enum AuthDecision {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Principal(pub String);
 
-/// Verifies the job token (a JWT) on every GitHub Actions cache request (R11).
+/// Verifies the job token (a JWT) on every GitHub Actions cache call (R11).
 ///
-/// **The core guarantees:** it runs the validator on every Actions cache request, before anything
-/// else, and scopes reads and writes to the returned [`JobScope`].
+/// **The core guarantees:** it runs the validator on every Actions cache call that carries a
+/// token, before anything else, and scopes reads and writes to the returned [`JobScope`]. A
+/// cache with no validator refuses every such call: tokens are never trusted unverified.
 ///
 /// **A plugin must:** verify the signature against the issuer's published keys, fetched and
 /// cached (fetching again only for a key it has not seen), and the expiry; return the
@@ -50,26 +51,28 @@ pub trait JobTokenValidator: Send + Sync + Debug {
     ///
     /// # Errors
     ///
-    /// [`crate::Error::Unauthenticated`] for a bad, expired or unknown-key token;
-    /// [`crate::Error::Unavailable`] if the keys cannot be fetched.
+    /// [`crate::Error::Unauthenticated`] for a bad, expired or unknown-key token, or one without
+    /// cache scopes; [`crate::Error::Unavailable`] if the keys cannot be fetched.
     fn validate(&self, token: String) -> BoxFuture<'_, Result<JobScope>>;
 }
 
 /// What a valid job token allows.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct JobScope {
-    /// The repository, `owner/name`.
+    /// The repository's id (the token's `repository_id`), which survives renames.
     pub repository: String,
-    /// The refs whose caches it may use, in the issuer's order of preference (its own branch,
-    /// then the base and default branches).
+    /// The refs whose caches it may use, in the issuer's order (its own ref first, then the
+    /// base and default branches). Never empty.
     pub refs: Vec<RefScope>,
 }
 
-/// One ref a job token may use.
+/// One ref a job token may use, and how.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RefScope {
     /// The ref, such as `refs/heads/main`.
     pub git_ref: String,
-    /// Whether it may also write caches there, not only read.
+    /// Whether it may restore caches from it.
+    pub read: bool,
+    /// Whether it may save caches to it (`cache-mode: write-only` writes without reading).
     pub write: bool,
 }
