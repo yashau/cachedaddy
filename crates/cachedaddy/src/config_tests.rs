@@ -559,8 +559,8 @@ fn errors_name_the_key_including_inside_plugin_settings() {
         "cache[3]: missing field `name`",
         "cache.prefix.path_prefix: invalid path prefix \"/x/\"",
         "limits.memory: invalid size \"lots\"",
-        "listener[0].tls: missing field `key`",
-        "logs: unknown section; the sections are log, limits, admin, shutdown, spool, touches, eviction, listener, cache, blob, metadata, coordination, exporter",
+        "logs: unknown section; the sections are log, limits, admin, shutdown, spool, touches, eviction, listener, cache, blob, metadata, coordination, exporter, acme, certificate, dns",
+        "listener[0].tls: `cert` needs `key`",
     ];
     assert_eq!(found.len(), expected.len(), "{found:#?}");
     for (found, want) in found.iter().zip(expected) {
@@ -922,6 +922,152 @@ fn a_reload_counts_a_changed_secret_file_of_a_restart_only_section() {
 }
 
 #[test]
+fn acme_certificates_and_providers_name_each_other() {
+    let text = format!(
+        "{MINIMAL}\n{}",
+        r#"
+        [acme]
+        directory = "https://acme.example.org/directory"
+        accept_terms = true
+        contact = ["mailto:ops@example.org"]
+        resolvers = ["192.0.2.53:53"]
+
+        [[certificate]]
+        name = "main"
+        names = ["cache.example.org", "*.cache.example.org"]
+        dns = "primary"
+        profile = "shortlived"
+
+        [[dns]]
+        name = "primary"
+        type = "dummy"
+        token = "dns-secret"
+
+        [[listener]]
+        address = "[::]:443"
+        tls = { certificate = "main" }
+        "#
+    );
+    let config = loaded(&text, &[]).config;
+    let acme = config.acme.as_ref().unwrap();
+    assert!(acme.accept_terms);
+    assert_eq!(
+        acme.propagation_timeout,
+        HumanDuration(Duration::from_secs(120))
+    );
+    assert!(acme.follow_cname);
+    assert_eq!(
+        config.certificate[0].identifiers(),
+        ["cache.example.org", "*.cache.example.org"]
+    );
+    assert_eq!(config.dns[0].name.as_str(), "primary");
+    assert_eq!(
+        config.listener[0]
+            .tls
+            .as_ref()
+            .unwrap()
+            .certificate
+            .as_deref(),
+        Some("main")
+    );
+    // The provider's secret is redacted like any other.
+    let rendered = render(&config).unwrap();
+    assert!(!rendered.contains("dns-secret"), "{rendered}");
+}
+
+#[test]
+fn acme_mistakes_are_named_by_key() {
+    let text = format!(
+        "{MINIMAL}\n{}",
+        r#"
+        [acme]
+        directory = "http://acme.example.org/directory"
+        contact = ["ops@example.org"]
+        propagation_timeout = "0s"
+
+        [[certificate]]
+        name = "main"
+        names = ["cache.example.org", "CACHE.example.org", "a.*.example.org", "localhost"]
+        dns = "missing"
+
+        [[certificate]]
+        name = "main"
+        names = []
+        dns = "primary"
+
+        [[dns]]
+        name = "primary"
+        type = "dummy"
+
+        [[dns]]
+        name = "primary"
+        type = "dummy"
+
+        [[listener]]
+        address = "[::]:443"
+        tls = { certificate = "other" }
+
+        [[listener]]
+        address = "[::]:8443"
+        tls = { certificate = "main", cert = "/c.pem", key = "/k.pem" }
+
+        [[listener]]
+        address = "[::]:9443"
+        tls = { key = "/k.pem" }
+
+        [[listener]]
+        address = "[::]:10443"
+        tls = {}
+        "#
+    );
+    let found = problems(&text, &[]);
+    let expected = [
+        "listener[0].tls.certificate: no [[certificate]] is named \"other\"",
+        "listener[1].tls: give either `certificate` or `cert` and `key`, not both",
+        "listener[2].tls: `key` needs `cert`",
+        "listener[3].tls: give `cert` and `key` (PEM files) or `certificate`",
+        "certificate.main.names: \"CACHE.example.org\" is listed twice",
+        "certificate.main.names: \"a.*.example.org\": a wildcard is only `*.` at the start",
+        "certificate.main.names: \"localhost\": needs at least two labels",
+        "certificate.main.dns: no [[dns]] provider is named \"missing\"",
+        "certificate.main.name: another certificate is named \"main\"",
+        "certificate.main.names: list at least one DNS name",
+        "dns.primary.name: another DNS provider is named \"primary\"",
+        "acme.accept_terms: must be true",
+        "acme.directory: must be an https:// URL",
+        "acme.contact: \"ops@example.org\" is not a URL; write mailto:ops@example.org",
+        "acme.propagation_timeout: must be at least 1s",
+    ];
+    assert_eq!(found.len(), expected.len(), "{found:#?}");
+    for (found, want) in found.iter().zip(expected) {
+        assert!(found.starts_with(want), "{found:?} is not {want:?}");
+    }
+}
+
+#[test]
+fn a_certificate_needs_acme() {
+    let text = format!(
+        "{MINIMAL}\n{}",
+        r#"
+        [[certificate]]
+        name = "main"
+        names = ["cache.example.org"]
+        dns = "primary"
+
+        [[dns]]
+        name = "primary"
+        type = "dummy"
+        "#
+    );
+    assert_eq!(
+        problems(&text, &[]),
+        [
+            "acme: missing: a [[certificate]] is ordered with the ACME server and account [acme] names"
+        ]
+    );
+}
+
+#[test]
 fn a_cache_names_its_job_token_validator() {
     let text = FULL.replace(
         "[[cache]]\nname = \"npm\"",
@@ -949,8 +1095,13 @@ fn a_cache_names_its_job_token_validator() {
         .build()
         .unwrap();
     let instances = runtime.block_on(loaded.plugins.build()).unwrap();
-    let table =
-        crate::serve::routes(&loaded.config, &instances.caches, &instances.validators).unwrap();
+    let table = crate::serve::routes(
+        &loaded.config,
+        &instances.caches,
+        &instances.validators,
+        &instances.auth,
+    )
+    .unwrap();
     let (route, _) = table.route("actions.cache.example.org", "/twirp").unwrap();
     assert!(route.validator.is_some(), "the route verifies with it");
     let (route, _) = table.route("npm.cache.example.org", "/").unwrap();
@@ -974,6 +1125,196 @@ fn a_cache_names_its_job_token_validator() {
     let found = problems(&bad_key, &[]);
     assert!(
         found[0].starts_with("cache.actions.job_token.audience"),
+        "{found:?}"
+    );
+}
+
+/// Two caches naming `[[auth]]` schemes.
+const AUTH: &str = r#"
+[[listener]]
+address = "127.0.0.1:8080"
+auth_failures = { max = 5, per = "10m" }
+
+[[auth]]
+name = "staff"
+type = "dummy"
+token = "a-secret"
+
+[[auth]]
+type = "dummy"
+
+[[cache]]
+name = "npm"
+type = "dummy"
+hosts = ["npm.example.org"]
+auth = ["staff", "dummy"]
+
+[[cache]]
+name = "open"
+type = "dummy"
+hosts = ["open.example.org"]
+
+[blob]
+type = "dummy"
+
+[metadata]
+type = "dummy"
+"#;
+
+#[test]
+fn caches_name_their_auth_schemes() {
+    let loaded = loaded(AUTH, &[]);
+    let config = &loaded.config;
+    let names: Vec<&str> = config.auth.iter().map(|a| a.name.as_str()).collect();
+    // An unnamed scheme is named by its type.
+    assert_eq!(names, ["staff", "dummy"]);
+    let npm: Vec<&str> = config.cache[0]
+        .common
+        .auth
+        .iter()
+        .map(cachedaddy_api::InstanceName::as_str)
+        .collect();
+    assert_eq!(npm, ["staff", "dummy"]);
+    assert_eq!(config.cache[1].common.auth, []);
+    assert_eq!(config.listener[0].auth_failures.max, 5);
+    assert_eq!(
+        config.listener[0].auth_failures.per,
+        HumanDuration(Duration::from_mins(10))
+    );
+    let printed = render(config).unwrap();
+    assert!(printed.contains("[[auth]]"), "{printed}");
+    assert!(
+        printed.contains("auth = [\"staff\", \"dummy\"]"),
+        "{printed}"
+    );
+    assert!(!printed.contains("a-secret"), "{printed}");
+    // Defaults: ten refusals a minute.
+    let text = format!("[[listener]]\naddress = \"127.0.0.1:8080\"\n{MINIMAL}");
+    let default = loaded_with(&text).config.listener[0].auth_failures;
+    assert_eq!(default.max, 10);
+    assert_eq!(default.per, HumanDuration(Duration::from_mins(1)));
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let instances = runtime.block_on(loaded.plugins.build()).unwrap();
+    assert_eq!(instances.auth.len(), 2);
+    let table = crate::serve::routes(
+        config,
+        &instances.caches,
+        &instances.validators,
+        &instances.auth,
+    )
+    .unwrap();
+    let (npm, _) = table.route("npm.example.org", "/").unwrap();
+    assert_eq!(npm.auth.len(), 2, "the route checks with both");
+    let (open, _) = table.route("open.example.org", "/").unwrap();
+    assert_eq!(open.auth.len(), 0);
+}
+
+fn loaded_with(text: &str) -> Loaded {
+    loaded(text, &[])
+}
+
+#[test]
+fn auth_problems_are_named_by_their_key() {
+    let found = problems(
+        &AUTH
+            .replace(
+                "auth = [\"staff\", \"dummy\"]",
+                "auth = [\"staff\", \"nobody\"]",
+            )
+            .replace("max = 5, per = \"10m\"", "max = 0, per = \"0s\""),
+        &[],
+    );
+    assert_eq!(
+        found,
+        [
+            "listener[0].auth_failures.max: must be at least 1",
+            "listener[0].auth_failures.per: must be longer than 0ms",
+            "cache.npm.auth[1]: no `[[auth]]` is named \"nobody\"; there are staff, dummy",
+        ]
+    );
+    let found = problems(&AUTH.replace("name = \"staff\"", "name = \"dummy\""), &[]);
+    assert_eq!(
+        found,
+        [
+            "auth.dummy.name: another auth scheme is named \"dummy\"",
+            "cache.npm.auth[0]: no `[[auth]]` is named \"staff\"; there are dummy, dummy",
+        ]
+    );
+    // A scheme whose settings are wrong is reported once, not again for each cache naming it.
+    let found = problems(&AUTH.replace("token = \"a-secret\"", "secret = 1"), &[]);
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert!(
+        found[0].starts_with("auth.staff.secret: unknown field `secret`"),
+        "{found:?}"
+    );
+    let found = problems(
+        &AUTH.replace("type = \"dummy\"\ntoken", "type = \"ldap\"\ntoken"),
+        &[],
+    );
+    assert!(found[0].starts_with("auth.staff.type: "), "{found:?}");
+}
+
+/// The static scheme's secrets come from files and the environment like every secret.
+#[cfg(feature = "auth-static")]
+#[test]
+fn static_principals_take_secrets_from_files_and_the_environment() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let scratch = tempfile::tempdir().unwrap();
+    let token = scratch.path().join("ci-token");
+    std::fs::write(&token, "file-token-0123456789\n").unwrap();
+    std::fs::set_permissions(&token, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let text = format!(
+        "[[auth]]\nname = 'staff'\ntype = 'static'\n\n[[auth.principals]]\nname = 'ci'\ntoken_file = '{}'\n\n[[auth.principals]]\nname = 'bot'\ntoken = 'placeholder-0123456789'\n{MINIMAL}",
+        token.display()
+    );
+    let mut registry = dummy::registry();
+    registry.auth.add(cachedaddy_auth_static::Factory);
+    let parsed = parse(
+        &text,
+        vars(&[(
+            "CACHEDADDY_AUTH__STAFF__PRINCIPALS__BOT__TOKEN",
+            "env-token-0123456789",
+        )]),
+        &registry,
+    )
+    .unwrap();
+    let printed = render(&parsed.config).unwrap();
+    assert!(
+        printed.contains(&format!(
+            "token = \"<redacted, read from {}>\"",
+            token.display()
+        )),
+        "{printed}"
+    );
+    assert!(!printed.contains("token-0123456789"), "{printed}");
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let instances = runtime.block_on(parsed.plugins.build()).unwrap();
+    let scheme = &instances.auth[0].1;
+    let who = |token: &str| {
+        let credential = cachedaddy_api::Credential::Token(token.to_owned());
+        match runtime.block_on(scheme.authenticate(&credential)) {
+            cachedaddy_api::AuthDecision::Allow(principal) => Some(principal.0),
+            cachedaddy_api::AuthDecision::Deny => None,
+        }
+    };
+    assert_eq!(who("file-token-0123456789").as_deref(), Some("ci"));
+    assert_eq!(who("env-token-0123456789").as_deref(), Some("bot"));
+    assert_eq!(who("placeholder-0123456789"), None);
+    // A weak token is refused when the configuration loads, keyed by the scheme.
+    let weak = text.replace("placeholder-0123456789", "short");
+    let found = match parse(&weak, vars(&[]), &registry) {
+        Ok(_) => panic!("accepted"),
+        Err(problems) => problems.iter().map(ToString::to_string).collect::<Vec<_>>(),
+    };
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert!(
+        found[0].starts_with("auth.staff: principals[1] (\"bot\"): a token has at least 16"),
         "{found:?}"
     );
 }

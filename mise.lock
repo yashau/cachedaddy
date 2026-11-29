@@ -176,6 +176,53 @@ url = "https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_
 url_api = "https://api.github.com/repos/rhysd/actionlint/releases/assets/384924919"
 provenance = "github-attestations"
 
+[[tools."aqua:rustsec/rustsec/cargo-audit"]]
+version = "0.23.0"
+backend = "aqua:rustsec/rustsec/cargo-audit"
+specifiers = ["0.23.0"]
+
+[tools."aqua:rustsec/rustsec/cargo-audit"."platforms.linux-arm64"]
+checksum = "sha256:00eff3158429b9629abe8748e971f29f99ee53d4cff54a25072cbb15167bdda8"
+checksum_source = "mise-versions"
+url = "https://github.com/rustsec/rustsec/releases/download/cargo-audit/v0.23.0/cargo-audit-aarch64-unknown-linux-gnu-v0.23.0.tgz"
+url_api = "https://api.github.com/repos/rustsec/rustsec/releases/assets/731640864"
+
+[tools."aqua:rustsec/rustsec/cargo-audit"."platforms.linux-arm64-musl"]
+checksum = "sha256:00eff3158429b9629abe8748e971f29f99ee53d4cff54a25072cbb15167bdda8"
+checksum_source = "mise-versions"
+url = "https://github.com/rustsec/rustsec/releases/download/cargo-audit/v0.23.0/cargo-audit-aarch64-unknown-linux-gnu-v0.23.0.tgz"
+url_api = "https://api.github.com/repos/rustsec/rustsec/releases/assets/731640864"
+
+[tools."aqua:rustsec/rustsec/cargo-audit"."platforms.linux-x64"]
+checksum = "sha256:b77993532b253fcbf550996d7716465ec3d734d4e74e7f87bfb65a19add0fb59"
+checksum_source = "mise-versions"
+url = "https://github.com/rustsec/rustsec/releases/download/cargo-audit/v0.23.0/cargo-audit-x86_64-unknown-linux-gnu-v0.23.0.tgz"
+url_api = "https://api.github.com/repos/rustsec/rustsec/releases/assets/731640338"
+
+[tools."aqua:rustsec/rustsec/cargo-audit"."platforms.linux-x64-musl"]
+checksum = "sha256:4f01c74ed84b2dffd0b1d37012a62cdf2a92c96e25bdf8eec7fcc0d4d3eb7811"
+checksum_source = "mise-versions"
+url = "https://github.com/rustsec/rustsec/releases/download/cargo-audit/v0.23.0/cargo-audit-x86_64-unknown-linux-musl-v0.23.0.tgz"
+url_api = "https://api.github.com/repos/rustsec/rustsec/releases/assets/731642913"
+
+[tools."aqua:rustsec/rustsec/cargo-audit"."platforms.macos-arm64"]
+checksum = "sha256:845ec02452dd233c292be887700ac99a38a697299423081ee0d8ea1a0c961464"
+checksum_source = "mise-versions"
+url = "https://github.com/rustsec/rustsec/releases/download/cargo-audit/v0.23.0/cargo-audit-x86_64-apple-darwin-v0.23.0.tgz"
+url_api = "https://api.github.com/repos/rustsec/rustsec/releases/assets/731639243"
+
+[tools."aqua:rustsec/rustsec/cargo-audit"."platforms.macos-x64"]
+checksum = "sha256:845ec02452dd233c292be887700ac99a38a697299423081ee0d8ea1a0c961464"
+checksum_source = "mise-versions"
+url = "https://github.com/rustsec/rustsec/releases/download/cargo-audit/v0.23.0/cargo-audit-x86_64-apple-darwin-v0.23.0.tgz"
+url_api = "https://api.github.com/repos/rustsec/rustsec/releases/assets/731639243"
+
+[tools."aqua:rustsec/rustsec/cargo-audit"."platforms.windows-x64"]
+checksum = "sha256:aafeb61206730029601a72e669a12231f8674427e6248d02f6cb382cb36d56b4"
+checksum_source = "mise-versions"
+url = "https://github.com/rustsec/rustsec/releases/download/cargo-audit/v0.23.0/cargo-audit-x86_64-pc-windows-msvc-v0.23.0.zip"
+url_api = "https://api.github.com/repos/rustsec/rustsec/releases/assets/731651972"
+
 [[tools."aqua:suzuki-shunsuke/pinact"]]
 version = "5.0.2"
 backend = "aqua:suzuki-shunsuke/pinact"
@@ -316,6 +363,100 @@ checksum = "sha256:d284a16e09d9df4ce2c000357e7b59bd531be093bea5718a1ce225b449b59
 url = "https://github.com/zizmorcore/zizmor/releases/download/v1.32.0/zizmor-x86_64-pc-windows-msvc.zip"
 url_api = "https://api.github.com/repos/zizmorcore/zizmor/releases/assets/703541929"
 provenance = "github-attestations"
+
+[[tools."github:letsencrypt/pebble"]]
+version = "2.10.3"
+backend = "github:letsencrypt/pebble"
+specifiers = ["2.10.3"]
+
+[tools."github:letsencrypt/pebble"."platforms.linux-arm64"]
+checksum = "sha256:1dc8fa9b1dd68529eb62fe685d3a40d5929cea8a17fefbff0940aed0901a1a47"
+checksum_source = "mise-versions"
+url = "https://github.com/letsencrypt/pebble/releases/download/v2.10.3/pebble-linux-arm64.tar.gz"
+url_api = "https://api.github.com/repos/letsencrypt/pebble/releases/assets/733657960"
+
+[tools."github:letsencrypt/pebble"."platforms.linux-arm64-musl"]
+checksum = "sha256:1dc8fa9b1dd68529eb62fe685d3a40d5929cea8a17fefbff0940aed0901a1a47"
+checksum_source = "mise-versions"
+url = "https://github.com/letsencrypt/pebble/releases/download/v2.10.3/pebble-linux-arm64.tar.gz"
+url_api = "https://api.github.com/repos/letsencrypt/pebble/releases/assets/733657960"
+
+[tools."github:letsencrypt/pebble"."platforms.linux-x64"]
+checksum = "sha256:7e33cf3e426b67e9e647c44e8cc91683caa8ab331f7a99e5e27fcee291c4c7e2"
+checksum_source = "mise-versions"
+url = "https://github.com/letsencrypt/pebble/releases/download/v2.10.3/pebble-linux-amd64.tar.gz"
+url_api = "https://api.github.com/repos/letsencrypt/pebble/releases/assets/733657866"
+
+[tools."github:letsencrypt/pebble"."platforms.linux-x64-musl"]
+checksum = "sha256:7e33cf3e426b67e9e647c44e8cc91683caa8ab331f7a99e5e27fcee291c4c7e2"
+checksum_source = "mise-versions"
+url = "https://github.com/letsencrypt/pebble/releases/download/v2.10.3/pebble-linux-amd64.tar.gz"
+url_api = "https://api.github.com/repos/letsencrypt/pebble/releases/assets/733657866"
+
+[tools."github:letsencrypt/pebble"."platforms.macos-arm64"]
+checksum = "sha256:4d829e2bcb4541e6d4ecd0a9cf3d1350e83699d8929a51bba5cb500aef599096"
+checksum_source = "mise-versions"
+url = "https://github.com/letsencrypt/pebble/releases/download/v2.10.3/pebble-darwin-arm64.tar.gz"
+url_api = "https://api.github.com/repos/letsencrypt/pebble/releases/assets/733657806"
+
+[tools."github:letsencrypt/pebble"."platforms.macos-x64"]
+checksum = "sha256:bc1bbf5f923e355ee7f4f3ca88b9eb606e95ec7c326787ce09e83330bb8480b2"
+checksum_source = "mise-versions"
+url = "https://github.com/letsencrypt/pebble/releases/download/v2.10.3/pebble-darwin-amd64.tar.gz"
+url_api = "https://api.github.com/repos/letsencrypt/pebble/releases/assets/733657746"
+
+[tools."github:letsencrypt/pebble"."platforms.windows-x64"]
+checksum = "sha256:1c1daa3fc386cef5e37ad25e8fbb08d0b5d90a39d07aa23543a2d713fc2a2f1a"
+checksum_source = "mise-versions"
+url = "https://github.com/letsencrypt/pebble/releases/download/v2.10.3/pebble-windows-amd64.zip"
+url_api = "https://api.github.com/repos/letsencrypt/pebble/releases/assets/733658035"
+
+[[tools."github:rust-secure-code/cargo-auditable"]]
+version = "0.7.8"
+backend = "github:rust-secure-code/cargo-auditable"
+specifiers = ["0.7.8"]
+
+[tools."github:rust-secure-code/cargo-auditable"."platforms.linux-arm64"]
+checksum = "sha256:a5c316bafde3585b85c55c568dbb9153f144f7dbbaa6c663c2a9037e3df66fe9"
+checksum_source = "mise-versions"
+url = "https://github.com/rust-secure-code/cargo-auditable/releases/download/v0.7.8/cargo-auditable-aarch64-unknown-linux-gnu.tar.xz"
+url_api = "https://api.github.com/repos/rust-secure-code/cargo-auditable/releases/assets/791353013"
+
+[tools."github:rust-secure-code/cargo-auditable"."platforms.linux-arm64-musl"]
+checksum = "sha256:3a84e9242f1309e519e7eeb941e08c7857ca62ce663913c222a73481120461a5"
+checksum_source = "mise-versions"
+url = "https://github.com/rust-secure-code/cargo-auditable/releases/download/v0.7.8/cargo-auditable-aarch64-unknown-linux-musl.tar.xz"
+url_api = "https://api.github.com/repos/rust-secure-code/cargo-auditable/releases/assets/791353059"
+
+[tools."github:rust-secure-code/cargo-auditable"."platforms.linux-x64"]
+checksum = "sha256:b45933cd4e6ad7be0b70bf62de81efd7ff33c6d254bfba059137aa0a6a9b6783"
+checksum_source = "mise-versions"
+url = "https://github.com/rust-secure-code/cargo-auditable/releases/download/v0.7.8/cargo-auditable-x86_64-unknown-linux-gnu.tar.xz"
+url_api = "https://api.github.com/repos/rust-secure-code/cargo-auditable/releases/assets/791353110"
+
+[tools."github:rust-secure-code/cargo-auditable"."platforms.linux-x64-musl"]
+checksum = "sha256:6de0005fc0d414551da45d679bca258565d521ff8ee51c9da10ceed6b957a033"
+checksum_source = "mise-versions"
+url = "https://github.com/rust-secure-code/cargo-auditable/releases/download/v0.7.8/cargo-auditable-x86_64-unknown-linux-musl.tar.xz"
+url_api = "https://api.github.com/repos/rust-secure-code/cargo-auditable/releases/assets/791353145"
+
+[tools."github:rust-secure-code/cargo-auditable"."platforms.macos-arm64"]
+checksum = "sha256:1bbebe331e6e3f97e9dbfdf9394b2604c725b80aafa66c5c991b89478f92f3c7"
+checksum_source = "mise-versions"
+url = "https://github.com/rust-secure-code/cargo-auditable/releases/download/v0.7.8/cargo-auditable-aarch64-apple-darwin.tar.xz"
+url_api = "https://api.github.com/repos/rust-secure-code/cargo-auditable/releases/assets/791353023"
+
+[tools."github:rust-secure-code/cargo-auditable"."platforms.macos-x64"]
+checksum = "sha256:51d3ff6d196438347c7e74a08290cf5113eac788146183a80a24918f29cfc468"
+checksum_source = "mise-versions"
+url = "https://github.com/rust-secure-code/cargo-auditable/releases/download/v0.7.8/cargo-auditable-x86_64-apple-darwin.tar.xz"
+url_api = "https://api.github.com/repos/rust-secure-code/cargo-auditable/releases/assets/791353092"
+
+[tools."github:rust-secure-code/cargo-auditable"."platforms.windows-x64"]
+checksum = "sha256:c6c104a0f9d9ca84d907eff894a07ac8d21072fd30b243b989849548da46904f"
+checksum_source = "mise-versions"
+url = "https://github.com/rust-secure-code/cargo-auditable/releases/download/v0.7.8/cargo-auditable-x86_64-pc-windows-msvc.zip"
+url_api = "https://api.github.com/repos/rust-secure-code/cargo-auditable/releases/assets/791353105"
 
 [[tools."github:rustfs/rustfs"]]
 version = "1.0.6"

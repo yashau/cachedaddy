@@ -10,11 +10,13 @@ publish.workspace = true
 
 # One feature per plugin crate, each gating its registry line; the default build has them all.
 [features]
-default = ["auth-github", "blob-fs", "blob-s3", "coord-pg", "export-loki", "export-otlp", "export-sentry", "meta-pg", "meta-redb", "proto-actions", "proto-apt", "proto-composer", "proto-crates", "proto-git", "proto-go", "proto-http", "proto-maven", "proto-npm", "proto-oci", "proto-pypi", "proto-tuf"]
+default = ["auth-github", "auth-static", "blob-fs", "blob-s3", "coord-pg", "dns-rfc2136", "export-loki", "export-otlp", "export-sentry", "meta-pg", "meta-redb", "proto-actions", "proto-apt", "proto-composer", "proto-crates", "proto-git", "proto-go", "proto-http", "proto-maven", "proto-npm", "proto-oci", "proto-pypi", "proto-tuf"]
 auth-github = ["dep:cachedaddy-auth-github"]
+auth-static = ["dep:cachedaddy-auth-static"]
 blob-fs = ["dep:cachedaddy-blob-fs"]
 blob-s3 = ["dep:cachedaddy-blob-s3"]
 coord-pg = ["dep:cachedaddy-coord-pg"]
+dns-rfc2136 = ["dep:cachedaddy-dns-rfc2136"]
 export-loki = ["dep:cachedaddy-export-loki"]
 export-otlp = ["dep:cachedaddy-export-otlp"]
 export-sentry = ["dep:cachedaddy-export-sentry"]
@@ -34,8 +36,11 @@ proto-pypi = ["dep:cachedaddy-proto-pypi"]
 proto-tuf = ["dep:cachedaddy-proto-tuf"]
 
 [dependencies]
+# ACME is the core's, in every build; its DNS providers are plugins.
+cachedaddy-acme.workspace = true
 cachedaddy-api.workspace = true
 cachedaddy-auth-github = { workspace = true, optional = true }
+cachedaddy-auth-static = { workspace = true, optional = true }
 cachedaddy-blob-fs = { workspace = true, optional = true }
 cachedaddy-blob-s3 = { workspace = true, optional = true }
 cachedaddy-coord-pg = { workspace = true, optional = true }
@@ -43,6 +48,7 @@ cachedaddy-export-loki = { workspace = true, optional = true }
 cachedaddy-export-otlp = { workspace = true, optional = true }
 cachedaddy-export-sentry = { workspace = true, optional = true }
 cachedaddy-core.workspace = true
+cachedaddy-dns-rfc2136 = { workspace = true, optional = true }
 cachedaddy-meta-pg = { workspace = true, optional = true }
 cachedaddy-meta-redb = { workspace = true, optional = true }
 cachedaddy-proto-actions = { workspace = true, optional = true }

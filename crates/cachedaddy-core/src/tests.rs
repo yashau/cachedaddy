@@ -1,6 +1,7 @@
 //! In-process tests of the listeners, router and admin endpoints, on 127.0.0.1 ephemeral ports.
 
 mod access;
+mod auth;
 
 use std::fmt::Write as _;
 use std::net::SocketAddr;
@@ -11,7 +12,7 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use cachedaddy_api::{
-    AuthDecision, AuthScheme, BoxFuture, ByteSize, CacheKey, CacheName, Class, Error,
+    AuthDecision, AuthScheme, BoxFuture, ByteSize, CacheKey, CacheName, Class, Credential, Error,
     HumanDuration, Plan, Principal, Protocol, Request, Result,
 };
 use http::{HeaderValue, StatusCode, header};
@@ -49,21 +50,23 @@ impl Protocol for Echo {
     }
 }
 
-/// Allows `Authorization: Bearer good`.
+/// Allows the token `good` and the user `tester` with the password `pass`.
 #[derive(Debug)]
 struct Token;
 
 impl AuthScheme for Token {
-    fn authenticate(&self, request: &Request) -> AuthDecision {
-        if request.headers.get("authorization") == Some("Bearer good") {
-            AuthDecision::Allow(Principal("tester".to_owned()))
-        } else {
-            AuthDecision::Deny
-        }
-    }
-
-    fn challenge(&self) -> Option<String> {
-        Some("Bearer realm=\"test\"".to_owned())
+    fn authenticate<'a>(&'a self, credential: &'a Credential) -> BoxFuture<'a, AuthDecision> {
+        let allowed = match credential {
+            Credential::Token(token) => token == "good",
+            Credential::Password { user, password } => user == "tester" && password == "pass",
+        };
+        Box::pin(async move {
+            if allowed {
+                AuthDecision::Allow(Principal("tester".to_owned()))
+            } else {
+                AuthDecision::Deny
+            }
+        })
     }
 }
 
@@ -178,6 +181,7 @@ async fn start_with(listener: Listener, routes: Vec<Route>, handler: Arc<dyn Han
             listeners: vec![listener],
             admin: admin(),
             routes: RouteTable::new(routes).unwrap(),
+            certificates: crate::Certificates::new(),
         },
         handler,
         Arc::new(Metrics::new().unwrap()),
@@ -559,27 +563,6 @@ async fn forwarded_headers_are_trusted_only_from_trusted_proxies() {
     );
     let reply = send(address, &with_headers("members.example.org", "/x", claims)).await;
     assert_eq!(reply.status, 403, "{reply:?}");
-}
-
-#[tokio::test]
-async fn auth_schemes_admit_or_challenge() {
-    let (_server, address) = start(Listener::new(local())).await;
-    let reply = send(address, &get("private.example.org", "/x")).await;
-    assert_eq!(reply.status, 401, "{reply:?}");
-    assert!(
-        reply
-            .head
-            .contains("www-authenticate: bearer realm=\"test\""),
-        "{reply:?}"
-    );
-    let wrong = with_headers("private.example.org", "/x", "Authorization: Bearer bad\r\n");
-    assert_eq!(send(address, &wrong).await.status, 401);
-    let good = with_headers(
-        "private.example.org",
-        "/x",
-        "Authorization: Bearer good\r\n",
-    );
-    assert_eq!(send(address, &good).await.status, 501);
 }
 
 fn post(host: &str, body: &[u8], chunked: bool) -> Vec<u8> {
@@ -1125,10 +1108,10 @@ async fn reload_moves_listeners_and_refuses_a_bad_configuration() {
     let old = server.addresses().await[0];
 
     let mut broken = Listener::new(local());
-    broken.tls = Some(Tls {
-        cert: PathBuf::from("/nonexistent/cert.pem"),
-        key: PathBuf::from("/nonexistent/key.pem"),
-    });
+    broken.tls = Some(Tls::files(
+        PathBuf::from("/nonexistent/cert.pem"),
+        PathBuf::from("/nonexistent/key.pem"),
+    ));
     let error = server
         .reload(
             vec![broken],
@@ -1207,10 +1190,10 @@ async fn tls_serves_both_protocols_by_alpn() {
     let certified = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).unwrap();
     let mut scratch = Scratch::new();
     let mut listener = Listener::new(local());
-    listener.tls = Some(Tls {
-        cert: scratch.write("cert.pem", &certified.cert.pem()),
-        key: scratch.write("key.pem", &certified.signing_key.serialize_pem()),
-    });
+    listener.tls = Some(Tls::files(
+        scratch.write("cert.pem", &certified.cert.pem()),
+        scratch.write("key.pem", &certified.signing_key.serialize_pem()),
+    ));
     let server = start_with(
         listener,
         vec![route("local", &["localhost"], "/")],
@@ -1280,6 +1263,7 @@ async fn inherited_sockets_are_used_for_their_address() {
             listeners: vec![Listener::new(address)],
             admin: admin(),
             routes: RouteTable::new(caches()).unwrap(),
+            certificates: crate::Certificates::new(),
         },
         Arc::new(PlanStub),
         Arc::new(Metrics::new().unwrap()),

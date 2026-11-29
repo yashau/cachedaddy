@@ -740,7 +740,7 @@ One trait, two backends: **redb** for a single node, **PostgreSQL** for replicas
 | Leases | key -> fencing token, owner replica (its internal address), holder, expires-at on the database's clock (PostgreSQL only) |
 | Stats roll-ups | hourly and daily buckets (see *Stats history*) |
 | Actions cache | cache records, scopes, upload state |
-| ACME state | account key and certificates, so replicas share one certificate |
+| ACME state | small JSON documents by key (`state`, `put_state`): the account, each certificate with its key, its failed orders; so replicas share one certificate (see *TLS and access*) |
 
 Each write that changes references (add an entry, replace it, evict it) is one transaction that
 adjusts reference counts, so a count cannot drift. A cache's size counts each blob it refers to
@@ -2787,11 +2787,13 @@ which the cache does not serve.
 
 ## TLS and access
 
-- **TLS** with rustls via tokio-rustls, from certificate files or ACME. ACME uses instant-acme,
-  whose challenge types include HTTP-01, DNS-01 and TLS-ALPN-01. DNS-01 providers first:
-  Cloudflare (its HTTP API) and RFC 2136 dynamic update, built with hickory-proto's update
-  messages and signed with its TSIG signer (RFC 8945, HMAC-SHA256 by default); unsigned updates
-  only when configured explicitly. HTTP-01 is answered on the port-80 listener. A renewed certificate is swapped in without a restart.
+- **TLS** with rustls via tokio-rustls, from certificate files or ACME (`cachedaddy-acme`, see
+  *ACME* below). ACME uses instant-acme, whose challenge types include HTTP-01, DNS-01 and
+  TLS-ALPN-01; cachedaddy orders by DNS-01 only, so wildcards work and no port 80 is needed. DNS-01
+  providers are plugins: RFC 2136 dynamic update first (`cachedaddy-dns-rfc2136`), built with
+  hickory-proto's update messages and signed with its TSIG signer (RFC 8945, HMAC-SHA256 by
+  default); unsigned updates only when configured explicitly. Cloudflare's HTTP API next.
+  A renewed certificate is swapped in without a restart.
   TLS uses rustls's `ring` provider (no C toolchain or CMake to build), with ALPN offering `h2`
   and `http/1.1`.
 - **Listeners** are hyper 1 servers, HTTP/1.1 and HTTP/2 on every listener: by ALPN over TLS,
@@ -2826,13 +2828,238 @@ which the cache does not serve.
   the last value, so the proxy appends or overwrites those too, or removes a client's when it
   does not set them. They set the request's `base_url` and, for the host, its route. What the
   proxy must do (forwarded fields, timeouts, buffering) is in *Behind a reverse proxy*.
+- **ACME**: `[acme]` names the CA and account, each `[[certificate]]` a set of names, and a
+  listener takes one with `tls.certificate = "<name>"`. Every replica runs one task per
+  certificate:
+  - *Storage.* The account (its URL and key, keyed by the SHA-256 of the directory URL), each
+    certificate (what was ordered: directory, names, profile; the chain and its PKCS#8 key, PEM)
+    and each certificate's failed orders in a row are JSON documents in the metadata store's
+    state (`state`/`put_state`: keys `acme/account/<sha256>`, `acme/certificate/<name>`,
+    `acme/failures/<name>`; redb's `state` table, PostgreSQL's `state` table from migration
+    0002). So a single node keeps them in its data directory, replicas on PostgreSQL share them,
+    and a restart serves the stored certificate before anything touches the network. Keys are
+    as safe as the metadata store's file or database.
+  - *When to order.* At once when nothing is stored, or the stored certificate's names,
+    directory or profile differ from the configuration, or it has expired. Otherwise at a time
+    chosen uniformly in the CA's renewal window (ARI, RFC 9773), asked again as its
+    `Retry-After` says (1 minute to 12 hours), but never later than a sixth of the lifetime before
+    expiry (15 days of 90), so failed orders are retried in time; without ARI, when a third of the
+    lifetime is left (half, under ten days). A renewal names the certificate it `replaces`, retried without it if
+    the CA refuses. A task looks at its certificate at least every 12 hours.
+  - *One replica orders.* A task whose certificate is due asks the coordinator for the lease
+    `acme`/`certificate/<name>` (part `i64::MAX`, the largest PostgreSQL's lease table stores,
+    which no fetch reaches), renews it halfway to each
+    expiry while it orders, and abandons the order if the lease is lost. A replica finding the
+    lease held looks again 15 s later and picks the new certificate up from the store, as every
+    task does on each look.
+  - *An order.* For each authorisation: the challenge name `_acme-challenge.<name>` is followed
+    through its CNAMEs (`follow_cname`, on by default) through the `resolvers` (else
+    `/etc/resolv.conf`), the zone found from the SOA, the record created by the certificate's
+    provider beside any at that name (a name and its wildcard share one), and every
+    authoritative nameserver of the zone (its NS records, or `nameservers`) asked without
+    recursion until it serves the value, for `propagation_timeout`. Only then is the CA asked to
+    validate. instant-acme makes the key and CSR with rcgen (ECDSA P-256), and every record
+    created is deleted afterwards, whether the order passed, failed or was abandoned at shutdown (for up to
+    10 s).
+  - *Swapping.* Each certificate is a rustls resolver (`Certificates` in core) whose
+    `CertifiedKey` is replaced atomically; listeners hold the resolver, so the next handshake
+    gets the new certificate while open connections keep theirs, and a reload's new listeners
+    take the same resolvers. A listener naming a certificate not issued yet refuses handshakes
+    until it is.
+  - *Failures.* A failed order keeps the certificate served and stored, records the error, and
+    is retried after 1 minute, 10, 100, then every 6 hours (Let's Encrypt allows five failed
+    authorisations per name per hour). Metrics: `cachedaddy.acme.orders` (by certificate and
+    `result`), `cachedaddy.acme.failures` (in a row) and `cachedaddy.certificate.not_after`.
+  - `[acme]`, `[[certificate]]` and `[[dns]]` are restart-only.
+  - *Delegating `_acme-challenge`.* A cache need not hold a credential for its whole zone. Delegate
+    a small zone for challenges to an authoritative server the cache may update (BIND or Knot by
+    RFC 2136 with a key scoped to that zone, or acme-dns), and point the challenge name at it with
+    a CNAME. For `cache.example.org` and `*.cache.example.org`, in the parent zone:
+
+    ```
+    acme.cache.example.org.            NS     ns-acme.example.org.
+    ns-acme.example.org.               A      203.0.113.53
+    _acme-challenge.cache.example.org. CNAME  cache.acme.cache.example.org.
+    ```
+
+    and in the delegated zone `acme.cache.example.org` (on 203.0.113.53) the key may change TXT
+    records only:
+
+    ```
+    zone "acme.cache.example.org" {
+      type primary; file "acme.cache.example.org.zone";
+      update-policy { grant cachedaddy-acme zonesub TXT; };
+    };
+    ```
+
+    ```toml
+    [[certificate]]
+    name = "main"
+    names = ["cache.example.org", "*.cache.example.org"]
+    dns = "challenges"
+
+    [[dns]]
+    name = "challenges"
+    type = "rfc2136"
+    server = "203.0.113.53:53"
+    tsig_key = "cachedaddy-acme"
+    tsig_secret_file = "/run/credentials/cachedaddy.service/tsig"
+    ```
+
+    The name and its wildcard share the one challenge name, so one CNAME serves both. The core
+    follows the CNAME (`follow_cname`, on by default), finds `acme.cache.example.org` from its
+    SOA, has the provider write `cache.acme.cache.example.org`, and waits for that zone's own
+    nameservers (its NS records), not the parent's. Notes:
+    - The NS delegation wins over a `*.cache.example.org` wildcard in the parent: a wildcard never
+      matches below a delegation point, and the explicit CNAME wins over it for the challenge name.
+    - The delegated server must answer on port 53, UDP and TCP, from the internet: the CA
+      validates from several public vantage points through recursive resolvers. The cache itself
+      can stay internal; it needs to reach only the server it updates, its resolvers and the CA.
+    - Cloudflare API tokens cannot be narrower than a zone, so a token there can change every
+      record of `example.org`; delegating keeps such a credential off the cache.
+    - Checked on the test VMs: BIND serving `example.test` with the CNAME and NS above and the
+      delegated zone, unbound as the CA's recursive resolver, Pebble validating through it; the
+      record went to the delegated zone and the wait asked its nameservers.
 - **Access**: anonymous by default; allowlists of address prefixes per listener and per cache
   (an IPv4 client seen through a dual-stack socket matches its IPv4 prefix); optional per-cache
-  auth (static bearer or basic tokens, and the protocol's own scheme: registry token login, npm
-  `_authToken`, pip basic auth). Credentials are compared in constant time and never logged.
-  Auth schemes see the request without its body, since the body is read only once admitted.
+  client authentication, below. A request must pass the allowlists *and* the cache's auth.
 - **Actions cache**: every request's job token (a JWT) is verified against GitHub's published
   keys (fetched and cached), and its claims scope the request to repository and branch.
+
+### Client authentication
+
+R42. A cache with `auth` admits only clients that prove they are one of the principals of the
+auth schemes it names; every request to it is checked, reads included (every cache is
+read-only but the Actions cache, whose job tokens are R11's, not this). A cache without `auth`
+stays anonymous.
+
+**Configuration.** Auth schemes are plugins (`AuthScheme`), instantiated as named `[[auth]]`
+sections like exporters; a cache names the ones whose principals may use it. The one plugin so
+far, `static` (`cachedaddy-auth-static`), holds a list of principals:
+
+```toml
+[[auth]]
+name = "staff"                 # default: the type
+type = "static"
+
+[[auth.principals]]
+name = "ci"                    # in logs and metrics, and the Basic user name
+token_sha256 = "9f2c...e1"     # `cachedaddy new-token` prints a token and this
+# or: token = "..."  /  token_file = "/run/credentials/cachedaddy.service/ci-token"
+
+[[auth.principals]]
+name = "alice"
+password_hash = "$argon2id$v=19$m=19456,t=2,p=1$..."   # `cachedaddy hash-password`
+# or a bcrypt hash from `htpasswd -nB alice` ($2y$...)
+
+[[cache]]
+name = "npm"
+type = "npm"
+hosts = ["npm.cache.example.org"]
+auth = ["staff"]               # any listed scheme allowing is enough
+
+[[listener]]
+address = "[::]:443"
+auth_failures = { max = 10, per = "1m" }   # the default
+```
+
+- **Principals.** A name (1 to 64 of ASCII letters, digits, `.`, `_`, `-`, `@`) and a token, a
+  password hash, or both. Every secret key is a secret (`<key>_file`, `CACHEDADDY_*`:
+  `CACHEDADDY_AUTH__STAFF__PRINCIPALS__CI__TOKEN`), printed redacted by `check-config`. Errors
+  are reported when the configuration loads, keyed by scheme and principal.
+- **Tokens** are machine secrets of at least 16 characters, kept as their SHA-256: with that much
+  entropy a fast hash cannot be reversed, and the check costs one SHA-256 per request. Two
+  principals cannot share a token.
+- **Passwords** are given only as a hash: Argon2 (PHC string; at most 64 MiB of memory per hash)
+  or bcrypt (cost 4 to 14; `htpasswd -B` files from distribution, Zot, Verdaccio or nginx carry
+  over). A slow hash on every request would cost each npm install hundreds of hashes, so each
+  principal's last verified password is remembered as a digest keyed by a random per-instance
+  key: a request with the same password costs one SHA-256. Only a new or wrong password runs the
+  hash, on the blocking pool, at most two at a time (bounding memory, R28). A reload builds new
+  instances, so a changed hash takes effect at once.
+- **Reload.** `[[auth]]` and each cache's `auth` are applied by a reload like the caches;
+  secret files are read again. A listener's `auth_failures` applies to the connections it
+  accepts after a reload; the refusal counts themselves survive reloads.
+
+**Credentials.** The core reads the `Authorization` field, the same for every protocol, since
+every ecosystem's standard client sends one of three forms; the schemes see only the parsed
+credential:
+
+| Form | Taken as | Clients |
+|---|---|---|
+| `Basic` (`user:password`) | the user's password or token; for a user name that is no principal's, the password as a token (`__token__:<token>`), or with no password the user name (`https://<token>@host/`) | pip, uv, Maven, Gradle, apt, Go, git, Composer `http-basic`, OCI clients, npm `_auth`, curl `-u` |
+| `Bearer <token>` | a token | npm `_authToken`, pnpm, yarn `npmAuthToken`, Composer `bearer`, Go `GOAUTH` commands, git `http.extraHeader` |
+| `<token>` with no scheme word | a token | cargo (registry tokens are sent bare) |
+
+Any other value (`Digest`, `Negotiate`, malformed base64) is a refused credential. Tokens are
+compared against every principal's in constant time; argon2 and bcrypt compare in constant
+time themselves.
+
+**The challenge.** A request with no credential gets 401 with `WWW-Authenticate: Basic
+realm="<cache>", charset="UTF-8"`, worded by the protocol like any error (an OCI registry's
+`{"errors":[{"code":"UNAUTHORIZED",...}]}`); a refused credential gets the same 401. `Basic` is
+the one challenge every client handles: clients that send credentials only when challenged (Maven,
+Gradle, git, OCI clients, pip and uv with a keyring or `.netrc`) answer it; the others send
+theirs unasked and ignore it (npm, cargo, Composer, Go, apt). A `Bearer` challenge is never sent:
+an OCI client would start a token flow against its realm. cargo sends its token only once
+`config.json` says `auth-required`, which the crates cache's own `auth_required` sets; cargo's
+first request for `config.json` gets the 401, and it retries with the token (the registry index
+documentation's sparse authentication).
+
+**The OCI token flow.** OCI clients take a `Basic` challenge from `/v2/` as distribution's and
+Zot's htpasswd modes do, and send the credential on every request; cachedaddy issues no tokens of
+its own (a token endpoint would need a signing key shared by replicas, and its only gain, fewer
+password checks, the remembered digest already gives).
+
+**Limiting refusals.** Per client address (an IPv4 address, an IPv6 `/64`), refused credentials
+are limited by a token bucket: `auth_failures.max` at once, refilled at `max` per `per`. Past
+it, a request carrying a credential gets 429 with `Retry-After` and its credential is not
+checked, so guessing is slow and wrong passwords cost bounded CPU. Requests without a credential
+never count: that is how clients learn of the challenge. At most 4096 addresses are remembered,
+those whose buckets have refilled forgotten first. A NAT that hides many clients shares one
+bucket: raise `max` on the listener they use.
+
+**R22.** A client's credential never goes upstream: the fetcher strips `authorization`,
+`proxy-authorization` and `cookie` from every upstream request whatever the protocol copied, and
+sends only the cache's own `fetch.headers` and its token flow's. The one protocol that forwards a
+client's `Authorization` (`Protocol::forwards_authorization`: the Actions cache's artifact calls,
+with the job's runtime token) never does so on a cache with auth schemes, whose `Authorization`
+is a credential of this cache. The Actions cache authenticates by job tokens (R11, its
+`job_token` validator), not by `auth`: naming `auth` on it would refuse every job token.
+
+**Logs and metrics.** The access line carries `principal` (the name) when a scheme allowed the
+request; `result` is `unauthorized` for a 401 and `limited` for a 429. No credential, user name
+sent or token is ever logged. The counter `cachedaddy.auth` (`cachedaddy_auth_total`) counts
+requests to caches with auth by `cache`, `ecosystem` and `result` (`allowed`, `missing`,
+`refused`, `limited`), and `principal` for `allowed` only: principals come from the
+configuration, so the series are bounded; a name a client sent is never an attribute.
+
+**Admin.** The admin listener (`/livez`, `/readyz`, `/startupz`, `/metrics`) is local by
+default and has its own `allow`; there is no admin API to protect (R43).
+
+**Client settings,** each tested with the real client by `tests/e2e/auth.sh` (2026-11-29, on the
+test VMs: pip 25.1, uv 0.13.9, npm 11.20, podman 5.7, crane 0.22.1, apt 3.2.1, Maven 3.9.12,
+Gradle 9.8.2, go 1.27.3, cargo 1.100, Composer 2.11.3, git 2.53, cosign 3.1.4), with the
+principal `ci` and its token `$TOKEN` (or a user and password), the cache at
+`https://cache.example.org/<prefix>`. Where a client matches credentials by host, a cache on a
+port other than 443 is named with its port (`cache.example.org:8443`) by go's `.netrc`,
+Composer's `auth.json` and apt's `auth.conf`; curl, pip and uv match the host name alone.
+
+| Ecosystem | Client | Setting |
+|---|---|---|
+| http | curl | `curl -u ci:$TOKEN`, `-H "Authorization: Bearer $TOKEN"`, or a `~/.netrc` entry with `--netrc` |
+| pypi | pip | `PIP_INDEX_URL=https://ci:$TOKEN@cache.example.org/pypi/simple/` (or `--index-url`) |
+| pypi | uv | the bare index URL (`UV_DEFAULT_INDEX`, `--index-url`) and `machine cache.example.org login ci password $TOKEN` in `~/.netrc`; or the user and token in the URL, or `UV_INDEX_<NAME>_USERNAME` and `_PASSWORD` for a named `[[tool.uv.index]]` (these two not tested) |
+| npm | npm, pnpm | `.npmrc`: `registry=https://cache.example.org/npm/` and `//cache.example.org/npm/:_authToken=$TOKEN` (sent as `Bearer`), or `//cache.example.org/npm/:_auth=` base64 of `user:password` (`Basic`) |
+| oci | podman, crane | `podman login cache.example.org` (`crane auth login`; docker's and oras's `login` work the same way, not tested) with `ci` and `$TOKEN`, or a user and password; the client takes `/v2/`'s `Basic` challenge |
+| apt | apt | `/etc/apt/auth.conf.d/cachedaddy.conf`, mode 0600: `machine cache.example.org/apt login ci password $TOKEN` |
+| maven | Maven | `settings.xml`: a `<server>` whose `<id>` is the `<mirror>`'s, with `<username>ci</username>` and `<password>$TOKEN</password>`. Maven answers challenges, so many of its requests come twice, first without credentials: 211 of 681 in the test |
+| maven | Gradle | `credentials { username = "ci"; password = "$TOKEN" }` in the `maven { url = uri(...) }` block |
+| go | go | `~/.netrc` (go's default `GOAUTH=netrc`): `machine cache.example.org login ci password $TOKEN`, the port included when there is one; go sends credentials only over HTTPS |
+| crates | cargo | the cache's `auth_required = true`; `.cargo/config.toml`: `[registries.cache] index = "sparse+https://cache.example.org/crates/"`, `[source.crates-io] replace-with = "cache"`, `[registry] global-credential-providers = ["cargo:token"]`; and `CARGO_REGISTRIES_CACHE_TOKEN=$TOKEN` (or `cargo login --registry cache`). cargo asks for `config.json` without the token, takes the 401, and sends the token from then on |
+| composer | Composer | `auth.json` (or `COMPOSER_AUTH`): `{"bearer": {"cache.example.org": "$TOKEN"}}`, or `{"http-basic": {"cache.example.org": {"username": "ci", "password": "$TOKEN"}}}` |
+| git | git | the user and token in the URL (`https://ci:$TOKEN@cache.example.org/git/...`, or an `insteadOf` base), or a credential helper (`git credential approve`); git answers the challenge |
+| tuf | cosign | `cosign initialize --mirror https://ci:$TOKEN@cache.example.org/tuf` |
 
 ## Observability
 
@@ -2855,7 +3082,8 @@ when full.
 `cachedaddy.misses`, `cachedaddy.revalidations`, `cachedaddy.not_modified` (304s),
 `cachedaddy.stale` (stale copies served), `cachedaddy.coalesced`, `cachedaddy.negative_hits`,
 `cachedaddy.bytes_served` and `cachedaddy.upstream_bytes` (in `By`) and
-`cachedaddy.verification_failures`, `cachedaddy.disk_full` (with `stage`). The evictor's:
+`cachedaddy.verification_failures`, `cachedaddy.disk_full` (with `stage`), `cachedaddy.auth` (with
+`result` and, when allowed, `principal`; see *Client authentication*). The evictor's:
 `cachedaddy.evictions` (entries, with `cache`, `ecosystem` and `reason`: `idle-age`,
 `max-size`, `budget`, `disk-full`, `missing-blob`), the gauges `cachedaddy.storage.used` (in
 `By`, per `cache`, and without `cache` the total, orphans included) and
@@ -2893,11 +3121,11 @@ client left; a body that sent its whole `Content-Length` is complete, though hyp
 stops polling it there), `duration_ms`, `cache`, `result` (the handler's `Outcome`: `hit`, `miss`,
 `revalidated`, `stale`, `coalesced`, `negative`, `pass`, `synthesised` or `error`; for a request
 the router answers itself `no_route`, `not_allowed` (a path no rule of the cache allows, R13),
-`forbidden`, `unauthorized`, `rejected` (method, `Host`, request body), `unavailable` or `error`;
+`forbidden`, `unauthorized`, `limited` (refused credentials, 429), `rejected` (method, `Host`, request body), `unavailable` or `error`;
 `client_gone` when the client left before the response head, a line with no `status`; and
 `unknown` from a handler that does not say),
-`upstream_ms` (to the upstream response head, absent when upstream was not asked), `client` (the
-resolved address) and `trace_id`: the incoming W3C `traceparent`'s trace id when valid, else a
+`upstream_ms` (to the upstream response head, absent when upstream was not asked), `principal`
+(who a cache's auth schemes allowed, absent otherwise), `client` (the resolved address) and `trace_id`: the incoming W3C `traceparent`'s trace id when valid, else a
 fresh one.
 
 ### Exporters
@@ -3053,15 +3281,19 @@ secrets as `"<redacted>"` (or `"<redacted, read from /path>"`, see *Secrets from
 | `[limits]` | `memory`: the memory cap (default `1GiB`); `max_size`: the global storage budget (optional) |
 | `[admin]` | `address` (default `127.0.0.1:9464`, local only); `allow`. Serves `/livez`, `/readyz`, `/startupz`, `/metrics`; never a client listener's address |
 | `[shutdown]` | `grace`: how long in-flight requests may run after SIGTERM (default `30s`) |
-| `[[listener]]` | `address`; `allow` and `trusted_proxies`: address prefixes; `forwarded_headers`: the family the trusted proxies set, `x-forwarded` (default) or `forwarded`, the other ignored; `tls = { cert, key }`: PEM files, plain HTTP without. `tls.acme` joins with ACME. `max_connections` (default 1024), `max_header_size` (default `64KiB`, 1 KiB to 1 MiB), `header_timeout` (default `30s`), `body_timeout` (default `60s`), `idle_timeout` (default `2m`) |
+| `[[listener]]` | `address`; `allow` and `trusted_proxies`: address prefixes; `forwarded_headers`: the family the trusted proxies set, `x-forwarded` (default) or `forwarded`, the other ignored; `tls = { cert, key }`: PEM files, or `tls = { certificate = "<name>" }`: a `[[certificate]]` ACME keeps; plain HTTP without. `max_connections` (default 1024), `max_header_size` (default `64KiB`, 1 KiB to 1 MiB), `header_timeout` (default `30s`), `body_timeout` (default `60s`), `idle_timeout` (default `2m`); `auth_failures = { max, per }`: refused client credentials per address (default 10 per `1m`, see *Client authentication*) |
 | `[spool]` | `path`: a directory on local disk for bodies in flight (default `/var/lib/cachedaddy/spool`) |
 | `[touches]` | `interval`: how often last-used times are written (default `60s`) |
 | `[eviction]` | `interval`: how often the evictor runs (default `5m`, at least `1s`); `low_water`: the percentage of a size limit usage is brought down to once past it (default `95`, 1 to 100); `orphan_grace`: how long an unreferenced blob is kept before it is deleted (default `10m`). The limits are `[limits] max_size` and each cache's `max_size` and `max_idle` |
-| `[[cache]]` | `name`; `type`: the protocol plugin; `hosts`: at least one, the rest aliases; `path_prefix` (default `/`); `allow`; `max_size`; `max_idle`; `max_request_body` (default `1MiB`); `fetch`, a table: `connect_timeout` (`10s`), `response_timeout` (`30s`), `read_timeout` (`60s`), `max_redirects` (`5`, at most 20), `redirect_hosts` (none), `redirect_private` (none: address prefixes a redirect or token realm on another host may reach although not public, see *The fetcher*), `negative_ttl` (the protocol's), `stale_if_error` (`1d`), `headers` (upstream credentials, secrets), `trace_context` (`false`: send `traceparent` to the upstream's own origin, see *Exporters*); `job_token`, a table: the cache's job-token validator, `type` and its keys (see below). Every other key is the plugin's |
+| `[[cache]]` | `name`; `type`: the protocol plugin; `hosts`: at least one, the rest aliases; `path_prefix` (default `/`); `allow`; `max_size`; `max_idle`; `max_request_body` (default `1MiB`); `fetch`, a table: `connect_timeout` (`10s`), `response_timeout` (`30s`), `read_timeout` (`60s`), `max_redirects` (`5`, at most 20), `redirect_hosts` (none), `redirect_private` (none: address prefixes a redirect or token realm on another host may reach although not public, see *The fetcher*), `negative_ttl` (the protocol's), `stale_if_error` (`1d`), `headers` (upstream credentials, secrets), `trace_context` (`false`: send `traceparent` to the upstream's own origin, see *Exporters*); `job_token`, a table: the cache's job-token validator, `type` and its keys (see below); `auth`: the `[[auth]]` schemes whose principals may use it (none: anonymous). Every other key is the plugin's |
 | `[cache.job_token]`, `type = "github"` | the Actions cache's job-token validator (`cachedaddy-auth-github`): `issuer` (`https://token.actions.githubusercontent.com`, which a runtime token's `iss` must equal exactly); `jwks_url` (none: the issuer's discovery document names it); `jwks_file` (none: a pinned key set for a site without internet access, never fetched, valid until the issuer rotates its keys); `leeway` (`60s`, the clock skew allowed on `exp` and `nbf`); `refresh` (`1h`); `cooldown` (`30s`, the least time between fetches for tokens naming unknown keys); `timeout` (`10s`) |
 | `[blob]`, `[metadata]` | `type`, then the plugin's keys. Both required. `type = "fs"`: `path`. `type = "s3"`: see *Blob store*, *S3*. `type = "redb"`: `path`; `cache_size` (default `64MiB`). `type = "postgres"`: `url` (a secret) or `host`, `hostaddr`, `port`, `user`, `password` (a secret), `database`, each else from libpq's `PG*` variables; `schema` (default `cachedaddy`); `tls` (`verify-full`, `verify-ca`, `require`, `disable`; default `verify-full`); `ca_file`; `pool` (`max_connections` 16, `min_connections` 0, `acquire_timeout` `10s`, `idle_timeout` `10m`, `max_lifetime` `30m`, `statement_timeout` `30s`): see *Metadata store* |
 | `[coordination]` | `type`: `in-process` (the default when the section is left out; no keys) or `postgres`: `lease` (default `30s`, at least `1s`), `owner` (what other replicas are told holds a lease; default the host name and process id), and the connection keys of `[metadata] type = "postgres"`: see *Coalescing* |
 | `[[exporter]]` | `name` (default: the `type`); `type`; `queue_size` (default 2048, per signal), `batch_size` (512), `batch_interval` (`5s`), `timeout` (`10s`, per push), `ca_file` (PEM certificates trusted besides the Mozilla roots); then the plugin's keys (see *Exporters*) |
+| `[[auth]]` | `name` (default: the `type`); `type`; then the plugin's keys. `type = "static"`: `principals`, each `name` and one or both of a token (`token` or `token_sha256`, secrets) and `password_hash` (a secret): see *Client authentication* |
+| `[acme]` | Required by any `[[certificate]]`. `directory`: the CA's directory URL, `https://` (default Let's Encrypt's staging, `https://acme-staging-v02.api.letsencrypt.org/directory`); `accept_terms`: must be `true`; `contact`: URLs (`mailto:ops@example.org`); `ca_file`: PEM roots trusted for the CA's own HTTPS besides Mozilla's; `resolvers`: `address:port` recursive resolvers for CNAMEs, zones and nameservers (default `/etc/resolv.conf`'s); `nameservers`: `address:port` servers that must all serve a challenge record (default every NS of its zone, port 53); `propagation_timeout` (default `2m`, at least `1s`); `follow_cname` (default `true`) |
+| `[[certificate]]` | `name`; `names`: DNS names, the first the subject, `*.example.org` for a wildcard (IDNs as punycode); `dns`: the `[[dns]]` provider answering its challenges; `profile`: the CA's certificate profile (Let's Encrypt's `classic`, `tlsserver`, `shortlived`; default the CA's) |
+| `[[dns]]` | `name` (default: the `type`); `type`; then the plugin's keys. `type = "rfc2136"`: `server` (`host:port`, the zone's primary); `zone` (default: found from the SOA); `tsig_key`, `tsig_algorithm` (`hmac-sha256` default, `hmac-sha384`, `hmac-sha512`), `tsig_secret` (base64, a secret); or `unsigned = true` instead of a key; `ttl` (default `60`); `timeout` (default `10s`) |
 
 Sizes are bytes or a whole number with a unit (`B`, `KiB` to `TiB`, `KB` to `TB`); durations a
 whole number with `ms`, `s`, `m`, `h` or `d`. Names are 1 to 63 of `a-z`, `0-9` and `-`, starting
@@ -3077,7 +3309,7 @@ stays text.
 
 **Secrets from files.** Every secret setting `<key>` (a `fetch.headers` value, an S3 key, a
 registry's `password`, PostgreSQL's `password` or `url` in `[metadata]` and `[coordination]`, a
-plugin's token) may instead be given as `<key>_file = "/path"`, an
+TSIG `tsig_secret`, a plugin's token) may instead be given as `<key>_file = "/path"`, an
 absolute path; setting both is an error. The file is read at startup and on every reload, one
 trailing newline (`\n` or `\r\n`) is trimmed, and it is refused, naming the key, the path and its
 mode, if other users may read or write it (any of the mode's `0o006` bits) or if it is empty.
@@ -3604,9 +3836,44 @@ attestations.
   jemalloc, a dependency and C code of their own); the 9 MB saved is not worth that.
 - **Reproducible:** both base images and the Dockerfile frontend pinned by digest, the build image
   is the Rust toolchain pinned in `mise.toml` (they move together), the arm64 cross compiler comes
-  from the Debian snapshot the build image was made from (`DEBIAN_SNAPSHOT`), crates by
-  `Cargo.lock`, and the workflow sets `SOURCE_DATE_EPOCH` to the commit's time with
+  from the Debian snapshot the build image was made from (`DEBIAN_SNAPSHOT`), cargo-auditable by
+  checksum, crates by `Cargo.lock`, and the workflow sets `SOURCE_DATE_EPOCH` to the commit's time with
   `rewrite-timestamp`. The arm64 image is cross-compiled on the build host, never emulated.
+- **The binary carries its dependency list (cargo auditable).** The Dockerfile builds with
+  `cargo auditable build` (cargo-auditable 0.7.8, the release `mise.toml` pins, fetched by
+  checksum), which links a `.dep-v0` section into the binary: zlib-compressed JSON naming every
+  crate compiled in, with its version, source (crates.io, git or local) and whether it is a runtime
+  or build-time dependency. That is the crates actually built for that binary's features and
+  target: when measured (before client auth landed), 279 in each of the amd64 and arm64 binaries
+  (249 runtime, 30 build-time), against 372 in `Cargo.lock`. The section is about 4 KiB and does nothing at run time. Scanners read it from
+  the binary or the image with no other file (tried on the test VMs: `cargo audit bin` reports
+  every crate; syft 1.57, Trivy 0.76 and Grype 0.122 skip the build-time ones):
+
+  ```sh
+  cargo audit bin ./cachedaddy        # or: mise run audit:bin ./cachedaddy
+  trivy image ghcr.io/yashau/cachedaddy:<tag>
+  grype ghcr.io/yashau/cachedaddy:<tag>
+  syft ghcr.io/yashau/cachedaddy:<tag>   # lists the crates as rust-crate packages
+  ```
+
+  (Copy the binary out of the image with `docker create` and `docker cp`: the image has no
+  shell.) **Release gate:** before pushing, the image workflow exports both platforms'
+  filesystems and runs `cargo audit bin` on each binary; it fails unless the output has the line
+  `Found 'cargo auditable' data in … (N dependencies)` with N of at least 100, and fails on any
+  known vulnerability or warning (unmaintained, unsound, yanked), as the owner's prick does.
+  Matching that exact line matters: on a binary without the section, `cargo audit bin` guesses about
+  100 crates from panic messages, warns that the report is incomplete and exits 0, which looks like
+  a clean result. Ignores live in `.cargo/audit.toml`, each with why, what pulls the crate in, what
+  replacing it would take and a revisit date: today chrono and humantime (unmaintained,
+  RUSTSEC-2026-0543 and -0542), both pulled in only by `object_store`, the S3 client, non-optionally
+  (chrono is in its public API); upstream has issue #909 and pull request #908 open, and dropping
+  them here would mean replacing the S3 client. **The gate** (`mise run ci`) also runs `mise run
+  audit`, `cargo audit` over `Cargo.lock`, so an advisory against a locked crate shows on the next
+  pull request rather than at release time. It takes a few seconds and needs the advisory database,
+  a git clone cargo audit keeps in `~/.cargo/advisory-db` and updates on each run. If the update
+  fails, it audits against the cached copy only if that was updated within three days, and says so;
+  otherwise it fails. Vulnerabilities and warnings fail alike. CI fetches the database fresh on each
+  run (a few seconds, from GitHub to GitHub) rather than caching it.
 - **Contract (R47):** runs as 65532 with a read-only root filesystem; the only writable path is
   `/var/lib/cachedaddy` (spool, and the default place for fs blobs and redb), a volume. The
   default command is `serve --config /etc/cachedaddy/config.toml`; ports 8080 (client) and 9464
@@ -3617,10 +3884,16 @@ attestations.
   certificate issued to the workflow and pushed to GHCR beside the image as an OCI referrer of the
   image index: SLSA build provenance (`actions/attest-build-provenance`), and an SPDX SBOM of the
   source's dependency tree (syft over the checkout, through `anchore/sbom-action`, attested with
-  `actions/attest`'s `sbom-path`), which BuildKit's SBOM of the image cannot list since the binary
-  carries no record of its crates. Both name the index's digest, and the index names each
+  `actions/attest`'s `sbom-path`). Both name the index's digest, and the index names each
   platform's manifest and BuildKit's SBOM and provenance manifests by digest, so those are covered
   too. A dispatched run attests as well: its `sha-<commit>` image is pushed and can be pulled.
+  **The SBOMs and the embedded list:** BuildKit's SBOM of each platform's image (`sbom: true`,
+  made by syft scanning the image) lists the crates too, read from the binary's embedded list (its
+  runtime crates, on the test VMs); the attested SBOM is the source's view, every crate in
+  `Cargo.lock` whatever the features, signed by the workflow. The embedded list is
+  the record of what a binary contains and travels with it (copied out of the image, it still
+  answers `cargo audit bin`), but it is not signed on its own: its integrity comes from the
+  image's digest, which the provenance attestation covers.
   Users verify with the GitHub CLI (`--repo yashau/cachedaddy` pins the repository rather than
   the owner; add `--predicate-type https://spdx.dev/Document/v2.3` for the SBOM; for a private
   image, `docker login ghcr.io` first):
@@ -3644,7 +3917,9 @@ attestations.
   restart. SIGTERM (`docker stop`) dropped `/readyz` to 503 at once and exited 0 when the download
   in flight finished, or cut it at `shutdown.grace`. Two builds from scratch with the same
   `SOURCE_DATE_EPOCH` gave identical image manifests for both platforms (only BuildKit's
-  provenance attestation differs). **Drained downloads under Docker:** the drain used to end once
+  provenance attestation differs), and still do with cargo auditable (fresh builder with the
+  workflow's BuildKit, cache mounts pruned, `--no-cache`: the same binaries and platform
+  manifests). **Drained downloads under Docker:** the drain used to end once
   a body was written into the socket, and Docker then removed the port mapping and the container's
   interface, so the kernel could not send what was still queued: the socket was left in FIN-WAIT-1
   with 1,289,001 bytes unacknowledged, the host reset the client 38 ms after the exit, and curl
@@ -3824,12 +4099,13 @@ removed with a `RequestHeaderModifier` filter (`remove: ["X-Forwarded-Host"]`).
 | `cachedaddy` | the binary and its library: configuration loading, the plugin registry (one feature-gated line per plugin), logging, signals |
 | `cachedaddy-api` | every plugin trait and the owned types they exchange |
 | `cachedaddy-conformance` | the shared test suite for each trait |
-| `cachedaddy-core` | listeners, router, request pipeline, admin endpoints, metrics, the fetcher (coalescer, upstream client, spool, freshness, hot index, memory budget, touches), the pins, the evictor with the built-in policies, the orphan sweep and startup reconciliation, and the in-process coordinator; then the stats accumulator, ACME |
+| `cachedaddy-core` | listeners, router, request pipeline, admin endpoints, metrics, the fetcher (coalescer, upstream client, spool, freshness, hot index, memory budget, touches), the pins, the evictor with the built-in policies, the orphan sweep and startup reconciliation, and the in-process coordinator, and the `Certificates` resolvers listeners take; then the stats accumulator |
+| `cachedaddy-acme` | ACME: the manager (one task per certificate), orders, the DNS lookups around a challenge, its state in the metadata store; in every build, beside the core |
 | `cachedaddy-proto-{http,oci,apt,npm,pypi,maven,go,crates,composer,git,actions,tuf}` | protocol plugins, one per ecosystem |
 | `cachedaddy-blob-{fs,s3}` | blob stores |
 | `cachedaddy-meta-{redb,pg}` | metadata stores |
 | `cachedaddy-coord-pg` | PostgreSQL leases |
-| `cachedaddy-auth-{basic,bearer,github-jwt}` | auth schemes and the Actions job-token validator |
+| `cachedaddy-auth-static`, `cachedaddy-auth-github` | the `static` auth scheme; the Actions job-token validator |
 | `cachedaddy-dns-{cloudflare,rfc2136}` | DNS-01 providers |
 | `cachedaddy-export-{otlp,loki,sentry}` | exporters (`/metrics` is in the core) |
 
@@ -3903,10 +4179,12 @@ docs.rs page or repository. Only what is listed here was verified.
 | tower, tower-http | 0.5.3 (2026-01-12), 0.7.1 (2026-08-31) | `timeout`, `limit`, `trace`, `sensitive-headers` features | not used: the few layers needed are written directly |
 | axum | 0.8.9 (2026-04-14) | maintained (tokio-rs); `json`, `query` features | not used for the admin endpoints (four fixed paths); maybe for the stats API |
 | rustls, tokio-rustls | 0.23.46 (2026-10-14), 0.26.6 (2026-09-28) | `aws-lc-rs` and `ring` providers, `tls12`; `pki_types::pem::PemObject` reads PEM certificates and keys | TLS, `ring` provider |
-| rcgen | 0.14.10 (2026-08-28) | `generate_simple_self_signed`, `ring` feature | test certificates only |
-| instant-acme | 0.8.5 (2026-02-24) | async RFC 8555 client on tokio; challenge types Http01, Dns01, TlsAlpn01; ARI renewal info | ACME |
+| rcgen | 0.14.10 (2026-08-28) | `generate_simple_self_signed`, `ring` feature | test certificates; through instant-acme's `rcgen` feature, each ACME certificate's key and CSR |
+| instant-acme | 0.8.5 (2026-02-24) | async RFC 8555 client on tokio; challenge types Http01, Dns01, TlsAlpn01; ARI renewal info (`renewal_info`, `replaces`), profiles; a pluggable `HttpClient` (ours: hyper-rustls on `ring`, so no aws-lc-rs) | ACME |
 | rustls-acme | 0.15.4 (2026-08-11) | TLS-ALPN-01 or HTTP-01 only, no DNS-01 | rejected: no wildcards |
-| hickory-proto | 0.26.4 (2026-11-24) | `op::update_message`: create, append, delete; `rr::TSigner` (RFC 8945) with `sign_message`, behind `dnssec-ring` or `dnssec-aws-lc-rs`; HMAC-SHA256, -384, -512 usable | RFC 2136 with TSIG |
+| hickory-proto | 0.26.4 (2026-11-24) | `op::update_message`: create, append, delete; `rr::TSigner` (RFC 8945) with `sign_message`, behind `dnssec-ring` or `dnssec-aws-lc-rs`; HMAC-SHA256, -384, -512 usable; `TSigner::finalize` returns the verifier for a signed answer | RFC 2136 with TSIG; ACME's queries (CNAME, SOA, NS, TXT) |
+| x509-parser | 0.18.1 | the version instant-acme uses for ARI | a stored certificate's validity and serial |
+| data-encoding | 2.11.1 | already in the build through hickory | TSIG secrets, base64 |
 | redb | 5.0.0 (2026-11-18) | pure Rust, ACID, MVCC readers beside a writer, crash-safe; no file-format stability promise; one write transaction at a time; tuple, array and `Option` keys and values; `Durability::None` commits made durable by the next `Immediate` one; the default `ExclusiveWriter` mode locks the file against every other process (`DatabaseAlreadyOpen`); page cache 1 GiB unless `set_cache_size` | single-node metadata; major pinned (`5.0.0`, so below 6) |
 | sqlx | 0.9.1 (2026-11-18), still the latest on 2026-11-29 | features `postgres`, `runtime-tokio`, `tls-rustls-ring-webpki` (rustls on ring with webpki's roots; `ssl_root_cert` adds a CA beside them), `migrate`, `macros` (for `migrate!`, which embeds the migrations); default features off (no `any`, `json`, other databases). `PgConnectOptions::new` reads libpq's `PG*` variables and `~/.pgpass`; `hostaddr` connects to an address while the certificate is checked for `host`; `options` sends session settings at startup. Dynamic SQL must be wrapped in `AssertSqlSafe`. `Migrator::run` holds an advisory lock while it migrates. | the PostgreSQL metadata store and coordinator |
 | tokio-postgres | 0.7.18 (2026-06-12) | maintained; lower level | alternative to sqlx |
@@ -3930,6 +4208,10 @@ docs.rs page or repository. Only what is listed here was verified.
 | prometheus-client | 0.26.0 (2026-11-11) | official Prometheus client | not needed: opentelemetry-prometheus names correctly |
 | tracing-loki | 0.2.7 (2026-05-04) | tracing layer shipping to Loki from a background task: a 512-event channel that drops silently when full, then an unbounded queue per level while it backs off (up to 30 s, then drops); reqwest below 0.13 (a second copy here), snap, protobuf | not used: the Loki exporter is JSON on the core's queues (open question 2, settled) |
 | sentry | 0.49.6 (2026-11-16) | `panic` (default), `tracing`, `tower` features; transports on reqwest, ureq or curl, each a thread with a 30-envelope channel that drops silently when full | not used: the Sentry exporter writes envelopes itself on the core's queues, which count every drop |
+| argon2 | 0.6.0 (2026-08-27), MIT or Apache-2.0, RustCrypto | `Argon2::default()` is Argon2id v19, m=19456 KiB, t=2, p=1; `hash_password` with a random salt (`getrandom` feature, default); `verify_password` against `password_hash::phc::PasswordHash`, using the hash's own parameters; `Params::try_from(&PasswordHash)` reads them | client password hashes (`static` auth) |
+| bcrypt | 0.19.3 (2026-07-27), MIT | `verify(password, hash)` takes `$2a$`, `$2b$` and `$2y$` (what `htpasswd -B` writes) | client password hashes carried over from htpasswd files |
+| subtle | 2.6.1 (2024-06-24), BSD-3-Clause, already in the build | `ConstantTimeEq` on byte arrays | comparing token digests |
+| getrandom | 0.4.3, already in the build | `fill` from the OS's source | the per-instance key of remembered passwords; `cachedaddy new-token` |
 | jsonwebtoken | 12.0.0 (2026-11-13) | `DecodingKey::from_jwk`, `from_rsa_components`; `jwk` module | Actions job tokens |
 | oci-spec | 0.10.0 (2026-05-27) | `image` (`ImageManifest`, `ImageIndex`, `Descriptor`, `Digest`), `distribution` | OCI types |
 | toml | 1.2.3 (2026-11-25) | `serde`, `parse` features | configuration |
@@ -3941,6 +4223,7 @@ Also checked on 2026-11-29:
 |---|---|
 | PostgreSQL for CI | theseus-rs/postgresql-binaries: PostgreSQL's own sources, built for each platform and released on GitHub with SHA-256 digests and build attestations, under the PostgreSQL licence; 18.7.0 released 2026-11-12 (19.0.0 on 2026-11-22). `mise lock` resolves `github:theseus-rs/postgresql-binaries` 18.7.0 for linux-x64 to the gnu tarball with a checksum equal to GitHub's digest and `provenance = "github-attestations"`. On a test VM (Ubuntu): installed by mise in 6 s; `initdb` and `pg_ctl start` in 0.6 s. |
 | RustFS (local S3 for CI) | Apache-2.0; releases 1.0.0 (2026-09-16) to 1.0.7 (2026-11-26), every one to three weeks; versioned linux x86_64 gnu and musl zips with a SHA-256 digest on GitHub; not in the aqua registry. mise 2026.11.12's `github:rustfs/rustfs` lists 1.0.0-1.0.7, and `mise lock` for linux-x64 resolves the gnu zip with a checksum equal to GitHub's digest. Its S3 compatibility matrix lists ListObjectsV2, multipart create/upload/complete/abort, range and conditional reads, conditional writes as supported; its tests cover `If-None-Match: *` on PutObject and CompleteMultipartUpload. Uploads slower than 64 KiB per 60 s are refused. |
+| Pebble (local ACME CA for CI) | MPL-2.0, Let's Encrypt's test CA; 2.10.3 from GitHub releases through mise's github backend, checksum locked; the archive's binary has no executable bit (mise.toml's `postinstall`). `-dnsserver` points its DNS-01 validation at a test DNS server; `profiles` set each profile's `validityPeriod`, so a renewal can be tested in under a minute; ARI, `replaces` and profiles as Boulder; `/roots/0` on its management port gives the root it signs with (new every start); `PEBBLE_AUTHZREUSE=0` makes every order validate again |
 | OpenTelemetry HTTP metrics | `http.server.request.duration` and `http.client.request.duration` are stable histograms in `s`; the other HTTP metrics are in development |
 | OTel to Prometheus | unit suffix added (`s` -> `seconds`), `_total` on monotonic sums, invalid characters to `_`; opentelemetry-prometheus 0.33.1 does all three (tested, see *Observability*) |
 | Maven | repository layout (`groupId` as path, `artifactId/baseVersion/artifactId-version[-classifier].ext`); `maven-metadata.xml` at group (plugins), artifact (versions) and SNAPSHOT version level, deployed with checksums; MD5, SHA-1, SHA-256, SHA-512 checksum files beside each file; `settings.xml` `<mirror>`/`<mirrorOf>`; Gradle `repositories { maven { url = ... } }` |

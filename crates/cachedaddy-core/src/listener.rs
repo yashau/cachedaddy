@@ -6,6 +6,7 @@
 //! comes from TLS ALPN, or from the first bytes (HTTP/2's preface) on plain connections; the TLS
 //! handshake and the sniffing must finish within `header_timeout`.
 
+use std::collections::BTreeMap;
 use std::convert::Infallible;
 use std::future::Future;
 use std::io;
@@ -23,6 +24,8 @@ use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use rustls::ServerConfig;
 use rustls::pki_types::pem::PemObject as _;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+use rustls::server::ResolvesServerCert;
+use rustls::sign::{CertifiedKey, SingleCertAndKey};
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Notify, Semaphore, watch};
@@ -33,7 +36,7 @@ use tracing::{debug, warn};
 use crate::handler::Response;
 use crate::linger::Linger;
 use crate::net::{AddrPrefix, allowed};
-use crate::settings;
+use crate::settings::{self, TlsSource};
 
 /// A listener's settings as connections use them. A reload swaps in new settings; connections
 /// accepted after that use them, earlier ones keep theirs.
@@ -47,6 +50,7 @@ pub(crate) struct Settings {
     pub(crate) header_timeout: Duration,
     pub(crate) body_timeout: Duration,
     pub(crate) idle_timeout: Duration,
+    pub(crate) auth_failures: settings::AuthFailures,
 }
 
 impl std::fmt::Debug for Settings {
@@ -60,18 +64,34 @@ impl std::fmt::Debug for Settings {
             .field("header_timeout", &self.header_timeout)
             .field("body_timeout", &self.body_timeout)
             .field("idle_timeout", &self.idle_timeout)
+            .field("auth_failures", &self.auth_failures)
             .finish()
     }
 }
 
 impl Settings {
-    /// A client listener's settings; reads its certificate and key, if it has TLS.
-    pub(crate) fn client(listener: &settings::Listener) -> Result<Self, String> {
+    /// A client listener's settings; reads its certificate and key, or takes the certificate
+    /// ACME keeps from `certificates`, if it has TLS.
+    pub(crate) fn client(
+        listener: &settings::Listener,
+        certificates: &Certificates,
+    ) -> Result<Self, String> {
         let tls = match &listener.tls {
-            Some(tls) => Some(
-                acceptor(&tls.cert, &tls.key)
-                    .map_err(|error| format!("listener {}: TLS: {error}", listener.address))?,
-            ),
+            Some(tls) => {
+                let failed = |error: String| format!("listener {}: TLS: {error}", listener.address);
+                let resolver = match tls.source().map_err(|error| failed(error.to_owned()))? {
+                    TlsSource::Files { cert, key } => files(cert, key).map_err(failed)?,
+                    TlsSource::Certificate(name) => {
+                        Arc::clone(certificates.get(name).ok_or_else(|| {
+                            failed(format!(
+                                "the certificate {name:?} is not running; a new [[certificate]] \
+                                 needs a restart"
+                            ))
+                        })?)
+                    }
+                };
+                Some(acceptor(resolver).map_err(failed)?)
+            }
             None => None,
         };
         Ok(Self::with_tls(listener, tls))
@@ -94,12 +114,18 @@ impl Settings {
             header_timeout: listener.header_timeout.0,
             body_timeout: listener.body_timeout.0,
             idle_timeout: listener.idle_timeout.0,
+            auth_failures: listener.auth_failures,
         }
     }
 }
 
-/// Builds a TLS acceptor from PEM files, offering HTTP/2 and HTTP/1.1 by ALPN.
-fn acceptor(cert: &Path, key: &Path) -> Result<TlsAcceptor, String> {
+/// Certificates kept outside the configuration's files (ACME), by name: each a rustls resolver
+/// whose certificate may change while listeners run, so a renewal reaches every new handshake
+/// without touching a listener or its open connections.
+pub type Certificates = BTreeMap<String, Arc<dyn ResolvesServerCert>>;
+
+/// The certificate and key in PEM files, as a resolver that always answers with them.
+fn files(cert: &Path, key: &Path) -> Result<Arc<dyn ResolvesServerCert>, String> {
     let certs = CertificateDer::pem_file_iter(cert)
         .and_then(Iterator::collect::<Result<Vec<_>, _>>)
         .map_err(|error| format!("cannot read the certificate {}: {error}", cert.display()))?;
@@ -108,13 +134,23 @@ fn acceptor(cert: &Path, key: &Path) -> Result<TlsAcceptor, String> {
     }
     let key = PrivateKeyDer::from_pem_file(key)
         .map_err(|error| format!("cannot read the key {}: {error}", key.display()))?;
-    let mut config =
-        ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
-            .with_safe_default_protocol_versions()
-            .map_err(|error| error.to_string())?
-            .with_no_client_auth()
-            .with_single_cert(certs, key)
-            .map_err(|error| format!("the certificate and key do not fit: {error}"))?;
+    let certified = CertifiedKey::from_der(certs, key, &provider())
+        .map_err(|error| format!("the certificate and key do not fit: {error}"))?;
+    Ok(Arc::new(SingleCertAndKey::from(certified)))
+}
+
+fn provider() -> rustls::crypto::CryptoProvider {
+    rustls::crypto::ring::default_provider()
+}
+
+/// Builds a TLS acceptor answering with `resolver`'s certificate, offering HTTP/2 and HTTP/1.1
+/// by ALPN.
+fn acceptor(resolver: Arc<dyn ResolvesServerCert>) -> Result<TlsAcceptor, String> {
+    let mut config = ServerConfig::builder_with_provider(Arc::new(provider()))
+        .with_safe_default_protocol_versions()
+        .map_err(|error| error.to_string())?
+        .with_no_client_auth()
+        .with_cert_resolver(resolver);
     config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
     Ok(TlsAcceptor::from(Arc::new(config)))
 }

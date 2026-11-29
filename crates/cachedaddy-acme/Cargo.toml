@@ -1,0 +1,45 @@
+[package]
+name = "cachedaddy-acme"
+description = "ACME for cachedaddy: DNS-01 certificates kept in the metadata store and swapped into running listeners"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+bytes.workspace = true
+cachedaddy-api.workspace = true
+# The listeners' certificate map (`Certificates`), which the manager's slots fill.
+cachedaddy-core.workspace = true
+# Queries for the zone, its nameservers and the challenge records; no TSIG here.
+hickory-proto = { workspace = true, features = ["std"] }
+http.workspace = true
+hyper-rustls = { workspace = true, features = ["http1", "http2", "ring", "tls12"] }
+hyper-util = { workspace = true, features = ["client-legacy", "http1", "http2", "tokio"] }
+# Its own HTTP client is replaced by one on the `ring` provider (no aws-lc-rs); `rcgen` makes
+# each certificate's key and CSR; `time` and `x509-parser` give renewal information (ARI).
+instant-acme = { workspace = true, features = ["rcgen", "ring", "time", "x509-parser"] }
+opentelemetry = { workspace = true, features = ["metrics"] }
+rustls = { workspace = true, features = ["ring", "std", "tls12"] }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tokio = { workspace = true, features = ["macros", "net", "rt", "sync", "time"] }
+tracing.workspace = true
+webpki-roots.workspace = true
+x509-parser.workspace = true
+
+[dev-dependencies]
+cachedaddy-dns-rfc2136 = { workspace = true, features = ["testing"] }
+cachedaddy-meta-redb.workspace = true
+opentelemetry_sdk = { workspace = true, features = ["metrics"] }
+rcgen = { workspace = true, features = ["crypto", "pem", "ring"] }
+tempfile.workspace = true
+tokio = { workspace = true, features = ["io-util", "rt-multi-thread"] }
+tokio-rustls = { workspace = true, features = ["ring", "tls12"] }
+tracing-subscriber = { workspace = true, features = ["env-filter", "fmt"] }
+
+[lints]
+workspace = true

@@ -3,7 +3,7 @@
 
 use std::collections::BTreeMap;
 use std::net::{Ipv4Addr, SocketAddr};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use cachedaddy_api::{ByteSize, HumanDuration, Secret};
@@ -26,7 +26,7 @@ pub struct Listener {
     /// The header family the trusted proxies set; the other family is ignored entirely.
     #[serde(default)]
     pub forwarded_headers: ForwardedHeaders,
-    /// TLS from certificate files; plain HTTP if absent.
+    /// TLS from certificate files or a certificate ACME keeps; plain HTTP if absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tls: Option<Tls>,
     /// Open connections at most; past it the listener stops accepting until one closes, so
@@ -50,6 +50,10 @@ pub struct Listener {
     /// HTTP/2 connection with nothing to do, a client that stopped reading.
     #[serde(default = "default_idle_timeout")]
     pub idle_timeout: HumanDuration,
+    /// How many refused client credentials an address may send (R42): `max` at once, then one
+    /// more every `per / max`; past it, its requests with credentials get 429.
+    #[serde(default)]
+    pub auth_failures: AuthFailures,
 }
 
 /// Which forwarded headers a listener's trusted proxies set (R44). Only that family is read;
@@ -66,14 +70,109 @@ pub enum ForwardedHeaders {
     Forwarded,
 }
 
-/// A listener's TLS certificate and key, PEM files.
+/// A limit on refused client credentials per client address, as a token bucket: `max` refusals
+/// at once, refilled at `max` per `per`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct AuthFailures {
+    /// Refusals at once (at least 1; default 10).
+    pub max: u32,
+    /// The time in which `max` refusals refill (default `1m`).
+    pub per: HumanDuration,
+}
+
+impl Default for AuthFailures {
+    fn default() -> Self {
+        Self {
+            max: 10,
+            per: HumanDuration(Duration::from_mins(1)),
+        }
+    }
+}
+
+impl AuthFailures {
+    /// What is wrong with it, as (key, message).
+    #[must_use]
+    pub fn problems(&self) -> Vec<(&'static str, &'static str)> {
+        let mut problems = Vec::new();
+        if self.max == 0 {
+            problems.push(("max", "must be at least 1"));
+        }
+        if self.per.0.is_zero() {
+            problems.push(("per", "must be longer than 0ms"));
+        }
+        problems
+    }
+}
+
+/// A listener's TLS: a certificate and key in PEM files (`cert` and `key`), or a certificate
+/// ACME keeps (`certificate`, a `[[certificate]]` by name), never both.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Tls {
     /// The certificate chain.
-    pub cert: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cert: Option<PathBuf>,
     /// The private key.
-    pub key: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<PathBuf>,
+    /// The name of a certificate ACME keeps, swapped in on every renewal without a restart.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub certificate: Option<String>,
+}
+
+/// Where a listener's certificate comes from, once [`Tls`] is checked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TlsSource<'a> {
+    /// PEM files, read at startup and on every reload.
+    Files {
+        /// The certificate chain.
+        cert: &'a Path,
+        /// The private key.
+        key: &'a Path,
+    },
+    /// A certificate ACME keeps, by name.
+    Certificate(&'a str),
+}
+
+impl Tls {
+    /// TLS from PEM files.
+    #[must_use]
+    pub fn files(cert: PathBuf, key: PathBuf) -> Self {
+        Self {
+            cert: Some(cert),
+            key: Some(key),
+            certificate: None,
+        }
+    }
+
+    /// TLS with the certificate ACME keeps under `name`.
+    #[must_use]
+    pub fn certificate(name: impl Into<String>) -> Self {
+        Self {
+            cert: None,
+            key: None,
+            certificate: Some(name.into()),
+        }
+    }
+
+    /// Where the certificate comes from.
+    ///
+    /// # Errors
+    ///
+    /// Unless exactly one of the two ways is given whole: `cert` with `key`, or `certificate`.
+    pub fn source(&self) -> Result<TlsSource<'_>, &'static str> {
+        match (&self.cert, &self.key, &self.certificate) {
+            (Some(cert), Some(key), None) => Ok(TlsSource::Files { cert, key }),
+            (None, None, Some(name)) => Ok(TlsSource::Certificate(name)),
+            (_, _, Some(_)) => Err("give either `certificate` or `cert` and `key`, not both"),
+            (Some(_), None, None) => Err("`cert` needs `key`"),
+            (None, Some(_), None) => Err("`key` needs `cert`"),
+            (None, None, None) => Err(
+                "give `cert` and `key` (PEM files) or `certificate` (a [[certificate]] ACME keeps)",
+            ),
+        }
+    }
 }
 
 const fn default_max_connections() -> usize {
@@ -111,6 +210,7 @@ impl Listener {
             header_timeout: default_header_timeout(),
             body_timeout: default_body_timeout(),
             idle_timeout: default_idle_timeout(),
+            auth_failures: AuthFailures::default(),
         }
     }
 }
