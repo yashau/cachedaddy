@@ -94,15 +94,23 @@ impl UpstreamState {
 const BLOCK: usize = 64 * 1024;
 
 fn block(index: u64) -> Bytes {
+    Bytes::from(block_prefix(index, BLOCK))
+}
+
+/// The first `len` bytes of `block(index)`, without making the rest: a caller that wants a few
+/// bytes per block (the packument's digests) would otherwise make 64 KiB for each, which in an
+/// unoptimised test build is most of a large document's cost.
+fn block_prefix(index: u64, len: usize) -> Vec<u8> {
     let mut state = index.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
-    let mut bytes = Vec::with_capacity(BLOCK);
-    while bytes.len() < BLOCK {
+    let mut bytes = Vec::with_capacity(len.next_multiple_of(8));
+    while bytes.len() < len {
         state ^= state >> 12;
         state ^= state << 25;
         state ^= state >> 27;
         bytes.extend_from_slice(&state.wrapping_mul(0x2545_f491_4f6c_dd1d).to_le_bytes());
     }
-    Bytes::from(bytes)
+    bytes.truncate(len);
+    bytes
 }
 
 fn data_chunk(index: u64, len: u64) -> Bytes {
@@ -178,7 +186,7 @@ pub(crate) fn document(len: usize) -> Vec<u8> {
     let mut i = 0u64;
     while text.len() < len {
         let mut digest = String::new();
-        for byte in &block(i)[..48] {
+        for byte in &block_prefix(i, 48) {
             let _ = write!(digest, "{byte:02x}");
         }
         let _ = write!(

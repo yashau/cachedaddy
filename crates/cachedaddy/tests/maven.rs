@@ -25,6 +25,13 @@ use hyper_util::rt::TokioIo;
 use sha2::{Digest as _, Sha256};
 use tokio::net::{TcpListener, TcpStream};
 
+/// The TTLs of a test that waits for an entry to expire ([`Cache::start_with_ttl`]).
+const TTL: Duration = Duration::from_millis(1500);
+
+/// The TTLs of every other test: no test asserts freshness on a clock that a slow runner can
+/// outrun.
+const HOUR: Duration = Duration::from_secs(3600);
+
 const POM: &str = "/org/example/lib/1.0/lib-1.0.pom";
 const JAR: &str = "/org/example/lib/1.0/lib-1.0.jar";
 const METADATA: &str = "/org/example/lib/maven-metadata.xml";
@@ -176,7 +183,13 @@ struct Cache {
 }
 
 impl Cache {
+    /// A cache whose entries stay fresh for the whole test.
     async fn start() -> Self {
+        Self::start_with_ttl(HOUR).await
+    }
+
+    /// A cache whose TTLs are `ttl`, for a test that waits for an entry to expire.
+    async fn start_with_ttl(ttl: Duration) -> Self {
         let (repository_address, repository) = start_repository().await;
         let scratch = tempfile::tempdir().unwrap();
         let text = format!(
@@ -197,8 +210,8 @@ impl Cache {
             hosts = ["maven.test", "maven-old.test"]
             path_prefix = "/central"
             upstream = "http://{repository_address}/maven2/"
-            metadata_ttl = "1s"
-            snapshot_ttl = "1s"
+            metadata_ttl = "{ttl}ms"
+            snapshot_ttl = "{ttl}ms"
 
             [[cache]]
             name = "google"
@@ -220,6 +233,7 @@ impl Cache {
             [spool]
             path = "{spool}"
             "#,
+            ttl = ttl.as_millis(),
             blobs = scratch.path().join("blobs").display(),
             metadata = scratch.path().join("metadata.redb").display(),
             spool = scratch.path().join("spool").display(),
@@ -402,7 +416,7 @@ async fn a_release_file_is_fetched_once_and_served_with_its_checksum_fields() {
 }
 
 #[tokio::test]
-async fn metadata_is_revalidated_after_its_ttl_and_snapshots_are_refetched() {
+async fn fresh_metadata_is_served_from_storage() {
     let cache = Cache::start().await;
     let target = format!("/central{METADATA}");
     assert_eq!(cache.get(&target).await.text(), "<metadata/>");
@@ -415,7 +429,16 @@ async fn metadata_is_revalidated_after_its_ttl_and_snapshots_are_refetched() {
             .len(),
         1
     );
-    tokio::time::sleep(Duration::from_millis(1100)).await;
+    cache.stop().await;
+}
+
+#[tokio::test]
+async fn metadata_is_revalidated_after_its_ttl_and_snapshots_are_refetched() {
+    let cache = Cache::start_with_ttl(TTL).await;
+    let target = format!("/central{METADATA}");
+    assert_eq!(cache.get(&target).await.text(), "<metadata/>");
+    assert!(cache.committed("central", METADATA).await);
+    tokio::time::sleep(TTL + Duration::from_millis(300)).await;
     let renewed = cache.get(&target).await;
     assert_eq!(renewed.text(), "<metadata/>");
     assert_eq!(renewed.header("x-checksum-sha1"), METADATA_SHA1);
@@ -426,7 +449,7 @@ async fn metadata_is_revalidated_after_its_ttl_and_snapshots_are_refetched() {
     let snapshot = format!("/central{SNAPSHOT}");
     assert_eq!(cache.get(&snapshot).await.text(), "snapshot bytes");
     assert!(cache.committed("central", SNAPSHOT).await);
-    tokio::time::sleep(Duration::from_millis(1100)).await;
+    tokio::time::sleep(TTL + Duration::from_millis(300)).await;
     assert_eq!(cache.get(&snapshot).await.text(), "snapshot bytes");
     assert_eq!(
         cache

@@ -25,6 +25,13 @@ use hyper_util::rt::TokioIo;
 use sha2::{Digest as _, Sha256};
 use tokio::net::{TcpListener, TcpStream};
 
+/// The TTLs of a test that waits for an entry to expire ([`Cache::start_with_ttl`]).
+const TTL: Duration = Duration::from_millis(1500);
+
+/// The TTLs of every other test: no test asserts freshness on a clock that a slow runner can
+/// outrun.
+const HOUR: Duration = Duration::from_secs(3600);
+
 const MOD: &str = "/github.com/!burnt!sushi/toml/@v/v1.3.2.mod";
 const ZIP: &str = "/github.com/!burnt!sushi/toml/@v/v1.3.2.zip";
 const INFO: &str = "/github.com/!burnt!sushi/toml/@v/v1.3.2.info";
@@ -182,7 +189,13 @@ struct Cache {
 }
 
 impl Cache {
+    /// A cache whose entries stay fresh for the whole test.
     async fn start() -> Self {
+        Self::start_with_ttl(HOUR).await
+    }
+
+    /// A cache whose TTLs are `ttl`, for a test that waits for an entry to expire.
+    async fn start_with_ttl(ttl: Duration) -> Self {
         let (upstream_address, upstream) = start_upstream().await;
         let scratch = tempfile::tempdir().unwrap();
         let text = format!(
@@ -203,7 +216,7 @@ impl Cache {
             hosts = ["go.test"]
             path_prefix = "/go"
             upstream = "http://{upstream_address}/proxy/"
-            metadata_ttl = "1s"
+            metadata_ttl = "{ttl}ms"
             sumdb = {{ "sum.golang.org" = "http://{upstream_address}/sum" }}
 
             [blob]
@@ -218,6 +231,7 @@ impl Cache {
             [spool]
             path = "{spool}"
             "#,
+            ttl = ttl.as_millis(),
             blobs = scratch.path().join("blobs").display(),
             metadata = scratch.path().join("metadata.redb").display(),
             spool = scratch.path().join("spool").display(),
@@ -406,7 +420,7 @@ async fn a_versions_files_are_fetched_once_under_either_spelling_of_the_path() {
 }
 
 #[tokio::test]
-async fn a_list_is_revalidated_after_its_ttl_and_served_coded() {
+async fn a_list_is_served_coded_from_the_cache() {
     let cache = Cache::start().await;
     let target = format!("/go{LIST}");
     let first = cache.get(&target).await;
@@ -426,8 +440,18 @@ async fn a_list_is_revalidated_after_its_ttl_and_served_coded() {
     assert!(coded.body.as_ref().unwrap().starts_with(&[0x1f, 0x8b]));
     let upstream = format!("/proxy{}", LIST.replace('!', "%21"));
     assert_eq!(cache.upstream.requests(&upstream).len(), 1);
-    tokio::time::sleep(Duration::from_millis(1100)).await;
+    cache.stop().await;
+}
+
+#[tokio::test]
+async fn a_list_is_revalidated_after_its_ttl() {
+    let cache = Cache::start_with_ttl(TTL).await;
+    let target = format!("/go{LIST}");
+    assert_eq!(cache.get(&target).await.text(), list_body());
+    assert!(cache.committed(LIST).await);
+    tokio::time::sleep(TTL + Duration::from_millis(300)).await;
     assert_eq!(cache.get(&target).await.status, 200);
+    let upstream = format!("/proxy{}", LIST.replace('!', "%21"));
     let seen = cache.upstream.requests(&upstream);
     assert_eq!(seen.len(), 2);
     assert_eq!(seen[1].headers.get("if-none-match").unwrap(), "\"l1\"");

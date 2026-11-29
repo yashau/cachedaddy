@@ -24,6 +24,13 @@ use hyper::body::Incoming;
 use hyper_util::rt::TokioIo;
 use tokio::net::{TcpListener, TcpStream};
 
+/// The TTLs of a test that waits for an entry to expire ([`Cache::start_with_ttl`]).
+const TTL: Duration = Duration::from_millis(1500);
+
+/// The TTLs of every other test: no test asserts freshness on a clock that a slow runner can
+/// outrun.
+const HOUR: Duration = Duration::from_secs(3600);
+
 /// The commit of acme/lib 1.0.0, its GitHub archive's name.
 const SHA: &str = "1f5f55bb4a9a230ff6d8a4ceccea31d10b0142ac";
 const ZIP: &[u8] = b"acme/lib 1.0.0, a zip from codeload in real life";
@@ -206,7 +213,13 @@ struct Cache {
 }
 
 impl Cache {
+    /// A cache whose entries stay fresh for the whole test.
     async fn start() -> Self {
+        Self::start_with_ttl(HOUR).await
+    }
+
+    /// A cache whose TTLs are `ttl`, for a test that waits for an entry to expire.
+    async fn start_with_ttl(ttl: Duration) -> Self {
         let (repository_address, upstream) = start_repository().await;
         let scratch = tempfile::tempdir().unwrap();
         let text = format!(
@@ -229,7 +242,7 @@ impl Cache {
             api = "http://{repository_address}/web"
             codeload = "http://{repository_address}/cl"
             dist_hosts = ["{repository_address}"]
-            metadata_ttl = "1s"
+            metadata_ttl = "{ttl}ms"
             fetch = {{ headers = {{ authorization = "upstream-token" }} }}
 
             [blob]
@@ -244,6 +257,7 @@ impl Cache {
             [spool]
             path = "{spool}"
             "#,
+            ttl = ttl.as_millis(),
             blobs = scratch.path().join("blobs").display(),
             metadata = scratch.path().join("metadata.redb").display(),
             spool = scratch.path().join("spool").display(),
@@ -533,19 +547,28 @@ async fn metadata_is_served_as_upstream_sent_it_and_answered_304_on_if_modified_
         .await;
     assert_eq!(coded.status, 200);
     assert_eq!(coded.header("content-encoding"), "gzip");
-    // Past its TTL it is revalidated upstream with the stored Last-Modified.
-    tokio::time::sleep(Duration::from_millis(1100)).await;
-    let stale = cache.get("composer.test", "/p2/acme/lib.json", &[]).await;
-    assert_eq!(stale.status, 200);
-    let seen = cache.upstream.requests("/repo/p2/acme/lib.json");
-    assert_eq!(seen.len(), 2);
-    assert_eq!(seen[1].headers["if-modified-since"], LAST_MODIFIED);
+    assert_eq!(cache.upstream.requests("/repo/p2/acme/lib.json").len(), 1);
     // A package the repository does not have is 404, remembered.
     for _ in 0..3 {
         let missing = cache.get("composer.test", "/p2/acme/none.json", &[]).await;
         assert_eq!(missing.status, 404);
     }
     assert_eq!(cache.upstream.requests("/repo/p2/acme/none.json").len(), 1);
+    cache.stop().await;
+}
+
+#[tokio::test]
+async fn metadata_past_its_ttl_is_revalidated_with_its_last_modified() {
+    let cache = Cache::start_with_ttl(TTL).await;
+    let reply = cache.get("composer.test", "/p2/acme/lib.json", &[]).await;
+    assert_eq!(reply.status, 200);
+    cache.committed("/p2/acme/lib.json").await;
+    tokio::time::sleep(TTL + Duration::from_millis(300)).await;
+    let stale = cache.get("composer.test", "/p2/acme/lib.json", &[]).await;
+    assert_eq!(stale.status, 200);
+    let seen = cache.upstream.requests("/repo/p2/acme/lib.json");
+    assert_eq!(seen.len(), 2);
+    assert_eq!(seen[1].headers["if-modified-since"], LAST_MODIFIED);
     cache.stop().await;
 }
 
