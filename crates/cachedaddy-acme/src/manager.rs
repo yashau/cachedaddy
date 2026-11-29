@@ -34,15 +34,19 @@ const HELD_WAIT: Duration = Duration::from_secs(15);
 /// How long a shutdown waits for an order to delete its challenge records.
 const SHUTDOWN_WAIT: Duration = Duration::from_secs(10);
 
-/// The lease key of a certificate's orders. Leases are keyed like fetches; `part` is `u64::MAX`,
-/// which no fetch uses, so no cache's key can collide with it.
+/// The part a certificate's lease names: the largest a coordinator stores (PostgreSQL's
+/// `bigint`, so `i64::MAX`), which no fetch reaches, so no cache's key can collide with it.
+const LEASE_PART: u64 = i64::MAX.unsigned_abs();
+
+/// The lease key of a certificate's orders. Leases are keyed like fetches, with
+/// [`LEASE_PART`] as the part.
 fn lease_key(name: &InstanceName) -> LeaseKey {
     LeaseKey {
         entry: EntryKey {
             cache: CacheName::new("acme").expect("a valid name"),
             key: CacheKey::new(format!("certificate/{name}")),
         },
-        part: Some(u64::MAX),
+        part: Some(LEASE_PART),
     }
 }
 
@@ -80,7 +84,11 @@ pub fn decide(
     if parsed.not_after <= now {
         return Decision::Order("the certificate has expired");
     }
-    let at = ari.unwrap_or_else(|| timing::fallback(parsed.not_before, parsed.not_after));
+    let at = match ari {
+        // The CA's time, but never so late that a failed order cannot be retried in time.
+        Some(ari) => ari.min(timing::latest(parsed.not_before, parsed.not_after)),
+        None => timing::fallback(parsed.not_before, parsed.not_after),
+    };
     if at <= now {
         Decision::Order(if ari.is_some() {
             "the CA's renewal window has begun"
@@ -742,6 +750,18 @@ mod tests {
             ),
             Decision::At(at(70 * DAY))
         );
+        // A window reaching into the last sixth of the lifetime renews at its start: a failed
+        // order still has fifteen days to be retried.
+        assert_eq!(
+            decide(
+                &wanted,
+                &dir,
+                Some((&s, &p)),
+                Some(at(89 * DAY)),
+                at(65 * DAY)
+            ),
+            Decision::At(at(75 * DAY))
+        );
     }
 
     #[test]
@@ -793,6 +813,9 @@ mod tests {
         let key = lease_key(&InstanceName::new("main").unwrap());
         assert_eq!(key.entry.cache.as_str(), "acme");
         assert_eq!(key.entry.key.as_str(), "certificate/main");
-        assert_eq!(key.part, Some(u64::MAX));
+        // The PostgreSQL coordinator stores the part as a bigint and refuses anything larger.
+        let part = key.part.unwrap();
+        assert!(i64::try_from(part).is_ok(), "{part} does not fit a bigint");
+        assert_eq!(part, i64::MAX.unsigned_abs());
     }
 }

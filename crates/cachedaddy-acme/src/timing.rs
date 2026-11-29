@@ -29,6 +29,15 @@ pub fn fallback(not_before: SystemTime, not_after: SystemTime) -> SystemTime {
     not_before + elapsed
 }
 
+/// The latest a renewal starts, whatever the CA's window says: with a sixth of the lifetime left
+/// (15 days of 90, a day of 6), so failed orders are retried before it expires. A window that
+/// ends at the expiry would otherwise leave no time at all.
+#[must_use]
+pub fn latest(not_before: SystemTime, not_after: SystemTime) -> SystemTime {
+    let lifetime = not_after.duration_since(not_before).unwrap_or_default();
+    not_after.checked_sub(lifetime / 6).unwrap_or(not_before)
+}
+
 /// When to renew in the CA's suggested window (RFC 9773 section 4.2): a time chosen uniformly in
 /// `[start, end)` by `random`, so replicas and restarts spread out. The time may already be past,
 /// which means now; a window that has ended means now; an empty window means its start.
