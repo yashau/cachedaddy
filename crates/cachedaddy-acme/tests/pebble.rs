@@ -40,13 +40,57 @@ fn provider() -> Arc<rustls::crypto::CryptoProvider> {
     Arc::new(rustls::crypto::ring::default_provider())
 }
 
-/// A port free a moment ago, for Pebble to listen on.
-fn free_port() -> u16 {
-    std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
+/// One Pebble test at a time. Pebble cannot report a port it chose itself, so the harness picks
+/// ports for it and Pebble binds them a moment later. While another test ran beside it, that
+/// test's own sockets (its servers, its outgoing connections) could take such a port in between,
+/// and Pebble failed to start ("address already in use"). Serially, nothing else in this process
+/// binds in that moment; the suite takes about a minute instead of 20 s.
+static ONE_AT_A_TIME: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// Ports handed out so far in this process: none is handed out twice.
+static HANDED_OUT: std::sync::Mutex<Vec<u16>> = std::sync::Mutex::new(Vec::new());
+
+/// `count` distinct ports, none handed out before in this process, each from `bind` (which
+/// returns a port and what keeps it bound). Every socket is held until all are chosen, so the
+/// system cannot hand out one port twice among them; they are released when the caller drops
+/// what is returned with them, just before Pebble binds them.
+fn distinct_ports<H>(count: usize, mut bind: impl FnMut() -> (u16, H)) -> (Vec<u16>, Vec<H>) {
+    let mut handed = HANDED_OUT
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let (mut ports, mut held) = (Vec::new(), Vec::new());
+    let mut tries = 0;
+    while ports.len() < count {
+        tries += 1;
+        assert!(tries < 1000, "no {count} distinct free ports");
+        let (port, keep) = bind();
+        if ports.contains(&port) || handed.contains(&port) {
+            continue;
+        }
+        ports.push(port);
+        held.push(keep);
+    }
+    handed.extend(&ports);
+    (ports, held)
+}
+
+/// Binds a loopback port the system chooses, keeping it bound.
+fn bind_loopback() -> (u16, std::net::TcpListener) {
+    let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    (listener.local_addr().unwrap().port(), listener)
+}
+
+#[test]
+fn ports_are_never_handed_out_twice() {
+    // A system handing out 40001 twice in a row, then 40001 again later.
+    let mut offered = [40_001_u16, 40_001, 40_002, 40_001, 40_003].into_iter();
+    let (ports, held) = distinct_ports(3, || (offered.next().unwrap(), ()));
+    assert_eq!(ports, [40_001, 40_002, 40_003]);
+    assert_eq!(held.len(), 3);
+    // Nor across calls: those three are taken for good.
+    let mut again = [40_002_u16, 40_004].into_iter();
+    let (ports, _) = distinct_ports(1, || (again.next().unwrap(), ()));
+    assert_eq!(ports, [40_004]);
 }
 
 /// One Pebble validating against one fake DNS server, in a directory of its own.
@@ -57,6 +101,8 @@ struct Lab {
     management: SocketAddr,
     dns: FakeDns,
     key: Key,
+    /// This test's turn (see [`ONE_AT_A_TIME`]); released last, after Pebble is killed.
+    _turn: tokio::sync::MutexGuard<'static, ()>,
 }
 
 impl Drop for Lab {
@@ -70,6 +116,7 @@ impl Lab {
     /// Starts Pebble issuing certificates valid for `validity`, or `None` without Pebble.
     async fn start(validity: Duration) -> Option<Self> {
         let binary = pebble_binary()?;
+        let turn = ONE_AT_A_TIME.lock().await;
         let _ = tracing_subscriber::fmt()
             .with_env_filter("cachedaddy_acme=debug,info")
             .with_test_writer()
@@ -93,16 +140,19 @@ impl Lab {
             tls.signing_key.serialize_pem(),
         )
         .unwrap();
-        let listen = SocketAddr::from((Ipv4Addr::LOCALHOST, free_port()));
-        let management = SocketAddr::from((Ipv4Addr::LOCALHOST, free_port()));
+        // Pebble listens on the first two; the others are where its validation would connect
+        // for HTTP-01 and TLS-ALPN-01, which these tests do not use.
+        let (ports, held) = distinct_ports(4, bind_loopback);
+        let listen = SocketAddr::from((Ipv4Addr::LOCALHOST, ports[0]));
+        let management = SocketAddr::from((Ipv4Addr::LOCALHOST, ports[1]));
         let config = serde_json::json!({
             "pebble": {
                 "listenAddress": listen.to_string(),
                 "managementListenAddress": management.to_string(),
                 "certificate": dir.path().join("pebble.pem"),
                 "privateKey": dir.path().join("pebble.key"),
-                "httpPort": free_port(),
-                "tlsPort": free_port(),
+                "httpPort": ports[2],
+                "tlsPort": ports[3],
                 "ocspResponderURL": "",
                 "externalAccountBindingRequired": false,
                 // A second profile, so a test can make the manager order at once by naming it.
@@ -120,6 +170,7 @@ impl Lab {
         });
         std::fs::write(dir.path().join("pebble.json"), config.to_string()).unwrap();
         let log = std::fs::File::create(dir.path().join("pebble.log")).unwrap();
+        drop(held);
         let pebble = Command::new(binary)
             .arg("-config")
             .arg(dir.path().join("pebble.json"))
@@ -143,6 +194,7 @@ impl Lab {
             pebble,
             dns,
             key,
+            _turn: turn,
         };
         for _ in 0..100 {
             if TcpStream::connect(listen).await.is_ok()
