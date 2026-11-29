@@ -236,7 +236,7 @@ async fn a_store_survives_export_and_import_unchanged() {
     let seen = observe(&copy).await;
     assert_eq!(seen, observe(&original).await);
     assert!(
-        seen.iter().any(|s| s.contains(r"\x00\xff\xfe")),
+        seen.iter().any(|s| s.contains(r"\0\xff\xfe")),
         "the binary state document: {seen:?}"
     );
     assert!(
