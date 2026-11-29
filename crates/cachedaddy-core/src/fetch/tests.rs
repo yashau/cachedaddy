@@ -2001,8 +2001,8 @@ async fn a_published_checksum_file_is_fetched_first_and_verifies_the_body() {
     for _ in 0..2 {
         assert_eq!(h.get("/c/checked").await.text(), "checked body");
     }
-    // Asked once, before the body; a hit asks for neither.
-    let order: Vec<String> = h
+    // Asked once, beside the body; a hit asks for neither.
+    let mut order: Vec<String> = h
         .upstream
         .seen
         .lock()
@@ -2010,7 +2010,8 @@ async fn a_published_checksum_file_is_fetched_first_and_verifies_the_body() {
         .iter()
         .map(|seen| seen.path.clone())
         .collect();
-    assert_eq!(order, ["/checked.sha256", "/checked"]);
+    order.sort();
+    assert_eq!(order, ["/checked", "/checked.sha256"]);
 
     let wrong = h.get("/c/wrongsum").await;
     assert!(wrong.body.is_err(), "a mismatch is an aborted stream");
@@ -2052,8 +2053,10 @@ async fn a_checksum_document_only_read_when_stored_is_waited_for_while_a_client_
     let gate = Arc::new(Semaphore::new(0));
     let h = Harness::with(slow_puts(&gate)).await;
     // The document's client has every byte; its commit is held, so it is still being fetched.
-    assert_eq!(h.get("/h/storedwrong.sum").await.status, 200);
-    let wrong = h.get("/n/storedwrong").await;
+    // (Not `get`, which waits for the fetch to end.)
+    let document = Reply::read(h.send("GET", "/h/storedwrong.sum", &[]).await).await;
+    assert_eq!(document.status, 200);
+    let wrong = Reply::read(h.send("GET", "/n/storedwrong", &[]).await).await;
     assert!(
         wrong.body.is_err(),
         "verified against the document in flight"

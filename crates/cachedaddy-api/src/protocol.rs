@@ -253,7 +253,8 @@ pub trait Protocol: Send + Sync + Debug {
     }
 
     /// Documents of the same cache that may name the digest of `plan`'s object, tried in order
-    /// before a fetch that is not a revalidation, when nothing else names one yet (no
+    /// beside a fetch that is not a revalidation (its last byte waits for them), when nothing
+    /// else names one yet (no
     /// [`Plan::expected_digest`], no [`Protocol::request_checksums`]): a Maven repository's
     /// `.sha512` file beside an artefact, the cached packument holding an npm tarball's
     /// `dist.integrity`. The first one at hand goes to [`Protocol::document_checksums`], and the

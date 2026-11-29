@@ -27,7 +27,7 @@
 #             fetched, and every run's files equal to the direct run's.
 #   extras    a release file's checksum fields against Central's, a 404 remembered, a path
 #             outside the layout and a deploy refused without asking upstream; a Central jar
-#             verified against its .sha512 (fetched first and kept, so the client's own request
+#             verified against its .sha512 (fetched beside it and kept, so the client's own request
 #             for it is a hit), and a pom without one served all the same; a jar of Google's
 #             repository verified against its .sha256 (two more caches: google, with
 #             `checksum_files = ["sha256"]`, and spring-milestone, an Artifactory sending
@@ -61,6 +61,9 @@ STARTERS=${E2E_MAVEN_STARTERS:-'spring-boot-starter-web
 spring-boot-starter-actuator
 spring-boot-starter-validation'}
 PARALLEL=${E2E_MAVEN_PARALLEL:-16}
+# The Central cache's checksum_files, as TOML (e.g. '[]' to compare without); empty for its
+# default, ["sha512"].
+CENTRAL_CHECKSUM_FILES=${E2E_MAVEN_CENTRAL_CHECKSUM_FILES:-}
 # Sixteen JVMs on a small client: a small heap each.
 PARALLEL_OPTS=${E2E_MAVEN_PARALLEL_OPTS:--Xmx128m -XX:+UseSerialGC -XX:TieredStopAtLevel=1 -XX:ReservedCodeCacheSize=32m}
 DATA=/var/lib/$E2E_UNIT
@@ -105,9 +108,9 @@ for step in "$@"; do
   echo "== $step"
   case $step in
   setup)
-    on_server "$E2E_BINARY" "$E2E_UNIT" "$PORT" "$E2E_ADMIN" "$HOST" <<'EOF'
+    on_server "$E2E_BINARY" "$E2E_UNIT" "$PORT" "$E2E_ADMIN" "$HOST" "$CENTRAL_CHECKSUM_FILES" <<'EOF'
 set -eu
-binary=$HOME/$1 unit=$2 port=$3 admin=$4 host=$5
+binary=$HOME/$1 unit=$2 port=$3 admin=$4 host=$5 central_checksums=$6
 user=$unit
 id "$user" >/dev/null 2>&1 ||
   sudo useradd --system --home-dir "/var/lib/$unit" --no-create-home --shell /usr/sbin/nologin "$user"
@@ -140,6 +143,7 @@ name = "maven-central"
 type = "maven"
 hosts = ["$host"]
 path_prefix = "/maven2"
+${central_checksums:+checksum_files = $central_checksums}
 
 [[cache]]
 name = "gradle-plugins"
@@ -530,7 +534,7 @@ status=$(curl -s -o /dev/null -w '%{http_code}' -X PUT --data x "$cache/maven2/o
 exit "$fail"
 EOF
     check $? "maven: checksum fields replayed, 404s, the strict layout and deploys"
-    # A Central artefact with a .sha512: fetched first and verified against, then the client's
+    # A Central artefact with a .sha512: fetched beside it and verified against, then the client's
     # own request for it is a hit; one without: a 404, and the artefact served all the same.
     since=$(server_now)
     on_client "$BASE" "$CENTRAL" "$SHA512_FILE" "$NO_SHA512_FILE" <<'EOF'
@@ -556,7 +560,7 @@ EOF
     check $? "maven: the .sha512 the artefact's fetch kept is a hit for the client"
     before=$(upstream_fetches maven-central)
     # The two ways an artefact is verified against upstream's SHA-256: Google's .sha256 files
-    # (fetched first), Artifactory's x-checksum-sha256 field.
+    # (fetched beside the file), Artifactory's x-checksum-sha256 field.
     since=$(server_now)
     on_client "$BASE" "$GOOGLE_FILE" "$SPRING_FILE" <<'EOF'
 set -euo pipefail
@@ -577,11 +581,11 @@ exit "$fail"
 EOF
     check $? "maven: artefacts from a .sha256 repository and an Artifactory one served intact"
     access_since "$since" | jq -r 'select(.cache == "google") | "  google: \(.result) \(.path)"'
-    # The jar's miss made two upstream requests: its .sha256, then the jar.
+    # The jar's miss made two upstream requests: the jar and its .sha256.
     google=$(upstream_fetches google)
     echo "  google upstream requests: $google"
     [ "$google" = 2 ]
-    check $? "maven: the google cache fetched the .sha256 first ($google requests for one jar)"
+    check $? "maven: the google cache fetched the .sha256 too ($google requests for one jar)"
     after=$(upstream_fetches maven-central)
     # Two HEADs and a GET of the pom are one fetch, the 404 one, the rest none.
     echo "  upstream requests: $((after - before))"

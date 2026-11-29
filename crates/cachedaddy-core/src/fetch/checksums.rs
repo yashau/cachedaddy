@@ -10,19 +10,30 @@ use std::sync::{Arc, PoisonError};
 use bytes::{Bytes, BytesMut};
 use cachedaddy_api::{
     ByteRange, CacheKey, Checksum, ChecksumDocument, Class, Document, EntryKey, Headers, Method,
-    Request,
+    Plan, Request,
 };
 use http::{StatusCode, header};
 use http_body_util::BodyExt as _;
 use tracing::{debug, warn};
 
+use super::Inner;
 use super::memory::{Cached, Reservation};
 use super::stream::next;
-use super::{Inner, Job};
+use crate::route::Route;
+
+/// The object a fetch is about to fetch, for its checksum documents.
+pub(super) struct Wanted {
+    pub(super) route: Arc<Route>,
+    pub(super) request: Request,
+    pub(super) plan: Plan,
+    pub(super) key: EntryKey,
+}
 
 impl Inner {
-    /// The digests the first of the job's checksum documents at hand names, if any.
-    pub(super) async fn document_checksums(self: &Arc<Self>, job: &Job) -> Vec<Checksum> {
+    /// The digests the first of the object's checksum documents at hand names, if any. Run
+    /// beside the object's own fetch, which waits for it only before its last byte.
+    pub(super) async fn document_checksums(self: Arc<Self>, job: Wanted) -> Vec<Checksum> {
+        let job = &job;
         let route = &job.route;
         let protocol = &route.protocol;
         for source in protocol.checksum_documents(&job.request, &job.plan) {
@@ -59,7 +70,7 @@ impl Inner {
     /// is not at hand.
     async fn checksum_document(
         self: &Arc<Self>,
-        job: &Job,
+        job: &Wanted,
         source: &ChecksumDocument,
     ) -> Option<(Document, Vec<Reservation>)> {
         let route = &job.route;

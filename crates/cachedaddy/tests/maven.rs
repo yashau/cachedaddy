@@ -234,6 +234,8 @@ impl Cache {
             upstream = "http://{repository_address}/maven2/"
             metadata_ttl = "{ttl}ms"
             snapshot_ttl = "{ttl}ms"
+            # As Maven Central gets by default.
+            checksum_files = ["sha512"]
 
             [[cache]]
             name = "google"
@@ -545,14 +547,14 @@ async fn an_artefact_is_verified_against_the_upstreams_sha256() {
             .await
     );
 
-    // Published as a `.sha256` file, fetched first.
+    // Published as a `.sha256` file, fetched beside it.
     let pom = "/androidx/core/core/1.15.0/core-1.15.0.pom";
     assert_eq!(
         cache.get(&format!("/google{pom}")).await.text(),
         "google pom"
     );
     assert!(cache.committed("google", pom).await);
-    let order: Vec<String> = cache
+    let mut order: Vec<String> = cache
         .repository
         .seen
         .lock()
@@ -561,9 +563,10 @@ async fn an_artefact_is_verified_against_the_upstreams_sha256() {
         .filter(|seen| seen.target.starts_with("/google"))
         .map(|seen| seen.target.clone())
         .collect();
+    order.sort();
     assert_eq!(
         order,
-        [format!("/google{pom}.sha256"), format!("/google{pom}")]
+        [format!("/google{pom}"), format!("/google{pom}.sha256")]
     );
     let aar = "/androidx/core/core/1.15.0/core-1.15.0.aar";
     let tampered = cache.get(&format!("/google{aar}")).await;
@@ -590,7 +593,7 @@ async fn a_central_artefact_is_verified_against_its_sha512_file_when_there_is_on
     let summed = cache.get(&format!("/central{SUMMED}")).await;
     assert_eq!(summed.text(), "summed jar");
     assert!(cache.committed("central", SUMMED).await);
-    let order: Vec<String> = cache
+    let mut order: Vec<String> = cache
         .repository
         .seen
         .lock()
@@ -598,11 +601,12 @@ async fn a_central_artefact_is_verified_against_its_sha512_file_when_there_is_on
         .iter()
         .map(|seen| seen.target.clone())
         .collect();
+    order.sort();
     assert_eq!(
         order,
         [
-            format!("/maven2{SUMMED}.sha512"),
-            format!("/maven2{SUMMED}")
+            format!("/maven2{SUMMED}"),
+            format!("/maven2{SUMMED}.sha512")
         ]
     );
     // Maven or Gradle asking for the file after the artefact gets the entry its fetch kept.
@@ -693,7 +697,6 @@ fn check_config_accepts_the_example() {
         r#"versions = "release""#,
         r#"layout = "strict""#,
         r#"checksum_files = ["sha256"]"#,
-        r#"checksum_files = ["sha512"]"#,
     ] {
         assert!(stdout.contains(printed), "{printed} not in:\n{stdout}");
     }

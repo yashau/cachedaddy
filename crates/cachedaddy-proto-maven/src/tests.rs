@@ -374,6 +374,11 @@ fn checksum_files_are_named_for_release_artefacts_in_the_order_configured() {
         documents(&central, pom),
         [checksum_document(&format!("{pom}.sha512"))]
     );
+    // Another repository checks none unless told to.
+    assert_eq!(
+        documents(&cache("upstream = 'https://plugins.gradle.org/m2'"), pom),
+        []
+    );
     let google = cache(
         "upstream = 'https://dl.google.com/dl/android/maven2'\nchecksum_files = ['sha256', 'sha1']",
     );

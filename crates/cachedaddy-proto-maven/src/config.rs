@@ -186,21 +186,20 @@ pub struct MavenConfig {
     #[serde(default)]
     pub layout: Layout,
     /// The checksum files a release artefact is verified against, tried in order on its miss
-    /// through the cache, the first the repository has counting (default `["sha512"]`; `[]`
-    /// for none). Each is stored as the entry clients get for it, and a missing one is
-    /// remembered for `negative_ttl`.
-    #[serde(default = "default_checksum_files")]
-    pub checksum_files: Vec<ChecksumFile>,
+    /// through the cache, the first the repository has counting; `[]` for none. Each is stored
+    /// as the entry clients get for it, and a missing one is remembered for `negative_ttl`.
+    /// Unset, `["sha512"]` for Maven Central and none for any other repository
+    /// ([`MavenConfig::checksum_files`]): a repository may publish checksum files that do not
+    /// match its own files (the Gradle plugin portal redirects a plugin marker POM's `.sha512`
+    /// to Central's, of another POM), and a wrong one fails every client.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checksum_files: Option<Vec<ChecksumFile>>,
 }
 
 fn default_upstream() -> Upstreams {
     Upstreams(vec![
         Upstream::new(DEFAULT_UPSTREAM).expect("the default upstream is valid"),
     ])
-}
-
-fn default_checksum_files() -> Vec<ChecksumFile> {
-    vec![ChecksumFile::Sha512]
 }
 
 const fn default_metadata_ttl() -> HumanDuration {
@@ -215,6 +214,34 @@ const fn default_negative_ttl() -> HumanDuration {
     HumanDuration(DEFAULT_NEGATIVE_TTL)
 }
 
+/// Maven Central's roots, under the names it answers at.
+const CENTRAL: [&str; 2] = ["repo.maven.apache.org/maven2", "repo1.maven.org/maven2"];
+
+impl MavenConfig {
+    /// The checksum files in effect: those set, or unset `.sha512` when every upstream is Maven
+    /// Central (which publishes it for many artefacts and never one of another file), else
+    /// none.
+    #[must_use]
+    pub fn checksum_files(&self) -> Vec<ChecksumFile> {
+        if let Some(files) = &self.checksum_files {
+            return files.clone();
+        }
+        let central = self.upstream.0.iter().all(|upstream| {
+            let url = upstream.as_str();
+            let rest = url
+                .strip_prefix("https://")
+                .or_else(|| url.strip_prefix("http://"))
+                .unwrap_or(url);
+            CENTRAL.contains(&rest)
+        });
+        if central {
+            vec![ChecksumFile::Sha512]
+        } else {
+            Vec::new()
+        }
+    }
+}
+
 impl Default for MavenConfig {
     fn default() -> Self {
         Self {
@@ -224,7 +251,7 @@ impl Default for MavenConfig {
             negative_ttl: default_negative_ttl(),
             versions: Versions::default(),
             layout: Layout::default(),
-            checksum_files: default_checksum_files(),
+            checksum_files: None,
         }
     }
 }
@@ -255,7 +282,8 @@ mod tests {
         assert_eq!(config.negative_ttl, HumanDuration(Duration::from_mins(2)));
         assert_eq!(config.versions, Versions::Mixed);
         assert_eq!(config.layout, Layout::Strict);
-        assert_eq!(config.checksum_files, [ChecksumFile::Sha512]);
+        assert_eq!(config.checksum_files, None);
+        assert_eq!(config.checksum_files(), [ChecksumFile::Sha512]);
         let printed = toml::to_string(&config).unwrap();
         assert!(
             printed.contains("upstream = \"https://repo.maven.apache.org/maven2\""),
@@ -288,8 +316,22 @@ mod tests {
         let config =
             parse("upstream = 'https://maven.google.com/'\nchecksum_files = ['sha256']").unwrap();
         assert_eq!(config.upstream.0[0].as_str(), "https://maven.google.com");
-        assert_eq!(config.checksum_files, [ChecksumFile::Sha256]);
-        assert_eq!(parse("checksum_files = []").unwrap().checksum_files, []);
+        assert_eq!(config.checksum_files(), [ChecksumFile::Sha256]);
+        assert_eq!(parse("checksum_files = []").unwrap().checksum_files(), []);
+        // Unset: `.sha512` for Central under either name, none for another repository.
+        let mirrors =
+            "upstream = ['http://repo1.maven.org/maven2/', 'https://repo.maven.apache.org/maven2']";
+        assert_eq!(
+            parse(mirrors).unwrap().checksum_files(),
+            [ChecksumFile::Sha512]
+        );
+        for other in [
+            "upstream = 'https://plugins.gradle.org/m2'",
+            "upstream = ['https://repo.maven.apache.org/maven2', 'https://mirror.example/maven2']",
+            "upstream = 'https://repo.maven.apache.org/maven2/sub'",
+        ] {
+            assert_eq!(parse(other).unwrap().checksum_files(), [], "{other}");
+        }
         let mirrors =
             parse("upstream = ['https://a.example/m2', 'https://b.example/m2/']").unwrap();
         assert_eq!(mirrors.upstream.0[1].as_str(), "https://b.example/m2");

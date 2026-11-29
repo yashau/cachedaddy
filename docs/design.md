@@ -278,8 +278,10 @@ the memory cap leaves room for: it is reserved as it is read, its size, since th
 it without a copy of its own) is skipped. The one found goes whole to
 `Protocol::document_checksums(request, source, document)` on the blocking pool, and its digests
 join the fetch's expected ones; none at hand, or one naming nothing, leaves the object unverified
-by them. This runs only on a miss, before the object's own request, once per fetch: a hit never
-reads them. Why not `Class::Dependent`, which also plans from another document: that runs for
+by them. This runs only on a miss, once per fetch, beside the object's own request: while it
+runs the body is hashed in every algorithm, and only its last byte waits for the digests (on the
+test VMs, a cold Maven resolve of 865 files took 38.5 s with the `.sha512` fetched first and 22.8
+s without; fetched beside, see *Maven*). A hit never reads them. Why not `Class::Dependent`, which also plans from another document: that runs for
 every request, hits included (a warm tarball would parse its packument each time), always fetches
 its document, and plans one object from one document; a digest is wanted only when the object
 is fetched, and only if the document is to hand.
@@ -1452,8 +1454,8 @@ file; Gradle reads `x-checksum-sha1` (or the Nexus `ETag`) before fetching `.sha
 file it already has. An artefact is verified against every digest the repository gives for it:
 its answer's `x-checksum-sha1` (Central sends it with every file), `-sha256` (Artifactory) and
 `-sha512` (`Protocol::answer_checksums`, each only if it reads as a digest of its own algorithm),
-and a release artefact also against the first of its `checksum_files` (default `.sha512`) the
-repository has, fetched through the cache first on a miss (`Protocol::checksum_documents`,
+and a release artefact also against the first of its `checksum_files` (on Maven Central by
+default `.sha512`, elsewhere none unless set) the repository has, fetched through the cache beside it on a miss (`Protocol::checksum_documents`,
 fetched: see *The fetcher*, *Checksum documents*; a file holding the hex alone, `sha256sum`'s
 `<hex>  <file>` or BSD's `SHA256 (<file>) = <hex>`, counting only in the algorithm of its
 extension). The file is so the entry a client asking for it next gets, and a missing one (a 404)
@@ -1462,8 +1464,14 @@ every client gets an aborted body. MD5 is not checked. Central's requirements ma
 `.sha1` mandatory and `.sha256` and `.sha512` optional; many artefacts published lately have
 both (guava 33.5.0, jackson-core 2.20.1, JUnit 6.0.0, micrometer 1.16.0), others neither
 (spring-boot 4.0.0, maven-core 4.0.0-rc-5, guava 33.3.1), and Central names neither in its
-answers' fields. So `.sha512`, the strongest, is fetched by default, and on an artefact without
-one costs a 404 (one request, remembered). A SNAPSHOT's files are not checked against their
+answers' fields. So on Central `.sha512`, the strongest, is fetched by default, and on an
+artefact without one costs a 404 (one request, remembered). Another repository checks none
+unless its cache sets `checksum_files`, since a repository's checksum files need not match its
+own files: the Gradle plugin portal serves plugin marker POMs it makes itself (Spring Boot's
+`org.springframework.boot.gradle.plugin-4.0.10.pom`, 682 bytes, its `.sha1` matching) but answers
+their `.sha256` and `.sha512` with a 303 to Central's, which are of the different POM Central
+holds under that name; checked against it, every Gradle build applying the plugin failed (seen
+on the test VMs). Google's repository publishes `.sha256` for every file: `["sha256"]`. A SNAPSHOT's files are not checked against their
 files: a repository may replace them between the artefact's fetch and its checksum file's, each
 fresh for its own TTL, and the artefact would fail against an older file. On the test VMs
 (`tests/e2e/maven.sh`), Apache's Maven 3.9.12 resolving a Spring Boot application (865 files)
@@ -1488,7 +1496,7 @@ with, so Maven, which reads it first, does not ask for the `.sha1` at all.
 | `negative_ttl` | `2m` | an upstream 404 or 410; the core's `fetch.negative_ttl` overrides it |
 | `versions` | `mixed` | `mixed`, `release` or `snapshot` |
 | `layout` | `strict` | `strict` or `permissive` |
-| `checksum_files` | `["sha512"]` | the checksum files (`sha512`, `sha256`, `sha1`) a release artefact is verified against, tried in order on its miss, the first the repository has counting; `[]` for none. Google's repository publishes `.sha256` alone: `["sha256"]` |
+| `checksum_files` | `["sha512"]` on Maven Central (every upstream `repo.maven.apache.org/maven2` or `repo1.maven.org/maven2`), else `[]` | the checksum files (`sha512`, `sha256`, `sha1`) a release artefact is verified against, tried in order on its miss, the first the repository has counting; `[]` for none. Google's repository publishes `.sha256` alone: `["sha256"]` |
 
 A repository that redirects (the plugin portal answers with 303 to `plugins-artifacts.gradle.org`
 or to Central; `maven.google.com` with 301 to `dl.google.com`) needs those hosts in

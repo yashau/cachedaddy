@@ -17,7 +17,7 @@
 //! Maven Resolver and Gradle read instead of fetching the `.sha1`. An artefact is verified
 //! against every digest the repository gives for it: its `x-checksum-sha1`, `-sha256` and
 //! `-sha512` fields, and a release artefact the first of its `checksum_files` the repository
-//! has (`.sha512` by default), fetched through the cache first.
+//! has (`.sha512` by default on Maven Central), fetched through the cache first.
 
 mod config;
 mod path;
@@ -187,7 +187,7 @@ impl cachedaddy_api::Protocol for Maven {
             return Vec::new();
         }
         self.config
-            .checksum_files
+            .checksum_files()
             .iter()
             .map(|file| ChecksumDocument {
                 path: format!("{}.{}", request.path, file.extension()),
