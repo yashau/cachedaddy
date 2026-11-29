@@ -12,6 +12,7 @@ use std::time::Duration;
 use cachedaddy::config::{self, Loaded, LogFormat};
 use cachedaddy::registry::Registry;
 use cachedaddy::{banner, logging, serve};
+use cachedaddy_api::{CacheName, Protocol};
 use cachedaddy_core::evict::{Limits, built_in};
 use cachedaddy_core::{Evictor, Fetcher, Inherited, Metrics, Options, Server, connection_memory};
 use clap::{Parser, Subcommand};
@@ -237,7 +238,8 @@ async fn run(path: &Path, registry: &Registry, loaded: Loaded, inherited: Inheri
             return ExitCode::FAILURE;
         }
     };
-    let Some((evictor, limits)) = evictor(&config, &fetcher, &metrics).await else {
+    let Some((evictor, limits)) = evictor(&config, &instances.caches, &fetcher, &metrics).await
+    else {
         return ExitCode::FAILURE;
     };
     let server = match Server::start(spec, Arc::clone(&fetcher) as _, metrics, inherited).await {
@@ -339,10 +341,11 @@ async fn wait(
 /// its policies cannot be built.
 async fn evictor(
     config: &config::Config,
+    protocols: &[(CacheName, Arc<dyn Protocol>)],
     fetcher: &Fetcher,
     metrics: &Metrics,
 ) -> Option<(Evictor, Limits)> {
-    let limits = serve::eviction_limits(config);
+    let limits = serve::eviction_limits(config, protocols);
     let policies = match built_in(&limits).await {
         Ok(policies) => policies,
         Err(error) => {
@@ -408,7 +411,7 @@ async fn reload(running: &Running<'_>, loaded: Loaded, grace: &mut Duration) {
             let limits = Limits {
                 max_size: running.limits.max_size,
                 low_water: running.limits.low_water,
-                ..serve::eviction_limits(&config)
+                ..serve::eviction_limits(&config, &protocols)
             };
             match built_in(&limits).await {
                 Ok(policies) => running

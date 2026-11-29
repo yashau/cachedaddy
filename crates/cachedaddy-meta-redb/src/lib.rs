@@ -43,9 +43,9 @@ pub use dump::{export, import};
 
 use paged::{PAGE, Paged, ReadPage};
 use tables::{
-    BLOBS, BLOBS_BY_LAST_USED, CACHE_SIZES, ENTRIES, ENTRIES_BY_LAST_USED, FORMAT_KEY,
-    FORMAT_VERSION, META, ORPHANED_SIZE_KEY, ORPHANS, SCHEMA_KEY, SCHEMA_VERSION, StoredEntry,
-    TOTAL_SIZE_KEY, Tables, backend, corrupt, nanos, time,
+    BLOB_ENTRIES, BLOBS, BLOBS_BY_LAST_USED, CACHE_SIZES, ENTRIES, ENTRIES_BY_LAST_USED,
+    FORMAT_KEY, FORMAT_VERSION, META, ORPHANED_SIZE_KEY, ORPHANS, SCHEMA_KEY, SCHEMA_VERSION,
+    StoredEntry, TOTAL_SIZE_KEY, Tables, backend, corrupt, nanos, time,
 };
 use writer::{Op, Writer};
 
@@ -527,6 +527,26 @@ impl EvictionView for RedbMetadataStore {
                 Ok((items, None))
             },
         ))
+    }
+
+    fn blob_caches(&self, blob: Digest) -> BoxFuture<'_, Result<Vec<CacheName>>> {
+        Box::pin(self.read(move |txn| {
+            let index = txn.open_table(BLOB_ENTRIES).map_err(backend)?;
+            let digest = *blob.as_bytes();
+            let mut caches: Vec<CacheName> = Vec::new();
+            let start = (digest, "", "");
+            for row in index.range(start..).map_err(backend)? {
+                let (row, _) = row.map_err(backend)?;
+                let (row_digest, cache, _) = row.value();
+                if row_digest != digest {
+                    break;
+                }
+                if caches.last().is_none_or(|last| last.as_str() != cache) {
+                    caches.push(cache_name(cache)?);
+                }
+            }
+            Ok(caches)
+        }))
     }
 
     fn blobs_by_last_used(&self) -> BoxStream<'_, Result<BlobSummary>> {
