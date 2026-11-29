@@ -3342,15 +3342,28 @@ pod's group) and the override set, and was refused with the files at `0644`.
 
 - SIGTERM or SIGINT: readiness goes false, client listeners close their sockets, every open
   connection is asked to finish (hyper's graceful shutdown: HTTP/1 closes after the response in
-  flight, HTTP/2 sends GOAWAY). Then, once no connection is left to start one, every fetch still
-  in flight runs to its commit: those whose clients have left, and those whose clients have every
-  byte while the blob is put and the entry recorded (`Handler::idle`). All of it shares one
-  `shutdown.grace`. Past it, connections still open are cut and fetches still running are stopped
-  (`Handler::abort`, logged with their count): each stores nothing, since its spool file is
-  already unlinked and closes with it, and a blob put in progress removes its temporary file. The
-  admin listener stops last (so probes see the whole drain, `/readyz` 503 throughout), the
-  evictor stops, touches and stats are flushed after the last commit, then the stores close and
-  the process exits (R39).
+  flight, HTTP/2 sends GOAWAY). A connection ends only once its client has every byte: hyper shuts
+  the write side down as soon as the last bytes are in the socket, and the process could then exit
+  with them still in the kernel's send queue, which is lost if the network goes with the process
+  (a container's namespace, see *Container image*). So while draining, a connection's close sends
+  the FIN, then waits until the kernel holds nothing unacknowledged for it (the client has it all,
+  or has gone), or until the queue has not shrunk for the listener's `idle_timeout`; a connection
+  with nothing in flight (an idle keep-alive one) closes at once. The count is the socket's
+  `tx_queue` in `/proc/net/tcp`, the same number as `SIOCOUTQ` (an `ioctl`, which the workspace's
+  ban on unsafe code rules out), read once for all connections waiting at a time; elsewhere than
+  Linux, nothing is waited for (the loss is a Linux network namespace's). Reading until the client
+  closes, the portable alternative, cannot tell delivered bytes from bytes in flight, so it would
+  hold every idle keep-alive connection whose client does not react to the FIN; `SO_LINGER` blocks
+  a runtime thread in `close` for a fixed time per socket rather than what is left of the grace,
+  and is skipped for sockets the process's exit closes. Then, once no connection is left to start
+  one, every fetch still in flight runs to its commit: those whose clients have left, and those
+  whose clients have every byte while the blob is put and the entry recorded (`Handler::idle`).
+  All of it shares one `shutdown.grace`. Past it, connections still open are cut and fetches still
+  running are stopped (`Handler::abort`, logged with their count): each stores nothing, since its
+  spool file is already unlinked and closes with it, and a blob put in progress removes its
+  temporary file. The admin listener stops last (so probes see the whole drain, `/readyz` 503
+  throughout), the evictor stops, touches and stats are flushed after the last commit, then the
+  stores close and the process exits (R39).
 - Signals during startup. SIGTERM, SIGINT and SIGHUP are caught from the moment the async
   runtime exists, before the configuration is read and long before a store opens; only the
   first instant of the process (before the runtime has started, well under a millisecond) is left
@@ -3493,15 +3506,18 @@ attestations.
   them here.
 - **Run on the test VMs** (Docker 29, `--read-only --cap-drop ALL --security-opt
   no-new-privileges`, a named volume): the process is uid 65532 with no capabilities, seccomp on;
-  HashiCorp release files fetched from another VM matched their published SHA-256 and hit after
-  a restart. SIGTERM (`docker stop`) dropped `/readyz` to 503 at once and exited 0 when the
-  download in flight finished, or cut it at `shutdown.grace`. Two builds from scratch with the
-  same `SOURCE_DATE_EPOCH` gave identical image manifests for both platforms (only BuildKit's
-  provenance attestation differs). **A gap:** under Docker the client of a drained download lost
-  its last 3.5 MB (curl exit 56): cachedaddy exits once the body is written to the socket, and
-  Docker removes the container's network namespace, kernel send buffers with it. The same binary
-  under systemd, and the chart's pod on k3s, delivered every byte. The drain should wait for each
-  connection's send queue to empty (or for the client to close) before the process exits.
+  HashiCorp release files fetched from another VM matched their published SHA-256 and hit after a
+  restart. SIGTERM (`docker stop`) dropped `/readyz` to 503 at once and exited 0 when the download
+  in flight finished, or cut it at `shutdown.grace`. Two builds from scratch with the same
+  `SOURCE_DATE_EPOCH` gave identical image manifests for both platforms (only BuildKit's
+  provenance attestation differs). **Drained downloads under Docker:** the drain used to end once
+  a body was written into the socket, and Docker then removed the port mapping and the container's
+  interface, so the kernel could not send what was still queued: the socket was left in FIN-WAIT-1
+  with 1,289,001 bytes unacknowledged, the host reset the client 38 ms after the exit, and curl
+  came up short (exit 56; 6 of 15 drained downloads at 16 MiB/s; under systemd and on k3s nothing
+  was lost, since the network outlives the process there). The drain now waits for each
+  connection's send queue (see *Shutdown, restart and health*): 11 of 11 such downloads complete,
+  each close waiting 45 to 500 ms for up to 3.7 MB to be acknowledged.
 
 ### Helm chart
 
