@@ -544,6 +544,7 @@ name = "cachedaddy-dns-rfc2136"
 version = "0.0.0"
 dependencies = [
  "cachedaddy-api",
+ "cachedaddy-conformance",
  "data-encoding",
  "hickory-proto",
  "serde",
