@@ -18,7 +18,7 @@ use cachedaddy_api::{
 use cachedaddy_blob_fs::FsBlobStore;
 use cachedaddy_meta_redb::RedbMetadataStore;
 use http::{HeaderMap, StatusCode};
-use http_body_util::{BodyExt as _, Empty};
+use http_body_util::{BodyExt as _, Empty, Full};
 use hyper::body::Incoming;
 use hyper_util::rt::TokioIo;
 use sha2::{Digest as _, Sha256};
@@ -257,6 +257,16 @@ async fn upstream_answer(
         path: path.clone(),
         headers: request.headers().clone(),
     });
+    // Answers with the request's body, so a test sees what body went upstream.
+    if path == "/echo-body" {
+        let method = request.method().clone();
+        let body = request.into_body().collect().await.unwrap().to_bytes();
+        return text(
+            200,
+            &[],
+            &format!("{method} got {}", String::from_utf8_lossy(&body)),
+        );
+    }
     let headers = request.headers();
     let port = *state.port.lock().unwrap();
     let segments: Vec<&str> = path.trim_start_matches('/').split('/').collect();
@@ -978,6 +988,25 @@ impl Harness {
 
     pub(crate) async fn get(&self, path: &str) -> Reply {
         self.get_with(path, &[]).await
+    }
+
+    /// A whole response to a POST of `body`; then waits for the fetch it started, as
+    /// [`Harness::get_with`] does.
+    pub(crate) async fn post(&self, path: &str, body: &'static str) -> Reply {
+        let stream = TcpStream::connect(self.address).await.unwrap();
+        let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+            .await
+            .unwrap();
+        tokio::spawn(connection);
+        let request = http::Request::builder()
+            .method("POST")
+            .uri(path)
+            .header("host", "cache.test")
+            .body(Full::new(Bytes::from_static(body.as_bytes())))
+            .unwrap();
+        let reply = Reply::read(sender.send_request(request).await.unwrap()).await;
+        self.fetcher.idle().await;
+        reply
     }
 
     pub(crate) fn key(path: &str) -> EntryKey {
@@ -2359,6 +2388,37 @@ async fn synthesised_pass_through_and_rewritten_documents() {
     assert_eq!(doc.header("content-type"), "text/plain");
     assert_eq!(h.get("/r/doc").await.text(), "see http://cache.test/file");
     assert_eq!(h.upstream.count("/doc"), 1);
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn a_cached_post_sends_its_body_upstream_on_a_miss_and_a_revalidation() {
+    let h = Harness::new().await;
+    // Immutable: fetched once with the body, then a hit.
+    let first = h.post("/i/echo-body", "want abc").await;
+    assert_eq!(first.status, 200);
+    assert_eq!(first.text(), "POST got want abc");
+    assert_eq!(
+        h.post("/i/echo-body", "want abc").await.text(),
+        "POST got want abc"
+    );
+    assert_eq!(
+        h.upstream.count("/echo-body"),
+        1,
+        "the second POST is a hit"
+    );
+    // Mutable with no freshness: every request revalidates, each sending its body again.
+    assert_eq!(
+        h.post("/m/echo-body", "want def").await.text(),
+        "POST got want def"
+    );
+    assert_eq!(
+        h.post("/m/echo-body", "want def").await.text(),
+        "POST got want def"
+    );
+    assert_eq!(h.upstream.count("/echo-body"), 3);
+    // A GET never sends a body.
+    assert_eq!(h.get("/h/echo-body").await.text(), "GET got ");
     h.stop().await;
 }
 
