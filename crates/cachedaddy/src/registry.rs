@@ -47,6 +47,8 @@ impl Registry {
         let mut registry = Self::empty();
         #[cfg(feature = "blob-fs")]
         registry.blob.add(cachedaddy_blob_fs::Factory);
+        #[cfg(feature = "blob-s3")]
+        registry.blob.add(cachedaddy_blob_s3::Factory);
         #[cfg(feature = "meta-redb")]
         registry.metadata.add(cachedaddy_meta_redb::Factory);
         #[cfg(feature = "proto-http")]
@@ -274,10 +276,10 @@ mod tests {
     }
 
     #[test]
-    #[cfg(all(feature = "blob-fs", feature = "meta-redb"))]
+    #[cfg(all(feature = "blob-fs", feature = "blob-s3", feature = "meta-redb"))]
     fn the_default_build_has_the_storage_plugins() {
         let registry = Registry::compiled_in();
-        assert_eq!(registry.blob.types(), ["fs"]);
+        assert_eq!(registry.blob.types(), ["fs", "s3"]);
         assert_eq!(registry.metadata.types(), ["redb"]);
         let (resolved, _) = registry
             .metadata
@@ -296,6 +298,21 @@ mod tests {
             .err()
             .unwrap();
         assert!(matches!(error, PrepareError::Settings { .. }), "{error:?}");
+        let (resolved, _) = registry
+            .blob
+            .prepare(
+                "s3",
+                settings(
+                    "bucket = 'cache'\nprefix = 'a'\naccess_key_id = 'k'\nsecret_access_key = 's'",
+                ),
+            )
+            .unwrap();
+        assert_eq!(
+            resolved,
+            settings(
+                "bucket = 'cache'\nprefix = 'a/'\naccess_key_id = '<redacted>'\nsecret_access_key = '<redacted>'\nurl_style = 'path'\npart_size = '16MiB'\nupload_memory = '64MiB'"
+            )
+        );
     }
 
     #[test]

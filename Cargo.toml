@@ -16,6 +16,7 @@ publish = false
 [workspace.dependencies]
 cachedaddy-api = { path = "crates/cachedaddy-api" }
 cachedaddy-blob-fs = { path = "crates/cachedaddy-blob-fs" }
+cachedaddy-blob-s3 = { path = "crates/cachedaddy-blob-s3" }
 cachedaddy-conformance = { path = "crates/cachedaddy-conformance" }
 cachedaddy-core = { path = "crates/cachedaddy-core" }
 cachedaddy-meta-redb = { path = "crates/cachedaddy-meta-redb" }
@@ -30,6 +31,7 @@ hyper = { version = "1.13.0", default-features = false }
 hyper-rustls = { version = "0.27.10", default-features = false }
 hyper-util = { version = "0.1.21", default-features = false }
 listenfd = "1.0.2"
+object_store = { version = "0.14.2", default-features = false }
 opentelemetry = { version = "0.33.1", default-features = false }
 opentelemetry-prometheus = { version = "0.33.1", default-features = false }
 opentelemetry_sdk = { version = "0.33.1", default-features = false }
@@ -38,6 +40,7 @@ rcgen = { version = "0.14.10", default-features = false }
 # The major version is the file format: redb promises none across majors, so a new major is an
 # offline export, upgrade, import (design.md, "Format upgrades").
 redb = "5.0.0"
+reqwest = { version = "0.13.5", default-features = false }
 rustls = { version = "0.23.46", default-features = false }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
