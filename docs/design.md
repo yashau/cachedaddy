@@ -1428,6 +1428,24 @@ allowed for requests to proxy.golang.org (`Protocol::redirect_hosts`), and the r
 under the cache's own key. Another upstream's storage hosts go in the cache's
 `fetch.redirect_hosts`.
 
+**On the test VMs** (`tests/e2e/go.sh`, Go 1.27.3): a program needing cobra, viper, gin,
+BurntSushi/toml and the AWS SDK v2 (92 modules, 78 zips, 46 MB) tidied, built and downloaded
+with `GOPROXY` set to the cache alone and `HTTPS_PROXY` at a closed port, so nothing but the
+cache was reachable: `go.sum` equal to a direct run's, every module verified through the cache's
+sumdb (92 lookups, about 165 tiles, `supported` 200). Cold: 488 upstream requests for 488
+objects; warm: no module file or lookup fetched upstream (a warm run may fetch a new partial
+tile, below). Sixteen cold `go mod download`s at once with their own module caches: 3,312
+requests, 207 upstream fetches for 207 objects, the rest coalesced or hits, in 40 s.
+`GOTOOLCHAIN=auto` fetched go1.27.4 (`golang.org/toolchain`) through the cache, following its
+302 to `storage.googleapis.com`, and verified it through the sumdb; warm, with no upstream
+request.
+
+**A new tile in a warm run.** Each cached lookup carries the tree head current when the cache
+fetched it, so a client meets heads of slightly different sizes, and proves each consistent
+with the newest it has seen, in the order it meets them. A client meeting them in another order
+than an earlier one can need a partial tile (`tile/8/0/x283/070.p/159`) no client asked for
+before: a new immutable object, fetched once. Two of three warm runs on the VMs fetched one.
+
 **Settings.**
 
 | Key | Default | Meaning |
