@@ -322,7 +322,8 @@ fn dress(route: &Route, path: &str, response: Response) -> Response {
 }
 
 /// Runs the cache's auth schemes (R42): the principal the request was allowed as (`None` for a
-/// cache without schemes), or the refusal. A request without a credential gets 401 and the
+/// cache without schemes), or the refusal. A request without a credential is admitted as
+/// `anonymous` from the cache's `anonymous_from` prefixes, and otherwise gets 401 and the
 /// challenge; one from an address out of refusals gets 429 without its credential being
 /// checked; a credential any scheme allows admits the request, else it is refused (and counted)
 /// with 401. The credential is never logged, and never goes upstream: the fetcher strips
@@ -352,6 +353,17 @@ async fn authenticate(
         metrics.cache.auth.add(1, &attributes);
     };
     let Some(value) = request.headers.get("authorization") else {
+        // From an `anonymous_from` prefix, no credential is needed. One sent is still checked
+        // below, so a wrong one is refused rather than ignored and the right one is logged.
+        if route
+            .anonymous_from
+            .iter()
+            .any(|prefix| prefix.contains(client))
+        {
+            let anonymous = Principal(Principal::ANONYMOUS.to_owned());
+            count("allowed", Some(&anonymous));
+            return Ok(Some(anonymous));
+        }
         count("missing", None);
         return Err(Box::new(unauthorized(
             route,
