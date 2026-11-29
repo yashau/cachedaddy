@@ -47,8 +47,14 @@ artefact's bytes.
   once served keeps working across releases.
 - **R16.** Aliases: a cache answers to several names, sharing storage, and requests are counted
   per alias, so an old name can be retired once nothing uses it.
-- **R17.** Nothing falls back upstream behind the client's back. A failure is visible to the
-  client, which then follows its own documented fallback, if any.
+- **R17.** A failure reaches the client. Nothing falls back behind the client's back: no other
+  source or path is tried for what the client asked, and once the client has a status or a
+  byte, that outcome stands; the client then follows its own documented fallback, if any. An
+  upstream request is repeated only where the client cannot tell it from a first try: the
+  cache's configured upstreams in order (R2), the protocol's token flow after a 401, and one
+  resend of a GET or HEAD whose reused pooled connection failed before any of a response
+  arrived, on a new connection (a pool cannot tell a connection the upstream has just closed
+  from a live one).
 
 ## Correctness
 
