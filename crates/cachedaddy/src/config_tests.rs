@@ -902,6 +902,36 @@ fn secrets_are_read_from_files() {
     );
 }
 
+/// The PostgreSQL coordinator's section adds keys of its own to the connection's: its `ca_file`
+/// is a path, as `[metadata]`'s is, not a secret read from a file into `ca`, and its
+/// `password_file` is one.
+#[cfg(all(feature = "coord-pg", feature = "blob-fs", feature = "meta-redb"))]
+#[test]
+#[cfg_attr(
+    miri,
+    ignore = "makes a temporary directory and files, which Miri's isolation refuses"
+)]
+fn the_coordinators_ca_file_is_a_path_and_its_password_file_a_secret() {
+    let dir = tempfile::tempdir().unwrap();
+    let password = secret_file(&dir, "password", "hunter2", 0o400);
+    let text = format!(
+        "[blob]\ntype = \"fs\"\npath = \"/var/lib/x\"\n[metadata]\ntype = \"redb\"\npath = \"/var/lib/x.redb\"\n[coordination]\ntype = \"postgres\"\nca_file = \"/etc/cachedaddy/db-ca.pem\"\npassword_file = {password:?}\nowner = \"replica-1:9465\"\n"
+    );
+    let config = parse(&text, vars(&[]), &crate::registry::Registry::compiled_in())
+        .unwrap_or_else(|problems| panic!("{problems:#?}"))
+        .config;
+    let rendered = render(&config).unwrap();
+    assert!(
+        rendered.contains("ca_file = \"/etc/cachedaddy/db-ca.pem\""),
+        "{rendered}"
+    );
+    assert!(!rendered.contains("hunter2"), "{rendered}");
+    assert!(
+        rendered.contains(&format!("\"<redacted, read from {password}>\"")),
+        "{rendered}"
+    );
+}
+
 #[test]
 #[cfg_attr(
     miri,

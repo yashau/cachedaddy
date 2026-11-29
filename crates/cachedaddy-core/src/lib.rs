@@ -15,6 +15,7 @@ pub mod evict;
 mod fetch;
 pub mod forwarded;
 mod handler;
+mod leases;
 mod linger;
 mod listener;
 mod metrics;
