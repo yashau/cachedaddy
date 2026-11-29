@@ -281,7 +281,7 @@ join the fetch's expected ones; none at hand, or one naming nothing, leaves the 
 by them. This runs only on a miss, once per fetch, beside the object's own request: while it
 runs the body is hashed in every algorithm, and only its last byte waits for the digests (on the
 test VMs, a cold Maven resolve of 865 files took 38.5 s with the `.sha512` fetched first and 22.8
-s without; fetched beside, see *Maven*). A hit never reads them. Why not `Class::Dependent`, which also plans from another document: that runs for
+s without; fetched beside, 21.8 s against 18.7 s, see *Maven*). A hit never reads them. Why not `Class::Dependent`, which also plans from another document: that runs for
 every request, hits included (a warm tarball would parse its packument each time), always fetches
 its document, and plans one object from one document; a digest is wanted only when the object
 is fetched, and only if the document is to hand.
@@ -1483,7 +1483,13 @@ through the cache made 875 requests and asked for no `.sha1`; Ubuntu's `maven` p
 same version, which ships without Maven Resolver's HTTP transporter and falls back to Wagon (it
 reads no checksum fields), made 1750, a `.sha1` for every file. Gradle 9.8 asked for no `.sha1`
 either: it sent `HEAD`s for the files it already had from the plugin portal and took the
-replayed `x-checksum-sha1` for them.
+replayed `x-checksum-sha1` for them. Neither asks for a `.sha256` or `.sha512` (Maven 3.9.12 and
+Gradle 9.8.2 through the cache, 2026-11-30), so the cache's own check is the only one against
+them. Its cost on the same resolve, on an empty cache each time (three runs each, alternating):
+a median of 21.8 s (20.2 to 22.0) with Central's default `.sha512` fetched beside each
+artefact, against 18.7 s (18.2 to 19.2) with `checksum_files = []`, and 1740 upstream requests
+against 875; warm, none either way. Sixteen parallel cold resolves still fetched each object
+and each `.sha512` once.
 
 **Metadata checksums.** `maven-metadata.xml` and its `.sha1` are two entries, each fresh for
 `metadata_ttl`, so across an upstream change a client can get the new metadata with the old
