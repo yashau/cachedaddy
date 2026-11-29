@@ -2095,44 +2095,20 @@ impl Inner {
         let reserved = shape
             .as_ref()
             .map_or_else(Vec::new, |_| self.reserve_parts(&route.fetch));
-        let (hasher, written) = if let Some(shape) = shape.filter(|_| !reserved.is_empty()) {
+        let fetched = if let Some(shape) = shape.filter(|_| !reserved.is_empty()) {
             let connections = 1 + reserved.len();
-            match self
-                .fetch_parts(flight, job, answer, &shape, &spool, &expected, connections)
+            self.fetch_parts(flight, job, answer, &shape, &spool, &expected, connections)
                 .await
-            {
-                Ok(done) => done,
-                Err(reason) => {
-                    fail(reason);
-                    return None;
-                }
-            }
         } else {
-            let mut body = answer.into_stream(route.fetch.read_timeout.0, &self.metrics);
-            let mut hasher = Hashes::new(&expected);
-            let mut written = 0u64;
-            while let Some(chunk) = next(&mut body).await {
-                let chunk = match chunk {
-                    Ok(chunk) => chunk,
-                    Err(error) => {
-                        warn!(cache = %route.name, key = %job.key.key, %error, "upstream body failed");
-                        fail(error.to_string());
-                        return None;
-                    }
-                };
-                hasher.update(&chunk);
-                let len = chunk.len() as u64;
-                if let Err(error) = self.spool_write(&spool, written, chunk).await {
-                    self.spool_failed(route, &error, "cannot write the spool");
-                    fail(format!("cannot spool: {error}"));
-                    return None;
-                }
-                written += len;
-                if publish {
-                    flight.wrote(len);
-                }
+            self.fetch_whole(flight, job, answer, &spool, &expected, publish)
+                .await
+        };
+        let (hasher, written) = match fetched {
+            Ok(fetched) => fetched,
+            Err(reason) => {
+                fail(reason);
+                return None;
             }
-            (hasher, written)
         };
         drop(reserved);
         let (digest, wrong) = hasher.finish(&expected);
@@ -2156,6 +2132,40 @@ impl Inner {
             flight.end(End::Verified);
         }
         Some((spool, digest, written, upstream_headers))
+    }
+
+    /// Reads `answer`'s body into `spool` in order, hashing it, and publishes each chunk to
+    /// `flight`'s waiters when `publish`. Its hashes and length, or why it failed (logged).
+    async fn fetch_whole(
+        &self,
+        flight: &Arc<Flight>,
+        job: &Job,
+        answer: Answer,
+        spool: &Spool,
+        expected: &[Checksum],
+        publish: bool,
+    ) -> std::result::Result<(Hashes, u64), String> {
+        let route = &job.route;
+        let mut body = answer.into_stream(route.fetch.read_timeout.0, &self.metrics);
+        let mut hasher = Hashes::new(expected);
+        let mut written = 0u64;
+        while let Some(chunk) = next(&mut body).await {
+            let chunk = chunk.map_err(|error| {
+                warn!(cache = %route.name, key = %job.key.key, %error, "upstream body failed");
+                error.to_string()
+            })?;
+            hasher.update(&chunk);
+            let len = chunk.len() as u64;
+            if let Err(error) = self.spool_write(spool, written, chunk).await {
+                self.spool_failed(route, &error, "cannot write the spool");
+                return Err(format!("cannot spool: {error}"));
+            }
+            written += len;
+            if publish {
+                flight.wrote(len);
+            }
+        }
+        Ok((hasher, written))
     }
 
     /// Warns that upstream failed and a client got `status` for it, with nothing cached to
