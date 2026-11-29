@@ -16,7 +16,8 @@ use cachedaddy::config::{self, Instances};
 use cachedaddy::registry::Registry;
 use cachedaddy_api::{CacheKey, CacheName, Digest, EntryKey};
 use cachedaddy_core::{
-    Fetcher, InProcessCoordinator, Inherited, Metrics, Options, Server, connection_memory,
+    Fetcher, Handler as _, InProcessCoordinator, Inherited, Metrics, Options, Server,
+    connection_memory,
 };
 use http::{HeaderMap, StatusCode};
 use http_body_util::{BodyExt as _, Full};
@@ -416,16 +417,10 @@ async fn a_list_is_served_coded_from_the_cache() {
     let first = cache.get(&target).await;
     assert_eq!(first.text(), list_body());
     assert!(cache.committed(LIST).await);
-    // The go command's net/http asks for gzip and decodes it. The variant is derived once the
-    // list is committed.
-    let mut coded = cache.get(&target).await;
-    for _ in 0..100 {
-        if coded.header("content-encoding") == "gzip" {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-        coded = cache.get(&target).await;
-    }
+    // The go command's net/http asks for gzip and decodes it. The variant is derived after the
+    // commit, within the fetch: once the fetcher is idle it is stored, however slow the runner.
+    cache.fetcher.idle().await;
+    let coded = cache.get(&target).await;
     assert_eq!(coded.header("content-encoding"), "gzip");
     assert!(coded.body.as_ref().unwrap().starts_with(&[0x1f, 0x8b]));
     let upstream = format!("/proxy{}", LIST.replace('!', "%21"));
