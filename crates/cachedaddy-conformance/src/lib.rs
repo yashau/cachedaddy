@@ -48,6 +48,10 @@ macro_rules! blob_store_tests {
         /// retries or waits on a lock. A time of seconds here is expected; it is not a bug.
         #[test]
         fn large_streamed_put_has_bounded_memory() {
+            if let Some(reason) = <$harness as $crate::blob::BlobHarness>::skip() {
+                println!("skipped: {reason}");
+                return;
+            }
             $crate::support::run_in_own_process(concat!(module_path!(), "::large_put_child"));
         }
 
@@ -89,6 +93,10 @@ macro_rules! __blob_cases {
         $(
             #[::tokio::test(flavor = "multi_thread", worker_threads = 2)]
             async fn $case() {
+                if let Some(reason) = <$harness as $crate::blob::BlobHarness>::skip() {
+                    println!("skipped: {reason}");
+                    return;
+                }
                 $crate::blob::$case::<$harness>().await;
             }
         )*

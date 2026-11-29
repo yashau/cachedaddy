@@ -1,9 +1,10 @@
 //! The admin listener's endpoints: `/livez`, `/readyz`, `/startupz` (R40) and `/metrics`.
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 
-use cachedaddy_api::BoxFuture;
+use cachedaddy_api::{BlobStore, BoxFuture};
 use http::{HeaderValue, Method, StatusCode, header};
 use hyper::body::Incoming;
 
@@ -12,11 +13,15 @@ use crate::handler::Response;
 use crate::listener::{Conn, Service};
 use crate::net::allowed;
 
+/// How long `/readyz` waits for the blob store's probe before it answers 503.
+pub const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+
 /// The process's health, as the probes report it.
 #[derive(Debug, Default)]
 pub struct Health {
     started: AtomicBool,
     draining: AtomicBool,
+    blob: OnceLock<Arc<dyn BlobStore>>,
 }
 
 impl Health {
@@ -36,11 +41,39 @@ impl Health {
         self.started.load(Ordering::Acquire)
     }
 
-    /// Whether the process should get traffic: started and not draining. The storage backends'
-    /// own checks join here once their traits have a probe.
+    /// Whether the process should get traffic as far as its own state goes: started and not
+    /// draining. `/readyz` also asks the blob store ([`Health::check`]).
     #[must_use]
     pub fn ready(&self) -> bool {
         self.started() && !self.draining.load(Ordering::Acquire)
+    }
+
+    /// Makes readiness also require `blob` to answer its probe. Set once; a later call is
+    /// ignored.
+    pub fn probe_blob(&self, blob: Arc<dyn BlobStore>) {
+        let _ = self.blob.set(blob);
+    }
+
+    /// What `/readyz` answers: [`Health::ready`], and the blob store's probe succeeding within
+    /// [`PROBE_TIMEOUT`]. A failed probe is logged with its cause.
+    pub async fn check(&self) -> bool {
+        if !self.ready() {
+            return false;
+        }
+        let Some(blob) = self.blob.get() else {
+            return true;
+        };
+        match tokio::time::timeout(PROBE_TIMEOUT, blob.probe()).await {
+            Ok(Ok(())) => true,
+            Ok(Err(error)) => {
+                tracing::warn!(%error, "not ready: the blob store's probe failed");
+                false
+            }
+            Err(_) => {
+                tracing::warn!(timeout = ?PROBE_TIMEOUT, "not ready: the blob store's probe timed out");
+                false
+            }
+        }
     }
 }
 
@@ -64,6 +97,14 @@ fn plain(status: StatusCode, body: &'static str) -> Response {
     text(status, body, "text/plain; charset=utf-8")
 }
 
+fn probe(ok: bool) -> Response {
+    if ok {
+        plain(StatusCode::OK, "ok\n")
+    } else {
+        plain(StatusCode::SERVICE_UNAVAILABLE, "not ready\n")
+    }
+}
+
 impl Service for Admin {
     fn call(&self, conn: &Conn, request: http::Request<Incoming>) -> BoxFuture<'static, Response> {
         let response = if !allowed(&conn.settings.allow, conn.peer.ip()) {
@@ -75,16 +116,12 @@ impl Service for Admin {
                 .insert(header::ALLOW, HeaderValue::from_static("GET, HEAD"));
             response
         } else {
-            let probe = |ok: bool| {
-                if ok {
-                    plain(StatusCode::OK, "ok\n")
-                } else {
-                    plain(StatusCode::SERVICE_UNAVAILABLE, "not ready\n")
-                }
-            };
             match request.uri().path() {
                 "/livez" => probe(true),
-                "/readyz" => probe(self.health.ready()),
+                "/readyz" => {
+                    let health = Arc::clone(&self.health);
+                    return Box::pin(async move { probe(health.check().await) });
+                }
                 "/startupz" => probe(self.health.started()),
                 "/metrics" => match self.metrics.render() {
                     Ok(body) => text(

@@ -54,6 +54,23 @@ pub trait BlobStore: Send + Sync + Debug {
     /// item, as does a prefix that is not up to 64 lowercase hex digits
     /// ([`crate::Error::Invalid`]).
     fn list(&self, prefix: String) -> BoxStream<'_, Result<Digest>>;
+
+    /// Whether the store answers, for `/readyz`: a cheap request that needs the store reachable
+    /// and the credentials accepted, and changes nothing. The core bounds it with a timeout.
+    /// The default answers at once.
+    ///
+    /// # Errors
+    ///
+    /// Why the store cannot serve now.
+    fn probe(&self) -> BoxFuture<'_, Result<()>> {
+        Box::pin(std::future::ready(Ok(())))
+    }
+
+    /// The memory the store keeps for itself (upload buffers), in bytes, which the core counts
+    /// against the memory cap (R28). The default is none.
+    fn memory(&self) -> u64 {
+        0
+    }
 }
 
 /// A byte range of an object: from `start` to `end` (exclusive), or to the object's end.

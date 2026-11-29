@@ -24,7 +24,8 @@ into [design.md](design.md). Numbers stay with their question once settled.
    `forget_orphan` honours; and a grace longer than the longest read. A lost object is
    repaired by the next request for it (the blob store answers not found, so it is fetched
    again) and by startup reconciliation, so this costs refetches, never wrong bytes; still to
-   settle before replicas ship.
+   settle before replicas ship. What the S3 store adds to the list is in design.md (*Blob
+   store*, *S3*: replicas will need more).
 
 ## Settled
 

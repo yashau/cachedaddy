@@ -270,6 +270,8 @@ Content-addressed: every object is stored once under its SHA-256, whichever cach
 | `head(hash)` | Size, or absent. |
 | `delete(hash)` | Removes it; absent is success. |
 | `list(prefix)` | Digests starting with a prefix of lowercase hex; for startup reconciliation only. |
+| `probe()` | A cheap request that changes nothing and needs the store reachable and its credentials accepted, for `/readyz` (default: answers at once). |
+| `memory()` | The bytes the store keeps for itself (upload buffers), set aside from the memory cap (default none). |
 
 A store checks every body against its digest and size, and an object appears whole or not at all:
 never during a put, nor after one fails or is cancelled.
@@ -286,9 +288,129 @@ spool is also what waiting clients read). Then:
   holds, so a crash leaves nothing for long, while a running process's puts (the old process
   during a binary upgrade) are left alone. Reads seek to the range's start and stream 64 KiB
   chunks.
-- **S3-compatible** (second): uploaded from the spool by multipart upload once the hash is known;
-  when the digest is known in advance (OCI, PyPI, Maven), the upload streams alongside the
-  download. The spool is a bounded scratch directory.
+  Its probe checks that the objects directory is there.
+- **S3-compatible** (`cachedaddy-blob-s3`, `type = "s3"`): below.
+
+### S3
+
+A thin adapter from the trait to the `object_store` crate's S3 client (`AmazonS3`), which does
+the S3 work: SigV4 signing, the AWS credential chain, path-style or virtual-hosted requests, TLS
+(reqwest with rustls on `ring`, the system's roots plus `ca_file`), retries with backoff (its
+defaults: up to 10 retries within 3 minutes, of 5xx, 429 and 408 answers and of connection
+errors; each part of a multipart upload is retried on its own), multipart uploads and their
+abort, ranged reads and listing pagination. The crate adds only what the trait's contract
+needs:
+
+- **Keys.** `<prefix>sha256/<2 hex>/<2 hex>/<64 hex>` in one bucket, so a bucket can be shared
+  under a prefix.
+- **Puts.** The core calls `put` once the body is in the spool and verified, with a stream that
+  reads it back. A put asks `HeadObject` first: an object already there with the same size is a
+  no-op, which makes puts idempotent without conditional writes (another size is refused). A
+  body up to `part_size` is read into memory, checked against its size and digest, and sent in
+  one `PutObject`. A larger one is a multipart upload (`WriteMultipart`) in parts of
+  `part_size`, one part sending while the next fills, hashed as it is read; it is completed only
+  once the whole body has the right size and digest, and aborted otherwise. A body longer than
+  its size is refused at the chunk that makes it so. An object above 10,000 parts' worth gets
+  parts of `size / 10000`, rounded up to a MiB. S3 shows an object only once `PutObject` or
+  `CompleteMultipartUpload` succeeds, so no partial object is ever visible. A put dropped part
+  way (cancelled, or stopped at the end of a shutdown's grace) aborts its upload from a task of
+  its own, once the parts in flight have stopped. A process that dies leaves the parts it sent,
+  so the bucket wants a lifecycle rule that aborts incomplete multipart uploads after a day.
+- **Memory.** Every put's buffers come out of one budget, `upload_memory`: a single put holds
+  its object, a multipart put two parts. A put waits for its share, so commits queue rather
+  than grow memory. `BlobStore::memory` reports the budget, and the core sets it aside from
+  `[limits] memory`.
+- **Reads** are one `GetObject`, with a `Range` for a byte range. `object_store` resumes a body
+  that fails part way with a ranged `GetObject` of the rest, only while the `ETag` is unchanged.
+  The trait's edges that S3 lacks are settled with a `HeadObject`: an empty range, and a start at
+  or past the end (S3 answers 416, the empty object's included). A ranged body that ends cleanly
+  but short is an error, not a short object (`object_store` passes it on as complete).
+- **Deletes** are single `DeleteObject`s: `object_store`'s bulk `DeleteObjects` is turned off,
+  since the core deletes one blob at a time and not every S3-compatible store has the bulk call.
+- **Listing** is `ListObjectsV2` under the whole key segments the hex prefix allows
+  (`object_store` lists by segment), filtered to the exact hex; keys that are not an object's are
+  skipped.
+- **The probe** is one `ListObjectsV2` page at the prefix. It fails for a missing bucket and for
+  refused credentials; a `HeadObject` of a missing key would answer 404 for a missing bucket too.
+
+The credentials need `s3:ListBucket` on the bucket and `s3:GetObject`, `s3:PutObject`,
+`s3:DeleteObject` and `s3:AbortMultipartUpload` on its objects.
+
+Not built: streaming the upload beside the download when the digest is known in advance (OCI,
+PyPI, Maven). The core puts from the spool after verification, so a cold object reaches S3 after
+its last byte reaches the clients (they do not wait for it).
+
+**Eviction on S3.** A deleted object fails a read in progress if the read is resumed: the
+ranged `GetObject` answers 404. On RustFS 1.0.6 a `GetObject` already streaming finishes whole
+after a delete (tested: 200 MiB read at 20 MB/s, deleted 2 s in), but S3 promises neither, so
+nothing like the filesystem's open-file grace can be relied on. On a single node the existing pins cover it: a
+client streaming from the blob store pins the entry and its blob until its body ends or it
+leaves, the sweep leaves pinned blobs alone, and a commit pins its digest from before its
+`HeadObject` until the entry is in the index, so a put that found the object (a no-op) cannot
+lose it to the sweep before `put_entry` (see *Eviction*). Tested on the test VMs: a client
+reading one blob at 20 MB/s while a commit pushed the store past its budget got the whole
+object, the budget evicted the next least recently used blob instead, and the sweep deleted
+that blob's object.
+
+**Replicas will need more** (open question 5), since one replica's pins mean nothing to another
+sharing the bucket:
+
+- a read on replica B can outlast the grace after replica A evicts its blob: the grace must
+  exceed the longest read, or reads must be pinned where every replica sees them (rows in
+  PostgreSQL that `forget_orphan` honours);
+- replica B's `put` can find the object (a no-op) just before replica A's sweep deletes it, and
+  B's `put_entry` then refers to bytes that are gone: one sweeper (a lease), a `put` that always
+  rewrites, or a "committing" mark in PostgreSQL that the sweep honours;
+- reconciliation on one replica adopts as strays the objects another replica has put but not
+  yet recorded: the grace covers it, as long as it exceeds a commit's time from `put` to
+  `put_entry`;
+- a crashed replica's multipart parts: the lifecycle rule above.
+
+A lost object costs a refetch, never wrong bytes: its next read answers not found, and the entry
+is fetched again.
+
+#### Configuration
+
+| Key | Default | Meaning |
+|---|---|---|
+| `endpoint` | AWS's endpoint for the region | the store's URL, `https://host[:port]` (`http://` sends in the clear), no path |
+| `region` | `AWS_REGION`, else `us-east-1` | the region requests are signed for |
+| `bucket` | required | an existing bucket: letters, digits, `-`, `.`, `_` |
+| `prefix` | `""` | a key prefix of path segments, stored with one trailing `/` |
+| `access_key_id`, `secret_access_key` | the AWS environment and credential chain | both or neither; secrets |
+| `session_token` | none | for temporary keys; a secret |
+| `url_style` | `path` | `path` (`https://host/bucket/key`, what RustFS, Ceph RGW and most self-hosted stores expect) or `virtual-hosted` (`https://bucket.host/key`; the bucket goes in front of the endpoint's host) |
+| `ca_file` | none | a PEM file of CA certificates trusted besides the system's, for a private endpoint |
+| `part_size` | `16MiB` | the single-put limit and the multipart part size, 5 MiB to 5 GiB |
+| `upload_memory` | `64MiB`, at least twice `part_size` | the memory every put's buffers share, counted in `[limits] memory` |
+
+With no keys, `object_store`'s chain reads `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` and
+`AWS_SESSION_TOKEN`, then web identity (`AWS_WEB_IDENTITY_TOKEN_FILE` with `AWS_ROLE_ARN`), the
+ECS and EKS container endpoints, then the instance metadata service; it does not read
+`~/.aws/credentials` or profiles. Keys left out of the table are also taken from the `AWS_*`
+variables (`AWS_REGION`, `AWS_ENDPOINT`), and cachedaddy's own overrides work as for any key
+(`CACHEDADDY_BLOB__SECRET_ACCESS_KEY`).
+
+```toml
+[blob]
+type = "s3"
+endpoint = "https://s3.example.org"
+region = "us-east-1"
+bucket = "cachedaddy"
+prefix = "cache/"
+# Or leave both keys out for the AWS environment and credential chain; or set the secret with
+# CACHEDADDY_BLOB__SECRET_ACCESS_KEY.
+access_key_id = "AKIA..."
+secret_access_key = "..."
+# url_style = "virtual-hosted"
+# ca_file = "/etc/cachedaddy/s3-ca.pem"
+```
+
+Measured on the test VMs (a 4-core server, RustFS 1.0.6 on a 2-core VM on the same host, a
+1 GiB object over plain HTTP, four runs on S3 and two on the filesystem): a warm single download 0.9 to 1.7 GB/s from S3
+against 2.1 GB/s from the filesystem; 32 parallel warm downloads 1.1 to 3.3 GB/s from S3, with
+RustFS's two cores at 100%, against 3.0 to 3.2 GB/s from the filesystem; a cold download about
+240 MB/s on both (the test's origin is the limit).
 
 Other backends (Azure Blob, GCS, WebDAV) fit the same trait later.
 
@@ -455,10 +577,8 @@ The grace is what covers readers outside this process; within it, pins do.
 
 **On the filesystem store** a client already reading a blob is safe even without its pin: the
 read holds the file open, and on Linux an open file outlives its unlink (tested in
-`cachedaddy-blob-fs`). **S3 will need** the pins (an object deleted mid-read fails a ranged or
-resumed GET), and across replicas more: another replica's reader or commit is not pinned here,
-so a shared store needs the grace to exceed the longest read and a commit to be safe against a
-delete on another replica (open question 5).
+`cachedaddy-blob-fs`). **On S3** the pins are what keep a read whole, and replicas need more
+(*Blob store*, *S3*; open question 5).
 
 **Startup reconciliation**, in the background so serving starts at once (R39): every referenced
 blob is looked up with `BlobStore::head`, and those whose object is gone are evicted with their
@@ -489,7 +609,7 @@ grouping for stats (package, image, module...). Defaults below are configurable 
 | oci | blobs and manifests by digest | tags (10 min) | none; digests preserved |
 | apt | `pool/` files | indexes (2 min), fetched whole, ordered upstream failover | none |
 | npm | tarballs | packuments, version documents, dist-tags, signing keys, attestations (30 min, ETag) | tarball URLs (see *npm*) |
-| pypi | files | index pages (10 min) | links to the cache, `#sha256=` kept; upload times |
+| pypi | files and their metadata, verified by the page's sha256 | project pages (10 min), the project list (1 day) | file links to the cache, every other byte (fragments, `data-*`, upload times) kept (see *PyPI*) |
 | maven | release artefacts and checksums | `maven-metadata.xml`, SNAPSHOT files (10 min); 404s (2 min) | none |
 | go | canonical `.info/.mod/.zip`, sumdb tiles | lists, `@latest`, sumdb `latest` (10 min) | `/sumdb/<name>/supported` |
 | crates | crate files | sparse index (1 min) | `config.json` |
@@ -673,6 +793,96 @@ tarballs at `/@scope%2fname/-/...` with a plain-`/` retry) and Verdaccio (two-mi
 `HEAD /<name>` with `Accept: */*` and its attestation reads on every frozen install were seen on
 the test VMs (`tests/e2e/npm.sh`).
 
+## PyPI
+
+`cachedaddy-proto-pypi`, `type = "pypi"`: a pull-through cache of one Python package index that
+speaks the simple repository API, pypi.org by default (R4). Another index (the PyTorch or NVIDIA
+index, devpi, a private one) is another cache; any number run side by side.
+
+**Layout.** Below the cache's prefix, a client's index URL is `<cache>/simple`:
+
+| Path | What | Class |
+|---|---|---|
+| `/simple/` | the project list | mutable, `project_list_ttl` (`1d`), rewritten; or 404 with `project_list = "refuse"` |
+| `/simple/<project>/` | a project page, HTML or JSON | mutable, `ttl` (`10m`), rewritten |
+| `/files/<scheme>/<host>/<sha256>/<metadata sha256>/<path>` | a file a page links | immutable, verified against the first digest |
+| the same with `.metadata` appended | its core metadata (PEP 658, 714) | immutable, verified against the second |
+| the same with `.asc` appended | its signature (`data-gpg-sig`) | immutable |
+
+Anything else is 404, a method other than GET or HEAD 400. A digest the page did not publish
+(no `#sha256=`, `data-core-metadata="true"`) is `-`, and that object is stored unverified.
+
+**Project pages.** The name is put in normal form (PEP 503: lowercase, runs of `-`, `_` and `.`
+one `-`; an invalid name is 404), so `/simple/Foo_Bar` and `/simple/foo-bar/` are one object,
+fetched as `<upstream>/foo-bar/`; no redirect. The serialisation is negotiated from `Accept`
+(PEP 691), or from a `format` query parameter, which takes precedence. JSON only when the
+client prefers it strictly; a tie, no `Accept` or nothing acceptable is HTML, as pypi.org
+answers. Each serialisation is its own entry (`/simple/<name>/#json`, `#html`), fetched with its
+own `Accept`: `text/html, application/vnd.pypi.simple.v1+html;q=0.1` (pip before 22.2 takes only
+`text/html`), and for JSON pip's header, which falls back to HTML for indexes that serve only HTML
+(the PyTorch and NVIDIA ones): the client then gets HTML with its type. The served page keeps
+upstream's `Content-Type` and gets `Vary: Accept`.
+
+**Rewrite.** Only the `href` of each `<a>` (HTML) and the `url` of each file (JSON) change; every
+other byte is upstream's, so `#sha256=` fragments, `data-requires-python`, `data-yanked`,
+`data-dist-info-metadata`, `data-core-metadata`, `data-upload-time`, their JSON equivalents,
+`upload-time`, `size`, `versions`, `project-status` and keys added later pass through. A link is
+resolved against the page's first `<base href>`, else the page's upstream URL (RFC 3986), as pip,
+uv and Poetry resolve it. On a project page, a link to the index's own origin or to a
+`file_hosts` host over HTTPS becomes a `/files/` URL at the request's `base_url` (the alias the
+client used), carrying the file's sha256 (the fragment's, or JSON `hashes.sha256`) and its
+metadata's (`data-core-metadata`, else `data-dist-info-metadata`; JSON `core-metadata`, else
+`dist-info-metadata` or pypi.org's `data-dist-info-metadata`); the fragment is kept. A link to any
+other host, or one the cache would refuse to fetch, is left pointing at upstream, made absolute.
+On the project list, links below the index root become `<base>/simple/...`. The HTML side is a
+small tokenizer (comments and `<script>` skipped, HTML's quoting and character references), the
+JSON side a scanner that parses only each file's few values: both linear, neither builds a tree.
+
+**Files.** The upstream URL is read back from the path: the origin must be the index's own or a
+`file_hosts` entry over HTTPS, else 404; dot segments, encoded `/`, `\` or NUL are 400. pip
+quotes each path segment of a link before fetching it, so a port's `:` arrives as `%3A`; it is
+read as `:`, and the key is the request in one spelling (authority and digests lowercase), so
+the URL pip sends and the one uv sends are one object. Stats group: the project, from the
+filename.
+
+**Settings.**
+
+| Key | Default | Meaning |
+|---|---|---|
+| `upstream` | `https://pypi.org/simple` | the index root (`http` or `https`; credentials go in `fetch.headers`, sent only to its origin) |
+| `file_hosts` | `["files.pythonhosted.org"]` for pypi.org, else `[]` | hosts files are fetched from besides the index's own origin, HTTPS, exact names with an optional port |
+| `ttl` | `10m` | project pages |
+| `project_list` | `cache` | `cache` or `refuse` |
+| `project_list_ttl` | `1d` | the project list |
+| `negative_ttl` | `1m` | an upstream 404 (a project one index lacks is asked of every index a client names) |
+
+[examples/pypi.toml](examples/pypi.toml) runs pypi.org, the PyTorch CPU index and NVIDIA's.
+
+**Clients**, with only the index URL set (`https://cache.example.org/pypi/simple`):
+
+| Client | Setting |
+|---|---|
+| pip | `PIP_INDEX_URL=<url>` or `--index-url <url>`; over plain HTTP also `PIP_TRUSTED_HOST=<host>`. A second cache as `PIP_EXTRA_INDEX_URL` / `--extra-index-url` |
+| uv | `UV_DEFAULT_INDEX=<url>` (or the older `UV_INDEX_URL`), `--default-index`, or `[[tool.uv.index]]` with `url = "<url>"` and `default = true`; `uv.lock` then records the cache's file URLs |
+| poetry | `poetry source add --priority=primary <name> <url>` (`[[tool.poetry.source]]`, `priority = "primary"`), which leaves pypi.org out |
+| pipx | `PIP_INDEX_URL=<url>` (it runs pip), or `pipx install --index-url <url>` |
+
+**Choices.** The project list (about 49 MB of HTML, 47 MB of JSON on pypi.org) is cached for a day
+rather than refused or passed through: no installer reads it, but `poetry search` does, and
+passing it through would leave its links naming upstream or, with a path prefix, the wrong path.
+Rewriting it reserves three times its size from the memory cap for a few seconds (on the test
+VMs, 3.2 s cold and 60 ms warm, 79 MB rewritten). Files with no published sha256 are still
+immutable: PyPI forbids re-uploading a filename, and other indexes are trusted to the same rule.
+The JSON API (`/pypi/<project>/json`) is not served: no installer needs it with a simple index.
+pypi.org's `X-PyPI-Last-Serial` is not checked (devpi refuses a page older than the one it has,
+since a CDN node may lag): the core keeps no such header, so a revalidation can, rarely, take an
+older page for one TTL.
+
+**Checked** on 2026-11-29 against the simple repository API specification (PEP 503, 592, 629,
+658, 691, 700, 714, 740, 792), pypi.org's answers (headers and pages), the PyTorch and NVIDIA
+indexes' pages, and the request code of pip, uv and Poetry; proxpi's, devpi's and bandersnatch's
+handling and issue trackers, and warehouse's negotiation, were read for their quirks.
+
 ## TLS and access
 
 - **TLS** with rustls via tokio-rustls, from certificate files or ACME. ACME uses instant-acme,
@@ -794,7 +1004,7 @@ secrets as `"<redacted>"`.
 | `[touches]` | `interval`: how often last-used times are written (default `60s`) |
 | `[eviction]` | `interval`: how often the evictor runs (default `5m`, at least `1s`); `low_water`: the percentage of a size limit usage is brought down to once past it (default `95`, 1 to 100); `orphan_grace`: how long an unreferenced blob is kept before it is deleted (default `10m`). The limits are `[limits] max_size` and each cache's `max_size` and `max_idle` |
 | `[[cache]]` | `name`; `type`: the protocol plugin; `hosts`: at least one, the rest aliases; `path_prefix` (default `/`); `allow`; `max_size`; `max_idle`; `max_request_body` (default `1MiB`); `fetch`, a table: `connect_timeout` (`10s`), `response_timeout` (`30s`), `read_timeout` (`60s`), `max_redirects` (`5`, at most 20), `redirect_hosts` (none), `negative_ttl` (the protocol's), `stale_if_error` (`1d`), `headers` (upstream credentials, secrets). Every other key is the plugin's |
-| `[blob]`, `[metadata]` | `type`, then the plugin's keys. Both required. `type = "fs"`: `path`. `type = "redb"`: `path`; `cache_size` (default `64MiB`) |
+| `[blob]`, `[metadata]` | `type`, then the plugin's keys. Both required. `type = "fs"`: `path`. `type = "s3"`: see *Blob store*, *S3*. `type = "redb"`: `path`; `cache_size` (default `64MiB`) |
 | `[[exporter]]` | `name` (default: the `type`); `type`; then the plugin's keys |
 
 Sizes are bytes or a whole number with a unit (`B`, `KiB` to `TiB`, `KB` to `TB`); durations a
@@ -896,8 +1106,10 @@ path = "/var/lib/cachedaddy/metadata.redb"
 - Startup serves at once: the hot index fills lazily; no storage scan blocks serving (startup
   reconciliation runs in the background, see *Eviction*).
 - `/livez`, `/readyz` and `/startupz` on an admin listener (R40). `/startupz` answers 200 once
-  every listener is bound; `/readyz` once started and until the drain begins, and it will also
-  require the blob and metadata backends to answer once their traits have a probe.
+  every listener is bound; `/readyz` once started and until the drain begins, and while the blob
+  store answers its probe (`BlobStore::probe`) within 2 s; each failure is logged with its cause.
+  The probe runs on every `/readyz`, so it is a cheap request. The metadata store joins when its
+  trait has a probe.
 
 ## Deployment
 
@@ -940,7 +1152,10 @@ behind features; conformance suites are one crate every plugin's tests use.
 - **Conformance suites** against every plugin on every PR: every protocol plugin in process;
   blob stores filesystem and S3; metadata stores redb and PostgreSQL; the PostgreSQL
   coordinator. CI starts RustFS (local S3-compatible server), pinned through mise's `github:`
-  backend with a locked checksum, and a pinned PostgreSQL on GitHub's runners. Before a release the S3 suite also runs against a Ceph RGW.
+  backend with a locked checksum (`mise run test:s3`, after the gate: one process and one
+  bucket, gone with the job), and a pinned PostgreSQL on GitHub's runners. The S3 tests run only
+  where `CACHEDADDY_TEST_S3=1` points them at a server (CI and the test VMs), and elsewhere pass
+  after printing why they skipped (`BlobHarness::skip`). Before a release the S3 suite also runs against a Ceph RGW.
 - **Integration and end-to-end tests** (real clients: docker, apt, npm, pip, mvn, go, cargo,
   composer, git, the Actions runner) run on dedicated test VMs, never on the development machine.
   The harness is [tests/e2e](../tests/e2e/README.md): shell scripts run over SSH against a server
@@ -989,7 +1204,8 @@ docs.rs page or repository. Only what is listed here was verified.
 | redb | 5.0.0 (2026-11-18) | pure Rust, ACID, MVCC readers beside a writer, crash-safe; no file-format stability promise; one write transaction at a time; tuple, array and `Option` keys and values; `Durability::None` commits made durable by the next `Immediate` one; the default `ExclusiveWriter` mode locks the file against every other process (`DatabaseAlreadyOpen`); page cache 1 GiB unless `set_cache_size` | single-node metadata; major pinned (`5.0.0`, so below 6) |
 | sqlx | 0.9.1 (2026-11-18) | PostgreSQL, `runtime-tokio`, `tls-rustls`, `PgPool`, `migrate!` | shared metadata |
 | tokio-postgres | 0.7.18 (2026-06-12) | maintained; lower level | alternative to sqlx |
-| object_store | 0.14.2 (2026-09-15) | local filesystem and S3 (`with_endpoint`, `with_allow_http`, path style), range reads (`GetOptions::with_range`), `WriteMultipart` streaming upload, `PutMode` conditional puts | S3 blob backend |
+| object_store | 0.14.2 (2026-09-15), still the latest on 2026-11-29 | features `aws-base`, `reqwest`, `ring`, `tokio` (no aws-lc-rs); `AmazonS3Builder::from_env` (the credential chain), `with_endpoint`, `with_virtual_hosted_style_request`, `with_disable_bulk_delete`; `ClientOptions` timeouts, `with_root_certificate`, `with_allow_http`; `WriteMultipart` (`wait_for_capacity`; `abort` stops the parts, then aborts); ranged `get_opts`, a failed body resumed only while the `ETag` is unchanged; `list` pages itself. Its issues: a ranged body that ends short comes back complete (#902), a 200 to a ranged GET is an error (#806, #846), every list error is `Generic` (#851), `delete` sends a bulk `DeleteObjects` unless that is turned off (#731) | S3 blob backend |
+| reqwest | 0.13.5 (2026-09-08) | object_store's HTTP client; with `rustls-no-provider` it uses the process's default crypto provider, which the S3 store installs (`ring`) | S3 blob backend |
 | opendal | 0.59.5 (2026-10-18) | fs and s3 services, `read_with().range()`, chunked concurrent writers; docs.rs build of 0.59.5 failed | alternative |
 | sha2 | 0.11.2 (2026-11-25) | RustCrypto, maintained | SHA-256; built with `opt-level = 3` in test builds too, where unoptimised hashing is slow |
 | tokio-util | 0.7.20 (2026-10-09) | `io::ReaderStream::with_capacity` turns an `AsyncRead` into a stream of `Bytes` | ranged reads of the filesystem store |
