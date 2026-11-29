@@ -159,6 +159,66 @@ at once, each with its own local repository, and counts the upstream fetches aga
 objects; `extras` checks the replayed checksum fields against Central's, a remembered 404, the
 strict layout and a refused deploy; `stop` disables the unit and deletes its data.
 
+## The crates cache
+
+[crates.sh](crates.sh) runs on its own unit (`cachedaddy-crates`, plain HTTP on port 18107,
+admin on `127.0.0.1:28107`, data in `/var/lib/cachedaddy-crates`): crates.io at `/crates`. It
+needs `E2E_SERVER`, `E2E_CLIENT` and the binary, plus mise on the client (rust through it, the
+minimal profile). `E2E_CRATES_*` at its top change the port, the pinned rust, the project's
+dependencies, the target fetched, the parallel run and the index TTL waited out. About 0.2 GB
+from the internet, most of it the toolchain (each fetch of the project is 12 MB):
+
+```sh
+./crates.sh setup client direct fresh fetch parallel revalidate forms extras stop
+```
+
+- `direct` runs `cargo fetch` for a project depending on tokio, serde, clap and reqwest, straight
+  from crates.io, into an empty `CARGO_HOME`.
+- `fetch` runs `cargo fetch` through the cache with source replacement, three times, and
+  compares every `.crate`'s sha256 and the `Cargo.lock` with the direct run's:
+  - cold, resolving with no lockfile;
+  - warm at once, with `--locked`, which must make no upstream request;
+  - warm again past the index TTL, which may only revalidate index files.
+- `parallel` runs 16 cold `cargo fetch --locked` at once, each with its own `CARGO_HOME`, and
+  counts the upstream fetches against the objects.
+- `revalidate` resolves twice with one `CARGO_HOME`: cargo asks every index file again with the
+  `ETag` it kept, and the cache answers 304.
+- `forms` fetches through the index at the cache's root and through the `[registries]` form.
+- `extras` checks:
+  - the rewritten `config.json`;
+  - a crate with build metadata, verified against its index `cksum`;
+  - a wrong checksum, refused;
+  - a missing crate's remembered 404;
+  - `cargo search`;
+  - a refused `cargo publish`.
+- `stop` disables the unit and deletes its data.
+
+## The Go module cache
+
+[go.sh](go.sh) runs on its own unit (`cachedaddy-go`, plain HTTP on port 18106, admin on
+`127.0.0.1:28106`, data in `/var/lib/cachedaddy-go`): one `go` cache at `/go` with every default
+(proxy.golang.org, sum.golang.org proxied). It needs `E2E_SERVER`, `E2E_CLIENT`, the binary and
+mise on the client (Go through it); `E2E_GO_*` at its top change the port, the pinned Go, the
+program's requirements, the toolchain asked for and the parallel run. About 0.4 GB from the
+internet:
+
+```sh
+./go.sh setup client direct cold warm parallel extras toolchain stop
+```
+
+`direct` runs `go mod tidy` and `go build` for a program depending on cobra, viper, gin,
+BurntSushi/toml and the AWS SDK v2 (config and S3) straight from proxy.golang.org; `cold` and
+`warm` run `go mod tidy` (no `go.sum`, so every module is looked up in the checksum database),
+`go build` and `go mod download` with `GOPROXY` set to the cache alone, `GOSUMDB` and
+`GONOSUMDB` untouched and `HTTPS_PROXY` at a closed port, so the go command can reach nothing but
+the cache: `go.sum` must equal the direct run's, lookups must go through the cache, and the warm
+run must make no upstream request; `parallel` runs 16 cold `go mod download`s at once on an empty
+store, each with its own module cache, and counts the upstream fetches against the objects;
+`extras` runs `go get` of `@latest` and of a branch, `go list -m -versions`, a module that does
+not exist (a 404 error), refused paths and a write, and compares lookups and tiles with
+sum.golang.org's; `toolchain` has `GOTOOLCHAIN=auto` download a newer Go through the cache;
+`stop` disables the unit and deletes its data.
+
 ## The apt cache
 
 [apt.sh](apt.sh) runs on its own unit (`cachedaddy-apt`, plain HTTP on port 18104 and HTTPS on
