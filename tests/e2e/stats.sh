@@ -24,6 +24,10 @@
 #   dump      a dump v2 round trip: the unit stopped, its store exported, imported into a new
 #             store and exported again (the same bytes, stats rows included); started on the
 #             new store, /stats and /stats/top answer as before.
+#   adminauth with E2E_STATS_ADMIN_TOKEN (setup then puts `[admin] auth` on the unit, a static
+#             scheme whose principal `prometheus` has that token): the probes answer without
+#             credentials, /metrics and /stats refuse none or a wrong one (401 with a Basic
+#             challenge) and take the token as Bearer and as Basic.
 #   stop      stops and disables the unit and deletes its data directory.
 # Needs sudo on the server; npm, pip and curl on the client. Usage: stats.sh <step>...
 # Remote snippets are single-quoted on purpose: they expand on the server or the client.
@@ -48,11 +52,21 @@ PIP_PACKAGES=${E2E_STATS_PIP:-requests==2.32.3}
 INTERVAL=${E2E_STATS_INTERVAL:-5}
 BUCKET=${E2E_STATS_BUCKET:-1m}
 DATA=/var/lib/$E2E_UNIT
+# The admin listener's token, if it needs one (R43): `[admin] auth` with a static principal.
+TOKEN=${E2E_STATS_ADMIN_TOKEN:-}
+
+# The curl options that authenticate to the admin listener, quoted for the remote shell.
+admin_auth() {
+  if [ -n "$TOKEN" ]; then printf -- '-H %q' "Authorization: Bearer $TOKEN"; fi
+}
 
 stats() { # <path and query>: the admin listener's answer, from the server
   # Quoted for the remote shell, which would take each `&` of the query for its own.
-  ssh -o BatchMode=yes "$E2E_SERVER" "curl -fsS $(printf %q "http://$E2E_ADMIN$1")"
+  ssh -o BatchMode=yes "$E2E_SERVER" "curl -fsS $(admin_auth) $(printf %q "http://$E2E_ADMIN$1")"
 }
+
+# lib.sh's, with the token.
+metrics() { stats /metrics; }
 
 flushed() { sleep $((INTERVAL + 2)); }
 
@@ -125,9 +139,13 @@ for step in "$@"; do
   echo "== $step"
   case $step in
   setup)
-    on_server "$E2E_BINARY" "$E2E_UNIT" "$PORT" "$E2E_ADMIN" "$HOST" "$CLIENT_ADDR" "$INTERVAL" "$BUCKET" <<'EOF'
+    on_server "$E2E_BINARY" "$E2E_UNIT" "$PORT" "$E2E_ADMIN" "$HOST" "$CLIENT_ADDR" "$INTERVAL" "$BUCKET" "$TOKEN" <<'EOF'
 set -eu
-binary=$HOME/$1 unit=$2 port=$3 admin=$4 host=$5 client=$6 interval=$7 bucket=$8
+binary=$HOME/$1 unit=$2 port=$3 admin=$4 host=$5 client=$6 interval=$7 bucket=$8 token=$9
+admin_auth=
+if [ -n "$token" ]; then
+  admin_auth=$(printf 'auth = ["ops"]\n\n[[auth]]\nname = "ops"\ntype = "static"\n\n[[auth.principals]]\nname = "prometheus"\ntoken = "%s"' "$token")
+fi
 user=$unit
 id "$user" >/dev/null 2>&1 ||
   sudo useradd --system --home-dir "/var/lib/$unit" --no-create-home --shell /usr/sbin/nologin "$user"
@@ -144,6 +162,7 @@ memory = "512MiB"
 
 [admin]
 address = "$admin"
+$admin_auth
 
 [shutdown]
 grace = "10s"
@@ -454,6 +473,43 @@ EOF
     if [ "$before" != "$after" ]; then echo "  /stats before: $before"; echo "  /stats after:  $after"; ok=1; fi
     if [ "$top_before" != "$top_after" ]; then echo "  /stats/top changed"; ok=1; fi
     check "$ok" "stats: a dump v2 round trip keeps the entries, groups and history, byte for byte"
+    ;;
+
+  adminauth)
+    if [ -z "$TOKEN" ]; then
+      echo "  skipped: set E2E_STATS_ADMIN_TOKEN (16 characters or more) before setup"
+      continue
+    fi
+    # Each request made on the server: the status expected, the path, the status and challenge.
+    results=$(on_server "$E2E_ADMIN" "$TOKEN" <<'EOF'
+admin=$1 token=$2
+try() {
+  local want=$1 path=$2 got
+  shift 2
+  got=$(curl -sS -o /dev/null -D - "$@" "http://$admin$path" | tr -d '\r' |
+    awk 'NR == 1 { s = $2 } tolower($1) == "www-authenticate:" { $1 = ""; c = $0 }
+         END { print s c }')
+  echo "$want $path $got"
+}
+for probe in /livez /readyz /startupz; do try 200 "$probe"; done
+try 401 /metrics
+try 401 /stats
+try 401 /metrics -H "Authorization: Bearer wrong-token-0123456789"
+try 200 /metrics -H "Authorization: Bearer $token"
+try 200 /metrics -u "prometheus:$token"
+try 200 /stats -H "Authorization: Bearer $token"
+try 200 "/stats/top?by=group" -H "Authorization: Bearer $token"
+EOF
+)
+    ok=0
+    while read -r want path got challenge; do
+      echo "  $path: $got $challenge (expected $want)"
+      if [ "$got" != "$want" ]; then ok=1; fi
+      if [ "$want" = 401 ] && [ "$challenge" != 'Basic realm="cachedaddy-admin", charset="UTF-8"' ]; then
+        ok=1
+      fi
+    done <<<"$results"
+    check "$ok" "stats: [admin] auth refuses missing and wrong credentials, takes the token, leaves the probes open"
     ;;
 
   stop)

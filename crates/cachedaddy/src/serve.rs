@@ -46,17 +46,7 @@ pub fn routes(
             allow: common.allow.clone(),
             max_request_body: common.max_request_body.0,
             protocol,
-            auth: common
-                .auth
-                .iter()
-                .map(|name| {
-                    schemes
-                        .iter()
-                        .find(|(built, _)| built == name)
-                        .map(|(_, scheme)| Arc::clone(scheme))
-                        .ok_or_else(|| format!("auth scheme {name} was not built"))
-                })
-                .collect::<Result<_, _>>()?,
+            auth: resolve(&common.auth, schemes)?,
             // A writing cache without one refuses every token.
             validator: validators
                 .iter()
@@ -66,6 +56,27 @@ pub fn routes(
         });
     }
     RouteTable::new(routes)
+}
+
+/// The built schemes `names` name, in order.
+///
+/// # Errors
+///
+/// If one was not built; loading checks every name, so that is a bug.
+pub fn resolve(
+    names: &[InstanceName],
+    schemes: &Schemes,
+) -> Result<Vec<Arc<dyn AuthScheme>>, String> {
+    names
+        .iter()
+        .map(|name| {
+            schemes
+                .iter()
+                .find(|(built, _)| built == name)
+                .map(|(_, scheme)| Arc::clone(scheme))
+                .ok_or_else(|| format!("auth scheme {name} was not built"))
+        })
+        .collect()
 }
 
 /// The limits the evictor's built-in policies enforce for `config`: each cache's `max_size` and
@@ -171,6 +182,7 @@ pub fn spec(
     Ok(Spec {
         listeners: config.listener.clone(),
         admin: config.admin.clone(),
+        admin_auth: resolve(&config.admin.auth, schemes)?,
         routes: routes(config, protocols, validators, schemes)?,
         certificates: Certificates::new(),
     })

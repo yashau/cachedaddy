@@ -458,8 +458,12 @@ store and measures, in the blob directory, each group's distinct blobs and entri
 and every blob, against what `/stats` and `/stats/top?sort=storage_bytes` said, and checks the
 groups' upstream bytes add up to no more than the cache's; `dump` exports, imports into a new
 store and exports again (the same bytes, stats rows included) and finds `/stats` and
-`/stats/top` unchanged on the new store; `stop` disables the unit and deletes its data:
+`/stats/top` unchanged on the new store; `stop` disables the unit and deletes its data. With
+`E2E_STATS_ADMIN_TOKEN` set before `setup`, the admin listener needs that token (`[admin] auth`,
+R43; every step sends it) and `adminauth` checks that the probes answer without credentials
+while `/metrics` and the stats API refuse none or a wrong one with the `Basic` challenge and take
+the token as `Bearer` and as `Basic`:
 
 ```sh
-./stats.sh setup traffic totals storage dump restart kill9 rollover stop
+./stats.sh setup traffic totals storage dump adminauth restart kill9 rollover stop
 ```
