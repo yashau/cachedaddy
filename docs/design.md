@@ -52,7 +52,7 @@ registry line. Nothing in the core changes.
 
 | Trait | Plugins | The core guarantees | A plugin must |
 |---|---|---|---|
-| Protocol | oci, apt, npm, pypi, maven, go, crates, composer, http, git, actions, tuf | routing, access, storage, coalescing, freshness bookkeeping, revalidation, stale-on-failure, ranges, eviction, stats, metrics; every response streamed | map a request to a cache key, a class (immutable, mutable with TTL, synthesised, pass-through, write) and an upstream request; give expected digests where known; rewrite or synthesise documents (pure, bounded by the memory cap); name its stats group; optionally set its negative TTL, name an upstream's redirect hosts (`redirect_hosts`), answer an upstream's token challenge (`token_request`, `token`, `token_scope`), revalidate by `HEAD` (`head_validator`), record an object under its digest too (`digest_key`), answer an upstream's final 401 or 403 (`upstream_refused`), word the core's errors (`error_document`), the `Cache-Control` clients get (`cache_control`), which documents may travel coded (`compressible`) and which upstream fields mark an older answer (`kept_headers`, `older`); never touch storage or the network directly |
+| Protocol | oci, apt, npm, pypi, maven, go, crates, composer, http, git, actions, tuf | routing, access, storage, coalescing, freshness bookkeeping, revalidation, stale-on-failure, ranges, eviction, stats, metrics; every response streamed | map a request to a cache key, a class (immutable, mutable with TTL, synthesised, pass-through, write) and an upstream request; give expected digests where known; rewrite or synthesise documents (pure, bounded by the memory cap); name its stats group; optionally set its negative TTL, name an upstream's redirect hosts (`redirect_hosts`), answer an upstream's token challenge (`token_request`, `token`, `token_scope`), revalidate by `HEAD` (`head_validator`), record an object under its digest too (`digest_key`), answer an upstream's final 401 or 403 (`upstream_refused`), keep upstream fields of its own with an entry (`stored_fields`), name the SHA-256 an answer or a checksum file gives (`answer_digest`, `checksum_request`, `checksum`), word the core's errors (`error_document`), the `Cache-Control` clients get (`cache_control`), which documents may travel coded (`compressible`) and which upstream fields mark an older answer (`kept_headers`, `older`); never touch storage or the network directly |
 | Blob store | fs, s3 | calls `put` only with a verified hash and the exact bytes; never reads an object it has not committed | the five operations in *Blob store*; idempotent `put`; check each body against its digest and size; never show a partial object; ranged reads; durable once `put` returns |
 | Metadata store | redb, postgres | reference-changing writes go through one call each; touches arrive in batches | atomic transactions over entries, blobs and counts; the eviction queries and `evict` returning what it dropped; reconciliation's `known_blobs` and `adopt_orphans` (stats, Actions, ACME and export queries join with those features); safe for concurrent callers; report the memory it keeps (`memory`), counted in the cap |
 | Coordination | in-process, postgres | asks for a lease before an upstream fetch, renews it while fetching and releases the latest renewal when the fetch ends (also when it is stopped at shutdown) | grant at most one live lease per key; expire leases of a dead owner, by one clock for every replica; give every grant a fencing token larger than any before it for the key, and renew or release only by key and token; report the owner's address |
@@ -185,8 +185,12 @@ by offset, following a watermark on a watch channel, 64 KiB at a time. **A reade
 the last byte of what it serves (the body or a range) until the body is verified**, and without
 an upstream length it never ends the body before then: a body that fails reaches every client
 as an aborted stream (HTTP/1 closes without the last byte or the final chunk), never as a
-complete one. Verified means: as long as upstream's `Content-Length`, and hashing to the plan's
-expected digest when there is one. A mismatch commits nothing, is logged, and counts in
+complete one. Verified means: as long as upstream's `Content-Length`, and hashing to the expected
+digest when there is one: the plan's, else the one the protocol reads from the answer's fields
+(`Protocol::answer_digest`, a Maven repository's `x-checksum-sha256`), else, for a fetch that is
+not a revalidation, the one it reads from a checksum file the upstream publishes beside the object
+(`Protocol::checksum_request`, fetched first, at most 4 KiB, never stored; a missing file leaves
+the object unverified). A mismatch commits nothing, is logged, and counts in
 `cachedaddy.verification_failures`. Then the blob is put from the spool, then `put_entry`, then
 the index; clients do not wait for the commit, and a commit that fails is logged (they already
 have verified bytes; the next request fetches again).
@@ -373,7 +377,8 @@ cache back. PyPI compares pypi.org's `X-PyPI-Last-Serial` (see *PyPI*).
 
 **Responses.** Stored with an entry and replayed: `cache-control` (reworded, below), `content-type`, `content-encoding`,
 `content-language`, `content-disposition`, `docker-content-digest`,
-`docker-distribution-api-version`. Served: `Content-Length`, `ETag` (upstream's for bytes stored
+`docker-distribution-api-version`, and the fields the protocol names (`Protocol::stored_fields`:
+a Maven repository's `x-checksum-*`), except on a rewritten document. Served: `Content-Length`, `ETag` (upstream's for bytes stored
 unchanged; `"sha256-<hex>"` when upstream gave none or the document was rewritten),
 `Last-Modified`, `Accept-Ranges: bytes` (also on a cold answer streamed without upstream's
 length, since a range of it is served too, once the body is whole). A client's `If-None-Match` matching the ETag gets 304. Without `If-None-Match` (which takes precedence, RFC 9110 13.2.2), a GET or HEAD whose `If-Modified-Since` is at or after the entry's `Last-Modified` gets 304 too (13.1.3): apt sends only that, so a warm `apt-get update` downloads no unchanged `InRelease`. A rewritten document keeps the `Last-Modified` of the upstream document it came from. A date that is not an HTTP-date (IMF-fixdate, or the obsolete RFC 850 and asctime forms), or is later than now, is ignored, as is an entry with no `Last-Modified`.
@@ -924,8 +929,8 @@ grouping for stats (package, image, module...). Defaults below are configurable 
 | http | per pattern; by preset (see *Generic HTTP*) | per pattern (10 min) | none |
 
 Codeload tarballs, mise's version lists and GitHub release downloads are presets of the generic
-`http` module (see *Generic HTTP*). The Maven module verifies an artefact against the strongest
-checksum file the upstream offers before committing it.
+`http` module (see *Generic HTTP*). The Maven module verifies an artefact against the SHA-256
+its repository gives, in a field or a `.sha256` file, before committing it (see *Maven*).
 
 ## Generic HTTP
 
@@ -1208,6 +1213,120 @@ sending it.
 658, 691, 700, 714, 740, 792), pypi.org's answers (headers and pages), the PyTorch and NVIDIA
 indexes' pages, and the request code of pip, uv and Poetry; proxpi's, devpi's and bandersnatch's
 handling and issue trackers, and warehouse's negotiation, were read for their quirks.
+
+## Maven
+
+`cachedaddy-proto-maven`, `type = "maven"`: a read-only pull-through cache of one repository in
+the Maven 2 layout, Maven Central (`https://repo.maven.apache.org/maven2`) by default (R5).
+Another repository (the Gradle plugin portal, Google's, JitPack, a vendor's, a SNAPSHOT
+repository) is another cache, under its own path prefix; any number run side by side. A cache
+never asks a second repository for what the first lacks (R17): build tools list their
+repositories and ask each in turn themselves. [examples/maven.toml](examples/maven.toml) runs
+Central, the plugin portal, Google's repository and a SNAPSHOT repository.
+
+**Layout.** An artefact is `<groupId as directories>/<artifactId>/<baseVersion>/<artifactId>-<version>[-<classifier>].<extension>`;
+checksum files (`.md5`, `.sha1`, `.sha256`, `.sha512`) and signatures (`.asc`, and their
+checksums) sit beside the file they are of.
+
+| Path | Class |
+|---|---|
+| a file of a release version (jar, pom, `.module`, aar, `-sources.jar`, `-javadoc.jar`, any classifier and extension), its checksums and signature | immutable |
+| a file of a SNAPSHOT version (a base version ending in `SNAPSHOT`, any case, as Maven's `ArtifactUtils.isSnapshot`; the file `<artifactId>-<base>SNAPSHOT...` or `<artifactId>-<base><yyyyMMdd.HHmmss>-<build>...`), its checksums and signature | mutable, `snapshot_ttl` (`10m`) |
+| `maven-metadata.xml` at the group level (plugin prefixes), the artifact level (versions) and a SNAPSHOT's version level, and its checksums | mutable, `metadata_ttl` (`10m`) |
+| `archetype-catalog.xml` and `.meta/prefixes.txt` (Maven Resolver's prefix filter) at the root, and their checksums | mutable, `metadata_ttl` |
+| anything else: a file that is not its directory's artefact, a directory listing, the Nexus index | 404 without asking upstream (`layout = "strict"`), or mutable `metadata_ttl` (`layout = "permissive"`) |
+
+GET and HEAD only; `PUT` (`mvn deploy`) and `POST` are 405 (R43). With `versions = "release"`
+a SNAPSHOT's files and version-level metadata are 404 without asking upstream, and with
+`"snapshot"` a release's files, as Nexus's version policy does. The query is left out of the key
+and of the upstream request: no client sends one and no repository's file depends on one. A path
+is decoded once (`%2B` and `+` are one file) and sent upstream with each segment encoded where
+RFC 3986 requires it; a `.` or `..` segment, an empty one, an encoded `/`, `\` or NUL, a raw `\`
+or an escape that is not UTF-8 is 400. The stats group is `<groupId>:<artifactId>`.
+
+**Checksums and verification.** Every file is stored and served as upstream sent it, checksum
+files and signatures included (R21). Central answers every file with `x-checksum-sha1` and
+`x-checksum-md5`; Artifactory adds `x-checksum-sha256`; Nexus 2 names the SHA-1 in its `ETag`
+(`{SHA1{...}}`). These fields are stored with the entry and replayed (`x-checksum-sha1`, `-md5`,
+`-sha256`, `-sha512`, and Google Cloud Storage's `x-goog-meta-checksum-sha1` and `-md5`); the
+`ETag` the core replays anyway. Maven Resolver's "smart checksums" (on by default) check a
+download against `x-checksum-sha1`/`-md5` or the Nexus `ETag` and then skip fetching the `.sha1`
+file; Gradle reads `x-checksum-sha1` (or the Nexus `ETag`) before fetching `.sha1` to match a
+file it already has. An artefact is verified against upstream's SHA-256 when the repository
+gives one: its answer's `x-checksum-sha256` (`Protocol::answer_digest`), or, with
+`sha256_files = true`, its `.sha256` file, fetched first on a miss (`Protocol::checksum_request`;
+a file holding the hex alone, `sha256sum`'s `<hex>  <file>` or BSD's `SHA256 (<file>) = <hex>`).
+A mismatch is stored nowhere and every client gets an aborted body. A SHA-1 or MD5 alone is not
+checked here (the core hashes SHA-256 only): the length is checked against upstream's
+`Content-Length`, and the client checks the checksum itself, from the replayed field or the
+`.sha1` file. Central publishes no `.sha256` or `.sha512` for the files checked (its
+requirements make `.md5` and `.sha1` mandatory and the others optional), so `sha256_files` is
+off by default: on Central it would add a 404 to every artefact miss. On the test VMs
+(`tests/e2e/maven.sh`), Apache's Maven 3.9.12 resolving a Spring Boot application (865 files)
+through the cache made 875 requests and asked for no `.sha1`; Ubuntu's `maven` package of the
+same version, which ships without Maven Resolver's HTTP transporter and falls back to Wagon (it
+reads no checksum fields), made 1750, a `.sha1` for every file. Gradle 9.8 asked for no `.sha1`
+either: it sent `HEAD`s for the files it already had from the plugin portal and took the
+replayed `x-checksum-sha1` for them.
+
+**Metadata checksums.** `maven-metadata.xml` and its `.sha1` are two entries, each fresh for
+`metadata_ttl`, so across an upstream change a client can get the new metadata with the old
+`.sha1` for up to one TTL. The replayed `x-checksum-sha1` always matches the metadata it comes
+with, so Maven, which reads it first, does not ask for the `.sha1` at all.
+
+**Settings.**
+
+| Key | Default | Meaning |
+|---|---|---|
+| `upstream` | `https://repo.maven.apache.org/maven2` | the repository's root (`http` or `https`; credentials go in `fetch.headers`, sent only to its origin), or a list of mirrors of that one repository, tried in order on a connect error, a timeout or a 5xx |
+| `metadata_ttl` | `10m` | `maven-metadata.xml`, its checksums, the root's catalog and prefix file |
+| `snapshot_ttl` | `10m` | a SNAPSHOT version's files |
+| `negative_ttl` | `2m` | an upstream 404 or 410; the core's `fetch.negative_ttl` overrides it |
+| `versions` | `mixed` | `mixed`, `release` or `snapshot` |
+| `layout` | `strict` | `strict` or `permissive` |
+| `sha256_files` | `false` | fetch each artefact's `.sha256` first and verify the artefact against it |
+
+A repository that redirects (the plugin portal answers with 303 to `plugins-artifacts.gradle.org`
+or to Central; `maven.google.com` with 301 to `dl.google.com`) needs those hosts in
+`fetch.redirect_hosts`; the result is kept under the cache's own URL.
+
+**Clients**, with only the repository URL changed (`https://cache.example.org/maven2`):
+
+| Client | Setting |
+|---|---|
+| Maven | a `<mirror>` in `~/.m2/settings.xml`: `<mirrorOf>central</mirrorOf>` for Central alone, `*` for every repository a build names, `<url>` the cache |
+| Gradle | `repositories { maven { url = uri("<url>") } }` in the build (or once in `settings.gradle(.kts)`'s `dependencyResolutionManagement`); plugins through `pluginManagement { repositories { maven { url = uri("<plugin portal cache>") } } }` in `settings.gradle(.kts)`. A plain `http` cache also needs `isAllowInsecureProtocol = true` |
+| sbt | `~/.sbt/repositories` with `[repositories]`, `local`, `cache: <url>`, and `-Dsbt.override.build.repos=true` so builds' own resolvers are ignored (not tested) |
+| coursier | `COURSIER_REPOSITORIES="ivy2Local\|<url>"` (`\|`-separated, the `-r` syntax; not tested) |
+
+**Choices.** One repository per cache, rather than one cache answering for several under
+sub-paths: the core's router already gives every cache its prefix, and a cache that tried a
+second repository on a 404 would fall back behind the client's back (R17). Strict layout by
+default, as Nexus's strict layout policy: a mistyped or odd path costs no upstream call, and a
+mutable file can never be kept as immutable. SNAPSHOT files are mutable even when timestamped,
+as R5 says: a repository may delete or rebuild them. A 404 is remembered for two minutes: long
+enough that a Gradle build asking several repositories for each module asks each once, short
+enough that a release published while builds run shows up within two.
+
+**Checked** on 2026-11-29: Maven's repository layout reference (paths, `baseVersion` against the
+timestamped `version` of a deployed SNAPSHOT) and its repository metadata reference (the three
+levels and what each holds); Maven's `ArtifactUtils.isSnapshot` and `Artifact.VERSION_FILE_PATTERN`;
+Central's publishing requirements (`.md5` and `.sha1` required, `.sha256` and `.sha512` optional,
+an `.asc` per file, no SNAPSHOT versions); Maven Resolver 1.9's HTTP transporter (`Cache-Control:
+no-cache, no-store` and `Pragma: no-cache` on every request, `Range` with `If-Unmodified-Since`
+to resume) and checksum extractors (`x-checksum-sha1`/`-md5` "Central style", Google's
+`x-goog-meta-checksum-*`, the Nexus 2 `ETag`), and `ChecksumValidator` (provided, then included,
+then external checksums); Gradle's `HttpResponseResource` (`X-Checksum-Sha1`, the Nexus `ETag`),
+`DefaultCacheAwareExternalResourceAccessor` (`HEAD`, then `.sha1` only when it has a candidate
+file) and its dependency caching docs; sbt's proxy repository docs; coursier's
+`COURSIER_REPOSITORIES`; Nexus OSS's Maven proxy (strict layout policy, its path parser, version
+policy, a cache controller of its own for metadata) and Reposilite's mirror service (in-flight
+fetches coalesced, a metadata max age, hosts tried in order on a 404). Answers checked with
+`HEAD`: repo.maven.apache.org (`x-checksum-sha1`/`-md5` on every file, no `.sha256` or `.sha512`
+for guava 33.3.1 or spring-boot 4.0.0, `.meta/prefixes.txt` and `archetype-catalog.xml`
+present), plugins.gradle.org/m2 (303s, `x-checksum-sha1` on metadata), maven.google.com (301 to
+dl.google.com, `.sha256` files, no checksum fields), repo.spring.io (Artifactory:
+`x-checksum-sha256`), repository.apache.org (Nexus 2: `ETag: "{SHA1{...}}"`).
 
 ## apt
 

@@ -436,8 +436,41 @@ async fn upstream_answer(
             "see {{BASE}}/file, as of 2022",
         ),
         ["n", n] => text(200, &[], n),
+        // Bodies naming their own SHA-256 in a field, rightly or not, and checksum files beside
+        // bodies, one wrong, one missing.
+        ["summed"] => {
+            let sum = hex(b"summed body");
+            text(
+                200,
+                &[("x-sum-sha1", "not checked"), ("x-sum-sha256", &sum)],
+                "summed body",
+            )
+        }
+        // A mebibyte, so the head and the first bytes reach the client before the mismatch.
+        ["missummed"] => reply(
+            200,
+            &[
+                ("content-length", "1048576"),
+                ("x-sum-sha256", &hex(b"another body")),
+            ],
+            data_body(1 << 20, None),
+        ),
+        ["wrongsum"] => reply(
+            200,
+            &[("content-length", "1048576")],
+            data_body(1 << 20, None),
+        ),
+        ["checked"] => text(200, &[], "checked body"),
+        ["checked.sha256"] => text(200, &[], &format!("{}  checked\n", hex(b"checked body"))),
+        ["wrongsum.sha256"] => text(200, &[], &hex(b"another body")),
+        ["nosum"] => text(200, &[], "unsummed body"),
         _ => text(404, &[], "no such path"),
     }
+}
+
+/// The SHA-256 of `body`, in hex.
+fn hex(body: &[u8]) -> String {
+    Digest::from_bytes(Sha256::digest(body).into()).to_string()
 }
 
 async fn start_upstream() -> (SocketAddr, Arc<UpstreamState>) {
@@ -506,8 +539,8 @@ impl Protocol for Proto {
         };
         match kind {
             // `j`: its errors are worded by the protocol; `q`: so are they, and a final 401 or
-            // 403 is answered as a 404.
-            "i" | "j" | "q" => {}
+            // 403 is answered as a 404; `c`: checked against the checksum file beside it.
+            "i" | "j" | "q" | "c" => {}
             // `k`: the protocol names `localhost` as a redirect host for it.
             "k" => {
                 for upstream in &mut plan.upstreams {
@@ -520,9 +553,9 @@ impl Protocol for Proto {
                     ttl: Duration::ZERO,
                 }
             }
-            // `t`: recorded under its digest too, as `d/<digest>/<rest>`; `c`: compressible
+            // `t`: recorded under its digest too, as `d/<digest>/<rest>`; `g`: compressible
             // ([`Proto::compressible`]).
-            "h" | "t" | "c" => {
+            "h" | "t" | "g" => {
                 plan.class = Class::Mutable {
                     ttl: Duration::from_hours(1),
                 }
@@ -546,7 +579,7 @@ impl Protocol for Proto {
                 plan.class = Class::Synthesised;
                 plan.upstreams.clear();
             }
-            // `e` is compressible too ([`Proto::compressible`]), as `c` is.
+            // `e` is compressible too ([`Proto::compressible`]), as `g` is.
             "r" | "e" => {
                 plan.class = Class::Mutable {
                     ttl: Duration::from_hours(1),
@@ -614,6 +647,31 @@ impl Protocol for Proto {
             .then_some("docker-content-digest")
     }
 
+    fn stored_fields(&self) -> &'static [&'static str] {
+        &["x-sum-sha1"]
+    }
+
+    fn answer_digest(&self, _plan: &Plan, headers: &Headers) -> Option<Digest> {
+        headers.get("x-sum-sha256")?.parse().ok()
+    }
+
+    fn checksum_request(&self, plan: &Plan) -> Option<UpstreamRequest> {
+        plan.key.as_str().starts_with("c/").then(|| {
+            let mut request = plan.upstreams[0].clone();
+            request.url.push_str(".sha256");
+            request
+        })
+    }
+
+    fn checksum(&self, document: &[u8]) -> Option<Digest> {
+        std::str::from_utf8(document)
+            .ok()?
+            .split_whitespace()
+            .next()?
+            .parse()
+            .ok()
+    }
+
     fn digest_key(&self, plan: &Plan, digest: &Digest) -> Option<CacheKey> {
         let rest = plan.key.as_str().strip_prefix("t/")?;
         Some(CacheKey::new(format!("d/{digest}/{rest}")))
@@ -628,7 +686,7 @@ impl Protocol for Proto {
     }
 
     fn compressible(&self, plan: &Plan) -> bool {
-        ["c/", "e/"]
+        ["g/", "e/"]
             .iter()
             .any(|kind| plan.key.as_str().starts_with(kind))
     }
@@ -1544,6 +1602,89 @@ async fn a_digest_mismatch_commits_nothing_and_aborts_every_waiter() {
 }
 
 #[tokio::test]
+async fn a_protocols_own_fields_are_stored_and_replayed() {
+    let h = Harness::new().await;
+    for result in ["miss", "hit"] {
+        let reply = h.get("/i/summed").await;
+        assert_eq!(reply.text(), "summed body", "{result}");
+        assert_eq!(reply.header("x-sum-sha1"), "not checked", "{result}");
+        // Only the fields the protocol names.
+        assert_eq!(reply.header("x-sum-sha256"), "", "{result}");
+    }
+    assert_eq!(h.upstream.count("/summed"), 1);
+    let entry = h
+        .metadata
+        .get_entry(Harness::key("/i/summed"))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(entry.headers.get("x-sum-sha1"), Some("not checked"));
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn a_body_is_verified_against_the_digest_its_answer_names() {
+    let h = Harness::new().await;
+    assert_eq!(h.get("/i/summed").await.text(), "summed body");
+    let wrong = h.get("/i/missummed").await;
+    assert_eq!(wrong.status, 200);
+    assert!(wrong.body.is_err(), "an aborted stream, not a complete one");
+    assert!(
+        h.metadata
+            .get_entry(Harness::key("/i/missummed"))
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(h.metric("cachedaddy_verification_failures_total"), 1);
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn a_published_checksum_file_is_fetched_first_and_verifies_the_body() {
+    let h = Harness::new().await;
+    for _ in 0..2 {
+        assert_eq!(h.get("/c/checked").await.text(), "checked body");
+    }
+    // Asked once, before the body; a hit asks for neither.
+    let order: Vec<String> = h
+        .upstream
+        .seen
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|seen| seen.path.clone())
+        .collect();
+    assert_eq!(order, ["/checked.sha256", "/checked"]);
+
+    let wrong = h.get("/c/wrongsum").await;
+    assert!(wrong.body.is_err(), "a mismatch is an aborted stream");
+    assert!(
+        h.metadata
+            .get_entry(Harness::key("/c/wrongsum"))
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(h.metric("cachedaddy_verification_failures_total"), 1);
+
+    // No checksum file published: stored unverified.
+    assert_eq!(h.get("/c/nosum").await.text(), "unsummed body");
+    assert_eq!(h.upstream.count("/nosum.sha256"), 1);
+    assert!(
+        h.metadata
+            .get_entry(Harness::key("/c/nosum"))
+            .await
+            .unwrap()
+            .is_some()
+    );
+    // Objects of other plans never ask for one.
+    assert_eq!(h.get("/i/checked").await.text(), "checked body");
+    assert_eq!(h.upstream.count("/checked.sha256"), 1);
+    h.stop().await;
+}
+
+#[tokio::test]
 async fn a_failed_upstream_body_reaches_every_waiter() {
     let h = Harness::new().await;
     let first = h.send("GET", "/i/broken", &[]).await;
@@ -1668,7 +1809,7 @@ async fn a_compressible_document_is_served_in_the_best_coding_each_client_accept
     let plain = document(20_000);
     for upstream in ["identity", "gzip", "br", "zstd"] {
         let h = Harness::new().await;
-        let path = format!("/c/coded/{upstream}/20000");
+        let path = format!("/g/coded/{upstream}/20000");
         // Cold, to a client that takes gzip alone: as upstream sent it, or decoded on the way.
         let cold = h
             .get_with(&path, &[("accept-encoding", "gzip, deflate")])
@@ -1799,7 +1940,7 @@ async fn a_small_document_has_no_variants_and_an_artefact_is_never_coded() {
     let h = Harness::new().await;
     // Below the threshold: stored and served as upstream sent it.
     let small = usize::try_from(MIN_DERIVE).unwrap() / 2;
-    let path = format!("/c/coded/identity/{small}");
+    let path = format!("/g/coded/identity/{small}");
     h.get(&path).await;
     let reply = h.get_with(&path, &[("accept-encoding", "gzip")]).await;
     assert_eq!(reply.header("content-encoding"), "");
@@ -1849,14 +1990,14 @@ async fn a_large_packument_travels_coded_both_ways() {
     let (_, warm_before) = measure(mark);
     // After.
     let mark = measure((0, 0));
-    h.get_with(&format!("/c/packument/{LEN}"), &npm).await;
+    h.get_with(&format!("/g/packument/{LEN}"), &npm).await;
     let (up_after, cold_after) = measure(mark);
     let mark = measure((0, 0));
-    h.get_with(&format!("/c/packument/{LEN}"), &npm).await;
+    h.get_with(&format!("/g/packument/{LEN}"), &npm).await;
     let (_, warm_after) = measure(mark);
     let mark = measure((0, 0));
     h.get_with(
-        &format!("/c/packument/{LEN}"),
+        &format!("/g/packument/{LEN}"),
         &[("accept-encoding", "gzip, zstd")],
     )
     .await;

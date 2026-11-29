@@ -67,6 +67,8 @@ impl Registry {
         registry.protocol.add(cachedaddy_proto_apt::Factory);
         #[cfg(feature = "proto-http")]
         registry.protocol.add(cachedaddy_proto_http::Factory);
+        #[cfg(feature = "proto-maven")]
+        registry.protocol.add(cachedaddy_proto_maven::Factory);
         #[cfg(feature = "proto-npm")]
         registry.protocol.add(cachedaddy_proto_npm::Factory);
         #[cfg(feature = "proto-oci")]
