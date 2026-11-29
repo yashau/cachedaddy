@@ -4,10 +4,11 @@
 use std::time::Duration;
 
 use cachedaddy_api::{
-    Bytes, Checksum, Class, Digest, Error, Headers, Method, Plan, Protocol as _, Request,
+    Bytes, Checksum, ChecksumDocument, Class, Digest, Document, Error, Headers, Method, Plan,
+    Protocol as _, Request,
 };
 
-use crate::{Maven, MavenConfig};
+use crate::{Maven, MavenConfig, read_checksum};
 
 const CENTRAL: &str = "https://repo.maven.apache.org/maven2";
 const SHA256: &str = "6c81adaaa016881aa4f1e26a6728d6601c785a8fb4411b3b76fe28cfc7ffa71f";
@@ -341,36 +342,101 @@ fn the_checksum_fields_are_kept_and_name_the_answers_digests() {
     assert_eq!(maven.answer_checksums(&plan, &bad), []);
 }
 
-#[test]
-fn sha256_files_are_asked_for_artefacts_only_when_configured() {
-    let off = cache("");
-    let artefact = plan(&off, "/androidx/core/core/1.15.0/core-1.15.0.pom").unwrap();
-    assert_eq!(off.checksum_request(&artefact), None);
-    let on = cache("upstream = 'https://dl.google.com/dl/android/maven2'\nsha256_files = true");
-    let artefact = plan(&on, "/androidx/core/core/1.15.0/core-1.15.0.pom").unwrap();
-    let checksum = on.checksum_request(&artefact).unwrap();
-    assert_eq!(
-        checksum.url,
-        "https://dl.google.com/dl/android/maven2/androidx/core/core/1.15.0/core-1.15.0.pom.sha256"
-    );
-    assert_eq!(checksum.method, Method::Get);
-    let snapshot = plan(&on, "/org/example/lib/1.0-SNAPSHOT/lib-1.0-SNAPSHOT.jar").unwrap();
-    assert!(on.checksum_request(&snapshot).is_some());
-    for target in [
-        "/androidx/core/core/1.15.0/core-1.15.0.pom.sha1",
-        "/androidx/core/core/1.15.0/core-1.15.0.pom.sha256",
-        "/androidx/core/core/1.15.0/core-1.15.0.pom.asc",
-        "/androidx/core/core/maven-metadata.xml",
-        "/archetype-catalog.xml",
-    ] {
-        let plan = plan(&on, target).unwrap();
-        assert_eq!(on.checksum_request(&plan), None, "{target}");
+fn checksum_document(path: &str) -> ChecksumDocument {
+    ChecksumDocument {
+        path: path.to_owned(),
+        headers: Headers::new(),
+        fetch: true,
+    }
+}
+
+fn get(path: &str) -> Request {
+    Request {
+        method: Method::Get,
+        path: path.to_owned(),
+        query: None,
+        headers: Headers::new(),
+        base_url: "http://cache.test".to_owned(),
+        body: Bytes::new(),
     }
 }
 
 #[test]
-fn checksum_files_are_read_in_every_common_form() {
+fn checksum_files_are_named_for_release_artefacts_in_the_order_configured() {
+    let documents = |maven: &Maven, path: &str| {
+        let request = get(path);
+        let plan = maven.classify(&request).unwrap();
+        maven.checksum_documents(&request, &plan)
+    };
+    let pom = "/androidx/core/core/1.15.0/core-1.15.0.pom";
+    let central = cache("");
+    assert_eq!(
+        documents(&central, pom),
+        [checksum_document(&format!("{pom}.sha512"))]
+    );
+    // Another repository checks none unless told to.
+    assert_eq!(
+        documents(&cache("upstream = 'https://plugins.gradle.org/m2'"), pom),
+        []
+    );
+    let google = cache(
+        "upstream = 'https://dl.google.com/dl/android/maven2'\nchecksum_files = ['sha256', 'sha1']",
+    );
+    assert_eq!(
+        documents(&google, pom),
+        [
+            checksum_document(&format!("{pom}.sha256")),
+            checksum_document(&format!("{pom}.sha1")),
+        ]
+    );
+    // Each one is a release file of its own, fetched like any.
+    let request = get(&format!("{pom}.sha256"));
+    assert_eq!(google.classify(&request).unwrap().class, Class::Immutable);
+    assert_eq!(documents(&cache("checksum_files = []"), pom), []);
+    for target in [
+        "/org/example/lib/1.0-SNAPSHOT/lib-1.0-SNAPSHOT.jar",
+        "/org/example/lib/1.0-SNAPSHOT/lib-1.0-20250101.120000-1.jar",
+        "/androidx/core/core/1.15.0/core-1.15.0.pom.sha1",
+        "/androidx/core/core/1.15.0/core-1.15.0.pom.sha512",
+        "/androidx/core/core/1.15.0/core-1.15.0.pom.asc",
+        "/androidx/core/core/maven-metadata.xml",
+        "/archetype-catalog.xml",
+    ] {
+        assert_eq!(documents(&google, target), [], "{target}");
+    }
+}
+
+#[test]
+fn a_checksum_file_counts_only_in_its_own_algorithm() {
     let maven = cache("");
+    let request = get("/androidx/core/core/1.15.0/core-1.15.0.pom");
+    let read = |extension: &str, body: &str| {
+        maven.document_checksums(
+            &request,
+            &checksum_document(&format!("{}.{extension}", request.path)),
+            Document {
+                headers: Headers::new(),
+                body: Bytes::from(body.to_owned()),
+            },
+        )
+    };
+    let sha256 = Checksum::from(SHA256.parse::<Digest>().unwrap());
+    assert_eq!(
+        read("sha256", &format!("{SHA256}  core-1.15.0.pom\n")),
+        [sha256]
+    );
+    let sha512 = "ab".repeat(64);
+    assert_eq!(
+        read("sha512", &sha512),
+        [Checksum::from_hex(&sha512).unwrap()]
+    );
+    assert_eq!(read("sha512", SHA256), []);
+    assert_eq!(read("sha1", SHA256), []);
+    assert_eq!(read("sha256", "<html>not found</html>"), []);
+}
+
+#[test]
+fn checksum_files_are_read_in_every_common_form() {
     let digest: Digest = SHA256.parse().unwrap();
     for document in [
         SHA256.to_owned(),
@@ -381,7 +447,7 @@ fn checksum_files_are_read_in_every_common_form() {
         format!("SHA256 (core-1.15.0.pom) = {SHA256}\n"),
     ] {
         assert_eq!(
-            maven.checksum(document.as_bytes()),
+            read_checksum(document.as_bytes()),
             Some(Checksum::from(digest)),
             "{document:?}"
         );
@@ -392,6 +458,6 @@ fn checksum_files_are_read_in_every_common_form() {
         "<html>not found</html>",
         "\u{ff}",
     ] {
-        assert_eq!(maven.checksum(document.as_bytes()), None, "{document:?}");
+        assert_eq!(read_checksum(document.as_bytes()), None, "{document:?}");
     }
 }

@@ -20,6 +20,7 @@
 //!   teams, hooks) with 404; without asking upstream (R43).
 
 mod config;
+mod integrity;
 mod json;
 mod path;
 
@@ -27,8 +28,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use cachedaddy_api::{
-    BoxFuture, Bytes, CacheKey, Checksum, Class, Document, Error, Headers, Method, Plan, Request,
-    Result, UpstreamRequest,
+    BoxFuture, Bytes, CacheKey, Checksum, ChecksumDocument, Class, Document, Error, Headers,
+    Method, Plan, Request, Result, UpstreamRequest,
 };
 
 pub use config::{NpmConfig, Online, Upstream};
@@ -372,7 +373,8 @@ impl cachedaddy_api::Protocol for Npm {
 
     /// A tarball's `integrity` as npm knows it from the packument or the lockfile: pacote sends
     /// it as `pacote-integrity` (an SRI, SHA-512 for every package published since 2017, SHA-1
-    /// for older ones). Other clients send none, and their tarballs are checked by length only.
+    /// for older ones). Other clients send none: their tarballs are checked against the cached
+    /// packument instead ([`Npm::checksum_documents`](cachedaddy_api::Protocol::checksum_documents)).
     fn request_checksums(&self, request: &Request, plan: &Plan) -> Vec<Checksum> {
         if plan.class != Class::Immutable {
             return Vec::new();
@@ -381,6 +383,79 @@ impl cachedaddy_api::Protocol for Npm {
             .headers
             .get("pacote-integrity")
             .map_or_else(Vec::new, Checksum::from_sri)
+    }
+
+    /// For a tarball whose client names no integrity (npm 6, Yarn, pnpm, bun): its package's
+    /// packument, abbreviated (what installers fetch) or else full, when one is cached through
+    /// the alias the request came by, fresh or stale, or being fetched for a client already. A
+    /// published version's `integrity` never changes (npm never lets a name and version be published twice), so a stale packument
+    /// names it as well as a fresh one. Never fetched for it: a client installing from a
+    /// lockfile asks for no packument, and fetching one per tarball would cost the registry
+    /// more than the tarballs.
+    fn checksum_documents(&self, request: &Request, plan: &Plan) -> Vec<ChecksumDocument> {
+        let Ok(Target::Tarball(name, _)) = path::package_target(&request.path) else {
+            return Vec::new();
+        };
+        if plan.class != Class::Immutable {
+            return Vec::new();
+        }
+        let path = format!("/{}", name.escaped());
+        let mut abbreviated = Headers::new();
+        abbreviated.append("accept", ABBREVIATED);
+        vec![
+            ChecksumDocument {
+                path: path.clone(),
+                headers: abbreviated,
+                fetch: false,
+            },
+            ChecksumDocument {
+                path,
+                headers: Headers::new(),
+                fetch: false,
+            },
+        ]
+    }
+
+    /// The tarball's version's `dist.integrity` (or, for a version older than integrity, its
+    /// `dist.shasum`), when its `dist.tarball` is the file asked for. The version is the file
+    /// name's, `<name>-<version>.tgz`, as the registry names every tarball.
+    fn document_checksums(
+        &self,
+        request: &Request,
+        _source: &ChecksumDocument,
+        document: Document,
+    ) -> Vec<Checksum> {
+        let Ok(Target::Tarball(name, file)) = path::package_target(&request.path) else {
+            return Vec::new();
+        };
+        let Some(version) = file
+            .strip_prefix(name.bare())
+            .and_then(|rest| rest.strip_prefix('-'))
+            .and_then(|rest| rest.strip_suffix(".tgz"))
+        else {
+            return Vec::new();
+        };
+        let Some(dist) = integrity::dist(&document.body, version) else {
+            return Vec::new();
+        };
+        let same_file = dist
+            .tarball
+            .as_deref()
+            .is_some_and(|url| url.ends_with(&format!("/-/{file}")));
+        if !same_file {
+            return Vec::new();
+        }
+        match (
+            dist.integrity.as_deref().map(Checksum::from_sri),
+            dist.shasum,
+        ) {
+            (Some(checksums), _) if !checksums.is_empty() => checksums,
+            (_, Some(shasum)) => Checksum::from_hex(&shasum)
+                .filter(|checksum| checksum.algorithm == cachedaddy_api::Algorithm::Sha1)
+                .into_iter()
+                .collect(),
+            _ => Vec::new(),
+        }
     }
 }
 

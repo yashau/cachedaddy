@@ -15,8 +15,9 @@
 //!
 //! Every file is stored as upstream sent it, with the repository's `x-checksum-*` fields, which
 //! Maven Resolver and Gradle read instead of fetching the `.sha1`. An artefact is verified
-//! against upstream's SHA-256 when the repository gives one: its `x-checksum-sha256` field, or
-//! with `sha256_files = true` its `.sha256` file, fetched first.
+//! against every digest the repository gives for it: its `x-checksum-sha1`, `-sha256` and
+//! `-sha512` fields, and a release artefact the first of its `checksum_files` the repository
+//! has (`.sha512` by default on Maven Central), fetched through the cache first.
 
 mod config;
 mod path;
@@ -25,11 +26,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use cachedaddy_api::{
-    Algorithm, BoxFuture, CacheKey, Checksum, Class, Error, Headers, Method, Plan, Request, Result,
-    UpstreamRequest,
+    Algorithm, BoxFuture, CacheKey, Checksum, ChecksumDocument, Class, Document, Error, Headers,
+    Method, Plan, Request, Result, UpstreamRequest,
 };
 
-pub use config::{Layout, MavenConfig, Upstream, Upstreams, Versions};
+pub use config::{ChecksumFile, Layout, MavenConfig, Upstream, Upstreams, Versions};
 
 use path::{Kind, Path};
 
@@ -169,25 +170,50 @@ impl cachedaddy_api::Protocol for Maven {
         .collect()
     }
 
-    fn checksum_request(&self, plan: &Plan) -> Option<UpstreamRequest> {
-        if !self.config.sha256_files {
-            return None;
-        }
-        // The key is a path already decoded and checked.
-        let path = Path::parse(plan.key.as_str()).ok()?;
-        let artefact = matches!(path.kind(), Kind::Release | Kind::Snapshot)
+    /// A release artefact's `checksum_files`, in order, each fetched through the cache: so the
+    /// file is the entry a client asking for it gets, and a missing one is remembered like any
+    /// 404. Not for a checksum file or a signature, and not for a SNAPSHOT's files, which a
+    /// repository may replace between the artefact's fetch and its checksum file's (both
+    /// mutable, each fresh for its own TTL); their `x-checksum-*` fields still count.
+    fn checksum_documents(&self, request: &Request, plan: &Plan) -> Vec<ChecksumDocument> {
+        let Ok(path) = Path::parse(&request.path) else {
+            return Vec::new();
+        };
+        let artefact = plan.class == Class::Immutable
+            && path.kind() == Kind::Release
             && path.checksum().is_none()
             && !path.signature();
         if !artefact {
-            return None;
+            return Vec::new();
         }
-        let mut request = plan.upstreams.first()?.clone();
-        request.url.push_str(".sha256");
-        Some(request)
+        self.config
+            .checksum_files()
+            .iter()
+            .map(|file| ChecksumDocument {
+                path: format!("{}.{}", request.path, file.extension()),
+                headers: Headers::new(),
+                fetch: true,
+            })
+            .collect()
     }
 
-    fn checksum(&self, document: &[u8]) -> Option<Checksum> {
-        read_checksum(document)
+    /// The digest in the checksum file, if it is one of the file's own algorithm.
+    fn document_checksums(
+        &self,
+        _request: &Request,
+        source: &ChecksumDocument,
+        document: Document,
+    ) -> Vec<Checksum> {
+        let algorithm = match source.path.rsplit_once('.').map(|(_, extension)| extension) {
+            Some("sha512") => Algorithm::Sha512,
+            Some("sha256") => Algorithm::Sha256,
+            Some("sha1") => Algorithm::Sha1,
+            _ => return Vec::new(),
+        };
+        read_checksum(&document.body)
+            .filter(|checksum| checksum.algorithm == algorithm)
+            .into_iter()
+            .collect()
     }
 }
 
