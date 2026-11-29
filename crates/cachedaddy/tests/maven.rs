@@ -1,8 +1,8 @@
 //! The `maven` protocol end to end, in process, through the binary's own path: the configuration
 //! loaded with the compiled-in registry, every plugin built (fs and redb on a scratch directory),
 //! the fetcher and the server; against a fake repository on 127.0.0.1 inside the test, shaped as
-//! Maven Central (checksum fields in every answer) and Google's repository (`.sha256` files
-//! beside each file, no fields). No other network.
+//! Maven Central (checksum fields in every answer, `.sha512` files beside some) and Google's
+//! repository (`.sha256` files beside each file, no fields). No other network.
 #![cfg(all(feature = "proto-maven", feature = "blob-fs", feature = "meta-redb"))]
 
 use std::convert::Infallible;
@@ -22,7 +22,7 @@ use http::{HeaderMap, StatusCode};
 use http_body_util::{BodyExt as _, Full};
 use hyper::body::Incoming;
 use hyper_util::rt::TokioIo;
-use sha2::{Digest as _, Sha256};
+use sha2::{Digest as _, Sha256, Sha512};
 use tokio::net::{TcpListener, TcpStream};
 
 /// The TTLs of a test that waits for an entry to expire ([`Cache::start_with_ttl`]).
@@ -43,6 +43,21 @@ const METADATA_SHA1: &str = "1126a334b87160e2fcad658dec76c2a23299d348";
 fn sha256(body: &str) -> String {
     Digest::from_bytes(Sha256::digest(body.as_bytes()).into()).to_string()
 }
+
+fn sha512(body: &str) -> String {
+    use std::fmt::Write as _;
+    Sha512::digest(body.as_bytes())
+        .iter()
+        .fold(String::new(), |mut hex, byte| {
+            let _ = write!(hex, "{byte:02x}");
+            hex
+        })
+}
+
+/// Central artefacts with a `.sha512` beside them: `summed` its own, `missummed` another body's
+/// (and no checksum fields, so the file is all that can tell).
+const SUMMED: &str = "/org/example/summed/1.0/summed-1.0.jar";
+const MISSUMMED: &str = "/org/example/missummed/1.0/missummed-1.0.jar";
 
 // ---------------------------------------------------------------------------------------------
 // The fake repository.
@@ -135,6 +150,13 @@ fn answer(
             }
         }
         t if t == central(SNAPSHOT) => reply(200, &[], "snapshot bytes"),
+        t if t == central(SUMMED) || t == central(MISSUMMED) => reply(200, &[], "summed jar"),
+        t if t == format!("/maven2{SUMMED}.sha512") => reply(
+            200,
+            &[("content-type", "text/plain")],
+            &format!("{}  summed-1.0.jar\n", sha512("summed jar")),
+        ),
+        t if t == format!("/maven2{MISSUMMED}.sha512") => reply(200, &[], &sha512("other jar")),
         "/maven2/org/example/plus/1.0+b1/plus-1.0+b1.pom" => reply(200, &[], "plus"),
         "/google/androidx/core/core/1.15.0/core-1.15.0.pom" => reply(200, &[], "google pom"),
         "/google/androidx/core/core/1.15.0/core-1.15.0.pom.sha256" => {
@@ -219,7 +241,7 @@ impl Cache {
             hosts = ["maven.test"]
             path_prefix = "/google"
             upstream = "http://{repository_address}/google"
-            sha256_files = true
+            checksum_files = ["sha256"]
 
             [blob]
             type = "fs"
@@ -550,9 +572,99 @@ async fn an_artefact_is_verified_against_the_upstreams_sha256() {
     assert_eq!(tampered.status, 200, "{tampered:?}");
     assert!(tampered.body.is_err(), "{tampered:?}");
     assert!(!cache.committed("google", aar).await);
-    // The checksum file itself is served as a file of its own, unverified.
+    // The checksum file itself is served as a file of its own, unverified, and was kept by the
+    // artefact's fetch, so it does not go upstream again.
     let sum = cache.get(&format!("/google{pom}.sha256")).await;
     assert_eq!(sum.text(), sha256("google pom"));
+    assert_eq!(
+        cache
+            .repository
+            .requests(&format!("/google{pom}.sha256"))
+            .len(),
+        1
+    );
+    cache.stop().await;
+}
+
+#[tokio::test]
+async fn a_central_artefact_is_verified_against_its_sha512_file_when_there_is_one() {
+    let cache = Cache::start().await;
+    let summed = cache.get(&format!("/central{SUMMED}")).await;
+    assert_eq!(summed.text(), "summed jar");
+    assert!(cache.committed("central", SUMMED).await);
+    let order: Vec<String> = cache
+        .repository
+        .seen
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|seen| seen.target.clone())
+        .collect();
+    assert_eq!(
+        order,
+        [
+            format!("/maven2{SUMMED}.sha512"),
+            format!("/maven2{SUMMED}")
+        ]
+    );
+    // Maven or Gradle asking for the file after the artefact gets the entry its fetch kept.
+    let file = cache.get(&format!("/central{SUMMED}.sha512")).await;
+    assert_eq!(
+        file.text(),
+        format!("{}  summed-1.0.jar\n", sha512("summed jar"))
+    );
+    assert_eq!(file.header("content-type"), "text/plain");
+    assert_eq!(
+        cache
+            .repository
+            .requests(&format!("/maven2{SUMMED}.sha512"))
+            .len(),
+        1
+    );
+
+    let wrong = cache.get(&format!("/central{MISSUMMED}")).await;
+    assert_eq!(wrong.status, 200, "{wrong:?}");
+    assert!(
+        wrong.body.is_err(),
+        "a mismatch is an aborted body: {wrong:?}"
+    );
+    assert!(!cache.committed("central", MISSUMMED).await);
+
+    // No `.sha512` published (most of Central): the artefact is served and kept all the same,
+    // checked by its fields, and the file's 404 is remembered for the client that asks next.
+    assert_eq!(
+        cache.get(&format!("/central{POM}")).await.text(),
+        "<project/>"
+    );
+    assert!(cache.committed("central", POM).await);
+    assert_eq!(
+        cache.get(&format!("/central{POM}.sha512")).await.status,
+        404
+    );
+    assert_eq!(
+        cache
+            .repository
+            .requests(&format!("/maven2{POM}.sha512"))
+            .len(),
+        1
+    );
+    // A SNAPSHOT's files and checksum files themselves ask for none.
+    assert_eq!(
+        cache.get(&format!("/central{SNAPSHOT}")).await.text(),
+        "snapshot bytes"
+    );
+    assert!(
+        cache
+            .repository
+            .requests(&format!("/maven2{SNAPSHOT}.sha512"))
+            .is_empty()
+    );
+    assert!(
+        cache
+            .repository
+            .requests(&format!("/maven2{POM}.sha512.sha512"))
+            .is_empty()
+    );
     cache.stop().await;
 }
 
@@ -582,7 +694,8 @@ fn check_config_accepts_the_example() {
         r#"negative_ttl = "2m""#,
         r#"versions = "release""#,
         r#"layout = "strict""#,
-        "sha256_files = true",
+        r#"checksum_files = ["sha256"]"#,
+        r#"checksum_files = ["sha512"]"#,
     ] {
         assert!(stdout.contains(printed), "{printed} not in:\n{stdout}");
     }

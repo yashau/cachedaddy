@@ -252,23 +252,34 @@ pub trait Protocol: Send + Sync + Debug {
         Vec::new()
     }
 
-    /// A checksum file the upstream publishes beside the object of `plan` (a Maven
-    /// repository's `.sha256` or `.sha512`), fetched before the object when a fetch that is not
-    /// a revalidation starts and the plan names no expected digest. A `200` answer of at most
-    /// 4 KiB goes to [`Protocol::checksum`], and the digest it reads joins the fetch's expected
-    /// digests. Any other answer, a failure, or a document `checksum` cannot read leaves the
-    /// object unverified by it (a missing file is the usual case). It is not stored. The default
-    /// names none, so nothing is fetched first.
-    fn checksum_request(&self, plan: &Plan) -> Option<UpstreamRequest> {
-        let _ = plan;
-        None
+    /// Documents of the same cache that may name the digest of `plan`'s object, tried in order
+    /// before a fetch that is not a revalidation, when nothing else names one yet (no
+    /// [`Plan::expected_digest`], no [`Protocol::request_checksums`]): a Maven repository's
+    /// `.sha512` file beside an artefact, the cached packument holding an npm tarball's
+    /// `dist.integrity`. The first one at hand goes to [`Protocol::document_checksums`], and the
+    /// digests it reads join the fetch's expected digests. One not at hand is skipped: not
+    /// cached, or for a [`ChecksumDocument::fetch`] one, not found upstream (the usual case for
+    /// an optional checksum file), failed, or too large for the memory cap. When none is, or
+    /// the one read names nothing, the object is not verified by them. Each is classified as a
+    /// `GET` of its path with its fields and the request's `base_url`, and must be
+    /// [`Class::Immutable`] or [`Class::Mutable`]. The default names none.
+    fn checksum_documents(&self, request: &Request, plan: &Plan) -> Vec<ChecksumDocument> {
+        let _ = (request, plan);
+        Vec::new()
     }
 
-    /// Reads the digest out of the document a [`Protocol::checksum_request`] fetched, or `None`
-    /// if it holds none. The default reads none.
-    fn checksum(&self, document: &[u8]) -> Option<Checksum> {
-        let _ = document;
-        None
+    /// Reads the digests of `request`'s object out of the document `source` names
+    /// ([`Protocol::checksum_documents`]): its fields and its whole body, never coded. Called on
+    /// a blocking-task pool with a document that fits the memory cap. None, for a document that
+    /// names no digest of it (or cannot be read). The default reads none.
+    fn document_checksums(
+        &self,
+        request: &Request,
+        source: &ChecksumDocument,
+        document: Document,
+    ) -> Vec<Checksum> {
+        let _ = (request, source, document);
+        Vec::new()
     }
 
     /// Hosts a redirect from `upstream` may lead to, besides the upstream's own and the cache's
@@ -537,6 +548,24 @@ pub struct UpstreamRequest {
     /// Fields to send, such as `Accept`. The core adds the upstream's configured credentials,
     /// validators and trace context; it never forwards the client's credentials.
     pub headers: Headers,
+}
+
+/// A document of a cache that may name the digest of an object of the same cache
+/// ([`Protocol::checksum_documents`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChecksumDocument {
+    /// Its path below the cache's prefix.
+    pub path: String,
+    /// The fields it is classified with, such as npm's `Accept` for the abbreviated packument.
+    pub headers: Headers,
+    /// Whether it is fetched when it is not cached: served to the core as to a client (looked
+    /// up, coalesced with clients' requests for it, revalidated past its TTL, a 404
+    /// remembered), so it becomes the entry clients read. Otherwise only a copy already stored
+    /// is read, fresh or stale, or the one a fetch already under way for a client is bringing
+    /// in (joined, as another client would join it), and upstream is never asked for it: for a
+    /// document that only sometimes is at hand and whose digests never change (a packument's
+    /// for a published version).
+    pub fetch: bool,
 }
 
 /// A small document held whole: a rewritten index page or a synthesised file. The core bounds

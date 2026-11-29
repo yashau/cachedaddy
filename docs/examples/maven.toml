@@ -41,14 +41,15 @@ fetch = { redirect_hosts = ["plugins-artifacts.gradle.org", "repo.maven.apache.o
 
 # Google's Maven repository (maven.google.com answers every path with a 301 to this one). It
 # publishes a .sha256 file beside each file, and no checksum fields, so each artefact miss fetches
-# its .sha256 first and the artefact is verified against it.
+# its .sha256 first (Central's caches fetch the .sha512, the default) and the artefact is verified
+# against it.
 [[cache]]
 name = "google"
 type = "maven"
 hosts = ["cache.example.org"]
 path_prefix = "/google"
 upstream = "https://dl.google.com/dl/android/maven2"
-sha256_files = true
+checksum_files = ["sha256"]
 
 # A SNAPSHOT repository: SNAPSHOT files and their metadata revalidated every 2 minutes.
 [[cache]]

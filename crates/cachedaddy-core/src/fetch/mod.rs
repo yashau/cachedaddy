@@ -17,6 +17,7 @@
 //!   the hot index, so the evictor leaves them alone ([`crate::pins`]). A write that finds the
 //!   disk full fails that fetch's commit, is counted, and wakes the evictor.
 
+mod checksums;
 mod coded;
 mod coding;
 mod dependent;
@@ -71,9 +72,6 @@ use crate::telemetry::SPANS;
 /// Memory each fetch reserves while its body arrives: the client connection's read buffer and
 /// the chunk on its way to the spool.
 const FETCH_BUFFER: u64 = 512 * 1024;
-
-/// The longest checksum file read before a fetch ([`cachedaddy_api::Protocol::checksum_request`]).
-const MAX_CHECKSUM: usize = 4 * 1024;
 
 /// The longest upstream body for a 404 or 410 that is passed on and remembered: an
 /// explanation, not a page (GitHub's HTML 404 is 9 KB and is not kept).
@@ -487,7 +485,7 @@ fn with_kept(mut headers: Headers, kept: &Headers) -> Headers {
 }
 
 /// Every digest a fetched body must match: the plan's SHA-256, the job's (from the request and
-/// a checksum file), and those the protocol reads from the answer's fields
+/// a checksum document), and those the protocol reads from the answer's fields
 /// ([`cachedaddy_api::Protocol::answer_checksums`]).
 fn expected_checksums(job: &Job, answer: &HeaderMap) -> Vec<Checksum> {
     let mut fields = Headers::new();
@@ -836,7 +834,8 @@ struct Job {
     key: EntryKey,
     stale: Option<Entry>,
     /// Digests the body must match besides the plan's SHA-256: the request's
-    /// ([`cachedaddy_api::Protocol::request_checksums`]) and a checksum file's.
+    /// ([`cachedaddy_api::Protocol::request_checksums`]), or else a checksum document's
+    /// ([`cachedaddy_api::Protocol::checksum_documents`]).
     checksums: Vec<Checksum>,
     /// The key, and the stale entry's blob, pinned while the fetch runs.
     _pin: Pin,
@@ -1477,9 +1476,9 @@ impl Inner {
                     }));
                     if job.stale.is_none()
                         && job.plan.expected_digest.is_none()
-                        && let Some(checksum) = self.published_checksum(&job).await
+                        && job.checksums.is_empty()
                     {
-                        job.checksums.push(checksum);
+                        job.checksums = self.document_checksums(&job).await;
                     }
                     self.fetch(&flight, &job).await;
                     drop(renewing);
@@ -1655,52 +1654,6 @@ impl Inner {
                 ));
             }
         }
-    }
-
-    /// The digest the upstream publishes beside the job's object, read from the checksum file
-    /// its protocol names ([`cachedaddy_api::Protocol::checksum_request`]), if it does: the
-    /// expected digest of the fetch that follows. A missing file, a failure or a file the
-    /// protocol cannot read leaves the object unverified; the last two are logged.
-    async fn published_checksum(&self, job: &Job) -> Option<Checksum> {
-        let route = &job.route;
-        let request = route.protocol.checksum_request(&job.plan)?;
-        let url = request.url.clone();
-        let answer = self
-            .client
-            .first(
-                route,
-                std::slice::from_ref(&request),
-                None,
-                &Bytes::new(),
-                "identity",
-            )
-            .await;
-        let answer = match answer {
-            Ok(answer) if answer.status == StatusCode::OK => answer,
-            Ok(answer) => {
-                debug!(cache = %route.name, key = %job.key.key, %url, status = %answer.status, "no checksum file; the object is not verified");
-                return None;
-            }
-            Err(failure) => {
-                warn!(cache = %route.name, key = %job.key.key, %url, error = failure.message(), "cannot fetch the checksum file; the object is not verified");
-                return None;
-            }
-        };
-        let body = match answer
-            .read_whole(MAX_CHECKSUM, route.fetch.read_timeout.0, &self.metrics)
-            .await
-        {
-            Ok(body) => body,
-            Err(error) => {
-                warn!(cache = %route.name, key = %job.key.key, %url, %error, "cannot read the checksum file; the object is not verified");
-                return None;
-            }
-        };
-        let digest = route.protocol.checksum(&body);
-        if digest.is_none() {
-            warn!(cache = %route.name, key = %job.key.key, %url, "the checksum file holds no digest; the object is not verified by it");
-        }
-        digest
     }
 
     /// Asks the plan's upstreams with `HEAD` whether a stale entry still holds, for a protocol

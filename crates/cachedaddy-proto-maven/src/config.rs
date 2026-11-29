@@ -119,6 +119,32 @@ pub enum Versions {
     Snapshot,
 }
 
+/// A checksum file a repository publishes beside its artefacts, by its extension.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ChecksumFile {
+    /// `.sha512`: Maven Central has it for many artefacts published lately (guava 33.5.0,
+    /// jackson-core 2.20.1, `JUnit` 6.0.0), not for others (spring-boot 4.0.0, guava 33.3.1).
+    Sha512,
+    /// `.sha256`: Google's Maven repository has it for every file.
+    Sha256,
+    /// `.sha1`: every Maven 2 repository has it, and Central also names it in
+    /// `x-checksum-sha1`, which is checked anyway.
+    Sha1,
+}
+
+impl ChecksumFile {
+    /// The file's extension, without its dot.
+    #[must_use]
+    pub const fn extension(self) -> &'static str {
+        match self {
+            Self::Sha512 => "sha512",
+            Self::Sha256 => "sha256",
+            Self::Sha1 => "sha1",
+        }
+    }
+}
+
 /// Which paths the cache serves.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -159,17 +185,22 @@ pub struct MavenConfig {
     /// Which paths are served (default `strict`).
     #[serde(default)]
     pub layout: Layout,
-    /// Whether the repository publishes a `.sha256` file beside its artefacts (Google's Maven
-    /// repository does; Maven Central does not), so each artefact miss first fetches it and the
-    /// artefact is verified against it (default `false`).
-    #[serde(default)]
-    pub sha256_files: bool,
+    /// The checksum files a release artefact is verified against, tried in order on its miss
+    /// through the cache, the first the repository has counting (default `["sha512"]`; `[]`
+    /// for none). Each is stored as the entry clients get for it, and a missing one is
+    /// remembered for `negative_ttl`.
+    #[serde(default = "default_checksum_files")]
+    pub checksum_files: Vec<ChecksumFile>,
 }
 
 fn default_upstream() -> Upstreams {
     Upstreams(vec![
         Upstream::new(DEFAULT_UPSTREAM).expect("the default upstream is valid"),
     ])
+}
+
+fn default_checksum_files() -> Vec<ChecksumFile> {
+    vec![ChecksumFile::Sha512]
 }
 
 const fn default_metadata_ttl() -> HumanDuration {
@@ -193,7 +224,7 @@ impl Default for MavenConfig {
             negative_ttl: default_negative_ttl(),
             versions: Versions::default(),
             layout: Layout::default(),
-            sha256_files: false,
+            checksum_files: default_checksum_files(),
         }
     }
 }
@@ -204,7 +235,7 @@ mod tests {
 
     use cachedaddy_api::HumanDuration;
 
-    use super::{Layout, MavenConfig, Versions};
+    use super::{ChecksumFile, Layout, MavenConfig, Versions};
 
     fn parse(text: &str) -> Result<MavenConfig, String> {
         toml::from_str(text).map_err(|e| e.to_string())
@@ -224,7 +255,7 @@ mod tests {
         assert_eq!(config.negative_ttl, HumanDuration(Duration::from_mins(2)));
         assert_eq!(config.versions, Versions::Mixed);
         assert_eq!(config.layout, Layout::Strict);
-        assert!(!config.sha256_files);
+        assert_eq!(config.checksum_files, [ChecksumFile::Sha512]);
         let printed = toml::to_string(&config).unwrap();
         assert!(
             printed.contains("upstream = \"https://repo.maven.apache.org/maven2\""),
@@ -242,8 +273,9 @@ mod tests {
             negative_ttl = "30s"
             versions = "release"
             layout = "permissive"
-            sha256_files = true
+            checksum_files = ["sha256", "sha1"]
             "#,
+            "checksum_files = []",
             r#"
             upstream = ["https://repo.maven.apache.org/maven2", "https://repo1.maven.org/maven2/"]
             versions = "snapshot"
@@ -253,9 +285,11 @@ mod tests {
             let printed = toml::to_string(&config).unwrap();
             assert_eq!(parse(&printed).unwrap(), config, "{printed}");
         }
-        let config = parse("upstream = 'https://maven.google.com/'\nsha256_files = true").unwrap();
+        let config =
+            parse("upstream = 'https://maven.google.com/'\nchecksum_files = ['sha256']").unwrap();
         assert_eq!(config.upstream.0[0].as_str(), "https://maven.google.com");
-        assert!(config.sha256_files);
+        assert_eq!(config.checksum_files, [ChecksumFile::Sha256]);
+        assert_eq!(parse("checksum_files = []").unwrap().checksum_files, []);
         let mirrors =
             parse("upstream = ['https://a.example/m2', 'https://b.example/m2/']").unwrap();
         assert_eq!(mirrors.upstream.0[1].as_str(), "https://b.example/m2");
@@ -274,7 +308,9 @@ mod tests {
             "metadata_ttl = '10'",
             "versions = 'all'",
             "layout = 'loose'",
-            "sha256_files = 'yes'",
+            "checksum_files = 'sha512'",
+            "checksum_files = ['md5']",
+            "sha256_files = true",
             "ttl = '1m'",
         ] {
             assert!(parse(text).is_err(), "{text:?} was accepted");
