@@ -38,7 +38,7 @@ use bytes::{Bytes, BytesMut};
 use cachedaddy_api::{
     Acquired, BlobStore, BoxFuture, ByteRange, ByteStream, CacheKey, CacheName, Class, Coordinator,
     Digest, Document, Entry, EntryKey, Error, Headers, LeaseKey, MetadataStore, Method, Plan,
-    Request, Result, Validators,
+    Request, Result, UpstreamRequest, Validators,
 };
 use http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header};
 use opentelemetry::KeyValue;
@@ -1044,6 +1044,12 @@ impl Inner {
         if stale.is_some() {
             self.metrics.revalidations.add(1, &attributes);
         }
+        if let Some(old) = stale
+            && let Some(field) = route.protocol.head_validator(&job.plan)
+            && self.renewed_by_head(flight, job, old, field).await
+        {
+            return;
+        }
         let answer = self
             .client
             .first(
@@ -1100,6 +1106,67 @@ impl Inner {
                 ));
             }
         }
+    }
+
+    /// Asks the plan's upstreams with `HEAD` whether a stale entry still holds, for a protocol
+    /// whose upstream counts `GET`s ([`cachedaddy_api::Protocol::head_validator`]): a `304`, or
+    /// a `200` whose `field` equals the entry's, renews it; an unreachable upstream or a 5xx
+    /// fails it as a `GET` would (the stale copy is served). Either way `true`: the flight is
+    /// settled. Otherwise (it changed, a 404, a refused token flow) `false`, and the usual `GET`
+    /// follows.
+    async fn renewed_by_head(&self, flight: &Flight, job: &Job, old: &Entry, field: &str) -> bool {
+        let route = &job.route;
+        let heads: Vec<UpstreamRequest> = job
+            .plan
+            .upstreams
+            .iter()
+            .map(|upstream| UpstreamRequest {
+                method: Method::Head,
+                ..upstream.clone()
+            })
+            .collect();
+        let answer = match self
+            .client
+            .first(route, &heads, Some(&old.validators), &Bytes::new())
+            .await
+        {
+            Ok(answer) if answer.status.is_server_error() => {
+                let failure = format!("upstream answered {}", answer.status);
+                self.failed(flight, job, &failure, StatusCode::BAD_GATEWAY);
+                return true;
+            }
+            Ok(answer) => answer,
+            // Unreachable: a GET would fare no better, so the stale copy is served now.
+            Err(Failure::Unreachable(message)) => {
+                let status = if message.contains("no response within") {
+                    StatusCode::GATEWAY_TIMEOUT
+                } else {
+                    StatusCode::BAD_GATEWAY
+                };
+                self.failed(flight, job, &message, status);
+                return true;
+            }
+            Err(Failure::Refused(_)) => return false,
+        };
+        let unchanged = answer.status == StatusCode::NOT_MODIFIED
+            || (answer.status == StatusCode::OK
+                && answer
+                    .headers
+                    .get(field)
+                    .and_then(|v| v.to_str().ok())
+                    .is_some_and(|value| old.headers.get(field) == Some(value)));
+        if !unchanged {
+            return false;
+        }
+        let _ = flight.upstream.set(answer.elapsed);
+        let headers = answer.headers.clone();
+        // A HEAD has no body; reading its end records the call's duration.
+        let _ = answer
+            .read_whole(0, route.fetch.read_timeout.0, &self.metrics)
+            .await;
+        self.metrics.not_modified.add(1, &attributes(route));
+        self.renew_entry(flight, job, old, &headers).await;
+        true
     }
 
     /// A 304: the stale entry is fresh again, with any validators the answer brought.
@@ -1369,17 +1436,25 @@ impl Inner {
             fetched_at: now,
             last_used: now,
         };
-        self.commit(job, entry, spool_body(spool, size)).await;
+        let also = job.route.protocol.digest_key(&job.plan, &digest);
+        self.commit(job, entry, spool_body(spool, size), also).await;
     }
 
-    /// Stores the blob, then the entry; the index learns it. A failure is logged: the clients
-    /// already have verified bytes, and the next request fetches again.
+    /// Stores the blob, then the entry (and under `also`, the protocol's
+    /// [`cachedaddy_api::Protocol::digest_key`], too); the index learns it. A failure is logged:
+    /// the clients already have verified bytes, and the next request fetches again.
     ///
     /// The digest is pinned from before the put until the entry is in the index, so the orphan
     /// sweep cannot delete the bytes between a put that found them already stored and the
     /// `put_entry` that refers to them again; if the sweep is deleting them right now, the pin
     /// waits for it and the put writes them anew.
-    async fn commit(&self, job: &Job, entry: Entry, body: ByteStream) -> bool {
+    async fn commit(
+        &self,
+        job: &Job,
+        entry: Entry,
+        body: ByteStream,
+        also: Option<CacheKey>,
+    ) -> bool {
         let route = &job.route;
         let (_pin, _) = self.pins.pin(None, Some(entry.digest)).await;
         if let Err(error) = self.blob.put(entry.digest, entry.size, body).await {
@@ -1397,6 +1472,18 @@ impl Inner {
         {
             error!(cache = %route.name, key = %job.key.key, %error, "cannot record the entry");
             return false;
+        }
+        if let Some(key) = also.filter(|key| *key != job.key.key) {
+            let key = EntryKey {
+                cache: route.name.clone(),
+                key,
+            };
+            match self.metadata.put_entry(key.clone(), entry.clone()).await {
+                Ok(()) => self.memory.insert(key, Cached::Entry(entry.clone())),
+                Err(error) => {
+                    error!(cache = %route.name, key = %key.key, %error, "cannot record the entry under its digest");
+                }
+            }
         }
         self.memory.insert(job.key.clone(), Cached::Entry(entry));
         self.pins.committed();
@@ -1478,7 +1565,10 @@ impl Inner {
             fetched_at: now,
             last_used: now,
         };
-        if self.commit(job, entry.clone(), once(document.body)).await {
+        if self
+            .commit(job, entry.clone(), once(document.body), None)
+            .await
+        {
             flight.settle(Settled::Entry {
                 entry,
                 result: "miss",

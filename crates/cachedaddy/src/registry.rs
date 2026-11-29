@@ -55,6 +55,8 @@ impl Registry {
         registry.protocol.add(cachedaddy_proto_http::Factory);
         #[cfg(feature = "proto-npm")]
         registry.protocol.add(cachedaddy_proto_npm::Factory);
+        #[cfg(feature = "proto-oci")]
+        registry.protocol.add(cachedaddy_proto_oci::Factory);
         #[cfg(feature = "proto-pypi")]
         registry.protocol.add(cachedaddy_proto_pypi::Factory);
         registry

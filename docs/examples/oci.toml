@@ -1,0 +1,56 @@
+# Container registries on one node: one `oci` cache in front of Docker Hub, ghcr.io, quay.io,
+# registry.k8s.io, gcr.io and a private registry; filesystem blobs, redb metadata.
+# `cachedaddy check-config --config docs/examples/oci.toml` prints it resolved.
+# The reference is design.md, "OCI registries".
+#
+# Clients name an image through the cache as <cache>/<registry>/<repository>:<tag>, or set the
+# cache as a mirror:
+#   containerd, nerdctl: /etc/containerd/certs.d/<registry>/hosts.toml (see design.md)
+#   dockerd:  {"registry-mirrors": ["https://registry.cache.example.org"]} (Docker Hub only)
+#   podman:   a [[registry.mirror]] with location = "registry.cache.example.org/<registry>"
+#   crane, skopeo, oras: registry.cache.example.org/docker.io/library/alpine:3.20
+
+[[listener]]
+address = "[::]:443"
+tls = { cert = "/etc/cachedaddy/cert.pem", key = "/etc/cachedaddy/key.pem" }
+
+# The cache sits at the root of its own name: dockerd's registry-mirrors and containerd's
+# hosts.toml both ask for /v2/ there.
+[[cache]]
+name = "oci"
+type = "oci"
+hosts = ["registry.cache.example.org"]
+max_size = "500GiB"
+# Registries redirect blobs (and registry.k8s.io its manifests) to storage hosts: the cache
+# follows only these. Blobs are verified against their digest whatever host serves them.
+fetch = { redirect_hosts = [
+  "production.cloudfront.docker.com",     # Docker Hub
+  "pkg-containers.githubusercontent.com", # ghcr.io
+  "*.quay.io",                            # quay.io (cdn01.quay.io, ...)
+  "*.registry.k8s.io",                    # registry.k8s.io blobs (cdn.registry.k8s.io)
+  "*.pkg.dev",                            # registry.k8s.io manifests (<region>-docker.pkg.dev)
+] }
+
+# Docker Hub as an account, which raises its pull limit (a personal access token as the
+# password; keep the file readable by the service alone). Naming any registry replaces the
+# default list, so the others are named too.
+[cache.registries."docker.io"]
+username = "cachebot"
+password = "dckr_pat_example"
+
+[cache.registries."ghcr.io"]
+[cache.registries."quay.io"]
+[cache.registries."registry.k8s.io"]
+[cache.registries."gcr.io"]
+
+# A registry on the local network, over plain HTTP.
+[cache.registries."registry.internal.example.org:5000"]
+upstream = "http://registry.internal.example.org:5000"
+
+[blob]
+type = "fs"
+path = "/var/lib/cachedaddy/blobs"
+
+[metadata]
+type = "redb"
+path = "/var/lib/cachedaddy/metadata.redb"

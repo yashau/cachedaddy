@@ -380,6 +380,12 @@ fn outgoing_headers(route: &Route, request: &UpstreamRequest, extra: &Extra<'_>)
             headers.insert(header::IF_MODIFIED_SINCE, date);
         }
     }
+    if let Some(authorization) = extra.authorization
+        && let Ok(mut value) = HeaderValue::from_str(authorization.expose())
+    {
+        value.set_sensitive(true);
+        headers.insert(header::AUTHORIZATION, value);
+    }
     if let Some(token) = extra.bearer
         && let Ok(mut value) = HeaderValue::from_str(&format!("Bearer {}", token.expose()))
     {
@@ -418,12 +424,23 @@ fn follow(
     Ok(next)
 }
 
+/// The key a token is held under for a [`Protocol::token_scope`]: the cache, the upstream's
+/// origin and the scope.
+fn scope_key(route: &Route, home: &Origin, scope: &str) -> String {
+    format!(
+        "{}\n{}://{}:{}\n{scope}",
+        route.name, home.scheme, home.host, home.port
+    )
+}
+
 /// What a hop sends besides the protocol's fields.
 struct Extra<'a> {
     /// Send the cache's configured credentials.
     credentials: bool,
     validators: Option<&'a Validators>,
     bearer: Option<&'a Secret>,
+    /// A protocol's own `Authorization` value, for a token request.
+    authorization: Option<&'a Secret>,
 }
 
 impl Client {
@@ -531,7 +548,16 @@ impl Client {
         let mut verb = method(call.request.method);
         let mut body = call.body.clone();
         let mut hops = 0;
-        let mut bearer: Option<Secret> = None;
+        // A token already held for the request's scope is tried first, saving the challenge's
+        // round trip; one the upstream rejects is dropped and the challenge answered.
+        let scope = call
+            .route
+            .protocol
+            .token_scope(call.request)
+            .map(|scope| scope_key(call.route, &home, &scope));
+        let mut bearer: Option<Secret> = scope.as_deref().and_then(|key| self.held(key));
+        let mut presented = bearer.is_some();
+        let mut fetched: Option<(Secret, Option<Instant>)> = None;
         let mut challenged = false;
         loop {
             let here = origin(&uri)
@@ -541,6 +567,7 @@ impl Client {
                 credentials: own,
                 validators: if own { call.validators } else { None },
                 bearer: if own { bearer.as_ref() } else { None },
+                authorization: None,
             };
             let mut answer = self
                 .hop(call.route, call.request, &verb, &uri, &body, &extra)
@@ -569,24 +596,43 @@ impl Client {
             }
             if answer.status == StatusCode::UNAUTHORIZED && own && !challenged {
                 challenged = true;
+                // A held token that was refused (revoked, or its scope guessed wrong) is not
+                // offered again, and the challenge gets a fresh one.
+                let fresh = std::mem::take(&mut presented);
+                if fresh && let Some(key) = &scope {
+                    self.tokens
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .remove(key);
+                }
                 if let Some(challenge) = answer
                     .headers
                     .get(header::WWW_AUTHENTICATE)
                     .and_then(|v| v.to_str().ok())
                     .and_then(parse_challenge)
-                    && let Some(token) =
-                        self.token(call.route, &challenge)
-                            .await
-                            .map_err(|failure| {
-                                Failure::Refused(format!(
-                                    "the upstream's token flow failed: {}",
-                                    failure.message()
-                                ))
-                            })?
+                    && let Some((token, until)) = self
+                        .token(call.route, call.request, &challenge, fresh)
+                        .await
+                        .map_err(|failure| {
+                            Failure::Refused(format!(
+                                "the upstream's token flow failed: {}",
+                                failure.message()
+                            ))
+                        })?
                 {
-                    bearer = Some(token);
+                    bearer = Some(token.clone());
+                    fetched = Some((token, until));
                     continue;
                 }
+            }
+            // A token the upstream took is held for the request's scope.
+            if answer.status != StatusCode::UNAUTHORIZED
+                && let (Some(key), Some((token, Some(until)))) = (scope, fetched)
+            {
+                self.tokens
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .insert(key, (token, until));
             }
             answer.elapsed = started.elapsed();
             return Ok(answer);
@@ -714,22 +760,30 @@ impl Client {
         })
     }
 
-    /// The token for `challenge`, from the cache of tokens or the protocol's token flow; `None`
-    /// if the protocol does not answer this challenge.
-    async fn token(&self, route: &Route, challenge: &Challenge) -> Result<Option<Secret>, Failure> {
+    /// The token for `challenge` to `upstream`, and until when it is held: from the cache of
+    /// tokens (unless `fresh`) or the protocol's token flow; `None` if the protocol does not
+    /// answer this challenge.
+    async fn token(
+        &self,
+        route: &Route,
+        upstream: &UpstreamRequest,
+        challenge: &Challenge,
+        fresh: bool,
+    ) -> Result<Option<(Secret, Option<Instant>)>, Failure> {
         let protocol: &dyn Protocol = route.protocol.as_ref();
-        let Some(token_request) = protocol.token_request(challenge) else {
+        let Some(token_request) = protocol.token_request(upstream, challenge) else {
             return Ok(None);
         };
         let key = format!("{}\n{:?}", route.name, challenge.params);
-        if let Some((token, until)) = self
-            .tokens
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(&key)
+        if !fresh
+            && let Some((token, until)) = self
+                .tokens
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .get(&key)
             && *until > Instant::now()
         {
-            return Ok(Some(token.clone()));
+            return Ok(Some((token.clone(), Some(*until))));
         }
         let request = &token_request.request;
         let uri: Uri = request.url.parse().map_err(|_| {
@@ -745,6 +799,7 @@ impl Client {
             credentials: token_request.credentials,
             validators: None,
             bearer: None,
+            authorization: token_request.authorization.as_ref(),
         };
         let answer = self
             .hop(
@@ -776,17 +831,25 @@ impl Client {
         let Token { value, expires_in } = protocol
             .token(Document { headers, body })
             .map_err(|error| Failure::Refused(format!("the token answer: {error}")))?;
-        if let Some(lifetime) = expires_in {
-            // Kept until a tenth of its life (at most a minute) before it lapses.
+        // Kept until a tenth of its life (at most a minute) before it lapses.
+        let until = expires_in.and_then(|lifetime| {
             let margin = (lifetime / 10).min(Duration::from_secs(60));
-            if let Some(until) = Instant::now().checked_add(lifetime.saturating_sub(margin)) {
-                self.tokens
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .insert(key, (value.clone(), until));
-            }
+            Instant::now().checked_add(lifetime.saturating_sub(margin))
+        });
+        if let Some(until) = until {
+            self.tokens
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert(key, (value.clone(), until));
         }
-        Ok(Some(value))
+        Ok(Some((value, until)))
+    }
+
+    /// The token held for a scope key, if it has not lapsed.
+    fn held(&self, key: &str) -> Option<Secret> {
+        let tokens = self.tokens.lock().unwrap_or_else(PoisonError::into_inner);
+        let (token, until) = tokens.get(key)?;
+        (*until > Instant::now()).then(|| token.clone())
     }
 }
 

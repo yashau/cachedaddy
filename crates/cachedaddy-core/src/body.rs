@@ -49,6 +49,14 @@ impl Body {
         Self::from_kind(Kind::Stream(stream))
     }
 
+    /// The bytes of a body held whole (empty for none); `None` for a stream.
+    pub(crate) fn whole(&self) -> Option<Bytes> {
+        match &self.kind {
+            Kind::Full(bytes) => Some(bytes.clone().unwrap_or_default()),
+            Kind::Stream(_) => None,
+        }
+    }
+
     fn from_kind(kind: Kind) -> Self {
         Self { kind, tap: None }
     }
