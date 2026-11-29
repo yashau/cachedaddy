@@ -453,4 +453,7 @@ in `/stats/top`, and that the named client made every request; `restart` checks 
 unchanged across a SIGTERM and start (the last counts are flushed at shutdown), `kill9` that a
 SIGKILL after a flush loses none of it; `rollover` makes traffic in two consecutive buckets and
 finds two points in the series, and the day holding both; `stop` disables the unit and deletes
-its data.
+its data. With `E2E_STATS_ADMIN_TOKEN` set before `setup`, the admin listener needs that token
+(`[admin] auth`, R43; every step sends it) and `adminauth` checks that the probes answer without
+credentials while `/metrics` and the stats API refuse none or a wrong one with the `Basic`
+challenge and take the token as `Bearer` and as `Basic`.
