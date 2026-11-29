@@ -924,40 +924,39 @@ impl Stats {
         }
         // Ranked by what the groups hold now (the store keeps it with the entries), or by a
         // count over the window; most first, ties by cache and name, so the order is stable.
-        let (items, held): (Vec<((String, String), StatsCounts)>, Vec<GroupUsage>) =
-            if let Some(order) = usage {
-                let held = self.store.top_groups(cache.clone(), order, limit).await?;
-                let items = held
+        let (items, held): (Vec<Ranked>, Vec<GroupUsage>) = if let Some(order) = usage {
+            let held = self.store.top_groups(cache.clone(), order, limit).await?;
+            let items = held
+                .iter()
+                .map(|usage| {
+                    let key = (usage.cache.as_str().to_owned(), usage.group.clone());
+                    let counts = sums.get(&key).copied().unwrap_or_default();
+                    (key, counts)
+                })
+                .collect();
+            (items, held)
+        } else {
+            let index = index.unwrap_or_default();
+            let mut items: Vec<Ranked> = sums.into_iter().collect();
+            items.sort_by(|a, b| {
+                b.1.counts()[index]
+                    .cmp(&a.1.counts()[index])
+                    .then(a.0.cmp(&b.0))
+            });
+            items.truncate(limit);
+            let held = if kind == DimensionKind::Group {
+                let groups = items
                     .iter()
-                    .map(|usage| {
-                        let key = (usage.cache.as_str().to_owned(), usage.group.clone());
-                        let counts = sums.get(&key).copied().unwrap_or_default();
-                        (key, counts)
+                    .filter_map(|((cache, name), _)| {
+                        Some((CacheName::new(cache).ok()?, name.clone()))
                     })
                     .collect();
-                (items, held)
+                self.store.group_usage(groups).await?
             } else {
-                let index = index.unwrap_or_default();
-                let mut items: Vec<((String, String), StatsCounts)> = sums.into_iter().collect();
-                items.sort_by(|a, b| {
-                    b.1.counts()[index]
-                        .cmp(&a.1.counts()[index])
-                        .then(a.0.cmp(&b.0))
-                });
-                items.truncate(limit);
-                let held = if kind == DimensionKind::Group {
-                    let groups = items
-                        .iter()
-                        .filter_map(|((cache, name), _)| {
-                            Some((CacheName::new(cache).ok()?, name.clone()))
-                        })
-                        .collect();
-                    self.store.group_usage(groups).await?
-                } else {
-                    Vec::new()
-                };
-                (items, held)
+                Vec::new()
             };
+            (items, held)
+        };
         let items: Vec<Value> = items
             .into_iter()
             .map(|((cache, name), counts)| {
@@ -991,6 +990,9 @@ impl Stats {
         }))
     }
 }
+
+/// One item `/stats/top` ranks: (cache, group or client) and its counts over the window.
+type Ranked = ((String, String), StatsCounts);
 
 /// The counts `/stats/top` sorts by, in [`StatsCounts::counts`] order.
 const SORTS: [&str; 12] = [
