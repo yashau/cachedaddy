@@ -8,6 +8,7 @@
 //! shutdown.
 
 mod admin;
+mod auth;
 mod body;
 mod coordinator;
 pub mod evict;

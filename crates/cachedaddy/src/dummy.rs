@@ -24,6 +24,7 @@ pub(crate) fn registry() -> Registry {
     registry.coordinator.add(cachedaddy_core::InProcessFactory);
     registry.exporter.add(Exporter);
     registry.validator.add(Validator);
+    registry.auth.add(Auth);
     registry
 }
 
@@ -148,6 +149,23 @@ impl api::JobTokenValidator for Dummy {
     }
 }
 
+/// Allows the token `dummy-token` as the principal `dummy`.
+impl api::AuthScheme for Dummy {
+    fn authenticate<'a>(
+        &'a self,
+        credential: &'a api::Credential,
+    ) -> BoxFuture<'a, api::AuthDecision> {
+        let allowed = *credential == api::Credential::Token("dummy-token".to_owned());
+        Box::pin(async move {
+            if allowed {
+                api::AuthDecision::Allow(api::Principal("dummy".to_owned()))
+            } else {
+                api::AuthDecision::Deny
+            }
+        })
+    }
+}
+
 impl api::Exporter for Dummy {
     fn export(&self, _: Vec<Signal>) -> BoxFuture<'_, ()> {
         Box::pin(async {})
@@ -181,3 +199,4 @@ factory!(Blob, BlobStore, "dummy");
 factory!(Metadata, MetadataStore, "dummy");
 factory!(Exporter, Exporter, "dummy");
 factory!(Validator, JobTokenValidator, "dummy");
+factory!(Auth, AuthScheme, "dummy");

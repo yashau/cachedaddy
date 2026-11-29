@@ -2,25 +2,30 @@
 
 use std::sync::Arc;
 
-use cachedaddy_api::{CacheName, JobTokenValidator, Protocol};
+use cachedaddy_api::{AuthScheme, CacheName, InstanceName, JobTokenValidator, Protocol};
 use cachedaddy_core::evict::{CacheLimits, Limits};
 use cachedaddy_core::{Route, RouteTable, Spec};
 
-use crate::config::Config;
+use crate::config::{Config, Instances};
 
 /// A cache's built job-token validator, by cache.
 pub type Validators = [(CacheName, Arc<dyn JobTokenValidator>)];
 
-/// The route table for `config`'s caches, each with its built protocol and validator.
+/// The built `[[auth]]` schemes, by name.
+pub type Schemes = [(InstanceName, Arc<dyn AuthScheme>)];
+
+/// The route table for `config`'s caches, each with its built protocol, validator and auth
+/// schemes.
 ///
 /// # Errors
 ///
-/// If a cache has no built protocol, or two caches claim one host and prefix; loading
-/// validates both, so either is a bug.
+/// If a cache has no built protocol, names an auth scheme that was not built, or two caches
+/// claim one host and prefix; loading validates all three, so any is a bug.
 pub fn routes(
     config: &Config,
     protocols: &[(CacheName, Arc<dyn Protocol>)],
     validators: &Validators,
+    schemes: &Schemes,
 ) -> Result<RouteTable, String> {
     let mut routes = Vec::new();
     for cache in &config.cache {
@@ -38,8 +43,17 @@ pub fn routes(
             allow: common.allow.clone(),
             max_request_body: common.max_request_body.0,
             protocol,
-            // No auth scheme plugin exists yet, so the configuration names none.
-            auth: Vec::new(),
+            auth: common
+                .auth
+                .iter()
+                .map(|name| {
+                    schemes
+                        .iter()
+                        .find(|(built, _)| built == name)
+                        .map(|(_, scheme)| Arc::clone(scheme))
+                        .ok_or_else(|| format!("auth scheme {name} was not built"))
+                })
+                .collect::<Result<_, _>>()?,
             // A writing cache without one refuses every token.
             validator: validators
                 .iter()
@@ -104,12 +118,28 @@ pub fn spec(
     config: &Config,
     protocols: &[(CacheName, Arc<dyn Protocol>)],
     validators: &Validators,
+    schemes: &Schemes,
 ) -> Result<Spec, String> {
     Ok(Spec {
         listeners: config.listener.clone(),
         admin: config.admin.clone(),
-        routes: routes(config, protocols, validators)?,
+        routes: routes(config, protocols, validators, schemes)?,
     })
+}
+
+/// What the core serves for `config` with every plugin of [`Instances`] built: [`spec`] at
+/// startup.
+///
+/// # Errors
+///
+/// As [`routes`].
+pub fn spec_of(config: &Config, instances: &Instances) -> Result<Spec, String> {
+    spec(
+        config,
+        &instances.caches,
+        &instances.validators,
+        &instances.auth,
+    )
 }
 
 #[cfg(test)]
@@ -149,7 +179,7 @@ mod tests {
         let protocols = runtime
             .block_on(build_caches(loaded.plugins.caches))
             .unwrap();
-        let table = routes(&loaded.config, &protocols, &[]).unwrap();
+        let table = routes(&loaded.config, &protocols, &[], &[]).unwrap();
         assert_eq!(table.len(), 2);
         let (npm, rest) = table.route("npm.old.example.org", "/lodash").unwrap();
         assert_eq!((npm.name.as_str(), rest), ("npm", "/lodash"));
@@ -373,7 +403,13 @@ mod tests {
         registry.protocol.add(dummy::Protocol);
         let loaded = config::parse(&text, Vec::<(OsString, OsString)>::new(), &registry).unwrap();
         let instances = loaded.plugins.build().await.unwrap();
-        let spec = super::spec(&loaded.config, &instances.caches, &instances.validators).unwrap();
+        let spec = super::spec(
+            &loaded.config,
+            &instances.caches,
+            &instances.validators,
+            &instances.auth,
+        )
+        .unwrap();
         let metrics = Arc::new(Metrics::new().unwrap());
         let config = &loaded.config;
         let fetcher = Arc::new(

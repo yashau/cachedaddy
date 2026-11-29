@@ -2694,11 +2694,135 @@ npm cannot be pointed at a mirror (above), so it was not run.
   the request's `base_url` and, for the host, its route.
 - **Access**: anonymous by default; allowlists of address prefixes per listener and per cache
   (an IPv4 client seen through a dual-stack socket matches its IPv4 prefix); optional per-cache
-  auth (static bearer or basic tokens, and the protocol's own scheme: registry token login, npm
-  `_authToken`, pip basic auth). Credentials are compared in constant time and never logged.
-  Auth schemes see the request without its body, since the body is read only once admitted.
+  client authentication, below. A request must pass the allowlists *and* the cache's auth.
 - **Actions cache**: every request's job token (a JWT) is verified against GitHub's published
   keys (fetched and cached), and its claims scope the request to repository and branch.
+
+### Client authentication
+
+R42. A cache with `auth` admits only clients that prove they are one of the principals of the
+auth schemes it names; every request to it is checked, reads included (every cache is
+read-only but the Actions cache, whose job tokens are R11's, not this). A cache without `auth`
+stays anonymous.
+
+**Configuration.** Auth schemes are plugins (`AuthScheme`), instantiated as named `[[auth]]`
+sections like exporters; a cache names the ones whose principals may use it. The one plugin so
+far, `static` (`cachedaddy-auth-static`), holds a list of principals:
+
+```toml
+[[auth]]
+name = "staff"                 # default: the type
+type = "static"
+
+[[auth.principals]]
+name = "ci"                    # in logs and metrics, and the Basic user name
+token_sha256 = "9f2c...e1"     # `cachedaddy new-token` prints a token and this
+# or: token = "..."  /  token_file = "/run/credentials/cachedaddy.service/ci-token"
+
+[[auth.principals]]
+name = "alice"
+password_hash = "$argon2id$v=19$m=19456,t=2,p=1$..."   # `cachedaddy hash-password`
+# or a bcrypt hash from `htpasswd -nB alice` ($2y$...)
+
+[[cache]]
+name = "npm"
+type = "npm"
+hosts = ["npm.cache.example.org"]
+auth = ["staff"]               # any listed scheme allowing is enough
+
+[[listener]]
+address = "[::]:443"
+auth_failures = { max = 10, per = "1m" }   # the default
+```
+
+- **Principals.** A name (1 to 64 of ASCII letters, digits, `.`, `_`, `-`, `@`) and a token, a
+  password hash, or both. Every secret key is a secret (`<key>_file`, `CACHEDADDY_*`:
+  `CACHEDADDY_AUTH__STAFF__PRINCIPALS__CI__TOKEN`), printed redacted by `check-config`. Errors
+  are reported when the configuration loads, keyed by scheme and principal.
+- **Tokens** are machine secrets of at least 16 characters, kept as their SHA-256: with that much
+  entropy a fast hash cannot be reversed, and the check costs one SHA-256 per request. Two
+  principals cannot share a token.
+- **Passwords** are given only as a hash: Argon2 (PHC string; at most 64 MiB of memory per hash)
+  or bcrypt (cost 4 to 14; `htpasswd -B` files from distribution, Zot, Verdaccio or nginx carry
+  over). A slow hash on every request would cost each npm install hundreds of hashes, so each
+  principal's last verified password is remembered as a digest keyed by a random per-instance
+  key: a request with the same password costs one SHA-256. Only a new or wrong password runs the
+  hash, on the blocking pool, at most two at a time (bounding memory, R28). A reload builds new
+  instances, so a changed hash takes effect at once.
+- **Reload.** `[[auth]]` and each cache's `auth` are applied by a reload like the caches;
+  secret files are read again. A listener's `auth_failures` applies to the connections it
+  accepts after a reload; the refusal counts themselves survive reloads.
+
+**Credentials.** The core reads the `Authorization` field, the same for every protocol, since
+every ecosystem's standard client sends one of three forms; the schemes see only the parsed
+credential:
+
+| Form | Taken as | Clients |
+|---|---|---|
+| `Basic` (`user:password`) | the user's password or token; for a user name that is no principal's, the password as a token (`__token__:<token>`), or with no password the user name (`https://<token>@host/`) | pip, uv, Maven, Gradle, apt, Go, git, Composer `http-basic`, OCI clients, npm `_auth`, curl `-u` |
+| `Bearer <token>` | a token | npm `_authToken`, pnpm, yarn `npmAuthToken`, Composer `bearer`, Go `GOAUTH` commands, git `http.extraHeader` |
+| `<token>` with no scheme word | a token | cargo (registry tokens are sent bare) |
+
+Any other value (`Digest`, `Negotiate`, malformed base64) is a refused credential. Tokens are
+compared against every principal's in constant time; argon2 and bcrypt compare in constant
+time themselves.
+
+**The challenge.** A request with no credential gets 401 with `WWW-Authenticate: Basic
+realm="<cache>", charset="UTF-8"`, worded by the protocol like any error (an OCI registry's
+`{"errors":[{"code":"UNAUTHORIZED",...}]}`); a refused credential gets the same 401. `Basic` is
+the one challenge every client handles: clients that send credentials only when challenged (Maven,
+Gradle, git, OCI clients, pip and uv with a keyring or `.netrc`) answer it; the others send
+theirs unasked and ignore it (npm, cargo, Composer, Go, apt). A `Bearer` challenge is never sent:
+an OCI client would start a token flow against its realm. cargo sends its token only once
+`config.json` says `auth-required`, which the crates cache's own `auth_required` sets; cargo's
+first request for `config.json` gets the 401, and it retries with the token (the registry index
+documentation's sparse authentication).
+
+**The OCI token flow.** OCI clients take a `Basic` challenge from `/v2/` as distribution's and
+Zot's htpasswd modes do, and send the credential on every request; cachedaddy issues no tokens of
+its own (a token endpoint would need a signing key shared by replicas, and its only gain, fewer
+password checks, the remembered digest already gives).
+
+**Limiting refusals.** Per client address (an IPv4 address, an IPv6 `/64`), refused credentials
+are limited by a token bucket: `auth_failures.max` at once, refilled at `max` per `per`. Past
+it, a request carrying a credential gets 429 with `Retry-After` and its credential is not
+checked, so guessing is slow and wrong passwords cost bounded CPU. Requests without a credential
+never count: that is how clients learn of the challenge. At most 4096 addresses are remembered,
+those whose buckets have refilled forgotten first. A NAT that hides many clients shares one
+bucket: raise `max` on the listener they use.
+
+**R22.** A client's credential never goes upstream: the fetcher strips `authorization`,
+`proxy-authorization` and `cookie` from every upstream request whatever the protocol copied, and
+sends only the cache's own `fetch.headers` and its token flow's.
+
+**Logs and metrics.** The access line carries `principal` (the name) when a scheme allowed the
+request; `result` is `unauthorized` for a 401 and `limited` for a 429. No credential, user name
+sent or token is ever logged. The counter `cachedaddy.auth` (`cachedaddy_auth_total`) counts
+requests to caches with auth by `cache`, `ecosystem` and `result` (`allowed`, `missing`,
+`refused`, `limited`), and `principal` for `allowed` only: principals come from the
+configuration, so the series are bounded; a name a client sent is never an attribute.
+
+**Admin.** The admin listener (`/livez`, `/readyz`, `/startupz`, `/metrics`) is local by
+default and has its own `allow`; there is no admin API to protect (R43).
+
+**Client settings,** each tested with the real client (`tests/e2e/auth.sh`), with `ci` and its
+token `$TOKEN`, the cache at `https://cache.example.org/<prefix>`:
+
+| Ecosystem | Client | Setting | Sends |
+|---|---|---|---|
+| http | curl | `curl -u ci:$TOKEN`, `--oauth2-bearer $TOKEN`, or `machine cache.example.org login ci password $TOKEN` in `~/.netrc` with `--netrc` | unasked |
+| pypi | pip | `PIP_INDEX_URL=https://ci:$TOKEN@cache.example.org/pypi/simple/`, or the bare index URL and a `~/.netrc` entry | unasked |
+| pypi | uv | `UV_DEFAULT_INDEX=https://ci:$TOKEN@cache.example.org/pypi/simple/`, or `UV_INDEX_<NAME>_USERNAME` and `_PASSWORD` for a named `[[tool.uv.index]]`, or `~/.netrc` | unasked |
+| npm | npm, pnpm | `.npmrc`: `registry=https://cache.example.org/npm/` and `//cache.example.org/npm/:_authToken=$TOKEN` (`Bearer`), or `:_auth=` base64 of `ci:$TOKEN` (`Basic`) | unasked |
+| oci | podman, docker, crane, oras | `podman login cache.example.org` (and `docker login`, `crane auth login`, `oras login`) with `ci` and `$TOKEN` | after the challenge |
+| apt | apt | `/etc/apt/auth.conf.d/cachedaddy.conf` (mode 0600): `machine cache.example.org/apt login ci password $TOKEN` | unasked |
+| maven | Maven | `settings.xml`: a `<server>` with the `<mirror>`'s `<id>`, `<username>ci</username>`, `<password>$TOKEN</password>` | after the challenge |
+| maven | Gradle | `credentials { username = "ci"; password = "$TOKEN" }` in the `maven { url = ... }` block | after the challenge |
+| go | go | `~/.netrc`: `machine cache.example.org login ci password $TOKEN` (`GOAUTH`'s default, `netrc`) | unasked |
+| crates | cargo | the cache's `auth_required = true`; `[registries.cache] index = "sparse+https://cache.example.org/crates/index/"`, `[source.crates-io] replace-with = "cache"`, `[registry] global-credential-providers = ["cargo:token"]`, and `CARGO_REGISTRIES_CACHE_TOKEN=$TOKEN` (or `cargo login --registry cache`) | after `config.json`'s 401 |
+| composer | Composer | `auth.json`: `{"http-basic": {"cache.example.org": {"username": "ci", "password": "$TOKEN"}}}` or `{"bearer": {"cache.example.org": "$TOKEN"}}` (or `COMPOSER_AUTH`) | unasked |
+| git | git | `https://ci:$TOKEN@cache.example.org/git/...` in the `insteadOf` base, or a credential helper (`git credential approve`) | after the challenge |
+| tuf | cosign, sigstore-python | `--mirror https://ci:$TOKEN@cache.example.org/tuf` | unasked |
 
 ## Observability
 
@@ -2720,7 +2844,8 @@ Exporters sit behind bounded queues and drop with a counter when full.
 `cachedaddy.misses`, `cachedaddy.revalidations`, `cachedaddy.not_modified` (304s),
 `cachedaddy.stale` (stale copies served), `cachedaddy.coalesced`, `cachedaddy.negative_hits`,
 `cachedaddy.bytes_served` and `cachedaddy.upstream_bytes` (in `By`) and
-`cachedaddy.verification_failures`, `cachedaddy.disk_full` (with `stage`). The evictor's:
+`cachedaddy.verification_failures`, `cachedaddy.disk_full` (with `stage`), `cachedaddy.auth` (with
+`result` and, when allowed, `principal`; see *Client authentication*). The evictor's:
 `cachedaddy.evictions` (entries, with `cache`, `ecosystem` and `reason`: `idle-age`,
 `max-size`, `budget`, `disk-full`, `missing-blob`), the gauges `cachedaddy.storage.used` (in
 `By`, per `cache`, and without `cache` the total, orphans included) and
@@ -2758,11 +2883,11 @@ client left; a body that sent its whole `Content-Length` is complete, though hyp
 stops polling it there), `duration_ms`, `cache`, `result` (the handler's `Outcome`: `hit`, `miss`,
 `revalidated`, `stale`, `coalesced`, `negative`, `pass`, `synthesised` or `error`; for a request
 the router answers itself `no_route`, `not_allowed` (a path no rule of the cache allows, R13),
-`forbidden`, `unauthorized`, `rejected` (method, `Host`, request body), `unavailable` or `error`;
+`forbidden`, `unauthorized`, `limited` (refused credentials, 429), `rejected` (method, `Host`, request body), `unavailable` or `error`;
 `client_gone` when the client left before the response head, a line with no `status`; and
 `unknown` from a handler that does not say),
-`upstream_ms` (to the upstream response head, absent when upstream was not asked), `client` (the
-resolved address) and `trace_id`: the incoming W3C `traceparent`'s trace id when valid, else a
+`upstream_ms` (to the upstream response head, absent when upstream was not asked), `principal`
+(who a cache's auth schemes allowed, absent otherwise), `client` (the resolved address) and `trace_id`: the incoming W3C `traceparent`'s trace id when valid, else a
 fresh one.
 
 **Stats history** (R38). Each request adds to an in-memory accumulator keyed by hour, cache,
@@ -2782,15 +2907,16 @@ secrets as `"<redacted>"` (or `"<redacted, read from /path>"`, see *Secrets from
 | `[limits]` | `memory`: the memory cap (default `1GiB`); `max_size`: the global storage budget (optional) |
 | `[admin]` | `address` (default `127.0.0.1:9464`, local only); `allow`. Serves `/livez`, `/readyz`, `/startupz`, `/metrics`; never a client listener's address |
 | `[shutdown]` | `grace`: how long in-flight requests may run after SIGTERM (default `30s`) |
-| `[[listener]]` | `address`; `allow` and `trusted_proxies`: address prefixes; `tls = { cert, key }`: PEM files, plain HTTP without. `tls.acme` joins with ACME. `max_connections` (default 1024), `max_header_size` (default `64KiB`, 1 KiB to 1 MiB), `header_timeout` (default `30s`), `body_timeout` (default `60s`), `idle_timeout` (default `2m`) |
+| `[[listener]]` | `address`; `allow` and `trusted_proxies`: address prefixes; `tls = { cert, key }`: PEM files, plain HTTP without. `tls.acme` joins with ACME. `max_connections` (default 1024), `max_header_size` (default `64KiB`, 1 KiB to 1 MiB), `header_timeout` (default `30s`), `body_timeout` (default `60s`), `idle_timeout` (default `2m`); `auth_failures = { max, per }`: refused client credentials per address (default 10 per `1m`, see *Client authentication*) |
 | `[spool]` | `path`: a directory on local disk for bodies in flight (default `/var/lib/cachedaddy/spool`) |
 | `[touches]` | `interval`: how often last-used times are written (default `60s`) |
 | `[eviction]` | `interval`: how often the evictor runs (default `5m`, at least `1s`); `low_water`: the percentage of a size limit usage is brought down to once past it (default `95`, 1 to 100); `orphan_grace`: how long an unreferenced blob is kept before it is deleted (default `10m`). The limits are `[limits] max_size` and each cache's `max_size` and `max_idle` |
-| `[[cache]]` | `name`; `type`: the protocol plugin; `hosts`: at least one, the rest aliases; `path_prefix` (default `/`); `allow`; `max_size`; `max_idle`; `max_request_body` (default `1MiB`); `fetch`, a table: `connect_timeout` (`10s`), `response_timeout` (`30s`), `read_timeout` (`60s`), `max_redirects` (`5`, at most 20), `redirect_hosts` (none), `redirect_private` (none: address prefixes a redirect or token realm on another host may reach although not public, see *The fetcher*), `negative_ttl` (the protocol's), `stale_if_error` (`1d`), `headers` (upstream credentials, secrets); `job_token`, a table: the cache's job-token validator, `type` and its keys (see below). Every other key is the plugin's |
+| `[[cache]]` | `name`; `type`: the protocol plugin; `hosts`: at least one, the rest aliases; `path_prefix` (default `/`); `allow`; `max_size`; `max_idle`; `max_request_body` (default `1MiB`); `fetch`, a table: `connect_timeout` (`10s`), `response_timeout` (`30s`), `read_timeout` (`60s`), `max_redirects` (`5`, at most 20), `redirect_hosts` (none), `redirect_private` (none: address prefixes a redirect or token realm on another host may reach although not public, see *The fetcher*), `negative_ttl` (the protocol's), `stale_if_error` (`1d`), `headers` (upstream credentials, secrets); `job_token`, a table: the cache's job-token validator, `type` and its keys (see below); `auth`: the `[[auth]]` schemes whose principals may use it (none: anonymous). Every other key is the plugin's |
 | `[cache.job_token]`, `type = "github"` | the Actions cache's job-token validator (`cachedaddy-auth-github`): `issuer` (`https://token.actions.githubusercontent.com`, which a runtime token's `iss` must equal exactly); `jwks_url` (none: the issuer's discovery document names it); `jwks_file` (none: a pinned key set for a site without internet access, never fetched, valid until the issuer rotates its keys); `leeway` (`60s`, the clock skew allowed on `exp` and `nbf`); `refresh` (`1h`); `cooldown` (`30s`, the least time between fetches for tokens naming unknown keys); `timeout` (`10s`) |
 | `[blob]`, `[metadata]` | `type`, then the plugin's keys. Both required. `type = "fs"`: `path`. `type = "s3"`: see *Blob store*, *S3*. `type = "redb"`: `path`; `cache_size` (default `64MiB`). `type = "postgres"`: `url` (a secret) or `host`, `hostaddr`, `port`, `user`, `password` (a secret), `database`, each else from libpq's `PG*` variables; `schema` (default `cachedaddy`); `tls` (`verify-full`, `verify-ca`, `require`, `disable`; default `verify-full`); `ca_file`; `pool` (`max_connections` 16, `min_connections` 0, `acquire_timeout` `10s`, `idle_timeout` `10m`, `max_lifetime` `30m`, `statement_timeout` `30s`): see *Metadata store* |
 | `[coordination]` | `type`: `in-process` (the default when the section is left out; no keys) or `postgres`: `lease` (default `30s`, at least `1s`), `owner` (what other replicas are told holds a lease; default the host name and process id), and the connection keys of `[metadata] type = "postgres"`: see *Coalescing* |
 | `[[exporter]]` | `name` (default: the `type`); `type`; then the plugin's keys |
+| `[[auth]]` | `name` (default: the `type`); `type`; then the plugin's keys. `type = "static"`: `principals`, each `name` and one or both of a token (`token` or `token_sha256`, secrets) and `password_hash` (a secret): see *Client authentication* |
 
 Sizes are bytes or a whole number with a unit (`B`, `KiB` to `TiB`, `KB` to `TB`); durations a
 whole number with `ms`, `s`, `m`, `h` or `d`. Names are 1 to 63 of `a-z`, `0-9` and `-`, starting
@@ -3248,7 +3374,7 @@ pod's group) and the override set, and was refused with the files at `0644`.
 | `cachedaddy-blob-{fs,s3}` | blob stores |
 | `cachedaddy-meta-{redb,pg}` | metadata stores |
 | `cachedaddy-coord-pg` | PostgreSQL leases |
-| `cachedaddy-auth-{basic,bearer,github-jwt}` | auth schemes and the Actions job-token validator |
+| `cachedaddy-auth-static`, `cachedaddy-auth-github` | the `static` auth scheme; the Actions job-token validator |
 | `cachedaddy-dns-{cloudflare,rfc2136}` | DNS-01 providers |
 | `cachedaddy-export-{otlp,loki,sentry}` | exporters (`/metrics` is in the core) |
 
@@ -3345,6 +3471,10 @@ docs.rs page or repository. Only what is listed here was verified.
 | prometheus-client | 0.26.0 (2026-11-11) | official Prometheus client | not needed: opentelemetry-prometheus names correctly |
 | tracing-loki | 0.2.7 (2026-05-04) | tracing layer shipping to Loki from a background task; batching and drop behaviour not documented | Loki (to test) |
 | sentry | 0.49.6 (2026-11-16) | `panic` (default), `tracing`, `tower` features; `rustls` transport | errors |
+| argon2 | 0.6.0 (2026-08-27), MIT or Apache-2.0, RustCrypto | `Argon2::default()` is Argon2id v19, m=19456 KiB, t=2, p=1; `hash_password` with a random salt (`getrandom` feature, default); `verify_password` against `password_hash::phc::PasswordHash`, using the hash's own parameters; `Params::try_from(&PasswordHash)` reads them | client password hashes (`static` auth) |
+| bcrypt | 0.19.3 (2026-07-27), MIT | `verify(password, hash)` takes `$2a$`, `$2b$` and `$2y$` (what `htpasswd -B` writes) | client password hashes carried over from htpasswd files |
+| subtle | 2.6.1 (2024-06-24), BSD-3-Clause, already in the build | `ConstantTimeEq` on byte arrays | comparing token digests |
+| getrandom | 0.4.3, already in the build | `fill` from the OS's source | the per-instance key of remembered passwords; `cachedaddy new-token` |
 | jsonwebtoken | 12.0.0 (2026-11-13) | `DecodingKey::from_jwk`, `from_rsa_components`; `jwk` module | Actions job tokens |
 | oci-spec | 0.10.0 (2026-05-27) | `image` (`ImageManifest`, `ImageIndex`, `Descriptor`, `Digest`), `distribution` | OCI types |
 | toml | 1.2.3 (2026-11-25) | `serde`, `parse` features | configuration |
