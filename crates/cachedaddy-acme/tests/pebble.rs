@@ -211,10 +211,31 @@ impl Lab {
         coordinator: &Arc<dyn Coordinator>,
         profile: Option<&str>,
     ) -> Manager {
+        self.manager_of(
+            metadata,
+            coordinator,
+            profile,
+            self.acme(),
+            self.rfc2136(),
+            cachedaddy_acme::PICK_UP,
+        )
+        .await
+    }
+
+    /// A manager keeping `main` with every part given.
+    async fn manager_of(
+        &self,
+        metadata: &Arc<dyn MetadataStore>,
+        coordinator: &Arc<dyn Coordinator>,
+        profile: Option<&str>,
+        acme: Acme,
+        provider: Arc<dyn Dns01Provider>,
+        pick_up: Duration,
+    ) -> Manager {
         let dns = InstanceName::new("dns").unwrap();
         Manager::start(
             Setup {
-                acme: self.acme(),
+                acme,
                 certificates: vec![Certificate {
                     name: InstanceName::new("main").unwrap(),
                     names: vec![
@@ -224,9 +245,10 @@ impl Lab {
                     dns: dns.clone(),
                     profile: profile.map(str::to_owned),
                 }],
-                providers: BTreeMap::from([(dns, self.rfc2136())]),
+                providers: BTreeMap::from([(dns, provider)]),
                 metadata: Arc::clone(metadata),
                 coordinator: Arc::clone(coordinator),
+                pick_up,
             },
             &opentelemetry::global::meter("pebble-tests"),
         )
@@ -524,4 +546,119 @@ async fn of_two_replicas_sharing_the_store_only_one_orders() {
     assert_eq!(lab.dns.lock().updates, 4, "one order");
     one.shutdown().await;
     two.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_replica_picks_up_another_s_certificate_within_its_interval() {
+    let Some(lab) = Lab::start(Duration::from_hours(24 * 90)).await else {
+        return;
+    };
+    let metadata = lab.metadata().await;
+    let coordinator = coordinator();
+    let first = lab.manager(&metadata, &coordinator).await;
+    assert!(wait_for(Duration::from_secs(60), || first.all_issued()).await);
+    let old = stored_serial(&metadata).await.unwrap();
+    // A replica that re-reads the store every second, with its own renewal months away.
+    let second = lab
+        .manager_of(
+            &metadata,
+            &coordinator,
+            None,
+            lab.acme(),
+            lab.rfc2136(),
+            Duration::from_secs(1),
+        )
+        .await;
+    let address = serve(&second).await;
+    let root = lab.root().await;
+    assert_eq!(
+        handshake(address, &root, "cache.example.test").await,
+        Ok(old.clone())
+    );
+    // Another replica stores a new certificate (a changed profile makes it order at once).
+    let third = lab
+        .manager_with(&metadata, &coordinator, Some("other"))
+        .await;
+    let mut new = old.clone();
+    for _ in 0..300 {
+        new = stored_serial(&metadata).await.unwrap();
+        if new != old {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_ne!(new, old, "the third replica stored a certificate");
+    third.shutdown().await;
+    // The second serves it within a few of its one-second looks, not at its renewal time.
+    let mut served = old.clone();
+    for _ in 0..50 {
+        served = handshake(address, &root, "cache.example.test")
+            .await
+            .unwrap();
+        if served != old {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_ne!(
+        served, old,
+        "the second replica still serves the old certificate"
+    );
+    first.shutdown().await;
+    second.shutdown().await;
+}
+
+/// The RFC 2136 provider, declaring that it reports propagation itself.
+#[derive(Debug)]
+struct Reporting(Arc<dyn Dns01Provider>);
+
+impl Dns01Provider for Reporting {
+    fn needs(&self) -> cachedaddy_api::Dns01Needs {
+        cachedaddy_api::Dns01Needs::new().reports_propagation()
+    }
+    fn create(
+        &self,
+        record: cachedaddy_api::TxtRecord,
+    ) -> cachedaddy_api::BoxFuture<'_, cachedaddy_api::Result<cachedaddy_api::RecordId>> {
+        self.0.create(record)
+    }
+    fn delete(
+        &self,
+        record: cachedaddy_api::TxtRecord,
+        id: cachedaddy_api::RecordId,
+    ) -> cachedaddy_api::BoxFuture<'_, cachedaddy_api::Result<()>> {
+        self.0.delete(record, id)
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_provider_that_reports_propagation_is_not_second_guessed() {
+    let Some(lab) = Lab::start(Duration::from_hours(24 * 90)).await else {
+        return;
+    };
+    let metadata = lab.metadata().await;
+    // Nameservers that never answer: an order that waited for them would time out.
+    let silent = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let mut acme = lab.acme();
+    acme.nameservers = vec![silent.local_addr().unwrap()];
+    acme.propagation_timeout = HumanDuration(Duration::from_secs(3));
+    let manager = lab
+        .manager_of(
+            &metadata,
+            &coordinator(),
+            None,
+            acme,
+            Arc::new(Reporting(lab.rfc2136())),
+            cachedaddy_acme::PICK_UP,
+        )
+        .await;
+    assert!(
+        wait_for(Duration::from_secs(30), || manager.all_issued()).await,
+        "not issued; failures: {:?}",
+        State::new(Arc::clone(&metadata))
+            .failures("main")
+            .await
+            .unwrap()
+    );
+    manager.shutdown().await;
 }
