@@ -52,7 +52,7 @@ registry line. Nothing in the core changes.
 
 | Trait | Plugins | The core guarantees | A plugin must |
 |---|---|---|---|
-| Protocol | oci, apt, npm, pypi, maven, go, crates, composer, http, git, actions, tuf | routing, access, storage, coalescing, freshness bookkeeping, revalidation, stale-on-failure, ranges, eviction, stats, metrics; every response streamed | map a request to a cache key, a class (immutable, mutable with TTL, synthesised, pass-through, write) and an upstream request; give expected digests where known; rewrite or synthesise documents (pure, bounded by the memory cap); plan a request from another cached document (`Class::Dependent`: `dependency`, `resolve`); parse a client write and word what came of it (`Class::Write`: `write_call`, `write_answer`, `streams_body`); name its stats group; optionally set its negative TTL, name an upstream's redirect hosts (`redirect_hosts`), keep a POST through a 301 or 302 (`redirect_keeps_post`), answer an upstream's token challenge (`token_request`, `token`, `token_scope`), revalidate by `HEAD` (`head_validator`), record an object under its digest too (`digest_key`), answer an upstream's final 401 or 403 (`upstream_refused`), keep upstream fields of its own with an entry (`stored_fields`), name the digests (SHA-256, SHA-1, SHA-512) a request, an answer or a checksum file gives (`request_checksums`, `answer_checksums`, `checksum_request`, `checksum`), word the core's errors (`error_document`), the `Cache-Control` clients get (`cache_control`), which documents may travel coded (`compressible`) and which upstream fields mark an older answer (`kept_headers`, `older`); never touch storage or the network directly |
+| Protocol | oci, apt, npm, pypi, maven, go, crates, composer, http, git, actions, tuf | routing, access, storage, coalescing, freshness bookkeeping, revalidation, stale-on-failure, ranges, eviction, stats, metrics; every response streamed | map a request to a cache key, a class (immutable, mutable with TTL, synthesised, pass-through, write) and an upstream request; give expected digests where known; rewrite or synthesise documents (pure, bounded by the memory cap); plan a request from another cached document (`Class::Dependent`: `dependency`, `resolve`); parse a client write and word what came of it (`Class::Write`: `write_call`, `write_answer`, `streams_body`); name its stats group; optionally set its negative TTL, name an upstream's redirect hosts (`redirect_hosts`), keep a POST through a 301 or 302 (`redirect_keeps_post`), answer an upstream's token challenge (`token_request`, `token`, `token_scope`), revalidate by `HEAD` (`head_validator`), record an object under its digest too (`digest_key`), answer an upstream's final 401 or 403 (`upstream_refused`), keep upstream fields of its own with an entry (`stored_fields`), name the digests (SHA-256, SHA-1, SHA-512) a request, an answer or another document of the cache gives (`request_checksums`, `answer_checksums`, `checksum_documents`, `document_checksums`), word the core's errors (`error_document`), the `Cache-Control` clients get (`cache_control`), which documents may travel coded (`compressible`) and which upstream fields mark an older answer (`kept_headers`, `older`); never touch storage or the network directly |
 | Blob store | fs, s3 | calls `put` only with a verified hash and the exact bytes; never reads an object it has not committed | the five operations in *Blob store*; idempotent `put`; check each body against its digest and size; never show a partial object; ranged reads; durable once `put` returns |
 | Metadata store | redb, postgres | reference-changing writes go through one call each; touches arrive in batches | atomic transactions over entries, blobs and counts; the eviction queries and `evict` returning what it dropped; reconciliation's `known_blobs` and `adopt_orphans` (stats, Actions, ACME and export queries join with those features); safe for concurrent callers; report the memory it keeps (`memory`), counted in the cap |
 | Coordination | in-process, postgres | asks for a lease before an upstream fetch, renews it while fetching and releases the latest renewal when the fetch ends (also when it is stopped at shutdown) | grant at most one live lease per key; expire leases of a dead owner, by one clock for every replica; give every grant a fencing token larger than any before it for the key, and renew or release only by key and token; report the owner's address |
@@ -251,14 +251,38 @@ algorithm one of them uses while it streams, and the content address stays the S
 plan's, the ones the client's request names (`Protocol::request_checksums`: npm's
 `pacote-integrity`), the ones the protocol reads from the answer's fields
 (`Protocol::answer_checksums`, a Maven repository's `x-checksum-sha1` and `-sha256`), and, for a
-fetch that is not a revalidation and whose plan names none, the one it reads from a checksum file
-the upstream publishes beside the object (`Protocol::checksum_request`, fetched first, at most 4
-KiB, never stored; a missing file leaves the object unverified by it). A wrong digest a client
+fetch that is not a revalidation and that neither the plan nor the request names one for, those
+another document of the same cache names (see *Checksum documents*). A wrong digest a client
 names fails the fetch it started for every client waiting on it, as a wrong upstream digest does;
 only a digest the client verifies itself belongs there. A mismatch commits nothing, is logged, and counts in
 `cachedaddy.verification_failures`. Then the blob is put from the spool, then `put_entry`, then
 the index; clients do not wait for the commit, and a commit that fails is logged (they already
 have verified bytes; the next request fetches again).
+
+**Checksum documents.** Some digests are in another document of the cache, not in the request:
+a Maven repository's `.sha512` file beside an artefact, the packument holding an npm tarball's
+`dist.integrity` (`crates/cachedaddy-core/src/fetch/checksums.rs`).
+`Protocol::checksum_documents(request, plan)` names them in order, each a path below the cache's
+prefix with the fields it is classified with (npm's `Accept` for the abbreviated packument), and
+whether it is *fetched* or only *read when stored*. The core takes the first one at hand:
+- *Fetched* (Maven): served to the core as to a client, as a dependency is (looked up,
+  coalesced with clients' own requests for it, revalidated past its TTL, a 404 remembered for the
+  negative TTL), so the file is the entry a client asking for it next gets, and a repository
+  without it costs one 404 per artefact miss, remembered.
+- *Read when stored* (npm): only an entry already stored, fresh or stale, is read, or the one a
+  fetch already under way for a client is bringing in (joined, as another client would join
+  it); upstream is never asked for it. For a document that is at hand when it matters and whose
+  digests never change.
+A document not at hand (not cached, not found upstream, failed, held in a coding, or larger than
+the memory cap leaves room for: it is reserved as it is read, its size, since the protocol reads
+it without a copy of its own) is skipped. The one found goes whole to
+`Protocol::document_checksums(request, source, document)` on the blocking pool, and its digests
+join the fetch's expected ones; none at hand, or one naming nothing, leaves the object unverified
+by them. This runs only on a miss, before the object's own request, once per fetch: a hit never
+reads them. Why not `Class::Dependent`, which also plans from another document: that runs for
+every request, hits included (a warm tarball would parse its packument each time), always fetches
+its document, and plans one object from one document; a digest is wanted only when the object
+is fetched, and only if the document is to hand.
 
 **Rewritten documents.** Spooled and verified, then read whole within the memory cap (three
 times the document's size is reserved as it is read, decoded if it is a compressible document
@@ -1230,18 +1254,37 @@ verifies; attestations are fetched by npm from the configured registry, so their
 rewrite. A document that is not JSON (or nests deeper than 128) is answered 502.
 
 **Integrity.** npm publishes SHA-512 (`dist.integrity`) and SHA-1 (`dist.shasum`), never SHA-256,
-and a tarball request names neither unless the client is pacote: npm sends the integrity it has
-from the packument or its lockfile as `pacote-integrity` (an SRI), and the cache verifies the
-tarball against it (`request_checksums`) before storing it. For a client that sends
-none, a tarball is checked by length against upstream's `Content-Length`, and every client
-verifies the `integrity` itself. Not built: reading the integrity from the cached packument for
-those (a protocol naming a cached document its digests are in, and the core reading it on a
-tarball miss), which costs a parse of the packument per tarball fetched.
+and a tarball request names neither unless the client is pacote: npm 7 and later send the
+integrity they have from the packument or the lockfile as `pacote-integrity` (an SRI, pacote's
+`remote.js`), and the cache verifies the tarball against it (`request_checksums`) before storing
+it. npm 6 (pacote 9) sends none, nor do Yarn 1, Yarn 2+, pnpm and bun (none of their sources
+names it). For those, a tarball miss reads its package's packument from the cache
+(`checksum_documents`, read when stored: the abbreviated one, else the full one, through the
+alias the request came by, fresh or stale, or being fetched for a client already) and verifies
+the tarball against
+`versions.<version>.dist.integrity`, or `dist.shasum` for a version older than integrity; the
+version is the file name's (`<name>-<version>.tgz`), and only when that version's `dist.tarball`
+is the file asked for. The packument is scanned once without being built (every other member
+skipped as it is read), within its size of the memory cap: typescript's 8.8 MB abbreviated one
+costs one pass, on a miss only. It is never fetched for this: an install without a lockfile has
+the packument cached by then, and pnpm's frozen install sends a `HEAD /<name>` per package beside
+its tarball requests, whose fetch is joined; a Yarn 1 or bun install from a lockfile asks for no
+packument, and fetching one per tarball would cost the registry more than the tarball (on the
+test VMs packuments were most of a cold install's bytes). Such a tarball is checked by length,
+as before, and every client verifies the `integrity` itself. A published version's integrity never changes (the registry never lets a
+name and version be published twice), so a stale packument names it as well as a fresh one.
 
 **Compression.** Packuments, version documents, dist-tags, the signing keys and attestations
 are compressible (`compressible`: every mutable plan); tarballs never are. The registry answers
 in the coding it picks from `zstd, br, gzip`; npm, which accepts only `gzip,deflate`, gets gzip,
-stored or derived, and pnpm 12, which accepts zstd, gets zstd (see *The fetcher*, *Compression*).
+stored or derived, and pnpm 12, which accepts zstd, gets zstd (see *The fetcher*, *Compression*). What it costs npm, measured on the test VMs (a 40 Gbit/s link between them; 10 warm runs each,
+interleaved with the same build serving packuments plain): a warm `npm install` without a
+lockfile (365 packages, an empty client cache) took a median of 10.6 s (9.8 to 11.7) against
+9.4 s (8.5 to 10.5), because npm spent 1.9 s more CPU inflating 435 MB of gzip (11.2 s against
+9.4 s of user time); the server spent less (0.41 s against 0.68 s of CPU, and no decoding in its
+profile: it serves the stored gzip variant as it is). The coded answers moved 111 MB instead of
+435 MB, so below about 1.4 Gbit/s between client and cache they are the faster ones as well, and
+`npm ci` from a lockfile, which asks for no packument, took 3.4 s either way.
 
 **Clients**, with only the registry URL set:
 
@@ -1409,13 +1452,20 @@ file; Gradle reads `x-checksum-sha1` (or the Nexus `ETag`) before fetching `.sha
 file it already has. An artefact is verified against every digest the repository gives for it:
 its answer's `x-checksum-sha1` (Central sends it with every file), `-sha256` (Artifactory) and
 `-sha512` (`Protocol::answer_checksums`, each only if it reads as a digest of its own algorithm),
-and, with `sha256_files = true`, its `.sha256` file, fetched first on a miss
-(`Protocol::checksum_request`; a file holding the hex alone, `sha256sum`'s `<hex>  <file>` or
-BSD's `SHA256 (<file>) = <hex>`; a 40- or 128-digit hex is read as SHA-1 or SHA-512). A mismatch
-is stored nowhere and every client gets an aborted body. MD5 is not checked. Central publishes no
-`.sha256` or `.sha512` for the files checked (its
-requirements make `.md5` and `.sha1` mandatory and the others optional), so `sha256_files` is
-off by default: on Central it would add a 404 to every artefact miss. On the test VMs
+and a release artefact also against the first of its `checksum_files` (default `.sha512`) the
+repository has, fetched through the cache first on a miss (`Protocol::checksum_documents`,
+fetched: see *The fetcher*, *Checksum documents*; a file holding the hex alone, `sha256sum`'s
+`<hex>  <file>` or BSD's `SHA256 (<file>) = <hex>`, counting only in the algorithm of its
+extension). The file is so the entry a client asking for it next gets, and a missing one (a 404)
+is remembered for `negative_ttl` and never fails the artefact. A mismatch is stored nowhere and
+every client gets an aborted body. MD5 is not checked. Central's requirements make `.md5` and
+`.sha1` mandatory and `.sha256` and `.sha512` optional; many artefacts published lately have
+both (guava 33.5.0, jackson-core 2.20.1, JUnit 6.0.0, micrometer 1.16.0), others neither
+(spring-boot 4.0.0, maven-core 4.0.0-rc-5, guava 33.3.1), and Central names neither in its
+answers' fields. So `.sha512`, the strongest, is fetched by default, and on an artefact without
+one costs a 404 (one request, remembered). A SNAPSHOT's files are not checked against their
+files: a repository may replace them between the artefact's fetch and its checksum file's, each
+fresh for its own TTL, and the artefact would fail against an older file. On the test VMs
 (`tests/e2e/maven.sh`), Apache's Maven 3.9.12 resolving a Spring Boot application (865 files)
 through the cache made 875 requests and asked for no `.sha1`; Ubuntu's `maven` package of the
 same version, which ships without Maven Resolver's HTTP transporter and falls back to Wagon (it
@@ -1438,7 +1488,7 @@ with, so Maven, which reads it first, does not ask for the `.sha1` at all.
 | `negative_ttl` | `2m` | an upstream 404 or 410; the core's `fetch.negative_ttl` overrides it |
 | `versions` | `mixed` | `mixed`, `release` or `snapshot` |
 | `layout` | `strict` | `strict` or `permissive` |
-| `sha256_files` | `false` | fetch each artefact's `.sha256` first and verify the artefact against it |
+| `checksum_files` | `["sha512"]` | the checksum files (`sha512`, `sha256`, `sha1`) a release artefact is verified against, tried in order on its miss, the first the repository has counting; `[]` for none. Google's repository publishes `.sha256` alone: `["sha256"]` |
 
 A repository that redirects (the plugin portal answers with 303 to `plugins-artifacts.gradle.org`
 or to Central; `maven.google.com` with 301 to `dl.google.com`) needs those hosts in
