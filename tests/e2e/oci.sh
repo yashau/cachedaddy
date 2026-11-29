@@ -90,7 +90,8 @@ cd "$base"
 fail=0
 while read -r ref; do
   [ -n "$ref" ] || continue
-  podman rmi -f "$cache/$ref" >/dev/null 2>&1
+  # Under any name (the mirror step pulls them by their own): podman skips a layer it holds.
+  podman rmi -f "$cache/$ref" "$ref" >/dev/null 2>&1
   start=$(date +%s.%N)
   if ! podman pull -q --tls-verify=false --platform linux/amd64 "$cache/$ref" >"pull.log" 2>&1; then
     echo "pull of $ref failed:" >&2; tail -5 pull.log >&2; fail=1; continue
@@ -355,6 +356,7 @@ for ref in docker.io/library/alpine:3.20 ghcr.io/oras-project/oras:v1.2.0; do
   podman rmi -f "$ref" >/dev/null 2>&1 || true
   podman --log-level=debug pull -q --platform linux/amd64 "$ref" >mirror.log 2>&1
   grep -o "Trying to access \\\\\"$cache/[^\\\\]*" mirror.log | head -1
+  podman rmi -f "$ref" >/dev/null
 done
 rm -f mirror.log
 EOF
