@@ -1,0 +1,261 @@
+//! The Go module proxy protocol of cachedaddy (`type = "go"`, R6): a read-only pull-through
+//! cache of a GOPROXY server (proxy.golang.org by default) and of the checksum databases the go
+//! command verifies modules against (sum.golang.org), so a client sets `GOPROXY` to the cache
+//! alone, with no `,direct`, and keeps `GOSUMDB` at its default.
+//!
+//! - **A version's files** (`$module/@v/$version.info`, `.mod` and `.zip`, the version a
+//!   canonical semantic version: a release, a pre-release or a pseudo-version) are immutable.
+//!   `.mod` and `.zip` of any other version are 404 without asking upstream: the go command asks
+//!   for them by canonical version only, and proxy.golang.org answers 404 itself.
+//! - **Lists and queries** (`@v/list`, `@latest`, and `.info` of a query such as a branch name or
+//!   `v1.2`) are mutable, fresh for `metadata_ttl` (10 minutes).
+//! - **A checksum database** under `/sumdb/<name>/`: `supported` is answered by the cache (200),
+//!   so the go command verifies through it; tiles and lookups (of a canonical version) are
+//!   immutable; `latest` is mutable. Every byte is the database's: the go command checks the
+//!   signed tree heads and every record and proof itself.
+//! - **Anything else** is 404 without asking upstream; a write is 405.
+//!
+//! The cache cannot check a module against `go.sum`: its `h1:` hash is over the zip's file list
+//! (`dirhash.Hash1`), not the file's bytes. It verifies each body against the SHA-256 that
+//! proxy.golang.org and sum.golang.org name in their `ETag` (`etag_sha256`); the go command's
+//! own sumdb check is the guarantee.
+
+mod config;
+mod path;
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use cachedaddy_api::{
+    Algorithm, BoxFuture, CacheKey, Checksum, Class, Document, Error, Headers, Method, Plan,
+    Request, Result, UpstreamRequest,
+};
+
+pub use config::{GoConfig, SumDbs, Upstream, Upstreams};
+
+use path::{Ext, SumDbPath, Target};
+
+/// The factory, registered as `type = "go"`.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Factory;
+
+impl cachedaddy_api::Factory for Factory {
+    type Plugin = dyn cachedaddy_api::Protocol;
+    type Config = GoConfig;
+    const TYPE: &'static str = "go";
+
+    fn build(&self, config: GoConfig) -> BoxFuture<'static, Result<Arc<Self::Plugin>>> {
+        Box::pin(async move { Ok(Arc::new(Go::new(config)) as Arc<Self::Plugin>) })
+    }
+}
+
+/// One `go` cache.
+#[derive(Debug)]
+pub struct Go {
+    config: GoConfig,
+}
+
+impl Go {
+    /// A cache with these settings.
+    #[must_use]
+    pub const fn new(config: GoConfig) -> Self {
+        Self { config }
+    }
+
+    fn parse(&self, path: &str) -> Result<Target> {
+        path::parse(path, self.config.sumdb.0.keys().map(String::as_str))
+    }
+
+    fn metadata(&self) -> Class {
+        Class::Mutable {
+            ttl: self.config.metadata_ttl.0,
+        }
+    }
+
+    fn upstreams(bases: &Upstreams, path: &str) -> Vec<UpstreamRequest> {
+        bases
+            .0
+            .iter()
+            .map(|base| UpstreamRequest {
+                method: Method::Get,
+                url: format!("{}{path}", base.as_str()),
+                headers: Headers::new(),
+            })
+            .collect()
+    }
+
+    fn plan(&self, target: Target) -> Result<Plan> {
+        let (key, upstream, class, group) = match target {
+            Target::List(module) => (
+                format!("/{}/@v/list", module.escaped),
+                format!("/{}/@v/list", path::encode(&module.escaped)),
+                self.metadata(),
+                module.path,
+            ),
+            Target::Latest(module) => (
+                format!("/{}/@latest", module.escaped),
+                format!("/{}/@latest", path::encode(&module.escaped)),
+                self.metadata(),
+                module.path,
+            ),
+            Target::File {
+                module,
+                version,
+                ext,
+            } => {
+                let class = match (version.canonical(), ext) {
+                    (true, _) => Class::Immutable,
+                    // A query: the go command resolves `@branch`, `@v1.2` or `@<commit>` with
+                    // `.info` alone, and the answer moves with the repository.
+                    (false, Ext::Info) => self.metadata(),
+                    (false, Ext::Mod | Ext::Zip) => return Err(Error::NotFound),
+                };
+                let ext = ext.as_str();
+                (
+                    format!("/{}/@v/{}.{ext}", module.escaped, version.escaped),
+                    format!(
+                        "/{}/@v/{}.{ext}",
+                        path::encode(&module.escaped),
+                        path::encode(&version.escaped)
+                    ),
+                    class,
+                    module.path,
+                )
+            }
+            Target::SumDb { name, path } => return self.sumdb_plan(&name, path),
+        };
+        Ok(Plan {
+            key: CacheKey::new(key),
+            class,
+            upstreams: Self::upstreams(&self.config.upstream, &upstream),
+            expected_digest: None,
+            rewrite: false,
+            group: Some(group),
+            fresh_after: Vec::new(),
+        })
+    }
+
+    fn sumdb_plan(&self, name: &str, path: SumDbPath) -> Result<Plan> {
+        let (tail, upstream, class, group) = match path {
+            SumDbPath::Supported => (
+                "supported".to_owned(),
+                String::new(),
+                Class::Synthesised,
+                None,
+            ),
+            SumDbPath::Latest => (
+                "latest".to_owned(),
+                "/latest".to_owned(),
+                self.metadata(),
+                None,
+            ),
+            SumDbPath::Lookup { module, version } => {
+                // The database keeps one record per canonical version (sum.golang.org answers
+                // any other 400), and a record never changes.
+                if !version.canonical() {
+                    return Err(Error::NotFound);
+                }
+                (
+                    format!("lookup/{}@{}", module.escaped, version.escaped),
+                    format!(
+                        "/lookup/{}@{}",
+                        path::encode(&module.escaped),
+                        path::encode(&version.escaped)
+                    ),
+                    Class::Immutable,
+                    Some(module.path),
+                )
+            }
+            SumDbPath::Tile(tile) => (tile.clone(), format!("/{tile}"), Class::Immutable, None),
+        };
+        let upstreams = if class == Class::Synthesised {
+            Vec::new()
+        } else {
+            Self::upstreams(&self.config.sumdb.0[name], &upstream)
+        };
+        Ok(Plan {
+            key: CacheKey::new(format!("/sumdb/{name}/{tail}")),
+            class,
+            upstreams,
+            expected_digest: None,
+            rewrite: false,
+            group: group.or_else(|| Some(format!("sumdb/{name}"))),
+            fresh_after: Vec::new(),
+        })
+    }
+}
+
+impl cachedaddy_api::Protocol for Go {
+    fn classify(&self, request: &Request) -> Result<Plan> {
+        if !matches!(request.method, Method::Get | Method::Head) {
+            return Err(Error::Unsupported(
+                "this Go module cache is read-only".to_owned(),
+            ));
+        }
+        // The protocol's requests have no query (`go help goproxy`): it is left out of the key
+        // and of the upstream request.
+        self.plan(self.parse(&request.path)?)
+    }
+
+    fn synthesise(&self, request: &Request) -> Result<Document> {
+        match self.parse(&request.path)? {
+            Target::SumDb {
+                path: SumDbPath::Supported,
+                ..
+            } => {
+                // Any 200 says "proxied here"; the go command reads no body.
+                let mut headers = Headers::new();
+                headers.append("content-type", "text/plain; charset=utf-8");
+                Ok(Document {
+                    headers,
+                    body: bytes::Bytes::new(),
+                })
+            }
+            _ => Err(Error::NotFound),
+        }
+    }
+
+    fn negative_ttl(&self) -> Duration {
+        self.config.negative_ttl.0
+    }
+
+    /// Lists, info and `go.mod` files, lookups and `latest` are text; a module zip and a tile
+    /// (hashes, or records already compact) never are.
+    fn compressible(&self, plan: &Plan) -> bool {
+        let key = plan.key.as_str();
+        if let Some(after) = key.strip_prefix("/sumdb/") {
+            // The key names a configured database, then its path.
+            return !self.config.sumdb.0.keys().any(|name| {
+                after
+                    .strip_prefix(name.as_str())
+                    .is_some_and(|tail| tail.starts_with("/tile/"))
+            });
+        }
+        // The protocol's file names are case-sensitive: `.zip` is the one archive.
+        key.rsplit_once('.').is_none_or(|(_, ext)| ext != "zip")
+    }
+
+    /// proxy.golang.org and sum.golang.org answer with `ETag: "<sha256 of the body>"`: such an
+    /// `ETag` (strong, 64 hex digits, on a body sent without a content coding) is checked, when
+    /// `etag_sha256` is on.
+    fn answer_checksums(&self, _plan: &Plan, headers: &Headers) -> Vec<Checksum> {
+        if !self.config.etag_sha256
+            || headers
+                .get("content-encoding")
+                .is_some_and(|coding| !coding.trim().eq_ignore_ascii_case("identity"))
+        {
+            return Vec::new();
+        }
+        headers
+            .get("etag")
+            .and_then(|etag| etag.trim().strip_prefix('"')?.strip_suffix('"'))
+            .filter(|hex| hex.len() == 64)
+            .and_then(Checksum::from_hex)
+            .filter(|checksum| checksum.algorithm == Algorithm::Sha256)
+            .into_iter()
+            .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests;

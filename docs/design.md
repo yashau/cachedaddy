@@ -925,7 +925,7 @@ grouping for stats (package, image, module...). Defaults below are configurable 
 | npm | tarballs | packuments, version documents, dist-tags, signing keys, attestations (30 min, ETag) | tarball URLs (see *npm*) |
 | pypi | files and their metadata, verified by the page's sha256 | project pages (10 min), the project list (1 day) | file links to the cache, every other byte (fragments, `data-*`, upload times) kept (see *PyPI*) |
 | maven | release artefacts and checksums | `maven-metadata.xml`, SNAPSHOT files (10 min); 404s (2 min) | none |
-| go | canonical `.info/.mod/.zip`, sumdb tiles | lists, `@latest`, sumdb `latest` (10 min) | `/sumdb/<name>/supported` |
+| go | canonical `.info/.mod/.zip`, sumdb tiles and lookups | lists, `@latest`, queries, sumdb `latest` (10 min); 404s (1 min) | `/sumdb/<name>/supported` (see *Go modules*) |
 | crates | crate files | sparse index (1 min) | `config.json` |
 | composer | dists by commit | `packages.json`, `/p2/` (10 min) | `packages.json`, dist mirror via codeload |
 | git | packs for a given want/have set | `info/refs` (1 min) | none |
@@ -1333,6 +1333,148 @@ for guava 33.3.1 or spring-boot 4.0.0, `.meta/prefixes.txt` and `archetype-catal
 present), plugins.gradle.org/m2 (303s, `x-checksum-sha1` on metadata), maven.google.com (301 to
 dl.google.com, `.sha256` files, no checksum fields), repo.spring.io (Artifactory:
 `x-checksum-sha256`), repository.apache.org (Nexus 2: `ETag: "{SHA1{...}}"`).
+
+## Go modules
+
+`cachedaddy-proto-go`, `type = "go"`: a read-only pull-through cache of a GOPROXY server,
+proxy.golang.org by default, and of the checksum databases the go command verifies modules
+against, sum.golang.org by default (R6). A client sets `GOPROXY` to the cache alone, with no
+`,direct`, and leaves `GOSUMDB` at its default: the go command asks the cache for
+`/sumdb/sum.golang.org/supported`, gets 200, and sends every lookup and tile through the cache
+too. [examples/go.toml](examples/go.toml) runs the default cache and one in front of goproxy.cn.
+
+**Layout.** Below the cache's prefix (`GOPROXY=https://cache.example.org/go`):
+
+| Path | Class |
+|---|---|
+| `$module/@v/$version.info`, `.mod`, `.zip`, `$version` canonical (a release, a pre-release, a pseudo-version, `+incompatible`) | immutable |
+| `$module/@v/list`, `$module/@latest` | mutable, `metadata_ttl` (`10m`) |
+| `$module/@v/$query.info`, `$query` not canonical (a branch, `v1.2`, a commit prefix): what `go get m@query` resolves | mutable, `metadata_ttl` |
+| `$module/@v/$version.mod` or `.zip`, `$version` not canonical | 404 without asking upstream |
+| `sumdb/<name>/supported`, for a configured database | synthesised: 200, empty |
+| `sumdb/<name>/lookup/$module@$version`, `$version` canonical | immutable |
+| `sumdb/<name>/tile/$H/$L/$N[.p/$W]` and `tile/$H/data/...`, in the one spelling `tlog.Tile.Path` writes | immutable |
+| `sumdb/<name>/latest` | mutable, `metadata_ttl` |
+| anything else: another path, an unknown database, a lookup of a version that is not canonical, a tile spelled otherwise | 404 without asking upstream |
+
+GET and HEAD only; any other method is 405. The protocol's requests have no query (`go help
+goproxy`), so a query is left out of the key and of the upstream request.
+
+**Paths.** `$module` and `$version` are case-encoded: every uppercase letter is `!` and its
+lowercase (`github.com/!burnt!sushi/toml`, `v1.0.0-!r!c1`). The go command percent-encodes the
+path as `url.PathEscape` does, keeping `/`, so the `!` arrives as `%21` and a space in a branch
+name as `%20`. A path is decoded once; the module path is case-decoded and checked as
+`module.CheckPath` would decide whether it could be one (elements of letters, digits and `-._~`,
+none empty, all dots, or starting or ending with a dot; the first a lowercase domain name with a
+dot), the version as `module.UnescapeVersion` (one file-name element, no `!`); a raw uppercase
+letter, a `!` not followed by a lowercase letter, an encoded `/`, a byte outside printable ASCII
+or a malformed escape fails. The key is the decoded, still case-encoded path
+(`/github.com/!burnt!sushi/toml/@v/v1.3.2.zip`), so `%21` and `!` are one object; the upstream
+request is spelled as the go command spells it. A canonical version is one
+`module.CanonicalVersion` returns unchanged: `vMAJOR.MINOR.PATCH`, no part left out and no
+leading zero, an optional pre-release, no build metadata but `+incompatible`. The stats group is
+the module path (`github.com/BurntSushi/toml`), and `sumdb/<name>` for tiles and `latest`.
+
+**404 and 410.** The go command reads a 404 or 410 as "not on this proxy" and anything else as a
+failure that stops it: in a list it goes on to the next entry only after a 404 or 410 (after any
+error with `|`). `go get` asks for every prefix of a package path to find its module, in
+parallel, and expects 404s for most of them. So everything the cache refuses for a path (a
+malformed module path, an unknown file) is 404, never 400 or 500, as proxy.golang.org answers
+("not found: unrecognized version", "invalid escaped module path"); Athens answered 500 for
+`github.com/gorilla/@v/list` and broke `go get` with Go 1.13 (athens#1372, #1290). An upstream
+404 or 410 is passed on with its status and remembered for `negative_ttl` (1 minute); an
+upstream 5xx is a 502 or the stale copy, which the go command reports as an error, as it must:
+a cache that answered 404 for an upstream failure would make it report a module missing. No
+`,direct` is needed: the cache is a full proxy itself, since its upstream fetches every public
+module from its origin. Private modules (`GOPRIVATE`, `GONOPROXY`) never go to a proxy at all.
+
+**The checksum database.** proxy.golang.org does not proxy sum.golang.org (its
+`/sumdb/sum.golang.org/supported` is 404), so the default database URL is
+`https://sum.golang.org` itself. The go command (`modfetch/sumdb.go`) asks each proxy in
+`GOPROXY` for `<proxy>/sumdb/<name>/supported`: a 200 makes it use `<proxy>/sumdb/<name>` for
+every lookup and tile, a 404 or 410 moves it on (with no proxy left, to the database directly),
+any other answer fails every verification. The cache answers `supported` itself, so it never
+depends on an upstream. Tiles are immutable by construction: a full tile never changes, and a
+partial tile `.p/$W` holds the first `$W` hashes of one. A lookup's record never changes; the
+signed tree head it comes with is the one current when it was fetched, which the go command
+accepts and proves consistent with the newest tree it has seen (`mergeLatest`, `checkTrees`), as
+it does a lookup it cached itself (it keeps every lookup on disk for good); sum.golang.org's CDN
+serves lookups hours old. If an old partial tile is gone upstream, the go command falls back to
+the full tile itself (`readTile`). `latest` is mutable; the go command itself never fetches it
+(it reads trees from lookups), other tools do. Several databases can be configured, each name
+(`host[/path]`, as `GOSUMDB` names it) with its URL; a path is matched to the longest name.
+`sumdb = {}` proxies none.
+
+**Verification.** The cache cannot check a module against `go.sum`: an `h1:` hash is
+`dirhash.Hash1`, the SHA-256 of a list of the files' SHA-256s and names, not a digest of the
+`.zip` or `.mod` bytes, so no expected digest exists before the fetch. proxy.golang.org and
+sum.golang.org answer every file with `ETag: "<SHA-256 of the body>"` (observed for `.mod`,
+`.zip`, lookups, tiles and `latest` on 2026-11-29; not documented): with `etag_sha256` (on by
+default) such an `ETag`, strong, 64 hex digits, on a body sent without a content coding, is an
+expected SHA-256 (`Protocol::answer_checksums`), and a mismatch is stored nowhere and aborts
+every client's body. An `ETag` of any other length is ignored (goproxy.cn names a module file's
+MD5, and passes sum.golang.org's on). This catches corruption between the upstream and the
+cache, nothing more. The guarantee is the client's: the go command checks every `.mod` and
+`.zip` against `go.sum` and the checksum database, whose signed tree it verifies itself, and the
+cache never alters a byte of either.
+
+**Compression.** Lists, `@latest`, `.info`, `.mod`, lookups and `latest` are compressible text,
+stored and served coded (the go command's net/http asks for gzip and decodes it); a `.zip` and a
+tile never are.
+
+**Settings.**
+
+| Key | Default | Meaning |
+|---|---|---|
+| `upstream` | `https://proxy.golang.org` | the module proxy (credentials go in `fetch.headers`), or a list of mirrors of it, tried in order on a connect error, a timeout or a 5xx |
+| `metadata_ttl` | `10m` | lists, `@latest`, a query's `.info`, a database's `latest` |
+| `negative_ttl` | `1m` | an upstream 404 or 410; the core's `fetch.negative_ttl` overrides it |
+| `etag_sha256` | `true` | check a body against a 64-hex-digit `ETag` as its SHA-256 |
+| `sumdb` | `{ "sum.golang.org" = "https://sum.golang.org" }` | the databases proxied under `/sumdb/<name>/`, each with its URL or a list of mirrors |
+
+**Clients**, with the cache's URL as their only proxy (`https://cache.example.org/go`):
+
+| Client | Setting |
+|---|---|
+| `go mod download`, `go build`, `go get`, `go install`, `go list -m` | `GOPROXY=https://cache.example.org/go` (or `go env -w GOPROXY=...`); `GOSUMDB`, `GONOSUMDB`, `GONOSUMCHECK` and `GOFLAGS` untouched. A plain `http://` URL works as it is: `GOINSECURE` applies only to direct fetches, and the checksum database's signatures make HTTP safe |
+| the go command's toolchain switch (`GOTOOLCHAIN=auto`, a `toolchain` line) | the same `GOPROXY`: toolchains are the module `golang.org/toolchain`, verified through the checksum database like any other |
+| Athens, goproxy or another proxy in front | its upstream setting (`ATHENS_GLOBAL_ENDPOINT`, goproxy's `GOPROXY`) |
+
+**Choices.** `.mod` and `.zip` of a version that is not canonical are 404 without asking: the go
+command asks for them by canonical version only (`modfetch.proxyRepo.GoMod` refuses anything
+else) and proxy.golang.org answers 404, as does goproxy; Athens serves them (athens#1318). A
+canonical version's `.info` is immutable, as R6 says: the reference says version metadata is not
+authenticated and "may change over time", but for a canonical version it names one commit, and
+proxy.golang.org serves it as long as its `.mod`. A query's `.info` (`main.info`) moves with the
+branch, so it is mutable. A pseudo-version names one commit, so its files are immutable like a
+release's. Lookups are immutable (goproxy keeps them a day; sum.golang.org three hours), since
+the record cannot change and an old tree head is still verified. One `metadata_ttl` for lists,
+`@latest`, queries and `latest`, 10 minutes as the design table had it: a new tag asked for by
+version (`go get m@v1.2.3`) is a `.info` of a canonical version, never a list, so the TTL only
+delays `@latest` and upgrades.
+
+**Checked** on 2026-11-29: the Go modules reference's "GOPROXY protocol" (the five paths, the
+case encoding, "the requests have no query parameters", 200 for success, 404 and 410 as "not
+available on the proxy, but it may be found elsewhere", `,` against `|`, `.mod` and `.zip` must
+always be the same, lists and `.info` "not authenticated and may change over time"), "Checksum
+database" (`latest`, `lookup`, `tile` and `.p/$W`, the fallback to a full tile, proxying it
+through `GOPROXY`, `GOSUMDB`'s forms) and "Environment variables" (`GOINSECURE` "only applies to
+dependencies that are being fetched directly"); the go command's `modfetch/proxy.go` (the
+request paths, `pathEscape`, `TryProxies` and its 404/410 rule, `GoMod` and `Zip` refusing a
+version that is not canonical, `Stat` for queries) and `modfetch/sumdb.go` (`supported` per
+proxy, falling to the database on 404 or 410, failing otherwise); `golang.org/x/mod`'s
+`module` (`EscapePath`, `EscapeVersion`, `unescapeString`, `CheckPath`, `CanonicalVersion`),
+`sumdb/client.go` (`Lookup` caching every record on disk, `mergeLatest`, `readTile`'s full-tile
+fallback, no `/latest` fetch) and `sumdb/tlog/tile.go` (`Tile.Path`, `ParseTilePath`); goproxy's
+`goproxy.go` (404 for `.mod`/`.zip` of a non-canonical version, `supported` answered itself,
+`latest` 60 s, lookups and tiles a day, the strict tile parse, the longest database name) and its
+issue #168 (toolchains need the checksum database); Athens's sumdb proxy (a plain reverse proxy,
+`supported` per configured database) and its issues #1290, #1318 and #1372. Answers checked:
+proxy.golang.org (`.mod`, `.info`, `.zip` 3 h, lists and `@latest` 60 s, queries 30 min, 404 for
+`main.mod`, `v1.8.mod` and raw uppercase, `ETag` the body's SHA-256, `sumdb/.../supported` 404),
+sum.golang.org (lookups and tiles 3 h, `latest` 5 min, 400 for a lookup of `v1.8`, `ETag` the
+body's SHA-256), goproxy.cn (`ETag` an MD5 for module files, sum.golang.org's for lookups and
+tiles, `supported` 200).
 
 ## apt
 
