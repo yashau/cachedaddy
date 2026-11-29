@@ -196,6 +196,8 @@ pub(crate) struct Answer {
     recorded: bool,
     /// From the first request to this answer's head, redirects and token flow included.
     pub(crate) elapsed: Duration,
+    /// The stats group of the request whose fetch this is, for the stats history.
+    group: Option<String>,
 }
 
 /// One logical upstream request: what to send and with what.
@@ -214,6 +216,9 @@ pub(crate) struct Call<'a> {
     /// redirect's), for a protocol that must ([`cachedaddy_api::Protocol::forwards_authorization`]:
     /// the Actions cache's artifact calls to GitHub's results service, R22's one exception).
     pub(crate) authorization: Option<&'a Secret>,
+    /// The stats group of the request whose fetch this is ([`cachedaddy_api::Plan::group`]):
+    /// the upstream bytes and errors count in it as well as in the cache.
+    pub(crate) group: Option<&'a str>,
 }
 
 /// The shared client: one connection pool per distinct connect timeout, tokens by challenge.
@@ -480,6 +485,8 @@ struct Extra<'a> {
     authorization: Option<&'a Secret>,
     /// The `Accept-Encoding` sent.
     accept_encoding: &'static str,
+    /// The stats group the exchange counts in, besides the cache.
+    group: Option<&'a str>,
 }
 
 impl Client {
@@ -536,21 +543,28 @@ impl Client {
     /// be reached or answers 5xx; the last answer or failure stands.
     pub(crate) async fn first(
         &self,
-        route: &Route,
+        (route, group): (&Route, Option<&str>),
         upstreams: &[UpstreamRequest],
         validators: Option<&Validators>,
         body: &Bytes,
         accept_encoding: &'static str,
     ) -> Result<Answer, Failure> {
-        self.first_as(route, upstreams, validators, body, accept_encoding, None)
-            .await
+        self.first_as(
+            (route, group),
+            upstreams,
+            validators,
+            body,
+            accept_encoding,
+            None,
+        )
+        .await
     }
 
     /// As [`Client::first`], sending `authorization` (the client's own) to each upstream's own
     /// origin.
     pub(crate) async fn first_as(
         &self,
-        route: &Route,
+        (route, group): (&Route, Option<&str>),
         upstreams: &[UpstreamRequest],
         validators: Option<&Validators>,
         body: &Bytes,
@@ -568,6 +582,7 @@ impl Client {
                 body,
                 accept_encoding,
                 authorization,
+                group,
             };
             let answer = self.send(call).await;
             let retry = match &answer {
@@ -587,6 +602,10 @@ impl Client {
     }
 
     /// One logical request: redirects followed, a bearer challenge answered once.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one loop over redirects and the token flow, read in one place"
+    )]
     pub(crate) async fn send(&self, call: Call<'_>) -> Result<Answer, Failure> {
         let started = Instant::now();
         let first: Uri = call
@@ -624,6 +643,7 @@ impl Client {
                 bearer: if own { bearer.as_ref() } else { None },
                 authorization: if own { call.authorization } else { None },
                 accept_encoding: call.accept_encoding,
+                group: call.group,
             };
             // A redirect to another host may reach no private address (SSRF): checked by the
             // pool's dialer after resolution, on the addresses it connects to.
@@ -699,6 +719,14 @@ impl Client {
         self.tokens.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// Counts an upstream call that failed (no connection, no answer, a 5xx) in the stats
+    /// history, for the cache and the fetch's group.
+    fn failed(&self, route: &Route, group: Option<&str>) {
+        self.metrics
+            .stats
+            .upstream(route.name.as_str(), group, 0, true);
+    }
+
     /// One HTTP exchange, to the response head; `guarded` for a redirect to another host.
     #[expect(
         clippy::too_many_arguments,
@@ -749,7 +777,7 @@ impl Client {
         *outgoing.uri_mut() = uri.clone();
         *outgoing.headers_mut() = headers;
         let answer = self
-            .exchange(route, outgoing, guarded)
+            .exchange(route, outgoing, guarded, extra.group)
             .instrument(span.clone())
             .await;
         match &answer {
@@ -780,6 +808,7 @@ impl Client {
         route: &Route,
         outgoing: http::Request<Full<Bytes>>,
         guarded: bool,
+        group: Option<&str>,
     ) -> Result<Answer, Failure> {
         let verb = outgoing.method().clone();
         let uri = outgoing.uri().clone();
@@ -826,7 +855,7 @@ impl Client {
                 self.metrics
                     .client_duration
                     .record(started.elapsed().as_secs_f64(), &attributes);
-                self.metrics.stats.upstream(route.name.as_str(), 0, true);
+                self.failed(route, group);
                 let cause = chain(&error);
                 let message = format!("{} {uri}: {kind} failed: {cause}", verb.as_str());
                 // The guard refused every address: no network fault, so not retried elsewhere.
@@ -841,7 +870,7 @@ impl Client {
                 self.metrics
                     .client_duration
                     .record(started.elapsed().as_secs_f64(), &attributes);
-                self.metrics.stats.upstream(route.name.as_str(), 0, true);
+                self.failed(route, group);
                 return Err(Failure::Unreachable(format!(
                     "{} {uri}: no response within {}",
                     verb.as_str(),
@@ -859,7 +888,7 @@ impl Client {
                 "error.type",
                 parts.status.as_u16().to_string(),
             ));
-            self.metrics.stats.upstream(route.name.as_str(), 0, true);
+            self.failed(route, group);
         }
         // An answer other than 200 is a redirect, a challenge or a status: its duration ends at
         // its head. A 200's ends with its body.
@@ -877,6 +906,7 @@ impl Client {
             attributes,
             recorded,
             elapsed: started.elapsed(),
+            group: group.map(str::to_owned),
         })
     }
 
@@ -929,6 +959,8 @@ impl Client {
             bearer: None,
             authorization: token_request.authorization.as_ref(),
             accept_encoding: "identity",
+            // A token is the cache's, whichever request needed it.
+            group: None,
         };
         let answer = self
             .hop(
@@ -994,6 +1026,7 @@ impl Answer {
             .map_or_else(String::new, |kv| kv.value.as_str().into_owned());
         Upstream {
             cache,
+            group: self.group,
             bytes: 0,
             counted: false,
             body: self.body,
@@ -1034,6 +1067,8 @@ impl Answer {
 pub(crate) struct Upstream {
     /// The cache the body is fetched for.
     cache: String,
+    /// The stats group of the request whose fetch it is.
+    group: Option<String>,
     /// The body's bytes so far.
     bytes: u64,
     /// The stats history has its bytes.
@@ -1054,7 +1089,9 @@ impl Upstream {
         if !std::mem::replace(&mut self.counted, true) {
             // A body nobody reads any more is no upstream failure.
             let failed = error.is_some_and(|kind| kind != "cancelled");
-            self.metrics.stats.upstream(&self.cache, self.bytes, failed);
+            self.metrics
+                .stats
+                .upstream(&self.cache, self.group.as_deref(), self.bytes, failed);
         }
         if self.recorded {
             return;
