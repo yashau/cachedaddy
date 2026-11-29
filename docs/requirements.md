@@ -131,7 +131,8 @@ artefact's bytes.
 - **R40. Health:** separate liveness, readiness and startup endpoints; readiness drops while
   draining or while a storage backend is unreachable.
 - **R41. One configuration file** defines listeners and every cache (type, names, upstreams, path
-  rules, freshness, limits, access), with environment overrides for secrets and containers.
+  rules, freshness, limits, access), with environment overrides for secrets and containers, and
+  any secret readable from a file instead (systemd credentials, Kubernetes and Docker secrets).
 - **R49. Metadata survives upgrades:** each metadata store records its schema and format
   version; a portable export and import moves metadata between versions and backends, so an
   embedded store's incompatible format change is an offline export, upgrade, import.

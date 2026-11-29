@@ -37,6 +37,9 @@ fetch = { redirect_hosts = [
 [cache.registries."docker.io"]
 username = "cachebot"
 password = "dckr_pat_example"
+# Better, the token in a file only the service can read, such as a systemd credential
+# (LoadCredential=dockerhub:/etc/cachedaddy/dockerhub in the unit), instead of `password`:
+# password_file = "/run/credentials/cachedaddy.service/dockerhub"
 
 [cache.registries."ghcr.io"]
 [cache.registries."quay.io"]

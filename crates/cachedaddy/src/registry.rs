@@ -4,8 +4,12 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::Arc;
 
-use cachedaddy_api::{BlobStore, BoxFuture, Exporter, Factory, MetadataStore, Protocol, Result};
+use cachedaddy_api::{
+    BlobStore, BoxFuture, Exporter, Factory, MetadataStore, Protocol, Result, Secret,
+};
 use toml::{Table, Value};
+
+use crate::secrets::Files;
 
 /// Every factory compiled into this binary, one slot per plugin kind the configuration
 /// instantiates.
@@ -103,10 +107,22 @@ impl<P: ?Sized + 'static> Slot<P> {
 
     /// Deserialises `settings` for the factory of `type_name`: the resolved settings (secrets
     /// redacted) and a builder that starts the instance later.
+    #[cfg(test)]
     pub(crate) fn prepare(
         &self,
         type_name: &str,
         settings: Table,
+    ) -> Result<(Table, Builder<P>), PrepareError> {
+        self.prepare_reading(type_name, settings, &mut Vec::new())
+    }
+
+    /// [`Slot::prepare`], reading each secret given as `<key>_file` and adding its file and what
+    /// it held to `read`.
+    pub(crate) fn prepare_reading(
+        &self,
+        type_name: &str,
+        settings: Table,
+        read: &mut Vec<(String, Secret)>,
     ) -> Result<(Table, Builder<P>), PrepareError> {
         let factory = self.factories.get(type_name).ok_or_else(|| {
             let types = self.types();
@@ -120,7 +136,7 @@ impl<P: ?Sized + 'static> Slot<P> {
                 }
             ))
         })?;
-        factory.prepare(settings)
+        factory.prepare(settings, read)
     }
 }
 
@@ -175,20 +191,28 @@ impl<P: ?Sized> fmt::Debug for Builder<P> {
 
 /// A factory with its configuration type erased.
 trait Prepare<P: ?Sized>: Send + Sync {
-    fn prepare(&self, settings: Table) -> Result<(Table, Builder<P>), PrepareError>;
+    fn prepare(
+        &self,
+        settings: Table,
+        read: &mut Vec<(String, Secret)>,
+    ) -> Result<(Table, Builder<P>), PrepareError>;
 }
 
 struct Erased<F>(Arc<F>);
 
 impl<F: Factory> Prepare<F::Plugin> for Erased<F> {
-    fn prepare(&self, settings: Table) -> Result<(Table, Builder<F::Plugin>), PrepareError> {
+    fn prepare(
+        &self,
+        settings: Table,
+        read: &mut Vec<(String, Secret)>,
+    ) -> Result<(Table, Builder<F::Plugin>), PrepareError> {
         let config: F::Config =
-            serde_path_to_error::deserialize(Value::Table(settings)).map_err(|error| {
-                PrepareError::Settings {
+            serde_path_to_error::deserialize(Files::new(Value::Table(settings), read)).map_err(
+                |error| PrepareError::Settings {
                     path: error.path().to_string(),
                     message: error.inner().message().to_owned(),
-                }
-            })?;
+                },
+            )?;
         let resolved = match Value::try_from(&config) {
             Ok(Value::Table(resolved)) => resolved,
             Ok(_) => Table::new(),

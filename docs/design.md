@@ -413,7 +413,8 @@ With no keys, `object_store`'s chain reads `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCE
 ECS and EKS container endpoints, then the instance metadata service; it does not read
 `~/.aws/credentials` or profiles. Keys left out of the table are also taken from the `AWS_*`
 variables (`AWS_REGION`, `AWS_ENDPOINT`), and cachedaddy's own overrides work as for any key
-(`CACHEDADDY_BLOB__SECRET_ACCESS_KEY`).
+(`CACHEDADDY_BLOB__SECRET_ACCESS_KEY`), as do files (`secret_access_key_file`, see
+*Configuration*).
 
 ```toml
 [blob]
@@ -423,7 +424,7 @@ region = "us-east-1"
 bucket = "cachedaddy"
 prefix = "cache/"
 # Or leave both keys out for the AWS environment and credential chain; or set the secret with
-# CACHEDADDY_BLOB__SECRET_ACCESS_KEY.
+# CACHEDADDY_BLOB__SECRET_ACCESS_KEY, or read it from a file with secret_access_key_file.
 access_key_id = "AKIA..."
 secret_access_key = "..."
 # url_style = "virtual-hosted"
@@ -982,7 +983,7 @@ specification's format (`Protocol::error_document`): `MANIFEST_UNKNOWN`, `BLOB_U
 |---|---|---|
 | `registries` | the five above | a table per registry, keyed by its name as references spell it; naming any replaces the default list |
 | `registries.<name>.upstream` | `https://<name>`; `https://registry-1.docker.io` for `docker.io` | the API root (`http` or `https`, a host and port, no path); each registry its own |
-| `registries.<name>.username`, `password` | none | the account the cache pulls as (`password` a secret) |
+| `registries.<name>.username`, `password` | none | the account the cache pulls as (`password` a secret; `password_file` names a file holding it, the way to keep it out of the configuration, since no environment override can name a registry spelled with dots: see *Configuration*, *Secrets from files*) |
 | `registries.<name>.library` | true for `docker.io` | one-component names mean `library/<name>` |
 | `default_registry` | `docker.io` when configured, else `""` (none: 404) | the registry of a request that names none |
 | `ttl` | `10m` | manifests by tag |
@@ -1140,7 +1141,7 @@ these roll-ups and the storage counters, so history needs no other service.
 
 TOML, one file, with environment overrides for secrets and containers. `cachedaddy check-config
 --config <path>` validates it and prints it resolved: defaults filled in, overrides applied,
-secrets as `"<redacted>"`.
+secrets as `"<redacted>"` (or `"<redacted, read from /path>"`, see *Secrets from files*).
 
 | Section | Keys |
 |---|---|
@@ -1167,6 +1168,35 @@ index or by name (an unnamed exporter's `type`), `_` standing for `-`:
 `CACHEDADDY_CACHE__PYPI_TORCH__TOKEN`. The value is read as one TOML value, or as a string if it
 is not one; where the file has a string at that key it is always a string, so a numeric token
 stays text.
+
+**Secrets from files.** Every secret setting `<key>` (a `fetch.headers` value, an S3 key, a
+registry's `password`, a plugin's token) may instead be given as `<key>_file = "/path"`, an
+absolute path; setting both is an error. The file is read at startup and on every reload, one
+trailing newline (`\n` or `\r\n`) is trimmed, and it is refused, naming the key, the path and its
+mode, if other users may read or write it (any of the mode's `0o006` bits) or if it is empty.
+Only a secret takes a value from a file (`upstream_file` is an error). `check-config` prints such
+a secret as `"<redacted, read from /path>"`, never its value. A reload that finds a restart-only
+section's file changed names that section, as it does for a changed secret in the file. This is
+how secrets reach the server without being in the configuration file or the environment:
+
+- **systemd credentials:** `LoadCredential=dockerhub:/etc/cachedaddy/dockerhub-token` in the
+  unit (or `LoadCredentialEncrypted=`, or a credential from `/etc/credstore`), then
+  `password_file = "/run/credentials/cachedaddy.service/dockerhub"`. systemd copies the file into
+  `$CREDENTIALS_DIRECTORY`, `/run/credentials/<unit>` for a system service, a read-only directory
+  only the unit's `User=` (and root) can open, the file mode `0400` (systemd 259 on the test VMs);
+  the source file need be readable by the service manager alone. `systemd-creds` makes encrypted
+  ones. The path must be written out (the configuration does not expand `$CREDENTIALS_DIRECTORY`).
+- **Kubernetes:** a Secret mounted as a volume, with `defaultMode: 0400` (or `0440` with the
+  pod's `fsGroup`); the default, `0644`, is refused. Each key is a file under the mount path.
+- **Docker:** Compose and swarm secrets appear under `/run/secrets/<name>`, mode `0444` unless
+  set, which is refused: give the secret `mode: 0400` (with `uid`), or for a secret from a host
+  file, which Compose bind-mounts keeping its mode and owner, make that file `0400` or `0440` and
+  readable by the container's user.
+
+It is also the way to give a secret that no environment override can reach: a registry named
+with dots, as OCI's are, is a key the override's `__` segments cannot spell
+(`CACHEDADDY_CACHE__OCI__REGISTRIES__DOCKER_IO__PASSWORD` names `docker_io`), so its password goes
+in `password_file`, in the configuration file, and the token in the file it names.
 
 **Validated in full before use:** every section is checked and every problem reported, named by
 its key (`cache.npm.max_size`, `listener[0].tls`, `cache.npm.type` for a type this build lacks,

@@ -2,30 +2,67 @@
 //! duration and a secret are written the same way everywhere.
 
 use std::fmt;
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::time::Duration;
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 /// A secret from configuration (a token, a password). It never appears in `Debug` output or in a
-/// serialised configuration: `check-config` prints it as `"<redacted>"`.
+/// serialised configuration: `check-config` prints it as `"<redacted>"`, or as
+/// `"<redacted, read from /path>"` when it came from a file.
+///
+/// Every secret setting `<key>` may instead be given as `<key>_file = "/path"`: the binary's
+/// configuration loader reads the file and hands the secret over as a table of
+/// [`Secret::FILE_VALUE`] and [`Secret::FILE_PATH`], which only it builds.
 #[derive(Clone, PartialEq, Eq)]
-pub struct Secret(String);
+pub struct Secret {
+    value: String,
+    file: Option<PathBuf>,
+}
 
 impl Secret {
     /// What a secret prints as.
     pub const REDACTED: &'static str = "<redacted>";
 
+    /// The newtype name a secret deserialises as, so a loader can tell a secret from any other
+    /// setting.
+    pub const NEWTYPE: &'static str = "cachedaddy::Secret";
+
+    /// The key of a secret read from a file, in the table a loader hands over.
+    pub const FILE_VALUE: &'static str = "$__cachedaddy_secret_value";
+
+    /// The key of that file's path, in the table a loader hands over.
+    pub const FILE_PATH: &'static str = "$__cachedaddy_secret_file";
+
     /// Wraps a secret.
     #[must_use]
     pub fn new(secret: impl Into<String>) -> Self {
-        Self(secret.into())
+        Self {
+            value: secret.into(),
+            file: None,
+        }
+    }
+
+    /// Wraps a secret read from the file at `path`.
+    #[must_use]
+    pub fn from_file(secret: impl Into<String>, path: impl Into<PathBuf>) -> Self {
+        Self {
+            value: secret.into(),
+            file: Some(path.into()),
+        }
     }
 
     /// The secret itself, for the one place that uses it.
     #[must_use]
     pub fn expose(&self) -> &str {
-        &self.0
+        &self.value
+    }
+
+    /// The file it was read from, if it was.
+    #[must_use]
+    pub fn file(&self) -> Option<&Path> {
+        self.file.as_deref()
     }
 }
 
@@ -37,13 +74,64 @@ impl fmt::Debug for Secret {
 
 impl Serialize for Secret {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_str(Self::REDACTED)
+        match &self.file {
+            None => serializer.serialize_str(Self::REDACTED),
+            Some(path) => {
+                serializer.collect_str(&format_args!("<redacted, read from {}>", path.display()))
+            }
+        }
     }
 }
 
 impl<'de> Deserialize<'de> for Secret {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        String::deserialize(deserializer).map(Self)
+        struct Visitor;
+
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = Secret;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a string")
+            }
+
+            fn visit_str<E: serde::de::Error>(self, secret: &str) -> Result<Secret, E> {
+                Ok(Secret::new(secret))
+            }
+
+            fn visit_string<E: serde::de::Error>(self, secret: String) -> Result<Secret, E> {
+                Ok(Secret::new(secret))
+            }
+
+            fn visit_newtype_struct<D: Deserializer<'de>>(
+                self,
+                deserializer: D,
+            ) -> Result<Secret, D::Error> {
+                deserializer.deserialize_any(self)
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Secret, A::Error> {
+                let (mut value, mut file) = (None, None);
+                while let Some(key) = map.next_key::<String>()? {
+                    match key.as_str() {
+                        Secret::FILE_VALUE => value = Some(map.next_value::<String>()?),
+                        Secret::FILE_PATH => file = Some(map.next_value::<String>()?),
+                        _ => break,
+                    }
+                }
+                match (value, file) {
+                    (Some(value), Some(file)) => Ok(Secret::from_file(value, file)),
+                    _ => Err(serde::de::Error::invalid_type(
+                        serde::de::Unexpected::Map,
+                        &self,
+                    )),
+                }
+            }
+        }
+
+        deserializer.deserialize_newtype_struct(Self::NEWTYPE, Visitor)
     }
 }
 
