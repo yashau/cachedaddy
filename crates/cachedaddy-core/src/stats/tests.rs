@@ -238,8 +238,7 @@ impl Harness {
             .await
             .into_iter()
             .find(|row| row.start == start && row.cache.as_str() == cache && row.dimension == *dim)
-            .map(|row| row.counts)
-            .unwrap_or_default()
+            .map_or_else(StatsCounts::default, |row| row.counts)
     }
 
     async fn at_flush(&self, time: SystemTime) {
@@ -365,8 +364,10 @@ async fn each_flush_lands_in_the_bucket_it_was_counted_in() {
 #[tokio::test]
 #[cfg_attr(miri, ignore = "a redb store in a scratch directory")]
 async fn groups_past_the_cap_count_as_other_until_the_bucket_ends() {
-    let mut settings = settings::Stats::default();
-    settings.max_groups = 2;
+    let settings = settings::Stats {
+        max_groups: 2,
+        ..settings::Stats::default()
+    };
     let h = harness(settings, t(10, 0, 0)).await;
     for g in ["a", "b", "c", "d", "a"] {
         h.request("npm", Some(g), "192.0.2.1", "hit", 1);

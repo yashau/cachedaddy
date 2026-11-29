@@ -43,7 +43,8 @@ BUCKET=${E2E_STATS_BUCKET:-1m}
 DATA=/var/lib/$E2E_UNIT
 
 stats() { # <path and query>: the admin listener's answer, from the server
-  ssh -o BatchMode=yes "$E2E_SERVER" curl -fsS "http://$E2E_ADMIN$1"
+  # Quoted for the remote shell, which would take each `&` of the query for its own.
+  ssh -o BatchMode=yes "$E2E_SERVER" "curl -fsS $(printf %q "http://$E2E_ADMIN$1")"
 }
 
 flushed() { sleep $((INTERVAL + 2)); }
@@ -262,8 +263,10 @@ EOF
     for pair in npm:npm pip:pypi; do
       tool=${pair%%:*} cache=${pair#*:}
       fetched=$(client_packages | awk -v t="$tool" '$1 == t { print $2 }' | sort -u)
-      listed=$(stats "/stats/top?by=group&cache=$cache&limit=1000" | jq -r '.items[].name' |
-        tr 'A-Z_.' 'a-z--' | sort -u)
+      listed=$(stats "/stats/top?by=group&cache=$cache&limit=1000" | jq -r '.items[].name')
+      # PyPI's projects compare normalised (PEP 503); npm's names exactly.
+      if [ "$tool" = pip ]; then listed=$(tr 'A-Z_.' 'a-z--' <<<"$listed"); fi
+      listed=$(sort -u <<<"$listed")
       missing=$(comm -23 <(echo "$fetched") <(echo "$listed"))
       echo "  $tool fetched $(grep -c . <<<"$fetched") packages; /stats/top lists $(grep -c . <<<"$listed") groups of $cache"
       if [ -n "$missing" ]; then echo "    not listed: $missing"; ok=1; fi

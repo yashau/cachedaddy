@@ -121,9 +121,9 @@ impl Shape {
         let mut clients: Vec<(String, AddrPrefix)> = settings
             .clients
             .iter()
-            .flat_map(|(name, prefixes)| prefixes.iter().map(|p| (name.clone(), p.clone())))
+            .flat_map(|(name, prefixes)| prefixes.iter().map(|p| (name.clone(), *p)))
             .collect();
-        clients.sort_by(|a, b| b.1.len.cmp(&a.1.len));
+        clients.sort_by_key(|(_, prefix)| std::cmp::Reverse(prefix.len));
         Self {
             clients,
             max_groups: settings.max_groups,
@@ -497,7 +497,7 @@ impl Stats {
         let bucket = Duration::from_secs(self.bucket());
         let into =
             Duration::from_nanos(u64::try_from(since.as_nanos() % bucket.as_nanos()).unwrap_or(0));
-        self.settings.interval.0.min(bucket - into)
+        self.settings.interval.0.min(bucket.saturating_sub(into))
     }
 
     /// Flushes on a schedule (every `interval` and at each bucket's end) until
@@ -655,6 +655,10 @@ impl Stats {
     /// # Errors
     ///
     /// [`cachedaddy_api::Error::Invalid`] for a bad parameter; the store's error.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "the parameters, the query and the points, read in one place"
+    )]
     pub async fn series(&self, params: &Params) -> Result<Value> {
         let now = self.clock.now();
         let invalid = |message: String| cachedaddy_api::Error::Invalid(message);

@@ -991,8 +991,7 @@ impl Answer {
         let cache = self
             .attributes
             .get(3)
-            .map(|kv| kv.value.as_str().into_owned())
-            .unwrap_or_default();
+            .map_or_else(String::new, |kv| kv.value.as_str().into_owned());
         Upstream {
             cache,
             bytes: 0,
