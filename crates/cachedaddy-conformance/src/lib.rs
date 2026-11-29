@@ -34,6 +34,8 @@ macro_rules! coordinator_tests {
             a_lapsed_lease_is_taken_over,
             a_lapsed_lease_not_taken_over_renews,
             release_frees_the_key,
+            blob_and_sweep_leases_are_exclusive,
+            read_leases_are_shared_and_reported,
         );
     };
 }

@@ -41,7 +41,7 @@ const LEASE_PART: u64 = i64::MAX.unsigned_abs();
 /// The lease key of a certificate's orders. Leases are keyed like fetches, with
 /// [`LEASE_PART`] as the part.
 fn lease_key(name: &InstanceName) -> LeaseKey {
-    LeaseKey {
+    LeaseKey::Fetch {
         entry: EntryKey {
             cache: CacheName::new("acme").expect("a valid name"),
             key: CacheKey::new(format!("certificate/{name}")),
@@ -810,11 +810,15 @@ mod tests {
 
     #[test]
     fn the_lease_key_is_no_fetch_s() {
-        let key = lease_key(&InstanceName::new("main").unwrap());
-        assert_eq!(key.entry.cache.as_str(), "acme");
-        assert_eq!(key.entry.key.as_str(), "certificate/main");
+        let cachedaddy_api::LeaseKey::Fetch { entry, part } =
+            lease_key(&InstanceName::new("main").unwrap())
+        else {
+            panic!("a certificate's lease is keyed like a fetch");
+        };
+        assert_eq!(entry.cache.as_str(), "acme");
+        assert_eq!(entry.key.as_str(), "certificate/main");
         // The PostgreSQL coordinator stores the part as a bigint and refuses anything larger.
-        let part = key.part.unwrap();
+        let part = part.unwrap();
         assert!(i64::try_from(part).is_ok(), "{part} does not fit a bigint");
         assert_eq!(part, i64::MAX.unsigned_abs());
     }
