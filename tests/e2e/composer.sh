@@ -128,6 +128,9 @@ measured() { # <label> -- <command>...
   after=$(upstream_fetches)
   lines=$(access_since "$since" | jq -c 'select(.cache == "composer")')
   FETCHED=$((after - before))
+  # Fetches of metadata and archives, not counting the online endpoints passed through (each
+  # run's install notification) or the filter list's summary, which only `install` reads.
+  STORED=$(jq -r 'select(.result == "miss" and (.path | test("^/composer/(p2|dists)/"))) | .path' <<<"$lines" | grep -c .)
   echo "  $label: requests $(grep -c . <<<"$lines"), upstream $FETCHED; by kind and result:"
   jq -r '(.path | split("/")[2]) + " " + .result + " " + (.status | tostring)' \
     <<<"$lines" | sort | uniq -c | sed 's/^ */    /'
@@ -266,12 +269,12 @@ EOF
     cold=$FETCHED
     measured warm -- composer_run warm "$BASE" install:cold
     check $? "composer: warm install from the cache's lock, archives equal to the direct run's"
-    [ "$FETCHED" = 0 ]
-    check $? "composer: the warm install fetched nothing upstream ($FETCHED; cold $cold)"
+    [ "$STORED" = 0 ]
+    check $? "composer: the warm install fetched no metadata or archive upstream ($STORED; all upstream $FETCHED; cold $cold)"
     measured rewarm -- composer_run rewarm "$BASE" update
     check $? "composer: warm update (resolving again) through the cache"
-    [ "$FETCHED" = 0 ]
-    check $? "composer: the warm update inside the metadata TTL fetched nothing upstream ($FETCHED)"
+    [ "$STORED" = 0 ]
+    check $? "composer: the warm update inside the metadata TTL fetched no metadata or archive upstream ($STORED; all upstream $FETCHED)"
     ;;
 
   parallel)
@@ -341,7 +344,7 @@ php composer.phar config -g secure-http false 2>/dev/null
 php composer.phar config -g repos.packagist composer "$repo" 2>/dev/null
 for run in 1 2; do
   start=$(date +%s.%N)
-  (cd "$work" && php "$base/composer.phar" update --lock --no-install --no-scripts --no-plugins \
+  (cd "$work" && php "$base/composer.phar" update --no-install --no-scripts --no-plugins \
     --ignore-platform-reqs >/dev/null 2>&1)
   printf '  resolution %s: %.1f s\n' "$run" "$(echo "$(date +%s.%N) - $start" | bc)"
 done
@@ -382,7 +385,7 @@ root=$(curl -fsS "$offline/packages.json")
 echo "  offline packages.json: $(jq -c . <<<"$root" | head -c 400)"
 php composer.phar config -g repos.packagist composer "$offline" 2>/dev/null
 rm -r -- "$home/cache"
-(cd "$work" && rm composer.lock && php "$base/composer.phar" update --lock --no-install --no-scripts \
+(cd "$work" && rm composer.lock && php "$base/composer.phar" update --no-install --no-scripts \
   --no-plugins --ignore-platform-reqs 2>&1 | tail -2 | sed 's/^/  offline update: /') || fail=1
 (cd "$work" && php "$base/composer.phar" audit --locked 2>&1 | tail -2 | sed 's/^/  offline audit: /')
 php composer.phar search monolog 2>&1 | tail -1 | sed 's/^/  offline search: /'

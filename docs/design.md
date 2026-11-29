@@ -2064,7 +2064,16 @@ core asks Packagist for zstd, brotli or gzip, stores what it sends, and serves e
 best coding it accepts (Composer's curl accepts every coding its libcurl has). Archives never
 travel coded.
 
-**Clients.** Composer 2 (2.11.3 on the test VMs, and the 2.2 LTS):
+**Clients.** Composer 2 (2.11.3, with PHP 8.5 from Ubuntu's archive, on the test VMs;
+`tests/e2e/composer.sh`). Resolving a project requiring laravel/framework, guzzle and monolog
+(74 packages, 8 MB of archives) took 7.8 s straight from Packagist and 7.7 to 8.7 s cold through
+the plain-HTTP cache, 1.2 s to install warm from the lock, and 2.4 s to resolve again warm. A
+cold resolution is 158 requests (packages.json, 82 metadata files, 74 archives and the install
+notification), each fetched upstream once; 16 parallel cold resolutions with their own
+`COMPOSER_HOME` made 2528 requests and 173 upstream fetches: one per object (157) and the 16
+notifications. A second resolution with the same `COMPOSER_HOME` asks every metadata file with
+`If-Modified-Since`, answered 304 by the cache. The direct lock names `api.github.com` for every
+archive; the cache's names only the cache, so no request through it reaches GitHub's API.
 
 | Client | Setting |
 |---|---|
