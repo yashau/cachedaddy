@@ -219,6 +219,17 @@ pub trait Protocol: Send + Sync + Debug {
         &[]
     }
 
+    /// Whether a `301` or `302` answering a `POST` to `upstream` is followed with the same
+    /// method and body, as the ecosystem's client does: git asks libcurl for that
+    /// (`CURLOPT_POSTREDIR`, `CURL_REDIR_POST_ALL`), so a fetch from a renamed repository's
+    /// old name works. The default, `false`, continues as a `GET` without a body, the
+    /// historical rule (RFC 9110 15.4.2) that browsers, fetch and most HTTP clients follow. A
+    /// `303` always continues as a `GET`; a `307` or `308` always keeps both.
+    fn redirect_keeps_post(&self, upstream: &UpstreamRequest) -> bool {
+        let _ = upstream;
+        false
+    }
+
     /// How the cache answers an upstream `401` or `403` (`status`) that remains once the token
     /// flow has run for `plan`: refused for an account the cache does not hold, or, as Docker
     /// Hub answers for a repository that does not exist or is private, a name the upstream will

@@ -333,6 +333,14 @@ fn a_bad_git_protocol_header_is_refused() {
 }
 
 #[test]
+fn a_redirected_upload_pack_stays_a_post() {
+    // As git's libcurl follows it (CURL_REDIR_POST_ALL): a renamed repository's old name.
+    let git = cache("");
+    let plan = post(&git, "/o/r/git-upload-pack", &[], clone_v2()).unwrap();
+    assert!(git.redirect_keeps_post(&plan.upstreams[0]));
+}
+
+#[test]
 fn refusals_ttls_and_cache_control() {
     let git = cache("negative_ttl = '5m'");
     assert_eq!(

@@ -339,10 +339,14 @@ fn method(method: Method) -> http::Method {
 }
 
 /// The method and body the hop after a redirect of `status` sends: a 303, and a 301 or 302 of a
-/// POST, continue as a GET without a body.
-fn as_redirected(status: StatusCode, verb: &mut http::Method, body: &mut Bytes) {
+/// POST unless the protocol's client keeps it ([`Protocol::redirect_keeps_post`]), continue as
+/// a GET without a body.
+fn as_redirected(call: &Call<'_>, status: StatusCode, verb: &mut http::Method, body: &mut Bytes) {
     let status = status.as_u16();
-    if status == 303 || (matches!(status, 301 | 302) && *verb == http::Method::POST) {
+    let historical = matches!(status, 301 | 302)
+        && *verb == http::Method::POST
+        && !call.route.protocol.redirect_keeps_post(call.request);
+    if status == 303 || historical {
         *verb = http::Method::GET;
         *body = Bytes::new();
     }
@@ -626,7 +630,7 @@ impl Client {
                     )));
                 }
                 uri = follow(&uri, &here, &home, location, fetch, protocol_hosts)?;
-                as_redirected(answer.status, &mut verb, &mut body);
+                as_redirected(&call, answer.status, &mut verb, &mut body);
                 continue;
             }
             if answer.status == StatusCode::UNAUTHORIZED && own && !challenged {
