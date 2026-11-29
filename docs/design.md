@@ -397,7 +397,16 @@ digest that follows (containerd resolves a tag with `HEAD`, then fetches by dige
 **Negative and stale caching.** An upstream 404 or 410 (or a final 401 or 403 a protocol answers
 with a 4xx) is remembered in the hot index for the
 cache's `fetch.negative_ttl`, else `Protocol::negative_ttl()` (default 1 min; `0ms` turns it off),
-and answered with the same status. Memory only: a restart forgets them. A mutable entry whose
+and answered with the same status. Memory only: a restart forgets them. A 404 or 410 is answered
+with upstream's own body and `Content-Type`, remembered with it, when the body (decoded, if it
+came coded in a coding the cache decodes, within the memory cap) is at most 4 KiB and not blank:
+that is the upstream's explanation in its ecosystem's own format, and the clients show it (Go
+prints a `text/plain` answer's first lines, so proxy.golang.org's `unknown revision v9.9.9`
+reaches the user; npm and cargo a JSON error's message; OCI clients `{"errors":[...]}`), so it
+holds for every protocol rather than by a flag, and the protocol's error wording
+(`error_document`) leaves it alone. Larger bodies (an HTML error page) and empty ones get the
+core's words. It costs a read of at most 4 KiB on the answer already in hand, and that much
+memory per remembered key, counted in the cap. A mutable entry whose
 revalidation fails (every upstream unreachable, timed out or 5xx) is served stale, with `Warning:
 110 cachedaddy "Response is Stale", 111 cachedaddy "Revalidation Failed"`, while `now <=
 fetched_at + ttl + fetch.stale_if_error` (default `1d`; `0ms` never serves stale). A 404 on

@@ -20,7 +20,7 @@ use tracing::{error, info};
 
 use crate::body::{Body, Tap};
 use crate::forwarded;
-use crate::handler::{Handler, Outcome, Response};
+use crate::handler::{Handler, Outcome, Response, Verbatim};
 use crate::listener::{Conn, Service};
 use crate::metrics::Metrics;
 use crate::net::allowed;
@@ -243,13 +243,15 @@ async fn serve(
 
 /// An error the core answered for `route`, its body in the protocol's own format when it has
 /// one ([`cachedaddy_api::Protocol::error_document`]); the status and the other fields stay. An
-/// upstream's answer passed through, and any streamed body, is left alone.
+/// upstream's answer passed through or kept (a 404's own body), and any streamed body, is left
+/// alone.
 fn dress(route: &Route, path: &str, response: Response) -> Response {
     let status = response.status();
     let passed = response
         .extensions()
         .get::<Outcome>()
-        .is_some_and(|outcome| outcome.result == "pass");
+        .is_some_and(|outcome| outcome.result == "pass")
+        || response.extensions().get::<Verbatim>().is_some();
     if !(status.is_client_error() || status.is_server_error()) || passed {
         return response;
     }

@@ -32,9 +32,19 @@ pub(crate) enum Cached {
         status: u16,
         /// The message it is answered with, if not the core's own.
         message: Option<Arc<str>>,
+        /// Upstream's own answer, served as it came, if it was small enough to keep.
+        answer: Option<Arc<Missing>>,
         /// When it is forgotten.
         until: Instant,
     },
+}
+
+/// Upstream's own body for an object it does not have (a 404 or 410), and its content type:
+/// proxy.golang.org's `not found: ... unknown revision v9.9.9`, npm's `{"error":"Not found"}`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Missing {
+    pub(crate) content_type: Option<http::HeaderValue>,
+    pub(crate) body: bytes::Bytes,
 }
 
 struct Slot {
@@ -107,7 +117,18 @@ fn entry_bytes(key: &EntryKey, cached: &Cached) -> u64 {
                     .as_ref()
                     .map_or(0, String::len)
         }
-        Cached::Negative { message, .. } => message.as_deref().map_or(0, str::len),
+        Cached::Negative {
+            message, answer, ..
+        } => {
+            message.as_deref().map_or(0, str::len)
+                + answer.as_deref().map_or(0, |answer| {
+                    answer.body.len()
+                        + answer
+                            .content_type
+                            .as_ref()
+                            .map_or(0, http::HeaderValue::len)
+                })
+        }
     };
     ENTRY_OVERHEAD + (key.cache.as_str().len() + key.key.as_str().len() + fields) as u64
 }
@@ -371,6 +392,7 @@ mod tests {
             Cached::Negative {
                 status: 404,
                 message: None,
+                answer: None,
                 until,
             },
         );
