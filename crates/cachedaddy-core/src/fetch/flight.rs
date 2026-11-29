@@ -77,6 +77,8 @@ pub(crate) struct Flight {
     pub(crate) state: watch::Sender<State>,
     /// How long upstream took to answer, once it has.
     pub(crate) upstream: OnceLock<Duration>,
+    /// The fetch's task, so a shutdown past its grace period can stop it.
+    pub(crate) task: OnceLock<tokio::task::AbortHandle>,
 }
 
 impl Flight {
@@ -84,6 +86,7 @@ impl Flight {
         Arc::new(Self {
             state: watch::Sender::new(State::Pending),
             upstream: OnceLock::new(),
+            task: OnceLock::new(),
         })
     }
 

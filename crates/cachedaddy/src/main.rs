@@ -264,6 +264,7 @@ async fn run(path: &Path, registry: &Registry, loaded: Loaded, inherited: Inheri
         server: &server,
         evictor: &evictor,
         limits: &limits,
+        started: &config,
     };
     let signal = match wait(path, registry, &running, &mut grace).await {
         Ok(signal) => signal,
@@ -273,10 +274,7 @@ async fn run(path: &Path, registry: &Registry, loaded: Loaded, inherited: Inheri
         }
     };
     info!(signal, grace = ?grace, "stopping: draining in-flight requests");
-    let drained = server.shutdown(grace).await;
-    if drained.cut > 0 {
-        warn!(cut = drained.cut, "connections cut after the grace period");
-    }
+    drain(server, grace).await;
     evictor.shutdown().await;
     drop(evictor);
     // The last touches go to the metadata store before it closes.
@@ -285,6 +283,20 @@ async fn run(path: &Path, registry: &Registry, loaded: Loaded, inherited: Inheri
     drop(instances);
     info!("stopped");
     ExitCode::SUCCESS
+}
+
+/// Drains the server within `grace` (see [`Server::shutdown`]) and says what it had to cut.
+async fn drain(server: Server, grace: Duration) {
+    let drained = server.shutdown(grace).await;
+    if drained.cut > 0 {
+        warn!(cut = drained.cut, "connections cut after the grace period");
+    }
+    if drained.stopped > 0 {
+        warn!(
+            stopped = drained.stopped,
+            "fetches stopped after the grace period; nothing of them is stored"
+        );
+    }
 }
 
 /// Waits for SIGTERM or SIGINT and names it. On SIGHUP, loads the configuration again and, if it
@@ -354,6 +366,8 @@ struct Running<'a> {
     evictor: &'a Evictor,
     /// The eviction limits started with: `[limits]` and `[eviction]` need a restart.
     limits: &'a Limits,
+    /// The configuration started with, whose restart-only sections stay in force.
+    started: &'a config::Config,
 }
 
 /// Applies a reloaded configuration: the caches' protocols are built anew and the route table
@@ -407,9 +421,13 @@ async fn reload(running: &Running<'_>, loaded: Loaded, grace: &mut Duration) {
             for change in reloaded.needs_restart {
                 warn!(change, "SIGHUP: this change needs a restart");
             }
-            warn!(
-                "SIGHUP: log, limits, spool, touches, eviction, blob, metadata and exporter sections apply only after a restart"
-            );
+            let unapplied = config::restart_only_changes(running.started, &config);
+            if !unapplied.is_empty() {
+                warn!(
+                    sections = ?unapplied,
+                    "SIGHUP: these sections changed and apply only after a restart"
+                );
+            }
         }
         Err(error) => error!(%error, "SIGHUP: reload rejected; the running configuration stays"),
     }

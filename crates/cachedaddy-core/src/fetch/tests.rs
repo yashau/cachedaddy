@@ -4,6 +4,7 @@
 use std::collections::BTreeMap;
 use std::convert::Infallible;
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
@@ -29,7 +30,7 @@ use super::{FETCH_BUFFER, Fetcher, Options};
 use crate::body::Body;
 use crate::net::{Host, PathPrefix};
 use crate::settings::{Admin, Fetch, Listener};
-use crate::{InProcessCoordinator, Metrics, Route, RouteTable, Server, Spec};
+use crate::{Drained, InProcessCoordinator, Metrics, Route, RouteTable, Server, Spec};
 
 // ---------------------------------------------------------------------------------------------
 // The fake upstream.
@@ -641,6 +642,24 @@ impl Harness {
         }
         self.fetcher.shutdown().await;
     }
+
+    /// Shuts down as `cachedaddy serve` does (the drain within `grace`, then the last touches),
+    /// drops every store, and gives back their directory, so a test can open them again as the
+    /// next process would.
+    pub(crate) async fn shut_down(mut self, grace: Duration) -> (Drained, tempfile::TempDir) {
+        let server = self.server.take().expect("serving");
+        let drained = server.shutdown(grace).await;
+        self.fetcher.shutdown().await;
+        let Self { _dir: dir, .. } = self;
+        (drained, dir)
+    }
+}
+
+/// The metadata store in `dir`, opened again.
+async fn reopen_metadata(dir: &std::path::Path) -> RedbMetadataStore {
+    RedbMetadataStore::open(dir.join("meta.redb"), ByteSize(META_CACHE))
+        .await
+        .expect("every handle on the store is gone")
 }
 
 #[derive(Debug)]
@@ -1418,4 +1437,164 @@ async fn the_access_line_names_the_cache_result_and_the_upstream_time() {
         lines[1]
     );
     h.stop().await;
+}
+
+/// A blob store whose puts stop after their first chunk until `gate` gives a permit: a commit
+/// in progress.
+#[derive(Debug)]
+struct SlowPut {
+    inner: Arc<dyn BlobStore>,
+    gate: Arc<Semaphore>,
+}
+
+impl BlobStore for SlowPut {
+    fn put(
+        &self,
+        digest: Digest,
+        size: u64,
+        body: cachedaddy_api::ByteStream,
+    ) -> cachedaddy_api::BoxFuture<'_, Result<()>> {
+        let gate = Arc::clone(&self.gate);
+        let body = unfold((body, gate, 0u32), |(mut body, gate, n)| async move {
+            if n == 1 {
+                gate.acquire().await.unwrap().forget();
+            }
+            let chunk = super::stream::next(&mut body).await?;
+            Some((chunk, (body, gate, n + 1)))
+        });
+        self.inner.put(digest, size, body)
+    }
+    fn get(
+        &self,
+        digest: Digest,
+        range: cachedaddy_api::ByteRange,
+    ) -> cachedaddy_api::BoxFuture<'_, Result<cachedaddy_api::ByteStream>> {
+        self.inner.get(digest, range)
+    }
+    fn head(&self, digest: Digest) -> cachedaddy_api::BoxFuture<'_, Result<Option<u64>>> {
+        self.inner.head(digest)
+    }
+    fn delete(&self, digest: Digest) -> cachedaddy_api::BoxFuture<'_, Result<()>> {
+        self.inner.delete(digest)
+    }
+    fn list(&self, prefix: String) -> cachedaddy_api::BoxStream<'_, Result<Digest>> {
+        self.inner.list(prefix)
+    }
+}
+
+fn slow_puts(gate: &Arc<Semaphore>) -> Setup {
+    let gate = Arc::clone(gate);
+    Setup {
+        wrap: Some(Box::new(move |blob, metadata| {
+            let blob: Arc<dyn BlobStore> = Arc::new(SlowPut { inner: blob, gate });
+            (blob, metadata)
+        })),
+        ..Setup::default()
+    }
+}
+
+/// Every file under `dir`, recursively, but lock files.
+fn files_under(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let mut found = Vec::new();
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            found.extend(files_under(&path));
+        } else if path.extension().is_none_or(|e| e != "lock") {
+            found.push(path);
+        }
+    }
+    found
+}
+
+#[tokio::test]
+async fn a_shutdown_finishes_a_fetch_whose_clients_have_left() {
+    let h = Harness::new().await;
+    let len: u64 = 1 << 20;
+    let path = format!("/i/gated/{len}/left");
+    let mut body = h.send("GET", &path, &[]).await.into_body();
+    read_some(&mut body, 1).await;
+    drop(body);
+    let upstream = Arc::clone(&h.upstream);
+    let shutdown = tokio::spawn(h.shut_down(Duration::from_secs(10)));
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(
+        !shutdown.is_finished(),
+        "the drain waits for the fetch, though no client is left"
+    );
+    upstream.gate.add_permits(1);
+    let (drained, dir) = shutdown.await.unwrap();
+    assert_eq!(drained, Drained { cut: 0, stopped: 0 });
+    let entry = reopen_metadata(dir.path())
+        .await
+        .get_entry(Harness::key(&path))
+        .await
+        .unwrap()
+        .expect("committed before the process ended");
+    assert_eq!(entry.size, len);
+    let blob = FsBlobStore::open(dir.path().join("blobs")).await.unwrap();
+    assert_eq!(blob.head(entry.digest).await.unwrap(), Some(len));
+}
+
+#[tokio::test]
+async fn a_shutdown_finishes_a_commit_after_the_last_byte_went_out() {
+    let gate = Arc::new(Semaphore::new(0));
+    let h = Harness::with(slow_puts(&gate)).await;
+    let len: u64 = 1 << 20;
+    let path = format!("/i/data/{len}");
+    // The client has every byte; the blob put is still running.
+    let reply = Reply::read(h.send("GET", &path, &[]).await).await;
+    assert_eq!(reply.body.unwrap(), data(len));
+    let shutdown = tokio::spawn(h.shut_down(Duration::from_secs(10)));
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(!shutdown.is_finished(), "the drain waits for the commit");
+    gate.add_permits(1);
+    let (drained, dir) = shutdown.await.unwrap();
+    assert_eq!(drained, Drained { cut: 0, stopped: 0 });
+    let entry = reopen_metadata(dir.path())
+        .await
+        .get_entry(Harness::key(&path))
+        .await
+        .unwrap()
+        .expect("committed before the process ended");
+    assert_eq!(entry.digest, data_digest(len));
+    let blob = FsBlobStore::open(dir.path().join("blobs")).await.unwrap();
+    assert_eq!(blob.head(entry.digest).await.unwrap(), Some(len));
+}
+
+#[tokio::test]
+async fn past_the_grace_period_fetches_stop_and_store_nothing() {
+    let gate = Arc::new(Semaphore::new(0));
+    let h = Harness::with(slow_puts(&gate)).await;
+    let len: u64 = 1 << 20;
+    // One fetch waits on upstream with no client left; one is half way through its blob put.
+    let waiting = format!("/i/gated/{len}/forever");
+    let mut body = h.send("GET", &waiting, &[]).await.into_body();
+    read_some(&mut body, 1).await;
+    drop(body);
+    let committing = format!("/i/data/{len}");
+    let reply = Reply::read(h.send("GET", &committing, &[]).await).await;
+    assert_eq!(reply.body.unwrap(), data(len));
+    let started = tokio::time::Instant::now();
+    let (drained, dir) = h.shut_down(Duration::from_millis(300)).await;
+    assert!(started.elapsed() >= Duration::from_millis(300));
+    assert!(
+        started.elapsed() < Duration::from_secs(3),
+        "stopped at once"
+    );
+    assert_eq!(drained, Drained { cut: 0, stopped: 2 });
+    // Nothing half done is left: no partial blob, no spool file, no entry.
+    assert_eq!(
+        files_under(&dir.path().join("blobs")),
+        Vec::<PathBuf>::new()
+    );
+    assert_eq!(
+        files_under(&dir.path().join("spool")),
+        Vec::<PathBuf>::new()
+    );
+    let metadata = reopen_metadata(dir.path()).await;
+    for path in [&waiting, &committing] {
+        let entry = metadata.get_entry(Harness::key(path)).await.unwrap();
+        assert!(entry.is_none(), "{path}");
+    }
 }

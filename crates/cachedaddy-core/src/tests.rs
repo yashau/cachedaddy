@@ -1,5 +1,7 @@
 //! In-process tests of the listeners, router and admin endpoints, on 127.0.0.1 ephemeral ports.
 
+mod access;
+
 use std::fmt::Write as _;
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -21,7 +23,9 @@ use tokio::sync::{Semaphore, mpsc};
 
 use crate::net::{AddrPrefix, Host, PathPrefix};
 use crate::settings::{Admin, Listener, Tls};
-use crate::{Body, Handler, Inherited, Metrics, Response, Route, RouteTable, Server, Spec};
+use crate::{
+    Body, Drained, Handler, Inherited, Metrics, Response, Route, RouteTable, Server, Spec,
+};
 
 /// A protocol that keys every request by its path; `/missing` is no rule's, `/bad` malformed.
 #[derive(Debug)]
@@ -770,6 +774,73 @@ async fn shutdown_drains_in_flight_requests() {
         refused(admin).await,
         "the admin listener outlived the shutdown"
     );
+}
+
+/// The router tests' handler, with work of its own running until `done` gives a permit: a fetch
+/// whose clients have left.
+#[derive(Debug)]
+struct Busy {
+    done: Arc<Semaphore>,
+    aborted: Arc<AtomicUsize>,
+}
+
+impl Handler for Busy {
+    fn serve(
+        &self,
+        route: Arc<Route>,
+        request: Request,
+        plan: Plan,
+    ) -> BoxFuture<'static, Result<Response>> {
+        PlanStub.serve(route, request, plan)
+    }
+
+    fn idle(&self) -> BoxFuture<'static, ()> {
+        let done = Arc::clone(&self.done);
+        Box::pin(async move {
+            let _ = done.acquire().await;
+        })
+    }
+
+    fn abort(&self) -> BoxFuture<'static, usize> {
+        self.aborted.fetch_add(1, Ordering::SeqCst);
+        Box::pin(std::future::ready(1))
+    }
+}
+
+#[tokio::test]
+async fn shutdown_waits_for_the_handlers_own_work_within_the_grace_period() {
+    let done = Arc::new(Semaphore::new(0));
+    let aborted = Arc::new(AtomicUsize::new(0));
+    let busy = || {
+        Arc::new(Busy {
+            done: Arc::clone(&done),
+            aborted: Arc::clone(&aborted),
+        })
+    };
+    let server = start_with(Listener::new(local()), caches(), busy()).await;
+    let admin = server.admin_address();
+    let shutdown = tokio::spawn(server.shutdown(Duration::from_secs(10)));
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(!shutdown.is_finished(), "the drain waits for the work");
+    assert_eq!(send(admin, &get("localhost", "/readyz")).await.status, 503);
+    done.add_permits(1);
+    assert_eq!(shutdown.await.unwrap(), Drained { cut: 0, stopped: 0 });
+    assert_eq!(aborted.load(Ordering::SeqCst), 0);
+
+    // Past the grace period it is stopped.
+    let done = Arc::new(Semaphore::new(0));
+    let server = start_with(
+        Listener::new(local()),
+        caches(),
+        Arc::new(Busy {
+            done,
+            aborted: Arc::clone(&aborted),
+        }),
+    )
+    .await;
+    let drained = server.shutdown(Duration::from_millis(100)).await;
+    assert_eq!(drained, Drained { cut: 0, stopped: 1 });
+    assert_eq!(aborted.load(Ordering::SeqCst), 1);
 }
 
 #[tokio::test]
