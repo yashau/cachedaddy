@@ -135,6 +135,30 @@ must make no upstream request); `parallel` runs 16 cold `uv pip install`s at onc
 upstream fetches against the objects; `clients` checks `[[tool.uv.index]]`, poetry, pipx and
 `--extra-index-url` across two caches; `stop` disables the unit and deletes its data.
 
+## The Maven caches
+
+[maven.sh](maven.sh) runs on its own unit (`cachedaddy-maven`, plain HTTP on port 18105, admin
+on `127.0.0.1:28105`, data in `/var/lib/cachedaddy-maven`): Maven Central at `/maven2` and the
+Gradle plugin portal at `/gradle-plugins`. It needs `E2E_SERVER`, `E2E_CLIENT` and the binary,
+plus Maven, a JDK and mise (Gradle through it) on the client; `E2E_MAVEN_*` at its top change
+the port, the pinned Gradle, the Spring Boot version and starters, and the parallel run. About
+0.5 GB from the internet:
+
+```sh
+./maven.sh setup client direct maven fresh gradle parallel extras stop
+```
+
+`direct` resolves a Spring Boot web application with `mvn dependency:go-offline` (no mirror) and
+a Gradle build of the same starters with `--write-verification-metadata sha256`, straight from
+upstream; `maven` runs `go-offline` through a `<mirror>` (mirrorOf `*`) cold then warm, each into
+an empty local repository, and compares every file's sha1 with the direct run's (the warm run
+must make no upstream request); `gradle` runs the build through the caches (plugins through
+`pluginManagement`), cold (its verification metadata must equal the direct run's) then warm
+under strict verification with the direct run's metadata; `parallel` runs 16 cold `go-offline`s
+at once, each with its own local repository, and counts the upstream fetches against the
+objects; `extras` checks the replayed checksum fields against Central's, a remembered 404, the
+strict layout and a refused deploy; `stop` disables the unit and deletes its data.
+
 ## The apt cache
 
 [apt.sh](apt.sh) runs on its own unit (`cachedaddy-apt`, plain HTTP on port 18104 and HTTPS on
@@ -160,6 +184,7 @@ fetches against the objects; `debian` adds `apt-get download` and `apt-get sourc
 `thirdparty` uses the vendors' `Signed-By` keys; `republish` republishes a by-name signed
 repository while clients loop `apt-get update`, through the cache and directly, and counts Hash
 Sum mismatches; `stop` disables the unit and deletes its data.
+
 ## The OCI registry cache
 
 [oci.sh](oci.sh) runs on its own unit (`cachedaddy-oci`, plain HTTP on port 18103, admin on

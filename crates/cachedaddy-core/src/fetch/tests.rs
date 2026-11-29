@@ -337,8 +337,41 @@ async fn upstream_answer(
         ),
         ["doc"] => text(200, &[("content-type", "text/plain")], "see {{BASE}}/file"),
         ["n", n] => text(200, &[], n),
+        // Bodies naming their own SHA-256 in a field, rightly or not, and checksum files beside
+        // bodies, one wrong, one missing.
+        ["summed"] => {
+            let sum = hex(b"summed body");
+            text(
+                200,
+                &[("x-sum-sha1", "not checked"), ("x-sum-sha256", &sum)],
+                "summed body",
+            )
+        }
+        // A mebibyte, so the head and the first bytes reach the client before the mismatch.
+        ["missummed"] => reply(
+            200,
+            &[
+                ("content-length", "1048576"),
+                ("x-sum-sha256", &hex(b"another body")),
+            ],
+            data_body(1 << 20, None),
+        ),
+        ["wrongsum"] => reply(
+            200,
+            &[("content-length", "1048576")],
+            data_body(1 << 20, None),
+        ),
+        ["checked"] => text(200, &[], "checked body"),
+        ["checked.sha256"] => text(200, &[], &format!("{}  checked\n", hex(b"checked body"))),
+        ["wrongsum.sha256"] => text(200, &[], &hex(b"another body")),
+        ["nosum"] => text(200, &[], "unsummed body"),
         _ => text(404, &[], "no such path"),
     }
+}
+
+/// The SHA-256 of `body`, in hex.
+fn hex(body: &[u8]) -> String {
+    Digest::from_bytes(Sha256::digest(body).into()).to_string()
 }
 
 async fn start_upstream() -> (SocketAddr, Arc<UpstreamState>) {
@@ -407,8 +440,8 @@ impl Protocol for Proto {
         };
         match kind {
             // `j`: its errors are worded by the protocol; `q`: so are they, and a final 401 or
-            // 403 is answered as a 404.
-            "i" | "j" | "q" => {}
+            // 403 is answered as a 404; `c`: checked against the checksum file beside it.
+            "i" | "j" | "q" | "c" => {}
             // `k`: the protocol names `localhost` as a redirect host for it.
             "k" => {
                 for upstream in &mut plan.upstreams {
@@ -511,6 +544,31 @@ impl Protocol for Proto {
             .as_str()
             .starts_with("v/")
             .then_some("docker-content-digest")
+    }
+
+    fn stored_fields(&self) -> &'static [&'static str] {
+        &["x-sum-sha1"]
+    }
+
+    fn answer_digest(&self, _plan: &Plan, headers: &Headers) -> Option<Digest> {
+        headers.get("x-sum-sha256")?.parse().ok()
+    }
+
+    fn checksum_request(&self, plan: &Plan) -> Option<UpstreamRequest> {
+        plan.key.as_str().starts_with("c/").then(|| {
+            let mut request = plan.upstreams[0].clone();
+            request.url.push_str(".sha256");
+            request
+        })
+    }
+
+    fn checksum(&self, document: &[u8]) -> Option<Digest> {
+        std::str::from_utf8(document)
+            .ok()?
+            .split_whitespace()
+            .next()?
+            .parse()
+            .ok()
     }
 
     fn digest_key(&self, plan: &Plan, digest: &Digest) -> Option<CacheKey> {
@@ -1403,6 +1461,89 @@ async fn a_digest_mismatch_commits_nothing_and_aborts_every_waiter() {
     assert_eq!(h.get(&right).await.body.unwrap(), data(len));
     assert_eq!(h.blob.head(data_digest(len)).await.unwrap(), Some(len));
     Arc::into_inner(h).unwrap().stop().await;
+}
+
+#[tokio::test]
+async fn a_protocols_own_fields_are_stored_and_replayed() {
+    let h = Harness::new().await;
+    for result in ["miss", "hit"] {
+        let reply = h.get("/i/summed").await;
+        assert_eq!(reply.text(), "summed body", "{result}");
+        assert_eq!(reply.header("x-sum-sha1"), "not checked", "{result}");
+        // Only the fields the protocol names.
+        assert_eq!(reply.header("x-sum-sha256"), "", "{result}");
+    }
+    assert_eq!(h.upstream.count("/summed"), 1);
+    let entry = h
+        .metadata
+        .get_entry(Harness::key("/i/summed"))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(entry.headers.get("x-sum-sha1"), Some("not checked"));
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn a_body_is_verified_against_the_digest_its_answer_names() {
+    let h = Harness::new().await;
+    assert_eq!(h.get("/i/summed").await.text(), "summed body");
+    let wrong = h.get("/i/missummed").await;
+    assert_eq!(wrong.status, 200);
+    assert!(wrong.body.is_err(), "an aborted stream, not a complete one");
+    assert!(
+        h.metadata
+            .get_entry(Harness::key("/i/missummed"))
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(h.metric("cachedaddy_verification_failures_total"), 1);
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn a_published_checksum_file_is_fetched_first_and_verifies_the_body() {
+    let h = Harness::new().await;
+    for _ in 0..2 {
+        assert_eq!(h.get("/c/checked").await.text(), "checked body");
+    }
+    // Asked once, before the body; a hit asks for neither.
+    let order: Vec<String> = h
+        .upstream
+        .seen
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|seen| seen.path.clone())
+        .collect();
+    assert_eq!(order, ["/checked.sha256", "/checked"]);
+
+    let wrong = h.get("/c/wrongsum").await;
+    assert!(wrong.body.is_err(), "a mismatch is an aborted stream");
+    assert!(
+        h.metadata
+            .get_entry(Harness::key("/c/wrongsum"))
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(h.metric("cachedaddy_verification_failures_total"), 1);
+
+    // No checksum file published: stored unverified.
+    assert_eq!(h.get("/c/nosum").await.text(), "unsummed body");
+    assert_eq!(h.upstream.count("/nosum.sha256"), 1);
+    assert!(
+        h.metadata
+            .get_entry(Harness::key("/c/nosum"))
+            .await
+            .unwrap()
+            .is_some()
+    );
+    // Objects of other plans never ask for one.
+    assert_eq!(h.get("/i/checked").await.text(), "checked body");
+    assert_eq!(h.upstream.count("/checked.sha256"), 1);
+    h.stop().await;
 }
 
 #[tokio::test]
