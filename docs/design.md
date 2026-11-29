@@ -647,14 +647,20 @@ threads, start time) come from the Prometheus client's process collector in the 
 
 `http.server.request.duration` is recorded when the response body ends, so it covers the whole
 transfer, with `http.request.method` (`_OTHER` for unknown methods), `http.response.status_code`,
-`url.scheme`, `network.protocol.version`, `error.type` (the status code, for 5xx) and, for a
+`url.scheme`, `network.protocol.version`, `error.type` (the status code, for 5xx; `client_gone`, with no status
+code, when the client left before the response head) and, for a
 routed request only, `server.address` (the cache host), `cache` and `ecosystem`, so a client
 cannot mint series with made-up hosts.
 
 The access line (target `cachedaddy::access`) has `method`, `host`, `path` (without the query,
 which may hold tokens), `status`, `bytes` sent, `complete` (false when the body failed or the
-client left), `duration_ms`, `cache`, `result` (the handler's `Outcome`: `hit`, `miss`,
-`revalidated`, `stale`, `coalesced`, `negative`, `pass`, `synthesised` or `error`),
+client left; a body that sent its whole `Content-Length` is complete, though hyper's HTTP/1 path
+stops polling it there), `duration_ms`, `cache`, `result` (the handler's `Outcome`: `hit`, `miss`,
+`revalidated`, `stale`, `coalesced`, `negative`, `pass`, `synthesised` or `error`; for a request
+the router answers itself `no_route`, `not_allowed` (a path no rule of the cache allows, R13),
+`forbidden`, `unauthorized`, `rejected` (method, `Host`, request body), `unavailable` or `error`;
+`client_gone` when the client left before the response head, a line with no `status`; and
+`unknown` from a handler that does not say),
 `upstream_ms` (to the upstream response head, absent when upstream was not asked), `client` (the
 resolved address) and `trace_id`: the incoming W3C `traceparent`'s trace id when valid, else a
 fresh one.
@@ -711,8 +717,10 @@ header size, timeouts) to connections it accepts from then on; new addresses sta
 removed ones stop accepting and drain within the grace period in the background; the new
 `shutdown.grace` applies; the caches' `max_size` and `max_idle` apply to the evictor's next pass
 (a size limit's hysteresis starts afresh). A reload cannot change, and logs as needing a
-restart: a kept listener's `max_connections`, `[admin]`, `[log]`, `[limits]`, `[eviction]`,
-`[blob]`, `[metadata]` and the exporters.
+restart: a kept listener's `max_connections`, `[admin]`, `[log]`, `[limits]`, `[spool]`,
+`[touches]`, `[eviction]`, `[blob]`, `[metadata]` and the exporters. It warns only of those that
+differ from the configuration the process started with (the plugin sections compared as written
+too, since their printed form hides secrets), naming each.
 
 ```toml
 [log]
@@ -754,15 +762,27 @@ path = "/var/lib/cachedaddy/metadata.redb"
 
 - SIGTERM or SIGINT: readiness goes false, client listeners close their sockets, every open
   connection is asked to finish (hyper's graceful shutdown: HTTP/1 closes after the response in
-  flight, HTTP/2 sends GOAWAY), in-flight downloads run to completion within `shutdown.grace`,
-  connections still open after it are cut, the admin listener stops last (so probes see the
-  drain), the evictor stops, touches and stats are flushed, then the process exits (R39).
+  flight, HTTP/2 sends GOAWAY). Then, once no connection is left to start one, every fetch still
+  in flight runs to its commit: those whose clients have left, and those whose clients have every
+  byte while the blob is put and the entry recorded (`Handler::idle`). All of it shares one
+  `shutdown.grace`. Past it, connections still open are cut and fetches still running are stopped
+  (`Handler::abort`, logged with their count): each stores nothing, since its spool file is
+  already unlinked and closes with it, and a blob put in progress removes its temporary file. The
+  admin listener stops last (so probes see the whole drain, `/readyz` 503 throughout), the
+  evictor stops, touches and stats are flushed after the last commit, then the stores close and
+  the process exits (R39).
 - Binary upgrade: under systemd, sockets come from socket activation (`LISTEN_FDS`, with
   `LISTEN_PID` checked): each passed TCP socket is matched to the listener (or `[admin]`) whose
   configured address it is bound to; a listener with no passed socket binds its own, and a
   passed socket no listener claims is closed with a warning. The new process takes over the
   listening sockets and the old one stops accepting and drains within the grace period, so no
-  connection is refused. Without systemd, `SO_REUSEPORT` handover: the new process binds,
+  connection is refused. **But a new connection waits:** `systemctl restart` is stop, then start,
+  so while the old process drains nothing accepts, and connections queue in the socket's
+  backlog until the new process starts: up to the whole grace period (seen on the test VMs: one
+  request waited 30.0 s behind a slow download, with `grace = 30s`). For an upgrade with no wait,
+  either keep `shutdown.grace` short (a few seconds: a cut download is retried by the client and
+  its fetch, if it finished, is a hit), or use the `SO_REUSEPORT` handover below, where the new
+  process accepts while the old one drains. Without systemd, `SO_REUSEPORT` handover: the new process binds,
   becomes ready, then the old one drains; not built yet (sockets are bound in one place,
   `Server::start`'s `bind`, where it would go). On Kubernetes, rolling updates gated by
   readiness.

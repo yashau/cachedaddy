@@ -95,6 +95,9 @@ pub struct Reloaded {
 pub struct Drained {
     /// Connections still open when the grace period ran out, and cut.
     pub cut: usize,
+    /// Fetches still running when the grace period ran out, and stopped (nothing of them is
+    /// stored).
+    pub stopped: usize,
 }
 
 /// What the server serves.
@@ -336,27 +339,33 @@ impl Server {
     }
 
     /// Shuts down: readiness drops, every client listener stops accepting and its connections
-    /// finish their requests within `grace`; then whatever is left is cut, and the admin
-    /// listener stops last.
+    /// finish their requests; then the handler's own work (fetches whose clients have left or
+    /// have every byte) runs to its commits; all of it within `grace`. Whatever is left then is
+    /// cut and stopped, and the admin listener stops last, so probes see the whole drain.
     pub async fn shutdown(self, grace: Duration) -> Drained {
         self.health.set_draining();
         let running = std::mem::take(&mut *self.listeners.lock().await);
         for listener in &running {
             listener.drain();
         }
+        let handler = Arc::clone(&self.router.handler);
         let drained = tokio::time::timeout(grace, async {
             for listener in &running {
                 listener.idle().await;
             }
+            // No connection is left to start new work: wait for what is still running.
+            handler.idle().await;
         })
         .await;
         let mut cut = 0;
+        let mut stopped = 0;
         if drained.is_err() {
             for listener in &running {
                 cut += listener.stop(Duration::ZERO).await;
             }
+            stopped = handler.abort().await;
         }
         self.admin.stop(Duration::from_secs(1)).await;
-        Drained { cut }
+        Drained { cut, stopped }
     }
 }
