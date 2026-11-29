@@ -58,7 +58,7 @@ run = """
 set -eu
 clippy() { cargo clippy -p cachedaddy --all-targets --locked "$@" -- -D warnings; }
 clippy --no-default-features
-for feature in blob-fs blob-s3 coord-pg meta-pg meta-redb proto-apt proto-composer proto-crates proto-go proto-http proto-maven proto-npm proto-oci proto-pypi; do
+for feature in blob-fs blob-s3 coord-pg meta-pg meta-redb proto-apt proto-composer proto-crates proto-git proto-go proto-http proto-maven proto-npm proto-oci proto-pypi; do
   clippy --no-default-features --features "$feature"
 done
 clippy
@@ -93,7 +93,7 @@ run = """
 set -eu
 started=$(date +%s)
 cargo miri test --locked --lib -p cachedaddy-api \\
-  -p cachedaddy-proto-apt -p cachedaddy-proto-http -p cachedaddy-proto-maven \\
+  -p cachedaddy-proto-apt -p cachedaddy-proto-git -p cachedaddy-proto-http -p cachedaddy-proto-maven \\
   -p cachedaddy-proto-npm -p cachedaddy-proto-oci -p cachedaddy-proto-pypi
 echo "test:miri: api and protocol crates done at $(( $(date +%s) - started ))s"
 cargo miri test --locked --lib -p cachedaddy-core -- \\
