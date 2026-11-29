@@ -314,6 +314,28 @@ async fn upstream_answer(
             }
         }
         ["missing"] => text(404, &[], "no"),
+        // A 404 with nothing to say, which the core words.
+        ["unexplained"] => text(404, &[], "\n"),
+        // A 404 that explains itself, as proxy.golang.org's do: plain, gzip-coded, too long.
+        ["explained"] => text(
+            404,
+            &[("content-type", "text/plain; charset=UTF-8")],
+            EXPLAINED,
+        ),
+        ["explained-gzip"] => {
+            let body = encoded(Some(Coding::Gzip), EXPLAINED.as_bytes().to_vec()).await;
+            let length = body.len().to_string();
+            reply(
+                404,
+                &[
+                    ("content-length", &length),
+                    ("content-type", "text/plain; charset=UTF-8"),
+                    ("content-encoding", "gzip"),
+                ],
+                Body::full(body),
+            )
+        }
+        ["explained-at-length"] => text(404, &[("content-type", "text/html")], &"x".repeat(5000)),
         ["gone"] => text(410, &[], "gone"),
         ["redirect", n] => {
             let n: u32 = n.parse().unwrap();
@@ -1282,6 +1304,42 @@ async fn an_unreachable_upstream_fails_over_to_the_next() {
     h.stop().await;
 }
 
+/// proxy.golang.org's answer for a version that does not exist.
+const EXPLAINED: &str = "not found: example.com/m@v9.9.9: invalid version: unknown revision v9.9.9";
+
+#[tokio::test]
+async fn an_upstream_404s_own_body_reaches_the_client_and_is_remembered() {
+    let h = Harness::new().await;
+    // `j` words the core's errors as JSON: an upstream's own answer is left alone.
+    for path in ["/i/explained", "/j/explained", "/g/explained-gzip"] {
+        for result in ["miss", "remembered"] {
+            let reply = h.get(path).await;
+            assert_eq!(reply.status, 404, "{path} {result}");
+            assert_eq!(reply.text(), EXPLAINED, "{path} {result}");
+            assert_eq!(
+                reply.header("content-type"),
+                "text/plain; charset=UTF-8",
+                "{path} {result}"
+            );
+            assert_eq!(reply.header("content-encoding"), "", "{path} {result}");
+        }
+    }
+    assert_eq!(h.upstream.count("/explained"), 2);
+    assert_eq!(h.upstream.count("/explained-gzip"), 1);
+    let head = Reply::read(h.send("HEAD", "/i/explained", &[]).await).await;
+    assert_eq!((head.status, head.text()), (404, String::new()));
+    // A page rather than an explanation, or nothing at all: the core's own words.
+    for path in ["/i/explained-at-length", "/i/unexplained"] {
+        for result in ["miss", "remembered"] {
+            let reply = h.get(path).await;
+            assert_eq!(reply.status, 404, "{path} {result}");
+            assert_eq!(reply.header("content-type"), "text/plain; charset=utf-8");
+            assert!(reply.text().starts_with("not found"), "{path} {result}");
+        }
+    }
+    h.stop().await;
+}
+
 #[tokio::test]
 async fn upstream_404s_and_410s_are_remembered() {
     let h = Harness::new().await;
@@ -1643,7 +1701,7 @@ async fn unsupported_requests_are_405_and_errors_may_be_worded_by_the_protocol()
     assert_eq!(refused.status, 405);
     assert_eq!(refused.header("allow"), "GET, HEAD");
 
-    let missing = h.get("/j/missing").await;
+    let missing = h.get("/j/unexplained").await;
     assert_eq!(missing.status, 404);
     assert_eq!(missing.header("content-type"), "application/json");
     assert!(
@@ -1656,7 +1714,7 @@ async fn unsupported_requests_are_405_and_errors_may_be_worded_by_the_protocol()
     assert!(delete.text().starts_with("{\"status\":405,"), "{delete:?}");
     // Paths the protocol leaves alone keep the core's text.
     assert_eq!(
-        h.get("/i/missing").await.header("content-type"),
+        h.get("/i/unexplained").await.header("content-type"),
         "text/plain; charset=utf-8"
     );
     h.stop().await;

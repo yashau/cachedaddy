@@ -52,13 +52,13 @@ use tokio::time::Instant;
 use tracing::{debug, error, info, warn};
 
 use self::flight::{End, Flight, Guard, Head, Settled, State, Streaming};
-use self::memory::{Cached, Memory};
+use self::memory::{Cached, Memory, Missing};
 use self::range::Wanted;
 use self::spool::Spool;
 use self::stream::{next, unfold};
 use self::upstream::{Answer, Client, Failure};
 use crate::body::Body;
-use crate::handler::{Handler, Outcome, Response};
+use crate::handler::{Handler, Outcome, Response, Verbatim};
 use crate::metrics::{CacheMetrics, Metrics};
 use crate::pins::{Pin, Pins};
 use crate::route::Route;
@@ -70,6 +70,10 @@ const FETCH_BUFFER: u64 = 512 * 1024;
 
 /// The longest checksum file read before a fetch ([`cachedaddy_api::Protocol::checksum_request`]).
 const MAX_CHECKSUM: usize = 4 * 1024;
+
+/// The longest upstream body for a 404 or 410 that is passed on and remembered: an
+/// explanation, not a page (GitHub's HTML 404 is 9 KB and is not kept).
+const MAX_MISSING: usize = 4 * 1024;
 
 /// How long a shutdown past its grace waits for the leases of the fetches it stopped to be
 /// released.
@@ -344,6 +348,44 @@ fn plain(status: StatusCode, message: &str) -> Response {
         header::CONTENT_TYPE,
         HeaderValue::from_static("text/plain; charset=utf-8"),
     );
+    response
+}
+
+/// The answer a remembered 404 or 410 (or refusal) gives: upstream's own if it was kept, else
+/// its message.
+fn remembered(negative: &Cached) -> Response {
+    let Cached::Negative {
+        status,
+        message,
+        answer,
+        ..
+    } = negative
+    else {
+        return plain(StatusCode::INTERNAL_SERVER_ERROR, "not a remembered status");
+    };
+    let status = StatusCode::from_u16(*status).unwrap_or(StatusCode::NOT_FOUND);
+    match answer {
+        Some(answer) => missing(status, answer),
+        None => plain(
+            status,
+            message
+                .as_deref()
+                .unwrap_or("not found upstream (remembered)"),
+        ),
+    }
+}
+
+/// Upstream's own answer for a missing object, as it came: marked [`Verbatim`], so the
+/// protocol's error wording leaves it alone.
+fn missing(status: StatusCode, answer: &Missing) -> Response {
+    let mut response = Response::new(Body::full(answer.body.clone()));
+    *response.status_mut() = status;
+    if let Some(content_type) = &answer.content_type {
+        response
+            .headers_mut()
+            .insert(header::CONTENT_TYPE, content_type.clone());
+    }
+    response.extensions_mut().insert(Verbatim);
     response
 }
 
@@ -949,15 +991,9 @@ impl Inner {
             let mut stale = None;
             let mut current = None;
             match found {
-                Some(Cached::Negative {
-                    status, message, ..
-                }) => {
+                Some(negative @ Cached::Negative { .. }) => {
                     self.metrics.negative_hits.add(1, &attributes);
-                    let status = StatusCode::from_u16(status).unwrap_or(StatusCode::NOT_FOUND);
-                    let message = message
-                        .as_deref()
-                        .unwrap_or("not found upstream (remembered)");
-                    return Ok(with_outcome(plain(status, message), "negative", None));
+                    return Ok(with_outcome(remembered(&negative), "negative", None));
                 }
                 Some(Cached::Entry(entry))
                     if plan
@@ -1095,6 +1131,7 @@ impl Inner {
                 }
             }
             State::Settled(Settled::Status(status, message)) => plain(status, &message),
+            State::Settled(Settled::Missing(status, answer)) => missing(status, &answer),
         };
         Ok(with_outcome(response, result("miss"), upstream))
     }
@@ -1520,7 +1557,9 @@ impl Inner {
                 }
             }
             Ok(answer) if matches!(answer.status, StatusCode::NOT_FOUND | StatusCode::GONE) => {
-                self.remember_missing(flight, job, answer.status, None);
+                let status = answer.status;
+                let kept = self.missing_answer(job, answer).await;
+                self.remember_missing(flight, job, status, None, kept);
             }
             // Still refused once the token flow ran.
             Ok(answer)
@@ -1717,7 +1756,9 @@ impl Inner {
                     .map(|status| (status, refusal.message))
             });
         match refusal {
-            Some((status, message)) => self.remember_missing(flight, job, status, Some(message)),
+            Some((status, message)) => {
+                self.remember_missing(flight, job, status, Some(message), None);
+            }
             None => flight.settle(Settled::Status(
                 StatusCode::BAD_GATEWAY,
                 format!("bad gateway: upstream answered {upstream}").into(),
@@ -1725,14 +1766,59 @@ impl Inner {
         }
     }
 
-    /// A 404 or 410, or a protocol's answer to a final 401 or 403 (with its `message`):
-    /// remembered for the negative TTL (R5), and answered.
+    /// Upstream's body for a 404 or 410, kept to answer with when it is small (at most
+    /// [`MAX_MISSING`] once decoded, coded or not) and says something; else `None`, and the core
+    /// words the answer. It costs no more than the round trip already made, and it is what the
+    /// ecosystem's clients show: Go prints a `text/plain` answer's first lines (`unknown
+    /// revision`), npm and cargo a JSON error's message, OCI clients `{"errors":[...]}`.
+    async fn missing_answer(&self, job: &Job, answer: Answer) -> Option<Arc<Missing>> {
+        let content_type = answer.headers.get(header::CONTENT_TYPE).cloned();
+        let value = answer
+            .headers
+            .get(header::CONTENT_ENCODING)
+            .map(|v| v.to_str().unwrap_or("?"));
+        let coding = match coding::Form::of(value) {
+            coding::Form::Identity => None,
+            coding::Form::Coded(coding) => Some(coding),
+            // A coding the cache does not decode: not kept.
+            coding::Form::Other => return None,
+        };
+        let read_timeout = job.route.fetch.read_timeout.0;
+        let body = answer
+            .read_whole(MAX_MISSING, read_timeout, &self.metrics)
+            .await
+            .ok()?;
+        let body = match coding {
+            None => body,
+            Some(coding) => {
+                let _decoder = self.memory.try_reserve(coding.decoder_memory())?;
+                let mut decoded = coding::decode(coding, once(body));
+                let mut all = BytesMut::new();
+                while let Some(chunk) = next(&mut decoded).await {
+                    all.extend_from_slice(&chunk.ok()?);
+                    if all.len() > MAX_MISSING {
+                        return None;
+                    }
+                }
+                all.freeze()
+            }
+        };
+        if body.iter().all(u8::is_ascii_whitespace) {
+            return None;
+        }
+        Some(Arc::new(Missing { content_type, body }))
+    }
+
+    /// A 404 or 410 (with upstream's own `answer` if it was kept), or a protocol's answer to a
+    /// final 401 or 403 (with its `message`): remembered for the negative TTL (R5), and
+    /// answered.
     fn remember_missing(
         &self,
         flight: &Flight,
         job: &Job,
         status: StatusCode,
         message: Option<String>,
+        answer: Option<Arc<Missing>>,
     ) {
         let route = &job.route;
         let ttl = route
@@ -1747,9 +1833,14 @@ impl Inner {
                 Cached::Negative {
                     status: status.as_u16(),
                     message: message.as_deref().map(Arc::from),
+                    answer: answer.clone(),
                     until,
                 },
             );
+        }
+        if let Some(answer) = answer {
+            flight.settle(Settled::Missing(status, answer));
+            return;
         }
         let message = message.unwrap_or_else(|| {
             format!(
