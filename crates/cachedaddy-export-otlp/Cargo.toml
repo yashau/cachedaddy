@@ -1,0 +1,23 @@
+[package]
+name = "cachedaddy-export-otlp"
+description = "The OTLP exporter of cachedaddy: traces, metrics and logs to any OpenTelemetry collector"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+bytes.workspace = true
+cachedaddy-api.workspace = true
+flate2.workspace = true
+opentelemetry-proto = { workspace = true, features = ["gen-tonic-messages", "logs", "metrics", "trace"] }
+prost.workspace = true
+serde.workspace = true
+
+[dev-dependencies]
+toml.workspace = true
+
+[lints]
+workspace = true

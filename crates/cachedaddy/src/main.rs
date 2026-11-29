@@ -13,7 +13,9 @@ use cachedaddy::config::{self, Loaded, LogFormat};
 use cachedaddy::registry::Registry;
 use cachedaddy::{banner, logging, serve};
 use cachedaddy_core::evict::{Limits, built_in};
-use cachedaddy_core::{Evictor, Fetcher, Inherited, Metrics, Options, Server, connection_memory};
+use cachedaddy_core::{
+    Evictor, Fetcher, Inherited, Metrics, Options, Server, Telemetry, connection_memory,
+};
 use clap::{Parser, Subcommand};
 use tokio::signal::unix::{SignalKind, signal};
 use tracing::{error, info, warn};
@@ -163,7 +165,14 @@ fn serve(path: &Path, log_format: Option<LogFormat>) -> ExitCode {
         }
     };
     let log = &loaded.config.log;
-    if let Err(error) = logging::init(log_format.unwrap_or(log.format), &log.level) {
+    let telemetry = Telemetry::new();
+    let exporters = !loaded.config.exporter.is_empty();
+    if let Err(error) = logging::init(
+        log_format.unwrap_or(log.format),
+        &log.level,
+        &telemetry,
+        exporters,
+    ) {
         eprintln!("cannot start logging: {error}");
         return ExitCode::FAILURE;
     }
@@ -185,10 +194,16 @@ fn serve(path: &Path, log_format: Option<LogFormat>) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    runtime.block_on(run(path, &registry, loaded, inherited))
+    runtime.block_on(run(path, &registry, loaded, inherited, telemetry))
 }
 
-async fn run(path: &Path, registry: &Registry, loaded: Loaded, inherited: Inherited) -> ExitCode {
+async fn run(
+    path: &Path,
+    registry: &Registry,
+    loaded: Loaded,
+    inherited: Inherited,
+    telemetry: Telemetry,
+) -> ExitCode {
     let Loaded { config, plugins } = loaded;
     info!(version = env!("CARGO_PKG_VERSION"), config = %path.display(), "starting");
     let instances = match plugins.build().await {
@@ -201,16 +216,14 @@ async fn run(path: &Path, registry: &Registry, loaded: Loaded, inherited: Inheri
     info!(r#type = config.blob.type_name, "blob store ready");
     info!(r#type = config.metadata.type_name, "metadata store ready");
     info!(r#type = config.coordination.type_name, "coordinator ready");
-    for exporter in &config.exporter {
-        info!(name = %exporter.name, r#type = exporter.type_name, "exporter ready");
-    }
-    let metrics = match Metrics::new() {
-        Ok(metrics) => Arc::new(metrics),
+    let metrics = match serve::telemetry(&telemetry, &config, &instances.exporters) {
+        Ok(metrics) => metrics,
         Err(error) => {
             error!(%error, "cannot start metrics");
             return ExitCode::FAILURE;
         }
     };
+    let flushed = Arc::clone(&metrics);
     let spec = match serve::spec(&config, &instances.caches, &instances.validators) {
         Ok(spec) => spec,
         Err(error) => {
@@ -274,6 +287,7 @@ async fn run(path: &Path, registry: &Registry, loaded: Loaded, inherited: Inheri
         }
     };
     info!(signal, grace = ?grace, "stopping: draining in-flight requests");
+    let stopping = tokio::time::Instant::now();
     drain(server, grace).await;
     evictor.shutdown().await;
     drop(evictor);
@@ -281,6 +295,7 @@ async fn run(path: &Path, registry: &Registry, loaded: Loaded, inherited: Inheri
     fetcher.shutdown().await;
     drop(fetcher);
     drop(instances);
+    serve::flush(&telemetry, &flushed, stopping + grace).await;
     info!("stopped");
     ExitCode::SUCCESS
 }

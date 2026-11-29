@@ -34,6 +34,7 @@ use crate::settings::{Admin, Fetch, Listener};
 use crate::{Drained, InProcessCoordinator, Metrics, Route, RouteTable, Server, Spec};
 
 mod dependent;
+mod telemetry;
 mod write;
 
 // ---------------------------------------------------------------------------------------------
@@ -41,10 +42,10 @@ mod write;
 
 /// A request the upstream saw.
 #[derive(Debug, Clone)]
-struct Seen {
+pub(crate) struct Seen {
     method: http::Method,
     path: String,
-    headers: HeaderMap,
+    pub(crate) headers: HeaderMap,
 }
 
 #[derive(Debug)]
@@ -80,7 +81,7 @@ impl UpstreamState {
             .count()
     }
 
-    fn seen(&self, path: &str) -> Vec<Seen> {
+    pub(crate) fn seen(&self, path: &str) -> Vec<Seen> {
         self.seen
             .lock()
             .unwrap()
@@ -893,6 +894,8 @@ pub(crate) struct Setup {
     pub(crate) wrap: Option<Wrap>,
     /// The coordinator, if not an in-process one with 30 s leases.
     pub(crate) coordinator: Option<Arc<dyn Coordinator>>,
+    /// The exporters' telemetry, started, whose readers the metrics feed.
+    pub(crate) telemetry: Option<crate::Telemetry>,
 }
 
 impl Default for Setup {
@@ -919,6 +922,7 @@ impl Default for Setup {
             touch_interval: Duration::from_hours(1),
             wrap: None,
             coordinator: None,
+            telemetry: None,
         }
     }
 }
@@ -950,7 +954,13 @@ impl Harness {
             Some(wrap) => wrap(blob, metadata),
             None => (blob, metadata),
         };
-        let metrics = Arc::new(Metrics::new().unwrap());
+        let metrics = Arc::new(
+            match &setup.telemetry {
+                Some(telemetry) => Metrics::with_telemetry(telemetry),
+                None => Metrics::new(),
+            }
+            .unwrap(),
+        );
         let fetcher = Arc::new(
             Fetcher::new(
                 Arc::clone(&blob),
