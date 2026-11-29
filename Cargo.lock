@@ -330,6 +330,7 @@ dependencies = [
  "cachedaddy-coord-pg",
  "cachedaddy-core",
  "cachedaddy-dns-rfc2136",
+ "cachedaddy-dns-route53",
  "cachedaddy-export-loki",
  "cachedaddy-export-otlp",
  "cachedaddy-export-sentry",
@@ -550,6 +551,28 @@ dependencies = [
  "tokio",
  "toml",
  "tracing",
+]
+
+[[package]]
+name = "cachedaddy-dns-route53"
+version = "0.0.0"
+dependencies = [
+ "bytes",
+ "cachedaddy-api",
+ "cachedaddy-conformance",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-rustls",
+ "hyper-util",
+ "ring",
+ "rustls",
+ "serde",
+ "tempfile",
+ "tokio",
+ "toml",
+ "tracing",
+ "webpki-roots",
 ]
 
 [[package]]
