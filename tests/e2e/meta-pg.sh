@@ -263,14 +263,19 @@ EOF
       log "objects under the prefix: $(s3_keys | wc -l)"
       ;;
     clean)
-      on_server "$UNIT" "$DATA" "$CONF" <<'EOF'
+      on_server "$UNIT" <<'EOF'
 for unit in "$1" "$1-2"; do
   sudo systemctl stop "$unit" 2>/dev/null || true
   sudo systemctl reset-failed "$unit" 2>/dev/null || true
 done
-for dir in "$2" "$2-2" "$3"; do [ -d "$dir" ] && sudo rm -r --one-file-system -- "$dir"; done
 EOF
-      psql_server "drop schema if exists $SCHEMA cascade; drop schema if exists ${SCHEMA}_pair cascade" >/dev/null || true
+      # Before the configuration directory goes: it holds the CA psql checks the server with.
+      psql_server "drop schema if exists $SCHEMA cascade; drop schema if exists ${SCHEMA}_pair cascade" >/dev/null
+      check "$(holds [ -z "$(psql_server "select nspname from pg_namespace where nspname in ('$SCHEMA', '${SCHEMA}_pair')")" ])" \
+        "clean: the schemas are dropped"
+      on_server "$DATA" "$CONF" <<'EOF'
+for dir in "$1" "$1-2" "$2"; do [ -d "$dir" ] && sudo rm -r --one-file-system -- "$dir"; done
+EOF
       empty_prefix
       check "$(holds [ -z "$(s3_keys)" ])" "clean: the key prefix is empty"
       on_client "$ORIGIN_DIR" "$ORIGIN_PORT" <<'EOF'
