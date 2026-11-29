@@ -276,6 +276,7 @@ dependencies = [
  "cachedaddy-conformance",
  "cachedaddy-coord-pg",
  "cachedaddy-core",
+ "cachedaddy-export-loki",
  "cachedaddy-export-otlp",
  "cachedaddy-meta-pg",
  "cachedaddy-meta-redb",
@@ -431,6 +432,18 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "webpki-roots",
+]
+
+[[package]]
+name = "cachedaddy-export-loki"
+version = "0.0.0"
+dependencies = [
+ "bytes",
+ "cachedaddy-api",
+ "flate2",
+ "serde",
+ "serde_json",
+ "toml",
 ]
 
 [[package]]
