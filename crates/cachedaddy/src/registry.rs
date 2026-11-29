@@ -65,6 +65,8 @@ impl Registry {
         registry.coordinator.add(cachedaddy_core::InProcessFactory);
         #[cfg(feature = "auth-github")]
         registry.validator.add(cachedaddy_auth_github::Factory);
+        #[cfg(feature = "auth-jwt")]
+        registry.auth.add(cachedaddy_auth_jwt::Factory);
         #[cfg(feature = "auth-static")]
         registry.auth.add(cachedaddy_auth_static::Factory);
         #[cfg(feature = "blob-fs")]

@@ -379,7 +379,7 @@ impl AuthScheme for Static {
                 }
             };
             match allowed {
-                Some(entry) => AuthDecision::Allow(Principal(entry.name.clone())),
+                Some(entry) => AuthDecision::Allow(Principal::configured(entry.name.clone())),
                 None => AuthDecision::Deny,
             }
         })

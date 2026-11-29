@@ -9,23 +9,19 @@ repository.workspace = true
 publish.workspace = true
 
 [dependencies]
-base64.workspace = true
 cachedaddy-api.workspace = true
-# The issuer's keys over HTTPS, verified against the system's roots; TLS on ring, as in the rest
-# of the binary, installed by this crate.
-reqwest = { workspace = true, features = ["rustls-no-provider"] }
-# RSA signature checks, on the ring the binary already carries for TLS.
-ring.workspace = true
-rustls = { workspace = true, features = ["ring", "std", "tls12"] }
+# Signature, issuer and time checks, and the issuer's keys kept current.
+cachedaddy-jwt.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-tokio = { workspace = true, features = ["fs", "rt", "sync", "time"] }
-tracing.workspace = true
 
 [dev-dependencies]
+base64.workspace = true
+cachedaddy-jwt = { workspace = true, features = ["test-issuer"] }
 http-body-util.workspace = true
 hyper = { workspace = true, features = ["http1", "server"] }
 hyper-util = { workspace = true, features = ["tokio"] }
+ring.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["macros", "net", "rt-multi-thread"] }
 toml.workspace = true

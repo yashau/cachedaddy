@@ -53,7 +53,7 @@ pub fn routes(
                     schemes
                         .iter()
                         .find(|(built, _)| built == name)
-                        .map(|(_, scheme)| Arc::clone(scheme))
+                        .map(|(_, scheme)| (name.as_str().to_owned(), Arc::clone(scheme)))
                         .ok_or_else(|| format!("auth scheme {name} was not built"))
                 })
                 .collect::<Result<_, _>>()?,
