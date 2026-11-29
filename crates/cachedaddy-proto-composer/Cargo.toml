@@ -1,0 +1,22 @@
+[package]
+name = "cachedaddy-proto-composer"
+description = "The Composer (Packagist) repository pull-through protocol of cachedaddy"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+cachedaddy-api.workspace = true
+http.workspace = true
+httpdate.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+toml.workspace = true
+
+[lints]
+workspace = true

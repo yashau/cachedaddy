@@ -65,6 +65,8 @@ impl Registry {
         registry.coordinator.add(cachedaddy_coord_pg::Factory);
         #[cfg(feature = "proto-apt")]
         registry.protocol.add(cachedaddy_proto_apt::Factory);
+        #[cfg(feature = "proto-composer")]
+        registry.protocol.add(cachedaddy_proto_composer::Factory);
         #[cfg(feature = "proto-crates")]
         registry.protocol.add(cachedaddy_proto_crates::Factory);
         #[cfg(feature = "proto-go")]
