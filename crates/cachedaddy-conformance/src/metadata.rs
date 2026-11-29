@@ -24,6 +24,13 @@ use crate::support::{collect, next, sha256};
 
 /// A fresh, empty metadata store for one case, which a case can close and open again.
 pub trait MetadataHarness: Send + Sync + Sized + 'static {
+    /// Why the suite cannot run here (no database server to run it against), if it cannot; each
+    /// case then passes after printing the reason.
+    #[must_use]
+    fn skip() -> Option<String> {
+        None
+    }
+
     /// Makes the place the store lives (a file, a database schema), empty. Dropping the harness
     /// may remove it.
     fn new() -> impl Future<Output = Self> + Send;

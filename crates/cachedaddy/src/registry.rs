@@ -4,7 +4,9 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::Arc;
 
-use cachedaddy_api::{BlobStore, BoxFuture, Exporter, Factory, MetadataStore, Protocol, Result};
+use cachedaddy_api::{
+    BlobStore, BoxFuture, Coordinator, Exporter, Factory, MetadataStore, Protocol, Result,
+};
 use toml::{Table, Value};
 
 /// Every factory compiled into this binary, one slot per plugin kind the configuration
@@ -17,6 +19,8 @@ pub struct Registry {
     pub blob: Slot<dyn BlobStore>,
     /// Metadata stores, for `[metadata]`.
     pub metadata: Slot<dyn MetadataStore>,
+    /// Coordinators, for `[coordination]`.
+    pub coordinator: Slot<dyn Coordinator>,
     /// Exporters, one per `[[exporter]]`.
     pub exporter: Slot<dyn Exporter>,
 }
@@ -29,6 +33,7 @@ impl Registry {
             protocol: Slot::new("cache"),
             blob: Slot::new("blob store"),
             metadata: Slot::new("metadata store"),
+            coordinator: Slot::new("coordinator"),
             exporter: Slot::new("exporter"),
         }
     }
@@ -43,14 +48,19 @@ impl Registry {
     ///
     #[must_use]
     pub fn compiled_in() -> Self {
-        #[allow(unused_mut, reason = "a build with no plugin features adds nothing")]
         let mut registry = Self::empty();
+        // Built into the core: every build has it, and it is the default.
+        registry.coordinator.add(cachedaddy_core::InProcessFactory);
         #[cfg(feature = "blob-fs")]
         registry.blob.add(cachedaddy_blob_fs::Factory);
         #[cfg(feature = "blob-s3")]
         registry.blob.add(cachedaddy_blob_s3::Factory);
+        #[cfg(feature = "meta-pg")]
+        registry.metadata.add(cachedaddy_meta_pg::Factory);
         #[cfg(feature = "meta-redb")]
         registry.metadata.add(cachedaddy_meta_redb::Factory);
+        #[cfg(feature = "coord-pg")]
+        registry.coordinator.add(cachedaddy_coord_pg::Factory);
         #[cfg(feature = "proto-http")]
         registry.protocol.add(cachedaddy_proto_http::Factory);
         #[cfg(feature = "proto-npm")]
@@ -286,7 +296,7 @@ mod tests {
     fn the_default_build_has_the_storage_plugins() {
         let registry = Registry::compiled_in();
         assert_eq!(registry.blob.types(), ["fs", "s3"]);
-        assert_eq!(registry.metadata.types(), ["redb"]);
+        assert!(registry.metadata.types().contains(&"redb"));
         let (resolved, _) = registry
             .metadata
             .prepare(
@@ -319,6 +329,41 @@ mod tests {
                 "bucket = 'cache'\nprefix = 'a/'\naccess_key_id = '<redacted>'\nsecret_access_key = '<redacted>'\nurl_style = 'path'\npart_size = '16MiB'\nupload_memory = '64MiB'"
             )
         );
+    }
+
+    #[test]
+    #[cfg(all(feature = "meta-pg", feature = "coord-pg"))]
+    fn the_default_build_has_the_postgres_plugins() {
+        let registry = Registry::compiled_in();
+        assert!(registry.metadata.types().contains(&"postgres"));
+        assert_eq!(registry.coordinator.types(), ["in-process", "postgres"]);
+        let (resolved, _) = registry
+            .metadata
+            .prepare("postgres", settings("host = 'db'\npassword = 'hunter2'"))
+            .unwrap();
+        assert_eq!(
+            resolved,
+            settings(
+                "host = 'db'\npassword = '<redacted>'\nschema = 'cachedaddy'\ntls = 'verify-full'\n\
+                 [pool]\nmax_connections = 16\nmin_connections = 0\nacquire_timeout = '10s'\n\
+                 idle_timeout = '10m'\nmax_lifetime = '30m'\nstatement_timeout = '30s'"
+            )
+        );
+        let (resolved, _) = registry
+            .coordinator
+            .prepare(
+                "postgres",
+                settings("url = 'postgres://u:hunter2@db/cache'\nlease = '20s'"),
+            )
+            .unwrap();
+        assert_eq!(resolved["url"].as_str(), Some("<redacted>"));
+        assert_eq!(resolved["lease"].as_str(), Some("20s"));
+        let error = registry
+            .coordinator
+            .prepare("postgres", settings("lease = '1s'\nhots = 'db'"))
+            .err()
+            .unwrap();
+        assert!(matches!(error, PrepareError::Settings { .. }), "{error:?}");
     }
 
     #[test]

@@ -9,7 +9,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use cachedaddy_api::{
-    BlobStore, ByteSize, CacheName, Exporter, HumanDuration, InstanceName, MetadataStore, Protocol,
+    BlobStore, ByteSize, CacheName, Coordinator, Exporter, HumanDuration, InstanceName,
+    MetadataStore, Protocol,
 };
 pub use cachedaddy_core::net::{AddrPrefix, Host, PathPrefix};
 pub use cachedaddy_core::settings::{
@@ -24,9 +25,20 @@ use crate::overrides;
 use crate::registry::{Builder, PrepareError, Registry, Slot};
 
 /// The top-level sections.
-const SECTIONS: [&str; 12] = [
-    "log", "limits", "admin", "shutdown", "spool", "touches", "eviction", "listener", "cache",
-    "blob", "metadata", "exporter",
+const SECTIONS: [&str; 13] = [
+    "log",
+    "limits",
+    "admin",
+    "shutdown",
+    "spool",
+    "touches",
+    "eviction",
+    "listener",
+    "cache",
+    "blob",
+    "metadata",
+    "coordination",
+    "exporter",
 ];
 
 /// The keys of a `[[cache]]` table the core reads; every other key is the protocol plugin's.
@@ -41,6 +53,9 @@ const CACHE_KEYS: [&str; 9] = [
     "max_request_body",
     "fetch",
 ];
+
+/// The coordinator when `[coordination]` is left out: leases within this process.
+const IN_PROCESS: &str = "in-process";
 
 /// The range `max_header_size` must be in.
 const HEADER_SIZES: std::ops::RangeInclusive<u64> = (1 << 10)..=(1 << 20);
@@ -70,17 +85,28 @@ pub struct Config {
     pub blob: Backend,
     /// `[metadata]`.
     pub metadata: Backend,
+    /// `[coordination]`: `in-process` when left out.
+    pub coordination: Backend,
     /// `[[exporter]]`.
     pub exporter: Vec<Named>,
-    /// `[blob]`, `[metadata]` and `[[exporter]]` as written, after the environment overrides:
-    /// their printed settings hide secrets, so a reload compares these too.
+    /// `[blob]`, `[metadata]`, `[coordination]` and `[[exporter]]` as written, after the
+    /// environment overrides: their printed settings hide secrets, so a reload compares these
+    /// too.
     #[serde(skip)]
     pub plugin_sections: Table,
 }
 
 /// The sections a reload does not apply, as [`restart_only_changes`] names them.
-pub const RESTART_ONLY: [&str; 8] = [
-    "log", "limits", "spool", "touches", "eviction", "blob", "metadata", "exporter",
+pub const RESTART_ONLY: [&str; 9] = [
+    "log",
+    "limits",
+    "spool",
+    "touches",
+    "eviction",
+    "blob",
+    "metadata",
+    "coordination",
+    "exporter",
 ];
 
 /// The sections of [`RESTART_ONLY`] in which `reloaded` differs from `running`: their values,
@@ -106,6 +132,7 @@ pub fn restart_only_changes(running: &Config, reloaded: &Config) -> Vec<&'static
         running.eviction != reloaded.eviction,
         !backend(&running.blob, &reloaded.blob) || plugin("blob"),
         !backend(&running.metadata, &reloaded.metadata) || plugin("metadata"),
+        !backend(&running.coordination, &reloaded.coordination) || plugin("coordination"),
         !exporters || plugin("exporter"),
     ];
     RESTART_ONLY
@@ -213,7 +240,7 @@ const fn default_max_request_body() -> ByteSize {
     ByteSize(1 << 20)
 }
 
-/// `[blob]` or `[metadata]`: the one backend of its kind.
+/// `[blob]`, `[metadata]` or `[coordination]`: the one backend of its kind.
 #[derive(Debug, Serialize)]
 pub struct Backend {
     /// The plugin.
@@ -255,6 +282,8 @@ pub struct Plugins {
     pub blob: Builder<dyn BlobStore>,
     /// The metadata store.
     pub metadata: Builder<dyn MetadataStore>,
+    /// The coordinator.
+    pub coordinator: Builder<dyn Coordinator>,
     /// One per exporter, in configuration order.
     pub exporters: Vec<(InstanceName, Builder<dyn Exporter>)>,
 }
@@ -268,6 +297,8 @@ pub struct Instances {
     pub blob: Arc<dyn BlobStore>,
     /// The metadata store.
     pub metadata: Arc<dyn MetadataStore>,
+    /// The coordinator.
+    pub coordinator: Arc<dyn Coordinator>,
     /// One per exporter, in configuration order.
     pub exporters: Vec<(InstanceName, Arc<dyn Exporter>)>,
 }
@@ -286,6 +317,11 @@ impl Plugins {
             .build()
             .await
             .map_err(failed("metadata".to_owned()))?;
+        let coordinator = self
+            .coordinator
+            .build()
+            .await
+            .map_err(failed("coordination".to_owned()))?;
         let mut exporters = Vec::new();
         for (name, builder) in self.exporters {
             let built = builder
@@ -299,6 +335,7 @@ impl Plugins {
             caches,
             blob,
             metadata,
+            coordinator,
             exporters,
         })
     }
@@ -463,10 +500,14 @@ fn sections(table: Table, registry: &Registry, p: &mut Problems) -> Option<Loade
     let mut caches = Vec::new();
     let mut blob = None;
     let mut metadata = None;
+    let mut coordination = None;
     let mut exporters = Vec::new();
     let mut plugin_sections = Table::new();
     for (key, value) in table {
-        if matches!(key.as_str(), "blob" | "metadata" | "exporter") {
+        if matches!(
+            key.as_str(),
+            "blob" | "metadata" | "coordination" | "exporter"
+        ) {
             plugin_sections.insert(key.clone(), value.clone());
         }
         match key.as_str() {
@@ -501,6 +542,12 @@ fn sections(table: Table, registry: &Registry, p: &mut Problems) -> Option<Loade
                     .table(value, "metadata")
                     .and_then(|t| backend(t, "metadata", &registry.metadata, p));
             }
+            "coordination" => {
+                coordination = Some(
+                    p.table(value, "coordination")
+                        .and_then(|t| backend(t, "coordination", &registry.coordinator, p)),
+                );
+            }
             "exporter" => {
                 for (label, item) in p.elements(value, "exporter", Naming::NameOrType) {
                     if let Some(exporter) = named(item, &label, &registry.exporter, p) {
@@ -521,8 +568,14 @@ fn sections(table: Table, registry: &Registry, p: &mut Problems) -> Option<Loade
         p.push(&format!("eviction.{key}"), message);
     }
     check(&log, &admin, &listeners, &caches, &exporters, p);
+    let coordination = coordination.unwrap_or_else(|| {
+        let mut table = Table::new();
+        table.insert("type".to_owned(), Value::String(IN_PROCESS.to_owned()));
+        backend(table, "coordination", &registry.coordinator, p)
+    });
     let (blob, blob_builder) = blob?;
     let (metadata, metadata_builder) = metadata?;
+    let (coordination, coordinator_builder) = coordination?;
     let (cache, cache_builders): (Vec<_>, Vec<_>) = caches
         .into_iter()
         .map(|(_, (cache, builder))| {
@@ -553,6 +606,7 @@ fn sections(table: Table, registry: &Registry, p: &mut Problems) -> Option<Loade
             cache,
             blob,
             metadata,
+            coordination,
             exporter,
             plugin_sections,
         },
@@ -560,6 +614,7 @@ fn sections(table: Table, registry: &Registry, p: &mut Problems) -> Option<Loade
             caches: cache_builders,
             blob: blob_builder,
             metadata: metadata_builder,
+            coordinator: coordinator_builder,
             exporters: exporter_builders,
         },
     })

@@ -14,7 +14,11 @@ use crate::{BoxFuture, EntryKey, Result};
 /// failed.
 ///
 /// **A plugin must:** grant at most one live lease per key; let a lease whose owner stopped
-/// renewing expire and be taken over; report the owner's internal address to other replicas.
+/// renewing expire and be taken over; give every grant of a key a fencing token larger than any
+/// earlier grant's, kept by renewals, and renew or release only the lease whose token it is
+/// handed, so a lease that was lost and taken over can neither be renewed nor released by its old
+/// holder; decide expiry by one clock for every replica (a shared backend's, not each replica's);
+/// report the owner's internal address to other replicas.
 pub trait Coordinator: Send + Sync + Debug {
     /// Takes the lease for `key`, or says who holds it.
     ///
@@ -23,15 +27,18 @@ pub trait Coordinator: Send + Sync + Debug {
     /// The backend's error.
     fn acquire(&self, key: LeaseKey) -> BoxFuture<'_, Result<Acquired>>;
 
-    /// Extends a held lease. `None` if it was lost (expired and taken over): the fetch carries
-    /// on, but its waiters on other replicas may have moved to the new owner.
+    /// Extends a held lease: the answer has the same key and token and a later
+    /// [`Lease::expires_at`]. `None` if it was lost (expired and taken over, so the key's lease has
+    /// another token): the fetch carries on, but its waiters on other replicas may have moved to
+    /// the new owner.
     ///
     /// # Errors
     ///
     /// The backend's error.
     fn renew(&self, lease: Lease) -> BoxFuture<'_, Result<Option<Lease>>>;
 
-    /// Gives up a held lease. Success if it was already lost.
+    /// Gives up a held lease, the one with this key and token: a lease taken over since (another
+    /// token) is left alone. Success if it was already lost or released.
     ///
     /// # Errors
     ///
@@ -53,7 +60,11 @@ pub struct LeaseKey {
 pub struct Lease {
     /// What it covers.
     pub key: LeaseKey,
-    /// When it lapses unless renewed.
+    /// The fencing token: larger for every grant of the key than for any grant before it, and the
+    /// same across renewals. Renewing and releasing name the lease by it.
+    pub token: u64,
+    /// When it lapses unless renewed, on this replica's clock: the holder's estimate for when to
+    /// renew. Whether it has lapsed is decided by the coordinator's own clock.
     pub expires_at: SystemTime,
 }
 
