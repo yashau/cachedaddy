@@ -24,9 +24,14 @@ use hyper::body::Incoming;
 use hyper_util::rt::TokioIo;
 use sha2::{Digest as _, Sha256};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::time::Instant;
 
-/// The release TTL the cache runs with.
+/// The release TTL of a test that waits for releases to expire ([`Cache::start_with_ttl`]).
 const TTL: Duration = Duration::from_millis(1500);
+
+/// The release TTL of every other test: no test asserts freshness on a clock that a slow runner
+/// can outrun.
+const HOUR: Duration = Duration::from_secs(3600);
 
 // ---------------------------------------------------------------------------------------------
 // The fake repository: one suite, `stable`, whose release can be republished.
@@ -189,11 +194,18 @@ struct Cache {
     server: Option<Server>,
     fetcher: Arc<Fetcher>,
     instances: Instances,
+    /// The release TTL it runs with.
+    ttl: Duration,
     _scratch: tempfile::TempDir,
 }
 
 impl Cache {
+    /// A cache whose releases stay fresh for the whole test.
     async fn start() -> Self {
+        Self::start_with_ttl(HOUR).await
+    }
+
+    async fn start_with_ttl(ttl: Duration) -> Self {
         let (upstream, repository) = start_repository().await;
         let scratch = tempfile::tempdir().unwrap();
         let text = format!(
@@ -230,7 +242,7 @@ impl Cache {
             [spool]
             path = "{spool}"
             "#,
-            ttl = TTL.as_millis(),
+            ttl = ttl.as_millis(),
             port = upstream.port(),
             blobs = scratch.path().join("blobs").display(),
             metadata = scratch.path().join("metadata.redb").display(),
@@ -278,6 +290,7 @@ impl Cache {
             server: Some(server),
             fetcher,
             instances,
+            ttl,
             _scratch: scratch,
         }
     }
@@ -376,18 +389,27 @@ impl Reply {
     }
 }
 
-/// The first `apt-get update` of a test, with the index fetched half a TTL after its release:
-/// fresh by its own TTL past the release's expiry, so only the bond revalidates it then.
-async fn first_update(cache: &Cache) -> (Reply, Reply) {
+/// The first `apt-get update` of a test, with the index fetched half a TTL after its release
+/// was stored: fresh by its own TTL past the release's expiry, so only the bond revalidates it
+/// then. Returns when the release was stored (it was fetched no later), so that a test waits for
+/// its expiry from there: a slow runner only makes the release older and the index younger.
+async fn first_update(cache: &Cache) -> (Instant, Reply, Reply) {
     let release = cache.get("/fake/dists/stable/InRelease").await;
-    tokio::time::sleep(TTL / 2).await;
+    cache.committed("/fake/dists/stable/InRelease").await;
+    let stored = Instant::now();
+    tokio::time::sleep_until(stored + cache.ttl / 2).await;
     let packages = cache
         .get("/fake/dists/stable/main/binary-amd64/Packages")
         .await;
     cache
         .committed("/fake/dists/stable/main/binary-amd64/Packages")
         .await;
-    (release, packages)
+    (stored, release, packages)
+}
+
+/// Past the release's TTL (it was stored at `stored`), inside its index's own.
+async fn past_the_release_ttl(cache: &Cache, stored: Instant) {
+    tokio::time::sleep_until(stored + cache.ttl + Duration::from_millis(150)).await;
 }
 
 /// What `apt-get update` does by name: the release, then the index it lists.
@@ -500,10 +522,11 @@ async fn a_by_hash_file_that_does_not_match_its_name_is_refused() {
 }
 
 #[tokio::test]
-async fn an_index_by_name_always_matches_the_release_the_cache_serves() {
+async fn while_its_release_is_fresh_the_old_release_and_index_are_served_together() {
     let cache = Cache::start().await;
-    let (release, packages) = first_update(&cache).await;
+    let (release, packages) = update(&cache).await;
     assert_eq!(listed(release.bytes()), hex(packages.bytes()));
+    cache.committed("/fake/dists/stable/InRelease").await;
     cache
         .committed("/fake/dists/stable/main/binary-amd64/Packages")
         .await;
@@ -517,16 +540,26 @@ async fn an_index_by_name_always_matches_the_release_the_cache_serves() {
         hex(packages.bytes()),
         "no Hash Sum mismatch"
     );
+    assert_eq!(cache.repository.count("/repo/dists/stable/InRelease"), 1);
     assert_eq!(
         cache
             .repository
             .count("/repo/dists/stable/main/binary-amd64/Packages"),
         1
     );
-    // Past the TTL the release is revalidated and changed; the index, though fresh by its own
-    // TTL... is older than its release now, so it is revalidated too.
-    // Past the release's TTL, inside the index's own.
-    tokio::time::sleep(TTL / 2 + Duration::from_millis(150)).await;
+    cache.stop().await;
+}
+
+#[tokio::test]
+async fn an_index_by_name_always_matches_the_release_the_cache_serves() {
+    let cache = Cache::start_with_ttl(TTL).await;
+    let (stored, release, packages) = first_update(&cache).await;
+    assert_eq!(listed(release.bytes()), hex(packages.bytes()));
+    // The archive publishes a new release. Past the TTL the release is revalidated and changed;
+    // the index, though fresh by its own TTL, is older than its release now, so it is
+    // revalidated too.
+    cache.repository.publish();
+    past_the_release_ttl(&cache, stored).await;
     let (release, packages) = update(&cache).await;
     assert_eq!(release.text(), self::release(2));
     assert_eq!(
@@ -546,13 +579,9 @@ async fn an_index_by_name_always_matches_the_release_the_cache_serves() {
 
 #[tokio::test]
 async fn a_revalidated_release_revalidates_its_index_even_when_unchanged() {
-    let cache = Cache::start().await;
-    first_update(&cache).await;
-    cache
-        .committed("/fake/dists/stable/main/binary-amd64/Packages")
-        .await;
-    // Past the release's TTL, inside the index's own.
-    tokio::time::sleep(TTL / 2 + Duration::from_millis(150)).await;
+    let cache = Cache::start_with_ttl(TTL).await;
+    let (stored, _, _) = first_update(&cache).await;
+    past_the_release_ttl(&cache, stored).await;
     let (release, packages) = update(&cache).await;
     assert_eq!(release.status, 200);
     assert_eq!(packages.text(), self::packages(1));
