@@ -310,7 +310,17 @@ async fn handshake(
         .map_err(|error| error.to_string())?;
     let leaf = tls.get_ref().1.peer_certificates().unwrap()[0].clone();
     let (_, parsed) = x509_parser::parse_x509_certificate(&leaf).unwrap();
-    Ok(parsed.raw_serial_as_string())
+    // Hex without separators, as the manager logs and stores it (x509-parser's
+    // `raw_serial_as_string` puts colons between the bytes).
+    Ok(parsed
+        .tbs_certificate
+        .raw_serial()
+        .iter()
+        .fold(String::new(), |mut hex, b| {
+            use std::fmt::Write as _;
+            let _ = write!(hex, "{b:02x}");
+            hex
+        }))
 }
 
 async fn stored_serial(metadata: &Arc<dyn MetadataStore>) -> Option<String> {
@@ -422,7 +432,9 @@ async fn a_renewal_is_swapped_in_without_a_failed_handshake() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_refused_update_keeps_the_certificate_served() {
-    let Some(lab) = Lab::start(Duration::from_secs(60)).await else {
+    // Long enough to outlive the failed renewal and the retry a minute later: Pebble opens the
+    // renewal window of so short a certificate at once.
+    let Some(lab) = Lab::start(Duration::from_secs(180)).await else {
         return;
     };
     let metadata = lab.metadata().await;
