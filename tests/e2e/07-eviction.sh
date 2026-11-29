@@ -57,6 +57,7 @@ EOF
 
 for mode in "$@"; do
   log "== $mode"
+  prev=0 # each mode's samples count from its own start
   case $mode in
   limits)
     log "before: $(usage)"
@@ -71,7 +72,7 @@ EOF
     on_server "$E2E_UNIT" <<<'sudo systemctl restart "$1"'
     wait_ready
     for t in 5 35 70 100; do
-      sleep $((t - ${prev:-0})); prev=$t
+      sleep $((t - prev)); prev=$t
       log "t=${t}s: $(usage)"
     done
     log "server log:"
@@ -84,7 +85,7 @@ EOF
       log "fill $p: $(on_client "$(url hashicorp "$p")" <<<'curl -sS -o /dev/null -w "%{http_code} %{size_download}" "$1"')"
     done
     for t in 5 35 70 100; do
-      sleep $((t - ${prev:-0})); prev=$t
+      sleep $((t - prev)); prev=$t
       log "t=${t}s after the fill: $(usage)"
     done
     ;;
@@ -102,7 +103,7 @@ EOF
     set_github_max "$GITHUB_SHRINK" | tee -a "$out"
     on_server "$E2E_UNIT" <<<'sudo systemctl reload "$1"'
     for t in 10 40 70; do
-      sleep $((t - ${prev:-0})); prev=$t
+      sleep $((t - prev)); prev=$t
       log "t=${t}s after the reload: $(usage)"
     done
     # shellcheck disable=SC2016
