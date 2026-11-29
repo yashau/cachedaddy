@@ -9,7 +9,7 @@ use std::time::SystemTime;
 use cachedaddy_api::{
     self as api, BlobSummary, BoxFuture, BoxStream, ByteRange, ByteStream, CacheKey, CacheName,
     Digest, Entry, EntryKey, EntrySummary, Error, EvictionView, Factory, HumanDuration, Plan,
-    Request, Result, Secret, Signal, Stream, Touch, Victims,
+    Request, Result, Secret, Stream, Touch, Victims,
 };
 use serde::{Deserialize, Serialize};
 
@@ -165,11 +165,11 @@ impl api::JobTokenValidator for Dummy {
 }
 
 impl api::Exporter for Dummy {
-    fn export(&self, _: Vec<Signal>) -> BoxFuture<'_, ()> {
-        Box::pin(async {})
+    fn takes(&self) -> api::Takes {
+        api::Takes::default()
     }
-    fn dropped(&self) -> u64 {
-        0
+    fn encode(&self, _: &api::Batch) -> Result<Vec<api::Push>> {
+        Ok(Vec::new())
     }
 }
 

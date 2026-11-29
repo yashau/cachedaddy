@@ -192,6 +192,68 @@ impl Default for Shutdown {
     }
 }
 
+/// The keys of an `[[exporter]]` the core reads: how its telemetry is queued and sent. Every
+/// other key is the exporter plugin's.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Export {
+    /// Signals held per signal (logs, spans, metric collections) while they wait to be sent;
+    /// past it new ones are dropped and counted.
+    pub queue_size: usize,
+    /// Signals sent per batch at most.
+    pub batch_size: usize,
+    /// How long a signal may wait for its batch to fill before the batch is sent anyway.
+    pub batch_interval: HumanDuration,
+    /// How long one push may take, from connecting to the end of the answer.
+    pub timeout: HumanDuration,
+    /// PEM certificates trusted for an `https` endpoint besides the Mozilla roots built in: a
+    /// private collector's CA.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ca_file: Option<PathBuf>,
+}
+
+impl Default for Export {
+    fn default() -> Self {
+        Self {
+            queue_size: 2048,
+            batch_size: 512,
+            batch_interval: HumanDuration(Duration::from_secs(5)),
+            timeout: HumanDuration(Duration::from_secs(10)),
+            ca_file: None,
+        }
+    }
+}
+
+impl Export {
+    /// What is wrong with these settings, as (key, message) pairs.
+    #[must_use]
+    pub fn problems(&self) -> Vec<(String, String)> {
+        let mut problems = Vec::new();
+        for (key, value) in [
+            ("queue_size", self.queue_size),
+            ("batch_size", self.batch_size),
+        ] {
+            if value == 0 {
+                problems.push((key.to_owned(), "must be at least 1".to_owned()));
+            }
+        }
+        for (key, value) in [
+            ("batch_interval", self.batch_interval),
+            ("timeout", self.timeout),
+        ] {
+            if value.0.is_zero() {
+                problems.push((key.to_owned(), "must be longer than 0ms".to_owned()));
+            }
+        }
+        if let Some(path) = &self.ca_file
+            && !path.is_absolute()
+        {
+            problems.push(("ca_file".to_owned(), "must be an absolute path".to_owned()));
+        }
+        problems
+    }
+}
+
 /// `[spool]`: where fetched bodies land while they arrive, before they are verified and
 /// committed. Each spool file is unlinked as soon as it is created, so a crash leaves nothing
 /// behind and no sweep is needed.
@@ -306,6 +368,12 @@ pub struct Fetch {
     /// `authorization`: the cache's upstream credentials. Never sent to a redirect's other
     /// origin, never logged, printed redacted.
     pub headers: BTreeMap<String, Secret>,
+    /// Whether requests to the upstream's own origin carry the W3C `traceparent` of the span
+    /// that sends them, so an upstream that traces joins the trace. Off by default: it tells a
+    /// third-party upstream the cache's trace ids and sampling decisions, and a fetch coalesced
+    /// from many clients belongs to the first one's trace. Needs an exporter that takes spans;
+    /// never sent on a redirect to another origin.
+    pub trace_context: bool,
 }
 
 impl Default for Fetch {
@@ -320,6 +388,7 @@ impl Default for Fetch {
             negative_ttl: None,
             stale_if_error: HumanDuration(Duration::from_hours(24)),
             headers: BTreeMap::new(),
+            trace_context: false,
         }
     }
 }

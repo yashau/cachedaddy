@@ -1071,3 +1071,51 @@ fn a_cache_names_its_job_token_validator() {
         "{found:?}"
     );
 }
+
+#[test]
+fn exporters_take_the_cores_queue_and_send_keys_beside_their_own() {
+    let text = format!(
+        "{MINIMAL}\n[[exporter]]\nname = \"collector\"\ntype = \"dummy\"\ntoken = \"t\"\nqueue_size = 64\nbatch_size = 8\nbatch_interval = \"2s\"\ntimeout = \"3s\"\nca_file = \"/etc/cachedaddy/ca.pem\"\n"
+    );
+    let config = loaded(&text, &[]).config;
+    let exporter = &config.exporter[0];
+    assert_eq!(exporter.name.as_str(), "collector");
+    assert_eq!(exporter.export.queue_size, 64);
+    assert_eq!(exporter.export.batch_size, 8);
+    assert_eq!(
+        exporter.export.batch_interval,
+        HumanDuration(Duration::from_secs(2))
+    );
+    assert_eq!(
+        exporter.export.timeout,
+        HumanDuration(Duration::from_secs(3))
+    );
+    assert_eq!(
+        exporter.export.ca_file.as_deref(),
+        Some(std::path::Path::new("/etc/cachedaddy/ca.pem"))
+    );
+    // The core's keys are not the plugin's: the plugin sees only its token.
+    assert_eq!(exporter.settings.len(), 1);
+    // Defaults, printed by check-config.
+    let defaults = loaded(&format!("{MINIMAL}\n[[exporter]]\ntype = \"dummy\"\n"), &[]).config;
+    assert_eq!(
+        defaults.exporter[0].export,
+        crate::config::Export::default()
+    );
+    let rendered = render(&defaults).unwrap();
+    assert!(rendered.contains("queue_size = 2048"), "{rendered}");
+
+    let found = problems(
+        &format!(
+            "{MINIMAL}\n[[exporter]]\ntype = \"dummy\"\nqueue_size = 0\ntimeout = \"0ms\"\nca_file = \"ca.pem\"\n"
+        ),
+        &[],
+    );
+    for want in [
+        "exporter.dummy.queue_size: must be at least 1",
+        "exporter.dummy.timeout: must be longer than 0ms",
+        "exporter.dummy.ca_file: must be an absolute path",
+    ] {
+        assert!(found.iter().any(|f| f == want), "no {want:?} in {found:#?}");
+    }
+}

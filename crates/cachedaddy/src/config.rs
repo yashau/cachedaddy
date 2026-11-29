@@ -15,7 +15,7 @@ use cachedaddy_api::{
 };
 pub use cachedaddy_core::net::{AddrPrefix, Host, PathPrefix};
 pub use cachedaddy_core::settings::{
-    Admin, Eviction, Fetch, Listener, Shutdown, Spool, Tls, TlsSource, Touches,
+    Admin, Eviction, Export, Fetch, Listener, Shutdown, Spool, Tls, TlsSource, Touches,
 };
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -58,6 +58,17 @@ const CACHE_KEYS: [&str; 10] = [
     "max_request_body",
     "fetch",
     "job_token",
+];
+
+/// The keys of an `[[exporter]]` table the core reads; every other key is the exporter plugin's.
+const EXPORTER_KEYS: [&str; 7] = [
+    "name",
+    "type",
+    "queue_size",
+    "batch_size",
+    "batch_interval",
+    "timeout",
+    "ca_file",
 ];
 
 /// The coordinator when `[coordination]` is left out: leases within this process.
@@ -146,7 +157,10 @@ pub fn restart_only_changes(running: &Config, reloaded: &Config) -> Vec<&'static
             .iter()
             .zip(&reloaded.exporter)
             .all(|(a, b)| {
-                a.name == b.name && a.type_name == b.type_name && a.settings == b.settings
+                a.name == b.name
+                    && a.type_name == b.type_name
+                    && a.export == b.export
+                    && a.settings == b.settings
             });
     let providers = running.dns.len() == reloaded.dns.len()
         && running.dns.iter().zip(&reloaded.dns).all(|(a, b)| {
@@ -285,7 +299,7 @@ pub struct Backend {
     pub settings: Table,
 }
 
-/// One of several plugin instances of a kind, such as `[[exporter]]`.
+/// One of several plugin instances of a kind: an `[[exporter]]`.
 #[derive(Debug, Serialize)]
 pub struct Named {
     /// Unique among its kind; the `type` if not given.
@@ -293,6 +307,9 @@ pub struct Named {
     /// The plugin.
     #[serde(rename = "type")]
     pub type_name: String,
+    /// How the core queues and sends its telemetry.
+    #[serde(flatten)]
+    pub export: Export,
     /// The plugin's settings, resolved, secrets redacted.
     #[serde(flatten)]
     pub settings: Table,
@@ -908,6 +925,9 @@ fn check(
         }
     }
     for (i, (label, (exporter, _))) in exporters.iter().enumerate() {
+        for (key, message) in exporter.export.problems() {
+            p.push(&format!("{label}.{key}"), message);
+        }
         if exporters[..i]
             .iter()
             .any(|(_, (e, _))| e.name == exporter.name)
@@ -979,7 +999,7 @@ fn named<P: ?Sized + 'static>(
     slot: &Slot<P>,
     p: &mut Problems,
 ) -> Option<(Named, Builder<P>)> {
-    let (mut core, settings) = split(table, &["name", "type"]);
+    let (mut core, settings) = split(table, &EXPORTER_KEYS);
     let plugin = plugin(&core, settings, label, slot, p);
     let name = match core.remove("name") {
         Some(name) => p.parse(name, &format!("{label}.name")),
@@ -993,11 +1013,14 @@ fn named<P: ?Sized + 'static>(
                 )
             }),
     };
+    core.remove("type");
+    let export: Option<Export> = p.parse(Value::Table(core), label);
     let (settings, builder) = plugin?;
     Some((
         Named {
             name: name?,
             type_name: builder.type_name().to_owned(),
+            export: export?,
             settings,
         },
         builder,
