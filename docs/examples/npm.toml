@@ -1,0 +1,42 @@
+# npm caches on one node: filesystem blobs, redb metadata.
+# `cachedaddy check-config --config docs/examples/npm.toml` prints it resolved, defaults filled in.
+# The reference is design.md, "npm".
+
+[[listener]]
+address = "[::]:443"
+tls = { cert = "/etc/cachedaddy/cert.pem", key = "/etc/cachedaddy/key.pem" }
+
+# The public registry, with every default: packuments fresh for 30 minutes, then revalidated
+# with the registry's ETag; tarballs kept until evicted. The second name is an alias: tarball
+# URLs in the packuments it serves name it.
+# Clients: `npm config set registry https://npm.cache.example.org/` (or `registry=` in .npmrc,
+# which pnpm and Yarn 1 read too), Yarn 2+ `npmRegistryServer: "https://npm.cache.example.org"`
+# in .yarnrc.yml, bun `[install] registry = "https://npm.cache.example.org/"` in bunfig.toml.
+[[cache]]
+name = "npm"
+type = "npm"
+hosts = ["npm.cache.example.org", "registry.cache.example.org"]
+max_size = "200GiB"
+
+# A private registry under a path, with a token: `fetch.headers` goes to that registry's own
+# origin only, never to a redirect's other host; set it from the environment as
+# CACHEDADDY_CACHE__NPM_PRIVATE__FETCH__HEADERS__AUTHORIZATION. Anyone the cache admits can read
+# what the token can, so the cache is limited to the office network. Audit, search and ping are
+# refused rather than sent to it.
+[[cache]]
+name = "npm-private"
+type = "npm"
+hosts = ["npm-private.cache.example.org"]
+allow = ["10.0.0.0/8"]
+upstream = "https://npm.internal.example.org/api/npm/main/"
+metadata_ttl = "10m"
+online = "refuse"
+fetch = { headers = { authorization = "Bearer <set from the environment>" } }
+
+[blob]
+type = "fs"
+path = "/var/lib/cachedaddy/blobs"
+
+[metadata]
+type = "redb"
+path = "/var/lib/cachedaddy/metadata.redb"
