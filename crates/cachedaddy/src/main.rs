@@ -49,6 +49,14 @@ enum Command {
     },
     /// Print the version.
     Version,
+    /// Hash a client password for a `static` auth principal's `password_hash`: reads one line
+    /// from standard input (the password, without its newline) and prints an Argon2id PHC string.
+    #[cfg(feature = "auth-static")]
+    HashPassword,
+    /// Make a client token for a `static` auth principal: prints a random token on the first
+    /// line, for the client, and its SHA-256 on the second, for `token_sha256`.
+    #[cfg(feature = "auth-static")]
+    NewToken,
     /// Move the metadata store through the portable dump (offline: stop the server first).
     Meta {
         #[command(subcommand)]
@@ -87,6 +95,48 @@ fn main() -> ExitCode {
         Command::Version => {
             println!("{}", banner());
             ExitCode::SUCCESS
+        }
+        #[cfg(feature = "auth-static")]
+        Command::HashPassword => hash_password(),
+        #[cfg(feature = "auth-static")]
+        Command::NewToken => match cachedaddy_auth_static::new_token() {
+            Ok((token, digest)) => {
+                println!("{token}\n{digest}");
+                ExitCode::SUCCESS
+            }
+            Err(error) => {
+                eprintln!("cannot make a token: {error}");
+                ExitCode::FAILURE
+            }
+        },
+    }
+}
+
+/// `hash-password`: one line from standard input, hashed.
+#[cfg(feature = "auth-static")]
+fn hash_password() -> ExitCode {
+    let mut line = String::new();
+    if let Err(error) = std::io::stdin().read_line(&mut line) {
+        eprintln!("cannot read the password: {error}");
+        return ExitCode::FAILURE;
+    }
+    let password = line.strip_suffix('\n').map_or(line.as_str(), |rest| {
+        rest.strip_suffix('\r').unwrap_or(rest)
+    });
+    if password.is_empty() {
+        eprintln!(
+            "no password: write it on standard input, e.g. `cachedaddy hash-password < file`"
+        );
+        return ExitCode::FAILURE;
+    }
+    match cachedaddy_auth_static::hash_password(password) {
+        Ok(hash) => {
+            println!("{hash}");
+            ExitCode::SUCCESS
+        }
+        Err(error) => {
+            eprintln!("cannot hash the password: {error}");
+            ExitCode::FAILURE
         }
     }
 }
@@ -389,7 +439,12 @@ async fn start(
             return None;
         }
     };
-    let spec = match serve::spec(config, &instances.caches, &instances.validators) {
+    let spec = match serve::spec(
+        config,
+        &instances.caches,
+        &instances.validators,
+        &instances.auth,
+    ) {
         Ok(spec) => spec,
         Err(error) => {
             error!(%error, "cannot route the caches");
@@ -562,7 +617,14 @@ async fn reload(running: &Running<'_>, loaded: Loaded, grace: &mut Duration) -> 
             return None;
         }
     };
-    let spec = match serve::spec(&config, &protocols, &validators) {
+    let schemes = match config::build_auth(plugins.auth).await {
+        Ok(schemes) => schemes,
+        Err(error) => {
+            error!(%error, "SIGHUP: reload rejected; the running configuration stays");
+            return None;
+        }
+    };
+    let spec = match serve::spec(&config, &protocols, &validators, &schemes) {
         Ok(spec) => spec,
         Err(error) => {
             error!(%error, "SIGHUP: reload rejected; the running configuration stays");

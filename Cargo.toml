@@ -16,6 +16,7 @@ publish = false
 [workspace.dependencies]
 cachedaddy-api = { path = "crates/cachedaddy-api" }
 cachedaddy-auth-github = { path = "crates/cachedaddy-auth-github" }
+cachedaddy-auth-static = { path = "crates/cachedaddy-auth-static" }
 cachedaddy-blob-fs = { path = "crates/cachedaddy-blob-fs" }
 cachedaddy-blob-s3 = { path = "crates/cachedaddy-blob-s3" }
 cachedaddy-conformance = { path = "crates/cachedaddy-conformance" }
@@ -40,11 +41,15 @@ cachedaddy-proto-pypi = { path = "crates/cachedaddy-proto-pypi" }
 cachedaddy-proto-tuf = { path = "crates/cachedaddy-proto-tuf" }
 async-compression = { version = "0.4.54", default-features = false }
 base64 = "0.23.1"
+# Client passwords: Argon2id PHC strings, and bcrypt for hashes from `htpasswd -B`.
+argon2 = "0.6.0"
+bcrypt = "0.19.3"
 bytes = "1.12.2"
 clap = { version = "4.6.10", features = ["derive"] }
 # gzip, for git's coded request bodies; the pure-Rust backend (no C library, so Miri runs it).
 flate2 = { version = "1.1.11", default-features = false, features = ["rust_backend"] }
 futures-core = "0.3.34"
+getrandom = "0.4.3"
 http = "1.5.0"
 http-body = "1.1.0"
 http-body-util = "0.1.5"
@@ -79,6 +84,7 @@ sha1 = "0.11.0"
 sha2 = "0.11.2"
 # PostgreSQL for the shared metadata store and the lease table; features are chosen per crate.
 sqlx = { version = "0.9.1", default-features = false }
+subtle = "2.6.1"
 tempfile = "3.27.0"
 thiserror = "2.0.21"
 tokio = { version = "1.54.1", default-features = false }
@@ -103,6 +109,16 @@ pedantic = { level = "warn", priority = -1 }
 # SHA-256 runs over every stored byte, and unoptimised it is slow enough to stretch the tests'
 # large streamed puts from milliseconds into seconds.
 [profile.dev.package.sha2]
+opt-level = 3
+
+# Password hashing, slow by design and many times slower unoptimised.
+[profile.dev.package.argon2]
+opt-level = 3
+[profile.dev.package.blake2]
+opt-level = 3
+[profile.dev.package.bcrypt]
+opt-level = 3
+[profile.dev.package.blowfish]
 opt-level = 3
 
 # The coders of compressible documents, for the same reason: unoptimised, a test coding a few

@@ -883,12 +883,12 @@ impl Inner {
     /// Forwards a request upstream and streams the answer back, storing nothing.
     async fn pass_through(&self, route: &Route, request: &Request, plan: &Plan) -> Response {
         // Client credentials never go upstream (R22), but for a protocol that must forward them
-        // to its own upstream (the Actions cache's artifact calls), and then only to its origin.
-        let forwarded = route
-            .protocol
-            .forwards_authorization(request, plan)
-            .then(|| request.headers.get("authorization").map(Secret::new))
-            .flatten();
+        // to its own upstream (the Actions cache's artifact calls), and then only to its origin;
+        // never on a cache with auth schemes, whose `Authorization` is a credential of this cache.
+        let forwarded = (route.auth.is_empty()
+            && route.protocol.forwards_authorization(request, plan))
+        .then(|| request.headers.get("authorization").map(Secret::new))
+        .flatten();
         let answer = self
             .client
             .first_as(

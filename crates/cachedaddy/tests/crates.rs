@@ -15,7 +15,8 @@ use cachedaddy::config::{self, Instances};
 use cachedaddy::registry::Registry;
 use cachedaddy_api::{CacheKey, CacheName, Digest, EntryKey};
 use cachedaddy_core::{
-    Fetcher, InProcessCoordinator, Inherited, Metrics, Options, Server, connection_memory,
+    Fetcher, Handler as _, InProcessCoordinator, Inherited, Metrics, Options, Server,
+    connection_memory,
 };
 use http::{HeaderMap, StatusCode};
 use http_body_util::{BodyExt as _, Full};
@@ -238,9 +239,7 @@ impl Cache {
         )
         .unwrap();
         let instances = loaded.plugins.build().await.unwrap();
-        let spec =
-            cachedaddy::serve::spec(&loaded.config, &instances.caches, &instances.validators)
-                .unwrap();
+        let spec = cachedaddy::serve::spec_of(&loaded.config, &instances).unwrap();
         let metrics = Arc::new(Metrics::new().unwrap());
         let config = &loaded.config;
         let fetcher = Arc::new(
@@ -498,23 +497,17 @@ async fn an_index_file_travels_coded_to_a_client_that_accepts_gzip() {
     let first = cache.get("crates.test", "/index/se/rd/serde", &[]).await;
     assert_eq!(first.status, 200);
     cache.committed("/index/se/rd/serde").await;
-    // The coded variants are derived after the commit.
-    let mut coded = None;
-    for _ in 0..100 {
-        let reply = cache
-            .get(
-                "crates.test",
-                "/index/se/rd/serde",
-                &[("accept-encoding", "deflate, gzip")],
-            )
-            .await;
-        if reply.header("content-encoding") == "gzip" {
-            coded = Some(reply);
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    let coded = coded.expect("never served gzip");
+    // The coded variants are derived after the commit, within the fetch: once the fetcher is
+    // idle they are stored, however slow the runner.
+    cache.fetcher.idle().await;
+    let coded = cache
+        .get(
+            "crates.test",
+            "/index/se/rd/serde",
+            &[("accept-encoding", "deflate, gzip")],
+        )
+        .await;
+    assert_eq!(coded.header("content-encoding"), "gzip");
     assert!(coded.body.len() < first.body.len());
     // A gzip member, whose trailer gives the plain length.
     assert_eq!(&coded.body[..2], b"\x1f\x8b");
