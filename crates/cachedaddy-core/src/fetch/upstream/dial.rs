@@ -21,6 +21,8 @@ use http::Uri;
 use hyper_util::rt::TokioIo;
 use tokio::net::{TcpSocket, TcpStream};
 
+use crate::net::{AddrPrefix, not_public};
+
 /// How long the first family has before the other is tried too (RFC 8305's recommended
 /// 250 ms rounded as hyper-util does).
 pub(crate) const HAPPY_EYEBALLS: Duration = Duration::from_millis(300);
@@ -63,6 +65,9 @@ pub(crate) struct Dialer {
     happy_eyeballs: Duration,
     resolve: Resolve,
     route: Route,
+    /// For a redirect to another host: the non-public addresses it may still reach. `None`
+    /// reaches any address, as the configured upstreams do.
+    guard: Option<Arc<[AddrPrefix]>>,
 }
 
 impl std::fmt::Debug for Dialer {
@@ -87,6 +92,8 @@ pub(crate) struct DialError {
     attempts: Vec<Attempt>,
     /// Why nothing was tried, when no address was.
     reason: Option<String>,
+    /// Every address was one the guard refuses: the fetch is refused, not unreachable.
+    pub(crate) refused: bool,
 }
 
 impl std::fmt::Display for DialError {
@@ -105,14 +112,31 @@ impl std::fmt::Display for DialError {
 
 impl std::error::Error for DialError {}
 
+/// Whether `error` or one of its causes is a [`DialError`] the guard refused.
+pub(crate) fn refused(error: &(dyn std::error::Error + 'static)) -> bool {
+    let mut cause = Some(error);
+    while let Some(error) = cause {
+        if error
+            .downcast_ref::<DialError>()
+            .is_some_and(|dial| dial.refused)
+        {
+            return true;
+        }
+        cause = error.source();
+    }
+    false
+}
+
 impl Dialer {
-    /// A dialer giving each family `connect_timeout`, shared among its addresses.
-    pub(crate) fn new(connect_timeout: Duration) -> Self {
+    /// A dialer giving each family `connect_timeout`, shared among its addresses; with a
+    /// `guard`, one that connects to no address [`not_public`] names unless the guard lists it.
+    pub(crate) fn new(connect_timeout: Duration, guard: Option<Arc<[AddrPrefix]>>) -> Self {
         Self {
             connect_timeout,
             happy_eyeballs: HAPPY_EYEBALLS,
             resolve: system_resolve(),
             route: system_route(),
+            guard,
         }
     }
 
@@ -124,7 +148,15 @@ impl Dialer {
             happy_eyeballs: HAPPY_EYEBALLS,
             resolve,
             route,
+            guard: None,
         }
+    }
+
+    /// The same, guarded (for tests).
+    #[cfg(test)]
+    pub(crate) fn guarded(mut self, allowed: &[AddrPrefix]) -> Self {
+        self.guard = Some(allowed.into());
+        self
     }
 
     async fn dial(self, uri: Uri) -> Result<TokioIo<TcpStream>, DialError> {
@@ -138,6 +170,7 @@ impl Dialer {
             host: host.clone(),
             attempts: Vec::new(),
             reason: Some(reason),
+            refused: false,
         };
         let port = match (uri.port_u16(), uri.scheme_str()) {
             (Some(port), _) => port,
@@ -163,7 +196,25 @@ impl Dialer {
                 .push(Attempt { address, error });
         };
         let mut usable = Vec::new();
+        let mut guarded = 0;
+        let count = resolved.len();
         for address in resolved {
+            // Checked on the addresses connected to, after resolution, so a name that resolves
+            // to a private address (or is rebound to one) is refused all the same.
+            if let Some(allowed) = &self.guard
+                && let Some(kind) = not_public(address.ip())
+                && !allowed.iter().any(|prefix| prefix.contains(address.ip()))
+            {
+                guarded += 1;
+                note(
+                    address,
+                    format!(
+                        "not tried: a {kind} address, which a redirect reaches only when \
+                         fetch.redirect_private allows it"
+                    ),
+                );
+                continue;
+            }
             match (self.route)(address) {
                 Ok(()) => usable.push(address),
                 Err(error) => note(address, format!("not tried, no route: {error}")),
@@ -181,6 +232,7 @@ impl Dialer {
                     .into_inner()
                     .unwrap_or_else(PoisonError::into_inner),
                 reason: None,
+                refused: guarded == count,
             }),
         }
     }

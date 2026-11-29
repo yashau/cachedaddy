@@ -21,15 +21,11 @@ name = "oci"
 type = "oci"
 hosts = ["registry.cache.example.org"]
 max_size = "500GiB"
-# Registries redirect blobs (and registry.k8s.io its manifests) to storage hosts: the cache
-# follows only these. Blobs are verified against their digest whatever host serves them.
-fetch = { redirect_hosts = [
-  "production.cloudfront.docker.com",     # Docker Hub
-  "pkg-containers.githubusercontent.com", # ghcr.io
-  "*.quay.io",                            # quay.io (cdn01.quay.io, ...)
-  "*.registry.k8s.io",                    # registry.k8s.io blobs (cdn.registry.k8s.io)
-  "*.pkg.dev",                            # registry.k8s.io manifests (<region>-docker.pkg.dev)
-] }
+# Registries redirect blobs (and registry.k8s.io its manifests) to storage hosts. The cache
+# follows a well-known registry's own by default (check-config prints them under each
+# registry's redirect_hosts); another registry's go in its redirect_hosts, or in
+# fetch.redirect_hosts for every registry. Blobs are verified against their digest whatever
+# host serves them, and no redirect reaches a private address (fetch.redirect_private).
 
 # Docker Hub as an account, which raises its pull limit (a personal access token as the
 # password; keep the file readable by the service alone). Naming any registry replaces the

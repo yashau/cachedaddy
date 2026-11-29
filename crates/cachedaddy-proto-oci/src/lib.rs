@@ -435,6 +435,21 @@ impl cachedaddy_api::Protocol for Oci {
         Some(format!("repository:{name}:pull\naccount={account}"))
     }
 
+    /// The registry's own storage hosts (`registries.<name>.redirect_hosts`, by default those of
+    /// a well-known registry), for a request to its API.
+    fn redirect_hosts(&self, upstream: &UpstreamRequest) -> &[String] {
+        self.config
+            .registries
+            .values()
+            .find(|registry| {
+                upstream
+                    .url
+                    .strip_prefix(&registry.upstream)
+                    .is_some_and(|rest| rest.starts_with('/'))
+            })
+            .map_or(&[], |registry| registry.redirect_hosts.as_slice())
+    }
+
     /// A registry that still refuses once the token flow ran answers so for a repository that
     /// does not exist or is private (Docker Hub's 401 `insufficient_scope`): the client is told
     /// the name is unknown, as the specification's `NAME_UNKNOWN` 404, and never sent a

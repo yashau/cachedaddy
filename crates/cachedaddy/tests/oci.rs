@@ -326,10 +326,13 @@ impl Cache {
             type = "oci"
             hosts = ["registry.test"]
             ttl = "1s"
-            fetch = {{ connect_timeout = "2s", response_timeout = "5s", redirect_hosts = ["localhost"] }}
+            # The fake CDN is on loopback, which a redirect reaches only when allowed; it is
+            # named as the registry's own storage host, as a well-known registry's are by default.
+            fetch = {{ connect_timeout = "2s", response_timeout = "5s", redirect_private = ["127.0.0.0/8", "::1"] }}
 
             [cache.registries."docker.io"]
             upstream = "http://127.0.0.1:{port}"
+            redirect_hosts = ["localhost"]
 
             [cache.registries."private.test"]
             upstream = "http://localhost:{port}"
@@ -821,6 +824,9 @@ fn check_config_accepts_the_example() {
         r#"upstream = "http://registry.internal.example.org:5000""#,
         r#"default_registry = "docker.io""#,
         r#"ttl = "10m""#,
+        r#"redirect_hosts = ["production.cloudfront.docker.com"]"#,
+        r#"redirect_hosts = ["*.pkg.dev", "cdn.registry.k8s.io", "*.amazonaws.com"]"#,
+        "redirect_private = []",
     ] {
         assert!(stdout.contains(resolved), "{resolved} not in:\n{stdout}");
     }

@@ -124,6 +124,17 @@ pub trait Protocol: Send + Sync + Debug {
         None
     }
 
+    /// Hosts a redirect from `upstream` may lead to, besides the upstream's own and the cache's
+    /// `fetch.redirect_hosts`, written as those are (`cdn.example.com`, or `*.example.com` for
+    /// any name below it): the storage hosts a well-known upstream sends its objects to, such as
+    /// a registry's blob CDN. The core's other redirect rules still apply, and so does its check,
+    /// after the name is resolved, that a redirect reaches no private address. The default is
+    /// none.
+    fn redirect_hosts(&self, upstream: &UpstreamRequest) -> &[String] {
+        let _ = upstream;
+        &[]
+    }
+
     /// How the cache answers an upstream `401` or `403` (`status`) that remains once the token
     /// flow has run for `plan`: refused for an account the cache does not hold, or, as Docker
     /// Hub answers for a repository that does not exist or is private, a name the upstream will

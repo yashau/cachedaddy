@@ -374,6 +374,8 @@ async fn start_upstream() -> (SocketAddr, Arc<UpstreamState>) {
 struct Proto {
     upstream: String,
     dead: String,
+    /// The redirect hosts it names for `k` requests.
+    redirect_hosts: Vec<String>,
 }
 
 impl Protocol for Proto {
@@ -406,6 +408,12 @@ impl Protocol for Proto {
             // `j`: its errors are worded by the protocol; `q`: so are they, and a final 401 or
             // 403 is answered as a 404.
             "i" | "j" | "q" => {}
+            // `k`: the protocol names `localhost` as a redirect host for it.
+            "k" => {
+                for upstream in &mut plan.upstreams {
+                    upstream.headers.append("x-kind", "k");
+                }
+            }
             // `v`: revalidated with a HEAD by `docker-content-digest`.
             "m" | "v" => {
                 plan.class = Class::Mutable {
@@ -500,6 +508,14 @@ impl Protocol for Proto {
         Some(CacheKey::new(format!("d/{digest}/{rest}")))
     }
 
+    fn redirect_hosts(&self, upstream: &UpstreamRequest) -> &[String] {
+        if upstream.headers.get("x-kind") == Some("k") {
+            &self.redirect_hosts
+        } else {
+            &[]
+        }
+    }
+
     fn upstream_refused(&self, plan: &Plan, status: u16) -> Option<Refusal> {
         plan.key.as_str().starts_with("q/").then(|| Refusal {
             status: 404,
@@ -564,6 +580,12 @@ impl Default for Setup {
     fn default() -> Self {
         let fetch = Fetch {
             redirect_hosts: vec!["localhost".to_owned()],
+            // The test upstreams are on loopback, which a redirect to another host may not
+            // reach unless allowed.
+            redirect_private: ["127.0.0.0/8", "::1"]
+                .into_iter()
+                .map(|prefix| prefix.to_owned().try_into().unwrap())
+                .collect(),
             headers: BTreeMap::from([(
                 "authorization".to_owned(),
                 Secret::new("Basic dXNlcjpwYXNz"),
@@ -635,6 +657,7 @@ impl Harness {
             protocol: Arc::new(Proto {
                 upstream: format!("http://{up}"),
                 dead: format!("http://{dead}"),
+                redirect_hosts: vec!["localhost".to_owned()],
             }),
             auth: Vec::new(),
             fetch: setup.fetch,
@@ -959,6 +982,53 @@ async fn redirects_are_followed_within_the_hop_limit_and_the_allowlist() {
     // The result is keyed by the client's URL.
     assert_eq!(h.get("/i/away-allowed").await.text(), "hello world");
     assert_eq!(h.upstream.count("/away-allowed"), 1);
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn a_protocol_may_name_redirect_hosts_for_an_upstream() {
+    let mut setup = Setup::default();
+    setup.fetch.redirect_hosts.clear();
+    let h = Harness::with(setup).await;
+    let refused = h.get("/i/away-allowed").await;
+    assert_eq!(refused.status, 502, "{refused:?}");
+    assert!(
+        refused.text().contains("a redirect to localhost"),
+        "{refused:?}"
+    );
+    let followed = h.get("/k/away-allowed").await;
+    assert_eq!(followed.status, 200, "{followed:?}");
+    assert_eq!(followed.text(), "hello world");
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn a_redirect_to_another_host_reaches_no_private_address_unless_allowed() {
+    let mut setup = Setup::default();
+    setup.fetch.redirect_private.clear();
+    let h = Harness::with(setup).await;
+    for _ in 0..2 {
+        let refused = h.get("/i/away-allowed").await;
+        assert_eq!(refused.status, 502, "{refused:?}");
+        let text = refused.text();
+        assert!(text.starts_with("bad gateway: "), "{text}");
+        assert!(text.contains("cannot connect to localhost: "), "{text}");
+        assert!(
+            text.contains(
+                "not tried: a loopback address, which a redirect reaches only when \
+                 fetch.redirect_private allows it"
+            ),
+            "{text}"
+        );
+    }
+    assert_eq!(h.upstream.count("/hello"), 0, "never sent");
+    assert_eq!(
+        h.upstream.count("/away-allowed"),
+        2,
+        "the upstream's own host is not guarded, and a refusal is not remembered"
+    );
+    // The upstream itself is on loopback, and reached as configured.
+    assert_eq!(h.get("/i/redirect/1").await.text(), "landed");
     h.stop().await;
 }
 

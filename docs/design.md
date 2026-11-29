@@ -52,7 +52,7 @@ registry line. Nothing in the core changes.
 
 | Trait | Plugins | The core guarantees | A plugin must |
 |---|---|---|---|
-| Protocol | oci, apt, npm, pypi, maven, go, crates, composer, http, git, actions, tuf | routing, access, storage, coalescing, freshness bookkeeping, revalidation, stale-on-failure, ranges, eviction, stats, metrics; every response streamed | map a request to a cache key, a class (immutable, mutable with TTL, synthesised, pass-through, write) and an upstream request; give expected digests where known; rewrite or synthesise documents (pure, bounded by the memory cap); name its stats group; optionally set its negative TTL, answer an upstream's token challenge (`token_request`, `token`, `token_scope`), revalidate by `HEAD` (`head_validator`), record an object under its digest too (`digest_key`), answer an upstream's final 401 or 403 (`upstream_refused`) and word the core's errors (`error_document`); never touch storage or the network directly |
+| Protocol | oci, apt, npm, pypi, maven, go, crates, composer, http, git, actions, tuf | routing, access, storage, coalescing, freshness bookkeeping, revalidation, stale-on-failure, ranges, eviction, stats, metrics; every response streamed | map a request to a cache key, a class (immutable, mutable with TTL, synthesised, pass-through, write) and an upstream request; give expected digests where known; rewrite or synthesise documents (pure, bounded by the memory cap); name its stats group; optionally set its negative TTL, name an upstream's redirect hosts (`redirect_hosts`), answer an upstream's token challenge (`token_request`, `token`, `token_scope`), revalidate by `HEAD` (`head_validator`), record an object under its digest too (`digest_key`), answer an upstream's final 401 or 403 (`upstream_refused`) and word the core's errors (`error_document`); never touch storage or the network directly |
 | Blob store | fs, s3 | calls `put` only with a verified hash and the exact bytes; never reads an object it has not committed | the five operations in *Blob store*; idempotent `put`; check each body against its digest and size; never show a partial object; ranged reads; durable once `put` returns |
 | Metadata store | redb, pg | reference-changing writes go through one call each; touches arrive in batches | atomic transactions over entries, blobs and counts; the eviction queries and `evict` returning what it dropped; reconciliation's `known_blobs` and `adopt_orphans` (stats, Actions, ACME and export queries join with those features); safe for concurrent callers; report the memory it keeps (`memory`), counted in the cap |
 | Coordination | in-process, pg | asks for a lease before an upstream fetch and renews it while fetching | grant at most one live lease per key; expire leases of a dead owner; report the owner's address |
@@ -214,10 +214,32 @@ minute (with the count left out). Per cache, `fetch`:
 `connect_timeout` (10 s), `response_timeout` (30 s, to the response head), `read_timeout` (60 s
 without a body byte). The plan's upstreams are tried in order on a connect error, a timeout or a
 5xx; the last answer stands. Redirects (301, 302, 303, 307, 308) are followed up to
-`max_redirects` (5; one more is 502), each hop to the upstream's own host or one of
-`redirect_hosts` (exact names, or `*.example.com` for names below it), never from HTTPS to plain
-HTTP; a 303, and a 301 or 302 of a POST, continue as GET. The result is keyed by the client's
-URL.
+`max_redirects` (5; one more is 502), each hop to the upstream's own host, one of
+`redirect_hosts` (exact names, or `*.example.com` for names below it) or one of the protocol's
+for that upstream (`Protocol::redirect_hosts`: OCI names each well-known registry's storage
+hosts), never from HTTPS to plain HTTP; a 303, and a 301 or 302 of a POST, continue as GET. The
+result is keyed by the client's URL.
+
+**No redirect reaches a private address (SSRF).** An allowlist of names is not enough: a name on
+it (or any name, through a wildcard) can resolve to the cache's own network, and an upstream
+that is compromised, or simply trusted too far, could aim the cache at a metadata service or an
+internal API, and a blob's digest check does not help, since the request has already gone. So
+a hop to a host other than the plan's upstream's goes through a pool whose dialer checks every
+address after resolution, on the very addresses it then connects to, so neither a name that
+resolves privately nor one rebound between two lookups gets past it; an address literal in the
+`Location` is checked the same way. It refuses, unless `fetch.redirect_private` lists a prefix
+holding it: this network (`0.0.0.0/8`), loopback, RFC 1918 private, shared (`100.64.0.0/10`,
+carrier NAT and some clouds' metadata), link-local (`169.254.0.0/16`, most clouds' metadata),
+`192.0.0.0/24`, benchmarking (`198.18.0.0/15`), multicast, reserved and broadcast (`240.0.0.0/4`);
+in IPv6 unspecified, loopback, unique local (`fc00::/7`, AWS's `fd00:ec2::254`), link-local,
+site-local and multicast, and an IPv4 address mapped (`::ffff:0:0/96`) or translated
+(`64:ff9b::/96`) as that address. Of a name's addresses only the allowed are tried; when none is,
+the fetch fails as refused (502, not failed over to the next upstream, not served stale), the
+error naming each address and why. The plan's own upstreams are not checked, since the
+configuration names them (an internal registry on `10.0.0.5` is fine), and neither are
+redirects that stay on the upstream's own host. hyper-util's connector has no hook between
+resolution and connecting (a custom resolver sees names, not literals, and its `HttpInfo` comes
+after the connection), which is one reason the core dials itself (see *Upstream client*).
 
 **Hygiene (R22).** From a protocol's fields, whatever it copied, the core strips `authorization`,
 `proxy-authorization`, `cookie`, `forwarded`, `via`, `x-forwarded-*`, `x-real-ip`,
@@ -1014,17 +1036,33 @@ specification's format (`Protocol::error_document`): `MANIFEST_UNKNOWN`, `BLOB_U
 | `registries.<name>.upstream` | `https://<name>`; `https://registry-1.docker.io` for `docker.io` | the API root (`http` or `https`, a host and port, no path); each registry its own |
 | `registries.<name>.username`, `password` | none | the account the cache pulls as (`password` a secret; `password_file` names a file holding it, the way to keep it out of the configuration, since no environment override can name a registry spelled with dots: see *Configuration*, *Secrets from files*) |
 | `registries.<name>.library` | true for `docker.io` | one-component names mean `library/<name>` |
+| `registries.<name>.redirect_hosts` | a well-known registry's storage hosts, by its upstream (below); else none | hosts its redirects may lead to besides its own and `fetch.redirect_hosts`; `[]` turns the defaults off |
 | `default_registry` | `docker.io` when configured, else `""` (none: 404) | the registry of a request that names none |
 | `ttl` | `10m` | manifests by tag |
 | `list_ttl` | `10m` | tag lists and referrers |
 | `negative_ttl` | `1m` | an upstream 404 |
 
-Registries redirect blobs (and registry.k8s.io its manifests) to storage hosts, which the cache
-follows only when named in the core's `fetch.redirect_hosts` (blobs are verified whichever host
-serves them). Seen on 2026-11-29: `production.cloudfront.docker.com` (Docker Hub, also in
-Docker's allowlist docs), `pkg-containers.githubusercontent.com` (ghcr.io), `cdn01.quay.io`,
-`<region>-docker.pkg.dev` and `cdn.registry.k8s.io` (registry.k8s.io); gcr.io redirects to its
-own host. [examples/oci.toml](examples/oci.toml) has them all.
+Registries redirect blobs (and registry.k8s.io its manifests) to storage hosts. The cache
+follows a registry's own (`Protocol::redirect_hosts`): by default, for a registry whose upstream
+is a well-known one's, the hosts below, merged with the core's `fetch.redirect_hosts`; a
+registry's `redirect_hosts` replaces them, and `[]` turns them off. Following any HTTPS redirect
+was rejected: blobs are verified whichever host serves them, but an upstream could still point
+the cache at an internal address, and the core's check that no redirect reaches a private
+address (*The fetcher*) is a second fence, not the only one. Checked on 2026-11-29 by following
+one small public blob (the image config, under 4 KB) from each registry with `curl -L`, from
+the development machine and from a test VM, which leave by different networks (the same hosts
+both times), and against each registry's docs:
+
+| Registry (upstream) | Default `redirect_hosts` | Seen, and from where |
+|---|---|---|
+| `docker.io` (`registry-1.docker.io`) | `production.cloudfront.docker.com` | blob `307` to it; Docker's allowlist docs name it, with `registry-1.docker.io`, for pulls |
+| `ghcr.io` | `pkg-containers.githubusercontent.com` | blob `307` to it |
+| `quay.io` | `*.quay.io` | blob `302` to `cdn01.quay.io`; Red Hat's firewall docs name `cdn.quay.io` and `cdn01` to `cdn06.quay.io` |
+| `registry.k8s.io` | `*.pkg.dev`, `cdn.registry.k8s.io`, `*.amazonaws.com` | manifests `307` to `<region>-docker.pkg.dev` (`asia-east1` from here; its own debugging docs show `us-west1`); blobs `307` to `cdn.registry.k8s.io`, or, for a client in AWS, to `prod-registry-k8s-io-<region>.s3.dualstack.<region>.amazonaws.com` (archeio's `buckets.go` lists 31 `prod-registry-k8s-io-<region>` buckets and one more for `eu-west-2`; its default is `cdn.registry.k8s.io`) |
+| `gcr.io`, Artifact Registry (`<region>-docker.pkg.dev`) | none | a layer `GET` answers `302` to a path on its own host (`/artifacts-downloads/...`); a `HEAD` answers `200` without redirecting, so only a `GET` shows it |
+
+`*.amazonaws.com` is wide, but it applies to registry.k8s.io's redirects alone and to public
+addresses alone; the 32 bucket hosts would be exact but go stale with the next region.
 
 **Clients**, with the cache at `cache.example.org` (plain HTTP needs each client's insecure
 switch, shown in brackets):
@@ -1185,7 +1223,7 @@ secrets as `"<redacted>"` (or `"<redacted, read from /path>"`, see *Secrets from
 | `[spool]` | `path`: a directory on local disk for bodies in flight (default `/var/lib/cachedaddy/spool`) |
 | `[touches]` | `interval`: how often last-used times are written (default `60s`) |
 | `[eviction]` | `interval`: how often the evictor runs (default `5m`, at least `1s`); `low_water`: the percentage of a size limit usage is brought down to once past it (default `95`, 1 to 100); `orphan_grace`: how long an unreferenced blob is kept before it is deleted (default `10m`). The limits are `[limits] max_size` and each cache's `max_size` and `max_idle` |
-| `[[cache]]` | `name`; `type`: the protocol plugin; `hosts`: at least one, the rest aliases; `path_prefix` (default `/`); `allow`; `max_size`; `max_idle`; `max_request_body` (default `1MiB`); `fetch`, a table: `connect_timeout` (`10s`), `response_timeout` (`30s`), `read_timeout` (`60s`), `max_redirects` (`5`, at most 20), `redirect_hosts` (none), `negative_ttl` (the protocol's), `stale_if_error` (`1d`), `headers` (upstream credentials, secrets). Every other key is the plugin's |
+| `[[cache]]` | `name`; `type`: the protocol plugin; `hosts`: at least one, the rest aliases; `path_prefix` (default `/`); `allow`; `max_size`; `max_idle`; `max_request_body` (default `1MiB`); `fetch`, a table: `connect_timeout` (`10s`), `response_timeout` (`30s`), `read_timeout` (`60s`), `max_redirects` (`5`, at most 20), `redirect_hosts` (none), `redirect_private` (none: address prefixes a redirect to another host may reach although not public, see *The fetcher*), `negative_ttl` (the protocol's), `stale_if_error` (`1d`), `headers` (upstream credentials, secrets). Every other key is the plugin's |
 | `[blob]`, `[metadata]` | `type`, then the plugin's keys. Both required. `type = "fs"`: `path`. `type = "s3"`: see *Blob store*, *S3*. `type = "redb"`: `path`; `cache_size` (default `64MiB`) |
 | `[[exporter]]` | `name` (default: the `type`); `type`; then the plugin's keys |
 

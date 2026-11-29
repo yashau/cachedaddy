@@ -208,7 +208,8 @@ impl Cache {
                 {{ path = "/files/latest/**", class = "mutable", ttl = "1h" }},
                 {{ path = "/files/**", class = "immutable" }},
             ]
-            fetch = {{ redirect_hosts = ["localhost"], connect_timeout = "2s", response_timeout = "5s" }}
+            # The test's CDN is on loopback, which a redirect reaches only when allowed.
+            fetch = {{ redirect_hosts = ["localhost"], redirect_private = ["127.0.0.0/8", "::1"], connect_timeout = "2s", response_timeout = "5s" }}
 
             [blob]
             type = "fs"

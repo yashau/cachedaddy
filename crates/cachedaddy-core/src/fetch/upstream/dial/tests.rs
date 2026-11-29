@@ -156,3 +156,87 @@ async fn an_address_literal_is_not_resolved_and_a_name_that_fails_to_resolve_say
 fn the_routing_table_is_asked_without_sending() {
     assert!(system_route()("127.0.0.1:9".parse().unwrap()).is_ok());
 }
+
+fn prefixes(texts: &[&str]) -> Vec<crate::net::AddrPrefix> {
+    texts
+        .iter()
+        .map(|text| crate::net::AddrPrefix::try_from((*text).to_owned()).unwrap())
+        .collect()
+}
+
+/// A routing table with a route to loopback alone, so a test that goes wrong sends nothing off
+/// this host; the addresses it was asked about.
+fn loopback_only(asked: &Arc<Mutex<Vec<SocketAddr>>>) -> Route {
+    let asked = Arc::clone(asked);
+    Arc::new(move |address| {
+        asked.lock().unwrap().push(address);
+        if address.ip().is_loopback() {
+            Ok(())
+        } else {
+            Err(io::Error::from_raw_os_error(101))
+        }
+    })
+}
+
+#[tokio::test]
+async fn a_guarded_dialer_connects_to_no_private_address_unless_allowed() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let open = listener.local_addr().unwrap().port();
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    let metadata: Vec<SocketAddr> = vec![
+        "169.254.169.254:80".parse().unwrap(),
+        "10.0.0.1:80".parse().unwrap(),
+        "[fd00::1]:80".parse().unwrap(),
+    ];
+    let mut dialer = Dialer::with(
+        Duration::from_secs(2),
+        answers(metadata),
+        loopback_only(&asked),
+    )
+    .guarded(&[]);
+    let error = dialer.call(uri("http://cdn.example/x")).await.unwrap_err();
+    assert!(error.refused, "{error}");
+    let text = error.to_string();
+    for (address, kind) in [
+        ("169.254.169.254:80", "link-local"),
+        ("10.0.0.1:80", "private"),
+        ("[fd00::1]:80", "unique local"),
+    ] {
+        let expected = format!(
+            "{address} not tried: a {kind} address, which a redirect reaches only when \
+             fetch.redirect_private allows it"
+        );
+        assert!(text.contains(&expected), "{expected:?} not in {text:?}");
+    }
+    assert!(
+        asked.lock().unwrap().is_empty(),
+        "nothing was even routed, let alone sent"
+    );
+
+    // An address literal is checked too, though it is never resolved.
+    let literal = dialer
+        .call(uri(&format!("http://127.0.0.1:{open}/")))
+        .await
+        .unwrap_err();
+    assert!(literal.refused, "{literal}");
+
+    // Of a name's addresses only those allowed are tried (the private one is never sent to);
+    // an allowed prefix is reached.
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    let mut mixed = Dialer::with(
+        Duration::from_secs(2),
+        answers(vec![
+            "10.0.0.1:80".parse().unwrap(),
+            format!("127.0.0.1:{open}").parse().unwrap(),
+        ]),
+        loopback_only(&asked),
+    )
+    .guarded(&prefixes(&["127.0.0.0/8"]));
+    let stream = mixed.call(uri("http://cdn.example/x")).await.unwrap();
+    assert_eq!(stream.inner().peer_addr().unwrap().port(), open);
+    assert_eq!(
+        *asked.lock().unwrap(),
+        [format!("127.0.0.1:{open}").parse::<SocketAddr>().unwrap()],
+        "the refused address was not tried"
+    );
+}

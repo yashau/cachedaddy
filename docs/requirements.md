@@ -74,7 +74,8 @@ artefact's bytes.
   refuses to store a mismatch.
 - **R22. Upstream hygiene:** client credentials, cookies and forwarding headers are never sent
   upstream; upstream TLS is verified; per-upstream connect and read timeouts; per-upstream
-  credentials from configuration or files, never logged.
+  credentials from configuration or files, never logged. A redirect from an upstream reaches
+  only allowed hosts, and never a loopback, link-local or private address unless configured.
 
 ## Performance and coalescing
 

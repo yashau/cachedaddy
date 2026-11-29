@@ -229,6 +229,11 @@ pub struct Fetch {
     /// for any name below `example.com`. A redirect anywhere else, or from HTTPS to HTTP, fails
     /// the fetch.
     pub redirect_hosts: Vec<String>,
+    /// Address prefixes a redirect to another host may still connect to although they are not
+    /// public: loopback, private, link-local and the other ranges [`crate::net::not_public`]
+    /// names. A redirect whose host resolves to such addresses alone fails the fetch, so an
+    /// upstream cannot point the cache at its own network (SSRF). Empty by default.
+    pub redirect_private: Vec<crate::net::AddrPrefix>,
     /// How long an upstream 404 or 410 is remembered; `0ms` turns it off. Absent: the protocol's
     /// default.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -250,6 +255,7 @@ impl Default for Fetch {
             read_timeout: HumanDuration(Duration::from_secs(60)),
             max_redirects: 5,
             redirect_hosts: Vec::new(),
+            redirect_private: Vec::new(),
             negative_ttl: None,
             stale_if_error: HumanDuration(Duration::from_hours(24)),
             headers: BTreeMap::new(),
@@ -327,13 +333,20 @@ impl Fetch {
     /// Whether a redirect may lead to `host` (lowercase, no port): one of `redirect_hosts`.
     #[must_use]
     pub fn redirect_allowed(&self, host: &str) -> bool {
-        self.redirect_hosts.iter().any(|pattern| {
-            pattern
-                .strip_prefix("*.")
-                .map_or(pattern == host, |suffix| {
-                    host.strip_suffix(suffix)
-                        .is_some_and(|label| label.ends_with('.') && label.len() > 1)
-                })
-        })
+        host_matches(&self.redirect_hosts, host)
     }
+}
+
+/// Whether `host` (lowercase, no port) is one of `patterns`: exact names, or `*.example.com` for
+/// any name below `example.com`.
+#[must_use]
+pub fn host_matches(patterns: &[String], host: &str) -> bool {
+    patterns.iter().any(|pattern| {
+        pattern
+            .strip_prefix("*.")
+            .map_or(pattern == host, |suffix| {
+                host.strip_suffix(suffix)
+                    .is_some_and(|label| label.ends_with('.') && label.len() > 1)
+            })
+    })
 }
