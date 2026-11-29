@@ -44,8 +44,8 @@ pub use dump::{export, import};
 use paged::{PAGE, Paged, ReadPage};
 use tables::{
     BLOBS, BLOBS_BY_LAST_USED, CACHE_SIZES, ENTRIES, ENTRIES_BY_LAST_USED, FORMAT_KEY,
-    FORMAT_VERSION, META, ORPHANED_SIZE_KEY, ORPHANS, SCHEMA_KEY, SCHEMA_VERSION, StoredEntry,
-    TOTAL_SIZE_KEY, Tables, backend, corrupt, nanos, time,
+    FORMAT_VERSION, META, ORPHANED_SIZE_KEY, ORPHANS, SCHEMA_KEY, SCHEMA_VERSION, STATE,
+    StoredEntry, TOTAL_SIZE_KEY, Tables, backend, corrupt, nanos, time,
 };
 use writer::{Op, Writer};
 
@@ -455,6 +455,32 @@ impl MetadataStore for RedbMetadataStore {
             })
             .await?;
             Ok(adopted.load(Ordering::Relaxed))
+        })
+    }
+
+    fn state(&self, key: String) -> BoxFuture<'_, Result<Option<api::Bytes>>> {
+        Box::pin(self.read(move |txn| {
+            // A store no write has opened the table in yet has none: it holds no state.
+            let table = match txn.open_table(STATE) {
+                Ok(table) => table,
+                Err(redb::TableError::TableDoesNotExist(_)) => return Ok(None),
+                Err(error) => return Err(backend(error)),
+            };
+            Ok(table
+                .get(key.as_str())
+                .map_err(backend)?
+                .map(|value| api::Bytes::copy_from_slice(value.value())))
+        }))
+    }
+
+    fn put_state(&self, key: String, value: api::Bytes) -> BoxFuture<'_, Result<()>> {
+        Box::pin(async move {
+            self.write(move |tables| {
+                tables.put_state(&key, &value)?;
+                Ok(false)
+            })
+            .await?;
+            Ok(())
         })
     }
 

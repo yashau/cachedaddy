@@ -1087,6 +1087,33 @@ impl MetadataStore for PgMetadataStore {
         })
     }
 
+    fn state(&self, key: String) -> BoxFuture<'_, Result<Option<cachedaddy_api::Bytes>>> {
+        Box::pin(async move {
+            let value: Option<(Vec<u8>,)> =
+                sqlx::query_as("select value from state where key = $1")
+                    .bind(key.as_str())
+                    .fetch_optional(&self.pool)
+                    .await
+                    .map_err(db)?;
+            Ok(value.map(|(value,)| cachedaddy_api::Bytes::from(value)))
+        })
+    }
+
+    fn put_state(&self, key: String, value: cachedaddy_api::Bytes) -> BoxFuture<'_, Result<()>> {
+        Box::pin(async move {
+            sqlx::query(
+                "insert into state (key, value) values ($1, $2) \
+                 on conflict (key) do update set value = excluded.value",
+            )
+            .bind(key.as_str())
+            .bind(value.as_ref())
+            .execute(&self.pool)
+            .await
+            .map_err(db)?;
+            Ok(())
+        })
+    }
+
     fn memory(&self) -> u64 {
         self.memory
     }

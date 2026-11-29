@@ -3,7 +3,7 @@
 use std::fmt::Debug;
 use std::time::SystemTime;
 
-use crate::{BoxFuture, BoxStream, CacheKey, CacheName, Digest, Headers, Result, Victims};
+use crate::{BoxFuture, BoxStream, Bytes, CacheKey, CacheName, Digest, Headers, Result, Victims};
 
 /// What is cached: entries (a cache's key to a blob), blobs with their reference counts, and the
 /// queries eviction needs. redb on a single node, PostgreSQL for replicas.
@@ -107,6 +107,23 @@ pub trait MetadataStore: EvictionView {
         blobs: Vec<(Digest, u64)>,
         now: SystemTime,
     ) -> BoxFuture<'_, Result<u64>>;
+
+    /// The state document stored under `key`, if any. State is a few small documents the core
+    /// keeps beside the cache, apart from entries and blobs: so far the ACME accounts and
+    /// certificates (keys `acme/...`), shared by every replica on a shared backend.
+    ///
+    /// # Errors
+    ///
+    /// The backend's error.
+    fn state(&self, key: String) -> BoxFuture<'_, Result<Option<Bytes>>>;
+
+    /// Stores `value` under the state key `key`, replacing what was there, in one transaction.
+    /// Readers see the old document or the new one, never part of either.
+    ///
+    /// # Errors
+    ///
+    /// The backend's error; then nothing changed.
+    fn put_state(&self, key: String, value: Bytes) -> BoxFuture<'_, Result<()>>;
 
     /// The memory the store keeps for itself (a page cache), in bytes, which the core counts
     /// against the memory cap (R28). The default is none.

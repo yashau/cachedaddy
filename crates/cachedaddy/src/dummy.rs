@@ -136,6 +136,12 @@ impl api::MetadataStore for Dummy {
     fn adopt_orphans(&self, _: Vec<(Digest, u64)>, _: SystemTime) -> BoxFuture<'_, Result<u64>> {
         fail()
     }
+    fn state(&self, _: String) -> BoxFuture<'_, Result<Option<api::Bytes>>> {
+        fail()
+    }
+    fn put_state(&self, _: String, _: api::Bytes) -> BoxFuture<'_, Result<()>> {
+        fail()
+    }
 }
 
 impl api::Exporter for Dummy {
