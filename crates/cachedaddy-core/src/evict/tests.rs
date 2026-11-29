@@ -843,6 +843,12 @@ impl MetadataStore for Gated {
     fn insert_entry(&self, key: EntryKey, entry: Entry) -> BoxFuture<'_, Result<bool>> {
         self.inner.insert_entry(key, entry)
     }
+    fn state(&self, key: String) -> BoxFuture<'_, Result<Option<cachedaddy_api::Bytes>>> {
+        self.inner.state(key)
+    }
+    fn put_state(&self, key: String, value: cachedaddy_api::Bytes) -> BoxFuture<'_, Result<()>> {
+        self.inner.put_state(key, value)
+    }
     fn entries_with_prefix(
         &self,
         cache: CacheName,

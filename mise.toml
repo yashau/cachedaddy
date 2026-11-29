@@ -41,6 +41,11 @@ rust = [
 # theseus-rs's prebuilt release of PostgreSQL itself (PostgreSQL licence; not in the aqua
 # registry, so mise's github backend with the checksum locked). PostgreSQL 18, as on the test VMs.
 "github:theseus-rs/postgresql-binaries" = "18.7.0"
+# The ACME test server the ACME tests run against in CI (test:acme): Let's Encrypt's Pebble (MPL-2.0),
+# not in the aqua registry, so the github backend with the checksum locked. Its archive holds
+# `pebble-linux-amd64/linux/amd64/pebble` without the executable bit, hence the options (x64
+# only, as CI and the development machine are).
+"github:letsencrypt/pebble" = { version = "2.10.3", strip_components = 1, bin_path = "linux/amd64", postinstall = "chmod +x \"$MISE_TOOL_INSTALL_PATH/linux/amd64/pebble\"" }
 # RustSec's auditor: `audit` checks Cargo.lock against the advisory database, `audit:bin` a built
 # binary's embedded dependency list (the image workflow's gate runs it on both architectures).
 "aqua:rustsec/rustsec/cargo-audit" = "0.23.0"
@@ -74,7 +79,7 @@ run = """
 set -eu
 clippy() { cargo clippy -p cachedaddy --all-targets --locked "$@" -- -D warnings; }
 clippy --no-default-features
-for feature in auth-github auth-static blob-fs blob-s3 coord-pg export-loki export-otlp export-sentry meta-pg meta-redb proto-actions proto-apt proto-composer proto-crates proto-git proto-go proto-http proto-maven proto-npm proto-oci proto-pypi proto-tuf; do
+for feature in auth-github auth-static blob-fs blob-s3 coord-pg dns-rfc2136 export-loki export-otlp export-sentry meta-pg meta-redb proto-actions proto-apt proto-composer proto-crates proto-git proto-go proto-http proto-maven proto-npm proto-oci proto-pypi proto-tuf; do
   clippy --no-default-features --features "$feature"
 done
 clippy
@@ -197,6 +202,23 @@ PGHOST=127.0.0.1 PGPORT=5432 PGUSER=cachedaddy PGPASSWORD="$password" PGDATABASE
   CACHEDADDY_TEST_PG=1 CACHEDADDY_TEST_PG_TLS=disable \\
   cargo test --workspace --locked --test conformance --test pg --bin cachedaddy
 echo "test:pg took $(( $(date +%s) - started ))s"
+"""
+
+[tasks."test:acme"]
+description = "ACME against Pebble, Let's Encrypt's test CA, with RFC 2136 updates signed by TSIG (CI only: it starts servers)"
+# Not part of the gate: each test starts a Pebble (pinned in [tools]) on loopback, which never runs
+# on the development machine. CI runs it after the gate; elsewhere the Pebble tests pass without
+# doing anything (see crates/cachedaddy-acme/tests/pebble.rs). The renewal test waits out a
+# 40-second certificate, so this takes under a minute.
+run = """
+set -eu
+if [ "${CI:-}" != "true" ]; then
+  echo "test:acme starts Pebble servers, so it runs only in CI (CI=true)" >&2
+  exit 1
+fi
+started=$(date +%s)
+CACHEDADDY_TEST_PEBBLE="$(command -v pebble)" cargo test --workspace --locked --test pebble
+echo "test:acme took $(( $(date +%s) - started ))s"
 """
 
 [tasks."lint:actions"]
