@@ -90,7 +90,8 @@ artefact's bytes.
   gives up after 15 s with no byte, uv after 30 s).
 - **R26.** Coalescing also holds across replicas (R45).
 - **R27. A hit is fast:** served from local storage with no upstream call while fresh, in
-  milliseconds.
+  milliseconds; a client's conditional request (`If-None-Match`, or `If-Modified-Since` alone)
+  is answered 304 when the entry matches it.
 - **R28. Bounded memory:** one configurable cap (default about 1 GiB) covers in-memory indexes,
   metadata caches and buffers. Over the cap, in-memory state is evicted; the process is never
   OOM-killed for caching.

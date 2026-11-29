@@ -397,6 +397,20 @@ fn none_match(value: &str, etag: &str) -> bool {
     value.trim() == "*" || value.split(',').any(|tag| bare(tag) == bare(etag))
 }
 
+/// Whether an entry last modified at `last_modified` (its upstream's `Last-Modified`, kept for a
+/// rewritten document too) is unchanged since a client's `If-Modified-Since` (RFC 9110 13.1.3):
+/// its time is at or before the client's. A client's date that is not an HTTP-date, or is later
+/// than now, is ignored, as is an entry with no `Last-Modified`.
+fn unmodified_since(last_modified: Option<&str>, since: &str) -> bool {
+    let (Some(modified), Ok(since)) = (
+        last_modified.and_then(|value| httpdate::parse_http_date(value).ok()),
+        httpdate::parse_http_date(since.trim()),
+    ) else {
+        return false;
+    };
+    since <= SystemTime::now() && modified <= since
+}
+
 fn header_map(headers: &Headers) -> HeaderMap {
     let mut map = HeaderMap::new();
     for (name, value) in headers.iter() {
@@ -932,11 +946,20 @@ impl Inner {
         }
         self.memory.touch(key, SystemTime::now());
 
-        if request
-            .headers
-            .get("if-none-match")
-            .is_some_and(|value| none_match(value, &etag))
-        {
+        let not_modified = match request.headers.get("if-none-match") {
+            Some(value) => none_match(value, &etag),
+            // Only without `If-None-Match`, which takes precedence (RFC 9110 13.2.2).
+            None => {
+                matches!(request.method, Method::Get | Method::Head)
+                    && request
+                        .headers
+                        .get("if-modified-since")
+                        .is_some_and(|since| {
+                            unmodified_since(entry.validators.last_modified.as_deref(), since)
+                        })
+            }
+        };
+        if not_modified {
             let mut response = Response::new(Body::empty());
             *response.status_mut() = StatusCode::NOT_MODIFIED;
             headers.remove(header::ACCEPT_RANGES);

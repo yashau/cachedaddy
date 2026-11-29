@@ -308,7 +308,7 @@ revalidation is not a failure: it is answered and remembered. Immutable entries 
 `docker-distribution-api-version`. Served: `Content-Length`, `ETag` (upstream's for bytes stored
 unchanged; `"sha256-<hex>"` when upstream gave none or the document was rewritten),
 `Last-Modified`, `Accept-Ranges: bytes` (also on a cold answer streamed without upstream's
-length, since a range of it is served too, once the body is whole). A client's `If-None-Match` matching the ETag gets 304.
+length, since a range of it is served too, once the body is whole). A client's `If-None-Match` matching the ETag gets 304. Without `If-None-Match` (which takes precedence, RFC 9110 13.2.2), a GET or HEAD whose `If-Modified-Since` is at or after the entry's `Last-Modified` gets 304 too (13.1.3): apt sends only that, so a warm `apt-get update` downloads no unchanged `InRelease`. A rewritten document keeps the `Last-Modified` of the upstream document it came from. A date that is not an HTTP-date (IMF-fixdate, or the obsolete RFC 850 and asctime forms), or is later than now, is ignored, as is an entry with no `Last-Modified`.
 One `bytes=` range gets 206 with `Content-Range`, or 416 with `bytes */<size>`; several ranges,
 another unit, bad syntax or an `If-Range` that does not match get the whole object (RFC 9110
 allows it). **A range of an object still arriving:** with upstream's length known, it is served
@@ -1604,6 +1604,7 @@ docs.rs page or repository. Only what is listed here was verified.
 | hyper-rustls | 0.27.10 (2026-09-20) | `HttpsConnectorBuilder::with_tls_config`, `https_or_http`, `enable_all_versions` (ALPN `h2`, `http/1.1`); features `ring`, `http1`, `http2`, `tls12`, default features (aws-lc-rs) off | upstream TLS |
 | webpki-roots | 1.0.12 (2026-11-10) | Mozilla's root certificates as `TLS_SERVER_ROOTS` | upstream trust, built in |
 | http, http-body, http-body-util | 1.5.0 (2026-07-29), 1.1.0 (2026-07-13), 0.1.5 (2026-08-12) | `Limited` (a body size cap with `LengthLimitError`), `collect` | request and response types, the bounded request body |
+| httpdate | 1.0.3 (2023-08-13), already in the build through hyper | `parse_http_date` reads all three HTTP-date forms (IMF-fixdate, RFC 850, asctime) to a `SystemTime` | `If-Modified-Since` against an entry's `Last-Modified` |
 | listenfd | 1.0.2 (2025-01-19) | reads `LISTEN_FDS` (and `LISTEN_PID`), validates each descriptor as a TCP socket, marks it close-on-exec; the `unsafe` stays in that crate (cachedaddy forbids its own) | systemd socket activation |
 | tower, tower-http | 0.5.3 (2026-01-12), 0.7.1 (2026-08-31) | `timeout`, `limit`, `trace`, `sensitive-headers` features | not used: the few layers needed are written directly |
 | axum | 0.8.9 (2026-04-14) | maintained (tokio-rs); `json`, `query` features | not used for the admin endpoints (four fixed paths); maybe for the stats API |

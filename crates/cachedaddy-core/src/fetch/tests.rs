@@ -342,6 +342,14 @@ async fn upstream_answer(
             })),
         ),
         ["doc"] => text(200, &[("content-type", "text/plain")], "see {{BASE}}/file"),
+        ["dated"] => text(
+            200,
+            &[
+                ("etag", "\"dated\""),
+                ("last-modified", "Sat, 01 Jan 2022 00:00:00 GMT"),
+            ],
+            "see {{BASE}}/file, as of 2022",
+        ),
         ["n", n] => text(200, &[], n),
         _ => text(404, &[], "no such path"),
     }
@@ -1521,6 +1529,68 @@ async fn the_fetch_completes_after_the_last_client_leaves() {
     assert_eq!(stored.expect("committed").size, len);
     assert_eq!(h.get(&path).await.body.unwrap(), data(len));
     assert_eq!(h.upstream.count(&format!("/gated/{len}/alone")), 1);
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn if_modified_since_is_answered_with_304() {
+    const MODIFIED: &str = "Sat, 01 Jan 2022 00:00:00 GMT";
+    let h = Harness::new().await;
+    // A stored entry, and a rewritten document, which keeps its upstream's time.
+    for (fetched, path) in [(1, "/i/dated"), (2, "/r/dated")] {
+        let cold = h.get(path).await;
+        assert_eq!(cold.status, 200, "{path}: {cold:?}");
+        let stored = h.get(path).await;
+        assert_eq!(stored.header("last-modified"), MODIFIED, "{path}");
+        for (since, status) in [
+            (MODIFIED, 304),
+            ("Sun, 01 Jan 2023 00:00:00 GMT", 304),
+            // The two obsolete forms a recipient must read (RFC 9110 5.6.7).
+            ("Saturday, 01-Jan-22 00:00:00 GMT", 304),
+            ("Sat Jan  1 00:00:00 2022", 304),
+            ("Fri, 31 Dec 2021 23:59:59 GMT", 200),
+            // Ignored: a date in the future, and one that is not a date.
+            ("Fri, 01 Jan 2100 00:00:00 GMT", 200),
+            ("yesterday", 200),
+        ] {
+            let reply = h.get_with(path, &[("if-modified-since", since)]).await;
+            assert_eq!(reply.status, status, "{path}, since {since:?}: {reply:?}");
+            if status == 304 {
+                assert_eq!(reply.body.as_deref(), Ok(&[][..]), "{path}");
+                assert_eq!(reply.header("last-modified"), MODIFIED, "{path}");
+            }
+            let head =
+                Reply::read(h.send("HEAD", path, &[("if-modified-since", since)]).await).await;
+            assert_eq!(head.status, status, "HEAD {path}, since {since:?}");
+        }
+        // `If-None-Match` takes precedence, either way.
+        let other = h
+            .get_with(
+                path,
+                &[
+                    ("if-none-match", "\"other\""),
+                    ("if-modified-since", MODIFIED),
+                ],
+            )
+            .await;
+        assert_eq!(other.status, 200, "{path}: a tag that does not match");
+        let etag = stored.header("etag").to_owned();
+        let same = h
+            .get_with(
+                path,
+                &[
+                    ("if-none-match", &etag),
+                    ("if-modified-since", "Fri, 31 Dec 2021 23:59:59 GMT"),
+                ],
+            )
+            .await;
+        assert_eq!(same.status, 304, "{path}: a tag that matches");
+        assert_eq!(
+            h.upstream.count("/dated"),
+            fetched,
+            "{path}: answered from the cache"
+        );
+    }
     h.stop().await;
 }
 

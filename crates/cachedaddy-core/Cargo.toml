@@ -15,6 +15,7 @@ futures-core.workspace = true
 http.workspace = true
 http-body.workspace = true
 http-body-util.workspace = true
+httpdate.workspace = true
 hyper = { workspace = true, features = ["client", "http1", "http2", "server"] }
 hyper-rustls = { workspace = true, features = ["http1", "http2", "ring", "tls12"] }
 hyper-util = { workspace = true, features = ["client-legacy", "http1", "http2", "tokio"] }
