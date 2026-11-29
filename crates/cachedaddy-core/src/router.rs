@@ -176,6 +176,12 @@ async fn serve(
                 header::ALLOW,
                 HeaderValue::from_static("GET, HEAD, POST, PUT"),
             );
+            // Refused whatever the path; a cache that answers there words the refusal.
+            if let Some(host) = &record.host
+                && let Some((route, rest)) = routes.route(host, parts.uri.path())
+            {
+                return dress(route, rest, response);
+            }
             return response;
         }
     };
@@ -191,42 +197,84 @@ async fn serve(
         );
     };
     record.cache = Some(Arc::clone(route));
-    if !allowed(&route.allow, record.client) {
-        return plain(
-            StatusCode::FORBIDDEN,
-            "forbidden",
-            format!("forbidden: your address may not use cache {}", route.name),
-        );
+    let record = &*record;
+    // Every answer from here on is this cache's: its errors are worded by its protocol.
+    let response = async {
+        if !allowed(&route.allow, record.client) {
+            return plain(
+                StatusCode::FORBIDDEN,
+                "forbidden",
+                format!("forbidden: your address may not use cache {}", route.name),
+            );
+        }
+        let prefix = route.path_prefix.as_str();
+        let mut request = Request {
+            method,
+            path: rest.to_owned(),
+            query: parts.uri.query().map(str::to_owned),
+            headers: headers(&parts.headers),
+            base_url: format!(
+                "{scheme}://{authority}{}",
+                if prefix == "/" { "" } else { prefix }
+            ),
+            body: Bytes::new(),
+        };
+        if let Some(denied) = authenticate(route, &request) {
+            return denied;
+        }
+        request.body =
+            match read_body(body, &parts.headers, route.max_request_body, body_timeout).await {
+                Ok(body) => body,
+                Err((status, message)) => return plain(status, "rejected", message),
+            };
+        let plan = match route.protocol.classify(&request) {
+            Ok(plan) => plan,
+            // A path no rule allows is the protocol's 404 (R13).
+            Err(error) => return failure(route, &error, "not_allowed", record),
+        };
+        match handler.serve(Arc::clone(route), request, plan).await {
+            Ok(response) => response,
+            Err(error) => failure(route, &error, "not_found", record),
+        }
     }
-    let prefix = route.path_prefix.as_str();
-    let mut request = Request {
-        method,
-        path: rest.to_owned(),
-        query: parts.uri.query().map(str::to_owned),
-        headers: headers(&parts.headers),
-        base_url: format!(
-            "{scheme}://{authority}{}",
-            if prefix == "/" { "" } else { prefix }
-        ),
-        body: Bytes::new(),
-    };
-    if let Some(denied) = authenticate(route, &request) {
-        return denied;
+    .await;
+    dress(route, rest, response)
+}
+
+/// An error the core answered for `route`, its body in the protocol's own format when it has
+/// one ([`cachedaddy_api::Protocol::error_document`]); the status and the other fields stay. An
+/// upstream's answer passed through, and any streamed body, is left alone.
+fn dress(route: &Route, path: &str, response: Response) -> Response {
+    let status = response.status();
+    let passed = response
+        .extensions()
+        .get::<Outcome>()
+        .is_some_and(|outcome| outcome.result == "pass");
+    if !(status.is_client_error() || status.is_server_error()) || passed {
+        return response;
     }
-    request.body = match read_body(body, &parts.headers, route.max_request_body, body_timeout).await
-    {
-        Ok(body) => body,
-        Err((status, message)) => return plain(status, "rejected", message),
+    let Some(whole) = response.body().whole() else {
+        return response;
     };
-    let plan = match route.protocol.classify(&request) {
-        Ok(plan) => plan,
-        // A path no rule allows is the protocol's 404 (R13).
-        Err(error) => return failure(route, &error, "not_allowed", record),
+    let message = String::from_utf8_lossy(&whole);
+    let Some(document) = route
+        .protocol
+        .error_document(path, status.as_u16(), message.trim_end())
+    else {
+        return response;
     };
-    match handler.serve(Arc::clone(route), request, plan).await {
-        Ok(response) => response,
-        Err(error) => failure(route, &error, "not_found", record),
+    let (mut parts, _) = response.into_parts();
+    parts.headers.remove(header::CONTENT_TYPE);
+    parts.headers.remove(header::CONTENT_LENGTH);
+    for (name, value) in document.headers.iter() {
+        if let (Ok(name), Ok(value)) = (
+            http::HeaderName::from_bytes(name.as_bytes()),
+            HeaderValue::from_str(value),
+        ) {
+            parts.headers.insert(name, value);
+        }
     }
+    http::Response::from_parts(parts, Body::full(document.body))
 }
 
 /// Runs the cache's auth schemes: `None` if the request may go on, else the 401.
@@ -317,6 +365,17 @@ fn failure(route: &Route, error: &Error, not_found: &'static str, record: &Recor
                         .append(header::WWW_AUTHENTICATE, value);
                 }
             }
+            response
+        }
+        Error::Unsupported(message) => {
+            let mut response = plain(
+                StatusCode::METHOD_NOT_ALLOWED,
+                "rejected",
+                format!("method not allowed: {message}"),
+            );
+            response
+                .headers_mut()
+                .insert(header::ALLOW, HeaderValue::from_static("GET, HEAD"));
             response
         }
         Error::Unavailable(message) => plain(

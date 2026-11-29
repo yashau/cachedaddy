@@ -52,7 +52,7 @@ registry line. Nothing in the core changes.
 
 | Trait | Plugins | The core guarantees | A plugin must |
 |---|---|---|---|
-| Protocol | oci, apt, npm, pypi, maven, go, crates, composer, http, git, actions, tuf | routing, access, storage, coalescing, freshness bookkeeping, revalidation, stale-on-failure, ranges, eviction, stats, metrics; every response streamed | map a request to a cache key, a class (immutable, mutable with TTL, synthesised, pass-through, write) and an upstream request; give expected digests where known; rewrite or synthesise documents (pure, bounded by the memory cap); name its stats group; optionally set its negative TTL and answer an upstream's token challenge (`token_request`, `token`); never touch storage or the network directly |
+| Protocol | oci, apt, npm, pypi, maven, go, crates, composer, http, git, actions, tuf | routing, access, storage, coalescing, freshness bookkeeping, revalidation, stale-on-failure, ranges, eviction, stats, metrics; every response streamed | map a request to a cache key, a class (immutable, mutable with TTL, synthesised, pass-through, write) and an upstream request; give expected digests where known; rewrite or synthesise documents (pure, bounded by the memory cap); name its stats group; optionally set its negative TTL, answer an upstream's token challenge (`token_request`, `token`, `token_scope`), revalidate by `HEAD` (`head_validator`), record an object under its digest too (`digest_key`) and word the core's errors (`error_document`); never touch storage or the network directly |
 | Blob store | fs, s3 | calls `put` only with a verified hash and the exact bytes; never reads an object it has not committed | the five operations in *Blob store*; idempotent `put`; check each body against its digest and size; never show a partial object; ranged reads; durable once `put` returns |
 | Metadata store | redb, pg | reference-changing writes go through one call each; touches arrive in batches | atomic transactions over entries, blobs and counts; the eviction queries and `evict` returning what it dropped; reconciliation's `known_blobs` and `adopt_orphans` (stats, Actions, ACME and export queries join with those features); safe for concurrent callers; report the memory it keeps (`memory`), counted in the cap |
 | Coordination | in-process, pg | asks for a lease before an upstream fetch and renews it while fetching | grant at most one live lease per key; expire leases of a dead owner; report the owner's address |
@@ -103,14 +103,19 @@ a loader would add factories without changing a trait.
    prefix, matched by whole segments (`/pypi` matches `/pypi/x`, not `/pypix`). Unknown names and
    paths get 404 naming the host and path. Aliases are extra names on the same cache (R16); the
    request's `base_url` is the scheme, the authority exactly as the client sent it and the
-   prefix, so rewritten documents follow the alias the client used.
+   prefix, so rewritten documents follow the alias the client used. Every error the core answers
+   for a request routed to a cache (a 405 for its method included) may be worded by its protocol
+   (`Protocol::error_document`, an OCI registry's `{"errors":[...]}`); the status and the other
+   fields stay, and an upstream's answer passed through is left alone.
 3. **Admit.** The listener's allowlist, then the cache's (both against the resolved client
    address; 403), then the cache's auth schemes if it has any: any scheme allowing is enough,
    otherwise 401 with every scheme's challenge (R42). Only then is the request body read whole,
    up to the cache's `max_request_body` (413 past it, 408 if it is slower than `body_timeout`):
    git's `upload-pack` negotiation and the Actions cache API classify by it. Response bodies are
    never collected.
-4. **Classify.** The protocol module turns the request into a cache key and a class:
+4. **Classify.** The protocol module turns the request into a cache key and a class (or refuses
+   it: `Error::NotFound` 404, `Error::Invalid` 400, `Error::Unsupported` 405 with
+   `Allow: GET, HEAD` for a write to a read-only cache):
    *immutable* (kept until evicted), *mutable* (fresh for a TTL, then revalidated), *synthesised*
    (built by the module, e.g. crates' `config.json`), *pass-through* (forwarded uncached, e.g.
    `npm audit`, Actions artifacts) or *write* (Actions cache uploads). A path no rule allows is 404
@@ -218,8 +223,27 @@ parsed (`Challenge`: scheme and parameters) and handed to `Protocol::token_reque
 protocol answers, the core sends that request (with the cache's credentials when the protocol
 asks), reads at most 64 KiB of the answer, gets the token from `Protocol::token`, and retries the
 request once with `Authorization: Bearer`. A token with an `expires_in` is reused for the same
-challenge until a tenth of its life (at most a minute) before it lapses. A request still pays one
-401 round trip before a cached token is used, since the challenge names the scope.
+challenge until a tenth of its life (at most a minute) before it lapses. A protocol that can name
+a request's scope before sending it (`Protocol::token_scope`: for OCI, the repository, the action
+and the account) has the token held for that scope too, per cache and upstream origin, and tried
+first, so only the first request of a scope pays the 401 round trip; a held token the upstream
+refuses is dropped and the challenge answered afresh, and a token whose retry is still refused
+is not held. A protocol may give the token request credentials of its own
+(`TokenRequest::authorization`, for a cache fronting several registries with an account each);
+they go to the token URL only, never to a redirect.
+
+**Revalidation by HEAD.** For an upstream that counts `GET`s (Docker Hub's pull limit counts
+manifest `GET`s, not `HEAD`s), a protocol may name a stored field a stale entry is revalidated by
+(`Protocol::head_validator`, OCI's `docker-content-digest`): the plan's upstreams are asked with
+`HEAD` and the entry's validators, and a 304, or a 200 whose field equals the stored one, renews
+the entry without a `GET`. An unreachable upstream or a 5xx fails the revalidation as a `GET`
+would (the stale copy is served); any other answer (a changed field, a 404) goes on to the usual
+conditional `GET`.
+
+**Recorded under its digest too.** A protocol may name a second key for an object it fetched
+(`Protocol::digest_key`, given the body's digest): an OCI manifest fetched by tag is also the
+manifest of its digest, so the commit records the same entry under both keys, and the request by
+digest that follows (containerd resolves a tag with `HEAD`, then fetches by digest) is a hit.
 
 **Negative and stale caching.** An upstream 404 or 410 is remembered in the hot index for the
 cache's `fetch.negative_ttl`, else `Protocol::negative_ttl()` (default 1 min; `0ms` turns it off),
@@ -606,9 +630,9 @@ grouping for stats (package, image, module...). Defaults below are configurable 
 
 | Module | Immutable | Mutable (default TTL) | Synthesised or rewritten |
 |---|---|---|---|
-| oci | blobs and manifests by digest | tags (10 min) | none; digests preserved |
+| oci | blobs and manifests by digest | tags (10 min, revalidated with `HEAD`), tag lists and referrers (10 min) | `/v2/`; digests preserved (see *OCI registries*) |
 | apt | `pool/` files | indexes (2 min), fetched whole, ordered upstream failover | none |
-| npm | tarballs | packuments (30 min, ETag) | tarball URLs |
+| npm | tarballs | packuments, version documents, dist-tags, signing keys, attestations (30 min, ETag) | tarball URLs (see *npm*) |
 | pypi | files and their metadata, verified by the page's sha256 | project pages (10 min), the project list (1 day) | file links to the cache, every other byte (fragments, `data-*`, upload times) kept (see *PyPI*) |
 | maven | release artefacts and checksums | `maven-metadata.xml`, SNAPSHOT files (10 min); 404s (2 min) | none |
 | go | canonical `.info/.mod/.zip`, sumdb tiles | lists, `@latest`, sumdb `latest` (10 min) | `/sumdb/<name>/supported` |
@@ -688,13 +712,110 @@ requests only, its answers:
 | `mise-versions` | `https://mise-versions.jdx.dev` | `/data/**`, `/api/github/**` | mutable `5m`. Group: the first two segments | mise reads `data/<tool>.toml` (mise's `version_list_url`), `data/index.v1.json`, `data/github/<owner>/<repo>/{releases,tags}.json` and `data/<python index>.gz`; the mise-versions docs name `/api/github/...` as the older listings. Answers carry `Cache-Control: max-age=0, must-revalidate` and an `ETag` (revalidated with 304); the data is rebuilt every 15 minutes and mise keeps its own copy an hour; an unknown tool is 404. Its `/t` usage report is outside the paths (404) |
 | `github-releases` | `https://github.com` | `/<owner>/<repo>/releases/download/**`, `/<owner>/<repo>/releases/latest/download/**` | a tag's files immutable; `latest/download` mutable `10m`. Group `<owner>/<repo>` | GitHub's docs name `releases/latest` and `releases/latest/download/<asset>`; `latest/download/<f>` answers 302 to `releases/download/<tag>/<f>` on github.com, which answers 302 to a signed `release-assets.githubusercontent.com` URL (GitHub's runner docs name that host for release assets). The cache needs `fetch.redirect_hosts = ["release-assets.githubusercontent.com"]` (the example adds `objects.githubusercontent.com`, the older asset host): a preset cannot set the core's keys. A release's assets can be deleted and uploaded again under the same name; the cache keeps the first |
 
-**Choices.** POST and PUT are 400 (the read-only surface, R43; a 405 would need an error kind
-the protocol trait lacks). The query is kept in the key by default, since keying is never wrong
+**Choices.** POST and PUT are 400 (the read-only surface, R43; chosen before the protocol trait had
+`Error::Unsupported`, the 405 the OCI cache answers pushes with). The query is kept in the key by default, since keying is never wrong
 and stripping can be. An empty query (`?` alone) is no query. `paths` is required rather than
 defaulting to everything, so a cache states what it serves. Patterns are globs, not regular
 expressions (no new dependency, no pathological matching), with `{sha}` for the one shape globs
 cannot write; prefixes are written `/prefix/**`. Matching backtracks, which is fine for patterns
 from configuration.
+
+## npm
+
+`cachedaddy-proto-npm`, `type = "npm"`: a read-only pull-through cache of an npm registry
+(registry.npmjs.org by default, or any registry with its API), R3. Pure configuration and
+classification; the core does revalidation, stale on failure, coalescing and negative caching.
+[examples/npm.toml](examples/npm.toml) is a complete configuration, checked by `check-config` in
+the tests.
+
+| Key | Default | Meaning |
+|---|---|---|
+| `upstream` | `https://registry.npmjs.org` | the registry's base URL (`http` or `https`, a host, an optional path; no query, fragment or credentials) |
+| `metadata_ttl` | `30m` | how long packuments, version documents, dist-tags, the signing keys and attestations are fresh before they are revalidated |
+| `negative_ttl` | `1m` | how long an upstream 404 or 410 is remembered; the core's `fetch.negative_ttl` overrides it |
+| `online` | `pass-through` | audit, search and ping: `pass-through` forwards them uncached, `refuse` answers 404 without asking upstream |
+
+A private registry's token goes in the core's `fetch.headers` (`authorization = "Bearer ..."`,
+or `Basic` for registries that take it), a `Secret` sent only to the upstream's own origin; the
+core strips `authorization` from a protocol's own fields, so a plugin key could not send it.
+Anyone the cache admits reads what the token can: such a cache wants an `allow` list or auth.
+
+**Requests.** Names are what validate-npm-package-name accepts (legacy capitals and `~'!()*`
+included), at most 214 characters, never starting with `.` or `_` (CouchDB's own paths). A
+scoped name's `/` may be plain or encoded (`/@types/node`, `/@types%2fnode`, `%2F`): npm writes
+`%2f` (npm-package-arg's `escapedName`), pnpm and Verdaccio `%2F`, Yarn 2+ `%2f`; all are one
+entry. An encoded `/` anywhere else, `%00`, `\` or a bad escape is 400; anything else that is
+not a package path is 404.
+
+| Request | Class | Key | Upstream |
+|---|---|---|---|
+| `GET /<name>`, `Accept` naming `application/vnd.npm.install-v1+json` (q > 0) | mutable, rewritten | `/<name>#install-v1` | `/<escaped name>`, npm's own `Accept` (`…install-v1+json; q=1.0, application/json; q=0.8, */*`) |
+| `GET /<name>`, any other `Accept` (Yarn 2+ sends none) | mutable, rewritten | `/<name>` | `/<escaped name>`, `Accept: application/json` |
+| `HEAD /<name>` | as GET, but any `Accept` that allows the abbreviated form (none, `*/*`, `application/*`) gets it | | |
+| `GET /<name>/<version or tag>` | mutable, rewritten | `/<name>/<version>` | `/<escaped name>/<version>` |
+| `GET /<name>/-/<file>` (more segments allowed, as some registries put the scope there) | immutable | `/<name>/-/<file>` | the same path, the scope's `/` plain, as `dist.tarball` writes it |
+| `GET /-/package/<name>/dist-tags` | mutable | `/-/package/<name>/dist-tags` | `/-/package/<escaped name>/dist-tags` |
+| `GET /-/npm/v1/keys`, `GET /-/npm/v1/attestations/<name>@<version>` | mutable | the path, scope decoded | the path, scope `%2f` |
+| `POST /-/npm/v1/security/advisories/bulk`, `…/audits/quick`, `…/audits`; `GET /-/v1/search`, `GET /-/ping` | pass-through (or 404 with `online = "refuse"`) | | the path and query, with the client's `Accept`, `Content-Type` and `Content-Encoding` (npm gzips audit bodies) |
+| `PUT`/`POST` anything else (publish, login, `dist-tag add`, deprecate, unpublish's `PUT`) | 400, never asked upstream (R43) | | |
+| any other `/-/` path (whoami, tokens, orgs, teams, hooks, `/-/all`) | 404, never asked upstream | | |
+
+The two packument forms are two entries because they are two documents at one URL; each is
+served with `Vary: Accept` (as the registry does), so a client's HTTP cache (npm's
+make-fetch-happen) keeps them apart and `npm view` after an install still sees the full
+document. Package paths take no query. The stats group is the package name.
+
+**Rewrite.** Packuments' `versions.*.dist.tarball` and a version document's `dist.tarball` are
+the only strings changed; every other byte (layout, key order, `integrity`, `shasum`,
+`signatures`) stays as upstream sent it. A URL is rewritten to `base_url` plus its path below the
+upstream when it is on the upstream (same host without case, the scheme's default port written
+or not, `http` or `https`, under the upstream's path), has no query or fragment, and its path
+below is a tarball path (`/<name>/-/...`). Anything else (a tarball on another host or in
+another layout) is left alone and the client fetches it from where it points. The registry's
+signatures sign `<name>@<version>:<integrity>`, not the URL, so `npm audit signatures` still
+verifies; attestations are fetched by npm from the configured registry, so their URLs need no
+rewrite. A document that is not JSON (or nests deeper than 128) is answered 502.
+
+**Integrity.** The core's expected digest is SHA-256 only, and npm publishes SHA-512
+(`dist.integrity`) and SHA-1 (`dist.shasum`); a tarball request carries neither. So the cache
+checks a tarball's length against upstream's `Content-Length`, never alters its bytes, and every
+client verifies the `integrity` it has from the packument or its lockfile (npm, pnpm, Yarn and bun
+all do). Verifying here would need two core changes: a plan carrying SHA-512 or SHA-1 (`Plan`
+with a list of `(algorithm, bytes)` and the fetcher hashing each), and a way to know the digest
+when a tarball is asked for (pacote sends `pacote-integrity`; other clients send nothing).
+
+**Compression.** The core fetches with `Accept-Encoding: identity` and serves bodies as stored,
+so packuments travel uncompressed both ways: typescript's abbreviated packument is 8.8 MB, 1.7
+MB gzipped. On the test VMs a cold install of about 350 packages took 430 MB from the registry,
+of which 52 MB were tarballs. Compressing JSON documents (stored compressed, or compressed on the
+way out) is a core change left for later.
+
+**Clients**, with only the registry URL set:
+
+| Client | Setting |
+|---|---|
+| npm | `npm config set registry https://npm.cache.example.org/`, or `registry=` in `.npmrc`, or `npm_config_registry`. Lockfiles made against registry.npmjs.org install unchanged: npm's `replace-registry-host` (default `npmjs`) points their `resolved` URLs at the configured registry |
+| pnpm | `registry=` in `.npmrc` (pnpm's settings docs: only auth, registry, TLS and proxy settings are read from `.npmrc`); its lockfile records no URL for registry packages |
+| Yarn 1 | `yarn config set registry https://npm.cache.example.org/`, or `registry "..."` in `.yarnrc` |
+| Yarn 2+ | `npmRegistryServer: "https://npm.cache.example.org"` in `.yarnrc.yml` (or `YARN_NPM_REGISTRY_SERVER`); a plain `http` cache also needs its host in `unsafeHttpWhitelist` |
+| bun | `[install] registry = "https://npm.cache.example.org/"` in `bunfig.toml`; its lockfile then records each tarball's URL, where it writes `""` for the default registry |
+| corepack | `COREPACK_NPM_REGISTRY` (not tested) |
+
+**Checked** on 2026-11-29: the registry API docs (`GET /{package}`, `/{package}/{version}`,
+`/-/v1/search`; tarballs at `<name>/-/<name>-<version>.tgz`); the package metadata docs (the
+abbreviated form by `Accept: application/vnd.npm.install-v1+json`, full without; `dist.integrity`
+SRI, `dist.shasum` SHA-1); npm's audit docs (`POST /-/npm/v1/security/advisories/bulk`,
+`/-/npm/v1/keys`) and config docs (`registry`, `replace-registry-host`); npm-package-arg
+(`escapedName` replaces the scope's `/` with `%2f`); pacote (`corgiDoc` and `fullDoc` Accept
+values, `pacote-integrity` on tarballs, attestations fetched from the configured registry's host);
+npm's own source for dist-tags (`/-/package/<escaped>/dist-tags`), ping, search and whoami;
+npm-registry-fetch (`content-encoding: gzip` bodies, its headers); pnpm 12 (the corgi `Accept`,
+`%2F`), Yarn 2+ (no `Accept`, `If-None-Match` and `If-Modified-Since` from its metadata cache,
+tarballs at `/@scope%2fname/-/...` with a plain-`/` retry) and Verdaccio (two-minute default
+`maxage`; issues 438, 2905, 3366, 6115); registry.npmjs.org answers packuments with
+`Vary: accept-encoding, accept`, an ETag and `Cache-Control: public, max-age=300`. pnpm 12's
+`HEAD /<name>` with `Accept: */*` and its attestation reads on every frozen install were seen on
+the test VMs (`tests/e2e/npm.sh`).
 
 ## PyPI
 
@@ -785,6 +906,131 @@ older page for one TTL.
 658, 691, 700, 714, 740, 792), pypi.org's answers (headers and pages), the PyTorch and NVIDIA
 indexes' pages, and the request code of pip, uv and Poetry; proxpi's, devpi's and bandersnatch's
 handling and issue trackers, and warehouse's negotiation, were read for their quirks.
+
+## OCI registries
+
+`cachedaddy-proto-oci`, `type = "oci"`: a read-only pull-through cache of the OCI Distribution
+API in front of any number of upstream registries, by default the five most images come from
+(Docker Hub, ghcr.io, quay.io, registry.k8s.io, gcr.io), each named as image references name
+it (R1). Bytes are upstream's: manifests keep their digest, `Content-Type` and
+`Docker-Content-Digest` exactly.
+
+**Routing.** A cache answers at the root of its name (`path_prefix = "/"`), since every client
+asks for `/v2/` there. A request `/v2/<name>/<object>` picks its registry by, in order:
+
+1. the name's first component, when it is a configured registry: `/v2/ghcr.io/oras-project/oras/...`
+   (crane, skopeo, oras and podman naming the cache in the image reference; podman's and
+   containerd's mirrors configured with that path);
+2. containerd's `ns` query parameter, which it adds for a mirror: `/v2/library/alpine/...?ns=docker.io`;
+   an `ns` naming a registry not configured is 404, so a client never picks the upstream host;
+3. else the default registry (`docker.io` when configured): dockerd's `registry-mirrors`, which
+   sends Docker Hub's names with no registry.
+
+Docker Hub's one-component names mean `library/<name>` (`registries.<name>.library`, on for
+`docker.io` only), so `/v2/alpine`, `/v2/library/alpine` and `/v2/docker.io/library/alpine` are
+one image. Names, tags and digests are checked against the specification's grammar (400 for one
+that breaks it). Zot and Harbor route the same way, a path per upstream (Zot's `destination`,
+Harbor's proxy-cache project); distribution's proxy fronts one upstream per instance. One
+cache serving every registry keeps one store, one memory cap and one set of tokens; a cache
+per registry also works, each at the root of its own name.
+
+| Object | Class | Key |
+|---|---|---|
+| `/v2/` | synthesised: `200 {}`, `Docker-Distribution-API-Version: registry/2.0` | |
+| `manifests/<tag>` | mutable, `ttl` (`10m`) | `<registry>/<name>/manifests/<tag>#<variant>` |
+| `manifests/sha256:<hex>` | immutable, verified against the digest | `<registry>/-/manifests/sha256:<hex>` |
+| `blobs/sha256:<hex>` | immutable, verified against the digest | `<registry>/-/blobs/sha256:<hex>` |
+| `tags/list` (`n`, `last`) | mutable, `list_ttl` (`10m`) | `<registry>/<name>/tags/list?n=..&last=..` |
+| `referrers/sha256:<hex>` (`artifactType`) | mutable, `list_ttl` | `<registry>/<name>/referrers/...` |
+
+Objects by digest are shared across a registry (`-`) when the cache pulls anonymously, since
+anything it holds anyone could fetch; with an account they are kept per repository, so a
+private repository's objects are never served under another name. A digest of another algorithm
+(`sha512:`) is refused as unsupported: only SHA-256 is verified. `_catalog` is not served.
+
+**Manifests by tag.** Negotiated by `Accept`: the four types the cache knows (OCI index and
+manifest, Docker manifest list and schema 2) are asked for together, and every current client
+accepts all four (containerd's resolver, containers/image, which sends one `Accept` field per
+type, crane, oras), so they share one entry, variant `all`; a client accepting fewer gets an
+entry of its own, fetched with its own set. Schema 1 is never asked for (Docker Hub no longer
+serves it, and its digests are not of its bytes). A tag's manifest is also recorded under its
+digest (`Protocol::digest_key`), so containerd's `HEAD` of the tag followed by a `GET` of the
+same digest asks upstream once. Past its ttl a tag is revalidated with a `HEAD`
+(`Protocol::head_validator`, by `Docker-Content-Digest`; quay.io and gcr.io send no `ETag`):
+Docker Hub counts manifest `GET`s against its pull limit, not `HEAD`s, so a warm cache's tags
+cost nothing there. On the test VMs a cold `podman pull` of three Docker Hub images made six
+manifest `GET`s (a tag and a platform's manifest each), the revalidations only `HEAD`s.
+
+**Upstream auth.** The bearer flow (`token_request`, `token`): on a `401` from the registry, a
+`GET` of the challenge's realm with `service` and each `scope` (the repository's pull scope when
+the challenge names none), read as `token` or `access_token` with `expires_in` (60 s when
+absent, as the token specification says); the token is held per registry, repository and
+account (`token_scope`) and tried first. A registry's `username` and `password` go to its token
+endpoint only (never to the registry or a redirect), over HTTPS, or in plain HTTP to the
+registry's own origin. Clients are anonymous (R42): podman and crane ping `/v2/` first, and
+neither they nor containerd ask a registry that answers `200` there for a token.
+
+**Writes** (`POST`, `PUT`, `PATCH`, `DELETE`) are 405 with the specification's `UNSUPPORTED`,
+the code and status distribution's proxy answers. Every error the cache answers is in the
+specification's format (`Protocol::error_document`): `MANIFEST_UNKNOWN`, `BLOB_UNKNOWN` or
+`NAME_UNKNOWN` for a 404, `DIGEST_INVALID`, `NAME_INVALID`, `UNSUPPORTED`, `UNAUTHORIZED`,
+`DENIED`, `TOOMANYREQUESTS`, and distribution's `UNAVAILABLE` and `UNKNOWN` for 5xx.
+
+**Settings.**
+
+| Key | Default | Meaning |
+|---|---|---|
+| `registries` | the five above | a table per registry, keyed by its name as references spell it; naming any replaces the default list |
+| `registries.<name>.upstream` | `https://<name>`; `https://registry-1.docker.io` for `docker.io` | the API root (`http` or `https`, a host and port, no path); each registry its own |
+| `registries.<name>.username`, `password` | none | the account the cache pulls as (`password` a secret) |
+| `registries.<name>.library` | true for `docker.io` | one-component names mean `library/<name>` |
+| `default_registry` | `docker.io` when configured, else `""` (none: 404) | the registry of a request that names none |
+| `ttl` | `10m` | manifests by tag |
+| `list_ttl` | `10m` | tag lists and referrers |
+| `negative_ttl` | `1m` | an upstream 404 |
+
+Registries redirect blobs (and registry.k8s.io its manifests) to storage hosts, which the cache
+follows only when named in the core's `fetch.redirect_hosts` (blobs are verified whichever host
+serves them). Seen on 2026-11-29: `production.cloudfront.docker.com` (Docker Hub, also in
+Docker's allowlist docs), `pkg-containers.githubusercontent.com` (ghcr.io), `cdn01.quay.io`,
+`<region>-docker.pkg.dev` and `cdn.registry.k8s.io` (registry.k8s.io); gcr.io redirects to its
+own host. [examples/oci.toml](examples/oci.toml) has them all.
+
+**Clients**, with the cache at `cache.example.org` (plain HTTP needs each client's insecure
+switch, shown in brackets):
+
+| Client | Setting |
+|---|---|
+| containerd, nerdctl | `config_path = "/etc/containerd/certs.d"` (containerd's CRI registry setting; nerdctl reads that directory, or `~/.config/containerd/certs.d` rootless); per registry, `/etc/containerd/certs.d/<registry>/hosts.toml`: `server = "https://registry-1.docker.io"` (the registry's own) and `[host."https://cache.example.org"]` with `capabilities = ["pull", "resolve"]` (`http://` for plain HTTP). containerd adds `?ns=<registry>`; the server stays the fallback. Leaving out `resolve` sends tags to the registry and only digests to the cache |
+| dockerd | `daemon.json`: `"registry-mirrors": ["https://cache.example.org"]` (`"insecure-registries"` for plain HTTP). Docker Hub only: moby applies mirrors to the default index alone and keeps Docker Hub last in the endpoint list. Other registries by reference: `docker pull cache.example.org/ghcr.io/<repository>:<tag>` |
+| podman, buildah, CRI-O | `registries.conf`: `[[registry]] prefix = "docker.io"`, `location = "docker.io"`, and `[[registry.mirror]] location = "cache.example.org/docker.io"` (`insecure = true`); the same per registry. The registry itself is tried last |
+| skopeo | `docker://cache.example.org/docker.io/library/alpine:3.20` (`--src-tls-verify=false`), or the podman `registries.conf` |
+| crane | `crane pull cache.example.org/docker.io/library/alpine:3.20 a.tar` (`--insecure`) |
+| oras | `oras pull` / `oras cp cache.example.org/ghcr.io/<repository>:<tag>` (`--plain-http`, `--from-plain-http`) |
+
+**Choices.** One cache for many registries, routed by the name's first component, `ns` or the
+default, rather than a cache per registry: the spellings clients use differ (containerd's `ns`,
+podman's location path, dockerd's bare names), and all three reach one store. Tags revalidate
+with `HEAD` rather than a conditional `GET` (Docker Hub answers `If-None-Match` with 304, but only
+`HEAD` is documented as not counted). `tags/list` and `referrers` are cached for `list_ttl`;
+their `Link` pagination header is not kept (the core stores no `Link`), so a client paging with
+`n` sees the first page (Docker Hub and ghcr.io answered the whole list without `n` for the
+repositories tried). ghcr.io answers the referrers API 404, which clients take as the cue to use
+the referrers tag schema, served as an ordinary tag. An upstream
+`401` that survives the token flow (Docker Hub's answer for a repository that does not exist or
+is private) is the core's 502 (`UNAVAILABLE`), not a 404.
+
+**Checked** on 2026-11-29 against the OCI Distribution Specification (endpoints, the name, tag
+and digest grammar, `Docker-Content-Digest` and `Content-Length` on `HEAD`, the error codes, the
+referrers API and its tag fallback, `tags/list` pagination, redirects), the OCI Image
+Specification's media types, Docker's token authentication specification, Docker Hub's pull
+limit docs (a `GET` counts, a `HEAD` does not; `ratelimit-limit` and `ratelimit-remaining`, seen
+as `100;w=3600` anonymously), the answers of Docker Hub, ghcr.io, quay.io, registry.k8s.io and
+gcr.io (`HEAD` and small `GET`s), containerd's resolver (`Accept`, `HEAD` then `GET`, `ns`, next
+host on 404 and on any status above 399) and `hosts.toml` docs, moby's mirror code, containers/image's
+`Accept` list and `registries.conf` docs, distribution's proxy and error codes, Zot's mirroring
+docs and Harbor's proxy cache docs (Harbor also checks a cached tag with `HEAD`, for the same
+reason).
 
 ## TLS and access
 

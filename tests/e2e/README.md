@@ -90,6 +90,30 @@ upstreams low (the 64-client tests hit the cache, which makes one upstream fetch
 | `blob-s3.sh` | the S3 blob store, on its own unit (`cachedaddy-blob-s3`, port 18120) in front of an origin it starts on the client (no internet): a 1 GiB file cold, warm and 32 parallel, on S3 and on the filesystem for comparison; eviction and the orphan sweep deleting objects while a client reads a pinned one; a stray object adopted and swept; a deleted object fetched again. It names the S3 store by an environment file on the server (`E2E_S3_ENV`: `S3_ENDPOINT`, `S3_BUCKET`, `S3_REGION`, `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`), which only the unit and curl read, and uses the key prefix `E2E_S3_PREFIX` (default `blob-s3-test/`), emptied by its `clean` step. Its other variables are at its top. `blob-s3.sh origin s3 fs evict clean` |
 | `meta-pg.sh` | the PostgreSQL metadata store and coordinator, on their own units (`cachedaddy-meta-pg`, port 18121, and for `pair` also `cachedaddy-meta-pg-2`, port 18122) in front of an origin it starts on the client (no internet): one instance on the filesystem store, a 256 MiB file cold and warm, then 64 parallel cold downloads making one upstream fetch; then two instances sharing PostgreSQL and an S3 store, 32 clients on each for one cold file, making one upstream fetch across both, every client's bytes compared. It names the servers by an environment file on the server (`E2E_PG_ENV`: libpq's `PGHOST` as the address, `PGPORT`, `PGUSER`, `PGPASSWORD`, `PGDATABASE`, and the S3 variables above), which only the units, psql and curl read, checks TLS as `verify-full` against `E2E_PG_TLS_NAME` with the CA in `E2E_PG_CA` (fetched from the server once if absent), and uses the schemas `E2E_PG_SCHEMA` (default `meta_pg_e2e`, and `_pair` after it) and the key prefix `E2E_PG_S3_PREFIX` (default `meta-pg-test/`), dropped and emptied by its `clean` step. `meta-pg.sh origin single pair clean` |
 
+## The npm cache
+
+`npm.sh` runs its own instance beside the generic ones (unit `cachedaddy-npm`, plain HTTP on
+`E2E_NPM_PORT`, default 18101, admin on `127.0.0.1:28101`, data in `/var/lib/cachedaddy-npm`),
+in front of `E2E_NPM_UPSTREAM` (registry.npmjs.org). On the client it pins npm (with node), pnpm,
+Yarn 1, Yarn 2+ and bun through mise, one directory each, and installs
+[npm/package.json](npm/package.json) (about 350 packages, scoped and platform-specific ones
+among them):
+
+```sh
+E2E_BINARY=src-npm/target/release/cachedaddy ./npm.sh server clients
+./npm.sh cold-warm      # per client: direct, then cold, warm and warm again through an empty cache
+./npm.sh parallel       # 16 npm ci of one cold set at once: upstream fetches per distinct object
+./npm.sh extras         # npm view, dist-tag, audit, search, ping, publish refused, an alias
+./npm.sh cleanup        # stops and disables the unit, deletes its data and the hosts line
+```
+
+The lockfiles are compared with the direct install's, with the registry's URL normalised (npm,
+Yarn 1 and bun record tarball URLs). Each check is a `PASS` or `FAIL` line in `checks.txt`.
+`E2E_NPM_CLIENTS`, `E2E_NPM_PARALLEL`, the pinned versions (`E2E_NODE`, `E2E_PNPM`, `E2E_YARN1`,
+`E2E_BERRY`, `E2E_BUN`) and `E2E_NPM_PACKAGE_JSON` change what runs; sixteen npm processes need
+`E2E_NPM_PARALLEL_NODE_OPTIONS` (a small heap) to fit a 4 GB client. It fetches about 2.5 GB
+from the registry in all (packuments arrive uncompressed, see design.md, *npm*).
+
 Each script prints what it measured and `PASS` or `FAIL` lines, and appends them to
 `$E2E_OUT/checks.txt`. A FAIL is a finding to chase, not something to rerun until it passes.
 
@@ -110,6 +134,30 @@ PyTorch index; `pip` and `uv` install them with `--require-hashes`, cold then wa
 must make no upstream request); `parallel` runs 16 cold `uv pip install`s at once and counts the
 upstream fetches against the objects; `clients` checks `[[tool.uv.index]]`, poetry, pipx and
 `--extra-index-url` across two caches; `stop` disables the unit and deletes its data.
+
+## The OCI registry cache
+
+[oci.sh](oci.sh) runs on its own unit (`cachedaddy-oci`, plain HTTP on port 18103, admin on
+`127.0.0.1:28103`, data in `/var/lib/cachedaddy-oci`): one `oci` cache at the root of the
+listener in front of Docker Hub, ghcr.io, quay.io, registry.k8s.io and gcr.io, tags fresh for
+`E2E_OCI_TTL` (`90s`, so revalidation can be watched). It needs `E2E_SERVER`, `E2E_CLIENT` and
+the binary, plus podman, mise (oras and crane through it) and jq on the client; `E2E_OCI_*` at
+its top change the port, the images and the parallel pull. Under 0.5 GB from the internet, a
+few dozen Docker Hub manifest `GET`s:
+
+```sh
+./oci.sh ratelimit setup client direct cold warm revalidate containerd mirror push parallel ratelimit stop
+```
+
+`direct` reads each image's digests straight from its registry; `cold`, `warm` and `revalidate`
+pull alpine, nginx (a multi-arch index), python:3.13-slim and a ghcr.io image with podman through
+the cache and compare digests and image IDs with the direct ones (the warm run, with crane and
+oras too, must make no upstream request; past the ttl only `HEAD`s may go upstream);
+`containerd` sends containerd's requests (`HEAD` of the tag with `?ns=`, `GET` by digest) and
+dockerd's mirror path with curl, for registries podman does not pull from; `mirror` pulls with a
+podman `registries.conf` mirror; `push` checks pushes get `UNSUPPORTED`; `parallel` runs 16
+cold `crane pull`s of one image and counts upstream fetches per blob; `ratelimit` prints Docker
+Hub's rate-limit headers for the address (a `HEAD`, which is not counted).
 
 The scripts change the server: they restart cachedaddy, add and remove a systemd drop-in, edit
 the github cache's `max_size` in the configuration, and add nftables tables (`e2e_block`, removed
