@@ -34,7 +34,7 @@ use super::spool::Spool;
 use super::stream::{next, unfold};
 use super::{Inner, spool_body, with_outcome};
 use crate::body::Body;
-use crate::handler::Response;
+use crate::handler::{Response, Verbatim};
 use crate::route::Route;
 
 /// How long a reservation holds its record without being finalized before another save may take
@@ -201,6 +201,8 @@ impl Inner {
                 response.headers_mut().append(name, value);
             }
         }
+        // Worded by the protocol already: the router's error wording leaves it alone.
+        response.extensions_mut().insert(Verbatim);
         Ok(with_outcome(response, "write", None))
     }
 
