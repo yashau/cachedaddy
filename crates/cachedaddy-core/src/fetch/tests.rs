@@ -327,6 +327,12 @@ async fn upstream_answer(
                 )
             }
         }
+        // `/moved/<status>`: redirected to `/echo-body` with that status.
+        ["moved", status] => reply(
+            status.parse().unwrap(),
+            &[("location", "/echo-body")],
+            Body::empty(),
+        ),
         ["away"] => reply(
             302,
             &[("location", "http://elsewhere.invalid/x")],
@@ -610,10 +616,11 @@ impl Protocol for Proto {
             // `j`: its errors are worded by the protocol; `q`: so are they, and a final 401 or
             // 403 is answered as a 404; `c`: checked against the checksum file beside it.
             "i" | "j" | "q" | "c" => {}
-            // `k`: the protocol names `localhost` as a redirect host for it.
-            "k" => {
+            // `k`: the protocol names `localhost` as a redirect host for it; `y`: a POST keeps
+            // its method and body through a 301 or 302.
+            "k" | "y" => {
                 for upstream in &mut plan.upstreams {
-                    upstream.headers.append("x-kind", "k");
+                    upstream.headers.append("x-kind", kind);
                 }
             }
             // `v`: revalidated with a HEAD by `docker-content-digest`.
@@ -791,6 +798,10 @@ impl Protocol for Proto {
         } else {
             &[]
         }
+    }
+
+    fn redirect_keeps_post(&self, upstream: &UpstreamRequest) -> bool {
+        upstream.headers.get("x-kind") == Some("y")
     }
 
     fn compressible(&self, plan: &Plan) -> bool {
@@ -2448,6 +2459,26 @@ async fn a_cached_post_sends_its_body_upstream_on_a_miss_and_a_revalidation() {
     assert_eq!(h.upstream.count("/echo-body"), 3);
     // A GET never sends a body.
     assert_eq!(h.get("/h/echo-body").await.text(), "GET got ");
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn a_redirected_post_keeps_its_method_where_the_protocol_says() {
+    let h = Harness::new().await;
+    for (status, kept, historical) in [
+        (301, "POST got want abc", "GET got "),
+        (302, "POST got want abc", "GET got "),
+        (303, "GET got ", "GET got "),
+        (307, "POST got want abc", "POST got want abc"),
+        (308, "POST got want abc", "POST got want abc"),
+    ] {
+        // `y`: the protocol's client keeps a POST through a 301 or 302 (git's libcurl).
+        let reply = h.post(&format!("/y/moved/{status}"), "want abc").await;
+        assert_eq!(reply.text(), kept, "{status}, kept");
+        // By default, the historical rule: a 301 or 302 of a POST continues as a GET.
+        let reply = h.post(&format!("/i/moved/{status}"), "want abc").await;
+        assert_eq!(reply.text(), historical, "{status}, by default");
+    }
     h.stop().await;
 }
 

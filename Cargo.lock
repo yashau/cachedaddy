@@ -281,6 +281,7 @@ dependencies = [
  "cachedaddy-proto-npm",
  "cachedaddy-proto-oci",
  "cachedaddy-proto-pypi",
+ "cachedaddy-proto-tuf",
  "clap",
  "flate2",
  "http",
@@ -537,6 +538,17 @@ dependencies = [
  "cachedaddy-api",
  "serde",
  "serde_json",
+ "toml",
+]
+
+[[package]]
+name = "cachedaddy-proto-tuf"
+version = "0.0.0"
+dependencies = [
+ "cachedaddy-api",
+ "http",
+ "httpdate",
+ "serde",
  "toml",
 ]
 
