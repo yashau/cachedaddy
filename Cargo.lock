@@ -217,6 +217,7 @@ dependencies = [
  "cachedaddy-core",
  "cachedaddy-meta-pg",
  "cachedaddy-meta-redb",
+ "cachedaddy-proto-apt",
  "cachedaddy-proto-http",
  "cachedaddy-proto-npm",
  "cachedaddy-proto-oci",
@@ -366,6 +367,16 @@ dependencies = [
  "serde",
  "tempfile",
  "tokio",
+]
+
+[[package]]
+name = "cachedaddy-proto-apt"
+version = "0.0.0"
+dependencies = [
+ "cachedaddy-api",
+ "http",
+ "serde",
+ "toml",
 ]
 
 [[package]]

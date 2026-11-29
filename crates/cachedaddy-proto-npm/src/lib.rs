@@ -224,6 +224,7 @@ fn plan(
         expected_digest: None,
         rewrite,
         group,
+        fresh_after: Vec::new(),
     }
 }
 

@@ -43,6 +43,7 @@ impl Protocol for Echo {
                 expected_digest: None,
                 rewrite: false,
                 group: None,
+                fresh_after: Vec::new(),
             }),
         }
     }

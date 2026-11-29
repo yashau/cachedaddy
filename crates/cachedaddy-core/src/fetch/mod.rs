@@ -663,6 +663,41 @@ impl Inner {
         }))
     }
 
+    /// Whether an entry fetched at `fetched_at` is no older than every entry of `keys` that is
+    /// cached ([`Plan::fresh_after`]): true for no keys, false when none of them is cached, and
+    /// false while one of them is being fetched: its new copy reaches the index only once it is
+    /// committed, after its clients already have it, and a client that has the new release may
+    /// ask for its index before that.
+    async fn after(
+        &self,
+        route: &Route,
+        keys: &[CacheKey],
+        fetched_at: SystemTime,
+    ) -> Result<bool> {
+        let mut any = keys.is_empty();
+        for key in keys {
+            let key = EntryKey {
+                cache: route.name.clone(),
+                key: key.clone(),
+            };
+            if self
+                .flights
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .contains_key(&key)
+            {
+                return Ok(false);
+            }
+            if let Some(Cached::Entry(other)) = self.lookup(&key).await? {
+                if other.fetched_at > fetched_at {
+                    return Ok(false);
+                }
+                any = true;
+            }
+        }
+        Ok(any)
+    }
+
     async fn cached(
         self: Arc<Self>,
         route: Arc<Route>,
@@ -704,10 +739,15 @@ impl Inner {
                         .is_none_or(|digest| digest == entry.digest) =>
                 {
                     let fresh = match plan.class {
-                        Class::Mutable { ttl } => entry
-                            .fetched_at
-                            .checked_add(ttl)
-                            .is_some_and(|until| now < until),
+                        Class::Mutable { ttl } => {
+                            entry
+                                .fetched_at
+                                .checked_add(ttl)
+                                .is_some_and(|until| now < until)
+                                && self
+                                    .after(&route, &plan.fresh_after, entry.fetched_at)
+                                    .await?
+                        }
                         _ => true,
                     };
                     if fresh {
