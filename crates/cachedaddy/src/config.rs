@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 use cachedaddy_api::{
     BlobStore, ByteSize, CacheName, Coordinator, Exporter, HumanDuration, InstanceName,
-    MetadataStore, Protocol, Secret,
+    JobTokenValidator, MetadataStore, Protocol, Secret,
 };
 pub use cachedaddy_core::net::{AddrPrefix, Host, PathPrefix};
 pub use cachedaddy_core::settings::{
@@ -43,7 +43,7 @@ const SECTIONS: [&str; 13] = [
 ];
 
 /// The keys of a `[[cache]]` table the core reads; every other key is the protocol plugin's.
-const CACHE_KEYS: [&str; 9] = [
+const CACHE_KEYS: [&str; 10] = [
     "name",
     "type",
     "hosts",
@@ -53,6 +53,7 @@ const CACHE_KEYS: [&str; 9] = [
     "max_idle",
     "max_request_body",
     "fetch",
+    "job_token",
 ];
 
 /// The coordinator when `[coordination]` is left out: leases within this process.
@@ -208,6 +209,9 @@ pub struct Cache {
     /// The plugin's settings, resolved, secrets redacted.
     #[serde(flatten)]
     pub settings: Table,
+    /// Its job-token validator (`[cache.job_token]`), for a cache that takes writes.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub job_token: Option<Backend>,
 }
 
 /// The keys of a cache the core reads.
@@ -293,6 +297,8 @@ pub struct Plugins {
     pub coordinator: Builder<dyn Coordinator>,
     /// One per exporter, in configuration order.
     pub exporters: Vec<(InstanceName, Builder<dyn Exporter>)>,
+    /// One per cache that names a job-token validator.
+    pub validators: Vec<(CacheName, Builder<dyn JobTokenValidator>)>,
 }
 
 /// Every configured plugin instance, built.
@@ -308,6 +314,8 @@ pub struct Instances {
     pub coordinator: Arc<dyn Coordinator>,
     /// One per exporter, in configuration order.
     pub exporters: Vec<(InstanceName, Arc<dyn Exporter>)>,
+    /// One per cache that names a job-token validator.
+    pub validators: Vec<(CacheName, Arc<dyn JobTokenValidator>)>,
 }
 
 impl Plugins {
@@ -338,12 +346,14 @@ impl Plugins {
             exporters.push((name, built));
         }
         let caches = build_caches(self.caches).await?;
+        let validators = build_validators(self.validators).await?;
         Ok(Instances {
             caches,
             blob,
             metadata,
             coordinator,
             exporters,
+            validators,
         })
     }
 }
@@ -364,6 +374,25 @@ pub async fn build_caches(
             source,
         })?;
         built.push((name, protocol));
+    }
+    Ok(built)
+}
+
+/// Builds the caches' job-token validators, as a reload does too.
+///
+/// # Errors
+///
+/// The first validator that fails to build.
+pub async fn build_validators(
+    validators: Vec<(CacheName, Builder<dyn JobTokenValidator>)>,
+) -> Result<Vec<(CacheName, Arc<dyn JobTokenValidator>)>, BuildError> {
+    let mut built = Vec::new();
+    for (name, builder) in validators {
+        let validator = builder.build().await.map_err(|source| BuildError {
+            section: format!("cache.{name}.job_token"),
+            source,
+        })?;
+        built.push((name, validator));
     }
     Ok(built)
 }
@@ -509,6 +538,7 @@ fn sections(table: Table, registry: &Registry, p: &mut Problems) -> Option<Loade
     let mut metadata = None;
     let mut coordination = None;
     let mut exporters = Vec::new();
+    let mut validators = Vec::new();
     let mut plugin_sections = Table::new();
     for (key, value) in table {
         let plugin_section = matches!(
@@ -536,7 +566,10 @@ fn sections(table: Table, registry: &Registry, p: &mut Problems) -> Option<Loade
             }
             "cache" => {
                 for (label, item) in p.elements(value, "cache", Naming::Name) {
-                    if let Some(cache) = cache(item, &label, &registry.protocol, p) {
+                    if let Some((cache, validator)) = cache(item, &label, registry, p) {
+                        if let Some(validator) = validator {
+                            validators.push((cache.0.common.name.clone(), validator));
+                        }
                         caches.push((label, cache));
                     }
                 }
@@ -633,6 +666,7 @@ fn sections(table: Table, registry: &Registry, p: &mut Problems) -> Option<Loade
             metadata: metadata_builder,
             coordinator: coordinator_builder,
             exporters: exporter_builders,
+            validators,
         },
     })
 }
@@ -737,22 +771,38 @@ fn check(
     }
 }
 
-fn cache(
-    table: Table,
-    label: &str,
-    slot: &Slot<dyn Protocol>,
-    p: &mut Problems,
-) -> Option<(Cache, Builder<dyn Protocol>)> {
-    let (core, settings) = split(table, &CACHE_KEYS);
-    let plugin = plugin(&core, settings, label, slot, p);
+/// A cache and its protocol's builder, and its job-token validator's if it names one.
+type CacheParts = (
+    (Cache, Builder<dyn Protocol>),
+    Option<Builder<dyn JobTokenValidator>>,
+);
+
+fn cache(table: Table, label: &str, registry: &Registry, p: &mut Problems) -> Option<CacheParts> {
+    let (mut core, settings) = split(table, &CACHE_KEYS);
+    let validator = core.remove("job_token").map(|value| {
+        let key = format!("{label}.job_token");
+        p.table(value, &key)
+            .and_then(|table| backend(table, &key, &registry.validator, p))
+    });
+    let plugin = plugin(&core, settings, label, &registry.protocol, p);
     let common: Option<CacheCommon> = p.parse(Value::Table(core), label);
     let (settings, builder) = plugin?;
+    let (job_token, validator) = match validator {
+        None => (None, None),
+        Some(Some((backend, builder))) => (Some(backend), Some(builder)),
+        // Its problem is reported.
+        Some(None) => return None,
+    };
     Some((
-        Cache {
-            common: common?,
-            settings,
-        },
-        builder,
+        (
+            Cache {
+                common: common?,
+                settings,
+                job_token,
+            },
+            builder,
+        ),
+        validator,
     ))
 }
 
