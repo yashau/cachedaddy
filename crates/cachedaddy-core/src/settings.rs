@@ -234,6 +234,126 @@ impl Default for Admin {
     }
 }
 
+/// `[internal]`: the listener other replicas stream in-flight fetches from (design.md,
+/// *Coalescing*, *Streaming between replicas*), never a client listener. Off unless configured;
+/// only for replicas (`[coordination] type = "postgres"`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Internal {
+    /// Where it listens, such as `0.0.0.0:9465`.
+    pub address: SocketAddr,
+    /// The `host:port` other replicas dial, recorded in the fetch leases this replica holds:
+    /// its pod IP on Kubernetes. Default: `address`, unless that is a wildcard or port 0.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub advertise: Option<String>,
+    /// The cluster's shared secret, at least 32 bytes: requests between replicas are signed
+    /// with it (HMAC-SHA256). Every replica has the same one.
+    pub secret: Secret,
+    /// A second secret accepted beside `secret` but never signed with: the one being rotated
+    /// in or out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rotating_secret: Option<Secret>,
+    /// How far a signed request's time may be from this replica's clock (default `30s`); its
+    /// nonce is remembered for twice that, so a request is accepted once.
+    #[serde(default = "default_window")]
+    pub window: HumanDuration,
+    /// Peer address prefixes allowed; empty allows all.
+    #[serde(default)]
+    pub allow: Vec<AddrPrefix>,
+    /// TLS from files for the listener, and the roots replicas verify each other by; plain
+    /// HTTP if absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls: Option<InternalTls>,
+}
+
+/// `[internal.tls]`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InternalTls {
+    /// This replica's certificate chain.
+    pub cert: PathBuf,
+    /// Its private key.
+    pub key: PathBuf,
+    /// The CA certificates other replicas' certificates are verified by; the Mozilla roots if
+    /// absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ca_file: Option<PathBuf>,
+    /// The name other replicas' certificates are verified for, when it is not their advertised
+    /// host (a pod IP no certificate names).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_name: Option<String>,
+}
+
+const fn default_window() -> HumanDuration {
+    HumanDuration(Duration::from_secs(30))
+}
+
+/// The shortest shared secret accepted, in bytes: HMAC-SHA256's output size.
+pub const MIN_SECRET: usize = 32;
+
+impl Internal {
+    /// The address other replicas dial: `advertise`, or `address` unless it is a wildcard or
+    /// port 0.
+    #[must_use]
+    pub fn advertised(&self) -> Option<String> {
+        match &self.advertise {
+            Some(advertise) => Some(advertise.clone()),
+            None if self.address.ip().is_unspecified() || self.address.port() == 0 => None,
+            None => Some(self.address.to_string()),
+        }
+    }
+
+    /// What this replica's fetch leases name as their owner: its internal endpoint's URL.
+    #[must_use]
+    pub fn owner(&self) -> Option<String> {
+        let scheme = if self.tls.is_some() { "https" } else { "http" };
+        self.advertised().map(|host| format!("{scheme}://{host}"))
+    }
+
+    /// What is wrong with it, as `(key, message)` pairs.
+    #[must_use]
+    pub fn problems(&self) -> Vec<(&'static str, String)> {
+        let mut problems = Vec::new();
+        match self.advertised() {
+            None => problems.push((
+                "advertise",
+                format!(
+                    "missing: {} is not an address other replicas can dial; set the host:port \
+                     they reach this one at",
+                    self.address
+                ),
+            )),
+            Some(host) => {
+                let valid = host
+                    .parse::<http::uri::Authority>()
+                    .is_ok_and(|a| a.port_u16().is_some_and(|p| p != 0) && a.as_str() == host);
+                if !valid {
+                    problems.push(("advertise", format!("{host:?} is not a host:port")));
+                }
+            }
+        }
+        for (key, secret) in [
+            ("secret", Some(&self.secret)),
+            ("rotating_secret", self.rotating_secret.as_ref()),
+        ] {
+            if let Some(secret) = secret
+                && secret.expose().len() < MIN_SECRET
+            {
+                problems.push((
+                    key,
+                    format!(
+                        "too short: at least {MIN_SECRET} bytes (`openssl rand -hex 32` makes one)"
+                    ),
+                ));
+            }
+        }
+        if self.window.0 < Duration::from_secs(1) || self.window.0 > Duration::from_mins(10) {
+            problems.push(("window", "must be from 1s to 10m".to_owned()));
+        }
+        problems
+    }
+}
+
 /// `[shutdown]`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]

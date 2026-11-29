@@ -34,6 +34,7 @@ use crate::settings::{Admin, Fetch, Listener};
 use crate::{Drained, InProcessCoordinator, Metrics, Route, RouteTable, Server, Spec};
 
 mod dependent;
+mod replicas;
 mod telemetry;
 mod write;
 
@@ -884,6 +885,8 @@ pub(crate) struct Harness {
     pub(crate) blob: Arc<dyn BlobStore>,
     pub(crate) metadata: Arc<dyn MetadataStore>,
     pub(crate) metrics: Arc<Metrics>,
+    /// The internal listener's address, when it runs one.
+    pub(crate) internal: Option<SocketAddr>,
 }
 
 /// Wraps the stores the harness opens, as a test double does.
@@ -904,6 +907,8 @@ pub(crate) struct Setup {
     pub(crate) telemetry: Option<crate::Telemetry>,
     /// The cache's auth schemes; none by default.
     pub(crate) auth: Vec<Arc<dyn cachedaddy_api::AuthScheme>>,
+    /// The internal listener other replicas stream from; none by default.
+    pub(crate) internal: Option<crate::settings::Internal>,
 }
 
 impl Default for Setup {
@@ -932,6 +937,7 @@ impl Default for Setup {
             coordinator: None,
             telemetry: None,
             auth: Vec::new(),
+            internal: None,
         }
     }
 }
@@ -1021,6 +1027,13 @@ impl Harness {
         .await
         .unwrap();
         let address = server.addresses().await[0];
+        let internal = match setup.internal {
+            Some(internal) => {
+                let endpoint = fetcher.stream_between_replicas(&internal).unwrap();
+                Some(server.start_internal(endpoint).await.unwrap())
+            }
+            None => None,
+        };
         Self {
             _dir: dir,
             upstream,
@@ -1031,6 +1044,7 @@ impl Harness {
             blob,
             metadata,
             metrics,
+            internal,
         }
     }
 

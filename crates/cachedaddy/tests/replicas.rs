@@ -5,6 +5,10 @@
 //! reading or renewing (design.md, *Eviction*, *Across replicas*); the core's own tests hold each
 //! race open with gates, and these show the leases work on the real lease table and bucket.
 //!
+//! With internal listeners, a replica streams the other's fetch in flight from it, its leases
+//! naming its endpoint in the real lease table (design.md, *Coalescing*, *Streaming between
+//! replicas*).
+//!
 //! They need both servers, so they run only where `CACHEDADDY_TEST_PG=1` and
 //! `CACHEDADDY_TEST_S3=1` are both set (`mise run test:replicas`, the test VMs), with the variables
 //! of `cachedaddy-meta-pg`'s `testing` and of `cachedaddy-blob-s3`'s tests; elsewhere they skip.
@@ -29,7 +33,8 @@ use cachedaddy_core::evict::built_in;
 use cachedaddy_core::{Evictor, Fetcher, Inherited, Metrics, Options, Server, connection_memory};
 use cachedaddy_meta_pg::testing::Scratch;
 use http::{HeaderMap, StatusCode};
-use http_body_util::{BodyExt as _, Empty, Full};
+use http_body::Frame;
+use http_body_util::{BodyExt as _, Either, Empty, Full};
 use hyper::body::Incoming;
 use hyper_util::rt::TokioIo;
 use sha2::{Digest as _, Sha256};
@@ -66,7 +71,28 @@ fn digest_of(bytes: &[u8]) -> Digest {
 #[derive(Debug, Default)]
 struct Upstream {
     seen: Mutex<Vec<(String, HeaderMap)>>,
+    /// `/files/gated.bin` waits here halfway through its body.
+    gate: tokio::sync::Notify,
 }
+
+/// A body sent from a task, chunk by chunk.
+struct Channel(tokio::sync::mpsc::Receiver<Bytes>);
+
+impl http_body::Body for Channel {
+    type Data = Bytes;
+    type Error = Infallible;
+
+    fn poll_frame(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Result<Frame<Bytes>, Infallible>>> {
+        self.0
+            .poll_recv(cx)
+            .map(|chunk| chunk.map(|c| Ok(Frame::data(c))))
+    }
+}
+
+type Reply = http::Response<Either<Full<Bytes>, Channel>>;
 
 impl Upstream {
     fn requests(&self, path: &str) -> Vec<HeaderMap> {
@@ -80,8 +106,8 @@ impl Upstream {
     }
 }
 
-fn reply(status: u16, etag: &str, body: impl Into<Bytes>) -> http::Response<Full<Bytes>> {
-    let mut response = http::Response::new(Full::new(body.into()));
+fn reply(status: u16, etag: &str, body: impl Into<Bytes>) -> Reply {
+    let mut response = http::Response::new(Either::Left(Full::new(body.into())));
     *response.status_mut() = StatusCode::from_u16(status).unwrap();
     response
         .headers_mut()
@@ -89,7 +115,28 @@ fn reply(status: u16, etag: &str, body: impl Into<Bytes>) -> http::Response<Full
     response
 }
 
-fn answer(state: &Upstream, request: &http::Request<Incoming>) -> http::Response<Full<Bytes>> {
+/// The big object, its second half once the gate opens.
+fn gated(state: Arc<Upstream>) -> Reply {
+    let (sender, receiver) = tokio::sync::mpsc::channel(4);
+    tokio::spawn(async move {
+        let body = Bytes::from(big());
+        for (i, chunk) in body.chunks(1 << 20).enumerate() {
+            if i == BIG / 2 / (1 << 20) {
+                state.gate.notified().await;
+            }
+            if sender.send(body.slice_ref(chunk)).await.is_err() {
+                return;
+            }
+        }
+    });
+    let mut response = http::Response::new(Either::Right(Channel(receiver)));
+    response
+        .headers_mut()
+        .insert("content-length", http::HeaderValue::from(BIG));
+    response
+}
+
+fn answer(state: &Arc<Upstream>, request: &http::Request<Incoming>) -> Reply {
     let path = request.uri().path().to_owned();
     let headers = request.headers().clone();
     state
@@ -99,6 +146,7 @@ fn answer(state: &Upstream, request: &http::Request<Incoming>) -> http::Response
         .push((path.clone(), headers.clone()));
     match path.as_str() {
         "/files/big.bin" => reply(200, "\"b1\"", big()),
+        "/files/gated.bin" => gated(Arc::clone(state)),
         "/lists/index.json" if headers.get("if-none-match").is_some_and(|v| v == "\"l1\"") => {
             reply(304, "\"l1\"", "")
         }
@@ -143,15 +191,35 @@ struct Replica {
 
 impl Replica {
     /// A replica named `name` on the shared schema and bucket prefix, sweeping orphans older
-    /// than `grace` and evicting entries unused for a second.
+    /// than `grace` and evicting entries unused for a second; with an internal listener if
+    /// `streaming`.
     async fn start(
         name: &str,
         upstream: SocketAddr,
         schema: &str,
         prefix: &str,
         grace: &str,
+        streaming: bool,
     ) -> Self {
         let scratch = tempfile::tempdir().unwrap();
+        // Its leases name the replica, or with an internal listener [internal] names its
+        // endpoint in them.
+        let (owner, internal) = if streaming {
+            let port = std::net::TcpListener::bind("127.0.0.1:0")
+                .unwrap()
+                .local_addr()
+                .unwrap()
+                .port();
+            (
+                String::new(),
+                format!(
+                    "[internal]\naddress = \"127.0.0.1:{port}\"\nsecret = \"{}\"\n",
+                    "k".repeat(32)
+                ),
+            )
+        } else {
+            (format!("owner = \"{name}\""), String::new())
+        };
         let tls =
             std::env::var("CACHEDADDY_TEST_PG_TLS").unwrap_or_else(|_| "verify-full".to_owned());
         let text = format!(
@@ -201,10 +269,12 @@ impl Replica {
             type = "postgres"
             schema = "{schema}"
             tls = "{tls}"
-            owner = "{name}"
+            {owner}
 
             [spool]
             path = "{spool}"
+
+            {internal}
             "#,
             endpoint = var("CACHEDADDY_TEST_S3_ENDPOINT"),
             region = std::env::var("CACHEDADDY_TEST_S3_REGION")
@@ -238,6 +308,10 @@ impl Replica {
             )
             .unwrap(),
         );
+        let endpoint = config
+            .internal
+            .as_ref()
+            .map(|internal| fetcher.stream_between_replicas(internal).unwrap());
         let limits = cachedaddy::serve::eviction_limits(config, &instances.caches);
         let evictor = Evictor::new(
             &fetcher,
@@ -255,6 +329,9 @@ impl Replica {
         .await
         .unwrap();
         let address = server.addresses().await[0];
+        if let Some(endpoint) = endpoint {
+            server.start_internal(endpoint).await.unwrap();
+        }
         Self {
             address,
             server: Some(server),
@@ -367,8 +444,24 @@ async fn one_replicas_sweep_leaves_what_another_reads_and_renews() {
     let (upstream_address, upstream) = start_upstream().await;
     // A sweeps whatever is orphaned at once. B's reads take a lease after 4 s, and its hot index
     // serves an entry for 2 s before reading the store again.
-    let a = Replica::start("rep-a", upstream_address, &schema.schema, &prefix, "1ms").await;
-    let b = Replica::start("rep-b", upstream_address, &schema.schema, &prefix, "8s").await;
+    let a = Replica::start(
+        "rep-a",
+        upstream_address,
+        &schema.schema,
+        &prefix,
+        "1ms",
+        false,
+    )
+    .await;
+    let b = Replica::start(
+        "rep-b",
+        upstream_address,
+        &schema.schema,
+        &prefix,
+        "8s",
+        false,
+    )
+    .await;
     let blob = Arc::clone(&a.instances.blob);
 
     // A long read on B.
@@ -447,4 +540,73 @@ async fn one_replicas_sweep_leaves_what_another_reads_and_renews() {
     b.stop().await;
     a.stop().await;
     let _ = blob.delete(index).await;
+}
+
+/// The first non-empty chunk of a body.
+async fn first_chunk(body: &mut Incoming) -> Vec<u8> {
+    loop {
+        if let Ok(data) = body.frame().await.unwrap().unwrap().into_data()
+            && !data.is_empty()
+        {
+            return data.to_vec();
+        }
+    }
+}
+
+/// With internal listeners, B's client gets its first bytes while A's fetch is held halfway: B
+/// found A's lease in the real lease table naming A's endpoint, and streams A's spool. One
+/// upstream fetch; both bodies whole; A commits, and B's next request is a hit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_replica_streams_another_replicas_fetch_in_flight() {
+    if let Some(reason) = skip() {
+        println!("skipped: {reason}");
+        return;
+    }
+    let schema = Scratch::new();
+    let prefix = prefix();
+    let (upstream_address, upstream) = start_upstream().await;
+    let a = Replica::start(
+        "rep-a",
+        upstream_address,
+        &schema.schema,
+        &prefix,
+        "10m",
+        true,
+    )
+    .await;
+    let b = Replica::start(
+        "rep-b",
+        upstream_address,
+        &schema.schema,
+        &prefix,
+        "10m",
+        true,
+    )
+    .await;
+    let blob = Arc::clone(&a.instances.blob);
+    let path = "/files/gated.bin";
+    let mut on_a = a.send(path).await.into_body();
+    let mut got_a = first_chunk(&mut on_a).await;
+    let on_b = tokio::time::timeout(Duration::from_secs(10), b.send(path))
+        .await
+        .expect("B answers while A's upstream is held");
+    assert_eq!(on_b.status(), 200);
+    let mut on_b = on_b.into_body();
+    let mut got_b = tokio::time::timeout(Duration::from_secs(10), first_chunk(&mut on_b))
+        .await
+        .expect("a first byte on B while A's fetch is held halfway");
+    assert_eq!(upstream.requests(path).len(), 1, "one upstream fetch");
+    upstream.gate.notify_one();
+    got_a.extend_from_slice(&on_a.collect().await.unwrap().to_bytes());
+    got_b.extend_from_slice(&on_b.collect().await.unwrap().to_bytes());
+    assert!(got_a == big(), "A's client gets the object");
+    assert!(got_b == big(), "B's client gets the object");
+    a.committed(path).await;
+    let (status, body) = b.get(path).await;
+    assert_eq!(status, 200);
+    assert!(body == big());
+    assert_eq!(upstream.requests(path).len(), 1, "still one upstream fetch");
+    b.stop().await;
+    a.stop().await;
+    let _ = blob.delete(digest_of(&big())).await;
 }

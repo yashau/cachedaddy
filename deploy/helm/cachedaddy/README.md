@@ -25,6 +25,23 @@ concurrent misses one upstream fetch) and `persistence.enabled: false` (each pod
 emptyDir). The chart refuses to render any other combination with more than one replica. Pods are
 replaced by a rolling update gated by `/readyz`.
 
+**Streaming between replicas** (`internal.enabled`, with replicas): each pod also runs
+cachedaddy's internal listener on `internal.port` (never on the client Service), and a pod whose
+fetch finds another pod fetching the same object streams it from that pod as it arrives, instead
+of waiting for the whole fetch and its upload. Pods sign their requests with a shared secret from
+an existing Secret (`internal.secret.name`; at least 32 bytes, `openssl rand -hex 32`) and name
+their own address in the leases they hold: the pod IP by default, or with
+`internal.advertise: dns` the pod's name under the headless Service `<release>-internal` (for
+IPv6 clusters, or certificates issued for names). `internal.tls.secretName` adds TLS between pods
+(a Secret with `tls.crt`, `tls.key` and `ca.crt`, as cert-manager writes; `serverName` when the
+certificate does not name pod IPs), and `internal.networkPolicy.enabled` lets only the release's
+pods reach the internal port. To rotate the secret: put the new one under
+`internal.secret.rotatingKey` and roll, swap the two keys and roll, then empty `rotatingKey`.
+
+```sh
+kubectl create secret generic cachedaddy-internal --from-literal=secret="$(openssl rand -hex 32)"
+```
+
 ## What the chart checks
 
 Rendering fails, with the reason, when:
@@ -34,6 +51,8 @@ Rendering fails, with the reason, when:
 - `config.admin.address` is not on `ports.admin` or is a loopback address (the probes and
   `/metrics` reach it on the pod's address);
 - no `config.listener` address uses `ports.http` (the Service's target);
+- `internal.enabled` without PostgreSQL leases, without `internal.secret.name`, or with
+  `config.internal` set by hand (the chart writes it);
 - `terminationGracePeriodSeconds` is not longer than `config.shutdown.grace` plus
   `preStopSleepSeconds`, so Kubernetes would kill the pod before its drain ends (left empty, it
   is derived: grace + sleep + 15 s);

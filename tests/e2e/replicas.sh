@@ -13,11 +13,23 @@
 #            show the upload left in the bucket, restart replica 1 once the upload is older than
 #            abort_uploads_after, and show the replica abort it
 #   wait     a client on replica 2 asks for an object replica 1 is fetching from a slow origin:
-#            when each client gets its first byte and its last (the baseline for streaming across
-#            replicas, which is not built: replica 2 waits for replica 1's commit)
+#            when each client gets its first byte and its last, and replica 2's streams and
+#            fallbacks. With E2E_REP_INTERNAL=1 (internal listeners) replica 2 streams the object
+#            from replica 1 as it arrives; with 0, the baseline, it waits for replica 1's commit
+#   pip      pip downloads a large wheel (E2E_REP_WHEEL_MB) through replica 2, cold, while
+#            replica 1 fetches it from the slow origin: its time, whether it timed out, the
+#            file's digest
+#   kill     replica 1 is killed (SIGKILL) while replica 2's client streams an object from it:
+#            the client's body is cut short; a retry on replica 2 then succeeds whole (once
+#            replica 1's lease lapses); replica 1 is started again
 #   clean    stop the units, delete their data and configuration, drop the schema, empty the
 #            prefix, stop the origin
-# Usage: replicas.sh origin start evict crash wait clean
+# Usage: replicas.sh origin start evict crash wait pip kill clean
+#
+# E2E_REP_INTERNAL=1 gives each replica an internal listener (E2E_REP_IPORT1, E2E_REP_IPORT2;
+# 18160 and 18161) advertised on the server's address, with a shared secret made on the server
+# once (openssl rand) in a file of the configuration directory (0400); then the leases name
+# http://<server>:<port>.
 #
 # The PostgreSQL server and the S3 store are named by an environment file on the server
 # (E2E_REP_ENV) with libpq's PGHOST (the address), PGPORT, PGUSER, PGPASSWORD and PGDATABASE, and
@@ -35,6 +47,10 @@ TLS_NAME=${E2E_REP_TLS_NAME:?set E2E_REP_TLS_NAME to the name on the PostgreSQL 
 UNIT=${E2E_REP_UNIT:-cachedaddy-rep}
 PORT1=${E2E_REP_PORT1:-18150}
 PORT2=${E2E_REP_PORT2:-18151}
+INTERNAL=${E2E_REP_INTERNAL:-0}
+IPORT1=${E2E_REP_IPORT1:-18160}
+IPORT2=${E2E_REP_IPORT2:-18161}
+WHEEL_MB=${E2E_REP_WHEEL_MB:-512}
 ADMIN1=${E2E_REP_ADMIN1:-127.0.0.1:19150}
 ADMIN2=${E2E_REP_ADMIN2:-127.0.0.1:19151}
 DATA=${E2E_REP_DATA:-/var/lib/cachedaddy-rep}
@@ -87,14 +103,16 @@ empty_prefix() {
     while read -r key id; do s3 DELETE "$key?uploadId=$id" >/dev/null; done
 }
 
-# Writes one replica's configuration and (re)starts it: `start_one <n> <port> <admin> <budget>`
-# (budget "" for none).
+# Writes one replica's configuration and (re)starts it: `start_one <n> <port> <admin> <budget>
+# <internal port>` (budget "" for none; the internal port used with E2E_REP_INTERNAL=1).
 start_one() {
   on_server "$UNIT$1" "$2" "$3" "$DATA$1" "$4" "$SCHEMA" "$CONF" "$BINARY" "$ENV_FILE" "$TLS_NAME" \
-    "$CA" "$PREFIX" "$CLIENT_ADDR" "$ORIGIN_PORT" "$HOST" "$GRACE" <<'EOF'
+    "$CA" "$PREFIX" "$CLIENT_ADDR" "$ORIGIN_PORT" "$HOST" "$GRACE" "$INTERNAL" "$5" \
+    "$E2E_SERVER_ADDR" <<'EOF'
 set -eu
 unit=$1 port=$2 admin=$3 data=$4 budget=$5 schema=$6 conf=$7 binary=$8 env=$9 name=${10} ca=${11}
-prefix=${12} client=${13} origin=${14} host=${15} grace=${16}
+prefix=${12} client=${13} origin=${14} host=${15} grace=${16} internal=${17} iport=${18}
+server=${19}
 sudo systemctl stop "$unit" 2>/dev/null || true
 sudo systemctl reset-failed "$unit" 2>/dev/null || true
 sudo install -d -o "$(id -un)" "$data" "$conf"
@@ -106,6 +124,20 @@ connection="host = \"$name\"
 hostaddr = \"$address\"
 schema = \"$schema\"
 ca_file = \"$ca\""
+# Without an internal listener the leases name the replica for the logs; with one, [internal]
+# names its endpoint.
+owner="owner = \"$(hostname):$port\""
+streaming=""
+if [ "$internal" = 1 ]; then
+  owner=""
+  secret=$conf/internal.secret
+  [ -s "$secret" ] || (umask 077; openssl rand -hex 32 > "$secret")
+  chmod 0400 "$secret"
+  streaming="[internal]
+address = \"0.0.0.0:$iport\"
+advertise = \"$server:$iport\"
+secret_file = \"$secret\""
+fi
 cat > "$conf/$unit.toml" <<TOML
 [log]
 format = "json"
@@ -127,10 +159,13 @@ orphan_grace = "$grace"
 [[listener]]
 address = "0.0.0.0:$port"
 
+$streaming
+
 [[cache]]
 name = "origin"
 type = "http"
-hosts = ["$host"]
+# The server's address too, for clients (pip) that cannot set a Host header.
+hosts = ["$host", "$server"]
 upstream = "http://$client:$origin"
 paths = ["/**"]
 class = "immutable"
@@ -150,7 +185,7 @@ $connection
 
 [coordination]
 type = "postgres"
-owner = "$(hostname):$port"
+$owner
 $connection
 TOML
 sudo systemd-run --quiet --unit="$unit" -p User="$(id -un)" -p EnvironmentFile="$env" \
@@ -173,7 +208,7 @@ EOF
 for step in "$@"; do
   case "$step" in
     origin)
-      on_client "$ORIGIN_DIR" "$CLIENT_ADDR" "$ORIGIN_PORT" "$N" "$SIZE_MB" "$SLOW_RATE" <<'EOF'
+      on_client "$ORIGIN_DIR" "$CLIENT_ADDR" "$ORIGIN_PORT" "$N" "$SIZE_MB" "$SLOW_RATE" "$WHEEL_MB" <<'EOF'
 set -eu
 mkdir -p "$HOME/$1/www"; cd "$HOME/$1"
 for i in $(seq 1 "$4"); do
@@ -181,6 +216,32 @@ for i in $(seq 1 "$4"); do
 done
 [ -f www/crash.bin ] || head -c 1024M /dev/urandom > www/crash.bin
 [ -f www/wait.bin ] || head -c 512M /dev/urandom > www/wait.bin
+# A wheel pip accepts: a zip with the dist-info it reads, and a large random file, stored.
+wheel=bigpkg-1.0-py3-none-any.whl
+if [ ! -f "www/$wheel" ]; then
+  python3 - "www/$wheel" "$7" <<'PY'
+import base64, hashlib, os, sys, zipfile
+path, mb = sys.argv[1], int(sys.argv[2])
+files = {
+    "bigpkg/__init__.py": b"",
+    "bigpkg/blob.bin": os.urandom(mb << 20),
+    "bigpkg-1.0.dist-info/METADATA": b"Metadata-Version: 2.1\nName: bigpkg\nVersion: 1.0\n",
+    "bigpkg-1.0.dist-info/WHEEL": b"Wheel-Version: 1.0\nGenerator: e2e\nRoot-Is-Purelib: true\nTag: py3-none-any\n",
+}
+record = []
+with zipfile.ZipFile(path, "w", zipfile.ZIP_STORED) as z:
+    for name, data in files.items():
+        z.writestr(name, data)
+        digest = base64.urlsafe_b64encode(hashlib.sha256(data).digest()).rstrip(b"=").decode()
+        record.append(f"{name},sha256={digest},{len(data)}")
+    record.append("bigpkg-1.0.dist-info/RECORD,,")
+    z.writestr("bigpkg-1.0.dist-info/RECORD", "\n".join(record) + "\n")
+PY
+fi
+sha=$(sha256sum "www/$wheel" | cut -d' ' -f1)
+# The simple index pip reads: the wheel under /slow/, so replica 1's fetch of it trickles.
+printf '<!DOCTYPE html><html><body><a href="/slow/%s#sha256=%s">%s</a></body></html>\n' \
+  "$wheel" "$sha" "$wheel" > www/index-bigpkg.html
 cat > origin.py <<'PY'
 # A threaded file server; /slow/<file> trickles at the rate given.
 import http.server, os, sys, time
@@ -188,11 +249,16 @@ root, rate = sys.argv[3], int(sys.argv[4])
 class Handler(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         slow = self.path.startswith("/slow/")
-        path = os.path.join(root, os.path.basename(self.path))
+        if self.path.rstrip("/") == "/simple/bigpkg":
+            path = os.path.join(root, "index-bigpkg.html")
+        else:
+            path = os.path.join(root, os.path.basename(self.path))
         if not os.path.isfile(path):
             self.send_error(404); return
         self.send_response(200)
         self.send_header("Content-Length", str(os.path.getsize(path)))
+        if path.endswith(".html"):
+            self.send_header("Content-Type", "text/html")
         self.end_headers()
         with open(path, "rb") as f:
             start = time.monotonic(); sent = 0
@@ -229,9 +295,9 @@ true
 EOF
       psql_server "drop schema if exists $SCHEMA cascade" >/dev/null
       empty_prefix
-      start_one 1 "$PORT1" "$ADMIN1" "$BUDGET"
-      start_one 2 "$PORT2" "$ADMIN2" ""
-      log "replicas up: $PORT1 (budget $BUDGET) and $PORT2, orphan grace $GRACE"
+      start_one 1 "$PORT1" "$ADMIN1" "$BUDGET" "$IPORT1"
+      start_one 2 "$PORT2" "$ADMIN2" "" "$IPORT2"
+      log "replicas up: $PORT1 (budget $BUDGET) and $PORT2, orphan grace $GRACE, internal listeners $([ "$INTERNAL" = 1 ] && echo "on $IPORT1 and $IPORT2" || echo off)"
       ;;
     evict)
       for i in $(seq 1 "$N"); do
@@ -301,7 +367,7 @@ EOF
       log "crash: waiting 65 s for the upload to be older than abort_uploads_after (1m)"
       sleep 65
       since="@$(ssh -o BatchMode=yes "$E2E_SERVER" date +%s)"
-      start_one 1 "$PORT1" "$ADMIN1" "$BUDGET"
+      start_one 1 "$PORT1" "$ADMIN1" "$BUDGET" "$IPORT1"
       for _ in $(seq 1 30); do [ "$(uploads)" = 0 ] && break; sleep 2; done
       log "crash: after the restart: uploads $(uploads)"
       log "crash: replica 1 said: $(journal "${UNIT}1" "$since" 'select(.fields.message | test("multipart|interrupted")) | .fields' | tr '\n' ' ')"
@@ -316,8 +382,66 @@ curl -sS -H "Host: $1" -o /dev/null -w "replica 2 (asked 1 s later): $fmt\n" "$3
 wait
 EOF
       )
-      log "wait: a 512 MiB object from an origin at $SLOW_RATE bytes/s:"
+      log "wait: a 512 MiB object from an origin at $SLOW_RATE bytes/s, internal listeners $([ "$INTERNAL" = 1 ] && echo on || echo off):"
       log "$result"
+      log "wait: replica 2: streams $(metric "$ADMIN2" cachedaddy_replica_streams_total), fallbacks $(metric "$ADMIN2" cachedaddy_replica_fallbacks_total); upstream bytes replica 1 $(metric "$ADMIN1" cachedaddy_upstream_bytes_bytes_total), replica 2 $(metric "$ADMIN2" cachedaddy_upstream_bytes_bytes_total)"
+      want=$(origin_sha wait.bin)
+      got=$(on_client "$HOST" "$(url "$PORT2" slow/wait.bin)" <<<'curl -sS -H "Host: $1" "$2" | sha256sum | cut -d" " -f1')
+      check "$(holds [ "$got" = "$want" ])" "wait: replica 2 serves the committed object whole afterwards"
+      ;;
+    pip)
+      wheel=bigpkg-1.0-py3-none-any.whl
+      result=$(on_client "$ORIGIN_DIR" "$HOST" "$(url "$PORT1" "slow/$wheel")" "$E2E_SERVER_ADDR" "$PORT2" <<'EOF'
+dir=$HOME/$1/pip; mkdir -p "$dir"; rm -f "$dir"/*
+# Replica 1 starts the fetch; pip asks replica 2 a second later, cold, with its defaults (15 s
+# timeout, 5 retries).
+curl -sS -H "Host: $2" -o /dev/null "$3" > /dev/null 2>&1 < /dev/null &
+sleep 1
+start=$(date +%s.%N)
+python3 -m pip download --no-deps --no-cache-dir --disable-pip-version-check -d "$dir" \
+  --index-url "http://$4:$5/simple/" --trusted-host "$4" bigpkg==1.0 > "$dir.log" 2>&1
+code=$?
+end=$(date +%s.%N)
+wait
+printf 'pip exit %s after %s s; timeouts %s; ' "$code" "$(awk "BEGIN {printf \"%.1f\", $end - $start}")" \
+  "$(grep -ci 'timed out' "$dir.log")"
+sha256sum "$dir"/*.whl 2>/dev/null | cut -d' ' -f1 || echo none
+EOF
+      )
+      log "pip: a ${WHEEL_MB} MiB wheel through replica 2 while replica 1 fetches it (internal listeners $([ "$INTERNAL" = 1 ] && echo on || echo off)): $result"
+      log "pip: pip said: $(on_client "$ORIGIN_DIR" <<<'grep -iE "timed out|retry|error" "$HOME/$1/pip.log" | head -5 | tr "\n" " "')"
+      want=$(origin_sha "$wheel")
+      check "$(holds [ "${result##* }" = "$want" ])" "pip: the wheel arrived whole"
+      on_client "$ORIGIN_DIR" <<<'rm -f "$HOME/$1/pip"/* "$HOME/$1/pip.log"; rmdir "$HOME/$1/pip"'
+      ;;
+    kill)
+      want=$(origin_sha wait.bin)
+      since="@$(ssh -o BatchMode=yes "$E2E_SERVER" date +%s)"
+      on_client "$ORIGIN_DIR" "$HOST" "$(url "$PORT1" slow/kill/wait.bin)" "$(url "$PORT2" slow/kill/wait.bin)" <<'EOF'
+out=$HOME/$1/kill.out; rm -f "$out"
+( curl -sS -H "Host: $2" -o /dev/null "$3" > /dev/null 2>&1 &
+  sleep 1
+  curl -sS -H "Host: $2" -o /dev/null -w '%{http_code} %{size_download} bytes after %{time_total} s' "$4" > "$out.tmp" 2>&1
+  echo " (curl exit $?)" >> "$out.tmp"; mv "$out.tmp" "$out" ) > /dev/null 2>&1 < /dev/null &
+EOF
+      sleep 7
+      on_server "${UNIT}1" <<<'sudo systemctl kill -s KILL "$1"'
+      log "kill: replica 1 killed 7 s into its fetch, about 6 s into replica 2's stream"
+      for _ in $(seq 1 120); do
+        on_client "$ORIGIN_DIR" <<<'[ -f "$HOME/$1/kill.out" ]' && break
+        sleep 1
+      done
+      cut=$(on_client "$ORIGIN_DIR" <<<'cat "$HOME/$1/kill.out"; rm -f "$HOME/$1/kill.out"' | tr '\n' ' ')
+      log "kill: replica 2's client: $cut"
+      log "kill: replica 2 said: $(journal "${UNIT}2" "$since" 'select(.level == "WARN" or .level == "ERROR") | .fields.message' | sort | uniq -c | tr '\n' ' ')"
+      log "kill: replica 2: streams cut $(ssh -o BatchMode=yes "$E2E_SERVER" curl -fsS "http://$ADMIN2/metrics" | grep '^cachedaddy_replica_streams_total' | grep 'result="cut"' | awk '{s += $NF} END {print s + 0}')"
+      size=$(echo "$cut" | grep -o '[0-9]* bytes after' | cut -d' ' -f1)
+      check "$(holds [ "${size:-0}" -lt $((512 << 20)) ])" "kill: replica 2's client got a cut body ($size bytes), not a whole one"
+      retry=$(on_client "$HOST" "$(url "$PORT2" slow/kill/wait.bin)" <<<'curl -sS -H "Host: $1" -o >(sha256sum | cut -d" " -f1 > "$HOME/kill.sha") -w "%{http_code} %{size_download} bytes after %{time_total} s" "$2"; sleep 1; echo " $(cat "$HOME/kill.sha")"; rm -f "$HOME/kill.sha"')
+      log "kill: retry on replica 2: $retry"
+      check "$(holds [ "${retry##* }" = "$want" ])" "kill: the retry on replica 2 is whole and right"
+      start_one 1 "$PORT1" "$ADMIN1" "$BUDGET" "$IPORT1"
+      log "kill: replica 1 started again"
       ;;
     clean)
       on_server "$UNIT" <<'EOF'

@@ -79,6 +79,7 @@ bytes.workspace = true
 cachedaddy-conformance.workspace = true
 flate2.workspace = true
 http.workspace = true
+http-body.workspace = true
 http-body-util.workspace = true
 hyper = { workspace = true, features = ["client", "http1", "server"] }
 hyper-util = { workspace = true, features = ["tokio"] }
