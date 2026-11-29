@@ -569,8 +569,8 @@ needs:
   parts of `size / 10000`, rounded up to a MiB. S3 shows an object only once `PutObject` or
   `CompleteMultipartUpload` succeeds, so no partial object is ever visible. A put dropped part
   way (cancelled, or stopped at the end of a shutdown's grace) aborts its upload from a task of
-  its own, once the parts in flight have stopped. A process that dies leaves the parts it sent,
-  so the bucket wants a lifecycle rule that aborts incomplete multipart uploads after a day.
+  its own, once the parts in flight have stopped. A process that dies leaves the upload and the
+  parts it sent; the store aborts them later (*Interrupted uploads*, below).
 - **Memory.** Every put's buffers come out of one budget, `upload_memory`: a single put holds
   its object, a multipart put two parts. A put waits for its share, so commits queue rather
   than grow memory. `BlobStore::memory` reports the budget, and the core sets it aside from
@@ -588,40 +588,40 @@ needs:
 - **The probe** is one `ListObjectsV2` page at the prefix. It fails for a missing bucket and for
   refused credentials; a `HeadObject` of a missing key would answer 404 for a missing bucket too.
 
-The credentials need `s3:ListBucket` on the bucket and `s3:GetObject`, `s3:PutObject`,
-`s3:DeleteObject` and `s3:AbortMultipartUpload` on its objects.
+- **Interrupted uploads.** `BlobStore::clean`, which the evictor calls hourly from the replica
+  holding the sweep's lease (*Eviction*), lists the multipart uploads under
+  `<prefix>sha256/` (`ListMultipartUploads`, signed with `object_store`'s signer, since
+  `object_store` has no call for it) and aborts every one started more than
+  `abort_uploads_after` ago (default `1d`): what a killed process left. A running put is never
+  that old; one that were would fail at `CompleteMultipartUpload` and be fetched again, never
+  stored wrong. Uploads elsewhere in the bucket are not the store's and are left alone. A
+  bucket lifecycle rule (`AbortIncompleteMultipartUpload`) does the same job and may be set as
+  well, but is not needed: not every S3-compatible store has one, its smallest age is a day,
+  RGW applies it only in a daily window, and whoever runs cachedaddy under a prefix of a shared
+  bucket may not own the bucket's lifecycle.
+
+The credentials need `s3:ListBucket` and `s3:ListBucketMultipartUploads` on the bucket and
+`s3:GetObject`, `s3:PutObject`, `s3:DeleteObject` and `s3:AbortMultipartUpload` on its objects
+(without the listing permission the hourly cleanup logs a warning and nothing else changes).
 
 Not built: streaming the upload beside the download when the digest is known in advance (OCI,
 PyPI, Maven). The core puts from the spool after verification, so a cold object reaches S3 after
 its last byte reaches the clients (they do not wait for it).
 
 **Eviction on S3.** A deleted object fails a read in progress if the read is resumed: the
-ranged `GetObject` answers 404. On RustFS 1.0.6 a `GetObject` already streaming finishes whole
-after a delete (tested: 200 MiB read at 20 MB/s, deleted 2 s in), but S3 promises neither, so
-nothing like the filesystem's open-file grace can be relied on. On a single node the existing pins cover it: a
-client streaming from the blob store pins the entry and its blob until its body ends or it
-leaves, the sweep leaves pinned blobs alone, and a commit pins its digest from before its
-`HeadObject` until the entry is in the index, so a put that found the object (a no-op) cannot
-lose it to the sweep before `put_entry` (see *Eviction*). Tested on the test VMs: a client
-reading one blob at 20 MB/s while a commit pushed the store past its budget got the whole
-object, the budget evicted the next least recently used blob instead, and the sweep deleted
-that blob's object.
-
-**Replicas will need more** (open question 5), since one replica's pins mean nothing to another
-sharing the bucket:
-
-- a read on replica B can outlast the grace after replica A evicts its blob: the grace must
-  exceed the longest read, or reads must be pinned where every replica sees them (rows in
-  PostgreSQL that `forget_orphan` honours);
-- replica B's `put` can find the object (a no-op) just before replica A's sweep deletes it, and
-  B's `put_entry` then refers to bytes that are gone: one sweeper (a lease), a `put` that always
-  rewrites, or a "committing" mark in PostgreSQL that the sweep honours (the records cannot
-  disagree, since the PostgreSQL store serialises `put_entry` and `forget_orphan` on the blob's
-  row; only the bytes can go; the lease table can hold either mark, see open question 5);
-- reconciliation on one replica adopts as strays the objects another replica has put but not
-  yet recorded: the grace covers it, as long as it exceeds a commit's time from `put` to
-  `put_entry`;
-- a crashed replica's multipart parts: the lifecycle rule above.
+ranged `GetObject` answers 404. A `GetObject` already streaming is another matter, and S3 does not
+say: tested on 2026-11-29 with a 200 MiB object read at 8 MB/s and deleted 3 s in, RustFS 1.0.6 and
+Ceph RGW 20 both sent the whole body (RGW deletes an object's tail data later, in its garbage
+collection, by default no sooner than two hours after), while a fresh or ranged `GetObject` after
+the delete answered 404 on both; AWS documents nothing. So nothing like the filesystem's open-file
+grace is relied on. On a single node the pins cover it: a client streaming from the blob store
+pins the entry and its blob until its body ends or it leaves, the sweep leaves pinned blobs alone,
+and a commit pins its digest from before its `HeadObject` until the entry is in the index, so a put
+that found the object (a no-op) cannot lose it to the sweep before `put_entry` (see *Eviction*).
+Tested on the test VMs: a client reading one blob at 20 MB/s while a commit pushed the store past
+its budget got the whole object, the budget evicted the next least recently used blob instead,
+and the sweep deleted that blob's object. Replicas sharing the bucket do not see each other's pins;
+what keeps their commits and reads whole is in *Eviction*, *Across replicas*.
 
 A lost object costs a refetch, never wrong bytes: its next read answers not found, and the entry
 is fetched again.
@@ -640,6 +640,7 @@ is fetched again.
 | `ca_file` | none | a PEM file of CA certificates trusted besides the system's, for a private endpoint |
 | `part_size` | `16MiB` | the single-put limit and the multipart part size, 5 MiB to 5 GiB |
 | `upload_memory` | `64MiB`, at least twice `part_size` | the memory every put's buffers share, counted in `[limits] memory` |
+| `abort_uploads_after` | `1d`, at least `1m` | incomplete multipart uploads under the prefix older than this are aborted (*Interrupted uploads*); keep it far above the longest put |
 
 With no keys, `object_store`'s chain reads `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` and
 `AWS_SESSION_TOKEN`, then web identity (`AWS_WEB_IDENTITY_TOKEN_FILE` with `AWS_ROLE_ARN`), the
@@ -687,7 +688,9 @@ cachedaddy needed changing. The settings:
 - `part_size` as the default, 16 MiB: RGW enforces S3's 5 MiB minimum for every part but the
   last (`EntityTooSmall` at `CompleteMultipartUpload`, which leaves the upload in place, as on
   AWS), and `MIN_PART_SIZE` already keeps the configuration above it.
-- A lifecycle rule for crashed uploads (below), set on the bucket by its owner.
+- No lifecycle rule is needed for crashed uploads: the store aborts its own (*Interrupted
+  uploads*); the cleanup needs `s3:ListBucketMultipartUploads`, which RGW grants a bucket's
+  owner.
 
 **The S3 suite** (`test:s3`'s tests, the blob store conformance cases and the S3 crate's own:
 12 tests) passed on four runs, under a prefix of their own, each in under 2 s. **Behaviour
@@ -946,7 +949,10 @@ accounting is in *The fetcher*.
   A failed fetch fails its waiters; none is retried behind the client's back (R17). The
   cancellation rules are in *The fetcher*.
 - **Across replicas.** `[coordination] type = "postgres"` (`cachedaddy-coord-pg`): leases in the
-  metadata schema's `leases` table, one row per key being fetched. A lease table is used rather
+  metadata schema's `leases` table, one row per key being fetched (and, for eviction across
+  replicas, one per blob being committed or swept, one per long read, and one for the sweep:
+  *Eviction*, *Across replicas*; their rows have the cache `""`, which no cache can be named,
+  and the key `blob/<hex>`, `read/<hex>` with the reader as the part, or `sweep`). A lease table is used rather
   than advisory locks, because an advisory lock belongs to one session, and a pooled connection is
   not one fetch's. Every decision is one statement, judged by the database's clock
   (`clock_timestamp()`), never a replica's:
@@ -1033,9 +1039,12 @@ while its fetch runs or a client streams it, and an entry read from the store ju
 eviction is not put back in the hot index (a block raises an epoch the lookup checks).
 
 **The orphan sweep.** Dropping an entry decrements its blob's count; a blob at zero is marked
-orphaned. The sweep lists `orphans(now - orphan_grace)` (default `10m`) and for each blob not
-pinned: blocks it, asks `forget_orphan`, and only on `true` deletes the bytes, then lifts the
-block. The race with a commit that refers to the blob again cannot lose bytes:
+orphaned. The sweep, on the replica holding the sweep's lease, lists
+`orphans(now - orphan_grace)` (default `10m`) and for each blob not pinned: blocks it, takes the
+blob's lease (skipping it if held), skips it if a long read anywhere holds a read lease of it,
+asks `forget_orphan`, and only on `true` deletes the bytes, then lifts the block and releases the
+lease (*Across replicas*, below). The race with a commit that refers to the blob again cannot
+lose bytes:
 
 - a commit that pinned the digest first keeps the sweep away from it;
 - a commit whose `put_entry` lands before `forget_orphan` makes it answer `false`, so nothing is
@@ -1044,12 +1053,88 @@ block. The race with a commit that refers to the blob again cannot lose bytes:
   the bytes anew (it is not the no-op it would have been), before `put_entry` refers to them.
 
 A delete that fails records the blob as an orphan again (`adopt_orphans`) for the next sweep.
-The grace is what covers readers outside this process; within it, pins do.
+Within one process pins cover readers; across replicas the read leases and the hot index's
+bound do (below).
 
 **On the filesystem store** a client already reading a blob is safe even without its pin: the
 read holds the file open, and on Linux an open file outlives its unlink (tested in
-`cachedaddy-blob-fs`). **On S3** the pins are what keep a read whole, and replicas need more
-(*Blob store*, *S3*; open question 5).
+`cachedaddy-blob-fs`). **On S3** the pins are what keep a read whole on one node; across replicas,
+below.
+
+**Across replicas** (settled open question 5, 2026-11-29). Replicas share the blob store and the
+PostgreSQL metadata, but each has its own pins, hot index and evictor. The metadata cannot
+disagree (`put_entry` and `forget_orphan` serialise on the blob's row, so a record is forgotten
+only while nothing refers to it); only the bytes can go while another replica still needs them.
+Every way that happened, each shown by a two-replica test (`evict::tests::replicas`) that fails
+without its fix:
+
+1. *A commit's no-op put.* Replica B fetches bytes that replica A evicted. B's put finds the object
+   still stored (on S3 a no-op; on a filesystem a rewrite) and, before B's `put_entry`, A's sweep
+   forgets the orphaned record and deletes the object; B's entry then refers to nothing. **Fix:
+   a blob's lease** on the coordinator (`LeaseKey::Blob`, a row of the lease table): a commit
+   takes it (waiting while another holder has it) before its put and holds it until its entries
+   are recorded; the sweep takes it before `forget_orphan` and holds it until the delete, and
+   skips a blob whose lease is held (a later pass tries again). The two exclude each other, so
+   either the sweep is done first and the put finds nothing and writes the bytes, or the commit
+   is, and `forget_orphan` answers `false`. Two commits of the same bytes on two replicas take
+   turns, and the second's put is then a no-op rather than a second upload. The sweep deletes
+   only while more than 5 s are left of its lease, so a lapse between `forget_orphan` and the
+   delete (the one gap the fencing token cannot close, since S3 cannot check a token) needs a
+   stall of tens of seconds; the cost even then is one refetch.
+2. *A renewal of evicted bytes.* Replica B revalidates a stale entry that replica A evicted and
+   swept (B's hot index still held it); upstream answers 304 and B renews an entry whose bytes
+   are gone, and its clients get a 502. **Fix:** a 304 is recorded under the blob's lease, after
+   a `head` shows the bytes are there; if they are not, the object is fetched again without
+   validators, as a miss.
+3. *A long read.* A client on replica B reads an entry slowly; replica A evicts it, and once the
+   orphan grace has passed A's sweep deletes the bytes. An open S3 read survived that on RustFS
+   and RGW (above), but a read that `object_store` resumes after a dropped connection does not,
+   and AWS promises nothing. "A grace longer than the longest read" cannot be had: nothing
+   bounds how long a client takes (`idle_timeout` only bounds a stall, so 1 byte every 119 s is a
+   live read of a gigabyte for years), and enforcing a minimum rate would cut off slow clients.
+   **Fix: a read lease** (`LeaseKey::Read`, one per read, any number per blob): a body streamed
+   from the blob store for half the orphan grace takes one, renews it while it streams and
+   releases it when it ends or its client leaves; the sweep, holding the blob's lease, skips a
+   blob any replica has a live read lease of (`Coordinator::reading`). Short reads, nearly all of
+   them, cost nothing.
+4. *A read that starts late.* The read lease is taken half a grace in, so it must be in place
+   before any sweep may delete: an orphan is deleted no sooner than `orphan_grace` after it was
+   orphaned, so a read must not start long after the eviction. Replica B's hot index could serve
+   an entry A evicted for as long as B kept it. **Fix:** the hot index serves an entry for at most
+   a quarter of the orphan grace (at most a minute) after it last read it from (or wrote it to)
+   the metadata store, then reads the store again. So a read on any replica starts within a
+   quarter grace after the eviction, takes its lease within half a grace of starting, and the
+   lease is there by three quarters of the grace; the quarter left covers the round trip and the
+   replicas' clock skew (the orphaned-at time is the evicting replica's clock, the cutoff the
+   sweeper's). A hot key costs one metadata read per quarter grace; an entry another replica
+   replaced is also seen within it.
+5. *A stray adopted while committing.* Replica B's startup reconciliation lists an object replica
+   A has put but not yet recorded and adopts it as an orphan. A's commit holds the blob's lease
+   (1), so however long the commit takes, no sweep deletes it before A's `put_entry` refers to it.
+6. *Two sweeps at once* are harmless (each forget is answered once) but double the work, and the
+   upload cleanup wants one runner: **the sweep's lease** (`LeaseKey::Sweep`) lets one replica at
+   a time sweep and clean; another replica's pass skips the sweep while the lease is held. A
+   sweep lease alone would not have fixed (1), which is a commit racing a sweep, not two sweeps.
+7. *A crashed replica's upload*: the S3 store's hourly cleanup, under the sweep's lease (*Blob
+   store*, *S3*, *Interrupted uploads*).
+
+The block and pin of a single process stay as they were and still order the local cases; the
+leases add the replicas. With the in-process coordinator (one replica) they are a lock in memory.
+What is not covered, by choice: reads inside the core (a coded variant's derivation, the Actions
+cache's assembly of blocks) are not leased; they read bytes an entry referred to moments before,
+and take far less than a grace. And a replica whose coordinator cannot be reached stops committing
+(it cannot take a blob's lease; its clients still get their bytes) and stops sweeping, and its long
+reads go unmarked: logged.
+
+Tested on the test VMs (2026-11-30, `tests/e2e/replicas.sh`): two replicas sharing RustFS 1.0.6 and
+PostgreSQL 18.6, orphan grace 20 s. Six 256 MiB files read at 4 MB/s from replica 2 (about 67 s
+each) while replica 1, pushed past a 2 GiB budget, evicted four of them: five read leases appeared
+in the lease table about 10 s into the reads, the orphans waited until the reads ended (the one
+deleted earlier was a file whose read had joined replica 2's own fetch and streamed from its spool),
+and all six downloads were whole and right; then the sweep deleted the rest. A replica killed with
+SIGKILL during a 1 GiB multipart upload left the upload listed; restarted once the upload was older
+than `abort_uploads_after` (`1m` for the test), its first sweep aborted it. The S3 store's own tests,
+the cleanup's included, also passed against Ceph RGW 20.
 
 **Startup reconciliation**, in the background so serving starts at once (R39): every referenced
 blob is looked up with `BlobStore::head`, and those whose object is gone are evicted with their
@@ -3442,7 +3527,7 @@ secrets as `"<redacted>"` (or `"<redacted, read from /path>"`, see *Secrets from
 | `[spool]` | `path`: a directory on local disk for bodies in flight (default `/var/lib/cachedaddy/spool`) |
 | `[touches]` | `interval`: how often last-used times are written (default `60s`) |
 | `[stats]` | `interval`: how often counts are flushed to the metadata store (default `60s`, at least `1s`); `hourly_retention` (default `7d`), `daily_retention` (default `90d`); `max_groups`: groups counted on their own per cache and bucket (default `1000`, the rest `~other`); `clients`: named address prefixes, `{ ci = ["10.1.0.0/16"] }`; `bucket`: an hour's length (default `1h`; shorter only for tests). See *Stats history* |
-| `[eviction]` | `interval`: how often the evictor runs (default `5m`, at least `1s`); `low_water`: the percentage of a size limit usage is brought down to once past it (default `95`, 1 to 100); `orphan_grace`: how long an unreferenced blob is kept before it is deleted (default `10m`). The limits are `[limits] max_size` and each cache's `max_size` and `max_idle` |
+| `[eviction]` | `interval`: how often the evictor runs (default `5m`, at least `1s`); `low_water`: the percentage of a size limit usage is brought down to once past it (default `95`, 1 to 100); `orphan_grace`: how long an unreferenced blob is kept before it is deleted (default `10m`); with replicas it also sets when a read is leased (after half of it) and how long the hot index serves an entry before reading the store again (a quarter, at most a minute), so keep it well above a coordinator round trip and the replicas' clock skew. The limits are `[limits] max_size` and each cache's `max_size` and `max_idle` |
 | `[[cache]]` | `name`; `type`: the protocol plugin; `hosts`: at least one, the rest aliases; `path_prefix` (default `/`); `allow`; `max_size`; `max_idle`; `max_request_body` (default `1MiB`); `fetch`, a table: `connect_timeout` (`10s`), `response_timeout` (`30s`), `read_timeout` (`60s`), `max_redirects` (`5`, at most 20), `redirect_hosts` (none), `redirect_private` (none: address prefixes a redirect or token realm on another host may reach although not public, see *The fetcher*), `negative_ttl` (the protocol's), `stale_if_error` (`1d`), `headers` (upstream credentials, secrets), `trace_context` (`false`: send `traceparent` to the upstream's own origin, see *Exporters*); `job_token`, a table: the cache's job-token validator, `type` and its keys (see below); `auth`: the `[[auth]]` schemes whose principals may use it (none: anonymous); `anonymous_from`: address prefixes admitted without a credential on a cache with `auth` (none; see *Client authentication*). Every other key is the plugin's |
 | `[cache.job_token]`, `type = "github"` | the Actions cache's job-token validator (`cachedaddy-auth-github`): `issuer` (`https://token.actions.githubusercontent.com`, which a runtime token's `iss` must equal exactly); `jwks_url` (none: the issuer's discovery document names it); `jwks_file` (none: a pinned key set for a site without internet access, never fetched, valid until the issuer rotates its keys); `leeway` (`60s`, the clock skew allowed on `exp` and `nbf`); `refresh` (`1h`); `cooldown` (`30s`, the least time between fetches for tokens naming unknown keys); `timeout` (`10s`) |
 | `[blob]`, `[metadata]` | `type`, then the plugin's keys. Both required. `type = "fs"`: `path`. `type = "s3"`: see *Blob store*, *S3*. `type = "redb"`: `path`; `cache_size` (default `64MiB`). `type = "postgres"`: `url` (a secret) or `host`, `hostaddr`, `port`, `user`, `password` (a secret), `database`, each else from libpq's `PG*` variables; `schema` (default `cachedaddy`); `tls` (`verify-full`, `verify-ca`, `require`, `disable`; default `verify-full`); `ca_file`; `pool` (`max_connections` 16, `min_connections` 0, `acquire_timeout` `10s`, `idle_timeout` `10m`, `max_lifetime` `30m`, `statement_timeout` `30s`): see *Metadata store* |

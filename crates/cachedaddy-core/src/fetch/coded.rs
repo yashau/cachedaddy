@@ -369,11 +369,19 @@ impl Inner {
                             None => stream,
                         };
                         let stream = match second.take() {
-                            Some((_, pin)) => ByteStream::new(Held { stream, _pin: pin }),
+                            Some((_, pin)) => ByteStream::new(Held {
+                                stream,
+                                _pin: pin,
+                                _read: None,
+                            }),
                             None => stream,
                         };
                         let stream = match pin.take() {
-                            Some(pin) => ByteStream::new(Held { stream, _pin: pin }),
+                            Some(pin) => ByteStream::new(Held {
+                                stream,
+                                _pin: pin,
+                                _read: Some(self.read_mark(digest)),
+                            }),
                             None => stream,
                         };
                         Some(Body::stream(stream))

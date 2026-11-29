@@ -1,17 +1,21 @@
-//! The coordination trait: one upstream fetch per key across replicas.
+//! The coordination trait: one upstream fetch per key across replicas, and blobs kept from a
+//! sweep while another replica commits or reads them.
 
 use std::fmt::Debug;
 use std::time::SystemTime;
 
-use crate::{BoxFuture, EntryKey, Result};
+use crate::{BoxFuture, Digest, EntryKey, Result};
 
-/// Leases that make concurrent misses on several replicas one upstream fetch (R26). The
-/// in-process coordinator (one replica) grants every lease; the PostgreSQL one keeps a lease table.
+/// Leases that make concurrent misses on several replicas one upstream fetch (R26), and that
+/// keep one replica's orphan sweep from deleting a blob another replica is committing or reading
+/// (design.md, *Eviction*, *Across replicas*). The in-process coordinator (one replica) keeps
+/// them in memory; the PostgreSQL one keeps a lease table.
 ///
-/// **The core guarantees:** it coalesces within the process first, so it asks for a lease once
-/// per in-flight fetch; it asks before fetching upstream, renews well before
+/// **The core guarantees:** it coalesces within the process first, so it asks for a fetch's lease
+/// once per in-flight fetch; it asks before fetching upstream, renews well before
 /// [`Lease::expires_at`] while fetching, and releases when the object is committed or the fetch
-/// failed.
+/// failed. It holds a blob's lease ([`LeaseKey::Blob`]) from before a commit's put until its
+/// entry is recorded, and from before the sweep forgets a blob until its bytes are deleted.
 ///
 /// **A plugin must:** grant at most one live lease per key; let a lease whose owner stopped
 /// renewing expire and be taken over; give every grant of a key a fencing token larger than any
@@ -44,15 +48,50 @@ pub trait Coordinator: Send + Sync + Debug {
     ///
     /// The backend's error.
     fn release(&self, lease: Lease) -> BoxFuture<'_, Result<()>>;
+
+    /// Whether some replica holds a live [`LeaseKey::Read`] lease of `digest`: a long read of the
+    /// blob is in progress there.
+    ///
+    /// # Errors
+    ///
+    /// The backend's error.
+    fn reading(&self, digest: Digest) -> BoxFuture<'_, Result<bool>>;
 }
 
-/// What a lease covers: one entry, or one part of a huge object fetched in parts (R20).
+/// What a lease covers.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct LeaseKey {
-    /// The entry being fetched.
-    pub entry: EntryKey,
-    /// The part's index, counting from zero, when fetched in parts.
-    pub part: Option<u64>,
+pub enum LeaseKey {
+    /// A fetch of one entry, or of one part of a huge object fetched in parts (R20).
+    Fetch {
+        /// The entry being fetched.
+        entry: EntryKey,
+        /// The part's index, counting from zero, when fetched in parts.
+        part: Option<u64>,
+    },
+    /// A blob, exclusively: held by a commit from before its put (which may find the bytes
+    /// already stored) until its entry refers to them, and by the orphan sweep from before it
+    /// forgets the blob until its bytes are deleted. So a commit never refers to bytes a sweep on
+    /// another replica is deleting.
+    Blob(Digest),
+    /// One long read of a blob, beside any others: each reader names itself with a `reader`
+    /// number of its own (random, below 2^63). The sweep leaves a blob alone while any is live
+    /// ([`Coordinator::reading`]).
+    Read {
+        /// The blob being read.
+        digest: Digest,
+        /// This read's own number.
+        reader: u64,
+    },
+    /// The orphan sweep and the blob store's cleanup, which one replica runs at a time.
+    Sweep,
+}
+
+impl LeaseKey {
+    /// The lease of a whole entry's fetch.
+    #[must_use]
+    pub const fn fetch(entry: EntryKey) -> Self {
+        Self::Fetch { entry, part: None }
+    }
 }
 
 /// A held lease.

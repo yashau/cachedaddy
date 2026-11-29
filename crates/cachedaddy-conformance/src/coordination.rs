@@ -1,5 +1,6 @@
 //! The suite for any [`Coordinator`]: one live lease per key under contention from several
-//! replicas, renewal, expiry and takeover, release, and fencing tokens.
+//! replicas, renewal, expiry and takeover, release, and fencing tokens; blob leases, the sweep's
+//! lease, and read leases that live side by side and that [`Coordinator::reading`] reports.
 //!
 //! Each case makes its replicas from one harness, so they share the backend (one process for the
 //! in-process coordinator, one database for PostgreSQL); the names only tell them apart.
@@ -14,7 +15,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use cachedaddy_api::{
-    Acquired, CacheKey, CacheName, Coordinator, EntryKey, Lease, LeaseKey, Result,
+    Acquired, CacheKey, CacheName, Coordinator, Digest, EntryKey, Lease, LeaseKey, Result,
 };
 
 /// A fresh, empty backend for one case, and coordinators on it as replicas see it.
@@ -60,7 +61,7 @@ async fn replica<H: CoordinatorHarness>(
 }
 
 fn key(name: &str, part: Option<u64>) -> LeaseKey {
-    LeaseKey {
+    LeaseKey::Fetch {
         entry: EntryKey {
             cache: CacheName::new("npm").unwrap(),
             key: CacheKey::new(name),
@@ -258,4 +259,70 @@ pub async fn release_frees_the_key<H: CoordinatorHarness>() {
     .await
     .unwrap();
     granted(&*b, &key("/never", None)).await;
+}
+
+fn digest(byte: u8) -> Digest {
+    Digest::from_bytes([byte; 32])
+}
+
+/// A blob's lease and the sweep's are leases like a fetch's: one holder at a time, across
+/// replicas, each blob its own; and none of them is a fetch's lease of any key.
+pub async fn blob_and_sweep_leases_are_exclusive<H: CoordinatorHarness>() {
+    let harness = H::new().await;
+    let a = replica(&harness, "a", LONG).await;
+    let b = replica(&harness, "b", LONG).await;
+    let blob = LeaseKey::Blob(digest(1));
+    let lease = granted(&*a, &blob).await;
+    assert_eq!(held(&*b, &blob).await, harness.owner("a"));
+    assert_eq!(
+        held(&*a, &blob).await,
+        harness.owner("a"),
+        "even for its holder"
+    );
+    granted(&*b, &LeaseKey::Blob(digest(2))).await;
+    granted(&*b, &key(&digest(1).to_string(), None)).await;
+    let sweep = granted(&*b, &LeaseKey::Sweep).await;
+    assert_eq!(held(&*a, &LeaseKey::Sweep).await, harness.owner("b"));
+    a.release(lease).await.unwrap();
+    granted(&*b, &blob).await;
+    b.release(sweep).await.unwrap();
+    granted(&*a, &LeaseKey::Sweep).await;
+}
+
+/// Read leases of one blob live side by side, one per reader, from any replicas; `reading` is
+/// true while any of them is live, for that blob only, and false once each is released or has
+/// lapsed. A blob's own lease is not a read.
+pub async fn read_leases_are_shared_and_reported<H: CoordinatorHarness>() {
+    let harness = H::new().await;
+    let a = replica(&harness, "a", SHORT).await;
+    let b = replica(&harness, "b", SHORT).await;
+    let read = |reader| LeaseKey::Read {
+        digest: digest(3),
+        reader,
+    };
+    assert!(!a.reading(digest(3)).await.unwrap(), "nothing read yet");
+    granted(&*a, &LeaseKey::Blob(digest(3))).await;
+    assert!(
+        !b.reading(digest(3)).await.unwrap(),
+        "a blob lease is no read"
+    );
+    let first = granted(&*a, &read(1)).await;
+    let second = granted(&*b, &read(2)).await;
+    assert!(b.reading(digest(3)).await.unwrap());
+    assert!(
+        !b.reading(digest(4)).await.unwrap(),
+        "another blob is not read"
+    );
+    a.release(first).await.unwrap();
+    assert!(
+        a.reading(digest(3)).await.unwrap(),
+        "the other read is live"
+    );
+    // The second lapses: never renewed.
+    let _ = second;
+    tokio::time::sleep(SHORT + Duration::from_millis(200)).await;
+    assert!(
+        !a.reading(digest(3)).await.unwrap(),
+        "a lapsed read is over"
+    );
 }
