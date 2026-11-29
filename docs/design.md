@@ -1737,8 +1737,13 @@ Search is forwarded because it is anonymous and read-only; kellnr forwards it to
 itself as `api` and implements none of it, so `cargo publish` against it fails confusingly.
 
 **Clients.** Any cargo with sparse registries (1.68 or later) works, pointed at the cache's URL
-as a sparse registry. Plain `http` works too: cargo accepts `sparse+http://` without a flag (seen
-on the test VMs).
+as a sparse registry. Plain `http` works too: cargo 1.100.0 took `sparse+http://` without a flag
+on the test VMs. Over plain HTTP, though, cargo asks to upgrade to HTTP/2 (`Upgrade: h2c`),
+which the core's listeners do not do (they speak HTTP/2 on plain TCP only from its connection
+preface), so it stays on HTTP/1.1, without multiplexing. Serve cargo over HTTPS where cold
+resolutions matter. On the test VMs, a direct cold fetch of a
+132-crate tree took 2.4 s with HTTP/2 and 7.7 s with `CARGO_HTTP_MULTIPLEXING=false`; through the
+plain-HTTP cache it took 9.2 s cold and 0.9 s warm (`tests/e2e/crates.sh`).
 
 | Client | Setting |
 |---|---|

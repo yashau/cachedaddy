@@ -15,6 +15,8 @@
 #             TTL), and warm again past the TTL (only index revalidations, no crate fetched).
 #   parallel  on an empty store, E2E_CRATES_PARALLEL `cargo fetch --locked` at once, each with
 #             its own CARGO_HOME: upstream fetches counted against the objects fetched.
+#   revalidate one CARGO_HOME resolving twice: the second asks every index file with the ETag
+#             cargo kept, answered 304 by the cache.
 #   forms     a warm fetch through the index at the cache's root, and through the `[registries]`
 #             form (CARGO_REGISTRIES_CACHE_INDEX), each with crates equal to the direct run's.
 #   extras    config.json, a crate with build metadata verified against its index cksum, a wrong
@@ -76,6 +78,8 @@ cargo_fetch() {
 set -euo pipefail
 base=$HOME/$1 run=$2 form=$3 mode=$4 cache=$5 target=$6
 cd "$base"
+cargo=$(mise exec -- rustup which cargo) # the toolchain's own, which takes any CARGO_HOME
+PATH=$(dirname "$cargo"):$PATH # its rustc too
 home=$base/home-$run work=$base/work-$run
 for path in "$home" "$work"; do if [ -d "$path" ]; then rm -r -- "$path"; fi; done
 mkdir -p "$home" "$work"
@@ -95,7 +99,7 @@ esac
 args=(--target "$target")
 if [ "$mode" = locked ]; then cp direct.lock "$work/Cargo.lock"; args+=(--locked); fi
 start=$(date +%s.%N)
-(cd "$work" && env CARGO_HOME="$home" "${env[@]}" mise exec -- cargo fetch "${args[@]}" 2>"$base/$run.err") ||
+(cd "$work" && env CARGO_HOME="$home" "${env[@]}" "$cargo" fetch "${args[@]}" 2>"$base/$run.err") ||
   { tail -20 "$base/$run.err"; exit 1; }
 end=$(date +%s.%N)
 (cd "$home/registry/cache" && find . -name '*.crate' -exec sha256sum {} + |
@@ -275,6 +279,8 @@ EOF
 set -euo pipefail
 base=$HOME/$1 n=$2 cache=$3 target=$4
 cd "$base"
+cargo=$(mise exec -- rustup which cargo)
+PATH=$(dirname "$cargo"):$PATH # its rustc too
 for i in $(seq 1 "$n"); do
   for path in "home-par-$i" "work-par-$i"; do if [ -d "$path" ]; then rm -r -- "$path"; fi; done
   mkdir -p "home-par-$i" "work-par-$i"
@@ -286,7 +292,7 @@ done
 start=$(date +%s.%N)
 pids=()
 for i in $(seq 1 "$n"); do
-  (cd "work-par-$i" && CARGO_HOME="$base/home-par-$i" mise exec -- cargo fetch --locked --target "$target") \
+  (cd "work-par-$i" && CARGO_HOME="$base/home-par-$i" "$cargo" fetch --locked --target "$target") \
     >"par-$i.log" 2>&1 &
   pids+=($!)
 done
@@ -295,8 +301,8 @@ for pid in "${pids[@]}"; do wait "$pid" || fail=1; done
 end=$(date +%s.%N)
 printf '  %s parallel cold cargo fetch runs: %.1f s\n' "$n" "$(echo "$end - $start" | bc)"
 for i in $(seq 1 "$n"); do
-  (cd "home-par-$i/registry/cache" && find . -name '*.crate' -exec sha256sum {} + |
-    sed 's| \./[^/]*/| |' | sort -k2) >"par-$i.sha256"
+  (cd "home-par-$i/registry/cache" 2>/dev/null && find . -name '*.crate' -exec sha256sum {} + |
+    sed 's| \./[^/]*/| |' | sort -k2) >"par-$i.sha256" || true
   cmp -s direct.sha256 "par-$i.sha256" || { echo "  run $i: crates differ"; tail -5 "par-$i.log"; fail=1; }
   rm -f -- "par-$i.log" "par-$i.sha256"; rm -r -- "home-par-$i" "work-par-$i"
 done
@@ -310,8 +316,36 @@ EOF
     misses=$(jq -r 'select(.result == "miss") | .path' <<<"$lines" | wc -l)
     notfound=$(jq -r 'select(.status == 404) | .path' <<<"$lines" | sort -u | wc -l)
     echo "  requests $(wc -l <<<"$lines"), upstream $((after - before)), distinct objects fetched $distinct, misses $misses, distinct 404s $notfound"
-    [ "$misses" = "$distinct" ] && [ "$((after - before))" -le "$((distinct + notfound))" ]
+    [ "$misses" -gt 0 ] && [ "$misses" = "$distinct" ] && [ "$((after - before))" -le "$((distinct + notfound))" ]
     check $? "crates: one upstream fetch per object under $PARALLEL parallel runs"
+    ;;
+
+  revalidate)
+    # cargo's own conditional requests: one CARGO_HOME, resolved twice. The second resolution
+    # asks every index file again with the ETag it kept, and the cache answers 304.
+    resolve_twice() {
+      on_client "$DIR" "$BASE" <<'EOF'
+set -euo pipefail
+base=$HOME/$1 cache=$2
+cd "$base"
+cargo=$(mise exec -- rustup which cargo)
+PATH=$(dirname "$cargo"):$PATH # its rustc too
+home=$base/home-revalidate work=$base/work-revalidate
+for path in "$home" "$work"; do if [ -d "$path" ]; then rm -r -- "$path"; fi; done
+mkdir -p "$home" "$work"
+cp -r project/. "$work/"
+printf '[source.crates-io]\nreplace-with = "cache"\n\n[source.cache]\nregistry = "sparse+%s/index/"\n' \
+  "$cache" >"$home/config.toml"
+for run in 1 2; do
+  start=$(date +%s.%N)
+  (cd "$work" && CARGO_HOME=$home "$cargo" generate-lockfile 2>/dev/null)
+  printf '  resolution %s: %.1f s\n' "$run" "$(echo "$(date +%s.%N) - $start" | bc)"
+done
+rm -r -- "$home" "$work"
+EOF
+    }
+    measured revalidate -- resolve_twice
+    check $? "crates: two resolutions with one CARGO_HOME"
     ;;
 
   forms)
@@ -327,6 +361,8 @@ EOF
 set -euo pipefail
 base=$HOME/$1 cache=$2
 cd "$base"
+cargo=$(mise exec -- rustup which cargo)
+PATH=$(dirname "$cargo"):$PATH # its rustc too
 fail=0
 config=$(curl -fsS "$cache/index/config.json")
 echo "  config.json: $config"
@@ -356,9 +392,9 @@ home=$base/home-extras
 if [ -d "$home" ]; then rm -r -- "$home"; fi
 mkdir -p "$home"
 printf '[registries.cache]\nindex = "sparse+%s/index/"\n' "$cache" >"$home/config.toml"
-CARGO_HOME=$home mise exec -- cargo search --registry cache --limit 2 serde 2>&1 | sed 's/^/  search: /'
-(cd project && CARGO_HOME=$home CARGO_REGISTRIES_CACHE_TOKEN=not-a-token mise exec -- \
-  cargo publish --registry cache --allow-dirty --no-verify 2>&1 | tail -3 | sed 's/^/  publish: /') || true
+CARGO_HOME=$home "$cargo" search --registry cache --limit 2 serde 2>&1 | sed 's/^/  search: /'
+(cd project && CARGO_HOME=$home CARGO_REGISTRIES_CACHE_TOKEN=not-a-token \
+  "$cargo" publish --registry cache --allow-dirty --no-verify 2>&1 | tail -3 | sed 's/^/  publish: /') || true
 rm -r -- "$home"
 exit "$fail"
 EOF

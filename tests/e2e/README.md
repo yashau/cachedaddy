@@ -165,11 +165,11 @@ strict layout and a refused deploy; `stop` disables the unit and deletes its dat
 admin on `127.0.0.1:28107`, data in `/var/lib/cachedaddy-crates`): crates.io at `/crates`. It
 needs `E2E_SERVER`, `E2E_CLIENT` and the binary, plus mise on the client (rust through it, the
 minimal profile). `E2E_CRATES_*` at its top change the port, the pinned rust, the project's
-dependencies, the target fetched, the parallel run and the index TTL waited out. About 0.3 GB
-from the internet, the toolchain included:
+dependencies, the target fetched, the parallel run and the index TTL waited out. About 0.2 GB
+from the internet, most of it the toolchain (each fetch of the project is 12 MB):
 
 ```sh
-./crates.sh setup client direct fresh fetch parallel forms extras stop
+./crates.sh setup client direct fresh fetch parallel revalidate forms extras stop
 ```
 
 - `direct` runs `cargo fetch` for a project depending on tokio, serde, clap and reqwest, straight
@@ -181,6 +181,8 @@ from the internet, the toolchain included:
   - warm again past the index TTL, which may only revalidate index files.
 - `parallel` runs 16 cold `cargo fetch --locked` at once, each with its own `CARGO_HOME`, and
   counts the upstream fetches against the objects.
+- `revalidate` resolves twice with one `CARGO_HOME`: cargo asks every index file again with the
+  `ETag` it kept, and the cache answers 304.
 - `forms` fetches through the index at the cache's root and through the `[registries]` form.
 - `extras` checks:
   - the rewritten `config.json`;
