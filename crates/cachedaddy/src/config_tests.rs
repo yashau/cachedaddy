@@ -39,6 +39,14 @@ interval = "2m"
 low_water = 90
 orphan_grace = "20m"
 
+[stats]
+interval = "30s"
+hourly_retention = "14d"
+daily_retention = "365d"
+max_groups = 500
+clients = { ci = ["10.1.0.0/16"], office = ["192.0.2.0/24", "2001:db8::/32"] }
+bucket = "1h"
+
 [[listener]]
 address = "[::]:443"
 allow = ["10.0.0.0/8", "2001:db8::/32"]
@@ -248,6 +256,71 @@ fn fills_in_defaults() {
     );
     assert_eq!(config.coordination.type_name, "in-process");
     assert!(config.coordination.settings.is_empty());
+    assert_eq!(config.stats, cachedaddy_core::settings::Stats::default());
+    assert_eq!(
+        config.stats.interval,
+        HumanDuration(Duration::from_secs(60))
+    );
+    assert_eq!(
+        config.stats.hourly_retention,
+        HumanDuration(Duration::from_hours(168))
+    );
+    assert_eq!(
+        config.stats.daily_retention,
+        HumanDuration(Duration::from_hours(24 * 90))
+    );
+    assert_eq!(config.stats.max_groups, 1000);
+    assert_eq!(config.stats.bucket, HumanDuration(Duration::from_hours(1)));
+}
+
+#[test]
+fn the_stats_section_loads() {
+    let config = loaded(FULL, &[]).config;
+    let stats = &config.stats;
+    assert_eq!(stats.interval, HumanDuration(Duration::from_secs(30)));
+    assert_eq!(
+        stats.hourly_retention,
+        HumanDuration(Duration::from_hours(24 * 14))
+    );
+    assert_eq!(
+        stats.daily_retention,
+        HumanDuration(Duration::from_hours(24 * 365))
+    );
+    assert_eq!(stats.max_groups, 500);
+    assert_eq!(stats.clients["office"].len(), 2);
+    assert_eq!(stats.clients["ci"][0].len, 16);
+}
+
+#[test]
+fn stats_settings_are_checked() {
+    let text = format!(
+        "{MINIMAL}\n{}",
+        r#"
+        [stats]
+        interval = "0s"
+        bucket = "7m"
+        hourly_retention = "1m"
+        max_groups = 0
+        clients = { empty = [] }
+        "#
+    );
+    assert_eq!(
+        problems(&text, &[]),
+        [
+            "stats.interval: must be at least 1s",
+            "stats.bucket: must divide an hour into whole seconds (1h, 30m, 1m, 10s...)",
+            "stats.hourly_retention: must be at least bucket (420s)",
+            "stats.max_groups: must be at least 1",
+            "stats.clients.empty: names no address prefix",
+        ]
+    );
+    let short = format!("{MINIMAL}\n[stats]\nbucket = \"1m\"\n");
+    assert_eq!(
+        loaded(&short, &[]).config.stats.bucket,
+        HumanDuration(Duration::from_mins(1))
+    );
+    let bad = format!("{MINIMAL}\n[stats]\nclients = {{ ci = [\"10.1.0.0/33\"] }}\n");
+    assert_eq!(problems(&bad, &[]).len(), 1, "{:?}", problems(&bad, &[]));
 }
 
 #[test]
@@ -559,7 +632,7 @@ fn errors_name_the_key_including_inside_plugin_settings() {
         "cache[3]: missing field `name`",
         "cache.prefix.path_prefix: invalid path prefix \"/x/\"",
         "limits.memory: invalid size \"lots\"",
-        "logs: unknown section; the sections are log, limits, admin, shutdown, spool, touches, eviction, listener, cache, blob, metadata, coordination, exporter, acme, certificate, dns",
+        "logs: unknown section; the sections are log, limits, admin, shutdown, spool, touches, eviction, stats, listener, cache, blob, metadata, coordination, exporter, acme, certificate, dns",
         "listener[0].tls: `cert` needs `key`",
     ];
     assert_eq!(found.len(), expected.len(), "{found:#?}");
@@ -745,6 +818,10 @@ fn a_reload_names_only_the_restart_only_sections_that_changed() {
     assert_eq!(
         changes(&FULL.replace("low_water = 90", "low_water = 80"), &[]),
         ["eviction"]
+    );
+    assert_eq!(
+        changes(&FULL.replace("max_groups = 500", "max_groups = 600"), &[]),
+        ["stats"]
     );
     assert_eq!(
         changes(FULL, &[("CACHEDADDY_LOG__LEVEL", "debug")]),

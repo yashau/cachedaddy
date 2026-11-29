@@ -348,6 +348,89 @@ impl Default for Touches {
     }
 }
 
+/// `[stats]`: the stats history (R38) the admin listener's `/stats` serves.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Stats {
+    /// How often the counts kept in memory are added to the metadata store, in one transaction;
+    /// also at every bucket's end and at shutdown. A crash loses at most this much.
+    pub interval: HumanDuration,
+    /// How long hourly buckets are kept.
+    pub hourly_retention: HumanDuration,
+    /// How long daily buckets are kept.
+    pub daily_retention: HumanDuration,
+    /// The most stats groups a cache counts on their own in one hourly bucket; the rest count
+    /// together as the group `~other`, so a client cannot fill the store with made-up names.
+    pub max_groups: usize,
+    /// Named client address prefixes, each counted on its own: `{ ci = ["10.1.0.0/16"] }`. A
+    /// client in several counts under the longest prefix; one in none is in the cache's totals
+    /// only.
+    pub clients: BTreeMap<String, Vec<AddrPrefix>>,
+    /// The length of an "hour": `1h`. A day is 24 of them. Shorter only to watch buckets roll
+    /// over in a test; it must divide an hour into whole seconds.
+    pub bucket: HumanDuration,
+}
+
+impl Default for Stats {
+    fn default() -> Self {
+        Self {
+            interval: HumanDuration(Duration::from_secs(60)),
+            hourly_retention: HumanDuration(Duration::from_hours(24 * 7)),
+            daily_retention: HumanDuration(Duration::from_hours(24 * 90)),
+            max_groups: 1000,
+            clients: BTreeMap::new(),
+            bucket: HumanDuration(Duration::from_hours(1)),
+        }
+    }
+}
+
+impl Stats {
+    /// What is wrong with these settings, as (key within the table, message) pairs.
+    #[must_use]
+    pub fn problems(&self) -> Vec<(String, String)> {
+        let mut problems = Vec::new();
+        if self.interval.0 < Duration::from_secs(1) {
+            problems.push(("interval".to_owned(), "must be at least 1s".to_owned()));
+        }
+        let bucket = self.bucket.0;
+        if bucket.subsec_nanos() != 0 || bucket.is_zero() || 3600 % bucket.as_secs() != 0 {
+            problems.push((
+                "bucket".to_owned(),
+                "must divide an hour into whole seconds (1h, 30m, 1m, 10s...)".to_owned(),
+            ));
+        }
+        for (key, retention) in [
+            ("hourly_retention", self.hourly_retention),
+            ("daily_retention", self.daily_retention),
+        ] {
+            if retention.0 < bucket {
+                problems.push((
+                    key.to_owned(),
+                    format!("must be at least bucket ({bucket:?})"),
+                ));
+            }
+        }
+        if self.max_groups == 0 {
+            problems.push(("max_groups".to_owned(), "must be at least 1".to_owned()));
+        }
+        for (name, prefixes) in &self.clients {
+            if name.is_empty() || name.len() > 64 || name.chars().any(char::is_control) {
+                problems.push((
+                    format!("clients.{name}"),
+                    "a name is 1 to 64 printable characters".to_owned(),
+                ));
+            }
+            if prefixes.is_empty() {
+                problems.push((
+                    format!("clients.{name}"),
+                    "names no address prefix".to_owned(),
+                ));
+            }
+        }
+        problems
+    }
+}
+
 /// `[eviction]`: how the evictor runs (R31). The limits themselves are `[limits] max_size` and
 /// each cache's `max_size` and `max_idle`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

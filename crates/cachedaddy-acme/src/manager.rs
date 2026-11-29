@@ -31,6 +31,11 @@ use crate::timing;
 /// How long a replica that found another holding the lease waits before looking again.
 const HELD_WAIT: Duration = Duration::from_secs(15);
 
+/// How often a task re-reads the store between its own looks, so a certificate another replica
+/// renewed is served here within about a minute rather than at this replica's own renewal time
+/// (up to 12 hours away): behind a load balancer, replicas serve the same certificate.
+pub const PICK_UP: Duration = Duration::from_mins(1);
+
 /// How long a shutdown waits for an order to delete its challenge records.
 const SHUTDOWN_WAIT: Duration = Duration::from_secs(10);
 
@@ -152,6 +157,8 @@ pub struct Setup {
     pub metadata: Arc<dyn MetadataStore>,
     /// Who orders when several replicas share the state.
     pub coordinator: Arc<dyn Coordinator>,
+    /// How often each task re-reads the store for another replica's certificate: [`PICK_UP`].
+    pub pick_up: Duration,
 }
 
 impl Manager {
@@ -170,6 +177,7 @@ impl Manager {
             providers,
             metadata,
             coordinator,
+            pick_up,
         } = setup;
         let resolvers = if acme.resolvers.is_empty() && !certificates.is_empty() {
             let text = std::fs::read_to_string("/etc/resolv.conf").unwrap_or_default();
@@ -215,6 +223,7 @@ impl Manager {
                 current,
                 ari: None,
                 instruments: Arc::clone(&instruments),
+                pick_up,
                 stop: stop.subscribe(),
             };
             tasks.push(tokio::spawn(keeper.run()));
@@ -328,6 +337,7 @@ struct Keeper {
     current: Option<(Stored, Parsed)>,
     ari: Option<Ari>,
     instruments: Arc<Instruments>,
+    pick_up: Duration,
     stop: watch::Receiver<bool>,
 }
 
@@ -471,9 +481,11 @@ impl Keeper {
             .map_or(timing::MAX_CHECK, |ari| timing::until(ari.check_at, now));
         let reason = match decision {
             Decision::At(at) => {
+                // Each look starts by picking up what the store holds.
                 return Next::Sleep(
                     timing::until(at, now)
                         .min(check)
+                        .min(self.pick_up)
                         .max(Duration::from_secs(1)),
                 );
             }

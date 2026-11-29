@@ -454,3 +454,27 @@ the runner's disk (never in a log); `expired` waits until it is past its `exp` a
 leeway (the job's one-minute timeout plus ten minutes after it was issued) and has it refused.
 `cleanup` deletes the branches and their runs (their artifact with them), unregisters the runner
 and deletes its user and directory; `stop` disables the unit and deletes its data.
+
+## The stats history
+
+[stats.sh](stats.sh) runs on its own unit (`cachedaddy-stats`, plain HTTP on port 18152, admin
+on `127.0.0.1:28152`, data in `/var/lib/cachedaddy-stats`): an `npm` cache at `/npm` and a
+`pypi` cache at `/pypi`, with `[stats]` flushing every `E2E_STATS_INTERVAL` seconds (5) into
+buckets of `E2E_STATS_BUCKET` (`1m`, so a "day" is 24 minutes) and the client's address
+(`E2E_STATS_CLIENT_ADDR`, the host of `E2E_CLIENT`) as the named client `client`. It needs
+`E2E_SERVER`, `E2E_CLIENT`, the binary, and npm, pip and jq on the client; `E2E_STATS_NPM` and
+`E2E_STATS_PIP` name what the clients fetch (a few MB):
+
+```sh
+./stats.sh setup traffic totals restart kill9 rollover stop
+```
+
+`traffic` runs `npm install` and `pip download` through the caches, cold then warm, each into
+empty client caches; `totals` waits for a flush and checks `/stats` per cache against `/metrics`
+(requests, hits, misses, coalesced, bytes served and fetched upstream) and against the access
+lines of the unit's run (requests by result), that every package the clients fetched is a group
+in `/stats/top`, and that the named client made every request; `restart` checks the history is
+unchanged across a SIGTERM and start (the last counts are flushed at shutdown), `kill9` that a
+SIGKILL after a flush loses none of it; `rollover` makes traffic in two consecutive buckets and
+finds two points in the series, and the day holding both; `stop` disables the unit and deletes
+its data.

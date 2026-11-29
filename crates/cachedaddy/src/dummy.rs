@@ -142,6 +142,15 @@ impl api::MetadataStore for Dummy {
     fn adopt_orphans(&self, _: Vec<(Digest, u64)>, _: SystemTime) -> BoxFuture<'_, Result<u64>> {
         fail()
     }
+    fn add_stats(&self, _: api::StatsFlush) -> BoxFuture<'_, Result<()>> {
+        fail()
+    }
+    fn stats(&self, _: api::StatsQuery) -> BoxFuture<'_, Result<Vec<api::StatsRow>>> {
+        fail()
+    }
+    fn prune_stats(&self, _: SystemTime, _: SystemTime) -> BoxFuture<'_, Result<u64>> {
+        fail()
+    }
     fn state(&self, _: String) -> BoxFuture<'_, Result<Option<api::Bytes>>> {
         fail()
     }

@@ -34,6 +34,7 @@ mod metadata;
 mod names;
 mod protocol;
 mod request;
+mod stats;
 mod stream;
 mod write;
 
@@ -50,7 +51,7 @@ pub use blob::{BlobStore, ByteRange};
 pub use config::{ByteSize, HumanDuration, Secret};
 pub use coordination::{Acquired, Coordinator, Lease, LeaseKey};
 pub use digest::{Algorithm, Checksum, Digest};
-pub use dns01::{Dns01Provider, RecordId, TxtRecord};
+pub use dns01::{Dns01Needs, Dns01Provider, RecordId, TxtRecord};
 pub use error::{Error, Result};
 pub use eviction::{EvictionPolicy, Victims};
 pub use export::{
@@ -68,6 +69,7 @@ pub use protocol::{
     Token, TokenRequest, UpstreamRequest, cache_control,
 };
 pub use request::{Headers, Method, Request};
+pub use stats::{Dimension, DimensionKind, Period, StatsCounts, StatsFlush, StatsQuery, StatsRow};
 pub use stream::ByteStream;
 pub use write::{JobToken, Record, Upload, WriteAnswer, WriteCall, WriteOutcome};
 
