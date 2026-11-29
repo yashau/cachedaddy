@@ -344,3 +344,29 @@ client's server, disables the unit and deletes its data.
 The scripts change the server: they restart cachedaddy, add and remove a systemd drop-in, edit
 the github cache's `max_size` in the configuration, and add nftables tables (`e2e_block`, removed
 after the test, and `e2e_acct`, a counter). Use hosts that exist for this.
+
+## The TUF repository cache
+
+[tuf.sh](tuf.sh) runs on its own unit (`cachedaddy-tuf`, plain HTTP on port 18110, admin on
+`127.0.0.1:28110`, data in `/var/lib/cachedaddy-tuf`): one `tuf` cache at `/tuf` in front of
+Sigstore's public-good repository (`E2E_TUF_UPSTREAM`, tuf-repo-cdn.sigstore.dev). It needs
+`E2E_SERVER`, `E2E_CLIENT`, the binary, and mise and pipx on the client (cosign and
+sigstore-python through it); `E2E_TUF_*` at its top change the port, the pinned clients, the
+parallel run and the wait past the TTL. A few MB from the internet:
+
+```sh
+./tuf.sh setup client direct fresh cold warm refresh parallel python stop
+```
+
+`direct` runs `cosign initialize` and `cosign verify-blob` of cosign's own release binary
+against its Sigstore bundle straight from the repository; `cold` and `warm` do the same with a
+new TUF cache each and `cosign initialize --mirror` at the cache, `HTTPS_PROXY` at a closed port
+so cosign can reach nothing else: the metadata and `trusted_root.json` must equal the direct
+run's, and `warm` (within the cache's one-minute TTL) must fetch nothing upstream, nor a second
+verify with the same TUF cache; `refresh` waits past the TTL and verifies with the cold run's TUF
+cache, which may only revalidate the timestamp and probe the next root; `parallel` runs 16 cold
+initialisations and verifies at once on an empty store and counts the upstream fetches against
+the paths; `python` has sigstore-python trust the cache from the repository's root 5 (the first
+python-tuf takes: roots 1 to 3 write `expires` in a form it does not parse, and root 4's own
+signatures do not verify under it), walking every root after it, and verify the same binary;
+`stop` disables the unit and deletes its data.

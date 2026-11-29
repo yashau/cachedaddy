@@ -1,0 +1,56 @@
+# TUF repository caches on one node: filesystem blobs, redb metadata.
+# `cachedaddy check-config --config docs/examples/tuf.toml` prints it resolved, defaults filled in.
+# The reference is design.md, "TUF repositories".
+#
+# Clients name the cache as their TUF mirror and keep the root they already trust: the cache
+# serves the repository's own bytes, which every client verifies against that root.
+#   cosign initialize --mirror https://cache.example.org/tuf    (then every cosign command), or
+#   TUF_MIRROR=https://cache.example.org/tuf TUF_ROOT_JSON=/path/to/root.json cosign verify ...
+#   sigstore --instance https://cache.example.org/tuf trust-instance /path/to/root.json
+#                                                    (then: sigstore --instance ... verify ...)
+#   sigstore-go: tuf.DefaultOptions().WithRepositoryBaseURL("https://cache.example.org/tuf")
+#   python-tuf: Updater(metadata_base_url="https://cache.example.org/tuf",
+#                       target_base_url="https://cache.example.org/tuf/targets/", ...)
+
+[[listener]]
+address = "[::]:443"
+tls = { cert = "/etc/cachedaddy/cert.pem", key = "/etc/cachedaddy/key.pem" }
+
+[[listener]]
+address = "[::]:8080"
+
+# Sigstore's public-good repository, with every default: versioned metadata and hashed targets
+# kept until evicted, timestamp.json fresh for a minute, the next root's 404 remembered for a
+# minute.
+[[cache]]
+name = "tuf"
+type = "tuf"
+hosts = ["cache.example.org"]
+path_prefix = "/tuf"
+max_size = "1GiB"
+
+# Sigstore's staging repository.
+[[cache]]
+name = "tuf-staging"
+type = "tuf"
+hosts = ["cache.example.org"]
+path_prefix = "/tuf-staging"
+upstream = "https://tuf-repo-cdn.sigstage.dev"
+
+# GitHub's repository, for attestations signed by GitHub's own Sigstore instance (`gh
+# attestation verify`), served from GitHub Pages behind a CDN that keeps files ten minutes: a
+# timestamp older than the cached one is not taken.
+[[cache]]
+name = "tuf-github"
+type = "tuf"
+hosts = ["cache.example.org"]
+path_prefix = "/tuf-github"
+upstream = "https://tuf-repo.github.com"
+
+[blob]
+type = "fs"
+path = "/var/lib/cachedaddy/blobs"
+
+[metadata]
+type = "redb"
+path = "/var/lib/cachedaddy/metadata.redb"
