@@ -242,6 +242,126 @@ impl Default for Admin {
     }
 }
 
+/// `[internal]`: the listener other replicas stream in-flight fetches from (design.md,
+/// *Coalescing*, *Streaming between replicas*), never a client listener. Off unless configured;
+/// only for replicas (`[coordination] type = "postgres"`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Internal {
+    /// Where it listens, such as `0.0.0.0:9465`.
+    pub address: SocketAddr,
+    /// The `host:port` other replicas dial, recorded in the fetch leases this replica holds:
+    /// its pod IP on Kubernetes. Default: `address`, unless that is a wildcard or port 0.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub advertise: Option<String>,
+    /// The cluster's shared secret, at least 32 bytes: requests between replicas are signed
+    /// with it (HMAC-SHA256). Every replica has the same one.
+    pub secret: Secret,
+    /// A second secret accepted beside `secret` but never signed with: the one being rotated
+    /// in or out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rotating_secret: Option<Secret>,
+    /// How far a signed request's time may be from this replica's clock (default `30s`); its
+    /// nonce is remembered for twice that, so a request is accepted once.
+    #[serde(default = "default_window")]
+    pub window: HumanDuration,
+    /// Peer address prefixes allowed; empty allows all.
+    #[serde(default)]
+    pub allow: Vec<AddrPrefix>,
+    /// TLS from files for the listener, and the roots replicas verify each other by; plain
+    /// HTTP if absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls: Option<InternalTls>,
+}
+
+/// `[internal.tls]`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InternalTls {
+    /// This replica's certificate chain.
+    pub cert: PathBuf,
+    /// Its private key.
+    pub key: PathBuf,
+    /// The CA certificates other replicas' certificates are verified by; the Mozilla roots if
+    /// absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ca_file: Option<PathBuf>,
+    /// The name other replicas' certificates are verified for, when it is not their advertised
+    /// host (a pod IP no certificate names).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_name: Option<String>,
+}
+
+const fn default_window() -> HumanDuration {
+    HumanDuration(Duration::from_secs(30))
+}
+
+/// The shortest shared secret accepted, in bytes: HMAC-SHA256's output size.
+pub const MIN_SECRET: usize = 32;
+
+impl Internal {
+    /// The address other replicas dial: `advertise`, or `address` unless it is a wildcard or
+    /// port 0.
+    #[must_use]
+    pub fn advertised(&self) -> Option<String> {
+        match &self.advertise {
+            Some(advertise) => Some(advertise.clone()),
+            None if self.address.ip().is_unspecified() || self.address.port() == 0 => None,
+            None => Some(self.address.to_string()),
+        }
+    }
+
+    /// What this replica's fetch leases name as their owner: its internal endpoint's URL.
+    #[must_use]
+    pub fn owner(&self) -> Option<String> {
+        let scheme = if self.tls.is_some() { "https" } else { "http" };
+        self.advertised().map(|host| format!("{scheme}://{host}"))
+    }
+
+    /// What is wrong with it, as `(key, message)` pairs.
+    #[must_use]
+    pub fn problems(&self) -> Vec<(&'static str, String)> {
+        let mut problems = Vec::new();
+        match self.advertised() {
+            None => problems.push((
+                "advertise",
+                format!(
+                    "missing: {} is not an address other replicas can dial; set the host:port \
+                     they reach this one at",
+                    self.address
+                ),
+            )),
+            Some(host) => {
+                let valid = host
+                    .parse::<http::uri::Authority>()
+                    .is_ok_and(|a| a.port_u16().is_some_and(|p| p != 0) && a.as_str() == host);
+                if !valid {
+                    problems.push(("advertise", format!("{host:?} is not a host:port")));
+                }
+            }
+        }
+        for (key, secret) in [
+            ("secret", Some(&self.secret)),
+            ("rotating_secret", self.rotating_secret.as_ref()),
+        ] {
+            if let Some(secret) = secret
+                && secret.expose().len() < MIN_SECRET
+            {
+                problems.push((
+                    key,
+                    format!(
+                        "too short: at least {MIN_SECRET} bytes (`openssl rand -hex 32` makes one)"
+                    ),
+                ));
+            }
+        }
+        if self.window.0 < Duration::from_secs(1) || self.window.0 > Duration::from_mins(10) {
+            problems.push(("window", "must be from 1s to 10m".to_owned()));
+        }
+        problems
+    }
+}
+
 /// `[shutdown]`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -532,6 +652,35 @@ pub struct Fetch {
     /// The smallest object fetched in parts; smaller ones, and any object whose upstream does
     /// not offer ranges with a strong validator, are fetched whole.
     pub parts_above: ByteSize,
+    /// Timeouts for particular upstreams, by URL prefix (`"https://mirror.example.org"`, or with
+    /// a path): each key set replaces the table's own for requests to an upstream whose URL it
+    /// prefixes (the longest prefix wins), and for that request's redirects and parts. Keys left
+    /// out are the table's. For a cache that lists several upstreams or mirrors, a slow far one
+    /// given longer, a near one shorter.
+    pub upstreams: BTreeMap<String, UpstreamTimeouts>,
+}
+
+/// One upstream's timeouts in a cache's `fetch.upstreams`; each one left out is the cache's.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct UpstreamTimeouts {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub connect_timeout: Option<HumanDuration>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub response_timeout: Option<HumanDuration>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub read_timeout: Option<HumanDuration>,
+}
+
+/// The timeouts one upstream request is made with ([`Fetch::timeouts`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Timeouts {
+    /// For a TCP connection and its TLS handshake.
+    pub connect: Duration,
+    /// For the response head, once asked.
+    pub response: Duration,
+    /// Between two bytes of the body.
+    pub read: Duration,
 }
 
 /// The most connections one object may be fetched over.
@@ -556,6 +705,7 @@ impl Default for Fetch {
             parts: 4,
             part_size: ByteSize(16 << 20),
             parts_above: ByteSize(64 << 20),
+            upstreams: BTreeMap::new(),
         }
     }
 }
@@ -636,7 +786,50 @@ impl Fetch {
                 ));
             }
         }
+        for (prefix, timeouts) in &self.upstreams {
+            if let Some(problem) = prefix_problem(prefix) {
+                problems.push((format!("upstreams.{prefix:?}"), problem));
+            }
+            let set = [
+                ("connect_timeout", timeouts.connect_timeout),
+                ("response_timeout", timeouts.response_timeout),
+                ("read_timeout", timeouts.read_timeout),
+            ];
+            if set.iter().all(|(_, value)| value.is_none()) {
+                problems.push((
+                    format!("upstreams.{prefix:?}"),
+                    "sets no timeout: give connect_timeout, response_timeout or read_timeout"
+                        .to_owned(),
+                ));
+            }
+            for (key, value) in set {
+                if value.is_some_and(|value| value.0.is_zero()) {
+                    problems.push((
+                        format!("upstreams.{prefix:?}.{key}"),
+                        "must be longer than 0ms".to_owned(),
+                    ));
+                }
+            }
+        }
         problems
+    }
+
+    /// The timeouts for a request to the upstream at `url`: the cache's, with those of the
+    /// longest `upstreams` prefix of it in their place.
+    #[must_use]
+    pub fn timeouts(&self, url: &str) -> Timeouts {
+        let own = self
+            .upstreams
+            .iter()
+            .filter(|(prefix, _)| prefixes(prefix, url))
+            .max_by_key(|(prefix, _)| prefix.len())
+            .map(|(_, timeouts)| timeouts);
+        let pick = |own: Option<HumanDuration>, cache: HumanDuration| own.unwrap_or(cache).0;
+        Timeouts {
+            connect: pick(own.and_then(|t| t.connect_timeout), self.connect_timeout),
+            response: pick(own.and_then(|t| t.response_timeout), self.response_timeout),
+            read: pick(own.and_then(|t| t.read_timeout), self.read_timeout),
+        }
     }
 
     /// Whether a redirect may lead to `host` (lowercase, no port): one of `redirect_hosts`.
@@ -644,6 +837,38 @@ impl Fetch {
     pub fn redirect_allowed(&self, host: &str) -> bool {
         host_matches(&self.redirect_hosts, host)
     }
+}
+
+/// Whether the `fetch.upstreams` key `prefix` prefixes `url` at a boundary: the whole URL, or
+/// followed by `/` or `?` (or by `:` and a port, for a key that is a bare origin without one),
+/// so `https://a.example` neither matches `https://a.example.org` nor `https://a.example/xy`
+/// for a key ending `/x`; a key ending with `/` matches anything below it.
+fn prefixes(prefix: &str, url: &str) -> bool {
+    let Some(rest) = url
+        .get(..prefix.len())
+        .filter(|head| head.eq_ignore_ascii_case(prefix))
+    else {
+        return false;
+    };
+    let rest = &url[rest.len()..];
+    let bare_origin = prefix
+        .split_once("://")
+        .is_some_and(|(_, authority)| !authority.contains(['/', ':']));
+    prefix.ends_with('/')
+        || rest.is_empty()
+        || rest.starts_with(['/', '?'])
+        || (bare_origin && rest.starts_with(':'))
+}
+
+/// What is wrong with a `fetch.upstreams` key, if anything: it must be an `http://` or
+/// `https://` URL with a host, without a query or fragment.
+fn prefix_problem(prefix: &str) -> Option<String> {
+    let valid = prefix.parse::<http::Uri>().is_ok_and(|uri| {
+        matches!(uri.scheme_str(), Some("http" | "https"))
+            && uri.host().is_some_and(|host| !host.is_empty())
+            && uri.query().is_none()
+    }) && !prefix.contains('#');
+    (!valid).then(|| "not an http:// or https:// URL prefix with a host (and no query)".to_owned())
 }
 
 /// Whether `host` (lowercase, no port) is one of `patterns`: exact names, or `*.example.com` for
@@ -658,4 +883,83 @@ pub fn host_matches(patterns: &[String], host: &str) -> bool {
                     .is_some_and(|label| label.ends_with('.') && label.len() > 1)
             })
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+    use std::time::Duration;
+
+    use cachedaddy_api::HumanDuration;
+
+    use super::{Fetch, Timeouts, UpstreamTimeouts, prefixes};
+
+    fn secs(n: u64) -> HumanDuration {
+        HumanDuration(Duration::from_secs(n))
+    }
+
+    #[test]
+    fn an_upstream_prefix_matches_at_a_boundary() {
+        assert!(prefixes("https://a.example", "https://a.example"));
+        assert!(prefixes("https://a.example", "https://a.example/x/y"));
+        assert!(prefixes("https://a.example", "https://a.example?q"));
+        assert!(prefixes("https://a.example", "https://a.example:8443/x"));
+        assert!(prefixes("HTTPS://A.example", "https://a.example/x"));
+        assert!(!prefixes("https://a.example", "https://a.example.org/x"));
+        assert!(!prefixes("https://a.example", "http://a.example/x"));
+        assert!(!prefixes(
+            "https://a.example:8443",
+            "https://a.example:84430/"
+        ));
+        assert!(prefixes("https://a.example/x", "https://a.example/x/y"));
+        assert!(!prefixes("https://a.example/x", "https://a.example/xy"));
+        assert!(prefixes("https://a.example/x/", "https://a.example/x/y"));
+        assert!(!prefixes("https://a.example/x/y", "https://a.example/x"));
+    }
+
+    #[test]
+    fn an_upstream_takes_its_longest_prefix_and_inherits_the_rest() {
+        let fetch = Fetch {
+            upstreams: BTreeMap::from([
+                (
+                    "https://far.example".to_owned(),
+                    UpstreamTimeouts {
+                        connect_timeout: Some(secs(20)),
+                        response_timeout: Some(secs(90)),
+                        read_timeout: None,
+                    },
+                ),
+                (
+                    "https://far.example/slow".to_owned(),
+                    UpstreamTimeouts {
+                        read_timeout: Some(secs(300)),
+                        ..UpstreamTimeouts::default()
+                    },
+                ),
+            ]),
+            ..Fetch::default()
+        };
+        let cache = Timeouts {
+            connect: Duration::from_secs(10),
+            response: Duration::from_secs(30),
+            read: Duration::from_secs(60),
+        };
+        assert_eq!(fetch.timeouts("https://near.example/a"), cache);
+        assert_eq!(
+            fetch.timeouts("https://far.example/a"),
+            Timeouts {
+                connect: Duration::from_secs(20),
+                response: Duration::from_secs(90),
+                ..cache
+            }
+        );
+        // The longest prefix alone: what it leaves out is the cache's, not the shorter key's.
+        assert_eq!(
+            fetch.timeouts("https://far.example/slow/b"),
+            Timeouts {
+                read: Duration::from_secs(300),
+                ..cache
+            }
+        );
+    }
 }

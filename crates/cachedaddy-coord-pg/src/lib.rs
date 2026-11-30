@@ -39,8 +39,9 @@ pub struct Config {
     /// How long a lease lasts unless renewed (default `30s`, at least `1s`); a fetch renews it
     /// every third of what is left.
     pub lease: HumanDuration,
-    /// What other replicas are told holds a lease: this replica's internal address (`host:port`)
-    /// once replicas stream from each other; default its host name and process id.
+    /// What other replicas are told holds a lease: with `[internal]`, which sets it, this
+    /// replica's internal endpoint (`http://host:port`), which they stream its fetches from;
+    /// otherwise a name for the logs, by default its host name and process id.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub owner: Option<String>,
     /// The connection.

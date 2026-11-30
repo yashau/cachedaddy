@@ -26,6 +26,7 @@ pub(crate) mod hygiene;
 pub(crate) mod memory;
 mod parts;
 mod range;
+mod remote;
 mod spool;
 pub(crate) mod stream;
 pub(crate) mod upstream;
@@ -37,7 +38,7 @@ pub(crate) mod tests;
 use std::collections::HashMap;
 use std::fmt;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, SystemTime};
 
 use bytes::{Bytes, BytesMut};
@@ -59,6 +60,7 @@ use tracing::{Instrument as _, debug, error, info, info_span, warn};
 use self::flight::{End, Flight, Guard, Head, Settled, State, Streaming};
 use self::memory::{Cached, Memory, Missing};
 use self::range::Wanted;
+pub use self::remote::Endpoint;
 use self::spool::Spool;
 use self::stream::{next, unfold};
 use self::upstream::{Answer, Client, Failure};
@@ -190,6 +192,8 @@ struct Inner {
     releasing: watch::Sender<usize>,
     /// Derivations of coded variants that may run at once: half the CPUs, at least one.
     derivations: tokio::sync::Semaphore,
+    /// Streams fetches other replicas lead, when this one runs an internal listener.
+    peer: OnceLock<crate::replica::Peer>,
     /// Makes every spool write fail with this error, to test a full disk.
     #[cfg(test)]
     spool_fault: Mutex<Option<std::io::ErrorKind>>,
@@ -237,6 +241,7 @@ impl Fetcher {
             derivations: tokio::sync::Semaphore::new(
                 std::thread::available_parallelism().map_or(1, |n| (n.get() / 2).max(1)),
             ),
+            peer: OnceLock::new(),
             #[cfg(test)]
             spool_fault: Mutex::new(None),
         });
@@ -254,6 +259,28 @@ impl Fetcher {
     /// The metadata store's; those touches are lost, which only makes eviction a little early.
     pub async fn flush(&self) -> Result<usize> {
         self.inner.flush().await
+    }
+
+    /// Streams between replicas (`[internal]`): from now on a fetch whose lease another replica
+    /// holds streams that replica's fetch in flight from its internal endpoint, and the
+    /// [`Endpoint`] returned serves this replica's fetches to the others (once
+    /// [`crate::Server::start_internal`] listens with it). Call it once, before serving.
+    ///
+    /// # Errors
+    ///
+    /// If `internal` has no address other replicas can dial, its CA file cannot be read, or it
+    /// was called before.
+    pub fn stream_between_replicas(
+        &self,
+        internal: &settings::Internal,
+    ) -> std::result::Result<Endpoint, String> {
+        let endpoint = Endpoint::new(Arc::clone(&self.inner), internal)?;
+        let peer = crate::replica::Peer::new(internal)?;
+        self.inner
+            .peer
+            .set(peer)
+            .map_err(|_| "streaming between replicas is set up already".to_owned())?;
+        Ok(endpoint)
     }
 
     /// Stops the periodic flush and flushes once more: call it once the server has drained.
@@ -656,8 +683,31 @@ fn set_cache_control(headers: &mut HeaderMap, route: &Route, plan: &Plan, fetche
     }
 }
 
-/// The head a body streamed from its spool is served with, from upstream's fields.
-fn streaming_head(route: &Route, plan: &Plan, upstream: &HeaderMap, length: Option<u64>) -> Head {
+/// The fields of upstream's answer another replica streaming its body is sent: what an entry
+/// stores (`content-encoding` too: the other replica drops it as this one does) and the
+/// validators. Never upstream's other fields, such as a cookie.
+fn forwarded(route: &Route, plan: &Plan, upstream: &HeaderMap) -> HeaderMap {
+    let mut headers = header_map(&with_kept(
+        stored_headers(upstream, route.protocol.stored_fields()),
+        &kept_headers(route, plan, upstream),
+    ));
+    for name in [header::ETAG, header::LAST_MODIFIED] {
+        if let Some(value) = upstream.get(&name) {
+            headers.insert(name, value.clone());
+        }
+    }
+    headers
+}
+
+/// The head a body streamed from its spool is served with, from upstream's fields, and the
+/// digests it is verified against.
+fn streaming_head(
+    route: &Route,
+    plan: &Plan,
+    upstream: &HeaderMap,
+    length: Option<u64>,
+    checksums: Vec<Checksum>,
+) -> Head {
     let coded = Inner::coded(route, plan);
     let mut headers = header_map(&with_kept(
         entry_headers(upstream, route.protocol.stored_fields(), coded),
@@ -681,6 +731,8 @@ fn streaming_head(route: &Route, plan: &Plan, upstream: &HeaderMap, length: Opti
         headers,
         length,
         coded,
+        forward: forwarded(route, plan, upstream),
+        checksums,
     }
 }
 
@@ -1011,9 +1063,7 @@ impl Inner {
         let body = if request.method == Method::Head {
             Body::empty()
         } else {
-            Body::stream(ByteStream::new(
-                answer.into_stream(route.fetch.read_timeout.0, &self.metrics),
-            ))
+            Body::stream(ByteStream::new(answer.into_stream(&self.metrics)))
         };
         let mut response = Response::new(body);
         *response.status_mut() = status;
@@ -1548,13 +1598,16 @@ impl Inner {
         };
         let guard = Guard(Arc::clone(&flight));
         let lease_key = LeaseKey::fetch(job.key.clone());
-        // Another replica holding the lease is fetching the key. Until replicas stream from each
-        // other, this fetch waits for that lease to be released (the owner releases only after
-        // its commit) or to lapse, then takes it: if the owner committed, the entry is served
-        // from the shared stores; if it did not (its fetch failed, or it died), this replica
-        // fetches. So a key is fetched once across replicas, and no client gets a 503 for it.
+        // Another replica holding the lease is fetching the key. With an internal listener this
+        // fetch streams that replica's body as it lands (once per owner; the holder commits).
+        // Otherwise, or if that fails before a body starts, it waits for that lease to be
+        // released (the owner releases only after its commit) or to lapse, then takes it: if
+        // the owner committed, the entry is served from the shared stores; if it did not (its
+        // fetch failed, or it died), this replica fetches. So a key is fetched once across
+        // replicas, and no client gets a 503 for it.
         let mut waited = false;
         let mut pause = HELD_POLL;
+        let mut asked: Option<String> = None;
         loop {
             match self.coordinator.acquire(lease_key.clone()).await {
                 Ok(Acquired::Granted(lease)) => {
@@ -1617,6 +1670,15 @@ impl Inner {
                     break;
                 }
                 Ok(Acquired::Held { owner }) => {
+                    if let Some(peer) = self.peer.get()
+                        && asked.as_deref() != Some(owner.as_str())
+                    {
+                        asked = Some(owner.clone());
+                        match self.stream_from(peer, &flight, &job, &owner).await {
+                            Ok(()) => break,
+                            Err(fallback) => self.fell_back(&job, &owner, &fallback),
+                        }
+                    }
                     if !waited {
                         debug!(cache = %job.route.name, key = %job.key.key, %owner, "another replica is fetching this; waiting for its commit");
                     }
@@ -1767,7 +1829,7 @@ impl Inner {
             }
             Ok(answer) if matches!(answer.status, StatusCode::NOT_FOUND | StatusCode::GONE) => {
                 let status = answer.status;
-                let kept = self.missing_answer(job, answer).await;
+                let kept = self.missing_answer(answer).await;
                 self.remember_missing(flight, job, status, None, kept);
             }
             // Still refused once the token flow ran.
@@ -1873,9 +1935,7 @@ impl Inner {
         let _ = flight.upstream.set(answer.elapsed);
         let headers = answer.headers.clone();
         // A HEAD has no body; reading its end records the call's duration.
-        let _ = answer
-            .read_whole(0, route.fetch.read_timeout.0, &self.metrics)
-            .await;
+        let _ = answer.read_whole(0, &self.metrics).await;
         self.metrics.not_modified.add(1, &attributes(route));
         self.renew_entry(flight, job, old, &headers).await
     }
@@ -1967,7 +2027,7 @@ impl Inner {
     /// words the answer. It costs no more than the round trip already made, and it is what the
     /// ecosystem's clients show: Go prints a `text/plain` answer's first lines (`unknown
     /// revision`), npm and cargo a JSON error's message, OCI clients `{"errors":[...]}`.
-    async fn missing_answer(&self, job: &Job, answer: Answer) -> Option<Arc<Missing>> {
+    async fn missing_answer(&self, answer: Answer) -> Option<Arc<Missing>> {
         let content_type = answer.headers.get(header::CONTENT_TYPE).cloned();
         let value = answer
             .headers
@@ -1979,11 +2039,7 @@ impl Inner {
             // A coding the cache does not decode: not kept.
             coding::Form::Other => return None,
         };
-        let read_timeout = job.route.fetch.read_timeout.0;
-        let body = answer
-            .read_whole(MAX_MISSING, read_timeout, &self.metrics)
-            .await
-            .ok()?;
+        let body = answer.read_whole(MAX_MISSING, &self.metrics).await.ok()?;
         let body = match coding {
             None => body,
             Some(coding) => {
@@ -2116,6 +2172,7 @@ impl Inner {
                     &job.plan,
                     &upstream_headers,
                     declared,
+                    expected.clone(),
                 )),
                 spool: spool.clone(),
                 written: 0,
@@ -2198,7 +2255,7 @@ impl Inner {
         publish: bool,
     ) -> std::result::Result<(Hashes, u64), String> {
         let route = &job.route;
-        let mut body = answer.into_stream(route.fetch.read_timeout.0, &self.metrics);
+        let mut body = answer.into_stream(&self.metrics);
         let mut hasher = Hashes::new(expected, all);
         let mut written = 0u64;
         while let Some(chunk) = next(&mut body).await {

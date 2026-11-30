@@ -112,10 +112,11 @@ pub struct Lease {
 pub enum Acquired {
     /// This replica holds the lease and fetches.
     Granted(Lease),
-    /// Another replica holds it; stream from its internal endpoint at `owner` (`host:port`)
-    /// while in flight, or from the blob store once committed.
+    /// Another replica holds it; stream from its internal endpoint at `owner` while in flight,
+    /// or from the blob store once committed.
     Held {
-        /// The owner's internal address.
+        /// The owner's internal endpoint (`http://host:port`, or `https://`) when it runs one
+        /// (`[internal]`); otherwise a name for the logs.
         owner: String,
     },
 }

@@ -37,7 +37,9 @@ use crate::{Drained, InProcessCoordinator, Metrics, Route, RouteTable, Server, S
 
 mod dependent;
 mod parts;
+mod replicas;
 mod telemetry;
+mod timeouts;
 mod write;
 
 // ---------------------------------------------------------------------------------------------
@@ -450,6 +452,11 @@ async fn upstream_answer(
                 &[("content-length", &length)],
                 data_body(len, Some(Arc::clone(&state))),
             )
+        }
+        // `/gated` without a length: only the stream's end says whether the body is whole.
+        ["gated-chunked", len] => {
+            let len: u64 = len.parse().unwrap();
+            reply(200, &[], data_body(len, Some(Arc::clone(&state))))
         }
         ["ranged", mode, len] => parts::ranged(&state, headers, mode, len.parse().unwrap()),
         ["chunked", len] => {
@@ -929,6 +936,8 @@ pub(crate) struct Harness {
     pub(crate) blob: Arc<dyn BlobStore>,
     pub(crate) metadata: Arc<dyn MetadataStore>,
     pub(crate) metrics: Arc<Metrics>,
+    /// The internal listener's address, when it runs one.
+    pub(crate) internal: Option<SocketAddr>,
 }
 
 /// Wraps the stores the harness opens, as a test double does.
@@ -949,6 +958,10 @@ pub(crate) struct Setup {
     pub(crate) telemetry: Option<crate::Telemetry>,
     /// The cache's auth schemes; none by default.
     pub(crate) auth: Vec<(String, Arc<dyn cachedaddy_api::AuthScheme>)>,
+    /// The internal listener other replicas stream from; none by default.
+    pub(crate) internal: Option<crate::settings::Internal>,
+    /// Timeouts of the fake upstream's own (`fetch.upstreams`, keyed by its URL and port).
+    pub(crate) upstream_timeouts: Option<crate::settings::UpstreamTimeouts>,
 }
 
 impl Default for Setup {
@@ -977,6 +990,8 @@ impl Default for Setup {
             coordinator: None,
             telemetry: None,
             auth: Vec::new(),
+            internal: None,
+            upstream_timeouts: None,
         }
     }
 }
@@ -1045,7 +1060,13 @@ impl Harness {
             auth: setup.auth,
             anonymous_from: Vec::new(),
             validator: None,
-            fetch: setup.fetch,
+            fetch: {
+                let mut fetch = setup.fetch;
+                if let Some(timeouts) = setup.upstream_timeouts {
+                    fetch.upstreams.insert(format!("http://{up}"), timeouts);
+                }
+                fetch
+            },
         };
         let server = Server::start(
             Spec {
@@ -1065,6 +1086,7 @@ impl Harness {
         .await
         .unwrap();
         let address = server.addresses().await[0];
+        let internal = internal(setup.internal, &fetcher, &server).await;
         Self {
             _dir: dir,
             upstream,
@@ -1076,6 +1098,7 @@ impl Harness {
             blob,
             metadata,
             metrics,
+            internal,
         }
     }
 
@@ -1170,6 +1193,16 @@ impl Harness {
         let Self { _dir: dir, .. } = self;
         (drained, dir)
     }
+}
+
+/// Streams between replicas when `settings` asks: the internal listener's address.
+async fn internal(
+    settings: Option<crate::settings::Internal>,
+    fetcher: &Fetcher,
+    server: &Server,
+) -> Option<SocketAddr> {
+    let endpoint = fetcher.stream_between_replicas(&settings?).unwrap();
+    Some(server.start_internal(endpoint).await.unwrap())
 }
 
 /// The metadata store in `dir`, opened again.
