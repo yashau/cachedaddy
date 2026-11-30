@@ -25,8 +25,9 @@ pub struct Route {
     pub max_request_body: u64,
     /// The protocol plugin.
     pub protocol: Arc<dyn Protocol>,
-    /// Its auth schemes; empty for anonymous access. A request passes when any allows it.
-    pub auth: Vec<Arc<dyn AuthScheme>>,
+    /// Its auth schemes by their `[[auth]]` names (the `scheme` of the auth metric); empty for
+    /// anonymous access. A request passes when any allows it.
+    pub auth: Vec<(String, Arc<dyn AuthScheme>)>,
     /// Client address prefixes whose requests without a credential are admitted as
     /// [`cachedaddy_api::Principal::ANONYMOUS`]; empty for none. Only with `auth`: a credential
     /// sent from them is still checked.

@@ -1505,8 +1505,10 @@ fn static_principals_take_secrets_from_files_and_the_environment() {
     let who = |token: &str| {
         let credential = cachedaddy_api::Credential::Token(token.to_owned());
         match runtime.block_on(scheme.authenticate(&credential)) {
-            cachedaddy_api::AuthDecision::Allow(principal) => Some(principal.0),
-            cachedaddy_api::AuthDecision::Deny => None,
+            cachedaddy_api::AuthDecision::Allow(principal) => Some(principal.name),
+            cachedaddy_api::AuthDecision::Deny | cachedaddy_api::AuthDecision::Unavailable(_) => {
+                None
+            }
         }
     };
     assert_eq!(who("file-token-0123456789").as_deref(), Some("ci"));

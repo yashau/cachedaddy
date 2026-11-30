@@ -46,7 +46,17 @@ pub fn routes(
             allow: common.allow.clone(),
             max_request_body: common.max_request_body.0,
             protocol,
-            auth: resolve(&common.auth, schemes)?,
+            auth: common
+                .auth
+                .iter()
+                .map(|name| {
+                    schemes
+                        .iter()
+                        .find(|(built, _)| built == name)
+                        .map(|(_, scheme)| (name.as_str().to_owned(), Arc::clone(scheme)))
+                        .ok_or_else(|| format!("auth scheme {name} was not built"))
+                })
+                .collect::<Result<_, _>>()?,
             anonymous_from: common.anonymous_from.clone(),
             // A writing cache without one refuses every token.
             validator: validators
