@@ -20,7 +20,7 @@ use tracing::{Instrument as _, Span, error, info, info_span, warn};
 use crate::auth::{self, Failures};
 use crate::body::{Body, Tap};
 use crate::forwarded;
-use crate::handler::{Handler, Outcome, Response, Served, Verbatim};
+use crate::handler::{Handler, MinAgeNote, Outcome, Response, Served, Verbatim};
 use crate::listener::{Conn, Service, Settings};
 use crate::metrics::Metrics;
 use crate::net::allowed;
@@ -119,6 +119,7 @@ impl Service for Router {
             metrics,
             outcome: None,
             served: None,
+            min_age: None,
             group: std::sync::OnceLock::new(),
             principal: None,
             written: false,
@@ -733,6 +734,8 @@ struct Record {
     outcome: Option<Outcome>,
     /// The entry a cached answer is about, if the handler named one.
     served: Option<Served>,
+    /// What the cache's minimum release age did, if anything.
+    min_age: Option<MinAgeNote>,
     /// The stats group the protocol named for the request, once classified.
     group: std::sync::OnceLock<String>,
     /// Who the cache's auth schemes allowed the request as, if it has schemes.
@@ -747,6 +750,7 @@ impl Record {
         self.status = Some(response.status().as_u16());
         self.outcome = response.extensions().get::<Outcome>().copied();
         self.served = response.extensions().get::<Served>().cloned();
+        self.min_age = response.extensions().get::<MinAgeNote>().copied();
         self.length = response
             .headers()
             .get(header::CONTENT_LENGTH)
@@ -851,6 +855,8 @@ impl Tap for Record {
             key,
             fetched_at_ms,
             stale_fetched_at_ms,
+            min_age = self.min_age.map(|note| note.decision),
+            min_age_held = self.min_age.map(|note| note.held),
             principal = self.principal.as_deref(),
             client = %self.client,
             trace_id = %self.trace_id,

@@ -11,6 +11,8 @@
 #   GIT_CONFIG_VALUE_0=https://github.com/
 # Push keeps going to the server: add `pushInsteadOf` nowhere, and the cache answers a push 405.
 # Clone and fetch work over protocol v2 (git's default) and v0/v1.
+# Git LFS downloads follow the same rule: git-lfs takes its server from the rewritten remote URL
+# (<cache>/<repo>.git/info/lfs), so nothing else is set on the client.
 
 [[listener]]
 address = "[::]:443"
@@ -43,6 +45,21 @@ path_prefix = "/gitlab"
 upstream = "https://gitlab.com"
 refs_ttl = "30s"
 pack_ttl = "1d"
+max_request_body = "8MiB"
+fetch = { response_timeout = "120s" }
+
+# Hugging Face's model and dataset repositories: git plus Git LFS, whose objects the batch API
+# links on regional CDN names below hf.co (the default lfs_hosts for huggingface.co, written out
+# here). Batch answers fresh for 5 minutes.
+#   git config --global url."https://cache.example.org/hf/".insteadOf "https://huggingface.co/"
+[[cache]]
+name = "hf"
+type = "git"
+hosts = ["cache.example.org"]
+path_prefix = "/hf"
+upstream = "https://huggingface.co"
+lfs_hosts = ["*.hf.co"]
+lfs_batch_ttl = "5m"
 max_request_body = "8MiB"
 fetch = { response_timeout = "120s" }
 

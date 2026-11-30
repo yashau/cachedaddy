@@ -52,7 +52,7 @@ registry line. Nothing in the core changes.
 
 | Trait | Plugins | The core guarantees | A plugin must |
 |---|---|---|---|
-| Protocol | oci, apt, npm, pypi, maven, go, crates, composer, http, git, actions, tuf | routing, access, storage, coalescing, freshness bookkeeping, revalidation, stale-on-failure, ranges, eviction, stats, metrics; every response streamed | map a request to a cache key, a class (immutable, mutable with TTL, synthesised, pass-through, write) and an upstream request; give expected digests where known; rewrite or synthesise documents (pure, bounded by the memory cap); plan a request from another cached document (`Class::Dependent`: `dependency`, `resolve`, and `unresolved` for a plan without it); parse a client write and word what came of it (`Class::Write`: `write_call`, `write_answer`, `streams_body`); name its stats group; optionally set its negative TTL, name an upstream's redirect hosts (`redirect_hosts`), keep a POST through a 301 or 302 (`redirect_keeps_post`), answer an upstream's token challenge (`token_request`, `token`, `token_scope`), revalidate by `HEAD` (`head_validator`), record an object under its digest too (`digest_key`), answer an upstream's final 401 or 403 (`upstream_refused`), keep upstream fields of its own with an entry (`stored_fields`), keep the cache's upstream fields from an upstream they do not belong to (`upstream_credentials`), name the digests (SHA-256, SHA-1, SHA-512) a request, an answer or another document of the cache gives (`request_checksums`, `answer_checksums`, `checksum_documents`, `document_checksums`), word the core's errors (`error_document`), the `Cache-Control` clients get (`cache_control`), which documents may travel coded (`compressible`) and which upstream fields mark an older answer (`kept_headers`, `older`); never touch storage or the network directly |
+| Protocol | oci, apt, npm, pypi, maven, go, crates, composer, http, git, actions, tuf | routing, access, storage, coalescing, freshness bookkeeping, revalidation, stale-on-failure, ranges, eviction, stats, metrics; every response streamed | map a request to a cache key, a class (immutable, mutable with TTL, synthesised, pass-through, write) and an upstream request; give expected digests where known; rewrite or synthesise documents (pure, bounded by the memory cap); plan a request from another cached document (`Class::Dependent`: `dependency`, `resolve`, and `unresolved` for a plan without it); parse a client write and word what came of it (`Class::Write`: `write_call`, `write_answer`, `streams_body`); name its stats group; optionally set its negative TTL, name an upstream's redirect hosts (`redirect_hosts`), keep a POST through a 301 or 302 (`redirect_keeps_post`), answer an upstream's token challenge (`token_request`, `token`, `token_scope`), revalidate by `HEAD` (`head_validator`), record an object under its digest too (`digest_key`), answer an upstream's final 401 or 403 (`upstream_refused`), keep upstream fields of its own with an entry (`stored_fields`), keep the cache's upstream fields from an upstream they do not belong to (`upstream_credentials`), name the digests (SHA-256, SHA-1, SHA-512) a request, an answer or another document of the cache gives (`request_checksums`, `answer_checksums`, `checksum_documents`, `document_checksums`), word the core's errors (`error_document`), the `Cache-Control` clients get (`cache_control`), which documents may travel coded (`compressible`) and which upstream fields mark an older answer (`kept_headers`, `older`); for a minimum release age, say what a request is (`aged`), read release times (`release_times`), write a listing without held versions (`withhold`), the status a held version is refused with (`withheld_status`) and package names' normal form (`package_name`); never touch storage or the network directly |
 | Blob store | fs, s3 | calls `put` only with a verified hash and the exact bytes; never reads an object it has not committed | the five operations in *Blob store*; idempotent `put`; check each body against its digest and size; never show a partial object; ranged reads; durable once `put` returns |
 | Metadata store | redb, postgres | reference-changing writes go through one call each; touches arrive in batches | atomic transactions over entries, blobs and counts; the eviction queries and `evict` returning what it dropped; reconciliation's `known_blobs` and `adopt_orphans`; per cache its entries and per stats group its bytes and entries, kept with the entries (stats, Actions, ACME and export queries join with those features); safe for concurrent callers; report the memory it keeps (`memory`), counted in the cap |
 | Coordination | in-process, postgres | asks for a lease before an upstream fetch, renews it while fetching and releases the latest renewal when the fetch ends (also when it is stopped at shutdown) | grant at most one live lease per key; expire leases of a dead owner, by one clock for every replica; give every grant a fencing token larger than any before it for the key, and renew or release only by key and token; report the owner's address |
@@ -1376,6 +1376,124 @@ Its data cannot be refetched, so the global budget leaves it alone unless its pr
 configured to put it in. A full disk's emergency round is the exception: it frees space whatever
 the limits say, the Actions cache included; on a single node that is an accepted loss (R46),
 and a lost entry is only a cache miss for the next job.
+
+## Minimum release age
+
+A supply-chain defence: a version published less than a cache's `min_age` ago is held back.
+Malicious versions of popular packages are often found and removed soon after they are
+published; holding new versions back for a few days means a fleet installs only versions that
+have been public that long. Each client has a setting of its own for this, in its own unit (npm's
+`min-release-age`, pnpm's `minimumReleaseAge`, uv's `exclude-newer`); a cache-side policy covers
+every client and tool behind it at once.
+
+**What is held.** Two things, so that both ways of installing are covered:
+- *Listings* (a packument, a project page, an index file, a module's version list, a package's
+  metadata) are served without the held versions. A resolver given a range then picks the
+  newest version old enough, as if the new one did not exist yet; a pointer to a held version
+  (npm's `latest`, Go's `@latest`) moves to the newest version left.
+- *Artefacts* of a held version (a tarball, a wheel, a crate, a module zip, a dist archive) are
+  refused, since an install from a lockfile reads no listing. The status is the protocol's
+  (`Protocol::withheld_status`): 404, which clients read as "no such version", except Go's 403,
+  since after a 404 or 410 the go command goes on to the next `GOPROXY` entry, and its default
+  `,direct` would fetch the version from its origin. The message says what is held and why.
+
+**Configuration.** A cache's `min_age` table, each key falling back to the top-level `[min_age]`:
+
+| Key | Default | Meaning |
+|---|---|---|
+| `age` | none (`[min_age]`'s) | how long after its release a version is held; `0ms` holds nothing |
+| `mode` | `enforce` | `enforce`, or `report`: judge, log and count exactly as enforcing would, but serve everything (for trying a policy out) |
+| `exempt` | `[]` | packages never held, as patterns of the protocol's package names: `*` any run of characters but `/`, `**` any run (`@myorg/*`, `github.com/myorg/**`) |
+| `packages` | `{}` | an age of its own per package, which wins over `exempt` and `age`; `0ms` exempts one |
+
+`[min_age]` takes `age` and `mode`, and applies to every cache whose protocol supports a minimum
+release age (npm, PyPI, crates, Go and Composer); a protocol without release times (OCI, apt,
+TUF, git, the generic cache) ignores it. Names are matched in the protocol's own normal form
+(`Protocol::package_name`: a Python project's PEP 503 form, a crate's lowercase), the
+configuration's names put in it too. It reloads with SIGHUP, like the rest of a cache.
+
+```toml
+[min_age]
+age = "3d"
+
+[[cache]]
+name = "npm"
+type = "npm"
+hosts = ["npm.cache.example.org"]
+min_age = { exempt = ["@myorg/*"], packages = { "left-pad" = "7d" } }
+```
+
+**How it is judged** (`crates/cachedaddy-core/src/min_age.rs`, pure, run under Miri;
+`crates/cachedaddy-core/src/fetch/aged.rs`). A cache with a policy asks its protocol what each
+request is (`Protocol::aged`, pure like `classify`): a `Listing` of a package, read from the
+plan's own document or from another of the cache (`source`: npm's full packument, the only one
+with release times, for a request for the abbreviated one), in a `view` (the shape served, part of
+the filtered entry's key); or an `Artefact` of a package's version, with the document that dates
+it (`listing`). The core then:
+
+1. *Reads the document* as it reads a dependency (see *The fetcher*): served to itself as to a
+   client (cached, coalesced, revalidated past its TTL, stale on upstream failure), read whole
+   within the memory cap.
+2. *Reads the times* (`Protocol::release_times`, on the blocking pool). A protocol may ask for
+   further documents first (`Releases::more`), which the core fetches the same way, eight at a
+   time, at most 512 for one listing, and hands back: Go dates a version list by each version's
+   `.info`. A version the protocol names with no readable time is held. A document whose times
+   cannot be read is answered 502: a listing is never served unfiltered, an artefact never
+   unjudged.
+3. *Judges* each version: held while `now < released + age`.
+4. *Filters* (`Protocol::withhold`, on the blocking pool), also when nothing is held, so a view
+   other than its source is still written; `Error::NotFound` (what the request names is itself
+   held, as a Go query or an npm version document) is answered with the withheld status.
+
+**The filtered entry.** The result is stored as an entry of its own, `<document's key>#min_age=
+<age in ms>ms[#view=<view>]`, with its codings derived like a rewrite's, so each age and view
+has its own and the document itself stays the entry clients without a policy read. It records the
+digest of the document it came from, that document's fetch time and when its first held version
+matures (`cachedaddy-*` fields, never served). A request is served from it with two index lookups
+while the document is fresh, still the one it was made from, and nothing held has matured; past
+that the document is read again (revalidated if stale), and an unchanged one renews the filtered
+entry, while a changed one, or a maturity passed, makes it again. Its `ETag` is its digest, so a
+client's `If-None-Match` gets 304 until its bytes change; its `Last-Modified` is when its bytes
+last changed (kept across remakes that come out the same), so a client asking with
+`If-Modified-Since` (Composer) also sees a version that matured while the document stayed the
+same. It is fresh (`Cache-Control: max-age`) no longer than the document, nor past the first
+maturity. One request at a time makes a given filtered entry; the others wait and serve it.
+
+**Artefacts** are judged before their fetch: by the time the request carries (a Go
+pseudo-version names its commit time), else by the time recorded with the artefact's entry when
+it was committed (`cachedaddy-released`, never served), so a hit costs no listing, else by the
+listing. A version the listing does not name is of unknown time: held. An artefact cached before
+the policy (or a stricter one) was set is judged like any other; nothing already stored is
+served unjudged.
+
+**Report mode** judges listings once per change of their document or maturity (remembered in
+memory) and artefacts on every request, logs what enforcing would hold
+(`min_age report: ...`), counts it with `mode="report"`, and serves everything as without a
+policy.
+
+**Observability.** `cachedaddy.min_age.withheld` counts, with `cache`, `ecosystem`, `mode` and
+`what`: `version` (left out of a listing, counted when its filtered entry is made), `artefact`
+(a download refused) and `listing` (a document naming only a held version refused). Each
+filtered listing and each refusal is logged at INFO with the package and versions. The access
+line has `min_age` (`filtered` or `withheld`) and `min_age_held` (how many versions it held
+back), and `result` `filtered` or `withheld`.
+
+**Limits.** Times come from the registry and are unsigned; a registry that lies about them
+defeats the policy, and one that gives none (an HTML-only Python index, a cargo registry without
+`pubtime`) cannot be judged and holds everything. Go's time is a commit's, not the tag's push. A
+client that fetches an archive from its origin itself (Composer falls back to a package's
+`dist.url` when the mirror refuses it) is out of the cache's reach; the listing filter keeps a
+resolution from choosing it.
+
+**No bypass header** (the owner's decision, 2026-11-30): a header that lets a request past the
+policy could be sent by any client, which would undo it for everyone who learns of it. An urgent
+fix that must be installed before it matures gets a `packages` entry (`"<name>" = "0ms"`, or a
+shorter age) and a reload (SIGHUP).
+
+**Replicas.** Each replica judges a request before it starts or joins a fetch, its own or one
+another replica leads (*Streaming between replicas*), so a held artefact is never streamed from
+another replica either, whatever that replica's own policy; and an artefact another replica
+stored is judged by its recorded release time, or its listing, like any other.
 
 ## Protocol modules
 
@@ -2805,6 +2923,8 @@ no repository. [examples/git.toml](examples/git.toml) is a complete configuratio
 | `refs_ttl` | `1m` | how long `info/refs` and a protocol v2 `ls-refs` answer are fresh: a push is seen at most this late |
 | `pack_ttl` | `1h` | how long the answer to a clone-shaped request is fresh |
 | `negative_ttl` | `1m` | how long an upstream 404 or refusal is remembered; the core's `fetch.negative_ttl` overrides it |
+| `lfs_batch_ttl` | `10m` | how long the answer to a Git LFS batch request is fresh; keep it well below the life of the server's storage URLs (GitHub's: 1 hour) |
+| `lfs_hosts` | `["github-cloud.githubusercontent.com"]` for GitHub, `["*.hf.co"]` for `huggingface.co`, else none | hosts besides the server's own that Git LFS objects are fetched from: exact names, or `*.<domain>` for any name below it |
 
 A git cache wants a larger `max_request_body` than the core's default (`8MiB` in the example: a
 protocol v0 clone sends one `want` per ref), and a longer `fetch.response_timeout` for large
@@ -2911,6 +3031,53 @@ gitlab.com and codeberg.org): all three serve smart HTTP to a `User-Agent` that 
 `fetch=shallow wait-for-done filter`, `server-option`, `object-format=sha1`); all answer an
 unknown want with `ERR` in a `200`; GitHub answers a missing or private repository with 401.
 
+**Git LFS.** A repository's large files are pointers in git (`oid sha256:<hex>`, `size <n>`)
+whose content git-lfs downloads from an LFS server, the batch API (git-lfs `docs/api/batch.md`).
+git-lfs finds that server from the remote's URL by appending `.git/info/lfs` (once, with or
+without `.git` already there: `docs/api/server-discovery.md`), and it takes the remote's URL
+after git's `url.<base>.insteadOf`, so the `insteadOf` rule above sends LFS to the cache too, on
+the same prefix, with no other client setting (checked with git-lfs 3.7.1, 2026-11-30: `git lfs
+env` names `<cache>/<repo>.git/info/lfs` as the endpoint, and clones through the cache send their
+batch requests to `<cache>/<repo>.git/info/lfs/objects/batch`; git-lfs's own docs say nothing
+either way).
+`lfs.url` (or `remote.<name>.lfsurl`) set to `<cache>/<repo>.git/info/lfs` does the same for
+one repository. Downloads only: an `upload` batch is 405.
+
+| Request | Class | Key | Upstream |
+|---|---|---|---|
+| `POST <repo>/info/lfs/objects/batch`, `"operation": "download"` | mutable (`lfs_batch_ttl`), rewritten | `<repo>/info/lfs/objects/batch#<sha256>` | `POST <upstream><repo>/info/lfs/objects/batch` with the client's body |
+| `GET`/`HEAD <repo>/info/lfs/objects/<oid>/<scheme>/<authority><path>[?<query>]`, a link of a rewritten answer | immutable, verified against `<oid>` | `<repo>/info/lfs/objects/<oid>` | `GET <scheme>://<authority><path>[?<query>]`, the server's storage URL |
+| an `upload` batch, a `PUT` | 405 | | |
+| anything else below `info/lfs/` (the locking API, the legacy object API) | 404 | | |
+
+The batch's `<sha256>` is over its objects' `oid` and `size`, in order: the `ref`, `transfers`
+and `hash_algo` a client sends do not change a download's answer for the cache's own
+credentials, so two clients asking for the same objects share it. A batch whose `hash_algo` is
+not `sha256`, whose `transfers` lack `basic`, or whose oid is not 64 lowercase hex digits is 400.
+The answer is rewritten so each download's `href` names the cache, carrying the storage URL the
+server gave (GitHub: `https://github-cloud.githubusercontent.com/alambic/media/...?X-Amz-...`,
+signed for an hour); `authenticated` is set, so git-lfs asks for no credentials for it;
+`expires_in` is dropped where `expires_at` is given, since it counts from when the answer is
+received and a cached answer is served later. Per-object errors (a 404 for an object the server
+lacks) pass through. An answer in another `transfer` or `hash_algo` is a 502.
+
+An object is the same bytes whatever URL brings it, so its key is the repository and oid: the
+next batch's freshly signed URL is a hit, and the bytes are verified against the oid before
+anyone is served. The cache fetches only from the server's own host and `lfs_hosts`, so a link
+a client makes up cannot send the cache anywhere else (404). The cache's `fetch.headers` go to
+the server's own origin only (`Protocol::upstream_credentials`): a storage host gets no token (S3
+refuses a request with both a signature and an `Authorization`), while an object the server
+serves itself (Gitea, GitLab) gets the cache's credentials. A refusal from storage (an expired
+signature) is a 502, never remembered. A download the cache cannot serve becomes a per-object
+error (code 422) naming why, so git-lfs reports it instead of going around the cache: one whose
+`header` names fields (the batch API lets a server require them; GitHub and Hugging Face send
+none for public repositories), or one on a host outside `lfs_hosts`. Errors the cache answers
+below `info/lfs/` are the batch API's JSON (`{"message": ...}`), which git-lfs shows.
+
+LFS objects of a private repository follow the rule for git itself: client credentials never go
+upstream, so a client's own token cannot open them through the cache, and only what the cache's
+own `fetch.headers` reach is served, to every client the cache admits.
+
 **Not done.** A fetch with haves is never served from the cache: serving one needs a repository
 to compute the pack against (Google's goblet keeps a local mirror per repository and runs
 `upload-pack` on it, forwarding `ls-refs` upstream), which is stateful, runs git, and does I/O a
@@ -2932,7 +3099,13 @@ GIT_TRACE_CURL) for clone, `--depth`, `--filter=blob:none`, the `actions/checkou
 fetch in an up-to-date clone; Gitaly's pack-objects cache design and its key changes (gitaly!5716
 dropped identity fields that split identical requests); goblet (its v2 handler: `ls-refs`
 forwarded, `fetch` served from a local mirror); git-cache-http-server (local mirrors, client
-basic credentials checked upstream).
+basic credentials checked upstream). Git LFS: git-lfs's `docs/api/batch.md` (the request and
+answer fields, `expires_in` preferred to `expires_at`, per-object errors and their codes, the
+error body), `docs/api/server-discovery.md` (`.git/info/lfs` appended to the remote URL) and
+`git-lfs-config` (`lfs.url`, `remote.<name>.lfsurl`); batch answers of GitHub and Hugging Face
+for public repositories (2026-11-30: no `header`, GitHub's `expires_in` 3600 with
+`X-Amz-Expires=3600`, Hugging Face's `authenticated: true` and `transfer: basic`); git-lfs
+3.7.1's requests through the cache (`tests/e2e/lfs.sh`).
 
 ## TUF repositories
 
@@ -3794,7 +3967,8 @@ when full.
 `cachedaddy.verification_failures`, `cachedaddy.disk_full` (with `stage`), `cachedaddy.auth` (with
 `result` and, when allowed, `principal`; see *Client authentication*), `cachedaddy.replica.streams`
 (with `result`) and `cachedaddy.replica.fallbacks` (with `reason`), and without `cache`
-`cachedaddy.replica.refusals` (with `reason`; see *Streaming between replicas*). The evictor's:
+`cachedaddy.replica.refusals` (with `reason`; see *Streaming between replicas*), `cachedaddy.min_age.withheld` (with `what`
+and `mode`; see *Minimum release age*). The evictor's:
 `cachedaddy.evictions` (entries, with `cache`, `ecosystem` and `reason`: `idle-age`,
 `max-size`, `budget`, `disk-full`, `missing-blob`), the gauges `cachedaddy.storage.used` (in
 `By`, per `cache`, and without `cache` the total, orphans included) and
@@ -3830,7 +4004,7 @@ The access line (target `cachedaddy::access`) has `method`, `host`, `path` (with
 which may hold tokens), `status`, `bytes` sent, `complete` (false when the body failed or the
 client left; a body that sent its whole `Content-Length` is complete, though hyper's HTTP/1 path
 stops polling it there), `duration_ms`, `cache`, `result` (the handler's `Outcome`: `hit`, `miss`,
-`revalidated`, `stale`, `coalesced`, `negative`, `pass`, `synthesised` or `error`; for a request
+`revalidated`, `stale`, `coalesced`, `negative`, `pass`, `synthesised`, `filtered` or `withheld` (a minimum release age's), or `error`; for a request
 the router answers itself `no_route`, `not_allowed` (a path no rule of the cache allows, R13),
 `forbidden`, `unauthorized`, `limited` (refused credentials, 429), `rejected` (method, `Host`, request body), `unavailable` or `error`;
 `client_gone` when the client left before the response head, a line with no `status`; and
@@ -3840,7 +4014,9 @@ answer `key` (the entry's key: two requests for one path can be two entries, suc
 packument's two forms or a rewritten document's aliases), `fetched_at_ms` (when the entry served
 was fetched, in milliseconds since the epoch; absent for one streamed from its own fetch) and
 `stale_fetched_at_ms` (when the stale entry a fetch revalidated was fetched; absent for a first
-fetch, so a refetch and a first fetch read apart), `principal`
+fetch, so a refetch and a first fetch read apart), `min_age` and `min_age_held` (what a
+minimum release age did: `filtered` or `withheld`, and how many versions it held back; see
+*Minimum release age*), `principal`
 (who a cache's auth schemes allowed, absent otherwise), `client` (the resolved address) and `trace_id`: the incoming W3C `traceparent`'s trace id when valid, else a
 fresh one.
 
@@ -4158,8 +4334,9 @@ secrets as `"<redacted>"` (or `"<redacted, read from /path>"`, see *Secrets from
 | `[spool]` | `path`: a directory on local disk for bodies in flight (default `/var/lib/cachedaddy/spool`) |
 | `[touches]` | `interval`: how often last-used times are written (default `60s`) |
 | `[stats]` | `interval`: how often counts are flushed to the metadata store (default `60s`, at least `1s`); `hourly_retention` (default `7d`), `daily_retention` (default `90d`); `max_groups`: groups counted on their own per cache and bucket (default `1000`, the rest `~other`); `clients`: named address prefixes, `{ ci = ["10.1.0.0/16"] }`; `bucket`: an hour's length (default `1h`; shorter only for tests). See *Stats history* |
+| `[min_age]` | `age` (none) and `mode` (`enforce` or `report`): the minimum release age of every cache whose protocol supports one and that sets none of its own (see *Minimum release age*) |
 | `[eviction]` | `interval`: how often the evictor runs (default `5m`, at least `1s`); `low_water`: the percentage of a size limit usage is brought down to once past it (default `95`, 1 to 100); `orphan_grace`: how long an unreferenced blob is kept before it is deleted (default `10m`); with replicas it also sets when a read is leased (after half of it) and how long the hot index serves an entry before reading the store again (a quarter, at most a minute), so keep it well above a coordinator round trip and the replicas' clock skew. The limits are `[limits] max_size` and each cache's `max_size` and `max_idle` |
-| `[[cache]]` | `name`; `type`: the protocol plugin; `hosts`: at least one, the rest aliases; `path_prefix` (default `/`); `allow`; `max_size`; `max_idle`; `max_request_body` (default `1MiB`); `fetch`, a table: `connect_timeout` (`10s`), `response_timeout` (`30s`), `read_timeout` (`60s`), `max_redirects` (`5`, at most 20), `redirect_hosts` (none), `redirect_private` (none: address prefixes a redirect or token realm on another host may reach although not public, see *The fetcher*), `negative_ttl` (the protocol's), `stale_if_error` (`1d`), `headers` (upstream credentials, secrets), `trace_context` (`false`: send `traceparent` to the upstream's own origin, see *Exporters*), `parts` (`4`, from 1 to 16: connections per object fetched in parts), `part_size` (`16MiB`, at least `1MiB`), `parts_above` (`64MiB`; see *The fetcher*, *Parts*), `upstreams` (none: timeouts per upstream URL prefix, each of the three keys, the rest the table's; see *The fetcher*, *Upstream client*); `job_token`, a table: the cache's job-token validator, `type` and its keys (see below); `auth`: the `[[auth]]` schemes whose principals may use it (none: anonymous); `anonymous_from`: address prefixes admitted without a credential on a cache with `auth` (none; see *Client authentication*). Every other key is the plugin's |
+| `[[cache]]` | `name`; `type`: the protocol plugin; `hosts`: at least one, the rest aliases; `path_prefix` (default `/`); `allow`; `max_size`; `max_idle`; `max_request_body` (default `1MiB`); `fetch`, a table: `connect_timeout` (`10s`), `response_timeout` (`30s`), `read_timeout` (`60s`), `max_redirects` (`5`, at most 20), `redirect_hosts` (none), `redirect_private` (none: address prefixes a redirect or token realm on another host may reach although not public, see *The fetcher*), `negative_ttl` (the protocol's), `stale_if_error` (`1d`), `headers` (upstream credentials, secrets), `trace_context` (`false`: send `traceparent` to the upstream's own origin, see *Exporters*), `parts` (`4`, from 1 to 16: connections per object fetched in parts), `part_size` (`16MiB`, at least `1MiB`), `parts_above` (`64MiB`; see *The fetcher*, *Parts*), `upstreams` (none: timeouts per upstream URL prefix, each of the three keys, the rest the table's; see *The fetcher*, *Upstream client*); `job_token`, a table: the cache's job-token validator, `type` and its keys (see below); `auth`: the `[[auth]]` schemes whose principals may use it (none: anonymous); `anonymous_from`: address prefixes admitted without a credential on a cache with `auth` (none; see *Client authentication*); `min_age`, a table: `age`, `mode`, `exempt`, `packages`, each falling back to `[min_age]` (see *Minimum release age*). Every other key is the plugin's |
 | `[cache.job_token]`, `type = "github"` | the Actions cache's job-token validator (`cachedaddy-auth-github`): `issuer` (`https://token.actions.githubusercontent.com`, which a runtime token's `iss` must equal exactly); `jwks_url` (none: the issuer's discovery document names it); `jwks_file` (none: a pinned key set for a site without internet access, never fetched, valid until the issuer rotates its keys); `leeway` (`60s`, the clock skew allowed on `exp` and `nbf`); `refresh` (`1h`); `cooldown` (`30s`, the least time between fetches for tokens naming unknown keys); `timeout` (`10s`) |
 | `[blob]`, `[metadata]` | `type`, then the plugin's keys. Both required. `type = "fs"`: `path`. `type = "s3"`: see *Blob store*, *S3*. `type = "redb"`: `path`; `cache_size` (default `64MiB`). `type = "postgres"`: `url` (a secret) or `host`, `hostaddr`, `port`, `user`, `password` (a secret), `database`, each else from libpq's `PG*` variables; `schema` (default `cachedaddy`); `tls` (`verify-full`, `verify-ca`, `require`, `disable`; default `verify-full`); `ca_file`; `pool` (`max_connections` 16, `min_connections` 0, `acquire_timeout` `10s`, `idle_timeout` `10m`, `max_lifetime` `30m`, `statement_timeout` `30s`): see *Metadata store* |
 | `[coordination]` | `type`: `in-process` (the default when the section is left out; no keys) or `postgres`: `lease` (default `30s`, at least `1s`), `owner` (what other replicas are told holds a lease; default the host name and process id; with `[internal]`, set from it and refused here), and the connection keys of `[metadata] type = "postgres"`: see *Coalescing* |
