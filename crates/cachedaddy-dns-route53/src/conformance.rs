@@ -38,8 +38,8 @@ pub fn keys(secret: &str) -> Credentials {
 }
 
 impl Dns01Harness for Fake {
-    async fn new() -> Self {
-        Self(FakeRoute53::start("example.test.").await)
+    fn new() -> impl Future<Output = Self> + Send {
+        std::future::ready(Self(FakeRoute53::start("example.test.")))
     }
 
     fn zone(&self) -> String {
@@ -59,8 +59,7 @@ impl Dns01Harness for Fake {
     }
 
     fn go_away(&self) -> impl Future<Output = ()> + Send {
-        self.0.go_away();
-        std::future::ready(())
+        self.0.go_away()
     }
 }
 

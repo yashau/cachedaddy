@@ -64,8 +64,7 @@ impl Dns01Harness for Fake {
     }
 
     fn go_away(&self) -> impl Future<Output = ()> + Send {
-        self.server.halt();
-        std::future::ready(())
+        self.server.halt()
     }
 }
 

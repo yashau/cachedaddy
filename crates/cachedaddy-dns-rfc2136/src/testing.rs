@@ -12,12 +12,12 @@ use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use cachedaddy_conformance::serve::FakePort;
 use hickory_proto::op::{Message, MessageType, OpCode, ResponseCode};
 use hickory_proto::rr::rdata::{A, CNAME, NS, SOA, TXT};
 use hickory_proto::rr::{DNSClass, Name, RData, Record, RecordType, TSigResponseContext, TSigner};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-use tokio::net::{TcpListener, UdpSocket};
-use tokio::task::JoinHandle;
+use tokio::net::UdpSocket;
 
 use crate::Algorithm;
 
@@ -45,15 +45,7 @@ pub struct FakeDns {
     pub zone: Name,
     /// Its state.
     pub state: Arc<Mutex<Zone>>,
-    tasks: Vec<JoinHandle<()>>,
-}
-
-impl Drop for FakeDns {
-    fn drop(&mut self) {
-        for task in &self.tasks {
-            task.abort();
-        }
-    }
+    port: FakePort,
 }
 
 /// The TSIG key a [`FakeDns`] accepts.
@@ -97,11 +89,10 @@ impl FakeDns {
         zone.set_fqdn(true);
         // The same port on TCP and UDP: a TCP port the system chose, whose UDP twin may be taken,
         // in which case another one is chosen.
-        let (tcp, address, udp) = loop {
-            let tcp = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
-            let address = tcp.local_addr().unwrap();
-            if let Ok(udp) = UdpSocket::bind(address).await {
-                break (tcp, address, udp);
+        let (port, tcp, udp) = loop {
+            let (port, tcp) = FakePort::bind();
+            if let Ok(udp) = UdpSocket::bind(port.address()).await {
+                break (port, tcp, udp);
             }
         };
         let state = Arc::new(Mutex::new(Zone::default()));
@@ -111,7 +102,7 @@ impl FakeDns {
             state: Arc::clone(&state),
         });
         let udp_server = Arc::clone(&server);
-        let udp_task = tokio::spawn(async move {
+        port.tasks().spawn(async move {
             let mut buffer = vec![0; 4096];
             loop {
                 let Ok((read, peer)) = udp.recv_from(&mut buffer).await else {
@@ -122,13 +113,14 @@ impl FakeDns {
                 }
             }
         });
-        let tcp_task = tokio::spawn(async move {
+        let connections = port.tasks();
+        port.tasks().spawn(async move {
             loop {
                 let Ok((mut stream, _)) = tcp.accept().await else {
                     continue;
                 };
                 let server = Arc::clone(&server);
-                tokio::spawn(async move {
+                connections.spawn(async move {
                     loop {
                         let Ok(length) = stream.read_u16().await else {
                             return;
@@ -151,19 +143,18 @@ impl FakeDns {
             }
         });
         Self {
-            address,
+            address: port.address(),
             zone,
             state,
-            tasks: vec![udp_task, tcp_task],
+            port,
         }
     }
 
-    /// Stops answering, as a server that went away: every later query and update fails to
-    /// connect or times out.
-    pub fn halt(&self) {
-        for task in &self.tasks {
-            task.abort();
-        }
+    /// Stops answering, as a server that went away, and returns once it has: every open
+    /// connection is closed, a later update is refused (the TCP port stays held), and a later
+    /// query gets no answer.
+    pub async fn halt(&self) {
+        self.port.go_away().await;
     }
 
     /// The TXT values at `name` now.

@@ -41,6 +41,7 @@ cachedaddy-proto-composer = { path = "crates/cachedaddy-proto-composer" }
 cachedaddy-proto-crates = { path = "crates/cachedaddy-proto-crates" }
 cachedaddy-proto-git = { path = "crates/cachedaddy-proto-git" }
 cachedaddy-proto-go = { path = "crates/cachedaddy-proto-go" }
+cachedaddy-proto-helm = { path = "crates/cachedaddy-proto-helm" }
 cachedaddy-proto-http = { path = "crates/cachedaddy-proto-http" }
 cachedaddy-proto-maven = { path = "crates/cachedaddy-proto-maven" }
 cachedaddy-proto-npm = { path = "crates/cachedaddy-proto-npm" }
@@ -97,6 +98,8 @@ ring = "0.17.14"
 # build through tempfile.
 rustix = { version = "1.1.6", default-features = false }
 rustls = { version = "0.23.46", default-features = false }
+# YAML events with their spans: a Helm repository's index is rewritten in place.
+saphyr-parser = "0.3.4"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 serde_path_to_error = "0.1.20"
