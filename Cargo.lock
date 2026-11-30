@@ -360,6 +360,7 @@ dependencies = [
  "cachedaddy-proto-tuf",
  "clap",
  "flate2",
+ "futures-core",
  "http",
  "http-body",
  "http-body-util",

@@ -4472,6 +4472,7 @@ secrets as `"<redacted>"` (or `"<redacted, read from /path>"`, see *Secrets from
 | `[admin]` | `address` (default `127.0.0.1:9464`, local only); `allow`; `auth` (`[[auth]]` names: credentials for all but the probes) and `auth_failures` (as a listener's). Serves `/livez`, `/readyz`, `/startupz`, `/metrics`, `/stats`, `/stats/top`; never a client listener's address |
 | `[internal]` | Streaming between replicas, off when left out; needs `[coordination] type = "postgres"`, whose `owner` it sets. `address`; `advertise` (`host:port`; default `address` unless a wildcard or port 0); `secret` (a secret, at least 32 bytes); `rotating_secret` (a secret, accepted, never signed with); `window` (default `30s`, `1s` to `10m`); `allow`; `tls = { cert, key, ca_file, server_name }`. See *Coalescing*, *Streaming between replicas* |
 | `[shutdown]` | `grace`: how long in-flight requests may run after SIGTERM (default `30s`) |
+| `[handover]` | Off when left out; Linux only. `socket`: the control socket, an absolute path of at most 96 bytes; `timeout`: how long each step of a handover may take (default `30s`). Every listener binds with `SO_REUSEPORT`; `serve --handover` takes over from the process serving there. See *Shutdown, restart and health* |
 | `[[listener]]` | `address`; `allow` and `trusted_proxies`: address prefixes; `forwarded_headers`: the family the trusted proxies set, `x-forwarded` (default) or `forwarded`, the other ignored; `tls = { cert, key }`: PEM files, or `tls = { certificate = "<name>" }`: a `[[certificate]]` ACME keeps; plain HTTP without. `max_connections` (default 1024), `max_header_size` (default `64KiB`, 1 KiB to 1 MiB), `header_timeout` (default `30s`), `body_timeout` (default `60s`), `idle_timeout` (default `2m`); `auth_failures = { max, per }`: refused client credentials per address (default 10 per `1m`, see *Client authentication*) |
 | `[spool]` | `path`: a directory on local disk for bodies in flight (default `/var/lib/cachedaddy/spool`) |
 | `[touches]` | `interval`: how often last-used times are written (default `60s`) |
@@ -4978,11 +4979,66 @@ pod's group) and the override set, and was refused with the files at `0644`.
   backlog until the new process starts: up to the whole grace period (seen on the test VMs: one
   request waited 30.0 s behind a slow download, with `grace = 30s`). For an upgrade with no wait,
   either keep `shutdown.grace` short (a few seconds: a cut download is retried by the client and
-  its fetch, if it finished, is a hit), or use the `SO_REUSEPORT` handover below, where the new
-  process accepts while the old one drains. Without systemd, `SO_REUSEPORT` handover: the new process binds,
-  becomes ready, then the old one drains; not built yet (sockets are bound in one place,
-  `Server::start`'s `bind`, where it would go). On Kubernetes, rolling updates gated by
-  readiness.
+  its fetch, if it finished, is a hit), or use the handover below, where the new process accepts
+  while the old one drains. On Kubernetes, rolling updates gated by readiness.
+- **Handover** (Linux; for a server run without systemd, by hand or a script): a new process
+  takes over from the serving one, and no connection is refused or reset. `[handover] socket`
+  turns it on: every listener (clients, `[admin]`, `[internal]`, and those a reload adds) is
+  bound with `SO_REUSEPORT`, so another process of the same user can bind the same addresses,
+  and the serving process listens on the control socket (mode `0600`: a connection can take its
+  metadata store away). A new process started with `serve --handover` (same socket) takes over:
+  1. It binds its own control socket beside the path (`<socket>.<pid>`), connects to the path
+     and says `release`. With a store one process may hold at a time
+     (`MetadataStore::exclusive`: redb, which locks its file), the old process closes it at
+     once: new calls are answered without it, streams reading it end, and the store is dropped
+     once the calls already running have ended (bounded by `timeout`), which closes the file.
+     Until it exits the old process serves without it: a lookup finds nothing, so a request is
+     fetched from upstream and streamed to its client but not recorded (the next request fetches
+     it again; its blob, if stored, is recorded by the next fetch of the same bytes, or adopted by
+     startup reconciliation); every other call fails as unavailable (logged), so in-flight
+     downloads still finish streaming to their clients and are not recorded, and touches, stats
+     and eviction from then on are lost. With PostgreSQL nothing is closed: the two processes
+     share the store and overlap cleanly. Either way it answers `released`.
+  2. The new process opens its stores (redb: trying again every 100 ms while the old one's last
+     calls still hold the file, up to `timeout`), builds everything, binds with `SO_REUSEPORT`,
+     and is ready (`/startupz` 200). It says `drain`; the old process answers `draining`, then
+     does what SIGTERM does: readiness drops, it stops accepting at once and closes its listening
+     sockets, and drains its connections (`Linger` included) and fetches within `shutdown.grace`,
+     then exits 0. Connections the kernel had queued on its listening sockets, not yet accepted,
+     move to the new process's sockets only with `net.ipv4.tcp_migrate_req = 1` (Linux 5.14);
+     with the default 0 they are reset (seen on the test VMs: 99 of 200 queued connections reset
+     with 0, none with 1). **Set it to 1 for no resets**; a process with `[handover]` reads it at
+     startup and warns if it is not 1 (or cannot be read).
+  3. The new process renames its control socket over the path (`rename(2)`, atomic), so the path
+     names the serving process at every instant. The old one stops serving handovers once
+     draining, and leaves the path alone after a handover (removing it could race the rename and
+     remove the new process's socket: seen on the test VMs); stopped otherwise (SIGTERM), it
+     removes the path if it is still its own socket (device and inode).
+
+  **Failures.** If the new process exits or its startup fails before `drain` (a bad
+  configuration, a port it cannot bind, SIGTERM), the kernel closes its end of the connection;
+  the old process opens its store again (redb: retrying every 100 ms until the new process has
+  let it go) and serves on, and its next handover works the same way. The new process's listening
+  sockets close as it exits, and their queued connections move to the old process's (with
+  `tcp_migrate_req = 1`). **Timeouts:** every step waits at most `[handover] timeout` (default
+  `30s`): the new process for `released` and for `draining` (it stops if either is late), the
+  old one for `release` after a connection and for `drain` after `released`. An old process kept
+  waiting for `drain` says `abort`, closes the connection and opens its store again (retrying
+  until the new process has let it go); a new process told `abort` (while starting, or in answer
+  to `drain`) stops: during startup at once, once serving by draining, and exits 1. An old process
+  that has gone (closed the connection without a word) leaves the new one serving. A process
+  started without `--handover` whose control socket answers refuses to start (another serves
+  there); a socket left by a killed process (nothing listening) is replaced. `--handover` with no
+  process answering is an error. The first upgrade to a build with `[handover]`, or turning it on,
+  is a restart: the old process must have bound with `SO_REUSEPORT` too.
+
+  **When to use which.** Under systemd, `Type=notify-reload` stays the way: SIGHUP for a
+  configuration change, and for an upgrade a restart (socket activation, a short
+  `shutdown.grace`). A handover changes the main process, which systemd tracks (`MAINPID`,
+  `NotifyAccess=main`, the stop on the old one's exit), so it is not supported under a unit;
+  use it where nothing supervises the process, or a supervisor that does not track its process
+  id. Elsewhere than Linux (`SO_REUSEPORT` without the kernel's load balancing or
+  `tcp_migrate_req`), `[handover]` is a configuration error: restart instead.
 - Startup serves at once: the hot index fills lazily; no storage scan blocks serving (startup
   reconciliation runs in the background, see *Eviction*).
 - `/livez`, `/readyz` and `/startupz` on an admin listener (R40). `/startupz` answers 200 once
