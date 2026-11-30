@@ -104,6 +104,11 @@ fn packages_are_immutable_unverified_and_grouped_by_name() {
         package_name("font-noto-cjk-2.004-r1.apk").as_deref(),
         Some("font-noto-cjk")
     );
+    // A name may hold `-<digit>` itself: the version starts at the last one.
+    assert_eq!(
+        package_name("lib-3d-tools-1.0-r0.apk").as_deref(),
+        Some("lib-3d-tools")
+    );
     for file in ["jq.apk", "jq-r0.apk", "-1-r0.apk", "jq-1.8.0-r0.tar.gz"] {
         assert_eq!(package_name(file), None, "{file}");
     }
