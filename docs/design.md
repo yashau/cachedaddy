@@ -1444,11 +1444,19 @@ body is left as upstream sent it, so the URLs inside (`url`, `assets[].url`,
 `browser_download_url`) still name GitHub. No other API path is served (404 without asking
 upstream): no repository, user or search endpoints, no GraphQL, no asset downloads by id.
 
+On the test VMs (anonymous, `tests/e2e/github.sh`): three real assets cold took 6.0 s and 8
+upstream requests (two release JSONs, one per release, and a redirect and a download per
+asset), each matching its release's digest or, for a 2019 asset, stored unverified; warm, 0.3 s
+and none. 16 parallel cold downloads of an 18 MB asset made one request to github.com and one to
+the storage host. mise (`ls-remote` and `install` of ripgrep) through both caches asked
+api.github.com three times cold and not at all warm; past the listings' TTL the release documents
+were answered 200 (their download counts had moved) and `/tags` 304.
+
 Client settings, checked against each tool's source on 2026-11-30:
 
 | Tool | Setting | Notes |
 |---|---|---|
-| mise | `MISE_URL_REPLACEMENTS='{"https://api.github.com/":"https://<cache>/","regex:^https://github\\.com/([^/]+/[^/]+/releases/download/)":"https://<releases cache>/$1"}'` (or `[settings.url_replacements]`) | mise's docs give exactly this pair of rules. Rerouting the API stops mise using mise-versions for GitHub metadata. mise also asks `/repos/<o>/<r>` and `/repos/<o>/<r>/commits/<tag>` for some tools (attestations, tag dates), which the cache answers 404 |
+| mise | `MISE_URL_REPLACEMENTS='{"https://api.github.com/":"https://<cache>/","regex:^https://github\\.com/([^/]+/[^/]+/releases/download/)":"https://<releases cache>/$1"}'` (or `[settings.url_replacements]`) | mise's docs give exactly this pair of rules. Rerouting the API stops mise using mise-versions for GitHub metadata. mise also asks `/repos/<o>/<r>/attestations/sha256:<hex>` (on the test VMs, installing ripgrep), and for some tools `/repos/<o>/<r>` and `/repos/<o>/<r>/commits/<tag>`, which the cache answers 404; the install goes on |
 | ubi | `UBI_API_BASE_URL=https://<cache>` (`--api-base-url`) | its asset downloads use the asset's API `url` from the JSON, which still names api.github.com |
 | gh | `GH_HOST=<cache host>` treats it as GitHub Enterprise Server: REST at `https://<host>/api/v3/` (serve the cache there with `path_prefix = "/api/v3"`), GraphQL at `https://<host>/api/graphql`, which the cache does not serve | HTTPS only; `gh release list` uses GraphQL and fails; `gh release download` downloads by the asset's API URL |
 | eget, aqua | none: `https://api.github.com` is written into their code | aqua downloads public assets from `github.com/.../releases/download/...` directly, also written in |
