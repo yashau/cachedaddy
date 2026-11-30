@@ -176,9 +176,8 @@ impl Lab {
             .arg(dir.path().join("pebble.json"))
             .arg("-dnsserver")
             .arg(dns.address.to_string())
-            // No random sleep before validating; every order needs fresh challenges (else a
-            // renewal reuses the valid authorisation and never touches DNS); no nonces refused
-            // at random.
+            // No random sleep before validating; orders reuse valid authorisations as rarely as
+            // Pebble allows (see the renewal test); no nonces refused at random.
             .env("PEBBLE_VA_NOSLEEP", "1")
             .env("PEBBLE_AUTHZREUSE", "0")
             .env("PEBBLE_WFE_NONCEREJECT", "0")
@@ -515,8 +514,23 @@ async fn a_renewal_is_swapped_in_without_a_failed_handshake() {
         tokio::time::sleep(Duration::from_millis(20)).await;
     };
     assert_eq!(stored_serial(&metadata).await, Some(renewed));
-    assert_eq!(lab.dns.lock().updates, 8, "two orders, four updates each");
+    // Shut down first, so an order started since (the next renewal) has deleted its records too.
     manager.shutdown().await;
+    // Every record created was deleted: none is left, and every update that added one was
+    // matched by one that deleted it. How many there were is not fixed: even with
+    // PEBBLE_AUTHZREUSE=0, Pebble reuses an identifier's valid authorisation once in 100 (it
+    // makes a new one only when `rand.Intn(100) > 0`), and a renewal answers one challenge, one
+    // record, fewer for each identifier reused.
+    assert_eq!(
+        lab.dns.txt(CHALLENGE),
+        Vec::<String>::new(),
+        "a challenge record was left behind"
+    );
+    let updates = lab.dns.lock().updates;
+    assert!(
+        updates >= 4 && updates.is_multiple_of(2),
+        "every record added is deleted, so the updates come in pairs: {updates}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
