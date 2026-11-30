@@ -80,6 +80,7 @@
       }
     },
     "extraEnv": { "$ref": "#/definitions/list" },
+    "mallocArenaMax": { "type": ["integer", "null"], "minimum": 1 },
     "persistence": {
       "type": "object",
       "additionalProperties": false,

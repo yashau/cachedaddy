@@ -140,6 +140,11 @@ secretFiles: []
 # Plain environment variables (name/value or valueFrom), e.g. OTEL_* or RUST_BACKTRACE.
 extraEnv: []
 
+# MALLOC_ARENA_MAX for glibc's malloc: how many arenas it keeps memory in. Two bound the memory
+# freed by short-lived threads that it keeps (docs/design.md, "Memory cap"); null leaves glibc's
+# default (eight per core).
+mallocArenaMax: 2
+
 # The volume at /var/lib/cachedaddy: the spool and, with the default configuration, the blobs
 # and the redb file. Required for the filesystem and redb stores to survive a restart (without it
 # they live on an emptyDir and are lost with the pod; the chart warns). Must be off with more

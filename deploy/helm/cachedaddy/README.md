@@ -76,6 +76,10 @@ helm template cache deploy/helm/cachedaddy --values my-values.yaml \
 
 The pod restarts when the rendered configuration changes (`rollOnConfigChange`).
 
+`mallocArenaMax` (default `2`) sets `MALLOC_ARENA_MAX`, which bounds the memory glibc's malloc
+keeps after short-lived threads free it (docs/design.md, "Memory cap"); `null` leaves glibc's
+default.
+
 ## Secrets
 
 Never in `config`: it is a ConfigMap. Two routes, both from existing Secrets
