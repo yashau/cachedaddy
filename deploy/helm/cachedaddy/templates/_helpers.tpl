@@ -91,7 +91,35 @@ keep the default's `path` and be refused.
 {{- if not $config.metadata -}}
 {{- $_ := set $config "metadata" (dict "type" "redb" "path" "/var/lib/cachedaddy/metadata.redb") -}}
 {{- end -}}
+{{- with .Values.internal -}}
+{{- if .enabled -}}
+{{- $internal := dict "address" (printf "[::]:%v" .port) "secret_file" "/run/secrets/cachedaddy/internal/secret" -}}
+{{- if .secret.rotatingKey -}}
+{{- $_ := set $internal "rotating_secret_file" "/run/secrets/cachedaddy/internal/rotating-secret" -}}
+{{- end -}}
+{{- if .tls.secretName -}}
+{{- $tls := dict "cert" "/run/secrets/cachedaddy/internal-tls/tls.crt" "key" "/run/secrets/cachedaddy/internal-tls/tls.key" "ca_file" "/run/secrets/cachedaddy/internal-tls/ca.crt" -}}
+{{- if .tls.serverName -}}
+{{- $_ := set $tls "server_name" .tls.serverName -}}
+{{- end -}}
+{{- $_ := set $internal "tls" $tls -}}
+{{- end -}}
+{{- $_ := set $config "internal" $internal -}}
+{{- end -}}
+{{- end -}}
 {{- toJson $config -}}
+{{- end -}}
+
+{{/*
+The address a pod names in the leases it holds, from its environment (POD_IP, POD_NAME,
+POD_NAMESPACE): its IP, or its name under the headless internal Service.
+*/}}
+{{- define "cachedaddy.advertise" -}}
+{{- if eq .Values.internal.advertise "dns" -}}
+{{- printf "$(POD_NAME).%s-internal.$(POD_NAMESPACE).svc:%v" (include "cachedaddy.fullname" .) .Values.internal.port -}}
+{{- else -}}
+{{- printf "$(POD_IP):%v" .Values.internal.port -}}
+{{- end -}}
 {{- end -}}
 
 {{/* The configuration file, as TOML. */}}
@@ -181,6 +209,21 @@ container's ports. Renders nothing; fails the install with the reason.
 {{- end -}}
 {{- if not $http -}}
 {{- fail (printf "no config.listener address uses ports.http (%v): the Service sends clients there" .Values.ports.http) -}}
+{{- end -}}
+{{- if .Values.internal.enabled -}}
+{{- $coordination := ($config.coordination | default dict).type | default "in-process" -}}
+{{- if ne $coordination "postgres" -}}
+{{- fail (printf "internal.enabled streams between replicas, which needs config.coordination.type \"postgres\" (have %q)" $coordination) -}}
+{{- end -}}
+{{- if not .Values.internal.secret.name -}}
+{{- fail "internal.enabled needs internal.secret.name: an existing Secret with the shared secret the pods sign their requests with" -}}
+{{- end -}}
+{{- if has (toString .Values.internal.port) (list (toString .Values.ports.http) (toString .Values.ports.admin)) -}}
+{{- fail (printf "internal.port (%v) must differ from ports.http and ports.admin" .Values.internal.port) -}}
+{{- end -}}
+{{- end -}}
+{{- if (.Values.config | default dict).internal -}}
+{{- fail "config.internal is written by the chart from the internal value; leave it out of config" -}}
 {{- end -}}
 {{- $_ := include "cachedaddy.terminationGracePeriodSeconds" . -}}
 {{- end -}}

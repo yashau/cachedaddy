@@ -81,10 +81,26 @@ pub(crate) struct CacheMetrics {
     pub(crate) variants: Counter<u64>,
     /// The stats history's counts: upstream bytes and failed calls.
     pub(crate) stats: Arc<Accumulator>,
+    /// `cachedaddy.min_age.withheld`: what a minimum release age held back, by `what`
+    /// (`version`: left out of a listing, counted when the filtered listing is made; `artefact`:
+    /// a download refused; `listing`: a document naming only a held version refused) and `mode`
+    /// (`enforce`, or `report` for what it would have held).
+    pub(crate) withheld: Counter<u64>,
     /// `cachedaddy.auth`: requests to a cache with auth schemes, by `result`: `allowed` (with
     /// the `principal`, a name from the configuration), `missing` (no credential; answered with
     /// the challenge), `refused` or `limited` (the address out of refusals).
     pub(crate) auth: Counter<u64>,
+    /// `cachedaddy.replica.streams`: fetches another replica led, streamed from its internal
+    /// endpoint while in flight, by `result`: `complete` (verified) or `cut` (the stream broke
+    /// off or failed verification; the clients' bodies were cut).
+    pub(crate) replica_streams: Counter<u64>,
+    /// `cachedaddy.replica.fallbacks`: fetches another replica led that waited for its commit
+    /// instead of streaming, by `reason`: `no_endpoint`, `unreachable`, `refused` or
+    /// `not_in_flight`.
+    pub(crate) replica_fallbacks: Counter<u64>,
+    /// `cachedaddy.replica.refusals`: requests the internal listener refused, by `reason`:
+    /// `malformed`, `signature`, `expired`, `replayed` or `busy`.
+    pub(crate) replica_refusals: Counter<u64>,
 }
 
 /// The evictor's instruments.
@@ -211,6 +227,10 @@ impl CacheMetrics {
                 "cachedaddy.upstream_bytes",
                 "Body bytes received from upstreams.",
             ),
+            withheld: counter(
+                "cachedaddy.min_age.withheld",
+                "Versions and artefacts a minimum release age held back.",
+            ),
             verification_failures: counter(
                 "cachedaddy.verification_failures",
                 "Fetched bodies refused for a wrong digest or size.",
@@ -223,6 +243,18 @@ impl CacheMetrics {
             auth: counter(
                 "cachedaddy.auth",
                 "Requests to caches that need credentials, by result and principal.",
+            ),
+            replica_streams: counter(
+                "cachedaddy.replica.streams",
+                "Fetches another replica led, streamed from it while in flight, by result.",
+            ),
+            replica_fallbacks: counter(
+                "cachedaddy.replica.fallbacks",
+                "Fetches another replica led that waited for its commit instead of streaming, by reason.",
+            ),
+            replica_refusals: counter(
+                "cachedaddy.replica.refusals",
+                "Requests the internal listener refused, by reason.",
             ),
         }
     }

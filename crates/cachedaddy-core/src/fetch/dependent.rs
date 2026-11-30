@@ -107,7 +107,11 @@ impl Inner {
 
     /// The dependency at `path`, as `response` served it, read whole within the memory cap,
     /// with the reservations that hold its room; or the answer the client gets instead.
-    async fn read(&self, path: &str, response: Response) -> Resolved<(Document, Vec<Reservation>)> {
+    pub(super) async fn read(
+        &self,
+        path: &str,
+        response: Response,
+    ) -> Resolved<(Document, Vec<Reservation>)> {
         let status = response.status();
         if matches!(status, StatusCode::NOT_FOUND | StatusCode::GONE) {
             return Err(Error::NotFound);

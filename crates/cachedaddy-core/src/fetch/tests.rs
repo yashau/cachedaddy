@@ -32,11 +32,14 @@ use super::{FETCH_BUFFER, Fetcher, Options};
 use crate::body::Body;
 use crate::net::{Host, PathPrefix};
 use crate::settings::{Admin, Fetch, Listener};
+use crate::tests::ClosedPort;
 use crate::{Drained, InProcessCoordinator, Metrics, Route, RouteTable, Server, Spec};
 
 mod dependent;
 mod hold;
+mod min_age;
 mod parts;
+mod replicas;
 mod telemetry;
 mod timeouts;
 mod write;
@@ -476,6 +479,11 @@ async fn upstream_answer(
                 data_body(len, Some(Arc::clone(&state))),
             )
         }
+        // `/gated` without a length: only the stream's end says whether the body is whole.
+        ["gated-chunked", len] => {
+            let len: u64 = len.parse().unwrap();
+            reply(200, &[], data_body(len, Some(Arc::clone(&state))))
+        }
         ["ranged", mode, len] => parts::ranged(&state, headers, mode, len.parse().unwrap()),
         ["chunked", len] => {
             let len: u64 = len.parse().unwrap();
@@ -515,6 +523,17 @@ async fn upstream_answer(
             "see {{BASE}}/file, as of 2022",
         ),
         ["n", n] => text(200, &[], n),
+        // Listings for a minimum release age: `rel/<v>:<seconds ago>,...` lists each version with
+        // its release time (`u` for none, `!` alone for an unreadable document); `names/...`
+        // lists them without, each dated by `info/<v>:<seconds ago>`.
+        ["rel", spec] => text(
+            200,
+            &[("content-type", "text/plain")],
+            &min_age::released(spec),
+        ),
+        ["names", spec] => text(200, &[], &spec.replace(',', "\n")),
+        ["info", item] => text(200, &[], &min_age::released(item)),
+        ["blob", version] => text(200, &[], &format!("artefact {version}")),
         // Bodies naming their own SHA-256 in a field, rightly or not, and checksum files beside
         // bodies, one wrong, one missing.
         ["summed"] => {
@@ -678,7 +697,7 @@ impl Protocol for Proto {
             // `j`: its errors are worded by the protocol; `q`: so are they, and a final 401 or
             // 403 is answered as a 404; `c` and `n`: checked against a checksum document
             // ([`Proto::checksum_documents`]).
-            "i" | "j" | "q" | "c" | "n" => {}
+            "i" | "j" | "q" | "c" | "n" | "mi" => {}
             // `k`: the protocol names `localhost` as a redirect host for it; `y`: a POST keeps
             // its method and body through a 301 or 302.
             "k" | "y" => {
@@ -737,6 +756,28 @@ impl Protocol for Proto {
                 plan.upstreams.clear();
             }
             "w" => return Err(Error::Unsupported("this cache is read-only".to_owned())),
+            // Minimum release age (see `min_age`): listings, fresh for an hour...
+            "ml" | "mw" | "mn" | "mo" | "mf" => {
+                plan.class = Class::Mutable {
+                    ttl: Duration::from_hours(1),
+                };
+                let listed = rest.split_once("/rel/").map_or(rest, |(_, spec)| spec);
+                if kind == "mo" {
+                    plan.upstreams = vec![upstream(format!("{}/rel/{listed}", self.upstream))];
+                }
+            }
+            // ... and artefacts (`mi/info/...`, plain, dates a `names` listing): `mz/<version>/rel/<spec>`, refused with 404, `mg/...` with 403.
+            "mz" | "mg" => {
+                let (version, _) = rest.split_once('/').ok_or(Error::NotFound)?;
+                plan.upstreams = vec![upstream(format!("{}/blob/{version}", self.upstream))];
+            }
+            // `mx/<version>/<len>/rel/<spec>`: an artefact of that listing whose upstream is
+            // `/gated/<len>`, held halfway until the test lets it go.
+            "mx" => {
+                let mut parts = rest.splitn(3, '/');
+                let (_, len) = (parts.next(), parts.next().ok_or(Error::NotFound)?);
+                plan.upstreams = vec![upstream(format!("{}/gated/{len}", self.upstream))];
+            }
             "z" => plan.upstreams = vec![upstream(format!("{}/{rest}", self.dead))],
             _ => return Err(Error::NotFound),
         }
@@ -927,6 +968,38 @@ impl Protocol for Proto {
         })
     }
 
+    fn aged(&self, request: &Request, _plan: &Plan) -> Option<cachedaddy_api::Aged> {
+        min_age::aged(request)
+    }
+
+    fn release_times(
+        &self,
+        request: &Request,
+        document: &Document,
+        sources: &[cachedaddy_api::Sourced],
+        _cutoff: SystemTime,
+    ) -> Result<cachedaddy_api::Releases> {
+        min_age::release_times(request, document, sources)
+    }
+
+    fn withhold(
+        &self,
+        request: &Request,
+        document: Document,
+        _sources: &[cachedaddy_api::Sourced],
+        held: &[String],
+    ) -> Result<Document> {
+        min_age::withhold(request, document, held)
+    }
+
+    fn withheld_status(&self, request: &Request) -> u16 {
+        if request.path.starts_with("/mg/") {
+            403
+        } else {
+            404
+        }
+    }
+
     fn token(&self, answer: Document) -> Result<Token> {
         let text = String::from_utf8_lossy(&answer.body).into_owned();
         let (token, expires) = text
@@ -946,12 +1019,16 @@ pub(crate) struct Harness {
     _dir: tempfile::TempDir,
     pub(crate) upstream: Arc<UpstreamState>,
     upstream_port: u16,
+    /// The test protocol's upstream that refuses connections (`a`, `z`).
+    pub(crate) dead: ClosedPort,
     server: Option<Server>,
     pub(crate) address: SocketAddr,
     pub(crate) fetcher: Arc<Fetcher>,
     pub(crate) blob: Arc<dyn BlobStore>,
     pub(crate) metadata: Arc<dyn MetadataStore>,
     pub(crate) metrics: Arc<Metrics>,
+    /// The internal listener's address, when it runs one.
+    pub(crate) internal: Option<SocketAddr>,
 }
 
 /// Wraps the stores the harness opens, as a test double does.
@@ -972,6 +1049,10 @@ pub(crate) struct Setup {
     pub(crate) telemetry: Option<crate::Telemetry>,
     /// The cache's auth schemes; none by default.
     pub(crate) auth: Vec<(String, Arc<dyn cachedaddy_api::AuthScheme>)>,
+    /// The cache's minimum release age; none by default.
+    pub(crate) min_age: Option<Arc<crate::min_age::Policy>>,
+    /// The internal listener other replicas stream from; none by default.
+    pub(crate) internal: Option<crate::settings::Internal>,
     /// Timeouts of the fake upstream's own (`fetch.upstreams`, keyed by its URL and port).
     pub(crate) upstream_timeouts: Option<crate::settings::UpstreamTimeouts>,
 }
@@ -1002,6 +1083,8 @@ impl Default for Setup {
             coordinator: None,
             telemetry: None,
             auth: Vec::new(),
+            min_age: None,
+            internal: None,
             upstream_timeouts: None,
         }
     }
@@ -1018,11 +1101,8 @@ impl Harness {
     pub(crate) async fn with(setup: Setup) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let (up, upstream) = start_upstream().await;
-        // A port nothing listens on: bound, then closed.
-        let dead = {
-            let socket = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            socket.local_addr().unwrap()
-        };
+        // A port nothing listens on, held for the harness's life.
+        let dead = ClosedPort::new();
         let blob: Arc<dyn BlobStore> =
             Arc::new(FsBlobStore::open(dir.path().join("blobs")).await.unwrap());
         let metadata: Arc<dyn MetadataStore> = Arc::new(
@@ -1068,7 +1148,7 @@ impl Harness {
             max_request_body: 1024,
             protocol: Arc::new(Proto {
                 upstream: format!("http://{up}"),
-                dead: format!("http://{dead}"),
+                dead: format!("http://{}", dead.address),
                 redirect_hosts: vec!["localhost".to_owned()],
             }),
             auth: setup.auth,
@@ -1081,6 +1161,7 @@ impl Harness {
                 }
                 fetch
             },
+            min_age: setup.min_age,
         };
         let server = Server::start(
             Spec {
@@ -1100,16 +1181,19 @@ impl Harness {
         .await
         .unwrap();
         let address = server.addresses().await[0];
+        let internal = internal(setup.internal, &fetcher, &server).await;
         Self {
             _dir: dir,
             upstream,
             upstream_port: up.port(),
+            dead,
             server: Some(server),
             address,
             fetcher,
             blob,
             metadata,
             metrics,
+            internal,
         }
     }
 
@@ -1204,6 +1288,16 @@ impl Harness {
         let Self { _dir: dir, .. } = self;
         (drained, dir)
     }
+}
+
+/// Streams between replicas when `settings` asks: the internal listener's address.
+async fn internal(
+    settings: Option<crate::settings::Internal>,
+    fetcher: &Fetcher,
+    server: &Server,
+) -> Option<SocketAddr> {
+    let endpoint = fetcher.stream_between_replicas(&settings?).unwrap();
+    Some(server.start_internal(endpoint).await.unwrap())
 }
 
 /// The metadata store in `dir`, opened again.
@@ -1395,6 +1489,19 @@ async fn an_unreachable_upstream_fails_over_to_the_next() {
     let reply = h.get("/a/hello").await;
     assert_eq!(reply.status, 200, "{reply:?}");
     assert_eq!(reply.text(), "hello world");
+    h.stop().await;
+}
+
+/// The unreachable upstream keeps its port while the harness lives: another test's upstream
+/// handed it would answer in its place, turning a dependent request's 502 into a 200.
+#[tokio::test]
+async fn the_unreachable_upstream_keeps_its_port() {
+    let h = Harness::new().await;
+    assert!(
+        TcpListener::bind(h.dead.address).await.is_err(),
+        "another server took the unreachable upstream's port"
+    );
+    assert_eq!(h.get("/x/z/pointer/i/hello").await.status, 502);
     h.stop().await;
 }
 

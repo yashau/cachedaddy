@@ -1,0 +1,22 @@
+{{- if .Values.internal.enabled }}
+# The internal listener, which pods stream each other's fetches in flight from: headless (no
+# virtual IP; a pod is always asked directly, by the address its lease names), and publishing pods
+# before they are ready, so a pod's name resolves as soon as it holds a lease.
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "cachedaddy.fullname" . }}-internal
+  labels:
+    {{- include "cachedaddy.labels" . | nindent 4 }}
+    app.kubernetes.io/component: internal
+spec:
+  clusterIP: None
+  publishNotReadyAddresses: true
+  selector:
+    {{- include "cachedaddy.selectorLabels" . | nindent 4 }}
+  ports:
+    - name: internal
+      port: {{ .Values.internal.port }}
+      targetPort: internal
+      protocol: TCP
+{{- end }}

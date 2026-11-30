@@ -25,6 +25,7 @@ opentelemetry = { workspace = true, features = ["metrics"] }
 opentelemetry-prometheus.workspace = true
 opentelemetry_sdk = { workspace = true, features = ["metrics"] }
 prometheus = { workspace = true, features = ["process"] }
+ring.workspace = true
 rustls = { workspace = true, features = ["ring", "std", "tls12"] }
 serde.workspace = true
 serde_json.workspace = true

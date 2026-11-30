@@ -31,6 +31,7 @@ mod eviction;
 mod export;
 mod factory;
 mod metadata;
+mod min_age;
 mod names;
 mod protocol;
 mod request;
@@ -64,6 +65,7 @@ pub use metadata::{
     BlobSummary, Entry, EntryKey, EntrySummary, EvictionView, GroupUsage, MetadataStore, Touch,
     UsageOrder, Validators, rank_groups,
 };
+pub use min_age::{Aged, Artefact, Listing, Released, Releases, SemVer, Source, Sourced, rfc3339};
 pub use names::{CacheKey, CacheName, InstanceName, InvalidName};
 pub use protocol::{
     Challenge, ChecksumDocument, Class, Document, Freshness, IMMUTABLE_MAX_AGE, Plan, Protocol,
