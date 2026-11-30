@@ -38,7 +38,7 @@ fn settings_are_checked_and_parse_as_register_answers() {
 
 #[tokio::test]
 async fn the_account_is_the_one_the_cname_leads_to_and_values_roll() {
-    let fake = FakeAcmeDns::start().await;
+    let fake = FakeAcmeDns::start();
     let first = fake.register("aaaa.acme.example.test");
     let second = fake.register("bbbb.acme.example.test");
     let provider = AcmeDns::new(Config {
@@ -93,7 +93,7 @@ async fn the_account_is_the_one_the_cname_leads_to_and_values_roll() {
 
 #[tokio::test]
 async fn acme_dns_s_errors_are_named() {
-    let fake = FakeAcmeDns::start().await;
+    let fake = FakeAcmeDns::start();
     let account = fake.register("aaaa.acme.example.test");
     let provider = AcmeDns::new(Config {
         server: fake.server.clone(),
