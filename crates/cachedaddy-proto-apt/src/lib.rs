@@ -23,8 +23,6 @@
 //! as a proxy for exactly the configured repositories, and nothing else.
 
 mod config;
-mod path;
-mod pattern;
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -34,8 +32,9 @@ use cachedaddy_api::{
     UpstreamRequest,
 };
 
-pub use config::{AptConfig, RepoPath, Repository, Upstream, Upstreams};
-pub use pattern::Pattern;
+use cachedaddy_mirror::path;
+pub use cachedaddy_mirror::{Pattern, RepoPath, Upstream, Upstreams};
+pub use config::{AptConfig, Repository};
 
 /// The factory, registered as `type = "apt"`.
 #[derive(Debug, Clone, Copy, Default)]
@@ -169,62 +168,6 @@ impl Apt {
         Self { config }
     }
 
-    /// The repository a request is for, and the segments below it. A request naming one of the
-    /// upstreams' hosts (a proxy request) is matched against those upstreams' paths and nothing
-    /// else; any other against the repositories' own paths. The longest match wins.
-    fn find<'a>(
-        &self,
-        base_url: &str,
-        segments: &'a [String],
-    ) -> Option<(&Repository, &'a [String])> {
-        if let Some(found) = self.proxied(base_url, segments) {
-            return found;
-        }
-        self.config
-            .repositories
-            .iter()
-            .filter(|repository| segments.starts_with(repository.path.segments()))
-            .max_by_key(|repository| repository.path.segments().len())
-            .map(|repository| (repository, &segments[repository.path.segments().len()..]))
-    }
-
-    /// `Some` if the base URL is one of the upstreams' hosts: then the match by that upstream's
-    /// path, if any.
-    #[expect(
-        clippy::option_option,
-        reason = "not a proxy request, or a proxy request's match"
-    )]
-    fn proxied<'a>(
-        &self,
-        base_url: &str,
-        segments: &'a [String],
-    ) -> Option<Option<(&Repository, &'a [String])>> {
-        let (default, rest) = if let Some(rest) = base_url.strip_prefix("https://") {
-            (443, rest)
-        } else {
-            (80, base_url.strip_prefix("http://")?)
-        };
-        // A cache below a path prefix is reached by its own name, never as a proxy.
-        if rest.contains('/') {
-            return None;
-        }
-        let mut named = false;
-        let mut best: Option<(&Repository, usize)> = None;
-        for repository in &self.config.repositories {
-            for upstream in &repository.upstream.0 {
-                if !upstream.is_host(rest, default) {
-                    continue;
-                }
-                named = true;
-                let len = upstream.segments().len();
-                if segments.starts_with(upstream.segments()) && best.is_none_or(|(_, l)| len > l) {
-                    best = Some((repository, len));
-                }
-            }
-        }
-        named.then(|| best.map(|(repository, len)| (repository, &segments[len..])))
-    }
-
     fn ttl(&self, repository: &Repository) -> Duration {
         repository.release_ttl.unwrap_or(self.config.release_ttl).0
     }
@@ -240,9 +183,9 @@ impl cachedaddy_api::Protocol for Apt {
             return Err(read_only());
         }
         let (segments, directory) = path::normalise(&request.path)?;
-        let (repository, rest) = self
-            .find(&request.base_url, &segments)
-            .ok_or(Error::NotFound)?;
+        let (repository, rest) =
+            cachedaddy_mirror::find(&self.config.repositories, &request.base_url, &segments)
+                .ok_or(Error::NotFound)?;
         if rest.is_empty() || directory || !repository.allows(rest) {
             return Err(Error::NotFound);
         }

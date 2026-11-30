@@ -1,0 +1,45 @@
+# An apk cache (Alpine Linux) on one node: filesystem blobs, redb metadata.
+# `cachedaddy check-config --config docs/examples/apk.toml` prints it resolved, defaults filled in.
+# The reference is design.md, "apk".
+
+# Plain HTTP on port 80: apk checks the signature inside every index, and each package's own,
+# against its keys in /etc/apk/keys, so HTTP is safe, and minimal images may have no CA bundle.
+[[listener]]
+address = "[::]:80"
+
+[[listener]]
+address = "[::]:443"
+tls = { cert = "/etc/cachedaddy/cert.pem", key = "/etc/cachedaddy/key.pem" }
+
+# A client's /etc/apk/repositories names the repositories below the cache:
+#   http://apk.cache.example.org/alpine/v3.22/main
+#   http://apk.cache.example.org/alpine/v3.22/community
+# APKINDEX.tar.gz is fresh for 2 minutes; packages are kept until evicted.
+#
+# The upstream hosts are names of the cache too, so apk can also reach it as its proxy
+# (`http_proxy=http://apk.cache.example.org/`) with http:// repositories unchanged, for these
+# trees only. That needs `path_prefix = "/"`, as here.
+[[cache]]
+name = "apk"
+type = "apk"
+hosts = ["apk.cache.example.org", "dl-cdn.alpinelinux.org", "cdn.alpinelinux.org"]
+max_size = "100GiB"
+
+[[cache.repository]]
+path = "/alpine"
+# Mirrors are tried in order on a connect error, a timeout or a 5xx.
+upstream = ["https://dl-cdn.alpinelinux.org/alpine", "https://mirror.example.org/alpine"]
+
+# Edge as the images name it (`https://cdn.alpinelinux.org/edge/main`), with a shorter TTL.
+[[cache.repository]]
+path = "/edge"
+upstream = "https://cdn.alpinelinux.org/edge"
+index_ttl = "1m"
+
+[blob]
+type = "fs"
+path = "/var/lib/cachedaddy/blobs"
+
+[metadata]
+type = "redb"
+path = "/var/lib/cachedaddy/metadata.redb"
