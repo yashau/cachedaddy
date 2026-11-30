@@ -5,3 +5,5 @@
 /.github
 /deploy
 /docs
+/fuzz/corpus
+/fuzz/corpus.tar.zst

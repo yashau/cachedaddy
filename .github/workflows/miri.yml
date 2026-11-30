@@ -85,6 +85,10 @@ jobs:
           # Only the Rust toolchains (stable and the pinned nightly with miri), not the other
           # tools the gate uses.
           install_args: rust
+          # The tools' cache: keyed on mise.lock alone and saved only on main, as in ci.yml (see
+          # the comment there).
+          cache_key: "{{cache_key_prefix}}-{{platform}}{{#if version}}-{{version}}{{/if}}{{#if install_args_hash}}-{{install_args_hash}}{{/if}}{{#if cache_period}}-p{{cache_period}}{{/if}}-${{ hashFiles('mise.lock') }}"
+          cache_save: ${{ github.ref == 'refs/heads/main' }}
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         if: steps.changed.outputs.run == 'true'
         with:
@@ -92,15 +96,23 @@ jobs:
           # Only main (the scheduled run) writes the cache; a run by hand on a branch reads it.
           save-if: ${{ github.ref == 'refs/heads/main' }}
       # The Miri sysroot (the standard library built for Miri), keyed on the toolchain pin so it
-      # is rebuilt only when the nightly moves. rust-cache does not cover it.
+      # is rebuilt only when the nightly moves. rust-cache does not cover it. Restored everywhere,
+      # saved only on main, right after it is built.
       - id: sysroot
         if: steps.changed.outputs.run == 'true'
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/miri
           key: miri-sysroot-${{ runner.os }}-${{ hashFiles('mise.lock') }}
       - run: mise run miri:setup
         if: steps.changed.outputs.run == 'true' && steps.sysroot.outputs.cache-hit != 'true'
+      - if: >-
+          steps.changed.outputs.run == 'true' && steps.sysroot.outputs.cache-hit != 'true'
+          && github.ref == 'refs/heads/main'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/miri
+          key: ${{ steps.sysroot.outputs.cache-primary-key }}
       - run: mise run test:miri
         if: steps.changed.outputs.run == 'true'
 

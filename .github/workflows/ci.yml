@@ -39,11 +39,12 @@ jobs:
     name: ci
     runs-on: ubuntu-24.04
     timeout-minutes: 15
-    # actions: write is for the first step alone (dispatching an overdue scheduled workflow). No
-    # other step is given the token: checkout does not persist it and mise-action keeps it local.
+    # actions: write is for the first two steps alone (dispatching an overdue scheduled workflow,
+    # deleting superseded caches). No other step is given the token: checkout does not persist it
+    # and mise-action keeps it local.
     permissions:
       contents: read
-      actions: write # dispatches an overdue scheduled workflow (first step only)
+      actions: write # dispatches overdue scheduled workflows, deletes superseded caches (first two steps only)
     steps:
       # GitHub's schedules are best effort: Miri's daily cron was on main from #32, yet its first
       # due run (02:37 UTC on 2026-11-30) was never created, with nothing wrong in the workflow or
@@ -78,12 +79,47 @@ jobs:
           miri.yml 26
           fuzz.yml 192
           EOF
+      # The repository's caches share a 10 GB budget, beyond which GitHub evicts the least
+      # recently used: the weekly fuzz build and the daily Miri caches first. Only main saves
+      # caches (every cache step below and in miri.yml and fuzz.yml), but each save under a new
+      # key (a new Cargo.lock or manifest for rust-cache, a new mise.lock) leaves the previous
+      # entry behind, never read again: seven superseded 0.8-0.9 GB gate caches were on main on
+      # 2026-11-30. So each push to main keeps the newest entry of each kind on main and deletes
+      # the rest. An entry's kind is its key without the last `-` segment (the hash that
+      # changes), so each workflow's caches are their own kinds. Nothing outside main is
+      # touched. A failed list or delete warns and never fails the gate.
+      - name: delete superseded caches
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+        run: |
+          set -o pipefail
+          if ! stale=$(gh api --paginate --slurp "repos/$REPOSITORY/actions/caches?ref=refs/heads/main&per_page=100" \
+              | jq -r '[.[].actions_caches[]] | group_by(.key | sub("-[^-]*$"; "")) | .[]
+                  | sort_by(.created_at) | .[:-1][] | "\(.id) \(.size_in_bytes) \(.key)"'); then
+            echo "::warning::could not list the caches on main; deleting none"
+            exit 0
+          fi
+          while read -r id size key; do
+            [ -n "$id" ] || continue
+            echo "deleting superseded cache $key ($(( size / 1048576 )) MB)"
+            gh api -X DELETE "repos/$REPOSITORY/actions/caches/$id" \
+              || echo "::warning::could not delete cache $key"
+          done <<< "$stale"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - uses: jdx/mise-action@d5574b52816a478f9d4e6529a3f6ff17a8a36785 # v5.2.8
         with:
           version: ${{ env.PINNED_MISE_VERSION }}
+          # The tools' cache is keyed on mise.lock (every tool's version and options) instead of
+          # the action's default, a hash of all of mise.toml: mise.toml holds the tasks too, which
+          # change in most pull requests, so the default key missed on nearly every run (each
+          # main push from 2026-11-30 reinstalled every tool, about 30 s) and every pull request
+          # saved 270 MB of its own. Only main saves it.
+          cache_key: "{{cache_key_prefix}}-{{platform}}{{#if version}}-{{version}}{{/if}}{{#if install_args_hash}}-{{install_args_hash}}{{/if}}{{#if cache_period}}-p{{cache_period}}{{/if}}-${{ hashFiles('mise.lock') }}"
+          cache_save: ${{ github.ref == 'refs/heads/main' }}
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           # Only main writes the cache; PRs read it. Otherwise concurrent PRs overwrite each
