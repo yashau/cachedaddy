@@ -582,3 +582,24 @@ the token as `Bearer` and as `Basic`:
 ```sh
 ./stats.sh setup traffic totals storage dump adminauth restart kill9 rollover stop
 ```
+
+## Upstreams that ask the cache to slow down, and slow revalidations
+
+[policy.sh](policy.sh) runs on its own unit (`cachedaddy-policy`, plain HTTP on port 18157, admin
+on `127.0.0.1:28157`, data in `/var/lib/cachedaddy-policy`) with an npm, a PyPI, a crates, a Go
+and an OCI cache whose upstreams are [throttle-proxy.py](throttle-proxy.py) on the client: a
+forwarding proxy to the real registries (npm, PyPI's index, crates.io, the Go proxy on one port,
+ghcr.io on another) that the test tells to answer 429 with `Retry-After`, or to wait before each
+answer. It needs `E2E_SERVER`, `E2E_CLIENT` and the binary, plus python3, npm, pip, podman and mise
+(rust, go) on the client; `E2E_POLICY_*` at its top change the port, the TTLs, the
+`revalidate_timeout`, the `Retry-After`, the delay and the packages. A few MB from the internet:
+
+```sh
+./policy.sh setup warm hold slow stop
+```
+
+`hold` lets the TTLs pass while the proxies answer 429: the warm installs must succeed from stale
+copies with each origin asked once, and new packages get 503 with `Retry-After` (each client's
+reaction is printed: exit status, time, requests); once the hold ends, they install. `slow` makes
+the proxies wait before answering: past the TTLs, the warm installs must be answered within
+`revalidate_timeout` from stale copies, counted in `cachedaddy_revalidate_timeouts_total`.

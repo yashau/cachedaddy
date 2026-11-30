@@ -508,7 +508,7 @@ impl Object<'_> {
                         range: Some((&range, self.shape.validator.value())),
                         group: self.job.plan.group.as_deref(),
                     };
-                    match inner.client.send(call).await {
+                    match inner.client.held_send(call).await {
                         Ok(answer) if answer.status == StatusCode::PARTIAL_CONTENT => {
                             let asked = (start + got, end - 1, self.shape.size);
                             if content_range(&answer.headers) != Some(asked) {
@@ -548,7 +548,14 @@ impl Object<'_> {
                             info!(cache = %route.name, key = %self.job.key.key, part = index, reason, "asking for the part again");
                             continue;
                         }
-                        Err(Failure::Refused(reason)) => return Err(PartError::Failed(reason)),
+                        Err(
+                            Failure::Refused(reason)
+                            | Failure::Held {
+                                message: reason, ..
+                            },
+                        ) => {
+                            return Err(PartError::Failed(reason));
+                        }
                     }
                 }
             };
