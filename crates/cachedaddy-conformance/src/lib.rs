@@ -21,6 +21,7 @@ pub mod blob;
 pub mod coordination;
 pub mod dns01;
 pub mod metadata;
+pub mod serve;
 pub mod support;
 
 /// Declares one test per case of the coordinator suite ([`coordination`]) for a
