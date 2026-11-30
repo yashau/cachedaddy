@@ -274,11 +274,15 @@ async fn a_holder_without_an_internal_listener_falls_back() {
 }
 
 /// When the holder dies mid-stream, the waiting replica's clients get a cut body, as an
-/// in-process waiter's do; nothing is committed for them, and a retry fetches anew.
+/// in-process waiter's do, also for a body of no declared length, where only the stream's end
+/// tells a client it is short; nothing is committed for them, and a retry fetches anew.
 #[tokio::test]
 async fn the_holder_dying_mid_stream_cuts_the_bodies_and_a_retry_fetches() {
     let (a, b) = pair(listening(SECRET), listening(SECRET)).await;
-    let (path, upstream) = gated();
+    let (path, upstream) = (
+        format!("/i/gated-chunked/{LEN}"),
+        format!("/gated-chunked/{LEN}"),
+    );
     let mut on_a = a.send("GET", &path, &[]).await.into_body();
     let a_first = first(&mut on_a).await;
     let on_b = b.send("GET", &path, &[]).await;

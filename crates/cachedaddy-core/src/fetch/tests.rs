@@ -449,6 +449,11 @@ async fn upstream_answer(
                 data_body(len, Some(Arc::clone(&state))),
             )
         }
+        // `/gated` without a length: only the stream's end says whether the body is whole.
+        ["gated-chunked", len] => {
+            let len: u64 = len.parse().unwrap();
+            reply(200, &[], data_body(len, Some(Arc::clone(&state))))
+        }
         ["chunked", len] => {
             let len: u64 = len.parse().unwrap();
             reply(200, &[], data_body(len, None))
