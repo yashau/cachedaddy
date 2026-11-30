@@ -10,7 +10,7 @@ publish.workspace = true
 
 # One feature per plugin crate, each gating its registry line; the default build has them all.
 [features]
-default = ["auth-github", "auth-jwt", "auth-static", "blob-fs", "blob-s3", "coord-pg", "dns-acmedns", "dns-cloudflare", "dns-rfc2136", "export-loki", "export-otlp", "export-sentry", "meta-pg", "meta-redb", "proto-actions", "proto-apt", "proto-composer", "proto-crates", "proto-git", "proto-go", "proto-http", "proto-maven", "proto-npm", "proto-oci", "proto-pypi", "proto-tuf"]
+default = ["auth-github", "auth-jwt", "auth-static", "blob-fs", "blob-s3", "coord-pg", "dns-acmedns", "dns-cloudflare", "dns-rfc2136", "dns-route53", "export-loki", "export-otlp", "export-sentry", "meta-pg", "meta-redb", "proto-actions", "proto-apt", "proto-composer", "proto-crates", "proto-git", "proto-go", "proto-http", "proto-maven", "proto-npm", "proto-oci", "proto-pypi", "proto-tuf"]
 auth-github = ["dep:cachedaddy-auth-github"]
 auth-jwt = ["dep:cachedaddy-auth-jwt"]
 auth-static = ["dep:cachedaddy-auth-static"]
@@ -20,6 +20,7 @@ coord-pg = ["dep:cachedaddy-coord-pg"]
 dns-acmedns = ["dep:cachedaddy-dns-acmedns"]
 dns-cloudflare = ["dep:cachedaddy-dns-cloudflare"]
 dns-rfc2136 = ["dep:cachedaddy-dns-rfc2136"]
+dns-route53 = ["dep:cachedaddy-dns-route53"]
 export-loki = ["dep:cachedaddy-export-loki"]
 export-otlp = ["dep:cachedaddy-export-otlp"]
 export-sentry = ["dep:cachedaddy-export-sentry"]
@@ -55,6 +56,7 @@ cachedaddy-core.workspace = true
 cachedaddy-dns-acmedns = { workspace = true, optional = true }
 cachedaddy-dns-cloudflare = { workspace = true, optional = true }
 cachedaddy-dns-rfc2136 = { workspace = true, optional = true }
+cachedaddy-dns-route53 = { workspace = true, optional = true }
 cachedaddy-meta-pg = { workspace = true, optional = true }
 cachedaddy-meta-redb = { workspace = true, optional = true }
 cachedaddy-proto-actions = { workspace = true, optional = true }
