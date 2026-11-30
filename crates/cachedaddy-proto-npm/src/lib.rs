@@ -11,8 +11,8 @@
 //! - **Tarballs** (`/<name>/-/<file>`) are immutable: npm never lets a name and version be
 //!   published twice.
 //! - **dist-tags** (`/-/package/<name>/dist-tags`), the registry's signing keys
-//!   (`/-/npm/v1/keys`) and a version's attestations (`/-/npm/v1/attestations/<name>@<version>`)
-//!   are mutable like packuments, not rewritten.
+//!   (`/-/npm/v1/keys`) and a version's attestations (`/-/npm/v1/attestations/<name>@<version>`,
+//!   the scope's `/` plain or encoded) are mutable like packuments, not rewritten.
 //! - **Online endpoints** (audit, search, ping) are forwarded uncached, or refused with
 //!   `online = "refuse"`.
 //! - **Everything else** is refused: writes (publish, login, dist-tag changes, deprecate) with
@@ -148,24 +148,21 @@ impl Npm {
             ));
         }
         if let Some(spec) = path.strip_prefix("/-/npm/v1/attestations/") {
-            // `<name>@<version>`, the scope's `/` encoded, as npm and pnpm send it. A version's
-            // attestations are read on every install by pnpm 12 (seen on the test VMs) and by
-            // `npm audit signatures`, so they are kept like the signing keys.
-            let decoded = path::decode(spec)?;
-            let valid = !spec.contains('/')
-                && decoded.split('/').count() <= 2
-                && decoded.split('/').all(path::valid_file);
-            if !read || !valid {
-                return Err(if read { Error::NotFound } else { read_only() });
+            // `<name>@<version>`, the scope's `/` encoded as npm sends it or plain as pnpm 12
+            // does (both seen on the test VMs), one entry for both. A version's attestations
+            // are read on every install by pnpm 12 and by `npm audit signatures`, so they are
+            // kept like the signing keys.
+            if !read {
+                return Err(read_only());
             }
-            let escaped = decoded.replacen('/', "%2f", 1);
+            let (name, version) = path::attestation_target(spec).map_err(|_| Error::NotFound)?;
             let mut upstream = self.upstream(
                 Method::Get,
-                &format!("/-/npm/v1/attestations/{escaped}"),
+                &format!("/-/npm/v1/attestations/{}@{version}", name.escaped()),
                 None,
             );
             upstream.headers.append("accept", "application/json");
-            let key = format!("/-/npm/v1/attestations/{decoded}");
+            let key = format!("/-/npm/v1/attestations/{}@{version}", name.full());
             return Ok(plan(key, self.metadata(), upstream, false, None));
         }
         let pass = if AUDIT.contains(&path) {
@@ -507,12 +504,8 @@ impl cachedaddy_api::Protocol for Npm {
             };
         }
         if let Some(spec) = request.path.strip_prefix("/-/npm/v1/attestations/") {
-            let decoded = path::decode(spec).ok()?;
-            let (name, version) = decoded.rsplit_once('@')?;
-            let Target::Packument(name) = path::package_target(&format!("/{name}")).ok()? else {
-                return None;
-            };
-            return artefact(&name, version);
+            let (name, version) = path::attestation_target(spec).ok()?;
+            return artefact(&name, &version);
         }
         if request.path.starts_with("/-/") {
             return None;

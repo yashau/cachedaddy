@@ -1871,7 +1871,8 @@ Anyone the cache admits reads what the token can: such a cache wants an `allow` 
 included), at most 214 characters, never starting with `.` or `_` (CouchDB's own paths). A
 scoped name's `/` may be plain or encoded (`/@types/node`, `/@types%2fnode`, `%2F`): npm writes
 `%2f` (npm-package-arg's `escapedName`), pnpm and Verdaccio `%2F`, Yarn 2+ `%2f`; all are one
-entry. An encoded `/` anywhere else, `%00`, `\` or a bad escape is 400; anything else that is
+entry. The same holds below `/-/package/` and in an attestations path, where npm sends
+`@scope%2fname@1.0.0` and pnpm 12 `@scope/name@1.0.0` (seen on the test VMs). An encoded `/` anywhere else, `%00`, `\` or a bad escape is 400; anything else that is
 not a package path is 404.
 
 | Request | Class | Key | Upstream |
