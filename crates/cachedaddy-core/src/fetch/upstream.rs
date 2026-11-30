@@ -1179,6 +1179,7 @@ impl Answer {
             started: self.started,
             recorded: self.recorded,
             done: false,
+            limit: None,
         }
     }
 
@@ -1222,9 +1223,24 @@ pub(crate) struct Upstream {
     started: Instant,
     recorded: bool,
     done: bool,
+    /// The bytes the reader takes, if it stops before the body's end ([`Upstream::up_to`]).
+    limit: Option<u64>,
 }
 
 impl Upstream {
+    /// The body read only to its first `limit` bytes: a chunk running past them is cut there, the
+    /// bytes past them are not counted as received, and the call ends as a success when they
+    /// are in. For the first answer of a parts fetch, the whole object's `200`, of which only
+    /// the first part is used: the rest is asked by range, so what arrived of it with the
+    /// part's last bytes (up to the HTTP client's read buffer, a few hundred KiB) is dropped.
+    pub(crate) fn up_to(mut self, limit: u64) -> Self {
+        self.limit = Some(limit);
+        if self.bytes >= limit {
+            self.end(None);
+        }
+        self
+    }
+
     /// The reader has all it asked for: the call ends as a success, though its body may run
     /// on (a part read to its length before the body's end was polled, or the first answer of
     /// a parts fetch, which is read only to its part's end). Dropped without this before its
@@ -1273,17 +1289,26 @@ impl Stream for Upstream {
         loop {
             match Pin::new(&mut this.body).poll_frame(cx) {
                 Poll::Ready(Some(Ok(frame))) => {
-                    let Ok(data) = frame.into_data() else {
+                    let Ok(mut data) = frame.into_data() else {
                         // Trailers carry nothing stored.
                         continue;
                     };
                     let deadline = Instant::now() + this.read_timeout;
                     this.sleep.as_mut().reset(deadline);
+                    if let Some(limit) = this.limit {
+                        let room = limit.saturating_sub(this.bytes);
+                        if data.len() as u64 > room {
+                            data.truncate(usize::try_from(room).unwrap_or(usize::MAX));
+                        }
+                    }
                     this.metrics
                         .upstream
                         .upstream_bytes
                         .add(data.len() as u64, &this.attributes[3..5]);
                     this.bytes += data.len() as u64;
+                    if this.limit.is_some_and(|limit| this.bytes >= limit) {
+                        this.end(None);
+                    }
                     return Poll::Ready(Some(Ok(data)));
                 }
                 Poll::Ready(Some(Err(error))) => {

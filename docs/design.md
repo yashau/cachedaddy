@@ -288,10 +288,17 @@ else a `Last-Modified`. `fetch.parts` (default 4, at most 16; `1` turns parts of
 connections, each reserving a fetch's 512 KiB from the memory cap; extra connections the cap has
 no room for at that moment are not used, and with none the object is fetched whole. How:
 - *The first answer is part 0.* Its body is read up to the first part's end, then dropped (its
-  connection closes); parts 1 onwards are asked from the URL that answered, after its redirects
-  (the plan's upstream still decides what credentials go where), with `Range: bytes=a-b` and
-  `If-Range` naming the first answer's validator, as many at once as the connections allow, the
-  next part starting as one finishes.
+  connection closes). The chunk that completes the part may run past its end (the HTTP client
+  hands over what one read brought, up to its read buffer of a few hundred KiB): that tail is
+  cut off and not counted in `cachedaddy.upstream_bytes`, which counts the bytes the object took
+  from upstream, its size once (a 621 MB fetch on the test VMs counted 336 KiB more before).
+  What upstream sent past the part's end until the close (that tail, and whatever is in flight
+  and in the socket's buffers) is spent either way: reading less would not save it, only a
+  first request asking a range would, which would cost a second round trip for every object
+  that turns out not to be large. Parts 1 onwards are asked from the URL that answered, after
+  its redirects (the plan's upstream still decides what credentials go where), with
+  `Range: bytes=a-b` and `If-Range` naming the first answer's validator, as many at once as the
+  connections allow, the next part starting as one finishes.
 - *Consistency.* A part must be a `206` whose `Content-Range` is exactly what was asked, of the
   first answer's length, and whose validator is the first answer's. A `200` means the upstream
   ignored the range or `If-Range` did not match: if its validator and length are the first
