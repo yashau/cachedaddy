@@ -168,6 +168,7 @@ fn route(name: &str, hosts: &[&str], prefix: &str) -> Route {
         anonymous_from: Vec::new(),
         validator: None,
         fetch: crate::settings::Fetch::default(),
+        min_age: None,
     }
 }
 

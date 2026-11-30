@@ -36,6 +36,7 @@ use crate::tests::ClosedPort;
 use crate::{Drained, InProcessCoordinator, Metrics, Route, RouteTable, Server, Spec};
 
 mod dependent;
+mod min_age;
 mod parts;
 mod replicas;
 mod telemetry;
@@ -497,6 +498,17 @@ async fn upstream_answer(
             "see {{BASE}}/file, as of 2022",
         ),
         ["n", n] => text(200, &[], n),
+        // Listings for a minimum release age: `rel/<v>:<seconds ago>,...` lists each version with
+        // its release time (`u` for none, `!` alone for an unreadable document); `names/...`
+        // lists them without, each dated by `info/<v>:<seconds ago>`.
+        ["rel", spec] => text(
+            200,
+            &[("content-type", "text/plain")],
+            &min_age::released(spec),
+        ),
+        ["names", spec] => text(200, &[], &spec.replace(',', "\n")),
+        ["info", item] => text(200, &[], &min_age::released(item)),
+        ["blob", version] => text(200, &[], &format!("artefact {version}")),
         // Bodies naming their own SHA-256 in a field, rightly or not, and checksum files beside
         // bodies, one wrong, one missing.
         ["summed"] => {
@@ -660,7 +672,7 @@ impl Protocol for Proto {
             // `j`: its errors are worded by the protocol; `q`: so are they, and a final 401 or
             // 403 is answered as a 404; `c` and `n`: checked against a checksum document
             // ([`Proto::checksum_documents`]).
-            "i" | "j" | "q" | "c" | "n" => {}
+            "i" | "j" | "q" | "c" | "n" | "mi" => {}
             // `k`: the protocol names `localhost` as a redirect host for it; `y`: a POST keeps
             // its method and body through a 301 or 302.
             "k" | "y" => {
@@ -719,6 +731,28 @@ impl Protocol for Proto {
                 plan.upstreams.clear();
             }
             "w" => return Err(Error::Unsupported("this cache is read-only".to_owned())),
+            // Minimum release age (see `min_age`): listings, fresh for an hour...
+            "ml" | "mw" | "mn" | "mo" | "mf" => {
+                plan.class = Class::Mutable {
+                    ttl: Duration::from_hours(1),
+                };
+                let listed = rest.split_once("/rel/").map_or(rest, |(_, spec)| spec);
+                if kind == "mo" {
+                    plan.upstreams = vec![upstream(format!("{}/rel/{listed}", self.upstream))];
+                }
+            }
+            // ... and artefacts (`mi/info/...`, plain, dates a `names` listing): `mz/<version>/rel/<spec>`, refused with 404, `mg/...` with 403.
+            "mz" | "mg" => {
+                let (version, _) = rest.split_once('/').ok_or(Error::NotFound)?;
+                plan.upstreams = vec![upstream(format!("{}/blob/{version}", self.upstream))];
+            }
+            // `mx/<version>/<len>/rel/<spec>`: an artefact of that listing whose upstream is
+            // `/gated/<len>`, held halfway until the test lets it go.
+            "mx" => {
+                let mut parts = rest.splitn(3, '/');
+                let (_, len) = (parts.next(), parts.next().ok_or(Error::NotFound)?);
+                plan.upstreams = vec![upstream(format!("{}/gated/{len}", self.upstream))];
+            }
             "z" => plan.upstreams = vec![upstream(format!("{}/{rest}", self.dead))],
             _ => return Err(Error::NotFound),
         }
@@ -909,6 +943,38 @@ impl Protocol for Proto {
         })
     }
 
+    fn aged(&self, request: &Request, _plan: &Plan) -> Option<cachedaddy_api::Aged> {
+        min_age::aged(request)
+    }
+
+    fn release_times(
+        &self,
+        request: &Request,
+        document: &Document,
+        sources: &[cachedaddy_api::Sourced],
+        _cutoff: SystemTime,
+    ) -> Result<cachedaddy_api::Releases> {
+        min_age::release_times(request, document, sources)
+    }
+
+    fn withhold(
+        &self,
+        request: &Request,
+        document: Document,
+        _sources: &[cachedaddy_api::Sourced],
+        held: &[String],
+    ) -> Result<Document> {
+        min_age::withhold(request, document, held)
+    }
+
+    fn withheld_status(&self, request: &Request) -> u16 {
+        if request.path.starts_with("/mg/") {
+            403
+        } else {
+            404
+        }
+    }
+
     fn token(&self, answer: Document) -> Result<Token> {
         let text = String::from_utf8_lossy(&answer.body).into_owned();
         let (token, expires) = text
@@ -958,6 +1024,8 @@ pub(crate) struct Setup {
     pub(crate) telemetry: Option<crate::Telemetry>,
     /// The cache's auth schemes; none by default.
     pub(crate) auth: Vec<(String, Arc<dyn cachedaddy_api::AuthScheme>)>,
+    /// The cache's minimum release age; none by default.
+    pub(crate) min_age: Option<Arc<crate::min_age::Policy>>,
     /// The internal listener other replicas stream from; none by default.
     pub(crate) internal: Option<crate::settings::Internal>,
     /// Timeouts of the fake upstream's own (`fetch.upstreams`, keyed by its URL and port).
@@ -990,6 +1058,7 @@ impl Default for Setup {
             coordinator: None,
             telemetry: None,
             auth: Vec::new(),
+            min_age: None,
             internal: None,
             upstream_timeouts: None,
         }
@@ -1067,6 +1136,7 @@ impl Harness {
                 }
                 fetch
             },
+            min_age: setup.min_age,
         };
         let server = Server::start(
             Spec {

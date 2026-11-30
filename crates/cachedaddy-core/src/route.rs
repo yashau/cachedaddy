@@ -37,6 +37,8 @@ pub struct Route {
     pub validator: Option<Arc<dyn JobTokenValidator>>,
     /// How it talks to its upstreams.
     pub fetch: Fetch,
+    /// Its minimum release age, if it holds versions back (see [`crate::min_age`]).
+    pub min_age: Option<Arc<crate::min_age::Policy>>,
 }
 
 impl fmt::Debug for Route {
@@ -51,6 +53,7 @@ impl fmt::Debug for Route {
             .field("auth", &self.auth.len())
             .field("anonymous_from", &self.anonymous_from)
             .field("fetch", &self.fetch)
+            .field("min_age", &self.min_age)
             .finish_non_exhaustive()
     }
 }

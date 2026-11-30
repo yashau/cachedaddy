@@ -106,6 +106,16 @@ async fn pair(a: Replica, b: Replica) -> (Harness, Harness) {
 
 /// [`pair`], each replica made from `base`.
 async fn pair_with(a: Replica, b: Replica, base: fn() -> Setup) -> (Harness, Harness) {
+    pair_each(a, b, base, base).await
+}
+
+/// [`pair`], A made from `base_a` and B from `base_b`.
+async fn pair_each(
+    a: Replica,
+    b: Replica,
+    base_a: fn() -> Setup,
+    base_b: fn() -> Setup,
+) -> (Harness, Harness) {
     let shared = Arc::new(InProcessCoordinator::new());
     let owners = Arc::default();
     let coordinator = |me: String| -> Arc<dyn Coordinator> {
@@ -118,7 +128,7 @@ async fn pair_with(a: Replica, b: Replica, base: fn() -> Setup) -> (Harness, Har
     let a_harness = Harness::with(Setup {
         coordinator: Some(coordinator(a.me)),
         internal: a.internal,
-        ..base()
+        ..base_a()
     })
     .await;
     let (blob, metadata) = (Arc::clone(&a_harness.blob), Arc::clone(&a_harness.metadata));
@@ -126,7 +136,7 @@ async fn pair_with(a: Replica, b: Replica, base: fn() -> Setup) -> (Harness, Har
         coordinator: Some(coordinator(b.me)),
         internal: b.internal,
         wrap: Some(Box::new(move |_, _| (blob, metadata))),
-        ..base()
+        ..base_b()
     })
     .await;
     (a_harness, b_harness)
@@ -541,6 +551,62 @@ async fn a_holder_fetching_in_parts_streams_only_the_contiguous_prefix() {
         1
     );
     assert_eq!(b.upstream.count(&upstream), 0, "B never asks upstream");
+    a.stop().await;
+    b.stop().await;
+}
+
+/// A replica with a minimum release age judges a request before it joins any fetch, its own or
+/// another replica's: while A (without one) fetches an artefact of a version an hour old, B (with
+/// three days) refuses it at once rather than streaming it from A, and a version old enough is
+/// streamed from A's fetch as any other object.
+#[tokio::test]
+async fn a_held_artefact_is_never_streamed_from_another_replicas_fetch() {
+    fn aged() -> Setup {
+        super::min_age::setup(Duration::from_hours(72), crate::min_age::Mode::Enforce)
+    }
+    let (a, b) = pair_each(listening(SECRET), listening(SECRET), Setup::default, aged).await;
+    let spec = "1.0:2592000,1.1:3600";
+    let held = format!("/mx/1.1/{LEN}/rel/{spec}");
+    let mut on_a = a.send("GET", &held, &[]).await.into_body();
+    let a_first = first(&mut on_a).await;
+    let refused = tokio::time::timeout(Duration::from_secs(5), b.get(&held))
+        .await
+        .expect("B answers while A's upstream is held");
+    assert_eq!(refused.status, 404);
+    assert!(
+        refused.text().contains("withheld by min_age"),
+        "{}",
+        refused.text()
+    );
+    assert_eq!(count(&b, "cachedaddy_replica_streams", ""), 0);
+    a.upstream.gate.add_permits(1);
+    assert_eq!(rest(on_a, a_first).await.unwrap(), data(LEN));
+    a.fetcher.idle().await;
+    // Committed by A, it is still refused by B, from the shared stores too.
+    assert_eq!(b.get(&held).await.status, 404);
+    // A version old enough is streamed from A's fetch as usual.
+    let old = format!("/mx/1.0/{LEN}/rel/{spec}");
+    let mut on_a = a.send("GET", &old, &[]).await.into_body();
+    let a_first = first(&mut on_a).await;
+    let on_b = tokio::time::timeout(Duration::from_secs(5), b.send("GET", &old, &[]))
+        .await
+        .expect("B answers while A's upstream is held");
+    assert_eq!(on_b.status(), 200);
+    let mut on_b = on_b.into_body();
+    let b_first = tokio::time::timeout(Duration::from_secs(5), first(&mut on_b))
+        .await
+        .expect("a first byte on B while A's upstream is held halfway");
+    a.upstream.gate.add_permits(1);
+    assert_eq!(rest(on_b, b_first).await.unwrap(), data(LEN));
+    assert_eq!(rest(on_a, a_first).await.unwrap(), data(LEN));
+    a.fetcher.idle().await;
+    b.fetcher.idle().await;
+    assert_eq!(
+        count(&b, "cachedaddy_replica_streams", "result=\"complete\""),
+        1
+    );
+    assert_eq!(a.upstream.count(&format!("/gated/{LEN}")), 2);
+    assert_eq!(b.upstream.count(&format!("/gated/{LEN}")), 0);
     a.stop().await;
     b.stop().await;
 }
