@@ -54,6 +54,10 @@ jobs:
           version: ${{ env.PINNED_MISE_VERSION }}
           # The Rust toolchains (the nightly builds the targets) and cargo-fuzz alone.
           install_args: rust github:rust-fuzz/cargo-fuzz
+          # The tools' cache: keyed on mise.lock alone and saved only on main, as in ci.yml (see
+          # the comment there).
+          cache_key: "{{cache_key_prefix}}-{{platform}}{{#if version}}-{{version}}{{/if}}{{#if install_args_hash}}-{{install_args_hash}}{{/if}}{{#if cache_period}}-p{{cache_period}}{{/if}}-${{ hashFiles('mise.lock') }}"
+          cache_save: ${{ github.ref == 'refs/heads/main' }}
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: fuzz
