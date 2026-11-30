@@ -1,0 +1,7 @@
+GET /data/releases.json?page=2
+--
+
+--
+content-type: application/json
+
+[]

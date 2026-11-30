@@ -76,6 +76,7 @@ jobs:
               || echo "::warning::could not dispatch $workflow"
           done <<'EOF'
           miri.yml 26
+          fuzz.yml 192
           EOF
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

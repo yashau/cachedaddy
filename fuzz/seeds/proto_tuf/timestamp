@@ -1,0 +1,7 @@
+GET /timestamp.json
+--
+
+--
+content-type: application/json
+
+{"signed": {"_type": "timestamp", "version": 9, "meta": {"snapshot.json": {"version": 9}}}}

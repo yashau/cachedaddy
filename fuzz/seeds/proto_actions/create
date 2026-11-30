@@ -1,0 +1,7 @@
+POST /twirp/github.actions.results.api.v1.CacheService/CreateCacheEntry
+authorization: Bearer x.y.z
+content-type: application/json
+--
+{"key": "cargo-linux-aaaaaaaaaaaaaaaa", "version": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}
+--
+
