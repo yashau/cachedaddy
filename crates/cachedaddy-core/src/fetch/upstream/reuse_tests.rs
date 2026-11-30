@@ -234,11 +234,8 @@ async fn only_an_idempotent_request_on_a_reused_connection_is_sent_again() {
 
 #[tokio::test]
 async fn a_failure_names_every_cause() {
-    // A port nothing listens on: bound, then closed.
-    let dead = std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap();
+    let closed = crate::tests::ClosedPort::new();
+    let dead = closed.address;
     let failed = status(&client(None), Method::Get, &format!("http://{dead}/x"))
         .await
         .unwrap_err();
