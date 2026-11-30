@@ -95,6 +95,8 @@ impl Registry {
         registry.dns.add(cachedaddy_dns_route53::Factory);
         #[cfg(feature = "proto-actions")]
         registry.protocol.add(cachedaddy_proto_actions::Factory);
+        #[cfg(feature = "proto-apk")]
+        registry.protocol.add(cachedaddy_proto_apk::Factory);
         #[cfg(feature = "proto-apt")]
         registry.protocol.add(cachedaddy_proto_apt::Factory);
         #[cfg(feature = "proto-composer")]
