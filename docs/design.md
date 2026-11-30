@@ -2982,7 +2982,8 @@ which the cache does not serve.
   providers are plugins: RFC 2136 dynamic update first (`cachedaddy-dns-rfc2136`), built with
   hickory-proto's update messages and signed with its TSIG signer (RFC 8945, HMAC-SHA256 by
   default); unsigned updates only when configured explicitly. Cloudflare's API
-  (`cachedaddy-dns-cloudflare`) with an API token.
+  (`cachedaddy-dns-cloudflare`) with an API token. Amazon Route 53
+  (`cachedaddy-dns-route53`), signed with Signature Version 4.
   A renewed certificate is swapped in without a restart.
   TLS uses rustls's `ring` provider (no C toolchain or CMake to build), with ALPN offering `h2`
   and `http/1.1`.
@@ -3110,6 +3111,32 @@ which the cache does not serve.
 
     Checked against acme-dns 1.0 on the test VMs: an account registered, a name's and its
     wildcard's values posted, both served by its DNS.
+  - *Route 53* (`type = "route53"`): a value joins the TXT record set at its name by
+    `ChangeResourceRecordSets` `UPSERT` (the set read first, so records beside it stay), and
+    `GetChange` is polled every 2 s until `INSYNC`, which means every Route 53 nameserver has
+    it: the provider declares `reports_propagation` and the core skips its own check. Removing
+    it `UPSERT`s the rest, or `DELETE`s the set with its last value. Changes to a set are made
+    one at a time. Requests are signed with Signature Version 4 by a small signer on ring,
+    tested against AWS's published suite, rather than the AWS SDK: `aws-config` with
+    `aws-sdk-route53` resolve to 200 crates including `aws-lc-sys` (a C and CMake build),
+    where the provider needs 53, all already in the build. Credentials: the settings, else
+    the environment, else the shared credentials file. IAM: `route53:ChangeResourceRecordSets`
+    and `route53:ListResourceRecordSets` on the hosted zone, `route53:GetChange`, and
+    `route53:ListHostedZonesByName` without `hosted_zone_id`.
+
+    ```toml
+    [[dns]]
+    name = "route53"
+    type = "route53"
+    hosted_zone_id = "Z0123456789ABCDEFGHIJ"
+    profile = "acme"
+    ```
+
+    Todo: instance roles (IMDSv2: a `PUT` for a token, then the role's credentials as JSON)
+    and IRSA (STS `AssumeRoleWithWebIdentity` with the projected token file). Each is about a
+    hundred lines, but both hand out credentials that expire within hours, so the provider
+    would have to hold refreshable credentials rather than a fixed key; left for when a
+    deployment needs it.
   - *Production's DNS credential* (owner, 2026-11-29): production reuses infra's Cloudflare token
     for now. A delegated challenge zone (below) is the hardening option, to follow.
   - *Delegating `_acme-challenge`.* A cache need not hold a credential for its whole zone. Delegate
@@ -3886,8 +3913,7 @@ secrets as `"<redacted>"` (or `"<redacted, read from /path>"`, see *Secrets from
 | `[[auth]]` | `name` (default: the `type`); `type`; then the plugin's keys. `type = "static"`: `principals`, each `name` and one or both of a token (`token` or `token_sha256`, secrets) and `password_hash` (a secret). `type = "jwt"`: `issuer` and `audience` (required); `jwks_url` or `jwks_file` (none: discovery); `algorithms` (`["RS256"]`; asymmetric only); `principal_claim` (`sub`); `require` (none: a table of claim to value, or list of values any of which will do); `leeway` (`60s`); `refresh` (`1h`); `cooldown` (`10s`); `timeout` (`10s`). See *Client authentication* |
 | `[acme]` | Required by any `[[certificate]]`. `directory`: the CA's directory URL, `https://` (default Let's Encrypt's staging, `https://acme-staging-v02.api.letsencrypt.org/directory`); `accept_terms`: must be `true`; `contact`: URLs (`mailto:ops@example.org`); `ca_file`: PEM roots trusted for the CA's own HTTPS besides Mozilla's; `resolvers`: `address:port` recursive resolvers for CNAMEs, zones and nameservers (default `/etc/resolv.conf`'s); `nameservers`: `address:port` servers that must all serve a challenge record (default every NS of its zone, port 53); `propagation_timeout` (default `2m`, at least `1s`); `follow_cname` (default `true`) |
 | `[[certificate]]` | `name`; `names`: DNS names, the first the subject, `*.example.org` for a wildcard (IDNs as punycode); `dns`: the `[[dns]]` provider answering its challenges; `profile`: the CA's certificate profile (Let's Encrypt's `classic`, `tlsserver`, `shortlived`; default the CA's) |
-| `[[dns]]` | `name` (default: the `type`); `type`; then the plugin's keys. `type = "rfc2136"`: `server` (`host:port`, the zone's primary); `zone` (default: found from the SOA); `tsig_key`, `tsig_algorithm` (`hmac-sha256` default, `hmac-sha384`, `hmac-sha512`), `tsig_secret` (base64, a secret); or `unsigned = true` instead of a key; `ttl` (default `60`); `timeout` (default `10s`). `type = "cloudflare"`: `api_token` (a secret: `Zone:DNS:Edit` on the zone, and `Zone:Zone:Read` without `zone_id`); `zone_id` (default: looked up by the zone's name); `ttl` (default `60`; 60 at least, or 1 for automatic); `timeout` (default `10s`); `endpoint` (default Cloudflare's API, for a test double or proxy) |
-| `[[dns]]` | `name` (default: the `type`); `type`; then the plugin's keys. `type = "rfc2136"`: `server` (`host:port`, the zone's primary); `zone` (default: found from the SOA); `tsig_key`, `tsig_algorithm` (`hmac-sha256` default, `hmac-sha384`, `hmac-sha512`), `tsig_secret` (base64, a secret); or `unsigned = true` instead of a key; `ttl` (default `60`); `timeout` (default `10s`). `type = "acme-dns"`: `server` (the acme-dns API); `accounts`, each as `/register` answered it: `fulldomain`, `subdomain`, `username`, `password` (a secret); `timeout` (default `10s`) |
+| `[[dns]]` | `name` (default: the `type`); `type`; then the plugin's keys. `type = "rfc2136"`: `server` (`host:port`, the zone's primary); `zone` (default: found from the SOA); `tsig_key`, `tsig_algorithm` (`hmac-sha256` default, `hmac-sha384`, `hmac-sha512`), `tsig_secret` (base64, a secret); or `unsigned = true` instead of a key; `ttl` (default `60`); `timeout` (default `10s`). `type = "cloudflare"`: `api_token` (a secret: `Zone:DNS:Edit` on the zone, and `Zone:Zone:Read` without `zone_id`); `zone_id` (default: looked up by the zone's name); `ttl` (default `60`; 60 at least, or 1 for automatic); `timeout` (default `10s`); `endpoint` (default Cloudflare's API, for a test double or proxy). `type = "acme-dns"`: `server` (the acme-dns API); `accounts`, each as `/register` answered it: `fulldomain`, `subdomain`, `username`, `password` (a secret); `timeout` (default `10s`). `type = "route53"`: `hosted_zone_id` (default: found by the zone's name); `access_key_id`, `secret_access_key`, `session_token` (secrets; else `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN`, else the shared credentials file's `profile`, `AWS_PROFILE` or `default`); `ttl` (default `60`); `timeout` (default `10s`); `propagation_timeout` (default `2m`, until `INSYNC`); `region` (default `us-east-1`, the signing region); `endpoint` (default Route 53's API) |
 
 Sizes are bytes or a whole number with a unit (`B`, `KiB` to `TiB`, `KB` to `TB`); durations a
 whole number with `ms`, `s`, `m`, `h` or `d`. Names are 1 to 63 of `a-z`, `0-9` and `-`, starting
