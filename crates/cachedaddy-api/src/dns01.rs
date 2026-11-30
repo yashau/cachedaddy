@@ -77,6 +77,10 @@ pub struct Dns01Needs {
     /// The provider's `create` returns only once its service reports the record on every one of
     /// its nameservers (Route 53's `INSYNC`), so the core does not ask the nameservers itself.
     pub reports_propagation: bool,
+    /// The service keeps only the last this many values at a name and cannot delete one (acme-dns
+    /// keeps two): presenting a value pushes the oldest out, and the provider's `delete` does
+    /// nothing. Enough for a name and its wildcard; a certificate needs one name per account.
+    pub rolling: Option<u8>,
 }
 
 impl Dns01Needs {
@@ -85,6 +89,7 @@ impl Dns01Needs {
     pub const fn new() -> Self {
         Self {
             reports_propagation: false,
+            rolling: None,
         }
     }
 
@@ -92,6 +97,13 @@ impl Dns01Needs {
     #[must_use]
     pub const fn reports_propagation(mut self) -> Self {
         self.reports_propagation = true;
+        self
+    }
+
+    /// The service keeps only the last `values` values at a name (see [`Dns01Needs::rolling`]).
+    #[must_use]
+    pub const fn rolling(mut self, values: u8) -> Self {
+        self.rolling = Some(values);
         self
     }
 }
