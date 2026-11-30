@@ -1,7 +1,7 @@
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use cachedaddy_api::{AuthDecision, AuthScheme as _, Credential, Principal};
+use cachedaddy_api::{AuthDecision, AuthScheme as _, Credential};
 
 use super::{Config, Static, hash_password, new_token, token_sha256};
 
@@ -25,8 +25,12 @@ fn basic(user: &str, password: &str) -> Credential {
 
 async fn who(scheme: &Static, credential: &Credential) -> Option<String> {
     match scheme.authenticate(credential).await {
-        AuthDecision::Allow(Principal(name)) => Some(name),
+        AuthDecision::Allow(principal) => {
+            assert!(principal.configured);
+            Some(principal.name)
+        }
         AuthDecision::Deny => None,
+        AuthDecision::Unavailable(reason) => panic!("unavailable: {reason}"),
     }
 }
 

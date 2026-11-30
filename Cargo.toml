@@ -17,6 +17,7 @@ publish = false
 cachedaddy-acme = { path = "crates/cachedaddy-acme" }
 cachedaddy-api = { path = "crates/cachedaddy-api" }
 cachedaddy-auth-github = { path = "crates/cachedaddy-auth-github" }
+cachedaddy-auth-jwt = { path = "crates/cachedaddy-auth-jwt" }
 cachedaddy-auth-static = { path = "crates/cachedaddy-auth-static" }
 cachedaddy-blob-fs = { path = "crates/cachedaddy-blob-fs" }
 cachedaddy-blob-s3 = { path = "crates/cachedaddy-blob-s3" }
@@ -25,6 +26,7 @@ cachedaddy-coord-pg = { path = "crates/cachedaddy-coord-pg" }
 cachedaddy-export-loki = { path = "crates/cachedaddy-export-loki" }
 cachedaddy-export-otlp = { path = "crates/cachedaddy-export-otlp" }
 cachedaddy-export-sentry = { path = "crates/cachedaddy-export-sentry" }
+cachedaddy-jwt = { path = "crates/cachedaddy-jwt" }
 cachedaddy-core = { path = "crates/cachedaddy-core" }
 cachedaddy-dns-cloudflare = { path = "crates/cachedaddy-dns-cloudflare" }
 cachedaddy-dns-rfc2136 = { path = "crates/cachedaddy-dns-rfc2136" }

@@ -168,13 +168,29 @@ async fn authenticate(
             .insert(header::RETRY_AFTER, HeaderValue::from(seconds));
         return Some(response);
     }
+    let mut unavailable = false;
     if let Some(credential) = value.to_str().ok().and_then(auth::credential) {
         for scheme in schemes {
-            if let AuthDecision::Allow(principal) = scheme.authenticate(&credential).await {
-                tracing::debug!(principal = principal.0, "admin request allowed");
-                return None;
+            match scheme.authenticate(&credential).await {
+                AuthDecision::Allow(principal) => {
+                    tracing::debug!(principal = principal.name, "admin request allowed");
+                    return None;
+                }
+                AuthDecision::Unavailable(reason) => {
+                    tracing::warn!(%client, %reason, "admin credentials not checked");
+                    unavailable = true;
+                }
+                AuthDecision::Deny => {}
             }
         }
+    }
+    // As on a cache: a credential no scheme could judge now (its issuer's keys out of reach) may
+    // be good, so 503 rather than 401, and no refusal counted against the address.
+    if unavailable {
+        return Some(plain(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "service unavailable: the admin listener cannot check the credentials now; try again later\n",
+        ));
     }
     failures.refused(limit, client, Instant::now());
     tracing::info!(%client, "admin request refused: wrong credentials");

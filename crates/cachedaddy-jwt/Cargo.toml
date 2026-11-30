@@ -1,0 +1,39 @@
+[package]
+name = "cachedaddy-jwt"
+description = "JWT verification and issuer key sets shared by cachedaddy's token checks"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[features]
+# A local issuer and signing helpers for other crates' tests.
+test-issuer = ["dep:http-body-util", "dep:hyper", "dep:hyper-util", "tokio/net"]
+
+[dependencies]
+base64.workspace = true
+# The issuer's keys over HTTPS, verified against the system's roots; TLS on ring, as in the rest
+# of the binary, installed by this crate.
+reqwest = { workspace = true, features = ["rustls-no-provider"] }
+# RSA, ECDSA and Ed25519 signature checks, on the ring the binary already carries for TLS.
+ring.workspace = true
+rustls = { workspace = true, features = ["ring", "std", "tls12"] }
+serde.workspace = true
+serde_json.workspace = true
+tokio = { workspace = true, features = ["fs", "rt", "sync", "time"] }
+tracing.workspace = true
+http-body-util = { workspace = true, optional = true }
+hyper = { workspace = true, features = ["http1", "server"], optional = true }
+hyper-util = { workspace = true, features = ["tokio"], optional = true }
+
+[dev-dependencies]
+http-body-util.workspace = true
+hyper = { workspace = true, features = ["http1", "server"] }
+hyper-util = { workspace = true, features = ["tokio"] }
+tempfile.workspace = true
+tokio = { workspace = true, features = ["macros", "net", "rt-multi-thread"] }
+
+[lints]
+workspace = true

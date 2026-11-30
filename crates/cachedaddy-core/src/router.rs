@@ -15,7 +15,7 @@ use hyper::body::Incoming;
 use opentelemetry::KeyValue;
 use tokio::time::Instant;
 use tracing::field::Empty;
-use tracing::{Instrument as _, Span, error, info, info_span};
+use tracing::{Instrument as _, Span, error, info, info_span, warn};
 
 use crate::auth::{self, Failures};
 use crate::body::{Body, Tap};
@@ -339,16 +339,19 @@ async fn authenticate(
     if route.auth.is_empty() {
         return Ok(None);
     }
-    let count = |result: &'static str, principal: Option<&Principal>| {
+    let count = |result: &'static str, principal: Option<&Principal>, scheme: Option<&str>| {
         let mut attributes = vec![
             KeyValue::new("cache", route.name.as_str().to_owned()),
             KeyValue::new("ecosystem", route.ecosystem.clone()),
             KeyValue::new("result", result),
         ];
-        // Principals come from the configuration, so they are few; a name a client sent is
-        // never an attribute.
-        if let Some(principal) = principal {
-            attributes.push(KeyValue::new("principal", principal.0.clone()));
+        if let Some(scheme) = scheme {
+            attributes.push(KeyValue::new("scheme", scheme.to_owned()));
+        }
+        // Only principals from the configuration, which are few: never a name a client sent,
+        // nor one a token names (a JWT's subject), which the access line carries instead.
+        if let Some(principal) = principal.filter(|principal| principal.configured) {
+            attributes.push(KeyValue::new("principal", principal.name.clone()));
         }
         metrics.cache.auth.add(1, &attributes);
     };
@@ -360,18 +363,18 @@ async fn authenticate(
             .iter()
             .any(|prefix| prefix.contains(client))
         {
-            let anonymous = Principal(Principal::ANONYMOUS.to_owned());
-            count("allowed", Some(&anonymous));
+            let anonymous = Principal::configured(Principal::ANONYMOUS);
+            count("allowed", Some(&anonymous), None);
             return Ok(Some(anonymous));
         }
-        count("missing", None);
+        count("missing", None, None);
         return Err(Box::new(unauthorized(
             route,
             format!("unauthorized: cache {} needs credentials", route.name),
         )));
     };
     if let Some(wait) = failures.retry_after(limit, client, Instant::now()) {
-        count("limited", None);
+        count("limited", None, None);
         let mut response = plain(
             StatusCode::TOO_MANY_REQUESTS,
             "limited",
@@ -383,16 +386,37 @@ async fn authenticate(
             .insert(header::RETRY_AFTER, HeaderValue::from(seconds));
         return Err(Box::new(response));
     }
+    let mut unavailable = false;
     if let Some(credential) = auth::credential(value) {
-        for scheme in &route.auth {
-            if let AuthDecision::Allow(principal) = scheme.authenticate(&credential).await {
-                count("allowed", Some(&principal));
-                return Ok(Some(principal));
+        for (name, scheme) in &route.auth {
+            match scheme.authenticate(&credential).await {
+                AuthDecision::Allow(principal) => {
+                    count("allowed", Some(&principal), Some(name));
+                    return Ok(Some(principal));
+                }
+                AuthDecision::Unavailable(reason) => {
+                    warn!(cache = %route.name, scheme = %name, %reason, "credentials not checked");
+                    unavailable = true;
+                }
+                AuthDecision::Deny => {}
             }
         }
     }
+    // A scheme that could not judge the credential (its identity provider's keys out of reach):
+    // the credential may be good, so neither a 401 nor a refusal counted against the address.
+    if unavailable {
+        count("unavailable", None, None);
+        return Err(Box::new(plain(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "unavailable",
+            format!(
+                "service unavailable: cache {} cannot check the credentials now; try again later",
+                route.name
+            ),
+        )));
+    }
     failures.refused(limit, client, Instant::now());
-    count("refused", None);
+    count("refused", None, None);
     Err(Box::new(unauthorized(
         route,
         format!("unauthorized: cache {} refused the credentials", route.name),
@@ -415,7 +439,7 @@ async fn admit(
         &record.metrics,
     )
     .await?;
-    record.principal = principal.map(|principal| principal.0);
+    record.principal = principal.map(|principal| principal.name);
     Ok(())
 }
 

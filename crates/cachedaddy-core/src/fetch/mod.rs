@@ -1599,6 +1599,18 @@ impl Inner {
                         )));
                     }
                     self.fetch(&flight, &job).await;
+                    // Checksum documents the object never needed (it was not found, or its
+                    // fetch failed before its body) are still waited for: the fetch leaves only
+                    // once nothing it started is running, so an idle fetcher has nothing in
+                    // flight, and a shutdown's drain covers them.
+                    let unused = job
+                        .later
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .take();
+                    if let Some(unused) = unused {
+                        let _ = unused.await;
+                    }
                     drop(renewing);
                     held.release(&job.route.name).await;
                     break;
