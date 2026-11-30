@@ -97,6 +97,7 @@ Every ecosystem is a protocol plugin, and a deployment runs any number of caches
 | **Composer** | dists (GitHub archives by commit from codeload; no API token), `packages.json` and `/p2/` (10 min) | `composer config -g repos.packagist composer https://composer.cache.example.org` |
 | **git** | `info/refs` (1 min), clone-shaped packs (1 h), Git LFS objects (kept, sha256-verified) and batch answers (10 min); read-only | `git config --global url."https://cache.example.org/github/".insteadOf "https://github.com/"` |
 | **GitHub Actions cache** | cache service v2 entries, scoped to repository and branch by GitHub's rules | `ACTIONS_RESULTS_URL=https://actions-cache.example.org/` on a [patched runner](docs/design.md#github-actions-cache) |
+| **Helm chart repositories** | charts and `.prov` files (kept, verified against the index's digest), `index.yaml` (10 min), one cache per repository | `helm repo add jetstack https://cache.example.org/helm/jetstack` |
 | **Sigstore TUF** | versioned metadata and hashed targets (kept), `timestamp.json` (1 min) | `cosign initialize --mirror https://cache.example.org/tuf` |
 | **Generic HTTP** | any upstream, a path allowlist, freshness per pattern; presets for GitHub releases, codeload and mise's version lists | `MISE_URL_REPLACEMENTS`, `PLAYWRIGHT_DOWNLOAD_HOST`, `UV_PYTHON_INSTALL_MIRROR`, ... |
 
@@ -191,7 +192,9 @@ change.
   every key under a prefix) at once, safely beside readers and replicas; authenticated and logged.
 - **Restarts without loss:** SIGHUP reloads the configuration without restarting; SIGTERM drains
   in-flight downloads within `[shutdown] grace` (and waits until the client has every byte);
-  systemd socket activation hands listening sockets over.
+  systemd socket activation hands listening sockets over; without systemd, `serve --handover`
+  starts a new binary beside the running one, which drains once the new one is ready, with no
+  connection refused (Linux, `SO_REUSEPORT`).
 - **systemd native:** `Type=notify-reload` readiness, reload and watchdog via `sd_notify`.
 - **Health:** `/livez`, `/readyz`, `/startupz`.
 - **Kubernetes:** a [Helm chart](deploy/helm/cachedaddy/README.md) for one pod on a volume or
@@ -206,7 +209,7 @@ default build has them all), and configuration builds any number of instances of
 
 | Plugin kind | In the box |
 |---|---|
-| Protocols | oci, apt, npm, pypi, maven, go, crates, composer, git, actions, tuf, http |
+| Protocols | oci, apt, npm, pypi, maven, go, crates, composer, git, actions, tuf, helm, http |
 | Blob stores | fs, s3 |
 | Metadata stores | redb, postgres |
 | Coordination | in-process, postgres |
@@ -306,6 +309,7 @@ tested with real clients; each example is a complete, `check-config`-tested conf
 | Composer | [design: Composer](docs/design.md#composer) | [composer.toml](docs/examples/composer.toml) |
 | git | [design: git](docs/design.md#git) | [git.toml](docs/examples/git.toml) |
 | GitHub Actions | [design: GitHub Actions cache](docs/design.md#github-actions-cache) | [actions.toml](docs/examples/actions.toml) |
+| helm (HTTP repositories) | [design: Helm chart repositories](docs/design.md#helm-chart-repositories) | [helm.toml](docs/examples/helm.toml) |
 | cosign, sigstore | [design: TUF repositories](docs/design.md#tuf-repositories) | [tuf.toml](docs/examples/tuf.toml) |
 | curl, mise, Playwright, releases | [design: Generic HTTP](docs/design.md#generic-http) | [http.toml](docs/examples/http.toml) |
 

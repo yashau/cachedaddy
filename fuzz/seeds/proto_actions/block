@@ -1,0 +1,6 @@
+PUT /upload/x?sig=y&comp=block&blockid=QUFBQQ%3D%3D
+x-ms-blob-type: BlockBlob
+--
+data
+--
+

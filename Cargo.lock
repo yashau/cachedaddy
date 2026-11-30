@@ -104,6 +104,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2cb931c189b85683d69a5cfad41d4d418671e1ac413dd209f3f2fc31e3cfd902"
 
 [[package]]
+name = "arbitrary"
+version = "1.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3bc62ac97cc33321f50863d514c3bc38a453947a8f9e781137e47c7401020aed"
+dependencies = [
+ "derive_arbitrary",
+]
+
+[[package]]
 name = "argon2"
 version = "0.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -114,6 +123,12 @@ dependencies = [
  "cpufeatures",
  "password-hash",
 ]
+
+[[package]]
+name = "arraydeque"
+version = "0.5.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7d902e3d592a523def97af8f317b08ce16b7ab854c1985a0c671e6f15cebc236"
 
 [[package]]
 name = "asn1-rs"
@@ -345,6 +360,7 @@ dependencies = [
  "cachedaddy-proto-crates",
  "cachedaddy-proto-git",
  "cachedaddy-proto-go",
+ "cachedaddy-proto-helm",
  "cachedaddy-proto-http",
  "cachedaddy-proto-maven",
  "cachedaddy-proto-npm",
@@ -353,6 +369,7 @@ dependencies = [
  "cachedaddy-proto-tuf",
  "clap",
  "flate2",
+ "futures-core",
  "http",
  "http-body",
  "http-body-util",
@@ -674,6 +691,37 @@ dependencies = [
 ]
 
 [[package]]
+name = "cachedaddy-fuzz"
+version = "0.0.0"
+dependencies = [
+ "arbitrary",
+ "base64 0.23.1",
+ "bytes",
+ "cachedaddy",
+ "cachedaddy-api",
+ "cachedaddy-core",
+ "cachedaddy-jwt",
+ "cachedaddy-proto-actions",
+ "cachedaddy-proto-apt",
+ "cachedaddy-proto-composer",
+ "cachedaddy-proto-crates",
+ "cachedaddy-proto-git",
+ "cachedaddy-proto-go",
+ "cachedaddy-proto-helm",
+ "cachedaddy-proto-http",
+ "cachedaddy-proto-maven",
+ "cachedaddy-proto-npm",
+ "cachedaddy-proto-oci",
+ "cachedaddy-proto-pypi",
+ "cachedaddy-proto-tuf",
+ "http",
+ "libfuzzer-sys",
+ "ring",
+ "serde_json",
+ "toml",
+]
+
+[[package]]
 name = "cachedaddy-jwt"
 version = "0.0.0"
 dependencies = [
@@ -785,6 +833,17 @@ dependencies = [
  "bytes",
  "cachedaddy-api",
  "http",
+ "serde",
+ "serde_json",
+ "toml",
+]
+
+[[package]]
+name = "cachedaddy-proto-helm"
+version = "0.0.0"
+dependencies = [
+ "cachedaddy-api",
+ "saphyr-parser",
  "serde",
  "serde_json",
  "toml",
@@ -1127,6 +1186,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9e9de72ce2ad1f90dc62fa25f0f430ef85eb4b0d8fa0be4f30373bc40a21d28e"
 dependencies = [
  "serde_core",
+]
+
+[[package]]
+name = "derive_arbitrary"
+version = "1.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1b034bd7d5f032402a2479444dcc6f74e36a03f31854d41680fb240ef682a1ac"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 3.0.10",
 ]
 
 [[package]]
@@ -1895,6 +1965,16 @@ name = "libc"
 version = "0.2.191"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
+
+[[package]]
+name = "libfuzzer-sys"
+version = "0.4.13"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a9fd2f41a1cba099f79a0b6b6c35656cf7c03351a7bae8ff0f28f25270f929d2"
+dependencies = [
+ "arbitrary",
+ "cc",
+]
 
 [[package]]
 name = "libredox"
@@ -2700,6 +2780,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "saphyr-parser"
+version = "0.3.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c98d2738e44a25e6ba2e6d83d91805648df204768abc96f4f1278cb3d5c90bbe"
+dependencies = [
+ "arraydeque",
+ "thiserror",
+]
+
+[[package]]
 name = "schannel"
 version = "0.1.30"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2831,9 +2921,9 @@ dependencies = [
 
 [[package]]
 name = "sha2"
-version = "0.11.2"
+version = "0.11.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5b0e5c7d67bc53f435386b2130fdc900488c5703770f6d8a4633060e34288a27"
+checksum = "820083d430c52864bf834423fc988cbcf61685d6f9d22a765a64e3f6cfe3521c"
 dependencies = [
  "cfg-if",
  "cpufeatures",

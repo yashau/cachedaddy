@@ -1,0 +1,6 @@
+GET /o/r.git/info/refs?service=git-upload-pack
+git-protocol: version=2
+--
+
+--
+

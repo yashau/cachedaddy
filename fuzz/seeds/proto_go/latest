@@ -1,0 +1,7 @@
+GET /golang.org/x/text/@latest
+--
+
+--
+content-type: application/json
+
+{"Version":"v0.14.0","Time":"2023-10-11T00:00:00Z"}

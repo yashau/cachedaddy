@@ -1,0 +1,9 @@
+GET /v2/library/alpine/manifests/3.20
+accept: application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.v2+json
+--
+
+--
+content-type: application/vnd.oci.image.index.v1+json
+docker-content-digest: sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+
+{"schemaVersion": 2, "mediaType": "application/vnd.oci.image.index.v1+json", "manifests": [{"mediaType": "application/vnd.oci.image.manifest.v1+json", "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "size": 1, "platform": {"architecture": "amd64", "os": "linux"}}]}

@@ -1,0 +1,7 @@
+GET /github.com/example/mod/@v/v1.2.0.info
+--
+
+--
+content-type: application/json
+
+{"Version":"v1.2.0","Time":"2024-01-15T12:00:00Z"}

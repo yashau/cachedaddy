@@ -47,7 +47,7 @@ fn settings_are_checked_and_default() {
 
 #[tokio::test]
 async fn a_zone_id_skips_the_lookup_and_content_is_quoted() {
-    let fake = FakeCloudflare::start("example.test").await;
+    let fake = FakeCloudflare::start("example.test");
     let mut config = config(&fake);
     config.zone_id = Some(ZONE_ID.to_owned());
     let provider = Cloudflare::new(config).unwrap();
@@ -74,7 +74,7 @@ async fn a_zone_id_skips_the_lookup_and_content_is_quoted() {
 
 #[tokio::test]
 async fn a_zone_the_token_cannot_see_is_named() {
-    let fake = FakeCloudflare::start("example.test").await;
+    let fake = FakeCloudflare::start("example.test");
     let provider = Cloudflare::new(config(&fake)).unwrap();
     let error = provider
         .create(record("_acme-challenge.other.test.", "other.test."))
@@ -88,7 +88,7 @@ async fn a_zone_the_token_cannot_see_is_named() {
 
 #[tokio::test]
 async fn cloudflare_s_errors_are_named() {
-    let fake = FakeCloudflare::start("example.test").await;
+    let fake = FakeCloudflare::start("example.test");
     let mut config = config(&fake);
     config.api_token = Secret::new("wrong".to_owned());
     let error = Cloudflare::new(config)

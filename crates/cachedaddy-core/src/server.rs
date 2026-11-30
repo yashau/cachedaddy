@@ -6,7 +6,7 @@ use std::sync::{Arc, OnceLock, RwLock};
 use std::time::Duration;
 
 use cachedaddy_api::AuthScheme;
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, TcpSocket};
 use tracing::{info, warn};
 
 use crate::admin::{Admin, Health};
@@ -19,9 +19,13 @@ use crate::router::{Router, SharedRoutes};
 use crate::settings;
 
 /// Listening sockets handed over by systemd socket activation (`LISTEN_FDS`), matched to
-/// listeners by address. A listener whose address has no inherited socket binds its own.
+/// listeners by address. A listener whose address has no inherited socket binds its own, with
+/// `SO_REUSEPORT` if [`Inherited::sharing_ports`] asked for it.
 #[derive(Debug, Default)]
-pub struct Inherited(Vec<std::net::TcpListener>);
+pub struct Inherited {
+    sockets: Vec<std::net::TcpListener>,
+    reuse_port: bool,
+}
 
 impl Inherited {
     /// Takes the sockets systemd passed to this process, if it passed any, and clears the
@@ -39,27 +43,56 @@ impl Inherited {
                 sockets.push(socket);
             }
         }
-        Ok(Self(sockets))
+        Ok(Self {
+            sockets,
+            reuse_port: false,
+        })
     }
 
     /// The given sockets, as if inherited.
     #[must_use]
     pub fn from_sockets(sockets: Vec<std::net::TcpListener>) -> Self {
-        Self(sockets)
+        Self {
+            sockets,
+            reuse_port: false,
+        }
+    }
+
+    /// Binds every socket this server binds itself (client listeners, `[admin]`, `[internal]`,
+    /// and those a reload adds) with `SO_REUSEPORT`, so another process of the same user can bind
+    /// the same addresses while this one serves: the handover, where the new process listens
+    /// beside the old one before the old one stops. Linux spreads new connections across every
+    /// socket bound to an address; those queued on a socket that closes move to another one only
+    /// with `net.ipv4.tcp_migrate_req = 1` (Linux 5.14), and are reset otherwise.
+    #[must_use]
+    pub fn sharing_ports(mut self) -> Self {
+        self.reuse_port = true;
+        self
+    }
+
+    /// No sockets, binding with `SO_REUSEPORT` if `reuse_port`.
+    fn none(reuse_port: bool) -> Self {
+        Self {
+            sockets: Vec::new(),
+            reuse_port,
+        }
     }
 
     /// The inherited socket bound to `address`, if any.
     fn take(&mut self, address: SocketAddr) -> Option<std::net::TcpListener> {
         let index = self
-            .0
+            .sockets
             .iter()
             .position(|socket| socket.local_addr().is_ok_and(|local| local == address))?;
-        Some(self.0.swap_remove(index))
+        Some(self.sockets.swap_remove(index))
     }
 
     /// The addresses of sockets no listener claimed.
     fn unclaimed(&self) -> Vec<SocketAddr> {
-        self.0.iter().filter_map(|s| s.local_addr().ok()).collect()
+        self.sockets
+            .iter()
+            .filter_map(|s| s.local_addr().ok())
+            .collect()
     }
 }
 
@@ -146,6 +179,24 @@ pub struct Server {
     router: Arc<Router>,
     health: Arc<Health>,
     certificates: Certificates,
+    /// Whether sockets are bound with `SO_REUSEPORT` ([`Inherited::sharing_ports`]).
+    reuse_port: bool,
+}
+
+/// The backlog of a socket bound here: tokio's own for [`TcpListener::bind`].
+const BACKLOG: u32 = 1024;
+
+/// Binds `address` with `SO_REUSEADDR`, as [`TcpListener::bind`] does, and `SO_REUSEPORT`.
+fn bind_shared(address: SocketAddr) -> std::io::Result<TcpListener> {
+    let socket = if address.is_ipv4() {
+        TcpSocket::new_v4()?
+    } else {
+        TcpSocket::new_v6()?
+    };
+    socket.set_reuseaddr(true)?;
+    socket.set_reuseport(true)?;
+    socket.bind(address)?;
+    socket.listen(BACKLOG)
 }
 
 async fn bind(address: SocketAddr, inherited: &mut Inherited) -> Result<TcpListener, StartError> {
@@ -156,6 +207,7 @@ async fn bind(address: SocketAddr, inherited: &mut Inherited) -> Result<TcpListe
             info!(%address, "using the socket passed by systemd");
             TcpListener::from_std(socket).map_err(failed)
         }
+        None if inherited.reuse_port => bind_shared(address).map_err(failed),
         None => TcpListener::bind(address).await.map_err(failed),
     }
 }
@@ -181,6 +233,7 @@ impl Server {
             routes,
             certificates,
         } = spec;
+        let reuse_port = inherited.reuse_port;
         let health = Arc::new(Health::default());
         let shared: SharedRoutes = Arc::new(RwLock::new(Arc::new(routes)));
         let router = Arc::new(Router {
@@ -245,6 +298,7 @@ impl Server {
             router,
             health,
             certificates,
+            reuse_port,
         })
     }
 
@@ -269,7 +323,7 @@ impl Server {
     pub async fn start_internal(&self, endpoint: Endpoint) -> Result<SocketAddr, StartError> {
         let address = endpoint.settings.address;
         let settings = Settings::internal(&endpoint.settings).map_err(StartError::Tls)?;
-        let socket = bind(address, &mut Inherited::default()).await?;
+        let socket = bind(address, &mut Inherited::none(self.reuse_port)).await?;
         let running = Running::start(
             socket,
             address,
@@ -342,7 +396,7 @@ impl Server {
         let mut sockets = Vec::new();
         for (listener, _) in &prepared {
             if !running.iter().any(|r| r.configured == listener.address) {
-                let socket = bind(listener.address, &mut Inherited::default()).await?;
+                let socket = bind(listener.address, &mut Inherited::none(self.reuse_port)).await?;
                 sockets.push((listener.address, socket));
             }
         }

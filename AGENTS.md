@@ -54,6 +54,23 @@ cannot run under Miri in a covered module gets `#[cfg_attr(miri, ignore = "why")
 module of core is added to the filter list in the task. A test too slow under Miri builds its
 fixtures once or shrinks its input under `cfg!(miri)`. Run it, one run at a time, under the
 shared lock like the gate.
+**Fuzzing** (cargo fuzz, libFuzzer; design.md, *Testing*). The targets are in `fuzz/` (a
+workspace member, so the gate's clippy checks them on stable; only building them for fuzzing
+needs the nightly): `mise run fuzz:build` builds them all, `mise run fuzz:run <target>
+[seconds]` runs one (10 s by default), and `mise run fuzz:all [seconds]` runs every target two
+at a time and fails if any crashes. The corpus grows in `fuzz/corpus/<target>/` (not committed;
+CI keeps its own in a cache), and seeds are in `fuzz/seeds/<target>/` (written for the purpose,
+never third-party data). **A crash** is written to `fuzz/artifacts/<target>/`, and libFuzzer
+prints the panic. Replay it with `target/x86_64-unknown-linux-gnu/release/<target> <file>`, fix
+it, and add the input as a unit test in the crate it broke, seen to fail first. On the
+development machine run a target for a few seconds at most, to see that it works. The build is
+large (several GB in `target/x86_64-unknown-linux-gnu`), so `cargo clean` afterwards. Longer
+runs (10 to 30 minutes per target) go on the test VMs. `.github/workflows/fuzz.yml` runs every
+target for 60 s weekly on main, and by hand with `gh workflow run fuzz.yml --ref <branch> -f
+seconds=<n>`. A crash there fails the run, uploads the inputs as the `fuzz-artifacts` artifact,
+and opens "Fuzzing failed on main". A protocol plugin gets a target as `fuzz_targets/proto_<name>.rs`,
+with the hosts its configuration may send requests to; a new parser of untrusted input gets one
+too.
 Warnings fail the gate. Every new test is seen to fail first (break the behaviour on a
 throwaway `<branch>-failfirst` branch, watch it fail, delete the branch).
 

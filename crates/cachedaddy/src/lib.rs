@@ -5,6 +5,7 @@
 //! command line over it.
 
 pub mod config;
+pub mod handover;
 pub mod logging;
 pub mod notify;
 mod overrides;

@@ -3,17 +3,15 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::convert::Infallible;
-use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use bytes::Bytes;
+use cachedaddy_conformance::serve::FakePort;
 use http::{Method, Request, Response, StatusCode};
 use http_body_util::{BodyExt as _, Full};
 use hyper::body::Incoming;
 use hyper_util::rt::TokioIo;
 use serde_json::{Value, json};
-use tokio::net::TcpListener;
-use tokio::task::JoinHandle;
 
 use crate::Account;
 
@@ -31,13 +29,7 @@ pub struct FakeAcmeDns {
     /// Its API, as `server`.
     pub server: String,
     state: Arc<Mutex<State>>,
-    tasks: Arc<Mutex<Vec<JoinHandle<()>>>>,
-}
-
-impl Drop for FakeAcmeDns {
-    fn drop(&mut self) {
-        self.go_away();
-    }
+    port: FakePort,
 }
 
 fn answer(status: StatusCode, body: &Value) -> Response<Full<Bytes>> {
@@ -50,18 +42,16 @@ fn answer(status: StatusCode, body: &Value) -> Response<Full<Bytes>> {
 
 impl FakeAcmeDns {
     /// Starts a fake with no accounts.
-    pub async fn start() -> Self {
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
-        let address: SocketAddr = listener.local_addr().unwrap();
+    pub fn start() -> Self {
+        let (port, listener) = FakePort::bind();
         let state = Arc::new(Mutex::new(State::default()));
-        let tasks = Arc::new(Mutex::new(Vec::new()));
         let fake = Self {
-            server: format!("http://{address}"),
+            server: format!("http://{}", port.address()),
             state: Arc::clone(&state),
-            tasks: Arc::clone(&tasks),
+            port,
         };
-        let connections = Arc::clone(&tasks);
-        let accept = tokio::spawn(async move {
+        let connections = fake.port.tasks();
+        fake.port.tasks().spawn(async move {
             loop {
                 let Ok((tcp, _)) = listener.accept().await else {
                     continue;
@@ -71,21 +61,13 @@ impl FakeAcmeDns {
                     let state = Arc::clone(&state);
                     async move { Ok::<_, Infallible>(handle(&state, request).await) }
                 });
-                let connection = tokio::spawn(async move {
+                connections.spawn(async move {
                     let _ = hyper::server::conn::http1::Builder::new()
                         .serve_connection(TokioIo::new(tcp), service)
                         .await;
                 });
-                connections
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .push(connection);
             }
         });
-        tasks
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .push(accept);
         fake
     }
 
@@ -122,16 +104,10 @@ impl FakeAcmeDns {
             .map_or_else(Vec::new, |(_, _, values)| values.iter().cloned().collect())
     }
 
-    /// Stops answering.
-    pub fn go_away(&self) {
-        for task in self
-            .tasks
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .drain(..)
-        {
-            task.abort();
-        }
+    /// Stops answering, and returns once it has: the listener and every open connection are
+    /// closed, and its port refuses connections.
+    pub async fn go_away(&self) {
+        self.port.go_away().await;
     }
 }
 
