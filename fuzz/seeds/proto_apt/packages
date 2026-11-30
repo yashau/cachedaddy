@@ -1,0 +1,12 @@
+GET /ubuntu/dists/noble/main/binary-amd64/Packages
+--
+
+--
+
+Package: demo
+Version: 1.0-1
+Architecture: amd64
+Filename: pool/main/d/demo/demo_1.0-1_amd64.deb
+Size: 1024
+SHA256: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+

@@ -1,0 +1,7 @@
+GET /5.root.json
+--
+
+--
+content-type: application/json
+
+{"signed": {"_type": "root", "spec_version": "1.0", "version": 5, "expires": "2027-01-01T00:00:00Z", "keys": {}, "roles": {}, "consistent_snapshot": true}, "signatures": []}

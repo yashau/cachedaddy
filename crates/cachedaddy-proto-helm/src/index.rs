@@ -123,9 +123,12 @@ pub(crate) fn versions(text: &str) -> Result<Vec<Version>, String> {
                     } else if stack.len() == 5 && key(&stack, 3) == Some("urls") {
                         let start = offsets.byte(span.start.index());
                         let end = offsets.byte(span.end.index());
-                        if text
-                            .get(start..end)
-                            .is_some_and(|source| source_matches(source, &value, style))
+                        // An empty span is a null (`-` alone), not a URL: a replacement there
+                        // would follow the `-` with no space and end the document's YAML.
+                        if start < end
+                            && text
+                                .get(start..end)
+                                .is_some_and(|source| source_matches(source, &value, style))
                         {
                             version.urls.push(Link {
                                 start,

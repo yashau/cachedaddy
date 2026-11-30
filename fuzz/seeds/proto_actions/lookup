@@ -1,0 +1,7 @@
+POST /twirp/github.actions.results.api.v1.CacheService/GetCacheEntryDownloadURL
+authorization: Bearer x.y.z
+content-type: application/json
+--
+{"key": "cargo-linux", "restore_keys": ["cargo-"], "version": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}
+--
+

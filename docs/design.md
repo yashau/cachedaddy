@@ -5404,6 +5404,30 @@ behind features; conformance suites are one crate every plugin's tests use.
   ranges, restarts, eviction, throughput, logs), each ecosystem's real clients, the S3 store, and
   the PostgreSQL store and coordinator (`meta-pg.sh`: one instance, then two sharing PostgreSQL and
   S3). It is not part of the gate or CI.
+- **Fuzzing** (`fuzz/`, cargo fuzz on libFuzzer, the nightly in `mise.toml`, AddressSanitizer
+  and debug assertions on) where untrusted bytes meet a parser. Every protocol plugin has a target
+  that drives its whole pure interface with a request and a document: classify, rewrite,
+  release times and `withhold` under a minimum release age (a cutoff the documents' fuzzed
+  times fall on both sides of; a withheld listing reads again and lists no held version),
+  synthesise, write calls, dependencies and their resolution, token answers and checksums. Its
+  input is text-framed, so seeds are real-shaped requests and documents. The core's header parsers
+  (`Range`, `Authorization`, the authority, `Forwarded` and `X-Forwarded-*`), JWTs and key sets,
+  the metadata dump reader and the configuration with its environment overrides have targets of
+  their own; those with typed inputs use `arbitrary`. Each target checks invariants as well as
+  "no panic": a plan's upstream URLs name only hosts the configuration names; `classify` is pure;
+  a plan has upstreams exactly when its class fetches; a dependency's plan is immutable or
+  mutable; a rewritten document rewrites again, and one served as JSON from JSON is JSON; a
+  satisfiable range lies within the object; Basic and Bearer credentials read back as they were
+  written; an authority a route can name prints and parses back to itself; an untrusted peer's
+  forwarding headers change nothing; a raw token never verifies and a signed one verifies exactly
+  when its claims pass the rules; a dump read without error writes and reads back unchanged;
+  `check-config`'s output is a fixed point. Allocations over 512 MiB at once, or 2 GiB resident,
+  and inputs slower than 10 s are crashes. Seeds (`fuzz/seeds/`) are written for the purpose, in
+  the shape of real documents, so no third-party data is committed. `fuzz.yml` runs every target
+  for 60 s once a week on main, two at a time, from the corpus the last run left (a cache), and
+  minimises the corpus after. Longer runs happen on the test VMs. The DNS messages of RFC 2136
+  answers have no target: they are parsed by hickory-proto, which has fuzz targets of its own,
+  and cachedaddy reads only the parsed message's id, response code and signature.
 - **CI** (GitHub-hosted runners; minutes are metered while the repository is private). `ci.yml`
   runs the gate and the server-backed suites on every pull request and every push to main: the
   required check. `miri.yml` runs `test:miri` once a day on main (a schedule, skipped when main
@@ -5418,7 +5442,8 @@ behind features; conformance suites are one crate every plugin's tests use.
   run, the commit and the first error lines of the failed steps; a later failure comments on it
   while it is open, and the next run on main that passes closes it with a link. A separate
   `report` job does it (`scripts/ci-issue.sh`, with `gh` and the job's token), the only job given
-  `issues: write`; runs on other branches report nothing.
+  `issues: write`; runs on other branches report nothing. `fuzz.yml` (weekly) works the same way
+  ("Fuzzing failed on main"), and the gate's dispatch step covers it with an eight-day period.
 
 ## Build order
 
@@ -5496,6 +5521,9 @@ docs.rs page or repository. Only what is listed here was verified.
 | oci-spec | 0.10.0 (2026-05-27) | `image` (`ImageManifest`, `ImageIndex`, `Descriptor`, `Digest`), `distribution` | OCI types |
 | toml | 1.2.3 (2026-11-25) | `serde`, `parse` features | configuration |
 | figment | 0.10.19 (2024-05-17) | no release since 2024 | rejected |
+| libfuzzer-sys | 0.4.13 (2026-06-04), (MIT or Apache-2.0) and NCSA (libFuzzer's own) | `fuzz_target!`, libFuzzer built from source with the `cc` crate; checked on 2026-11-30 | the fuzz targets in `fuzz/` |
+| arbitrary | 1.5.0 (2026-10-06), MIT or Apache-2.0 | `derive(Arbitrary)`: typed values from fuzz bytes; the version libfuzzer-sys takes; checked on 2026-11-30 | structure-aware fuzz inputs |
+| cargo-fuzz | 0.13.2 (2026-06-09), MIT or Apache-2.0 | prebuilt x86_64 musl binary on GitHub; defaults to a musl target, so the tasks pass `--target x86_64-unknown-linux-gnu`; checked on 2026-11-30 | builds and runs the fuzz targets (a tool in mise.toml, not a dependency) |
 
 Also checked on 2026-11-29:
 

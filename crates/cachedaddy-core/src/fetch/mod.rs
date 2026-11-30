@@ -27,7 +27,7 @@ mod hold;
 pub(crate) mod hygiene;
 pub(crate) mod memory;
 mod parts;
-mod range;
+pub(crate) mod range;
 mod remote;
 mod spool;
 pub(crate) mod stream;

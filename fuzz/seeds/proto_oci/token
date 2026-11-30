@@ -1,0 +1,7 @@
+GET /v2/
+--
+
+--
+content-type: application/json
+
+{"token": "abc", "access_token": "abc", "expires_in": 300, "issued_at": "2026-11-30T00:00:00Z"}

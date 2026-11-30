@@ -1,1 +1,5 @@
 /target
+# cargo fuzz: the corpus each run grows and the crashes it finds (AGENTS.md, Fuzzing).
+/fuzz/corpus
+/fuzz/artifacts
+/fuzz/coverage

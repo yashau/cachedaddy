@@ -1,0 +1,91 @@
+# git smart-HTTP caches on one node: filesystem blobs, redb metadata.
+# `cachedaddy check-config --config docs/examples/git.toml` prints it resolved, defaults filled in.
+# The reference is design.md, "git".
+#
+# Clients rewrite the server's URLs to the cache's, so remotes, submodules and lockfiles keep
+# naming the server:
+#   git config --global url."https://cache.example.org/github/".insteadOf "https://github.com/"
+#   git config --global url."https://cache.example.org/gitlab/".insteadOf "https://gitlab.com/"
+# or for one command: git -c url."https://cache.example.org/github/".insteadOf=https://github.com/ clone ...
+# or in the environment (CI): GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=url.https://cache.example.org/github/.insteadOf
+#   GIT_CONFIG_VALUE_0=https://github.com/
+# Push keeps going to the server: add `pushInsteadOf` nowhere, and the cache answers a push 405.
+# Clone and fetch work over protocol v2 (git's default) and v0/v1.
+# Git LFS downloads follow the same rule: git-lfs takes its server from the rewritten remote URL
+# (<cache>/<repo>.git/info/lfs), so nothing else is set on the client.
+
+[[listener]]
+address = "[::]:443"
+tls = { cert = "/etc/cachedaddy/cert.pem", key = "/etc/cachedaddy/key.pem" }
+
+[[listener]]
+address = "[::]:8080"
+
+# GitHub, with every default: refs fresh for a minute, clone-shaped packs for an hour, a 404
+# remembered for a minute. A clone sends one want per ref, gzip-coded: 8 MiB of body covers
+# repositories with about half a million refs. A large repository's pack may take GitHub a while
+# to start sending when the client asked for no progress (`git clone -q`), hence the longer
+# response timeout.
+[[cache]]
+name = "github"
+type = "git"
+hosts = ["cache.example.org"]
+path_prefix = "/github"
+max_size = "200GiB"
+max_request_body = "8MiB"
+fetch = { response_timeout = "120s" }
+
+# GitLab.com: its repositories are `<group>/<subgroup>/<project>.git`. Refs fresh for 30 s,
+# packs for a day.
+[[cache]]
+name = "gitlab"
+type = "git"
+hosts = ["cache.example.org"]
+path_prefix = "/gitlab"
+upstream = "https://gitlab.com"
+refs_ttl = "30s"
+pack_ttl = "1d"
+max_request_body = "8MiB"
+fetch = { response_timeout = "120s" }
+
+# Hugging Face's model and dataset repositories: git plus Git LFS, whose objects the batch API
+# links on regional CDN names below hf.co (the default lfs_hosts for huggingface.co, written out
+# here). Batch answers fresh for 5 minutes.
+#   git config --global url."https://cache.example.org/hf/".insteadOf "https://huggingface.co/"
+[[cache]]
+name = "hf"
+type = "git"
+hosts = ["cache.example.org"]
+path_prefix = "/hf"
+upstream = "https://huggingface.co"
+lfs_hosts = ["*.hf.co"]
+lfs_batch_ttl = "5m"
+max_request_body = "8MiB"
+fetch = { response_timeout = "120s" }
+
+# A private server, with the cache's own credentials: `fetch.headers` goes to that server's
+# own origin only; set it from the environment as
+# CACHEDADDY_CACHE__GIT_PRIVATE__FETCH__HEADERS__AUTHORIZATION (`Basic <base64 of user:token>`).
+# Client credentials are never sent upstream, so anyone the cache admits reads what this
+# account can: the cache is limited to the office network.
+[[cache]]
+name = "git-private"
+type = "git"
+hosts = ["cache.example.org"]
+path_prefix = "/git-private"
+upstream = "https://git.example.org"
+allow = ["10.0.0.0/8"]
+max_request_body = "8MiB"
+fetch = { headers = { authorization = "<set from the environment>" } }
+
+[blob]
+type = "fs"
+path = "/var/lib/cachedaddy/blobs"
+
+[metadata]
+type = "redb"
+path = "/var/lib/cachedaddy/metadata.redb"
+
+--
+LOG__LEVEL=debug
+LIMITS__MAX_CONNECTIONS=10
