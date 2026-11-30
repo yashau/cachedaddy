@@ -1,0 +1,62 @@
+# Helm chart repository caches on one node: filesystem blobs, redb metadata. One cache per
+# repository. `cachedaddy check-config --config docs/examples/helm.toml` prints it resolved,
+# defaults filled in. The reference is design.md, "Helm chart repositories".
+#
+# Clients add the cache in place of the repository:
+#   helm repo add jetstack https://cache.example.org/helm/jetstack
+#   helm repo add prometheus-community https://cache.example.org/helm/prometheus-community
+# then `helm repo update`, `helm pull`, `helm install` and `helm dependency update` as usual. A
+# Chart.yaml dependency names the cache's URL as its `repository`.
+
+[[listener]]
+address = "[::]:443"
+tls = { cert = "/etc/cachedaddy/cert.pem", key = "/etc/cachedaddy/key.pem" }
+
+[[listener]]
+address = "[::]:8080"
+
+# Charts beside the index (relative `urls`), every default: the index fresh for 10 minutes.
+[[cache]]
+name = "jetstack"
+type = "helm"
+hosts = ["cache.example.org"]
+path_prefix = "/helm/jetstack"
+upstream = "https://charts.jetstack.io"
+
+# A repository on GitHub Pages: its charts are GitHub release assets, so `github.com` is a chart
+# host by default (its redirect to release-assets.githubusercontent.com is followed). Its index
+# is about 7 MB: the rewrite holds three times that within limits.memory.
+[[cache]]
+name = "prometheus-community"
+type = "helm"
+hosts = ["cache.example.org"]
+path_prefix = "/helm/prometheus-community"
+upstream = "https://prometheus-community.github.io/helm-charts"
+
+# A private repository with the cache's own credentials, sent to the repository's origin only;
+# set them from the environment as
+# CACHEDADDY_CACHE__HELM_PRIVATE__FETCH__HEADERS__AUTHORIZATION (`Basic <base64 of user:token>`).
+# Client credentials are never sent upstream, so anyone the cache admits reads what this account
+# can: the cache is limited to the office network. Charts only from the repository itself, the
+# index fresh for an hour.
+[[cache]]
+name = "helm-private"
+type = "helm"
+hosts = ["cache.example.org"]
+path_prefix = "/helm/private"
+upstream = "https://charts.example.org/stable"
+chart_hosts = []
+index_ttl = "1h"
+allow = ["10.0.0.0/8"]
+fetch = { headers = { authorization = "<set from the environment>" } }
+
+[limits]
+memory = "1GiB"
+
+[blob]
+type = "fs"
+path = "/var/lib/cachedaddy/blobs"
+
+[metadata]
+type = "redb"
+path = "/var/lib/cachedaddy/metadata.redb"

@@ -348,6 +348,31 @@ The scripts change the server: they restart cachedaddy, add and remove a systemd
 the github cache's `max_size` in the configuration, and add nftables tables (`e2e_block`, removed
 after the test, and `e2e_acct`, a counter). Use hosts that exist for this.
 
+## The Helm chart repository caches
+
+[helm.sh](helm.sh) runs on its own unit (`cachedaddy-helm`, plain HTTP on port 18159, admin on
+`127.0.0.1:28159`, data in `/var/lib/cachedaddy-helm`): one `helm` cache per repository at
+`/helm/<name>`, for charts.jetstack.io (charts beside the index, relative `urls`),
+kubernetes.github.io/ingress-nginx and prometheus-community.github.io/helm-charts (GitHub
+release assets). It needs helm binaries on the client (`E2E_HELM_BINS`, Helm 3 and Helm 4 by
+default). The variables `E2E_HELM_*` at its top change the port, the repositories, the charts and
+the parallel run. About 40 MB from the internet:
+
+```sh
+./helm.sh setup direct fresh cold warm parallel dependency stop
+```
+
+Every run has its own helm home (`HELM_CACHE_HOME`, `HELM_CONFIG_HOME`, `HELM_DATA_HOME`), and
+through the cache `HTTPS_PROXY` points at a closed port, so helm reaches nothing but the cache.
+`direct` adds each repository straight from its server and pulls each chart's latest version,
+checking its SHA-256 is the index's digest; `cold` and `warm` do the same through the cache with
+each helm, compare version, bytes and provenance file with the direct pull and check the
+cache's index names the same digest, and run `helm install --dry-run=client` of each chart
+(`helm template` with Helm 3, whose client dry run still asks a cluster for its version); the
+warm run must make no upstream request. `parallel` runs 16 helm homes at once on an empty store
+and expects each index and chart fetched upstream once; `dependency` runs `helm dependency
+update` for a chart whose dependency names the cache as its repository.
+
 ## The TUF repository cache
 
 [tuf.sh](tuf.sh) runs on its own unit (`cachedaddy-tuf`, plain HTTP on port 18110, admin on
