@@ -20,8 +20,8 @@
 #              upstream fetches against the distinct objects asked for
 #   extras     npm view (the full packument), dist-tag ls, audit, search, ping, publish refused,
 #              the alias by address
-#   cleanup    stops and disables the unit, deletes its data, configuration and the client's
-#              hosts line
+#   cleanup    stops the unit and uninstalls it (data, configuration, binary, user), deletes
+#              the client's hosts line
 # Usage: npm.sh <step>...
 # Remote snippets are single-quoted on purpose: they expand on the server or the client.
 # shellcheck disable=SC2016
@@ -411,6 +411,8 @@ for dir in "$HOME/$1/runs" "$HOME/$1/caches"; do
   if [ -d "$dir" ]; then chmod -R u+w "$dir" && rm -r -- "$dir"; fi
 done
 EOF
+    uninstall_unit "$E2E_UNIT"
+    check $? "npm: $E2E_UNIT uninstalled (unit file, configuration, binary, data, user)"
     ;;
   *) echo "unknown step $step" >&2; exit 1 ;;
   esac

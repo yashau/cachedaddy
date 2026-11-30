@@ -18,7 +18,8 @@
 #   slow     the proxy waits E2E_POLICY_SLOW seconds before each answer; past the TTLs, the warm
 #            installs are answered from stale copies within revalidate_timeout while the
 #            revalidations finish behind them.
-#   stop     stops and disables the unit and the proxy, deletes their files.
+#   stop     stops and disables the unit and the proxy, deletes their files and the
+#            unit's user.
 # Needs sudo on the server; python3, npm, pip, podman and mise (rust, go) on the client.
 # Usage: policy.sh <step>...
 # Remote snippets are single-quoted on purpose: they expand on the server or the client.
@@ -355,6 +356,8 @@ chmod -R u+w "$dir" 2>/dev/null
 rm -r -- "$dir"
 EOF
     check $? "policy: stopped and cleaned up"
+    uninstall_unit "$E2E_UNIT"
+    check $? "policy: $E2E_UNIT uninstalled (unit file, configuration, binary, data, user)"
     ;;
 
   *) echo "unknown step $step" >&2; exit 2 ;;

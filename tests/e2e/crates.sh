@@ -22,7 +22,7 @@
 #   extras    config.json, a crate with build metadata verified against its index cksum, a wrong
 #             checksum refused, a missing crate 404 remembered, `cargo search`, and `cargo publish`
 #             refused without asking upstream.
-#   stop      stops and disables the unit and deletes its data directory.
+#   stop      stops the unit and uninstalls it: data, configuration, binary, user.
 # Needs sudo on the server; mise and curl on the client. Usage: crates.sh <step>...
 # Remote snippets are single-quoted on purpose: they expand on the server or the client.
 # shellcheck disable=SC2016
@@ -411,6 +411,8 @@ sudo systemctl disable --now -q "$unit"
 if sudo test -d "$data"; then sudo rm -r -- "$data"; fi
 echo "  stopped and disabled $unit, deleted $data"
 EOF
+    uninstall_unit "$E2E_UNIT"
+    check $? "crates: $E2E_UNIT uninstalled (unit file, configuration, binary, data, user)"
     ;;
 
   *) echo "unknown step $step" >&2; exit 2 ;;

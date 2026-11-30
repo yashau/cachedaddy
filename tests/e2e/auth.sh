@@ -21,8 +21,8 @@
 #   upstream   no request the logger saw carries an Authorization or Cookie field, the token
 #              or the password; prints the requests seen per cache.
 #   metrics    cachedaddy_auth_total by result and principal.
-#   stop       stops and disables the unit and the logger, deletes their files, the client's
-#              host names and scratch directory.
+#   stop       stops and disables the unit and the logger, deletes their files and the unit's
+#              user, the client's host names and scratch directory.
 # Needs sudo on both hosts; the client has the e2e test CA trusted (00-setup.sh), mise (go,
 # rust, uv, gradle, cosign, crane), podman, pip, npm, maven, git, php (composer.phar in
 # E2E_AUTH_COMPOSER). Usage: auth.sh <step>...
@@ -554,6 +554,8 @@ if [ -e "$HOME/$2" ]; then chmod -R u+w "$HOME/$2" && rm -r -- "$HOME/$2"; fi
 EOF
     check $? "auth: the client's names and scratch are gone"
     if [ -e "$SECRETS" ]; then rm -- "$SECRETS"; fi
+    uninstall_unit "$E2E_UNIT"
+    check $? "auth: $E2E_UNIT uninstalled (unit file, configuration, binary, data, user)"
     ;;
   *) echo "unknown step: $step" >&2; exit 2 ;;
   esac

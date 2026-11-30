@@ -10,7 +10,7 @@
 #            403 and never fetched upstream.
 #   reload   another PyPI version added to the deny_file and SIGHUP: the next resolution skips it
 #            too, without a restart.
-#   stop     stops and disables the unit and deletes its files.
+#   stop     stops the unit and uninstalls it: files, user.
 # Needs sudo on the server; npm, pip and curl on the client. Usage: deny.sh <step>...
 # Remote snippets are single-quoted on purpose: they expand on the server or the client.
 # shellcheck disable=SC2016
@@ -233,6 +233,8 @@ EOF
 if [ -e "$HOME/$1" ]; then rm -r -- "$HOME/$1"; fi
 EOF
     check $? "deny: stopped and cleaned up"
+    uninstall_unit "$E2E_UNIT"
+    check $? "deny: $E2E_UNIT uninstalled (unit file, configuration, binary, data, user)"
     ;;
 
   *) echo "unknown step $step" >&2; exit 2 ;;
