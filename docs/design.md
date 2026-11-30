@@ -1311,6 +1311,27 @@ filtered listing and each refusal is logged at INFO with the package and version
 line has `min_age` (`filtered` or `withheld`) and `min_age_held` (how many versions it held
 back), and `result` `filtered` or `withheld`.
 
+**Per ecosystem.**
+
+| Ecosystem | Listings (times from) | Artefacts (dated by) | Choices |
+|---|---|---|---|
+| npm | `/<name>` both forms, `/<name>/<version or tag>`, `/-/package/<name>/dist-tags`, all served from the full packument (`time.<version>`; the abbreviated one has none) | tarballs (version from `<name>-<version>.tgz`) and attestations (`<name>@<version>`), by the full packument | the abbreviated packument is built from the full one: per version the fields the registry's docs list for the abbreviated format, empty dependency maps left out and `hasInstallScript` from `scripts`, as registry.npmjs.org writes it (compared field by field on 8 real packuments); `latest` moves to the newest version left that is no newer than it and not a pre-release (else a pre-release, else it goes), so a tag never moves to a version its maintainers did not tag; another tag naming a held version goes (`npm install x@next` then fails as for an unknown tag); a version document for a held version is 404; pre-releases are held like any version |
+| PyPI | project pages, HTML and JSON (each file's `upload-time`, PEP 700, from the JSON page; an HTML page is dated by the JSON page of its project, fetched through the cache) | `/files/...` and its `.metadata` and `.asc`, by the JSON page | judged per file, not per release: a new wheel added to an old release is held alone, as uv's `exclude-newer` judges files; `versions` (PEP 700) is left as listed; an index without a JSON form, or without `upload-time`, cannot be judged: 502 |
+| crates | index files (`pubtime` per line) | crate files, by the index file | lines dropped byte for byte; yanked lines judged like the rest; a line without `pubtime` is held |
+| Go | `@v/list` (each version's `.info`, from the newest down to the newest release old enough), `@latest` (its own `Time`; when held, retargeted to the newest version left from the list), a query's `.info` | a canonical version's `.info`, `.mod` and `.zip`, by its `.info`; a pseudo-version by the time in its name | 403 for anything held; a pseudo-version is held like a release (a commit made an hour ago is as new as a tag); `Time` is the commit's; versions below the newest old release are listed undated and judged only when asked for |
+| Composer | `/p2/<vendor>/<name>.json` (each version's `time`) | dist mirror requests, by the metadata file | expanded, filtered and minified again (composer/metadata-minifier's format); dev versions (`~dev.json`, branches) not judged: a branch has no release, its `time` is its last commit's; Composer fetches a refused archive from `dist.url` itself, so the listing filter is what holds it back |
+
+**On the test VMs** (`tests/e2e/min-age.sh`, 2026-11-30, a 3-day age, the AWS SDKs): through the
+cache with the policy npm and pnpm resolved `@aws-sdk/client-s3` 3.1178.0 (released 2026-11-25)
+and without it 3.1181.0 (that morning); pip and uv `boto3` 1.44.12 against 1.44.15; cargo
+`aws-sdk-s3` 1.162.0 against 1.163.0; go `github.com/aws/aws-sdk-go-v2/service/s3@latest`
+v1.116.1 against v1.117.0; Composer `aws/aws-sdk-php` 3.408.0 against 3.409.1. An exact pin of
+the newest failed in each (npm `ETARGET`, pnpm `ERR_PNPM_NO_MATCHING_VERSION`, pip "No matching
+distribution", uv "no version of boto3==1.44.15", cargo "failed to select a version", go `403
+Forbidden` on the `.info`, Composer "could not be resolved"). pnpm 12 holds versions back by
+itself too: without the cache's policy it resolved 3.1179.0, not the newest, until its own
+`minimum-release-age` was set to 0.
+
 **Limits.** Times come from the registry and are unsigned; a registry that lies about them
 defeats the policy, and one that gives none (an HTML-only Python index, a cargo registry without
 `pubtime`) cannot be judged and holds everything. Go's time is a commit's, not the tag's push. A

@@ -760,6 +760,7 @@ dependencies = [
  "cachedaddy-api",
  "http",
  "serde",
+ "serde_json",
  "toml",
 ]
 
