@@ -39,6 +39,8 @@ pub struct Route {
     pub fetch: Fetch,
     /// Its minimum release age, if it holds versions back (see [`crate::min_age`]).
     pub min_age: Option<Arc<crate::min_age::Policy>>,
+    /// Its version denylist, if it has one (see [`crate::deny`]).
+    pub deny: Option<Arc<crate::deny::DenyList>>,
 }
 
 impl fmt::Debug for Route {
@@ -54,6 +56,7 @@ impl fmt::Debug for Route {
             .field("anonymous_from", &self.anonymous_from)
             .field("fetch", &self.fetch)
             .field("min_age", &self.min_age)
+            .field("deny", &self.deny.as_ref().map(|d| d.tag().to_owned()))
             .finish_non_exhaustive()
     }
 }

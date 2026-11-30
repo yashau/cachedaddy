@@ -307,6 +307,7 @@ impl Write {
             validator: validator.then(|| Arc::new(Validator(scopes())) as _),
             fetch: Fetch::default(),
             min_age: None,
+            deny: None,
         };
         let server = Server::start(
             Spec {

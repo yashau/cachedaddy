@@ -107,6 +107,22 @@ jobs:
             gh api -X DELETE "repos/$REPOSITORY/actions/caches/$id" \
               || echo "::warning::could not delete cache $key"
           done <<< "$stale"
+      # The runner's disk: ubuntu-24.04 has 72 GB with about 10 GB free, and the gate needs more.
+      # Measured on 2026-11-30 (throwaway run 46494440375): 6.1 GB free once the build cache is
+      # restored (3.6 GB), and the test build alone grows target/ from 4.0 to 8.9 GB, leaving
+      # 645 MB; run beside lint:features (the gate runs its tasks at once), it filled the disk
+      # (`No space left on device` in run 46470852048). The image's Android SDK (12 GB), .NET
+      # (6.3 GB) and GHC (3.7 GB) are never used here, so they go, in the background: deleting
+      # 22 GB takes longer than the steps until the first build, which do not wait for it. Each
+      # path is removed by name; a path a new image lacks is skipped.
+      - name: free disk space
+        run: |
+          df -h /
+          for path in /usr/local/lib/android /usr/share/dotnet /usr/local/.ghcup; do
+            if [ -e "$path" ]; then
+              sudo nohup rm -r -- "$path" >/dev/null 2>&1 &
+            fi
+          done
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -135,6 +151,10 @@ jobs:
           # Debug level makes the log show which audits ran, or were skipped for want of a token.
           RUST_LOG: zizmor=debug
       - run: mise run ci
+      # What the gate left, so a shrinking margin shows before the disk fills.
+      - name: disk after the gate
+        if: always()
+        run: df -h / && du -sh target || true
       # The S3 blob store against a real S3-compatible server: one RustFS process (pinned in
       # mise.toml) with a bucket that lasts as long as the job. After the gate, so it reuses the
       # gate's build; the gate's own run of these tests skips them.

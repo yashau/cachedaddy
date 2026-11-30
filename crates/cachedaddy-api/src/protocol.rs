@@ -484,6 +484,17 @@ pub trait Protocol: Send + Sync + Debug {
     fn package_name(&self, name: &str) -> String {
         name.to_owned()
     }
+
+    /// A version in the form two spellings of the same version share, so a cache's denylist
+    /// (`deny`) matches a version however its entry or the listing spells it: PEP 440's normal
+    /// form for a Python project (`1.0` and `1.0.0` alike), Go's with its leading `v`. Applied
+    /// to the denylist's versions and to [`Releases::versions`](crate::Releases::versions) and
+    /// [`Artefact::version`](crate::Artefact::version), which some protocols fill with a file
+    /// name (a wheel's): theirs reads the version out of it. The default drops a leading `v` or
+    /// `=`, which semver tools accept and registries do not write.
+    fn version_name(&self, version: &str) -> String {
+        version.trim().trim_start_matches(['v', '=']).to_owned()
+    }
 }
 
 /// How fresh the cache holds an object it serves, for [`Protocol::cache_control`].

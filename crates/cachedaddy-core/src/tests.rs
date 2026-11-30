@@ -170,6 +170,7 @@ fn route(name: &str, hosts: &[&str], prefix: &str) -> Route {
         validator: None,
         fetch: crate::settings::Fetch::default(),
         min_age: None,
+        deny: None,
     }
 }
 

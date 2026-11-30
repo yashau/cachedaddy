@@ -475,3 +475,14 @@ fn proxy_golang_orgs_storage_is_a_redirect_host_for_it_alone() {
     let zip = plan(&other, "/example.com/m/@v/v1.0.0.zip").unwrap();
     assert_eq!(other.redirect_hosts(&zip.upstreams[0]), [] as [String; 0]);
 }
+
+#[test]
+fn versions_for_a_denylist_carry_their_leading_v() {
+    let go = cache("");
+    assert_eq!(go.version_name("1.2.3"), "v1.2.3");
+    assert_eq!(go.version_name("v1.2.3"), "v1.2.3");
+    assert_eq!(
+        go.version_name("v0.0.0-20240101000000-abcdefabcdef"),
+        "v0.0.0-20240101000000-abcdefabcdef"
+    );
+}

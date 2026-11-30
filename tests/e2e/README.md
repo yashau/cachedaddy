@@ -661,4 +661,19 @@ logged with the principal. A few MB from the internet:
 
 ```sh
 ./purge.sh setup purge stop
+
+## The version denylist
+
+[deny.sh](deny.sh) runs on its own unit (`cachedaddy-policy`, plain HTTP on port 18157, admin on
+`127.0.0.1:28157`, data in `/var/lib/cachedaddy-policy`) with an npm cache that denies the newest
+`lodash@4.17.x` in `deny` and a PyPI cache that denies `six@1.17.0` in its `deny_file`. `resolve`
+shows a range resolving past the denied version (npm's `~4.17.0` to the 4.17.x before it, pip to
+1.16.0), the exact pins
+failing to resolve, and the artefacts, fetched as a lockfile would (`npm ci` with the version
+locked; the wheel's URL), refused with 403; `reload` denies `six@1.16.0` too in the file and
+sends SIGHUP, and pip then gets 1.15.0. `E2E_DENY_*` at its top change the packages and versions.
+A few MB from the internet:
+
+```sh
+./deny.sh setup resolve reload stop
 ```
