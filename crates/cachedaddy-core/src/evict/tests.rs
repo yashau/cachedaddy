@@ -929,6 +929,8 @@ pub(crate) struct Gate {
     at_forget: AtomicBool,
     /// `get_entry` reads, then stops before answering.
     pub(crate) at_get: AtomicBool,
+    /// `get_entry` of this key reads, then stops before answering.
+    pub(crate) at_get_of: std::sync::Mutex<Option<EntryKey>>,
     /// Every listing and eviction fails as unavailable, as a store handed over to another
     /// process does; `listings_left` listings still succeed first.
     handed_over: AtomicBool,
@@ -944,6 +946,7 @@ impl Gate {
             at_listing: AtomicBool::new(false),
             at_forget: AtomicBool::new(false),
             at_get: AtomicBool::new(false),
+            at_get_of: std::sync::Mutex::new(None),
             handed_over: AtomicBool::new(false),
             listings_left: AtomicUsize::new(0),
             arrived: Notify::new(),
@@ -1045,8 +1048,16 @@ impl MetadataStore for Gated {
     }
     fn get_entry(&self, key: EntryKey) -> BoxFuture<'_, Result<Option<Entry>>> {
         Box::pin(async move {
-            let entry = self.inner.get_entry(key).await;
-            if self.gate.at_get.swap(false, Ordering::SeqCst) {
+            let entry = self.inner.get_entry(key.clone()).await;
+            let of = {
+                let mut at = self.gate.at_get_of.lock().unwrap();
+                if at.as_ref() == Some(&key) {
+                    at.take()
+                } else {
+                    None
+                }
+            };
+            if of.is_some() || self.gate.at_get.swap(false, Ordering::SeqCst) {
                 self.gate.stop().await;
             }
             entry

@@ -2272,6 +2272,60 @@ async fn a_checksum_document_only_read_when_stored_is_waited_for_while_a_client_
     h.stop().await;
 }
 
+/// A checksum document only read when stored, missed in the store while its fetch was
+/// committing and found no longer in flight after, is looked up again: the object is still
+/// verified against it.
+#[tokio::test]
+async fn a_checksum_document_committed_during_its_lookup_still_verifies_the_object() {
+    let put = Arc::new(Semaphore::new(0));
+    let gate = Arc::new(crate::evict::tests::Gate::new());
+    let h = Harness::with(Setup {
+        wrap: Some(Box::new({
+            let put = Arc::clone(&put);
+            let gate = Arc::clone(&gate);
+            move |blob, metadata| {
+                let blob: Arc<dyn BlobStore> = Arc::new(SlowPut {
+                    inner: blob,
+                    gate: put,
+                });
+                let metadata: Arc<dyn MetadataStore> = Arc::new(crate::evict::tests::Gated {
+                    inner: metadata,
+                    gate,
+                });
+                (blob, metadata)
+            }
+        })),
+        ..Setup::default()
+    })
+    .await;
+    // The document's client has every byte; its commit is held.
+    let document = Reply::read(h.send("GET", "/h/storedwrong.sum", &[]).await).await;
+    assert_eq!(document.status, 200);
+    // The object's fetch looks the document up in the store, reads nothing, and stops there.
+    let key = Harness::key("/h/storedwrong.sum");
+    *gate.at_get_of.lock().unwrap() = Some(key.clone());
+    let arrived = gate.arrived.notified();
+    let wrong = tokio::spawn({
+        let address = h.address;
+        async move { Reply::read(send_to(address, "/n/storedwrong").await).await }
+    });
+    arrived.await;
+    // Meanwhile the document commits and its fetch leaves.
+    put.add_permits(16);
+    while h.fetcher.fetching(&key) {
+        tokio::task::yield_now().await;
+    }
+    gate.release.add_permits(1);
+    let wrong = wrong.await.unwrap();
+    assert!(
+        wrong.body.is_err(),
+        "verified against the document committed meanwhile"
+    );
+    assert_eq!(h.metric("cachedaddy_verification_failures_total"), 1);
+    assert_eq!(h.upstream.count("/storedwrong.sum"), 1);
+    h.stop().await;
+}
+
 #[tokio::test]
 async fn a_checksum_document_only_read_when_stored_never_goes_upstream() {
     let h = Harness::new().await;
