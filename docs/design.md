@@ -582,6 +582,59 @@ lags behind the one asked before, is dropped unread, and the entry is served as 
 the two, and is not renewed, so the next request asks again. A lagging CDN so cannot roll the
 cache back. PyPI compares pypi.org's `X-PyPI-Last-Serial` (see *PyPI*).
 
+**Upstreams that ask the cache to slow down** (`crates/cachedaddy-core/src/fetch/hold.rs`). An
+upstream that answers 429 Too Many Requests, or 503 Service Unavailable with a `Retry-After` (RFC
+9110 15.5.20, 15.6.4, 10.2.3: delay-seconds or an HTTP-date), puts its origin (scheme, host and
+port) on hold: for the `Retry-After`, or for a 429 without one `fetch.rate_limit_hold` (default
+`1m`), at most `fetch.max_hold` (default `1h`; `0ms` turns holds off, and a 429 is then an
+ordinary 502). A 503 without `Retry-After` is an ordinary failure. While an origin is held nothing
+is sent to it, from any cache: the plan's next upstream is tried, a stale copy is served (within
+`stale_if_error`, marked as above), and otherwise the client gets 503 with a `Retry-After` of the
+whole seconds left, at most 60 (worded by the protocol's `error_document`): the hold itself runs
+its whole length, but a client that honours `Retry-After` (pip sleeps it before each retry) is
+not kept waiting longer than a minute, and is answered at once if the hold still lasts; a pass-through request too, and a
+dependent request whose document is held. The answer that started the hold is dropped unread.
+A hold is logged once, at WARN, with the origin, status and `Retry-After`; counted in
+`cachedaddy.upstream.holds` (`cache`, `origin`, `status`); every 503 it causes in `cachedaddy.held`.
+
+*Across replicas* holds go through the metadata store, not the coordinator: a hold is the state
+document `hold/<origin>` (its end, in nanoseconds since the epoch), written when it starts, and a
+replica reads an origin's document before sending to the origin, at most every 5 s, and holds
+what it finds. So a 429 seen by one replica stops the others within 5 s, a single node keeps
+honouring a `Retry-After` across a restart, and neither needs a trait or table of its own: the
+metadata store is what every replica shares (the coordinator is in-process unless configured),
+and state documents are already shared, dumped and restored. The cost is one small read per
+origin every 5 s on a replica that is fetching from it, none on hits. The end is the writing
+replica's clock; skew between replicas moves it by the skew, small beside any `Retry-After`. A
+store that cannot be read or written leaves the hold in the process alone. A hold is per origin,
+not per credential: two caches reaching one registry with different accounts share it.
+
+What clients do with the 503 (from their source): npm (make-fetch-happen) retries 408, 420, 429
+and every 5xx, twice by default, waiting 10 s then 60 s (`fetch-retries`, `fetch-retry-mintimeout`,
+`fetch-retry-maxtimeout`), and ignores `Retry-After`; pip retries 500, 502, 503, 520 and 527 up to
+5 times through urllib3, which sleeps for the `Retry-After` of a 413, 429 or 503; cargo retries 429
+and 5xx 3 times (`net.retry`) and waits the `Retry-After` of a 429 or 503, at most 10 s; the go
+command does not retry, and after a 503 does not move on to the next `GOPROXY` entry unless the
+entries are separated by `|` (a `,` moves on only after 404 or 410), so a held miss fails the
+build; dockerd retries a failed layer download 5 times, 5 s more each time, and ignores
+`Retry-After`. On the test VMs (2026-11-30, `tests/e2e/policy.sh`, a proxy answering 429 with
+`Retry-After: 30` in front of the caches), every warm install succeeded from stale copies, and
+each origin was asked again only once its 30 s had passed (ten 429s, ten holds); a miss during
+the hold failed in npm 9.2 after 70 s (three requests), pip 25.1 after 95 s (four requests 30 s
+apart: its pooled connection had been closed meanwhile, since an idle HTTP/1 connection lives
+`header_timeout`, 30 s, so urllib3 spent retries on the reconnects), cargo 1.100 after 30 s (four
+requests, 10 s apart), go 1.27 at once (one request) and podman 5.7 after 3 s (four requests, 1 s
+apart); each installed once the hold was over.
+
+**Slow revalidations.** With `fetch.revalidate_timeout` set, a request whose stale entry is
+being revalidated (it led the revalidation or joined it) waits at most that long for the
+revalidation's response head; then it is served the stale copy, with `Warning: 110 cachedaddy
+"Response is Stale"`, counted in `cachedaddy.stale` and `cachedaddy.revalidate_timeouts`, while the
+revalidation goes on in the background and renews or replaces the entry for later requests. Only
+within `stale_if_error`: a copy too old to serve on a failure is not served for slowness either.
+Unset (the default), requests wait for their revalidation; `5s` is a good value where an upstream
+is sometimes slow, well above a healthy revalidation and below the clients' own timeouts.
+
 **Responses.** Stored with an entry and replayed: `cache-control` (reworded, below), `content-type`, `content-encoding`,
 `content-language`, `content-disposition`, `docker-content-digest`,
 `docker-distribution-api-version`, and the fields the protocol names (`Protocol::stored_fields`:
@@ -4460,7 +4513,7 @@ secrets as `"<redacted>"` (or `"<redacted, read from /path>"`, see *Secrets from
 | `[stats]` | `interval`: how often counts are flushed to the metadata store (default `60s`, at least `1s`); `hourly_retention` (default `7d`), `daily_retention` (default `90d`); `max_groups`: groups counted on their own per cache and bucket (default `1000`, the rest `~other`); `clients`: named address prefixes, `{ ci = ["10.1.0.0/16"] }`; `bucket`: an hour's length (default `1h`; shorter only for tests). See *Stats history* |
 | `[min_age]` | `age` (none) and `mode` (`enforce` or `report`): the minimum release age of every cache whose protocol supports one and that sets none of its own (see *Minimum release age*) |
 | `[eviction]` | `interval`: how often the evictor runs (default `5m`, at least `1s`); `low_water`: the percentage of a size limit usage is brought down to once past it (default `95`, 1 to 100); `orphan_grace`: how long an unreferenced blob is kept before it is deleted (default `10m`); with replicas it also sets when a read is leased (after half of it) and how long the hot index serves an entry before reading the store again (a quarter, at most a minute), so keep it well above a coordinator round trip and the replicas' clock skew. The limits are `[limits] max_size` and each cache's `max_size` and `max_idle` |
-| `[[cache]]` | `name`; `type`: the protocol plugin; `hosts`: at least one, the rest aliases; `path_prefix` (default `/`); `allow`; `max_size`; `max_idle`; `max_request_body` (default `1MiB`); `fetch`, a table: `connect_timeout` (`10s`), `response_timeout` (`30s`), `read_timeout` (`60s`), `max_redirects` (`5`, at most 20), `redirect_hosts` (none), `redirect_private` (none: address prefixes a redirect or token realm on another host may reach although not public, see *The fetcher*), `negative_ttl` (the protocol's), `stale_if_error` (`1d`), `headers` (upstream credentials, secrets), `trace_context` (`false`: send `traceparent` to the upstream's own origin, see *Exporters*), `parts` (`4`, from 1 to 16: connections per object fetched in parts), `part_size` (`16MiB`, at least `1MiB`), `parts_above` (`64MiB`; see *The fetcher*, *Parts*), `upstreams` (none: timeouts per upstream URL prefix, each of the three keys, the rest the table's; see *The fetcher*, *Upstream client*); `job_token`, a table: the cache's job-token validator, `type` and its keys (see below); `auth`: the `[[auth]]` schemes whose principals may use it (none: anonymous); `anonymous_from`: address prefixes admitted without a credential on a cache with `auth` (none; see *Client authentication*); `min_age`, a table: `age`, `mode`, `exempt`, `packages`, each falling back to `[min_age]` (see *Minimum release age*). Every other key is the plugin's |
+| `[[cache]]` | `name`; `type`: the protocol plugin; `hosts`: at least one, the rest aliases; `path_prefix` (default `/`); `allow`; `max_size`; `max_idle`; `max_request_body` (default `1MiB`); `fetch`, a table: `connect_timeout` (`10s`), `response_timeout` (`30s`), `read_timeout` (`60s`), `max_redirects` (`5`, at most 20), `redirect_hosts` (none), `redirect_private` (none: address prefixes a redirect or token realm on another host may reach although not public, see *The fetcher*), `negative_ttl` (the protocol's), `stale_if_error` (`1d`), `revalidate_timeout` (none: wait for every revalidation), `rate_limit_hold` (`1m`: a 429 without `Retry-After`), `max_hold` (`1h`; `0ms` turns holds on upstreams off), `headers` (upstream credentials, secrets), `trace_context` (`false`: send `traceparent` to the upstream's own origin, see *Exporters*), `parts` (`4`, from 1 to 16: connections per object fetched in parts), `part_size` (`16MiB`, at least `1MiB`), `parts_above` (`64MiB`; see *The fetcher*, *Parts*), `upstreams` (none: timeouts per upstream URL prefix, each of the three keys, the rest the table's; see *The fetcher*, *Upstream client*); `job_token`, a table: the cache's job-token validator, `type` and its keys (see below); `auth`: the `[[auth]]` schemes whose principals may use it (none: anonymous); `anonymous_from`: address prefixes admitted without a credential on a cache with `auth` (none; see *Client authentication*); `min_age`, a table: `age`, `mode`, `exempt`, `packages`, each falling back to `[min_age]` (see *Minimum release age*). Every other key is the plugin's |
 | `[cache.job_token]`, `type = "github"` | the Actions cache's job-token validator (`cachedaddy-auth-github`): `issuer` (`https://token.actions.githubusercontent.com`, which a runtime token's `iss` must equal exactly); `jwks_url` (none: the issuer's discovery document names it); `jwks_file` (none: a pinned key set for a site without internet access, never fetched, valid until the issuer rotates its keys); `leeway` (`60s`, the clock skew allowed on `exp` and `nbf`); `refresh` (`1h`); `cooldown` (`30s`, the least time between fetches for tokens naming unknown keys); `timeout` (`10s`) |
 | `[blob]`, `[metadata]` | `type`, then the plugin's keys. Both required. `type = "fs"`: `path`. `type = "s3"`: see *Blob store*, *S3*. `type = "redb"`: `path`; `cache_size` (default `64MiB`). `type = "postgres"`: `url` (a secret) or `host`, `hostaddr`, `port`, `user`, `password` (a secret), `database`, each else from libpq's `PG*` variables; `schema` (default `cachedaddy`); `tls` (`verify-full`, `verify-ca`, `require`, `disable`; default `verify-full`); `ca_file`; `pool` (`max_connections` 16, `min_connections` 0, `acquire_timeout` `10s`, `idle_timeout` `10m`, `max_lifetime` `30m`, `statement_timeout` `30s`): see *Metadata store* |
 | `[coordination]` | `type`: `in-process` (the default when the section is left out; no keys) or `postgres`: `lease` (default `30s`, at least `1s`), `owner` (what other replicas are told holds a lease; default the host name and process id; with `[internal]`, set from it and refused here), and the connection keys of `[metadata] type = "postgres"`: see *Coalescing* |

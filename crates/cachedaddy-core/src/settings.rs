@@ -634,6 +634,18 @@ pub struct Fetch {
     /// How long past its freshness a mutable entry may still be served, marked stale, while
     /// every upstream fails (R19); `0ms` never serves a stale copy.
     pub stale_if_error: HumanDuration,
+    /// How long a revalidation may take, to its response head, before a request waiting for it
+    /// is served the stale copy instead (while `stale_if_error` allows one), the revalidation
+    /// going on in the background. Absent: requests wait for the revalidation.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub revalidate_timeout: Option<HumanDuration>,
+    /// How long an upstream origin is held after it answers 429 Too Many Requests without a
+    /// `Retry-After`: nothing is sent to it meanwhile (stale copies are served, misses are
+    /// answered 503 with `Retry-After`).
+    pub rate_limit_hold: HumanDuration,
+    /// The longest hold an upstream's `Retry-After`, on a 429 or a 503, can start; `0ms` turns
+    /// holds off.
+    pub max_hold: HumanDuration,
     /// Header fields sent to the upstream's own origin with every request, such as
     /// `authorization`: the cache's upstream credentials. Never sent to a redirect's other
     /// origin, never logged, printed redacted.
@@ -700,6 +712,9 @@ impl Default for Fetch {
             redirect_private: Vec::new(),
             negative_ttl: None,
             stale_if_error: HumanDuration(Duration::from_hours(24)),
+            revalidate_timeout: None,
+            rate_limit_hold: HumanDuration(Duration::from_mins(1)),
+            max_hold: HumanDuration(Duration::from_hours(1)),
             headers: BTreeMap::new(),
             trace_context: false,
             parts: 4,
@@ -718,12 +733,14 @@ impl Fetch {
     #[must_use]
     pub fn problems(&self) -> Vec<(String, String)> {
         let mut problems = Vec::new();
+        // `revalidate_timeout` may be left out (wait for every revalidation), never zero.
         for (key, value) in [
-            ("connect_timeout", self.connect_timeout),
-            ("response_timeout", self.response_timeout),
-            ("read_timeout", self.read_timeout),
+            ("connect_timeout", Some(self.connect_timeout)),
+            ("response_timeout", Some(self.response_timeout)),
+            ("read_timeout", Some(self.read_timeout)),
+            ("revalidate_timeout", self.revalidate_timeout),
         ] {
-            if value.0.is_zero() {
+            if value.is_some_and(|value| value.0.is_zero()) {
                 problems.push((key.to_owned(), "must be longer than 0ms".to_owned()));
             }
         }

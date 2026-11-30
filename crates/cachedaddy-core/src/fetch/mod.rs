@@ -23,6 +23,7 @@ mod coded;
 mod coding;
 mod dependent;
 mod flight;
+mod hold;
 pub(crate) mod hygiene;
 pub(crate) mod memory;
 mod parts;
@@ -231,11 +232,13 @@ impl Fetcher {
             options.memory,
             options.set_aside + metadata.memory() + blob.memory(),
         )?;
+        let client = Client::new(metrics.cache.clone(), options.upstream_roots)
+            .with_holds(hold::Holds::new(Some(Arc::clone(&metadata))));
         let inner = Arc::new(Inner {
             blob,
             metadata,
             coordinator,
-            client: Client::new(metrics.cache.clone(), options.upstream_roots),
+            client,
             memory,
             flights: Mutex::new(HashMap::new()),
             left: watch::Sender::new(()),
@@ -472,6 +475,38 @@ fn with_outcome(
     response
         .extensions_mut()
         .insert(Outcome { result, upstream });
+    response
+}
+
+/// Whether `entry`, stale under `plan`, may still be served stale at `now`: a mutable entry no
+/// older than its TTL and the cache's `stale_if_error` (R19).
+fn stale_allowed(route: &Route, plan: &Plan, entry: &Entry, now: SystemTime) -> bool {
+    let Class::Mutable { ttl } = plan.class else {
+        return false;
+    };
+    let limit = route.fetch.stale_if_error.0;
+    !limit.is_zero()
+        && entry
+            .fetched_at
+            .checked_add(ttl + limit)
+            .is_some_and(|until| now <= until)
+}
+
+/// The longest `Retry-After` a client is told while an upstream is held, whatever is left of the
+/// hold: clients that honour it (pip sleeps it before each retry) ask again within a minute, and
+/// are answered at once while the hold lasts.
+const MAX_CLIENT_RETRY_AFTER: u64 = 60;
+
+/// A 503 for a request whose upstreams are held until `until`, with a `Retry-After` of the
+/// whole seconds left (at least one), at most [`MAX_CLIENT_RETRY_AFTER`].
+fn held_response(until: SystemTime, message: &str) -> Response {
+    let left = until.duration_since(SystemTime::now()).unwrap_or_default();
+    let seconds =
+        (left.as_secs() + u64::from(left.subsec_nanos() > 0)).clamp(1, MAX_CLIENT_RETRY_AFTER);
+    let mut response = plain(StatusCode::SERVICE_UNAVAILABLE, message);
+    response
+        .headers_mut()
+        .insert(header::RETRY_AFTER, HeaderValue::from(seconds));
     response
 }
 
@@ -1073,6 +1108,17 @@ impl Inner {
             .await;
         let answer = match answer {
             Ok(answer) => answer,
+            Err(Failure::Held { message, until }) => {
+                self.metrics.held.add(1, &attributes(route));
+                return with_outcome(
+                    held_response(
+                        until,
+                        &format!("service unavailable: {message}; try again later"),
+                    ),
+                    "pass",
+                    None,
+                );
+            }
             Err(failure) => {
                 let upstream = plan.upstreams.last().map_or("", |u| u.url.as_str());
                 self.unanswered(route, upstream, failure.message(), StatusCode::BAD_GATEWAY);
@@ -1286,6 +1332,7 @@ impl Inner {
                 (flight, true)
             }
         };
+        let stale_copy = stale.clone();
         if leader {
             let job = Job {
                 route: Arc::clone(&route),
@@ -1303,8 +1350,81 @@ impl Inner {
         } else {
             self.metrics.coalesced.add(1, &attributes);
         }
-        self.serve_flight(&route, &request, &plan, &key, &flight, leader)
+        self.serve_flight(&route, &request, &plan, &key, &flight, leader, stale_copy)
             .await
+    }
+
+    /// What the fetch has got to, once it has started; or, when the fetch revalidates `stale`
+    /// and takes longer than the cache's `revalidate_timeout`, the stale copy's response
+    /// ([`Inner::revalidation_late`]), while `stale_if_error` allows one.
+    async fn started_or_late(
+        &self,
+        route: &Route,
+        request: &Request,
+        plan: &Plan,
+        key: &EntryKey,
+        flight: &Flight,
+        stale: Option<Entry>,
+    ) -> Result<std::result::Result<State, Response>> {
+        let late = route
+            .fetch
+            .revalidate_timeout
+            .zip(stale)
+            .filter(|(_, entry)| stale_allowed(route, plan, entry, SystemTime::now()));
+        let Some((limit, entry)) = late else {
+            return Ok(Ok(flight.started().await));
+        };
+        if let Ok(started) = tokio::time::timeout(limit.0, flight.started()).await {
+            return Ok(Ok(started));
+        }
+        if let Some(response) = self
+            .revalidation_late(route, request, plan, key, &entry, limit.0)
+            .await?
+        {
+            return Ok(Err(response));
+        }
+        Ok(Ok(flight.started().await))
+    }
+
+    /// A revalidation has taken longer than `limit` (the cache's `revalidate_timeout`): the
+    /// stale `entry` is served now, marked stale, while the revalidation goes on and renews or
+    /// replaces it for later requests. `None` if its bytes are gone, and the request waits for
+    /// the revalidation after all.
+    async fn revalidation_late(
+        &self,
+        route: &Route,
+        request: &Request,
+        plan: &Plan,
+        key: &EntryKey,
+        entry: &Entry,
+        limit: Duration,
+    ) -> Result<Option<Response>> {
+        let (pin, _) = self.pins.pin(Some(key), Some(entry.digest)).await;
+        let Some(response) = self
+            .serve_entry(
+                route,
+                request,
+                plan,
+                key,
+                entry,
+                Some("110 cachedaddy \"Response is Stale\""),
+                pin,
+            )
+            .await?
+        else {
+            return Ok(None);
+        };
+        debug!(cache = %route.name, key = %key.key, ?limit, "the revalidation is taking longer than revalidate_timeout; serving the stale copy");
+        let attributes = attributes(route);
+        self.metrics.revalidate_timeouts.add(1, &attributes);
+        self.metrics.stale.add(1, &attributes);
+        let response = with_outcome(response, "stale", None);
+        Ok(Some(with_served(
+            response,
+            key,
+            Some(entry.fetched_at),
+            None,
+        )))
     }
 
     /// Starts the fetch `job` leads, in a `fetch` span, a child of the request's.
@@ -1319,7 +1439,12 @@ impl Inner {
         tokio::spawn(self.run(flight, job).instrument(span))
     }
 
-    /// Serves a request from the fetch it started or joined.
+    /// Serves a request from the fetch it started or joined; a revalidation of `stale` slower
+    /// than the cache's `revalidate_timeout` serves the stale copy.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the request, its key and plan, and the fetch it is served from"
+    )]
     async fn serve_flight(
         &self,
         route: &Route,
@@ -1328,13 +1453,20 @@ impl Inner {
         key: &EntryKey,
         flight: &Arc<Flight>,
         leader: bool,
+        stale: Option<Entry>,
     ) -> Result<Response> {
-        let state = flight.started().await;
+        let progress = match self
+            .started_or_late(route, request, plan, key, flight, stale)
+            .await?
+        {
+            Ok(progress) => progress,
+            Err(response) => return Ok(response),
+        };
         let upstream = flight.upstream.get().copied();
         let result = |own: &'static str| if leader { own } else { "coalesced" };
         let replaced = flight.stale_fetched_at.get().copied();
         let served = |response, fetched_at| with_served(response, key, fetched_at, replaced);
-        let response = match state {
+        let response = match progress {
             State::Pending => plain(StatusCode::BAD_GATEWAY, "bad gateway: the fetch stopped"),
             State::Streaming(streaming) => {
                 let response = if streaming.head.coded {
@@ -1390,6 +1522,10 @@ impl Inner {
             }
             State::Settled(Settled::Status(status, message)) => plain(status, &message),
             State::Settled(Settled::Missing(status, answer)) => missing(status, &answer),
+            State::Settled(Settled::Held(until, message)) => {
+                self.metrics.held.add(1, &attributes(route));
+                held_response(until, &message)
+            }
         };
         Ok(served(
             with_outcome(response, result("miss"), upstream),
@@ -1910,6 +2046,7 @@ impl Inner {
                 };
                 self.failed(flight, job, &message, status);
             }
+            Err(Failure::Held { message, until }) => Self::held(flight, job, &message, until),
             Err(Failure::Refused(message)) => {
                 flight.settle(Settled::Status(
                     StatusCode::BAD_GATEWAY,
@@ -1968,6 +2105,10 @@ impl Inner {
                     StatusCode::BAD_GATEWAY
                 };
                 self.failed(flight, job, &message, status);
+                return Renewal::Settled;
+            }
+            Err(Failure::Held { message, until }) => {
+                Self::held(flight, job, &message, until);
                 return Renewal::Settled;
             }
             Err(Failure::Refused(_)) => return Renewal::Changed,
@@ -2154,20 +2295,32 @@ impl Inner {
         flight.settle(Settled::Status(status, message.into()));
     }
 
+    /// Every upstream of the plan is held until `until` ([`hold`]): serve the stale copy if
+    /// there is one still allowed, else 503 with a `Retry-After` of what is left of the hold.
+    fn held(flight: &Flight, job: &Job, failure: &str, until: SystemTime) {
+        if let Some(entry) = job
+            .stale
+            .as_ref()
+            .filter(|entry| stale_allowed(&job.route, &job.plan, entry, SystemTime::now()))
+        {
+            debug!(cache = %job.route.name, key = %job.key.key, error = failure, "the upstream is held; serving the stale copy");
+            flight.settle(Settled::Stale(entry.clone()));
+            return;
+        }
+        debug!(cache = %job.route.name, key = %job.key.key, error = failure, "the upstream is held; answering 503");
+        flight.settle(Settled::Held(
+            until,
+            format!("service unavailable: {failure}; try again later").into(),
+        ));
+    }
+
     /// Every upstream failed: serve the stale copy if there is one still allowed (R19), else
     /// `status`.
     fn failed(&self, flight: &Flight, job: &Job, failure: &str, status: StatusCode) {
-        let allowed = match (&job.stale, job.plan.class) {
-            (Some(entry), Class::Mutable { ttl }) => {
-                let limit = job.route.fetch.stale_if_error.0;
-                !limit.is_zero()
-                    && entry
-                        .fetched_at
-                        .checked_add(ttl + limit)
-                        .is_some_and(|until| SystemTime::now() <= until)
-            }
-            _ => false,
-        };
+        let allowed = job
+            .stale
+            .as_ref()
+            .is_some_and(|entry| stale_allowed(&job.route, &job.plan, entry, SystemTime::now()));
         if allowed && let Some(entry) = &job.stale {
             warn!(cache = %job.route.name, key = %job.key.key, error = failure, "upstream failed; serving the stale copy");
             flight.settle(Settled::Stale(entry.clone()));

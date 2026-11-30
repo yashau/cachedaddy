@@ -116,6 +116,22 @@ impl Inner {
         if matches!(status, StatusCode::NOT_FOUND | StatusCode::GONE) {
             return Err(Error::NotFound);
         }
+        // Its upstream is held: the client is told when to come back, as for the document.
+        if status == StatusCode::SERVICE_UNAVAILABLE
+            && let Some(retry_after) = response.headers().get(header::RETRY_AFTER)
+        {
+            let mut answer = plain(
+                StatusCode::SERVICE_UNAVAILABLE,
+                &format!(
+                    "service unavailable: the document this request depends on, {path}, is \
+                     held upstream; try again later"
+                ),
+            );
+            answer
+                .headers_mut()
+                .insert(header::RETRY_AFTER, retry_after.clone());
+            return Ok(Err(with_outcome(answer, "error", None)));
+        }
         if status != StatusCode::OK {
             return Ok(Err(bad_gateway(path, &format!("was answered {status}"))));
         }
