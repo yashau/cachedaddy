@@ -29,6 +29,7 @@ use tracing::Instrument as _;
 use tracing::field::Empty;
 
 use self::dial::Dialer;
+use super::hold::{self, Holds};
 use super::hygiene::{USER_AGENT, stripped};
 use crate::metrics::CacheMetrics;
 use crate::net::AddrPrefix;
@@ -172,12 +173,21 @@ pub(crate) enum Failure {
     /// The answer was refused: too many redirects, a redirect off the allowlist or to plain
     /// HTTP, a failed token flow. Not retried elsewhere.
     Refused(String),
+    /// The upstream's origin is held ([`super::hold`]): it answered 429, or 503 with
+    /// `Retry-After`, now or recently, so nothing was sent. The next upstream is tried, and a
+    /// stale copy may be served; a client without one is told to come back at `until`.
+    Held {
+        message: String,
+        until: std::time::SystemTime,
+    },
 }
 
 impl Failure {
     pub(crate) fn message(&self) -> &str {
         match self {
-            Self::Unreachable(message) | Self::Refused(message) => message,
+            Self::Unreachable(message) | Self::Refused(message) | Self::Held { message, .. } => {
+                message
+            }
         }
     }
 }
@@ -229,6 +239,8 @@ pub(crate) struct Client {
     pools: Mutex<HashMap<PoolKey, Pools>>,
     tokens: Mutex<HashMap<String, (Secret, Instant)>>,
     metrics: CacheMetrics,
+    /// Upstream origins that asked the cache to slow down (429, or 503 with `Retry-After`).
+    holds: Holds,
 }
 
 /// What a pool's connections are made with: the connect timeout, and for redirects to other
@@ -507,7 +519,14 @@ impl Client {
             pools: Mutex::new(HashMap::new()),
             tokens: Mutex::new(HashMap::new()),
             metrics,
+            holds: Holds::new(None),
         }
+    }
+
+    /// The client, keeping its holds on upstream origins in `holds` (shared through the
+    /// metadata store) rather than in this process alone.
+    pub(crate) fn with_holds(self, holds: Holds) -> Self {
+        Self { holds, ..self }
     }
 
     fn pools(&self, connect_timeout: Duration, guard: Option<&[AddrPrefix]>) -> Pools {
@@ -584,10 +603,10 @@ impl Client {
                 authorization,
                 group,
             };
-            let answer = self.send(call).await;
+            let answer = self.held_send(call).await;
             let retry = match &answer {
                 Ok(answer) => answer.status.is_server_error(),
-                Err(Failure::Unreachable(_)) => true,
+                Err(Failure::Unreachable(_) | Failure::Held { .. }) => true,
                 Err(Failure::Refused(_)) => false,
             };
             if !retry || i + 1 == upstreams.len() {
@@ -599,6 +618,54 @@ impl Client {
             last = answer;
         }
         last
+    }
+
+    /// [`Client::send`], unless the request's origin is held: then nothing is sent. An answer
+    /// that asks the cache to slow down (429, or 503 with `Retry-After`) holds the origin, and is
+    /// a [`Failure::Held`] rather than an answer.
+    async fn held_send(&self, call: Call<'_>) -> Result<Answer, Failure> {
+        let Some(origin) = hold::origin(&call.request.url) else {
+            return self.send(call).await;
+        };
+        if let Some(until) = self.holds.held(&origin).await {
+            tracing::debug!(cache = %call.route.name, %origin, "the upstream is held; not asking it");
+            return Err(Failure::Held {
+                message: format!("{origin} asked the cache to slow down; held for now"),
+                until,
+            });
+        }
+        let answer = self.send(call).await?;
+        let now = std::time::SystemTime::now();
+        let asked = answer
+            .headers
+            .get(header::RETRY_AFTER)
+            .and_then(|v| v.to_str().ok());
+        let Some(hold) = hold::hold_for(answer.status, asked, now, &call.route.fetch) else {
+            return Ok(answer);
+        };
+        let until = now + hold;
+        if self.holds.hold(&origin, until).await {
+            tracing::warn!(
+                cache = %call.route.name,
+                %origin,
+                status = answer.status.as_u16(),
+                retry_after = asked.unwrap_or(""),
+                hold = ?hold,
+                "the upstream asked the cache to slow down; holding it: stale copies are served and misses answered 503 until then"
+            );
+            self.metrics.holds.add(
+                1,
+                &[
+                    KeyValue::new("cache", call.route.name.as_str().to_owned()),
+                    KeyValue::new("origin", origin.clone()),
+                    KeyValue::new("status", i64::from(answer.status.as_u16())),
+                ],
+            );
+        }
+        Err(Failure::Held {
+            message: format!("{origin} answered {}", answer.status),
+            until,
+        })
     }
 
     /// One logical request: redirects followed, a bearer challenge answered once.

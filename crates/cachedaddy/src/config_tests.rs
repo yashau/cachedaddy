@@ -425,6 +425,9 @@ fn listener_and_cache_limits_have_defaults() {
         fetch.stale_if_error,
         HumanDuration(Duration::from_hours(24))
     );
+    assert_eq!(fetch.revalidate_timeout, None);
+    assert_eq!(fetch.rate_limit_hold, HumanDuration(Duration::from_mins(1)));
+    assert_eq!(fetch.max_hold, HumanDuration(Duration::from_hours(1)));
 }
 
 #[test]
@@ -443,6 +446,7 @@ fn fetch_settings_are_checked() {
         [cache.fetch]
         connect_timeout = "0ms"
         max_redirects = 21
+        revalidate_timeout = "0s"
         redirect_hosts = ["Upper.example.org", "*.", "ok.example.org"]
         headers = { Authorization = "x", x-forwarded-for = "y", x-api-key = "bad\nvalue" }
         "#
@@ -452,6 +456,7 @@ fn fetch_settings_are_checked() {
         [
             "touches.interval: must be longer than 0ms",
             "cache.npm.fetch.connect_timeout: must be longer than 0ms",
+            "cache.npm.fetch.revalidate_timeout: must be longer than 0ms (leave it out to wait for every revalidation)",
             "cache.npm.fetch.max_redirects: must be at most 20",
             "cache.npm.fetch.redirect_hosts[0]: \"Upper.example.org\" is not a lowercase host name, or `*.` and one (`*.example.com`)",
             "cache.npm.fetch.redirect_hosts[1]: \"*.\" is not a lowercase host name, or `*.` and one (`*.example.com`)",

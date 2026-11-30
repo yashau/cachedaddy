@@ -73,6 +73,9 @@ pub(crate) enum Settled {
     Status(StatusCode, Arc<str>),
     /// Answer with this status and upstream's own body: a 404 or 410 it explained.
     Missing(StatusCode, Arc<super::memory::Missing>),
+    /// Every upstream is held until this time ([`super::hold`]) and no stale copy could be
+    /// served: answer 503 with a `Retry-After` of what is left, and this message.
+    Held(SystemTime, Arc<str>),
 }
 
 /// One fetch.
