@@ -1,0 +1,25 @@
+# Replicas streaming between each other, each pod advertising its pod IP (the default), over
+# plain HTTP with signed requests.
+replicaCount: 2
+persistence:
+  enabled: false
+config:
+  cache:
+    - name: pypi
+      type: pypi
+      hosts: ["pypi.cache.example.org"]
+      upstream: "https://pypi.org/simple/"
+  blob:
+    type: s3
+    endpoint: "https://s3.example.org"
+    bucket: cachedaddy
+  metadata:
+    type: postgres
+    host: postgres.example.org
+  coordination:
+    type: postgres
+    host: postgres.example.org
+internal:
+  enabled: true
+  secret:
+    name: cachedaddy-internal

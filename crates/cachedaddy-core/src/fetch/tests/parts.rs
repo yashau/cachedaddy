@@ -14,7 +14,7 @@ use crate::fetch::stream::unfold;
 use crate::settings::Fetch;
 
 /// One mebibyte parts over four connections, for objects of two or more.
-fn setup() -> Setup {
+pub(crate) fn setup() -> Setup {
     let base = Setup::default();
     Setup {
         fetch: Fetch {
@@ -28,7 +28,7 @@ fn setup() -> Setup {
 }
 
 /// Six parts, the last 123 bytes.
-const SIZE: u64 = (5 << 20) + 123;
+pub(crate) const SIZE: u64 = (5 << 20) + 123;
 
 const ETAG: &str = "\"r1\"";
 const DATE: &str = "Sun, 29 Nov 2026 10:00:00 GMT";
@@ -57,7 +57,9 @@ fn range(headers: &HeaderMap) -> Option<(u64, u64)> {
 /// - `change`: the object changed after the first answer: its `ETag` is `"r2"`, so `If-Range`
 ///   does not match and the whole new object is answered;
 /// - `short`: the first part asked ends halfway (its length not declared), once;
-/// - `fail`: every part is answered 503.
+/// - `fail`: every part is answered 503;
+/// - `slowfirst`: the first answer (no `Range`) sends 64 KiB, then waits for the upstream's
+///   gate before the rest, so the later parts land first and the prefix stays at 64 KiB.
 pub(crate) fn ranged(
     state: &Arc<UpstreamState>,
     headers: &HeaderMap,
@@ -85,6 +87,32 @@ pub(crate) fn ranged(
         )
     };
     let Some((first, last)) = asked else {
+        if mode == "slowfirst" {
+            let all = Bytes::from(data(len));
+            let state = Arc::clone(state);
+            let body = Body::stream(unfold(0u8, move |step| {
+                let (all, state) = (all.clone(), Arc::clone(&state));
+                async move {
+                    match step {
+                        0 => Some((Ok(all.slice(..64 << 10)), 1)),
+                        1 => {
+                            state.gate.acquire().await.unwrap().forget();
+                            Some((Ok(all.slice(64 << 10..)), 2))
+                        }
+                        _ => None,
+                    }
+                }
+            }));
+            return reply(
+                200,
+                &[
+                    ("content-length", &length),
+                    ("accept-ranges", "bytes"),
+                    (validator, value),
+                ],
+                body,
+            );
+        }
         return whole(value);
     };
     match mode {
@@ -121,7 +149,7 @@ pub(crate) fn ranged(
 }
 
 /// The ranges the upstream was asked for `path`.
-fn asked(h: &Harness, path: &str) -> Vec<(u64, u64)> {
+pub(crate) fn asked(h: &Harness, path: &str) -> Vec<(u64, u64)> {
     h.upstream
         .seen(path)
         .iter()

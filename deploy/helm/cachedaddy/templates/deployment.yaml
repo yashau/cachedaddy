@@ -49,6 +49,10 @@ spec:
       priorityClassName: {{ . }}
       {{- end }}
       terminationGracePeriodSeconds: {{ include "cachedaddy.terminationGracePeriodSeconds" . }}
+      {{- if and .Values.internal.enabled (eq .Values.internal.advertise "dns") }}
+      # Each pod's name resolves under the headless internal Service.
+      subdomain: {{ include "cachedaddy.fullname" . }}-internal
+      {{- end }}
       securityContext:
         {{- toYaml .Values.podSecurityContext | nindent 8 }}
       containers:
@@ -63,8 +67,30 @@ spec:
             - name: admin
               containerPort: {{ .Values.ports.admin }}
               protocol: TCP
-          {{- if or .Values.secretEnv .Values.extraEnv }}
+            {{- if .Values.internal.enabled }}
+            - name: internal
+              containerPort: {{ .Values.internal.port }}
+              protocol: TCP
+            {{- end }}
+          {{- if or .Values.secretEnv .Values.extraEnv .Values.internal.enabled }}
           env:
+            {{- if .Values.internal.enabled }}
+            - name: POD_IP
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.podIP
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: POD_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+            # The address this pod names in the leases it holds; other pods stream from it.
+            - name: CACHEDADDY_INTERNAL__ADVERTISE
+              value: {{ include "cachedaddy.advertise" . | quote }}
+            {{- end }}
             {{- range .Values.secretEnv }}
             - name: {{ required "secretEnv[].name is required" .name }}
               valueFrom:
@@ -106,6 +132,16 @@ spec:
               mountPath: {{ required "secretFiles[].mountPath is required" $secret.mountPath }}
               readOnly: true
             {{- end }}
+            {{- if .Values.internal.enabled }}
+            - name: internal-secret
+              mountPath: /run/secrets/cachedaddy/internal
+              readOnly: true
+            {{- if .Values.internal.tls.secretName }}
+            - name: internal-tls
+              mountPath: /run/secrets/cachedaddy/internal-tls
+              readOnly: true
+            {{- end }}
+            {{- end }}
             {{- with .Values.extraVolumeMounts }}
             {{- toYaml . | nindent 12 }}
             {{- end }}
@@ -132,6 +168,26 @@ spec:
             items:
               {{- toYaml . | nindent 14 }}
             {{- end }}
+        {{- end }}
+        {{- if .Values.internal.enabled }}
+        - name: internal-secret
+          secret:
+            secretName: {{ .Values.internal.secret.name }}
+            # Readable by the pod's fsGroup alone: cachedaddy refuses a secret file others may read.
+            defaultMode: 288
+            items:
+              - key: {{ .Values.internal.secret.key }}
+                path: secret
+              {{- with .Values.internal.secret.rotatingKey }}
+              - key: {{ . }}
+                path: rotating-secret
+              {{- end }}
+        {{- if .Values.internal.tls.secretName }}
+        - name: internal-tls
+          secret:
+            secretName: {{ .Values.internal.tls.secretName }}
+            defaultMode: 288
+        {{- end }}
         {{- end }}
         {{- with .Values.extraVolumes }}
         {{- toYaml . | nindent 8 }}
