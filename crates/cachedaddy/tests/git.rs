@@ -31,6 +31,42 @@ const OID2: &str = "b1b3f9723831141a31a1a7252a213e216ea76e56";
 const REPO: &str = "/octocat/hello.git";
 const REFS: &str = "/octocat/hello.git/info/refs?service=git-upload-pack";
 const UPLOAD: &str = "/octocat/hello.git/git-upload-pack";
+const LFS_BATCH: &str = "/octocat/hello.git/info/lfs/objects/batch";
+
+/// Git LFS objects the fake server stores: one on a storage host, one on its own host, and one
+/// whose storage answers other bytes than its oid names.
+const STORED: &[u8] = b"an LFS object kept on a storage host\n";
+const OWN: &[u8] = b"an LFS object the server serves itself\n";
+const LIE: &[u8] = b"what the oid of this object names\n";
+
+/// The SHA-256 of `bytes`, lowercase hex: a Git LFS oid.
+fn oid(bytes: &[u8]) -> String {
+    use sha2::Digest as _;
+    use std::fmt::Write as _;
+    sha2::Sha256::digest(bytes)
+        .iter()
+        .fold(String::new(), |mut hex, b| {
+            let _ = write!(hex, "{b:02x}");
+            hex
+        })
+}
+
+/// A download batch as git-lfs sends it.
+fn lfs_batch(reference: &str, transfers: &[&str]) -> Vec<u8> {
+    serde_json::json!({
+        "operation": "download",
+        "transfers": transfers,
+        "ref": { "name": reference },
+        "objects": [
+            { "oid": oid(STORED), "size": STORED.len() },
+            { "oid": oid(OWN), "size": OWN.len() },
+            { "oid": oid(LIE), "size": LIE.len() },
+        ],
+        "hash_algo": "sha256",
+    })
+    .to_string()
+    .into_bytes()
+}
 
 /// A body of pkt-lines: `0000` and `0001` as given, anything else framed.
 fn pkts(lines: &[&str]) -> Vec<u8> {
@@ -107,6 +143,10 @@ fn reply(status: u16, headers: &[(&str, &str)], body: Vec<u8>) -> http::Response
     response
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "one fake server, every route in one match"
+)]
 async fn answer(state: &Upstream, request: http::Request<Incoming>) -> http::Response<Full<Bytes>> {
     let target = request
         .uri()
@@ -176,6 +216,44 @@ async fn answer(state: &Upstream, request: http::Request<Incoming>) -> http::Res
             ],
             format!("0008NAK\nPACK call {calls}").into_bytes(),
         ),
+        // A batch answer as GitHub's: signed storage URLs on another host (here `localhost`),
+        // each signature new; and one object on the server's own host.
+        t if t == format!("/scm{LFS_BATCH}") && method == http::Method::POST => {
+            let host = headers.get("host").unwrap().to_str().unwrap().to_owned();
+            let port = host.rsplit_once(':').unwrap().1;
+            let objects = [(STORED, true), (OWN, false), (LIE, true)].map(|(object, stored)| {
+                let id = oid(object);
+                let href = if stored {
+                    let name = if object == LIE { "lie" } else { id.as_str() };
+                    format!("http://localhost:{port}/storage/{name}?X-Amz-Signature={calls}")
+                } else {
+                    format!("http://{host}/scm/lfs/{id}")
+                };
+                serde_json::json!({
+                    "oid": id,
+                    "size": object.len(),
+                    "actions": { "download": {
+                        "href": href,
+                        "expires_at": "2099-01-01T00:00:00Z",
+                        "expires_in": 3600,
+                    } },
+                })
+            });
+            reply(
+                200,
+                &[("content-type", "application/json; charset=utf-8")],
+                serde_json::json!({ "objects": objects })
+                    .to_string()
+                    .into_bytes(),
+            )
+        }
+        t if t.starts_with(&format!("/storage/{}?", oid(STORED))) => reply(
+            200,
+            &[("content-type", "application/octet-stream")],
+            STORED.to_vec(),
+        ),
+        t if t.starts_with("/storage/lie?") => reply(200, &[], b"other bytes\n".to_vec()),
+        t if t == format!("/scm/lfs/{}", oid(OWN)) => reply(200, &[], OWN.to_vec()),
         "/scm/private/repo/info/refs?service=git-upload-pack" => reply(
             401,
             &[("www-authenticate", "Basic realm=\"GitHub\"")],
@@ -221,6 +299,11 @@ struct Cache {
 
 impl Cache {
     async fn start() -> Self {
+        Self::start_with("").await
+    }
+
+    /// A cache with `extra` settings in its `[[cache]]` table.
+    async fn start_with(extra: &str) -> Self {
         let (upstream_address, upstream) = start_upstream().await;
         let scratch = tempfile::tempdir().unwrap();
         let text = format!(
@@ -241,6 +324,7 @@ impl Cache {
             hosts = ["git.test"]
             path_prefix = "/github"
             upstream = "http://{upstream_address}/scm"
+            {extra}
 
             [blob]
             type = "fs"
@@ -360,11 +444,16 @@ impl Cache {
             .await
             .unwrap();
         let (parts, body) = response.into_parts();
-        let body = body.collect().await.unwrap().to_bytes().to_vec();
+        // A body that fails part way (a digest mismatch) arrives cut.
+        let (body, aborted) = match body.collect().await {
+            Ok(body) => (body.to_bytes().to_vec(), false),
+            Err(_) => (Vec::new(), true),
+        };
         Reply {
             status: parts.status.as_u16(),
             headers: parts.headers,
             body,
+            aborted,
         }
     }
 
@@ -387,6 +476,7 @@ struct Reply {
     status: u16,
     headers: HeaderMap,
     body: Vec<u8>,
+    aborted: bool,
 }
 
 impl Reply {
@@ -623,6 +713,151 @@ async fn push_is_refused_and_a_repository_upstream_will_not_admit_to_is_not_foun
     cache.stop().await;
 }
 
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one client's downloads, step by step"
+)]
+async fn lfs_downloads_are_cached_verified_and_storage_never_gets_the_servers_token() {
+    let cache = Cache::start_with(
+        r#"lfs_hosts = ["localhost"]
+            fetch = { headers = { authorization = "Bearer cache-token" } }"#,
+    )
+    .await;
+    let lfs = [
+        ("accept", "application/vnd.git-lfs+json"),
+        (
+            "content-type",
+            "application/vnd.git-lfs+json; charset=utf-8",
+        ),
+    ];
+    let first = cache
+        .send(
+            "POST",
+            LFS_BATCH,
+            &lfs,
+            lfs_batch("refs/heads/main", &["basic"]),
+        )
+        .await;
+    assert_eq!(first.status, 200, "{}", first.text());
+    let answer: serde_json::Value = serde_json::from_slice(&first.body).unwrap();
+    let link = |object: &[u8]| -> String {
+        let found = answer["objects"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|o| o["oid"] == oid(object))
+            .unwrap();
+        assert_eq!(found["authenticated"], true, "{found}");
+        let href = found["actions"]["download"]["href"].as_str().unwrap();
+        let prefix = format!(
+            "http://git.test/github{REPO}/info/lfs/objects/{}/http/",
+            oid(object)
+        );
+        assert!(href.starts_with(&prefix), "{href}");
+        href.strip_prefix("http://git.test/github")
+            .unwrap()
+            .to_owned()
+    };
+    let (stored, own, lie) = (link(STORED), link(OWN), link(LIE));
+    cache.settled(1).await;
+
+    // Another client's batch for the same objects (another ref, another transfer list) is
+    // answered from the cache.
+    let second = cache
+        .send(
+            "POST",
+            LFS_BATCH,
+            &lfs,
+            lfs_batch("refs/heads/dev", &["lfs-standalone-file", "basic", "ssh"]),
+        )
+        .await;
+    assert_eq!(second.status, 200);
+    assert_eq!(second.body, first.body);
+    let batches = cache.upstream.requests(&format!("/scm{LFS_BATCH}"));
+    assert_eq!(batches.len(), 1, "one batch upstream");
+    assert_eq!(
+        batches[0].headers.get("authorization").unwrap(),
+        "Bearer cache-token",
+        "the server gets the cache's credentials, never the client's"
+    );
+    assert_eq!(batches[0].body, lfs_batch("refs/heads/main", &["basic"]));
+
+    // An object on a storage host: fetched once, without the server's token, then a hit.
+    for _ in 0..2 {
+        let object = cache.send("GET", &stored, &[], Vec::new()).await;
+        assert_eq!(object.status, 200, "{}", object.text());
+        assert_eq!(object.body, STORED);
+        assert_eq!(
+            object.header("cache-control"),
+            "max-age=31536000, immutable"
+        );
+        cache.settled(2).await;
+    }
+    let fetched: Vec<Seen> = cache
+        .upstream
+        .seen
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|seen| seen.target.starts_with("/storage/"))
+        .cloned()
+        .collect();
+    assert_eq!(fetched.len(), 1, "{fetched:?}");
+    assert!(
+        fetched[0].headers.get("authorization").is_none(),
+        "a storage host never gets the server's token: {fetched:?}"
+    );
+
+    // An object on the server's own host gets the cache's credentials.
+    let object = cache.send("GET", &own, &[], Vec::new()).await;
+    assert_eq!(object.status, 200, "{}", object.text());
+    assert_eq!(object.body, OWN);
+    let served = cache.upstream.requests(&format!("/scm/lfs/{}", oid(OWN)));
+    assert_eq!(
+        served[0].headers.get("authorization").unwrap(),
+        "Bearer cache-token"
+    );
+    cache.settled(3).await;
+
+    // Bytes that are not what the oid names are never served whole, nor kept.
+    let lied = cache.send("GET", &lie, &[], Vec::new()).await;
+    assert!(
+        lied.aborted || lied.status >= 500,
+        "a mismatch is refused: {lied:?}"
+    );
+    assert_ne!(lied.body, b"other bytes\n");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(cache.entries().await, 3, "the mismatch is not stored");
+
+    // An upload is refused in the batch API's own error format, without asking upstream.
+    let upload = serde_json::json!({
+        "operation": "upload",
+        "objects": [{ "oid": oid(STORED), "size": STORED.len() }],
+    });
+    let refused = cache
+        .send("POST", LFS_BATCH, &lfs, upload.to_string().into_bytes())
+        .await;
+    assert_eq!(refused.status, 405);
+    assert_eq!(
+        refused.header("content-type"),
+        "application/vnd.git-lfs+json"
+    );
+    let message: serde_json::Value = serde_json::from_slice(&refused.body).unwrap();
+    assert!(
+        message["message"]
+            .as_str()
+            .unwrap()
+            .contains("downloads only"),
+        "{message}"
+    );
+    assert_eq!(
+        cache.upstream.requests(&format!("/scm{LFS_BATCH}")).len(),
+        1
+    );
+    cache.stop().await;
+}
+
 /// The shipped example configuration is valid, and check-config prints every default.
 #[test]
 fn check_config_accepts_the_example() {
@@ -647,6 +882,11 @@ fn check_config_accepts_the_example() {
         r#"pack_ttl = "1h""#,
         r#"pack_ttl = "1d""#,
         r#"negative_ttl = "1m""#,
+        r#"lfs_batch_ttl = "10m""#,
+        r#"lfs_batch_ttl = "5m""#,
+        r#"lfs_hosts = ["github-cloud.githubusercontent.com"]"#,
+        r#"lfs_hosts = ["*.hf.co"]"#,
+        "lfs_hosts = []",
     ] {
         assert!(stdout.contains(printed), "{printed} not in:\n{stdout}");
     }

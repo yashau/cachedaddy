@@ -21,6 +21,21 @@ pub const DEFAULT_PACK_TTL: Duration = Duration::from_hours(1);
 /// How long an upstream 404 (or refusal, see [`crate::Git`]) is remembered.
 pub const DEFAULT_NEGATIVE_TTL: Duration = Duration::from_mins(1);
 
+/// How long a cached answer to a Git LFS batch request is fresh. Its download links name the
+/// cache, but each carries the storage URL the cache fetches the object from when it holds none,
+/// and storage URLs expire (GitHub's after an hour, `X-Amz-Expires=3600`): the answer is kept
+/// well within that.
+pub const DEFAULT_LFS_BATCH_TTL: Duration = Duration::from_mins(10);
+
+/// The hosts a well-known git server's Git LFS batch answers link downloads to, by the server's
+/// host. Seen on 2026-11-30 in batch answers for public repositories: GitHub's signed storage
+/// URLs on `github-cloud.githubusercontent.com`, Hugging Face's on regional CDN names below
+/// `hf.co` (`us.aws.cdn.hf.co`).
+pub const DEFAULT_LFS_HOSTS: [(&str, &[&str]); 2] = [
+    ("github.com", &["github-cloud.githubusercontent.com"]),
+    ("huggingface.co", &["*.hf.co"]),
+];
+
 /// The base URL of a git server: `http` or `https`, a host, an optional path; no query,
 /// fragment or credentials (those go in the cache's `fetch.headers`). Kept without a trailing
 /// `/`. A client's repository path is appended to it.
@@ -79,48 +94,115 @@ impl<'de> Deserialize<'de> for Upstream {
 /// A `git` cache's settings, every default filled in. This is what `check-config` prints, and
 /// reading the printed form back gives the same settings.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(try_from = "Written")]
 pub struct GitConfig {
     /// The git server (default `https://github.com`). One server per cache: two servers'
     /// repositories are not mirrors of each other, so a second server is a second cache.
-    #[serde(default = "default_upstream")]
     pub upstream: Upstream,
     /// How long `info/refs` and a protocol v2 `ls-refs` answer are fresh (default `1m`).
-    #[serde(default = "default_refs_ttl")]
     pub refs_ttl: HumanDuration,
     /// How long the answer to a clone-shaped `upload-pack` request is fresh (default `1h`).
-    #[serde(default = "default_pack_ttl")]
     pub pack_ttl: HumanDuration,
+    /// How long the answer to a Git LFS batch request is fresh (default `10m`); keep it well
+    /// below the life of the server's storage URLs.
+    pub lfs_batch_ttl: HumanDuration,
+    /// Hosts, besides the server's own, the cache fetches Git LFS objects from when a batch
+    /// answer links them: exact names, or `*.<domain>` for any name below it; lowercase, no
+    /// port. Default: a well-known server's storage hosts ([`DEFAULT_LFS_HOSTS`]), none for any
+    /// other server. An object linked anywhere else is answered with an error.
+    pub lfs_hosts: Vec<String>,
     /// How long an upstream 404 or refusal is remembered (default `1m`); the cache's
     /// `fetch.negative_ttl` overrides it.
-    #[serde(default = "default_negative_ttl")]
     pub negative_ttl: HumanDuration,
+}
+
+/// The settings as written: everything optional.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Written {
+    upstream: Option<Upstream>,
+    refs_ttl: Option<HumanDuration>,
+    pack_ttl: Option<HumanDuration>,
+    lfs_batch_ttl: Option<HumanDuration>,
+    lfs_hosts: Option<Vec<String>>,
+    negative_ttl: Option<HumanDuration>,
+}
+
+impl GitConfig {
+    /// The server's host, lowercase, without its port.
+    pub(crate) fn upstream_host(&self) -> String {
+        self.upstream
+            .as_str()
+            .parse::<http::Uri>()
+            .ok()
+            .and_then(|uri| uri.host().map(str::to_ascii_lowercase))
+            .unwrap_or_default()
+    }
 }
 
 fn default_upstream() -> Upstream {
     Upstream::new(DEFAULT_UPSTREAM).expect("the built-in upstream is valid")
 }
 
-const fn default_refs_ttl() -> HumanDuration {
-    HumanDuration(DEFAULT_REFS_TTL)
+/// Checks a host pattern: a lowercase DNS name, or `*.` and one; no port, scheme or path.
+fn lfs_host(text: &str) -> Result<String, String> {
+    let name = text.strip_prefix("*.").unwrap_or(text);
+    let label_ok = |label: &str| {
+        !label.is_empty()
+            && label.len() <= 63
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    };
+    if name.len() <= 253 && name.split('.').all(label_ok) {
+        Ok(text.to_owned())
+    } else {
+        Err(format!(
+            "lfs_hosts: {text:?} is not a host name or `*.<domain>` (lowercase, no port, scheme \
+             or path)"
+        ))
+    }
 }
 
-const fn default_pack_ttl() -> HumanDuration {
-    HumanDuration(DEFAULT_PACK_TTL)
-}
+impl TryFrom<Written> for GitConfig {
+    type Error = String;
 
-const fn default_negative_ttl() -> HumanDuration {
-    HumanDuration(DEFAULT_NEGATIVE_TTL)
+    fn try_from(written: Written) -> Result<Self, String> {
+        let mut config = Self {
+            upstream: written.upstream.unwrap_or_else(default_upstream),
+            refs_ttl: written.refs_ttl.unwrap_or(HumanDuration(DEFAULT_REFS_TTL)),
+            pack_ttl: written.pack_ttl.unwrap_or(HumanDuration(DEFAULT_PACK_TTL)),
+            lfs_batch_ttl: written
+                .lfs_batch_ttl
+                .unwrap_or(HumanDuration(DEFAULT_LFS_BATCH_TTL)),
+            lfs_hosts: Vec::new(),
+            negative_ttl: written
+                .negative_ttl
+                .unwrap_or(HumanDuration(DEFAULT_NEGATIVE_TTL)),
+        };
+        config.lfs_hosts = if let Some(hosts) = written.lfs_hosts {
+            hosts
+                .iter()
+                .map(|host| lfs_host(host))
+                .collect::<Result<_, _>>()?
+        } else {
+            let host = config.upstream_host();
+            DEFAULT_LFS_HOSTS
+                .iter()
+                .find(|(server, _)| *server == host)
+                .map_or_else(Vec::new, |(_, hosts)| {
+                    hosts.iter().map(|&h| h.to_owned()).collect()
+                })
+        };
+        Ok(config)
+    }
 }
 
 impl Default for GitConfig {
     fn default() -> Self {
-        Self {
-            upstream: default_upstream(),
-            refs_ttl: default_refs_ttl(),
-            pack_ttl: default_pack_ttl(),
-            negative_ttl: default_negative_ttl(),
-        }
+        Self::try_from(Written::default()).expect("the defaults are valid")
     }
 }
 
@@ -167,6 +249,30 @@ mod tests {
     }
 
     #[test]
+    fn lfs_hosts_default_by_server_and_can_be_set() {
+        let github = parse("").unwrap();
+        assert_eq!(github.lfs_batch_ttl, HumanDuration(Duration::from_mins(10)));
+        assert_eq!(github.lfs_hosts, ["github-cloud.githubusercontent.com"]);
+        let hf = parse("upstream = 'https://huggingface.co'").unwrap();
+        assert_eq!(hf.lfs_hosts, ["*.hf.co"]);
+        let other = parse("upstream = 'https://git.example.org'").unwrap();
+        assert_eq!(other.lfs_hosts, Vec::<String>::new());
+        let set = parse(
+            "upstream = 'https://git.example.org'\nlfs_hosts = ['lfs.example.net', '*.cdn.example.com']\nlfs_batch_ttl = '2m'",
+        )
+        .unwrap();
+        assert_eq!(set.lfs_hosts, ["lfs.example.net", "*.cdn.example.com"]);
+        assert_eq!(set.lfs_batch_ttl, HumanDuration(Duration::from_mins(2)));
+        // An empty list turns the default off; the printed form reads back as it is.
+        let none = parse("lfs_hosts = []").unwrap();
+        assert_eq!(none.lfs_hosts, Vec::<String>::new());
+        for config in [github, hf, other, set, none] {
+            let printed = toml::to_string(&config).unwrap();
+            assert_eq!(parse(&printed).unwrap(), config, "{printed}");
+        }
+    }
+
+    #[test]
     fn bad_upstreams_unknown_keys_and_values_are_refused() {
         for text in [
             "upstream = 'github.com'",
@@ -177,6 +283,12 @@ mod tests {
             "refs_ttl = '1'",
             "pack_ttl = 'forever'",
             "ttl = '1m'",
+            "lfs_hosts = ['https://cdn.example.org']",
+            "lfs_hosts = ['cdn.example.org:443']",
+            "lfs_hosts = ['CDN.example.org']",
+            "lfs_hosts = ['*']",
+            "lfs_hosts = ['a.*.example.org']",
+            "lfs_batch_ttl = 'soon'",
         ] {
             assert!(parse(text).is_err(), "{text:?} was accepted");
         }
