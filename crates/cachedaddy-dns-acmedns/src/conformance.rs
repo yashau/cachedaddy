@@ -26,14 +26,14 @@ fn provider(server: &str, accounts: Vec<Account>) -> Arc<dyn Dns01Provider> {
 }
 
 impl Dns01Harness for Fake {
-    async fn new() -> Self {
-        let fake = FakeAcmeDns::start().await;
+    fn new() -> impl Future<Output = Self> + Send {
+        let fake = FakeAcmeDns::start();
         // The names the suite presents at, each CNAMEd (in the zone's terms) to its account.
         let accounts = std::iter::once("cache".to_owned())
             .chain((0..8).map(|i| format!("host{i}")))
             .map(|label| fake.register(&format!("_acme-challenge.{label}.acme.example.test")))
             .collect();
-        Self { fake, accounts }
+        std::future::ready(Self { fake, accounts })
     }
 
     fn zone(&self) -> String {
@@ -62,8 +62,7 @@ impl Dns01Harness for Fake {
     }
 
     fn go_away(&self) -> impl Future<Output = ()> + Send {
-        self.fake.go_away();
-        std::future::ready(())
+        self.fake.go_away()
     }
 }
 

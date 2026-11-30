@@ -548,12 +548,27 @@ async fn a_refused_update_keeps_the_certificate_served() {
     let first = stored_serial(&metadata).await.unwrap();
     manager.shutdown().await;
     drop(manager);
-    // The DNS server refuses updates; a restart naming another profile orders at once (not at a
-    // time the CA's renewal window or the lifetime sets) and serves the stored certificate
-    // meanwhile.
+    // The DNS server refuses updates; a restart naming the same Pebble by another URL orders at
+    // once (the directory changed, so not at a time the CA's renewal window or the lifetime sets)
+    // and serves the stored certificate meanwhile. Accounts are stored by directory URL, so the
+    // order is a new account's: none of its authorisations is valid yet, and it needs the DNS
+    // whatever Pebble reuses (it reuses the first account's at random, even at
+    // PEBBLE_AUTHZREUSE=0).
     lab.dns.lock().refuse = true;
+    let acme = Acme {
+        directory: lab.directory.replacen("127.0.0.1", "localhost", 1),
+        ..lab.acme()
+    };
+    assert_ne!(acme.directory, lab.directory);
     let manager = lab
-        .manager_with(&metadata, &coordinator(), Some("other"))
+        .manager_of(
+            &metadata,
+            &coordinator(),
+            None,
+            acme,
+            lab.rfc2136(),
+            cachedaddy_acme::PICK_UP,
+        )
         .await;
     let address = serve(&manager).await;
     let root = lab.root().await;
