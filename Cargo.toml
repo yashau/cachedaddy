@@ -47,6 +47,7 @@ cachedaddy-proto-maven = { path = "crates/cachedaddy-proto-maven" }
 cachedaddy-proto-npm = { path = "crates/cachedaddy-proto-npm" }
 cachedaddy-proto-oci = { path = "crates/cachedaddy-proto-oci" }
 cachedaddy-proto-pypi = { path = "crates/cachedaddy-proto-pypi" }
+cachedaddy-proto-rpm = { path = "crates/cachedaddy-proto-rpm" }
 cachedaddy-proto-tuf = { path = "crates/cachedaddy-proto-tuf" }
 async-compression = { version = "0.4.54", default-features = false }
 base64 = "0.23.1"
