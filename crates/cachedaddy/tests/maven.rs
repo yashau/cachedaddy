@@ -16,7 +16,8 @@ use cachedaddy::config::{self, Instances};
 use cachedaddy::registry::Registry;
 use cachedaddy_api::{CacheKey, CacheName, Digest, EntryKey};
 use cachedaddy_core::{
-    Fetcher, InProcessCoordinator, Inherited, Metrics, Options, Server, connection_memory,
+    Fetcher, Handler as _, InProcessCoordinator, Inherited, Metrics, Options, Server,
+    connection_memory,
 };
 use http::{HeaderMap, StatusCode};
 use http_body_util::{BodyExt as _, Full};
@@ -346,20 +347,15 @@ impl Cache {
             cache: CacheName::new(cache).unwrap(),
             key: CacheKey::new(key),
         };
-        for _ in 0..100 {
-            if self
-                .instances
-                .metadata
-                .get_entry(key.clone())
-                .await
-                .unwrap()
-                .is_some()
-            {
-                return true;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        false
+        // Every fetch has left once the fetcher is idle, and a fetch leaves after its
+        // commit: no timer for a loaded runner to outrun.
+        self.fetcher.idle().await;
+        self.instances
+            .metadata
+            .get_entry(key)
+            .await
+            .unwrap()
+            .is_some()
     }
 
     async fn stop(mut self) {
@@ -489,6 +485,8 @@ async fn a_404_is_remembered_and_paths_outside_the_layout_and_writes_never_go_up
             .len(),
         1
     );
+    // The missing pom's `.sha512`, fetched beside it, may still be on its way upstream.
+    cache.fetcher.idle().await;
     let before = cache.repository.total();
     for target in [
         "/central/org/example/lib/",
