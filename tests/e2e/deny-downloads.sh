@@ -27,7 +27,7 @@ DIR=${E2E_DENY_CLIENT_DIR:-e2e-deny-downloads} # on the client, under its home
 # Each: the denylist entry, what the client asks for that it refuses, and what it still gets.
 OCI_DENY=${E2E_DENY_OCI:-ghcr.io/containerd/busybox@1.36}
 OCI_DENIED=${E2E_DENY_OCI_DENIED:-ghcr.io/containerd/busybox:1.36}
-OCI_KEPT=${E2E_DENY_OCI_KEPT:-ghcr.io/containerd/busybox:1.35}
+OCI_KEPT=${E2E_DENY_OCI_KEPT:-ghcr.io/containerd/busybox:1.32}
 MAVEN_DENY=${E2E_DENY_MAVEN:-org.apache.commons:commons-lang3@3.17}
 MAVEN_DENIED=${E2E_DENY_MAVEN_DENIED:-org.apache.commons:commons-lang3:3.17.0}
 MAVEN_KEPT=${E2E_DENY_MAVEN_KEPT:-org.apache.commons:commons-lang3:3.16.0}
@@ -50,9 +50,10 @@ mvn_get() {
   mvn -B -q -s .m2/settings.xml -Dmaven.repo.local="$work/repo" dependency:get -Dartifact="$1" -Dtransitive=false
 }
 apt_download() {
-  mkdir -p lists/partial cache/archives/partial
-  echo "deb [trusted=yes] $base/apt/ubuntu noble main" >sources.list
-  o="-o Dir::Etc::SourceList=$work/sources.list -o Dir::Etc::SourceParts=- -o Dir::State::Lists=$work/lists -o Dir::Cache=$work/cache -o Acquire::Retries=0 -o APT::Sandbox::User=root -o Debug::NoLocking=1"
+  mkdir -p lists/partial cache/archives/partial && : >status
+  # The client's own release, so its apt reads the indexes; no installed packages besides them.
+  echo "deb [trusted=yes] $base/apt/ubuntu $(. /etc/os-release && echo "$VERSION_CODENAME") main universe" >sources.list
+  o="-o Dir::Etc::SourceList=$work/sources.list -o Dir::Etc::SourceParts=- -o Dir::State::Lists=$work/lists -o Dir::State::status=$work/status -o Dir::Cache=$work/cache -o Acquire::Retries=0 -o APT::Sandbox::User=root -o Debug::NoLocking=1"
   # shellcheck disable=SC2086
   apt-get -q $o update >/dev/null && apt-get -q $o download "$1"
 }
