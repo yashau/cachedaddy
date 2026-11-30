@@ -54,6 +54,15 @@ pub(crate) struct CacheMetrics {
     pub(crate) not_modified: Counter<u64>,
     /// `cachedaddy.stale`: a stale copy served because upstream failed (R19).
     pub(crate) stale: Counter<u64>,
+    /// `cachedaddy.revalidate_timeouts`: a stale copy served because its revalidation took
+    /// longer than the cache's `revalidate_timeout` (the revalidation goes on).
+    pub(crate) revalidate_timeouts: Counter<u64>,
+    /// `cachedaddy.upstream.holds`: holds started on an upstream origin, by `cache`, `origin`
+    /// and `status` (429, or 503 with `Retry-After`).
+    pub(crate) holds: Counter<u64>,
+    /// `cachedaddy.held`: requests answered 503 with `Retry-After` because every upstream of
+    /// their plan was held and nothing stale could be served.
+    pub(crate) held: Counter<u64>,
     /// `cachedaddy.coalesced`: requests that joined another request's fetch (R25).
     pub(crate) coalesced: Counter<u64>,
     /// `cachedaddy.negative_hits`: answered from a remembered upstream 404 or 410.
@@ -192,6 +201,18 @@ impl CacheMetrics {
             stale: counter(
                 "cachedaddy.stale",
                 "Stale copies served because upstream failed.",
+            ),
+            revalidate_timeouts: counter(
+                "cachedaddy.revalidate_timeouts",
+                "Stale copies served because a revalidation took longer than revalidate_timeout.",
+            ),
+            holds: counter(
+                "cachedaddy.upstream.holds",
+                "Holds started on upstream origins that answered 429, or 503 with Retry-After.",
+            ),
+            held: counter(
+                "cachedaddy.held",
+                "Requests answered 503 because their upstreams were held.",
             ),
             coalesced: counter(
                 "cachedaddy.coalesced",

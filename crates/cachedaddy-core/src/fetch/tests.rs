@@ -37,6 +37,7 @@ use crate::{Drained, InProcessCoordinator, Metrics, Route, RouteTable, Server, S
 
 mod deny;
 mod dependent;
+mod hold;
 mod min_age;
 mod parts;
 mod replicas;
@@ -321,6 +322,30 @@ async fn upstream_answer(
             } else {
                 text(503, &[], "down")
             }
+        }
+        // Asks the cache to slow down: `limited/<status>/<retry-after>`, with no `Retry-After`
+        // for `-`; served fresh on the first call of a `limited/<status>/<retry-after>/once`.
+        ["limited", status, after, rest @ ..] => {
+            if rest == ["once"] && state.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                return text(200, &[("etag", "\"l1\"")], "before the limit");
+            }
+            let mut fields = vec![];
+            if *after != "-" {
+                fields.push(("retry-after", *after));
+            }
+            text(status.parse().unwrap(), &fields, "slow down")
+        }
+        // Fast on its first call, then 300 ms before each answer, a new version each time.
+        ["sluggish"] => {
+            let n = state.calls.fetch_add(1, Ordering::SeqCst) + 1;
+            if n > 1 {
+                tokio::time::sleep(Duration::from_millis(300)).await;
+            }
+            text(
+                200,
+                &[("etag", &format!("\"s{n}\""))],
+                &format!("version {n}"),
+            )
         }
         ["missing"] => text(404, &[], "no"),
         // A 404 with nothing to say, which the core words.

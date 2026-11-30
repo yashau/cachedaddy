@@ -237,6 +237,26 @@ fn json_indexes_flow_style_and_digests_after_urls_are_rewritten() {
     )));
 }
 
+/// Found by the `proto_helm` fuzz target: an empty `urls` item (`-` alone, a null) has an empty
+/// span. It was taken for a link, and the cache URL written straight after the `-`
+/// (`-"http..."`) made the index no longer YAML.
+#[test]
+fn an_empty_url_item_is_left_as_it_is() {
+    let helm = cache("upstream = 'https://charts.example.org/stable'");
+    let index = format!(
+        "apiVersion: v1\nentries:\n  a:\n  - name: a\n    digest: {DIGEST}\n    urls:\n    -\n    - a-1.tgz\n    version: 1.0.0\n"
+    );
+    let rewritten = rewrite(&helm, &index).unwrap();
+    assert!(
+        rewritten.contains(&format!(
+            "    urls:\n    -\n    - \"{BASE}/charts/a/{DIGEST}/https/charts.example.org/stable/a-1.tgz\"\n"
+        )),
+        "{rewritten}"
+    );
+    // Still an index: it reads, and rewrites, again.
+    rewrite(&helm, &rewritten).unwrap();
+}
+
 #[test]
 fn an_index_that_is_not_yaml_is_refused() {
     let helm = cache("upstream = 'https://charts.example.org'");

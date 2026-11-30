@@ -1,0 +1,5 @@
+{"dump": {"version": 2}}
+{"blob": {"digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "size": 3, "last_used_ns": 1, "orphaned_at_ns": null}}
+{"entry": {"cache": "npm", "key": "left-pad", "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "size": 3, "headers": [["content-type", "application/json"]], "etag": "\"x\"", "last_modified": null, "fetched_at_ns": 1, "last_used_ns": 2, "group": "left-pad"}}
+{"state": {"key": "acme/account", "value": "c3RhdGU="}}
+{"end": {"blobs": 1, "entries": 1, "state": 1, "stats": 0}}

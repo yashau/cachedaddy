@@ -1,0 +1,53 @@
+# cargo registry caches on one node: filesystem blobs, redb metadata.
+# `cachedaddy check-config --config docs/examples/crates.toml` prints it resolved, defaults filled in.
+# The reference is design.md, "crates".
+
+[[listener]]
+address = "[::]:443"
+tls = { cert = "/etc/cachedaddy/cert.pem", key = "/etc/cachedaddy/key.pem" }
+
+# crates.io, with every default: config.json and index files fresh for a minute, then
+# revalidated with the index's ETag; crate files kept until evicted, each verified against the
+# checksum its index entry gives. The second name is an alias: the config.json it serves names it.
+# Client, in .cargo/config.toml (or $CARGO_HOME/config.toml):
+#   [source.crates-io]
+#   replace-with = "cache"
+#   [source.cache]
+#   registry = "sparse+https://crates.cache.example.org/index/"
+[[cache]]
+name = "crates"
+type = "crates"
+hosts = ["crates.cache.example.org", "cargo.cache.example.org"]
+max_size = "100GiB"
+
+# Another sparse registry with a token, under a path: `download` is the `dl` of its
+# config.json, which the cache cannot read before it builds a request. `fetch.headers` goes to
+# that registry's own origin only; set it from the environment as
+# CACHEDADDY_CACHE__CRATES_PRIVATE__FETCH__HEADERS__AUTHORIZATION. Anyone the cache admits reads
+# what the token can, so the cache is limited to the office network. Search is refused rather
+# than sent to it.
+# Client: [registries] private = { index = "sparse+https://cache.example.org/crates-private/index/" }
+[[cache]]
+name = "crates-private"
+type = "crates"
+hosts = ["cache.example.org"]
+path_prefix = "/crates-private"
+allow = ["10.0.0.0/8"]
+index = "sparse+https://cargo.internal.example.org/api/v1/crates/"
+download = "https://cargo.internal.example.org/api/v1/crates/dl/{crate}/{version}"
+api = "https://cargo.internal.example.org"
+index_ttl = "30s"
+online = "refuse"
+fetch = { headers = { authorization = "<set from the environment>" } }
+
+[blob]
+type = "fs"
+path = "/var/lib/cachedaddy/blobs"
+
+[metadata]
+type = "redb"
+path = "/var/lib/cachedaddy/metadata.redb"
+
+--
+LOG__LEVEL=debug
+LIMITS__MAX_CONNECTIONS=10

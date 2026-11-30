@@ -1,0 +1,27 @@
+GET /index.yaml
+--
+
+--
+content-type: application/x-yaml
+
+apiVersion: v1
+entries:
+  demo:
+  - apiVersion: v2
+    appVersion: 1.2.0
+    created: "2024-01-15T12:00:00.000000Z"
+    description: A demo chart
+    digest: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+    name: demo
+    urls:
+    - charts/demo-1.2.0.tgz
+    version: 1.2.0
+  - apiVersion: v2
+    created: "2020-01-01T00:00:00Z"
+    name: demo
+    urls:
+    - https://github.com/example/charts/releases/download/demo-1.0.0/demo-1.0.0.tgz
+    - "https://eu.cdn.example.net/demo-1.0.0.tgz"
+    version: 1.0.0
+generated: "2024-01-16T00:00:00Z"
+serverInfo: {}

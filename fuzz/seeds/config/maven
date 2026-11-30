@@ -1,0 +1,78 @@
+# Maven repositories on one node, one cache per repository: filesystem blobs, redb metadata.
+# `cachedaddy check-config --config docs/examples/maven.toml` prints it resolved, defaults filled in.
+# The reference is design.md, "Maven".
+#
+# Clients name a cache by its URL, the repository's root:
+#   Maven:  a <mirror> in ~/.m2/settings.xml, <mirrorOf>central</mirrorOf> (or *),
+#           <url>https://cache.example.org/maven2</url>
+#   Gradle: repositories { maven { url = uri("https://cache.example.org/maven2") } }, and for
+#           plugins the same in settings.gradle(.kts) pluginManagement { repositories { ... } }
+#   sbt:    [repositories] in ~/.sbt/repositories, `cache: https://cache.example.org/maven2`,
+#           with -Dsbt.override.build.repos=true
+#   coursier: COURSIER_REPOSITORIES=https://cache.example.org/maven2
+
+[[listener]]
+address = "[::]:443"
+tls = { cert = "/etc/cachedaddy/cert.pem", key = "/etc/cachedaddy/key.pem" }
+
+# Maven Central, its two hosts as mirrors of one repository. Central publishes no SNAPSHOTs, so a
+# `mirrorOf = "*"` mirror's requests for other repositories' SNAPSHOTs are 404 without asking it.
+# Every other default: metadata fresh for 10 minutes, release files kept until evicted, a 404
+# remembered for 2 minutes, only the Maven 2 layout served, each release artefact verified
+# against its .sha512 when Central has one (the default for Central alone).
+[[cache]]
+name = "maven-central"
+type = "maven"
+hosts = ["cache.example.org"]
+path_prefix = "/maven2"
+upstream = ["https://repo.maven.apache.org/maven2", "https://repo1.maven.org/maven2"]
+versions = "release"
+max_size = "200GiB"
+
+# The Gradle plugin portal. It answers each file with a 303 to plugins-artifacts.gradle.org (a
+# plugin's own files) or to Maven Central (everything else), which the cache follows; the
+# result is kept under the portal's URL. No checksum files (the default off Central): the portal
+# serves plugin marker POMs of its own but redirects their .sha256 and .sha512 to Central's, which
+# are of other POMs.
+[[cache]]
+name = "gradle-plugins"
+type = "maven"
+hosts = ["cache.example.org"]
+path_prefix = "/gradle-plugins"
+upstream = "https://plugins.gradle.org/m2"
+fetch = { redirect_hosts = ["plugins-artifacts.gradle.org", "repo.maven.apache.org"] }
+
+# Google's Maven repository (maven.google.com answers every path with a 301 to this one). It
+# publishes a .sha256 file beside each file, and no checksum fields, so each artefact miss fetches
+# its .sha256 too (Central's caches fetch the .sha512, the default) and the artefact is verified
+# against it.
+[[cache]]
+name = "google"
+type = "maven"
+hosts = ["cache.example.org"]
+path_prefix = "/google"
+upstream = "https://dl.google.com/dl/android/maven2"
+checksum_files = ["sha256"]
+
+# A SNAPSHOT repository: SNAPSHOT files and their metadata revalidated every 2 minutes.
+[[cache]]
+name = "snapshots"
+type = "maven"
+hosts = ["cache.example.org"]
+path_prefix = "/snapshots"
+upstream = "https://central.sonatype.com/repository/maven-snapshots"
+versions = "snapshot"
+metadata_ttl = "2m"
+snapshot_ttl = "2m"
+
+[blob]
+type = "fs"
+path = "/var/lib/cachedaddy/blobs"
+
+[metadata]
+type = "redb"
+path = "/var/lib/cachedaddy/metadata.redb"
+
+--
+LOG__LEVEL=debug
+LIMITS__MAX_CONNECTIONS=10

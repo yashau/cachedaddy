@@ -1,0 +1,7 @@
+GET /config.json
+--
+
+--
+content-type: application/json
+
+{"dl":"https://static.crates.io/crates","api":"https://crates.io"}

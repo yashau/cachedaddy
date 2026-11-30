@@ -118,7 +118,12 @@ change.
 - **Coalescing.** Concurrent requests for one object make one fetch; waiters stream what has
   arrived, so a slow first byte never trips pip's or uv's timeout.
 - **Stale on failure.** When upstream is down, the last good index is served (for up to
-  `fetch.stale_if_error`, `1d` by default) and the response says so.
+  `fetch.stale_if_error`, `1d` by default) and the response says so. With
+  `fetch.revalidate_timeout`, a slow revalidation also leaves clients the stale copy while it
+  finishes in the background.
+- **Rate limits respected.** An upstream that answers 429, or 503 with `Retry-After`, is left
+  alone until then, by every replica: stale copies are served, and misses get 503 with
+  `Retry-After` instead of piling more requests on the upstream.
 - **Denylist.** `deny = ["event-stream@3.3.6", "flatmap-stream@*"]` (and a `deny_file`, read
   again on SIGHUP): denied versions leave the listings resolvers read, and every download of one
   is refused with 403, for npm, PyPI, crates, Go and Composer.
