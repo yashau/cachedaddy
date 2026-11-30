@@ -929,6 +929,10 @@ struct Gate {
     at_forget: AtomicBool,
     /// `get_entry` reads, then stops before answering.
     at_get: AtomicBool,
+    /// Every listing and eviction fails as unavailable, as a store handed over to another
+    /// process does; `listings_left` listings still succeed first.
+    handed_over: AtomicBool,
+    listings_left: AtomicUsize,
     arrived: Notify,
     release: Semaphore,
     put_entries: AtomicUsize,
@@ -940,6 +944,8 @@ impl Gate {
             at_listing: AtomicBool::new(false),
             at_forget: AtomicBool::new(false),
             at_get: AtomicBool::new(false),
+            handed_over: AtomicBool::new(false),
+            listings_left: AtomicUsize::new(0),
             arrived: Notify::new(),
             release: Semaphore::new(0),
             put_entries: AtomicUsize::new(0),
@@ -950,6 +956,23 @@ impl Gate {
         self.arrived.notify_one();
         self.release.acquire().await.unwrap().forget();
     }
+}
+
+/// What a store handed over to another process answers.
+fn handed_over() -> Error {
+    Error::Unavailable("the metadata store is handed over".to_owned())
+}
+
+/// A stream of one item.
+fn futures_once<T: Send + Unpin + 'static>(item: T) -> impl Stream<Item = T> + Send {
+    struct Once<T>(Option<T>);
+    impl<T: Unpin> Stream for Once<T> {
+        type Item = T;
+        fn poll_next(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Option<T>> {
+            Poll::Ready(self.0.take())
+        }
+    }
+    Once(Some(item))
 }
 
 /// The redb store with a gate in the orphan sweep's two steps.
@@ -1050,12 +1073,24 @@ impl MetadataStore for Gated {
         cache: CacheName,
         prefix: String,
     ) -> BoxStream<'_, Result<(CacheKey, Entry)>> {
+        let left = self.gate.listings_left.load(Ordering::SeqCst);
+        if self.gate.handed_over.load(Ordering::SeqCst) {
+            if left == 0 {
+                return Box::pin(futures_once(Err(handed_over())));
+            }
+            self.gate.listings_left.store(left - 1, Ordering::SeqCst);
+        }
         self.inner.entries_with_prefix(cache, prefix)
     }
     fn touch(&self, touches: Vec<Touch>) -> BoxFuture<'_, Result<()>> {
         self.inner.touch(touches)
     }
     fn evict(&self, victims: Victims, now: SystemTime) -> BoxFuture<'_, Result<Vec<EntryKey>>> {
+        if self.gate.handed_over.load(Ordering::SeqCst)
+            && self.gate.listings_left.load(Ordering::SeqCst) == 0
+        {
+            return Box::pin(async { Err(handed_over()) });
+        }
         self.inner.evict(victims, now)
     }
     fn orphans(&self, before: SystemTime) -> BoxStream<'_, Result<Digest>> {
@@ -1406,5 +1441,66 @@ async fn a_commit_past_a_limit_wakes_the_evictor() {
     })
     .await;
     evictor.shutdown().await;
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn a_purge_whose_store_is_handed_over_fails_cleanly_and_purging_again_finishes() {
+    let gate = Arc::new(Gate::new());
+    let shared = Arc::clone(&gate);
+    let h = Harness::with(Setup {
+        admin_auth: vec![Arc::new(Ops)],
+        wrap: Some(Box::new(move |blob, metadata| {
+            let gated: Arc<dyn MetadataStore> = Arc::new(Gated {
+                inner: metadata,
+                gate: shared,
+            });
+            (blob, gated)
+        })),
+        ..Setup::default()
+    })
+    .await;
+    let evictor = harness_evictor(&h, &limits(test_cache(None, None), None, 95), mins(10)).await;
+    h.server().set_purger(evictor.purger());
+    for path in ["/i/hello", "/i/echo"] {
+        assert_eq!(h.get(path).await.status, 200, "{path}");
+    }
+    // Handed over before the purge lists anything: 503, nothing dropped.
+    gate.handed_over.store(true, Ordering::SeqCst);
+    let (status, body) = post_admin(&h, "/purge?cache=test&prefix=i/").await;
+    assert_eq!(status, 503, "{body}");
+    assert_eq!(body["purged"], 0, "{body}");
+    assert!(
+        body["error"].as_str().unwrap().contains("purge again"),
+        "{body}"
+    );
+    // Handed over between listing and dropping: 503 again, and still nothing dropped, since a
+    // batch is one transaction.
+    gate.listings_left.store(1, Ordering::SeqCst);
+    let (status, body) = post_admin(&h, "/purge?cache=test&prefix=i/").await;
+    assert_eq!(
+        (status, &body["purged"]),
+        (503, &serde_json::json!(0)),
+        "{body}"
+    );
+    assert!(
+        h.fetcher.indexed(&Harness::key("/i/hello")),
+        "the hot index keeps them too"
+    );
+    for path in ["/i/hello", "/i/echo"] {
+        let k = Harness::key(path);
+        assert!(
+            h.metadata.get_entry(k).await.unwrap().is_some(),
+            "{path} kept"
+        );
+    }
+    // The store back (as the process taking over would have it): purging again finishes.
+    gate.handed_over.store(false, Ordering::SeqCst);
+    let (status, body) = post_admin(&h, "/purge?cache=test&prefix=i/").await;
+    assert_eq!(
+        (status, &body["purged"]),
+        (200, &serde_json::json!(2)),
+        "{body}"
+    );
     h.stop().await;
 }

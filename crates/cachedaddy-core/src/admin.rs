@@ -14,7 +14,7 @@ use tokio::time::Instant;
 
 use crate::auth::{self, Failures};
 use crate::body::Body;
-use crate::evict::Purger;
+use crate::evict::{PurgeFailed, Purger};
 use crate::handler::Response;
 use crate::listener::{Conn, Service};
 use crate::net::allowed;
@@ -355,14 +355,37 @@ async fn purge(
                 }),
             )
         }
-        Err(cachedaddy_api::Error::NotFound) => {
-            json_error(StatusCode::NOT_FOUND, &format!("no cache named {cache:?}"))
+        Err(PurgeFailed {
+            error: cachedaddy_api::Error::NotFound,
+            ..
+        }) => json_error(StatusCode::NOT_FOUND, &format!("no cache named {cache:?}")),
+        // The store is gone for now (handed over to a process taking over) or did not answer:
+        // nothing applied in part, and a purge again (of the process now serving) finishes it.
+        Err(PurgeFailed {
+            purged,
+            error: error @ cachedaddy_api::Error::Unavailable(_),
+        }) => {
+            tracing::warn!(cache, prefix, principal, %client, purged, %error, "a purge stopped: the metadata store is unavailable");
+            json(
+                StatusCode::SERVICE_UNAVAILABLE,
+                &serde_json::json!({
+                    "error": format!("the metadata store is unavailable ({error}); purge again"),
+                    "cache": cache,
+                    "prefix": prefix,
+                    "purged": purged,
+                }),
+            )
         }
-        Err(error) => {
-            tracing::error!(cache, prefix, principal, %client, %error, "a purge failed");
-            json_error(
+        Err(PurgeFailed { purged, error }) => {
+            tracing::error!(cache, prefix, principal, %client, purged, %error, "a purge failed");
+            json(
                 StatusCode::INTERNAL_SERVER_ERROR,
-                "the metadata store failed; what was purged before it stays purged; see the log",
+                &serde_json::json!({
+                    "error": "the metadata store failed; see the log; purge again",
+                    "cache": cache,
+                    "prefix": prefix,
+                    "purged": purged,
+                }),
             )
         }
     }

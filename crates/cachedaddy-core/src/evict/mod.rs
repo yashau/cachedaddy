@@ -282,10 +282,32 @@ impl Purger {
     /// # Errors
     ///
     /// [`cachedaddy_api::Error::NotFound`] for a cache that is not configured; the metadata
-    /// store's error, with what was dropped before it staying dropped.
-    pub async fn purge(&self, cache: &CacheName, prefix: &str) -> Result<Purged> {
-        self.inner.purge(cache, prefix).await
+    /// store's error (unavailable, for one handed over to another process), with how many
+    /// entries were dropped before it. Each batch is dropped in one transaction, so none is
+    /// applied in part; what was dropped stays dropped, and purging again finishes the job.
+    pub async fn purge(
+        &self,
+        cache: &CacheName,
+        prefix: &str,
+    ) -> std::result::Result<Purged, PurgeFailed> {
+        let mut done = Purged::default();
+        match self.inner.purge(cache, prefix, &mut done).await {
+            Ok(()) => Ok(done),
+            Err(error) => Err(PurgeFailed {
+                purged: done.purged,
+                error,
+            }),
+        }
     }
+}
+
+/// A purge the metadata store failed partway.
+#[derive(Debug)]
+pub struct PurgeFailed {
+    /// Entries dropped before the failure; they stay dropped.
+    pub purged: u64,
+    /// The store's error.
+    pub error: cachedaddy_api::Error,
 }
 
 impl Drop for Evictor {
@@ -438,13 +460,12 @@ impl Inner {
 
     /// [`Purger::purge`]: lists a page of the cache's entries under the prefix, evicts them,
     /// and again until none is left, or until those left have been in use for [`PURGE_WAIT`].
-    async fn purge(&self, cache: &CacheName, prefix: &str) -> Result<Purged> {
+    async fn purge(&self, cache: &CacheName, prefix: &str, done: &mut Purged) -> Result<()> {
         let config = self.config();
         if !config.caches.contains_key(cache) {
             return Err(cachedaddy_api::Error::NotFound);
         }
         let deadline = Instant::now() + PURGE_WAIT;
-        let mut done = Purged::default();
         loop {
             let mut entries = Vec::new();
             {
@@ -483,7 +504,7 @@ impl Inner {
         }
         // What only this replica's memory holds under the prefix: remembered 404s.
         self.memory.remove_prefix(cache, prefix);
-        Ok(done)
+        Ok(())
     }
 
     fn count(&self, config: &Config, dropped: &[EntryKey], reason: &'static str) {
