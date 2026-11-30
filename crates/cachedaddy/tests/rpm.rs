@@ -633,7 +633,7 @@ fn check_config_accepts_the_example() {
         r#"metadata_ttl = "2m""#,
         r#"negative_ttl = "1m""#,
         r#"path = "/fedora""#,
-        r#"paths = ["/**/repodata/*", "/**/*.rpm", "/**/*.drpm"]"#,
+        r#"paths = ["/**/repodata/*", "/**/*.rpm", "/**/*.drpm", "/**/media.1/media", "/**/content", "/**/gpg-pubkey-*.asc"]"#,
     ] {
         assert!(stdout.contains(printed), "{printed} not in:\n{stdout}");
     }

@@ -16,8 +16,16 @@ pub const DEFAULT_NEGATIVE_TTL: Duration = Duration::from_mins(1);
 
 /// What a repository serves when it names no `paths`: every repository's metadata directory and
 /// every package below the repository's path, at any depth (a tree such as Fedora's holds many
-/// repositories).
-pub const DEFAULT_PATHS: [&str; 3] = ["/**/repodata/*", "/**/*.rpm", "/**/*.drpm"];
+/// repositories), and the files zypper asks for beside `repodata/` (`media.1/media`, `content`,
+/// `gpg-pubkey-*.asc`).
+pub const DEFAULT_PATHS: [&str; 6] = [
+    "/**/repodata/*",
+    "/**/*.rpm",
+    "/**/*.drpm",
+    "/**/media.1/media",
+    "/**/content",
+    "/**/gpg-pubkey-*.asc",
+];
 
 /// An `rpm` cache's settings, every default filled in. This is what `check-config` prints, and
 /// reading the printed form back gives the same settings.
@@ -71,7 +79,8 @@ pub struct Repository {
     /// timeout or a 5xx.
     pub upstream: Upstreams,
     /// The paths below the tree it serves; anything else is 404 without asking upstream
-    /// (default `["/**/repodata/*", "/**/*.rpm", "/**/*.drpm"]`).
+    /// (default `["/**/repodata/*", "/**/*.rpm", "/**/*.drpm", "/**/media.1/media",
+    /// "/**/content", "/**/gpg-pubkey-*.asc"]`).
     #[serde(default = "default_paths")]
     pub paths: Vec<Pattern>,
     /// This tree's `metadata_ttl`, if not the cache's.
@@ -142,7 +151,17 @@ mod tests {
             "https://dl.fedoraproject.org/pub/fedora/linux"
         );
         let paths: Vec<String> = repository.paths.iter().map(ToString::to_string).collect();
-        assert_eq!(paths, ["/**/repodata/*", "/**/*.rpm", "/**/*.drpm"]);
+        assert_eq!(
+            paths,
+            [
+                "/**/repodata/*",
+                "/**/*.rpm",
+                "/**/*.drpm",
+                "/**/media.1/media",
+                "/**/content",
+                "/**/gpg-pubkey-*.asc"
+            ]
+        );
         assert_eq!(repository.metadata_ttl, None);
     }
 

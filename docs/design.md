@@ -2479,7 +2479,7 @@ configuration, checked by `check-config` in the tests.
 | `[[cache.repository]]` | at least one | a tree: |
 | &nbsp;&nbsp;`path` | required | where it is served below the cache: `/fedora`, `/rocky`, or `/`; segments of letters, digits and `-._~+` |
 | &nbsp;&nbsp;`upstream` | required | the tree's root, `http` or `https`, no query, fragment or credentials; or a list of mirrors, tried in order on a connect error, a timeout or a 5xx |
-| &nbsp;&nbsp;`paths` | `["/**/repodata/*", "/**/*.rpm", "/**/*.drpm"]` | patterns below the tree it serves (as apt's); anything else (ISO images, `.treeinfo`, boot images) is 404 without asking upstream. `["/10/**/repodata/*", "/10/**/*.rpm"]` serves one major release |
+| &nbsp;&nbsp;`paths` | `["/**/repodata/*", "/**/*.rpm", "/**/*.drpm", "/**/media.1/media", "/**/content", "/**/gpg-pubkey-*.asc"]` | patterns below the tree it serves (as apt's): metadata and packages, and the files zypper asks for beside them; anything else (ISO images, `.treeinfo`, boot images) is 404 without asking upstream. `["/10/**/repodata/*", "/10/**/*.rpm"]` serves one major release |
 | &nbsp;&nbsp;`metadata_ttl` | the cache's | this tree's |
 
 **Requests** are read as apt's (*apt*, Requests): GET and HEAD only (a write is 405), the path in
@@ -2549,15 +2549,16 @@ checked 2026-11-30).
 | dnf, Rocky Linux (`/etc/yum.repos.d/rocky*.repo`) | comment out `mirrorlist=`; uncomment `baseurl=` with `http://dl.rockylinux.org/$contentdir` replaced by `http://rpm.cache.example.org/rocky`; add `repo_gpgcheck=1` |
 | dnf, AlmaLinux (`/etc/yum.repos.d/almalinux*.repo`) | comment out `mirrorlist=`; uncomment `baseurl=` with `https://repo.almalinux.org/almalinux` replaced by `http://rpm.cache.example.org/almalinux` |
 | dnf, RHEL | Red Hat's CDN (`cdn.redhat.com`) needs each client's entitlement certificate (`sslclientcert`), which a shared cache cannot present: not supported. The public UBI repositories are, as any tree |
-| zypper, openSUSE | `zypper addrepo --gpgcheck-strict 'http://rpm.cache.example.org/opensuse/distribution/leap/$releasever/repo/oss/$basearch' oss`, the cache's upstream one mirror's tree (download.opensuse.org redirects the files `repomd.xml` lists, and packages, to mirrors on many hosts). Leap 16's own repositories are kept by its `openSUSE` service, which rewrites `/etc/zypp/repos.d` on refresh: remove it first (`zypper removeservice openSUSE`). zypper checks `repomd.xml.asc` against `repomd.xml.key` by default (`zypp.conf` `gpgcheck`). It also asks for `media.1/media`, `content` and `gpg-pubkey-*.asc`, which the default `paths` answer 404, as a repository without them does |
+| zypper, openSUSE | `zypper addrepo --gpgcheck-strict 'http://rpm.cache.example.org/opensuse/distribution/leap/$releasever/repo/oss/$basearch' oss`, the cache's upstream one mirror's tree (download.opensuse.org redirects the files `repomd.xml` lists, and packages, to mirrors on many hosts). Leap 16's own repositories are kept by its `openSUSE` service, which rewrites `/etc/zypp/repos.d` on refresh: remove it first (`zypper removeservice openSUSE`). zypper checks `repomd.xml.asc` against `repomd.xml.key` by default (`zypp.conf` `gpgcheck`). It also asks for `media.1/media`, `content` and `gpg-pubkey-*.asc` (the repository's optional media description and extra keys), which the default `paths` serve, mutable like `repomd.xml` |
 | a vendor's repository | its own `baseurl=http://rpm.cache.example.org/docker/fedora/$releasever/$basearch/stable`, keeping the vendor's `gpgkey` |
 | as a proxy | `proxy=http://rpm.cache.example.org/` with `http://` `baseurl`s of the configured upstream hosts (listed in the cache's `hosts`): matched against the upstreams' own paths, as apt's proxy mode; `https://` URLs cannot go through it (`CONNECT` is 405) |
 
 **Choices.** `metadata_ttl` defaults to two minutes, as apt's `release_ttl`: dnf's own
 `metadata_expire` (48 hours by default) decides how often a client asks, and the cache asks
 upstream at most once per two minutes for all of them. The default `paths` serve metadata and
-packages at any depth and nothing else (no installer images or ISOs, which are large and not
-what dnf fetches). `.rpm` and `.drpm` files are immutable: a repository never publishes two
+packages at any depth, and the three small files zypper asks for (`media.1/media`, `content`,
+`gpg-pubkey-*.asc`), and nothing else (no installer images or ISOs, which are large and not what
+dnf or zypper fetch). `.rpm` and `.drpm` files are immutable: a repository never publishes two
 contents under one name, version, release and architecture. dnf's `zchunk` metadata (`.zck`, on by default)
 is cached as any file named by checksum: librepo asks for its header and chunks by single byte
 ranges, which the core serves from the whole file it fetches once (on the test VMs, 206 answers

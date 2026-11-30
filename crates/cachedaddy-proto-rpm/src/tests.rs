@@ -327,6 +327,19 @@ fn kinds_by_name() {
 }
 
 #[test]
+fn the_files_zypper_asks_for_beside_repodata_are_mutable() {
+    for path in [
+        "/fedora/oss/media.1/media",
+        "/fedora/oss/content",
+        "/fedora/oss/x86_64/gpg-pubkey-29b700a4-62b07e22.asc",
+    ] {
+        let other = plan(path);
+        assert_eq!(other.class, TWO_MINUTES, "{path}");
+        assert_eq!(keys(&other), [] as [&str; 0], "{path}");
+    }
+}
+
+#[test]
 fn the_negative_ttl_is_the_configured_one() {
     assert_eq!(rpm().negative_ttl(), Duration::from_mins(1));
 }
