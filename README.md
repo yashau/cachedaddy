@@ -1,11 +1,9 @@
-<p align="center">
+<h1 align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/logo-dark.svg">
-    <img src="docs/assets/logo.svg" alt="cachedaddy: a relaxed dad with glasses and a moustache, arms crossed, leaning on a big cardboard box" width="280">
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/logo-dark.png">
+    <img src="docs/assets/logo.png" alt="cachedaddy: a relaxed dad with glasses and a moustache, arms crossed, leaning on a big cardboard box above the Cachedaddy wordmark" width="480">
   </picture>
-</p>
-
-<h1 align="center">cachedaddy</h1>
+</h1>
 
 <p align="center">
   <strong>Let cachedaddy speed up your CI/CD.</strong><br>
