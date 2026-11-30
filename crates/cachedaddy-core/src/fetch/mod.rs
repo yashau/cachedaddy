@@ -316,6 +316,12 @@ impl Fetcher {
         self.inner.idle().await;
     }
 
+    /// Whether a fetch of `key` is in flight.
+    #[cfg(test)]
+    pub(crate) fn fetching(&self, key: &EntryKey) -> bool {
+        self.inner.in_flight(key).is_some()
+    }
+
     /// The hot index's size: entries, bytes, and entries evicted so far.
     #[cfg(test)]
     pub(crate) fn index_stats(&self) -> (usize, u64, u64) {

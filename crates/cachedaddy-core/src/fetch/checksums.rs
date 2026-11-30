@@ -5,7 +5,7 @@
 //! memory cap and handed to [`cachedaddy_api::Protocol::document_checksums`] on a blocking-task
 //! pool. Nothing here fails a fetch: a document not at hand leaves the object unverified by it.
 
-use std::sync::{Arc, PoisonError};
+use std::sync::Arc;
 
 use bytes::{Bytes, BytesMut};
 use cachedaddy_api::{
@@ -104,17 +104,19 @@ impl Inner {
                     plan.key.clone()
                 },
             };
+            // A fetch leaves only after its commit: one in flight before the lookup and gone
+            // after it committed (or failed) meanwhile, so the document is looked up again.
+            let was_in_flight = self.in_flight(&key).is_some();
             if let Some(found) = self.stored_document(cache, path, &key).await {
                 return Some(found);
             }
             // Not stored, but perhaps on its way: a client asked for it a moment before. That
             // fetch is joined, as a client would join it; none is started.
-            let in_flight = self
-                .flights
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .contains_key(&key);
-            if !in_flight {
+            if self.in_flight(&key).is_none() {
+                if was_in_flight && let Some(found) = self.stored_document(cache, path, &key).await
+                {
+                    return Some(found);
+                }
                 debug!(cache, path, "the checksum document is not cached");
                 return None;
             }
