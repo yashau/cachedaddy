@@ -1,0 +1,7 @@
+POST /twirp/github.actions.results.api.v1.CacheService/FinalizeCacheEntryUpload
+authorization: Bearer x.y.z
+content-type: application/json
+--
+{"key": "cargo-linux", "size_bytes": "1024", "version": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}
+--
+

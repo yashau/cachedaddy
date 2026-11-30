@@ -89,6 +89,7 @@ Every ecosystem is a protocol plugin, and a deployment runs any number of caches
 |---|---|---|
 | **OCI registries** | blobs and manifests by digest (kept), tags and tag lists (10 min), digests preserved | dockerd `"registry-mirrors"` (Docker Hub), containerd `hosts.toml`, or `registry.cache.example.org/docker.io/library/alpine:3.20` |
 | **apt** | `pool/` files and `by-hash` indexes (kept), `InRelease` and indexes (2 min), ordered upstream failover | `deb http://apt.cache.example.org/ubuntu noble main` |
+| **RPM** (dnf, yum, zypper) | packages and metadata named by checksum (kept, metadata verified against `repomd.xml`), `repomd.xml` and its signature (2 min), ordered upstream failover | `baseurl=http://rpm.cache.example.org/fedora/updates/$releasever/Everything/$basearch/` in place of `metalink=` |
 | **npm** | tarballs (kept), packuments (30 min, ETag), tarball URLs rewritten | `npm config set registry https://npm.cache.example.org/` |
 | **PyPI** | files and their metadata (kept, sha256-verified), project pages (10 min), extra indexes such as PyTorch's | `PIP_INDEX_URL=https://cache.example.org/pypi/simple` or `UV_DEFAULT_INDEX=...` |
 | **Maven** | release artefacts and checksums (kept, verified), `maven-metadata.xml` and SNAPSHOTs (10 min) | a `<mirror>` in `settings.xml` with `<url>https://cache.example.org/maven2</url>` |
@@ -119,7 +120,12 @@ change.
 - **Coalescing.** Concurrent requests for one object make one fetch; waiters stream what has
   arrived, so a slow first byte never trips pip's or uv's timeout.
 - **Stale on failure.** When upstream is down, the last good index is served (for up to
-  `fetch.stale_if_error`, `1d` by default) and the response says so.
+  `fetch.stale_if_error`, `1d` by default) and the response says so. With
+  `fetch.revalidate_timeout`, a slow revalidation also leaves clients the stale copy while it
+  finishes in the background.
+- **Rate limits respected.** An upstream that answers 429, or 503 with `Retry-After`, is left
+  alone until then, by every replica: stale copies are served, and misses get 503 with
+  `Retry-After` instead of piling more requests on the upstream.
 - **No surprises.** Nothing falls back behind the client's back: a failure reaches the client,
   which then follows its own documented fallback. Ranges are served from storage, even while the
   object is still arriving. Metadata travels compressed (zstd, brotli, gzip), stored once per
@@ -189,6 +195,8 @@ change.
 - **Stats API:** hourly and daily history per cache, per package (or image, module, crate) and per
   named client prefix, with storage per group, on `/stats` and `/stats/top`. No log scraping, no
   extra service.
+- **Purge:** `POST /purge?cache=npm&prefix=<key>` on the admin listener drops a bad object (and
+  every key under a prefix) at once, safely beside readers and replicas; authenticated and logged.
 - **Restarts without loss:** SIGHUP reloads the configuration without restarting; SIGTERM drains
   in-flight downloads within `[shutdown] grace` (and waits until the client has every byte);
   systemd socket activation hands listening sockets over; without systemd, `serve --handover`

@@ -113,7 +113,8 @@ pub trait MetadataStore: EvictionView {
 
     /// The state document stored under `key`, if any. State is a few small documents the core
     /// keeps beside the cache, apart from entries and blobs: so far the ACME accounts and
-    /// certificates (keys `acme/...`), shared by every replica on a shared backend.
+    /// certificates (keys `acme/...`) and the holds on upstream origins that asked the cache to
+    /// slow down (keys `hold/<origin>`), shared by every replica on a shared backend.
     ///
     /// # Errors
     ///

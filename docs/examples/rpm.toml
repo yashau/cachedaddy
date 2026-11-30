@@ -1,0 +1,64 @@
+# An RPM cache (dnf, yum, zypper) on one node: filesystem blobs, redb metadata.
+# `cachedaddy check-config --config docs/examples/rpm.toml` prints it resolved, defaults filled in.
+# The reference is design.md, "RPM".
+
+# Plain HTTP is safe for packages (dnf checks every package's signature, `gpgcheck=1`) and for
+# signed metadata (`repo_gpgcheck=1`); TLS for clients that want it.
+[[listener]]
+address = "[::]:80"
+
+[[listener]]
+address = "[::]:443"
+tls = { cert = "/etc/cachedaddy/cert.pem", key = "/etc/cachedaddy/key.pem" }
+
+# Every tree under its own path. A client's repository file replaces `metalink=` or
+# `mirrorlist=` with `baseurl=` below the cache, for example
+#   baseurl=http://rpm.cache.example.org/fedora/updates/$releasever/Everything/$basearch/
+# repomd.xml (and its signature, and metadata files by a plain name) is fresh for 2 minutes;
+# metadata files named by their checksum and packages are kept until evicted, the metadata
+# verified against the checksums repomd.xml gives.
+[[cache]]
+name = "rpm"
+type = "rpm"
+hosts = ["rpm.cache.example.org"]
+max_size = "300GiB"
+
+[[cache.repository]]
+path = "/fedora"
+# Mirrors are tried in order on a connect error, a timeout or a 5xx.
+upstream = ["https://dl.fedoraproject.org/pub/fedora/linux", "https://mirror.example.org/fedora/linux"]
+
+[[cache.repository]]
+path = "/epel"
+upstream = "https://dl.fedoraproject.org/pub/epel"
+
+[[cache.repository]]
+path = "/rocky"
+upstream = "https://download.rockylinux.org/pub/rocky"
+# Only the major release this site runs.
+paths = ["/10/**/repodata/*", "/10/**/*.rpm"]
+
+[[cache.repository]]
+path = "/almalinux"
+upstream = "https://repo.almalinux.org/almalinux"
+
+# download.opensuse.org serves metadata itself but redirects packages to mirrors on many hosts,
+# so the upstream is one mirror (a placeholder here; mirrors.opensuse.org lists them).
+[[cache.repository]]
+path = "/opensuse"
+upstream = "https://mirror.example.org/opensuse"
+# Security fixes show a minute sooner.
+metadata_ttl = "1m"
+
+# A vendor's repository keeps its own signing key: the client's `gpgkey=` is the vendor's.
+[[cache.repository]]
+path = "/docker"
+upstream = "https://download.docker.com/linux"
+
+[blob]
+type = "fs"
+path = "/var/lib/cachedaddy/blobs"
+
+[metadata]
+type = "redb"
+path = "/var/lib/cachedaddy/metadata.redb"

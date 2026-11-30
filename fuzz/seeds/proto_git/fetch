@@ -1,0 +1,12 @@
+POST /o/r/git-upload-pack
+content-type: application/x-git-upload-pack-request
+git-protocol: version=2
+--
+0012command=fetch
+0001000ethin-pack
+000eofs-delta
+0032want cccccccccccccccccccccccccccccccccccccccc
+0009done
+0000
+--
+

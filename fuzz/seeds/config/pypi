@@ -1,0 +1,53 @@
+# Python package indexes on one node, one cache per index: filesystem blobs, redb metadata.
+# `cachedaddy check-config --config docs/examples/pypi.toml` prints it resolved.
+# The reference is design.md, "PyPI".
+#
+# Clients name a cache by its index URL, `<cache>/simple`:
+#   pip:    PIP_INDEX_URL=https://cache.example.org/pypi/simple
+#   uv:     UV_DEFAULT_INDEX=https://cache.example.org/pypi/simple
+#   poetry: poetry source add --priority=primary cache https://cache.example.org/pypi/simple
+
+[[listener]]
+address = "[::]:443"
+tls = { cert = "/etc/cachedaddy/cert.pem", key = "/etc/cachedaddy/key.pem" }
+
+# pypi.org, with every default: project pages fresh for 10 minutes, files from
+# files.pythonhosted.org, the project list fresh for a day.
+[[cache]]
+name = "pypi"
+type = "pypi"
+hosts = ["cache.example.org"]
+path_prefix = "/pypi"
+max_size = "200GiB"
+
+# The PyTorch CPU index. Its pages link files on download-r2.pytorch.org, which must be named
+# to be fetched; a link to any other host stays pointing at that host.
+[[cache]]
+name = "pytorch-cpu"
+type = "pypi"
+hosts = ["cache.example.org"]
+path_prefix = "/pytorch-cpu"
+upstream = "https://download.pytorch.org/whl/cpu/"
+file_hosts = ["download-r2.pytorch.org"]
+max_size = "100GiB"
+
+# NVIDIA's index, which links its files beside each page. Its project list is not needed.
+[[cache]]
+name = "nvidia"
+type = "pypi"
+hosts = ["cache.example.org"]
+path_prefix = "/nvidia"
+upstream = "https://pypi.nvidia.com/"
+project_list = "refuse"
+
+[blob]
+type = "fs"
+path = "/var/lib/cachedaddy/blobs"
+
+[metadata]
+type = "redb"
+path = "/var/lib/cachedaddy/metadata.redb"
+
+--
+LOG__LEVEL=debug
+LIMITS__MAX_CONNECTIONS=10

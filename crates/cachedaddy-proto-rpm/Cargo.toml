@@ -1,0 +1,22 @@
+[package]
+name = "cachedaddy-proto-rpm"
+description = "The RPM (dnf, yum, zypper) repository mirror protocol of cachedaddy"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+cachedaddy-api.workspace = true
+cachedaddy-mirror.workspace = true
+quick-xml = { workspace = true, features = ["serialize"] }
+serde.workspace = true
+sha2.workspace = true
+
+[dev-dependencies]
+toml.workspace = true
+
+[lints]
+workspace = true

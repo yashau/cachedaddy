@@ -311,6 +311,29 @@ fetches against the objects; `debian` adds `apt-get download` and `apt-get sourc
 repository while clients loop `apt-get update`, through the cache and directly, and counts Hash
 Sum mismatches; `stop` disables the unit and deletes its data.
 
+## The rpm cache
+
+[rpm.sh](rpm.sh) runs on its own unit (`cachedaddy-rpm`, plain HTTP on port 18164, admin on
+`127.0.0.1:28164`, data in `/var/lib/cachedaddy-rpm`): one rpm cache with Fedora's, Rocky
+Linux's, Docker's and openSUSE's trees, each under its own path (`E2E_RPM_*_UPSTREAM`, one URL or
+several mirrors separated by spaces; a mirror close to the server makes the run much faster than
+the projects' main hosts). It needs `E2E_SERVER`, `E2E_CLIENT`, the binary (`E2E_BINARY`), nft on
+the server and podman on the client; `E2E_RPM_*` at its top change the sets, the images and the
+timings. About 1 GB from the internet:
+
+```sh
+./rpm.sh setup fedora docker parallel stale zypper stop
+```
+
+`fedora` is `dnf install` of the set in Fedora containers with `metalink=` replaced by `baseurl=`,
+cold then warm (nothing upstream), every package checked with `rpm -K` and some fetched directly;
+`docker` uses Docker's repository with `repo_gpgcheck=1`; `parallel` empties the store and runs
+16 Rocky Linux containers' `dnf install --downloadonly` at once with `repo_gpgcheck=1`, counting
+upstream fetches against the objects; `stale` refuses the unit's own upstream connections (an
+nftables rule on its user) past the Rocky metadata TTL and runs dnf on the last good metadata;
+`zypper` is `zypper refresh` and `install` in openSUSE Leap, cold then warm; `stop` disables the
+unit, deletes its data and removes the images it pulled.
+
 ## The apk cache
 
 [apk.sh](apk.sh) runs on its own unit (`cachedaddy-apk`, plain HTTP on port 18165, admin on
@@ -603,4 +626,39 @@ the token as `Bearer` and as `Basic`:
 
 ```sh
 ./stats.sh setup traffic totals storage dump adminauth restart kill9 rollover stop
+```
+
+## Upstreams that ask the cache to slow down, and slow revalidations
+
+[policy.sh](policy.sh) runs on its own unit (`cachedaddy-policy`, plain HTTP on port 18157, admin
+on `127.0.0.1:28157`, data in `/var/lib/cachedaddy-policy`) with an npm, a PyPI, a crates, a Go
+and an OCI cache whose upstreams are [throttle-proxy.py](throttle-proxy.py) on the client: a
+forwarding proxy to the real registries (npm, PyPI's index, crates.io, the Go proxy on one port,
+ghcr.io on another) that the test tells to answer 429 with `Retry-After`, or to wait before each
+answer. It needs `E2E_SERVER`, `E2E_CLIENT` and the binary, plus python3, npm, pip, podman and mise
+(rust, go) on the client; `E2E_POLICY_*` at its top change the port, the TTLs, the
+`revalidate_timeout`, the `Retry-After`, the delay and the packages. A few MB from the internet:
+
+```sh
+./policy.sh setup warm hold slow stop
+```
+
+`hold` lets the TTLs pass while the proxies answer 429: the warm installs must succeed from stale
+copies with each origin asked once, and new packages get 503 with `Retry-After` (each client's
+reaction is printed: exit status, time, requests); once the hold ends, they install. `slow` makes
+the proxies wait before answering: past the TTLs, the warm installs must be answered within
+`revalidate_timeout` from stale copies, counted in `cachedaddy_revalidate_timeouts_total`.
+
+## Purges
+
+[purge.sh](purge.sh) runs on its own unit (`cachedaddy-policy`, plain HTTP on port 18157, admin on
+`127.0.0.1:28157`, data in `/var/lib/cachedaddy-policy`) with an npm and a PyPI cache and `[admin]
+auth` (a static principal `ops`, its token made by `setup` and kept in `$E2E_OUT`). `purge`
+fetches a package with npm and one with pip, shows that a purge without the token or with a wrong
+one is refused and drops nothing, purges the npm tarball's key and the whole PyPI cache, and
+fetches again: only the purged objects go upstream, with the same bytes, and both purges are
+logged with the principal. A few MB from the internet:
+
+```sh
+./purge.sh setup purge stop
 ```
