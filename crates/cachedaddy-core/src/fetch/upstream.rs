@@ -31,6 +31,7 @@ use tracing::field::Empty;
 use self::dial::Dialer;
 use super::hold::{self, Holds};
 use super::hygiene::{USER_AGENT, stripped};
+use super::{Warned, attributes};
 use crate::metrics::CacheMetrics;
 use crate::net::AddrPrefix;
 use crate::route::Route;
@@ -254,6 +255,8 @@ pub(crate) struct Client {
     metrics: CacheMetrics,
     /// Upstream origins that asked the cache to slow down (429, or 503 with `Retry-After`).
     holds: Holds,
+    /// Redirects refused for their host, warned of per cache and host.
+    refused: Warned,
 }
 
 /// What a pool's connections are made with: the connect timeout, and for redirects to other
@@ -476,14 +479,14 @@ fn follow(
     location: &str,
     fetch: &crate::settings::Fetch,
     protocol_hosts: &[String],
-) -> Result<Uri, Failure> {
+) -> Result<Uri, Unfollowed> {
     let next = resolve(uri, location).ok_or_else(|| {
-        Failure::Refused(format!("a redirect to an unreadable location {location:?}"))
+        Unfollowed::Refused(format!("a redirect to an unreadable location {location:?}"))
     })?;
     let target = origin(&next)
-        .ok_or_else(|| Failure::Refused(format!("a redirect to a non-HTTP URL {location:?}")))?;
+        .ok_or_else(|| Unfollowed::Refused(format!("a redirect to a non-HTTP URL {location:?}")))?;
     if here.scheme == "https" && target.scheme != "https" {
-        return Err(Failure::Refused(format!(
+        return Err(Unfollowed::Refused(format!(
             "a redirect from HTTPS to plain HTTP ({next})"
         )));
     }
@@ -491,13 +494,19 @@ fn follow(
         && !fetch.redirect_allowed(&target.host)
         && !host_matches(protocol_hosts, &target.host)
     {
-        return Err(Failure::Refused(format!(
-            "a redirect to {}, which is neither in this cache's fetch.redirect_hosts nor one \
-             of its protocol's hosts for this upstream",
-            target.host
-        )));
+        return Err(Unfollowed::Host(target.host));
     }
     Ok(next)
+}
+
+/// Why a redirect is not followed.
+#[derive(Debug)]
+enum Unfollowed {
+    /// An unreadable or non-HTTP location, or a downgrade to plain HTTP.
+    Refused(String),
+    /// To a host that is neither the upstream's own, nor in `fetch.redirect_hosts`, nor one of
+    /// the protocol's for the upstream: one the operator may mean to allow.
+    Host(String),
 }
 
 /// The key a token is held under for a [`Protocol::token_scope`]: the cache, the upstream's
@@ -544,6 +553,7 @@ impl Client {
             tokens: Mutex::new(HashMap::new()),
             metrics,
             holds: Holds::new(None),
+            refused: Warned::default(),
         }
     }
 
@@ -697,6 +707,28 @@ impl Client {
         })
     }
 
+    /// A redirect from `from` to `host` was refused for its host: counted, and warned of at
+    /// most once a minute per cache and host, naming the setting that would allow it. The
+    /// client's 502 says it too, but clients rarely show a body (zypper: "temporarily
+    /// unaccessible"), so without this an operator would see nothing on the server.
+    fn redirect_refused(&self, route: &Route, from: &Uri, host: &str) {
+        self.metrics
+            .upstream
+            .redirects_refused
+            .add(1, &attributes(route));
+        let Some(suppressed) = self.refused.due(route.name.as_str(), host) else {
+            return;
+        };
+        tracing::warn!(
+            cache = %route.name,
+            host,
+            from = from.host().unwrap_or_default(),
+            suppressed,
+            "a redirect to a host this cache may not reach was refused (the client got 502); \
+             add the host to the cache's fetch.redirect_hosts to follow it"
+        );
+    }
+
     /// One logical request: redirects followed, a bearer challenge answered once.
     #[expect(
         clippy::too_many_lines,
@@ -769,7 +801,18 @@ impl Client {
                         fetch.max_redirects, call.request.url
                     )));
                 }
-                uri = follow(&uri, &here, &home, location, fetch, protocol_hosts)?;
+                uri = match follow(&uri, &here, &home, location, fetch, protocol_hosts) {
+                    Ok(next) => next,
+                    Err(Unfollowed::Refused(message)) => return Err(Failure::Refused(message)),
+                    Err(Unfollowed::Host(host)) => {
+                        self.redirect_refused(call.route, &uri, &host);
+                        return Err(Failure::Refused(format!(
+                            "a redirect to {host}, which is neither in this cache's \
+                             fetch.redirect_hosts nor one of its protocol's hosts for this \
+                             upstream"
+                        )));
+                    }
+                };
                 as_redirected(&call, answer.status, &mut verb, &mut body);
                 continue;
             }
