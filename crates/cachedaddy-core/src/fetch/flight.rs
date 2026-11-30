@@ -11,7 +11,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime};
 
 use bytes::Bytes;
-use cachedaddy_api::{ByteStream, Entry};
+use cachedaddy_api::{ByteStream, Checksum, Entry};
 use http::{HeaderMap, StatusCode};
 use tokio::sync::watch;
 
@@ -59,6 +59,11 @@ pub(crate) struct Head {
     pub(crate) length: Option<u64>,
     /// Whether it is a compressible document, served in a coding the client accepts.
     pub(crate) coded: bool,
+    /// The fields of upstream's answer another replica streaming this body needs: those an
+    /// entry stores and the validators, never the others.
+    pub(crate) forward: HeaderMap,
+    /// The digests the body is verified against, which that replica verifies it against too.
+    pub(crate) checksums: Vec<Checksum>,
 }
 
 /// A fetch's outcome other than a streamed body.
@@ -303,6 +308,8 @@ mod tests {
                 headers: HeaderMap::new(),
                 length,
                 coded: false,
+                forward: HeaderMap::new(),
+                checksums: Vec::new(),
             }),
             spool: spool.clone(),
             written: 0,

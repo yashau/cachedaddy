@@ -16,7 +16,8 @@ use cachedaddy_api::{
 pub use cachedaddy_core::min_age::{Defaults as MinAgeDefaults, Settings as MinAgeSettings};
 pub use cachedaddy_core::net::{AddrPrefix, Host, PathPrefix};
 pub use cachedaddy_core::settings::{
-    Admin, Eviction, Export, Fetch, Listener, Shutdown, Spool, Stats, Tls, TlsSource, Touches,
+    Admin, Eviction, Export, Fetch, Internal, Listener, Shutdown, Spool, Stats, Tls, TlsSource,
+    Touches,
 };
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -28,10 +29,11 @@ use crate::registry::{Builder, PrepareError, Registry, Slot};
 use crate::secrets::Files;
 
 /// The top-level sections.
-const SECTIONS: [&str; 19] = [
+const SECTIONS: [&str; 20] = [
     "log",
     "limits",
     "admin",
+    "internal",
     "shutdown",
     "spool",
     "touches",
@@ -93,6 +95,9 @@ pub struct Config {
     pub limits: Limits,
     /// `[admin]`.
     pub admin: Admin,
+    /// `[internal]`: the listener other replicas stream in-flight fetches from; off if absent.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub internal: Option<Internal>,
     /// `[shutdown]`.
     pub shutdown: Shutdown,
     /// `[spool]`.
@@ -141,9 +146,10 @@ pub struct Config {
 const FILES: &str = "#files";
 
 /// The sections a reload does not apply, as [`restart_only_changes`] names them.
-pub const RESTART_ONLY: [&str; 13] = [
+pub const RESTART_ONLY: [&str; 14] = [
     "log",
     "limits",
+    "internal",
     "spool",
     "touches",
     "eviction",
@@ -185,6 +191,7 @@ pub fn restart_only_changes(running: &Config, reloaded: &Config) -> Vec<&'static
     let changed = [
         running.log != reloaded.log,
         running.limits != reloaded.limits,
+        running.internal != reloaded.internal,
         running.spool != reloaded.spool,
         running.touches != reloaded.touches,
         running.eviction != reloaded.eviction,
@@ -629,7 +636,11 @@ pub fn render(config: &Config) -> Result<String, toml::ser::Error> {
     clippy::too_many_lines,
     reason = "one arm per section, read in one place"
 )]
-fn sections(table: Table, registry: &Registry, p: &mut Problems) -> Option<Loaded> {
+fn sections(mut table: Table, registry: &Registry, p: &mut Problems) -> Option<Loaded> {
+    // Read first: it names the owner of the leases `[coordination]` holds.
+    let internal = table
+        .remove("internal")
+        .and_then(|value| p.parse::<Internal>(value, "internal"));
     for required in ["blob", "metadata"] {
         if !table.contains_key(required) {
             p.push(
@@ -711,6 +722,7 @@ fn sections(table: Table, registry: &Registry, p: &mut Problems) -> Option<Loade
             "coordination" => {
                 coordination = Some(
                     p.table(value, "coordination")
+                        .map(|t| with_owner(t, internal.as_ref(), p))
                         .and_then(|t| backend(t, "coordination", &registry.coordinator, p)),
                 );
             }
@@ -772,6 +784,15 @@ fn sections(table: Table, registry: &Registry, p: &mut Problems) -> Option<Loade
         p.push(&format!("stats.{key}"), message);
     }
     check(&log, &admin, &listeners, &caches, &exporters, p);
+    if let Some(internal) = &internal {
+        // Unknown when `[coordination]` itself is wrong: that is reported already.
+        let replicated = match &coordination {
+            None => Some(false),
+            Some(None) => None,
+            Some(Some((backend, _))) => Some(backend.type_name == "postgres"),
+        };
+        check_internal(internal, &admin, &listeners, replicated, p);
+    }
     check_tls(acme.as_ref(), &certificates, &providers, &listeners, p);
     check_auth(&admin, &listeners, &caches, &schemes, &declared, p);
     let coordination = coordination.unwrap_or_else(|| {
@@ -815,6 +836,7 @@ fn sections(table: Table, registry: &Registry, p: &mut Problems) -> Option<Loade
             log,
             limits,
             admin,
+            internal,
             shutdown,
             spool,
             touches,
@@ -854,6 +876,55 @@ fn sections(table: Table, registry: &Registry, p: &mut Problems) -> Option<Loade
 
 /// A parsed section with the label its problems are reported under.
 type Labelled<T> = (String, T);
+
+/// `[coordination]` with the owner its leases name: with `[internal]`, this replica's internal
+/// endpoint (`http://host:port`), which other replicas stream its fetches from. Only the
+/// PostgreSQL coordinator names one; `[internal]` is refused with any other.
+fn with_owner(mut table: Table, internal: Option<&Internal>, p: &mut Problems) -> Table {
+    let Some(owner) = internal.and_then(Internal::owner) else {
+        return table;
+    };
+    if table.get("type").and_then(Value::as_str) != Some("postgres") {
+        return table;
+    }
+    if table.contains_key("owner") {
+        p.push(
+            "coordination.owner",
+            "set by [internal]: the leases name this replica's internal endpoint; leave it out",
+        );
+    } else {
+        table.insert("owner".to_owned(), Value::String(owner));
+    }
+    table
+}
+
+/// Checks `[internal]`: its own keys, an address of its own, and replicas to stream between.
+fn check_internal(
+    internal: &Internal,
+    admin: &Admin,
+    listeners: &[Labelled<Listener>],
+    replicated: Option<bool>,
+    p: &mut Problems,
+) {
+    for (key, message) in internal.problems() {
+        p.push(&format!("internal.{key}"), message);
+    }
+    if replicated == Some(false) {
+        p.push(
+            "internal",
+            "streaming between replicas needs replicas: `[coordination] type = \"postgres\"`",
+        );
+    }
+    if internal.address.port() != 0
+        && (internal.address == admin.address
+            || listeners.iter().any(|(_, l)| l.address == internal.address))
+    {
+        p.push(
+            "internal.address",
+            format!("{} is another listener's", internal.address),
+        );
+    }
+}
 
 /// Checks TLS across sections: each listener's `tls`, and ACME's `[acme]`, `[[certificate]]` and
 /// `[[dns]]`, which name each other.

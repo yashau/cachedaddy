@@ -81,6 +81,17 @@ pub(crate) struct CacheMetrics {
     /// the `principal`, a name from the configuration), `missing` (no credential; answered with
     /// the challenge), `refused` or `limited` (the address out of refusals).
     pub(crate) auth: Counter<u64>,
+    /// `cachedaddy.replica.streams`: fetches another replica led, streamed from its internal
+    /// endpoint while in flight, by `result`: `complete` (verified) or `cut` (the stream broke
+    /// off or failed verification; the clients' bodies were cut).
+    pub(crate) replica_streams: Counter<u64>,
+    /// `cachedaddy.replica.fallbacks`: fetches another replica led that waited for its commit
+    /// instead of streaming, by `reason`: `no_endpoint`, `unreachable`, `refused` or
+    /// `not_in_flight`.
+    pub(crate) replica_fallbacks: Counter<u64>,
+    /// `cachedaddy.replica.refusals`: requests the internal listener refused, by `reason`:
+    /// `malformed`, `signature`, `expired`, `replayed` or `busy`.
+    pub(crate) replica_refusals: Counter<u64>,
 }
 
 /// The evictor's instruments.
@@ -211,6 +222,18 @@ impl CacheMetrics {
             auth: counter(
                 "cachedaddy.auth",
                 "Requests to caches that need credentials, by result and principal.",
+            ),
+            replica_streams: counter(
+                "cachedaddy.replica.streams",
+                "Fetches another replica led, streamed from it while in flight, by result.",
+            ),
+            replica_fallbacks: counter(
+                "cachedaddy.replica.fallbacks",
+                "Fetches another replica led that waited for its commit instead of streaming, by reason.",
+            ),
+            replica_refusals: counter(
+                "cachedaddy.replica.refusals",
+                "Requests the internal listener refused, by reason.",
             ),
         }
     }
