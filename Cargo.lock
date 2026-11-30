@@ -116,6 +116,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "arraydeque"
+version = "0.5.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7d902e3d592a523def97af8f317b08ce16b7ab854c1985a0c671e6f15cebc236"
+
+[[package]]
 name = "asn1-rs"
 version = "0.7.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -345,6 +351,7 @@ dependencies = [
  "cachedaddy-proto-crates",
  "cachedaddy-proto-git",
  "cachedaddy-proto-go",
+ "cachedaddy-proto-helm",
  "cachedaddy-proto-http",
  "cachedaddy-proto-maven",
  "cachedaddy-proto-npm",
@@ -353,6 +360,7 @@ dependencies = [
  "cachedaddy-proto-tuf",
  "clap",
  "flate2",
+ "futures-core",
  "http",
  "http-body",
  "http-body-util",
@@ -786,6 +794,18 @@ dependencies = [
  "cachedaddy-api",
  "http",
  "serde",
+ "serde_json",
+ "toml",
+]
+
+[[package]]
+name = "cachedaddy-proto-helm"
+version = "0.0.0"
+dependencies = [
+ "cachedaddy-api",
+ "saphyr-parser",
+ "serde",
+ "serde_json",
  "toml",
 ]
 
@@ -2699,6 +2719,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "saphyr-parser"
+version = "0.3.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c98d2738e44a25e6ba2e6d83d91805648df204768abc96f4f1278cb3d5c90bbe"
+dependencies = [
+ "arraydeque",
+ "thiserror",
+]
+
+[[package]]
 name = "schannel"
 version = "0.1.30"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2830,9 +2860,9 @@ dependencies = [
 
 [[package]]
 name = "sha2"
-version = "0.11.2"
+version = "0.11.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5b0e5c7d67bc53f435386b2130fdc900488c5703770f6d8a4633060e34288a27"
+checksum = "820083d430c52864bf834423fc988cbcf61685d6f9d22a765a64e3f6cfe3521c"
 dependencies = [
  "cfg-if",
  "cpufeatures",

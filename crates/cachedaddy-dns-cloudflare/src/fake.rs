@@ -3,17 +3,15 @@
 
 use std::collections::HashMap;
 use std::convert::Infallible;
-use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use bytes::Bytes;
+use cachedaddy_conformance::serve::FakePort;
 use http::{Method, Request, Response, StatusCode};
 use http_body_util::{BodyExt as _, Full};
 use hyper::body::Incoming;
 use hyper_util::rt::TokioIo;
 use serde_json::{Value, json};
-use tokio::net::TcpListener;
-use tokio::task::JoinHandle;
 
 /// The token the fake takes.
 pub const TOKEN: &str = "test-token";
@@ -43,13 +41,7 @@ pub struct FakeCloudflare {
     pub endpoint: String,
     zone: String,
     state: Arc<Mutex<State>>,
-    tasks: Arc<Mutex<Vec<JoinHandle<()>>>>,
-}
-
-impl Drop for FakeCloudflare {
-    fn drop(&mut self) {
-        self.go_away();
-    }
+    port: FakePort,
 }
 
 fn answer(status: StatusCode, body: &Value) -> Response<Full<Bytes>> {
@@ -85,20 +77,18 @@ fn query(uri: &http::Uri) -> HashMap<String, String> {
 
 impl FakeCloudflare {
     /// Starts a fake holding `zone` (no trailing dot).
-    pub async fn start(zone: &str) -> Self {
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
-        let address: SocketAddr = listener.local_addr().unwrap();
+    pub fn start(zone: &str) -> Self {
+        let (port, listener) = FakePort::bind();
         let state = Arc::new(Mutex::new(State::default()));
-        let tasks = Arc::new(Mutex::new(Vec::new()));
         let fake = Self {
-            endpoint: format!("http://{address}/client/v4"),
+            endpoint: format!("http://{}/client/v4", port.address()),
             zone: zone.to_owned(),
             state: Arc::clone(&state),
-            tasks: Arc::clone(&tasks),
+            port,
         };
         let zone = zone.to_owned();
-        let connections = Arc::clone(&tasks);
-        let accept = tokio::spawn(async move {
+        let connections = fake.port.tasks();
+        fake.port.tasks().spawn(async move {
             loop {
                 let Ok((tcp, _)) = listener.accept().await else {
                     continue;
@@ -108,21 +98,13 @@ impl FakeCloudflare {
                     let (state, zone) = (Arc::clone(&state), zone.clone());
                     async move { Ok::<_, Infallible>(handle(&state, &zone, request).await) }
                 });
-                let connection = tokio::spawn(async move {
+                connections.spawn(async move {
                     let _ = hyper::server::conn::http1::Builder::new()
                         .serve_connection(TokioIo::new(tcp), service)
                         .await;
                 });
-                connections
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .push(connection);
             }
         });
-        tasks
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .push(accept);
         fake
     }
 
@@ -161,16 +143,10 @@ impl FakeCloudflare {
             .clone()
     }
 
-    /// Stops answering: the listener and every open connection close.
-    pub fn go_away(&self) {
-        for task in self
-            .tasks
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .drain(..)
-        {
-            task.abort();
-        }
+    /// Stops answering, and returns once it has: the listener and every open connection are
+    /// closed, and its port refuses connections.
+    pub async fn go_away(&self) {
+        self.port.go_away().await;
     }
 
     /// The zone it holds.

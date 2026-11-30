@@ -52,7 +52,7 @@ registry line. Nothing in the core changes.
 
 | Trait | Plugins | The core guarantees | A plugin must |
 |---|---|---|---|
-| Protocol | oci, apt, npm, pypi, maven, go, crates, composer, http, git, actions, tuf | routing, access, storage, coalescing, freshness bookkeeping, revalidation, stale-on-failure, ranges, eviction, stats, metrics; every response streamed | map a request to a cache key, a class (immutable, mutable with TTL, synthesised, pass-through, write) and an upstream request; give expected digests where known; rewrite or synthesise documents (pure, bounded by the memory cap); plan a request from another cached document (`Class::Dependent`: `dependency`, `resolve`, and `unresolved` for a plan without it); parse a client write and word what came of it (`Class::Write`: `write_call`, `write_answer`, `streams_body`); name its stats group; optionally set its negative TTL, name an upstream's redirect hosts (`redirect_hosts`), keep a POST through a 301 or 302 (`redirect_keeps_post`), answer an upstream's token challenge (`token_request`, `token`, `token_scope`), revalidate by `HEAD` (`head_validator`), record an object under its digest too (`digest_key`), answer an upstream's final 401 or 403 (`upstream_refused`), keep upstream fields of its own with an entry (`stored_fields`), keep the cache's upstream fields from an upstream they do not belong to (`upstream_credentials`), name the digests (SHA-256, SHA-1, SHA-512) a request, an answer or another document of the cache gives (`request_checksums`, `answer_checksums`, `checksum_documents`, `document_checksums`), word the core's errors (`error_document`), the `Cache-Control` clients get (`cache_control`), which documents may travel coded (`compressible`) and which upstream fields mark an older answer (`kept_headers`, `older`); for a minimum release age, say what a request is (`aged`), read release times (`release_times`), write a listing without held versions (`withhold`), the status a held version is refused with (`withheld_status`) and package names' normal form (`package_name`); never touch storage or the network directly |
+| Protocol | oci, apt, npm, pypi, maven, go, crates, composer, http, git, actions, tuf, helm | routing, access, storage, coalescing, freshness bookkeeping, revalidation, stale-on-failure, ranges, eviction, stats, metrics; every response streamed | map a request to a cache key, a class (immutable, mutable with TTL, synthesised, pass-through, write) and an upstream request; give expected digests where known; rewrite or synthesise documents (pure, bounded by the memory cap); plan a request from another cached document (`Class::Dependent`: `dependency`, `resolve`, and `unresolved` for a plan without it); parse a client write and word what came of it (`Class::Write`: `write_call`, `write_answer`, `streams_body`); name its stats group; optionally set its negative TTL, name an upstream's redirect hosts (`redirect_hosts`), keep a POST through a 301 or 302 (`redirect_keeps_post`), answer an upstream's token challenge (`token_request`, `token`, `token_scope`), revalidate by `HEAD` (`head_validator`), record an object under its digest too (`digest_key`), answer an upstream's final 401 or 403 (`upstream_refused`), keep upstream fields of its own with an entry (`stored_fields`), keep the cache's upstream fields from an upstream they do not belong to (`upstream_credentials`), name the digests (SHA-256, SHA-1, SHA-512) a request, an answer or another document of the cache gives (`request_checksums`, `answer_checksums`, `checksum_documents`, `document_checksums`), word the core's errors (`error_document`), the `Cache-Control` clients get (`cache_control`), which documents may travel coded (`compressible`) and which upstream fields mark an older answer (`kept_headers`, `older`); for a minimum release age, say what a request is (`aged`), read release times (`release_times`), write a listing without held versions (`withhold`), the status a held version is refused with (`withheld_status`) and package names' normal form (`package_name`); never touch storage or the network directly |
 | Blob store | fs, s3 | calls `put` only with a verified hash and the exact bytes; never reads an object it has not committed | the five operations in *Blob store*; idempotent `put`; check each body against its digest and size; never show a partial object; ranged reads; durable once `put` returns |
 | Metadata store | redb, postgres | reference-changing writes go through one call each; touches arrive in batches | atomic transactions over entries, blobs and counts; the eviction queries and `evict` returning what it dropped; reconciliation's `known_blobs` and `adopt_orphans`; per cache its entries and per stats group its bytes and entries, kept with the entries (stats, Actions, ACME and export queries join with those features); safe for concurrent callers; report the memory it keeps (`memory`), counted in the cap |
 | Coordination | in-process, postgres | asks for a lease before an upstream fetch, renews it while fetching and releases the latest renewal when the fetch ends (also when it is stopped at shutdown) | grant at most one live lease per key; expire leases of a dead owner, by one clock for every replica; give every grant a fencing token larger than any before it for the key, and renew or release only by key and token; report the owner's address |
@@ -1530,6 +1530,27 @@ policy.
 filtered listing and each refusal is logged at INFO with the package and versions. The access
 line has `min_age` (`filtered` or `withheld`) and `min_age_held` (how many versions it held
 back), and `result` `filtered` or `withheld`.
+
+**Per ecosystem.**
+
+| Ecosystem | Listings (times from) | Artefacts (dated by) | Choices |
+|---|---|---|---|
+| npm | `/<name>` both forms, `/<name>/<version or tag>`, `/-/package/<name>/dist-tags`, all served from the full packument (`time.<version>`; the abbreviated one has none) | tarballs (version from `<name>-<version>.tgz`) and attestations (`<name>@<version>`), by the full packument | the abbreviated packument is built from the full one: per version the fields the registry's docs list for the abbreviated format, empty dependency maps left out and `hasInstallScript` from `scripts`, as registry.npmjs.org writes it (compared field by field on 8 real packuments); `latest` moves to the newest version left that is no newer than it and not a pre-release (else a pre-release, else it goes), so a tag never moves to a version its maintainers did not tag; another tag naming a held version goes (`npm install x@next` then fails as for an unknown tag); a version document for a held version is 404; pre-releases are held like any version |
+| PyPI | project pages, HTML and JSON (each file's `upload-time`, PEP 700, from the JSON page; an HTML page is dated by the JSON page of its project, fetched through the cache) | `/files/...` and its `.metadata` and `.asc`, by the JSON page | judged per file, not per release: a new wheel added to an old release is held alone, as uv's `exclude-newer` judges files; `versions` (PEP 700) is left as listed; an index without a JSON form, or without `upload-time`, cannot be judged: 502 |
+| crates | index files (`pubtime` per line) | crate files, by the index file | lines dropped byte for byte; yanked lines judged like the rest; a line without `pubtime` is held |
+| Go | `@v/list` (each version's `.info`, from the newest down to the newest release old enough), `@latest` (its own `Time`; when held, retargeted to the newest version left from the list), a query's `.info` | a canonical version's `.info`, `.mod` and `.zip`, by its `.info`; a pseudo-version by the time in its name | 403 for anything held; a pseudo-version is held like a release (a commit made an hour ago is as new as a tag); `Time` is the commit's; versions below the newest old release are listed undated and judged only when asked for |
+| Composer | `/p2/<vendor>/<name>.json` (each version's `time`) | dist mirror requests, by the metadata file | expanded, filtered and minified again (composer/metadata-minifier's format); dev versions (`~dev.json`, branches) not judged (the owner's decision, 2026-11-30): a branch is not a release, and its `time` is only its last commit's; Composer fetches a refused archive from `dist.url` itself, so the listing filter is what holds it back |
+
+**On the test VMs** (`tests/e2e/min-age.sh`, 2026-11-30, a 3-day age, the AWS SDKs): through the
+cache with the policy npm and pnpm resolved `@aws-sdk/client-s3` 3.1178.0 (released 2026-11-25)
+and without it 3.1181.0 (that morning); pip and uv `boto3` 1.44.12 against 1.44.15; cargo
+`aws-sdk-s3` 1.162.0 against 1.163.0; go `github.com/aws/aws-sdk-go-v2/service/s3@latest`
+v1.116.1 against v1.117.0; Composer `aws/aws-sdk-php` 3.408.0 against 3.409.1. An exact pin of
+the newest failed in each (npm `ETARGET`, pnpm `ERR_PNPM_NO_MATCHING_VERSION`, pip "No matching
+distribution", uv "no version of boto3==1.44.15", cargo "failed to select a version", go `403
+Forbidden` on the `.info`, Composer "could not be resolved"). pnpm 12 holds versions back by
+itself too: without the cache's policy it resolved 3.1179.0, not the newest, until its own
+`minimum-release-age` was set to 0.
 
 **Limits.** Times come from the registry and are unsigned; a registry that lies about them
 defeats the policy, and one that gives none (an HTML-only Python index, a cargo registry without
@@ -3338,6 +3359,80 @@ npm cannot be pointed at a mirror (above), so it was not run.
   `registry.npmjs.org`), `targets/<sha256>.trusted_root.json` hashing to its name;
   tuf-repo-cdn.sigstage.dev the same; tuf-repo.github.com from GitHub Pages with `max-age=600`.
 
+## Helm chart repositories
+
+`cachedaddy-proto-helm`, `type = "helm"`: a read-only pull-through cache of one HTTP chart
+repository (Helm's "The Chart Repository Guide": an `index.yaml` and the packaged charts it
+links). One cache per repository. OCI registries that hold charts are served by the OCI cache;
+this is for the classic HTTP repositories. [examples/helm.toml](examples/helm.toml) is a complete
+configuration, checked by `check-config` in the tests.
+
+| Key | Default | Meaning |
+|---|---|---|
+| `upstream` | required | the repository's URL, as `helm repo add` takes it; its index is `<upstream>/index.yaml` (credentials go in `fetch.headers`, sent only to its origin) |
+| `chart_hosts` | `["github.com"]` for a repository on `*.github.io`, else none | hosts besides the repository's own that charts are fetched from: exact names, or `*.<domain>` for any name below it |
+| `index_ttl` | `10m` | how long `index.yaml` is fresh: a released chart is seen at most this late |
+| `negative_ttl` | `1m` | how long an upstream 404 or 410 is remembered; the core's `fetch.negative_ttl` overrides it |
+
+| Request | Class | Key | Upstream |
+|---|---|---|---|
+| `GET`/`HEAD /index.yaml` | mutable (`index_ttl`), rewritten, compressible | `/index.yaml` | `<upstream>/index.yaml` |
+| `GET`/`HEAD /charts/<chart>/<sha256>/<scheme>/<authority><path>[?<query>]` | immutable, verified against `<sha256>` | the path and query | `<scheme>://<authority><path>[?<query>]` |
+| the same with `-` for the digest (a version whose `digest` is missing or not 64 hex digits) | immutable, unverified | the path and query | as above |
+| the same with `.prov` after the path, the chart's provenance file | immutable, unverified | `/charts/<chart>/-/prov/<url>`, whatever digest the link carries | the chart's URL with `.prov` |
+| any other method | 405 | | |
+| anything else | 404 | | |
+
+**The index.** Each entry of `entries.<chart>` is a chart version: its `Chart.yaml` fields plus
+`urls`, `digest` and `created`. The guide does not define `digest`; it is the SHA-256 of the
+`.tgz` (every chart pulled in `tests/e2e/helm.sh`, from three repositories, hashed to it). Each of
+its `urls` becomes the cache's link above, carrying the chart's name, the version's digest and the
+chart's URL: an absolute URL as it is, a relative one resolved against the repository URL with a
+`/` after it (charts.jetstack.io links `charts/cert-manager-v1.21.3.tgz`), as Helm resolves it.
+The link's last segment stays the chart's filename, which `helm pull` saves the chart as, and
+`helm pull --verify` asks for the provenance file at the chart's URL with `.prov` appended, which
+the cache serves too. A URL on a host that is neither the repository's nor in `chart_hosts`, or
+one the cache would not fetch (`..`, credentials, an IP literal), is left as it is, so the client
+fetches it directly.
+
+An index is large: prometheus-community's was 6.9 MB on 2026-11-30, grafana's 4.1 MB. It is not
+parsed into a tree and written back. A streaming YAML parser (saphyr-parser) reports each scalar
+with its span; the URLs under `entries.<chart>[<n>].urls` are noted with their version's
+`digest` (before or after them), and only those spans are replaced, each with a double-quoted
+scalar (a JSON string: valid YAML in block and flow style, and an index served as JSON stays
+JSON). Every other byte, formatting and comment stays. The rewrite needs the document, its copy
+and the spans: within the three times its size the core reserves from `limits.memory` for a
+rewrite. A document that is not YAML is a 502, and the core serves its stale copy if it has one.
+
+**Charts.** A chart is fetched from the URL its link carries, only from the repository's own host
+or `chart_hosts`, so a link a client makes up cannot send the cache anywhere else (404), and
+verified against the digest the index gave: the core refuses to store or serve a mismatch. Its
+key is its link, so the same URL with another digest is another object. chart-releaser, the usual
+tool for repositories on GitHub Pages, uploads charts as release assets
+(`https://github.com/<owner>/<repo>/releases/download/<tag>/<chart>.tgz`), which redirect to
+`release-assets.githubusercontent.com`: that host is a redirect host for any chart fetched from
+`github.com` (`Protocol::redirect_hosts`). The cache's `fetch.headers` go to the repository's
+origin only (`Protocol::upstream_credentials`), never to github.com or another chart host.
+
+**Credentials.** Client credentials never go upstream (R22): `helm repo add --username` sends
+basic credentials to the cache, which checks them if it authenticates clients (R42) and drops
+them. A private repository is reached with the cache's own `fetch.headers`, for every client the
+cache admits.
+
+**Clients.** `helm repo add <name> https://cache.example.org/helm/<name>`, then `helm repo
+update`, `helm search repo`, `helm pull`, `helm install` and `helm upgrade` as usual; a
+`Chart.yaml` dependency names the cache's URL as its `repository` for `helm dependency update`.
+Checked with Helm 3.19.2 and 4.3.2 (`tests/e2e/helm.sh`), `helm dependency update` with Helm
+4.3.2.
+
+**Checked against:** Helm's chart repository guide (`index.yaml` at the repository's root,
+`urls`, `digest`, `created`, charts not required to be on the index's server, `.prov` files beside
+the charts) and its provenance guide (the `.prov` file at the chart's URI with `.prov` appended); the
+indexes of charts.jetstack.io (relative `urls`), kubernetes.github.io/ingress-nginx,
+prometheus-community.github.io/helm-charts and grafana.github.io/helm-charts (GitHub release
+assets, redirected to `release-assets.githubusercontent.com`) on 2026-11-30; Helm 3 and 4 through
+the cache (`tests/e2e/helm.sh`): the digest `helm pull` saves is the index's.
+
 ## GitHub Actions cache
 
 `cachedaddy-proto-actions`, `type = "actions"` (R11): the cache service v2 that `actions/cache`,
@@ -4383,6 +4478,7 @@ secrets as `"<redacted>"` (or `"<redacted, read from /path>"`, see *Secrets from
 | `[admin]` | `address` (default `127.0.0.1:9464`, local only); `allow`; `auth` (`[[auth]]` names: credentials for all but the probes) and `auth_failures` (as a listener's). Serves `/livez`, `/readyz`, `/startupz`, `/metrics`, `/stats`, `/stats/top`; never a client listener's address |
 | `[internal]` | Streaming between replicas, off when left out; needs `[coordination] type = "postgres"`, whose `owner` it sets. `address`; `advertise` (`host:port`; default `address` unless a wildcard or port 0); `secret` (a secret, at least 32 bytes); `rotating_secret` (a secret, accepted, never signed with); `window` (default `30s`, `1s` to `10m`); `allow`; `tls = { cert, key, ca_file, server_name }`. See *Coalescing*, *Streaming between replicas* |
 | `[shutdown]` | `grace`: how long in-flight requests may run after SIGTERM (default `30s`) |
+| `[handover]` | Off when left out; Linux only. `socket`: the control socket, an absolute path of at most 96 bytes; `timeout`: how long each step of a handover may take (default `30s`). Every listener binds with `SO_REUSEPORT`; `serve --handover` takes over from the process serving there. See *Shutdown, restart and health* |
 | `[[listener]]` | `address`; `allow` and `trusted_proxies`: address prefixes; `forwarded_headers`: the family the trusted proxies set, `x-forwarded` (default) or `forwarded`, the other ignored; `tls = { cert, key }`: PEM files, or `tls = { certificate = "<name>" }`: a `[[certificate]]` ACME keeps; plain HTTP without. `max_connections` (default 1024), `max_header_size` (default `64KiB`, 1 KiB to 1 MiB), `header_timeout` (default `30s`), `body_timeout` (default `60s`), `idle_timeout` (default `2m`); `auth_failures = { max, per }`: refused client credentials per address (default 10 per `1m`, see *Client authentication*) |
 | `[spool]` | `path`: a directory on local disk for bodies in flight (default `/var/lib/cachedaddy/spool`) |
 | `[touches]` | `interval`: how often last-used times are written (default `60s`) |
@@ -4889,11 +4985,66 @@ pod's group) and the override set, and was refused with the files at `0644`.
   backlog until the new process starts: up to the whole grace period (seen on the test VMs: one
   request waited 30.0 s behind a slow download, with `grace = 30s`). For an upgrade with no wait,
   either keep `shutdown.grace` short (a few seconds: a cut download is retried by the client and
-  its fetch, if it finished, is a hit), or use the `SO_REUSEPORT` handover below, where the new
-  process accepts while the old one drains. Without systemd, `SO_REUSEPORT` handover: the new process binds,
-  becomes ready, then the old one drains; not built yet (sockets are bound in one place,
-  `Server::start`'s `bind`, where it would go). On Kubernetes, rolling updates gated by
-  readiness.
+  its fetch, if it finished, is a hit), or use the handover below, where the new process accepts
+  while the old one drains. On Kubernetes, rolling updates gated by readiness.
+- **Handover** (Linux; for a server run without systemd, by hand or a script): a new process
+  takes over from the serving one, and no connection is refused or reset. `[handover] socket`
+  turns it on: every listener (clients, `[admin]`, `[internal]`, and those a reload adds) is
+  bound with `SO_REUSEPORT`, so another process of the same user can bind the same addresses,
+  and the serving process listens on the control socket (mode `0600`: a connection can take its
+  metadata store away). A new process started with `serve --handover` (same socket) takes over:
+  1. It binds its own control socket beside the path (`<socket>.<pid>`), connects to the path
+     and says `release`. With a store one process may hold at a time
+     (`MetadataStore::exclusive`: redb, which locks its file), the old process closes it at
+     once: new calls are answered without it, streams reading it end, and the store is dropped
+     once the calls already running have ended (bounded by `timeout`), which closes the file.
+     Until it exits the old process serves without it: a lookup finds nothing, so a request is
+     fetched from upstream and streamed to its client but not recorded (the next request fetches
+     it again; its blob, if stored, is recorded by the next fetch of the same bytes, or adopted by
+     startup reconciliation); every other call fails as unavailable (logged), so in-flight
+     downloads still finish streaming to their clients and are not recorded, and touches, stats
+     and eviction from then on are lost. With PostgreSQL nothing is closed: the two processes
+     share the store and overlap cleanly. Either way it answers `released`.
+  2. The new process opens its stores (redb: trying again every 100 ms while the old one's last
+     calls still hold the file, up to `timeout`), builds everything, binds with `SO_REUSEPORT`,
+     and is ready (`/startupz` 200). It says `drain`; the old process answers `draining`, then
+     does what SIGTERM does: readiness drops, it stops accepting at once and closes its listening
+     sockets, and drains its connections (`Linger` included) and fetches within `shutdown.grace`,
+     then exits 0. Connections the kernel had queued on its listening sockets, not yet accepted,
+     move to the new process's sockets only with `net.ipv4.tcp_migrate_req = 1` (Linux 5.14);
+     with the default 0 they are reset (seen on the test VMs: 99 of 200 queued connections reset
+     with 0, none with 1). **Set it to 1 for no resets**; a process with `[handover]` reads it at
+     startup and warns if it is not 1 (or cannot be read).
+  3. The new process renames its control socket over the path (`rename(2)`, atomic), so the path
+     names the serving process at every instant. The old one stops serving handovers once
+     draining, and leaves the path alone after a handover (removing it could race the rename and
+     remove the new process's socket: seen on the test VMs); stopped otherwise (SIGTERM), it
+     removes the path if it is still its own socket (device and inode).
+
+  **Failures.** If the new process exits or its startup fails before `drain` (a bad
+  configuration, a port it cannot bind, SIGTERM), the kernel closes its end of the connection;
+  the old process opens its store again (redb: retrying every 100 ms until the new process has
+  let it go) and serves on, and its next handover works the same way. The new process's listening
+  sockets close as it exits, and their queued connections move to the old process's (with
+  `tcp_migrate_req = 1`). **Timeouts:** every step waits at most `[handover] timeout` (default
+  `30s`): the new process for `released` and for `draining` (it stops if either is late), the
+  old one for `release` after a connection and for `drain` after `released`. An old process kept
+  waiting for `drain` says `abort`, closes the connection and opens its store again (retrying
+  until the new process has let it go); a new process told `abort` (while starting, or in answer
+  to `drain`) stops: during startup at once, once serving by draining, and exits 1. An old process
+  that has gone (closed the connection without a word) leaves the new one serving. A process
+  started without `--handover` whose control socket answers refuses to start (another serves
+  there); a socket left by a killed process (nothing listening) is replaced. `--handover` with no
+  process answering is an error. The first upgrade to a build with `[handover]`, or turning it on,
+  is a restart: the old process must have bound with `SO_REUSEPORT` too.
+
+  **When to use which.** Under systemd, `Type=notify-reload` stays the way: SIGHUP for a
+  configuration change, and for an upgrade a restart (socket activation, a short
+  `shutdown.grace`). A handover changes the main process, which systemd tracks (`MAINPID`,
+  `NotifyAccess=main`, the stop on the old one's exit), so it is not supported under a unit;
+  use it where nothing supervises the process, or a supervisor that does not track its process
+  id. Elsewhere than Linux (`SO_REUSEPORT` without the kernel's load balancing or
+  `tcp_migrate_req`), `[handover]` is a configuration error: restart instead.
 - Startup serves at once: the hot index fills lazily; no storage scan blocks serving (startup
   reconciliation runs in the background, see *Eviction*).
 - `/livez`, `/readyz` and `/startupz` on an admin listener (R40). `/startupz` answers 200 once

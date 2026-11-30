@@ -10,7 +10,7 @@ publish.workspace = true
 
 # One feature per plugin crate, each gating its registry line; the default build has them all.
 [features]
-default = ["auth-github", "auth-jwt", "auth-static", "blob-fs", "blob-s3", "coord-pg", "dns-acmedns", "dns-cloudflare", "dns-rfc2136", "dns-route53", "export-loki", "export-otlp", "export-sentry", "meta-pg", "meta-redb", "proto-actions", "proto-apt", "proto-composer", "proto-crates", "proto-git", "proto-go", "proto-http", "proto-maven", "proto-npm", "proto-oci", "proto-pypi", "proto-tuf"]
+default = ["auth-github", "auth-jwt", "auth-static", "blob-fs", "blob-s3", "coord-pg", "dns-acmedns", "dns-cloudflare", "dns-rfc2136", "dns-route53", "export-loki", "export-otlp", "export-sentry", "meta-pg", "meta-redb", "proto-actions", "proto-apt", "proto-composer", "proto-crates", "proto-git", "proto-go", "proto-helm", "proto-http", "proto-maven", "proto-npm", "proto-oci", "proto-pypi", "proto-tuf"]
 auth-github = ["dep:cachedaddy-auth-github"]
 auth-jwt = ["dep:cachedaddy-auth-jwt"]
 auth-static = ["dep:cachedaddy-auth-static"]
@@ -32,6 +32,7 @@ proto-composer = ["dep:cachedaddy-proto-composer"]
 proto-crates = ["dep:cachedaddy-proto-crates"]
 proto-git = ["dep:cachedaddy-proto-git"]
 proto-go = ["dep:cachedaddy-proto-go"]
+proto-helm = ["dep:cachedaddy-proto-helm"]
 proto-http = ["dep:cachedaddy-proto-http"]
 proto-maven = ["dep:cachedaddy-proto-maven"]
 proto-npm = ["dep:cachedaddy-proto-npm"]
@@ -65,6 +66,7 @@ cachedaddy-proto-composer = { workspace = true, optional = true }
 cachedaddy-proto-crates = { workspace = true, optional = true }
 cachedaddy-proto-git = { workspace = true, optional = true }
 cachedaddy-proto-go = { workspace = true, optional = true }
+cachedaddy-proto-helm = { workspace = true, optional = true }
 cachedaddy-proto-http = { workspace = true, optional = true }
 cachedaddy-proto-maven = { workspace = true, optional = true }
 cachedaddy-proto-npm = { workspace = true, optional = true }
@@ -72,11 +74,12 @@ cachedaddy-proto-oci = { workspace = true, optional = true }
 cachedaddy-proto-pypi = { workspace = true, optional = true }
 cachedaddy-proto-tuf = { workspace = true, optional = true }
 clap.workspace = true
+futures-core.workspace = true
 rustix = { workspace = true, features = ["time"] }
 serde.workspace = true
 serde_path_to_error.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["rt-multi-thread", "signal", "time"] }
+tokio = { workspace = true, features = ["fs", "io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 toml.workspace = true
 tracing.workspace = true
 tracing-subscriber = { workspace = true, features = ["ansi", "env-filter", "fmt", "json"] }

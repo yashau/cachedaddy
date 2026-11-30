@@ -12,7 +12,10 @@ publish.workspace = true
 cachedaddy-api.workspace = true
 bytes.workspace = true
 sha2.workspace = true
-tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync", "time"] }
+tokio = { workspace = true, features = ["macros", "net", "rt-multi-thread", "sync", "time"] }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["io-util"] }
 
 [lints]
 workspace = true

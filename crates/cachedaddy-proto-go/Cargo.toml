@@ -13,6 +13,7 @@ cachedaddy-api.workspace = true
 bytes.workspace = true
 http.workspace = true
 serde.workspace = true
+serde_json.workspace = true
 
 [dev-dependencies]
 toml.workspace = true

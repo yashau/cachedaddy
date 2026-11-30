@@ -92,7 +92,7 @@ fn credentials_come_from_settings_then_environment_then_the_shared_file() {
 
 #[tokio::test]
 async fn a_record_is_presented_only_once_in_sync_and_the_need_is_declared() {
-    let fake = FakeRoute53::start("example.test.").await;
+    let fake = FakeRoute53::start("example.test.");
     let provider = Route53::new(config(&fake), keys(SECRET)).unwrap();
     assert!(provider.needs().reports_propagation);
     let record = TxtRecord {
@@ -112,7 +112,7 @@ async fn a_record_is_presented_only_once_in_sync_and_the_need_is_declared() {
 
 #[tokio::test]
 async fn a_hosted_zone_id_skips_the_lookup() {
-    let fake = FakeRoute53::start("example.test.").await;
+    let fake = FakeRoute53::start("example.test.");
     let mut settings = config(&fake);
     settings.hosted_zone_id = Some(format!("/hostedzone/{ZONE_ID}"));
     let provider = Route53::new(settings, keys(SECRET)).unwrap();
@@ -132,7 +132,7 @@ async fn a_hosted_zone_id_skips_the_lookup() {
 
 #[tokio::test]
 async fn route_53_s_errors_are_named() {
-    let fake = FakeRoute53::start("example.test.").await;
+    let fake = FakeRoute53::start("example.test.");
     let provider = Route53::new(config(&fake), keys("wrong")).unwrap();
     let error = provider
         .create(TxtRecord {

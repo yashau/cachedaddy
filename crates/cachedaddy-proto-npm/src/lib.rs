@@ -19,17 +19,18 @@
 //!   405 and a JSON `error`, which npm prints; other `/-/` endpoints (whoami, tokens, orgs,
 //!   teams, hooks) with 404; without asking upstream (R43).
 
+mod aged;
 mod config;
 mod integrity;
 mod json;
 mod path;
 
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use cachedaddy_api::{
-    BoxFuture, Bytes, CacheKey, Checksum, ChecksumDocument, Class, Document, Error, Headers,
-    Method, Plan, Request, Result, UpstreamRequest,
+    Aged, Artefact, BoxFuture, Bytes, CacheKey, Checksum, ChecksumDocument, Class, Document, Error,
+    Headers, Listing, Method, Plan, Releases, Request, Result, Source, Sourced, UpstreamRequest,
 };
 
 pub use config::{NpmConfig, Online, Upstream};
@@ -266,6 +267,25 @@ fn wants_abbreviated(method: Method, headers: &Headers) -> bool {
     }
 }
 
+/// The version a tarball's file name names, `<name>-<version>.tgz`, as the registry names every
+/// tarball.
+fn tarball_version<'a>(name: &path::Name, file: &'a str) -> Option<&'a str> {
+    file.strip_prefix(name.bare())
+        .and_then(|rest| rest.strip_prefix('-'))
+        .and_then(|rest| rest.strip_suffix(".tgz"))
+}
+
+/// A package's full packument, which alone has release times: the source of everything a
+/// minimum release age serves about the package.
+fn full_packument(name: &path::Name) -> Source {
+    let mut headers = Headers::new();
+    headers.append("accept", "application/json");
+    Source {
+        path: format!("/{}", name.escaped()),
+        headers,
+    }
+}
+
 /// A write: answered 405, worded `{"error": ...}` so npm prints the reason after the status.
 fn read_only() -> Error {
     Error::Unsupported(
@@ -429,11 +449,7 @@ impl cachedaddy_api::Protocol for Npm {
         let Ok(Target::Tarball(name, file)) = path::package_target(&request.path) else {
             return Vec::new();
         };
-        let Some(version) = file
-            .strip_prefix(name.bare())
-            .and_then(|rest| rest.strip_prefix('-'))
-            .and_then(|rest| rest.strip_suffix(".tgz"))
-        else {
+        let Some(version) = tarball_version(&name, &file) else {
             return Vec::new();
         };
         let Some(dist) = integrity::dist(&document.body, version) else {
@@ -457,6 +473,125 @@ impl cachedaddy_api::Protocol for Npm {
                 .collect(),
             _ => Vec::new(),
         }
+    }
+
+    /// Packuments, version documents and dist-tags are listings, every one served from the
+    /// package's full packument (the only one with `time`); tarballs and attestations are a
+    /// version's artefacts, dated by it too.
+    fn aged(&self, request: &Request, plan: &Plan) -> Option<Aged> {
+        if !matches!(request.method, Method::Get | Method::Head) || plan.class == Class::PassThrough
+        {
+            return None;
+        }
+        let listing = |name: &path::Name, source: Option<Source>, view: String| {
+            Some(Aged::Listing(Listing {
+                package: name.full(),
+                source,
+                view,
+            }))
+        };
+        let artefact = |name: &path::Name, version: &str| {
+            Some(Aged::Artefact(Artefact {
+                package: name.full(),
+                version: version.to_owned(),
+                released: None,
+                listing: full_packument(name),
+            }))
+        };
+        if let Some(below) = request.path.strip_prefix("/-/package") {
+            return match path::package_target(below).ok()? {
+                Target::Version(name, tags) if tags == "dist-tags" => {
+                    listing(&name, Some(full_packument(&name)), "dist-tags".to_owned())
+                }
+                _ => None,
+            };
+        }
+        if let Some(spec) = request.path.strip_prefix("/-/npm/v1/attestations/") {
+            let decoded = path::decode(spec).ok()?;
+            let (name, version) = decoded.rsplit_once('@')?;
+            let Target::Packument(name) = path::package_target(&format!("/{name}")).ok()? else {
+                return None;
+            };
+            return artefact(&name, version);
+        }
+        if request.path.starts_with("/-/") {
+            return None;
+        }
+        match path::package_target(&request.path).ok()? {
+            Target::Packument(name) if wants_abbreviated(request.method, &request.headers) => {
+                listing(&name, Some(full_packument(&name)), "install-v1".to_owned())
+            }
+            Target::Packument(name) => listing(&name, None, String::new()),
+            Target::Version(name, spec) => listing(
+                &name,
+                Some(full_packument(&name)),
+                format!("version:{spec}"),
+            ),
+            Target::Tarball(name, file) => {
+                // A file not named for a version is of no version the packument dates: held.
+                let version = tarball_version(&name, &file).unwrap_or(&file);
+                artefact(&name, version)
+            }
+        }
+    }
+
+    fn release_times(
+        &self,
+        _request: &Request,
+        document: &Document,
+        _sources: &[Sourced],
+        _cutoff: SystemTime,
+    ) -> Result<Releases> {
+        Ok(Releases {
+            versions: aged::release_times(&document.body)?,
+            more: Vec::new(),
+        })
+    }
+
+    fn withhold(
+        &self,
+        request: &Request,
+        document: Document,
+        _sources: &[Sourced],
+        held: &[String],
+    ) -> Result<Document> {
+        let view = if let Some(below) = request.path.strip_prefix("/-/package") {
+            match path::package_target(below)? {
+                Target::Version(_, tags) if tags == "dist-tags" => aged::View::DistTags,
+                _ => return Err(Error::NotFound),
+            }
+        } else {
+            match path::package_target(&request.path)? {
+                Target::Packument(_) if wants_abbreviated(request.method, &request.headers) => {
+                    aged::View::Abbreviated
+                }
+                Target::Packument(_) => aged::View::Full,
+                Target::Version(_, spec) => aged::View::Version(spec),
+                Target::Tarball(..) => return Err(Error::NotFound),
+            }
+        };
+        let body = aged::withhold(&document.body, held, &view)?;
+        let mut headers = Headers::new();
+        for (name, value) in document.headers.iter() {
+            let keep = match view {
+                // Both forms of `/<name>` vary by `Accept`, as the rewrite marks them.
+                aged::View::Full | aged::View::Abbreviated => name != "content-type",
+                _ => name != "content-type" && name != "vary",
+            };
+            if keep {
+                headers.append(name, value);
+            }
+        }
+        let content_type = if view == aged::View::Abbreviated {
+            ABBREVIATED
+        } else {
+            "application/json"
+        };
+        headers.append("content-type", content_type);
+        Ok(Document {
+            headers,
+            body: Bytes::from(body),
+        })
     }
 }
 
