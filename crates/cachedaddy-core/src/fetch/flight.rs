@@ -8,7 +8,7 @@
 
 use std::io;
 use std::sync::{Arc, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use bytes::Bytes;
 use cachedaddy_api::{ByteStream, Entry};
@@ -81,6 +81,8 @@ pub(crate) struct Flight {
     pub(crate) state: watch::Sender<State>,
     /// How long upstream took to answer, once it has.
     pub(crate) upstream: OnceLock<Duration>,
+    /// When the stale entry the fetch revalidates was fetched, if it revalidates one.
+    pub(crate) stale_fetched_at: OnceLock<SystemTime>,
     /// The fetch's task, so a shutdown past its grace period can stop it.
     pub(crate) task: OnceLock<tokio::task::AbortHandle>,
 }
@@ -90,6 +92,7 @@ impl Flight {
         Arc::new(Self {
             state: watch::Sender::new(State::Pending),
             upstream: OnceLock::new(),
+            stale_fetched_at: OnceLock::new(),
             task: OnceLock::new(),
         })
     }
