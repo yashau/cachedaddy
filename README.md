@@ -119,6 +119,9 @@ change.
   arrived, so a slow first byte never trips pip's or uv's timeout.
 - **Stale on failure.** When upstream is down, the last good index is served (for up to
   `fetch.stale_if_error`, `1d` by default) and the response says so.
+- **Denylist.** `deny = ["event-stream@3.3.6", "flatmap-stream@*"]` (and a `deny_file`, read
+  again on SIGHUP): denied versions leave the listings resolvers read, and every download of one
+  is refused with 403, for npm, PyPI, crates, Go and Composer.
 - **No surprises.** Nothing falls back behind the client's back: a failure reaches the client,
   which then follows its own documented fallback. Ranges are served from storage, even while the
   object is still arriving. Metadata travels compressed (zstd, brotli, gzip), stored once per

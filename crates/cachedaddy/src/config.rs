@@ -53,7 +53,7 @@ const SECTIONS: [&str; 20] = [
 ];
 
 /// The keys of a `[[cache]]` table the core reads; every other key is the protocol plugin's.
-const CACHE_KEYS: [&str; 13] = [
+const CACHE_KEYS: [&str; 15] = [
     "name",
     "type",
     "hosts",
@@ -67,6 +67,8 @@ const CACHE_KEYS: [&str; 13] = [
     "auth",
     "anonymous_from",
     "min_age",
+    "deny",
+    "deny_file",
 ];
 
 /// The keys of an `[[exporter]]` table the core reads; every other key is the exporter plugin's.
@@ -319,6 +321,15 @@ pub struct CacheCommon {
     /// `[min_age]`, whose keys it overrides).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub min_age: Option<MinAgeSettings>,
+    /// Versions never served: `<package>@<version>` or `<package>@*`. They are left out of the
+    /// documents that list them, where the protocol rewrites those, and every download of one is
+    /// refused (403).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub deny: Vec<String>,
+    /// A file of more such entries, one a line (`#` comments), read at startup and on every
+    /// reload (SIGHUP).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deny_file: Option<std::path::PathBuf>,
 }
 
 /// Whether `[min_age]` is as if left out, so `check-config` prints none.
@@ -1037,6 +1048,11 @@ fn check_auth(
         if let Some(settings) = &cache.common.min_age {
             for (key, message) in settings.problems() {
                 p.push(&format!("{label}.min_age.{key}"), message);
+            }
+        }
+        for (i, entry) in cache.common.deny.iter().enumerate() {
+            if let Err(message) = cachedaddy_core::deny::parse_entry(entry) {
+                p.push(&format!("{label}.deny[{i}]"), message);
             }
         }
         if cache.common.auth.is_empty() && !cache.common.anonymous_from.is_empty() {

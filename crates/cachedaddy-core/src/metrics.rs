@@ -77,6 +77,9 @@ pub(crate) struct CacheMetrics {
     /// a download refused; `listing`: a document naming only a held version refused) and `mode`
     /// (`enforce`, or `report` for what it would have held).
     pub(crate) withheld: Counter<u64>,
+    /// `cachedaddy.denied`: what a cache's denylist held back, by `what`, as
+    /// `cachedaddy.min_age.withheld` counts it.
+    pub(crate) denied: Counter<u64>,
     /// `cachedaddy.auth`: requests to a cache with auth schemes, by `result`: `allowed` (with
     /// the `principal`, a name from the configuration), `missing` (no credential; answered with
     /// the challenge), `refused` or `limited` (the address out of refusals).
@@ -209,6 +212,10 @@ impl CacheMetrics {
             withheld: counter(
                 "cachedaddy.min_age.withheld",
                 "Versions and artefacts a minimum release age held back.",
+            ),
+            denied: counter(
+                "cachedaddy.denied",
+                "Versions and artefacts a denylist held back.",
             ),
             verification_failures: counter(
                 "cachedaddy.verification_failures",

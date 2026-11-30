@@ -1008,11 +1008,15 @@ impl Inner {
         request: Request,
         plan: Plan,
     ) -> Result<Response> {
-        // A cache's minimum release age judges the request first: a listing is served filtered,
-        // a held artefact refused.
+        // A cache's minimum release age and denylist judge the request first: a listing is
+        // served filtered, a held or denied artefact refused.
         let mut released = None;
-        if let Some(policy) = route.min_age.clone() {
-            match self.aged(&route, &request, &plan, &policy).await? {
+        if route.min_age.is_some() || route.deny.is_some() {
+            let (policy, deny) = (route.min_age.clone(), route.deny.clone());
+            match self
+                .aged(&route, &request, &plan, policy.as_deref(), deny.as_deref())
+                .await?
+            {
                 aged::Judged::Answer(response) => return Ok(response),
                 aged::Judged::Serve(at) => released = at,
             }
