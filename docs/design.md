@@ -5224,6 +5224,8 @@ behind features; conformance suites are one crate every plugin's tests use.
 - **Fuzzing** (`fuzz/`, cargo fuzz on libFuzzer, the nightly in `mise.toml`, AddressSanitizer
   and debug assertions on) where untrusted bytes meet a parser. Every protocol plugin has a target
   that drives its whole pure interface with a request and a document: classify, rewrite,
+  release times and `withhold` under a minimum release age (a cutoff the documents' fuzzed
+  times fall on both sides of; a withheld listing reads again and lists no held version),
   synthesise, write calls, dependencies and their resolution, token answers and checksums. Its
   input is text-framed, so seeds are real-shaped requests and documents. The core's header parsers
   (`Range`, `Authorization`, the authority, `Forwarded` and `X-Forwarded-*`), JWTs and key sets,

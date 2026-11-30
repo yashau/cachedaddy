@@ -26,13 +26,16 @@
 //!   resolved plan is never dependent again.
 //! - A rewritten document is rewritten again without error (it still parses), and one served as
 //!   JSON, from a JSON document, is JSON.
+//! - Under a minimum release age, a listing written without the versions released after the
+//!   cutoff reads again and lists none of them.
 
 use std::sync::Arc;
 use std::task::{Context, Poll, Waker};
 
 use bytes::Bytes;
 use cachedaddy_api::{
-    Class, Document, Factory, Freshness, Headers, Method, Plan, Protocol, Request,
+    Aged, Class, Document, Factory, Freshness, Headers, Method, Plan, Protocol, Released, Request,
+    Sourced,
 };
 
 use crate::split_at;
@@ -130,6 +133,7 @@ impl Target {
             let _ = protocol.token_scope(upstream);
             let _ = protocol.redirect_hosts(upstream);
         }
+        min_age(protocol, &request, &plan, &document);
     }
 
     fn dependent(&self, request: &Request, document: &Document) {
@@ -197,6 +201,68 @@ impl Target {
                 upstream.url
             );
         }
+    }
+}
+
+/// The policy's cutoff in every input: a version released after it is held. The documents'
+/// release times are the fuzzer's, so they fall on both sides of it.
+const CUTOFF_SECS: u64 = 1_700_000_000;
+
+/// A minimum release age (`min_age`) over the document: its release times read, the versions
+/// released after the cutoff (or at no readable time) held, and the document written without
+/// them. When the document is the listing itself (no separate source), the written document
+/// must read again, and list none of the versions held.
+fn min_age(protocol: &dyn Protocol, request: &Request, plan: &Plan, document: &Document) {
+    let Some(aged) = protocol.aged(request, plan) else {
+        return;
+    };
+    let cutoff = std::time::UNIX_EPOCH + std::time::Duration::from_secs(CUTOFF_SECS);
+    let Ok(first) = protocol.release_times(request, document, &[], cutoff) else {
+        return;
+    };
+    // Further documents a protocol asks for are answered with this one, once.
+    let sources: Vec<Sourced> = first
+        .more
+        .iter()
+        .map(|source| Sourced {
+            source: source.clone(),
+            document: Some(document.clone()),
+        })
+        .collect();
+    let releases = if sources.is_empty() {
+        first
+    } else {
+        match protocol.release_times(request, document, &sources, cutoff) {
+            Ok(releases) => releases,
+            Err(_) => return,
+        }
+    };
+    let Aged::Listing(listing) = aged else {
+        return;
+    };
+    let held: Vec<String> = releases
+        .versions
+        .iter()
+        .filter(|(_, released)| match released {
+            Released::At(at) => *at > cutoff,
+            Released::Unknown => true,
+        })
+        .map(|(version, _)| version.clone())
+        .collect();
+    let Ok(withheld) = protocol.withhold(request, document.clone(), &sources, &held) else {
+        return;
+    };
+    if listing.source.is_some() {
+        return;
+    }
+    let again = protocol
+        .release_times(request, &withheld, &sources, cutoff)
+        .unwrap_or_else(|error| panic!("a withheld listing does not read again: {error}"));
+    for (version, _) in &again.versions {
+        assert!(
+            !held.contains(version),
+            "a withheld listing still lists {version:?}, which the policy holds"
+        );
     }
 }
 

@@ -3,5 +3,5 @@ GET /de/mo/demo
 
 --
 
-{"name": "demo", "vers": "0.1.0", "deps": [], "cksum": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "features": {}, "yanked": false}
-{"name": "demo", "vers": "0.2.0", "deps": [], "cksum": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "features": {}, "yanked": false}
+{"name": "demo", "vers": "0.1.0", "deps": [], "cksum": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "features": {}, "yanked": false, "pubtime": "2020-01-01T00:00:00Z"}
+{"name": "demo", "vers": "0.2.0", "deps": [], "cksum": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "features": {}, "yanked": false, "pubtime": "2024-01-15T12:00:00Z"}

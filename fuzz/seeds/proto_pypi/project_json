@@ -4,4 +4,4 @@ GET /pypi/demo/json
 --
 content-type: application/json
 
-{"info": {"name": "demo"}, "urls": [{"filename": "demo-1.0.tar.gz", "url": "https://files.pythonhosted.org/packages/ab/cd/demo-1.0.tar.gz", "hashes": {"sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}, "requires-python": ">=3.8", "core-metadata": {"sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}, "yanked": false}]}
+{"info": {"name": "demo"}, "urls": [{"filename": "demo-1.0.tar.gz", "url": "https://files.pythonhosted.org/packages/ab/cd/demo-1.0.tar.gz", "hashes": {"sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}, "requires-python": ">=3.8", "core-metadata": {"sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}, "yanked": false, "upload-time": "2024-01-15T12:00:00.000000Z"}, {"filename": "demo-0.9.tar.gz", "url": "https://files.pythonhosted.org/packages/ab/cd/demo-0.9.tar.gz", "hashes": {"sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}, "upload-time": "2020-01-01T00:00:00Z"}]}
