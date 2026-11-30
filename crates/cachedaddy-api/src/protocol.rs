@@ -81,6 +81,16 @@ pub trait Protocol: Send + Sync + Debug {
         false
     }
 
+    /// Whether the cache's configured upstream credentials (`fetch.headers`) go with `upstream`,
+    /// to its origin (they never go to a redirect elsewhere). A protocol whose plans fetch from
+    /// hosts other than its server's, named by the server's own documents, answers `false` for
+    /// those: a git server's LFS batch answer links signed storage URLs, which must not get the
+    /// server's token. The default is `true`.
+    fn sends_credentials(&self, upstream: &UpstreamRequest) -> bool {
+        let _ = upstream;
+        true
+    }
+
     /// Eviction defaults for a cache whose data cannot be refetched (the Actions cache, R46),
     /// applied where its configuration sets none. The default is none: an ordinary cache.
     fn retention(&self) -> Option<Retention> {

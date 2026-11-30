@@ -28,14 +28,15 @@
 //! is answered 404, so git does not prompt for credentials the cache would not pass on.
 
 mod config;
+mod lfs;
 mod pkt;
 
 use std::sync::Arc;
 use std::time::Duration;
 
 use cachedaddy_api::{
-    BoxFuture, CacheKey, Class, Error, Freshness, Headers, Method, Plan, Refusal, Request, Result,
-    UpstreamRequest,
+    BoxFuture, CacheKey, Class, Document, Error, Freshness, Headers, Method, Plan, Refusal,
+    Request, Result, UpstreamRequest,
 };
 
 pub use config::{GitConfig, Upstream};
@@ -100,15 +101,11 @@ impl Git {
         } else {
             return Err(Error::NotFound);
         };
-        let ok = repo.strip_prefix('/').is_some_and(|rest| {
-            rest.split('/').all(|segment| {
-                !segment.is_empty()
-                    && segment != "."
-                    && segment != ".."
-                    && !segment.bytes().any(|b| b.is_ascii_control() || b == b'\\')
-            })
-        });
-        if ok { Ok(target) } else { Err(Error::NotFound) }
+        if repo_ok(repo) {
+            Ok(target)
+        } else {
+            Err(Error::NotFound)
+        }
     }
 
     fn url(&self, path: &str) -> String {
@@ -237,6 +234,23 @@ impl Git {
     }
 }
 
+/// Whether a repository path is one or more segments, none empty, `.` or `..`.
+fn repo_ok(repo: &str) -> bool {
+    repo.strip_prefix('/').is_some_and(|rest| {
+        rest.split('/').all(|segment| {
+            !segment.is_empty()
+                && segment != "."
+                && segment != ".."
+                && !segment.bytes().any(|b| b.is_ascii_control() || b == b'\\')
+        })
+    })
+}
+
+/// Whether a plan is for a Git LFS object, the one immutable thing a `git` cache holds.
+fn is_lfs_object(plan: &Plan) -> bool {
+    plan.class == Class::Immutable
+}
+
 /// The stats group: the repository, without its leading `/` or a trailing `.git`.
 fn group(repo: &str) -> String {
     let repo = repo.trim_start_matches('/');
@@ -252,6 +266,12 @@ impl cachedaddy_api::Protocol for Git {
         if request.method == Method::Put {
             return Err(read_only());
         }
+        if let Some((repo, rest)) = lfs::split(&request.path) {
+            if !repo_ok(repo) {
+                return Err(Error::NotFound);
+            }
+            return self.lfs(request, repo, rest);
+        }
         let protocol = Self::git_protocol(request)?;
         match Self::target(&request.path)? {
             Target::Refs(repo) => self.refs(request, repo, protocol),
@@ -259,8 +279,26 @@ impl cachedaddy_api::Protocol for Git {
         }
     }
 
+    fn rewrite(&self, request: &Request, document: Document) -> Result<Document> {
+        self.rewrite_batch(request, document)
+    }
+
     fn negative_ttl(&self) -> Duration {
         self.config.negative_ttl.0
+    }
+
+    /// The cache's `fetch.headers` are the git server's credentials: they go to its own origin
+    /// (an LFS object it serves itself, too), never to a storage host an LFS batch answer links.
+    fn sends_credentials(&self, upstream: &UpstreamRequest) -> bool {
+        upstream
+            .url
+            .strip_prefix(self.config.upstream.as_str())
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with(['/', '?']))
+    }
+
+    /// Errors below `info/lfs/` in the batch API's JSON, whose `message` git-lfs shows.
+    fn error_document(&self, path: &str, _status: u16, message: &str) -> Option<Document> {
+        lfs::split(path).map(|_| lfs::error_document(message))
     }
 
     /// git's client follows a redirected `upload-pack` `POST` as a `POST` with its body
@@ -274,7 +312,13 @@ impl cachedaddy_api::Protocol for Git {
     /// to anyone without its credentials) is answered 404: a 401 would send git to its
     /// credential helpers and prompt for credentials the cache never passes on. A 403 stays a
     /// 403. Both are remembered for the negative TTL.
-    fn upstream_refused(&self, _plan: &Plan, status: u16) -> Option<Refusal> {
+    ///
+    /// An LFS object's storage URL is signed: a refusal there is an expired or wrong URL, not a
+    /// missing repository, so it is answered 502 and not remembered.
+    fn upstream_refused(&self, plan: &Plan, status: u16) -> Option<Refusal> {
+        if is_lfs_object(plan) {
+            return None;
+        }
         let (status, message) = match status {
             401 => (
                 404,
@@ -304,15 +348,21 @@ impl cachedaddy_api::Protocol for Git {
     /// `no-cache`, whatever the cache's own freshness: gitprotocol-http says a server SHOULD
     /// keep `info/refs` from being cached and MUST keep an `upload-pack` answer from being
     /// reused, and git itself never reuses one. The cache's freshness is its own business.
+    /// An LFS object is immutable, and served so.
     fn cache_control(
         &self,
-        _plan: &Plan,
-        _freshness: Freshness,
-        _upstream: Option<&str>,
+        plan: &Plan,
+        freshness: Freshness,
+        upstream: Option<&str>,
     ) -> Option<String> {
+        if is_lfs_object(plan) {
+            return Some(cachedaddy_api::cache_control(freshness, upstream));
+        }
         Some("no-cache, max-age=0, must-revalidate".to_owned())
     }
 }
 
+#[cfg(test)]
+mod lfs_tests;
 #[cfg(test)]
 mod tests;

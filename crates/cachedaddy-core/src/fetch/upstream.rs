@@ -618,6 +618,7 @@ impl Client {
         })?;
         let fetch = &call.route.fetch;
         let protocol_hosts = call.route.protocol.redirect_hosts(call.request);
+        let credentials = call.route.protocol.sends_credentials(call.request);
         let mut uri = first;
         let mut verb = method(call.request.method);
         let mut body = call.body.clone();
@@ -638,7 +639,7 @@ impl Client {
                 .ok_or_else(|| Failure::Refused(format!("not an http or https URL: {uri}")))?;
             let own = here == home;
             let extra = Extra {
-                credentials: own,
+                credentials: own && credentials,
                 validators: if own { call.validators } else { None },
                 bearer: if own { bearer.as_ref() } else { None },
                 authorization: if own { call.authorization } else { None },

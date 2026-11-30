@@ -344,6 +344,27 @@ then asks for a commit before it is pushed (`not our ref`, kept for the pack TTL
 URLs with `pushInsteadOf`, a GitLab clone and the dumb protocol's paths (404); `stop` stops the
 client's server, disables the unit and deletes its data.
 
+[lfs.sh](lfs.sh) runs Git LFS through git caches on its own unit (`cachedaddy-lfs`, plain HTTP on
+port 18158, admin on `127.0.0.1:28158`, data in `/var/lib/cachedaddy-lfs`): `github` at
+`/github` and `hf` at `/hf` (Hugging Face), every LFS default. It needs git-lfs on the client.
+The variables `E2E_LFS_*` at its top change the port, the repositories and the parallel run.
+About 120 MB from the internet:
+
+```sh
+./lfs.sh setup endpoint direct fresh cold warm parallel extras stop
+```
+
+Every clone sets `url.<cache>.insteadOf` and nothing else for LFS, and `HTTPS_PROXY` to a closed
+port, so neither git nor git-lfs reaches anything but the cache. `endpoint` checks that git-lfs
+takes its server from the rewritten remote (`git lfs env`); `direct`, `cold` and `warm` clone
+jimthoburn/github-lfs-example (GitHub, signed storage URLs on
+`github-cloud.githubusercontent.com`) and hf-internal-testing/tiny-random-bert (Hugging Face,
+CDN URLs below `hf.co`) and compare HEAD and every file's SHA-256 with the direct clone, with no
+LFS pointer left and `git lfs fsck` clean; the warm run must make no upstream request. `parallel`
+runs 16 cold clones on an empty store and expects each LFS object fetched upstream once;
+`extras` pulls LFS files after a `GIT_LFS_SKIP_SMUDGE` clone, one path and then the rest, and
+checks that `git lfs push` is refused with the cache's message.
+
 The scripts change the server: they restart cachedaddy, add and remove a systemd drop-in, edit
 the github cache's `max_size` in the configuration, and add nftables tables (`e2e_block`, removed
 after the test, and `e2e_acct`, a counter). Use hosts that exist for this.
