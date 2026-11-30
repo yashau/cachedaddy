@@ -25,6 +25,8 @@
 #             warm.
 #   parallel  on an empty store, E2E_GIT_PARALLEL cold clones of E2E_GIT_PARALLEL_REPO at once:
 #             each HEAD and fsck checked, upstream fetches counted per request.
+#   renamed   against the client's own server, which answers `old-name.git` with a 301 to
+#             repo.git (requests and POSTs): a clone and a fetch of the old name through the cache.
 #   moved     against the client's own server: a clone, a commit pushed to the server, a fetch
 #             before and after the refs' TTL (the new commit appears after it), the fetch with
 #             haves forwarded; a commit asked for before it exists (`not our ref`, cached for the
@@ -263,6 +265,14 @@ ROOT = sys.argv[2]
 class Handler(http.server.BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.0"
     def run(self):
+        # A renamed repository: the old name answers every request, POSTs too, with a 301 to the
+        # new one, as forges do after a rename.
+        if self.path.startswith("/old-name.git/"):
+            self.send_response(301)
+            self.send_header("Location", "/repo.git/" + self.path[len("/old-name.git/"):])
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
         path, _, query = self.path.partition("?")
         length = int(self.headers.get("Content-Length") or 0)
         body = self.rfile.read(length) if length else b""
@@ -414,6 +424,27 @@ EOF
     # One info/refs (v2 capabilities), one ls-refs and one pack: three upstream requests.
     [ "$((after - before))" = 3 ] && [ "$misses" = 3 ]
     check $? "git: $PARALLEL parallel cold clones made one upstream request per object (3)"
+    ;;
+
+  renamed)
+    # The client's server answers the old name with a 301 to repo.git: a clone and a fetch of
+    # the old name through the cache (git's upload-pack POSTs follow the redirect as POSTs).
+    on_client "$DIR" "$BASE/origin" <<'EOF'
+set -euo pipefail
+base=$HOME/$1 cache=$2
+cd "$base/origin"
+export GIT_TERMINAL_PROMPT=0
+if [ -d renamed ]; then rm -r -- renamed; fi
+git clone -q "$cache/old-name.git" renamed
+want=$(git -C repo.git rev-parse main)
+got=$(git -C renamed rev-parse HEAD)
+git -C renamed fetch -q origin
+git -C renamed fsck --no-progress >/dev/null
+echo "  cloned and fetched the old name through the cache: HEAD $got (repo.git main $want)"
+rm -r -- renamed
+[ "$got" = "$want" ]
+EOF
+    check $? "git: a renamed repository (301 from the old name) clones and fetches through the cache"
     ;;
 
   moved)

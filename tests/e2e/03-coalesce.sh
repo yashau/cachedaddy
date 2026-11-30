@@ -105,8 +105,15 @@ for mode in "${@:-all kill-half kill-all}"; do for m in $mode; do
   case $m in
     all) check "$([ "$ok" = "$N" ] && [ "$(wc -w <<<"$sums")" = 1 ] && [ "$misses" = 1 ]; echo $?)" \
       "coalesce all: $ok/$N complete, one sha256, $misses miss, $hops upstream hops" ;;
-    kill-half) check "$([ "$ok" = $((N - kills)) ] && [ "$(wc -w <<<"$sums")" = 1 ] && [ "$misses" = 1 ]; echo $?)" \
-      "coalesce kill-half: $ok/$((N - kills)) survivors complete, one sha256, $misses miss" ;;
+    # The request that started the fetch may be among the killed ones, gone before the head:
+    # its line is then `client_gone` and no line says `miss`. One fetch either way: what came
+    # from upstream is one copy (plus the redirects and the release's JSON).
+    kill-half)
+      upstream=$(( $(awk '$1=="cachedaddy_upstream_bytes_bytes_total"{print $2}' "$after") - $(awk '$1=="cachedaddy_upstream_bytes_bytes_total"{print $2}' "$before") ))
+      size=$(awk '$2 == 0 { print $3; exit }' <<<"$rows")
+      check "$([ "$ok" = $((N - kills)) ] && [ "$(wc -w <<<"$sums")" = 1 ] && [ "$misses" -le 1 ] &&
+        [ "$upstream" -lt $((size + size / 10)) ]; echo $?)" \
+      "coalesce kill-half: $ok/$((N - kills)) survivors complete, one sha256, $misses miss, $upstream bytes from upstream for one copy of $size" ;;
     warm) check "$([ "$ok" = "$N" ] && [ "$(wc -w <<<"$sums")" = 1 ] && [ "$misses" = 0 ]; echo $?)" \
       "coalesce warm baseline: $ok/$N complete, one sha256, $misses misses" ;;
     kill-all) check "$([[ $hit == 200* ]] && access_since "$since" | jq -e -s 'last.result == "hit"' >/dev/null; echo $?)" \
