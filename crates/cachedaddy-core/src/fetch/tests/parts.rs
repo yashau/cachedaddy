@@ -30,6 +30,9 @@ pub(crate) fn setup() -> Setup {
 /// Six parts, the last 123 bytes.
 pub(crate) const SIZE: u64 = (5 << 20) + 123;
 
+/// The end of part 0 (one mebibyte parts).
+const CROSSING: usize = 1 << 20;
+
 const ETAG: &str = "\"r1\"";
 const DATE: &str = "Sun, 29 Nov 2026 10:00:00 GMT";
 
@@ -60,6 +63,9 @@ fn range(headers: &HeaderMap) -> Option<(u64, u64)> {
 /// - `fail`: every part is answered 503;
 /// - `slowfirst`: the first answer (no `Range`) sends 64 KiB, then waits for the upstream's
 ///   gate before the rest, so the later parts land first and the prefix stays at 64 KiB.
+/// - `crossing`: the first answer sends part 0 but its last 4 KiB, then 8 KiB in one write that
+///   crosses into part 1, then waits for the gate before the rest: the bytes past part 0's end
+///   reach the cache in the frame that completes part 0.
 pub(crate) fn ranged(
     state: &Arc<UpstreamState>,
     headers: &HeaderMap,
@@ -87,17 +93,24 @@ pub(crate) fn ranged(
         )
     };
     let Some((first, last)) = asked else {
-        if mode == "slowfirst" {
+        if mode == "slowfirst" || mode == "crossing" {
+            // Where the first write ends, and the second one (`crossing`), then the gate.
+            let (one, two) = if mode == "slowfirst" {
+                (64 << 10, 64 << 10)
+            } else {
+                (CROSSING - (4 << 10), CROSSING + (4 << 10))
+            };
             let all = Bytes::from(data(len));
             let state = Arc::clone(state);
             let body = Body::stream(unfold(0u8, move |step| {
                 let (all, state) = (all.clone(), Arc::clone(&state));
                 async move {
                     match step {
-                        0 => Some((Ok(all.slice(..64 << 10)), 1)),
-                        1 => {
+                        0 => Some((Ok(all.slice(..one)), 1)),
+                        1 if two > one => Some((Ok(all.slice(one..two)), 2)),
+                        1 | 2 => {
                             state.gate.acquire().await.unwrap().forget();
-                            Some((Ok(all.slice(64 << 10..)), 2))
+                            Some((Ok(all.slice(two..)), 3))
                         }
                         _ => None,
                     }
@@ -213,6 +226,25 @@ async fn every_part_of_a_parts_fetch_counts_as_a_completed_upstream_call() {
         "{calls:#?}"
     );
     assert_eq!(h.metric("http_client_request_duration_seconds_count"), 6);
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn bytes_past_the_first_parts_end_are_neither_used_nor_counted() {
+    let h = Harness::with(setup()).await;
+    let path = format!("/ranged/crossing/{SIZE}");
+    let reply = h.get(&format!("/i{path}")).await;
+    assert_eq!(reply.status, 200);
+    assert!(
+        reply.body.as_ref().unwrap() == &data(SIZE),
+        "the whole body"
+    );
+    // Part 0 is the first answer, read to its end (1 MiB) and dropped; the 4 KiB that arrived
+    // with its last bytes belong to part 1, which is asked by range. What is counted is what the
+    // object took from upstream: its size, once.
+    assert_eq!(asked(&h, &path).len(), 5);
+    assert_eq!(h.metric("cachedaddy_upstream_bytes_bytes_total"), SIZE);
+    h.upstream.gate.add_permits(1);
     h.stop().await;
 }
 

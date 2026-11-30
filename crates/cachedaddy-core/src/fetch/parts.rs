@@ -559,7 +559,9 @@ impl Object<'_> {
                     }
                 }
             };
-            let mut body = answer.into_stream(&inner.metrics);
+            // Only what the part lacks: past it, the first answer (the whole object) runs on
+            // into the next part, which is asked by range.
+            let mut body = answer.into_stream(&inner.metrics).up_to(want - got);
             let failure = loop {
                 if got == want {
                     body.finished();
