@@ -292,6 +292,13 @@ impl cachedaddy_api::Protocol for Http {
             !stem.is_empty() && TEXT.iter().any(|text| extension.eq_ignore_ascii_case(text))
         })
     }
+
+    /// Any stored object but a text document served coded: a generic cache's large files (an
+    /// ISO, a release archive) are often mutable by path, and the parts are kept consistent by
+    /// the upstream's validator, a changed object failing the fetch.
+    fn fetch_in_parts(&self, plan: &Plan) -> bool {
+        matches!(plan.class, Class::Immutable | Class::Mutable { .. }) && !self.compressible(plan)
+    }
 }
 
 /// The extensions of the text documents a mutable path is served coded for.

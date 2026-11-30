@@ -381,6 +381,14 @@ pub trait Protocol: Send + Sync + Debug {
         false
     }
 
+    /// Whether the object `plan` fetches may be fetched from upstream in parts, with `Range`
+    /// (R20), when it is large and its upstream offers ranges with a strong validator. Never a
+    /// volatile index: some upstream caches answer a range of a changed file wrongly. The
+    /// default allows it for an immutable object only.
+    fn fetch_in_parts(&self, plan: &Plan) -> bool {
+        matches!(plan.class, Class::Immutable)
+    }
+
     /// Upstream response fields kept with each entry of `plan`, besides the ones the core keeps
     /// itself, and served with it: what [`Protocol::older`] compares, such as pypi.org's
     /// `X-PyPI-Last-Serial`. Names in lowercase. The default keeps none.

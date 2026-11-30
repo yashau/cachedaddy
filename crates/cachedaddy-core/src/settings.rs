@@ -524,7 +524,21 @@ pub struct Fetch {
     /// from many clients belongs to the first one's trace. Needs an exporter that takes spans;
     /// never sent on a redirect to another origin.
     pub trace_context: bool,
+    /// How many connections fetch one huge object in parts (R20): its parts are asked with
+    /// `Range` at once over this many, at most [`MAX_PARTS`]. `1` fetches every object whole.
+    pub parts: u32,
+    /// The size of each part of an object fetched in parts.
+    pub part_size: ByteSize,
+    /// The smallest object fetched in parts; smaller ones, and any object whose upstream does
+    /// not offer ranges with a strong validator, are fetched whole.
+    pub parts_above: ByteSize,
 }
+
+/// The most connections one object may be fetched over.
+pub const MAX_PARTS: u32 = 16;
+
+/// The smallest part an object may be split into.
+pub const MIN_PART_SIZE: u64 = 1 << 20;
 
 impl Default for Fetch {
     fn default() -> Self {
@@ -539,6 +553,9 @@ impl Default for Fetch {
             stale_if_error: HumanDuration(Duration::from_hours(24)),
             headers: BTreeMap::new(),
             trace_context: false,
+            parts: 4,
+            part_size: ByteSize(16 << 20),
+            parts_above: ByteSize(64 << 20),
         }
     }
 }
@@ -559,6 +576,18 @@ impl Fetch {
             if value.0.is_zero() {
                 problems.push((key.to_owned(), "must be longer than 0ms".to_owned()));
             }
+        }
+        if !(1..=MAX_PARTS).contains(&self.parts) {
+            problems.push((
+                "parts".to_owned(),
+                format!("must be from 1 (every object whole) to {MAX_PARTS}"),
+            ));
+        }
+        if self.part_size.0 < MIN_PART_SIZE {
+            problems.push((
+                "part_size".to_owned(),
+                format!("must be at least {}", ByteSize(MIN_PART_SIZE)),
+            ));
         }
         if self.max_redirects > MAX_REDIRECTS {
             problems.push((
