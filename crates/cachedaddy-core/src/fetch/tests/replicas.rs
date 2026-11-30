@@ -100,6 +100,11 @@ fn listening(secret: &str) -> Replica {
 
 /// Replicas A and B, B on A's stores, sharing one coordinator.
 async fn pair(a: Replica, b: Replica) -> (Harness, Harness) {
+    pair_with(a, b, Setup::default).await
+}
+
+/// [`pair`], each replica made from `base`.
+async fn pair_with(a: Replica, b: Replica, base: fn() -> Setup) -> (Harness, Harness) {
     let shared = Arc::new(InProcessCoordinator::new());
     let owners = Arc::default();
     let coordinator = |me: String| -> Arc<dyn Coordinator> {
@@ -112,7 +117,7 @@ async fn pair(a: Replica, b: Replica) -> (Harness, Harness) {
     let a_harness = Harness::with(Setup {
         coordinator: Some(coordinator(a.me)),
         internal: a.internal,
-        ..Setup::default()
+        ..base()
     })
     .await;
     let (blob, metadata) = (Arc::clone(&a_harness.blob), Arc::clone(&a_harness.metadata));
@@ -120,7 +125,7 @@ async fn pair(a: Replica, b: Replica) -> (Harness, Harness) {
         coordinator: Some(coordinator(b.me)),
         internal: b.internal,
         wrap: Some(Box::new(move |_, _| (blob, metadata))),
-        ..Setup::default()
+        ..base()
     })
     .await;
     (a_harness, b_harness)
@@ -481,4 +486,59 @@ async fn a_streamed_body_that_does_not_verify_is_cut_and_never_committed() {
         fake.release(lease).await.unwrap();
         b.stop().await;
     }
+}
+
+/// A holder fetching a huge object in parts (R20) streams only the contiguous prefix of its
+/// spool, as its own clients read it: with the first part held at 64 KiB and every later part
+/// already landed, the waiting replica's client has at most those 64 KiB; once the first part
+/// arrives, the whole object, in order.
+#[tokio::test]
+async fn a_holder_fetching_in_parts_streams_only_the_contiguous_prefix() {
+    use super::parts::{SIZE, asked, setup};
+    let (a, b) = pair_with(listening(SECRET), listening(SECRET), setup).await;
+    let path = format!("/i/ranged/slowfirst/{SIZE}");
+    let upstream = format!("/ranged/slowfirst/{SIZE}");
+    let mut on_a = a.send("GET", &path, &[]).await.into_body();
+    let a_first = first(&mut on_a).await;
+    // Every later part has been asked; give them time to land past the prefix.
+    for _ in 0..500 {
+        if asked(&a, &upstream).len() == 5 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(asked(&a, &upstream).len(), 5, "the later parts were asked");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let on_b = b.send("GET", &path, &[]).await;
+    assert_eq!(on_b.status(), 200);
+    let mut on_b = on_b.into_body();
+    let mut got_b = Vec::new();
+    while let Ok(Some(Ok(frame))) =
+        tokio::time::timeout(Duration::from_millis(500), on_b.frame()).await
+    {
+        if let Ok(data) = frame.into_data() {
+            got_b.extend_from_slice(&data);
+        }
+    }
+    assert!(
+        got_b.len() <= 64 << 10,
+        "only the contiguous prefix reaches the other replica: {} bytes",
+        got_b.len()
+    );
+    let whole = data(SIZE);
+    assert!(got_b[..] == whole[..got_b.len()], "the prefix, in order");
+    a.upstream.gate.add_permits(1);
+    assert!(rest(on_a, a_first).await.unwrap() == whole);
+    assert!(
+        rest(on_b, got_b).await.unwrap() == whole,
+        "then the whole object"
+    );
+    b.fetcher.idle().await;
+    assert_eq!(
+        count(&b, "cachedaddy_replica_streams", "result=\"complete\""),
+        1
+    );
+    assert_eq!(b.upstream.count(&upstream), 0, "B never asks upstream");
+    a.stop().await;
+    b.stop().await;
 }

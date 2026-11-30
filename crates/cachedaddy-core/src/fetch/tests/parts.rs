@@ -1,0 +1,311 @@
+//! Huge objects fetched in parts (R20), from a fake upstream that serves ranges: honoured,
+//! ignored, of an object that changes mid-fetch, short, failing, and validated by date alone.
+
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+
+use bytes::Bytes;
+use cachedaddy_api::ByteSize;
+use http::HeaderMap;
+
+use super::{Harness, Setup, UpstreamState, data, data_digest, reply};
+use crate::body::Body;
+use crate::fetch::stream::unfold;
+use crate::settings::Fetch;
+
+/// One mebibyte parts over four connections, for objects of two or more.
+pub(crate) fn setup() -> Setup {
+    let base = Setup::default();
+    Setup {
+        fetch: Fetch {
+            parts: 4,
+            part_size: ByteSize(1 << 20),
+            parts_above: ByteSize(2 << 20),
+            ..base.fetch
+        },
+        ..base
+    }
+}
+
+/// Six parts, the last 123 bytes.
+pub(crate) const SIZE: u64 = (5 << 20) + 123;
+
+const ETAG: &str = "\"r1\"";
+const DATE: &str = "Sun, 29 Nov 2026 10:00:00 GMT";
+
+/// The bytes `first..=last` of `/data/<len>`'s body.
+fn slice(len: u64, first: u64, last: u64) -> Bytes {
+    let all = data(len);
+    Bytes::copy_from_slice(&all[usize::try_from(first).unwrap()..=usize::try_from(last).unwrap()])
+}
+
+fn range(headers: &HeaderMap) -> Option<(u64, u64)> {
+    let value = headers
+        .get("range")?
+        .to_str()
+        .ok()?
+        .strip_prefix("bytes=")?;
+    let (first, last) = value.split_once('-')?;
+    Some((first.parse().ok()?, last.parse().ok()?))
+}
+
+/// `/ranged/<mode>/<len>`: `/data/<len>`'s body, with its length, `Accept-Ranges: bytes` and
+/// the `ETag` `"r1"` (`lastmod`: a `Last-Modified` alone). A `Range` whose `If-Range` matches is
+/// answered 206, except as the mode says:
+/// - `ok`, `lastmod`: always;
+/// - `ignore`: never; the whole object, 200;
+/// - `change`: the object changed after the first answer: its `ETag` is `"r2"`, so `If-Range`
+///   does not match and the whole new object is answered;
+/// - `short`: the first part asked ends halfway (its length not declared), once;
+/// - `fail`: every part is answered 503;
+/// - `slowfirst`: the first answer (no `Range`) sends 64 KiB, then waits for the upstream's
+///   gate before the rest, so the later parts land first and the prefix stays at 64 KiB.
+pub(crate) fn ranged(
+    state: &Arc<UpstreamState>,
+    headers: &HeaderMap,
+    mode: &str,
+    len: u64,
+) -> http::Response<Body> {
+    let length = len.to_string();
+    let (validator, value) = match mode {
+        "lastmod" => ("last-modified", DATE),
+        _ => ("etag", ETAG),
+    };
+    let asked = range(headers);
+    let matches = headers
+        .get("if-range")
+        .is_some_and(|v| v.to_str().ok() == Some(value));
+    let whole = |etag: &str| {
+        reply(
+            200,
+            &[
+                ("content-length", &length),
+                ("accept-ranges", "bytes"),
+                (validator, etag),
+            ],
+            Body::full(data(len)),
+        )
+    };
+    let Some((first, last)) = asked else {
+        if mode == "slowfirst" {
+            let all = Bytes::from(data(len));
+            let state = Arc::clone(state);
+            let body = Body::stream(unfold(0u8, move |step| {
+                let (all, state) = (all.clone(), Arc::clone(&state));
+                async move {
+                    match step {
+                        0 => Some((Ok(all.slice(..64 << 10)), 1)),
+                        1 => {
+                            state.gate.acquire().await.unwrap().forget();
+                            Some((Ok(all.slice(64 << 10..)), 2))
+                        }
+                        _ => None,
+                    }
+                }
+            }));
+            return reply(
+                200,
+                &[
+                    ("content-length", &length),
+                    ("accept-ranges", "bytes"),
+                    (validator, value),
+                ],
+                body,
+            );
+        }
+        return whole(value);
+    };
+    match mode {
+        "ignore" => return whole(value),
+        "change" => return whole("\"r2\""),
+        "fail" => return reply(503, &[], Body::empty()),
+        _ => {}
+    }
+    if !matches {
+        return whole(value);
+    }
+    let content_range = format!("bytes {first}-{last}/{len}");
+    let part = slice(len, first, last);
+    if mode == "short" && state.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+        let half = part.slice(..part.len() / 2);
+        return reply(
+            206,
+            &[("content-range", &content_range), (validator, value)],
+            Body::stream(unfold(Some(half), |half| async move {
+                half.map(|half| (Ok(half), None))
+            })),
+        );
+    }
+    let part_length = part.len().to_string();
+    reply(
+        206,
+        &[
+            ("content-length", &part_length),
+            ("content-range", &content_range),
+            (validator, value),
+        ],
+        Body::full(part),
+    )
+}
+
+/// The ranges the upstream was asked for `path`.
+pub(crate) fn asked(h: &Harness, path: &str) -> Vec<(u64, u64)> {
+    h.upstream
+        .seen(path)
+        .iter()
+        .filter_map(|seen| range(&seen.headers))
+        .collect()
+}
+
+#[tokio::test]
+async fn a_huge_object_is_fetched_in_parts_and_stored_whole() {
+    let h = Harness::with(setup()).await;
+    let path = format!("/ranged/ok/{SIZE}");
+    let reply = h.get(&format!("/i{path}")).await;
+    assert_eq!(reply.status, 200);
+    assert_eq!(reply.header("content-length"), SIZE.to_string());
+    assert!(
+        reply.body.as_ref().unwrap() == &data(SIZE),
+        "the whole body"
+    );
+    // The first answer is part 0; parts 1 to 5 are asked by range, with the validator.
+    let mut ranges = asked(&h, &path);
+    ranges.sort_unstable();
+    let mib = 1u64 << 20;
+    assert_eq!(
+        ranges,
+        (1..=5)
+            .map(|i| (i * mib, ((i + 1) * mib).min(SIZE) - 1))
+            .collect::<Vec<_>>()
+    );
+    for seen in h.upstream.seen(&path).iter().skip(1) {
+        assert_eq!(seen.headers.get("if-range").unwrap(), ETAG);
+    }
+    let entry = h
+        .metadata
+        .get_entry(Harness::key(&format!("/i{path}")))
+        .await
+        .unwrap()
+        .expect("stored");
+    assert_eq!(entry.digest, data_digest(SIZE));
+    assert_eq!(entry.size, SIZE);
+    // A hit, from storage.
+    let again = h.get(&format!("/i{path}")).await;
+    assert!(again.body.as_ref().unwrap() == &data(SIZE));
+    assert_eq!(h.upstream.count(&path), 6);
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn a_small_object_or_one_without_ranges_is_fetched_whole() {
+    let h = Harness::with(setup()).await;
+    // Below `parts_above`.
+    let small = format!("/ranged/ok/{}", (2 << 20) - 1);
+    assert_eq!(h.get(&format!("/i{small}")).await.status, 200);
+    assert_eq!(h.upstream.count(&small), 1);
+    // No `Accept-Ranges`.
+    let plain = format!("/data/{SIZE}");
+    let reply = h.get(&format!("/i{plain}")).await;
+    assert!(reply.body.as_ref().unwrap() == &data(SIZE));
+    assert_eq!(h.upstream.count(&plain), 1);
+    // Mutable: the test protocol keeps the default, immutable objects only.
+    let mutable = format!("/ranged/ok/{SIZE}");
+    assert!(h.get(&format!("/h{mutable}")).await.body.as_ref().unwrap() == &data(SIZE));
+    assert_eq!(h.upstream.count(&mutable), 1);
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn a_part_validated_by_date_alone_is_asked_with_that_date() {
+    let h = Harness::with(setup()).await;
+    let path = format!("/ranged/lastmod/{SIZE}");
+    let reply = h.get(&format!("/i{path}")).await;
+    assert!(reply.body.as_ref().unwrap() == &data(SIZE));
+    assert_eq!(asked(&h, &path).len(), 5);
+    for seen in h.upstream.seen(&path).iter().skip(1) {
+        assert_eq!(seen.headers.get("if-range").unwrap(), DATE);
+    }
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn an_upstream_that_ignores_ranges_carries_on_whole() {
+    let h = Harness::with(setup()).await;
+    let path = format!("/ranged/ignore/{SIZE}");
+    let reply = h.get(&format!("/i{path}")).await;
+    assert_eq!(reply.status, 200);
+    assert!(
+        reply.body.as_ref().unwrap() == &data(SIZE),
+        "the whole body"
+    );
+    let entry = h
+        .metadata
+        .get_entry(Harness::key(&format!("/i{path}")))
+        .await
+        .unwrap()
+        .expect("stored");
+    assert_eq!(entry.digest, data_digest(SIZE));
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn an_object_that_changes_mid_fetch_fails_it_and_stores_nothing() {
+    let h = Harness::with(setup()).await;
+    let path = format!("/ranged/change/{SIZE}");
+    let reply = h.get(&format!("/i{path}")).await;
+    assert_eq!(reply.status, 200, "the head was already sent");
+    assert!(reply.body.is_err(), "an aborted body, never a mixed one");
+    let entry = h
+        .metadata
+        .get_entry(Harness::key(&format!("/i{path}")))
+        .await
+        .unwrap();
+    assert!(entry.is_none(), "nothing stored");
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn a_short_part_is_asked_again_for_what_it_lacks() {
+    let h = Harness::with(setup()).await;
+    let path = format!("/ranged/short/{SIZE}");
+    let reply = h.get(&format!("/i{path}")).await;
+    assert!(
+        reply.body.as_ref().unwrap() == &data(SIZE),
+        "the whole body"
+    );
+    let ranges = asked(&h, &path);
+    assert_eq!(ranges.len(), 6, "five parts and one resumed: {ranges:?}");
+    let mib = 1u64 << 20;
+    assert!(
+        ranges.iter().any(|(first, _)| first % mib == mib / 2),
+        "resumed halfway through a part: {ranges:?}"
+    );
+    let entry = h
+        .metadata
+        .get_entry(Harness::key(&format!("/i{path}")))
+        .await
+        .unwrap()
+        .expect("stored");
+    assert_eq!(entry.digest, data_digest(SIZE));
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn a_part_that_keeps_failing_fails_the_fetch() {
+    let h = Harness::with(setup()).await;
+    let path = format!("/ranged/fail/{SIZE}");
+    let reply = h.get(&format!("/i{path}")).await;
+    assert!(reply.body.is_err(), "an aborted body");
+    let entry = h
+        .metadata
+        .get_entry(Harness::key(&format!("/i{path}")))
+        .await
+        .unwrap();
+    assert!(entry.is_none(), "nothing stored");
+    // Each part was asked three times at most.
+    let ranges = asked(&h, &path);
+    for part in &ranges {
+        assert!(ranges.iter().filter(|r| *r == part).count() <= 3);
+    }
+    h.stop().await;
+}

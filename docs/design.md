@@ -148,8 +148,8 @@ a loader would add factories without changing a trait.
    upstream TLS, applies per-upstream timeouts, follows redirects itself and keys the result by
    the client's URL (R13, R22). A stale entry is revalidated with its validators; a 304 just
    renews the entry. Upstream failure with a stale copy present serves the copy, marked stale
-   (R19). Huge objects are fetched in parts (default 16 MiB), each coalesced on its own (R20);
-   not built yet: the fetcher fetches every object whole.
+   (R19). Huge objects are fetched in parts (default 16 MiB, four connections), within the
+   one coalesced fetch of the object (R20; see *The fetcher*, *Parts*).
 8. **Tee.** The body goes, chunk by chunk, to a SHA-256 hasher, a local spool file and every
    waiter. Nothing is buffered whole (R24). Rewritten documents (npm, PyPI pages, Composer) are
    parsed and rewritten on a blocking-task pool, never on the request's async thread (R23).
@@ -269,6 +269,72 @@ only a digest the client verifies itself belongs there. A mismatch commits nothi
 `cachedaddy.verification_failures`. Then the blob is put from the spool, then `put_entry`, then
 the index; clients do not wait for the commit, and a commit that fails is logged (they already
 have verified bytes; the next request fetches again).
+
+**Parts (R20).** A large object is fetched over several connections at once, each asking a
+part with `Range` (`crates/cachedaddy-core/src/fetch/parts.rs`). When: the object's first answer
+is a `200` for a plan its protocol allows (`Protocol::fetch_in_parts`: by default immutable
+objects only; the generic cache also mutable ones that are not served coded, as a large file there
+is often mutable by path; never a volatile index, which some upstream caches answer by range
+wrongly), not coded, of a `GET`; its `Content-Length` is at least `fetch.parts_above` (default
+`64MiB`) and longer than one `fetch.part_size` (default `16MiB`, at least `1MiB`); it says
+`Accept-Ranges: bytes`; and it names a strong `ETag` (a weak one cannot be sent in `If-Range`) or
+else a `Last-Modified`. `fetch.parts` (default 4, at most 16; `1` turns parts off) is how many
+connections, each reserving a fetch's 512 KiB from the memory cap; extra connections the cap has
+no room for at that moment are not used, and with none the object is fetched whole. How:
+- *The first answer is part 0.* Its body is read up to the first part's end, then dropped (its
+  connection closes); parts 1 onwards are asked from the URL that answered, after its redirects
+  (the plan's upstream still decides what credentials go where), with `Range: bytes=a-b` and
+  `If-Range` naming the first answer's validator, as many at once as the connections allow, the
+  next part starting as one finishes.
+- *Consistency.* A part must be a `206` whose `Content-Range` is exactly what was asked, of the
+  first answer's length, and whose validator is the first answer's. A `200` means the upstream
+  ignored the range or `If-Range` did not match: if its validator and length are the first
+  answer's, it is the same object, and the fetch carries on with it whole from byte 0, rewriting
+  the same bytes; otherwise, or for a `206` of another validator or range, a `412` or `416`, the
+  object changed upstream mid-fetch and the fetch fails: its clients already have bytes of the
+  old object, so their bodies are aborted (the last byte is held back until verification, as
+  always), nothing is stored, and the next request fetches the new object (R17).
+- *Retries.* A part that fails before its answer (unreachable, a timeout, a 5xx) or whose body
+  breaks or ends short is asked again for what it lacks (`Range` from the first missing byte), up
+  to three times in all; then the fetch fails. A resumed part is validated like any other, so a
+  client cannot tell it from a first try.
+- *Streaming.* Every part is written to the one spool at its offset; the watermark waiting
+  clients follow is the contiguous prefix from byte 0, which grows as part 0 streams and jumps as
+  the parts after it, already complete, join up. So clients are served in order, never past a
+  hole. The design's *Spool* rules are unchanged: a range of the object is served as its bytes
+  land, and the last byte of what is served waits for verification.
+- *Verification.* The hashes (SHA-256 and whatever the expected digests use) cannot follow
+  bytes that arrive out of order, so a task follows the prefix and hashes the spool in order
+  behind it, reading it back on the blocking pool (from the page cache, normally); once every
+  part has landed it finishes, and the assembled object is checked against its length and every
+  expected digest exactly as a whole one is, before it is committed.
+- *Coalescing.* Parts live inside the object's one fetch: requests for the object, whole or by
+  range, join that fetch as they always did, and every part is asked once per fetch. A lease
+  across replicas is still one per object (*Coalescing*), and streaming from another replica's
+  fetch streams its spool's prefix, whatever filled it. Fetching only the parts a range request
+  needs (a sparse fetch) is not done: every fetch fills the whole object.
+- *Storage.* The commit puts the blob from the verified spool as before, so the S3 store's
+  multipart upload is unchanged; uploading each part as it lands would need the digest, which is
+  known only at the end, to name the object.
+
+Measured on the test VMs (2026-11-30): a cold 3.3 GB Ubuntu ISO from releases.ubuntu.com, the
+same window, every copy matching Ubuntu's SHA-256: whole 94.1 s (35.1 MB/s); in parts with the
+defaults (16 MiB, 4 connections) 58.5 s (56.4 MB/s); 64 MiB parts 41.4 s (79.8 MB/s); 16 MiB parts
+over 8 connections 43.1 s (76.7 MB/s). That upstream gave one connection about 33 MB/s, so most
+of the gain is more connections; the rest of the gap is each part's own request, a round trip
+before its first byte (about half a second there), which longer parts or more of them hide.
+Three clients and a range request for the last mebibyte, all cold at once, made one fetch and got
+identical bytes.
+
+What others do: aria2 splits a download into pieces fetched over `-x` connections (default one
+per server) and checks each segment's `Content-Range` length; it resumes a failed segment from
+where it stopped. curl fetches one URL over one connection (`--parallel` runs several URLs, not
+parts of one). apt-cacher-ng and Zot fetch whole and stream to clients from their file as it
+grows; neither splits an upstream fetch. Envoy, nginx and Varnish ask upstream for exactly the
+client's range, or the whole object, and slice by a fixed size only with a module
+(`ngx_http_slice_module`, 1 MiB slices each cached on its own, with `If-Range`-like checks that the
+ETag stays the same). Here the parts are a speed-up of one whole-object fetch, not separately
+cached slices, so the object stays one entry under one digest.
 
 **Checksum documents.** Some digests are in another document of the cache, not in the request:
 a Maven repository's `.sha512` file beside an artefact, the packument holding an npm tarball's
@@ -424,7 +490,7 @@ after the connection), which is one reason the core dials itself (see *Upstream 
 `proxy-authorization`, `cookie`, `forwarded`, `via`, `x-forwarded-*`, `x-real-ip`,
 `true-client-ip`, `x-client-ip`, `cf-connecting-ip`, hop-by-hop and framing fields, and the
 fields it sets itself: `user-agent` (`cachedaddy/<version>`), `accept-encoding` (`identity`, so
-the stored bytes are upstream's bytes; `zstd, br, gzip` for a compressible document, see *Compression*), `range` (never sent, R20) and the conditionals. The
+the stored bytes are upstream's bytes; `zstd, br, gzip` for a compressible document, see *Compression*), `range` (a client's never sent: only the core's own, for a part, with `If-Range`; R20) and the conditionals. The
 cache's `fetch.headers` (secrets, printed redacted) and the validators go only to the origin
 (scheme, host, port) of the plan's upstream URL, never to a redirect's other origin.
 
@@ -539,8 +605,8 @@ reservation or a touch needs the room.
 `[touches] interval` (default `60s`), early when they pass an eighth of the budget, and once more
 at shutdown after the drain.
 
-**Not built yet:** fetching huge objects in parts (R20), W3C trace context upstream, streaming
-from another replica's fetch, per-upstream (rather than per-cache) timeouts.
+**Not built yet:** streaming from another replica's fetch (in flight), per-upstream (rather than
+per-cache) timeouts. (W3C trace context upstream is built: `fetch.trace_context`, #52.)
 
 ## Blob store
 
@@ -3984,7 +4050,7 @@ secrets as `"<redacted>"` (or `"<redacted, read from /path>"`, see *Secrets from
 | `[touches]` | `interval`: how often last-used times are written (default `60s`) |
 | `[stats]` | `interval`: how often counts are flushed to the metadata store (default `60s`, at least `1s`); `hourly_retention` (default `7d`), `daily_retention` (default `90d`); `max_groups`: groups counted on their own per cache and bucket (default `1000`, the rest `~other`); `clients`: named address prefixes, `{ ci = ["10.1.0.0/16"] }`; `bucket`: an hour's length (default `1h`; shorter only for tests). See *Stats history* |
 | `[eviction]` | `interval`: how often the evictor runs (default `5m`, at least `1s`); `low_water`: the percentage of a size limit usage is brought down to once past it (default `95`, 1 to 100); `orphan_grace`: how long an unreferenced blob is kept before it is deleted (default `10m`); with replicas it also sets when a read is leased (after half of it) and how long the hot index serves an entry before reading the store again (a quarter, at most a minute), so keep it well above a coordinator round trip and the replicas' clock skew. The limits are `[limits] max_size` and each cache's `max_size` and `max_idle` |
-| `[[cache]]` | `name`; `type`: the protocol plugin; `hosts`: at least one, the rest aliases; `path_prefix` (default `/`); `allow`; `max_size`; `max_idle`; `max_request_body` (default `1MiB`); `fetch`, a table: `connect_timeout` (`10s`), `response_timeout` (`30s`), `read_timeout` (`60s`), `max_redirects` (`5`, at most 20), `redirect_hosts` (none), `redirect_private` (none: address prefixes a redirect or token realm on another host may reach although not public, see *The fetcher*), `negative_ttl` (the protocol's), `stale_if_error` (`1d`), `headers` (upstream credentials, secrets), `trace_context` (`false`: send `traceparent` to the upstream's own origin, see *Exporters*); `job_token`, a table: the cache's job-token validator, `type` and its keys (see below); `auth`: the `[[auth]]` schemes whose principals may use it (none: anonymous); `anonymous_from`: address prefixes admitted without a credential on a cache with `auth` (none; see *Client authentication*). Every other key is the plugin's |
+| `[[cache]]` | `name`; `type`: the protocol plugin; `hosts`: at least one, the rest aliases; `path_prefix` (default `/`); `allow`; `max_size`; `max_idle`; `max_request_body` (default `1MiB`); `fetch`, a table: `connect_timeout` (`10s`), `response_timeout` (`30s`), `read_timeout` (`60s`), `max_redirects` (`5`, at most 20), `redirect_hosts` (none), `redirect_private` (none: address prefixes a redirect or token realm on another host may reach although not public, see *The fetcher*), `negative_ttl` (the protocol's), `stale_if_error` (`1d`), `headers` (upstream credentials, secrets), `trace_context` (`false`: send `traceparent` to the upstream's own origin, see *Exporters*), `parts` (`4`, from 1 to 16: connections per object fetched in parts), `part_size` (`16MiB`, at least `1MiB`), `parts_above` (`64MiB`; see *The fetcher*, *Parts*); `job_token`, a table: the cache's job-token validator, `type` and its keys (see below); `auth`: the `[[auth]]` schemes whose principals may use it (none: anonymous); `anonymous_from`: address prefixes admitted without a credential on a cache with `auth` (none; see *Client authentication*). Every other key is the plugin's |
 | `[cache.job_token]`, `type = "github"` | the Actions cache's job-token validator (`cachedaddy-auth-github`): `issuer` (`https://token.actions.githubusercontent.com`, which a runtime token's `iss` must equal exactly); `jwks_url` (none: the issuer's discovery document names it); `jwks_file` (none: a pinned key set for a site without internet access, never fetched, valid until the issuer rotates its keys); `leeway` (`60s`, the clock skew allowed on `exp` and `nbf`); `refresh` (`1h`); `cooldown` (`30s`, the least time between fetches for tokens naming unknown keys); `timeout` (`10s`) |
 | `[blob]`, `[metadata]` | `type`, then the plugin's keys. Both required. `type = "fs"`: `path`. `type = "s3"`: see *Blob store*, *S3*. `type = "redb"`: `path`; `cache_size` (default `64MiB`). `type = "postgres"`: `url` (a secret) or `host`, `hostaddr`, `port`, `user`, `password` (a secret), `database`, each else from libpq's `PG*` variables; `schema` (default `cachedaddy`); `tls` (`verify-full`, `verify-ca`, `require`, `disable`; default `verify-full`); `ca_file`; `pool` (`max_connections` 16, `min_connections` 0, `acquire_timeout` `10s`, `idle_timeout` `10m`, `max_lifetime` `30m`, `statement_timeout` `30s`): see *Metadata store* |
 | `[coordination]` | `type`: `in-process` (the default when the section is left out; no keys) or `postgres`: `lease` (default `30s`, at least `1s`), `owner` (what other replicas are told holds a lease; default the host name and process id; with `[internal]`, set from it and refused here), and the connection keys of `[metadata] type = "postgres"`: see *Coalescing* |

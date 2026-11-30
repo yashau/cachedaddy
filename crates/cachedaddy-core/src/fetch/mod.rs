@@ -24,6 +24,7 @@ mod dependent;
 mod flight;
 pub(crate) mod hygiene;
 pub(crate) mod memory;
+mod parts;
 mod range;
 mod remote;
 mod spool;
@@ -2196,36 +2197,35 @@ impl Inner {
                 ));
             }
         };
-        let mut body = answer.into_stream(route.fetch.read_timeout.0, &self.metrics);
         // Checksum documents still being read may name any algorithm: every one is hashed.
         let later = job
             .later
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .take();
-        let mut hasher = Hashes::new(&expected, later.is_some());
-        let mut written = 0u64;
-        while let Some(chunk) = next(&mut body).await {
-            let chunk = match chunk {
-                Ok(chunk) => chunk,
-                Err(error) => {
-                    warn!(cache = %route.name, key = %job.key.key, %error, "upstream body failed");
-                    fail(error.to_string());
-                    return None;
+        let all = later.is_some();
+        let fetched = self
+            .fetch_body(
+                flight,
+                job,
+                answer,
+                &spool,
+                (expected.as_slice(), all),
+                publish,
+            )
+            .await;
+        let (hasher, written) = match fetched {
+            Ok(fetched) => fetched,
+            Err(reason) => {
+                fail(reason);
+                // The checksum work this fetch started is waited for even so: a fetch leaves
+                // only once nothing it started runs (an idle fetcher has nothing in flight).
+                if let Some(later) = later {
+                    let _ = later.await;
                 }
-            };
-            hasher.update(&chunk);
-            let len = chunk.len() as u64;
-            if let Err(error) = self.spool_write(&spool, written, chunk).await {
-                self.spool_failed(route, &error, "cannot write the spool");
-                fail(format!("cannot spool: {error}"));
                 return None;
             }
-            written += len;
-            if publish {
-                flight.wrote(len);
-            }
-        }
+        };
         let expected = with_later(job, expected, later).await;
         let (digest, wrong) = hasher.finish(&expected);
         let mismatch = if declared.is_some_and(|declared| declared != written) {
@@ -2248,6 +2248,41 @@ impl Inner {
             flight.end(End::Verified);
         }
         Some((spool, digest, written, upstream_headers))
+    }
+
+    /// Reads `answer`'s body into `spool` in order, hashing it (in every algorithm when `all`,
+    /// beside the expected digests' own), and publishes each chunk to
+    /// `flight`'s waiters when `publish`. Its hashes and length, or why it failed (logged).
+    async fn fetch_whole(
+        &self,
+        flight: &Arc<Flight>,
+        job: &Job,
+        answer: Answer,
+        spool: &Spool,
+        (expected, all): (&[Checksum], bool),
+        publish: bool,
+    ) -> std::result::Result<(Hashes, u64), String> {
+        let route = &job.route;
+        let mut body = answer.into_stream(route.fetch.read_timeout.0, &self.metrics);
+        let mut hasher = Hashes::new(expected, all);
+        let mut written = 0u64;
+        while let Some(chunk) = next(&mut body).await {
+            let chunk = chunk.map_err(|error| {
+                warn!(cache = %route.name, key = %job.key.key, %error, "upstream body failed");
+                error.to_string()
+            })?;
+            hasher.update(&chunk);
+            let len = chunk.len() as u64;
+            if let Err(error) = self.spool_write(spool, written, chunk).await {
+                self.spool_failed(route, &error, "cannot write the spool");
+                return Err(format!("cannot spool: {error}"));
+            }
+            written += len;
+            if publish {
+                flight.wrote(len);
+            }
+        }
+        Ok((hasher, written))
     }
 
     /// Warns that upstream failed and a client got `status` for it, with nothing cached to
