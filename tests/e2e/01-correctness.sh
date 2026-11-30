@@ -47,7 +47,13 @@ while read -r label cache path direct; do
     [ "$cl" = "$dcl" ] || echo "NOTE $label $which: Content-Length $cl, direct $dcl" | tee -a "$out"
     [ "$etag" = "$detag" ] || echo "NOTE $label $which: ETag $etag, direct $detag" | tee -a "$out"
     [ "$ct" = "$dct" ] || echo "NOTE $label $which: Content-Type $ct, direct $dct" | tee -a "$out"
-    check "$([ "$ar" = bytes ]; echo $?)" "$label $which: Accept-Ranges $ar"
+    # A compressible document is served whole, without Accept-Ranges, and decoded for a client
+    # sending no Accept-Encoding (as curl here does) under a weak ETag (design.md, *Ranges*).
+    if [[ $etag == W/* && $detag != W/* ]]; then
+      check "$([ "$ar" = - ]; echo $?)" "$label $which: compressible, served whole, Accept-Ranges $ar"
+    else
+      check "$([ "$ar" = bytes ]; echo $?)" "$label $which: Accept-Ranges $ar"
+    fi
   done
 done <<<"$list"
 snapshot >"$after"

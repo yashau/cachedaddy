@@ -424,7 +424,10 @@ EOF
     metrics >"$E2E_OUT/oci-after.txt"
     upstream_by_host "$E2E_OUT/oci-before.txt" "$E2E_OUT/oci-after.txt" >"$E2E_OUT/oci-upstream-parallel.txt"
     echo "  upstream requests (host method status count):"; sed 's/^/    /' "$E2E_OUT/oci-upstream-parallel.txt"
-    lines=$(access_since "$since" | jq -c 'select(.cache == "oci")')
+    # The pulls' lines only: `since` is a whole second, so the step before may leave its last
+    # lines (a push's HEADs and POST) in it.
+    lines=$(access_since "$since" | jq -c --arg image "${PARALLEL_IMAGE%%[:@]*}" \
+      'select(.cache == "oci" and .method == "GET" and (.path | contains("/" + $image + "/")))')
     echo "  access lines by result:"; by_result <<<"$lines" | sed 's/^/    /'
     blobs=$(jq -r 'select(.path | test("/blobs/")) | .path' <<<"$lines" | sort -u | wc -l)
     missed=$(jq -r 'select(.result == "miss" and (.path | test("/blobs/"))) | .path' <<<"$lines" | wc -l)

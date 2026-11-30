@@ -58,7 +58,7 @@ CONF=${E2E_REP_CONF:-/etc/cachedaddy-rep}
 CA=$CONF/pg-ca.pem
 SCHEMA=${E2E_REP_SCHEMA:-replicas_e2e}
 PREFIX=${E2E_REP_S3_PREFIX:-replicas-e2e/}
-BINARY=${E2E_REP_BINARY:-src-replicas/target/release/cachedaddy}
+BINARY=${E2E_REP_BINARY:-${E2E_BINARY:-cachedaddy/target/release/cachedaddy}}
 CLIENT_ADDR=${E2E_CLIENT_ADDR:-${E2E_CLIENT#*@}}
 ORIGIN_PORT=${E2E_REP_ORIGIN_PORT:-18192}
 ORIGIN_DIR=${E2E_REP_ORIGIN_DIR:-e2e-replicas}
@@ -215,11 +215,13 @@ for i in $(seq 1 "$4"); do
   for f in "read-$i" "push-$i"; do [ -f "www/$f.bin" ] || head -c "$5M" /dev/urandom > "www/$f.bin"; done
 done
 [ -f www/crash.bin ] || head -c 1024M /dev/urandom > www/crash.bin
-[ -f www/wait.bin ] || head -c 512M /dev/urandom > www/wait.bin
+[ -f www/wait.bin ] || { head -c 512M /dev/urandom > www/wait.bin.part && mv -- www/wait.bin.part www/wait.bin; }
 # A wheel pip accepts: a zip with the dist-info it reads, and a large random file, stored.
 wheel=bigpkg-1.0-py3-none-any.whl
+# Written beside and renamed, so a run that fails half way (a full disk) leaves no partial wheel
+# for the next run to take as made.
 if [ ! -f "www/$wheel" ]; then
-  python3 - "www/$wheel" "$7" <<'PY'
+  python3 - "www/$wheel.part" "$7" <<'PY'
 import base64, hashlib, os, sys, zipfile
 path, mb = sys.argv[1], int(sys.argv[2])
 files = {
@@ -237,6 +239,7 @@ with zipfile.ZipFile(path, "w", zipfile.ZIP_STORED) as z:
     record.append("bigpkg-1.0.dist-info/RECORD,,")
     z.writestr("bigpkg-1.0.dist-info/RECORD", "\n".join(record) + "\n")
 PY
+  mv -- "www/$wheel.part" "www/$wheel"
 fi
 sha=$(sha256sum "www/$wheel" | cut -d' ' -f1)
 # The simple index pip reads: the wheel under /slow/, so replica 1's fetch of it trickles.

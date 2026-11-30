@@ -324,7 +324,7 @@ git -C repo lfs pull
 git -C repo lfs fsck >/dev/null
 echo "  git lfs pull of the rest: every LFS file downloaded, lfs fsck ok"
 # An upload is refused with the cache's message.
-oid=$(git -C repo lfs ls-files -l | head -1 | cut -d" " -f1)
+oid=$(git -C repo lfs ls-files -l | awk "NR == 1 { print \$1 }")
 if out=$(git -C repo lfs push origin --object-id "$oid" 2>&1); then echo "  push succeeded: $out"; exit 1; fi
 echo "  git lfs push: $(echo "$out" | grep -m1 -i "downloads only")"
 echo "$out" | grep -qi "downloads only"

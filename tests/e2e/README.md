@@ -103,11 +103,11 @@ Yarn 1, Yarn 2+ and bun through mise, one directory each, and installs
 among them):
 
 ```sh
-E2E_BINARY=src-npm/target/release/cachedaddy ./npm.sh server clients
+./npm.sh server clients
 ./npm.sh cold-warm      # per client: direct, then cold, warm and warm again through an empty cache
 ./npm.sh parallel       # 16 npm ci of one cold set at once: upstream fetches per distinct object
 ./npm.sh extras         # npm view, dist-tag, audit, search, ping, publish refused, an alias
-./npm.sh cleanup        # stops and disables the unit, deletes its data and the hosts line
+./npm.sh cleanup        # stops and disables the unit, deletes its data, the hosts line and the client's installs
 ```
 
 The lockfiles are compared with the direct install's, with the registry's URL normalised (npm,
@@ -393,7 +393,7 @@ the server reaches at `E2E_CLIENT_ADDR`, default the host part of `E2E_CLIENT`),
 from the internet (git/git, about 320 MB, cloned directly and through the cache):
 
 ```sh
-./git.sh setup origin direct fresh cold warm v0 shallow parallel moved extras stop
+./git.sh setup origin direct fresh cold warm v0 shallow parallel renamed moved extras stop
 ```
 
 Every clone through the cache rewrites `https://github.com/` and `https://gitlab.com/` with
@@ -404,7 +404,9 @@ compare HEAD and every ref with the direct clone, with `git fsck --full`, and th
 make no upstream request; `v0` does the same with `protocol.version=0`; `shallow` runs
 `--depth=1`, `--filter=blob:none` and actions/checkout's fetch of one commit into an empty
 repository, cold then warm; `parallel` runs 16 cold clones of one repository on an empty store
-and expects three upstream requests (the v2 capabilities, `ls-refs` and the pack); `moved`
+and expects three upstream requests (the v2 capabilities, `ls-refs` and the pack); `renamed`
+clones and fetches `old-name.git`, which the client's server answers with a 301 to `repo.git`
+for every request, POSTs included, as a forge does after a rename; `moved`
 pushes to the client's own server and fetches through the cache before and after the refs TTL,
 then asks for a commit before it is pushed (`not our ref`, kept for the pack TTL) and again after;
 `extras` checks a missing repository ("not found", no credential prompt), a push (405), push
@@ -662,3 +664,26 @@ logged with the principal. A few MB from the internet:
 ```sh
 ./purge.sh setup purge stop
 ```
+
+## Round 3: the full run before a release candidate
+
+Every script above and the features without one (ACME with Pebble and RFC 2136 across two
+replicas, the handover under load, `notify-reload` units, the image under Docker, the Helm chart
+on k3s, parts fetches, the exporters) ran on the test hosts against one build of main at 1d2eeac,
+with real clients: 570 scripted checks and the hand-run tests, every ecosystem and feature
+passing, cold, warm (nothing upstream) and with 16 parallel cold clients making one upstream
+fetch per object. It moved about 11 GB from upstream in all. What it found:
+
+- npm: `GET /-/npm/v1/attestations/@scope/name@version` with the scope's slash as is (as pnpm 12
+  asks) is refused 404 without asking upstream, which answers it.
+- rpm: with download.opensuse.org as upstream, zypper fails when MirrorCache redirects a file to a
+  mirror outside `redirect_hosts` (502), and the refused redirect is not logged; one mirror's tree
+  as upstream works.
+- Metrics: every part of a parts fetch is recorded as a `cancelled` upstream request; a protocol's
+  dependency lookups (the release JSON behind a GitHub asset) count as hits and misses.
+- Peak memory of 64 warm HTTP/1.1 clients is about 30 % above round 2 on a fresh store, and
+  about twice after a longer run (still far under the memory cap).
+- The scripts' fixes: compressible documents are served whole without `Accept-Ranges`; a publish
+  through npm is 405; coalescing's kill-half and OCI's parallel counts; a SIGPIPE in lfs.sh;
+  npm.sh's cleanup frees the client's disk; replicas.sh's origin files written atomically;
+  git.sh's new `renamed` step (a 301 from a repository's old name).

@@ -31,7 +31,7 @@ E2E_CLIENT_DIR=${E2E_CLIENT_DIR:-e2e-npm}
 # shellcheck source=lib.sh
 . "$(dirname "$0")/lib.sh"
 
-E2E_BINARY=${E2E_BINARY:-src-npm/target/release/cachedaddy} # on the server, from its home
+E2E_BINARY=${E2E_BINARY:-cachedaddy/target/release/cachedaddy} # on the server, from its home
 E2E_SERVICE_USER=${E2E_SERVICE_USER:-cachedaddy-npm}
 E2E_NPM_PORT=${E2E_NPM_PORT:-18101}
 E2E_NPM_HOST=${E2E_NPM_HOST:-npm.$E2E_DOMAIN}
@@ -372,9 +372,9 @@ label="npm ping"; pass npm ping
 label="npm audit (bulk advisories, passed through)"
 ( cd "$root/runs/direct/npm" && mise exec -- npm audit --registry "$url/" --json </dev/null >"$root/audit.json" 2>/dev/null
   status=$?; jq -e '.auditReportVersion == 2' "$root/audit.json" >/dev/null && echo "PASS $label (exit $status)" || echo "FAIL $label" )
-label="npm publish is refused with 400"
+label="npm publish is refused with 405 (read-only)"
 code=$(curl -s -o /dev/null -w '%{http_code}' -X PUT -H 'content-type: application/json' -d '{}' "$url/cachedaddy-e2e-npm")
-[ "$code" = 400 ] && echo "PASS $label" || echo "FAIL $label ($code)"
+[ "$code" = 405 ] && echo "PASS $label" || echo "FAIL $label ($code)"
 label="npm whoami is refused with 404"
 code=$(curl -s -o /dev/null -w '%{http_code}' "$url/-/whoami")
 [ "$code" = 404 ] && echo "PASS $label" || echo "FAIL $label ($code)"
@@ -405,6 +405,12 @@ if sudo test -d "/var/lib/$unit"; then sudo rm -r --one-file-system "/var/lib/$u
 systemctl is-active "$unit.service" || true
 EOF
     on_client <<<'sudo sed -i "/# cachedaddy-e2e-npm$/d" /etc/hosts'
+    # The installs and their npm caches (about 17 GB after every step): the tools stay.
+    on_client "$E2E_CLIENT_DIR" <<'EOF'
+for dir in "$HOME/$1/runs" "$HOME/$1/caches"; do
+  if [ -d "$dir" ]; then chmod -R u+w "$dir" && rm -r -- "$dir"; fi
+done
+EOF
     ;;
   *) echo "unknown step $step" >&2; exit 1 ;;
   esac
