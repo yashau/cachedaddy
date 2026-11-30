@@ -507,6 +507,9 @@ async fn start(
             return None;
         }
     };
+    if let Some(settings) = &config.internal {
+        internal(settings, &fetcher, &server).await?;
+    }
     server.health().probe_blob(Arc::clone(&instances.blob));
     server.set_purger(evictor.purger());
     for address in server.addresses().await {
@@ -523,6 +526,29 @@ async fn start(
         metrics,
         stats,
     })
+}
+
+/// Streams between replicas: the fetcher streams other replicas' fetches, and the internal
+/// listener serves this one's; `None` (logged) if it cannot start. Called once the client
+/// listeners run, before startup is reported to systemd.
+async fn internal(settings: &config::Internal, fetcher: &Fetcher, server: &Server) -> Option<()> {
+    let started = match fetcher.stream_between_replicas(settings) {
+        Ok(endpoint) => server
+            .start_internal(endpoint)
+            .await
+            .map_err(|e| e.to_string()),
+        Err(error) => Err(error),
+    };
+    match started {
+        Ok(address) => {
+            info!(%address, owner = settings.owner(), "internal listener serving other replicas");
+            Some(())
+        }
+        Err(error) => {
+            error!(%error, "cannot stream between replicas");
+            None
+        }
+    }
 }
 
 /// ACME for `config`'s certificates (see [`serve::acme`]); `None` (logged) if it cannot start.

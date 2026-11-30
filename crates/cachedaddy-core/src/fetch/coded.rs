@@ -31,7 +31,7 @@ use super::memory::{Cached, Reservation};
 use super::spool::Spool;
 use super::stream::next;
 use super::{
-    Held, Inner, attributes, header_map, length, none_match, once, plain, served_etag,
+    Held, Inner, attributes, length, none_match, once, plain, served_etag, served_headers,
     set_cache_control, spool_body, unmodified_since,
 };
 use crate::body::Body;
@@ -272,8 +272,7 @@ impl Inner {
                 Form::Other => Choice::Stored,
             };
             let base = served_etag(entry, plan.rewrite);
-            let mut headers = header_map(&entry.headers);
-            headers.remove(VARIANT_OF);
+            let mut headers = served_headers(entry);
             set_cache_control(&mut headers, route, plan, entry.fetched_at);
             headers.append(header::VARY, HeaderValue::from_static("accept-encoding"));
             if let Some(value) = entry

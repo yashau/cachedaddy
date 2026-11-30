@@ -17,6 +17,7 @@
 //!   the hot index, so the evictor leaves them alone ([`crate::pins`]). A write that finds the
 //!   disk full fails that fetch's commit, is counted, and wakes the evictor.
 
+mod aged;
 mod checksums;
 mod coded;
 mod coding;
@@ -26,6 +27,7 @@ pub(crate) mod hygiene;
 pub(crate) mod memory;
 mod parts;
 mod range;
+mod remote;
 mod spool;
 pub(crate) mod stream;
 pub(crate) mod upstream;
@@ -37,7 +39,7 @@ pub(crate) mod tests;
 use std::collections::HashMap;
 use std::fmt;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, SystemTime};
 
 use bytes::{Bytes, BytesMut};
@@ -59,6 +61,7 @@ use tracing::{Instrument as _, debug, error, info, info_span, warn};
 use self::flight::{End, Flight, Guard, Head, Settled, State, Streaming};
 use self::memory::{Cached, Memory, Missing};
 use self::range::Wanted;
+pub use self::remote::Endpoint;
 use self::spool::Spool;
 use self::stream::{next, unfold};
 use self::upstream::{Answer, Client, Failure};
@@ -104,6 +107,10 @@ const CONNECTION_BUFFER: u64 = 128 * 1024;
 /// At most one warning per cache and upstream host this often, for failures answered with an
 /// error because nothing was cached.
 const WARN_EVERY: Duration = Duration::from_mins(1);
+
+/// How long an immutable object is fresh, for the `Cache-Control` of a document filtered from
+/// one.
+const IMMUTABLE_LEFT: Duration = cachedaddy_api::IMMUTABLE_MAX_AGE;
 
 /// A rewrite holds the document, its parse and its result at once: this many times its size.
 const REWRITE_FACTOR: u64 = 3;
@@ -190,6 +197,10 @@ struct Inner {
     releasing: watch::Sender<usize>,
     /// Derivations of coded variants that may run at once: half the CPUs, at least one.
     derivations: tokio::sync::Semaphore,
+    /// What the minimum release age policy keeps across requests.
+    aged: aged::AgedState,
+    /// Streams fetches other replicas lead, when this one runs an internal listener.
+    peer: OnceLock<crate::replica::Peer>,
     /// Makes every spool write fail with this error, to test a full disk.
     #[cfg(test)]
     spool_fault: Mutex<Option<std::io::ErrorKind>>,
@@ -237,6 +248,8 @@ impl Fetcher {
             derivations: tokio::sync::Semaphore::new(
                 std::thread::available_parallelism().map_or(1, |n| (n.get() / 2).max(1)),
             ),
+            aged: aged::AgedState::default(),
+            peer: OnceLock::new(),
             #[cfg(test)]
             spool_fault: Mutex::new(None),
         });
@@ -254,6 +267,28 @@ impl Fetcher {
     /// The metadata store's; those touches are lost, which only makes eviction a little early.
     pub async fn flush(&self) -> Result<usize> {
         self.inner.flush().await
+    }
+
+    /// Streams between replicas (`[internal]`): from now on a fetch whose lease another replica
+    /// holds streams that replica's fetch in flight from its internal endpoint, and the
+    /// [`Endpoint`] returned serves this replica's fetches to the others (once
+    /// [`crate::Server::start_internal`] listens with it). Call it once, before serving.
+    ///
+    /// # Errors
+    ///
+    /// If `internal` has no address other replicas can dial, its CA file cannot be read, or it
+    /// was called before.
+    pub fn stream_between_replicas(
+        &self,
+        internal: &settings::Internal,
+    ) -> std::result::Result<Endpoint, String> {
+        let endpoint = Endpoint::new(Arc::clone(&self.inner), internal)?;
+        let peer = crate::replica::Peer::new(internal)?;
+        self.inner
+            .peer
+            .set(peer)
+            .map_err(|_| "streaming between replicas is set up already".to_owned())?;
+        Ok(endpoint)
     }
 
     /// Stops the periodic flush and flushes once more: call it once the server has drained.
@@ -656,8 +691,31 @@ fn set_cache_control(headers: &mut HeaderMap, route: &Route, plan: &Plan, fetche
     }
 }
 
-/// The head a body streamed from its spool is served with, from upstream's fields.
-fn streaming_head(route: &Route, plan: &Plan, upstream: &HeaderMap, length: Option<u64>) -> Head {
+/// The fields of upstream's answer another replica streaming its body is sent: what an entry
+/// stores (`content-encoding` too: the other replica drops it as this one does) and the
+/// validators. Never upstream's other fields, such as a cookie.
+fn forwarded(route: &Route, plan: &Plan, upstream: &HeaderMap) -> HeaderMap {
+    let mut headers = header_map(&with_kept(
+        stored_headers(upstream, route.protocol.stored_fields()),
+        &kept_headers(route, plan, upstream),
+    ));
+    for name in [header::ETAG, header::LAST_MODIFIED] {
+        if let Some(value) = upstream.get(&name) {
+            headers.insert(name, value.clone());
+        }
+    }
+    headers
+}
+
+/// The head a body streamed from its spool is served with, from upstream's fields, and the
+/// digests it is verified against.
+fn streaming_head(
+    route: &Route,
+    plan: &Plan,
+    upstream: &HeaderMap,
+    length: Option<u64>,
+    checksums: Vec<Checksum>,
+) -> Head {
     let coded = Inner::coded(route, plan);
     let mut headers = header_map(&with_kept(
         entry_headers(upstream, route.protocol.stored_fields(), coded),
@@ -681,6 +739,8 @@ fn streaming_head(route: &Route, plan: &Plan, upstream: &HeaderMap, length: Opti
         headers,
         length,
         coded,
+        forward: forwarded(route, plan, upstream),
+        checksums,
     }
 }
 
@@ -702,6 +762,22 @@ fn unmodified_since(last_modified: Option<&str>, since: &str) -> bool {
         return false;
     };
     since <= SystemTime::now() && modified <= since
+}
+
+/// The fields an entry is served with: its stored ones but those the core keeps for itself
+/// (`cachedaddy-*`: a coded variant's source, a filtered document's, an artefact's release
+/// time), which are never served.
+fn served_headers(entry: &Entry) -> HeaderMap {
+    let mut headers = header_map(&entry.headers);
+    let internal: Vec<HeaderName> = headers
+        .keys()
+        .filter(|name| name.as_str().starts_with("cachedaddy-"))
+        .cloned()
+        .collect();
+    for name in internal {
+        headers.remove(name);
+    }
+    headers
 }
 
 fn header_map(headers: &Headers) -> HeaderMap {
@@ -901,6 +977,8 @@ struct Job {
     /// ([`cachedaddy_api::Protocol::checksum_documents`]): awaited before the last byte, their
     /// digests joining the expected ones.
     later: Mutex<Option<JoinHandle<Vec<Checksum>>>>,
+    /// An artefact's release time, recorded with its entry ([`aged::RELEASED`]).
+    released: Option<SystemTime>,
     /// The key, and the stale entry's blob, pinned while the fetch runs.
     _pin: Pin,
 }
@@ -930,6 +1008,15 @@ impl Inner {
         request: Request,
         plan: Plan,
     ) -> Result<Response> {
+        // A cache's minimum release age judges the request first: a listing is served filtered,
+        // a held artefact refused.
+        let mut released = None;
+        if let Some(policy) = route.min_age.clone() {
+            match self.aged(&route, &request, &plan, &policy).await? {
+                aged::Judged::Answer(response) => return Ok(response),
+                aged::Judged::Serve(at) => released = at,
+            }
+        }
         let plan = if plan.class == Class::Dependent {
             match self.resolve(&route, &request).await? {
                 Ok(plan) => plan,
@@ -944,7 +1031,9 @@ impl Inner {
             Class::Synthesised => Self::synthesised(&route, &request),
             Class::PassThrough => Ok(self.pass_through(&route, &request, &plan).await),
             Class::Write => self.write(route, request, None).await,
-            Class::Immutable | Class::Mutable { .. } => self.cached(route, request, plan).await,
+            Class::Immutable | Class::Mutable { .. } => {
+                self.cached_released(route, request, plan, released).await
+            }
         }
     }
 
@@ -1099,6 +1188,18 @@ impl Inner {
         request: Request,
         plan: Plan,
     ) -> Result<Response> {
+        self.cached_released(route, request, plan, None).await
+    }
+
+    /// [`Inner::cached`], recording `released` (an artefact's release time, see [`aged`]) with
+    /// the entry a fetch it leads commits.
+    async fn cached_released(
+        self: Arc<Self>,
+        route: Arc<Route>,
+        request: Request,
+        plan: Plan,
+        released: Option<SystemTime>,
+    ) -> Result<Response> {
         // A rewritten document names the cache as the client reached it, so each base URL (each
         // alias) has its own entry.
         let key = EntryKey {
@@ -1193,6 +1294,7 @@ impl Inner {
                 key: key.clone(),
                 checksums: route.protocol.request_checksums(&request, &plan),
                 later: Mutex::new(None),
+                released,
                 stale,
                 _pin: pin,
             };
@@ -1383,7 +1485,7 @@ impl Inner {
                 .await;
         }
         let etag = served_etag(entry, plan.rewrite);
-        let mut headers = header_map(&entry.headers);
+        let mut headers = served_headers(entry);
         set_cache_control(&mut headers, route, plan, entry.fetched_at);
         if let Ok(value) = HeaderValue::from_str(&etag) {
             headers.insert(header::ETAG, value);
@@ -1546,13 +1648,16 @@ impl Inner {
         };
         let guard = Guard(Arc::clone(&flight));
         let lease_key = LeaseKey::fetch(job.key.clone());
-        // Another replica holding the lease is fetching the key. Until replicas stream from each
-        // other, this fetch waits for that lease to be released (the owner releases only after
-        // its commit) or to lapse, then takes it: if the owner committed, the entry is served
-        // from the shared stores; if it did not (its fetch failed, or it died), this replica
-        // fetches. So a key is fetched once across replicas, and no client gets a 503 for it.
+        // Another replica holding the lease is fetching the key. With an internal listener this
+        // fetch streams that replica's body as it lands (once per owner; the holder commits).
+        // Otherwise, or if that fails before a body starts, it waits for that lease to be
+        // released (the owner releases only after its commit) or to lapse, then takes it: if
+        // the owner committed, the entry is served from the shared stores; if it did not (its
+        // fetch failed, or it died), this replica fetches. So a key is fetched once across
+        // replicas, and no client gets a 503 for it.
         let mut waited = false;
         let mut pause = HELD_POLL;
+        let mut asked: Option<String> = None;
         loop {
             match self.coordinator.acquire(lease_key.clone()).await {
                 Ok(Acquired::Granted(lease)) => {
@@ -1615,6 +1720,15 @@ impl Inner {
                     break;
                 }
                 Ok(Acquired::Held { owner }) => {
+                    if let Some(peer) = self.peer.get()
+                        && asked.as_deref() != Some(owner.as_str())
+                    {
+                        asked = Some(owner.clone());
+                        match self.stream_from(peer, &flight, &job, &owner).await {
+                            Ok(()) => break,
+                            Err(fallback) => self.fell_back(&job, &owner, &fallback),
+                        }
+                    }
                     if !waited {
                         debug!(cache = %job.route.name, key = %job.key.key, %owner, "another replica is fetching this; waiting for its commit");
                     }
@@ -2108,6 +2222,7 @@ impl Inner {
                     &job.plan,
                     &upstream_headers,
                     declared,
+                    expected.clone(),
                 )),
                 spool: spool.clone(),
                 written: 0,
@@ -2276,13 +2391,20 @@ impl Inner {
         };
         let now = SystemTime::now();
         let coded = Self::coded(&job.route, &job.plan);
+        let mut stored = with_kept(
+            entry_headers(&headers, job.route.protocol.stored_fields(), coded),
+            &kept_headers(&job.route, &job.plan, &headers),
+        );
+        if let Some(released) = job.released {
+            let ms = released
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .map_or(0, |since| since.as_millis());
+            stored.append(aged::RELEASED, ms.to_string());
+        }
         let entry = Entry {
             digest,
             size,
-            headers: with_kept(
-                entry_headers(&headers, job.route.protocol.stored_fields(), coded),
-                &kept_headers(&job.route, &job.plan, &headers),
-            ),
+            headers: stored,
             validators: validators(&headers),
             fetched_at: now,
             last_used: now,

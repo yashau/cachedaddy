@@ -13,9 +13,11 @@ use cachedaddy_api::{
     AuthScheme, BlobStore, ByteSize, CacheName, Coordinator, Dns01Provider, Exporter,
     HumanDuration, InstanceName, JobTokenValidator, MetadataStore, Protocol, Secret,
 };
+pub use cachedaddy_core::min_age::{Defaults as MinAgeDefaults, Settings as MinAgeSettings};
 pub use cachedaddy_core::net::{AddrPrefix, Host, PathPrefix};
 pub use cachedaddy_core::settings::{
-    Admin, Eviction, Export, Fetch, Listener, Shutdown, Spool, Stats, Tls, TlsSource, Touches,
+    Admin, Eviction, Export, Fetch, Internal, Listener, Shutdown, Spool, Stats, Tls, TlsSource,
+    Touches,
 };
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -27,15 +29,17 @@ use crate::registry::{Builder, PrepareError, Registry, Slot};
 use crate::secrets::Files;
 
 /// The top-level sections.
-const SECTIONS: [&str; 18] = [
+const SECTIONS: [&str; 20] = [
     "log",
     "limits",
     "admin",
+    "internal",
     "shutdown",
     "spool",
     "touches",
     "eviction",
     "stats",
+    "min_age",
     "listener",
     "cache",
     "blob",
@@ -49,7 +53,7 @@ const SECTIONS: [&str; 18] = [
 ];
 
 /// The keys of a `[[cache]]` table the core reads; every other key is the protocol plugin's.
-const CACHE_KEYS: [&str; 12] = [
+const CACHE_KEYS: [&str; 13] = [
     "name",
     "type",
     "hosts",
@@ -62,6 +66,7 @@ const CACHE_KEYS: [&str; 12] = [
     "job_token",
     "auth",
     "anonymous_from",
+    "min_age",
 ];
 
 /// The keys of an `[[exporter]]` table the core reads; every other key is the exporter plugin's.
@@ -90,6 +95,9 @@ pub struct Config {
     pub limits: Limits,
     /// `[admin]`.
     pub admin: Admin,
+    /// `[internal]`: the listener other replicas stream in-flight fetches from; off if absent.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub internal: Option<Internal>,
     /// `[shutdown]`.
     pub shutdown: Shutdown,
     /// `[spool]`.
@@ -100,6 +108,9 @@ pub struct Config {
     pub eviction: Eviction,
     /// `[stats]`.
     pub stats: Stats,
+    /// `[min_age]`: the minimum release age of every cache that sets none of its own.
+    #[serde(skip_serializing_if = "min_age_unset")]
+    pub min_age: MinAgeDefaults,
     /// `[[listener]]`.
     pub listener: Vec<Listener>,
     /// `[[cache]]`.
@@ -135,9 +146,10 @@ pub struct Config {
 const FILES: &str = "#files";
 
 /// The sections a reload does not apply, as [`restart_only_changes`] names them.
-pub const RESTART_ONLY: [&str; 13] = [
+pub const RESTART_ONLY: [&str; 14] = [
     "log",
     "limits",
+    "internal",
     "spool",
     "touches",
     "eviction",
@@ -179,6 +191,7 @@ pub fn restart_only_changes(running: &Config, reloaded: &Config) -> Vec<&'static
     let changed = [
         running.log != reloaded.log,
         running.limits != reloaded.limits,
+        running.internal != reloaded.internal,
         running.spool != reloaded.spool,
         running.touches != reloaded.touches,
         running.eviction != reloaded.eviction,
@@ -302,6 +315,15 @@ pub struct CacheCommon {
     /// sent from them is still checked: a refused one is refused.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub anonymous_from: Vec<AddrPrefix>,
+    /// Its minimum release age: versions released more recently are held back (see
+    /// `[min_age]`, whose keys it overrides).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_age: Option<MinAgeSettings>,
+}
+
+/// Whether `[min_age]` is as if left out, so `check-config` prints none.
+fn min_age_unset(defaults: &MinAgeDefaults) -> bool {
+    *defaults == MinAgeDefaults::default()
 }
 
 const fn default_max_request_body() -> ByteSize {
@@ -614,7 +636,11 @@ pub fn render(config: &Config) -> Result<String, toml::ser::Error> {
     clippy::too_many_lines,
     reason = "one arm per section, read in one place"
 )]
-fn sections(table: Table, registry: &Registry, p: &mut Problems) -> Option<Loaded> {
+fn sections(mut table: Table, registry: &Registry, p: &mut Problems) -> Option<Loaded> {
+    // Read first: it names the owner of the leases `[coordination]` holds.
+    let internal = table
+        .remove("internal")
+        .and_then(|value| p.parse::<Internal>(value, "internal"));
     for required in ["blob", "metadata"] {
         if !table.contains_key(required) {
             p.push(
@@ -631,6 +657,7 @@ fn sections(table: Table, registry: &Registry, p: &mut Problems) -> Option<Loade
     let mut touches = Touches::default();
     let mut eviction = Eviction::default();
     let mut stats = Stats::default();
+    let mut min_age = MinAgeDefaults::default();
     let mut listeners = Vec::new();
     let mut caches = Vec::new();
     let mut blob = None;
@@ -664,6 +691,7 @@ fn sections(table: Table, registry: &Registry, p: &mut Problems) -> Option<Loade
             "touches" => touches = p.parse(value, "touches").unwrap_or_default(),
             "eviction" => eviction = p.parse(value, "eviction").unwrap_or_default(),
             "stats" => stats = p.parse(value, "stats").unwrap_or_default(),
+            "min_age" => min_age = p.parse(value, "min_age").unwrap_or_default(),
             "listener" => {
                 for (label, item) in p.elements(value, "listener", Naming::Index) {
                     if let Some(listener) = p.parse(Value::Table(item), &label) {
@@ -694,6 +722,7 @@ fn sections(table: Table, registry: &Registry, p: &mut Problems) -> Option<Loade
             "coordination" => {
                 coordination = Some(
                     p.table(value, "coordination")
+                        .map(|t| with_owner(t, internal.as_ref(), p))
                         .and_then(|t| backend(t, "coordination", &registry.coordinator, p)),
                 );
             }
@@ -755,6 +784,15 @@ fn sections(table: Table, registry: &Registry, p: &mut Problems) -> Option<Loade
         p.push(&format!("stats.{key}"), message);
     }
     check(&log, &admin, &listeners, &caches, &exporters, p);
+    if let Some(internal) = &internal {
+        // Unknown when `[coordination]` itself is wrong: that is reported already.
+        let replicated = match &coordination {
+            None => Some(false),
+            Some(None) => None,
+            Some(Some((backend, _))) => Some(backend.type_name == "postgres"),
+        };
+        check_internal(internal, &admin, &listeners, replicated, p);
+    }
     check_tls(acme.as_ref(), &certificates, &providers, &listeners, p);
     check_auth(&admin, &listeners, &caches, &schemes, &declared, p);
     let coordination = coordination.unwrap_or_else(|| {
@@ -798,11 +836,13 @@ fn sections(table: Table, registry: &Registry, p: &mut Problems) -> Option<Loade
             log,
             limits,
             admin,
+            internal,
             shutdown,
             spool,
             touches,
             eviction,
             stats,
+            min_age,
             listener: listeners
                 .into_iter()
                 .map(|(_, listener)| listener)
@@ -836,6 +876,55 @@ fn sections(table: Table, registry: &Registry, p: &mut Problems) -> Option<Loade
 
 /// A parsed section with the label its problems are reported under.
 type Labelled<T> = (String, T);
+
+/// `[coordination]` with the owner its leases name: with `[internal]`, this replica's internal
+/// endpoint (`http://host:port`), which other replicas stream its fetches from. Only the
+/// PostgreSQL coordinator names one; `[internal]` is refused with any other.
+fn with_owner(mut table: Table, internal: Option<&Internal>, p: &mut Problems) -> Table {
+    let Some(owner) = internal.and_then(Internal::owner) else {
+        return table;
+    };
+    if table.get("type").and_then(Value::as_str) != Some("postgres") {
+        return table;
+    }
+    if table.contains_key("owner") {
+        p.push(
+            "coordination.owner",
+            "set by [internal]: the leases name this replica's internal endpoint; leave it out",
+        );
+    } else {
+        table.insert("owner".to_owned(), Value::String(owner));
+    }
+    table
+}
+
+/// Checks `[internal]`: its own keys, an address of its own, and replicas to stream between.
+fn check_internal(
+    internal: &Internal,
+    admin: &Admin,
+    listeners: &[Labelled<Listener>],
+    replicated: Option<bool>,
+    p: &mut Problems,
+) {
+    for (key, message) in internal.problems() {
+        p.push(&format!("internal.{key}"), message);
+    }
+    if replicated == Some(false) {
+        p.push(
+            "internal",
+            "streaming between replicas needs replicas: `[coordination] type = \"postgres\"`",
+        );
+    }
+    if internal.address.port() != 0
+        && (internal.address == admin.address
+            || listeners.iter().any(|(_, l)| l.address == internal.address))
+    {
+        p.push(
+            "internal.address",
+            format!("{} is another listener's", internal.address),
+        );
+    }
+}
 
 /// Checks TLS across sections: each listener's `tls`, and ACME's `[acme]`, `[[certificate]]` and
 /// `[[dns]]`, which name each other.
@@ -945,6 +1034,11 @@ fn check_auth(
         }
     }
     for (label, (cache, _)) in caches {
+        if let Some(settings) = &cache.common.min_age {
+            for (key, message) in settings.problems() {
+                p.push(&format!("{label}.min_age.{key}"), message);
+            }
+        }
         if cache.common.auth.is_empty() && !cache.common.anonymous_from.is_empty() {
             p.push(
                 &format!("{label}.anonymous_from"),

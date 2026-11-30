@@ -47,3 +47,16 @@ topologySpreadConstraints:
     labelSelector:
       matchLabels:
         app.kubernetes.io/name: cachedaddy
+# Streaming between replicas: pods named under the headless Service, TLS between them, and the
+# internal port open to the release's own pods alone.
+internal:
+  enabled: true
+  advertise: dns
+  secret:
+    name: cachedaddy-internal
+    rotatingKey: next
+  tls:
+    secretName: cachedaddy-internal-tls
+    serverName: cachedaddy-internal
+  networkPolicy:
+    enabled: true

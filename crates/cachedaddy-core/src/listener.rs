@@ -97,6 +97,20 @@ impl Settings {
         Ok(Self::with_tls(listener, tls))
     }
 
+    /// The internal listener's settings: TLS from its files, if it has them; default limits.
+    pub(crate) fn internal(internal: &settings::Internal) -> Result<Self, String> {
+        let mut listener = settings::Listener::new(internal.address);
+        listener.allow.clone_from(&internal.allow);
+        let tls = match &internal.tls {
+            Some(tls) => {
+                let failed = |error: String| format!("[internal] TLS: {error}");
+                Some(acceptor(files(&tls.cert, &tls.key).map_err(failed)?).map_err(failed)?)
+            }
+            None => None,
+        };
+        Ok(Self::with_tls(&listener, tls))
+    }
+
     /// The admin listener's settings: plain HTTP, default limits.
     pub(crate) fn admin(admin: &settings::Admin) -> Self {
         let mut listener = settings::Listener::new(admin.address);

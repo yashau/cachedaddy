@@ -55,6 +55,9 @@ rust = [
 # with the checksum locked (prebuilt, rather than the cargo backend's source build). 0.7.8 rather
 # than 0.7.7: it stops counting proc macros that have test targets as runtime dependencies.
 "github:rust-secure-code/cargo-auditable" = "0.7.8"
+# Lossless PNG optimiser for the images under docs/assets, run by hand when one is added or
+# changed (`oxipng -o max --strip safe --alpha docs/assets/logo.png`).
+"aqua:oxipng/oxipng" = "10.2.1"
 
 [tasks."fmt"]
 description = "Format all Rust code"
@@ -120,7 +123,7 @@ cargo miri test --locked --lib -p cachedaddy-api \\
 echo "test:miri: api and protocol crates done at $(( $(date +%s) - started ))s"
 cargo miri test --locked --lib -p cachedaddy-core -- \\
   forwarded:: evict::policy:: fetch::range:: fetch::coding:: fetch::hygiene:: fetch::memory:: \\
-  fetch::upstream::tests:: route:: router:: pins:: net:: linger:: stats:: auth::tests::
+  fetch::upstream::tests:: route:: router:: pins:: net:: linger:: stats:: auth::tests:: replica::tests:: min_age::tests::
 echo "test:miri: core done at $(( $(date +%s) - started ))s"
 cargo miri test --locked --lib -p cachedaddy -- config_tests:: overrides::
 echo "test:miri took $(( $(date +%s) - started ))s"

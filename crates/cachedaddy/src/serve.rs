@@ -38,6 +38,7 @@ pub fn routes(
             .find(|(name, _)| *name == common.name)
             .map(|(_, protocol)| Arc::clone(protocol))
             .ok_or_else(|| format!("cache {} was not built", common.name))?;
+        let protocol_names = Arc::clone(&protocol);
         routes.push(Route {
             name: common.name.clone(),
             ecosystem: common.type_name.clone(),
@@ -64,6 +65,15 @@ pub fn routes(
                 .find(|(name, _)| *name == common.name)
                 .map(|(_, validator)| Arc::clone(validator)),
             fetch: common.fetch.clone(),
+            min_age: {
+                let normalise = |name: &str| protocol_names.package_name(name);
+                cachedaddy_core::min_age::Policy::new(
+                    common.min_age.as_ref(),
+                    &config.min_age,
+                    normalise,
+                )
+                .map(Arc::new)
+            },
         });
     }
     RouteTable::new(routes)

@@ -2,7 +2,7 @@
 
 use std::fmt;
 use std::net::SocketAddr;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, OnceLock, RwLock};
 use std::time::Duration;
 
 use cachedaddy_api::AuthScheme;
@@ -10,6 +10,7 @@ use tokio::net::TcpListener;
 use tracing::{info, warn};
 
 use crate::admin::{Admin, Health};
+use crate::fetch::Endpoint;
 use crate::handler::Handler;
 use crate::listener::{Certificates, Running, Settings};
 use crate::metrics::Metrics;
@@ -138,6 +139,8 @@ pub struct Server {
     listeners: tokio::sync::Mutex<Vec<Running>>,
     admin: Running,
     admin_configured: settings::Admin,
+    /// The internal listener, once started.
+    internal: OnceLock<Running>,
     admin_service: Arc<Admin>,
     routes: SharedRoutes,
     router: Arc<Router>,
@@ -236,6 +239,7 @@ impl Server {
             listeners: tokio::sync::Mutex::new(running),
             admin: admin_running,
             admin_configured: admin,
+            internal: OnceLock::new(),
             admin_service,
             routes: shared,
             router,
@@ -252,6 +256,39 @@ impl Server {
             .iter()
             .map(|l| l.local)
             .collect()
+    }
+
+    /// Starts the internal listener other replicas stream this one's fetches from, serving
+    /// `endpoint` ([`crate::Fetcher::stream_between_replicas`]). It stops at shutdown once
+    /// this replica's fetches are done, after the client listeners. Returns its bound address.
+    ///
+    /// # Errors
+    ///
+    /// If its address cannot be bound, its TLS files cannot be loaded, or it was started
+    /// already.
+    pub async fn start_internal(&self, endpoint: Endpoint) -> Result<SocketAddr, StartError> {
+        let address = endpoint.settings.address;
+        let settings = Settings::internal(&endpoint.settings).map_err(StartError::Tls)?;
+        let socket = bind(address, &mut Inherited::default()).await?;
+        let running = Running::start(
+            socket,
+            address,
+            settings::Listener::new(address).max_connections,
+            settings,
+            Arc::new(endpoint),
+        )
+        .map_err(|source| StartError::Bind { address, source })?;
+        let local = running.local;
+        self.internal
+            .set(running)
+            .map_err(|_| StartError::Tls("the internal listener is running already".to_owned()))?;
+        Ok(local)
+    }
+
+    /// The internal listener's bound address, if it runs.
+    #[must_use]
+    pub fn internal_address(&self) -> Option<SocketAddr> {
+        self.internal.get().map(|running| running.local)
     }
 
     /// The admin listener's bound address.
@@ -373,8 +410,11 @@ impl Server {
     /// Shuts down: readiness drops, every client listener stops accepting and its connections
     /// finish their requests; then the handler's own work (fetches whose clients have left or
     /// have every byte) runs to its commits; all of it within `grace`. Whatever is left then is
-    /// cut and stopped, and the admin listener stops last, so probes see the whole drain.
+    /// cut and stopped. The internal listener serves other replicas until then, and finishes
+    /// its streams within what is left of `grace` (at least a second); the admin listener stops
+    /// last, so probes see the whole drain.
     pub async fn shutdown(self, grace: Duration) -> Drained {
+        let deadline = tokio::time::Instant::now() + grace;
         self.health.set_draining();
         let running = std::mem::take(&mut *self.listeners.lock().await);
         for listener in &running {
@@ -396,6 +436,10 @@ impl Server {
                 cut += listener.stop(Duration::ZERO).await;
             }
             stopped = handler.abort().await;
+        }
+        if let Some(internal) = self.internal.get() {
+            let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+            cut += internal.stop(left.max(Duration::from_secs(1))).await;
         }
         self.admin.stop(Duration::from_secs(1)).await;
         Drained { cut, stopped }

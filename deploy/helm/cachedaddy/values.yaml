@@ -82,6 +82,42 @@ config:
   #   database: cachedaddy
   #   password_file: /run/secrets/cachedaddy/pg/password
 
+# Streaming between replicas (docs/design.md, "Streaming between replicas"): each pod runs an
+# internal listener, and a pod whose fetch finds another pod fetching the same object streams it
+# from that pod as it arrives, rather than waiting for the whole fetch and its upload (a client
+# would otherwise get no byte for that long; pip gives up after 15 s). Needs replicas
+# (config.coordination.type "postgres"). Requests between pods are signed with a shared secret
+# from an existing Secret; each pod names its own address in the leases it holds. The chart
+# writes config.internal; leave that key out of config.
+internal:
+  enabled: false
+  # The container port it listens on, never on the client Service.
+  port: 9465
+  # How pods address each other: "podIP" (the pod's IP address from the downward API; IPv4), or
+  # "dns" (the pod's name under the headless Service the chart creates, <release>-internal; for
+  # IPv6 clusters, or certificates issued for names).
+  advertise: podIP
+  secret:
+    # An existing Secret holding the shared secret: at least 32 bytes (`openssl rand -hex 32`),
+    # the same for every pod. Required when enabled.
+    name: ""
+    key: secret
+    # A second key of the same Secret accepted beside `key` while the secret is rotated (put the
+    # new secret here, roll; swap the keys, roll; empty this, roll). Empty for none.
+    rotatingKey: ""
+  # TLS between pods (optional; the requests are signed either way, and the bytes are the
+  # objects the cache serves to its own clients): a Secret with tls.crt, tls.key and ca.crt
+  # (cert-manager's shape), one certificate every pod presents.
+  tls:
+    secretName: ""
+    # The name that certificate is issued for, verified instead of the pod's address. Empty
+    # verifies the advertised host (a pod IP needs an IP address in the certificate).
+    serverName: ""
+  # A NetworkPolicy letting only this release's pods reach the internal port (the client and
+  # admin ports stay open to all; narrow them with your own policies).
+  networkPolicy:
+    enabled: false
+
 # Environment variables from existing Secrets (secretKeyRef): CACHEDADDY_* overrides of secret
 # keys, or the PG* and AWS_* variables the stores read. Fixed for the life of the pod.
 secretEnv: []

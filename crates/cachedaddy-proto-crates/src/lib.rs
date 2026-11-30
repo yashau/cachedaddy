@@ -23,15 +23,16 @@
 //!   the API's `{"errors": [{"detail": ...}]}`, which cargo prints. Without asking upstream
 //!   (R43).
 
+mod aged;
 mod config;
 mod path;
 
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use cachedaddy_api::{
-    BoxFuture, Bytes, CacheKey, Class, Document, Error, Headers, Method, Plan, Request, Result,
-    UpstreamRequest,
+    Aged, Artefact, BoxFuture, Bytes, CacheKey, Class, Document, Error, Headers, Listing, Method,
+    Plan, Releases, Request, Result, Source, Sourced, UpstreamRequest,
 };
 
 pub use config::{Base, CratesConfig, Download, Online};
@@ -246,6 +247,65 @@ impl cachedaddy_api::Protocol for Crates {
 
     fn negative_ttl(&self) -> Duration {
         self.config.negative_ttl.0
+    }
+
+    /// An index file is a listing of its crate's versions, dated by each line's `pubtime`; a
+    /// crate file is an artefact of one version, dated by its index file.
+    fn aged(&self, request: &Request, _plan: &Plan) -> Option<Aged> {
+        if !matches!(request.method, Method::Get | Method::Head) {
+            return None;
+        }
+        match path::target(&request.path).ok()? {
+            Target::Index(_, name) => Some(Aged::Listing(Listing {
+                package: name.to_ascii_lowercase(),
+                source: None,
+                view: String::new(),
+            })),
+            Target::Crate { name, version, .. } => {
+                let lower = name.to_ascii_lowercase();
+                Some(Aged::Artefact(Artefact {
+                    listing: Source::path(format!("/index/{}/{lower}", path::prefix(&lower))),
+                    package: lower,
+                    version,
+                    released: None,
+                }))
+            }
+            Target::Config | Target::Api(_) => None,
+        }
+    }
+
+    fn release_times(
+        &self,
+        _request: &Request,
+        document: &Document,
+        _sources: &[Sourced],
+        _cutoff: SystemTime,
+    ) -> Result<Releases> {
+        Ok(Releases {
+            versions: aged::release_times(&document.body)?,
+            more: Vec::new(),
+        })
+    }
+
+    fn withhold(
+        &self,
+        _request: &Request,
+        document: Document,
+        _sources: &[Sourced],
+        held: &[String],
+    ) -> Result<Document> {
+        if held.is_empty() {
+            return Ok(document);
+        }
+        Ok(Document {
+            body: Bytes::from(aged::withhold(&document.body, held)?),
+            headers: document.headers,
+        })
+    }
+
+    /// Crate names in lowercase, as index files name them.
+    fn package_name(&self, name: &str) -> String {
+        name.to_ascii_lowercase()
     }
 
     /// `config.json` and the index files, plain text and JSON lines. Never a crate file, which

@@ -39,7 +39,7 @@ struct Attribute {
 pub(crate) fn rewrite(page: &[u8], mut link: impl FnMut(&Anchor<'_>) -> Option<String>) -> Vec<u8> {
     let mut out = Vec::with_capacity(page.len() + page.len() / 4);
     let mut copied = 0;
-    tags(page, |name, attributes| {
+    tags(page, |name, attributes, _| {
         if name == "a"
             && let Some(href) = attributes.iter().find(|a| a.name == "href")
             && let Some((start, stop)) = href.value
@@ -64,11 +64,51 @@ pub(crate) fn rewrite(page: &[u8], mut link: impl FnMut(&Anchor<'_>) -> Option<S
     out
 }
 
+/// Copies `page` without each anchor whose `href` `drop` says to leave out: the `<a>` start tag,
+/// its text, its `</a>`, and a `<br>` right after it (how PEP 503 pages end each line). Every other
+/// byte is copied as it was.
+pub(crate) fn remove_anchors(page: &[u8], mut drop: impl FnMut(&str) -> bool) -> Vec<u8> {
+    let mut out = Vec::with_capacity(page.len());
+    let mut copied = 0;
+    tags(page, |name, attributes, (start, end)| {
+        if name != "a" || start < copied {
+            return false;
+        }
+        let Some(href) = attributes
+            .iter()
+            .find(|a| a.name == "href" && a.value.is_some())
+        else {
+            return false;
+        };
+        if !drop(&decode(&page[href.raw.0..href.raw.1])) {
+            return false;
+        }
+        let close = find_ignore_case(page, end, b"</a")
+            .and_then(|at| find(page, at, b">").map(|gt| gt + 1))
+            .unwrap_or(page.len());
+        let mut stop = close;
+        if page
+            .get(stop..stop + 3)
+            .is_some_and(|br| br.eq_ignore_ascii_case(b"<br"))
+        {
+            stop = find(page, stop, b">").map_or(page.len(), |gt| gt + 1);
+        }
+        if page.get(stop) == Some(&b'\n') {
+            stop += 1;
+        }
+        out.extend_from_slice(&page[copied..start]);
+        copied = stop;
+        false
+    });
+    out.extend_from_slice(&page[copied.min(page.len())..]);
+    out
+}
+
 /// The `href` of the page's first `<base>` that has one, decoded: what pip, uv and Poetry resolve
 /// every relative link against instead of the page's URL.
 pub(crate) fn base(page: &[u8]) -> Option<String> {
     let mut found = None;
-    tags(page, |name, attributes| {
+    tags(page, |name, attributes, _| {
         if name == "base"
             && let Some(href) = attributes
                 .iter()
@@ -82,9 +122,10 @@ pub(crate) fn base(page: &[u8]) -> Option<String> {
     found
 }
 
-/// Calls `visit` with each start tag's lowercase name and attributes, in order, until it returns
-/// `true`. Comments and the raw text of `<script>` and `<style>` hold no tags.
-fn tags(page: &[u8], mut visit: impl FnMut(&str, &[Attribute]) -> bool) {
+/// Calls `visit` with each start tag's lowercase name, attributes and where it is (from its `<`
+/// to after its `>`), in order, until it returns `true`. Comments and the raw text of `<script>`
+/// and `<style>` hold no tags.
+fn tags(page: &[u8], mut visit: impl FnMut(&str, &[Attribute], (usize, usize)) -> bool) {
     let mut i = 0;
     while let Some(at) = find(page, i, b"<") {
         if page[at..].starts_with(b"<!--") {
@@ -96,7 +137,7 @@ fn tags(page: &[u8], mut visit: impl FnMut(&str, &[Attribute]) -> bool) {
             continue;
         }
         let (name, attributes, end) = tag(page, at + 1);
-        if visit(&name, &attributes) {
+        if visit(&name, &attributes, (at, end)) {
             return;
         }
         i = end;
@@ -245,7 +286,21 @@ fn escape(text: &str, out: &mut Vec<u8>) {
 
 #[cfg(test)]
 mod tests {
-    use super::{base, rewrite};
+    use super::{base, remove_anchors, rewrite};
+
+    #[test]
+    fn anchors_are_removed_with_their_text_and_line_break() {
+        let page = "<html><body>\n<a href=\"/f/a-1.0.tar.gz#sha256=aa\">a-1.0.tar.gz</a><br />\n<A HREF='/f/a-1.1.tar.gz'>a-1.1.tar.gz</A><br/>\n<!-- <a href=\"/f/a-1.1.tar.gz\">x</a> -->\n<a href=\"/f/a-1.2.tar.gz\" data-yanked=\"\">a-1.2.tar.gz</a>\n</body></html>";
+        let out = remove_anchors(page.as_bytes(), |href| {
+            href.contains("a-1.1") || href.contains("a-1.2")
+        });
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "<html><body>\n<a href=\"/f/a-1.0.tar.gz#sha256=aa\">a-1.0.tar.gz</a><br />\n<!-- <a href=\"/f/a-1.1.tar.gz\">x</a> -->\n</body></html>"
+        );
+        // Nothing to drop: the page as it was.
+        assert_eq!(remove_anchors(page.as_bytes(), |_| false), page.as_bytes());
+    }
 
     fn upper(page: &str) -> String {
         String::from_utf8(rewrite(page.as_bytes(), |a| {
