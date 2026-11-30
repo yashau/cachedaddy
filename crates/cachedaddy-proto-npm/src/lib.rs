@@ -3,8 +3,8 @@
 //!
 //! - **Packuments** (`/<name>`, `/@scope%2fname`) are mutable, fresh for `metadata_ttl` (30
 //!   minutes) and then revalidated with upstream's `ETag`. The abbreviated form (`Accept:
-//!   application/vnd.npm.install-v1+json`, what installers ask for) and the full form are two
-//!   entries. Each is rewritten so every `dist.tarball` on the upstream names the cache, through
+//!   application/vnd.npm.install-v1+json`, what pnpm, Yarn and bun ask for) and the full form
+//!   (what npm 11 asks for as it resolves) are two entries. Each is rewritten so every `dist.tarball` on the upstream names the cache, through
 //!   the alias the client used.
 //! - **Version documents** (`/<name>/<version or tag>`) likewise, their one `dist.tarball`
 //!   rewritten.
@@ -386,7 +386,8 @@ impl cachedaddy_api::Protocol for Npm {
     }
 
     /// For a tarball whose client names no integrity (npm 6, Yarn, pnpm, bun): its package's
-    /// packument, abbreviated (what installers fetch) or else full, when one is cached through
+    /// packument, abbreviated (what pnpm, Yarn and bun fetch) or else full (npm 11's), when one is
+    /// cached through
     /// the alias the request came by, fresh or stale, or being fetched for a client already. A
     /// published version's `integrity` never changes (npm never lets a name and version be published twice), so a stale packument
     /// names it as well as a fresh one. Never fetched for it: a client installing from a
