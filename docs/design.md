@@ -52,7 +52,7 @@ registry line. Nothing in the core changes.
 
 | Trait | Plugins | The core guarantees | A plugin must |
 |---|---|---|---|
-| Protocol | oci, apt, rpm, npm, pypi, maven, go, crates, composer, http, git, actions, tuf, helm | routing, access, storage, coalescing, freshness bookkeeping, revalidation, stale-on-failure, ranges, eviction, stats, metrics; every response streamed | map a request to a cache key, a class (immutable, mutable with TTL, synthesised, pass-through, write) and an upstream request; give expected digests where known; rewrite or synthesise documents (pure, bounded by the memory cap); plan a request from another cached document (`Class::Dependent`: `dependency`, `resolve`, and `unresolved` for a plan without it); parse a client write and word what came of it (`Class::Write`: `write_call`, `write_answer`, `streams_body`); name its stats group; optionally set its negative TTL, name an upstream's redirect hosts (`redirect_hosts`), keep a POST through a 301 or 302 (`redirect_keeps_post`), answer an upstream's token challenge (`token_request`, `token`, `token_scope`), revalidate by `HEAD` (`head_validator`), record an object under its digest too (`digest_key`), answer an upstream's final 401 or 403 (`upstream_refused`), keep upstream fields of its own with an entry (`stored_fields`), keep the cache's upstream fields from an upstream they do not belong to (`upstream_credentials`), name the digests (SHA-256, SHA-1, SHA-512) a request, an answer or another document of the cache gives (`request_checksums`, `answer_checksums`, `checksum_documents`, `document_checksums`), word the core's errors (`error_document`), the `Cache-Control` clients get (`cache_control`), which documents may travel coded (`compressible`) and which upstream fields mark an older answer (`kept_headers`, `older`); for a minimum release age, say what a request is (`aged`), read release times (`release_times`), write a listing without held versions (`withhold`), the status a held version is refused with (`withheld_status`) and package names' normal form (`package_name`); never touch storage or the network directly |
+| Protocol | oci, apt, rpm, apk, npm, pypi, maven, go, crates, composer, http, git, actions, tuf, helm | routing, access, storage, coalescing, freshness bookkeeping, revalidation, stale-on-failure, ranges, eviction, stats, metrics; every response streamed | map a request to a cache key, a class (immutable, mutable with TTL, synthesised, pass-through, write) and an upstream request; give expected digests where known; rewrite or synthesise documents (pure, bounded by the memory cap); plan a request from another cached document (`Class::Dependent`: `dependency`, `resolve`, and `unresolved` for a plan without it); parse a client write and word what came of it (`Class::Write`: `write_call`, `write_answer`, `streams_body`); name its stats group; optionally set its negative TTL, name an upstream's redirect hosts (`redirect_hosts`), keep a POST through a 301 or 302 (`redirect_keeps_post`), answer an upstream's token challenge (`token_request`, `token`, `token_scope`), revalidate by `HEAD` (`head_validator`), record an object under its digest too (`digest_key`), answer an upstream's final 401 or 403 (`upstream_refused`), keep upstream fields of its own with an entry (`stored_fields`), keep the cache's upstream fields from an upstream they do not belong to (`upstream_credentials`), name the digests (SHA-256, SHA-1, SHA-512) a request, an answer or another document of the cache gives (`request_checksums`, `answer_checksums`, `checksum_documents`, `document_checksums`), word the core's errors (`error_document`), the `Cache-Control` clients get (`cache_control`), which documents may travel coded (`compressible`) and which upstream fields mark an older answer (`kept_headers`, `older`); for a minimum release age, say what a request is (`aged`), read release times (`release_times`), write a listing without held versions (`withhold`), the status a held version is refused with (`withheld_status`) and package names' normal form (`package_name`); never touch storage or the network directly |
 | Blob store | fs, s3 | calls `put` only with a verified hash and the exact bytes; never reads an object it has not committed | the five operations in *Blob store*; idempotent `put`; check each body against its digest and size; never show a partial object; ranged reads; durable once `put` returns |
 | Metadata store | redb, postgres | reference-changing writes go through one call each; touches arrive in batches | atomic transactions over entries, blobs and counts; the eviction queries and `evict` returning what it dropped; reconciliation's `known_blobs` and `adopt_orphans`; per cache its entries and per stats group its bytes and entries, kept with the entries (stats, Actions, ACME and export queries join with those features); safe for concurrent callers; report the memory it keeps (`memory`), counted in the cap |
 | Coordination | in-process, postgres | asks for a lease before an upstream fetch, renews it while fetching and releases the latest renewal when the fetch ends (also when it is stopped at shutdown) | grant at most one live lease per key; expire leases of a dead owner, by one clock for every replica; give every grant a fencing token larger than any before it for the key, and renew or release only by key and token; report the owner's address |
@@ -1614,6 +1614,7 @@ grouping for stats (package, image, module...). Defaults below are configurable 
 | go | canonical `.info/.mod/.zip`, sumdb tiles and lookups | lists, `@latest`, queries, sumdb `latest` (10 min); 404s (1 min) | `/sumdb/<name>/supported` (see *Go modules*) |
 | crates | crate files, verified by the `cksum` in their path | `config.json`, index files (1 min) | `config.json` rewritten (`dl`, `api`; see *crates*) |
 | composer | dists (GitHub archives by commit, from codeload; others verified by their `shasum`), asked of the cache as the preferred dist mirror and planned from `/p2/` | `packages.json`, `/p2/`, filter lists (10 min); 404s (1 min) | `packages.json`, with the cache as dist mirror (see *Composer*) |
+| apk | packages | `APKINDEX.tar.gz` (2 min), ordered upstream failover | none |
 | git | none: a pack for wants and no haves is keyed by its request, mutable (1 h, see *git*) | `info/refs`, v2 `ls-refs` (1 min); clone-shaped packs (1 h); other `upload-pack` requests forwarded | none |
 | actions | committed entries (written by CI, never refetched; see *GitHub Actions cache*) | none | twirp answers and signed URLs; job tokens verified |
 | tuf | metadata by version (`<N>.root.json`, a consistent snapshot's `<N>.<role>.json`), hashed targets (verified by the digest in their name) | `timestamp.json`, files by a plain name, never older than the timestamp (1 min); 404s (1 min) | none (see *TUF repositories*) |
@@ -2718,6 +2719,92 @@ host on 404 and on any status above 399) and `hosts.toml` docs, moby's mirror co
 `Accept` list and `registries.conf` docs, distribution's proxy and error codes, Zot's mirroring
 docs and Harbor's proxy cache docs (Harbor also checks a cached tag with `HEAD`, for the same
 reason).
+
+## apk
+
+`cachedaddy-proto-apk`, `type = "apk"`: a mirror by path of any number of Alpine apk repository
+trees (Alpine Linux's, or a vendor's), each under its own path below the cache, with its own
+upstream mirrors and path allowlist, for apk-tools 2 (Alpine 3.22 and older) and 3 (Alpine 3.23
+and edge). A tree is any directory at or above repositories: Alpine's
+`https://dl-cdn.alpinelinux.org/alpine` holds every branch (`v3.22`, `edge`), repository
+(`main`, `community`, `testing`) and architecture. It shares with apt the repository paths,
+upstream lists, allowlist patterns, the path's one spelling and proxy-mode matching (crate
+`cachedaddy-mirror`; see *apt*). Pure configuration and classification; the core does
+revalidation, stale on failure, coalescing and negative caching.
+[examples/apk.toml](examples/apk.toml) is a complete configuration, checked by `check-config` in
+the tests.
+
+| Key | Default | Meaning |
+|---|---|---|
+| `index_ttl` | `2m` | how long `APKINDEX.tar.gz` (and anything else the allowlist admits but packages) is fresh |
+| `negative_ttl` | `1m` | how long an upstream 404 or 410 is remembered; the core's `fetch.negative_ttl` overrides it |
+| `[[cache.repository]]` | at least one | a tree: |
+| &nbsp;&nbsp;`path` | required | where it is served below the cache: `/alpine`, or `/`; segments of letters, digits and `-._~+` |
+| &nbsp;&nbsp;`upstream` | required | the tree's root, `http` or `https`, no query, fragment or credentials; or a list of mirrors, tried in order on a connect error, a timeout or a 5xx |
+| &nbsp;&nbsp;`paths` | `["/**/APKINDEX.tar.gz", "/**/Packages.adb", "/**/*.apk"]` | patterns below the tree it serves (as apt's); anything else (release images, minirootfs tarballs, `last-updated`) is 404 without asking upstream. `["/v3.22/**"]` serves one branch |
+| &nbsp;&nbsp;`index_ttl` | the cache's | this tree's |
+
+**Requests** are read as apt's (*apt*, Requests): GET and HEAD only (a write is 405), the path in
+one spelling, the longest repository `path` wins, a directory is 404, the query is dropped.
+
+| Path below the tree | Class |
+|---|---|
+| `…/APKINDEX.tar.gz`; `…/Packages.adb` | mutable, `index_ttl` |
+| `…/<name>-<version>.apk` (the version usually ending in a build release, `-r<n>`) | immutable |
+| anything else the allowlist admits | mutable, `index_ttl` |
+
+The key is the tree's `path` plus the path below it; each upstream gets its base plus the path
+below, `+` and `~` encoded. The stats group is the tree (`alpine`), and for a package its name
+(`alpine/libstdc++`), split from the version at the last `-` followed by a digit, as apk splits
+a `name-version`. No document is rewritten or synthesised.
+
+**Signatures, and why nothing is verified by the cache.** A v2 `.apk` is three concatenated gzip
+streams forming one tar archive: the signatures (`.SIGN.<algorithm>.<key>`), the control section
+(`.PKGINFO`, with `datahash`, the SHA-256 of the data section) and the data section.
+`APKINDEX.tar.gz` is signed the same way, inside the file, so it is served exactly as upstream
+wrote it and apk checks it against the keys in `/etc/apk/keys`. The index's `C:` field for a
+package is a hash of the package's metadata (the control section), not of the file, so no
+document names a digest of the file the cache could check: a package is stored as fetched, and
+apk authenticates it against the index and its own signature. apk-tools 3 reads the same
+`APKINDEX.tar.gz` for a `v2` repository (the default type of a line in
+`/etc/apk/repositories`); a `v3` repository's index is `<arch>/Packages.adb`, classified as an
+index too, though Alpine publishes none yet (edge, 2026-11-30: 404). A repository line of type
+`ndx` names its index file directly; one with another name than these two needs its own `paths`
+pattern.
+
+**Consistency.** apk reads each repository's `APKINDEX.tar.gz`, then packages by name and
+version; a package is immutable (Alpine bumps `-r<release>` for every rebuild), so any index a
+client holds finds its packages while the mirror keeps them, and there is no bond to keep. When
+every upstream fails, the last good index is served (stale on failure), and the packages it names
+that are cached.
+
+**Clients**, with only the repository URL changed (the cache at `apk.cache.example.org`):
+
+| Client | Setting |
+|---|---|
+| apk, `/etc/apk/repositories` | `http://apk.cache.example.org/alpine/v3.22/main` and `…/v3.22/community` (or the branch in use; `edge` likewise) |
+| apk, one command | `apk add --repositories-file /dev/null -X http://apk.cache.example.org/alpine/v3.22/main <packages>` |
+| apk-tools 3, `/etc/apk/repositories.d/*.list` | the same URLs, in a list file of its own |
+| a Dockerfile | `RUN sed -i 's#https\?://dl-cdn.alpinelinux.org/alpine#http://apk.cache.example.org/alpine#' /etc/apk/repositories` |
+| Alpine edge images (`https://cdn.alpinelinux.org/edge/main`) | a tree for `https://cdn.alpinelinux.org/edge` (`/edge`), or the `/alpine` tree's `edge` branch |
+| as a proxy | `http_proxy=http://apk.cache.example.org/` with `http://` repository URLs of the configured upstream hosts, listed in the cache's `hosts`: matched against the upstreams' own paths, as apt's proxy mode; `https://` repositories cannot go through it (`CONNECT` is 405) |
+| over HTTPS | `https://` repository URLs; a private CA in `/usr/local/share/ca-certificates` and `update-ca-certificates` |
+
+**Choices.** `index_ttl` defaults to two minutes, as apt's `release_ttl`: a burst of `apk update`s
+asks upstream once. The default `paths` serve indexes and packages at any depth and nothing else.
+Dated snapshots of an index (serving the index as it was on a past day) are not offered: they would
+need a history of indexes the cache does not keep.
+
+**Checked** on 2026-11-30: apk-tools' manual pages (`apk-v2(5)`: three gzip streams, one tar
+archive, `.SIGN.` files first, the control section's `datahash`; `apk-package(5)`: the `C:`
+field is the "hash of the package meta data", present only in the index, used to "authenticate
+and verify the package against an index"; a `name-version` splits at the last `-[0-9]`; the
+version rule ending in an optional `-r{number}`; `apk-repositories(5)`: `/etc/apk/repositories`
+and `repositories.d/*.list`, the `v2`, `v3` and `ndx` types, `$base_url/$arch/APKINDEX.tar.gz`,
+`$base_url/$arch/Packages.adb` and `$base_url/$arch/$name-$version.apk`); Alpine's images on
+the test VMs: 3.22 (apk-tools 2.14.13), 3.23 (apk-tools 3.0.9) and edge (apk-tools 3.0.7, repositories on `https://cdn.alpinelinux.org/edge/`), all reading
+`APKINDEX.tar.gz`; dl-cdn.alpinelinux.org's tree (`edge/` and `v3.x/` branches, `MIRRORS.txt`,
+`last-updated`; an `ETag` and `Last-Modified` on each index; no `Packages.adb` on edge).
 
 ## crates
 
@@ -5510,8 +5597,8 @@ removed with a `RequestHeaderModifier` filter (`remove: ["X-Forwarded-Host"]`).
 | `cachedaddy-conformance` | the shared test suite for each trait |
 | `cachedaddy-core` | listeners, router, request pipeline, admin endpoints, metrics, the fetcher (coalescer, upstream client, spool, freshness, hot index, memory budget, touches), the pins, the evictor with the built-in policies, the orphan sweep and startup reconciliation, the in-process coordinator, the stats history, and the `Certificates` resolvers listeners take |
 | `cachedaddy-acme` | ACME: the manager (one task per certificate), orders, the DNS lookups around a challenge, its state in the metadata store; in every build, beside the core |
-| `cachedaddy-proto-{http,oci,apt,rpm,npm,pypi,maven,go,crates,composer,git,actions,tuf}` | protocol plugins, one per ecosystem |
-| `cachedaddy-mirror` | what the mirror-by-path protocols (apt, rpm) share: repository paths, upstream lists, path allowlists, request paths, proxy-mode matching |
+| `cachedaddy-proto-{http,oci,apt,rpm,apk,npm,pypi,maven,go,crates,composer,git,actions,tuf}` | protocol plugins, one per ecosystem |
+| `cachedaddy-mirror` | what the mirror-by-path protocols (apt, rpm, apk) share: repository paths, upstream lists, path allowlists, request paths, proxy-mode matching |
 | `cachedaddy-blob-{fs,s3}` | blob stores |
 | `cachedaddy-meta-{redb,pg}` | metadata stores |
 | `cachedaddy-coord-pg` | PostgreSQL leases |
