@@ -37,7 +37,7 @@ pub use body::Body;
 pub use coordinator::{InProcessConfig, InProcessCoordinator, InProcessFactory};
 pub use evict::Evictor;
 pub use fetch::{Endpoint, Fetcher, Options, connection_memory};
-pub use handler::{Handler, Outcome, Response};
+pub use handler::{Handler, Outcome, Response, Served};
 pub use listener::Certificates;
 pub use metrics::Metrics;
 pub use route::{Authority, Route, RouteTable};

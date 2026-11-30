@@ -1,0 +1,35 @@
+[package]
+name = "cachedaddy-dns-acmedns"
+description = "The acme-dns DNS-01 provider of cachedaddy: challenge values posted to an acme-dns server, which serves the delegated zone"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+bytes.workspace = true
+cachedaddy-api.workspace = true
+http.workspace = true
+http-body-util.workspace = true
+# HTTPS to the API: hyper over rustls on `ring` (no aws-lc-rs), Mozilla's roots.
+hyper-rustls = { workspace = true, features = ["http1", "http2", "ring", "tls12"] }
+hyper-util = { workspace = true, features = ["client-legacy", "http1", "http2", "tokio"] }
+rustls = { workspace = true, features = ["ring", "std", "tls12"] }
+serde.workspace = true
+serde_json.workspace = true
+tokio = { workspace = true, features = ["time"] }
+tracing.workspace = true
+webpki-roots.workspace = true
+
+[dev-dependencies]
+cachedaddy-conformance.workspace = true
+# The real-server test asks acme-dns's DNS for the records.
+hickory-proto = { workspace = true, features = ["std"] }
+hyper = { workspace = true, features = ["http1", "server"] }
+tokio = { workspace = true, features = ["macros", "net", "process", "rt-multi-thread", "sync"] }
+toml.workspace = true
+
+[lints]
+workspace = true
