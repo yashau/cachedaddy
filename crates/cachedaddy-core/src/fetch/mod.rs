@@ -25,7 +25,7 @@ mod flight;
 pub(crate) mod hygiene;
 pub(crate) mod memory;
 mod parts;
-mod range;
+pub(crate) mod range;
 mod spool;
 pub(crate) mod stream;
 pub(crate) mod upstream;

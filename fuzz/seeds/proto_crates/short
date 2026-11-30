@@ -1,0 +1,7 @@
+GET /3/s/syn
+--
+
+--
+
+{"name": "demo", "vers": "0.1.0", "deps": [], "cksum": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "features": {}, "yanked": false}
+{"name": "demo", "vers": "0.2.0", "deps": [], "cksum": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "features": {}, "yanked": false}

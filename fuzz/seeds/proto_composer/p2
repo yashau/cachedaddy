@@ -1,0 +1,7 @@
+GET /p2/monolog/monolog.json
+--
+
+--
+content-type: application/json
+
+{"packages": {"monolog/monolog": [{"name": "monolog/monolog", "version": "3.5.0", "version_normalized": "3.5.0.0", "dist": {"type": "zip", "url": "https://api.github.com/repos/Seldaek/monolog/zipball/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "reference": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "shasum": ""}, "source": {"type": "git", "url": "https://github.com/Seldaek/monolog.git", "reference": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}}, {"version": "3.4.0", "version_normalized": "3.4.0.0", "dist": "__unset"}]}, "minified": "composer/2.0"}

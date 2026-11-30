@@ -1,0 +1,68 @@
+# Generic HTTP caches on one node: filesystem blobs, redb metadata.
+# `cachedaddy check-config --config docs/examples/http.toml` prints it resolved, presets expanded.
+# The reference is design.md, "Generic HTTP".
+
+[[listener]]
+address = "[::]:443"
+tls = { cert = "/etc/cachedaddy/cert.pem", key = "/etc/cachedaddy/key.pem" }
+
+# GitHub release downloads. The tag's files are immutable; `latest` is revalidated every 10
+# minutes. github.com answers each with a redirect to release-assets.githubusercontent.com (a
+# signed URL that changes every time), which the cache follows only to the hosts named here; the
+# result is keyed by the client's URL, so it still hits.
+# For mise: MISE_URL_REPLACEMENTS='{"regex:^https://github\\.com/([^/]+/[^/]+/releases/download/)":
+# "https://github.cache.example.org/$1"}'.
+[[cache]]
+name = "github"
+type = "http"
+hosts = ["github.cache.example.org"]
+preset = "github-releases"
+fetch = { redirect_hosts = ["release-assets.githubusercontent.com", "objects.githubusercontent.com"] }
+
+# GitHub source archives by commit (immutable) or by branch or tag (10 minutes).
+[[cache]]
+name = "codeload"
+type = "http"
+hosts = ["codeload.cache.example.org"]
+preset = "codeload"
+
+# mise's version lists, fresh for 5 minutes. A key set beside a preset replaces its value.
+[[cache]]
+name = "mise-versions"
+type = "http"
+hosts = ["mise-versions.cache.example.org"]
+preset = "mise-versions"
+negative_ttl = "5m"
+
+# A cache written out in full: HashiCorp's releases, under a path prefix of a shared name.
+[[cache]]
+name = "hashicorp"
+type = "http"
+hosts = ["cache.example.org"]
+path_prefix = "/hashicorp"
+upstream = "https://releases.hashicorp.com"   # or a list, tried in order
+paths = ["/**"]                                # served; anything else is 404
+deny_paths = ["/index.json"]                   # refused inside `paths`: the whole catalogue
+class = "immutable"                            # paths no rule matches: /<product>/<version>/<file>
+ttl = "10m"                                    # mutable rules without their own ttl
+query = "strip"                                # `key` (default), `strip` or `refuse`
+group = 1                                      # stats group: the product
+rules = [
+    { path = "/", class = "mutable", ttl = "2m" },
+    { path = "/*/", class = "mutable" },
+    { path = "/*/index.json", class = "mutable" },
+]
+# Extra upstream fields (credentials) go in the core's fetch table, sent only to the upstream.
+# fetch = { headers = { authorization = "Bearer ..." } }
+
+[blob]
+type = "fs"
+path = "/var/lib/cachedaddy/blobs"
+
+[metadata]
+type = "redb"
+path = "/var/lib/cachedaddy/metadata.redb"
+
+--
+LOG__LEVEL=debug
+LIMITS__MAX_CONNECTIONS=10

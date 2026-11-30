@@ -41,3 +41,6 @@ LICENSE*          text eol=lf
 # Lockfiles: collapsed in diffs, and a conflict is resolved by regenerating, never by hand.
 Cargo.lock        text eol=lf -diff linguist-generated=true merge=binary
 mise.lock         text eol=lf -diff linguist-generated=true merge=binary
+
+# Fuzz seeds are inputs, byte for byte: never converted.
+fuzz/seeds/**     binary

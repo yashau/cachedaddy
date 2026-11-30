@@ -1,0 +1,7 @@
+GET /packages.json
+--
+
+--
+content-type: application/json
+
+{"metadata-url": "/p2/%package%.json", "mirrors": [{"dist-url": "https://repo.packagist.org/dists/%package%/%version%/%reference%.%type%", "preferred": true}]}

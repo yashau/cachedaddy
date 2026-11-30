@@ -43,3 +43,42 @@ pub use route::{Authority, Route, RouteTable};
 pub use server::{Drained, Inherited, Reloaded, Server, Spec, StartError};
 pub use stats::{Clock, Stats, SystemClock};
 pub use telemetry::{ExporterSpec, Telemetry};
+
+/// Parsers private to the core, public for the fuzz targets in `fuzz/` alone: not an API.
+#[doc(hidden)]
+pub mod fuzzing {
+    pub use cachedaddy_api::Credential;
+
+    /// What a `Range` value asks of an object of a known size.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum Wanted {
+        /// The whole object (the value is ignored).
+        Full,
+        /// Bytes `start` to `end`, inclusive.
+        Part {
+            /// The first byte.
+            start: u64,
+            /// The last byte.
+            end: u64,
+        },
+        /// No byte of it: 416.
+        Unsatisfiable,
+    }
+
+    /// What `Range: value` asks of an object of `size` bytes; `None` when the value is ignored.
+    #[must_use]
+    pub fn range(value: &str, size: u64) -> Option<Wanted> {
+        use crate::fetch::range::{Wanted as W, parse};
+        Some(match parse(value)?.resolve(size) {
+            W::Full => Wanted::Full,
+            W::Part { start, end } => Wanted::Part { start, end },
+            W::Unsatisfiable => Wanted::Unsatisfiable,
+        })
+    }
+
+    /// The credential in an `Authorization` value.
+    #[must_use]
+    pub fn credential(value: &str) -> Option<Credential> {
+        crate::auth::credential(value)
+    }
+}

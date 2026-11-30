@@ -1,0 +1,8 @@
+GET /simple/Demo_Pkg/
+accept: application/vnd.pypi.simple.v1+json
+--
+
+--
+content-type: application/vnd.pypi.simple.v1+json
+
+{"meta": {"api-version": "1.1"}, "name": "demo", "versions": ["1.0"], "files": [{"filename": "demo-1.0.tar.gz", "url": "https://files.pythonhosted.org/packages/ab/cd/demo-1.0.tar.gz", "hashes": {"sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}, "requires-python": ">=3.8", "core-metadata": {"sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}, "yanked": false}]}

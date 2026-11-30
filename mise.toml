@@ -11,8 +11,9 @@ not_found_auto_install = false
 output = "prefix"
 
 [tools]
-# Stable does the work; the date-pinned nightly exists only to carry miri (the `test:miri` task
-# activates it for that task alone, so `cargo` stays stable everywhere else). Pinning the date
+# Stable does the work; the date-pinned nightly exists only to carry miri and to build the fuzz
+# targets (the `test:miri` and `fuzz:*` tasks activate it for themselves alone, so `cargo` stays
+# stable everywhere else). Pinning the date
 # keeps the miri job from breaking on unrelated PRs when a rolling nightly regresses. It is
 # newer than the 1.100 branch point (2026-09-28), so the workspace's `rust-version = "1.100"`
 # holds. `rust-src` is required by `cargo miri setup`.
@@ -46,6 +47,11 @@ rust = [
 # `pebble-linux-amd64/linux/amd64/pebble` without the executable bit, hence the options (x64
 # only, as CI and the development machine are).
 "github:letsencrypt/pebble" = { version = "2.10.3", strip_components = 1, bin_path = "linux/amd64", postinstall = "chmod +x \"$MISE_TOOL_INSTALL_PATH/linux/amd64/pebble\"" }
+# cargo fuzz, which builds and runs the fuzz targets in fuzz/ (libFuzzer) on the nightly above
+# (fuzz:build, fuzz:run, fuzz:all). Not in the aqua registry; its release archive, through mise's
+# github backend with the checksum locked. The binary is built for musl, so it defaults to a musl
+# target; the tasks name x86_64-unknown-linux-gnu.
+"github:rust-fuzz/cargo-fuzz" = "0.13.2"
 # RustSec's auditor: `audit` checks Cargo.lock against the advisory database, `audit:bin` a built
 # binary's embedded dependency list (the image workflow's gate runs it on both architectures).
 "aqua:rustsec/rustsec/cargo-audit" = "0.23.0"
@@ -124,6 +130,86 @@ cargo miri test --locked --lib -p cachedaddy-core -- \\
 echo "test:miri: core done at $(( $(date +%s) - started ))s"
 cargo miri test --locked --lib -p cachedaddy -- config_tests:: overrides::
 echo "test:miri took $(( $(date +%s) - started ))s"
+"""
+
+[tasks."fuzz:build"]
+description = "Build every fuzz target (cargo fuzz, nightly, AddressSanitizer, debug assertions)"
+# The targets are in fuzz/ (a workspace member, so the gate's clippy checks them on stable); only
+# cargo fuzz's build needs the nightly, for its sanitizer and coverage flags. Debug assertions
+# are on, so an integer overflow is a crash too. Builds into target/x86_64-unknown-linux-gnu/
+# (large: `cargo clean` it when done on the development machine).
+tools = { rust = "nightly-2026-09-29" }
+run = "cargo fuzz build --debug-assertions --target x86_64-unknown-linux-gnu"
+
+[tasks."fuzz:run"]
+description = "Fuzz one target for a while (default 10 s): `mise run fuzz:run proto_npm 600`"
+# Grows fuzz/corpus/<target> (not committed) from it and fuzz/seeds/<target>; a crash is written
+# to fuzz/artifacts/<target>/ and fails the task. Allocations over 512 MiB at once, or 2 GiB
+# resident, are crashes (no parser may allocate without bound); an input that takes over 10 s
+# is one too. A crash replays with `target/x86_64-unknown-linux-gnu/release/<target> <artifact>`
+# (after fuzz:build); add it as a unit
+# test in the crate it broke.
+tools = { rust = "nightly-2026-09-29" }
+usage = '''
+arg "<target>" help="A target in fuzz/fuzz_targets, without .rs"
+arg "[seconds]" default="10" help="How long to run"
+'''
+run = """
+set -eu
+target="{{ usage.target }}"
+seconds="{{ usage.seconds }}"
+mkdir -p "fuzz/corpus/$target" "fuzz/artifacts/$target"
+seeds=""; [ -d "fuzz/seeds/$target" ] && seeds="fuzz/seeds/$target"
+cargo fuzz run --debug-assertions --target x86_64-unknown-linux-gnu "$target" "fuzz/corpus/$target" $seeds -- \\
+  -max_total_time="$seconds" -malloc_limit_mb=512 -rss_limit_mb=2048 -timeout=10 -max_len=65536 \\
+  -artifact_prefix="fuzz/artifacts/$target/" -print_final_stats=1
+"""
+
+[tasks."fuzz:all"]
+description = "Run every built fuzz target for a while each, two at a time (CI's weekly run)"
+# After fuzz:build. Runs the built binaries directly with fuzz:run's limits, then minimises each
+# corpus (so the cache CI keeps does not only grow). Prints each target's coverage and fails if
+# any target crashed, naming it; the crashing inputs are in fuzz/artifacts/<target>/.
+usage = 'arg "[seconds]" default="60" help="How long each target runs"'
+run = """
+set -eu
+seconds="{{ usage.seconds }}"
+case "$seconds" in ''|*[!0-9]*) echo "fuzz:all: seconds must be a number, not $seconds" >&2; exit 2 ;; esac
+bin=target/x86_64-unknown-linux-gnu/release
+logs=$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/var/tmp}}/fuzz.XXXXXX")
+trap 'rm -r -- "$logs"' EXIT
+targets=$(sed -n 's/^name = "\\(.*\\)"$/\\1/p' fuzz/Cargo.toml | grep -v '^cachedaddy-fuzz$')
+for target in $targets; do mkdir -p "fuzz/corpus/$target" "fuzz/artifacts/$target"; done
+printf '%s\\n' $targets | xargs -P 2 -I '{}' sh -c '
+  seeds=""; [ -d "fuzz/seeds/{}" ] && seeds="fuzz/seeds/{}"
+  "$0/{}" "fuzz/corpus/{}" $seeds -max_total_time="$1" -malloc_limit_mb=512 \\
+    -rss_limit_mb=2048 -timeout=10 -max_len=65536 -artifact_prefix="fuzz/artifacts/{}/" \\
+    -print_final_stats=1 > "$2/{}.log" 2>&1 && echo ok > "$2/{}.status" || echo failed > "$2/{}.status"
+' "$bin" "$seconds" "$logs"
+failed=""
+for target in $targets; do
+  status=$(cat "$logs/$target.status")
+  # The last coverage line libFuzzer printed: `#N DONE cov: C ft: F corp: K/S ...`.
+  summary=$(grep -E '^#[0-9]+[[:space:]]+(DONE|pulse|NEW|REDUCE|INITED)' "$logs/$target.log" | tail -n 1 || true)
+  echo "$target: $status: $summary"
+  if [ "$status" != ok ]; then
+    failed="$failed $target"
+    echo "::group::$target log (the end)"; tail -n 60 "$logs/$target.log"; echo "::endgroup::"
+  fi
+done
+for target in $targets; do
+  merged="fuzz/corpus/$target.merged"
+  mkdir -p "$merged"
+  if "$bin/$target" -merge=1 "$merged" "fuzz/corpus/$target" > /dev/null 2>&1; then
+    rm -r -- "fuzz/corpus/$target"; mv "$merged" "fuzz/corpus/$target"
+  else
+    rm -r -- "$merged"
+  fi
+done
+if [ -n "$failed" ]; then
+  echo "fuzz:all: crashed:$failed (inputs in fuzz/artifacts/)" >&2
+  exit 1
+fi
 """
 
 [tasks."test:s3"]
