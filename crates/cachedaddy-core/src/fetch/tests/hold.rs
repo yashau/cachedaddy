@@ -41,8 +41,13 @@ async fn a_429_holds_its_origin_and_misses_are_answered_503_with_retry_after() {
     assert_eq!(passed.status, 503, "{passed:?}");
     assert!(passed.header("retry-after").parse::<u64>().is_ok());
     assert_eq!(h.upstream.count("/echo"), 0);
+    // So is a request planned from a document of that origin.
+    let dependent = h.get("/x/h/pointer/i/hello").await;
+    assert_eq!(dependent.status, 503, "{dependent:?}");
+    assert!((1..=30).contains(&retry_after(&dependent)));
+    assert_eq!(h.upstream.count("/pointer/i/hello"), 0);
     assert_eq!(h.metric("cachedaddy_upstream_holds_total"), 1);
-    assert_eq!(h.metric("cachedaddy_held_total"), 4);
+    assert_eq!(h.metric("cachedaddy_held_total"), 5);
     // Shared with replicas through the metadata store.
     let shared = h.metadata.state(hold_key(&h)).await.unwrap();
     assert!(shared.is_some(), "the hold is in the metadata store");
