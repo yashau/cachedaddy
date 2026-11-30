@@ -191,7 +191,9 @@ change.
   extra service.
 - **Restarts without loss:** SIGHUP reloads the configuration without restarting; SIGTERM drains
   in-flight downloads within `[shutdown] grace` (and waits until the client has every byte);
-  systemd socket activation hands listening sockets over.
+  systemd socket activation hands listening sockets over; without systemd, `serve --handover`
+  starts a new binary beside the running one, which drains once the new one is ready, with no
+  connection refused (Linux, `SO_REUSEPORT`).
 - **systemd native:** `Type=notify-reload` readiness, reload and watchdog via `sd_notify`.
 - **Health:** `/livez`, `/readyz`, `/startupz`.
 - **Kubernetes:** a [Helm chart](deploy/helm/cachedaddy/README.md) for one pod on a volume or

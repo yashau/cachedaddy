@@ -28,12 +28,13 @@ use crate::registry::{Builder, PrepareError, Registry, Slot};
 use crate::secrets::Files;
 
 /// The top-level sections.
-const SECTIONS: [&str; 19] = [
+const SECTIONS: [&str; 20] = [
     "log",
     "limits",
     "admin",
     "internal",
     "shutdown",
+    "handover",
     "spool",
     "touches",
     "eviction",
@@ -97,6 +98,9 @@ pub struct Config {
     pub internal: Option<Internal>,
     /// `[shutdown]`.
     pub shutdown: Shutdown,
+    /// `[handover]`: lets a new process take over from this one; off if absent.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub handover: Option<Handover>,
     /// `[spool]`.
     pub spool: Spool,
     /// `[touches]`.
@@ -140,10 +144,11 @@ pub struct Config {
 const FILES: &str = "#files";
 
 /// The sections a reload does not apply, as [`restart_only_changes`] names them.
-pub const RESTART_ONLY: [&str; 14] = [
+pub const RESTART_ONLY: [&str; 15] = [
     "log",
     "limits",
     "internal",
+    "handover",
     "spool",
     "touches",
     "eviction",
@@ -186,6 +191,7 @@ pub fn restart_only_changes(running: &Config, reloaded: &Config) -> Vec<&'static
         running.log != reloaded.log,
         running.limits != reloaded.limits,
         running.internal != reloaded.internal,
+        running.handover != reloaded.handover,
         running.spool != reloaded.spool,
         running.touches != reloaded.touches,
         running.eviction != reloaded.eviction,
@@ -204,6 +210,54 @@ pub fn restart_only_changes(running: &Config, reloaded: &Config) -> Vec<&'static
         .filter_map(|(name, changed)| changed.then_some(name))
         .collect()
 }
+
+/// `[handover]`: a new process (`serve --handover`) takes over from the one serving, which
+/// stops accepting and drains once the new one is ready. Linux only. See `crate::handover`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Handover {
+    /// The control socket: the serving process listens on it; a process taking over connects.
+    pub socket: PathBuf,
+    /// How long each step of a handover may take before it is given up.
+    #[serde(default = "Handover::default_timeout")]
+    pub timeout: HumanDuration,
+}
+
+impl Handover {
+    /// 30 seconds.
+    #[must_use]
+    pub const fn default_timeout() -> HumanDuration {
+        HumanDuration(std::time::Duration::from_secs(30))
+    }
+
+    /// What is wrong with it, by key (`.` for the section).
+    fn problems(&self) -> Vec<(&'static str, String)> {
+        let mut problems = Vec::new();
+        if !cfg!(target_os = "linux") {
+            problems.push((
+                ".",
+                "the handover is Linux-only; restart instead (see docs/design.md)".to_owned(),
+            ));
+        }
+        if !self.socket.is_absolute() {
+            problems.push(("socket", "must be an absolute path".to_owned()));
+        }
+        if self.socket.as_os_str().len() > MAX_SOCKET_PATH {
+            problems.push((
+                "socket",
+                format!("must be at most {MAX_SOCKET_PATH} bytes long"),
+            ));
+        }
+        if self.timeout.0.is_zero() {
+            problems.push(("timeout", "must be longer than 0ms".to_owned()));
+        }
+        problems
+    }
+}
+
+/// The longest `[handover] socket`: a Unix socket's address holds 107 bytes, and the socket a
+/// process taking over binds beside it adds a dot and a process id (up to 10 digits).
+const MAX_SOCKET_PATH: usize = 96;
 
 /// `[log]`: logs to stdout.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -360,6 +414,8 @@ pub struct Plugins {
     pub blob: Builder<dyn BlobStore>,
     /// The metadata store.
     pub metadata: Builder<dyn MetadataStore>,
+    /// `[metadata]` as written, to open the store again.
+    pub metadata_section: MetadataSection,
     /// The coordinator.
     pub coordinator: Builder<dyn Coordinator>,
     /// One per exporter, in configuration order.
@@ -400,13 +456,36 @@ impl Plugins {
     ///
     /// The first instance that fails to build, named by its section.
     pub async fn build(self) -> Result<Instances, BuildError> {
+        self.build_with(None).await
+    }
+
+    /// [`Plugins::build`] with the metadata store already open (as a process taking over opens
+    /// it, once the old one has closed it); its builder is dropped unused.
+    ///
+    /// # Errors
+    ///
+    /// The first instance that fails to build, named by its section.
+    pub async fn build_using(
+        self,
+        metadata: Arc<dyn MetadataStore>,
+    ) -> Result<Instances, BuildError> {
+        self.build_with(Some(metadata)).await
+    }
+
+    async fn build_with(
+        self,
+        metadata: Option<Arc<dyn MetadataStore>>,
+    ) -> Result<Instances, BuildError> {
         let failed = |section: String| move |source| BuildError { section, source };
         let blob = self.blob.build().await.map_err(failed("blob".to_owned()))?;
-        let metadata = self
-            .metadata
-            .build()
-            .await
-            .map_err(failed("metadata".to_owned()))?;
+        let metadata = match metadata {
+            Some(metadata) => metadata,
+            None => self
+                .metadata
+                .build()
+                .await
+                .map_err(failed("metadata".to_owned()))?,
+        };
         let coordinator = self
             .coordinator
             .build()
@@ -441,6 +520,31 @@ impl Plugins {
             validators,
             auth,
         })
+    }
+}
+
+/// `[metadata]` as written, after the environment overrides: what opens the store again, as a
+/// process whose handover failed does once the new process has let it go.
+#[derive(Debug, Clone)]
+pub struct MetadataSection(Table);
+
+impl MetadataSection {
+    /// A builder for the store, from `registry`; its `_file` secrets are read again.
+    ///
+    /// # Errors
+    ///
+    /// If the section no longer prepares (a secret file gone), with why.
+    pub fn builder(&self, registry: &Registry) -> Result<Builder<dyn MetadataStore>, String> {
+        let (core, settings) = split(self.0.clone(), &["type"]);
+        let mut p = Problems::default();
+        plugin(&core, settings, "metadata", &registry.metadata, &mut p)
+            .map(|(_, builder)| builder)
+            .ok_or_else(|| {
+                p.0.iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            })
     }
 }
 
@@ -638,6 +742,7 @@ fn sections(mut table: Table, registry: &Registry, p: &mut Problems) -> Option<L
     let mut limits = Limits::default();
     let mut admin = Admin::default();
     let mut shutdown = Shutdown::default();
+    let mut handover = None;
     let mut spool = Spool::default();
     let mut touches = Touches::default();
     let mut eviction = Eviction::default();
@@ -671,6 +776,7 @@ fn sections(mut table: Table, registry: &Registry, p: &mut Problems) -> Option<L
             "limits" => limits = p.parse(value, "limits").unwrap_or_default(),
             "admin" => admin = p.parse(value, "admin").unwrap_or_default(),
             "shutdown" => shutdown = p.parse(value, "shutdown").unwrap_or_default(),
+            "handover" => handover = p.parse::<Handover>(value, "handover"),
             "spool" => spool = p.parse(value, "spool").unwrap_or_default(),
             "touches" => touches = p.parse(value, "touches").unwrap_or_default(),
             "eviction" => eviction = p.parse(value, "eviction").unwrap_or_default(),
@@ -698,9 +804,10 @@ fn sections(mut table: Table, registry: &Registry, p: &mut Problems) -> Option<L
                     .and_then(|t| backend(t, "blob", &registry.blob, p));
             }
             "metadata" => {
-                metadata = p
-                    .table(value, "metadata")
-                    .and_then(|t| backend(t, "metadata", &registry.metadata, p));
+                metadata = p.table(value, "metadata").and_then(|t| {
+                    let section = MetadataSection(t.clone());
+                    backend(t, "metadata", &registry.metadata, p).map(|built| (built, section))
+                });
             }
             "coordination" => {
                 coordination = Some(
@@ -757,6 +864,9 @@ fn sections(mut table: Table, registry: &Registry, p: &mut Problems) -> Option<L
             plugin_sections.insert(format!("{key}{FILES}"), Value::Table(files));
         }
     }
+    for (key, message) in handover.iter().flat_map(Handover::problems) {
+        p.push(&join("handover", key), message);
+    }
     if touches.interval.0.is_zero() {
         p.push("touches.interval", "must be longer than 0ms");
     }
@@ -784,7 +894,7 @@ fn sections(mut table: Table, registry: &Registry, p: &mut Problems) -> Option<L
         backend(table, "coordination", &registry.coordinator, p)
     });
     let (blob, blob_builder) = blob?;
-    let (metadata, metadata_builder) = metadata?;
+    let ((metadata, metadata_builder), metadata_section) = metadata?;
     let (coordination, coordinator_builder) = coordination?;
     let (cache, cache_builders): (Vec<_>, Vec<_>) = caches
         .into_iter()
@@ -821,6 +931,7 @@ fn sections(mut table: Table, registry: &Registry, p: &mut Problems) -> Option<L
             admin,
             internal,
             shutdown,
+            handover,
             spool,
             touches,
             eviction,
@@ -847,6 +958,7 @@ fn sections(mut table: Table, registry: &Registry, p: &mut Problems) -> Option<L
             caches: cache_builders,
             blob: blob_builder,
             metadata: metadata_builder,
+            metadata_section,
             coordinator: coordinator_builder,
             exporters: exporter_builders,
             dns: dns_builders,
