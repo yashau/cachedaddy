@@ -728,6 +728,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "cachedaddy-mirror"
+version = "0.0.0"
+dependencies = [
+ "cachedaddy-api",
+ "http",
+ "serde",
+ "toml",
+]
+
+[[package]]
 name = "cachedaddy-proto-actions"
 version = "0.0.0"
 dependencies = [
@@ -744,6 +754,7 @@ name = "cachedaddy-proto-apt"
 version = "0.0.0"
 dependencies = [
  "cachedaddy-api",
+ "cachedaddy-mirror",
  "http",
  "serde",
  "toml",
