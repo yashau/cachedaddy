@@ -5452,8 +5452,10 @@ behind features; conformance suites are one crate every plugin's tests use.
   `check-config`'s output is a fixed point. Allocations over 512 MiB at once, or 2 GiB resident,
   and inputs slower than 10 s are crashes. Seeds (`fuzz/seeds/`) are written for the purpose, in
   the shape of real documents, so no third-party data is committed. `fuzz.yml` runs every target
-  for 60 s once a week on main, two at a time, from the corpus the last run left (a cache), and
-  minimises the corpus after. Longer runs happen on the test VMs. The DNS messages of RFC 2136
+  for 60 s once a week on main, two at a time, from the committed corpus (`fuzz/corpus.tar.zst`,
+  one deterministic archive of inputs derived from the seeds), and minimises the corpus after; a
+  changed corpus is uploaded, and a maintainer commits a new archive now and then (when coverage
+  grows a lot or a crash is found), not weekly. Longer runs happen on the test VMs. The DNS messages of RFC 2136
   answers have no target: they are parsed by hickory-proto, which has fuzz targets of its own,
   and cachedaddy reads only the parsed message's id, response code and signature.
 - **CI** (GitHub-hosted runners; minutes are metered while the repository is private). `ci.yml`

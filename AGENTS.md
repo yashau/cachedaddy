@@ -58,9 +58,16 @@ shared lock like the gate.
 workspace member, so the gate's clippy checks them on stable; only building them for fuzzing
 needs the nightly): `mise run fuzz:build` builds them all, `mise run fuzz:run <target>
 [seconds]` runs one (10 s by default), and `mise run fuzz:all [seconds]` runs every target two
-at a time and fails if any crashes. The corpus grows in `fuzz/corpus/<target>/` (not committed;
-CI keeps its own in a cache), and seeds are in `fuzz/seeds/<target>/` (written for the purpose,
-never third-party data). **A crash** is written to `fuzz/artifacts/<target>/`, and libFuzzer
+at a time and fails if any crashes. Seeds are in `fuzz/seeds/<target>/` (written for the purpose,
+never third-party data). **The corpus** (only inputs libFuzzer derived from the seeds) is
+committed as one deterministic archive, `fuzz/corpus.tar.zst` (about 1.5 MB, some 27,000 inputs):
+both tasks unpack it into `fuzz/corpus/<target>/` when that is missing, and runs grow it there
+(delete `fuzz/corpus` to start again from the archive). `mise run fuzz:corpus:pack` packs it again,
+the same bytes for the same corpus. CI's weekly run uploads its repacked corpus as the
+`fuzz-corpus` artifact when it differs, with the command that takes it in the run's summary. A
+maintainer commits a new archive only now and then, not weekly: when coverage has grown a lot (a
+long run on the test VMs, a new target) or a run found a crash. Each refresh adds about 1.5 MB to
+the history. **A crash** is written to `fuzz/artifacts/<target>/`, and libFuzzer
 prints the panic. Replay it with `target/x86_64-unknown-linux-gnu/release/<target> <file>`, fix
 it, and add the input as a unit test in the crate it broke, seen to fail first. On the
 development machine run a target for a few seconds at most, to see that it works. The build is

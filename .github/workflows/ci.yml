@@ -80,13 +80,13 @@ jobs:
           fuzz.yml 192
           EOF
       # The repository's caches share a 10 GB budget, beyond which GitHub evicts the least
-      # recently used: the weekly fuzz build and corpus first. Only main saves caches (every
-      # cache step below and in miri.yml and fuzz.yml), but each save under a new key (a new
-      # Cargo.lock or manifest for rust-cache, a new mise.lock, a new corpus) leaves the previous
+      # recently used: the weekly fuzz build and the daily Miri caches first. Only main saves
+      # caches (every cache step below and in miri.yml and fuzz.yml), but each save under a new
+      # key (a new Cargo.lock or manifest for rust-cache, a new mise.lock) leaves the previous
       # entry behind, never read again: seven superseded 0.8-0.9 GB gate caches were on main on
       # 2026-11-30. So each push to main keeps the newest entry of each kind on main and deletes
-      # the rest. An entry's kind is its key without the last `-` segment (the hash or run id
-      # that changes), so each workflow's caches are their own kinds. Nothing outside main is
+      # the rest. An entry's kind is its key without the last `-` segment (the hash that
+      # changes), so each workflow's caches are their own kinds. Nothing outside main is
       # touched. A failed list or delete warns and never fails the gate.
       - name: delete superseded caches
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'

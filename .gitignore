@@ -1,5 +1,8 @@
 /target
-# cargo fuzz: the corpus each run grows and the crashes it finds (AGENTS.md, Fuzzing).
+# cargo fuzz: the corpus unpacked from fuzz/corpus.tar.zst (committed) and grown by each run, the
+# crashes it finds and its coverage reports (AGENTS.md, Fuzzing).
 /fuzz/corpus
+/fuzz/corpus.unpack
+/fuzz/corpus.tar.new
 /fuzz/artifacts
 /fuzz/coverage

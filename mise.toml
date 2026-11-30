@@ -144,9 +144,39 @@ description = "Build every fuzz target (cargo fuzz, nightly, AddressSanitizer, d
 tools = { rust = "nightly-2026-09-29" }
 run = "cargo fuzz build --debug-assertions --target x86_64-unknown-linux-gnu"
 
+[tasks."fuzz:corpus:unpack"]
+description = "Unpack the committed corpus (fuzz/corpus.tar.zst) into fuzz/corpus, unless it is there"
+# fuzz:run and fuzz:all run this first. An existing fuzz/corpus is kept (it is the one the last
+# run grew); to start again from the committed archive, after a new one is pulled, delete it.
+run = """
+set -eu
+if [ -d fuzz/corpus ] || [ ! -f fuzz/corpus.tar.zst ]; then exit 0; fi
+if [ -e fuzz/corpus.unpack ]; then rm -r -- fuzz/corpus.unpack; fi
+mkdir fuzz/corpus.unpack
+zstd -d -q fuzz/corpus.tar.zst -o fuzz/corpus.tar.new
+tar -x -f fuzz/corpus.tar.new -C fuzz/corpus.unpack
+rm -- fuzz/corpus.tar.new
+mv fuzz/corpus.unpack fuzz/corpus
+"""
+
+[tasks."fuzz:corpus:pack"]
+description = "Pack fuzz/corpus into fuzz/corpus.tar.zst, the same bytes for the same corpus"
+# Deterministic: names sorted, every time 0, owner and group 0, modes normalised, GNU format (no
+# pax times), zstd at level 19 on one thread. The same corpus gives the same tar, and the same
+# zstd gives the same archive. CI's fuzz run packs its corpus with this; a maintainer commits the
+# archive now and then, not weekly (AGENTS.md, Fuzzing).
+run = """
+set -eu
+if [ ! -d fuzz/corpus ]; then echo "fuzz:corpus:pack: no fuzz/corpus to pack" >&2; exit 1; fi
+tar --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner --mode=a=rX,u+w --format=gnu \\
+  -c -f fuzz/corpus.tar.new -C fuzz/corpus .
+zstd -19 -T1 -q -f --rm fuzz/corpus.tar.new -o fuzz/corpus.tar.zst
+"""
+
 [tasks."fuzz:run"]
 description = "Fuzz one target for a while (default 10 s): `mise run fuzz:run proto_npm 600`"
-# Grows fuzz/corpus/<target> (not committed) from it and fuzz/seeds/<target>; a crash is written
+depends = ["fuzz:corpus:unpack"]
+# Grows fuzz/corpus/<target> (unpacked from fuzz/corpus.tar.zst) from it and fuzz/seeds/<target>; a crash is written
 # to fuzz/artifacts/<target>/ and fails the task. Allocations over 512 MiB at once, or 2 GiB
 # resident, are crashes (no parser may allocate without bound); an input that takes over 10 s
 # is one too. A crash replays with `target/x86_64-unknown-linux-gnu/release/<target> <artifact>`
@@ -170,8 +200,9 @@ cargo fuzz run --debug-assertions --target x86_64-unknown-linux-gnu "$target" "f
 
 [tasks."fuzz:all"]
 description = "Run every built fuzz target for a while each, two at a time (CI's weekly run)"
+depends = ["fuzz:corpus:unpack"]
 # After fuzz:build. Runs the built binaries directly with fuzz:run's limits, then minimises each
-# corpus (so the cache CI keeps does not only grow). Prints each target's coverage and fails if
+# corpus (so the corpus does not only grow). Prints each target's coverage and fails if
 # any target crashed, naming it; the crashing inputs are in fuzz/artifacts/<target>/.
 usage = 'arg "[seconds]" default="60" help="How long each target runs"'
 run = """
