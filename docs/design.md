@@ -2944,6 +2944,8 @@ no repository. [examples/git.toml](examples/git.toml) is a complete configuratio
 | `refs_ttl` | `1m` | how long `info/refs` and a protocol v2 `ls-refs` answer are fresh: a push is seen at most this late |
 | `pack_ttl` | `1h` | how long the answer to a clone-shaped request is fresh |
 | `negative_ttl` | `1m` | how long an upstream 404 or refusal is remembered; the core's `fetch.negative_ttl` overrides it |
+| `lfs_batch_ttl` | `10m` | how long the answer to a Git LFS batch request is fresh; keep it well below the life of the server's storage URLs (GitHub's: 1 hour) |
+| `lfs_hosts` | `["github-cloud.githubusercontent.com"]` for GitHub, `["*.hf.co"]` for `huggingface.co`, else none | hosts besides the server's own that Git LFS objects are fetched from: exact names, or `*.<domain>` for any name below it |
 
 A git cache wants a larger `max_request_body` than the core's default (`8MiB` in the example: a
 protocol v0 clone sends one `want` per ref), and a longer `fetch.response_timeout` for large
@@ -3050,6 +3052,53 @@ gitlab.com and codeberg.org): all three serve smart HTTP to a `User-Agent` that 
 `fetch=shallow wait-for-done filter`, `server-option`, `object-format=sha1`); all answer an
 unknown want with `ERR` in a `200`; GitHub answers a missing or private repository with 401.
 
+**Git LFS.** A repository's large files are pointers in git (`oid sha256:<hex>`, `size <n>`)
+whose content git-lfs downloads from an LFS server, the batch API (git-lfs `docs/api/batch.md`).
+git-lfs finds that server from the remote's URL by appending `.git/info/lfs` (once, with or
+without `.git` already there: `docs/api/server-discovery.md`), and it takes the remote's URL
+after git's `url.<base>.insteadOf`, so the `insteadOf` rule above sends LFS to the cache too, on
+the same prefix, with no other client setting (checked with git-lfs 3.7.1, 2026-11-30: `git lfs
+env` names `<cache>/<repo>.git/info/lfs` as the endpoint, and clones through the cache send their
+batch requests to `<cache>/<repo>.git/info/lfs/objects/batch`; git-lfs's own docs say nothing
+either way).
+`lfs.url` (or `remote.<name>.lfsurl`) set to `<cache>/<repo>.git/info/lfs` does the same for
+one repository. Downloads only: an `upload` batch is 405.
+
+| Request | Class | Key | Upstream |
+|---|---|---|---|
+| `POST <repo>/info/lfs/objects/batch`, `"operation": "download"` | mutable (`lfs_batch_ttl`), rewritten | `<repo>/info/lfs/objects/batch#<sha256>` | `POST <upstream><repo>/info/lfs/objects/batch` with the client's body |
+| `GET`/`HEAD <repo>/info/lfs/objects/<oid>/<scheme>/<authority><path>[?<query>]`, a link of a rewritten answer | immutable, verified against `<oid>` | `<repo>/info/lfs/objects/<oid>` | `GET <scheme>://<authority><path>[?<query>]`, the server's storage URL |
+| an `upload` batch, a `PUT` | 405 | | |
+| anything else below `info/lfs/` (the locking API, the legacy object API) | 404 | | |
+
+The batch's `<sha256>` is over its objects' `oid` and `size`, in order: the `ref`, `transfers`
+and `hash_algo` a client sends do not change a download's answer for the cache's own
+credentials, so two clients asking for the same objects share it. A batch whose `hash_algo` is
+not `sha256`, whose `transfers` lack `basic`, or whose oid is not 64 lowercase hex digits is 400.
+The answer is rewritten so each download's `href` names the cache, carrying the storage URL the
+server gave (GitHub: `https://github-cloud.githubusercontent.com/alambic/media/...?X-Amz-...`,
+signed for an hour); `authenticated` is set, so git-lfs asks for no credentials for it;
+`expires_in` is dropped where `expires_at` is given, since it counts from when the answer is
+received and a cached answer is served later. Per-object errors (a 404 for an object the server
+lacks) pass through. An answer in another `transfer` or `hash_algo` is a 502.
+
+An object is the same bytes whatever URL brings it, so its key is the repository and oid: the
+next batch's freshly signed URL is a hit, and the bytes are verified against the oid before
+anyone is served. The cache fetches only from the server's own host and `lfs_hosts`, so a link
+a client makes up cannot send the cache anywhere else (404). The cache's `fetch.headers` go to
+the server's own origin only (`Protocol::upstream_credentials`): a storage host gets no token (S3
+refuses a request with both a signature and an `Authorization`), while an object the server
+serves itself (Gitea, GitLab) gets the cache's credentials. A refusal from storage (an expired
+signature) is a 502, never remembered. A download the cache cannot serve becomes a per-object
+error (code 422) naming why, so git-lfs reports it instead of going around the cache: one whose
+`header` names fields (the batch API lets a server require them; GitHub and Hugging Face send
+none for public repositories), or one on a host outside `lfs_hosts`. Errors the cache answers
+below `info/lfs/` are the batch API's JSON (`{"message": ...}`), which git-lfs shows.
+
+LFS objects of a private repository follow the rule for git itself: client credentials never go
+upstream, so a client's own token cannot open them through the cache, and only what the cache's
+own `fetch.headers` reach is served, to every client the cache admits.
+
 **Not done.** A fetch with haves is never served from the cache: serving one needs a repository
 to compute the pack against (Google's goblet keeps a local mirror per repository and runs
 `upload-pack` on it, forwarding `ls-refs` upstream), which is stateful, runs git, and does I/O a
@@ -3071,7 +3120,13 @@ GIT_TRACE_CURL) for clone, `--depth`, `--filter=blob:none`, the `actions/checkou
 fetch in an up-to-date clone; Gitaly's pack-objects cache design and its key changes (gitaly!5716
 dropped identity fields that split identical requests); goblet (its v2 handler: `ls-refs`
 forwarded, `fetch` served from a local mirror); git-cache-http-server (local mirrors, client
-basic credentials checked upstream).
+basic credentials checked upstream). Git LFS: git-lfs's `docs/api/batch.md` (the request and
+answer fields, `expires_in` preferred to `expires_at`, per-object errors and their codes, the
+error body), `docs/api/server-discovery.md` (`.git/info/lfs` appended to the remote URL) and
+`git-lfs-config` (`lfs.url`, `remote.<name>.lfsurl`); batch answers of GitHub and Hugging Face
+for public repositories (2026-11-30: no `header`, GitHub's `expires_in` 3600 with
+`X-Amz-Expires=3600`, Hugging Face's `authenticated: true` and `transfer: basic`); git-lfs
+3.7.1's requests through the cache (`tests/e2e/lfs.sh`).
 
 ## TUF repositories
 
