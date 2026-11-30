@@ -747,6 +747,177 @@ async fn a_client_streaming_an_entry_keeps_it_and_its_blob() {
 }
 
 // ---------------------------------------------------------------------------------------------
+// Purges.
+
+/// Allows the token `ops-token`, as the principal `ops`.
+#[derive(Debug)]
+struct Ops;
+
+impl cachedaddy_api::AuthScheme for Ops {
+    fn authenticate<'a>(
+        &'a self,
+        credential: &'a cachedaddy_api::Credential,
+    ) -> BoxFuture<'a, cachedaddy_api::AuthDecision> {
+        let allowed =
+            matches!(credential, cachedaddy_api::Credential::Token(token) if token == "ops-token");
+        Box::pin(async move {
+            if allowed {
+                cachedaddy_api::AuthDecision::Allow(cachedaddy_api::Principal::configured("ops"))
+            } else {
+                cachedaddy_api::AuthDecision::Deny
+            }
+        })
+    }
+}
+
+/// A harness whose admin listener takes `ops-token`, and an evictor whose purger it has.
+async fn purging() -> (Harness, Evictor) {
+    let h = Harness::with(Setup {
+        admin_auth: vec![Arc::new(Ops)],
+        ..Setup::default()
+    })
+    .await;
+    let evictor = harness_evictor(&h, &limits(test_cache(None, None), None, 95), mins(10)).await;
+    h.server().set_purger(evictor.purger());
+    (h, evictor)
+}
+
+/// The admin listener's status and JSON body for `POST <path>` with `ops-token`.
+async fn post_admin(h: &Harness, path: &str) -> (u16, serde_json::Value) {
+    let stream = tokio::net::TcpStream::connect(h.server().admin_address())
+        .await
+        .unwrap();
+    let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+        .await
+        .unwrap();
+    tokio::spawn(connection);
+    let request = http::Request::post(path)
+        .header("host", "localhost")
+        .header("authorization", "Bearer ops-token")
+        .body(Empty::<Bytes>::new())
+        .unwrap();
+    let response = sender.send_request(request).await.unwrap();
+    let status = response.status().as_u16();
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    (status, serde_json::from_slice(&body).unwrap_or_default())
+}
+
+#[tokio::test]
+async fn a_purge_drops_a_prefix_its_variants_and_remembered_404s_and_nothing_else() {
+    let (h, _evictor) = purging().await;
+    for path in ["/i/hello", "/i/echo", "/h/changing"] {
+        assert_eq!(h.get(path).await.status, 200, "{path}");
+    }
+    assert_eq!(h.get("/i/missing").await.status, 404);
+    assert_eq!(h.get("/i/missing").await.status, 404);
+    assert_eq!(h.upstream.count("/missing"), 1, "remembered");
+    assert!(h.fetcher.indexed(&Harness::key("/i/hello")));
+
+    let (status, body) = post_admin(&h, "/purge?cache=test&prefix=i/").await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(
+        body,
+        serde_json::json!({"cache": "test", "prefix": "i/", "purged": 2, "in_use": 0})
+    );
+    for path in ["/i/hello", "/i/echo"] {
+        let k = Harness::key(path);
+        assert!(
+            h.metadata.get_entry(k.clone()).await.unwrap().is_none(),
+            "{path}"
+        );
+        assert!(!h.fetcher.indexed(&k), "{path} left the hot index");
+    }
+    assert!(
+        h.metadata
+            .get_entry(Harness::key("/h/changing"))
+            .await
+            .unwrap()
+            .is_some(),
+        "another prefix is kept"
+    );
+    assert_eq!(
+        metric(
+            &h.metrics,
+            "cachedaddy_evictions_total",
+            &[("reason", "purge")]
+        ),
+        2
+    );
+    // The next requests go upstream again: the objects, and the 404.
+    assert_eq!(h.get("/i/hello").await.text(), "hello world");
+    assert_eq!(h.upstream.count("/hello"), 2);
+    assert_eq!(h.get("/i/missing").await.status, 404);
+    assert_eq!(h.upstream.count("/missing"), 2);
+    assert_eq!(
+        h.get("/h/changing").await.text(),
+        "version 1",
+        "still cached"
+    );
+
+    // An empty prefix is the whole cache; an unknown cache is 404.
+    let (status, body) = post_admin(&h, "/purge?cache=test&prefix=").await;
+    assert_eq!(
+        (status, &body["purged"]),
+        (200, &serde_json::json!(2)),
+        "{body}"
+    );
+    let (status, body) = post_admin(&h, "/purge?cache=nope&prefix=").await;
+    assert_eq!(status, 404, "{body}");
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn a_purge_waits_for_an_entry_a_client_is_streaming() {
+    let (h, evictor) = purging().await;
+    let len: u64 = 16 << 20;
+    let path = format!("/i/data/{len}");
+    assert_eq!(h.get(&path).await.body.unwrap().len() as u64, len);
+    // A slow reader: most of the body is still to send while the purge waits.
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    socket.set_recv_buffer_size(64 << 10).unwrap();
+    let stream = socket.connect(h.address).await.unwrap();
+    let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+        .await
+        .unwrap();
+    tokio::spawn(connection);
+    let request = http::Request::get(&path)
+        .header("host", "cache.test")
+        .body(Empty::<Bytes>::new())
+        .unwrap();
+    let mut body = sender.send_request(request).await.unwrap().into_body();
+    let mut received = read_some(&mut body, 1).await;
+
+    let purge = tokio::spawn({
+        let purger = evictor.purger();
+        async move { purger.purge(&name("test"), "i/data/").await.unwrap() }
+    });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!purge.is_finished(), "it waits while the entry streams");
+    assert!(
+        h.metadata
+            .get_entry(Harness::key(&path))
+            .await
+            .unwrap()
+            .is_some(),
+        "kept while in use"
+    );
+    while let Some(frame) = body.frame().await {
+        received += frame.unwrap().into_data().map_or(0, |d| d.len());
+    }
+    assert_eq!(received as u64, len, "the whole body");
+    let done = purge.await.unwrap();
+    assert_eq!((done.purged, done.in_use), (1, 0));
+    assert!(
+        h.metadata
+            .get_entry(Harness::key(&path))
+            .await
+            .unwrap()
+            .is_none()
+    );
+    h.stop().await;
+}
+
+// ---------------------------------------------------------------------------------------------
 // The orphan race.
 
 /// Where the gated store stops, once each when armed.
@@ -758,6 +929,10 @@ struct Gate {
     at_forget: AtomicBool,
     /// `get_entry` reads, then stops before answering.
     at_get: AtomicBool,
+    /// Every listing and eviction fails as unavailable, as a store handed over to another
+    /// process does; `listings_left` listings still succeed first.
+    handed_over: AtomicBool,
+    listings_left: AtomicUsize,
     arrived: Notify,
     release: Semaphore,
     put_entries: AtomicUsize,
@@ -769,6 +944,8 @@ impl Gate {
             at_listing: AtomicBool::new(false),
             at_forget: AtomicBool::new(false),
             at_get: AtomicBool::new(false),
+            handed_over: AtomicBool::new(false),
+            listings_left: AtomicUsize::new(0),
             arrived: Notify::new(),
             release: Semaphore::new(0),
             put_entries: AtomicUsize::new(0),
@@ -779,6 +956,23 @@ impl Gate {
         self.arrived.notify_one();
         self.release.acquire().await.unwrap().forget();
     }
+}
+
+/// What a store handed over to another process answers.
+fn handed_over() -> Error {
+    Error::Unavailable("the metadata store is handed over".to_owned())
+}
+
+/// A stream of one item.
+fn futures_once<T: Send + Unpin + 'static>(item: T) -> impl Stream<Item = T> + Send {
+    struct Once<T>(Option<T>);
+    impl<T: Unpin> Stream for Once<T> {
+        type Item = T;
+        fn poll_next(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Option<T>> {
+            Poll::Ready(self.0.take())
+        }
+    }
+    Once(Some(item))
 }
 
 /// The redb store with a gate in the orphan sweep's two steps.
@@ -879,12 +1073,24 @@ impl MetadataStore for Gated {
         cache: CacheName,
         prefix: String,
     ) -> BoxStream<'_, Result<(CacheKey, Entry)>> {
+        let left = self.gate.listings_left.load(Ordering::SeqCst);
+        if self.gate.handed_over.load(Ordering::SeqCst) {
+            if left == 0 {
+                return Box::pin(futures_once(Err(handed_over())));
+            }
+            self.gate.listings_left.store(left - 1, Ordering::SeqCst);
+        }
         self.inner.entries_with_prefix(cache, prefix)
     }
     fn touch(&self, touches: Vec<Touch>) -> BoxFuture<'_, Result<()>> {
         self.inner.touch(touches)
     }
     fn evict(&self, victims: Victims, now: SystemTime) -> BoxFuture<'_, Result<Vec<EntryKey>>> {
+        if self.gate.handed_over.load(Ordering::SeqCst)
+            && self.gate.listings_left.load(Ordering::SeqCst) == 0
+        {
+            return Box::pin(async { Err(handed_over()) });
+        }
         self.inner.evict(victims, now)
     }
     fn orphans(&self, before: SystemTime) -> BoxStream<'_, Result<Digest>> {
@@ -1235,5 +1441,66 @@ async fn a_commit_past_a_limit_wakes_the_evictor() {
     })
     .await;
     evictor.shutdown().await;
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn a_purge_whose_store_is_handed_over_fails_cleanly_and_purging_again_finishes() {
+    let gate = Arc::new(Gate::new());
+    let shared = Arc::clone(&gate);
+    let h = Harness::with(Setup {
+        admin_auth: vec![Arc::new(Ops)],
+        wrap: Some(Box::new(move |blob, metadata| {
+            let gated: Arc<dyn MetadataStore> = Arc::new(Gated {
+                inner: metadata,
+                gate: shared,
+            });
+            (blob, gated)
+        })),
+        ..Setup::default()
+    })
+    .await;
+    let evictor = harness_evictor(&h, &limits(test_cache(None, None), None, 95), mins(10)).await;
+    h.server().set_purger(evictor.purger());
+    for path in ["/i/hello", "/i/echo"] {
+        assert_eq!(h.get(path).await.status, 200, "{path}");
+    }
+    // Handed over before the purge lists anything: 503, nothing dropped.
+    gate.handed_over.store(true, Ordering::SeqCst);
+    let (status, body) = post_admin(&h, "/purge?cache=test&prefix=i/").await;
+    assert_eq!(status, 503, "{body}");
+    assert_eq!(body["purged"], 0, "{body}");
+    assert!(
+        body["error"].as_str().unwrap().contains("purge again"),
+        "{body}"
+    );
+    // Handed over between listing and dropping: 503 again, and still nothing dropped, since a
+    // batch is one transaction.
+    gate.listings_left.store(1, Ordering::SeqCst);
+    let (status, body) = post_admin(&h, "/purge?cache=test&prefix=i/").await;
+    assert_eq!(
+        (status, &body["purged"]),
+        (503, &serde_json::json!(0)),
+        "{body}"
+    );
+    assert!(
+        h.fetcher.indexed(&Harness::key("/i/hello")),
+        "the hot index keeps them too"
+    );
+    for path in ["/i/hello", "/i/echo"] {
+        let k = Harness::key(path);
+        assert!(
+            h.metadata.get_entry(k).await.unwrap().is_some(),
+            "{path} kept"
+        );
+    }
+    // The store back (as the process taking over would have it): purging again finishes.
+    gate.handed_over.store(false, Ordering::SeqCst);
+    let (status, body) = post_admin(&h, "/purge?cache=test&prefix=i/").await;
+    assert_eq!(
+        (status, &body["purged"]),
+        (200, &serde_json::json!(2)),
+        "{body}"
+    );
     h.stop().await;
 }

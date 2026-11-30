@@ -200,3 +200,47 @@ async fn a_reload_swaps_in_the_rebuilt_schemes_while_admin_is_unchanged() {
     assert_eq!(send(address, &with("second-token")).await.status, 200);
     assert_eq!(send(address, &with("third-token")).await.status, 401);
 }
+
+/// A raw `POST` of `path` to the admin listener, with `headers`.
+fn post_admin(path: &str, headers: &str) -> Vec<u8> {
+    format!(
+        "POST {path} HTTP/1.1\r\nHost: localhost\r\n{headers}Content-Length: 0\r\nConnection: close\r\n\r\n"
+    )
+    .into_bytes()
+}
+
+#[tokio::test]
+async fn purge_is_a_post_that_needs_admin_auth_and_names_a_cache_and_prefix() {
+    let good = "Authorization: Bearer good\r\n";
+    // Without `[admin] auth`, `allow` alone never lets anyone purge.
+    let server = start(admin(), Vec::new()).await;
+    let reply = send(
+        server.admin_address(),
+        &post_admin("/purge?cache=npm&prefix=x", ""),
+    )
+    .await;
+    assert_eq!(reply.status, 403, "{reply:?}");
+    assert!(reply.body.contains("needs [admin] auth"), "{reply:?}");
+
+    let server = start(admin(), vec![Arc::new(Token)]).await;
+    let address = server.admin_address();
+    // A purge is a POST, and nothing else is.
+    let reply = send(address, &with_headers("localhost", "/purge", good)).await;
+    assert_eq!(reply.status, 405, "{reply:?}");
+    assert!(reply.head.contains("\r\nallow: post\r\n"), "{reply:?}");
+    let reply = send(address, &post_admin("/metrics", good)).await;
+    assert_eq!(reply.status, 405, "{reply:?}");
+    assert!(reply.head.contains("\r\nallow: get, head\r\n"), "{reply:?}");
+    // Credentials first, as on every endpoint.
+    let reply = send(address, &post_admin("/purge?cache=npm&prefix=x", "")).await;
+    assert_eq!(reply.status, 401, "{reply:?}");
+    let reply = send(
+        address,
+        &post_admin("/purge?cache=npm&prefix=x", "Authorization: Bearer bad\r\n"),
+    )
+    .await;
+    assert_eq!(reply.status, 401, "{reply:?}");
+    // No evictor yet (this server has none): 503.
+    let reply = send(address, &post_admin("/purge?cache=npm&prefix=x", good)).await;
+    assert_eq!(reply.status, 503, "{reply:?}");
+}
