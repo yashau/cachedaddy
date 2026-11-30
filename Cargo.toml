@@ -36,6 +36,7 @@ cachedaddy-meta-pg = { path = "crates/cachedaddy-meta-pg" }
 cachedaddy-meta-redb = { path = "crates/cachedaddy-meta-redb" }
 cachedaddy-mirror = { path = "crates/cachedaddy-mirror" }
 cachedaddy-proto-actions = { path = "crates/cachedaddy-proto-actions" }
+cachedaddy-proto-apk = { path = "crates/cachedaddy-proto-apk" }
 cachedaddy-proto-apt = { path = "crates/cachedaddy-proto-apt" }
 cachedaddy-proto-composer = { path = "crates/cachedaddy-proto-composer" }
 cachedaddy-proto-crates = { path = "crates/cachedaddy-proto-crates" }

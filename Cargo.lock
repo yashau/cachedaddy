@@ -346,6 +346,7 @@ dependencies = [
  "cachedaddy-meta-pg",
  "cachedaddy-meta-redb",
  "cachedaddy-proto-actions",
+ "cachedaddy-proto-apk",
  "cachedaddy-proto-apt",
  "cachedaddy-proto-composer",
  "cachedaddy-proto-crates",
@@ -747,6 +748,16 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "toml",
+]
+
+[[package]]
+name = "cachedaddy-proto-apk"
+version = "0.0.0"
+dependencies = [
+ "cachedaddy-api",
+ "cachedaddy-mirror",
+ "serde",
  "toml",
 ]
 
