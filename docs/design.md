@@ -1150,6 +1150,22 @@ rewrite buffers, in-flight buffers and connection buffers. Over budget, the hot 
 first; a document too large to rewrite inside the budget is an error, never an OOM. The
 accounting is in *The fetcher*.
 
+**glibc's malloc arenas: `MALLOC_ARENA_MAX=2`.** The cap counts what cachedaddy allocates, not what
+the allocator keeps. glibc's malloc gives threads arenas of their own (up to eight per core), and
+memory freed in an arena stays mapped for that arena's next use; the blocking pool's threads (file
+reads and writes, hashing) come and go, so after a busy spell a process holds memory none of its
+live data needs. Measured on the test VMs (e2e round 3's O1, 64 clients reading one 124 MB object
+over HTTPS from the filesystem store at once, peak resident memory): on a fresh process 90.4 MiB;
+after the generic tests 01 and 02 had run on it (some 60 entries, parts fetches of 124 MB files),
+103.6 and 106.2 MiB, and 30 s later, idle with 6 threads left of 57, 108.7 MiB resident (85 MB
+anonymous). With `MALLOC_ARENA_MAX=2`: 79.6 MiB fresh, then 83.4, 83.4, 83.4 and 83.9 MiB across
+four repeats after the same tests (level: no leak), 61 MB anonymous when idle. Throughput was
+unchanged (over HTTPS, each run's last download ended at 32.8 to 34.3 s either way). So the shipped
+deployments set it: the container image (`ENV`), the Helm chart (`mallocArenaMax`, default 2) and
+the systemd units in this document (`Environment=MALLOC_ARENA_MAX=2`). No other allocator is linked in:
+glibc's, bounded so, is enough, and another would be a dependency with C code of its own (see
+*Container image*).
+
 ## Coalescing
 
 - **In-process, always.** A map from key to the in-flight fetch. The first request starts it;
@@ -4974,6 +4990,7 @@ printf 'Bearer ...' | prk secrets set CACHEDADDY_CACHE__ORIGIN__FETCH__HEADERS__
 [Service]
 Type=notify-reload
 User=cachedaddy
+Environment=MALLOC_ARENA_MAX=2
 Environment=PRK_API_URL=https://secrets.example.org PRK_PROJECT=cachedaddy PRK_ENV=production
 Environment=PRK_ACCESS_CLIENT_ID=<the service token's client id>
 LoadCredential=prick-secret:/etc/cachedaddy/prick-client-secret
@@ -4995,6 +5012,7 @@ access token is in cachedaddy's environment too (`INFISICAL_TOKEN`); the client 
 ```ini
 [Service]
 User=cachedaddy
+Environment=MALLOC_ARENA_MAX=2
 Environment=INFISICAL_DOMAIN=https://infisical.example.org INFISICAL_DISABLE_TELEMETRY=1
 Environment=INFISICAL_PROJECT_ID=<project id>
 Environment=INFISICAL_UNIVERSAL_AUTH_CLIENT_ID=<the identity's client id>
@@ -5047,6 +5065,8 @@ exec {
 # Not Type=notify or notify-reload: the agent is the main process (see below).
 Type=exec
 User=cachedaddy
+# The agent passes its environment on to cachedaddy, its child.
+Environment=MALLOC_ARENA_MAX=2
 LoadCredential=role-id:/etc/cachedaddy/bao-role-id
 LoadCredential=secret-id:/etc/cachedaddy/bao-secret-id
 ExecStart=/usr/local/bin/bao agent -config=/etc/cachedaddy/bao-agent.hcl
@@ -5126,6 +5146,7 @@ After=cachedaddy-bao-agent.service
 # Started once cachedaddy serves, and reloads held back until then: see below.
 Type=notify-reload
 User=cachedaddy
+Environment=MALLOC_ARENA_MAX=2
 # The agent renders its templates after it starts; wait for the last one.
 ExecStartPre=/bin/sh -c 'until [ -s /run/cachedaddy/s3-secret-access-key ]; do sleep 1; done'
 TimeoutStartSec=60
@@ -5185,6 +5206,7 @@ printf %s "$SECRET_ACCESS_KEY" | systemd-creds encrypt --name=s3-secret-access-k
 [Service]
 Type=notify-reload
 User=cachedaddy
+Environment=MALLOC_ARENA_MAX=2
 LoadCredential=authorization:/etc/cachedaddy/authorization
 LoadCredentialEncrypted=s3-secret-access-key:/etc/cachedaddy/s3-secret-access-key.cred
 SetCredential=s3-access-key-id:<access key id>

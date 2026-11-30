@@ -10,6 +10,8 @@ Wants=network-online.target
 Type=notify-reload
 User=@USER@
 Group=@USER@
+# glibc's malloc arenas bounded, as the shipped deployments set (design.md, *Memory cap*).
+Environment=MALLOC_ARENA_MAX=2
 ExecStart=/usr/local/bin/cachedaddy serve --config /etc/cachedaddy/config.toml
 KillSignal=SIGTERM
 TimeoutStopSec=45

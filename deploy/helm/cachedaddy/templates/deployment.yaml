@@ -72,8 +72,13 @@ spec:
               containerPort: {{ .Values.internal.port }}
               protocol: TCP
             {{- end }}
-          {{- if or .Values.secretEnv .Values.extraEnv .Values.internal.enabled }}
+          {{- if or .Values.secretEnv .Values.extraEnv .Values.internal.enabled .Values.mallocArenaMax }}
           env:
+            {{- with .Values.mallocArenaMax }}
+            # glibc's malloc arenas, bounded (docs/design.md, "Memory cap").
+            - name: MALLOC_ARENA_MAX
+              value: {{ . | quote }}
+            {{- end }}
             {{- if .Values.internal.enabled }}
             - name: POD_IP
               valueFrom:
