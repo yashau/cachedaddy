@@ -590,7 +590,9 @@ port) on hold: for the `Retry-After`, or for a 429 without one `fetch.rate_limit
 ordinary 502). A 503 without `Retry-After` is an ordinary failure. While an origin is held nothing
 is sent to it, from any cache: the plan's next upstream is tried, a stale copy is served (within
 `stale_if_error`, marked as above), and otherwise the client gets 503 with a `Retry-After` of the
-whole seconds left (worded by the protocol's `error_document`); a pass-through request too, and a
+whole seconds left, at most 60 (worded by the protocol's `error_document`): the hold itself runs
+its whole length, but a client that honours `Retry-After` (pip sleeps it before each retry) is
+not kept waiting longer than a minute, and is answered at once if the hold still lasts; a pass-through request too, and a
 dependent request whose document is held. The answer that started the hold is dropped unread.
 A hold is logged once, at WARN, with the origin, status and `Retry-After`; counted in
 `cachedaddy.upstream.holds` (`cache`, `origin`, `status`); every 503 it causes in `cachedaddy.held`.
@@ -630,7 +632,8 @@ revalidation's response head; then it is served the stale copy, with `Warning: 1
 "Response is Stale"`, counted in `cachedaddy.stale` and `cachedaddy.revalidate_timeouts`, while the
 revalidation goes on in the background and renews or replaces the entry for later requests. Only
 within `stale_if_error`: a copy too old to serve on a failure is not served for slowness either.
-Unset (the default), requests wait for their revalidation.
+Unset (the default), requests wait for their revalidation; `5s` is a good value where an upstream
+is sometimes slow, well above a healthy revalidation and below the clients' own timeouts.
 
 **Responses.** Stored with an entry and replayed: `cache-control` (reworded, below), `content-type`, `content-encoding`,
 `content-language`, `content-disposition`, `docker-content-digest`,
