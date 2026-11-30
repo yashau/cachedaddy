@@ -105,6 +105,42 @@ pub(crate) fn package_target(path: &str) -> Result<Target> {
     }
 }
 
+/// Parses a version's attestations spec, `<name>@<version>`, with the scope's `/` written
+/// plainly (`@types/node@1.0.0`, as pnpm 12 asks) or encoded (`@types%2fnode@1.0.0`, as npm
+/// asks): both name one version.
+///
+/// # Errors
+///
+/// [`Error::Invalid`] for a malformed escape, an encoded NUL or `\`; [`Error::NotFound`] for
+/// anything that is not a package name and a version.
+pub(crate) fn attestation_target(spec: &str) -> Result<(Name, String)> {
+    let decoded = decode(spec)?;
+    let (full, version) = decoded.rsplit_once('@').ok_or(Error::NotFound)?;
+    let name = match full.strip_prefix('@') {
+        Some(scoped) => {
+            let (scope, name) = scoped.split_once('/').ok_or(Error::NotFound)?;
+            Name {
+                scope: Some(scope.to_owned()),
+                name: name.to_owned(),
+            }
+        }
+        None => Name {
+            scope: None,
+            name: full.to_owned(),
+        },
+    };
+    let scope_ok = name.scope.as_deref().is_none_or(valid_part);
+    if !scope_ok
+        || !valid_part(&name.name)
+        || name.full().len() > MAX_NAME
+        || !valid_file(version)
+        || version.contains('@')
+    {
+        return Err(Error::NotFound);
+    }
+    Ok((name, version.to_owned()))
+}
+
 /// A scope or a name: what validate-npm-package-name accepts, legacy names (capitals, `~'!()*`)
 /// included, plus never a leading `.` or `_` (`CouchDB`'s own paths, such as `_all_docs`).
 fn valid_part(part: &str) -> bool {

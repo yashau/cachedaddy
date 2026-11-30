@@ -290,6 +290,8 @@ fn dist_tags_and_signing_keys_are_mutable_and_not_rewritten() {
         for path in [
             "/-/npm/v1/attestations/@sigstore%2fcli@0.8.0",
             "/-/npm/v1/attestations/@sigstore%2Fcli@0.8.0",
+            // pnpm 12 writes the scope's `/` plainly.
+            "/-/npm/v1/attestations/@sigstore/cli@0.8.0",
         ] {
             let plan = get(npm, path).unwrap();
             assert_eq!(
@@ -308,6 +310,27 @@ fn dist_tags_and_signing_keys_are_mutable_and_not_rewritten() {
         url(&unscoped),
         "https://registry.npmjs.org/-/npm/v1/attestations/react@19.3.1"
     );
+}
+
+#[test]
+fn a_scoped_attestation_is_dated_by_its_package_in_either_spelling() {
+    let npm = npm("");
+    for path in [
+        "/-/npm/v1/attestations/@sigstore%2fcli@0.8.0",
+        "/-/npm/v1/attestations/@sigstore/cli@0.8.0",
+    ] {
+        let request = request(Method::Get, path, None);
+        let plan = npm.classify(&request).unwrap();
+        let Some(cachedaddy_api::Aged::Artefact(artefact)) = npm.aged(&request, &plan) else {
+            panic!("{path}: not an artefact");
+        };
+        assert_eq!(
+            (artefact.package.as_str(), artefact.version.as_str()),
+            ("@sigstore/cli", "0.8.0"),
+            "{path}"
+        );
+        assert_eq!(artefact.listing.path, "/@sigstore%2fcli", "{path}");
+    }
 }
 
 #[test]
@@ -401,6 +424,12 @@ fn writes_and_account_endpoints_are_refused() {
         "/-/package/react/dist-tags/beta",
         "/-/package/react/collaborators",
         "/-/npm/v1/attestations/a/b/c",
+        "/-/npm/v1/attestations/a/b@1.0.0",
+        "/-/npm/v1/attestations/a%2fb@1.0.0",
+        "/-/npm/v1/attestations/@a/b/c@1.0.0",
+        "/-/npm/v1/attestations/@a@1.0.0",
+        "/-/npm/v1/attestations/react",
+        "/-/npm/v1/attestations/react@",
         "/-",
         "/-/",
         "/",
