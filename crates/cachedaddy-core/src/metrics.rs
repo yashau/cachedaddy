@@ -234,10 +234,7 @@ impl CacheMetrics {
                 "cachedaddy.min_age.withheld",
                 "Versions and artefacts a minimum release age held back.",
             ),
-            denied: counter(
-                "cachedaddy.denied",
-                "Versions and artefacts a denylist held back.",
-            ),
+            denied: counter("cachedaddy.denied", "What a denylist held back."),
             verification_failures: counter(
                 "cachedaddy.verification_failures",
                 "Fetched bodies refused for a wrong digest or size.",
