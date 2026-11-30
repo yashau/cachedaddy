@@ -1086,13 +1086,7 @@ impl Harness {
         .await
         .unwrap();
         let address = server.addresses().await[0];
-        let internal = match setup.internal {
-            Some(internal) => {
-                let endpoint = fetcher.stream_between_replicas(&internal).unwrap();
-                Some(server.start_internal(endpoint).await.unwrap())
-            }
-            None => None,
-        };
+        let internal = internal(setup.internal, &fetcher, &server).await;
         Self {
             _dir: dir,
             upstream,
@@ -1198,6 +1192,16 @@ impl Harness {
         let Self { _dir: dir, .. } = self;
         (drained, dir)
     }
+}
+
+/// Streams between replicas when `settings` asks: the internal listener's address.
+async fn internal(
+    settings: Option<crate::settings::Internal>,
+    fetcher: &Fetcher,
+    server: &Server,
+) -> Option<SocketAddr> {
+    let endpoint = fetcher.stream_between_replicas(&settings?).unwrap();
+    Some(server.start_internal(endpoint).await.unwrap())
 }
 
 /// The metadata store in `dir`, opened again.
