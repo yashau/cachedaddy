@@ -32,7 +32,7 @@ use sha2::{Digest as _, Sha256};
 use tracing::{info, warn};
 
 use super::memory::{Cached, Reservation};
-use super::{Inner, attributes, coded, once, plain, with_outcome, with_served};
+use super::{Inner, Lookup, attributes, coded, once, plain, with_outcome, with_served};
 use crate::deny::DenyList;
 use crate::handler::{MinAgeNote, Response, Served};
 use crate::min_age::{self, Mode, Policy};
@@ -441,8 +441,14 @@ impl Inner {
                 return Ok(response);
             }
         }
+        // The client's request is answered from this listing alone: it counts as the client's.
         let response = Arc::clone(self)
-            .cached(Arc::clone(route), base.clone(), base_plan.clone())
+            .cached(
+                Arc::clone(route),
+                base.clone(),
+                base_plan.clone(),
+                Lookup::Client,
+            )
             .await?;
         let served = response.extensions().get::<Served>().cloned();
         let warning = response.headers().get(header::WARNING).cloned();
@@ -714,7 +720,12 @@ impl Inner {
         cacheable(&request, &plan)?;
         let path = request.path.clone();
         let response = Arc::clone(&self)
-            .cached(Arc::clone(route), request, plan)
+            .cached(
+                Arc::clone(route),
+                request,
+                plan,
+                Lookup::For("release_time"),
+            )
             .await?;
         match self.read(&path, response).await {
             Ok(Ok((document, held))) => Ok(Some(Read { document, held })),
@@ -919,7 +930,12 @@ impl Inner {
             return Ok(());
         }
         let response = Arc::clone(self)
-            .cached(Arc::clone(route), base.clone(), base_plan.clone())
+            .cached(
+                Arc::clone(route),
+                base.clone(),
+                base_plan.clone(),
+                Lookup::For("release_time"),
+            )
             .await?;
         let read = match self.read(&base.path, response).await {
             Ok(Ok((document, held))) => Read { document, held },
@@ -1059,7 +1075,12 @@ impl Inner {
         let plan = route.protocol.classify(&base)?;
         cacheable(&base, &plan)?;
         let response = Arc::clone(self)
-            .cached(Arc::clone(route), base.clone(), plan)
+            .cached(
+                Arc::clone(route),
+                base.clone(),
+                plan,
+                Lookup::For("release_time"),
+            )
             .await?;
         let read = match self.read(&base.path, response).await {
             Ok(Ok((document, held))) => Read { document, held },

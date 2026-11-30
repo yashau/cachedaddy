@@ -14,7 +14,7 @@ use http::{StatusCode, header};
 use http_body_util::BodyExt as _;
 
 use super::memory::Reservation;
-use super::{Inner, REWRITE_FACTOR, plain, with_outcome};
+use super::{Inner, Lookup, REWRITE_FACTOR, plain, with_outcome};
 use crate::handler::Response;
 use crate::route::Route;
 
@@ -67,7 +67,12 @@ impl Inner {
         }
         let path = dependency.path.clone();
         let response = Arc::clone(self)
-            .cached(Arc::clone(route), dependency, plan)
+            .cached(
+                Arc::clone(route),
+                dependency,
+                plan,
+                Lookup::For("dependency"),
+            )
             .await?;
         let read = self.read(&path, response).await;
         // Out of reach: the protocol's plan without it, if it has one.

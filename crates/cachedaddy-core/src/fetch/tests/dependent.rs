@@ -130,3 +130,34 @@ async fn a_document_out_of_reach_plans_the_protocols_fallback() {
     assert_eq!(h.get("/x/z/pointer/i/hello").await.status, 502);
     h.stop().await;
 }
+
+#[tokio::test]
+async fn a_dependency_lookup_is_counted_apart_from_the_clients_requests() {
+    let h = Harness::new().await;
+    let lookups = |result: &str| {
+        let text = h.metrics.render().unwrap();
+        text.lines()
+            .filter(|line| {
+                line.starts_with("cachedaddy_lookups_total")
+                    && line.contains("kind=\"dependency\"")
+                    && line.contains(&format!("result=\"{result}\""))
+            })
+            .filter_map(|line| line.rsplit(' ').next()?.parse::<u64>().ok())
+            .sum::<u64>()
+    };
+    // Cold: the client's request is one miss; its document's fetch is a dependency lookup.
+    assert_eq!(h.get("/x/h/pointer/i/hello").await.status, 200);
+    assert_eq!(h.metric("cachedaddy_misses_total"), 1);
+    assert_eq!(h.metric("cachedaddy_hits_total"), 0);
+    assert_eq!(lookups("miss"), 1);
+    // Warm: one hit for one request, the document's lookup apart.
+    assert_eq!(h.get("/x/h/pointer/i/hello").await.status, 200);
+    assert_eq!(h.metric("cachedaddy_hits_total"), 1);
+    assert_eq!(h.metric("cachedaddy_misses_total"), 1);
+    assert_eq!(lookups("hit"), 1);
+    // A client asking for the document itself is a client's hit.
+    assert_eq!(h.get("/h/pointer/i/hello").await.status, 200);
+    assert_eq!(h.metric("cachedaddy_hits_total"), 2);
+    assert_eq!(lookups("hit"), 1);
+    h.stop().await;
+}

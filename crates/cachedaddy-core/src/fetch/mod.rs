@@ -109,6 +109,49 @@ const CONNECTION_BUFFER: u64 = 128 * 1024;
 /// error because nothing was cached.
 const WARN_EVERY: Duration = Duration::from_mins(1);
 
+/// Whose lookup a request served from the cache is, for the request counters.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Lookup {
+    /// A client's request: counted in `cachedaddy.hits`, `cachedaddy.misses` and the other
+    /// request counters.
+    Client,
+    /// A document the cache reads for another request, of `kind`: `dependency` (the document a
+    /// [`Class::Dependent`] request is planned from), `release_time` (a listing dating an
+    /// artefact, or a further document of release times) or `checksum` (a document naming a
+    /// download's digest). Counted in `cachedaddy.lookups` alone, so each client request counts
+    /// once in the request counters and a hit ratio from them is the clients'.
+    For(&'static str),
+}
+
+/// What a lookup came to, as the request counters count it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Counted {
+    Hit,
+    Miss,
+    Coalesced,
+    Negative,
+    Stale,
+    Revalidation,
+    NotModified,
+    RevalidateTimeout,
+}
+
+impl Counted {
+    /// Its `result` in `cachedaddy.lookups`.
+    const fn name(self) -> &'static str {
+        match self {
+            Self::Hit => "hit",
+            Self::Miss => "miss",
+            Self::Coalesced => "coalesced",
+            Self::Negative => "negative",
+            Self::Stale => "stale",
+            Self::Revalidation => "revalidation",
+            Self::NotModified => "not_modified",
+            Self::RevalidateTimeout => "revalidate_timeout",
+        }
+    }
+}
+
 /// How long an immutable object is fresh, for the `Cache-Control` of a document filtered from
 /// one.
 const IMMUTABLE_LEFT: Duration = cachedaddy_api::IMMUTABLE_MAX_AGE;
@@ -1009,6 +1052,8 @@ struct Job {
     route: Arc<Route>,
     request: Request,
     plan: Plan,
+    /// Whose request leads the fetch, for the request counters.
+    lookup: Lookup,
     key: EntryKey,
     stale: Option<Entry>,
     /// Digests the body must match besides the plan's SHA-256: the request's
@@ -1082,7 +1127,8 @@ impl Inner {
             Class::PassThrough => Ok(self.pass_through(&route, &request, &plan).await),
             Class::Write => self.write(route, request, None).await,
             Class::Immutable | Class::Mutable { .. } => {
-                self.cached_released(route, request, plan, released).await
+                self.cached_released(route, request, plan, released, Lookup::Client)
+                    .await
             }
         }
     }
@@ -1243,13 +1289,52 @@ impl Inner {
         Ok(any)
     }
 
+    /// Counts what a lookup came to: in the request counters for a client's request, in
+    /// `cachedaddy.lookups` (by `kind` and `result`) for a document read for another request.
+    fn count(&self, route: &Route, lookup: Lookup, outcome: Counted) {
+        let attributes = attributes(route);
+        let requests = &self.metrics.requests;
+        match lookup {
+            Lookup::Client => {
+                let counter = match outcome {
+                    Counted::Hit => &requests.hits,
+                    Counted::Miss => &requests.misses,
+                    Counted::Coalesced => &requests.coalesced,
+                    Counted::Negative => &requests.negative_hits,
+                    Counted::Stale => &requests.stale,
+                    Counted::Revalidation => &requests.revalidations,
+                    Counted::NotModified => &requests.not_modified,
+                    Counted::RevalidateTimeout => &requests.revalidate_timeouts,
+                };
+                counter.add(1, &attributes);
+            }
+            Lookup::For(kind) => {
+                let [cache, ecosystem] = attributes;
+                requests.lookups.add(
+                    1,
+                    &[
+                        cache,
+                        ecosystem,
+                        KeyValue::new("kind", kind),
+                        KeyValue::new("result", outcome.name()),
+                    ],
+                );
+            }
+        }
+    }
+
+    /// Serves a document the cache reads for another request (a dependency, release times, a
+    /// checksum document, or the listing a filtered one is made from) as it serves a client:
+    /// looked up, coalesced, revalidated, stale on upstream failure; counted as `lookup` says.
     async fn cached(
         self: Arc<Self>,
         route: Arc<Route>,
         request: Request,
         plan: Plan,
+        lookup: Lookup,
     ) -> Result<Response> {
-        self.cached_released(route, request, plan, None).await
+        self.cached_released(route, request, plan, None, lookup)
+            .await
     }
 
     /// [`Inner::cached`], recording `released` (an artefact's release time, see [`aged`]) with
@@ -1260,6 +1345,7 @@ impl Inner {
         request: Request,
         plan: Plan,
         released: Option<SystemTime>,
+        lookup: Lookup,
     ) -> Result<Response> {
         // A rewritten document names the cache as the client reached it, so each base URL (each
         // alias) has its own entry.
@@ -1271,7 +1357,6 @@ impl Inner {
                 plan.key.clone()
             },
         };
-        let attributes = attributes(&route);
         // Whatever is found is pinned before it is used; a pin that had to wait for an eviction
         // of it looks again, since what was found may be gone. A miss joins the key's fetch in
         // flight, or leads one.
@@ -1284,7 +1369,7 @@ impl Inner {
             let mut current = None;
             match found {
                 Some(negative @ Cached::Negative { .. }) => {
-                    self.metrics.requests.negative_hits.add(1, &attributes);
+                    self.count(&route, lookup, Counted::Negative);
                     let response = with_outcome(remembered(&negative), "negative", None);
                     return Ok(with_served(response, &key, None, None));
                 }
@@ -1314,7 +1399,7 @@ impl Inner {
                             .serve_entry(&route, &request, &plan, &key, &entry, None, pin)
                             .await?
                         {
-                            self.metrics.requests.hits.add(1, &attributes);
+                            self.count(&route, lookup, Counted::Hit);
                             let response = with_outcome(response, "hit", None);
                             return Ok(with_served(response, &key, Some(entry.fetched_at), None));
                         }
@@ -1345,6 +1430,7 @@ impl Inner {
                 route: Arc::clone(&route),
                 request: request.clone(),
                 plan: plan.clone(),
+                lookup,
                 key: key.clone(),
                 checksums: route.protocol.request_checksums(&request, &plan),
                 later: Mutex::new(None),
@@ -1355,10 +1441,12 @@ impl Inner {
             let task = Arc::clone(&self).spawn_fetch(Arc::clone(&flight), job);
             let _ = flight.task.set(task.abort_handle());
         } else {
-            self.metrics.requests.coalesced.add(1, &attributes);
+            self.count(&route, lookup, Counted::Coalesced);
         }
-        self.serve_flight(&route, &request, &plan, &key, &flight, leader, stale_copy)
-            .await
+        self.serve_flight(
+            &route, &request, &plan, &key, &flight, leader, lookup, stale_copy,
+        )
+        .await
     }
 
     /// The fetch in flight for `key` to join, or a new one this request leads (renewing `stale`,
@@ -1395,7 +1483,7 @@ impl Inner {
         request: &Request,
         plan: &Plan,
         key: &EntryKey,
-        flight: &Flight,
+        (flight, lookup): (&Flight, Lookup),
         stale: Option<Entry>,
     ) -> Result<std::result::Result<State, Response>> {
         let late = route
@@ -1410,7 +1498,7 @@ impl Inner {
             return Ok(Ok(started));
         }
         if let Some(response) = self
-            .revalidation_late(route, request, plan, key, &entry, limit.0)
+            .revalidation_late(route, request, plan, key, &entry, (limit.0, lookup))
             .await?
         {
             return Ok(Err(response));
@@ -1429,7 +1517,7 @@ impl Inner {
         plan: &Plan,
         key: &EntryKey,
         entry: &Entry,
-        limit: Duration,
+        (limit, lookup): (Duration, Lookup),
     ) -> Result<Option<Response>> {
         let (pin, _) = self.pins.pin(Some(key), Some(entry.digest)).await;
         let Some(response) = self
@@ -1447,12 +1535,8 @@ impl Inner {
             return Ok(None);
         };
         debug!(cache = %route.name, key = %key.key, ?limit, "the revalidation is taking longer than revalidate_timeout; serving the stale copy");
-        let attributes = attributes(route);
-        self.metrics
-            .requests
-            .revalidate_timeouts
-            .add(1, &attributes);
-        self.metrics.requests.stale.add(1, &attributes);
+        self.count(route, lookup, Counted::RevalidateTimeout);
+        self.count(route, lookup, Counted::Stale);
         let response = with_outcome(response, "stale", None);
         Ok(Some(with_served(
             response,
@@ -1488,10 +1572,11 @@ impl Inner {
         key: &EntryKey,
         flight: &Arc<Flight>,
         leader: bool,
+        lookup: Lookup,
         stale: Option<Entry>,
     ) -> Result<Response> {
         let progress = match self
-            .started_or_late(route, request, plan, key, flight, stale)
+            .started_or_late(route, request, plan, key, (flight, lookup), stale)
             .await?
         {
             Ok(progress) => progress,
@@ -1531,7 +1616,7 @@ impl Inner {
                 }
             }
             State::Settled(Settled::Stale(entry)) => {
-                self.metrics.requests.stale.add(1, &attributes(route));
+                self.count(route, lookup, Counted::Stale);
                 let (pin, _) = self.pins.pin(Some(key), Some(entry.digest)).await;
                 match self
                     .serve_entry(
@@ -1970,7 +2055,6 @@ impl Inner {
     /// Fetches and settles.
     async fn fetch(&self, flight: &Arc<Flight>, job: &Job) {
         let route = &job.route;
-        let attributes = attributes(route);
         let Some(_buffers) = self.memory.reserve(FETCH_BUFFER).await else {
             flight.settle(Settled::Status(
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -1980,7 +2064,7 @@ impl Inner {
         };
         let mut stale = job.stale.as_ref();
         if stale.is_some() {
-            self.metrics.requests.revalidations.add(1, &attributes);
+            self.count(route, job.lookup, Counted::Revalidation);
         }
         if let Some(old) = stale
             && let Some(field) = route.protocol.head_validator(&job.plan)
@@ -2005,7 +2089,6 @@ impl Inner {
     /// deleted them), so nothing is settled and the caller asks again without validators.
     async fn fetch_once(&self, flight: &Arc<Flight>, job: &Job, stale: Option<&Entry>) -> bool {
         let route = &job.route;
-        let attributes = attributes(route);
         let answer = self
             .client
             .first(
@@ -2033,7 +2116,7 @@ impl Inner {
                     flight.settle(Settled::Stale(old.clone()));
                     return true;
                 }
-                self.metrics.requests.misses.add(1, &attributes);
+                self.count(route, job.lookup, Counted::Miss);
                 if job.plan.rewrite {
                     self.rewrite(flight, job, answer).await;
                 } else {
@@ -2041,7 +2124,7 @@ impl Inner {
                 }
             }
             Ok(answer) if answer.status == StatusCode::NOT_MODIFIED && stale.is_some() => {
-                self.metrics.requests.not_modified.add(1, &attributes);
+                self.count(route, job.lookup, Counted::NotModified);
                 if let Some(old) = stale
                     && self.renew_entry(flight, job, old, &answer.headers).await == Renewal::Gone
                 {
