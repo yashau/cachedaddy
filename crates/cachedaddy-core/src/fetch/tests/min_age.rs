@@ -65,6 +65,16 @@ pub(crate) fn aged(request: &Request) -> Option<Aged> {
             source: None,
             view: String::new(),
         })),
+        "mx" => {
+            let mut parts = rest.splitn(3, '/');
+            let (version, _, listed) = (parts.next()?, parts.next()?, parts.next()?);
+            Some(Aged::Artefact(Artefact {
+                package: PACKAGE.to_owned(),
+                version: version.to_owned(),
+                released: None,
+                listing: Source::path(format!("/ml/{listed}")),
+            }))
+        }
         "mz" | "mg" => {
             let (version, listed) = rest.split_once('/')?;
             Some(Aged::Artefact(Artefact {
@@ -166,7 +176,7 @@ pub(crate) fn withhold(request: &Request, document: Document, held: &[String]) -
 
 const DAY: u64 = 86_400;
 
-fn setup(age: Duration, mode: Mode) -> Setup {
+pub(crate) fn setup(age: Duration, mode: Mode) -> Setup {
     let settings = Settings {
         age: Some(HumanDuration(age)),
         mode: Some(mode),

@@ -37,6 +37,7 @@ use crate::{Drained, InProcessCoordinator, Metrics, Route, RouteTable, Server, S
 mod dependent;
 mod min_age;
 mod parts;
+mod replicas;
 mod telemetry;
 mod timeouts;
 mod write;
@@ -452,6 +453,11 @@ async fn upstream_answer(
                 data_body(len, Some(Arc::clone(&state))),
             )
         }
+        // `/gated` without a length: only the stream's end says whether the body is whole.
+        ["gated-chunked", len] => {
+            let len: u64 = len.parse().unwrap();
+            reply(200, &[], data_body(len, Some(Arc::clone(&state))))
+        }
         ["ranged", mode, len] => parts::ranged(&state, headers, mode, len.parse().unwrap()),
         ["chunked", len] => {
             let len: u64 = len.parse().unwrap();
@@ -739,6 +745,13 @@ impl Protocol for Proto {
                 let (version, _) = rest.split_once('/').ok_or(Error::NotFound)?;
                 plan.upstreams = vec![upstream(format!("{}/blob/{version}", self.upstream))];
             }
+            // `mx/<version>/<len>/rel/<spec>`: an artefact of that listing whose upstream is
+            // `/gated/<len>`, held halfway until the test lets it go.
+            "mx" => {
+                let mut parts = rest.splitn(3, '/');
+                let (_, len) = (parts.next(), parts.next().ok_or(Error::NotFound)?);
+                plan.upstreams = vec![upstream(format!("{}/gated/{len}", self.upstream))];
+            }
             "z" => plan.upstreams = vec![upstream(format!("{}/{rest}", self.dead))],
             _ => return Err(Error::NotFound),
         }
@@ -986,6 +999,8 @@ pub(crate) struct Harness {
     pub(crate) blob: Arc<dyn BlobStore>,
     pub(crate) metadata: Arc<dyn MetadataStore>,
     pub(crate) metrics: Arc<Metrics>,
+    /// The internal listener's address, when it runs one.
+    pub(crate) internal: Option<SocketAddr>,
 }
 
 /// Wraps the stores the harness opens, as a test double does.
@@ -1008,6 +1023,8 @@ pub(crate) struct Setup {
     pub(crate) auth: Vec<(String, Arc<dyn cachedaddy_api::AuthScheme>)>,
     /// The cache's minimum release age; none by default.
     pub(crate) min_age: Option<Arc<crate::min_age::Policy>>,
+    /// The internal listener other replicas stream from; none by default.
+    pub(crate) internal: Option<crate::settings::Internal>,
     /// Timeouts of the fake upstream's own (`fetch.upstreams`, keyed by its URL and port).
     pub(crate) upstream_timeouts: Option<crate::settings::UpstreamTimeouts>,
 }
@@ -1039,6 +1056,7 @@ impl Default for Setup {
             telemetry: None,
             auth: Vec::new(),
             min_age: None,
+            internal: None,
             upstream_timeouts: None,
         }
     }
@@ -1138,6 +1156,7 @@ impl Harness {
         .await
         .unwrap();
         let address = server.addresses().await[0];
+        let internal = internal(setup.internal, &fetcher, &server).await;
         Self {
             _dir: dir,
             upstream,
@@ -1148,6 +1167,7 @@ impl Harness {
             blob,
             metadata,
             metrics,
+            internal,
         }
     }
 
@@ -1242,6 +1262,16 @@ impl Harness {
         let Self { _dir: dir, .. } = self;
         (drained, dir)
     }
+}
+
+/// Streams between replicas when `settings` asks: the internal listener's address.
+async fn internal(
+    settings: Option<crate::settings::Internal>,
+    fetcher: &Fetcher,
+    server: &Server,
+) -> Option<SocketAddr> {
+    let endpoint = fetcher.stream_between_replicas(&settings?).unwrap();
+    Some(server.start_internal(endpoint).await.unwrap())
 }
 
 /// The metadata store in `dir`, opened again.
