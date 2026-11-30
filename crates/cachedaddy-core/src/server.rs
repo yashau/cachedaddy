@@ -321,9 +321,26 @@ impl Server {
     /// If its address cannot be bound, its TLS files cannot be loaded, or it was started
     /// already.
     pub async fn start_internal(&self, endpoint: Endpoint) -> Result<SocketAddr, StartError> {
+        self.start_internal_from(endpoint, Inherited::none(self.reuse_port))
+            .await
+    }
+
+    /// [`Server::start_internal`] on the socket in `inherited` bound to its address, if there
+    /// is one, else on one bound as there. A caller that must know the port before the endpoint
+    /// names it (other replicas dial the address it advertises) binds the socket first and
+    /// hands it over, so no other process can take the port in between.
+    ///
+    /// # Errors
+    ///
+    /// As [`Server::start_internal`].
+    pub async fn start_internal_from(
+        &self,
+        endpoint: Endpoint,
+        mut inherited: Inherited,
+    ) -> Result<SocketAddr, StartError> {
         let address = endpoint.settings.address;
         let settings = Settings::internal(&endpoint.settings).map_err(StartError::Tls)?;
-        let socket = bind(address, &mut Inherited::none(self.reuse_port)).await?;
+        let socket = bind(address, &mut inherited).await?;
         let running = Running::start(
             socket,
             address,

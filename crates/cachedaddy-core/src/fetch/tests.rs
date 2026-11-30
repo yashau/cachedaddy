@@ -1071,6 +1071,9 @@ pub(crate) struct Setup {
     pub(crate) deny: Option<Arc<crate::deny::DenyList>>,
     /// The internal listener other replicas stream from; none by default.
     pub(crate) internal: Option<crate::settings::Internal>,
+    /// The socket bound to the internal listener's address, held from before its address was
+    /// chosen so no other test can take the port; bound at start when none.
+    pub(crate) internal_socket: Option<std::net::TcpListener>,
     /// Timeouts of the fake upstream's own (`fetch.upstreams`, keyed by its URL and port).
     pub(crate) upstream_timeouts: Option<crate::settings::UpstreamTimeouts>,
 }
@@ -1105,6 +1108,7 @@ impl Default for Setup {
             min_age: None,
             deny: None,
             internal: None,
+            internal_socket: None,
             upstream_timeouts: None,
         }
     }
@@ -1202,7 +1206,7 @@ impl Harness {
         .await
         .unwrap();
         let address = server.addresses().await[0];
-        let internal = internal(setup.internal, &fetcher, &server).await;
+        let internal = internal(setup.internal, setup.internal_socket, &fetcher, &server).await;
         Self {
             _dir: dir,
             upstream,
@@ -1316,14 +1320,22 @@ impl Harness {
     }
 }
 
-/// Streams between replicas when `settings` asks: the internal listener's address.
+/// Streams between replicas when `settings` asks, on `socket` if one is bound already: the
+/// internal listener's address.
 async fn internal(
     settings: Option<crate::settings::Internal>,
+    socket: Option<std::net::TcpListener>,
     fetcher: &Fetcher,
     server: &Server,
 ) -> Option<SocketAddr> {
     let endpoint = fetcher.stream_between_replicas(&settings?).unwrap();
-    Some(server.start_internal(endpoint).await.unwrap())
+    let inherited = crate::Inherited::from_sockets(socket.into_iter().collect());
+    Some(
+        server
+            .start_internal_from(endpoint, inherited)
+            .await
+            .unwrap(),
+    )
 }
 
 /// The metadata store in `dir`, opened again.

@@ -63,13 +63,13 @@ impl Coordinator for Named {
     }
 }
 
-/// A port nothing listens on now, for an internal listener to bind (it must name its port).
-fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
+/// A socket for an internal listener, bound to a free port and held until the listener takes
+/// it: the listener must name its port before it starts (other replicas dial it), and a port
+/// only picked and let go could be taken by another test in between.
+fn socket() -> (std::net::TcpListener, u16) {
+    let socket = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = socket.local_addr().unwrap().port();
+    (socket, port)
 }
 
 fn internal(port: u16, secret: &str) -> Internal {
@@ -87,14 +87,17 @@ fn internal(port: u16, secret: &str) -> Internal {
 /// A replica's setup: `internal` if it runs an internal listener, `me` as its leases' owner.
 struct Replica {
     internal: Option<Internal>,
+    /// The internal listener's socket, bound already.
+    socket: Option<std::net::TcpListener>,
     me: String,
 }
 
 /// A listening replica with `secret`.
 fn listening(secret: &str) -> Replica {
-    let port = free_port();
+    let (socket, port) = socket();
     Replica {
         internal: Some(internal(port, secret)),
+        socket: Some(socket),
         me: format!("http://127.0.0.1:{port}"),
     }
 }
@@ -128,6 +131,7 @@ async fn pair_each(
     let a_harness = Harness::with(Setup {
         coordinator: Some(coordinator(a.me)),
         internal: a.internal,
+        internal_socket: a.socket,
         ..base_a()
     })
     .await;
@@ -135,6 +139,7 @@ async fn pair_each(
     let b_harness = Harness::with(Setup {
         coordinator: Some(coordinator(b.me)),
         internal: b.internal,
+        internal_socket: b.socket,
         wrap: Some(Box::new(move |_, _| (blob, metadata))),
         ..base_b()
     })
@@ -273,6 +278,7 @@ async fn a_holder_without_an_internal_listener_falls_back() {
     let closed = ClosedPort::new();
     let off = Replica {
         internal: None,
+        socket: None,
         me: format!("http://{}", closed.address),
     };
     let (a, b) = pair(off, listening(SECRET)).await;
@@ -282,6 +288,7 @@ async fn a_holder_without_an_internal_listener_falls_back() {
 
     let none = Replica {
         internal: None,
+        socket: None,
         me: "cache-1/4242".to_owned(),
     };
     let (a, b) = pair(none, listening(SECRET)).await;
@@ -365,13 +372,50 @@ async fn ask(address: SocketAddr, secret: &str, time: SystemTime, nonce: &str) -
         .as_u16()
 }
 
+/// The internal listener starts on the socket bound for it before its address was named, so
+/// the port it advertises is never one another process took in between.
+#[tokio::test]
+async fn the_internal_listener_starts_on_the_socket_bound_for_it() {
+    let (socket, port) = socket();
+    let a = Harness::with(Setup {
+        internal: Some(internal(port, SECRET)),
+        internal_socket: Some(socket),
+        ..Setup::default()
+    })
+    .await;
+    let address = a.internal.unwrap();
+    assert_eq!(address, SocketAddr::from(([127, 0, 0, 1], port)));
+    // It is that socket, serving the endpoint.
+    let response = raw_get(address).await;
+    assert!(
+        response.starts_with("HTTP/1.1 404") && response.contains("not an internal path"),
+        "{response}"
+    );
+    a.stop().await;
+}
+
+/// The whole answer to a plain `GET /` at `address`.
+async fn raw_get(address: SocketAddr) -> String {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
+    stream
+        .write_all(b"GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    let mut text = String::new();
+    stream.read_to_string(&mut text).await.unwrap();
+    text
+}
+
 /// The internal listener accepts a request signed with the secret once, within the window:
 /// sent again it is a replay, signed too long ago (or ahead) it has expired, and signed with
 /// another secret it is refused. Each refusal is counted by its reason.
 #[tokio::test]
 async fn the_internal_listener_refuses_wrong_expired_and_replayed_signatures() {
+    let (socket, port) = socket();
     let a = Harness::with(Setup {
-        internal: Some(internal(free_port(), SECRET)),
+        internal: Some(internal(port, SECRET)),
+        internal_socket: Some(socket),
         ..Setup::default()
     })
     .await;
@@ -454,13 +498,15 @@ async fn a_streamed_body_that_does_not_verify_is_cut_and_never_committed() {
             owners: Arc::clone(&owners),
             me: format!("http://{holder}"),
         };
+        let (socket, port) = socket();
         let b = Harness::with(Setup {
             coordinator: Some(Arc::new(Named {
                 shared,
                 owners,
                 me: "unused".to_owned(),
             })),
-            internal: Some(internal(free_port(), SECRET)),
+            internal: Some(internal(port, SECRET)),
+            internal_socket: Some(socket),
             ..Setup::default()
         })
         .await;

@@ -205,22 +205,21 @@ impl Replica {
     ) -> Self {
         let scratch = tempfile::tempdir().unwrap();
         // Its leases name the replica, or with an internal listener [internal] names its
-        // endpoint in them.
-        let (owner, internal) = if streaming {
-            let port = std::net::TcpListener::bind("127.0.0.1:0")
-                .unwrap()
-                .local_addr()
-                .unwrap()
-                .port();
+        // endpoint in them. The listener's socket is bound now and held until it starts, so no
+        // other test takes the port its configuration names.
+        let (owner, internal, socket) = if streaming {
+            let socket = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = socket.local_addr().unwrap().port();
             (
                 String::new(),
                 format!(
                     "[internal]\naddress = \"127.0.0.1:{port}\"\nsecret = \"{}\"\n",
                     "k".repeat(32)
                 ),
+                Some(socket),
             )
         } else {
-            (format!("owner = \"{name}\""), String::new())
+            (format!("owner = \"{name}\""), String::new(), None)
         };
         let tls =
             std::env::var("CACHEDADDY_TEST_PG_TLS").unwrap_or_else(|_| "verify-full".to_owned());
@@ -332,7 +331,11 @@ impl Replica {
         .unwrap();
         let address = server.addresses().await[0];
         if let Some(endpoint) = endpoint {
-            server.start_internal(endpoint).await.unwrap();
+            let inherited = Inherited::from_sockets(socket.into_iter().collect());
+            server
+                .start_internal_from(endpoint, inherited)
+                .await
+                .unwrap();
         }
         Self {
             address,
