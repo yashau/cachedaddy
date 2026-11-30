@@ -1,0 +1,12 @@
+POST /o/r.git/git-upload-pack
+content-type: application/x-git-upload-pack-request
+git-protocol: version=2
+--
+0014command=ls-refs
+0015agent=git/2.43.0
+00010009peel
+000csymrefs
+0014ref-prefix HEAD
+0000
+--
+

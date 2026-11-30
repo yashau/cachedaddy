@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/*"]
+members = ["crates/*", "fuzz"]
 
 [workspace.package]
 version = "0.0.0"
@@ -14,6 +14,7 @@ publish = false
 # Every dependency's version, once; members name them with `workspace = true`. Each is in
 # design.md's "Crates considered" table.
 [workspace.dependencies]
+cachedaddy = { path = "crates/cachedaddy" }
 cachedaddy-acme = { path = "crates/cachedaddy-acme" }
 cachedaddy-api = { path = "crates/cachedaddy-api" }
 cachedaddy-auth-github = { path = "crates/cachedaddy-auth-github" }
@@ -49,6 +50,8 @@ cachedaddy-proto-oci = { path = "crates/cachedaddy-proto-oci" }
 cachedaddy-proto-pypi = { path = "crates/cachedaddy-proto-pypi" }
 cachedaddy-proto-rpm = { path = "crates/cachedaddy-proto-rpm" }
 cachedaddy-proto-tuf = { path = "crates/cachedaddy-proto-tuf" }
+# Structure-aware fuzz inputs: the fuzz targets build typed inputs from libFuzzer's bytes.
+arbitrary = { version = "1.5.0", features = ["derive"] }
 async-compression = { version = "0.4.54", default-features = false }
 base64 = "0.23.1"
 # Client passwords: Argon2id PHC strings, and bcrypt for hashes from `htpasswd -B`.
@@ -73,6 +76,8 @@ hyper-rustls = { version = "0.27.10", default-features = false }
 hyper-util = { version = "0.1.21", default-features = false }
 # The ACME client (RFC 8555, with renewal information, RFC 9773).
 instant-acme = { version = "0.8.5", default-features = false }
+# libFuzzer, for the fuzz targets in fuzz/ (cargo fuzz).
+libfuzzer-sys = "0.4.13"
 listenfd = "1.0.2"
 object_store = { version = "0.14.2", default-features = false }
 opentelemetry = { version = "0.33.1", default-features = false }

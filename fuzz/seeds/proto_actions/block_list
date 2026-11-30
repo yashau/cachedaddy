@@ -1,0 +1,6 @@
+PUT /upload/x?sig=y&comp=blocklist
+content-type: application/xml
+--
+<?xml version="1.0" encoding="utf-8"?><BlockList><Latest>QUFBQQ==</Latest><Latest>QkJCQg==</Latest></BlockList>
+--
+

@@ -1,0 +1,76 @@
+# An apt cache on one node: filesystem blobs, redb metadata.
+# `cachedaddy check-config --config docs/examples/apt.toml` prints it resolved, defaults filled in.
+# The reference is design.md, "apt".
+
+# Plain HTTP on port 80, which most apt sources use (and minimal images, with no CA bundle, can
+# only use): apt checks the archive's signature on InRelease itself, so HTTP is safe (apt-secure).
+[[listener]]
+address = "[::]:80"
+
+[[listener]]
+address = "[::]:443"
+tls = { cert = "/etc/cachedaddy/cert.pem", key = "/etc/cachedaddy/key.pem" }
+
+# Every repository under its own path: `deb http://apt.cache.example.org/ubuntu noble main`.
+# InRelease, Release and the index files by name are fresh for 2 minutes; by-hash index files
+# and pool files are kept until evicted, by-hash ones verified against their SHA-256.
+#
+# The upstream hosts are names of the cache too, so apt can also use it as a proxy
+# (`Acquire::http::Proxy "http://apt.cache.example.org/";`), for these repositories only: a
+# request for any other host or path is 404. That needs `path_prefix = "/"`, as here.
+[[cache]]
+name = "apt"
+type = "apt"
+hosts = [
+  "apt.cache.example.org",
+  "archive.ubuntu.com",
+  "security.ubuntu.com",
+  "deb.debian.org",
+  "download.docker.com",
+  "apt.postgresql.org",
+]
+max_size = "200GiB"
+
+[[cache.repository]]
+path = "/ubuntu"
+# Mirrors are tried in order on a connect error, a timeout or a 5xx.
+upstream = ["http://archive.ubuntu.com/ubuntu", "http://us.archive.ubuntu.com/ubuntu"]
+
+[[cache.repository]]
+path = "/ubuntu-security"
+upstream = "http://security.ubuntu.com/ubuntu"
+# Security updates show a minute sooner.
+release_ttl = "1m"
+
+[[cache.repository]]
+path = "/debian"
+upstream = "http://deb.debian.org/debian"
+
+[[cache.repository]]
+path = "/debian-security"
+upstream = "http://deb.debian.org/debian-security"
+
+# Third-party repositories keep their own signing keys: the client's `signed-by` keyring is the
+# vendor's, unchanged. Neither publishes by-hash indexes, so their index files are fetched by name,
+# each bound to its suite's InRelease.
+[[cache.repository]]
+path = "/docker/ubuntu"
+upstream = "https://download.docker.com/linux/ubuntu"
+# Only the suites this site uses.
+paths = ["/dists/noble/**", "/dists/resolute/**", "/pool/**"]
+
+[[cache.repository]]
+path = "/postgresql"
+upstream = "https://apt.postgresql.org/pub/repos/apt"
+
+[blob]
+type = "fs"
+path = "/var/lib/cachedaddy/blobs"
+
+[metadata]
+type = "redb"
+path = "/var/lib/cachedaddy/metadata.redb"
+
+--
+LOG__LEVEL=debug
+LIMITS__MAX_CONNECTIONS=10

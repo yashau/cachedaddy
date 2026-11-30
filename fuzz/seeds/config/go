@@ -1,0 +1,52 @@
+# Go module caches on one node: filesystem blobs, redb metadata.
+# `cachedaddy check-config --config docs/examples/go.toml` prints it resolved, defaults filled in.
+# The reference is design.md, "Go modules".
+#
+# Clients name the cache as their only proxy, and keep GOSUMDB at its default: the go command
+# finds /sumdb/sum.golang.org/supported on the cache and verifies every module through it.
+#   GOPROXY=https://cache.example.org/go        (go mod download, go build, go get, go install)
+#   GOPROXY=http://cache.example.org:8080/go    (plain HTTP works for a proxy; GOINSECURE is
+#                                                 for direct fetches and is not needed)
+# No ",direct": a module the cache cannot get is an error, not a fetch behind the cache's back.
+
+[[listener]]
+address = "[::]:443"
+tls = { cert = "/etc/cachedaddy/cert.pem", key = "/etc/cachedaddy/key.pem" }
+
+[[listener]]
+address = "[::]:8080"
+
+# The Go module mirror and the checksum database, with every default: a version's .info, .mod
+# and .zip kept until evicted, lists, @latest and queries fresh for 10 minutes, a 404 remembered
+# for a minute, sum.golang.org proxied at /go/sumdb/sum.golang.org/.
+[[cache]]
+name = "go"
+type = "go"
+hosts = ["cache.example.org"]
+path_prefix = "/go"
+max_size = "100GiB"
+
+# Another proxy (goproxy.cn, with the checksum database at its own /sumdb/ path, for a network
+# that reaches neither proxy.golang.org nor sum.golang.org), its lists fresh for 2 minutes.
+# goproxy.cn names a module file's MD5 in its ETag, which is not checked, and passes
+# sum.golang.org's SHA-256 ETags on, which are.
+[[cache]]
+name = "go-cn"
+type = "go"
+hosts = ["cache.example.org"]
+path_prefix = "/go-cn"
+upstream = "https://goproxy.cn"
+metadata_ttl = "2m"
+sumdb = { "sum.golang.org" = "https://goproxy.cn/sumdb/sum.golang.org" }
+
+[blob]
+type = "fs"
+path = "/var/lib/cachedaddy/blobs"
+
+[metadata]
+type = "redb"
+path = "/var/lib/cachedaddy/metadata.redb"
+
+--
+LOG__LEVEL=debug
+LIMITS__MAX_CONNECTIONS=10
