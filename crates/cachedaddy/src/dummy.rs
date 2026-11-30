@@ -47,6 +47,18 @@ pub(crate) struct Settings {
 #[derive(Debug)]
 pub(crate) struct Dummy(#[expect(dead_code, reason = "read only through Debug")] Settings);
 
+/// A dummy metadata store: a shared one, as PostgreSQL is (not [`api::MetadataStore::exclusive`]).
+/// For the handover tests, which need the redb store too.
+#[cfg(feature = "meta-redb")]
+pub(crate) fn shared() -> Dummy {
+    Dummy(Settings {
+        upstream: None,
+        path: None,
+        token: None,
+        ttl: None,
+    })
+}
+
 fn fail<T: Send + 'static>() -> BoxFuture<'static, Result<T>> {
     Box::pin(async { Err(Error::Unavailable("dummy".to_owned())) })
 }
