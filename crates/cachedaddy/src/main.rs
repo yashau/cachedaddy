@@ -10,10 +10,11 @@ use std::task::Poll;
 use std::time::Duration;
 
 use cachedaddy::config::{self, Instances, Loaded, LogFormat};
+use cachedaddy::handover::{self, Control, HandoverError, Releasable, Takeover};
 use cachedaddy::notify::Notifier;
 use cachedaddy::registry::Registry;
 use cachedaddy::{banner, logging, serve};
-use cachedaddy_api::{CacheName, Protocol};
+use cachedaddy_api::{CacheName, MetadataStore, Protocol};
 use cachedaddy_core::evict::{Limits, built_in};
 use cachedaddy_core::{
     Evictor, Fetcher, Inherited, Metrics, Options, Server, Stats, SystemClock, Telemetry,
@@ -40,6 +41,10 @@ enum Command {
         /// The log format, overriding `log.format`.
         #[arg(long, value_enum)]
         log_format: Option<LogFormat>,
+        /// Take over from the process serving with this configuration's `[handover] socket`:
+        /// it drains once this one is ready (Linux).
+        #[arg(long)]
+        handover: bool,
     },
     /// Validate the configuration and print it resolved: defaults filled in, environment
     /// overrides applied, secrets redacted.
@@ -90,7 +95,11 @@ enum MetaCommand {
 
 fn main() -> ExitCode {
     match Cli::parse().command {
-        Command::Serve { config, log_format } => serve(&config, log_format),
+        Command::Serve {
+            config,
+            log_format,
+            handover,
+        } => serve(&config, log_format, handover),
         Command::CheckConfig { config } => check_config(&config),
         Command::Meta { command } => meta_command(command),
         Command::Version => {
@@ -207,7 +216,7 @@ fn check_config(path: &Path) -> ExitCode {
     }
 }
 
-fn serve(path: &Path, log_format: Option<LogFormat>) -> ExitCode {
+fn serve(path: &Path, log_format: Option<LogFormat>, take_over: bool) -> ExitCode {
     // Socket activation changes the environment, so it is read before any thread starts; an
     // error is reported once logging is up.
     let inherited = Inherited::from_env();
@@ -267,11 +276,14 @@ fn serve(path: &Path, log_format: Option<LogFormat>) -> ExitCode {
             Notifier::default()
         });
         run(
-            path, &registry, loaded, inherited, signals, notifier, telemetry,
+            path, &registry, loaded, inherited, signals, notifier, telemetry, take_over,
         )
         .await
     })
 }
+
+/// What [`wait`] returns when a handover asks this process to drain.
+const HANDED_OVER: &str = "handover";
 
 /// SIGTERM, SIGINT and SIGHUP, caught from the start of [`serve`] to its end.
 struct Signals {
@@ -316,8 +328,93 @@ struct Started {
     server: Server,
     metrics: Arc<Metrics>,
     stats: Arc<Stats>,
+    /// The metadata store a handover releases, with `[handover]`.
+    store: Option<handover::Store>,
 }
 
+/// A handover in progress or possible: `[handover]` set.
+struct Handover {
+    settings: config::Handover,
+    /// This process's control socket.
+    control: Arc<Control>,
+    /// Taking over from the process serving now (`serve --handover`), until it drains.
+    takeover: Option<Takeover>,
+}
+
+/// Prepares `[handover]`: warns if queued connections would be reset, binds this process's
+/// control socket and, with `take_over`, asks the serving process to release its store. `None`
+/// without `[handover]`; the exit code if the process should stop (logged).
+async fn prepare_handover(
+    config: &config::Config,
+    take_over: bool,
+    signals: &mut Signals,
+) -> Result<Option<Handover>, ExitCode> {
+    let Some(settings) = config.handover.clone() else {
+        if take_over {
+            error!("--handover needs `[handover] socket` in the configuration");
+            return Err(ExitCode::FAILURE);
+        }
+        return Ok(None);
+    };
+    if let Some(warning) = handover::check_migration() {
+        warn!("{warning}");
+    }
+    let bound = if take_over {
+        Control::bind_beside(&settings.socket).map_err(HandoverError::from)
+    } else {
+        Control::bind(&settings.socket).await
+    };
+    let control = match bound {
+        Ok(control) => Arc::new(control),
+        Err(error) => {
+            error!(%error, "cannot start");
+            return Err(ExitCode::FAILURE);
+        }
+    };
+    let mut asked = None;
+    if take_over {
+        info!(socket = %settings.socket.display(), "taking over from the serving process");
+        let asking = handover::take_over(&settings.socket, settings.timeout.0);
+        let taken = tokio::select! {
+            taken = asking => taken,
+            signal = signals.next() => {
+                info!(signal, "stopping before taking over");
+                control.remove();
+                return Err(ExitCode::SUCCESS);
+            }
+        };
+        match taken {
+            Ok(taken) => asked = Some(taken),
+            Err(error) => {
+                error!(%error, "cannot take over");
+                control.remove();
+                return Err(ExitCode::FAILURE);
+            }
+        }
+    }
+    Ok(Some(Handover {
+        settings,
+        control,
+        takeover: asked,
+    }))
+}
+
+/// Resolves if the serving process gives up on this one taking over; never without one.
+async fn aborted(takeover: Option<&mut Takeover>) {
+    match takeover {
+        Some(takeover) => takeover.aborted().await,
+        None => std::future::pending().await,
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "what serve sets up before the configuration is read, passed on once"
+)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "the process's life in order: start, hand over, serve, drain"
+)]
 async fn run(
     path: &Path,
     registry: &Registry,
@@ -326,6 +423,7 @@ async fn run(
     mut signals: Signals,
     notifier: Notifier,
     telemetry: Telemetry,
+    take_over: bool,
 ) -> ExitCode {
     let Loaded { config, plugins } = loaded;
     info!(version = env!("CARGO_PKG_VERSION"), config = %path.display(), "starting");
@@ -341,17 +439,35 @@ async fn run(
             }
         });
     }
+    let mut handover = match prepare_handover(&config, take_over, &mut signals).await {
+        Ok(handover) => handover,
+        Err(code) => return code,
+    };
     // SIGTERM or SIGINT stops the startup where it is: it is dropped, so what it has opened
     // closes. A SIGHUP is kept for once it has started, as the files it asks to read again may
     // have changed after the startup read them.
-    let mut startup = Box::pin(start(&config, plugins, inherited, &telemetry));
+    let mut startup = Box::pin(start(&config, plugins, inherited, &telemetry, take_over));
     let mut reload_pending = false;
     let started = loop {
         let signal = tokio::select! {
-            started = &mut startup => match started {
-                Some(started) => break started,
-                None => return ExitCode::FAILURE,
-            },
+            started = &mut startup => {
+                let Some(started) = started else {
+                    // Taking over: the serving process hears this one end and serves on.
+                    if let Some(handover) = &handover {
+                        handover.control.remove();
+                    }
+                    return ExitCode::FAILURE;
+                };
+                break started;
+            }
+            () = aborted(handover.as_mut().and_then(|h| h.takeover.as_mut())) => {
+                error!("the serving process gave up waiting for this one to start, and serves on; stopping");
+                drop(startup);
+                if let Some(handover) = &handover {
+                    handover.control.remove();
+                }
+                return ExitCode::FAILURE;
+            }
             signal = signals.next() => signal,
         };
         if signal == "SIGHUP" {
@@ -363,6 +479,9 @@ async fn run(
             info!(signal, "stopping during startup: closing what is open");
             notifier.stopping(&format!("{signal} during startup: closing what is open"));
             drop(startup);
+            if let Some(handover) = &handover {
+                handover.control.remove();
+            }
             info!("stopped");
             return ExitCode::SUCCESS;
         }
@@ -376,7 +495,50 @@ async fn run(
         server,
         metrics,
         stats,
+        store,
     } = started;
+    // Taking over: the old process drains now; if it gave up instead, this one stops.
+    let mut stop = None;
+    if let Some(handover) = &mut handover
+        && let Some(takeover) = handover.takeover.take()
+    {
+        match takeover.drain(handover.settings.timeout.0).await {
+            Ok(drained) => {
+                match drained {
+                    handover::Drained::Draining => {
+                        info!("taken over: the old process drains; this one serves");
+                    }
+                    handover::Drained::Gone => {
+                        warn!("taken over: the old process had already gone; this one serves");
+                    }
+                }
+                match Arc::get_mut(&mut handover.control).map(Control::install) {
+                    Some(Ok(())) => {}
+                    Some(Err(error)) => {
+                        warn!(%error, "cannot move the control socket into place: a later handover cannot find this process");
+                    }
+                    None => unreachable!("the control socket is not shared before serving"),
+                }
+            }
+            Err(error) => {
+                error!(%error, "the handover failed; stopping");
+                stop = Some("handover failed");
+            }
+        }
+    }
+    // Serves handovers from now on: one that asks this process to drain stops it.
+    let (handed_over, mut handed_over_rx) = tokio::sync::mpsc::channel(1);
+    let control_task = match (&handover, store) {
+        (Some(handover), Some(store)) if stop.is_none() => {
+            let control = Arc::clone(&handover.control);
+            let timeout = handover.settings.timeout.0;
+            Some(tokio::spawn(async move {
+                control.serve(&store, timeout).await;
+                let _ = handed_over.send(()).await;
+            }))
+        }
+        _ => None,
+    };
     // In the background: serving starts at once (R39).
     evictor.spawn();
     evictor.spawn_reconcile();
@@ -395,15 +557,32 @@ async fn run(
         started: &config,
         notifier: &notifier,
     };
-    let signal = wait(
-        path,
-        registry,
-        &running,
-        &mut signals,
-        reload_pending,
-        &mut grace,
-    )
-    .await;
+    let signal = match stop {
+        Some(reason) => reason,
+        None => {
+            wait(
+                path,
+                registry,
+                &running,
+                &mut signals,
+                &mut handed_over_rx,
+                reload_pending,
+                &mut grace,
+            )
+            .await
+        }
+    };
+    // No handover once draining. The socket goes, unless this drain is a handover's: the process
+    // taking over renames its own over the path now, and removing it here could race that rename
+    // (seen on the test VMs: the path gone after a handover) and remove the new process's.
+    if let Some(task) = control_task {
+        task.abort();
+    }
+    if let Some(handover) = &handover
+        && signal != HANDED_OVER
+    {
+        handover.control.remove();
+    }
     info!(signal, grace = ?grace, "stopping: draining in-flight requests");
     let stopping = tokio::time::Instant::now();
     notifier.stopping(&format!(
@@ -422,7 +601,11 @@ async fn run(
     drop(instances);
     serve::flush(&telemetry, &metrics, stopping + grace).await;
     info!("stopped");
-    ExitCode::SUCCESS
+    if stop.is_some() {
+        ExitCode::FAILURE
+    } else {
+        ExitCode::SUCCESS
+    }
 }
 
 /// Opens the stores, builds every plugin and starts the server; `None` (logged) if any of it
@@ -432,14 +615,9 @@ async fn start(
     plugins: config::Plugins,
     inherited: Inherited,
     telemetry: &Telemetry,
+    take_over: bool,
 ) -> Option<Started> {
-    let instances = match plugins.build().await {
-        Ok(instances) => instances,
-        Err(error) => {
-            error!(%error, "cannot start");
-            return None;
-        }
-    };
+    let (instances, store, inherited) = build(config, plugins, inherited, take_over).await?;
     info!(r#type = config.blob.type_name, "blob store ready");
     info!(r#type = config.metadata.type_name, "metadata store ready");
     info!(r#type = config.coordination.type_name, "coordinator ready");
@@ -524,7 +702,53 @@ async fn start(
         server,
         metrics,
         stats,
+        store,
     })
+}
+
+/// Builds every plugin. With `[handover]`, the metadata store is one a handover can release
+/// (returned with what opens it again; taking over, opening it waits while the old process's
+/// last calls still hold it), and listeners share their ports. `None` (logged) if any of it fails.
+async fn build(
+    config: &config::Config,
+    plugins: config::Plugins,
+    inherited: Inherited,
+    take_over: bool,
+) -> Option<(Instances, Option<handover::Store>, Inherited)> {
+    let (built, store, inherited) = match &config.handover {
+        None => (plugins.build().await, None, inherited),
+        Some(settings) => {
+            let reopen = handover::opener(plugins.metadata_section.clone());
+            let patience = if take_over {
+                settings.timeout.0
+            } else {
+                Duration::ZERO
+            };
+            let metadata = match handover::open(&reopen, patience).await {
+                Ok(metadata) => metadata,
+                Err(error) => {
+                    error!(%error, section = "metadata", "cannot start");
+                    return None;
+                }
+            };
+            let releasable = Arc::new(Releasable::new(metadata));
+            let built = plugins
+                .build_using(Arc::clone(&releasable) as Arc<dyn MetadataStore>)
+                .await;
+            let store = handover::Store {
+                releasable,
+                opener: reopen,
+            };
+            (built, Some(store), inherited.sharing_ports())
+        }
+    };
+    match built {
+        Ok(instances) => Some((instances, store, inherited)),
+        Err(error) => {
+            error!(%error, "cannot start");
+            None
+        }
+    }
 }
 
 /// Streams between replicas: the fetcher streams other replicas' fetches, and the internal
@@ -576,20 +800,26 @@ async fn drain(server: Server, grace: Duration) {
     }
 }
 
-/// Waits for SIGTERM or SIGINT and names it. On SIGHUP, loads the configuration again and, if it
-/// is valid, applies it (see [`reload`]); a bad one is rejected and the running one stays. With
-/// `reload_pending` (a SIGHUP came during startup), does that once first.
+/// Waits for SIGTERM or SIGINT, or a handover that asks this process to drain (`handed_over`),
+/// and names it. On SIGHUP, loads the configuration again and, if it is valid, applies it (see
+/// [`reload`]); a bad one is rejected and the running one stays. With `reload_pending` (a SIGHUP
+/// came during startup), does that once first.
 async fn wait(
     path: &Path,
     registry: &Registry,
     running: &Running<'_>,
     signals: &mut Signals,
+    handed_over: &mut tokio::sync::mpsc::Receiver<()>,
     mut reload_pending: bool,
     grace: &mut Duration,
 ) -> &'static str {
     loop {
         if !std::mem::take(&mut reload_pending) {
-            let received = signals.next().await;
+            let received = tokio::select! {
+                received = signals.next() => received,
+                // `None`: no handover serves (none configured, or it stopped).
+                Some(()) = handed_over.recv() => HANDED_OVER,
+            };
             if received != "SIGHUP" {
                 return received;
             }

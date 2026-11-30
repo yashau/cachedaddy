@@ -10,10 +10,12 @@ publish.workspace = true
 
 [features]
 # A fake authoritative server (queries, and updates checked with TSIG) for other crates' tests.
-testing = []
+testing = ["dep:cachedaddy-conformance"]
 
 [dependencies]
 cachedaddy-api.workspace = true
+# The fake server's port and tasks, for `testing`.
+cachedaddy-conformance = { workspace = true, optional = true }
 # The TSIG secret, base64 as in BIND's and Knot's key files; already in the build through hickory.
 data-encoding.workspace = true
 # Update messages and the TSIG signer (`dnssec-ring`: HMAC by ring, no aws-lc-rs).

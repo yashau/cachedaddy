@@ -761,6 +761,10 @@ impl MetadataStore for RedbMetadataStore {
     fn memory(&self) -> u64 {
         self.cache_size
     }
+
+    fn exclusive(&self) -> bool {
+        true
+    }
 }
 
 /// A bucket's start as stored: whole seconds since the Unix epoch.
