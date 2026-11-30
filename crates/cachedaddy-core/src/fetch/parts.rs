@@ -422,7 +422,7 @@ impl Inner {
                 return Err("the object changed upstream during the fetch".to_owned());
             }
             info!(cache = %route.name, key = %job.key.key, "upstream answered a part whole; fetching the rest whole");
-            let mut body = whole.into_stream(route.fetch.read_timeout.0, &self.metrics);
+            let mut body = whole.into_stream(&self.metrics);
             let mut written = 0u64;
             while let Some(chunk) = next(&mut body).await {
                 let chunk = chunk.map_err(|error| {
@@ -552,7 +552,7 @@ impl Object<'_> {
                     }
                 }
             };
-            let mut body = answer.into_stream(route.fetch.read_timeout.0, &inner.metrics);
+            let mut body = answer.into_stream(&inner.metrics);
             let failure = loop {
                 if got == want {
                     break None;
