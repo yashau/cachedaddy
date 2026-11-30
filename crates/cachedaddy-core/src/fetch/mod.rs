@@ -2486,8 +2486,10 @@ impl Inner {
             }
             whole.extend_from_slice(&chunk);
         }
+        // The protocol's own fields go to the rewrite too, which keeps what still holds of
+        // them (a `Link` it points at the cache) in what it returns.
         let document = Document {
-            headers: entry_headers(&upstream_headers, &[], false),
+            headers: entry_headers(&upstream_headers, job.route.protocol.stored_fields(), false),
             body: whole.freeze(),
         };
         let protocol = Arc::clone(&job.route.protocol);
