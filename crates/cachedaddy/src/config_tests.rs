@@ -1466,6 +1466,10 @@ fn the_admin_listener_names_auth_schemes() {
 /// The static scheme's secrets come from files and the environment like every secret.
 #[cfg(feature = "auth-static")]
 #[test]
+#[cfg_attr(
+    miri,
+    ignore = "makes a temporary directory and a file, which Miri's isolation refuses"
+)]
 fn static_principals_take_secrets_from_files_and_the_environment() {
     use std::os::unix::fs::PermissionsExt as _;
 
