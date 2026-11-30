@@ -244,6 +244,7 @@ impl Inner {
     fn count_denied(&self, route: &Route, what: &'static str, count: u64) {
         let [cache, ecosystem] = attributes(route);
         self.metrics
+            .policy
             .denied
             .add(count, &[cache, ecosystem, KeyValue::new("what", what)]);
     }
@@ -1090,7 +1091,7 @@ impl Inner {
     /// Counts held versions or refused artefacts.
     fn count_withheld(&self, route: &Route, what: &'static str, mode: Mode, count: u64) {
         let [cache, ecosystem] = attributes(route);
-        self.metrics.withheld.add(
+        self.metrics.policy.withheld.add(
             count,
             &[
                 cache,
