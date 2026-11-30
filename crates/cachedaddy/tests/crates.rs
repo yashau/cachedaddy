@@ -305,18 +305,18 @@ impl Cache {
             cache: CacheName::new("crates").unwrap(),
             key: CacheKey::new(key),
         };
-        for _ in 0..500 {
-            if self
-                .instances
-                .metadata
-                .get_entry(key.clone())
-                .await
-                .unwrap()
-                .is_some()
-            {
-                return;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
+        // Every fetch has left once the fetcher is idle, and a fetch leaves after its
+        // commit: no timer for a loaded runner to outrun.
+        self.fetcher.idle().await;
+        if self
+            .instances
+            .metadata
+            .get_entry(key.clone())
+            .await
+            .unwrap()
+            .is_some()
+        {
+            return;
         }
         panic!("{key:?} was never committed");
     }

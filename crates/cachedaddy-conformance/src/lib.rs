@@ -165,6 +165,8 @@ macro_rules! metadata_store_tests {
             stats_queries_filter_and_order,
             stats_pruned_by_period,
             concurrent_stats_flushes_sum,
+            group_usage_follows_the_entries,
+            concurrent_group_writers_keep_counts,
         );
     };
 }

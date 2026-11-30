@@ -40,7 +40,9 @@ config:
     grace: 30s
   admin:
     # Kubelet probes and Prometheus reach the admin listener on the pod's address, so it cannot
-    # stay on the default (loopback). `allow` can narrow it to the node and monitoring ranges.
+    # stay on the default (loopback). `allow` can narrow it to the node and monitoring ranges,
+    # and `auth` (names of `auth` schemes) require credentials for /metrics and the stats API,
+    # never for the probes (see serviceMonitor.authorization).
     address: "[::]:9464"
   listener:
     - address: "[::]:8080"
@@ -265,6 +267,12 @@ serviceMonitor:
   interval: 30s
   scrapeTimeout: 10s
   labels: {}
+  # With `config.admin.auth`, the credentials Prometheus sends, as the ServiceMonitor endpoint's
+  # `authorization`: a token from a Secret, sent as `Authorization: Bearer <token>`. For example:
+  #   authorization:
+  #     type: Bearer
+  #     credentials: { name: cachedaddy-metrics, key: token }
+  authorization: {}
 
 # Restart the pods when the rendered configuration changes. cachedaddy can reload on SIGHUP, but
 # nothing sends one when a ConfigMap changes.

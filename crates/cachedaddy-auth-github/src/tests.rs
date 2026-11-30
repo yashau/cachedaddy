@@ -23,8 +23,7 @@ use tokio::net::TcpListener;
 
 use super::{Config, GithubValidator};
 
-const CURRENT: &str = include_str!("testdata/current.pem");
-const ROTATED: &str = include_str!("testdata/rotated.pem");
+use cachedaddy_jwt::test_issuer::{CURRENT, ROTATED};
 
 fn key_pair(pem: &str) -> RsaKeyPair {
     let body: String = pem

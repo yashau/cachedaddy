@@ -1,0 +1,56 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="40 0 360 320" width="360" height="320" role="img" aria-labelledby="title">
+  <title id="title">cachedaddy: a dad leaning on a big cardboard box</title>
+  <g stroke="#3b2614" stroke-width="5" stroke-linejoin="round" stroke-linecap="round">
+    <!-- backdrop -->
+    <circle cx="220" cy="164" r="152" fill="#fdf0dc" stroke="none"/>
+    <ellipse cx="232" cy="300" rx="146" ry="11" fill="#ead6b8" stroke="none"/>
+
+    <!-- the box: side, top, front -->
+    <path d="M348 132 L380 106 L380 270 L348 298 Z" fill="#c98a48"/>
+    <path d="M196 132 L348 132 L380 106 L228 106 Z" fill="#efc48a"/>
+    <rect x="196" y="132" width="152" height="166" fill="#e0a764"/>
+    <!-- tape over the top and down the front -->
+    <path d="M262 132 L282 132 L314 106 L294 106 Z" fill="#f6e2b8"/>
+    <path d="M262 132 L282 132 L282 176 L262 176 Z" fill="#f6e2b8"/>
+    <!-- shipping label: an arrow into a tray -->
+    <rect x="286" y="218" width="50" height="52" rx="6" fill="#fffaf0"/>
+    <path d="M311 228 L311 250 M302 242 L311 251 L320 242 M298 256 L298 260 L324 260 L324 256" fill="none" stroke-width="4.5"/>
+
+    <g transform="rotate(9 150 292)">
+    <!-- legs, crossed at the ankle -->
+    <path d="M160 210 L136 280" stroke-width="30"/>
+    <path d="M160 210 L136 280" stroke="#b49a6a" stroke-width="20"/>
+    <path d="M138 210 L162 280" stroke-width="30"/>
+    <path d="M138 210 L162 280" stroke="#b49a6a" stroke-width="20"/>
+    <path d="M114 292 Q114 278 132 280 L144 282 Q150 292 144 296 L118 296 Q114 296 114 292 Z" fill="#ffffff" stroke-width="4.5"/>
+    <path d="M154 282 L170 280 Q188 280 188 292 Q188 296 184 296 L158 296 Q152 292 154 282 Z" fill="#ffffff" stroke-width="4.5"/>
+
+    <!-- torso, a comfortable one -->
+    <path d="M118 144 Q148 128 180 144 Q196 182 182 216 L116 216 Q102 182 118 144 Z" fill="#3f7fb5"/>
+    <path d="M136 134 L149 152 L162 134" fill="#2e6593" stroke-width="4"/>
+    <!-- arms crossed -->
+    <path d="M119 150 Q104 168 112 188" stroke-width="26"/>
+    <path d="M119 150 Q104 168 112 188" stroke="#3f7fb5" stroke-width="16"/>
+    <path d="M179 150 Q194 168 186 186" stroke-width="26"/>
+    <path d="M179 150 Q194 168 186 186" stroke="#3f7fb5" stroke-width="16"/>
+    <path d="M114 190 Q150 198 184 184" stroke-width="28"/>
+    <path d="M114 190 Q150 198 184 184" stroke="#2e6593" stroke-width="18"/>
+    <circle cx="178" cy="184" r="8.5" fill="#f4c7a1" stroke-width="4"/>
+
+    <!-- head -->
+    <path d="M138 134 L138 122 L160 122 L160 134" fill="#f4c7a1" stroke-width="4"/>
+    <circle cx="116" cy="100" r="8" fill="#f4c7a1" stroke-width="4"/>
+    <circle cx="182" cy="100" r="8" fill="#f4c7a1" stroke-width="4"/>
+    <circle cx="149" cy="98" r="32" fill="#f4c7a1"/>
+    <path d="M117 94 Q115 62 149 62 Q184 62 181 92 Q174 78 156 81 Q138 76 124 90 Z" fill="#5a3a1f"/>
+    <!-- glasses, moustache, smile -->
+    <circle cx="137" cy="100" r="9" fill="#ffffff" stroke-width="4"/>
+    <circle cx="162" cy="100" r="9" fill="#ffffff" stroke-width="4"/>
+    <path d="M146 99 L153 99" fill="none" stroke-width="4"/>
+    <circle cx="138" cy="101" r="2.4" fill="#3b2614" stroke="none"/>
+    <circle cx="163" cy="101" r="2.4" fill="#3b2614" stroke="none"/>
+    <path d="M133 116 Q141 109 149 113 Q157 109 166 116 Q158 122 149 118 Q140 122 133 116 Z" fill="#5a3a1f" stroke-width="3.5"/>
+    <path d="M140 124 Q149 131 159 124" fill="none" stroke-width="3.5"/>
+    </g>
+  </g>
+</svg>

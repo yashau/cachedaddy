@@ -30,7 +30,9 @@ use cachedaddy::config::{self, Instances};
 use cachedaddy::registry::Registry;
 use cachedaddy_api::{Acquired, CacheKey, CacheName, Digest, EntryKey, LeaseKey};
 use cachedaddy_core::evict::built_in;
-use cachedaddy_core::{Evictor, Fetcher, Inherited, Metrics, Options, Server, connection_memory};
+use cachedaddy_core::{
+    Evictor, Fetcher, Handler as _, Inherited, Metrics, Options, Server, connection_memory,
+};
 use cachedaddy_meta_pg::testing::Scratch;
 use http::{HeaderMap, StatusCode};
 use http_body::Frame;
@@ -372,6 +374,8 @@ impl Replica {
     /// Waits until the entry for `path` is committed and its fetch's lease released, so another
     /// replica's next request finds the entry rather than waiting for the lease.
     async fn committed(&self, path: &str) {
+        // This replica's fetch leaves after its commit and its lease's release.
+        self.fetcher.idle().await;
         let key = EntryKey {
             cache: CacheName::new("files").unwrap(),
             key: CacheKey::new(path),

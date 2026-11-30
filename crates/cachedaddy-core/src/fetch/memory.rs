@@ -118,6 +118,7 @@ fn entry_bytes(key: &EntryKey, cached: &Cached) -> u64 {
                     .last_modified
                     .as_ref()
                     .map_or(0, String::len)
+                + entry.group.as_ref().map_or(0, String::len)
         }
         Cached::Negative {
             message, answer, ..
@@ -342,6 +343,7 @@ mod tests {
             validators: Validators::default(),
             fetched_at: SystemTime::UNIX_EPOCH,
             last_used: SystemTime::UNIX_EPOCH,
+            group: None,
         })
     }
 

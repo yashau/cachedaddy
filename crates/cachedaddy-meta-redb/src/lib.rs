@@ -32,8 +32,9 @@ use std::time::SystemTime;
 
 use cachedaddy_api::{
     self as api, BlobSummary, BoxFuture, BoxStream, ByteSize, CacheKey, CacheName, Digest,
-    Dimension, Entry, EntryKey, EntrySummary, Error, EvictionView, Headers, MetadataStore, Period,
-    Result, StatsCounts, StatsFlush, StatsQuery, StatsRow, Touch, Validators, Victims,
+    Dimension, Entry, EntryKey, EntrySummary, Error, EvictionView, GroupUsage, Headers,
+    MetadataStore, Period, Result, StatsCounts, StatsFlush, StatsQuery, StatsRow, Touch,
+    UsageOrder, Validators, Victims,
 };
 use redb::{Database, DatabaseError, ReadableDatabase, ReadableTable};
 use serde::{Deserialize, Serialize};
@@ -43,10 +44,10 @@ pub use dump::{export, import};
 
 use paged::{PAGE, Paged, ReadPage};
 use tables::{
-    BLOB_ENTRIES, BLOBS, BLOBS_BY_LAST_USED, CACHE_SIZES, ENTRIES, ENTRIES_BY_LAST_USED,
-    FORMAT_KEY, FORMAT_VERSION, META, ORPHANED_SIZE_KEY, ORPHANS, SCHEMA_KEY, SCHEMA_VERSION,
-    STATE, STATS_DAILY, STATS_HOURLY, StoredEntry, TOTAL_SIZE_KEY, Tables, backend, corrupt, nanos,
-    time,
+    BLOB_ENTRIES, BLOBS, BLOBS_BY_LAST_USED, CACHE_OBJECTS, CACHE_SIZES, ENTRIES,
+    ENTRIES_BY_LAST_USED, FORMAT_KEY, FORMAT_VERSION, GROUP_SIZES, META, ORPHANED_SIZE_KEY,
+    ORPHANS, SCHEMA_KEY, SCHEMA_VERSION, STATE, STATS_DAILY, STATS_HOURLY, StoredEntry,
+    TOTAL_SIZE_KEY, Tables, backend, corrupt, nanos, time,
 };
 use writer::{Op, Writer};
 
@@ -358,6 +359,7 @@ fn stored(entry: &Entry) -> Result<StoredEntry> {
             .iter()
             .map(|(name, value)| (name.to_owned(), value.to_owned()))
             .collect(),
+        group: entry.group.clone(),
     })
 }
 
@@ -376,6 +378,7 @@ fn entry_of(stored: StoredEntry) -> Entry {
         },
         fetched_at: time(stored.fetched_at),
         last_used: time(stored.last_used),
+        group: stored.group,
     }
 }
 
@@ -684,6 +687,75 @@ impl MetadataStore for RedbMetadataStore {
             .await?;
             Ok(pruned.load(Ordering::Relaxed))
         })
+    }
+
+    fn cache_objects(&self, cache: CacheName) -> BoxFuture<'_, Result<u64>> {
+        Box::pin(self.read(move |txn| {
+            let objects = txn.open_table(CACHE_OBJECTS).map_err(backend)?;
+            let count = objects.get(cache.as_str()).map_err(backend)?;
+            Ok(count.map_or(0, |count| count.value()))
+        }))
+    }
+
+    fn top_groups(
+        &self,
+        cache: Option<CacheName>,
+        order: UsageOrder,
+        limit: usize,
+    ) -> BoxFuture<'_, Result<Vec<GroupUsage>>> {
+        Box::pin(self.read(move |txn| {
+            // Every group of the cache (or of all), ranked here: an admin call, never on a
+            // request's path. The rows are as many as the groups that have entries.
+            let sizes = txn.open_table(GROUP_SIZES).map_err(backend)?;
+            let rows = match &cache {
+                Some(cache) => sizes.range((cache.as_str(), "")..).map_err(backend)?,
+                None => sizes.range(..).map_err(backend)?,
+            };
+            let mut groups = Vec::new();
+            for row in rows {
+                let (key, value) = row.map_err(backend)?;
+                let (row_cache, group) = key.value();
+                if cache
+                    .as_ref()
+                    .is_some_and(|cache| cache.as_str() != row_cache)
+                {
+                    break;
+                }
+                let (bytes, objects) = value.value();
+                groups.push(GroupUsage {
+                    cache: cache_name(row_cache)?,
+                    group: group.to_owned(),
+                    bytes,
+                    objects,
+                });
+            }
+            Ok(api::rank_groups(groups, order, limit))
+        }))
+    }
+
+    fn group_usage(
+        &self,
+        groups: Vec<(CacheName, String)>,
+    ) -> BoxFuture<'_, Result<Vec<GroupUsage>>> {
+        Box::pin(self.read(move |txn| {
+            let sizes = txn.open_table(GROUP_SIZES).map_err(backend)?;
+            let mut found = Vec::new();
+            for (cache, group) in groups {
+                if let Some(value) = sizes
+                    .get((cache.as_str(), group.as_str()))
+                    .map_err(backend)?
+                {
+                    let (bytes, objects) = value.value();
+                    found.push(GroupUsage {
+                        cache,
+                        group,
+                        bytes,
+                        objects,
+                    });
+                }
+            }
+            Ok(found)
+        }))
     }
 
     fn memory(&self) -> u64 {

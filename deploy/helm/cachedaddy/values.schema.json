@@ -217,7 +217,8 @@
         "enabled": { "type": "boolean" },
         "interval": { "type": "string" },
         "scrapeTimeout": { "type": "string" },
-        "labels": { "$ref": "#/definitions/stringMap" }
+        "labels": { "$ref": "#/definitions/stringMap" },
+        "authorization": { "type": "object" }
       }
     },
     "rollOnConfigChange": { "type": "boolean" },

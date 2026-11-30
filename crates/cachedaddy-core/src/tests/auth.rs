@@ -6,7 +6,7 @@ use std::time::Duration;
 use cachedaddy_api::HumanDuration;
 
 use super::access::{access_lines, capture};
-use super::{get, local, send, start, with_headers};
+use super::{get, local, prefixes, send, start, with_headers};
 use crate::settings::{AuthFailures, Listener};
 
 /// `tester:pass`, as a `Basic` value.
@@ -165,4 +165,230 @@ async fn the_principal_is_logged_and_counted_never_the_credential() {
         assert!(!line.contains("principal"), "{line}");
         assert!(line.ends_with(" 1"), "{line}");
     }
+}
+
+fn lab(headers: &str) -> Vec<u8> {
+    with_headers("lab.example.org", "/x", headers)
+}
+
+/// The lab cache admits 192.0.2.0/24 without credentials. These requests come through a trusted
+/// proxy on loopback, so the client is the one `X-Forwarded-For` names.
+const FROM_LAB: &str = "X-Forwarded-For: 192.0.2.7\r\n";
+const FROM_ELSEWHERE: &str = "X-Forwarded-For: 198.51.100.7\r\n";
+
+/// The `principal` of an access line, if it has one.
+fn principal(line: &str) -> Option<String> {
+    line.split("\"principal\":\"")
+        .nth(1)
+        .and_then(|rest| rest.split('"').next())
+        .map(str::to_owned)
+}
+
+#[tokio::test]
+async fn anonymous_prefixes_skip_credentials_and_check_any_sent() {
+    let (captured, _logging) = capture();
+    let mut listener = Listener::new(local());
+    listener.trusted_proxies = prefixes(&["127.0.0.1"]);
+    let (server, address) = start(listener).await;
+    // From the anonymous prefix: in without credentials...
+    assert_eq!(send(address, &lab(FROM_LAB)).await.status, 501);
+    // ...as the principal its credential proves when it sends one...
+    assert_eq!(
+        send(address, &lab(&format!("{FROM_LAB}{TESTER}")))
+            .await
+            .status,
+        501
+    );
+    // ...and refused for a wrong one, never let in as anonymous instead.
+    let reply = send(address, &lab(&format!("{FROM_LAB}{WRONG}"))).await;
+    assert_eq!(reply.status, 401, "{reply:?}");
+    assert!(reply.body.contains("refused the credentials"), "{reply:?}");
+    // Elsewhere, credentials are needed as on any cache with auth.
+    let reply = send(address, &lab(FROM_ELSEWHERE)).await;
+    assert_eq!(reply.status, 401, "{reply:?}");
+    assert!(reply.body.contains("needs credentials"), "{reply:?}");
+    assert_eq!(
+        send(address, &lab(&format!("{FROM_ELSEWHERE}{TESTER}")))
+            .await
+            .status,
+        501
+    );
+    // The proxy's own address is not in the prefix.
+    assert_eq!(send(address, &lab("")).await.status, 401);
+    // Another cache's auth knows nothing of the lab's prefixes.
+    assert_eq!(send(address, &private(FROM_LAB)).await.status, 401);
+
+    let lines = access_lines(&captured, 7).await;
+    assert_eq!(lines.len(), 7, "{lines:#?}");
+    let principals: Vec<Option<String>> = lines.iter().map(|line| principal(line)).collect();
+    let named = |name: &str| Some(name.to_owned());
+    assert_eq!(
+        principals,
+        [
+            named("anonymous"),
+            named("tester"),
+            None,
+            None,
+            named("tester"),
+            None,
+            None,
+        ],
+        "{lines:#?}"
+    );
+    assert!(
+        lines[0].contains("\"client\":\"192.0.2.7\""),
+        "{}",
+        lines[0]
+    );
+
+    let admin = server.admin_address();
+    let mut text = String::new();
+    for _ in 0..50 {
+        text = send(admin, &get("localhost", "/metrics")).await.body;
+        if text.contains("principal=\"anonymous\"") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let anonymous: Vec<&str> = text
+        .lines()
+        .filter(|line| {
+            line.starts_with("cachedaddy_auth_total{") && line.contains("principal=\"anonymous\"")
+        })
+        .collect();
+    assert_eq!(anonymous.len(), 1, "{text}");
+    for attribute in ["cache=\"lab\"", "result=\"allowed\""] {
+        assert!(anonymous[0].contains(attribute), "{}", anonymous[0]);
+    }
+    assert!(anonymous[0].ends_with(" 1"), "{}", anonymous[0]);
+}
+
+#[tokio::test]
+async fn an_unavailable_scheme_answers_503_and_a_tokens_principal_is_logged_not_counted() {
+    let (captured, _logging) = capture();
+    let mut listener = Listener::new(local());
+    listener.auth_failures = AuthFailures {
+        max: 1,
+        per: HumanDuration(Duration::from_hours(1)),
+    };
+    let (server, address) = start(listener).await;
+    let sso = |headers: &str| with_headers("sso.example.org", "/x", headers);
+    assert_eq!(
+        send(address, &sso("Authorization: Bearer jwt-ok\r\n"))
+            .await
+            .status,
+        501
+    );
+    // A credential the scheme cannot judge now: 503, never 401, and never counted as a refusal,
+    // so the one refusal this listener allows is still there afterwards.
+    for _ in 0..3 {
+        let reply = send(address, &sso("Authorization: Bearer jwt-new\r\n")).await;
+        assert_eq!(reply.status, 503, "{reply:?}");
+        assert!(!reply.head.contains("www-authenticate"), "{reply:?}");
+        assert!(
+            reply.body.contains("cannot check the credentials"),
+            "{reply:?}"
+        );
+    }
+    // Another scheme of the cache allowing it is enough, even past an unavailable one.
+    assert_eq!(send(address, &sso(TESTER)).await.status, 501);
+    assert_eq!(
+        send(address, &sso("Authorization: Bearer nobody\r\n"))
+            .await
+            .status,
+        401
+    );
+    assert_eq!(
+        send(address, &sso("Authorization: Bearer nobody\r\n"))
+            .await
+            .status,
+        429
+    );
+
+    let lines = access_lines(&captured, 7).await;
+    assert_eq!(
+        principal(&lines[0]).as_deref(),
+        Some("alice@sso"),
+        "{}",
+        lines[0]
+    );
+    assert!(
+        lines[1].contains("\"result\":\"unavailable\""),
+        "{}",
+        lines[1]
+    );
+    assert_eq!(
+        principal(&lines[4]).as_deref(),
+        Some("tester"),
+        "{}",
+        lines[4]
+    );
+
+    let admin = server.admin_address();
+    let mut text = String::new();
+    for _ in 0..50 {
+        text = send(admin, &get("localhost", "/metrics")).await.body;
+        if text.contains("result=\"unavailable\"") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let counted: Vec<&str> = text
+        .lines()
+        .filter(|line| line.starts_with("cachedaddy_auth_total{") && line.contains("cache=\"sso\""))
+        .collect();
+    let find = |wanted: &[&str]| {
+        counted
+            .iter()
+            .copied()
+            .find(|line| wanted.iter().all(|w| line.contains(w)))
+            .unwrap_or_else(|| panic!("no {wanted:?} in {counted:#?}"))
+    };
+    // A token's principal is counted by its scheme, not by name: names from tokens are many.
+    let by_token = find(&["result=\"allowed\"", "scheme=\"sso\""]);
+    assert!(!by_token.contains("principal"), "{by_token}");
+    assert!(!text.contains("alice@sso"), "{text}");
+    let by_config = find(&["result=\"allowed\"", "scheme=\"token\""]);
+    assert!(by_config.contains("principal=\"tester\""), "{by_config}");
+    let unavailable = find(&["result=\"unavailable\""]);
+    assert!(unavailable.ends_with(" 3"), "{unavailable}");
+}
+
+#[tokio::test]
+async fn forwarded_fields_place_no_one_in_an_anonymous_prefix_unless_trusted() {
+    // No trusted proxy: the peer is the client, and its forwarded fields claim nothing.
+    let (_server, address) = start(Listener::new(local())).await;
+    for spoofed in [
+        FROM_LAB,
+        "Forwarded: for=192.0.2.7\r\n",
+        "X-Real-IP: 192.0.2.7\r\n",
+    ] {
+        let reply = send(address, &lab(spoofed)).await;
+        assert_eq!(reply.status, 401, "{spoofed}: {reply:?}");
+    }
+    // Behind a trusted proxy that speaks X-Forwarded-For (the default), a client's own
+    // `Forwarded` is not read, and an address it put left of the proxy's in X-Forwarded-For is
+    // not reached: the walk stops at the first untrusted address, the proxy's view of the client.
+    let mut listener = Listener::new(local());
+    listener.trusted_proxies = prefixes(&["127.0.0.1"]);
+    let (_server, address) = start(listener).await;
+    for spoofed in [
+        "Forwarded: for=192.0.2.7\r\n",
+        "X-Forwarded-For: 192.0.2.7, 198.51.100.7\r\n",
+    ] {
+        let reply = send(address, &lab(spoofed)).await;
+        assert_eq!(reply.status, 401, "{spoofed}: {reply:?}");
+    }
+    // A proxy speaking `Forwarded`: X-Forwarded-For is not read.
+    let mut listener = Listener::new(local());
+    listener.trusted_proxies = prefixes(&["127.0.0.1"]);
+    listener.forwarded_headers = crate::settings::ForwardedHeaders::Forwarded;
+    let (_server, address) = start(listener).await;
+    assert_eq!(send(address, &lab(FROM_LAB)).await.status, 401);
+    assert_eq!(
+        send(address, &lab("Forwarded: for=192.0.2.7\r\n"))
+            .await
+            .status,
+        501
+    );
 }

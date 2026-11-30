@@ -456,7 +456,7 @@ true
 EOF
       on_client "$ORIGIN_DIR" "$ORIGIN_PORT" <<'EOF'
 pkill -f "origin.py .* $2" || true
-rm -f "$HOME/$1"/www/*.bin "$HOME/$1/origin.py" "$HOME/$1/origin.log"
+rm -f "$HOME/$1"/www/*.bin "$HOME/$1"/www/*.whl "$HOME/$1"/www/*.html "$HOME/$1/origin.py" "$HOME/$1/origin.log"
 rmdir "$HOME/$1/www" "$HOME/$1" 2>/dev/null || true
 EOF
       ;;

@@ -105,4 +105,7 @@ privilege escalation, seccomp `RuntimeDefault`, no service account token. Listen
 
 `serviceMonitor.enabled` creates a Prometheus Operator ServiceMonitor for `/metrics`, through a
 separate admin Service (also available alone with `adminService.enabled`); the admin port is never
-on the client Service.
+on the client Service. With `config.admin.auth` set, `/metrics` and the stats API need a credential
+(the probes never do): give the ServiceMonitor a token from a Secret with
+`serviceMonitor.authorization` (`{type: Bearer, credentials: {name: <secret>, key: <key>}}`), a
+token of a principal of one of the schemes `admin.auth` names.

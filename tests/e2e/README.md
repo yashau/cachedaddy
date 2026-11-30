@@ -402,6 +402,30 @@ and crane, apt, Maven, Gradle, go, cargo, Composer, git (URL and credential help
 `cachedaddy_auth_total`; `stop` removes the units, files and the client's host names. The test
 token and password live in `$E2E_OUT/auth-secrets` until `stop`.
 
+[jwt.sh](jwt.sh) tests the `jwt` scheme and `anonymous_from` against a real OIDC provider, on
+its own unit (`cachedaddy-jwt`, TLS on port 18147, admin on `127.0.0.1:28147`, data in
+`/var/lib/cachedaddy-jwt`). It needs a Dex dev instance on a third host (`E2E_JWT_DEX`, its
+files in `~/dex-jwt` there): memory storage, the password grant, HTTPS with a CA of its own
+(`ca.crt`, which `setup` trusts on the server), static clients `cachedaddy` and `other-app`
+sharing the secret in `client-secret`, and the static user `ci@example.org` with the password in
+`ci-password`. Caches http, pypi, npm and crates take the scheme (audience `cachedaddy`,
+principal `email`, `email_verified` required); the http cache also admits the server's own
+address anonymously:
+
+```sh
+E2E_JWT_DEX=admin@idp.example.test ./jwt.sh setup challenge clients issuer logs metrics stop
+```
+
+`challenge` asks with curl: no credential 401; Dex's ID token as `Bearer`, as `Basic`'s
+password and as its user name 200; `other-app`'s token (another audience), a tampered one and an
+unsigned one 401; the server's own address without a credential 200 and with a wrong token 401.
+`clients` runs pip, uv, npm and cargo with Dex's token (must succeed) and with `other-app`'s
+(must fail). `issuer` stops Dex (a known key still verifies), starts it again (it signs with a
+new key, kept in memory) and checks the cache fetches the new key: 503 within the cooldown of
+the last fetch, 200 after it. `logs` checks the access lines name `ci@example.org` and
+`anonymous` and that no token is in the journal; `metrics` that allowed requests are counted by
+`scheme` and never by the token's principal.
+
 ## The GitHub Actions cache
 
 [actions.sh](actions.sh) runs on its own unit (`cachedaddy-actions`, plain HTTP on port 18111,
@@ -453,5 +477,17 @@ lines of the unit's run (requests by result), that every package the clients fet
 in `/stats/top`, and that the named client made every request; `restart` checks the history is
 unchanged across a SIGTERM and start (the last counts are flushed at shutdown), `kill9` that a
 SIGKILL after a flush loses none of it; `rollover` makes traffic in two consecutive buckets and
-finds two points in the series, and the day holding both; `stop` disables the unit and deletes
-its data.
+finds two points in the series, and the day holding both; `storage` stops the unit, exports its
+store and measures, in the blob directory, each group's distinct blobs and entries, each cache's
+and every blob, against what `/stats` and `/stats/top?sort=storage_bytes` said, and checks the
+groups' upstream bytes add up to no more than the cache's; `dump` exports, imports into a new
+store and exports again (the same bytes, stats rows included) and finds `/stats` and
+`/stats/top` unchanged on the new store; `stop` disables the unit and deletes its data. With
+`E2E_STATS_ADMIN_TOKEN` set before `setup`, the admin listener needs that token (`[admin] auth`,
+R43; every step sends it) and `adminauth` checks that the probes answer without credentials
+while `/metrics` and the stats API refuse none or a wrong one with the `Basic` challenge and take
+the token as `Bearer` and as `Basic`:
+
+```sh
+./stats.sh setup traffic totals storage dump adminauth restart kill9 rollover stop
+```

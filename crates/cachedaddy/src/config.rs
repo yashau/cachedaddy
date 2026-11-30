@@ -51,7 +51,7 @@ const SECTIONS: [&str; 19] = [
 ];
 
 /// The keys of a `[[cache]]` table the core reads; every other key is the protocol plugin's.
-const CACHE_KEYS: [&str; 11] = [
+const CACHE_KEYS: [&str; 12] = [
     "name",
     "type",
     "hosts",
@@ -63,6 +63,7 @@ const CACHE_KEYS: [&str; 11] = [
     "fetch",
     "job_token",
     "auth",
+    "anonymous_from",
 ];
 
 /// The keys of an `[[exporter]]` table the core reads; every other key is the exporter plugin's.
@@ -303,6 +304,11 @@ pub struct CacheCommon {
     /// anyone its allowlists do. Any one scheme allowing a request's credential is enough.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub auth: Vec<InstanceName>,
+    /// Client address prefixes whose requests may come without a credential (R42), admitted as
+    /// the principal `anonymous`; everyone else authenticates. Only with `auth`. A credential
+    /// sent from them is still checked: a refused one is refused.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub anonymous_from: Vec<AddrPrefix>,
 }
 
 const fn default_max_request_body() -> ByteSize {
@@ -771,7 +777,7 @@ fn sections(mut table: Table, registry: &Registry, p: &mut Problems) -> Option<L
         check_internal(internal, &admin, &listeners, replicated, p);
     }
     check_tls(acme.as_ref(), &certificates, &providers, &listeners, p);
-    check_auth(&listeners, &caches, &schemes, &declared, p);
+    check_auth(&admin, &listeners, &caches, &schemes, &declared, p);
     let coordination = coordination.unwrap_or_else(|| {
         let mut table = Table::new();
         table.insert("type".to_owned(), Value::String(IN_PROCESS.to_owned()));
@@ -983,8 +989,10 @@ fn check_tls(
 }
 
 /// Checks client authentication across sections: `[[auth]]` names unique, every scheme a cache
-/// names configured, every listener's `auth_failures` usable.
+/// or `[admin]` names configured, every listener's (and the admin listener's) `auth_failures`
+/// usable.
 fn check_auth(
+    admin: &Admin,
     listeners: &[Labelled<Listener>],
     caches: &[Labelled<(Cache, Builder<dyn Protocol>)>],
     schemes: &[Labelled<(Named, Builder<dyn AuthScheme>)>],
@@ -996,6 +1004,9 @@ fn check_auth(
             p.push(&format!("{label}.auth_failures.{key}"), message);
         }
     }
+    for (key, message) in admin.auth_failures.problems() {
+        p.push(&format!("admin.auth_failures.{key}"), message);
+    }
     for (i, (label, (scheme, _))) in schemes.iter().enumerate() {
         if schemes[..i].iter().any(|(_, (s, _))| s.name == scheme.name) {
             p.push(
@@ -1005,7 +1016,19 @@ fn check_auth(
         }
     }
     for (label, (cache, _)) in caches {
-        for (j, name) in cache.common.auth.iter().enumerate() {
+        if cache.common.auth.is_empty() && !cache.common.anonymous_from.is_empty() {
+            p.push(
+                &format!("{label}.anonymous_from"),
+                "a cache without `auth` admits everyone already; name its `auth` schemes, or remove this".to_owned(),
+            );
+        }
+    }
+    let named = caches
+        .iter()
+        .map(|(label, (cache, _))| (label.as_str(), &cache.common.auth))
+        .chain(std::iter::once(("admin", &admin.auth)));
+    for (label, names) in named {
+        for (j, name) in names.iter().enumerate() {
             if !declared.iter().any(|declared| declared == name.as_str()) {
                 let known: Vec<_> = declared.iter().map(String::as_str).collect();
                 p.push(

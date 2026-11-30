@@ -41,6 +41,7 @@ fn route() -> Route {
         max_request_body: 0,
         protocol: Arc::new(Nothing),
         auth: Vec::new(),
+        anonymous_from: Vec::new(),
         validator: None,
         fetch: crate::settings::Fetch::default(),
     }
@@ -169,6 +170,7 @@ async fn status(client: &Client, method: Method, url: &str) -> std::result::Resu
         body: &body,
         accept_encoding: "identity",
         authorization: None,
+        group: None,
     };
     match client.send(call).await {
         Ok(answer) => Ok(answer.status.as_u16()),
