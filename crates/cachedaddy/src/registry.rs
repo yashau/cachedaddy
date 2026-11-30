@@ -65,6 +65,8 @@ impl Registry {
         registry.coordinator.add(cachedaddy_core::InProcessFactory);
         #[cfg(feature = "auth-github")]
         registry.validator.add(cachedaddy_auth_github::Factory);
+        #[cfg(feature = "auth-jwt")]
+        registry.auth.add(cachedaddy_auth_jwt::Factory);
         #[cfg(feature = "auth-static")]
         registry.auth.add(cachedaddy_auth_static::Factory);
         #[cfg(feature = "blob-fs")]
@@ -85,6 +87,8 @@ impl Registry {
         registry.coordinator.add(cachedaddy_coord_pg::Factory);
         #[cfg(feature = "dns-acmedns")]
         registry.dns.add(cachedaddy_dns_acmedns::Factory);
+        #[cfg(feature = "dns-cloudflare")]
+        registry.dns.add(cachedaddy_dns_cloudflare::Factory);
         #[cfg(feature = "dns-rfc2136")]
         registry.dns.add(cachedaddy_dns_rfc2136::Factory);
         #[cfg(feature = "proto-actions")]

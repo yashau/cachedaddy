@@ -108,6 +108,23 @@ impl EvictionView for Dummy {
 }
 
 impl api::MetadataStore for Dummy {
+    fn cache_objects(&self, _: CacheName) -> BoxFuture<'_, Result<u64>> {
+        fail()
+    }
+    fn top_groups(
+        &self,
+        _: Option<CacheName>,
+        _: api::UsageOrder,
+        _: usize,
+    ) -> BoxFuture<'_, Result<Vec<api::GroupUsage>>> {
+        fail()
+    }
+    fn group_usage(
+        &self,
+        _: Vec<(CacheName, String)>,
+    ) -> BoxFuture<'_, Result<Vec<api::GroupUsage>>> {
+        fail()
+    }
     fn get_entry(&self, _: EntryKey) -> BoxFuture<'_, Result<Option<Entry>>> {
         fail()
     }
@@ -183,7 +200,7 @@ impl api::AuthScheme for Dummy {
         let allowed = *credential == api::Credential::Token("dummy-token".to_owned());
         Box::pin(async move {
             if allowed {
-                api::AuthDecision::Allow(api::Principal("dummy".to_owned()))
+                api::AuthDecision::Allow(api::Principal::configured("dummy"))
             } else {
                 api::AuthDecision::Deny
             }

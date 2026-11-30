@@ -18,6 +18,8 @@ use cachedaddy::config::Backend;
 pub struct Counts {
     pub blobs: u64,
     pub entries: u64,
+    pub state: u64,
+    pub stats: u64,
 }
 
 impl From<cachedaddy_api::dump::Counts> for Counts {
@@ -25,6 +27,8 @@ impl From<cachedaddy_api::dump::Counts> for Counts {
         Self {
             blobs: counts.blobs,
             entries: counts.entries,
+            state: counts.state,
+            stats: counts.stats,
         }
     }
 }
@@ -244,6 +248,7 @@ mod tests {
             validators: Validators::default(),
             fetched_at: UNIX_EPOCH + Duration::from_secs(secs),
             last_used: UNIX_EPOCH + Duration::from_secs(secs),
+            group: None,
         }
     }
 
@@ -301,6 +306,8 @@ mod tests {
     const FULL: Counts = Counts {
         blobs: 2,
         entries: 3,
+        state: 0,
+        stats: 0,
     };
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

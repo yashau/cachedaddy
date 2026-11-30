@@ -1,5 +1,6 @@
 # One pod on a volume (the chart's default shape) with caches, secrets from existing Secrets as
-# an environment variable and as files, an Ingress and the ServiceMonitor. `mise run lint:k8s`
+# an environment variable and as files, an Ingress and the ServiceMonitor (with admin auth and its
+# token). `mise run lint:k8s`
 # renders the chart with each file in this directory and checks the result.
 image:
   digest: sha256:0000000000000000000000000000000000000000000000000000000000000000
@@ -7,6 +8,14 @@ config:
   limits:
     memory: 1GiB
     max_size: 100GiB
+  admin:
+    auth: [ops]
+  auth:
+    - name: ops
+      type: static
+      principals:
+        - name: prometheus
+          token_file: /run/secrets/cachedaddy/metrics/token
   listener:
     - address: "[::]:8080"
       trusted_proxies: ["10.42.0.0/16"]
@@ -35,6 +44,11 @@ secretFiles:
     items:
       - key: token
         path: token
+  - secretName: cachedaddy-metrics
+    mountPath: /run/secrets/cachedaddy/metrics
+    items:
+      - key: token
+        path: token
 persistence:
   size: 200Gi
   storageClass: fast
@@ -55,3 +69,8 @@ serviceMonitor:
   enabled: true
   labels:
     release: prometheus
+  authorization:
+    type: Bearer
+    credentials:
+      name: cachedaddy-metrics
+      key: token

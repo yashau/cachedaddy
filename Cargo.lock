@@ -323,6 +323,7 @@ dependencies = [
  "cachedaddy-acme",
  "cachedaddy-api",
  "cachedaddy-auth-github",
+ "cachedaddy-auth-jwt",
  "cachedaddy-auth-static",
  "cachedaddy-blob-fs",
  "cachedaddy-blob-s3",
@@ -330,6 +331,7 @@ dependencies = [
  "cachedaddy-coord-pg",
  "cachedaddy-core",
  "cachedaddy-dns-acmedns",
+ "cachedaddy-dns-cloudflare",
  "cachedaddy-dns-rfc2136",
  "cachedaddy-export-loki",
  "cachedaddy-export-otlp",
@@ -402,6 +404,7 @@ dependencies = [
 name = "cachedaddy-api"
 version = "0.0.0"
 dependencies = [
+ "base64 0.23.1",
  "bytes",
  "futures-core",
  "serde",
@@ -415,12 +418,24 @@ version = "0.0.0"
 dependencies = [
  "base64 0.23.1",
  "cachedaddy-api",
+ "cachedaddy-jwt",
  "http-body-util",
  "hyper",
  "hyper-util",
- "reqwest",
  "ring",
- "rustls",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "toml",
+]
+
+[[package]]
+name = "cachedaddy-auth-jwt"
+version = "0.0.0"
+dependencies = [
+ "cachedaddy-api",
+ "cachedaddy-jwt",
  "serde",
  "serde_json",
  "tempfile",
@@ -563,6 +578,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "cachedaddy-dns-cloudflare"
+version = "0.0.0"
+dependencies = [
+ "bytes",
+ "cachedaddy-api",
+ "cachedaddy-conformance",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-rustls",
+ "hyper-util",
+ "rustls",
+ "serde",
+ "serde_json",
+ "tokio",
+ "toml",
+ "tracing",
+ "webpki-roots",
+]
+
+[[package]]
 name = "cachedaddy-dns-rfc2136"
 version = "0.0.0"
 dependencies = [
@@ -610,6 +646,24 @@ dependencies = [
  "serde",
  "serde_json",
  "toml",
+]
+
+[[package]]
+name = "cachedaddy-jwt"
+version = "0.0.0"
+dependencies = [
+ "base64 0.23.1",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "reqwest",
+ "ring",
+ "rustls",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]

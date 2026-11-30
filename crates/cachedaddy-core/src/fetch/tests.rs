@@ -927,7 +927,7 @@ pub(crate) struct Setup {
     /// The exporters' telemetry, started, whose readers the metrics feed.
     pub(crate) telemetry: Option<crate::Telemetry>,
     /// The cache's auth schemes; none by default.
-    pub(crate) auth: Vec<Arc<dyn cachedaddy_api::AuthScheme>>,
+    pub(crate) auth: Vec<(String, Arc<dyn cachedaddy_api::AuthScheme>)>,
 }
 
 impl Default for Setup {
@@ -1025,6 +1025,7 @@ impl Harness {
                 redirect_hosts: vec!["localhost".to_owned()],
             }),
             auth: setup.auth,
+            anonymous_from: Vec::new(),
             validator: None,
             fetch: setup.fetch,
         };
@@ -1033,8 +1034,9 @@ impl Harness {
                 listeners: vec![Listener::new(SocketAddr::from(([127, 0, 0, 1], 0)))],
                 admin: Admin {
                     address: SocketAddr::from(([127, 0, 0, 1], 0)),
-                    allow: Vec::new(),
+                    ..Admin::default()
                 },
+                admin_auth: Vec::new(),
                 routes: RouteTable::new(vec![route]).unwrap(),
                 certificates: crate::Certificates::new(),
             },
@@ -1555,7 +1557,7 @@ impl cachedaddy_api::AuthScheme for AnyCredential {
         _: &'a cachedaddy_api::Credential,
     ) -> cachedaddy_api::BoxFuture<'a, cachedaddy_api::AuthDecision> {
         Box::pin(async {
-            cachedaddy_api::AuthDecision::Allow(cachedaddy_api::Principal("client".to_owned()))
+            cachedaddy_api::AuthDecision::Allow(cachedaddy_api::Principal::configured("client"))
         })
     }
 }
@@ -1563,7 +1565,7 @@ impl cachedaddy_api::AuthScheme for AnyCredential {
 #[tokio::test]
 async fn a_cache_with_auth_never_forwards_the_clients_authorization() {
     let h = Harness::with(Setup {
-        auth: vec![Arc::new(AnyCredential)],
+        auth: vec![("any".to_owned(), Arc::new(AnyCredential))],
         ..Setup::default()
     })
     .await;
@@ -3409,6 +3411,7 @@ async fn a_key_another_replica_is_fetching_is_served_from_its_commit() {
             validators: cachedaddy_api::Validators::default(),
             fetched_at: now,
             last_used: now,
+            group: None,
         };
         h.metadata
             .put_entry(Harness::key(&path), entry)

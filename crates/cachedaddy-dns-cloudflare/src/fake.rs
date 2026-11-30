@@ -1,0 +1,270 @@
+//! A fake of Cloudflare's API (v4), in process, for the tests: one zone, its TXT records, and the
+//! calls the provider makes, answered with Cloudflare's envelope and error codes.
+
+use std::collections::HashMap;
+use std::convert::Infallible;
+use std::net::{Ipv4Addr, SocketAddr};
+use std::sync::{Arc, Mutex, PoisonError};
+
+use bytes::Bytes;
+use http::{Method, Request, Response, StatusCode};
+use http_body_util::{BodyExt as _, Full};
+use hyper::body::Incoming;
+use hyper_util::rt::TokioIo;
+use serde_json::{Value, json};
+use tokio::net::TcpListener;
+use tokio::task::JoinHandle;
+
+/// The token the fake takes.
+pub const TOKEN: &str = "test-token";
+
+/// The zone's id.
+pub const ZONE_ID: &str = "0123456789abcdef0123456789abcdef";
+
+#[derive(Debug, Clone)]
+struct Record {
+    id: String,
+    name: String,
+    content: String,
+}
+
+#[derive(Debug, Default)]
+struct State {
+    records: Vec<Record>,
+    next: u64,
+    /// Calls by method and path, for tests that check what was asked.
+    calls: Vec<String>,
+}
+
+/// A running fake.
+#[derive(Debug)]
+pub struct FakeCloudflare {
+    /// Its base URL, as `endpoint`.
+    pub endpoint: String,
+    zone: String,
+    state: Arc<Mutex<State>>,
+    tasks: Arc<Mutex<Vec<JoinHandle<()>>>>,
+}
+
+impl Drop for FakeCloudflare {
+    fn drop(&mut self) {
+        self.go_away();
+    }
+}
+
+fn answer(status: StatusCode, body: &Value) -> Response<Full<Bytes>> {
+    Response::builder()
+        .status(status)
+        .header("content-type", "application/json")
+        .body(Full::new(Bytes::from(body.to_string())))
+        .unwrap()
+}
+
+fn ok(result: &Value) -> Response<Full<Bytes>> {
+    answer(
+        StatusCode::OK,
+        &json!({"success": true, "errors": [], "messages": [], "result": result}),
+    )
+}
+
+fn error(status: StatusCode, code: u64, message: &str) -> Response<Full<Bytes>> {
+    answer(
+        status,
+        &json!({"success": false, "errors": [{"code": code, "message": message}], "messages": [], "result": null}),
+    )
+}
+
+fn query(uri: &http::Uri) -> HashMap<String, String> {
+    uri.query()
+        .unwrap_or("")
+        .split('&')
+        .filter_map(|pair| pair.split_once('='))
+        .map(|(k, v)| (k.to_owned(), v.to_owned()))
+        .collect()
+}
+
+impl FakeCloudflare {
+    /// Starts a fake holding `zone` (no trailing dot).
+    pub async fn start(zone: &str) -> Self {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let address: SocketAddr = listener.local_addr().unwrap();
+        let state = Arc::new(Mutex::new(State::default()));
+        let tasks = Arc::new(Mutex::new(Vec::new()));
+        let fake = Self {
+            endpoint: format!("http://{address}/client/v4"),
+            zone: zone.to_owned(),
+            state: Arc::clone(&state),
+            tasks: Arc::clone(&tasks),
+        };
+        let zone = zone.to_owned();
+        let connections = Arc::clone(&tasks);
+        let accept = tokio::spawn(async move {
+            loop {
+                let Ok((tcp, _)) = listener.accept().await else {
+                    continue;
+                };
+                let (state, zone) = (Arc::clone(&state), zone.clone());
+                let service = hyper::service::service_fn(move |request: Request<Incoming>| {
+                    let (state, zone) = (Arc::clone(&state), zone.clone());
+                    async move { Ok::<_, Infallible>(handle(&state, &zone, request).await) }
+                });
+                let connection = tokio::spawn(async move {
+                    let _ = hyper::server::conn::http1::Builder::new()
+                        .serve_connection(TokioIo::new(tcp), service)
+                        .await;
+                });
+                connections
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .push(connection);
+            }
+        });
+        tasks
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(accept);
+        fake
+    }
+
+    /// The TXT values at `name` (with or without its dot), unquoted.
+    pub fn values(&self, name: &str) -> Vec<String> {
+        let name = name.trim_end_matches('.');
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .records
+            .iter()
+            .filter(|r| r.name == name)
+            .map(|r| r.content.trim_matches('"').to_owned())
+            .collect()
+    }
+
+    /// The records' content at `name` as sent, quotes and all.
+    pub fn contents(&self, name: &str) -> Vec<String> {
+        let name = name.trim_end_matches('.');
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .records
+            .iter()
+            .filter(|r| r.name == name)
+            .map(|r| r.content.clone())
+            .collect()
+    }
+
+    /// The calls made so far, as `METHOD /path`.
+    pub fn calls(&self) -> Vec<String> {
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .calls
+            .clone()
+    }
+
+    /// Stops answering: the listener and every open connection close.
+    pub fn go_away(&self) {
+        for task in self
+            .tasks
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .drain(..)
+        {
+            task.abort();
+        }
+    }
+
+    /// The zone it holds.
+    pub fn zone(&self) -> &str {
+        &self.zone
+    }
+}
+
+async fn handle(
+    state: &Mutex<State>,
+    zone: &str,
+    request: Request<Incoming>,
+) -> Response<Full<Bytes>> {
+    let (parts, body) = request.into_parts();
+    let body = body
+        .collect()
+        .await
+        .map_or_else(|_| Bytes::new(), http_body_util::Collected::to_bytes);
+    let path = parts.uri.path().to_owned();
+    state
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .calls
+        .push(format!("{} {path}", parts.method));
+    let token = parts
+        .headers
+        .get(http::header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    if token != format!("Bearer {TOKEN}") {
+        return error(StatusCode::FORBIDDEN, 10000, "Authentication error");
+    }
+    let records = format!("/client/v4/zones/{ZONE_ID}/dns_records");
+    let mut state = state.lock().unwrap_or_else(PoisonError::into_inner);
+    match (parts.method, path.as_str()) {
+        (Method::GET, "/client/v4/zones") => {
+            let wanted = query(&parts.uri).get("name").cloned().unwrap_or_default();
+            if wanted == zone {
+                ok(&json!([{"id": ZONE_ID, "name": zone}]))
+            } else {
+                ok(&json!([]))
+            }
+        }
+        (Method::POST, p) if p == records => {
+            let Ok(record) = serde_json::from_slice::<Value>(&body) else {
+                return error(StatusCode::BAD_REQUEST, 9207, "Request body is invalid");
+            };
+            let (Some(name), Some(content)) = (record["name"].as_str(), record["content"].as_str())
+            else {
+                return error(StatusCode::BAD_REQUEST, 9000, "DNS name is invalid");
+            };
+            if record["type"] != "TXT" || !(name == zone || name.ends_with(&format!(".{zone}"))) {
+                return error(StatusCode::BAD_REQUEST, 9000, "DNS name is invalid");
+            }
+            if state
+                .records
+                .iter()
+                .any(|r| r.name == name && r.content == content)
+            {
+                return error(
+                    StatusCode::BAD_REQUEST,
+                    81058,
+                    "An identical record already exists.",
+                );
+            }
+            state.next += 1;
+            let id = format!("{:032x}", state.next);
+            state.records.push(Record {
+                id: id.clone(),
+                name: name.to_owned(),
+                content: content.to_owned(),
+            });
+            ok(&json!({"id": id, "type": "TXT", "name": name, "content": content}))
+        }
+        (Method::GET, p) if p == records => {
+            let wanted = query(&parts.uri).get("name").cloned().unwrap_or_default();
+            let listed: Vec<Value> = state
+                .records
+                .iter()
+                .filter(|r| r.name == wanted)
+                .map(|r| json!({"id": r.id, "type": "TXT", "name": r.name, "content": r.content}))
+                .collect();
+            ok(&Value::Array(listed))
+        }
+        (Method::DELETE, p) if p.starts_with(&format!("{records}/")) => {
+            let id = &p[records.len() + 1..];
+            let before = state.records.len();
+            state.records.retain(|r| r.id != id);
+            if state.records.len() == before {
+                error(StatusCode::NOT_FOUND, 81044, "Record does not exist.")
+            } else {
+                ok(&json!({"id": id}))
+            }
+        }
+        _ => error(StatusCode::NOT_FOUND, 7003, "Could not route to the path"),
+    }
+}
