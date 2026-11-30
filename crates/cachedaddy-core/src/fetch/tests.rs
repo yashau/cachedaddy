@@ -947,6 +947,8 @@ pub(crate) struct Setup {
     pub(crate) telemetry: Option<crate::Telemetry>,
     /// The cache's auth schemes; none by default.
     pub(crate) auth: Vec<(String, Arc<dyn cachedaddy_api::AuthScheme>)>,
+    /// The admin listener's auth schemes; none by default.
+    pub(crate) admin_auth: Vec<Arc<dyn cachedaddy_api::AuthScheme>>,
     /// Timeouts of the fake upstream's own (`fetch.upstreams`, keyed by its URL and port).
     pub(crate) upstream_timeouts: Option<crate::settings::UpstreamTimeouts>,
 }
@@ -977,6 +979,7 @@ impl Default for Setup {
             coordinator: None,
             telemetry: None,
             auth: Vec::new(),
+            admin_auth: Vec::new(),
             upstream_timeouts: None,
         }
     }
@@ -1064,7 +1067,7 @@ impl Harness {
                     address: SocketAddr::from(([127, 0, 0, 1], 0)),
                     ..Admin::default()
                 },
-                admin_auth: Vec::new(),
+                admin_auth: setup.admin_auth,
                 routes: RouteTable::new(vec![route]).unwrap(),
                 certificates: crate::Certificates::new(),
             },
@@ -1145,6 +1148,11 @@ impl Harness {
         let reply = Reply::read(sender.send_request(request).await.unwrap()).await;
         self.fetcher.idle().await;
         reply
+    }
+
+    /// The server, to wire what a test builds beside the fetcher (an evictor's purger).
+    pub(crate) fn server(&self) -> &Server {
+        self.server.as_ref().expect("the server runs until stop")
     }
 
     pub(crate) fn key(path: &str) -> EntryKey {

@@ -508,10 +508,11 @@ async fn start(
         }
     };
     server.health().probe_blob(Arc::clone(&instances.blob));
+    server.set_purger(evictor.purger());
     for address in server.addresses().await {
         info!(%address, "listening");
     }
-    info!(address = %server.admin_address(), "admin listener serving /livez, /readyz, /startupz, /metrics, /stats");
+    info!(address = %server.admin_address(), "admin listener serving /livez, /readyz, /startupz, /metrics, /stats, /purge");
     Some(Started {
         instances,
         acme,

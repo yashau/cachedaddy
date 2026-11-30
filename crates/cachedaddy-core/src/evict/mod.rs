@@ -222,6 +222,15 @@ impl Evictor {
         self.inner.reconcile().await
     }
 
+    /// What drops a cache's entries on an operator's request ([`Purger::purge`]), for the admin
+    /// listener.
+    #[must_use]
+    pub fn purger(&self) -> Purger {
+        Purger {
+            inner: Arc::clone(&self.inner),
+        }
+    }
+
     /// Stops both tasks; a pass in progress is abandoned between store calls.
     pub async fn shutdown(&self) {
         self.inner.stop.notify_waiters();
@@ -230,6 +239,52 @@ impl Evictor {
             task.abort();
             let _ = task.await;
         }
+    }
+}
+
+/// How long a purge waits for entries in use (streamed to a client, or being fetched) to be
+/// released before it answers with those left.
+const PURGE_WAIT: Duration = Duration::from_secs(10);
+
+/// How often a purge looks again at entries that were in use.
+const PURGE_POLL: Duration = Duration::from_millis(100);
+
+/// What a purge did.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Purged {
+    /// Entries dropped.
+    pub purged: u64,
+    /// Entries left because they stayed in use for the whole wait; purging again drops them
+    /// once they are released.
+    pub in_use: u64,
+}
+
+/// Drops entries by cache and key prefix, as an eviction does (reason `purge`), for the admin
+/// listener's `/purge`. Cheap to clone; it shares the evictor's stores, pins and hot index.
+#[derive(Clone)]
+pub struct Purger {
+    inner: Arc<Inner>,
+}
+
+impl fmt::Debug for Purger {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Purger").finish_non_exhaustive()
+    }
+}
+
+impl Purger {
+    /// Drops every entry of `cache` whose key starts with `prefix` (every entry for an empty
+    /// one): its coded variants and rewritten copies too, since their keys extend it, and the
+    /// 404s this replica remembers under it. Entries in use are waited for, up to
+    /// [`PURGE_WAIT`]. Their blobs become orphans, deleted by the sweep after the orphan grace
+    /// unless another entry refers to them, so a read in progress on any replica finishes.
+    ///
+    /// # Errors
+    ///
+    /// [`cachedaddy_api::Error::NotFound`] for a cache that is not configured; the metadata
+    /// store's error, with what was dropped before it staying dropped.
+    pub async fn purge(&self, cache: &CacheName, prefix: &str) -> Result<Purged> {
+        self.inner.purge(cache, prefix).await
     }
 }
 
@@ -379,6 +434,56 @@ impl Inner {
         drop(block);
         self.count(config, &dropped, reason);
         Ok(dropped.len() as u64)
+    }
+
+    /// [`Purger::purge`]: lists a page of the cache's entries under the prefix, evicts them,
+    /// and again until none is left, or until those left have been in use for [`PURGE_WAIT`].
+    async fn purge(&self, cache: &CacheName, prefix: &str) -> Result<Purged> {
+        let config = self.config();
+        if !config.caches.contains_key(cache) {
+            return Err(cachedaddy_api::Error::NotFound);
+        }
+        let deadline = Instant::now() + PURGE_WAIT;
+        let mut done = Purged::default();
+        loop {
+            let mut entries = Vec::new();
+            {
+                let mut listed = self
+                    .metadata
+                    .entries_with_prefix(cache.clone(), prefix.to_owned());
+                while entries.len() < Victims::MAX {
+                    match next(&mut listed).await {
+                        Some(found) => entries.push(EntryKey {
+                            cache: cache.clone(),
+                            key: found?.0,
+                        }),
+                        None => break,
+                    }
+                }
+            }
+            if entries.is_empty() {
+                break;
+            }
+            let listed = entries.len() as u64;
+            let victims = Victims {
+                entries,
+                blobs: Vec::new(),
+            };
+            let dropped = self
+                .evict(&config, victims, SystemTime::now(), "purge")
+                .await?;
+            done.purged += dropped;
+            if dropped < listed {
+                if Instant::now() >= deadline {
+                    done.in_use = listed - dropped;
+                    break;
+                }
+                tokio::time::sleep(PURGE_POLL).await;
+            }
+        }
+        // What only this replica's memory holds under the prefix: remembered 404s.
+        self.memory.remove_prefix(cache, prefix);
+        Ok(done)
     }
 
     fn count(&self, config: &Config, dropped: &[EntryKey], reason: &'static str) {

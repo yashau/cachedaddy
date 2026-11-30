@@ -189,6 +189,8 @@ change.
 - **Stats API:** hourly and daily history per cache, per package (or image, module, crate) and per
   named client prefix, with storage per group, on `/stats` and `/stats/top`. No log scraping, no
   extra service.
+- **Purge:** `POST /purge?cache=npm&prefix=<key>` on the admin listener drops a bad object (and
+  every key under a prefix) at once, safely beside readers and replicas; authenticated and logged.
 - **Restarts without loss:** SIGHUP reloads the configuration without restarting; SIGTERM drains
   in-flight downloads within `[shutdown] grace` (and waits until the client has every byte);
   systemd socket activation hands listening sockets over.

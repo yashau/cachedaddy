@@ -266,6 +266,12 @@ impl Server {
         &self.health
     }
 
+    /// Lets the admin listener's `/purge` drop entries with `purger` (the evictor's). Until it
+    /// is set, `/purge` answers 503. Set once; a later call is ignored.
+    pub fn set_purger(&self, purger: crate::evict::Purger) {
+        self.admin_service.set_purger(purger);
+    }
+
     /// Applies a reloaded configuration. Everything new is prepared first (certificates read,
     /// new addresses bound); if any of it fails, nothing changes. Then, at once: the route table
     /// is swapped, so every request from then on is routed by the new one; listeners whose

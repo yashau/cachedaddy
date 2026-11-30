@@ -1,18 +1,20 @@
-//! The admin listener's endpoints: `/livez`, `/readyz`, `/startupz` (R40), `/metrics` and the
-//! stats API, `/stats` and `/stats/top` (R38; see `crate::stats`). With `[admin] auth`, every
-//! endpoint but the probes needs a credential one of those schemes allows (R43).
+//! The admin listener's endpoints: `/livez`, `/readyz`, `/startupz` (R40), `/metrics`, the
+//! stats API, `/stats` and `/stats/top` (R38; see `crate::stats`), and `POST /purge`, which drops
+//! a cache's entries by key prefix. With `[admin] auth`, every endpoint but the probes needs a
+//! credential one of those schemes allows (R43); `/purge` is refused without it.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
 use std::time::Duration;
 
-use cachedaddy_api::{AuthDecision, AuthScheme, BlobStore, BoxFuture};
+use cachedaddy_api::{AuthDecision, AuthScheme, BlobStore, BoxFuture, CacheName};
 use http::{HeaderValue, Method, StatusCode, header};
 use hyper::body::Incoming;
 use tokio::time::Instant;
 
 use crate::auth::{self, Failures};
 use crate::body::Body;
+use crate::evict::Purger;
 use crate::handler::Response;
 use crate::listener::{Conn, Service};
 use crate::net::allowed;
@@ -94,6 +96,8 @@ pub(crate) struct Admin {
     /// The limit on refused credentials per client address.
     auth_failures: AuthFailures,
     failures: Arc<Failures>,
+    /// What `/purge` drops entries with, once the evictor is built.
+    purger: OnceLock<Purger>,
 }
 
 impl Admin {
@@ -109,7 +113,13 @@ impl Admin {
             auth: RwLock::new(auth.into()),
             auth_failures,
             failures: Arc::default(),
+            purger: OnceLock::new(),
         }
+    }
+
+    /// Lets `/purge` drop entries with `purger`. Set once; a later call is ignored.
+    pub(crate) fn set_purger(&self, purger: Purger) {
+        let _ = self.purger.set(purger);
     }
 
     /// Replaces the auth schemes' instances (a reload's, rebuilt from the same names).
@@ -142,20 +152,21 @@ fn unauthorized(message: &'static str) -> Response {
 
 /// Checks the request's credential against `schemes` (R43), as a cache does (R42): none is
 /// 401, a refused one 401 and counted against the client's address, which past `limit` gets 429
-/// without its credential being checked. `None` when allowed (or when there are no schemes).
+/// without its credential being checked. When allowed, the principal (`None` when there are no
+/// schemes).
 async fn authenticate(
     schemes: &[Arc<dyn AuthScheme>],
     (limit, failures): (AuthFailures, &Failures),
     client: std::net::IpAddr,
     authorization: Option<&HeaderValue>,
-) -> Option<Response> {
+) -> std::result::Result<Option<String>, Box<Response>> {
     if schemes.is_empty() {
-        return None;
+        return Ok(None);
     }
     let Some(value) = authorization else {
-        return Some(unauthorized(
+        return Err(Box::new(unauthorized(
             "unauthorized: the admin listener needs credentials\n",
-        ));
+        )));
     };
     if let Some(wait) = failures.retry_after(limit, client, Instant::now()) {
         let mut response = plain(
@@ -166,7 +177,7 @@ async fn authenticate(
         response
             .headers_mut()
             .insert(header::RETRY_AFTER, HeaderValue::from(seconds));
-        return Some(response);
+        return Err(Box::new(response));
     }
     let mut unavailable = false;
     if let Some(credential) = value.to_str().ok().and_then(auth::credential) {
@@ -174,7 +185,7 @@ async fn authenticate(
             match scheme.authenticate(&credential).await {
                 AuthDecision::Allow(principal) => {
                     tracing::debug!(principal = principal.name, "admin request allowed");
-                    return None;
+                    return Ok(Some(principal.name));
                 }
                 AuthDecision::Unavailable(reason) => {
                     tracing::warn!(%client, %reason, "admin credentials not checked");
@@ -187,16 +198,16 @@ async fn authenticate(
     // As on a cache: a credential no scheme could judge now (its issuer's keys out of reach) may
     // be good, so 503 rather than 401, and no refusal counted against the address.
     if unavailable {
-        return Some(plain(
+        return Err(Box::new(plain(
             StatusCode::SERVICE_UNAVAILABLE,
             "service unavailable: the admin listener cannot check the credentials now; try again later\n",
-        ));
+        )));
     }
     failures.refused(limit, client, Instant::now());
     tracing::info!(%client, "admin request refused: wrong credentials");
-    Some(unauthorized(
+    Err(Box::new(unauthorized(
         "unauthorized: the admin listener refused the credentials\n",
-    ))
+    )))
 }
 
 fn text(status: StatusCode, body: impl Into<bytes::Bytes>, content_type: &'static str) -> Response {
@@ -229,11 +240,21 @@ impl Service for Admin {
         if !allowed(&conn.settings.allow, conn.peer.ip()) {
             return ready(plain(StatusCode::FORBIDDEN, "forbidden\n"));
         }
-        if request.method() != Method::GET && request.method() != Method::HEAD {
+        // `/purge` is the one endpoint that changes anything, so the one that takes a POST.
+        let purging = request.uri().path() == "/purge";
+        let (method, allow) = if purging {
+            (request.method() == Method::POST, "POST")
+        } else {
+            (
+                request.method() == Method::GET || request.method() == Method::HEAD,
+                "GET, HEAD",
+            )
+        };
+        if !method {
             let mut response = plain(StatusCode::METHOD_NOT_ALLOWED, "method not allowed\n");
             response
                 .headers_mut()
-                .insert(header::ALLOW, HeaderValue::from_static("GET, HEAD"));
+                .insert(header::ALLOW, HeaderValue::from_static(allow));
             return ready(response);
         }
         // The probes never need credentials: the kubelet and systemd send none.
@@ -254,16 +275,101 @@ impl Service for Admin {
         let limit = self.auth_failures;
         let client = conn.peer.ip();
         let authorization = request.headers().get(header::AUTHORIZATION).cloned();
+        let purger = self.purger.get().cloned();
         Box::pin(async move {
-            if let Some(refusal) =
-                authenticate(&schemes, (limit, &failures), client, authorization.as_ref()).await
-            {
-                return refusal;
+            let principal =
+                match authenticate(&schemes, (limit, &failures), client, authorization.as_ref())
+                    .await
+                {
+                    Ok(principal) => principal,
+                    Err(refusal) => return *refusal,
+                };
+            if purging {
+                // Dropping entries needs to know who asked: never on `allow` alone.
+                let Some(principal) = principal else {
+                    return json_error(
+                        StatusCode::FORBIDDEN,
+                        "/purge needs [admin] auth: set it to name who may purge",
+                    );
+                };
+                return purge(purger.as_ref(), &principal, client, query.as_deref()).await;
             }
             endpoint(&metrics, &path, query.as_deref()).await
         })
     }
 }
+
+/// `POST /purge?cache=<name>&prefix=<key prefix>`: drops the cache's entries whose keys start
+/// with the prefix (every entry for `prefix=`), as `principal` asked; logged.
+async fn purge(
+    purger: Option<&Purger>,
+    principal: &str,
+    client: std::net::IpAddr,
+    query: Option<&str>,
+) -> Response {
+    let Some(purger) = purger else {
+        return json_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "the evictor is not running yet; try again shortly",
+        );
+    };
+    let Some(params) = crate::stats::Params::parse(query) else {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "the query string has a broken escape",
+        );
+    };
+    if let Some(name) = params.unknown(&PURGE_PARAMS).first() {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            &format!("unknown parameter {name:?}; /purge takes cache and prefix"),
+        );
+    }
+    let (Some(cache), Some(prefix)) = (params.get("cache"), params.get("prefix")) else {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "/purge needs cache=<name> and prefix=<key prefix> (prefix= for every entry)",
+        );
+    };
+    let Ok(name) = CacheName::new(cache) else {
+        return json_error(StatusCode::NOT_FOUND, &format!("no cache named {cache:?}"));
+    };
+    match purger.purge(&name, prefix).await {
+        Ok(done) => {
+            tracing::warn!(
+                cache,
+                prefix,
+                principal,
+                %client,
+                purged = done.purged,
+                in_use = done.in_use,
+                "entries purged on request"
+            );
+            json(
+                StatusCode::OK,
+                &serde_json::json!({
+                    "cache": cache,
+                    "prefix": prefix,
+                    "purged": done.purged,
+                    "in_use": done.in_use,
+                }),
+            )
+        }
+        Err(cachedaddy_api::Error::NotFound) => {
+            json_error(StatusCode::NOT_FOUND, &format!("no cache named {cache:?}"))
+        }
+        Err(error) => {
+            tracing::error!(cache, prefix, principal, %client, %error, "a purge failed");
+            json_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "the metadata store failed; what was purged before it stays purged; see the log",
+            )
+        }
+    }
+}
+
+/// The parameters `/purge` takes.
+const PURGE_PARAMS: [&str; 2] = ["cache", "prefix"];
 
 /// `/metrics`, the stats API, or 404.
 async fn endpoint(metrics: &crate::metrics::Metrics, path: &str, query: Option<&str>) -> Response {
@@ -282,8 +388,8 @@ async fn endpoint(metrics: &crate::metrics::Metrics, path: &str, query: Option<&
         "/stats" | "/stats/top" => stats_answer(metrics.stats(), path == "/stats/top", query).await,
         _ => plain(
             StatusCode::NOT_FOUND,
-            "not found: the admin listener serves /livez, /readyz, /startupz, /metrics, /stats \
-             and /stats/top\n",
+            "not found: the admin listener serves /livez, /readyz, /startupz, /metrics, /stats, \
+             /stats/top and POST /purge\n",
         ),
     }
 }
