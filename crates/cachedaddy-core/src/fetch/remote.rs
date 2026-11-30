@@ -155,7 +155,7 @@ fn stream_to_peer(flight: &Arc<Flight>, streaming: Streaming) -> Response {
 
 impl Inner {
     /// The fetch in flight for `key`, if any.
-    fn in_flight(&self, key: &EntryKey) -> Option<Arc<Flight>> {
+    pub(super) fn in_flight(&self, key: &EntryKey) -> Option<Arc<Flight>> {
         self.flights
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)

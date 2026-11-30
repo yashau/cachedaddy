@@ -486,6 +486,9 @@ async fn a_metadata_file_that_does_not_match_repomd_is_refused() {
     let lie = cache.get(&path).await;
     assert_eq!(lie.status, 200, "{lie:?}");
     assert_eq!(lie.body, None, "a mismatch is never served whole");
+    // The cut body can reach the client before the failed fetch leaves; a request then would
+    // join it rather than ask again.
+    cache.fetcher.idle().await;
     cache.get(&path).await;
     assert_eq!(
         cache.repository.count(&format!("/repo/43/x86_64/{path}")),

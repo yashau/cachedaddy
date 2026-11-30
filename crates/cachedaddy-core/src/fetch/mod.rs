@@ -1258,8 +1258,11 @@ impl Inner {
         };
         let attributes = attributes(&route);
         // Whatever is found is pinned before it is used; a pin that had to wait for an eviction
-        // of it looks again, since what was found may be gone.
-        let (stale, pin) = loop {
+        // of it looks again, since what was found may be gone. A miss joins the key's fetch in
+        // flight, or leads one.
+        let (flight, leader, stale, pin) = loop {
+            // A fetch leaves only after its commit: see `join_or_lead`.
+            let was_in_flight = self.in_flight(&key).is_some();
             let now = SystemTime::now();
             let found = self.traced_lookup(&route, &key).await?;
             let mut stale = None;
@@ -1314,22 +1317,11 @@ impl Inner {
             // The fetch, if this request leads it, holds this pin for its life: its key, and the
             // stale entry it may renew.
             let (pin, waited) = self.pins.pin(Some(&key), current).await;
-            if !waited {
-                break (stale, pin);
+            if waited {
+                continue;
             }
-        };
-
-        let (flight, leader) = {
-            let mut flights = self.flights.lock().unwrap_or_else(PoisonError::into_inner);
-            if let Some(flight) = flights.get(&key) {
-                (Arc::clone(flight), false)
-            } else {
-                let flight = Flight::new();
-                if let Some(stale) = &stale {
-                    let _ = flight.stale_fetched_at.set(stale.fetched_at);
-                }
-                flights.insert(key.clone(), Arc::clone(&flight));
-                (flight, true)
+            if let Some((flight, leader)) = self.join_or_lead(&key, stale.as_ref(), was_in_flight) {
+                break (flight, leader, stale, pin);
             }
         };
         let stale_copy = stale.clone();
@@ -1352,6 +1344,31 @@ impl Inner {
         }
         self.serve_flight(&route, &request, &plan, &key, &flight, leader, stale_copy)
             .await
+    }
+
+    /// The fetch in flight for `key` to join, or a new one this request leads (renewing `stale`,
+    /// if any), and whether it leads; `None` if a fetch that `was_in_flight` before the lookup
+    /// has left since: it committed (or failed) after the lookup began, so the request looks
+    /// again rather than fetch the key a second time.
+    fn join_or_lead(
+        &self,
+        key: &EntryKey,
+        stale: Option<&Entry>,
+        was_in_flight: bool,
+    ) -> Option<(Arc<Flight>, bool)> {
+        let mut flights = self.flights.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(flight) = flights.get(key) {
+            return Some((Arc::clone(flight), false));
+        }
+        if was_in_flight {
+            return None;
+        }
+        let flight = Flight::new();
+        if let Some(stale) = stale {
+            let _ = flight.stale_fetched_at.set(stale.fetched_at);
+        }
+        flights.insert(key.clone(), Arc::clone(&flight));
+        Some((flight, true))
     }
 
     /// What the fetch has got to, once it has started; or, when the fetch revalidates `stale`

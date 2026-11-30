@@ -3389,6 +3389,75 @@ async fn a_shutdown_finishes_a_fetch_whose_clients_have_left() {
     assert_eq!(blob.head(entry.digest).await.unwrap(), Some(len));
 }
 
+/// A request that misses a key a fetch is committing, then finds the fetch gone by the time
+/// it would join it, takes the fetch's commit: it never fetches the key again.
+#[tokio::test]
+async fn a_request_that_missed_a_commit_in_progress_is_served_from_it() {
+    let put = Arc::new(Semaphore::new(0));
+    let gate = Arc::new(crate::evict::tests::Gate::new());
+    let h = Harness::with(Setup {
+        wrap: Some(Box::new({
+            let put = Arc::clone(&put);
+            let gate = Arc::clone(&gate);
+            move |blob, metadata| {
+                let blob: Arc<dyn BlobStore> = Arc::new(SlowPut {
+                    inner: blob,
+                    gate: put,
+                });
+                let metadata: Arc<dyn MetadataStore> = Arc::new(crate::evict::tests::Gated {
+                    inner: metadata,
+                    gate,
+                });
+                (blob, metadata)
+            }
+        })),
+        ..Setup::default()
+    })
+    .await;
+    let len: u64 = 1 << 20;
+    let path = format!("/i/data/{len}");
+    // The first client has every byte; the fetch's commit is still running.
+    let first = Reply::read(h.send("GET", &path, &[]).await).await;
+    assert_eq!(first.body.unwrap(), data(len));
+    // The second misses the store, and stops there.
+    gate.at_get.store(true, Ordering::SeqCst);
+    let arrived = gate.arrived.notified();
+    let second = tokio::spawn({
+        let address = h.address;
+        let path = path.clone();
+        async move { Reply::read(send_to(address, &path).await).await }
+    });
+    arrived.await;
+    // Meanwhile the fetch commits and leaves.
+    put.add_permits(1);
+    h.fetcher.idle().await;
+    gate.release.add_permits(1);
+    let second = second.await.unwrap();
+    assert_eq!(second.status, 200);
+    assert_eq!(second.body.unwrap(), data(len));
+    assert_eq!(
+        h.upstream.count(&format!("/data/{len}")),
+        1,
+        "the key is fetched once"
+    );
+    h.stop().await;
+}
+
+/// A GET of `path` on the cache at `address`, its body unread.
+async fn send_to(address: SocketAddr, path: &str) -> http::Response<Incoming> {
+    let stream = TcpStream::connect(address).await.unwrap();
+    let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+        .await
+        .unwrap();
+    tokio::spawn(connection);
+    let request = http::Request::builder()
+        .uri(path)
+        .header("host", "cache.test")
+        .body(Empty::<Bytes>::new())
+        .unwrap();
+    sender.send_request(request).await.unwrap()
+}
+
 #[tokio::test]
 async fn a_shutdown_finishes_a_commit_after_the_last_byte_went_out() {
     let gate = Arc::new(Semaphore::new(0));

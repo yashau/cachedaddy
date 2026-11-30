@@ -922,24 +922,24 @@ async fn a_purge_waits_for_an_entry_a_client_is_streaming() {
 
 /// Where the gated store stops, once each when armed.
 #[derive(Debug)]
-struct Gate {
+pub(crate) struct Gate {
     /// `orphans` collects its listing, then stops before handing it over.
     at_listing: AtomicBool,
     /// `forget_orphan` forgets, then stops before answering `true`.
     at_forget: AtomicBool,
     /// `get_entry` reads, then stops before answering.
-    at_get: AtomicBool,
+    pub(crate) at_get: AtomicBool,
     /// Every listing and eviction fails as unavailable, as a store handed over to another
     /// process does; `listings_left` listings still succeed first.
     handed_over: AtomicBool,
     listings_left: AtomicUsize,
-    arrived: Notify,
-    release: Semaphore,
+    pub(crate) arrived: Notify,
+    pub(crate) release: Semaphore,
     put_entries: AtomicUsize,
 }
 
 impl Gate {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             at_listing: AtomicBool::new(false),
             at_forget: AtomicBool::new(false),
@@ -977,9 +977,9 @@ fn futures_once<T: Send + Unpin + 'static>(item: T) -> impl Stream<Item = T> + S
 
 /// The redb store with a gate in the orphan sweep's two steps.
 #[derive(Debug)]
-struct Gated {
-    inner: Arc<dyn MetadataStore>,
-    gate: Arc<Gate>,
+pub(crate) struct Gated {
+    pub(crate) inner: Arc<dyn MetadataStore>,
+    pub(crate) gate: Arc<Gate>,
 }
 
 /// A listing handed over only after a future resolves.
