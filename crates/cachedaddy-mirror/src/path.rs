@@ -9,16 +9,16 @@ use std::fmt::Write as _;
 use cachedaddy_api::{Error, Result};
 
 /// A request path split into segments in normal form, and whether it ended in `/` (a directory,
-/// which no apt client asks for). Empty segments collapse (`/a//b` is `/a/b`). In each segment an
-/// escape of a character that is valid unencoded in a path (RFC 3986's unreserved characters,
-/// sub-delims, `:` and `@`) is decoded; every other escape is kept, in uppercase hex.
+/// which no package manager asks for). Empty segments collapse (`/a//b` is `/a/b`). In each
+/// segment an escape of a character that is valid unencoded in a path (RFC 3986's unreserved
+/// characters, sub-delims, `:` and `@`) is decoded; every other escape is kept, in uppercase hex.
 ///
 /// # Errors
 ///
 /// [`Error::Invalid`] (400) for a path not starting with `/`; a `.` or `..` segment, plain or
 /// encoded; an encoded `/` or `\`, which an upstream may decode into a separator; a raw `\`; an
 /// encoded NUL; or a `%` not followed by two hex digits.
-pub(crate) fn normalise(path: &str) -> Result<(Vec<String>, bool)> {
+pub fn normalise(path: &str) -> Result<(Vec<String>, bool)> {
     let rest = path
         .strip_prefix('/')
         .ok_or_else(|| invalid("the path does not start with /"))?;
@@ -98,7 +98,8 @@ const fn plain(b: u8) -> bool {
 
 /// A segment as sent upstream: `+` and `~` encoded, as apt itself sends them (so an S3-backed
 /// repository, which reads a raw `+` as a space, gets what a direct apt client sends).
-pub(crate) fn upstream(segment: &str) -> String {
+#[must_use]
+pub fn upstream(segment: &str) -> String {
     segment.replace('+', "%2B").replace('~', "%7E")
 }
 
