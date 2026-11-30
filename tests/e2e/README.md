@@ -162,6 +162,28 @@ at once, each with its own local repository, and counts the upstream fetches aga
 objects; `extras` checks the replayed checksum fields against Central's, a remembered 404, the
 strict layout and a refused deploy; `stop` disables the unit and deletes its data.
 
+## A minimum release age
+
+[min-age.sh](min-age.sh) runs on its own unit (`cachedaddy-minage`, plain HTTP on port 18156,
+admin on `127.0.0.1:28156`, data in `/var/lib/cachedaddy-minage`): npm, PyPI, crates, Go and
+Composer twice, at `/aged/<ecosystem>` with a `min_age` of `E2E_MINAGE_AGE_DAYS` (3) days and at
+`/plain/<ecosystem>` without one. It needs `E2E_SERVER`, `E2E_CLIENT` and the binary, plus mise
+on the client (node, pnpm, python, uv, rust and go through it; PHP from the archive and Composer
+checked by sha256). `E2E_MINAGE_*` at its top change the port, the versions and the packages
+(the AWS SDKs by default: each publishes several times a week). A few hundred MB:
+
+```sh
+./min-age.sh setup client npm pnpm pip uv cargo go composer metrics stop
+```
+
+Each client step resolves its package through both caches: through `/plain` it must get the
+newest version upstream lists, through `/aged` one released before the cutoff (now minus the age,
+read from upstream's own metadata), and an exact pin of the newest through `/aged` must fail as
+the client reports a missing version (Go: `403 Forbidden`; cargo also has its crate file answered
+404). pnpm runs with its own `minimum-release-age` set to 0, so only the cache's applies. When
+upstream has nothing younger than the age, the step says so and skips those checks. `metrics`
+prints `cachedaddy_min_age_withheld_total` and the policy's log lines.
+
 ## The crates cache
 
 [crates.sh](crates.sh) runs on its own unit (`cachedaddy-crates`, plain HTTP on port 18107,
