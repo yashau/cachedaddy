@@ -23,6 +23,7 @@
 //!   security advisory API) are forwarded uncached to the API, or refused with `online =
 //!   "refuse"`. Any other write is 405, any other path 404, without asking upstream (R43).
 
+mod aged;
 mod config;
 mod json;
 mod path;
@@ -31,8 +32,8 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use cachedaddy_api::{
-    BoxFuture, Bytes, CacheKey, Checksum, Class, Document, Error, Headers, Method, Plan, Request,
-    Result, UpstreamRequest,
+    Aged, Artefact, BoxFuture, Bytes, CacheKey, Checksum, Class, Document, Error, Headers, Listing,
+    Method, Plan, Releases, Request, Result, Source, Sourced, UpstreamRequest,
 };
 use serde_json::{Map, Value, json};
 
@@ -363,6 +364,76 @@ impl cachedaddy_api::Protocol for Composer {
 
     fn negative_ttl(&self) -> Duration {
         self.config.negative_ttl.0
+    }
+
+    /// A package's metadata file is a listing of its tagged versions, each dated by its `time`;
+    /// a dist mirror request is an artefact of one, dated by that file. Dev versions (branches,
+    /// `~dev.json`) are not judged: a branch has no release, its `time` is its last commit's.
+    fn aged(&self, request: &Request, _plan: &Plan) -> Option<Aged> {
+        if !matches!(request.method, Method::Get | Method::Head) {
+            return None;
+        }
+        match path::target(&request.path).ok()? {
+            Target::Metadata { name } if !request.path.ends_with("~dev.json") => {
+                Some(Aged::Listing(Listing {
+                    package: name.to_owned(),
+                    source: None,
+                    view: String::new(),
+                }))
+            }
+            Target::Mirror(mirror) => {
+                let metadata = mirror.metadata();
+                (!metadata.ends_with("~dev.json")).then(|| {
+                    Aged::Artefact(Artefact {
+                        package: mirror.package.to_owned(),
+                        version: mirror.version.to_owned(),
+                        released: None,
+                        listing: Source::path(metadata),
+                    })
+                })
+            }
+            _ => None,
+        }
+    }
+
+    fn release_times(
+        &self,
+        request: &Request,
+        document: &Document,
+        _sources: &[Sourced],
+        _cutoff: SystemTime,
+    ) -> Result<Releases> {
+        let Target::Metadata { name } = path::target(&request.path)? else {
+            return Err(Error::Invalid("not a package's metadata".to_owned()));
+        };
+        Ok(Releases {
+            versions: aged::release_times(&document.body, name)?,
+            more: Vec::new(),
+        })
+    }
+
+    fn withhold(
+        &self,
+        request: &Request,
+        document: Document,
+        _sources: &[Sourced],
+        held: &[String],
+    ) -> Result<Document> {
+        let Target::Metadata { name } = path::target(&request.path)? else {
+            return Err(Error::Invalid("not a package's metadata".to_owned()));
+        };
+        if held.is_empty() {
+            return Ok(document);
+        }
+        Ok(Document {
+            body: Bytes::from(aged::withhold(&document.body, name, held)?),
+            headers: document.headers,
+        })
+    }
+
+    /// Package names in lowercase, as Composer asks for them.
+    fn package_name(&self, name: &str) -> String {
+        name.to_ascii_lowercase()
     }
 
     /// The SHA-1 of an archive on one of `dist_hosts` (the metadata's `shasum`), which its key

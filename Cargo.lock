@@ -773,6 +773,7 @@ dependencies = [
  "flate2",
  "http",
  "serde",
+ "serde_json",
  "sha2",
  "toml",
 ]
@@ -785,6 +786,7 @@ dependencies = [
  "cachedaddy-api",
  "http",
  "serde",
+ "serde_json",
  "toml",
 ]
 

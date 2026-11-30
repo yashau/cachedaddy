@@ -306,6 +306,7 @@ impl Write {
             anonymous_from: Vec::new(),
             validator: validator.then(|| Arc::new(Validator(scopes())) as _),
             fetch: Fetch::default(),
+            min_age: None,
         };
         let server = Server::start(
             Spec {

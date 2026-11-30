@@ -18,6 +18,7 @@
 //! as the client reached it; see [`files`] for their shape.
 
 mod accept;
+mod aged;
 mod config;
 mod files;
 mod html;
@@ -26,12 +27,14 @@ mod name;
 mod url;
 
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use cachedaddy_api::{
-    BoxFuture, CacheKey, Class, Digest, Document, Error, Headers, Method, Plan, Request, Result,
-    UpstreamRequest,
+    Aged, Artefact, BoxFuture, CacheKey, Class, Digest, Document, Error, Headers, Listing, Method,
+    Plan, Releases, Request, Result, Source, Sourced, UpstreamRequest,
 };
+
+use crate::aged::is_json;
 
 pub use config::{ProjectList, PypiConfig};
 
@@ -224,12 +227,36 @@ impl Pypi {
     }
 }
 
-/// Whether a fetched page is JSON: by its `Content-Type`, else by its first byte.
-fn is_json(document: &Document) -> bool {
-    match document.headers.get("content-type") {
-        Some(media) => media.to_ascii_lowercase().contains("json"),
-        None => document.body.trim_ascii_start().starts_with(b"{"),
+/// A project's JSON page, which dates its files (PEP 700's `upload-time`).
+fn json_page(project: &str) -> Source {
+    let mut headers = Headers::new();
+    headers.append("accept", aged::JSON_ACCEPT);
+    Source {
+        path: format!("/simple/{project}/"),
+        headers,
     }
+}
+
+/// A name or pattern from configuration in PEP 503's normal form: lowercase, each run of `-`,
+/// `_` and `.` one `-`; a pattern's `*` kept.
+fn normal_pattern(name: &str) -> String {
+    let mut normal = String::with_capacity(name.len());
+    let mut separator = false;
+    for c in name.chars() {
+        if matches!(c, '-' | '_' | '.') {
+            separator = true;
+        } else {
+            if separator {
+                normal.push('-');
+                separator = false;
+            }
+            normal.push(c.to_ascii_lowercase());
+        }
+    }
+    if separator {
+        normal.push('-');
+    }
+    normal
 }
 
 impl cachedaddy_api::Protocol for Pypi {
@@ -318,6 +345,103 @@ impl cachedaddy_api::Protocol for Pypi {
             && serial(fetched)
                 .zip(serial(stored))
                 .is_some_and(|(fetched, stored)| fetched < stored)
+    }
+
+    /// A project page is a listing of files, each judged by its upload time; a file (with its
+    /// `.metadata` and `.asc`) is an artefact of its project, dated by the project's JSON page.
+    fn aged(&self, request: &Request, plan: &Plan) -> Option<Aged> {
+        if !matches!(request.method, Method::Get | Method::Head) {
+            return None;
+        }
+        if let Ok(Some(page)) = Self::page(&request.path) {
+            return match page {
+                Page::Project(name) if plan.rewrite => Some(Aged::Listing(Listing {
+                    package: name,
+                    source: None,
+                    view: String::new(),
+                })),
+                _ => None,
+            };
+        }
+        let file = files::parse(&request.path, request.query.as_deref(), |_, _| true).ok()?;
+        let filename = aged::percent_decode(&file.filename);
+        let filename = filename
+            .strip_suffix(".metadata")
+            .or_else(|| filename.strip_suffix(".asc"))
+            .unwrap_or(&filename)
+            .to_owned();
+        let project = files::project_of(&filename)?;
+        Some(Aged::Artefact(Artefact {
+            listing: json_page(&project),
+            package: project,
+            version: filename,
+            released: None,
+        }))
+    }
+
+    /// A JSON page's `upload-time`s; an HTML page's from its project's JSON page, asked for first.
+    fn release_times(
+        &self,
+        request: &Request,
+        document: &Document,
+        sources: &[Sourced],
+        _cutoff: SystemTime,
+    ) -> Result<Releases> {
+        if is_json(document) {
+            return Ok(Releases {
+                versions: aged::upload_times(document)?,
+                more: Vec::new(),
+            });
+        }
+        let Some(Page::Project(name)) = Self::page(&request.path)? else {
+            return Err(Error::Invalid("not a project page".to_owned()));
+        };
+        match sources.first() {
+            None => Ok(Releases {
+                versions: Vec::new(),
+                more: vec![json_page(&name)],
+            }),
+            Some(Sourced {
+                document: Some(page),
+                ..
+            }) => Ok(Releases {
+                versions: aged::upload_times(page)?,
+                more: Vec::new(),
+            }),
+            Some(Sourced { document: None, .. }) => Err(Error::Invalid(
+                "the index has no JSON page for the project".to_owned(),
+            )),
+        }
+    }
+
+    /// The page without the held files: their file objects (JSON) or anchors (HTML).
+    fn withhold(
+        &self,
+        _request: &Request,
+        document: Document,
+        _sources: &[Sourced],
+        held: &[String],
+    ) -> Result<Document> {
+        if held.is_empty() {
+            return Ok(document);
+        }
+        let body = if is_json(&document) {
+            aged::withhold_json(&document.body, held)?
+        } else {
+            html::remove_anchors(&document.body, |href| {
+                let filename = aged::link_filename(href);
+                held.contains(&filename)
+            })
+        };
+        Ok(Document {
+            headers: document.headers,
+            body: body.into(),
+        })
+    }
+
+    /// Names in PEP 503's normal form, as pages and files name projects.
+    fn package_name(&self, name: &str) -> String {
+        normal_pattern(name)
     }
 }
 
