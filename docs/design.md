@@ -1019,7 +1019,7 @@ database = "cachedaddy"
 schema = "cachedaddy"
 ca_file = "/etc/cachedaddy/db-ca.pem"
 lease = "30s"
-owner = "replica-1.internal:9090"
+# owner: with [internal], set to its endpoint (http://<advertise>); else a name for the logs.
 ```
 
 **One conformance test suite** lives with the trait and runs against every backend (redb in the
@@ -1119,20 +1119,96 @@ accounting is in *The fetcher*.
   its own plugin). The in-process coordinator (`type = "in-process"`, the default) keeps the same
   tokens in memory.
 
-  A replica that finds a live lease would stream the object from the owner's internal endpoint
-  while it is in flight; that is not built yet. Until it is, the fetch waits: it asks for the
+  A replica that finds a live lease streams the object from the owner's internal listener while
+  it is in flight, when both run one (*Streaming between replicas*, below). Otherwise, or when
+  that fails before a body starts, the fetch waits: it asks for the
   lease again (after 50 ms, doubling to 1 s) until the owner releases it (after its commit) or it
   lapses, then holds it, and if the metadata store has an entry for the key that the plan accepts
   (and newer than the stale one it would have revalidated) serves that from the shared blob store
   (result `coalesced`) and releases; otherwise (the owner failed, or died) it fetches itself. So a
   key is fetched once across replicas and its clients get the same bytes, never a 503 for it; they
-  wait for the whole fetch on the other replica before their first byte. Tested on the test VMs:
+  wait for the whole fetch on the other replica before their first byte (measured: 26.7 s for a
+  512 MiB object at 25 MB/s, the whole download plus the commit's upload). Tested on the test VMs:
   two instances sharing PostgreSQL and an S3 bucket, 32 clients on each for one cold 256 MiB file,
   one upstream fetch, 64 identical bodies; before this, the second instance's 32 clients all got
   503 ("<owner> is fetching this already; try again").
-- **The replica endpoint** listens on its own internal listener, never on a client listener.
-  Requests carry an HMAC signature over method, path and time made with a shared cluster
-  secret, valid for a short window (default 60 s); mTLS can be added.
+- **Streaming between replicas** (`[internal]`, off unless configured; refused unless
+  `[coordination] type = "postgres"`). Each replica runs an internal listener, never a client
+  listener, and its fetch leases name it: `[internal]` sets the PostgreSQL coordinator's `owner`
+  to `http://<advertise>` (`https://` with `[internal.tls]`), and `[coordination] owner` is then
+  refused, so there is one source for the address. `advertise` is the `host:port` other replicas
+  dial (default `address` unless that is a wildcard): on Kubernetes the pod IP, or the pod's name
+  under a headless Service (the Helm chart sets either from the downward API). The coordinator
+  is the discovery: no membership list, no DNS lookup of peers; a lease names exactly the replica
+  fetching the key, and only for as long as it does.
+
+  *The waiting side.* On `Held { owner }`, a fetch whose replica runs an internal listener sends
+  `GET /internal/v1/flights/<cache>/<hex of the key>` to the owner, once per owner, and on a
+  `200` streams the answer into a spool and flight of its own, so its own clients coalesce on it
+  in process as on any fetch (one stream per replica per key) and read it as it lands (ranges
+  included). It verifies the body as a fetch from upstream would: the length upstream declared,
+  every digest the plan, the request and upstream's fields name plus the digests the holder
+  verifies against, and the SHA-256 the holder appends after the body; a mismatch aborts every
+  client's body (`cachedaddy.verification_failures`). It never commits: the holder does, and
+  later requests are hits from the shared stores. If the owner names no endpoint (a replica
+  without `[internal]`), cannot be reached (connect or head within the cache's `connect_timeout`
+  plus `response_timeout`), refuses (`401`), or has no body in flight (`404`: none, a 304, a
+  failure, a rewritten document, which commits before serving), the fetch falls back to waiting
+  for the commit as above, counted in `cachedaddy.replica.fallbacks` by `reason`
+  (`no_endpoint`, `unreachable`, `refused`, `not_in_flight`). If the holder dies or its fetch
+  fails mid-stream, the stream breaks off and the waiting clients' bodies are cut, exactly as an
+  in-process waiter's are (R17: no retry behind a client's back, no resume from upstream); the
+  next request finds the lease released (or lapsed within `lease`) and fetches.
+  `cachedaddy.replica.streams` counts streams by `result` (`complete`, `cut`).
+
+  *The holder* answers from the fetch in its in-flight map: it waits until the fetch has an
+  answer, and for a body sends `200` with only what the waiting side needs: the fields an entry
+  stores (`content-type`, `content-encoding` and the rest of *Tee and commit*'s list, the
+  protocol's own, the validators), `x-cachedaddy-length` (upstream's length) and
+  `x-cachedaddy-checksums` (the digests known when the body starts, in hex; those of checksum
+  documents still being read then are checked by the holder alone), then the spool from byte 0,
+  read as an in-process waiter reads it: the last byte goes out only once the holder's own verification passed, so a body it refuses
+  reaches the other replica as a broken stream, never a complete one; then the body's SHA-256
+  (32 bytes). Chunked, HTTP/1.1. No upstream credential (the cache's `fetch.headers`, a token) and
+  nothing of upstream's other fields (a cookie) is sent; the request carries nothing of the
+  client's (no credential, no header), only the cache and the key.
+
+  *Authentication* is a signature with the cluster's shared secret (`secret`, at least 32 bytes,
+  from `secret_file` or `CACHEDADDY_INTERNAL__SECRET`): HMAC-SHA256 over a version tag and,
+  length-prefixed, the method, the path, the holder's advertised address, the cache, the key, the
+  time (Unix seconds) and a 128-bit random nonce, sent as `x-cachedaddy-time`,
+  `x-cachedaddy-nonce` and `x-cachedaddy-signature`. The holder checks the signature (in constant
+  time) with `secret` and with `rotating_secret`, if set (signatures are made with `secret`
+  alone: rotate by setting the new secret as `rotating_secret` everywhere, then swapping the two,
+  then removing it), then the time within `window` (default `30s`) of its own clock, then that it
+  has not seen the nonce within twice the window (at most 100 000 remembered; past that it
+  answers `401 busy`, and the other replica falls back). Signing the holder's address means a
+  captured request cannot be replayed to another replica either. Refusals are `401`, logged with
+  the peer, and counted in `cachedaddy.replica.refusals` by `reason` (`malformed`, `signature`,
+  `expired`, `replayed`, `busy`). The bytes are objects the cache serves to any allowed client, so
+  plain HTTP on the internal network is the default; `[internal.tls]` adds TLS from files (`cert`,
+  `key`), verifying peers by `ca_file` (default the Mozilla roots) and `server_name` (for
+  certificates that do not name pod IPs). `allow` narrows the peers by address, as on any
+  listener. mTLS could be added; it is not built.
+
+  *Shutdown.* The internal listener keeps serving through the drain while this replica's fetches
+  run to their commits, and stops after them, within what is left of `shutdown.grace` (at least a
+  second); a stream still open past that is cut.
+
+  ```toml
+  [internal]
+  address = "0.0.0.0:9465"
+  advertise = "10.0.0.5:9465"      # default: address, unless a wildcard
+  secret_file = "/run/credentials/cachedaddy.service/internal"   # or CACHEDADDY_INTERNAL__SECRET
+  # rotating_secret_file = "..."   # accepted, never signed with
+  # window = "30s"
+  # allow = ["10.0.0.0/24"]
+  # [internal.tls]
+  # cert = "/etc/cachedaddy/internal.pem"
+  # key = "/etc/cachedaddy/internal.key"
+  # ca_file = "/etc/cachedaddy/internal-ca.pem"
+  # server_name = "cachedaddy-internal"
+  ```
 - **Consistent-hash routing** at the load balancer is an optional optimisation: when it sends one
   key to one replica, the lease is uncontended. Nothing depends on it.
 
@@ -3716,7 +3792,9 @@ when full.
 `cachedaddy.stale` (stale copies served), `cachedaddy.coalesced`, `cachedaddy.negative_hits`,
 `cachedaddy.bytes_served` and `cachedaddy.upstream_bytes` (in `By`) and
 `cachedaddy.verification_failures`, `cachedaddy.disk_full` (with `stage`), `cachedaddy.auth` (with
-`result` and, when allowed, `principal`; see *Client authentication*). The evictor's:
+`result` and, when allowed, `principal`; see *Client authentication*), `cachedaddy.replica.streams`
+(with `result`) and `cachedaddy.replica.fallbacks` (with `reason`), and without `cache`
+`cachedaddy.replica.refusals` (with `reason`; see *Streaming between replicas*). The evictor's:
 `cachedaddy.evictions` (entries, with `cache`, `ecosystem` and `reason`: `idle-age`,
 `max-size`, `budget`, `disk-full`, `missing-blob`), the gauges `cachedaddy.storage.used` (in
 `By`, per `cache`, and without `cache` the total, orphans included) and
@@ -4074,6 +4152,7 @@ secrets as `"<redacted>"` (or `"<redacted, read from /path>"`, see *Secrets from
 | `[log]` | `format`: `json` (default) or `pretty`, overridden by `serve --log-format`; `level`: `info` (default) or `tracing` filter directives |
 | `[limits]` | `memory`: the memory cap (default `1GiB`); `max_size`: the global storage budget (optional) |
 | `[admin]` | `address` (default `127.0.0.1:9464`, local only); `allow`; `auth` (`[[auth]]` names: credentials for all but the probes) and `auth_failures` (as a listener's). Serves `/livez`, `/readyz`, `/startupz`, `/metrics`, `/stats`, `/stats/top`; never a client listener's address |
+| `[internal]` | Streaming between replicas, off when left out; needs `[coordination] type = "postgres"`, whose `owner` it sets. `address`; `advertise` (`host:port`; default `address` unless a wildcard or port 0); `secret` (a secret, at least 32 bytes); `rotating_secret` (a secret, accepted, never signed with); `window` (default `30s`, `1s` to `10m`); `allow`; `tls = { cert, key, ca_file, server_name }`. See *Coalescing*, *Streaming between replicas* |
 | `[shutdown]` | `grace`: how long in-flight requests may run after SIGTERM (default `30s`) |
 | `[[listener]]` | `address`; `allow` and `trusted_proxies`: address prefixes; `forwarded_headers`: the family the trusted proxies set, `x-forwarded` (default) or `forwarded`, the other ignored; `tls = { cert, key }`: PEM files, or `tls = { certificate = "<name>" }`: a `[[certificate]]` ACME keeps; plain HTTP without. `max_connections` (default 1024), `max_header_size` (default `64KiB`, 1 KiB to 1 MiB), `header_timeout` (default `30s`), `body_timeout` (default `60s`), `idle_timeout` (default `2m`); `auth_failures = { max, per }`: refused client credentials per address (default 10 per `1m`, see *Client authentication*) |
 | `[spool]` | `path`: a directory on local disk for bodies in flight (default `/var/lib/cachedaddy/spool`) |
@@ -4083,7 +4162,7 @@ secrets as `"<redacted>"` (or `"<redacted, read from /path>"`, see *Secrets from
 | `[[cache]]` | `name`; `type`: the protocol plugin; `hosts`: at least one, the rest aliases; `path_prefix` (default `/`); `allow`; `max_size`; `max_idle`; `max_request_body` (default `1MiB`); `fetch`, a table: `connect_timeout` (`10s`), `response_timeout` (`30s`), `read_timeout` (`60s`), `max_redirects` (`5`, at most 20), `redirect_hosts` (none), `redirect_private` (none: address prefixes a redirect or token realm on another host may reach although not public, see *The fetcher*), `negative_ttl` (the protocol's), `stale_if_error` (`1d`), `headers` (upstream credentials, secrets), `trace_context` (`false`: send `traceparent` to the upstream's own origin, see *Exporters*), `parts` (`4`, from 1 to 16: connections per object fetched in parts), `part_size` (`16MiB`, at least `1MiB`), `parts_above` (`64MiB`; see *The fetcher*, *Parts*), `upstreams` (none: timeouts per upstream URL prefix, each of the three keys, the rest the table's; see *The fetcher*, *Upstream client*); `job_token`, a table: the cache's job-token validator, `type` and its keys (see below); `auth`: the `[[auth]]` schemes whose principals may use it (none: anonymous); `anonymous_from`: address prefixes admitted without a credential on a cache with `auth` (none; see *Client authentication*). Every other key is the plugin's |
 | `[cache.job_token]`, `type = "github"` | the Actions cache's job-token validator (`cachedaddy-auth-github`): `issuer` (`https://token.actions.githubusercontent.com`, which a runtime token's `iss` must equal exactly); `jwks_url` (none: the issuer's discovery document names it); `jwks_file` (none: a pinned key set for a site without internet access, never fetched, valid until the issuer rotates its keys); `leeway` (`60s`, the clock skew allowed on `exp` and `nbf`); `refresh` (`1h`); `cooldown` (`30s`, the least time between fetches for tokens naming unknown keys); `timeout` (`10s`) |
 | `[blob]`, `[metadata]` | `type`, then the plugin's keys. Both required. `type = "fs"`: `path`. `type = "s3"`: see *Blob store*, *S3*. `type = "redb"`: `path`; `cache_size` (default `64MiB`). `type = "postgres"`: `url` (a secret) or `host`, `hostaddr`, `port`, `user`, `password` (a secret), `database`, each else from libpq's `PG*` variables; `schema` (default `cachedaddy`); `tls` (`verify-full`, `verify-ca`, `require`, `disable`; default `verify-full`); `ca_file`; `pool` (`max_connections` 16, `min_connections` 0, `acquire_timeout` `10s`, `idle_timeout` `10m`, `max_lifetime` `30m`, `statement_timeout` `30s`): see *Metadata store* |
-| `[coordination]` | `type`: `in-process` (the default when the section is left out; no keys) or `postgres`: `lease` (default `30s`, at least `1s`), `owner` (what other replicas are told holds a lease; default the host name and process id), and the connection keys of `[metadata] type = "postgres"`: see *Coalescing* |
+| `[coordination]` | `type`: `in-process` (the default when the section is left out; no keys) or `postgres`: `lease` (default `30s`, at least `1s`), `owner` (what other replicas are told holds a lease; default the host name and process id; with `[internal]`, set from it and refused here), and the connection keys of `[metadata] type = "postgres"`: see *Coalescing* |
 | `[[exporter]]` | `name` (default: the `type`); `type`; `queue_size` (default 2048, per signal), `batch_size` (512), `batch_interval` (`5s`), `timeout` (`10s`, per push), `ca_file` (PEM certificates trusted besides the Mozilla roots); then the plugin's keys (see *Exporters*) |
 | `[[auth]]` | `name` (default: the `type`); `type`; then the plugin's keys. `type = "static"`: `principals`, each `name` and one or both of a token (`token` or `token_sha256`, secrets) and `password_hash` (a secret). `type = "jwt"`: `issuer` and `audience` (required); `jwks_url` or `jwks_file` (none: discovery); `algorithms` (`["RS256"]`; asymmetric only); `principal_claim` (`sub`); `require` (none: a table of claim to value, or list of values any of which will do); `leeway` (`60s`); `refresh` (`1h`); `cooldown` (`10s`); `timeout` (`10s`). See *Client authentication* |
 | `[acme]` | Required by any `[[certificate]]`. `directory`: the CA's directory URL, `https://` (default Let's Encrypt's staging, `https://acme-staging-v02.api.letsencrypt.org/directory`); `accept_terms`: must be `true`; `contact`: URLs (`mailto:ops@example.org`); `ca_file`: PEM roots trusted for the CA's own HTTPS besides Mozilla's; `resolvers`: `address:port` recursive resolvers for CNAMEs, zones and nameservers (default `/etc/resolv.conf`'s); `nameservers`: `address:port` servers that must all serve a challenge record (default every NS of its zone, port 53); `propagation_timeout` (default `2m`, at least `1s`); `follow_cname` (default `true`) |
@@ -4150,7 +4229,7 @@ header size, timeouts) to connections it accepts from then on; new addresses sta
 removed ones stop accepting and drain within the grace period in the background; the new
 `shutdown.grace` applies; the caches' `max_size` and `max_idle` apply to the evictor's next pass
 (a size limit's hysteresis starts afresh). A reload cannot change, and logs as needing a
-restart: a kept listener's `max_connections`, `[admin]`, `[log]`, `[limits]`, `[spool]`,
+restart: a kept listener's `max_connections`, `[admin]`, `[internal]`, `[log]`, `[limits]`, `[spool]`,
 `[touches]`, `[eviction]`, `[stats]`, `[blob]`, `[metadata]`, `[coordination]` and the exporters. It warns only of those that
 differ from the configuration the process started with (the plugin sections compared as written
 too, since their printed form hides secrets), naming each.
@@ -4733,6 +4812,15 @@ single-node stores. One workload kind for both shapes: a Deployment with `Recrea
 on its own volume, a rolling update for replicas. It refuses more than one replica unless blobs
 are in S3 and metadata and leases in PostgreSQL, refuses an admin listener the probes cannot
 reach, and derives the termination grace period from `shutdown.grace` plus the preStop sleep.
+With `internal.enabled` each pod runs the internal listener (`internal.port`, never on the client
+Service) and names its own address in its leases through `CACHEDADDY_INTERNAL__ADVERTISE`: its
+pod IP from the downward API (`internal.advertise: podIP`, the default; IPv4), or its name under
+the headless Service `<release>-internal`, which publishes pods before they are ready
+(`advertise: dns`, with the pod's `subdomain`; for IPv6 or for certificates issued for names).
+The shared secret comes from an existing Secret (`internal.secret.name`, `key`, and `rotatingKey`
+while rotating), mounted `0440`; TLS from a cert-manager-shaped Secret (`internal.tls`); an
+optional NetworkPolicy lets only the release's pods reach the internal port. The chart refuses
+`internal.enabled` without PostgreSQL leases or without the Secret.
 `mise run lint:k8s` lints it, renders it with each values file in its `ci/` directory, checks the
 renderings against the Kubernetes 1.30 and 1.34 schemas, and checks that each file in
 `ci/fail/` is refused with the expected reason.

@@ -1,0 +1,6 @@
+# Must fail: streaming between replicas without PostgreSQL leases (no replicas to stream from).
+# expect: needs config.coordination.type "postgres" (have "in-process")
+internal:
+  enabled: true
+  secret:
+    name: cachedaddy-internal

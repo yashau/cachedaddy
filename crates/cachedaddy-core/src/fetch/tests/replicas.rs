@@ -1,0 +1,544 @@
+//! Two replicas in one process streaming a fetch in flight from one to the other
+//! ([`crate::replica`]): each its own fetcher, server and internal listener, sharing one blob
+//! store, one metadata store and one coordinator whose leases name their holder's internal
+//! endpoint, as the PostgreSQL coordinator's do.
+
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime};
+
+use bytes::Bytes;
+use cachedaddy_api::{
+    Acquired, BoxFuture, Coordinator, Digest, HumanDuration, Lease, LeaseKey, Result, Secret,
+};
+use http_body_util::{BodyExt as _, Empty};
+use hyper::body::Incoming;
+use hyper_util::rt::TokioIo;
+use tokio::net::TcpStream;
+
+use super::{Harness, Setup, data};
+use crate::InProcessCoordinator;
+use crate::handler::Handler as _;
+use crate::replica::sign::{Keys, NONCE, SIGNATURE, Signed, TIME, nonce, seconds};
+use crate::settings::Internal;
+
+const SECRET: &str = "0123456789abcdef0123456789abcdef";
+const OTHER: &str = "fedcba9876543210fedcba9876543210";
+
+/// The leases of one replica: the shared in-process coordinator's, with each held lease naming
+/// the internal endpoint of the replica that took it.
+#[derive(Debug)]
+struct Named {
+    shared: Arc<InProcessCoordinator>,
+    owners: Arc<Mutex<HashMap<LeaseKey, String>>>,
+    me: String,
+}
+
+impl Coordinator for Named {
+    fn acquire(&self, key: LeaseKey) -> BoxFuture<'_, Result<Acquired>> {
+        Box::pin(async move {
+            let acquired = self.shared.acquire(key.clone()).await?;
+            let mut owners = self.owners.lock().unwrap();
+            Ok(match acquired {
+                Acquired::Granted(lease) => {
+                    owners.insert(key, self.me.clone());
+                    Acquired::Granted(lease)
+                }
+                Acquired::Held { .. } => Acquired::Held {
+                    owner: owners.get(&key).cloned().unwrap_or_default(),
+                },
+            })
+        })
+    }
+    fn renew(&self, lease: Lease) -> BoxFuture<'_, Result<Option<Lease>>> {
+        self.shared.renew(lease)
+    }
+    fn release(&self, lease: Lease) -> BoxFuture<'_, Result<()>> {
+        self.shared.release(lease)
+    }
+    fn reading(&self, digest: Digest) -> BoxFuture<'_, Result<bool>> {
+        self.shared.reading(digest)
+    }
+}
+
+/// A port nothing listens on now.
+fn free_port() -> u16 {
+    std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+}
+
+fn internal(port: u16, secret: &str) -> Internal {
+    Internal {
+        address: SocketAddr::from(([127, 0, 0, 1], port)),
+        advertise: None,
+        secret: Secret::new(secret),
+        rotating_secret: None,
+        window: HumanDuration(Duration::from_secs(30)),
+        allow: Vec::new(),
+        tls: None,
+    }
+}
+
+/// A replica's setup: `internal` if it runs an internal listener, `me` as its leases' owner.
+struct Replica {
+    internal: Option<Internal>,
+    me: String,
+}
+
+/// A listening replica with `secret`.
+fn listening(secret: &str) -> Replica {
+    let port = free_port();
+    Replica {
+        internal: Some(internal(port, secret)),
+        me: format!("http://127.0.0.1:{port}"),
+    }
+}
+
+/// Replicas A and B, B on A's stores, sharing one coordinator.
+async fn pair(a: Replica, b: Replica) -> (Harness, Harness) {
+    pair_with(a, b, Setup::default).await
+}
+
+/// [`pair`], each replica made from `base`.
+async fn pair_with(a: Replica, b: Replica, base: fn() -> Setup) -> (Harness, Harness) {
+    let shared = Arc::new(InProcessCoordinator::new());
+    let owners = Arc::default();
+    let coordinator = |me: String| -> Arc<dyn Coordinator> {
+        Arc::new(Named {
+            shared: Arc::clone(&shared),
+            owners: Arc::clone(&owners),
+            me,
+        })
+    };
+    let a_harness = Harness::with(Setup {
+        coordinator: Some(coordinator(a.me)),
+        internal: a.internal,
+        ..base()
+    })
+    .await;
+    let (blob, metadata) = (Arc::clone(&a_harness.blob), Arc::clone(&a_harness.metadata));
+    let b_harness = Harness::with(Setup {
+        coordinator: Some(coordinator(b.me)),
+        internal: b.internal,
+        wrap: Some(Box::new(move |_, _| (blob, metadata))),
+        ..base()
+    })
+    .await;
+    (a_harness, b_harness)
+}
+
+/// The sum of a counter's series whose labels include `label`.
+fn count(h: &Harness, name: &str, label: &str) -> u64 {
+    let text = h.metrics.render().unwrap();
+    text.lines()
+        .filter(|line| line.starts_with(name) && line.contains(label))
+        .filter_map(|line| line.rsplit(' ').next()?.parse::<u64>().ok())
+        .sum()
+}
+
+/// The first chunk of a body.
+async fn first(body: &mut Incoming) -> Vec<u8> {
+    loop {
+        let frame = body.frame().await.unwrap().unwrap();
+        if let Ok(data) = frame.into_data()
+            && !data.is_empty()
+        {
+            return data.to_vec();
+        }
+    }
+}
+
+/// The rest of a body after `got`, or why it broke off.
+async fn rest(body: Incoming, mut got: Vec<u8>) -> std::result::Result<Vec<u8>, String> {
+    let more = body.collect().await.map_err(|e| e.to_string())?;
+    got.extend_from_slice(&more.to_bytes());
+    Ok(got)
+}
+
+const LEN: u64 = 4 << 20;
+
+fn gated() -> (String, String) {
+    (format!("/i/gated/{LEN}"), format!("/gated/{LEN}"))
+}
+
+/// A client on replica B gets its first bytes while replica A's upstream is still held halfway,
+/// streamed from A's spool; B never asks upstream, and both bodies are whole and the same.
+#[tokio::test]
+async fn the_second_replica_streams_while_the_first_still_fetches() {
+    let (a, b) = pair(listening(SECRET), listening(SECRET)).await;
+    let (path, upstream) = gated();
+    let mut on_a = a.send("GET", &path, &[]).await.into_body();
+    let a_first = first(&mut on_a).await;
+    let on_b = tokio::time::timeout(Duration::from_secs(5), b.send("GET", &path, &[]))
+        .await
+        .expect("B answers while A's upstream is held");
+    assert_eq!(on_b.status(), 200);
+    assert_eq!(
+        on_b.headers()
+            .get("content-length")
+            .and_then(|v| v.to_str().ok()),
+        Some(LEN.to_string().as_str()),
+        "upstream's length reaches B's client"
+    );
+    let mut on_b = on_b.into_body();
+    let b_first = tokio::time::timeout(Duration::from_secs(5), first(&mut on_b))
+        .await
+        .expect("a first byte on B while A's upstream is held halfway");
+    assert_ne!(b_first, Vec::<u8>::new());
+    assert_eq!(a.upstream.count(&upstream), 1);
+    assert_eq!(b.upstream.count(&upstream), 0, "B never asks upstream");
+    a.upstream.gate.add_permits(1);
+    let whole = data(LEN);
+    assert_eq!(rest(on_a, a_first).await.unwrap(), whole);
+    assert_eq!(rest(on_b, b_first).await.unwrap(), whole);
+    a.fetcher.idle().await;
+    b.fetcher.idle().await;
+    assert_eq!(
+        count(&b, "cachedaddy_replica_streams", "result=\"complete\""),
+        1
+    );
+    assert_eq!(count(&b, "cachedaddy_replica_fallbacks", ""), 0);
+    // Committed by A alone; B's next request is a hit from the shared stores.
+    let again = b.get(&path).await;
+    assert_eq!(again.body.unwrap(), whole);
+    assert_eq!(b.upstream.count(&upstream), 0);
+    a.stop().await;
+    b.stop().await;
+}
+
+/// B waits for A's commit (today's behaviour) and counts the fallback: whole bodies, one
+/// upstream fetch.
+async fn falls_back(a: &Harness, b: &Harness, reason: &str) {
+    let (path, upstream) = gated();
+    let mut on_a = a.send("GET", &path, &[]).await.into_body();
+    let a_first = first(&mut on_a).await;
+    let waiting = async { super::Reply::read(b.send("GET", &path, &[]).await).await };
+    let releasing = async {
+        // B tried A and fell back before A's fetch may finish.
+        for _ in 0..500 {
+            if count(b, "cachedaddy_replica_fallbacks", reason) == 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            count(b, "cachedaddy_replica_fallbacks", reason),
+            1,
+            "{reason}"
+        );
+        a.upstream.gate.add_permits(1);
+        rest(on_a, a_first).await.unwrap()
+    };
+    let whole = data(LEN);
+    let (on_b, a_body) = tokio::join!(waiting, releasing);
+    assert_eq!(a_body, whole);
+    assert_eq!(on_b.status, 200);
+    assert_eq!(on_b.body.unwrap(), whole, "served from A's commit");
+    assert_eq!(b.upstream.count(&upstream), 0);
+    assert_eq!(count(b, "cachedaddy_replica_streams", ""), 0);
+}
+
+/// A replica signing with another secret is refused, and waits for the commit instead.
+#[tokio::test]
+async fn a_wrong_secret_is_refused_and_falls_back() {
+    let (a, b) = pair(listening(SECRET), listening(OTHER)).await;
+    falls_back(&a, &b, "reason=\"refused\"").await;
+    assert_eq!(
+        count(&a, "cachedaddy_replica_refusals", "reason=\"signature\""),
+        1
+    );
+    a.stop().await;
+    b.stop().await;
+}
+
+/// A holder whose internal listener is off (its endpoint unreachable) or that runs none (its
+/// leases name no endpoint): the waiting replica waits for the commit.
+#[tokio::test]
+async fn a_holder_without_an_internal_listener_falls_back() {
+    let off = Replica {
+        internal: None,
+        me: format!("http://127.0.0.1:{}", free_port()),
+    };
+    let (a, b) = pair(off, listening(SECRET)).await;
+    falls_back(&a, &b, "reason=\"unreachable\"").await;
+    a.stop().await;
+    b.stop().await;
+
+    let none = Replica {
+        internal: None,
+        me: "cache-1/4242".to_owned(),
+    };
+    let (a, b) = pair(none, listening(SECRET)).await;
+    falls_back(&a, &b, "reason=\"no_endpoint\"").await;
+    a.stop().await;
+    b.stop().await;
+}
+
+/// When the holder dies mid-stream, the waiting replica's clients get a cut body, as an
+/// in-process waiter's do, also for a body of no declared length, where only the stream's end
+/// tells a client it is short; nothing is committed for them, and a retry fetches anew.
+#[tokio::test]
+async fn the_holder_dying_mid_stream_cuts_the_bodies_and_a_retry_fetches() {
+    let (a, b) = pair(listening(SECRET), listening(SECRET)).await;
+    let (path, upstream) = (
+        format!("/i/gated-chunked/{LEN}"),
+        format!("/gated-chunked/{LEN}"),
+    );
+    let mut on_a = a.send("GET", &path, &[]).await.into_body();
+    let a_first = first(&mut on_a).await;
+    let on_b = b.send("GET", &path, &[]).await;
+    assert_eq!(on_b.status(), 200);
+    let mut on_b = on_b.into_body();
+    let b_first = first(&mut on_b).await;
+    // A's fetch stops, as at the end of a shutdown's grace or a crash.
+    assert_eq!(a.fetcher.abort().await, 1);
+    assert!(rest(on_a, a_first).await.is_err(), "A's client is cut");
+    assert!(rest(on_b, b_first).await.is_err(), "B's client is cut");
+    b.fetcher.idle().await;
+    assert_eq!(count(&b, "cachedaddy_replica_streams", "result=\"cut\""), 1);
+    assert!(
+        b.metadata
+            .get_entry(Harness::key(&path))
+            .await
+            .unwrap()
+            .is_none(),
+        "nothing committed"
+    );
+    // The retry: A's lease was released when its fetch stopped, so B fetches.
+    b.upstream.gate.add_permits(1);
+    let retry = b.get(&path).await;
+    assert_eq!(retry.status, 200);
+    assert_eq!(retry.body.unwrap(), data(LEN));
+    assert_eq!(b.upstream.count(&upstream), 1);
+    a.stop().await;
+    b.stop().await;
+}
+
+/// Sends a request for `key` to the internal listener at `address`, signed with `secret` at
+/// `time` with `nonce`; returns its status.
+async fn ask(address: SocketAddr, secret: &str, time: SystemTime, nonce: &str) -> u16 {
+    let path = crate::replica::path("test", "gated/1");
+    let authority = address.to_string();
+    let signature = Keys::new(&Secret::new(secret), None).sign(&Signed {
+        method: "GET",
+        path: &path,
+        authority: &authority,
+        cache: "test",
+        key: "gated/1",
+        time: seconds(time),
+        nonce,
+    });
+    let stream = TcpStream::connect(address).await.unwrap();
+    let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+        .await
+        .unwrap();
+    tokio::spawn(connection);
+    let request = http::Request::builder()
+        .uri(&path)
+        .header("host", &authority)
+        .header(TIME, seconds(time))
+        .header(NONCE, nonce)
+        .header(SIGNATURE, signature)
+        .body(Empty::<Bytes>::new())
+        .unwrap();
+    sender
+        .send_request(request)
+        .await
+        .unwrap()
+        .status()
+        .as_u16()
+}
+
+/// The internal listener accepts a request signed with the secret once, within the window:
+/// sent again it is a replay, signed too long ago (or ahead) it has expired, and signed with
+/// another secret it is refused. Each refusal is counted by its reason.
+#[tokio::test]
+async fn the_internal_listener_refuses_wrong_expired_and_replayed_signatures() {
+    let a = Harness::with(Setup {
+        internal: Some(internal(free_port(), SECRET)),
+        ..Setup::default()
+    })
+    .await;
+    let address = a.internal.unwrap();
+    let now = SystemTime::now();
+    let once = nonce();
+    assert_eq!(
+        ask(address, SECRET, now, &once).await,
+        404,
+        "accepted; nothing in flight"
+    );
+    assert_eq!(ask(address, SECRET, now, &once).await, 401, "replayed");
+    let old = now - Duration::from_secs(120);
+    assert_eq!(ask(address, SECRET, old, &nonce()).await, 401, "expired");
+    let ahead = now + Duration::from_secs(120);
+    assert_eq!(ask(address, SECRET, ahead, &nonce()).await, 401, "ahead");
+    assert_eq!(
+        ask(address, OTHER, now, &nonce()).await,
+        401,
+        "wrong secret"
+    );
+    for (reason, n) in [("replayed", 1), ("expired", 2), ("signature", 1)] {
+        assert_eq!(
+            count(
+                &a,
+                "cachedaddy_replica_refusals",
+                &format!("reason=\"{reason}\"")
+            ),
+            n,
+            "{reason}"
+        );
+    }
+    a.stop().await;
+}
+
+/// A holder that answers every request with `body` and then `suffix` as the body's SHA-256:
+/// the stream another replica would send, made wrong on purpose.
+async fn fake_holder(body: &'static [u8], declared: usize, suffix: [u8; 32]) -> SocketAddr {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let service = hyper::service::service_fn(move |_| async move {
+                    let mut all = body.to_vec();
+                    all.extend_from_slice(&suffix);
+                    let response = http::Response::builder()
+                        .header("content-type", "text/plain")
+                        .header("x-cachedaddy-length", declared)
+                        .body(http_body_util::Full::new(Bytes::from(all)))
+                        .unwrap();
+                    Ok::<_, std::convert::Infallible>(response)
+                });
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(TokioIo::new(stream), service)
+                    .await;
+            });
+        }
+    });
+    address
+}
+
+/// A body whose bytes do not hash to the SHA-256 the holder sends after them is cut for every
+/// client, counted as a verification failure, and never committed; nor is one shorter than the
+/// length upstream declared.
+#[tokio::test]
+async fn a_streamed_body_that_does_not_verify_is_cut_and_never_committed() {
+    use sha2::Digest as _;
+    let right: [u8; 32] = sha2::Sha256::digest(b"hello").into();
+    for (body, suffix, case) in [
+        (&b"hello world"[..], [0u8; 32], "wrong digest"),
+        (&b"hello"[..], right, "short"),
+    ] {
+        // The holder declares "hello world"'s length.
+        let holder = fake_holder(body, 11, suffix).await;
+        let shared = Arc::new(InProcessCoordinator::new());
+        let owners = Arc::new(Mutex::new(HashMap::new()));
+        let fake = Named {
+            shared: Arc::clone(&shared),
+            owners: Arc::clone(&owners),
+            me: format!("http://{holder}"),
+        };
+        let b = Harness::with(Setup {
+            coordinator: Some(Arc::new(Named {
+                shared,
+                owners,
+                me: "unused".to_owned(),
+            })),
+            internal: Some(internal(free_port(), SECRET)),
+            ..Setup::default()
+        })
+        .await;
+        let lease = match fake
+            .acquire(LeaseKey::fetch(Harness::key("/i/hello")))
+            .await
+            .unwrap()
+        {
+            Acquired::Granted(lease) => lease,
+            Acquired::Held { .. } => panic!("free"),
+        };
+        let reply = super::Reply::read(b.send("GET", "/i/hello", &[]).await).await;
+        assert_eq!(reply.status, 200, "{case}");
+        assert!(reply.body.is_err(), "{case}: the client's body is cut");
+        b.fetcher.idle().await;
+        assert_eq!(
+            count(&b, "cachedaddy_replica_streams", "result=\"cut\""),
+            1,
+            "{case}"
+        );
+        assert_eq!(
+            count(&b, "cachedaddy_verification_failures", ""),
+            1,
+            "{case}"
+        );
+        assert!(
+            b.metadata
+                .get_entry(Harness::key("/i/hello"))
+                .await
+                .unwrap()
+                .is_none(),
+            "{case}: nothing committed"
+        );
+        assert_eq!(b.upstream.count("/hello"), 0, "{case}");
+        fake.release(lease).await.unwrap();
+        b.stop().await;
+    }
+}
+
+/// A holder fetching a huge object in parts (R20) streams only the contiguous prefix of its
+/// spool, as its own clients read it: with the first part held at 64 KiB and every later part
+/// already landed, the waiting replica's client has at most those 64 KiB; once the first part
+/// arrives, the whole object, in order.
+#[tokio::test]
+async fn a_holder_fetching_in_parts_streams_only_the_contiguous_prefix() {
+    use super::parts::{SIZE, asked, setup};
+    let (a, b) = pair_with(listening(SECRET), listening(SECRET), setup).await;
+    let path = format!("/i/ranged/slowfirst/{SIZE}");
+    let upstream = format!("/ranged/slowfirst/{SIZE}");
+    let mut on_a = a.send("GET", &path, &[]).await.into_body();
+    let a_first = first(&mut on_a).await;
+    // Every later part has been asked; give them time to land past the prefix.
+    for _ in 0..500 {
+        if asked(&a, &upstream).len() == 5 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(asked(&a, &upstream).len(), 5, "the later parts were asked");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let on_b = b.send("GET", &path, &[]).await;
+    assert_eq!(on_b.status(), 200);
+    let mut on_b = on_b.into_body();
+    let mut got_b = Vec::new();
+    while let Ok(Some(Ok(frame))) =
+        tokio::time::timeout(Duration::from_millis(500), on_b.frame()).await
+    {
+        if let Ok(data) = frame.into_data() {
+            got_b.extend_from_slice(&data);
+        }
+    }
+    assert!(
+        got_b.len() <= 64 << 10,
+        "only the contiguous prefix reaches the other replica: {} bytes",
+        got_b.len()
+    );
+    let whole = data(SIZE);
+    assert!(got_b[..] == whole[..got_b.len()], "the prefix, in order");
+    a.upstream.gate.add_permits(1);
+    assert!(rest(on_a, a_first).await.unwrap() == whole);
+    assert!(
+        rest(on_b, got_b).await.unwrap() == whole,
+        "then the whole object"
+    );
+    b.fetcher.idle().await;
+    assert_eq!(
+        count(&b, "cachedaddy_replica_streams", "result=\"complete\""),
+        1
+    );
+    assert_eq!(b.upstream.count(&upstream), 0, "B never asks upstream");
+    a.stop().await;
+    b.stop().await;
+}
