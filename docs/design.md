@@ -52,7 +52,7 @@ registry line. Nothing in the core changes.
 
 | Trait | Plugins | The core guarantees | A plugin must |
 |---|---|---|---|
-| Protocol | oci, apt, npm, pypi, maven, go, crates, composer, http, git, actions, tuf, helm | routing, access, storage, coalescing, freshness bookkeeping, revalidation, stale-on-failure, ranges, eviction, stats, metrics; every response streamed | map a request to a cache key, a class (immutable, mutable with TTL, synthesised, pass-through, write) and an upstream request; give expected digests where known; rewrite or synthesise documents (pure, bounded by the memory cap); plan a request from another cached document (`Class::Dependent`: `dependency`, `resolve`, and `unresolved` for a plan without it); parse a client write and word what came of it (`Class::Write`: `write_call`, `write_answer`, `streams_body`); name its stats group; optionally set its negative TTL, name an upstream's redirect hosts (`redirect_hosts`), keep a POST through a 301 or 302 (`redirect_keeps_post`), answer an upstream's token challenge (`token_request`, `token`, `token_scope`), revalidate by `HEAD` (`head_validator`), record an object under its digest too (`digest_key`), answer an upstream's final 401 or 403 (`upstream_refused`), keep upstream fields of its own with an entry (`stored_fields`), keep the cache's upstream fields from an upstream they do not belong to (`upstream_credentials`), name the digests (SHA-256, SHA-1, SHA-512) a request, an answer or another document of the cache gives (`request_checksums`, `answer_checksums`, `checksum_documents`, `document_checksums`), word the core's errors (`error_document`), the `Cache-Control` clients get (`cache_control`), which documents may travel coded (`compressible`) and which upstream fields mark an older answer (`kept_headers`, `older`); for a minimum release age, say what a request is (`aged`), read release times (`release_times`), write a listing without held versions (`withhold`), the status a held version is refused with (`withheld_status`) and package names' normal form (`package_name`); never touch storage or the network directly |
+| Protocol | oci, apt, rpm, npm, pypi, maven, go, crates, composer, http, git, actions, tuf, helm | routing, access, storage, coalescing, freshness bookkeeping, revalidation, stale-on-failure, ranges, eviction, stats, metrics; every response streamed | map a request to a cache key, a class (immutable, mutable with TTL, synthesised, pass-through, write) and an upstream request; give expected digests where known; rewrite or synthesise documents (pure, bounded by the memory cap); plan a request from another cached document (`Class::Dependent`: `dependency`, `resolve`, and `unresolved` for a plan without it); parse a client write and word what came of it (`Class::Write`: `write_call`, `write_answer`, `streams_body`); name its stats group; optionally set its negative TTL, name an upstream's redirect hosts (`redirect_hosts`), keep a POST through a 301 or 302 (`redirect_keeps_post`), answer an upstream's token challenge (`token_request`, `token`, `token_scope`), revalidate by `HEAD` (`head_validator`), record an object under its digest too (`digest_key`), answer an upstream's final 401 or 403 (`upstream_refused`), keep upstream fields of its own with an entry (`stored_fields`), keep the cache's upstream fields from an upstream they do not belong to (`upstream_credentials`), name the digests (SHA-256, SHA-1, SHA-512) a request, an answer or another document of the cache gives (`request_checksums`, `answer_checksums`, `checksum_documents`, `document_checksums`), word the core's errors (`error_document`), the `Cache-Control` clients get (`cache_control`), which documents may travel coded (`compressible`) and which upstream fields mark an older answer (`kept_headers`, `older`); for a minimum release age, say what a request is (`aged`), read release times (`release_times`), write a listing without held versions (`withhold`), the status a held version is refused with (`withheld_status`) and package names' normal form (`package_name`); never touch storage or the network directly |
 | Blob store | fs, s3 | calls `put` only with a verified hash and the exact bytes; never reads an object it has not committed | the five operations in *Blob store*; idempotent `put`; check each body against its digest and size; never show a partial object; ranged reads; durable once `put` returns |
 | Metadata store | redb, postgres | reference-changing writes go through one call each; touches arrive in batches | atomic transactions over entries, blobs and counts; the eviction queries and `evict` returning what it dropped; reconciliation's `known_blobs` and `adopt_orphans`; per cache its entries and per stats group its bytes and entries, kept with the entries (stats, Actions, ACME and export queries join with those features); safe for concurrent callers; report the memory it keeps (`memory`), counted in the cap |
 | Coordination | in-process, postgres | asks for a lease before an upstream fetch, renews it while fetching and releases the latest renewal when the fetch ends (also when it is stopped at shutdown) | grant at most one live lease per key; expire leases of a dead owner, by one clock for every replica; give every grant a fencing token larger than any before it for the key, and renew or release only by key and token; report the owner's address |
@@ -1607,6 +1607,7 @@ grouping for stats (package, image, module...). Defaults below are configurable 
 |---|---|---|---|
 | oci | blobs and manifests by digest | tags (10 min, revalidated with `HEAD`), tag lists and referrers (10 min) | `/v2/`; digests preserved (see *OCI registries*) |
 | apt | `pool/` files, `by-hash` indexes (a SHA-256 one verified) | `InRelease`, `Release`, indexes by name (2 min, each index never older than its release), fetched whole, ordered upstream failover | none |
+| rpm | packages; `repodata/` files named by checksum (each `repodata/` file verified against `repomd.xml`) | `repomd.xml` (2 min), its signature (planned from it, one per `repomd.xml`), metadata by a plain name (never older than its `repomd.xml`), ordered upstream failover | none |
 | npm | tarballs | packuments, version documents, dist-tags, signing keys, attestations (30 min, ETag) | tarball URLs (see *npm*) |
 | pypi | files and their metadata, verified by the page's sha256 | project pages (10 min), the project list (1 day) | file links to the cache, every other byte (fragments, `data-*`, upload times) kept (see *PyPI*) |
 | maven | release artefacts and checksums | `maven-metadata.xml`, SNAPSHOT files (10 min); 404s (2 min) | none |
@@ -2457,6 +2458,122 @@ they match the cached release's checksums, `.deb`, `.dsc`, `.tar.*` and pdiffs i
 allowlist). The Ubuntu archive and security archive, Debian and Debian security, Docker's and
 PostgreSQL's `InRelease` were read on the test VMs: `Acquire-By-Hash: yes` on the first four
 (SHA256 their strongest hash), absent on Docker's and PostgreSQL's (which list SHA512).
+
+## RPM
+
+`cachedaddy-proto-rpm`, `type = "rpm"`: a mirror by path of any number of RPM (`rpm-md`)
+repository trees, for dnf (Fedora, EPEL, Rocky Linux, AlmaLinux, CentOS Stream), yum and zypper
+(openSUSE), and vendors' repositories (Docker's), each under its own path below the cache, with
+its own upstream mirrors and path allowlist. A tree is any directory at or above repositories (a
+Fedora mirror's `/pub/fedora/linux` holds every release, update and architecture), so one entry
+serves them all. It shares with apt the repository paths, upstream lists, allowlist patterns, the
+path's one spelling and proxy-mode matching (crate `cachedaddy-mirror`; see *apt*). Pure
+configuration and classification; the core does revalidation, stale on failure, coalescing,
+negative caching and verification. [examples/rpm.toml](examples/rpm.toml) is a complete
+configuration, checked by `check-config` in the tests.
+
+| Key | Default | Meaning |
+|---|---|---|
+| `metadata_ttl` | `2m` | how long `repodata/repomd.xml`, its signature and key, and metadata files by a plain name are fresh |
+| `negative_ttl` | `1m` | how long an upstream 404 or 410 is remembered; the core's `fetch.negative_ttl` overrides it |
+| `[[cache.repository]]` | at least one | a tree: |
+| &nbsp;&nbsp;`path` | required | where it is served below the cache: `/fedora`, `/rocky`, or `/`; segments of letters, digits and `-._~+` |
+| &nbsp;&nbsp;`upstream` | required | the tree's root, `http` or `https`, no query, fragment or credentials; or a list of mirrors, tried in order on a connect error, a timeout or a 5xx |
+| &nbsp;&nbsp;`paths` | `["/**/repodata/*", "/**/*.rpm", "/**/*.drpm", "/**/media.1/media", "/**/content", "/**/gpg-pubkey-*.asc"]` | patterns below the tree it serves (as apt's): metadata and packages, and the files zypper asks for beside them; anything else (ISO images, `.treeinfo`, boot images) is 404 without asking upstream. `["/10/**/repodata/*", "/10/**/*.rpm"]` serves one major release |
+| &nbsp;&nbsp;`metadata_ttl` | the cache's | this tree's |
+
+**Requests** are read as apt's (*apt*, Requests): GET and HEAD only (a write is 405), the path in
+one spelling, the longest repository `path` wins, a directory is 404, the query is dropped.
+
+| Path below the tree | Class | Verified |
+|---|---|---|
+| `…/repodata/repomd.xml` | mutable, `metadata_ttl` | |
+| `…/repodata/repomd.xml.asc` | planned from the `repomd.xml` beside it (`Class::Dependent`), keyed by that document's SHA-256; mutable, `metadata_ttl` | |
+| `…/repodata/repomd.xml.key`; anything else the allowlist admits that is neither in `repodata/` nor a package | mutable, `metadata_ttl` | |
+| `…/repodata/<hex>-<name>`, `<hex>` of 32, 40, 56, 64, 96 or 128 digits (`primary`, `filelists`, `other`, `comps`, `updateinfo`, `modules`; their `.zck` and `.sqlite` forms) | immutable | against `repomd.xml`'s `<checksum>` for its `location href` (SHA-1, SHA-256 or SHA-512) |
+| any other `…/repodata/` file (a repository made with plain names) | mutable, `metadata_ttl`, fresh only while fetched at or after its `repomd.xml` | the same |
+| `….rpm`, `….drpm` | immutable | no (see below) |
+
+The key is the tree's `path` plus the path below it (a signature's adds `@sha256:<hex>` of its
+`repomd.xml`); each upstream gets its base plus the path below, `+` and `~` encoded. The stats
+group is the tree (`fedora`), and for a package its name (`fedora/gcc-c++`). No document is
+rewritten or synthesised: a client verifies `repomd.xml` against its detached signature
+(`repo_gpgcheck`), and every package against its own signature (`gpgcheck`).
+
+**Metadata is verified against `repomd.xml`.** `repomd.xml` lists each metadata file with its
+`location href` and the checksum of the file as stored. Every `repodata/` file but the index, its
+signature and key names it as a checksum document (`Protocol::checksum_documents`, `fetch =
+true`: a client reads `repomd.xml` first, so it is nearly always cached already, and the core
+fetches it otherwise); the file's checksum there joins the fetch's expected digests, and a
+mismatch is never stored or served whole (R21). The checksum in a file's name is not trusted on
+its own: it is `createrepo_c`'s convention (`--unique-md-filenames`, its default), not a rule of
+the format. A file that `repomd.xml` does not list, or lists in another algorithm (MD5, SHA-224,
+SHA-384), is served unverified rather than refused. A checksum document was chosen over planning
+the file from `repomd.xml` (`Class::Dependent`) because only the file's digest depends on the
+document, not its plan: a client holding an older `repomd.xml` than the cache's still gets the
+files it lists, unverified, where a plan from the newer document would answer 404.
+
+**Packages are not verified by the cache.** Their checksums are in `primary.xml`, which is large
+(Fedora 43's updates: 6 MB compressed, 83 MB uncompressed, on 2026-11-30) and coded (`zstd`,
+`gzip`, `zchunk`): reading it for every package fetched would cost far more than the package,
+and it does not fit the memory cap a document is read within. dnf checks every package's OpenPGP
+signature itself (`gpgcheck=1`, set in the distributions' repository files), and the signature
+covers the package's header and payload digests, which `rpm` checks.
+
+**Consistency.** A client reads `repomd.xml`, then the files it lists. Files named by checksum
+are immutable, so any `repomd.xml` a client holds still finds its files while the repository
+keeps them (`createrepo_c --retain-old-md`). Files by a plain name are bound to their
+`repomd.xml` (`Plan::fresh_after`, as apt's indexes by name): never older than the `repomd.xml`
+the cache serves. A detached signature is only ever served beside the `repomd.xml` it was fetched
+with: it is planned from the `repomd.xml` the cache serves at that moment and keyed by that
+document's SHA-256, so a new `repomd.xml` means a new entry, and the old signature cannot be
+served with it, not even stale when upstream fails for the signature alone (the client gets a 502
+and retries). When every upstream fails, the last good `repomd.xml` and its own signature are
+served together (stale on failure), and so are the files it lists. What is left is the race every
+client has against the repository itself: a signature fetched a moment after the repository
+republished signs the newer `repomd.xml`; it is replaced when its `metadata_ttl` runs out.
+
+**Mirror lists.** dnf's `metalink=` and `mirrorlist=` name mirrors chosen per request, on many
+hosts: a client of the cache replaces them with `baseurl=` below the cache, and the cache's
+`upstream` list does the failover (dnf tries a `baseurl` list in order too). Without a metalink,
+dnf no longer checks `repomd.xml` against the metalink's hashes, so `repo_gpgcheck=1` is the way
+to verify it where the repository signs it (Rocky Linux, Docker and openSUSE do; Fedora does not,
+checked 2026-11-30).
+
+**Clients**, with only the repository's URL changed (the cache at `rpm.cache.example.org`):
+
+| Client | Setting |
+|---|---|
+| dnf, Fedora (`/etc/yum.repos.d/fedora.repo`, `fedora-updates.repo`) | comment out `metalink=`; uncomment `baseurl=` with `http://download.example/pub/fedora/linux` replaced by `http://rpm.cache.example.org/fedora`; `gpgcheck=1` and `gpgkey` unchanged |
+| dnf, EPEL | the same with `/epel` |
+| dnf, Rocky Linux (`/etc/yum.repos.d/rocky*.repo`) | comment out `mirrorlist=`; uncomment `baseurl=` with `http://dl.rockylinux.org/$contentdir` replaced by `http://rpm.cache.example.org/rocky`; add `repo_gpgcheck=1` |
+| dnf, AlmaLinux (`/etc/yum.repos.d/almalinux*.repo`) | comment out `mirrorlist=`; uncomment `baseurl=` with `https://repo.almalinux.org/almalinux` replaced by `http://rpm.cache.example.org/almalinux` |
+| dnf, RHEL | Red Hat's CDN (`cdn.redhat.com`) needs each client's entitlement certificate (`sslclientcert`), which a shared cache cannot present: not supported. The public UBI repositories are, as any tree |
+| zypper, openSUSE | `zypper addrepo --gpgcheck-strict 'http://rpm.cache.example.org/opensuse/distribution/leap/$releasever/repo/oss/$basearch' oss`, the cache's upstream one mirror's tree (download.opensuse.org redirects the files `repomd.xml` lists, and packages, to mirrors on many hosts). Leap 16's own repositories are kept by its `openSUSE` service, which rewrites `/etc/zypp/repos.d` on refresh: remove it first (`zypper removeservice openSUSE`). zypper checks `repomd.xml.asc` against `repomd.xml.key` by default (`zypp.conf` `gpgcheck`). It also asks for `media.1/media`, `content` and `gpg-pubkey-*.asc` (the repository's optional media description and extra keys), which the default `paths` serve, mutable like `repomd.xml` |
+| a vendor's repository | its own `baseurl=http://rpm.cache.example.org/docker/fedora/$releasever/$basearch/stable`, keeping the vendor's `gpgkey` |
+| as a proxy | `proxy=http://rpm.cache.example.org/` with `http://` `baseurl`s of the configured upstream hosts (listed in the cache's `hosts`): matched against the upstreams' own paths, as apt's proxy mode; `https://` URLs cannot go through it (`CONNECT` is 405) |
+
+**Choices.** `metadata_ttl` defaults to two minutes, as apt's `release_ttl`: dnf's own
+`metadata_expire` (48 hours by default) decides how often a client asks, and the cache asks
+upstream at most once per two minutes for all of them. The default `paths` serve metadata and
+packages at any depth, and the three small files zypper asks for (`media.1/media`, `content`,
+`gpg-pubkey-*.asc`), and nothing else (no installer images or ISOs, which are large and not what
+dnf or zypper fetch). `.rpm` and `.drpm` files are immutable: a repository never publishes two
+contents under one name, version, release and architecture. dnf's `zchunk` metadata (`.zck`, on by default)
+is cached as any file named by checksum: librepo asks for its header and chunks by single byte
+ranges, which the core serves from the whole file it fetches once (on the test VMs, 206 answers
+from a cold cache).
+
+**Checked** on 2026-11-30: dnf's configuration reference (`baseurl` a list tried in order,
+`metalink`, `mirrorlist`, `gpgcheck`, `repo_gpgcheck`, `proxy`, `metadata_expire` 48 hours,
+`zchunk` default on); `createrepo_c`'s options (`--unique-md-filenames`, "include the file's
+checksum in the metadata filename, helps HTTP caching (default)"; `--simple-md-filenames`;
+`--checksum`, default `sha256`; `--retain-old-md`); real `repomd.xml` files, read on the test
+VMs: Fedora 43 updates (SHA-256, names by checksum, `.zst`, `.zck` and `.sqlite.zst` forms, no
+`repomd.xml.asc`), Rocky Linux 10 BaseOS (SHA-256, `.gz`, `repomd.xml.asc`), Docker's Fedora
+repository (SHA-256, `.zst`, `repomd.xml.asc`), openSUSE Leap 16.0 OSS (SHA-512, `.zst`,
+`repomd.xml.asc`; download.opensuse.org answers `repomd.xml` itself and 302 to a mirror for the
+files it lists); Fedora's metalink (`repomd.xml` hashes and mirror URLs).
 
 ## OCI registries
 
@@ -5393,7 +5510,8 @@ removed with a `RequestHeaderModifier` filter (`remove: ["X-Forwarded-Host"]`).
 | `cachedaddy-conformance` | the shared test suite for each trait |
 | `cachedaddy-core` | listeners, router, request pipeline, admin endpoints, metrics, the fetcher (coalescer, upstream client, spool, freshness, hot index, memory budget, touches), the pins, the evictor with the built-in policies, the orphan sweep and startup reconciliation, the in-process coordinator, the stats history, and the `Certificates` resolvers listeners take |
 | `cachedaddy-acme` | ACME: the manager (one task per certificate), orders, the DNS lookups around a challenge, its state in the metadata store; in every build, beside the core |
-| `cachedaddy-proto-{http,oci,apt,npm,pypi,maven,go,crates,composer,git,actions,tuf}` | protocol plugins, one per ecosystem |
+| `cachedaddy-proto-{http,oci,apt,rpm,npm,pypi,maven,go,crates,composer,git,actions,tuf}` | protocol plugins, one per ecosystem |
+| `cachedaddy-mirror` | what the mirror-by-path protocols (apt, rpm) share: repository paths, upstream lists, path allowlists, request paths, proxy-mode matching |
 | `cachedaddy-blob-{fs,s3}` | blob stores |
 | `cachedaddy-meta-{redb,pg}` | metadata stores |
 | `cachedaddy-coord-pg` | PostgreSQL leases |
