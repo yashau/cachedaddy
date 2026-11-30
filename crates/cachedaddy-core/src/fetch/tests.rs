@@ -32,6 +32,7 @@ use super::{FETCH_BUFFER, Fetcher, Options};
 use crate::body::Body;
 use crate::net::{Host, PathPrefix};
 use crate::settings::{Admin, Fetch, Listener};
+use crate::tests::ClosedPort;
 use crate::{Drained, InProcessCoordinator, Metrics, Route, RouteTable, Server, Spec};
 
 mod dependent;
@@ -902,6 +903,8 @@ pub(crate) struct Harness {
     _dir: tempfile::TempDir,
     pub(crate) upstream: Arc<UpstreamState>,
     upstream_port: u16,
+    /// The test protocol's upstream that refuses connections (`a`, `z`).
+    pub(crate) dead: ClosedPort,
     server: Option<Server>,
     pub(crate) address: SocketAddr,
     pub(crate) fetcher: Arc<Fetcher>,
@@ -971,11 +974,8 @@ impl Harness {
     pub(crate) async fn with(setup: Setup) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let (up, upstream) = start_upstream().await;
-        // A port nothing listens on: bound, then closed.
-        let dead = {
-            let socket = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            socket.local_addr().unwrap()
-        };
+        // A port nothing listens on, held for the harness's life.
+        let dead = ClosedPort::new();
         let blob: Arc<dyn BlobStore> =
             Arc::new(FsBlobStore::open(dir.path().join("blobs")).await.unwrap());
         let metadata: Arc<dyn MetadataStore> = Arc::new(
@@ -1021,7 +1021,7 @@ impl Harness {
             max_request_body: 1024,
             protocol: Arc::new(Proto {
                 upstream: format!("http://{up}"),
-                dead: format!("http://{dead}"),
+                dead: format!("http://{}", dead.address),
                 redirect_hosts: vec!["localhost".to_owned()],
             }),
             auth: setup.auth,
@@ -1051,6 +1051,7 @@ impl Harness {
             _dir: dir,
             upstream,
             upstream_port: up.port(),
+            dead,
             server: Some(server),
             address,
             fetcher,
@@ -1342,6 +1343,19 @@ async fn an_unreachable_upstream_fails_over_to_the_next() {
     let reply = h.get("/a/hello").await;
     assert_eq!(reply.status, 200, "{reply:?}");
     assert_eq!(reply.text(), "hello world");
+    h.stop().await;
+}
+
+/// The unreachable upstream keeps its port while the harness lives: another test's upstream
+/// handed it would answer in its place, turning a dependent request's 502 into a 200.
+#[tokio::test]
+async fn the_unreachable_upstream_keeps_its_port() {
+    let h = Harness::new().await;
+    assert!(
+        TcpListener::bind(h.dead.address).await.is_err(),
+        "another server took the unreachable upstream's port"
+    );
+    assert_eq!(h.get("/x/z/pointer/i/hello").await.status, 502);
     h.stop().await;
 }
 
