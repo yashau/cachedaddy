@@ -1366,7 +1366,16 @@ core's text.
 The two packument forms are two entries because they are two documents at one URL; each is
 served with `Vary: Accept` (as the registry does), so a client's HTTP cache (npm's
 make-fetch-happen) keeps them apart and `npm view` after an install still sees the full
-document. Package paths take no query. The stats group is the package name.
+document. Which form a client asks for: pnpm, Yarn and bun the abbreviated one; npm 11 the full
+one as it resolves (Arborist's `#fetchManifest` passes `fullMetadata: true` to pacote, so
+typescript costs it 16 MB plain, 2 MB gzipped, against 8.8 MB and 1.7 MB) and the abbreviated
+one only to fill in a lockfile entry that lacks metadata. A cache that npm 11 filled so holds
+no abbreviated packument: the first request for one is a first fetch, not a refetch. That was
+the "fresh packument fetched again" seen on the test VMs (2026-11-29): a `curl` asking for
+typescript's abbreviated form after npm had cached only the full one. Each access line names
+the entry it is about (`key`) and when it was fetched (`fetched_at_ms`), and a miss that
+replaced a stale entry when that one was (`stale_fetched_at_ms`; absent for a first fetch), so
+the two cases read apart. Package paths take no query. The stats group is the package name.
 
 **Rewrite.** Packuments' `versions.*.dist.tarball` and a version document's `dist.tarball` are
 the only strings changed; every other byte (layout, key order, `integrity`, `shasum`,
@@ -1392,7 +1401,7 @@ the tarball against
 version is the file name's (`<name>-<version>.tgz`), and only when that version's `dist.tarball`
 is the file asked for. The packument is scanned once without being built (every other member
 skipped as it is read), within its size of the memory cap: typescript's 8.8 MB abbreviated one
-costs one pass, on a miss only. It is never fetched for this: an install without a lockfile has
+costs one pass, on a miss only. It is never fetched for this (the owner's decision, 2026-11-30): an install without a lockfile has
 the packument cached by then, while one from a lockfile asks for none first (Yarn 1 and bun ask
 for none at all; pnpm 12's frozen install sends its `HEAD /<name>` per package seconds after the
 tarballs), and fetching one per tarball would cost the registry more than the tarball (on the
@@ -1594,7 +1603,7 @@ both (guava 33.5.0, jackson-core 2.20.1, JUnit 6.0.0, micrometer 1.16.0), others
 (spring-boot 4.0.0, maven-core 4.0.0-rc-5, guava 33.3.1), and Central names neither in its
 answers' fields. So on Central `.sha512`, the strongest, is fetched by default, and on an
 artefact without one costs a 404 (one request, remembered). Another repository checks none
-unless its cache sets `checksum_files`, since a repository's checksum files need not match its
+(the owner's decision, 2026-11-30) unless its cache sets `checksum_files`, since a repository's checksum files need not match its
 own files: the Gradle plugin portal serves plugin marker POMs it makes itself (Spring Boot's
 `org.springframework.boot.gradle.plugin-4.0.10.pom`, 682 bytes, its `.sha1` matching) but answers
 their `.sha256` and `.sha512` with a 303 to Central's, which are of the different POM Central
@@ -3071,6 +3080,37 @@ which the cache does not serve.
     type = "cloudflare"
     api_token_file = "/run/credentials/cachedaddy.service/cloudflare"
     ```
+  - *acme-dns* (`type = "acme-dns"`, joohoi/acme-dns): a small authoritative server for
+    challenge records with an HTTP API, the ready-made form of a delegated challenge zone.
+    Once per name, by hand: `curl -X POST https://acme-dns.example.org/register` answers an
+    account (`username`, `password`, `subdomain`, `fulldomain`), and the name's
+    `_acme-challenge` gets a CNAME to that `fulldomain`:
+
+    ```
+    _acme-challenge.cache.example.org. CNAME d420c923-bbd7-4056-ab64-c3ca54c9b3cf.acme-dns.example.org.
+    ```
+
+    The core follows the CNAME; the provider picks the account whose `fulldomain` the record
+    is at and posts the value (`POST /update`, `X-Api-User`, `X-Api-Key`). acme-dns keeps the
+    last two values of an account and has no delete, so the provider declares
+    `Dns01Needs::rolling(2)` and its `delete` does nothing: one account serves a name and its
+    wildcard; each further name of a certificate needs its own account in `accounts`.
+
+    ```toml
+    [[dns]]
+    name = "acme-dns"
+    type = "acme-dns"
+    server = "https://acme-dns.example.org"
+
+    [[dns.accounts]]
+    fulldomain = "d420c923-bbd7-4056-ab64-c3ca54c9b3cf.acme-dns.example.org"
+    subdomain = "d420c923-bbd7-4056-ab64-c3ca54c9b3cf"
+    username = "eabcdb41-d89f-4580-826f-3e62e9755ef2"
+    password_file = "/run/credentials/cachedaddy.service/acme-dns-cache"
+    ```
+
+    Checked against acme-dns 1.0 on the test VMs: an account registered, a name's and its
+    wildcard's values posted, both served by its DNS.
   - *Route 53* (`type = "route53"`): a value joins the TXT record set at its name by
     `ChangeResourceRecordSets` `UPSERT` (the set read first, so records beside it stay), and
     `GetChange` is polled every 2 s until `INSYNC`, which means every Route 53 nameserver has
@@ -3542,7 +3582,12 @@ the router answers itself `no_route`, `not_allowed` (a path no rule of the cache
 `forbidden`, `unauthorized`, `limited` (refused credentials, 429), `rejected` (method, `Host`, request body), `unavailable` or `error`;
 `client_gone` when the client left before the response head, a line with no `status`; and
 `unknown` from a handler that does not say),
-`upstream_ms` (to the upstream response head, absent when upstream was not asked), `principal`
+`upstream_ms` (to the upstream response head, absent when upstream was not asked), for a cached
+answer `key` (the entry's key: two requests for one path can be two entries, such as an npm
+packument's two forms or a rewritten document's aliases), `fetched_at_ms` (when the entry served
+was fetched, in milliseconds since the epoch; absent for one streamed from its own fetch) and
+`stale_fetched_at_ms` (when the stale entry a fetch revalidated was fetched; absent for a first
+fetch, so a refetch and a first fetch read apart), `principal`
 (who a cache's auth schemes allowed, absent otherwise), `client` (the resolved address) and `trace_id`: the incoming W3C `traceparent`'s trace id when valid, else a
 fresh one.
 
@@ -3868,7 +3913,7 @@ secrets as `"<redacted>"` (or `"<redacted, read from /path>"`, see *Secrets from
 | `[[auth]]` | `name` (default: the `type`); `type`; then the plugin's keys. `type = "static"`: `principals`, each `name` and one or both of a token (`token` or `token_sha256`, secrets) and `password_hash` (a secret). `type = "jwt"`: `issuer` and `audience` (required); `jwks_url` or `jwks_file` (none: discovery); `algorithms` (`["RS256"]`; asymmetric only); `principal_claim` (`sub`); `require` (none: a table of claim to value, or list of values any of which will do); `leeway` (`60s`); `refresh` (`1h`); `cooldown` (`10s`); `timeout` (`10s`). See *Client authentication* |
 | `[acme]` | Required by any `[[certificate]]`. `directory`: the CA's directory URL, `https://` (default Let's Encrypt's staging, `https://acme-staging-v02.api.letsencrypt.org/directory`); `accept_terms`: must be `true`; `contact`: URLs (`mailto:ops@example.org`); `ca_file`: PEM roots trusted for the CA's own HTTPS besides Mozilla's; `resolvers`: `address:port` recursive resolvers for CNAMEs, zones and nameservers (default `/etc/resolv.conf`'s); `nameservers`: `address:port` servers that must all serve a challenge record (default every NS of its zone, port 53); `propagation_timeout` (default `2m`, at least `1s`); `follow_cname` (default `true`) |
 | `[[certificate]]` | `name`; `names`: DNS names, the first the subject, `*.example.org` for a wildcard (IDNs as punycode); `dns`: the `[[dns]]` provider answering its challenges; `profile`: the CA's certificate profile (Let's Encrypt's `classic`, `tlsserver`, `shortlived`; default the CA's) |
-| `[[dns]]` | `name` (default: the `type`); `type`; then the plugin's keys. `type = "rfc2136"`: `server` (`host:port`, the zone's primary); `zone` (default: found from the SOA); `tsig_key`, `tsig_algorithm` (`hmac-sha256` default, `hmac-sha384`, `hmac-sha512`), `tsig_secret` (base64, a secret); or `unsigned = true` instead of a key; `ttl` (default `60`); `timeout` (default `10s`). `type = "cloudflare"`: `api_token` (a secret: `Zone:DNS:Edit` on the zone, and `Zone:Zone:Read` without `zone_id`); `zone_id` (default: looked up by the zone's name); `ttl` (default `60`; 60 at least, or 1 for automatic); `timeout` (default `10s`); `endpoint` (default Cloudflare's API, for a test double or proxy). `type = "route53"`: `hosted_zone_id` (default: found by the zone's name); `access_key_id`, `secret_access_key`, `session_token` (secrets; else `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN`, else the shared credentials file's `profile`, `AWS_PROFILE` or `default`); `ttl` (default `60`); `timeout` (default `10s`); `propagation_timeout` (default `2m`, until `INSYNC`); `region` (default `us-east-1`, the signing region); `endpoint` (default Route 53's API) |
+| `[[dns]]` | `name` (default: the `type`); `type`; then the plugin's keys. `type = "rfc2136"`: `server` (`host:port`, the zone's primary); `zone` (default: found from the SOA); `tsig_key`, `tsig_algorithm` (`hmac-sha256` default, `hmac-sha384`, `hmac-sha512`), `tsig_secret` (base64, a secret); or `unsigned = true` instead of a key; `ttl` (default `60`); `timeout` (default `10s`). `type = "cloudflare"`: `api_token` (a secret: `Zone:DNS:Edit` on the zone, and `Zone:Zone:Read` without `zone_id`); `zone_id` (default: looked up by the zone's name); `ttl` (default `60`; 60 at least, or 1 for automatic); `timeout` (default `10s`); `endpoint` (default Cloudflare's API, for a test double or proxy). `type = "acme-dns"`: `server` (the acme-dns API); `accounts`, each as `/register` answered it: `fulldomain`, `subdomain`, `username`, `password` (a secret); `timeout` (default `10s`). `type = "route53"`: `hosted_zone_id` (default: found by the zone's name); `access_key_id`, `secret_access_key`, `session_token` (secrets; else `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN`, else the shared credentials file's `profile`, `AWS_PROFILE` or `default`); `ttl` (default `60`); `timeout` (default `10s`); `propagation_timeout` (default `2m`, until `INSYNC`); `region` (default `us-east-1`, the signing region); `endpoint` (default Route 53's API) |
 
 Sizes are bytes or a whole number with a unit (`B`, `KiB` to `TiB`, `KB` to `TB`); durations a
 whole number with `ms`, `s`, `m`, `h` or `d`. Names are 1 to 63 of `a-z`, `0-9` and `-`, starting

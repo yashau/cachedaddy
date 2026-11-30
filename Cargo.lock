@@ -330,6 +330,7 @@ dependencies = [
  "cachedaddy-conformance",
  "cachedaddy-coord-pg",
  "cachedaddy-core",
+ "cachedaddy-dns-acmedns",
  "cachedaddy-dns-cloudflare",
  "cachedaddy-dns-rfc2136",
  "cachedaddy-dns-route53",
@@ -552,6 +553,28 @@ dependencies = [
  "tower-service",
  "tracing",
  "tracing-subscriber",
+ "webpki-roots",
+]
+
+[[package]]
+name = "cachedaddy-dns-acmedns"
+version = "0.0.0"
+dependencies = [
+ "bytes",
+ "cachedaddy-api",
+ "cachedaddy-conformance",
+ "hickory-proto",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-rustls",
+ "hyper-util",
+ "rustls",
+ "serde",
+ "serde_json",
+ "tokio",
+ "toml",
+ "tracing",
  "webpki-roots",
 ]
 

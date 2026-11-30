@@ -28,6 +28,7 @@ cachedaddy-export-otlp = { path = "crates/cachedaddy-export-otlp" }
 cachedaddy-export-sentry = { path = "crates/cachedaddy-export-sentry" }
 cachedaddy-jwt = { path = "crates/cachedaddy-jwt" }
 cachedaddy-core = { path = "crates/cachedaddy-core" }
+cachedaddy-dns-acmedns = { path = "crates/cachedaddy-dns-acmedns" }
 cachedaddy-dns-cloudflare = { path = "crates/cachedaddy-dns-cloudflare" }
 cachedaddy-dns-rfc2136 = { path = "crates/cachedaddy-dns-rfc2136" }
 cachedaddy-dns-route53 = { path = "crates/cachedaddy-dns-route53" }
