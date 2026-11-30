@@ -19,7 +19,7 @@
 #             then once the listings' TTL (E2E_GITHUB_API_TTL) has passed (revalidated: 304s, or
 #             200s for a listing whose download counts moved). Every API path mise asked is
 #             listed with its status; the installed binary is compared with a direct install's.
-#   stop      stops and disables the unit and deletes its data directory.
+#   stop      stops the unit and uninstalls it: data, configuration, binary, user.
 # Needs sudo on the server; curl, jq and mise on the client. Usage: github.sh <step>...
 # Remote snippets are single-quoted on purpose: they expand on the server or the client.
 # shellcheck disable=SC2016
@@ -280,6 +280,8 @@ sudo systemctl disable --now -q "$unit"
 if sudo test -d "$data"; then sudo rm -r -- "$data"; fi
 echo "  stopped and disabled $unit, deleted $data"
 EOF
+    uninstall_unit "$E2E_UNIT"
+    check $? "github: $E2E_UNIT uninstalled (unit file, configuration, binary, data, user)"
     ;;
 
   *) echo "unknown step $step" >&2; exit 2 ;;

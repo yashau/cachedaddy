@@ -23,7 +23,7 @@
 #               one upstream fetch per object.
 #   ratelimit   Docker Hub's rate-limit headers for this address (a HEAD, which is not counted).
 #   fresh       restarts the unit on an empty store.
-#   stop        stops and disables the unit and deletes its data directory.
+#   stop        stops the unit and uninstalls it: data, configuration, binary, user.
 # Needs sudo on the server; podman, mise, jq and curl on the client. Usage: oci.sh <step>...
 # Remote snippets are single-quoted on purpose: they expand on the server or the client.
 # shellcheck disable=SC2016
@@ -424,7 +424,10 @@ EOF
     metrics >"$E2E_OUT/oci-after.txt"
     upstream_by_host "$E2E_OUT/oci-before.txt" "$E2E_OUT/oci-after.txt" >"$E2E_OUT/oci-upstream-parallel.txt"
     echo "  upstream requests (host method status count):"; sed 's/^/    /' "$E2E_OUT/oci-upstream-parallel.txt"
-    lines=$(access_since "$since" | jq -c 'select(.cache == "oci")')
+    # The pulls' lines only: `since` is a whole second, so the step before may leave its last
+    # lines (a push's HEADs and POST) in it.
+    lines=$(access_since "$since" | jq -c --arg image "${PARALLEL_IMAGE%%[:@]*}" \
+      'select(.cache == "oci" and .method == "GET" and (.path | contains("/" + $image + "/")))')
     echo "  access lines by result:"; by_result <<<"$lines" | sed 's/^/    /'
     blobs=$(jq -r 'select(.path | test("/blobs/")) | .path' <<<"$lines" | sort -u | wc -l)
     missed=$(jq -r 'select(.result == "miss" and (.path | test("/blobs/"))) | .path' <<<"$lines" | wc -l)
@@ -460,6 +463,8 @@ sudo systemctl disable --now -q "$unit"
 if sudo test -d "$data"; then sudo rm -r -- "$data"; fi
 EOF
     check $? "oci: $E2E_UNIT stopped and its data deleted"
+    uninstall_unit "$E2E_UNIT"
+    check $? "oci: $E2E_UNIT uninstalled (unit file, configuration, binary, data, user)"
     ;;
 
   *)

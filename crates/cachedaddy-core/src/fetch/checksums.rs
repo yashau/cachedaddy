@@ -16,9 +16,9 @@ use http::{StatusCode, header};
 use http_body_util::BodyExt as _;
 use tracing::{debug, warn};
 
-use super::Inner;
 use super::memory::{Cached, Reservation};
 use super::stream::next;
+use super::{Inner, Lookup};
 use crate::route::Route;
 
 /// The object a fetch is about to fetch, for its checksum documents.
@@ -122,7 +122,7 @@ impl Inner {
             }
         }
         let response = match Arc::clone(self)
-            .cached(Arc::clone(route), request, plan)
+            .cached(Arc::clone(route), request, plan, Lookup::For("checksum"))
             .await
         {
             Ok(response) => response,

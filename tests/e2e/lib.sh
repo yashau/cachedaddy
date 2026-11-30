@@ -56,6 +56,29 @@ remote() {
 on_server() { remote "$E2E_SERVER" "$@"; }
 on_client() { remote "$E2E_CLIENT" "$@"; }
 
+# Removes everything a script's own unit installed on the server: the unit (stopped, disabled,
+# its file deleted), its configuration /etc/<unit>, binary /usr/local/lib/<unit>, data
+# /var/lib/<unit> and system user <unit>, each skipped when missing. Only a `cachedaddy-*` unit:
+# the generic tests' `cachedaddy` is 00-setup.sh's, kept between runs.
+uninstall_unit() { # <unit>
+  on_server "$1" <<'EOF'
+set -eu
+unit=$1
+case $unit in
+  cachedaddy-?*) ;;
+  *) echo "  refusing to uninstall $unit: not a cachedaddy-* unit" >&2; exit 1 ;;
+esac
+sudo systemctl disable --now -q "$unit" 2>/dev/null || true
+sudo rm -f -- "/etc/systemd/system/$unit.service"
+sudo systemctl daemon-reload
+for dir in "/etc/$unit" "/usr/local/lib/$unit" "/var/lib/$unit"; do
+  if sudo test -d "$dir"; then sudo rm -r --one-file-system -- "$dir"; fi
+done
+if id "$unit" >/dev/null 2>&1; then sudo userdel "$unit"; fi
+echo "  $unit uninstalled"
+EOF
+}
+
 # Prints the server's /metrics, scraped on the server.
 metrics() { ssh -o BatchMode=yes "$E2E_SERVER" curl -fsS "http://$E2E_ADMIN/metrics"; }
 

@@ -28,7 +28,7 @@
 #             scheme whose principal `prometheus` has that token): the probes answer without
 #             credentials, /metrics and /stats refuse none or a wrong one (401 with a Basic
 #             challenge) and take the token as Bearer and as Basic.
-#   stop      stops and disables the unit and deletes its data directory.
+#   stop      stops the unit and uninstalls it: data, configuration, binary, user.
 # Needs sudo on the server; npm, pip and curl on the client. Usage: stats.sh <step>...
 # Remote snippets are single-quoted on purpose: they expand on the server or the client.
 # shellcheck disable=SC2016
@@ -520,6 +520,8 @@ sudo systemctl disable --now -q "$unit"
 if sudo test -d "$data"; then sudo rm -r -- "$data"; fi
 EOF
     check $? "stats: $E2E_UNIT stopped and its data deleted"
+    uninstall_unit "$E2E_UNIT"
+    check $? "stats: $E2E_UNIT uninstalled (unit file, configuration, binary, data, user)"
     ;;
 
   *) echo "unknown step $step" >&2; exit 2 ;;

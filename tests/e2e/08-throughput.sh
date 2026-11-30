@@ -20,7 +20,8 @@ iperf() { # <parallel streams>
   on_client "$E2E_SERVER_ADDR" "$1" <<<'iperf3 -c "$1" -R -P "$2" -t 10 -J | jq -r ".end.sum_received.bits_per_second / 1e9 | \"\(. * 1000 | round / 1000) Gbit/s\""'
 }
 sample_start() {
-  on_server <<<'nohup pidstat -h -r -u -p "$(pidof cachedaddy)" 1 >e2e-pidstat-08.txt 2>&1 </dev/null &'
+  # The unit's own process: `pidof cachedaddy` names every script's unit running beside it too.
+  on_server "$E2E_UNIT" <<<'nohup pidstat -h -r -u -p "$(systemctl show -p MainPID --value "$1")" 1 >e2e-pidstat-08.txt 2>&1 </dev/null &'
   on_client <<<'nohup mpstat 1 >e2e-mpstat-08.txt 2>&1 </dev/null &'
 }
 sample_stop() {

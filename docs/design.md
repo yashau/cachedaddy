@@ -1876,7 +1876,8 @@ Anyone the cache admits reads what the token can: such a cache wants an `allow` 
 included), at most 214 characters, never starting with `.` or `_` (CouchDB's own paths). A
 scoped name's `/` may be plain or encoded (`/@types/node`, `/@types%2fnode`, `%2F`): npm writes
 `%2f` (npm-package-arg's `escapedName`), pnpm and Verdaccio `%2F`, Yarn 2+ `%2f`; all are one
-entry. An encoded `/` anywhere else, `%00`, `\` or a bad escape is 400; anything else that is
+entry. The same holds below `/-/package/` and in an attestations path, where npm sends
+`@scope%2fname@1.0.0` and pnpm 12 `@scope/name@1.0.0` (seen on the test VMs). An encoded `/` anywhere else, `%00`, `\` or a bad escape is 400; anything else that is
 not a package path is 404.
 
 | Request | Class | Key | Upstream |
@@ -4419,14 +4420,24 @@ when full.
 `cachedaddy.*`, with `cache` and `ecosystem` attributes: so far `cachedaddy.hits`,
 `cachedaddy.misses`, `cachedaddy.revalidations`, `cachedaddy.not_modified` (304s),
 `cachedaddy.stale` (stale copies served), `cachedaddy.coalesced`, `cachedaddy.negative_hits`,
-`cachedaddy.bytes_served` and `cachedaddy.upstream_bytes` (in `By`) and
+`cachedaddy.bytes_served` and `cachedaddy.upstream_bytes` (in `By`), `cachedaddy.lookups` (with
+`kind` and `result`, below) and
 `cachedaddy.verification_failures`, `cachedaddy.upstream.redirects_refused` (redirects refused for
 their host; the host is in the warning, not an attribute, since upstream chooses it),
 `cachedaddy.disk_full` (with `stage`), `cachedaddy.auth` (with
 `result` and, when allowed, `principal`; see *Client authentication*), `cachedaddy.replica.streams`
 (with `result`) and `cachedaddy.replica.fallbacks` (with `reason`), and without `cache`
 `cachedaddy.replica.refusals` (with `reason`; see *Streaming between replicas*), `cachedaddy.min_age.withheld` (with `what`
-and `mode`; see *Minimum release age*). The evictor's:
+and `mode`; see *Minimum release age*). The request counters (`hits`, `misses`,
+`revalidations`, `not_modified`, `stale`, `revalidate_timeouts`, `coalesced`, `negative_hits`)
+count clients' requests only, so a hit ratio from them is the clients': a document the cache
+reads for another request is counted in `cachedaddy.lookups` instead, by `kind` (`dependency`:
+the document a `Class::Dependent` request is planned from, such as the release JSON behind a
+GitHub asset; `release_time`: a listing dating an artefact for a minimum release age, or a further
+document of release times; `checksum`: a document naming a download's digest) and `result`
+(`hit`, `miss`, `coalesced`, `negative`, `stale`, `revalidation`, `not_modified`,
+`revalidate_timeout`). The listing a filtered one is made from is the client's own count, since
+the client's request is answered from it alone. The evictor's:
 `cachedaddy.evictions` (entries, with `cache`, `ecosystem` and `reason`: `idle-age`,
 `max-size`, `budget`, `disk-full`, `missing-blob`), the gauges `cachedaddy.storage.used` (in
 `By`, per `cache`, and without `cache` the total, orphans included) and
@@ -4434,9 +4445,11 @@ and `mode`; see *Minimum release age*). The evictor's:
 `cachedaddy.orphans.deleted` and `cachedaddy.reconciled` (with `result`: `stray-blob` or
 `missing-blob`); the gauges are recorded at the end of every pass.
 `http.client.request.duration` is recorded per upstream hop, to the response head, or for a
-fetched 200 to the end of its body, with `server.port`, `cache` and `ecosystem` besides the
-conventions' attributes, and `error.type` `connect`, `request`, `timeout`, `body`, `cancelled`
-or the 5xx status. `/metrics` uses the standard
+fetched 200 (or a part's 206) to the end of its body, with `server.port`, `cache` and
+`ecosystem` besides the conventions' attributes, and `error.type` `connect`, `request`,
+`timeout`, `body`, `cancelled` (a body dropped before the fetch had what it asked of it; a part
+read to its length, and a parts fetch's first answer read to its part's end, are complete) or
+the 5xx status. `/metrics` uses the standard
 OpenTelemetry-to-Prometheus translation: dots become underscores, the unit is suffixed and
 counters end in `_total`, e.g. `http_server_request_duration_seconds`.
 

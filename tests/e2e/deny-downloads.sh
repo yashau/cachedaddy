@@ -9,7 +9,7 @@
 #             version (refused) and another (fetched); apt-get downloads the denied package
 #             (refused) and another (downloaded). Every refusal is a 403 the client reports,
 #             and nothing denied is fetched upstream.
-#   stop      stops and disables the unit and deletes its files.
+#   stop      stops the unit and uninstalls it: files, user.
 # Needs sudo on the server; podman, mvn and apt-get on the client. Usage: deny-downloads.sh <step>...
 # Remote snippets are single-quoted on purpose: they expand on the server or the client.
 # shellcheck disable=SC2016
@@ -209,6 +209,8 @@ EOF
 if [ -e "$HOME/$1" ]; then chmod -R u+w "$HOME/$1" 2>/dev/null; rm -r -- "$HOME/$1"; fi
 EOF
     check $? "deny-downloads: stopped and cleaned up"
+    uninstall_unit "$E2E_UNIT"
+    check $? "deny-downloads: $E2E_UNIT uninstalled (unit file, configuration, binary, data, user)"
     ;;
 
   *) echo "unknown step $step" >&2; exit 2 ;;

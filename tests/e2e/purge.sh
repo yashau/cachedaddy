@@ -8,7 +8,7 @@
 #            upstream again (one miss each), the bytes are the same, everything else is a hit;
 #            the purges are logged with the principal and counted as evictions (reason `purge`);
 #            a purge without the token, or with a wrong one, is refused and drops nothing.
-#   stop     stops and disables the unit and deletes its files.
+#   stop     stops the unit and uninstalls it: files, user.
 # Needs sudo on the server; npm, pip and curl on the client. Usage: purge.sh <step>...
 # Remote snippets are single-quoted on purpose: they expand on the server or the client.
 # shellcheck disable=SC2016
@@ -230,6 +230,8 @@ if [ -e "$HOME/$1" ]; then rm -r -- "$HOME/$1"; fi
 EOF
     if [ -e "$TOKEN_FILE" ]; then rm -- "$TOKEN_FILE"; fi
     check $? "purge: stopped and cleaned up"
+    uninstall_unit "$E2E_UNIT"
+    check $? "purge: $E2E_UNIT uninstalled (unit file, configuration, binary, data, user)"
     ;;
 
   *) echo "unknown step $step" >&2; exit 2 ;;
