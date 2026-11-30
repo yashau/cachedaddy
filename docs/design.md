@@ -52,7 +52,7 @@ registry line. Nothing in the core changes.
 
 | Trait | Plugins | The core guarantees | A plugin must |
 |---|---|---|---|
-| Protocol | oci, apt, npm, pypi, maven, go, crates, composer, http, git, actions, tuf | routing, access, storage, coalescing, freshness bookkeeping, revalidation, stale-on-failure, ranges, eviction, stats, metrics; every response streamed | map a request to a cache key, a class (immutable, mutable with TTL, synthesised, pass-through, write) and an upstream request; give expected digests where known; rewrite or synthesise documents (pure, bounded by the memory cap); plan a request from another cached document (`Class::Dependent`: `dependency`, `resolve`, and `unresolved` for a plan without it); parse a client write and word what came of it (`Class::Write`: `write_call`, `write_answer`, `streams_body`); name its stats group; optionally set its negative TTL, name an upstream's redirect hosts (`redirect_hosts`), keep a POST through a 301 or 302 (`redirect_keeps_post`), answer an upstream's token challenge (`token_request`, `token`, `token_scope`), revalidate by `HEAD` (`head_validator`), record an object under its digest too (`digest_key`), answer an upstream's final 401 or 403 (`upstream_refused`), keep upstream fields of its own with an entry (`stored_fields`), keep the cache's upstream fields from an upstream they do not belong to (`upstream_credentials`), name the digests (SHA-256, SHA-1, SHA-512) a request, an answer or another document of the cache gives (`request_checksums`, `answer_checksums`, `checksum_documents`, `document_checksums`), word the core's errors (`error_document`), the `Cache-Control` clients get (`cache_control`), which documents may travel coded (`compressible`) and which upstream fields mark an older answer (`kept_headers`, `older`); for a minimum release age, say what a request is (`aged`), read release times (`release_times`), write a listing without held versions (`withhold`), the status a held version is refused with (`withheld_status`) and package names' normal form (`package_name`); never touch storage or the network directly |
+| Protocol | oci, apt, npm, pypi, maven, go, crates, composer, http, git, actions, tuf, helm | routing, access, storage, coalescing, freshness bookkeeping, revalidation, stale-on-failure, ranges, eviction, stats, metrics; every response streamed | map a request to a cache key, a class (immutable, mutable with TTL, synthesised, pass-through, write) and an upstream request; give expected digests where known; rewrite or synthesise documents (pure, bounded by the memory cap); plan a request from another cached document (`Class::Dependent`: `dependency`, `resolve`, and `unresolved` for a plan without it); parse a client write and word what came of it (`Class::Write`: `write_call`, `write_answer`, `streams_body`); name its stats group; optionally set its negative TTL, name an upstream's redirect hosts (`redirect_hosts`), keep a POST through a 301 or 302 (`redirect_keeps_post`), answer an upstream's token challenge (`token_request`, `token`, `token_scope`), revalidate by `HEAD` (`head_validator`), record an object under its digest too (`digest_key`), answer an upstream's final 401 or 403 (`upstream_refused`), keep upstream fields of its own with an entry (`stored_fields`), keep the cache's upstream fields from an upstream they do not belong to (`upstream_credentials`), name the digests (SHA-256, SHA-1, SHA-512) a request, an answer or another document of the cache gives (`request_checksums`, `answer_checksums`, `checksum_documents`, `document_checksums`), word the core's errors (`error_document`), the `Cache-Control` clients get (`cache_control`), which documents may travel coded (`compressible`) and which upstream fields mark an older answer (`kept_headers`, `older`); for a minimum release age, say what a request is (`aged`), read release times (`release_times`), write a listing without held versions (`withhold`), the status a held version is refused with (`withheld_status`) and package names' normal form (`package_name`); never touch storage or the network directly |
 | Blob store | fs, s3 | calls `put` only with a verified hash and the exact bytes; never reads an object it has not committed | the five operations in *Blob store*; idempotent `put`; check each body against its digest and size; never show a partial object; ranged reads; durable once `put` returns |
 | Metadata store | redb, postgres | reference-changing writes go through one call each; touches arrive in batches | atomic transactions over entries, blobs and counts; the eviction queries and `evict` returning what it dropped; reconciliation's `known_blobs` and `adopt_orphans`; per cache its entries and per stats group its bytes and entries, kept with the entries (stats, Actions, ACME and export queries join with those features); safe for concurrent callers; report the memory it keeps (`memory`), counted in the cap |
 | Coordination | in-process, postgres | asks for a lease before an upstream fetch, renews it while fetching and releases the latest renewal when the fetch ends (also when it is stopped at shutdown) | grant at most one live lease per key; expire leases of a dead owner, by one clock for every replica; give every grant a fencing token larger than any before it for the key, and renew or release only by key and token; report the owner's address |
@@ -3305,6 +3305,80 @@ npm cannot be pointed at a mirror (above), so it was not run.
   and the delegated roles with hashes, `14.targets.json` (11 targets, the delegated role
   `registry.npmjs.org`), `targets/<sha256>.trusted_root.json` hashing to its name;
   tuf-repo-cdn.sigstage.dev the same; tuf-repo.github.com from GitHub Pages with `max-age=600`.
+
+## Helm chart repositories
+
+`cachedaddy-proto-helm`, `type = "helm"`: a read-only pull-through cache of one HTTP chart
+repository (Helm's "The Chart Repository Guide": an `index.yaml` and the packaged charts it
+links). One cache per repository. OCI registries that hold charts are served by the OCI cache;
+this is for the classic HTTP repositories. [examples/helm.toml](examples/helm.toml) is a complete
+configuration, checked by `check-config` in the tests.
+
+| Key | Default | Meaning |
+|---|---|---|
+| `upstream` | required | the repository's URL, as `helm repo add` takes it; its index is `<upstream>/index.yaml` (credentials go in `fetch.headers`, sent only to its origin) |
+| `chart_hosts` | `["github.com"]` for a repository on `*.github.io`, else none | hosts besides the repository's own that charts are fetched from: exact names, or `*.<domain>` for any name below it |
+| `index_ttl` | `10m` | how long `index.yaml` is fresh: a released chart is seen at most this late |
+| `negative_ttl` | `1m` | how long an upstream 404 or 410 is remembered; the core's `fetch.negative_ttl` overrides it |
+
+| Request | Class | Key | Upstream |
+|---|---|---|---|
+| `GET`/`HEAD /index.yaml` | mutable (`index_ttl`), rewritten, compressible | `/index.yaml` | `<upstream>/index.yaml` |
+| `GET`/`HEAD /charts/<chart>/<sha256>/<scheme>/<authority><path>[?<query>]` | immutable, verified against `<sha256>` | the path and query | `<scheme>://<authority><path>[?<query>]` |
+| the same with `-` for the digest (a version whose `digest` is missing or not 64 hex digits) | immutable, unverified | the path and query | as above |
+| the same with `.prov` after the path, the chart's provenance file | immutable, unverified | `/charts/<chart>/-/prov/<url>`, whatever digest the link carries | the chart's URL with `.prov` |
+| any other method | 405 | | |
+| anything else | 404 | | |
+
+**The index.** Each entry of `entries.<chart>` is a chart version: its `Chart.yaml` fields plus
+`urls`, `digest` and `created`. The guide does not define `digest`; it is the SHA-256 of the
+`.tgz` (every chart pulled in `tests/e2e/helm.sh`, from three repositories, hashed to it). Each of
+its `urls` becomes the cache's link above, carrying the chart's name, the version's digest and the
+chart's URL: an absolute URL as it is, a relative one resolved against the repository URL with a
+`/` after it (charts.jetstack.io links `charts/cert-manager-v1.21.3.tgz`), as Helm resolves it.
+The link's last segment stays the chart's filename, which `helm pull` saves the chart as, and
+`helm pull --verify` asks for the provenance file at the chart's URL with `.prov` appended, which
+the cache serves too. A URL on a host that is neither the repository's nor in `chart_hosts`, or
+one the cache would not fetch (`..`, credentials, an IP literal), is left as it is, so the client
+fetches it directly.
+
+An index is large: prometheus-community's was 6.9 MB on 2026-11-30, grafana's 4.1 MB. It is not
+parsed into a tree and written back. A streaming YAML parser (saphyr-parser) reports each scalar
+with its span; the URLs under `entries.<chart>[<n>].urls` are noted with their version's
+`digest` (before or after them), and only those spans are replaced, each with a double-quoted
+scalar (a JSON string: valid YAML in block and flow style, and an index served as JSON stays
+JSON). Every other byte, formatting and comment stays. The rewrite needs the document, its copy
+and the spans: within the three times its size the core reserves from `limits.memory` for a
+rewrite. A document that is not YAML is a 502, and the core serves its stale copy if it has one.
+
+**Charts.** A chart is fetched from the URL its link carries, only from the repository's own host
+or `chart_hosts`, so a link a client makes up cannot send the cache anywhere else (404), and
+verified against the digest the index gave: the core refuses to store or serve a mismatch. Its
+key is its link, so the same URL with another digest is another object. chart-releaser, the usual
+tool for repositories on GitHub Pages, uploads charts as release assets
+(`https://github.com/<owner>/<repo>/releases/download/<tag>/<chart>.tgz`), which redirect to
+`release-assets.githubusercontent.com`: that host is a redirect host for any chart fetched from
+`github.com` (`Protocol::redirect_hosts`). The cache's `fetch.headers` go to the repository's
+origin only (`Protocol::upstream_credentials`), never to github.com or another chart host.
+
+**Credentials.** Client credentials never go upstream (R22): `helm repo add --username` sends
+basic credentials to the cache, which checks them if it authenticates clients (R42) and drops
+them. A private repository is reached with the cache's own `fetch.headers`, for every client the
+cache admits.
+
+**Clients.** `helm repo add <name> https://cache.example.org/helm/<name>`, then `helm repo
+update`, `helm search repo`, `helm pull`, `helm install` and `helm upgrade` as usual; a
+`Chart.yaml` dependency names the cache's URL as its `repository` for `helm dependency update`.
+Checked with Helm 3.19.2 and 4.3.2 (`tests/e2e/helm.sh`), `helm dependency update` with Helm
+4.3.2.
+
+**Checked against:** Helm's chart repository guide (`index.yaml` at the repository's root,
+`urls`, `digest`, `created`, charts not required to be on the index's server, `.prov` files beside
+the charts) and its provenance guide (the `.prov` file at the chart's URI with `.prov` appended); the
+indexes of charts.jetstack.io (relative `urls`), kubernetes.github.io/ingress-nginx,
+prometheus-community.github.io/helm-charts and grafana.github.io/helm-charts (GitHub release
+assets, redirected to `release-assets.githubusercontent.com`) on 2026-11-30; Helm 3 and 4 through
+the cache (`tests/e2e/helm.sh`): the digest `helm pull` saves is the index's.
 
 ## GitHub Actions cache
 
