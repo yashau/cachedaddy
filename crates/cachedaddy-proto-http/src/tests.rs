@@ -2,7 +2,9 @@
 
 use std::time::Duration;
 
-use cachedaddy_api::{Bytes, Class, Error, Headers, Method, Plan, Protocol as _, Request};
+use cachedaddy_api::{
+    Bytes, Class, Document, Error, Headers, Method, Plan, Protocol as _, Request, UpstreamRequest,
+};
 
 use crate::{Http, HttpConfig};
 
@@ -278,6 +280,7 @@ ttl = "10m"
 negative_ttl = "1m"
 query = "key"
 group = 2
+rewrite_links = false
 
 [[rules]]
 path = "/*/*/tar.gz/{sha}"
@@ -345,6 +348,7 @@ ttl = "5m"
 negative_ttl = "1m"
 query = "key"
 group = 2
+rewrite_links = false
 rules = []
 "#
     );
@@ -385,6 +389,9 @@ ttl = "10m"
 negative_ttl = "1m"
 query = "key"
 group = 2
+github_api = "https://api.github.com"
+github_api_ttl = "1h"
+rewrite_links = false
 
 [[rules]]
 path = "/*/*/releases/download/**"
@@ -397,7 +404,10 @@ ttl = "10m"
 "#
     );
     let http = cache("preset = 'github-releases'");
-    let download = plan(&http, "/jdx/mise/releases/download/v2026.11.14/install.sh").unwrap();
+    // A tagged asset is planned from its release's JSON; its plan from there is immutable.
+    let target = "/jdx/mise/releases/download/v2026.11.14/install.sh";
+    assert_eq!(plan(&http, target).unwrap().class, Class::Dependent);
+    let download = http.unresolved(&request(Method::Get, target)).unwrap();
     assert_eq!(download.class, Class::Immutable);
     assert_eq!(
         urls(&download),
@@ -445,15 +455,325 @@ fn keys_set_beside_a_preset_replace_its_values_whole() {
     // The preset's latest rule keeps its own ttl; the cache's `ttl` is only the default.
     assert_eq!(
         plan(&http, "/o/r/releases/download/v1/x").unwrap().class,
+        Class::Dependent
+    );
+    // Without the preset's API, a tagged asset is planned from nothing.
+    let plain = cache(
+        r#"
+        preset = "github-releases"
+        github_api = false
+        "#,
+    );
+    assert_eq!(
+        plan(&plain, "/o/r/releases/download/v1/x").unwrap().class,
+        Class::Immutable
+    );
+    assert!(is_not_found(&plan(
+        &plain,
+        "/-/api/repos/o/r/releases/tags/v1"
+    )));
+}
+
+#[test]
+fn a_printed_preset_reads_back_the_same() {
+    for preset in ["codeload", "mise-versions", "github-releases", "github-api"] {
+        let printed = expansion(preset);
+        let config: HttpConfig = toml::from_str(&printed).unwrap();
+        assert_eq!(toml::to_string(&config).unwrap(), printed, "{preset}");
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// GitHub: tagged assets verified against their release's JSON, and the API's listings.
+
+const HEX: &str = "31c0befe386fbd8d02e51c19870e04548008a2024d67fd99a4af5680c8d4ad18";
+
+fn release_json(assets: &str) -> Document {
+    Document {
+        headers: Headers::new(),
+        body: Bytes::from(format!(r#"{{"tag_name":"v1.0","assets":{assets}}}"#)),
+    }
+}
+
+#[test]
+fn a_tagged_asset_depends_on_its_release_json_from_the_api() {
+    let http = cache("preset = 'github-releases'");
+    let asset = request(
+        Method::Get,
+        "/cli/cli/releases/download/v1.0/gh%20cli.tar.gz",
+    );
+    assert_eq!(http.classify(&asset).unwrap().class, Class::Dependent);
+    assert_eq!(
+        http.classify(&request(Method::Head, &asset.path))
+            .unwrap()
+            .class,
+        Class::Dependent
+    );
+    let json = http.dependency(&asset).unwrap();
+    assert_eq!(json, "/-/api/repos/cli/cli/releases/tags/v1.0");
+
+    // The JSON: mutable for the API's TTL, from the API, asked the same way every time.
+    let json_plan = plan(&http, &json).unwrap();
+    assert_eq!(
+        json_plan.class,
+        Class::Mutable {
+            ttl: Duration::from_hours(1)
+        }
+    );
+    assert_eq!(
+        urls(&json_plan),
+        ["https://api.github.com/repos/cli/cli/releases/tags/v1.0"]
+    );
+    let fields = &json_plan.upstreams[0].headers;
+    assert_eq!(fields.get("accept"), Some("application/vnd.github+json"));
+    assert_eq!(fields.get("x-github-api-version"), Some("2022-11-28"));
+    assert_eq!(fields.get("cookie"), None);
+    assert_eq!(json_plan.group.as_deref(), Some("cli/cli"));
+    // A query is neither kept nor sent; other API shapes below the prefix are not served.
+    assert_eq!(
+        plan(&http, &format!("{json}?x=1")).unwrap().key.as_str(),
+        json
+    );
+    for other in [
+        "/-/api/repos/cli/cli/releases/latest",
+        "/-/api/repos/cli/cli",
+        "/-/api/user",
+    ] {
+        assert!(is_not_found(&plan(&http, other)), "{other} was served");
+    }
+
+    // Resolved: the asset by its decoded name, verified by the digest the JSON gives it.
+    let resolved = http
+        .resolve(
+            &asset,
+            release_json(&format!(
+                r#"[{{"name":"other","digest":"sha256:{}"}},{{"name":"gh cli.tar.gz","digest":"sha256:{HEX}"}}]"#,
+                "0".repeat(64)
+            )),
+        )
+        .unwrap();
+    assert_eq!(resolved.class, Class::Immutable);
+    assert_eq!(
+        resolved.expected_digest.map(|d| d.to_string()).as_deref(),
+        Some(HEX)
+    );
+    assert_eq!(
+        urls(&resolved),
+        ["https://github.com/cli/cli/releases/download/v1.0/gh%20cli.tar.gz"]
+    );
+    // No digest (an asset older than GitHub's digests), no such asset, or no JSON: unverified.
+    for assets in [
+        r#"[{"name":"gh cli.tar.gz","digest":null}]"#,
+        r#"[{"name":"another.tar.gz","digest":"sha256:00"}]"#,
+        "not json",
+    ] {
+        let resolved = http.resolve(&asset, release_json(assets)).unwrap();
+        assert_eq!(resolved.class, Class::Immutable, "{assets}");
+        assert_eq!(resolved.expected_digest, None, "{assets}");
+    }
+    let unresolved = http.unresolved(&asset).unwrap();
+    assert_eq!(
+        (unresolved.class, unresolved.expected_digest),
+        (Class::Immutable, None)
+    );
+}
+
+#[test]
+fn only_tagged_assets_depend_on_a_release_json() {
+    let http = cache("preset = 'github-releases'");
+    assert_eq!(
+        plan(&http, "/o/r/releases/latest/download/x.zip")
+            .unwrap()
+            .class,
+        Class::Mutable {
+            ttl: Duration::from_mins(10)
+        }
+    );
+    // A tag holding a `/` is not verified: its JSON's path would need an encoded `/`.
+    assert_eq!(
+        plan(&http, "/o/r/releases/download/release/v1/x.zip")
+            .unwrap()
+            .class,
         Class::Immutable
     );
 }
 
 #[test]
-fn a_printed_preset_reads_back_the_same() {
-    for preset in ["codeload", "mise-versions", "github-releases"] {
-        let printed = expansion(preset);
-        let config: HttpConfig = toml::from_str(&printed).unwrap();
-        assert_eq!(toml::to_string(&config).unwrap(), printed, "{preset}");
+fn the_token_goes_to_the_api_alone() {
+    let http = cache("preset = 'github-releases'");
+    let to = |url: &str| UpstreamRequest {
+        method: Method::Get,
+        url: url.to_owned(),
+        headers: Headers::new(),
+    };
+    assert!(http.upstream_credentials(&to("https://api.github.com/repos/o/r/releases/tags/v1")));
+    for url in [
+        "https://github.com/o/r/releases/download/v1/x",
+        "https://api.github.com.example.org/repos/o/r",
+        "https://release-assets.githubusercontent.com/x",
+    ] {
+        assert!(!http.upstream_credentials(&to(url)), "{url}");
     }
+    // A cache without `github_api` sends them to its upstreams as always.
+    let api = cache("preset = 'github-api'");
+    assert!(api.upstream_credentials(&to("https://api.github.com/repos/o/r/releases")));
+    let plain = cache(RELEASES);
+    assert!(plain.upstream_credentials(&to("https://dl.example.org/mirror/releases/v1/x")));
+}
+
+#[test]
+fn a_refused_release_json_is_remembered_and_nothing_else_is() {
+    let http = cache("preset = 'github-releases'");
+    let json = plan(&http, "/-/api/repos/o/r/releases/tags/v1").unwrap();
+    for status in [401, 403] {
+        let refusal = http.upstream_refused(&json, status).unwrap();
+        assert_eq!(refusal.status, 403);
+        assert!(
+            refusal.message.contains("rate limited"),
+            "{}",
+            refusal.message
+        );
+    }
+    let latest = plan(&http, "/o/r/releases/latest/download/x").unwrap();
+    assert_eq!(http.upstream_refused(&latest, 403), None);
+}
+
+#[test]
+fn a_release_json_ttl_needs_the_api() {
+    let config: HttpConfig = toml::from_str(
+        "preset = 'github-releases'\ngithub_api = 'https://ghe.example.org/api/v3'\ngithub_api_ttl = '10m'",
+    )
+    .unwrap();
+    let http = Http::new(config);
+    let json = plan(&http, "/-/api/repos/o/r/releases/tags/v1").unwrap();
+    assert_eq!(
+        urls(&json),
+        ["https://ghe.example.org/api/v3/repos/o/r/releases/tags/v1"]
+    );
+    assert_eq!(
+        json.class,
+        Class::Mutable {
+            ttl: Duration::from_mins(10)
+        }
+    );
+    for text in [
+        "preset = 'github-releases'\ngithub_api = false\ngithub_api_ttl = '10m'",
+        "upstream = 'https://example.org'\npaths = ['/**']\ngithub_api_ttl = '10m'",
+        "preset = 'github-releases'\ngithub_api_ttl = '0s'",
+        "preset = 'github-releases'\ngithub_api = true",
+        "preset = 'github-releases'\ngithub_api = 'api.github.com'",
+    ] {
+        assert!(
+            toml::from_str::<HttpConfig>(text).is_err(),
+            "{text:?} was accepted"
+        );
+    }
+}
+
+#[test]
+fn github_api_expands_to_the_release_and_tag_listings() {
+    assert_eq!(
+        expansion("github-api"),
+        r#"preset = "github-api"
+upstream = ["https://api.github.com"]
+paths = ["/repos/*/*/releases", "/repos/*/*/releases/latest", "/repos/*/*/releases/tags/*", "/repos/*/*/tags", "/repositories/*/releases", "/repositories/*/tags"]
+deny_paths = []
+class = "mutable"
+ttl = "5m"
+negative_ttl = "1m"
+query = "key"
+group = 3
+rewrite_links = true
+rules = []
+"#
+    );
+    let http = cache("preset = 'github-api'");
+    for target in [
+        "/repos/cli/cli/releases?per_page=100",
+        "/repos/cli/cli/releases/latest",
+        "/repos/cli/cli/releases/tags/v2.60.0",
+        "/repos/cli/cli/tags?per_page=100",
+        "/repositories/212613049/releases?per_page=100&page=2",
+        "/repositories/212613049/tags?page=3",
+    ] {
+        let plan = plan(&http, target).unwrap();
+        assert_eq!(
+            plan.class,
+            Class::Mutable {
+                ttl: Duration::from_mins(5)
+            },
+            "{target}"
+        );
+        assert!(plan.rewrite, "{target}");
+        assert_eq!(plan.key.as_str(), target);
+        assert_eq!(urls(&plan), [format!("https://api.github.com{target}")]);
+        // No client field reaches the API: the core adds the cache's token alone.
+        assert!(
+            plan.upstreams[0].headers.iter().next().is_none(),
+            "{target}"
+        );
+    }
+    assert_eq!(
+        plan(&http, "/repos/cli/cli/releases")
+            .unwrap()
+            .group
+            .as_deref(),
+        Some("repos/cli/cli")
+    );
+    for other in [
+        "/user",
+        "/repos/cli/cli",
+        "/repos/cli/cli/releases/123",
+        "/repos/cli/cli/releases/assets/1",
+        "/repos/cli/cli/releases/tags/release/v1",
+        "/repos/cli/cli/git/refs/tags",
+        "/repos/cli/cli/commits",
+        "/graphql",
+        "/search/repositories",
+    ] {
+        assert!(is_not_found(&plan(&http, other)), "{other} was served");
+    }
+    assert!(matches!(
+        http.classify(&request(Method::Post, "/repos/cli/cli/releases")),
+        Err(Error::Unsupported(_))
+    ));
+}
+
+#[test]
+fn a_listing_keeps_its_body_and_points_its_link_at_the_cache() {
+    let http = cache("preset = 'github-api'");
+    assert_eq!(http.stored_fields(), ["link"]);
+    let mut headers = Headers::new();
+    headers.append("content-type", "application/json; charset=utf-8");
+    headers.append(
+        "link",
+        "<https://api.github.com/repositories/1/releases?page=2>; rel=\"next\", <https://api.github.com/repositories/1/releases?page=9>; rel=\"last\"",
+    );
+    let mut request = request(Method::Get, "/repos/o/r/releases");
+    request.base_url = "http://cache.example.org:8080/gh-api".to_owned();
+    let body = Bytes::from_static(b"[{\"url\":\"https://api.github.com/repos/o/r/releases/1\"}]");
+    let rewritten = http
+        .rewrite(
+            &request,
+            Document {
+                headers,
+                body: body.clone(),
+            },
+        )
+        .unwrap();
+    assert_eq!(rewritten.body, body, "the body is upstream's");
+    assert_eq!(
+        rewritten.headers.get("content-type"),
+        Some("application/json; charset=utf-8")
+    );
+    assert_eq!(
+        rewritten.headers.get("link"),
+        Some(
+            "<http://cache.example.org:8080/gh-api/repositories/1/releases?page=2>; rel=\"next\", <http://cache.example.org:8080/gh-api/repositories/1/releases?page=9>; rel=\"last\""
+        )
+    );
+    // Other caches neither rewrite nor keep the field.
+    let plain = cache(RELEASES);
+    assert_eq!(plain.stored_fields(), &[] as &[&str]);
+    assert!(!plan(&plain, "/index.json").unwrap().rewrite);
 }
