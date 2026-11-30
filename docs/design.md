@@ -52,7 +52,7 @@ registry line. Nothing in the core changes.
 
 | Trait | Plugins | The core guarantees | A plugin must |
 |---|---|---|---|
-| Protocol | oci, apt, npm, pypi, maven, go, crates, composer, http, git, actions, tuf | routing, access, storage, coalescing, freshness bookkeeping, revalidation, stale-on-failure, ranges, eviction, stats, metrics; every response streamed | map a request to a cache key, a class (immutable, mutable with TTL, synthesised, pass-through, write) and an upstream request; give expected digests where known; rewrite or synthesise documents (pure, bounded by the memory cap); plan a request from another cached document (`Class::Dependent`: `dependency`, `resolve`); parse a client write and word what came of it (`Class::Write`: `write_call`, `write_answer`, `streams_body`); name its stats group; optionally set its negative TTL, name an upstream's redirect hosts (`redirect_hosts`), keep a POST through a 301 or 302 (`redirect_keeps_post`), answer an upstream's token challenge (`token_request`, `token`, `token_scope`), revalidate by `HEAD` (`head_validator`), record an object under its digest too (`digest_key`), answer an upstream's final 401 or 403 (`upstream_refused`), keep upstream fields of its own with an entry (`stored_fields`), name the digests (SHA-256, SHA-1, SHA-512) a request, an answer or another document of the cache gives (`request_checksums`, `answer_checksums`, `checksum_documents`, `document_checksums`), word the core's errors (`error_document`), the `Cache-Control` clients get (`cache_control`), which documents may travel coded (`compressible`) and which upstream fields mark an older answer (`kept_headers`, `older`); for a minimum release age, say what a request is (`aged`), read release times (`release_times`), write a listing without held versions (`withhold`), the status a held version is refused with (`withheld_status`) and package names' normal form (`package_name`); never touch storage or the network directly |
+| Protocol | oci, apt, npm, pypi, maven, go, crates, composer, http, git, actions, tuf | routing, access, storage, coalescing, freshness bookkeeping, revalidation, stale-on-failure, ranges, eviction, stats, metrics; every response streamed | map a request to a cache key, a class (immutable, mutable with TTL, synthesised, pass-through, write) and an upstream request; give expected digests where known; rewrite or synthesise documents (pure, bounded by the memory cap); plan a request from another cached document (`Class::Dependent`: `dependency`, `resolve`, and `unresolved` for a plan without it); parse a client write and word what came of it (`Class::Write`: `write_call`, `write_answer`, `streams_body`); name its stats group; optionally set its negative TTL, name an upstream's redirect hosts (`redirect_hosts`), keep a POST through a 301 or 302 (`redirect_keeps_post`), answer an upstream's token challenge (`token_request`, `token`, `token_scope`), revalidate by `HEAD` (`head_validator`), record an object under its digest too (`digest_key`), answer an upstream's final 401 or 403 (`upstream_refused`), keep upstream fields of its own with an entry (`stored_fields`), keep the cache's upstream fields from an upstream they do not belong to (`upstream_credentials`), name the digests (SHA-256, SHA-1, SHA-512) a request, an answer or another document of the cache gives (`request_checksums`, `answer_checksums`, `checksum_documents`, `document_checksums`), word the core's errors (`error_document`), the `Cache-Control` clients get (`cache_control`), which documents may travel coded (`compressible`) and which upstream fields mark an older answer (`kept_headers`, `older`); for a minimum release age, say what a request is (`aged`), read release times (`release_times`), write a listing without held versions (`withhold`), the status a held version is refused with (`withheld_status`) and package names' normal form (`package_name`); never touch storage or the network directly |
 | Blob store | fs, s3 | calls `put` only with a verified hash and the exact bytes; never reads an object it has not committed | the five operations in *Blob store*; idempotent `put`; check each body against its digest and size; never show a partial object; ranged reads; durable once `put` returns |
 | Metadata store | redb, postgres | reference-changing writes go through one call each; touches arrive in batches | atomic transactions over entries, blobs and counts; the eviction queries and `evict` returning what it dropped; reconciliation's `known_blobs` and `adopt_orphans`; per cache its entries and per stats group its bytes and entries, kept with the entries (stats, Actions, ACME and export queries join with those features); safe for concurrent callers; report the memory it keeps (`memory`), counted in the cap |
 | Coordination | in-process, postgres | asks for a lease before an upstream fetch, renews it while fetching and releases the latest renewal when the fetch ends (also when it is stopped at shutdown) | grant at most one live lease per key; expire leases of a dead owner, by one clock for every replica; give every grant a fencing token larger than any before it for the key, and renew or release only by key and token; report the owner's address |
@@ -148,8 +148,8 @@ a loader would add factories without changing a trait.
    upstream TLS, applies per-upstream timeouts, follows redirects itself and keys the result by
    the client's URL (R13, R22). A stale entry is revalidated with its validators; a 304 just
    renews the entry. Upstream failure with a stale copy present serves the copy, marked stale
-   (R19). Huge objects are fetched in parts (default 16 MiB), each coalesced on its own (R20);
-   not built yet: the fetcher fetches every object whole.
+   (R19). Huge objects are fetched in parts (default 16 MiB, four connections), within the
+   one coalesced fetch of the object (R20; see *The fetcher*, *Parts*).
 8. **Tee.** The body goes, chunk by chunk, to a SHA-256 hasher, a local spool file and every
    waiter. Nothing is buffered whole (R24). Rewritten documents (npm, PyPI pages, Composer) are
    parsed and rewritten on a blocking-task pool, never on the request's async thread (R23).
@@ -226,7 +226,11 @@ does the lookup in two pure steps around it (`crates/cachedaddy-core/src/fetch/d
 
 A dependency upstream does not have (404, 410) and a document that names no such object
 (`Error::NotFound`) answer 404; a dependency upstream fails with nothing cached, or that cannot be
-read (`Error::Invalid`), 502; one too large for the memory cap, 503. The dependent request itself
+read (`Error::Invalid`), 502; one too large for the memory cap, 503. A protocol whose request can
+be served without its document, only less well, names the plan for that
+(`Protocol::unresolved`): whenever the dependency is not answered 200 (not found, refused,
+failed, too large), that plan is served instead (a GitHub release asset unverified, as without
+its release's JSON, see *Generic HTTP*). The dependent request itself
 is never stored: its access line is the final plan's.
 
 **Look up.** The hot index, then `MetadataStore::get_entry` (the entry then joins the index,
@@ -269,6 +273,72 @@ only a digest the client verifies itself belongs there. A mismatch commits nothi
 `cachedaddy.verification_failures`. Then the blob is put from the spool, then `put_entry`, then
 the index; clients do not wait for the commit, and a commit that fails is logged (they already
 have verified bytes; the next request fetches again).
+
+**Parts (R20).** A large object is fetched over several connections at once, each asking a
+part with `Range` (`crates/cachedaddy-core/src/fetch/parts.rs`). When: the object's first answer
+is a `200` for a plan its protocol allows (`Protocol::fetch_in_parts`: by default immutable
+objects only; the generic cache also mutable ones that are not served coded, as a large file there
+is often mutable by path; never a volatile index, which some upstream caches answer by range
+wrongly), not coded, of a `GET`; its `Content-Length` is at least `fetch.parts_above` (default
+`64MiB`) and longer than one `fetch.part_size` (default `16MiB`, at least `1MiB`); it says
+`Accept-Ranges: bytes`; and it names a strong `ETag` (a weak one cannot be sent in `If-Range`) or
+else a `Last-Modified`. `fetch.parts` (default 4, at most 16; `1` turns parts off) is how many
+connections, each reserving a fetch's 512 KiB from the memory cap; extra connections the cap has
+no room for at that moment are not used, and with none the object is fetched whole. How:
+- *The first answer is part 0.* Its body is read up to the first part's end, then dropped (its
+  connection closes); parts 1 onwards are asked from the URL that answered, after its redirects
+  (the plan's upstream still decides what credentials go where), with `Range: bytes=a-b` and
+  `If-Range` naming the first answer's validator, as many at once as the connections allow, the
+  next part starting as one finishes.
+- *Consistency.* A part must be a `206` whose `Content-Range` is exactly what was asked, of the
+  first answer's length, and whose validator is the first answer's. A `200` means the upstream
+  ignored the range or `If-Range` did not match: if its validator and length are the first
+  answer's, it is the same object, and the fetch carries on with it whole from byte 0, rewriting
+  the same bytes; otherwise, or for a `206` of another validator or range, a `412` or `416`, the
+  object changed upstream mid-fetch and the fetch fails: its clients already have bytes of the
+  old object, so their bodies are aborted (the last byte is held back until verification, as
+  always), nothing is stored, and the next request fetches the new object (R17).
+- *Retries.* A part that fails before its answer (unreachable, a timeout, a 5xx) or whose body
+  breaks or ends short is asked again for what it lacks (`Range` from the first missing byte), up
+  to three times in all; then the fetch fails. A resumed part is validated like any other, so a
+  client cannot tell it from a first try.
+- *Streaming.* Every part is written to the one spool at its offset; the watermark waiting
+  clients follow is the contiguous prefix from byte 0, which grows as part 0 streams and jumps as
+  the parts after it, already complete, join up. So clients are served in order, never past a
+  hole. The design's *Spool* rules are unchanged: a range of the object is served as its bytes
+  land, and the last byte of what is served waits for verification.
+- *Verification.* The hashes (SHA-256 and whatever the expected digests use) cannot follow
+  bytes that arrive out of order, so a task follows the prefix and hashes the spool in order
+  behind it, reading it back on the blocking pool (from the page cache, normally); once every
+  part has landed it finishes, and the assembled object is checked against its length and every
+  expected digest exactly as a whole one is, before it is committed.
+- *Coalescing.* Parts live inside the object's one fetch: requests for the object, whole or by
+  range, join that fetch as they always did, and every part is asked once per fetch. A lease
+  across replicas is still one per object (*Coalescing*), and streaming from another replica's
+  fetch streams its spool's prefix, whatever filled it. Fetching only the parts a range request
+  needs (a sparse fetch) is not done: every fetch fills the whole object.
+- *Storage.* The commit puts the blob from the verified spool as before, so the S3 store's
+  multipart upload is unchanged; uploading each part as it lands would need the digest, which is
+  known only at the end, to name the object.
+
+Measured on the test VMs (2026-11-30): a cold 3.3 GB Ubuntu ISO from releases.ubuntu.com, the
+same window, every copy matching Ubuntu's SHA-256: whole 94.1 s (35.1 MB/s); in parts with the
+defaults (16 MiB, 4 connections) 58.5 s (56.4 MB/s); 64 MiB parts 41.4 s (79.8 MB/s); 16 MiB parts
+over 8 connections 43.1 s (76.7 MB/s). That upstream gave one connection about 33 MB/s, so most
+of the gain is more connections; the rest of the gap is each part's own request, a round trip
+before its first byte (about half a second there), which longer parts or more of them hide.
+Three clients and a range request for the last mebibyte, all cold at once, made one fetch and got
+identical bytes.
+
+What others do: aria2 splits a download into pieces fetched over `-x` connections (default one
+per server) and checks each segment's `Content-Range` length; it resumes a failed segment from
+where it stopped. curl fetches one URL over one connection (`--parallel` runs several URLs, not
+parts of one). apt-cacher-ng and Zot fetch whole and stream to clients from their file as it
+grows; neither splits an upstream fetch. Envoy, nginx and Varnish ask upstream for exactly the
+client's range, or the whole object, and slice by a fixed size only with a module
+(`ngx_http_slice_module`, 1 MiB slices each cached on its own, with `If-Range`-like checks that the
+ETag stays the same). Here the parts are a speed-up of one whole-object fetch, not separately
+cached slices, so the object stays one entry under one digest.
 
 **Checksum documents.** Some digests are in another document of the cache, not in the request:
 a Maven repository's `.sha512` file beside an artefact, the packument holding an npm tarball's
@@ -424,9 +494,12 @@ after the connection), which is one reason the core dials itself (see *Upstream 
 `proxy-authorization`, `cookie`, `forwarded`, `via`, `x-forwarded-*`, `x-real-ip`,
 `true-client-ip`, `x-client-ip`, `cf-connecting-ip`, hop-by-hop and framing fields, and the
 fields it sets itself: `user-agent` (`cachedaddy/<version>`), `accept-encoding` (`identity`, so
-the stored bytes are upstream's bytes; `zstd, br, gzip` for a compressible document, see *Compression*), `range` (never sent, R20) and the conditionals. The
+the stored bytes are upstream's bytes; `zstd, br, gzip` for a compressible document, see *Compression*), `range` (a client's never sent: only the core's own, for a part, with `If-Range`; R20) and the conditionals. The
 cache's `fetch.headers` (secrets, printed redacted) and the validators go only to the origin
-(scheme, host, port) of the plan's upstream URL, never to a redirect's other origin.
+(scheme, host, port) of the plan's upstream URL, never to a redirect's other origin; and
+`fetch.headers` only to an upstream the protocol says they belong to
+(`Protocol::upstream_credentials`, default every one: a GitHub release cache's token goes to the
+API alone, see *Generic HTTP*).
 
 **Bearer tokens.** A `401` with a `WWW-Authenticate` challenge from the upstream's own origin is
 parsed (`Challenge`: scheme and parameters) and handed to `Protocol::token_request`; if the
@@ -494,7 +567,7 @@ cache back. PyPI compares pypi.org's `X-PyPI-Last-Serial` (see *PyPI*).
 **Responses.** Stored with an entry and replayed: `cache-control` (reworded, below), `content-type`, `content-encoding`,
 `content-language`, `content-disposition`, `docker-content-digest`,
 `docker-distribution-api-version`, and the fields the protocol names (`Protocol::stored_fields`:
-a Maven repository's `x-checksum-*`), except on a rewritten document. Served: `Content-Length`, `ETag` (upstream's for bytes stored
+a Maven repository's `x-checksum-*`); a rewritten document is handed them and keeps those its rewrite returns (the `github-api` preset's `Link`, pointed at the cache). Served: `Content-Length`, `ETag` (upstream's for bytes stored
 unchanged; `"sha256-<hex>"` when upstream gave none or the document was rewritten),
 `Last-Modified`, `Accept-Ranges: bytes` (also on a cold answer streamed without upstream's
 length, since a range of it is served too, once the body is whole). A client's `If-None-Match` matching the ETag gets 304. Without `If-None-Match` (which takes precedence, RFC 9110 13.2.2), a GET or HEAD whose `If-Modified-Since` is at or after the entry's `Last-Modified` gets 304 too (13.1.3): apt sends only that, so a warm `apt-get update` downloads no unchanged `InRelease`. A rewritten document keeps the `Last-Modified` of the upstream document it came from. A date that is not an HTTP-date (IMF-fixdate, or the obsolete RFC 850 and asctime forms), or is later than now, is ignored, as is an entry with no `Last-Modified`.
@@ -539,8 +612,8 @@ reservation or a touch needs the room.
 `[touches] interval` (default `60s`), early when they pass an eighth of the budget, and once more
 at shutdown after the drain.
 
-**Not built yet:** fetching huge objects in parts (R20), W3C trace context upstream, streaming
-from another replica's fetch, per-upstream (rather than per-cache) timeouts.
+**Not built yet:** streaming from another replica's fetch (in flight), per-upstream (rather than
+per-cache) timeouts. (W3C trace context upstream is built: `fetch.trace_context`, #52.)
 
 ## Blob store
 
@@ -1338,10 +1411,10 @@ grouping for stats (package, image, module...). Defaults below are configurable 
 | git | none: a pack for wants and no haves is keyed by its request, mutable (1 h, see *git*) | `info/refs`, v2 `ls-refs` (1 min); clone-shaped packs (1 h); other `upload-pack` requests forwarded | none |
 | actions | committed entries (written by CI, never refetched; see *GitHub Actions cache*) | none | twirp answers and signed URLs; job tokens verified |
 | tuf | metadata by version (`<N>.root.json`, a consistent snapshot's `<N>.<role>.json`), hashed targets (verified by the digest in their name) | `timestamp.json`, files by a plain name, never older than the timestamp (1 min); 404s (1 min) | none (see *TUF repositories*) |
-| http | per pattern; by preset (see *Generic HTTP*) | per pattern (10 min) | none |
+| http | per pattern; by preset (see *Generic HTTP*); a tagged GitHub release asset verified by its release's JSON | per pattern (10 min); the GitHub API's release listings (5 min, ETag) and a release's JSON (1 h) | a listing's `Link` pointed at the cache (`github-api`) |
 
-Codeload tarballs, mise's version lists and GitHub release downloads are presets of the generic
-`http` module (see *Generic HTTP*). The Maven module verifies an artefact against the SHA-256
+Codeload tarballs, mise's version lists, GitHub release downloads and the GitHub API's release
+listings are presets of the generic `http` module (see *Generic HTTP*). The Maven module verifies an artefact against the SHA-256
 its repository gives, in a field or a `.sha256` file, before committing it (see *Maven*).
 
 ## Generic HTTP
@@ -1392,6 +1465,9 @@ refused when the configuration loads, since it could never match.
 | `negative_ttl` | `1m` | how long an upstream 404 or 410 is remembered; the core's `fetch.negative_ttl` overrides it |
 | `query` | `key` | `key`: the query is part of the key and sent upstream; `strip`: dropped from both; `refuse`: 400 |
 | `group` | `1` | leading path segments naming the stats group; `0` for none |
+| `github_api` | none (`github-releases`: `https://api.github.com`) | the GitHub REST API whose release JSON names each tagged release asset's digest (a GitHub Enterprise Server's `https://<host>/api/v3`), or `false`: see *GitHub releases* below. With it, the cache's `fetch.headers` go to this API alone |
+| `github_api_ttl` | `1h` | how long a release's JSON is fresh before it is revalidated; only with `github_api` |
+| `rewrite_links` | `false` (`github-api`: `true`) | each URL in an answer's `Link` field that starts with an `upstream` base is given the cache's base instead (a paginated API's next and last pages); the document is then a rewritten one, keyed per alias, its body as upstream sent it |
 
 Upstream credentials and other extra fields go in the core's `fetch.headers` (sent only to the
 upstream's own origin); a host a redirect may lead to goes in `fetch.redirect_hosts`. Both are
@@ -1413,7 +1489,88 @@ requests only, its answers:
 |---|---|---|---|---|
 | `codeload` | `https://codeload.github.com` | `/<owner>/<repo>/<format>/**`, format `tar.gz`, `zip`, `legacy.tar.gz` or `legacy.zip` | ref a full commit id (`{sha}`): immutable; any other ref (`main`, `refs/heads/main`, `refs/tags/v1`, a short id): mutable `10m`. Group `<owner>/<repo>` | GitHub's archive docs give `github.com/<o>/<r>/archive/{refs/heads/<b>,refs/tags/<t>,<sha>}.{tar.gz,zip}`; those answer 302 to `codeload.github.com/<o>/<r>/tar.gz/<ref>` (the ref as given). codeload answers `tar.gz/main`, `tar.gz/refs/heads/main` and `legacy.zip/main` with 200, no redirect. The docs promise the same *contents* for a commit but not the same compressed bytes; the cache keeps the first bytes it fetched, which is what a client pinning a checksum needs. A branch named like a full commit id is cached as immutable |
 | `mise-versions` | `https://mise-versions.jdx.dev` | `/data/**`, `/api/github/**` | mutable `5m`. Group: the first two segments | mise reads `data/<tool>.toml` (mise's `version_list_url`), `data/index.v1.json`, `data/github/<owner>/<repo>/{releases,tags}.json` and `data/<python index>.gz`; the mise-versions docs name `/api/github/...` as the older listings. Answers carry `Cache-Control: max-age=0, must-revalidate` and an `ETag` (revalidated with 304); the data is rebuilt every 15 minutes and mise keeps its own copy an hour; an unknown tool is 404. Its `/t` usage report is outside the paths (404) |
-| `github-releases` | `https://github.com` | `/<owner>/<repo>/releases/download/**`, `/<owner>/<repo>/releases/latest/download/**` | a tag's files immutable; `latest/download` mutable `10m`. Group `<owner>/<repo>` | GitHub's docs name `releases/latest` and `releases/latest/download/<asset>`; `latest/download/<f>` answers 302 to `releases/download/<tag>/<f>` on github.com, which answers 302 to a signed `release-assets.githubusercontent.com` URL (GitHub's runner docs name that host for release assets). The cache needs `fetch.redirect_hosts = ["release-assets.githubusercontent.com"]` (the example adds `objects.githubusercontent.com`, the older asset host): a preset cannot set the core's keys. A release's assets can be deleted and uploaded again under the same name; the cache keeps the first |
+| `github-releases` | `https://github.com` | `/<owner>/<repo>/releases/download/**`, `/<owner>/<repo>/releases/latest/download/**` | a tag's files immutable, each verified by the digest its release's JSON names (`github_api`, below); `latest/download` mutable `10m`. Group `<owner>/<repo>` | GitHub's docs name `releases/latest` and `releases/latest/download/<asset>`; `latest/download/<f>` answers 302 to `releases/download/<tag>/<f>` on github.com, which answers 302 to a signed `release-assets.githubusercontent.com` URL (GitHub's runner docs name that host for release assets). The cache needs `fetch.redirect_hosts = ["release-assets.githubusercontent.com"]` (the example adds `objects.githubusercontent.com`, the older asset host): a preset cannot set the core's keys. A release's assets can be deleted and uploaded again under the same name: see *GitHub releases* |
+| `github-api` | `https://api.github.com` | `/repos/<o>/<r>/releases`, `/repos/<o>/<r>/releases/latest`, `/repos/<o>/<r>/releases/tags/<tag>`, `/repos/<o>/<r>/tags`, and `/repositories/<id>/releases` and `/tags` (the pages their `Link` names) | mutable `5m`, revalidated with the `ETag`; the `Link` pointed at the cache (`rewrite_links`). Group `repos/<o>/<r>` | GitHub's REST docs for releases, tags and pagination (checked 2026-11-30): the listings take `per_page` (at most 100) and `page`, and their `Link` names `https://api.github.com/repositories/<id>/releases?per_page=..&page=..` (seen live, `rel="next"` and `rel="last"`). Answers carry a weak `ETag` and `Vary: Accept`; a conditional request answered 304 does not count against the primary rate limit *when made with an `Authorization` header* (GitHub's best-practices page), and an anonymous one does (seen live: `x-ratelimit-remaining` fell on a 304). 60 requests an hour per address anonymously, 5000 with a token |
+
+**GitHub releases.** GitHub's REST API gives each release asset a `digest`, `sha256:<hex>`
+(GitHub's release-asset docs list it as a required field, a string or `null`; the changelog of
+2025-06-03 announced it; assets uploaded before then answer `null`, seen live on a 2024 release
+and a 2019 one). A cache with `github_api` (the `github-releases` preset's default) verifies a
+tagged asset, `/<owner>/<repo>/releases/download/<tag>/<asset>`, against it:
+
+- *Planned from the release's JSON* (`Class::Dependent`). The JSON, `GET
+  <github_api>/repos/<owner>/<repo>/releases/tags/<tag>`, is a document of the same cache, kept
+  under `/-/api/repos/<owner>/<repo>/releases/tags/<tag>` (no GitHub owner name starts with `-`,
+  so no asset path is one; served to a client asking for it too, and outside `paths`), mutable for
+  `github_api_ttl` (`1h`) and revalidated with its `ETag`. It is asked always the same way
+  (`Accept: application/vnd.github+json`, `X-GitHub-Api-Version: 2022-11-28`), since GitHub's
+  answers vary by `Accept`. The asset's plan is the preset's immutable one with the digest of
+  the asset of that name (decoded from the path) as its expected digest: a body that does not
+  match is never stored and reaches the client aborted. An asset the JSON lists with `null`, or
+  does not list, or a JSON that cannot be read, leaves the plan unverified, as before. One JSON
+  serves every asset of the release, so a release costs one API request however many of its
+  assets are fetched.
+- *Why dependent, not a checksum document.* A checksum document is read only when the object is
+  fetched, and an immutable entry is never fetched again, so it could verify the first download
+  but never notice a replaced asset. A dependent plan is made on every request, hits included,
+  from the JSON the cache holds, and the core fetches again an immutable entry whose digest
+  differs from the plan's. The cost is reading the cached JSON on each hit (a few kilobytes to a
+  few hundred for a release with hundreds of assets, parsed on the blocking pool); the API is
+  asked only when the JSON is past its TTL.
+- *A replaced asset.* An asset can be deleted and uploaded again under its name with other
+  bytes. Its stored copy is checked when the release's JSON is revalidated, not on every hit: once
+  the JSON is past its TTL, the next request for any of its assets revalidates it (a 304 when
+  nothing changed), and an asset whose digest moved is fetched again, verified against the new
+  one. Rechecking on every hit would cost an API request per download, against a rate limit; the
+  TTL bounds how long a replaced asset is served (an hour by default). `download_count` is part of
+  the JSON, so a release still being downloaded changes its `ETag` and is answered 200 rather
+  than 304 on revalidation: one request per release per TTL either way.
+- *Out of reach.* When the JSON cannot be had (the API refuses or rate-limits the cache, fails
+  with nothing cached, or does not have the tag), the asset is served unverified
+  (`Protocol::unresolved`), as it was before the JSON, since its download host is another
+  service. A 401 or 403 from the API is remembered for the negative TTL (`upstream_refused`), so a
+  hot asset does not ask the API on every request while it is refused. A stale JSON is served
+  when the API fails (5xx, unreachable), as any mutable document is.
+- *The token.* GitHub allows 60 API requests an hour per address anonymously and 5000 with a
+  token, and a 304 is free only with an `Authorization` header. The cache's `fetch.headers`
+  (`authorization_file` naming a file that holds `Bearer <token>`; a fine-grained token with no
+  permissions reads public repositories) go to `github_api` alone
+  (`Protocol::upstream_credentials`), never to github.com or the asset storage host. No client
+  credential goes upstream (R22).
+- *Not verified:* `latest/download/<asset>` (the release `latest` names may move between the
+  JSON and the download), a tag holding a `/` (its JSON's path would need an encoded `/`, which
+  the normal form refuses), and the bytes of an asset whose digest is `null`.
+
+**The GitHub API.** The `github-api` preset caches the REST API's release and tag listings, what
+tools that install from GitHub releases read: mise (`/repos/<o>/<r>/releases?per_page=100`
+following `Link`, `/tags?per_page=100`, `/releases/latest`, `/releases/tags/<tag>`), ubi and
+eget (`/releases/latest`, `/releases/tags/<tag>`, `/releases?page=`), gh (`gh release view`,
+`gh release download`: `/releases/tags/<tag>` and `/releases/latest`), aqua (`/releases/tags/<tag>`
+for an asset's digest). Each is mutable for `5m` and revalidated with its `ETag`, with the
+cache's one token, so a fleet shares one rate limit and a 304 costs none of it. A listing's
+`Link` is pointed at the cache (`rewrite_links`), so a client walks its pages through it; its
+body is left as upstream sent it, so the URLs inside (`url`, `assets[].url`,
+`browser_download_url`) still name GitHub. No other API path is served (404 without asking
+upstream): no repository, user or search endpoints, no GraphQL, no asset downloads by id.
+
+On the test VMs (anonymous, `tests/e2e/github.sh`): three real assets cold took 6.0 s and 8
+upstream requests (two release JSONs, one per release, and a redirect and a download per
+asset), each matching its release's digest or, for a 2019 asset, stored unverified; warm, 0.3 s
+and none. 16 parallel cold downloads of an 18 MB asset made one request to github.com and one to
+the storage host. mise (`ls-remote` and `install` of ripgrep) through both caches asked
+api.github.com three times cold and not at all warm; past the listings' TTL the release documents
+were answered 200 (their download counts had moved) and `/tags` 304.
+
+Client settings, checked against each tool's source on 2026-11-30:
+
+| Tool | Setting | Notes |
+|---|---|---|
+| mise | `MISE_URL_REPLACEMENTS='{"https://api.github.com/":"https://<cache>/","regex:^https://github\\.com/([^/]+/[^/]+/releases/download/)":"https://<releases cache>/$1"}'` (or `[settings.url_replacements]`) | mise's docs give exactly this pair of rules. Rerouting the API stops mise using mise-versions for GitHub metadata. mise also asks `/repos/<o>/<r>/attestations/sha256:<hex>` (on the test VMs, installing ripgrep), and for some tools `/repos/<o>/<r>` and `/repos/<o>/<r>/commits/<tag>`, which the cache answers 404; the install goes on |
+| ubi | `UBI_API_BASE_URL=https://<cache>` (`--api-base-url`) | its asset downloads use the asset's API `url` from the JSON, which still names api.github.com |
+| gh | `GH_HOST=<cache host>` treats it as GitHub Enterprise Server: REST at `https://<host>/api/v3/` (serve the cache there with `path_prefix = "/api/v3"`), GraphQL at `https://<host>/api/graphql`, which the cache does not serve | HTTPS only; `gh release list` uses GraphQL and fails; `gh release download` downloads by the asset's API URL |
+| eget, aqua | none: `https://api.github.com` is written into their code | aqua downloads public assets from `github.com/.../releases/download/...` directly, also written in |
+| Renovate | none useful: its `github-releases` and `github-tags` datasources read GraphQL | |
+| GitHub Actions (setup-* actions using `GITHUB_API_URL`) | none: `GITHUB_*` variables cannot be overwritten in a workflow (GitHub's variables reference) | an action that takes an API URL input can be given the cache |
 
 **Choices.** POST and PUT are 405 (the read-only surface, R43): the method is what is refused,
 not the request's form, and it is the status the OCI cache answers pushes with. The query is kept in the key by default, since keying is never wrong
@@ -3091,7 +3248,8 @@ which the cache does not serve.
   providers are plugins: RFC 2136 dynamic update first (`cachedaddy-dns-rfc2136`), built with
   hickory-proto's update messages and signed with its TSIG signer (RFC 8945, HMAC-SHA256 by
   default); unsigned updates only when configured explicitly. Cloudflare's API
-  (`cachedaddy-dns-cloudflare`) with an API token.
+  (`cachedaddy-dns-cloudflare`) with an API token. Amazon Route 53
+  (`cachedaddy-dns-route53`), signed with Signature Version 4.
   A renewed certificate is swapped in without a restart.
   TLS uses rustls's `ring` provider (no C toolchain or CMake to build), with ALPN offering `h2`
   and `http/1.1`.
@@ -3219,6 +3377,32 @@ which the cache does not serve.
 
     Checked against acme-dns 1.0 on the test VMs: an account registered, a name's and its
     wildcard's values posted, both served by its DNS.
+  - *Route 53* (`type = "route53"`): a value joins the TXT record set at its name by
+    `ChangeResourceRecordSets` `UPSERT` (the set read first, so records beside it stay), and
+    `GetChange` is polled every 2 s until `INSYNC`, which means every Route 53 nameserver has
+    it: the provider declares `reports_propagation` and the core skips its own check. Removing
+    it `UPSERT`s the rest, or `DELETE`s the set with its last value. Changes to a set are made
+    one at a time. Requests are signed with Signature Version 4 by a small signer on ring,
+    tested against AWS's published suite, rather than the AWS SDK: `aws-config` with
+    `aws-sdk-route53` resolve to 200 crates including `aws-lc-sys` (a C and CMake build),
+    where the provider needs 53, all already in the build. Credentials: the settings, else
+    the environment, else the shared credentials file. IAM: `route53:ChangeResourceRecordSets`
+    and `route53:ListResourceRecordSets` on the hosted zone, `route53:GetChange`, and
+    `route53:ListHostedZonesByName` without `hosted_zone_id`.
+
+    ```toml
+    [[dns]]
+    name = "route53"
+    type = "route53"
+    hosted_zone_id = "Z0123456789ABCDEFGHIJ"
+    profile = "acme"
+    ```
+
+    Todo: instance roles (IMDSv2: a `PUT` for a token, then the role's credentials as JSON)
+    and IRSA (STS `AssumeRoleWithWebIdentity` with the projected token file). Each is about a
+    hundred lines, but both hand out credentials that expire within hours, so the provider
+    would have to hold refreshable credentials rather than a fixed key; left for when a
+    deployment needs it.
   - *Production's DNS credential* (owner, 2026-11-29): production reuses infra's Cloudflare token
     for now. A delegated challenge zone (below) is the hardening option, to follow.
   - *Delegating `_acme-challenge`.* A cache need not hold a credential for its whole zone. Delegate
@@ -3991,7 +4175,7 @@ secrets as `"<redacted>"` (or `"<redacted, read from /path>"`, see *Secrets from
 | `[stats]` | `interval`: how often counts are flushed to the metadata store (default `60s`, at least `1s`); `hourly_retention` (default `7d`), `daily_retention` (default `90d`); `max_groups`: groups counted on their own per cache and bucket (default `1000`, the rest `~other`); `clients`: named address prefixes, `{ ci = ["10.1.0.0/16"] }`; `bucket`: an hour's length (default `1h`; shorter only for tests). See *Stats history* |
 | `[min_age]` | `age` (none) and `mode` (`enforce` or `report`): the minimum release age of every cache whose protocol supports one and that sets none of its own (see *Minimum release age*) |
 | `[eviction]` | `interval`: how often the evictor runs (default `5m`, at least `1s`); `low_water`: the percentage of a size limit usage is brought down to once past it (default `95`, 1 to 100); `orphan_grace`: how long an unreferenced blob is kept before it is deleted (default `10m`); with replicas it also sets when a read is leased (after half of it) and how long the hot index serves an entry before reading the store again (a quarter, at most a minute), so keep it well above a coordinator round trip and the replicas' clock skew. The limits are `[limits] max_size` and each cache's `max_size` and `max_idle` |
-| `[[cache]]` | `name`; `type`: the protocol plugin; `hosts`: at least one, the rest aliases; `path_prefix` (default `/`); `allow`; `max_size`; `max_idle`; `max_request_body` (default `1MiB`); `fetch`, a table: `connect_timeout` (`10s`), `response_timeout` (`30s`), `read_timeout` (`60s`), `max_redirects` (`5`, at most 20), `redirect_hosts` (none), `redirect_private` (none: address prefixes a redirect or token realm on another host may reach although not public, see *The fetcher*), `negative_ttl` (the protocol's), `stale_if_error` (`1d`), `headers` (upstream credentials, secrets), `trace_context` (`false`: send `traceparent` to the upstream's own origin, see *Exporters*); `job_token`, a table: the cache's job-token validator, `type` and its keys (see below); `auth`: the `[[auth]]` schemes whose principals may use it (none: anonymous); `anonymous_from`: address prefixes admitted without a credential on a cache with `auth` (none; see *Client authentication*); `min_age`, a table: `age`, `mode`, `exempt`, `packages`, each falling back to `[min_age]` (see *Minimum release age*). Every other key is the plugin's |
+| `[[cache]]` | `name`; `type`: the protocol plugin; `hosts`: at least one, the rest aliases; `path_prefix` (default `/`); `allow`; `max_size`; `max_idle`; `max_request_body` (default `1MiB`); `fetch`, a table: `connect_timeout` (`10s`), `response_timeout` (`30s`), `read_timeout` (`60s`), `max_redirects` (`5`, at most 20), `redirect_hosts` (none), `redirect_private` (none: address prefixes a redirect or token realm on another host may reach although not public, see *The fetcher*), `negative_ttl` (the protocol's), `stale_if_error` (`1d`), `headers` (upstream credentials, secrets), `trace_context` (`false`: send `traceparent` to the upstream's own origin, see *Exporters*), `parts` (`4`, from 1 to 16: connections per object fetched in parts), `part_size` (`16MiB`, at least `1MiB`), `parts_above` (`64MiB`; see *The fetcher*, *Parts*); `job_token`, a table: the cache's job-token validator, `type` and its keys (see below); `auth`: the `[[auth]]` schemes whose principals may use it (none: anonymous); `anonymous_from`: address prefixes admitted without a credential on a cache with `auth` (none; see *Client authentication*); `min_age`, a table: `age`, `mode`, `exempt`, `packages`, each falling back to `[min_age]` (see *Minimum release age*). Every other key is the plugin's |
 | `[cache.job_token]`, `type = "github"` | the Actions cache's job-token validator (`cachedaddy-auth-github`): `issuer` (`https://token.actions.githubusercontent.com`, which a runtime token's `iss` must equal exactly); `jwks_url` (none: the issuer's discovery document names it); `jwks_file` (none: a pinned key set for a site without internet access, never fetched, valid until the issuer rotates its keys); `leeway` (`60s`, the clock skew allowed on `exp` and `nbf`); `refresh` (`1h`); `cooldown` (`30s`, the least time between fetches for tokens naming unknown keys); `timeout` (`10s`) |
 | `[blob]`, `[metadata]` | `type`, then the plugin's keys. Both required. `type = "fs"`: `path`. `type = "s3"`: see *Blob store*, *S3*. `type = "redb"`: `path`; `cache_size` (default `64MiB`). `type = "postgres"`: `url` (a secret) or `host`, `hostaddr`, `port`, `user`, `password` (a secret), `database`, each else from libpq's `PG*` variables; `schema` (default `cachedaddy`); `tls` (`verify-full`, `verify-ca`, `require`, `disable`; default `verify-full`); `ca_file`; `pool` (`max_connections` 16, `min_connections` 0, `acquire_timeout` `10s`, `idle_timeout` `10m`, `max_lifetime` `30m`, `statement_timeout` `30s`): see *Metadata store* |
 | `[coordination]` | `type`: `in-process` (the default when the section is left out; no keys) or `postgres`: `lease` (default `30s`, at least `1s`), `owner` (what other replicas are told holds a lease; default the host name and process id), and the connection keys of `[metadata] type = "postgres"`: see *Coalescing* |
@@ -3999,8 +4183,7 @@ secrets as `"<redacted>"` (or `"<redacted, read from /path>"`, see *Secrets from
 | `[[auth]]` | `name` (default: the `type`); `type`; then the plugin's keys. `type = "static"`: `principals`, each `name` and one or both of a token (`token` or `token_sha256`, secrets) and `password_hash` (a secret). `type = "jwt"`: `issuer` and `audience` (required); `jwks_url` or `jwks_file` (none: discovery); `algorithms` (`["RS256"]`; asymmetric only); `principal_claim` (`sub`); `require` (none: a table of claim to value, or list of values any of which will do); `leeway` (`60s`); `refresh` (`1h`); `cooldown` (`10s`); `timeout` (`10s`). See *Client authentication* |
 | `[acme]` | Required by any `[[certificate]]`. `directory`: the CA's directory URL, `https://` (default Let's Encrypt's staging, `https://acme-staging-v02.api.letsencrypt.org/directory`); `accept_terms`: must be `true`; `contact`: URLs (`mailto:ops@example.org`); `ca_file`: PEM roots trusted for the CA's own HTTPS besides Mozilla's; `resolvers`: `address:port` recursive resolvers for CNAMEs, zones and nameservers (default `/etc/resolv.conf`'s); `nameservers`: `address:port` servers that must all serve a challenge record (default every NS of its zone, port 53); `propagation_timeout` (default `2m`, at least `1s`); `follow_cname` (default `true`) |
 | `[[certificate]]` | `name`; `names`: DNS names, the first the subject, `*.example.org` for a wildcard (IDNs as punycode); `dns`: the `[[dns]]` provider answering its challenges; `profile`: the CA's certificate profile (Let's Encrypt's `classic`, `tlsserver`, `shortlived`; default the CA's) |
-| `[[dns]]` | `name` (default: the `type`); `type`; then the plugin's keys. `type = "rfc2136"`: `server` (`host:port`, the zone's primary); `zone` (default: found from the SOA); `tsig_key`, `tsig_algorithm` (`hmac-sha256` default, `hmac-sha384`, `hmac-sha512`), `tsig_secret` (base64, a secret); or `unsigned = true` instead of a key; `ttl` (default `60`); `timeout` (default `10s`). `type = "cloudflare"`: `api_token` (a secret: `Zone:DNS:Edit` on the zone, and `Zone:Zone:Read` without `zone_id`); `zone_id` (default: looked up by the zone's name); `ttl` (default `60`; 60 at least, or 1 for automatic); `timeout` (default `10s`); `endpoint` (default Cloudflare's API, for a test double or proxy) |
-| `[[dns]]` | `name` (default: the `type`); `type`; then the plugin's keys. `type = "rfc2136"`: `server` (`host:port`, the zone's primary); `zone` (default: found from the SOA); `tsig_key`, `tsig_algorithm` (`hmac-sha256` default, `hmac-sha384`, `hmac-sha512`), `tsig_secret` (base64, a secret); or `unsigned = true` instead of a key; `ttl` (default `60`); `timeout` (default `10s`). `type = "acme-dns"`: `server` (the acme-dns API); `accounts`, each as `/register` answered it: `fulldomain`, `subdomain`, `username`, `password` (a secret); `timeout` (default `10s`) |
+| `[[dns]]` | `name` (default: the `type`); `type`; then the plugin's keys. `type = "rfc2136"`: `server` (`host:port`, the zone's primary); `zone` (default: found from the SOA); `tsig_key`, `tsig_algorithm` (`hmac-sha256` default, `hmac-sha384`, `hmac-sha512`), `tsig_secret` (base64, a secret); or `unsigned = true` instead of a key; `ttl` (default `60`); `timeout` (default `10s`). `type = "cloudflare"`: `api_token` (a secret: `Zone:DNS:Edit` on the zone, and `Zone:Zone:Read` without `zone_id`); `zone_id` (default: looked up by the zone's name); `ttl` (default `60`; 60 at least, or 1 for automatic); `timeout` (default `10s`); `endpoint` (default Cloudflare's API, for a test double or proxy). `type = "acme-dns"`: `server` (the acme-dns API); `accounts`, each as `/register` answered it: `fulldomain`, `subdomain`, `username`, `password` (a secret); `timeout` (default `10s`). `type = "route53"`: `hosted_zone_id` (default: found by the zone's name); `access_key_id`, `secret_access_key`, `session_token` (secrets; else `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN`, else the shared credentials file's `profile`, `AWS_PROFILE` or `default`); `ttl` (default `60`); `timeout` (default `10s`); `propagation_timeout` (default `2m`, until `INSYNC`); `region` (default `us-east-1`, the signing region); `endpoint` (default Route 53's API) |
 
 Sizes are bytes or a whole number with a unit (`B`, `KiB` to `TiB`, `KB` to `TB`); durations a
 whole number with `ms`, `s`, `m`, `h` or `d`. Names are 1 to 63 of `a-z`, `0-9` and `-`, starting
@@ -4847,6 +5030,21 @@ behind features; conformance suites are one crate every plugin's tests use.
   ranges, restarts, eviction, throughput, logs), each ecosystem's real clients, the S3 store, and
   the PostgreSQL store and coordinator (`meta-pg.sh`: one instance, then two sharing PostgreSQL and
   S3). It is not part of the gate or CI.
+- **CI** (GitHub-hosted runners; minutes are metered while the repository is private). `ci.yml`
+  runs the gate and the server-backed suites on every pull request and every push to main: the
+  required check. `miri.yml` runs `test:miri` once a day on main (a schedule, skipped when main
+  has not moved since a run tested it) and by hand on any branch, never on pull requests: warm, it
+  is minutes of interpretation no cache shortens. GitHub's schedules are best effort (Miri's
+  first one, due 2026-11-30, was never created, with nothing wrong in the workflow or the
+  repository), so the gate job's first step, on a push to main, dispatches each scheduled
+  workflow whose last run on main is older than its period plus a margin; a job of its own would
+  be billed a minute per push. **Failures surface as issues:** a scheduled or dispatched run that
+  fails on main opens an issue with a fixed title per workflow ("Miri failed on main"), labelled
+  `ci-failure` and assigned to the account in the workflow's `FAILURE_ISSUE_ASSIGNEE`, with the
+  run, the commit and the first error lines of the failed steps; a later failure comments on it
+  while it is open, and the next run on main that passes closes it with a link. A separate
+  `report` job does it (`scripts/ci-issue.sh`, with `gh` and the job's token), the only job given
+  `issues: write`; runs on other branches report nothing.
 
 ## Build order
 

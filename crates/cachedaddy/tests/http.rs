@@ -592,6 +592,9 @@ fn check_config_accepts_the_example() {
         r#"path = "/*/*/legacy.zip/{sha}""#,
         r#"upstream = ["https://mise-versions.jdx.dev"]"#,
         r#"path = "/*/*/releases/download/**""#,
+        r#"github_api = "https://api.github.com""#,
+        r#"upstream = ["https://api.github.com"]"#,
+        "rewrite_links = true",
         r#"redirect_hosts = ["release-assets.githubusercontent.com", "objects.githubusercontent.com"]"#,
     ] {
         assert!(stdout.contains(expanded), "{expanded} not in:\n{stdout}");

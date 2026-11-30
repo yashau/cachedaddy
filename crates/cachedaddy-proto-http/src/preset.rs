@@ -10,7 +10,7 @@ use std::time::Duration;
 use cachedaddy_api::HumanDuration;
 use serde::{Deserialize, Serialize};
 
-use crate::config::{ClassName, Rule, Written};
+use crate::config::{ClassName, GithubApi, Rule, Upstream, Written};
 use crate::pattern::Pattern;
 
 /// A preset's name, the cache's `preset` key.
@@ -26,11 +26,17 @@ pub enum Preset {
     /// `/api/github/...` listings: mutable for 5 minutes. The host answers with an `ETag`.
     MiseVersions,
     /// GitHub release downloads, `github.com/<owner>/<repo>/releases/download/<tag>/<file>`:
-    /// immutable; `.../releases/latest/download/<file>` mutable (10 minutes). Each answers with a
-    /// redirect to `release-assets.githubusercontent.com` (signed URLs that change every time,
-    /// keyed by the client's URL), which the cache follows only if its `fetch.redirect_hosts`
-    /// names that host.
+    /// immutable, verified against the digest the release's JSON from `api.github.com` names
+    /// (`github_api`), and fetched again when a revalidated JSON names another;
+    /// `.../releases/latest/download/<file>` mutable (10 minutes). Each answers with a redirect to
+    /// `release-assets.githubusercontent.com` (signed URLs that change every time, keyed by the
+    /// client's URL), which the cache follows only if its `fetch.redirect_hosts` names that host.
     GithubReleases,
+    /// The GitHub REST API's release and tag listings, `api.github.com/repos/<owner>/<repo>/`
+    /// `releases`, `releases/latest`, `releases/tags/<tag>` and `tags` (and the
+    /// `/repositories/<id>/...` pages their `Link` fields name): mutable (5 minutes), revalidated
+    /// with their `ETag`, the `Link` pointed at the cache. No other API path is served.
+    GithubApi,
 }
 
 fn patterns(texts: &[&str]) -> Vec<Pattern> {
@@ -106,9 +112,28 @@ impl Preset {
                 class: Some(ClassName::Mutable),
                 ttl: Some(HumanDuration(Duration::from_mins(10))),
                 group: Some(2),
+                github_api: Some(GithubApi::Url(
+                    Upstream::new("https://api.github.com").expect("a preset's API is valid"),
+                )),
                 ..Written::default()
             }
             .upstream(&["https://github.com"]),
+            Self::GithubApi => Written {
+                paths: Some(patterns(&[
+                    "/repos/*/*/releases",
+                    "/repos/*/*/releases/latest",
+                    "/repos/*/*/releases/tags/*",
+                    "/repos/*/*/tags",
+                    "/repositories/*/releases",
+                    "/repositories/*/tags",
+                ])),
+                class: Some(ClassName::Mutable),
+                ttl: Some(HumanDuration(Duration::from_mins(5))),
+                group: Some(3),
+                rewrite_links: Some(true),
+                ..Written::default()
+            }
+            .upstream(&["https://api.github.com"]),
         }
     }
 }

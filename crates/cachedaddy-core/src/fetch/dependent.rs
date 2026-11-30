@@ -3,6 +3,8 @@
 //! the fetcher as to any client (looked up, coalesced, revalidated, stale on upstream failure),
 //! read whole within the memory cap, and handed to [`cachedaddy_api::Protocol::resolve`] on a
 //! blocking-task pool; the plan it makes is then served as if the request had been classified so.
+//! A dependency out of reach (not found, refused, failed with nothing cached) answers the client,
+//! unless the protocol has a plan without it ([`cachedaddy_api::Protocol::unresolved`]).
 
 use std::sync::Arc;
 
@@ -67,7 +69,20 @@ impl Inner {
         let response = Arc::clone(self)
             .cached(Arc::clone(route), dependency, plan)
             .await?;
-        let (document, held) = match self.read(&path, response).await? {
+        let read = self.read(&path, response).await;
+        // Out of reach: the protocol's plan without it, if it has one.
+        if !matches!(read, Ok(Ok(_)))
+            && let Some(plan) = protocol.unresolved(request)
+        {
+            if plan.class == Class::Dependent {
+                return Err(broken(format!(
+                    "the plan made without {path} depends on a document: only one may be \
+                     depended on"
+                )));
+            }
+            return Ok(Ok(plan));
+        }
+        let (document, held) = match read? {
             Ok(read) => read,
             Err(answer) => return Ok(Err(answer)),
         };
