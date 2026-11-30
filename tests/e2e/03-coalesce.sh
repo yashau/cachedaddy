@@ -50,9 +50,10 @@ done
 EOF
 }
 
+# The unit's own process: `pidof cachedaddy` names every script's unit running beside it too.
 sample_start() { # <file on the server>
-  on_server "$1" <<'EOF'
-nohup pidstat -h -r -u -p "$(pidof cachedaddy)" 1 >"$1" 2>&1 </dev/null &
+  on_server "$1" "$E2E_UNIT" <<'EOF'
+nohup pidstat -h -r -u -p "$(systemctl show -p MainPID --value "$2")" 1 >"$1" 2>&1 </dev/null &
 EOF
 }
 sample_stop() { # <file on the server>; prints the peak RSS (KiB) and the mean and peak %CPU
