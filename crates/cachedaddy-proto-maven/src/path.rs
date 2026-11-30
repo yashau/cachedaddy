@@ -195,6 +195,27 @@ impl Path {
     }
 }
 
+/// A version in the form Maven's equal versions share (`ComparableVersion`): lowercase, without
+/// a final release qualifier (`final`, `ga`, `release`) or trailing zero numbers, each after a
+/// `.` or a `-`. `1.0.0`, `1.0` and `1-FINAL` are `1`; `1.0-SNAPSHOT` stays itself.
+pub(crate) fn normal_version(version: &str) -> String {
+    let mut version = version.trim().to_lowercase();
+    for qualifier in ["final", "ga", "release"] {
+        for separator in ['.', '-'] {
+            if let Some(rest) = version.strip_suffix(&format!("{separator}{qualifier}")) {
+                version = rest.to_owned();
+            }
+        }
+    }
+    while let Some((rest, last)) = version.rsplit_once(['.', '-']) {
+        if rest.is_empty() || last.is_empty() || !last.bytes().all(|b| b == b'0') {
+            break;
+        }
+        version = rest.to_owned();
+    }
+    version
+}
+
 /// A base version ending in `SNAPSHOT` (any case), less that word: what its files' names hold
 /// before `SNAPSHOT` or their timestamp.
 fn snapshot_stem(version: &str) -> Option<&str> {

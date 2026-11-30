@@ -100,6 +100,24 @@ fn extension(name: &str) -> Option<&str> {
     name.rsplit_once('.').map(|(_, extension)| extension)
 }
 
+/// The package and version a binary package's or a source package's file name carries:
+/// `<name>_<version>_<arch>.deb` (also `.udeb` and `.ddeb`), `<source>_<version>.dsc` (Debian
+/// Policy 4.5.1 and dpkg-name). The version has no epoch: file names leave it out.
+fn package_file(name: &str) -> Option<(String, String)> {
+    let stem = [".deb", ".udeb", ".ddeb"]
+        .iter()
+        .find_map(|suffix| name.strip_suffix(suffix));
+    if let Some(stem) = stem {
+        let mut parts = stem.split('_');
+        let (package, version, _arch) = (parts.next()?, parts.next()?, parts.next()?);
+        return (parts.next().is_none() && !package.is_empty() && !version.is_empty())
+            .then(|| (package.to_owned(), version.to_owned()));
+    }
+    let (package, version) = name.strip_suffix(".dsc")?.split_once('_')?;
+    (!package.is_empty() && !version.is_empty() && !version.contains('_'))
+        .then(|| (package.to_owned(), version.to_owned()))
+}
+
 fn kind(rest: &[String]) -> Result<Kind> {
     let n = rest.len();
     let base = rest[n - 1].as_str();
@@ -178,6 +196,32 @@ fn read_only() -> Error {
 }
 
 impl cachedaddy_api::Protocol for Apt {
+    /// A package file in `pool/` (a `.deb`, `.udeb`, `.ddeb` or `.dsc`) is that version of its
+    /// package (the source package's, for a `.dsc`). The signed indexes that list it are never
+    /// changed; clients pinning a denied version are refused its download.
+    fn artefact_version(&self, request: &Request, _plan: &Plan) -> Option<(String, String)> {
+        let (segments, _) = path::normalise(&request.path).ok()?;
+        let (_, rest) =
+            cachedaddy_mirror::find(&self.config.repositories, &request.base_url, &segments)?;
+        if rest.first().map(String::as_str) != Some("pool") {
+            return None;
+        }
+        package_file(rest.last()?)
+    }
+
+    /// Debian versions as file names spell them: without an epoch (`1:2.30-1` is `2.30-1`).
+    fn version_name(&self, version: &str) -> String {
+        let version = version.trim();
+        match version.split_once(':') {
+            Some((epoch, rest))
+                if !epoch.is_empty() && epoch.bytes().all(|b| b.is_ascii_digit()) =>
+            {
+                rest.to_owned()
+            }
+            _ => version.to_owned(),
+        }
+    }
+
     fn classify(&self, request: &Request) -> Result<Plan> {
         if !matches!(request.method, Method::Get | Method::Head) {
             return Err(read_only());

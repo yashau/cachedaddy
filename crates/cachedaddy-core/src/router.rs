@@ -890,7 +890,8 @@ impl Tap for Record {
             attributes.push(KeyValue::new("cache", route.name.as_str().to_owned()));
             attributes.push(KeyValue::new("ecosystem", route.ecosystem.clone()));
             let cache = &attributes[attributes.len() - 2..];
-            self.metrics.cache.bytes_served.add(self.bytes, cache);
+            let served = &self.metrics.cache.requests.bytes_served;
+            served.add(self.bytes, cache);
             self.metrics.stats.request(&Finished {
                 cache: route.name.as_str(),
                 group: self.group.get().map(String::as_str),

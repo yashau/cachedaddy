@@ -503,6 +503,7 @@ impl Inner {
                 Ok(true) => {
                     let [cache, ecosystem] = attributes(route);
                     self.metrics
+                        .storage
                         .variants
                         .add(1, &[cache, ecosystem, KeyValue::new("coding", to.token())]);
                 }
