@@ -35,6 +35,7 @@ use crate::settings::{Admin, Fetch, Listener};
 use crate::{Drained, InProcessCoordinator, Metrics, Route, RouteTable, Server, Spec};
 
 mod dependent;
+mod parts;
 mod telemetry;
 mod write;
 
@@ -449,6 +450,7 @@ async fn upstream_answer(
                 data_body(len, Some(Arc::clone(&state))),
             )
         }
+        ["ranged", mode, len] => parts::ranged(&state, headers, mode, len.parse().unwrap()),
         ["chunked", len] => {
             let len: u64 = len.parse().unwrap();
             reply(200, &[], data_body(len, None))

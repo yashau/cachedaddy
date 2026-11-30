@@ -82,7 +82,7 @@ run = """
 set -eu
 clippy() { cargo clippy -p cachedaddy --all-targets --locked "$@" -- -D warnings; }
 clippy --no-default-features
-for feature in auth-github auth-jwt auth-static blob-fs blob-s3 coord-pg dns-acmedns dns-cloudflare dns-rfc2136 export-loki export-otlp export-sentry meta-pg meta-redb proto-actions proto-apt proto-composer proto-crates proto-git proto-go proto-http proto-maven proto-npm proto-oci proto-pypi proto-tuf; do
+for feature in auth-github auth-jwt auth-static blob-fs blob-s3 coord-pg dns-acmedns dns-cloudflare dns-rfc2136 dns-route53 export-loki export-otlp export-sentry meta-pg meta-redb proto-actions proto-apt proto-composer proto-crates proto-git proto-go proto-http proto-maven proto-npm proto-oci proto-pypi proto-tuf; do
   clippy --no-default-features --features "$feature"
 done
 clippy
@@ -235,7 +235,8 @@ description = "ACME against Pebble, Let's Encrypt's test CA, with RFC 2136 updat
 # Not part of the gate: each test starts a Pebble (pinned in [tools]) on loopback, which never runs
 # on the development machine. CI runs it after the gate; elsewhere the Pebble tests pass without
 # doing anything (see crates/cachedaddy-acme/tests/pebble.rs). The renewal test waits out a
-# 40-second certificate, so this takes under a minute.
+# 40-second certificate and the tests run one at a time (see ONE_AT_A_TIME), so this takes about
+# a minute.
 run = """
 set -eu
 if [ "${CI:-}" != "true" ]; then

@@ -31,6 +31,7 @@ cachedaddy-core = { path = "crates/cachedaddy-core" }
 cachedaddy-dns-acmedns = { path = "crates/cachedaddy-dns-acmedns" }
 cachedaddy-dns-cloudflare = { path = "crates/cachedaddy-dns-cloudflare" }
 cachedaddy-dns-rfc2136 = { path = "crates/cachedaddy-dns-rfc2136" }
+cachedaddy-dns-route53 = { path = "crates/cachedaddy-dns-route53" }
 cachedaddy-meta-pg = { path = "crates/cachedaddy-meta-pg" }
 cachedaddy-meta-redb = { path = "crates/cachedaddy-meta-redb" }
 cachedaddy-proto-actions = { path = "crates/cachedaddy-proto-actions" }
