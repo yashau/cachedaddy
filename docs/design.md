@@ -1374,6 +1374,13 @@ orphan grace, at most a minute, see 4 above), and the 404s it remembers within t
 A fetch already in flight when the purge runs commits its fresh copy afterwards, which is what a
 purge followed by a refetch wants.
 
+*During a handover* (see *Shutdown, restart and health*), the old process's metadata store is
+handed over: its listings and evictions fail as unavailable. A purge then answers 503 with
+`purged` (how many entries went before the store did) and says to purge again; each batch of up
+to 4096 entries is dropped in one transaction, and the hot index and remembered 404s change only
+for what the store dropped, so nothing is applied in part, and the same purge sent again (to the
+process now serving) finishes it.
+
 **Startup reconciliation**, in the background so serving starts at once (R39): every referenced
 blob is looked up with `BlobStore::head`, and those whose object is gone are evicted with their
 entries (reason `missing-blob`); every one of the 256 two-hex-digit prefixes is listed with
