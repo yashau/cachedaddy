@@ -603,3 +603,17 @@ copies with each origin asked once, and new packages get 503 with `Retry-After` 
 reaction is printed: exit status, time, requests); once the hold ends, they install. `slow` makes
 the proxies wait before answering: past the TTLs, the warm installs must be answered within
 `revalidate_timeout` from stale copies, counted in `cachedaddy_revalidate_timeouts_total`.
+
+## Purges
+
+[purge.sh](purge.sh) runs on its own unit (`cachedaddy-policy`, plain HTTP on port 18157, admin on
+`127.0.0.1:28157`, data in `/var/lib/cachedaddy-policy`) with an npm and a PyPI cache and `[admin]
+auth` (a static principal `ops`, its token made by `setup` and kept in `$E2E_OUT`). `purge`
+fetches a package with npm and one with pip, shows that a purge without the token or with a wrong
+one is refused and drops nothing, purges the npm tarball's key and the whole PyPI cache, and
+fetches again: only the purged objects go upstream, with the same bytes, and both purges are
+logged with the principal. A few MB from the internet:
+
+```sh
+./purge.sh setup purge stop
+```

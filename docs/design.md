@@ -1406,6 +1406,34 @@ SIGKILL during a 1 GiB multipart upload left the upload listed; restarted once t
 than `abort_uploads_after` (`1m` for the test), its first sweep aborted it. The S3 store's own tests,
 the cleanup's included, also passed against Ceph RGW 20.
 
+**Purge.** An operator drops a bad object at once with the admin listener's `POST
+/purge?cache=<name>&prefix=<key prefix>` (`crates/cachedaddy-core/src/evict/mod.rs`, `Purger`): every
+entry of that cache whose key starts with the prefix (`prefix=` for every entry), its coded
+variants and rewritten copies with it (their keys extend the object's: `#coding=`, `#base=`), goes
+through the same path an eviction takes, counted under reason `purge`, and so with the same
+guarantees: an entry being streamed to a client, or whose fetch is in flight, is blocked out and
+waited for (at most 10 s; then the answer's `in_use` says how many are left, and purging again
+drops them once released); its blob is orphaned, not deleted, so a read in progress on any
+replica finishes, and the sweep deletes it after the orphan grace unless another entry refers to
+it (the blob lease and read leases above). The replica that purges also forgets the 404s it
+remembers under the prefix. Keys are the access line's `key` field. It needs `[admin] auth` (a
+purge names who asked; `allow` alone never permits one: 403), and each one is logged at WARN with
+the cache, prefix, principal, client and counts. The answer is JSON: `{"cache", "prefix",
+"purged", "in_use"}`.
+
+*Across replicas* the metadata is shared, so every replica's next lookup of a purged key misses;
+what each other replica still holds in memory goes within the hot index's bound (a quarter of the
+orphan grace, at most a minute, see 4 above), and the 404s it remembers within the negative TTL.
+A fetch already in flight when the purge runs commits its fresh copy afterwards, which is what a
+purge followed by a refetch wants.
+
+*During a handover* (see *Shutdown, restart and health*), the old process's metadata store is
+handed over: its listings and evictions fail as unavailable. A purge then answers 503 with
+`purged` (how many entries went before the store did) and says to purge again; each batch of up
+to 4096 entries is dropped in one transaction, and the hot index and remembered 404s change only
+for what the store dropped, so nothing is applied in part, and the same purge sent again (to the
+process now serving) finishes it.
+
 **Startup reconciliation**, in the background so serving starts at once (R39): every referenced
 blob is looked up with `BlobStore::head`, and those whose object is gone are evicted with their
 entries (reason `missing-blob`); every one of the 256 two-hex-digit prefixes is listed with
@@ -4023,7 +4051,7 @@ principal, or `anonymous`): those series are bounded. A name a client sent is ne
 attribute, and neither is one a token names (a JWT's claim), which only the access line carries.
 
 **Admin (R43).** The admin listener (`/livez`, `/readyz`, `/startupz`, `/metrics`, `/stats`,
-`/stats/top`) is local by default and has its own `allow`. `[admin] auth` names `[[auth]]`
+`/stats/top`, and `POST /purge`, see *Eviction*) is local by default and has its own `allow`. `[admin] auth` names `[[auth]]`
 schemes, as a cache does; with it, `/metrics` and the stats API need a credential one of them
 allows, read and checked as above (the same three forms, a `Basic` challenge with realm
 `cachedaddy-admin`, refusals limited per address by `[admin] auth_failures`, and 503 without
@@ -4031,7 +4059,7 @@ counting a refusal when a scheme cannot judge the credential now, such as a `jwt
 issuer's new key cannot be fetched), while the probes
 stay open: the kubelet and systemd send no credentials, and they reveal only up or down. `allow`
 still comes first, probes included. Without `auth` (the default) the admin listener is as before,
-guarded by its address and `allow` alone. `[admin]` is restart-only; a reload rebuilds its
+guarded by its address and `allow` alone, and `/purge` is refused (403). `[admin]` is restart-only; a reload rebuilds its
 schemes from the same names, so a rotated token or password file applies to it as to the caches.
 
 ```toml
@@ -4475,7 +4503,7 @@ secrets as `"<redacted>"` (or `"<redacted, read from /path>"`, see *Secrets from
 |---|---|
 | `[log]` | `format`: `json` (default) or `pretty`, overridden by `serve --log-format`; `level`: `info` (default) or `tracing` filter directives |
 | `[limits]` | `memory`: the memory cap (default `1GiB`); `max_size`: the global storage budget (optional) |
-| `[admin]` | `address` (default `127.0.0.1:9464`, local only); `allow`; `auth` (`[[auth]]` names: credentials for all but the probes) and `auth_failures` (as a listener's). Serves `/livez`, `/readyz`, `/startupz`, `/metrics`, `/stats`, `/stats/top`; never a client listener's address |
+| `[admin]` | `address` (default `127.0.0.1:9464`, local only); `allow`; `auth` (`[[auth]]` names: credentials for all but the probes) and `auth_failures` (as a listener's). Serves `/livez`, `/readyz`, `/startupz`, `/metrics`, `/stats`, `/stats/top`, and with `auth` `POST /purge`; never a client listener's address |
 | `[internal]` | Streaming between replicas, off when left out; needs `[coordination] type = "postgres"`, whose `owner` it sets. `address`; `advertise` (`host:port`; default `address` unless a wildcard or port 0); `secret` (a secret, at least 32 bytes); `rotating_secret` (a secret, accepted, never signed with); `window` (default `30s`, `1s` to `10m`); `allow`; `tls = { cert, key, ca_file, server_name }`. See *Coalescing*, *Streaming between replicas* |
 | `[shutdown]` | `grace`: how long in-flight requests may run after SIGTERM (default `30s`) |
 | `[handover]` | Off when left out; Linux only. `socket`: the control socket, an absolute path of at most 96 bytes; `timeout`: how long each step of a handover may take (default `30s`). Every listener binds with `SO_REUSEPORT`; `serve --handover` takes over from the process serving there. See *Shutdown, restart and health* |

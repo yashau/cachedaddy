@@ -242,6 +242,25 @@ impl Memory {
     }
 
     /// Drops `key` from the index.
+    /// Forgets every index slot of `cache` whose key starts with `prefix`: entries and
+    /// remembered 404s alike. A scan of the whole index, for an operator's purge.
+    pub(crate) fn remove_prefix(&self, cache: &cachedaddy_api::CacheName, prefix: &str) {
+        let mut inner = self.lock();
+        let inner = &mut *inner;
+        let gone: Vec<EntryKey> = inner
+            .index
+            .keys()
+            .filter(|key| key.cache == *cache && key.key.as_str().starts_with(prefix))
+            .cloned()
+            .collect();
+        for key in gone {
+            if let Some(slot) = inner.index.remove(&key) {
+                inner.order.remove(&slot.tick);
+                inner.index_bytes -= slot.bytes;
+            }
+        }
+    }
+
     pub(crate) fn remove(&self, key: &EntryKey) {
         let mut inner = self.lock();
         if let Some(slot) = inner.index.remove(key) {
