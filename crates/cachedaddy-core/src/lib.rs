@@ -11,6 +11,7 @@ mod admin;
 mod auth;
 mod body;
 mod coordinator;
+pub mod deny;
 pub mod evict;
 mod fetch;
 pub mod forwarded;

@@ -35,6 +35,7 @@ use crate::settings::{Admin, Fetch, Listener};
 use crate::tests::ClosedPort;
 use crate::{Drained, InProcessCoordinator, Metrics, Route, RouteTable, Server, Spec};
 
+mod deny;
 mod dependent;
 mod hold;
 mod min_age;
@@ -1053,6 +1054,8 @@ pub(crate) struct Setup {
     pub(crate) admin_auth: Vec<Arc<dyn cachedaddy_api::AuthScheme>>,
     /// The cache's minimum release age; none by default.
     pub(crate) min_age: Option<Arc<crate::min_age::Policy>>,
+    /// The cache's denylist; none by default.
+    pub(crate) deny: Option<Arc<crate::deny::DenyList>>,
     /// The internal listener other replicas stream from; none by default.
     pub(crate) internal: Option<crate::settings::Internal>,
     /// Timeouts of the fake upstream's own (`fetch.upstreams`, keyed by its URL and port).
@@ -1087,6 +1090,7 @@ impl Default for Setup {
             auth: Vec::new(),
             admin_auth: Vec::new(),
             min_age: None,
+            deny: None,
             internal: None,
             upstream_timeouts: None,
         }
@@ -1165,6 +1169,7 @@ impl Harness {
                 fetch
             },
             min_age: setup.min_age,
+            deny: setup.deny,
         };
         let server = Server::start(
             Spec {

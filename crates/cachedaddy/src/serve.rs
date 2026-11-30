@@ -22,8 +22,9 @@ pub type Schemes = [(InstanceName, Arc<dyn AuthScheme>)];
 ///
 /// # Errors
 ///
-/// If a cache has no built protocol, names an auth scheme that was not built, or two caches
-/// claim one host and prefix; loading validates all three, so any is a bug.
+/// If a cache's `deny_file` cannot be read or holds a bad entry. Also if a cache has no built
+/// protocol, names an auth scheme that was not built, two caches claim one host and prefix, or
+/// a `deny` entry is bad: loading checks those, so any of them is a bug.
 pub fn routes(
     config: &Config,
     protocols: &[(CacheName, Arc<dyn Protocol>)],
@@ -74,9 +75,43 @@ pub fn routes(
                 )
                 .map(Arc::new)
             },
+            deny: deny_list(common, protocol_names.as_ref())?,
         });
     }
     RouteTable::new(routes)
+}
+
+/// A cache's denylist from its `deny` and its `deny_file`, read now (at startup, and again on
+/// every reload); `None` when both are empty.
+///
+/// # Errors
+///
+/// If the file cannot be read, or an entry is not `<package>@<version>` or `<package>@*`.
+fn deny_list(
+    common: &crate::config::CacheCommon,
+    protocol: &dyn Protocol,
+) -> Result<Option<Arc<cachedaddy_core::deny::DenyList>>, String> {
+    let mut entries = common.deny.clone();
+    if let Some(path) = &common.deny_file {
+        let text = std::fs::read_to_string(path).map_err(|error| {
+            format!(
+                "cache {}: cannot read its deny_file {}: {error}",
+                common.name,
+                path.display()
+            )
+        })?;
+        entries.extend(cachedaddy_core::deny::file_entries(&text));
+    }
+    let list = cachedaddy_core::deny::DenyList::new(
+        entries,
+        |name| protocol.package_name(name),
+        |version| protocol.version_name(version),
+    )
+    .map_err(|error| format!("cache {}: deny: {error}", common.name))?;
+    if let Some(list) = &list {
+        tracing::info!(cache = %common.name, packages = list.len(), tag = list.tag(), "denylist loaded");
+    }
+    Ok(list.map(Arc::new))
 }
 
 /// The built schemes `names` name, in order.
@@ -298,6 +333,81 @@ mod tests {
         assert_eq!((pypi.name.as_str(), rest), ("pypi", "/simple/"));
         assert_eq!(pypi.max_request_body, 1 << 20);
         assert!(table.route("cache.example.org", "/npm").is_none());
+    }
+
+    #[test]
+    fn a_denylist_joins_deny_and_its_file_read_when_routes_are_built() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("deny.txt");
+        std::fs::write(
+            &file,
+            "# advisories\nevent-stream@*\nleft-pad@1.3.0  # the bad one\n",
+        )
+        .unwrap();
+        let text = format!(
+            r#"
+            [[cache]]
+            name = "npm"
+            type = "dummy"
+            hosts = ["npm.example.org"]
+            deny = ["ua-parser-js@0.7.29"]
+            deny_file = "{}"
+
+            [[cache]]
+            name = "pypi"
+            type = "dummy"
+            hosts = ["pypi.example.org"]
+
+            [blob]
+            type = "dummy"
+
+            [metadata]
+            type = "dummy"
+            "#,
+            file.display()
+        );
+        let built = |text: &str| {
+            let loaded =
+                config::parse(text, Vec::<(OsString, OsString)>::new(), &dummy::registry())
+                    .unwrap();
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap();
+            let protocols = runtime
+                .block_on(build_caches(loaded.plugins.caches))
+                .unwrap();
+            routes(&loaded.config, &protocols, &[], &[])
+        };
+        let table = built(&text).unwrap();
+        let (npm, _) = table.route("npm.example.org", "/x").unwrap();
+        let deny = npm.deny.as_ref().unwrap();
+        assert_eq!(deny.len(), 3);
+        let same = |v: &str| v.to_owned();
+        assert!(deny.denies("event-stream", "3.3.6", same));
+        assert!(deny.denies("left-pad", "1.3.0", same));
+        assert!(deny.denies("ua-parser-js", "0.7.29", same));
+        assert!(!deny.denies("left-pad", "1.3.1", same));
+        let (pypi, _) = table.route("pypi.example.org", "/x").unwrap();
+        assert!(pypi.deny.is_none());
+        // Read again each time routes are built (a reload): a changed file, a new list.
+        std::fs::write(&file, "left-pad@1.3.1\n").unwrap();
+        let table = built(&text).unwrap();
+        let deny = table
+            .route("npm.example.org", "/x")
+            .unwrap()
+            .0
+            .deny
+            .clone()
+            .unwrap();
+        assert!(deny.denies("left-pad", "1.3.1", same));
+        assert!(!deny.denies("event-stream", "3.3.6", same));
+        // A file that is gone, or holds a bad entry, fails the build (a reload keeps the old).
+        std::fs::write(&file, "left-pad\n").unwrap();
+        let error = built(&text).unwrap_err();
+        assert!(error.contains("cache npm: deny"), "{error}");
+        std::fs::remove_file(&file).unwrap();
+        let error = built(&text).unwrap_err();
+        assert!(error.contains("cannot read its deny_file"), "{error}");
     }
 
     #[test]

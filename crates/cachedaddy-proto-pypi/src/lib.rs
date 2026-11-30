@@ -25,6 +25,7 @@ mod html;
 mod json;
 mod name;
 mod url;
+mod version;
 
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
@@ -442,6 +443,11 @@ impl cachedaddy_api::Protocol for Pypi {
     /// Names in PEP 503's normal form, as pages and files name projects.
     fn package_name(&self, name: &str) -> String {
         normal_pattern(name)
+    }
+
+    /// PEP 440's normal form, read out of a file's name where the listing names files.
+    fn version_name(&self, version: &str) -> String {
+        version::normal(version)
     }
 }
 
