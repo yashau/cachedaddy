@@ -244,7 +244,9 @@ fetches. The first request starts it on its own task; it asks the `Coordinator` 
 every 250 ms apart, and the latest renewal released when the fetch ends, or, for a fetch stopped
 at the end of a shutdown's grace, from a task of its own that the shutdown waits for up to 5 s).
 A lease another replica holds is waited for, not answered with a 503: see *Coalescing*. Every later request joins until the entry is committed and the
-fetch leaves the map, and reads the spool from byte 0. No client leaving cancels the fetch, and
+fetch leaves the map, and reads the spool from byte 0; a request whose lookup missed while the
+key's fetch was still in the map, and that finds it gone, looks up again, so it is served the
+commit rather than fetching the key twice. No client leaving cancels the fetch, and
 when the last one leaves it still runs to completion and commits, so a retry hits and a shutdown
 drain finishes it. A failure reaches every waiter: before the response head as a status (502,
 504 for a timeout), after it as an aborted body. Waiters are not retried for them: the failure is

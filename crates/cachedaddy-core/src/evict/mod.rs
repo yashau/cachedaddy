@@ -21,7 +21,7 @@ mod policy;
 mod reconcile;
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
