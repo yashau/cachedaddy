@@ -169,6 +169,7 @@ fn route(name: &str, hosts: &[&str], prefix: &str) -> Route {
         anonymous_from: Vec::new(),
         validator: None,
         fetch: crate::settings::Fetch::default(),
+        min_age: None,
     }
 }
 
@@ -202,6 +203,40 @@ fn caches() -> Vec<Route> {
 
 fn local() -> SocketAddr {
     SocketAddr::from(([127, 0, 0, 1], 0))
+}
+
+/// A port on 127.0.0.1 that refuses connections for as long as this lives: bound, never
+/// listening, and without `SO_REUSEADDR`, so no other socket can take the port meanwhile. A port
+/// bound and closed again is not enough: the next bind to port 0 may be handed it, and a
+/// concurrent test's server then answers there.
+pub(crate) struct ClosedPort {
+    _socket: tokio::net::TcpSocket,
+    pub(crate) address: SocketAddr,
+}
+
+impl ClosedPort {
+    pub(crate) fn new() -> Self {
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.bind(local()).unwrap();
+        let address = socket.local_addr().unwrap();
+        Self {
+            _socket: socket,
+            address,
+        }
+    }
+
+    pub(crate) fn port(&self) -> u16 {
+        self.address.port()
+    }
+}
+
+#[tokio::test]
+async fn a_closed_port_refuses_connections_and_keeps_its_port() {
+    let closed = ClosedPort::new();
+    let refused = TcpStream::connect(closed.address).await.unwrap_err();
+    assert_eq!(refused.kind(), std::io::ErrorKind::ConnectionRefused);
+    let taken = std::net::TcpListener::bind(closed.address).unwrap_err();
+    assert_eq!(taken.kind(), std::io::ErrorKind::AddrInUse);
 }
 
 fn admin() -> Admin {

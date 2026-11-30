@@ -13,6 +13,7 @@ use cachedaddy_api::{
     AuthScheme, BlobStore, ByteSize, CacheName, Coordinator, Dns01Provider, Exporter,
     HumanDuration, InstanceName, JobTokenValidator, MetadataStore, Protocol, Secret,
 };
+pub use cachedaddy_core::min_age::{Defaults as MinAgeDefaults, Settings as MinAgeSettings};
 pub use cachedaddy_core::net::{AddrPrefix, Host, PathPrefix};
 pub use cachedaddy_core::settings::{
     Admin, Eviction, Export, Fetch, Internal, Listener, Shutdown, Spool, Stats, Tls, TlsSource,
@@ -28,7 +29,7 @@ use crate::registry::{Builder, PrepareError, Registry, Slot};
 use crate::secrets::Files;
 
 /// The top-level sections.
-const SECTIONS: [&str; 20] = [
+const SECTIONS: [&str; 21] = [
     "log",
     "limits",
     "admin",
@@ -39,6 +40,7 @@ const SECTIONS: [&str; 20] = [
     "touches",
     "eviction",
     "stats",
+    "min_age",
     "listener",
     "cache",
     "blob",
@@ -52,7 +54,7 @@ const SECTIONS: [&str; 20] = [
 ];
 
 /// The keys of a `[[cache]]` table the core reads; every other key is the protocol plugin's.
-const CACHE_KEYS: [&str; 12] = [
+const CACHE_KEYS: [&str; 13] = [
     "name",
     "type",
     "hosts",
@@ -65,6 +67,7 @@ const CACHE_KEYS: [&str; 12] = [
     "job_token",
     "auth",
     "anonymous_from",
+    "min_age",
 ];
 
 /// The keys of an `[[exporter]]` table the core reads; every other key is the exporter plugin's.
@@ -109,6 +112,9 @@ pub struct Config {
     pub eviction: Eviction,
     /// `[stats]`.
     pub stats: Stats,
+    /// `[min_age]`: the minimum release age of every cache that sets none of its own.
+    #[serde(skip_serializing_if = "min_age_unset")]
+    pub min_age: MinAgeDefaults,
     /// `[[listener]]`.
     pub listener: Vec<Listener>,
     /// `[[cache]]`.
@@ -363,6 +369,15 @@ pub struct CacheCommon {
     /// sent from them is still checked: a refused one is refused.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub anonymous_from: Vec<AddrPrefix>,
+    /// Its minimum release age: versions released more recently are held back (see
+    /// `[min_age]`, whose keys it overrides).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_age: Option<MinAgeSettings>,
+}
+
+/// Whether `[min_age]` is as if left out, so `check-config` prints none.
+fn min_age_unset(defaults: &MinAgeDefaults) -> bool {
+    *defaults == MinAgeDefaults::default()
 }
 
 const fn default_max_request_body() -> ByteSize {
@@ -747,6 +762,7 @@ fn sections(mut table: Table, registry: &Registry, p: &mut Problems) -> Option<L
     let mut touches = Touches::default();
     let mut eviction = Eviction::default();
     let mut stats = Stats::default();
+    let mut min_age = MinAgeDefaults::default();
     let mut listeners = Vec::new();
     let mut caches = Vec::new();
     let mut blob = None;
@@ -781,6 +797,7 @@ fn sections(mut table: Table, registry: &Registry, p: &mut Problems) -> Option<L
             "touches" => touches = p.parse(value, "touches").unwrap_or_default(),
             "eviction" => eviction = p.parse(value, "eviction").unwrap_or_default(),
             "stats" => stats = p.parse(value, "stats").unwrap_or_default(),
+            "min_age" => min_age = p.parse(value, "min_age").unwrap_or_default(),
             "listener" => {
                 for (label, item) in p.elements(value, "listener", Naming::Index) {
                     if let Some(listener) = p.parse(Value::Table(item), &label) {
@@ -936,6 +953,7 @@ fn sections(mut table: Table, registry: &Registry, p: &mut Problems) -> Option<L
             touches,
             eviction,
             stats,
+            min_age,
             listener: listeners
                 .into_iter()
                 .map(|(_, listener)| listener)
@@ -1128,6 +1146,11 @@ fn check_auth(
         }
     }
     for (label, (cache, _)) in caches {
+        if let Some(settings) = &cache.common.min_age {
+            for (key, message) in settings.problems() {
+                p.push(&format!("{label}.min_age.{key}"), message);
+            }
+        }
         if cache.common.auth.is_empty() && !cache.common.anonymous_from.is_empty() {
             p.push(
                 &format!("{label}.anonymous_from"),

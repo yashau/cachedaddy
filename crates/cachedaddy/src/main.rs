@@ -282,6 +282,9 @@ fn serve(path: &Path, log_format: Option<LogFormat>, take_over: bool) -> ExitCod
     })
 }
 
+/// What [`wait`] returns when a handover asks this process to drain.
+const HANDED_OVER: &str = "handover";
+
 /// SIGTERM, SIGINT and SIGHUP, caught from the start of [`serve`] to its end.
 struct Signals {
     terminate: Signal,
@@ -569,11 +572,15 @@ async fn run(
             .await
         }
     };
-    // No handover once draining; the socket goes unless a process that took over has it now.
+    // No handover once draining. The socket goes, unless this drain is a handover's: the process
+    // taking over renames its own over the path now, and removing it here could race that rename
+    // (seen on the test VMs: the path gone after a handover) and remove the new process's.
     if let Some(task) = control_task {
         task.abort();
     }
-    if let Some(handover) = &handover {
+    if let Some(handover) = &handover
+        && signal != HANDED_OVER
+    {
         handover.control.remove();
     }
     info!(signal, grace = ?grace, "stopping: draining in-flight requests");
@@ -811,7 +818,7 @@ async fn wait(
             let received = tokio::select! {
                 received = signals.next() => received,
                 // `None`: no handover serves (none configured, or it stopped).
-                Some(()) = handed_over.recv() => "handover",
+                Some(()) = handed_over.recv() => HANDED_OVER,
             };
             if received != "SIGHUP" {
                 return received;

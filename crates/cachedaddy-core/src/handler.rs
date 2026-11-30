@@ -87,12 +87,24 @@ pub struct Served {
     pub stale_fetched_at: Option<SystemTime>,
 }
 
+/// What a cache's minimum release age did with a request, for its access line (`min_age`,
+/// `min_age_held`): a response extension.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MinAgeNote {
+    /// `filtered` (a listing served without its held versions) or `withheld` (refused, as a
+    /// held artefact or a listing naming only a held version).
+    pub decision: &'static str,
+    /// How many versions it held back.
+    pub held: usize,
+}
+
 /// What a handler did with a request, for its access line: a response extension.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Outcome {
     /// The cache result: `hit`, `miss`, `revalidated`, `stale`, `coalesced`, `negative`,
-    /// `pass`, `synthesised` or `error`. The router sets its own for the requests it answers
-    /// itself (see design.md, *Observability*); a response without one is logged `unknown`.
+    /// `pass`, `synthesised`, `filtered`, `withheld` or `error`. The router sets its own for the
+    /// requests it answers itself (see design.md, *Observability*); a response without one is
+    /// logged `unknown`.
     pub result: &'static str,
     /// How long upstream took to answer (to its response head), if it was asked.
     pub upstream: Option<Duration>,

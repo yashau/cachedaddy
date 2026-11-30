@@ -72,6 +72,11 @@ pub(crate) struct CacheMetrics {
     pub(crate) variants: Counter<u64>,
     /// The stats history's counts: upstream bytes and failed calls.
     pub(crate) stats: Arc<Accumulator>,
+    /// `cachedaddy.min_age.withheld`: what a minimum release age held back, by `what`
+    /// (`version`: left out of a listing, counted when the filtered listing is made; `artefact`:
+    /// a download refused; `listing`: a document naming only a held version refused) and `mode`
+    /// (`enforce`, or `report` for what it would have held).
+    pub(crate) withheld: Counter<u64>,
     /// `cachedaddy.auth`: requests to a cache with auth schemes, by `result`: `allowed` (with
     /// the `principal`, a name from the configuration), `missing` (no credential; answered with
     /// the challenge), `refused` or `limited` (the address out of refusals).
@@ -200,6 +205,10 @@ impl CacheMetrics {
             upstream_bytes: bytes(
                 "cachedaddy.upstream_bytes",
                 "Body bytes received from upstreams.",
+            ),
+            withheld: counter(
+                "cachedaddy.min_age.withheld",
+                "Versions and artefacts a minimum release age held back.",
             ),
             verification_failures: counter(
                 "cachedaddy.verification_failures",

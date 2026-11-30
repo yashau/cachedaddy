@@ -17,6 +17,7 @@
 //!   the hot index, so the evictor leaves them alone ([`crate::pins`]). A write that finds the
 //!   disk full fails that fetch's commit, is counted, and wakes the evictor.
 
+mod aged;
 mod checksums;
 mod coded;
 mod coding;
@@ -107,6 +108,10 @@ const CONNECTION_BUFFER: u64 = 128 * 1024;
 /// error because nothing was cached.
 const WARN_EVERY: Duration = Duration::from_mins(1);
 
+/// How long an immutable object is fresh, for the `Cache-Control` of a document filtered from
+/// one.
+const IMMUTABLE_LEFT: Duration = cachedaddy_api::IMMUTABLE_MAX_AGE;
+
 /// A rewrite holds the document, its parse and its result at once: this many times its size.
 const REWRITE_FACTOR: u64 = 3;
 
@@ -192,6 +197,8 @@ struct Inner {
     releasing: watch::Sender<usize>,
     /// Derivations of coded variants that may run at once: half the CPUs, at least one.
     derivations: tokio::sync::Semaphore,
+    /// What the minimum release age policy keeps across requests.
+    aged: aged::AgedState,
     /// Streams fetches other replicas lead, when this one runs an internal listener.
     peer: OnceLock<crate::replica::Peer>,
     /// Makes every spool write fail with this error, to test a full disk.
@@ -241,6 +248,7 @@ impl Fetcher {
             derivations: tokio::sync::Semaphore::new(
                 std::thread::available_parallelism().map_or(1, |n| (n.get() / 2).max(1)),
             ),
+            aged: aged::AgedState::default(),
             peer: OnceLock::new(),
             #[cfg(test)]
             spool_fault: Mutex::new(None),
@@ -756,6 +764,22 @@ fn unmodified_since(last_modified: Option<&str>, since: &str) -> bool {
     since <= SystemTime::now() && modified <= since
 }
 
+/// The fields an entry is served with: its stored ones but those the core keeps for itself
+/// (`cachedaddy-*`: a coded variant's source, a filtered document's, an artefact's release
+/// time), which are never served.
+fn served_headers(entry: &Entry) -> HeaderMap {
+    let mut headers = header_map(&entry.headers);
+    let internal: Vec<HeaderName> = headers
+        .keys()
+        .filter(|name| name.as_str().starts_with("cachedaddy-"))
+        .cloned()
+        .collect();
+    for name in internal {
+        headers.remove(name);
+    }
+    headers
+}
+
 fn header_map(headers: &Headers) -> HeaderMap {
     let mut map = HeaderMap::new();
     for (name, value) in headers.iter() {
@@ -953,6 +977,8 @@ struct Job {
     /// ([`cachedaddy_api::Protocol::checksum_documents`]): awaited before the last byte, their
     /// digests joining the expected ones.
     later: Mutex<Option<JoinHandle<Vec<Checksum>>>>,
+    /// An artefact's release time, recorded with its entry ([`aged::RELEASED`]).
+    released: Option<SystemTime>,
     /// The key, and the stale entry's blob, pinned while the fetch runs.
     _pin: Pin,
 }
@@ -982,6 +1008,15 @@ impl Inner {
         request: Request,
         plan: Plan,
     ) -> Result<Response> {
+        // A cache's minimum release age judges the request first: a listing is served filtered,
+        // a held artefact refused.
+        let mut released = None;
+        if let Some(policy) = route.min_age.clone() {
+            match self.aged(&route, &request, &plan, &policy).await? {
+                aged::Judged::Answer(response) => return Ok(response),
+                aged::Judged::Serve(at) => released = at,
+            }
+        }
         let plan = if plan.class == Class::Dependent {
             match self.resolve(&route, &request).await? {
                 Ok(plan) => plan,
@@ -996,7 +1031,9 @@ impl Inner {
             Class::Synthesised => Self::synthesised(&route, &request),
             Class::PassThrough => Ok(self.pass_through(&route, &request, &plan).await),
             Class::Write => self.write(route, request, None).await,
-            Class::Immutable | Class::Mutable { .. } => self.cached(route, request, plan).await,
+            Class::Immutable | Class::Mutable { .. } => {
+                self.cached_released(route, request, plan, released).await
+            }
         }
     }
 
@@ -1151,6 +1188,18 @@ impl Inner {
         request: Request,
         plan: Plan,
     ) -> Result<Response> {
+        self.cached_released(route, request, plan, None).await
+    }
+
+    /// [`Inner::cached`], recording `released` (an artefact's release time, see [`aged`]) with
+    /// the entry a fetch it leads commits.
+    async fn cached_released(
+        self: Arc<Self>,
+        route: Arc<Route>,
+        request: Request,
+        plan: Plan,
+        released: Option<SystemTime>,
+    ) -> Result<Response> {
         // A rewritten document names the cache as the client reached it, so each base URL (each
         // alias) has its own entry.
         let key = EntryKey {
@@ -1245,6 +1294,7 @@ impl Inner {
                 key: key.clone(),
                 checksums: route.protocol.request_checksums(&request, &plan),
                 later: Mutex::new(None),
+                released,
                 stale,
                 _pin: pin,
             };
@@ -1435,7 +1485,7 @@ impl Inner {
                 .await;
         }
         let etag = served_etag(entry, plan.rewrite);
-        let mut headers = header_map(&entry.headers);
+        let mut headers = served_headers(entry);
         set_cache_control(&mut headers, route, plan, entry.fetched_at);
         if let Ok(value) = HeaderValue::from_str(&etag) {
             headers.insert(header::ETAG, value);
@@ -2341,13 +2391,20 @@ impl Inner {
         };
         let now = SystemTime::now();
         let coded = Self::coded(&job.route, &job.plan);
+        let mut stored = with_kept(
+            entry_headers(&headers, job.route.protocol.stored_fields(), coded),
+            &kept_headers(&job.route, &job.plan, &headers),
+        );
+        if let Some(released) = job.released {
+            let ms = released
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .map_or(0, |since| since.as_millis());
+            stored.append(aged::RELEASED, ms.to_string());
+        }
         let entry = Entry {
             digest,
             size,
-            headers: with_kept(
-                entry_headers(&headers, job.route.protocol.stored_fields(), coded),
-                &kept_headers(&job.route, &job.plan, &headers),
-            ),
+            headers: stored,
             validators: validators(&headers),
             fetched_at: now,
             last_used: now,
