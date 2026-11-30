@@ -4734,6 +4734,21 @@ behind features; conformance suites are one crate every plugin's tests use.
   ranges, restarts, eviction, throughput, logs), each ecosystem's real clients, the S3 store, and
   the PostgreSQL store and coordinator (`meta-pg.sh`: one instance, then two sharing PostgreSQL and
   S3). It is not part of the gate or CI.
+- **CI** (GitHub-hosted runners; minutes are metered while the repository is private). `ci.yml`
+  runs the gate and the server-backed suites on every pull request and every push to main: the
+  required check. `miri.yml` runs `test:miri` once a day on main (a schedule, skipped when main
+  has not moved since a run tested it) and by hand on any branch, never on pull requests: warm, it
+  is minutes of interpretation no cache shortens. GitHub's schedules are best effort (Miri's
+  first one, due 2026-11-30, was never created, with nothing wrong in the workflow or the
+  repository), so the gate job's first step, on a push to main, dispatches each scheduled
+  workflow whose last run on main is older than its period plus a margin; a job of its own would
+  be billed a minute per push. **Failures surface as issues:** a scheduled or dispatched run that
+  fails on main opens an issue with a fixed title per workflow ("Miri failed on main"), labelled
+  `ci-failure` and assigned to the account in the workflow's `FAILURE_ISSUE_ASSIGNEE`, with the
+  run, the commit and the first error lines of the failed steps; a later failure comments on it
+  while it is open, and the next run on main that passes closes it with a link. A separate
+  `report` job does it (`scripts/ci-issue.sh`, with `gh` and the job's token), the only job given
+  `issues: write`; runs on other branches report nothing.
 
 ## Build order
 
