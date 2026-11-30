@@ -3243,6 +3243,50 @@ async fn an_unreachable_upstream_with_nothing_cached_is_warned_of_once_a_minute(
 }
 
 #[tokio::test]
+async fn a_redirect_refused_for_its_host_is_counted_and_warned_of_once_a_minute() {
+    let captured = crate::tests::Captured::default();
+    let writer = captured.clone();
+    let _second = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+    let _logging = tracing::subscriber::set_default(
+        tracing_subscriber::fmt()
+            .json()
+            .with_writer(move || writer.clone())
+            .finish(),
+    );
+    let h = Harness::new().await;
+    for _ in 0..3 {
+        assert_eq!(h.get("/i/away").await.status, 502);
+    }
+    assert_eq!(h.metric("cachedaddy_upstream_redirects_refused_total"), 3);
+    let text = String::from_utf8(captured.0.lock().unwrap().clone()).unwrap();
+    let warnings: Vec<&str> = text
+        .lines()
+        .filter(|l| l.contains("a redirect to a host this cache may not reach was refused"))
+        .collect();
+    assert_eq!(
+        warnings.len(),
+        1,
+        "one per cache and host a minute: {warnings:#?}"
+    );
+    for field in [
+        "\"level\":\"WARN\"",
+        "\"cache\":\"test\"",
+        "\"host\":\"elsewhere.invalid\"",
+        "fetch.redirect_hosts",
+    ] {
+        assert!(
+            warnings[0].contains(field),
+            "{field} missing from {}",
+            warnings[0]
+        );
+    }
+    // A redirect the cache follows is neither.
+    assert_eq!(h.get("/i/away-allowed").await.status, 200);
+    assert_eq!(h.metric("cachedaddy_upstream_redirects_refused_total"), 3);
+    h.stop().await;
+}
+
+#[tokio::test]
 async fn the_access_line_names_the_cache_result_and_the_upstream_time() {
     let captured = crate::tests::Captured::default();
     let writer = captured.clone();

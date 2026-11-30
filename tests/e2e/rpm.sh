@@ -41,8 +41,9 @@ DIR=${E2E_RPM_CLIENT_DIR:-e2e-rpm} # on the client, under its home
 FEDORA_UPSTREAM=${E2E_RPM_FEDORA_UPSTREAM:-https://dl.fedoraproject.org/pub/fedora/linux}
 ROCKY_UPSTREAM=${E2E_RPM_ROCKY_UPSTREAM:-https://download.rockylinux.org/pub/rocky}
 DOCKER_UPSTREAM=${E2E_RPM_DOCKER_UPSTREAM:-https://download.docker.com/linux}
-# download.opensuse.org redirects packages to mirrors, so this is better one mirror's tree.
-OPENSUSE_UPSTREAM=${E2E_RPM_OPENSUSE_UPSTREAM:-https://download.opensuse.org}
+# One mirror's tree, not download.opensuse.org, which redirects packages and most metadata to
+# mirrors on many hosts (design.md, *openSUSE's mirrors*); round 3 passed with this one.
+OPENSUSE_UPSTREAM=${E2E_RPM_OPENSUSE_UPSTREAM:-https://mirror.freedif.org/opensuse}
 # The sets installed, and the images.
 FEDORA_SET=${E2E_RPM_FEDORA_SET:-gcc make git-core jq python3-pip}
 ROCKY_SET=${E2E_RPM_ROCKY_SET:-gcc make git-core jq python3-pip}

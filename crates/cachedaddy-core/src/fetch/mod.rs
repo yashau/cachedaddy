@@ -109,6 +109,31 @@ const CONNECTION_BUFFER: u64 = 128 * 1024;
 /// error because nothing was cached.
 const WARN_EVERY: Duration = Duration::from_mins(1);
 
+/// Warnings of one kind, at most one per cache and host every [`WARN_EVERY`]: when each was last
+/// given, and how many there have been in that period (the first, and those left out).
+#[derive(Debug, Default)]
+pub(crate) struct Warned(Mutex<HashMap<(String, String), (Instant, u64)>>);
+
+impl Warned {
+    /// Whether a warning for `cache` and `host` is due now: if so, how many were left out since
+    /// the last one given; `None` within the quiet period (this one is counted as left out).
+    pub(crate) fn due(&self, cache: &str, host: &str) -> Option<u64> {
+        let now = Instant::now();
+        let mut warned = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let last = warned
+            .entry((cache.to_owned(), host.to_owned()))
+            .or_insert((now, 0));
+        if last.1 > 0 && now < last.0 + WARN_EVERY {
+            last.1 += 1;
+            return None;
+        }
+        // The first warning for this host, or the first after the quiet period.
+        let suppressed = last.1.saturating_sub(1);
+        *last = (now, 1);
+        Some(suppressed)
+    }
+}
+
 /// Whose lookup a request served from the cache is, for the request counters.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Lookup {
@@ -233,9 +258,8 @@ struct Inner {
     pins: Arc<Pins>,
     spool: PathBuf,
     metrics: CacheMetrics,
-    /// When an upstream host's failure was last warned of, per cache, and how many warnings
-    /// there have been in that period (the first, and those left out).
-    warned: Mutex<HashMap<(CacheName, String), (Instant, u64)>>,
+    /// Upstream hosts' failures warned of, per cache.
+    warned: Warned,
     stop: tokio::sync::Notify,
     /// How many leases of stopped fetches are being released on tasks of their own.
     releasing: watch::Sender<usize>,
@@ -288,7 +312,7 @@ impl Fetcher {
             pins: Pins::new(),
             spool: options.spool,
             metrics: metrics.cache.clone(),
-            warned: Mutex::new(HashMap::new()),
+            warned: Warned::default(),
             stop: tokio::sync::Notify::new(),
             releasing: watch::Sender::new(0),
             derivations: tokio::sync::Semaphore::new(
@@ -2611,20 +2635,8 @@ impl Inner {
             .ok()
             .and_then(|uri| uri.host().map(str::to_owned))
             .unwrap_or_default();
-        let now = Instant::now();
-        let suppressed = {
-            let mut warned = self.warned.lock().unwrap_or_else(PoisonError::into_inner);
-            let last = warned
-                .entry((route.name.clone(), host.clone()))
-                .or_insert((now, 0));
-            if last.1 > 0 && now < last.0 + WARN_EVERY {
-                last.1 += 1;
-                return;
-            }
-            // The first warning for this host, or the first after the quiet period.
-            let suppressed = last.1.saturating_sub(1);
-            *last = (now, 1);
-            suppressed
+        let Some(suppressed) = self.warned.due(route.name.as_str(), &host) else {
+            return;
         };
         warn!(
             cache = %route.name,

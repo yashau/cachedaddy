@@ -104,6 +104,10 @@ pub(crate) struct UpstreamMetrics {
     pub(crate) held: Counter<u64>,
     /// `cachedaddy.verification_failures`: fetched bodies refused for a wrong digest or size.
     pub(crate) verification_failures: Counter<u64>,
+    /// `cachedaddy.upstream.redirects_refused`: upstream redirects refused because their host
+    /// is not one the cache may reach (`fetch.redirect_hosts`); the host is in the warning, not
+    /// an attribute, since upstream chooses it.
+    pub(crate) redirects_refused: Counter<u64>,
 }
 
 /// What the fetcher writes: full disks, coded variants.
@@ -319,6 +323,11 @@ impl UpstreamMetrics {
                 meter,
                 "cachedaddy.verification_failures",
                 "Fetched bodies refused for a wrong digest or size.",
+            ),
+            redirects_refused: counter(
+                meter,
+                "cachedaddy.upstream.redirects_refused",
+                "Upstream redirects refused for a host not in fetch.redirect_hosts.",
             ),
         }
     }

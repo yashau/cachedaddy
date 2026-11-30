@@ -322,7 +322,8 @@ Sum mismatches; `stop` disables the unit and deletes its data.
 `127.0.0.1:28164`, data in `/var/lib/cachedaddy-rpm`): one rpm cache with Fedora's, Rocky
 Linux's, Docker's and openSUSE's trees, each under its own path (`E2E_RPM_*_UPSTREAM`, one URL or
 several mirrors separated by spaces; a mirror close to the server makes the run much faster than
-the projects' main hosts). It needs `E2E_SERVER`, `E2E_CLIENT`, the binary (`E2E_BINARY`), nft on
+the projects' main hosts; openSUSE's is one mirror's tree by default, since download.opensuse.org
+redirects to mirrors on many hosts). It needs `E2E_SERVER`, `E2E_CLIENT`, the binary (`E2E_BINARY`), nft on
 the server and podman on the client; `E2E_RPM_*` at its top change the sets, the images and the
 timings. About 1 GB from the internet:
 

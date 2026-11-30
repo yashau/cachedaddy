@@ -483,7 +483,12 @@ for that upstream (`Protocol::redirect_hosts`: OCI names each well-known registr
 hosts), never from HTTPS to plain HTTP; a 303, and a 301 or 302 of a POST, continue as GET without a
 body (RFC 9110's historical rule, which browsers, fetch, Go's and Python's clients follow), unless
 the protocol's client keeps a POST through them (`Protocol::redirect_keeps_post`: git). The
-result is keyed by the client's URL.
+result is keyed by the client's URL. A redirect refused for its host is the client's 502 (its
+body names the host), counted in `cachedaddy.upstream.redirects_refused`, and warned of at most
+once a minute per cache and host (the host, the upstream host that redirected, how many were left
+out, and that `fetch.redirect_hosts` would allow it): clients rarely show a 502's body (zypper
+says only that the repository is "temporarily unaccessible"), so the server's log is where an
+operator finds it.
 
 **No redirect reaches a private address (SSRF).** An allowlist of names is not enough: a name on
 it (or any name, through a wildcard) can resolve to the cache's own network, and an upstream
@@ -2611,7 +2616,7 @@ checked 2026-11-30).
 | dnf, Rocky Linux (`/etc/yum.repos.d/rocky*.repo`) | comment out `mirrorlist=`; uncomment `baseurl=` with `http://dl.rockylinux.org/$contentdir` replaced by `http://rpm.cache.example.org/rocky`; add `repo_gpgcheck=1` |
 | dnf, AlmaLinux (`/etc/yum.repos.d/almalinux*.repo`) | comment out `mirrorlist=`; uncomment `baseurl=` with `https://repo.almalinux.org/almalinux` replaced by `http://rpm.cache.example.org/almalinux` |
 | dnf, RHEL | Red Hat's CDN (`cdn.redhat.com`) needs each client's entitlement certificate (`sslclientcert`), which a shared cache cannot present: not supported. The public UBI repositories are, as any tree |
-| zypper, openSUSE | `zypper addrepo --gpgcheck-strict 'http://rpm.cache.example.org/opensuse/distribution/leap/$releasever/repo/oss/$basearch' oss`, the cache's upstream one mirror's tree (download.opensuse.org redirects the files `repomd.xml` lists, and packages, to mirrors on many hosts). Leap 16's own repositories are kept by its `openSUSE` service, which rewrites `/etc/zypp/repos.d` on refresh: remove it first (`zypper removeservice openSUSE`). zypper checks `repomd.xml.asc` against `repomd.xml.key` by default (`zypp.conf` `gpgcheck`). It also asks for `media.1/media`, `content` and `gpg-pubkey-*.asc` (the repository's optional media description and extra keys), which the default `paths` serve, mutable like `repomd.xml` |
+| zypper, openSUSE | `zypper addrepo --gpgcheck-strict 'http://rpm.cache.example.org/opensuse/distribution/leap/$releasever/repo/oss/$basearch' oss`, the cache's upstream one mirror's tree, not download.opensuse.org (see *openSUSE's mirrors* below). Leap 16's own repositories are kept by its `openSUSE` service, which rewrites `/etc/zypp/repos.d` on refresh: remove it first (`zypper removeservice openSUSE`). zypper checks `repomd.xml.asc` against `repomd.xml.key` by default (`zypp.conf` `gpgcheck`). It also asks for `media.1/media`, `content` and `gpg-pubkey-*.asc` (the repository's optional media description and extra keys), which the default `paths` serve, mutable like `repomd.xml` |
 | a vendor's repository | its own `baseurl=http://rpm.cache.example.org/docker/fedora/$releasever/$basearch/stable`, keeping the vendor's `gpgkey` |
 | as a proxy | `proxy=http://rpm.cache.example.org/` with `http://` `baseurl`s of the configured upstream hosts (listed in the cache's `hosts`): matched against the upstreams' own paths, as apt's proxy mode; `https://` URLs cannot go through it (`CONNECT` is 405) |
 
@@ -2636,6 +2641,17 @@ VMs: Fedora 43 updates (SHA-256, names by checksum, `.zst`, `.zck` and `.sqlite.
 repository (SHA-256, `.zst`, `repomd.xml.asc`), openSUSE Leap 16.0 OSS (SHA-512, `.zst`,
 `repomd.xml.asc`; download.opensuse.org answers `repomd.xml` itself and 302 to a mirror for the
 files it lists); Fedora's metalink (`repomd.xml` hashes and mirror URLs).
+
+**openSUSE's mirrors.** download.opensuse.org runs MirrorCache: it answers `repomd.xml` itself
+but redirects the files `repomd.xml` lists, and packages, to a mirror near the asking address,
+choosing per file and over time which it serves itself (the rpm PR's run on the test VMs fetched
+everything from it; e2e round 3's got a 302 to `mirror.freedif.org` for a 5.5 MB
+`…-appdata.xml.gz`). Those mirrors are many hosts, and no list of them stays right, so neither the
+protocol nor a wildcard in `fetch.redirect_hosts` names them: the tree's `upstream` is one
+mirror's tree directly (mirrors.opensuse.org lists them), or a list of mirrors for failover,
+tried in order on a connect error, a timeout or a 5xx. A cache pointed at download.opensuse.org
+works until MirrorCache redirects a file, then answers 502 for it, and warns of the refused host
+(see *The fetcher*, redirects).
 
 ## OCI registries
 
@@ -4406,7 +4422,9 @@ when full.
 `cachedaddy.stale` (stale copies served), `cachedaddy.coalesced`, `cachedaddy.negative_hits`,
 `cachedaddy.bytes_served` and `cachedaddy.upstream_bytes` (in `By`), `cachedaddy.lookups` (with
 `kind` and `result`, below) and
-`cachedaddy.verification_failures`, `cachedaddy.disk_full` (with `stage`), `cachedaddy.auth` (with
+`cachedaddy.verification_failures`, `cachedaddy.upstream.redirects_refused` (redirects refused for
+their host; the host is in the warning, not an attribute, since upstream chooses it),
+`cachedaddy.disk_full` (with `stage`), `cachedaddy.auth` (with
 `result` and, when allowed, `principal`; see *Client authentication*), `cachedaddy.replica.streams`
 (with `result`) and `cachedaddy.replica.fallbacks` (with `reason`), and without `cache`
 `cachedaddy.replica.refusals` (with `reason`; see *Streaming between replicas*), `cachedaddy.min_age.withheld` (with `what`
