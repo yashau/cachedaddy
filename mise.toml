@@ -55,6 +55,9 @@ rust = [
 # with the checksum locked (prebuilt, rather than the cargo backend's source build). 0.7.8 rather
 # than 0.7.7: it stops counting proc macros that have test targets as runtime dependencies.
 "github:rust-secure-code/cargo-auditable" = "0.7.8"
+# Lossless PNG optimiser for the images under docs/assets, run by hand when one is added or
+# changed (`oxipng -o max --strip safe --alpha docs/assets/logo.png`).
+"aqua:oxipng/oxipng" = "10.2.1"
 
 [tasks."fmt"]
 description = "Format all Rust code"
