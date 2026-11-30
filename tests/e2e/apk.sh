@@ -16,8 +16,8 @@
 #   stale     the unit's own connections upstream refused (an nftables rule on its user only),
 #             past the index TTL: a fresh container still runs `apk update` and `apk add` from the
 #             last good indexes; then upstream is allowed again.
-#   stop      stops and disables the unit, deletes its data directory, and removes the images
-#             this script pulled.
+#   stop      stops the unit and uninstalls it (data, configuration, binary, user), and removes
+#             the images this script pulled.
 # Needs sudo on both hosts, nft on the server, podman on the client. Usage: apk.sh <step>...
 # Remote snippets are single-quoted on purpose: they expand on the server or the client.
 # shellcheck disable=SC2016
@@ -380,6 +380,8 @@ fi
 for f in "$base"/*.log; do [ -e "$f" ] && rm -- "$f"; done
 rmdir -- "$base" 2>/dev/null || true
 EOF
+    uninstall_unit "$E2E_UNIT"
+    check $? "apk: $E2E_UNIT uninstalled (unit file, configuration, binary, data, user)"
     ;;
 
   *)

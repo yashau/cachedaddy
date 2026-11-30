@@ -20,8 +20,8 @@
 #             good metadata; then upstream is allowed again.
 #   zypper    in an openSUSE Leap container, the repositories below the cache: `zypper refresh`
 #             (repomd.xml's signature checked) and `zypper install` of a package, cold and warm.
-#   stop      stops and disables the unit, deletes its data directory, and removes the images
-#             this script pulled.
+#   stop      stops the unit and uninstalls it (data, configuration, binary, user), and removes
+#             the images this script pulled.
 # Needs sudo on both hosts, nft on the server, podman on the client. Usage: rpm.sh <step>...
 # Remote snippets are single-quoted on purpose: they expand on the server or the client.
 # shellcheck disable=SC2016
@@ -451,6 +451,8 @@ for image in "$@"; do podman rmi -i "$image" >/dev/null && echo "  removed $imag
 for f in "$base"/*.log; do [ -e "$f" ] && rm -- "$f"; done
 rmdir -- "$base" 2>/dev/null || true
 EOF
+    uninstall_unit "$E2E_UNIT"
+    check $? "rpm: $E2E_UNIT uninstalled (unit file, configuration, binary, data, user)"
     ;;
 
   *)

@@ -34,7 +34,8 @@
 #   extras    a push refused (405), a repository that does not exist (git: "not found", no
 #             credential prompt), GitLab (a group/project.git path), and pushInsteadOf keeping
 #             push URLs on the server.
-#   stop      stops the client's server, stops and disables the unit and deletes its data.
+#   stop      stops the client's server, stops the unit and uninstalls it: data, configuration,
+#             binary, user.
 # Needs sudo on the server; git, python3 and curl on the client. Usage: git.sh <step>...
 # Remote snippets are single-quoted on purpose: they expand on the server or the client.
 # shellcheck disable=SC2016
@@ -542,6 +543,8 @@ sudo systemctl disable --now -q "$unit"
 if sudo test -d "$data"; then sudo rm -r -- "$data"; fi
 echo "  stopped and disabled $unit, deleted $data"
 EOF
+    uninstall_unit "$E2E_UNIT"
+    check $? "git: $E2E_UNIT uninstalled (unit file, configuration, binary, data, user)"
     ;;
 
   *) echo "unknown step $step" >&2; exit 2 ;;

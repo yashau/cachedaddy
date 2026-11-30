@@ -20,7 +20,7 @@
 #             chart at once: each chart fetched upstream once.
 #   dependency  a chart whose Chart.yaml dependency names the cache as its repository:
 #             `helm dependency update` and `helm template`, with the last helm of E2E_HELM_BINS.
-#   stop      stops and disables the unit and deletes its data directory.
+#   stop      stops the unit and uninstalls it: data, configuration, binary, user.
 # Needs sudo on the server; helm binaries on the client (E2E_HELM_BINS, under its home). Usage:
 # helm.sh <step>...
 # Remote snippets are single-quoted on purpose: they expand on the server or the client.
@@ -334,6 +334,8 @@ sudo systemctl disable --now -q "$unit"
 if sudo test -d "$data"; then sudo rm -r -- "$data"; fi
 echo "  stopped and disabled $unit, deleted $data"
 EOF
+    uninstall_unit "$E2E_UNIT"
+    check $? "helm: $E2E_UNIT uninstalled (unit file, configuration, binary, data, user)"
     ;;
 
   *) echo "unknown step $step" >&2; exit 2 ;;

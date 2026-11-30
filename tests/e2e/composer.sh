@@ -28,7 +28,7 @@
 #   extras    `composer search`, `composer audit` (the advisory API's POST), the offline cache
 #             (resolving with the online endpoints refused), a missing package, and which hosts
 #             the locks name.
-#   stop      stops and disables the unit and deletes its data directory.
+#   stop      stops the unit and uninstalls it: data, configuration, binary, user.
 # Needs sudo on the server and the client; curl and jq on both. Usage: composer.sh <step>...
 # Remote snippets are single-quoted on purpose: they expand on the server or the client.
 # shellcheck disable=SC2016
@@ -538,6 +538,8 @@ sudo systemctl disable --now -q "$unit"
 if sudo test -d "$data"; then sudo rm -r -- "$data"; fi
 echo "  stopped and disabled $unit, deleted $data"
 EOF
+    uninstall_unit "$E2E_UNIT"
+    check $? "composer: $E2E_UNIT uninstalled (unit file, configuration, binary, data, user)"
     ;;
 
   *) echo "unknown step $step" >&2; exit 2 ;;

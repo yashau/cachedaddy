@@ -23,7 +23,7 @@
 #               one upstream fetch per object.
 #   ratelimit   Docker Hub's rate-limit headers for this address (a HEAD, which is not counted).
 #   fresh       restarts the unit on an empty store.
-#   stop        stops and disables the unit and deletes its data directory.
+#   stop        stops the unit and uninstalls it: data, configuration, binary, user.
 # Needs sudo on the server; podman, mise, jq and curl on the client. Usage: oci.sh <step>...
 # Remote snippets are single-quoted on purpose: they expand on the server or the client.
 # shellcheck disable=SC2016
@@ -463,6 +463,8 @@ sudo systemctl disable --now -q "$unit"
 if sudo test -d "$data"; then sudo rm -r -- "$data"; fi
 EOF
     check $? "oci: $E2E_UNIT stopped and its data deleted"
+    uninstall_unit "$E2E_UNIT"
+    check $? "oci: $E2E_UNIT uninstalled (unit file, configuration, binary, data, user)"
     ;;
 
   *)

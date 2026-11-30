@@ -16,6 +16,11 @@ The scripts run on an orchestrating machine and do all their work over SSH on tw
 - the **client** runs curl, mise, `npx playwright` and the load, and reaches the caches by name
   through its `/etc/hosts`.
 
+The scripts for one ecosystem or feature each run their own unit (`cachedaddy-<name>`, with a
+system user of that name, `/etc/<unit>`, `/usr/local/lib/<unit>` and `/var/lib/<unit>`); their
+`stop` (npm.sh's `cleanup`) removes all of it (`uninstall_unit` in [lib.sh](lib.sh)), so a round
+leaves no stale units behind. The generic tests' `cachedaddy` unit is kept between runs.
+
 The orchestrating machine needs bash, ssh (key access, no prompts), scp, jq and coreutils. Both
 hosts need passwordless sudo, curl, jq, bc and nftables; the server also openssl, python3,
 sysstat (`pidstat`) and iperf3; the client sysstat (`mpstat`), iperf3, mise and node (for `npx`).

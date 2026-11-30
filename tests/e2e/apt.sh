@@ -31,7 +31,7 @@
 #              a loop, every fifth with no lists: no "Hash Sum mismatch" (and the same loop
 #              directly, for comparison).
 #   restore    puts the client's sources and lists back.
-#   stop       stops and disables the unit and deletes its data directory.
+#   stop       stops the unit and uninstalls it: data, configuration, binary, user.
 # Needs sudo on both hosts, podman on the client. Usage: apt.sh <step>...
 # Remote snippets are single-quoted on purpose: they expand on the server or the client.
 # shellcheck disable=SC2016
@@ -642,6 +642,8 @@ if sudo test -d "$data"; then sudo rm -r -- "$data"; fi
 echo "  $unit stopped and disabled, $data deleted"
 EOF
     check $? "apt: $E2E_UNIT stopped and its data deleted"
+    uninstall_unit "$E2E_UNIT"
+    check $? "apt: $E2E_UNIT uninstalled (unit file, configuration, binary, data, user)"
     ;;
 
   *)

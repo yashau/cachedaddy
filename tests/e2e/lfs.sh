@@ -20,7 +20,7 @@
 #             the same files each; each LFS object fetched upstream once.
 #   extras    a clone without LFS files (GIT_LFS_SKIP_SMUDGE), then `git lfs pull` of one path and
 #             of the rest; `git lfs push` refused with the cache's message.
-#   stop      stops and disables the unit and deletes its data directory.
+#   stop      stops the unit and uninstalls it: data, configuration, binary, user.
 # Needs sudo on the server; git and git-lfs on the client. Usage: lfs.sh <step>...
 # Remote snippets are single-quoted on purpose: they expand on the server or the client.
 # shellcheck disable=SC2016
@@ -341,6 +341,8 @@ sudo systemctl disable --now -q "$unit"
 if sudo test -d "$data"; then sudo rm -r -- "$data"; fi
 echo "  stopped and disabled $unit, deleted $data"
 EOF
+    uninstall_unit "$E2E_UNIT"
+    check $? "lfs: $E2E_UNIT uninstalled (unit file, configuration, binary, data, user)"
     ;;
 
   *) echo "unknown step $step" >&2; exit 2 ;;

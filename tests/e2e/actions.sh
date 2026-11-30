@@ -18,7 +18,7 @@
 #             minutes), a lookup with it from the client must be refused; the token is deleted.
 #   cleanup   deletes the branches and their runs, removes the runner's registration (a removal
 #             token minted with `gh`), stops it, and deletes its user and directory.
-#   stop      stops and disables the unit and deletes its data directory.
+#   stop      stops the unit and uninstalls it: data, configuration, binary, user.
 # Needs sudo on both hosts, gh authenticated as an admin of E2E_ACTIONS_REPO and git on the
 # orchestrating machine. Usage: actions.sh <step>...
 # Remote snippets are single-quoted on purpose: they expand on the server or the client.
@@ -282,6 +282,8 @@ sudo systemctl disable --now -q "$unit"
 if sudo test -d "$data"; then sudo rm -r -- "$data"; fi
 EOF
     check $? "actions: $E2E_UNIT stopped, disabled and its data deleted"
+    uninstall_unit "$E2E_UNIT"
+    check $? "actions: $E2E_UNIT uninstalled (unit file, configuration, binary, data, user)"
     ;;
 
   *)
