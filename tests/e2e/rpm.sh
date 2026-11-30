@@ -224,6 +224,10 @@ jq --version; git --version; gcc --version | head -1
       fetched=$(($(upstream_requests) - before))
       echo "  upstream requests: $fetched, upstream bytes so far: $(upstream_bytes)"
       check "$ok" "rpm: dnf install of the set in $FEDORA_IMAGE, $run"
+      if [ "$run" = cold ]; then
+        [ "$fetched" -gt 0 ]
+        check $? "rpm: the cold Fedora install went through the cache ($fetched upstream)"
+      fi
       if [ "$run" = warm ]; then
         [ "$fetched" = 0 ]
         check $? "rpm: the warm Fedora install fetched nothing upstream ($fetched)"
@@ -292,7 +296,8 @@ grep -q 'digests signatures OK' "$base/docker.log"; rc=$?
 find "$base/docker" -name '*.rpm' -delete; rmdir -- "$base/docker"
 exit "$rc"
 EOF
-    [ "$ok" = 0 ] && [ $? = 0 ]
+    signed=$?
+    [ "$ok" = 0 ] && [ "$signed" = 0 ]
     check $? "rpm: Docker's repository with repo_gpgcheck=1: signature checked, package signed"
     on_server "$E2E_UNIT" <<'EOF'
 journalctl -u "$1" --since "-10min" -o cat --no-pager | grep '^{' |
@@ -420,6 +425,10 @@ EOF
       fetched=$(($(upstream_requests) - before))
       echo "  upstream requests: $fetched"
       check "$ok" "rpm: zypper refresh and install in $OPENSUSE_IMAGE, $run"
+      if [ "$run" = cold ]; then
+        [ "$fetched" -gt 0 ]
+        check $? "rpm: the cold zypper run went through the cache ($fetched upstream)"
+      fi
       if [ "$run" = warm ]; then
         [ "$fetched" = 0 ]
         check $? "rpm: the warm zypper run fetched nothing upstream ($fetched)"
