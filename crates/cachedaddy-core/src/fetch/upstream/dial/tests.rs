@@ -9,12 +9,7 @@ use tokio::net::TcpListener;
 use tower_service::Service as _;
 
 use super::{Dialer, Resolve, Route, system_route};
-
-/// A port on 127.0.0.1 nothing listens on.
-async fn closed_port() -> u16 {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    listener.local_addr().unwrap().port()
-}
+use crate::tests::ClosedPort;
 
 fn answers(addresses: Vec<SocketAddr>) -> Resolve {
     Arc::new(move |_, _| {
@@ -42,8 +37,8 @@ fn uri(text: &str) -> http::Uri {
 
 #[tokio::test]
 async fn a_failure_names_every_address_and_skips_those_without_a_route() {
-    let closed = closed_port().await;
-    let other = closed_port().await;
+    let held = [ClosedPort::new(), ClosedPort::new()];
+    let (closed, other) = (held[0].port(), held[1].port());
     let addresses: Vec<SocketAddr> = vec![
         format!("[2001:db8::1]:{closed}").parse().unwrap(),
         format!("127.0.0.1:{closed}").parse().unwrap(),
@@ -96,7 +91,8 @@ async fn refused_text(port: u16) -> String {
 async fn the_first_address_that_answers_is_used_and_a_failing_family_gives_way_at_once() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let open = listener.local_addr().unwrap().port();
-    let closed = closed_port().await;
+    let held = ClosedPort::new();
+    let closed = held.port();
     // IPv6 first, as getaddrinfo puts it on a dual-stack host: its address fails at once (it
     // is refused, or this host has no IPv6 loopback), so IPv4 starts before the 300 ms.
     let addresses: Vec<SocketAddr> = vec![

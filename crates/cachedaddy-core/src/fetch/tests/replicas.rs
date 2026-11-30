@@ -22,6 +22,7 @@ use crate::InProcessCoordinator;
 use crate::handler::Handler as _;
 use crate::replica::sign::{Keys, NONCE, SIGNATURE, Signed, TIME, nonce, seconds};
 use crate::settings::Internal;
+use crate::tests::ClosedPort;
 
 const SECRET: &str = "0123456789abcdef0123456789abcdef";
 const OTHER: &str = "fedcba9876543210fedcba9876543210";
@@ -62,7 +63,7 @@ impl Coordinator for Named {
     }
 }
 
-/// A port nothing listens on now.
+/// A port nothing listens on now, for an internal listener to bind (it must name its port).
 fn free_port() -> u16 {
     std::net::TcpListener::bind("127.0.0.1:0")
         .unwrap()
@@ -269,9 +270,10 @@ async fn a_wrong_secret_is_refused_and_falls_back() {
 /// leases name no endpoint): the waiting replica waits for the commit.
 #[tokio::test]
 async fn a_holder_without_an_internal_listener_falls_back() {
+    let closed = ClosedPort::new();
     let off = Replica {
         internal: None,
-        me: format!("http://127.0.0.1:{}", free_port()),
+        me: format!("http://{}", closed.address),
     };
     let (a, b) = pair(off, listening(SECRET)).await;
     falls_back(&a, &b, "reason=\"unreachable\"").await;
