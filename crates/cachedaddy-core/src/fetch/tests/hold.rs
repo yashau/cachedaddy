@@ -115,6 +115,25 @@ async fn max_hold_caps_retry_after_and_zero_turns_holds_off() {
     assert!(retry_after(&limited) <= 5, "{limited:?}");
     h.stop().await;
 
+    // A long hold: the cache holds for all of it, clients are told a minute at most.
+    let h = Harness::new().await;
+    let limited = h.get("/i/limited/429/3600").await;
+    assert_eq!(limited.status, 503);
+    assert_eq!(retry_after(&limited), 60, "{limited:?}");
+    let shared = h.metadata.state(hold_key(&h)).await.unwrap().unwrap();
+    let until: u128 = std::str::from_utf8(&shared).unwrap().parse().unwrap();
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    assert!(
+        until - now > 3500 * 1_000_000_000,
+        "the hold itself is the hour"
+    );
+    assert_eq!(retry_after(&h.get("/i/hello").await), 60);
+    assert_eq!(h.upstream.count("/hello"), 0);
+    h.stop().await;
+
     let mut setup = Setup::default();
     setup.fetch.max_hold = HumanDuration(Duration::ZERO);
     let h = Harness::with(setup).await;

@@ -492,11 +492,17 @@ fn stale_allowed(route: &Route, plan: &Plan, entry: &Entry, now: SystemTime) -> 
             .is_some_and(|until| now <= until)
 }
 
+/// The longest `Retry-After` a client is told while an upstream is held, whatever is left of the
+/// hold: clients that honour it (pip sleeps it before each retry) ask again within a minute, and
+/// are answered at once while the hold lasts.
+const MAX_CLIENT_RETRY_AFTER: u64 = 60;
+
 /// A 503 for a request whose upstreams are held until `until`, with a `Retry-After` of the
-/// whole seconds left (at least one).
+/// whole seconds left (at least one), at most [`MAX_CLIENT_RETRY_AFTER`].
 fn held_response(until: SystemTime, message: &str) -> Response {
     let left = until.duration_since(SystemTime::now()).unwrap_or_default();
-    let seconds = (left.as_secs() + u64::from(left.subsec_nanos() > 0)).max(1);
+    let seconds =
+        (left.as_secs() + u64::from(left.subsec_nanos() > 0)).clamp(1, MAX_CLIENT_RETRY_AFTER);
     let mut response = plain(StatusCode::SERVICE_UNAVAILABLE, message);
     response
         .headers_mut()
