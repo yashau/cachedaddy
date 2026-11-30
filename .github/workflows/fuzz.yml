@@ -6,7 +6,7 @@ name: Fuzz
 # its crashing inputs are uploaded as the `fuzz-artifacts` artifact.
 #
 # Once a week on main, and by hand (`gh workflow run fuzz.yml --ref <branch> -f seconds=120`);
-# never on pull requests or pushes, for the minutes: about 20 per run with warm caches (sixteen
+# never on pull requests or pushes, for the minutes: about 20 per run with warm caches (seventeen
 # targets at 60 s, two at a time, plus the build), so under 90 a month. ci.yml dispatches it on
 # a push to main when its last run on main is over eight days old, since GitHub may drop a
 # schedule. Longer runs are done on the test VMs (AGENTS.md, "Fuzzing"). A failure on main opens

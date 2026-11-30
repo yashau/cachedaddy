@@ -194,9 +194,12 @@ impl Target {
                 "upstream URL {:?} is not http or https",
                 upstream.url
             );
+            // Host names compare without case, as DNS does: `chaRts.example.org` is the host.
             let host = uri.host().unwrap_or_default();
             assert!(
-                self.hosts.contains(&host),
+                self.hosts
+                    .iter()
+                    .any(|allowed| allowed.eq_ignore_ascii_case(host)),
                 "upstream URL {:?} names host {host:?}, which the configuration does not",
                 upstream.url
             );

@@ -706,6 +706,7 @@ dependencies = [
  "cachedaddy-proto-crates",
  "cachedaddy-proto-git",
  "cachedaddy-proto-go",
+ "cachedaddy-proto-helm",
  "cachedaddy-proto-http",
  "cachedaddy-proto-maven",
  "cachedaddy-proto-npm",

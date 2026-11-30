@@ -31,6 +31,7 @@ cachedaddy-proto-composer.workspace = true
 cachedaddy-proto-crates.workspace = true
 cachedaddy-proto-git.workspace = true
 cachedaddy-proto-go.workspace = true
+cachedaddy-proto-helm.workspace = true
 cachedaddy-proto-http.workspace = true
 cachedaddy-proto-maven.workspace = true
 cachedaddy-proto-npm.workspace = true
@@ -118,6 +119,13 @@ bench = false
 [[bin]]
 name = "proto_go"
 path = "fuzz_targets/proto_go.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "proto_helm"
+path = "fuzz_targets/proto_helm.rs"
 test = false
 doc = false
 bench = false
