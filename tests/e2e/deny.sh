@@ -28,8 +28,18 @@ DIR=${E2E_DENY_CLIENT_DIR:-e2e-deny} # on the client, under its home
 # Per ecosystem: the package, the denied version and the version a range then resolves to; for
 # PyPI also the version left once the reload step denies that one too.
 NPM_PACKAGE=${E2E_DENY_NPM_PACKAGE:-lodash}
-NPM_DENIED=${E2E_DENY_NPM:-4.17.21}
-NPM_BEFORE=${E2E_DENY_NPM_BEFORE:-4.17.20}
+# By default the newest 4.17.x the registry has is denied and the one before it expected: a
+# `~4.17.0` range resolves to it.
+newest_two() {
+  curl -fsS -H 'Accept: application/vnd.npm.install-v1+json' "https://registry.npmjs.org/$NPM_PACKAGE" |
+    jq -r '.versions | keys[]' | grep -E '^4\.17\.[0-9]+$' | sort -V | tail -2
+}
+if [ -z "${E2E_DENY_NPM:-}" ]; then
+  mapfile -t newest < <(newest_two)
+  E2E_DENY_NPM=${newest[1]} E2E_DENY_NPM_BEFORE=${newest[0]}
+fi
+NPM_DENIED=$E2E_DENY_NPM
+NPM_BEFORE=$E2E_DENY_NPM_BEFORE
 PIP_PACKAGE=${E2E_DENY_PIP_PACKAGE:-six}
 PIP_DENIED=${E2E_DENY_PIP:-1.17.0}
 PIP_BEFORE=${E2E_DENY_PIP_BEFORE:-1.16.0}
@@ -144,8 +154,8 @@ EOF
   resolve)
     since=$(server_now)
     # npm: a range resolves past the denied version.
-    out=$(client npm-range "echo '{\"name\":\"t\",\"version\":\"1.0.0\"}' >package.json && npm install --no-audit --no-fund $NPM_PACKAGE@^${NPM_DENIED%.*}.0 >/dev/null && node -p 'require(\"./node_modules/$NPM_PACKAGE/package.json\").version'")
-    echo "  npm $NPM_PACKAGE@^${NPM_DENIED%.*}.0 resolved to: $(tail -1 <<<"$out")"
+    out=$(client npm-range "echo '{\"name\":\"t\",\"version\":\"1.0.0\"}' >package.json && npm install --no-audit --no-fund $NPM_PACKAGE@~${NPM_DENIED%.*}.0 >/dev/null && node -p 'require(\"./node_modules/$NPM_PACKAGE/package.json\").version'")
+    echo "  npm $NPM_PACKAGE@~${NPM_DENIED%.*}.0 resolved to: $(tail -1 <<<"$out")"
     if [ "$(tail -1 <<<"$out")" = "$NPM_BEFORE" ]; then ok=0; else ok=1; fi
     check "$ok" "deny: npm resolves a range to $NPM_BEFORE, past the denied $NPM_DENIED"
     # npm: the exact pin does not resolve.
