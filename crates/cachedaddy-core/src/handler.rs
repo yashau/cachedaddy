@@ -4,7 +4,7 @@
 
 use std::fmt;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use cachedaddy_api::{BoxFuture, ByteStream, Plan, Request, Result};
 
@@ -72,6 +72,20 @@ pub trait Handler: Send + Sync + fmt::Debug + 'static {
 /// wording ([`cachedaddy_api::Protocol::error_document`]) leaves alone: a response extension.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Verbatim;
+
+/// The entry a cached answer is about, for its access line (`key`, `fetched_at_ms`,
+/// `stale_fetched_at_ms`): a response extension. Two requests for one path can be two entries
+/// (an npm packument's abbreviated and full forms, each alias of a rewritten document), and a
+/// miss can be a first fetch or the refetch of a stale entry: the line says which.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Served {
+    /// The entry's key within its cache.
+    pub key: String,
+    /// When the entry served was fetched; `None` for one being fetched now.
+    pub fetched_at: Option<SystemTime>,
+    /// When the stale entry a fetch revalidated was fetched; `None` for a first fetch.
+    pub stale_fetched_at: Option<SystemTime>,
+}
 
 /// What a handler did with a request, for its access line: a response extension.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

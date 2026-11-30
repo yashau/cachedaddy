@@ -62,7 +62,7 @@ use self::spool::Spool;
 use self::stream::{next, unfold};
 use self::upstream::{Answer, Client, Failure};
 use crate::body::Body;
-use crate::handler::{Handler, Outcome, Response, Verbatim};
+use crate::handler::{Handler, Outcome, Response, Served, Verbatim};
 use crate::leases::{Holding, ReadMark};
 use crate::metrics::{CacheMetrics, Metrics};
 use crate::pins::{Pin, Pins};
@@ -410,6 +410,21 @@ fn missing(status: StatusCode, answer: &Missing) -> Response {
             .insert(header::CONTENT_TYPE, content_type.clone());
     }
     response.extensions_mut().insert(Verbatim);
+    response
+}
+
+/// Names the entry a cached answer is about, for its access line ([`Served`]).
+fn with_served(
+    mut response: Response,
+    key: &EntryKey,
+    fetched_at: Option<SystemTime>,
+    stale_fetched_at: Option<SystemTime>,
+) -> Response {
+    response.extensions_mut().insert(Served {
+        key: key.key.as_str().to_owned(),
+        fetched_at,
+        stale_fetched_at,
+    });
     response
 }
 
@@ -1104,7 +1119,8 @@ impl Inner {
             match found {
                 Some(negative @ Cached::Negative { .. }) => {
                     self.metrics.negative_hits.add(1, &attributes);
-                    return Ok(with_outcome(remembered(&negative), "negative", None));
+                    let response = with_outcome(remembered(&negative), "negative", None);
+                    return Ok(with_served(response, &key, None, None));
                 }
                 Some(Cached::Entry(entry))
                     if plan
@@ -1133,7 +1149,8 @@ impl Inner {
                             .await?
                         {
                             self.metrics.hits.add(1, &attributes);
-                            return Ok(with_outcome(response, "hit", None));
+                            let response = with_outcome(response, "hit", None);
+                            return Ok(with_served(response, &key, Some(entry.fetched_at), None));
                         }
                         // Its blob is gone: fetch again.
                         self.memory.remove(&key);
@@ -1160,6 +1177,9 @@ impl Inner {
                 (Arc::clone(flight), false)
             } else {
                 let flight = Flight::new();
+                if let Some(stale) = &stale {
+                    let _ = flight.stale_fetched_at.set(stale.fetched_at);
+                }
                 flights.insert(key.clone(), Arc::clone(&flight));
                 (flight, true)
             }
@@ -1209,6 +1229,8 @@ impl Inner {
         let state = flight.started().await;
         let upstream = flight.upstream.get().copied();
         let result = |own: &'static str| if leader { own } else { "coalesced" };
+        let replaced = flight.stale_fetched_at.get().copied();
+        let served = |response, fetched_at| with_served(response, key, fetched_at, replaced);
         let response = match state {
             State::Pending => plain(StatusCode::BAD_GATEWAY, "bad gateway: the fetch stopped"),
             State::Streaming(streaming) => {
@@ -1217,7 +1239,10 @@ impl Inner {
                 } else {
                     Self::spool_response(request, flight, streaming).await
                 };
-                return Ok(with_outcome(response, result("miss"), upstream));
+                return Ok(served(
+                    with_outcome(response, result("miss"), upstream),
+                    None,
+                ));
             }
             State::Settled(Settled::Entry { entry, result: own }) => {
                 let (pin, _) = self.pins.pin(Some(key), Some(entry.digest)).await;
@@ -1225,7 +1250,10 @@ impl Inner {
                     .serve_entry(route, request, plan, key, &entry, None, pin)
                     .await?
                 {
-                    Some(response) => return Ok(with_outcome(response, result(own), upstream)),
+                    Some(response) => {
+                        let response = with_outcome(response, result(own), upstream);
+                        return Ok(served(response, Some(entry.fetched_at)));
+                    }
                     None => plain(
                         StatusCode::BAD_GATEWAY,
                         "bad gateway: the fetched object is gone from storage",
@@ -1247,7 +1275,10 @@ impl Inner {
                     )
                     .await?
                 {
-                    Some(response) => return Ok(with_outcome(response, "stale", upstream)),
+                    Some(response) => {
+                        let response = with_outcome(response, "stale", upstream);
+                        return Ok(served(response, Some(entry.fetched_at)));
+                    }
                     None => plain(
                         StatusCode::BAD_GATEWAY,
                         "bad gateway: upstream failed and the stale copy is gone from storage",
@@ -1257,7 +1288,10 @@ impl Inner {
             State::Settled(Settled::Status(status, message)) => plain(status, &message),
             State::Settled(Settled::Missing(status, answer)) => missing(status, &answer),
         };
-        Ok(with_outcome(response, result("miss"), upstream))
+        Ok(served(
+            with_outcome(response, result("miss"), upstream),
+            None,
+        ))
     }
 
     /// A response streamed from a fetch's spool, for the whole body or one range of it.
@@ -1563,6 +1597,18 @@ impl Inner {
                         )));
                     }
                     self.fetch(&flight, &job).await;
+                    // Checksum documents the object never needed (it was not found, or its
+                    // fetch failed before its body) are still waited for: the fetch leaves only
+                    // once nothing it started is running, so an idle fetcher has nothing in
+                    // flight, and a shutdown's drain covers them.
+                    let unused = job
+                        .later
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .take();
+                    if let Some(unused) = unused {
+                        let _ = unused.await;
+                    }
                     drop(renewing);
                     held.release(&job.route.name).await;
                     break;

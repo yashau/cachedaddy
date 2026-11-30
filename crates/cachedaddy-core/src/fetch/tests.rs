@@ -2138,6 +2138,67 @@ async fn a_checksum_document_only_read_when_stored_never_goes_upstream() {
     h.stop().await;
 }
 
+/// The access lines' fields, as JSON, waiting for `count` of them.
+async fn access_fields(captured: &crate::tests::Captured, count: usize) -> Vec<serde_json::Value> {
+    crate::tests::access::access_lines(captured, count)
+        .await
+        .iter()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap()["fields"].clone())
+        .collect()
+}
+
+/// When an entry was fetched, in milliseconds since the epoch, as access lines write it.
+fn epoch_ms(at: SystemTime) -> u64 {
+    u64::try_from(
+        at.duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis(),
+    )
+    .unwrap()
+}
+
+#[tokio::test]
+async fn the_access_line_names_the_entry_and_when_it_and_the_one_it_replaced_were_fetched() {
+    let (captured, _logging) = crate::tests::access::capture();
+    let h = Harness::new().await;
+    // A first fetch, then a hit; `m/` is fresh for no time, so its second request refetches.
+    for path in ["/i/checked", "/i/checked", "/m/checked", "/m/checked"] {
+        assert_eq!(h.get(path).await.status, 200, "{path}");
+    }
+    let fields = access_fields(&captured, 4).await;
+    assert_eq!(fields.len(), 4, "{fields:#?}");
+    let immutable = h
+        .metadata
+        .get_entry(Harness::key("/i/checked"))
+        .await
+        .unwrap()
+        .unwrap();
+    let results: Vec<&str> = fields
+        .iter()
+        .map(|f| f["result"].as_str().unwrap())
+        .collect();
+    assert_eq!(results, ["miss", "hit", "miss", "miss"], "{fields:#?}");
+    let keys: Vec<&str> = fields.iter().map(|f| f["key"].as_str().unwrap()).collect();
+    assert_eq!(keys, ["i/checked", "i/checked", "m/checked", "m/checked"]);
+    // A first fetch names no entry fetched before; a hit names the one it served.
+    assert_eq!(fields[0].get("fetched_at_ms"), None, "{fields:#?}");
+    assert_eq!(fields[0].get("stale_fetched_at_ms"), None, "{fields:#?}");
+    assert_eq!(fields[1]["fetched_at_ms"], epoch_ms(immutable.fetched_at));
+    assert_eq!(fields[2].get("stale_fetched_at_ms"), None, "{fields:#?}");
+    // A refetch names when the entry it replaced was fetched.
+    let first = fields[3]["stale_fetched_at_ms"]
+        .as_u64()
+        .expect("the stale entry's time");
+    let replaced = h
+        .metadata
+        .get_entry(Harness::key("/m/checked"))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(first <= epoch_ms(replaced.fetched_at), "{fields:#?}");
+    h.stop().await;
+}
+
 #[tokio::test]
 async fn a_failed_upstream_body_reaches_every_waiter() {
     let h = Harness::new().await;
