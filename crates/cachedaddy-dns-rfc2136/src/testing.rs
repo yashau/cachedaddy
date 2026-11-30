@@ -95,9 +95,15 @@ impl FakeDns {
     pub async fn start(zone: &str, key: Option<Key>) -> Self {
         let mut zone = Name::from_ascii(zone).expect("a zone name");
         zone.set_fqdn(true);
-        let tcp = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
-        let address = tcp.local_addr().unwrap();
-        let udp = UdpSocket::bind(address).await.unwrap();
+        // The same port on TCP and UDP: a TCP port the system chose, whose UDP twin may be taken,
+        // in which case another one is chosen.
+        let (tcp, address, udp) = loop {
+            let tcp = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+            let address = tcp.local_addr().unwrap();
+            if let Ok(udp) = UdpSocket::bind(address).await {
+                break (tcp, address, udp);
+            }
+        };
         let state = Arc::new(Mutex::new(Zone::default()));
         let server = Arc::new(Server {
             zone: zone.clone(),
