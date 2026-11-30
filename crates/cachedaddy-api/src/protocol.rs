@@ -484,6 +484,33 @@ pub trait Protocol: Send + Sync + Debug {
     fn package_name(&self, name: &str) -> String {
         name.to_owned()
     }
+
+    /// A version in the form two spellings of the same version share, so a cache's denylist
+    /// (`deny`) matches a version however its entry or the listing spells it: PEP 440's normal
+    /// form for a Python project (`1.0` and `1.0.0` alike), Go's with its leading `v`. Applied
+    /// to the denylist's versions and to [`Releases::versions`](crate::Releases::versions) and
+    /// [`Artefact::version`](crate::Artefact::version), which some protocols fill with a file
+    /// name (a wheel's): theirs reads the version out of it. The default drops a leading `v` or
+    /// `=`, which semver tools accept and registries do not write.
+    fn version_name(&self, version: &str) -> String {
+        version.trim().trim_start_matches(['v', '=']).to_owned()
+    }
+
+    /// The package and the version of what `request` (classified as `plan`) downloads, for a
+    /// cache's denylist (`deny`), which refuses it when it names that version: a `.deb` of a
+    /// package, a manifest of an image by tag or digest, a release's file in a Maven
+    /// repository, a TUF target by its digest. In the names
+    /// [`Protocol::package_name`] and [`Protocol::version_name`] normalise. `None` for
+    /// anything that is not one version's download. The default is the
+    /// [`Aged::Artefact`](crate::Aged::Artefact) [`Protocol::aged`] names, so a protocol with a
+    /// minimum release age needs nothing more; a protocol whose listings are signed or carry no
+    /// versions (and are never filtered) names its downloads here alone.
+    fn artefact_version(&self, request: &Request, plan: &Plan) -> Option<(String, String)> {
+        match self.aged(request, plan)? {
+            crate::Aged::Artefact(artefact) => Some((artefact.package, artefact.version)),
+            crate::Aged::Listing(_) => None,
+        }
+    }
 }
 
 /// How fresh the cache holds an object it serves, for [`Protocol::cache_control`].

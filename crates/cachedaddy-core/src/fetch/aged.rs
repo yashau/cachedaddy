@@ -33,6 +33,7 @@ use tracing::{info, warn};
 
 use super::memory::{Cached, Reservation};
 use super::{Inner, attributes, coded, once, plain, with_outcome, with_served};
+use crate::deny::DenyList;
 use crate::handler::{MinAgeNote, Response, Served};
 use crate::min_age::{self, Mode, Policy};
 use crate::route::Route;
@@ -176,31 +177,85 @@ struct Read {
 }
 
 impl Inner {
-    /// Applies the cache's policy to `request`, classified as `plan`.
+    /// Applies the cache's minimum release age (`policy`) and denylist (`deny`) to `request`,
+    /// classified as `plan`: a listing is served without the versions either holds back; an
+    /// artefact is judged by its age (a denied one was refused before, by `denied_artefact`).
     pub(super) async fn aged(
         self: &Arc<Self>,
         route: &Arc<Route>,
         request: &Request,
         plan: &Plan,
-        policy: &Policy,
+        policy: Option<&Policy>,
+        deny: Option<&DenyList>,
     ) -> Result<Judged> {
         match route.protocol.aged(request, plan) {
             None => Ok(Judged::Serve(None)),
-            Some(Aged::Listing(listing)) => match policy.age_for(&listing.package) {
-                None => Ok(Judged::Serve(None)),
-                Some(age) => {
-                    self.listing(route, request, plan, policy, &listing, age)
-                        .await
+            Some(Aged::Listing(listing)) => {
+                let age = policy.and_then(|policy| policy.age_for(&listing.package));
+                let deny = deny.filter(|deny| deny.covers(&listing.package));
+                if age.is_none() && deny.is_none() {
+                    return Ok(Judged::Serve(None));
                 }
-            },
-            Some(Aged::Artefact(artefact)) => match policy.age_for(&artefact.package) {
-                None => Ok(Judged::Serve(None)),
-                Some(age) => {
-                    self.artefact(route, request, plan, policy, &artefact, age)
-                        .await
+                self.listing(route, request, plan, policy, &listing, age, deny)
+                    .await
+            }
+            Some(Aged::Artefact(artefact)) => {
+                // A denied version was refused before (`Inner::denied_artefact`).
+                match policy.and_then(|policy| Some((policy, policy.age_for(&artefact.package)?))) {
+                    None => Ok(Judged::Serve(None)),
+                    Some((policy, age)) => {
+                        self.artefact(route, request, plan, policy, &artefact, age)
+                            .await
+                    }
                 }
-            },
+            }
         }
+    }
+
+    /// The refusal of `request` when it downloads a version the cache's denylist names
+    /// ([`cachedaddy_api::Protocol::artefact_version`]), before anything else is judged: 403,
+    /// whatever the protocol refuses a held one with, since a denied version never becomes
+    /// available. `None` when it is not such a download.
+    pub(super) fn denied_artefact(
+        &self,
+        route: &Route,
+        request: &Request,
+        plan: &Plan,
+        deny: &DenyList,
+    ) -> Option<Response> {
+        let protocol = &route.protocol;
+        let (package, version) = protocol.artefact_version(request, plan)?;
+        if !deny.denies(&package, &version, |v| protocol.version_name(v)) {
+            return None;
+        }
+        Some(self.denied(route, request, &package, &version))
+    }
+
+    /// The refusal of a denied version's artefact.
+    fn denied(&self, route: &Route, request: &Request, package: &str, version: &str) -> Response {
+        self.count_denied(route, "artefact", 1);
+        info!(cache = %route.name, %package, %version, path = %request.path, "deny: artefact refused");
+        with_note(
+            with_outcome(
+                plain(
+                    StatusCode::FORBIDDEN,
+                    &format!("forbidden: {package} {version} is on this cache's denylist"),
+                ),
+                "denied",
+                None,
+            ),
+            "denied",
+            1,
+        )
+    }
+
+    /// Counts denied versions left out of listings, or denied artefacts refused.
+    fn count_denied(&self, route: &Route, what: &'static str, count: u64) {
+        let [cache, ecosystem] = attributes(route);
+        self.metrics
+            .policy
+            .denied
+            .add(count, &[cache, ecosystem, KeyValue::new("what", what)]);
     }
 
     /// The document a listing is read from, and its plan.
@@ -219,15 +274,21 @@ impl Inner {
         Ok((base, base_plan))
     }
 
-    /// Serves a listing without its held versions (or, in report mode, as it is).
+    /// Serves a listing without its held and denied versions (or, for the minimum release age in
+    /// report mode, as the denylist alone leaves it).
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the request, its listing and both policies"
+    )]
     async fn listing(
         self: &Arc<Self>,
         route: &Arc<Route>,
         request: &Request,
         plan: &Plan,
-        policy: &Policy,
+        policy: Option<&Policy>,
         listing: &Listing,
-        age: Duration,
+        mut age: Option<Duration>,
+        deny: Option<&DenyList>,
     ) -> Result<Judged> {
         let (base, base_plan) = Self::listing_base(route, request, plan, listing)?;
         let base_key = entry_key(route, &base_plan, &base.base_url);
@@ -236,19 +297,34 @@ impl Inner {
         } else {
             format!("#view={}", listing.view)
         };
-        let key = EntryKey {
-            cache: route.name.clone(),
-            key: CacheKey::new(format!(
-                "{}#min_age={}ms{view}",
-                base_key.key,
-                age.as_millis()
-            )),
+        let held_by = |age: Option<Duration>| {
+            let age = age.map_or_else(String::new, |age| format!("#min_age={}ms", age.as_millis()));
+            let deny = deny.map_or_else(String::new, |deny| format!("#deny={}", deny.tag()));
+            EntryKey {
+                cache: route.name.clone(),
+                key: CacheKey::new(format!("{}{age}{deny}{view}", base_key.key)),
+            }
         };
-        if policy.mode() == Mode::Report {
-            self.report_listing(route, &base, &base_plan, &base_key, &key, listing, age)
+        if let (Some(policy), Some(reported)) = (policy, age)
+            && policy.mode() == Mode::Report
+        {
+            let key = EntryKey {
+                cache: route.name.clone(),
+                key: CacheKey::new(format!(
+                    "{}#min_age={}ms{view}",
+                    base_key.key,
+                    reported.as_millis()
+                )),
+            };
+            self.report_listing(route, &base, &base_plan, &base_key, &key, listing, reported)
                 .await?;
-            return Ok(Judged::Serve(None));
+            // Reported only; the denylist is always enforced.
+            if deny.is_none() {
+                return Ok(Judged::Serve(None));
+            }
+            age = None;
         }
+        let key = held_by(age);
         let now = SystemTime::now();
         // Warm: the document is fresh and the filtered entry was made from this fetch of it.
         if let Some((entry, base_entry)) = self
@@ -274,7 +350,15 @@ impl Inner {
         };
         let guard = lock.lock().await;
         let answer = self
-            .derive_listing(route, request, &base, &base_plan, &key, listing, age)
+            .derive_listing(
+                route,
+                request,
+                &base,
+                &base_plan,
+                &key,
+                listing,
+                (age, deny),
+            )
             .await;
         drop(guard);
         {
@@ -341,7 +425,7 @@ impl Inner {
         base_plan: &Plan,
         key: &EntryKey,
         listing: &Listing,
-        age: Duration,
+        (age, deny): (Option<Duration>, Option<&DenyList>),
     ) -> Result<Response> {
         let base_key = entry_key(route, base_plan, &base.base_url);
         let now = SystemTime::now();
@@ -419,7 +503,11 @@ impl Inner {
             }
         }
         let protocol = &route.protocol;
-        let cutoff = now.checked_sub(age).unwrap_or(SystemTime::UNIX_EPOCH);
+        // Without an age the times matter to no one: a cutoff of now asks for the fewest further
+        // documents (Go's `.info`, newest first, stop at the first one older than the cutoff).
+        let cutoff = now
+            .checked_sub(age.unwrap_or_default())
+            .unwrap_or(SystemTime::UNIX_EPOCH);
         let (releases, sources) = match self
             .release_times(route, base, read.document.clone(), cutoff)
             .await?
@@ -427,7 +515,22 @@ impl Inner {
             Ok(found) => found,
             Err(answer) => return Ok(answer),
         };
-        let judgement = min_age::judge(&releases, age, now);
+        let mut judgement = age.map_or_else(min_age::Judgement::default, |age| {
+            min_age::judge(&releases, age, now)
+        });
+        let aged_out = judgement.held.len();
+        let denied = deny.map_or_else(Vec::new, |deny| {
+            deny.denied(
+                &listing.package,
+                releases.iter().map(|(version, _)| version.as_str()),
+                |version| protocol.version_name(version),
+            )
+        });
+        for version in &denied {
+            if !judgement.held.contains(version) {
+                judgement.held.push(version.clone());
+            }
+        }
         let held = judgement.held.clone();
         let document = read.document;
         let original = request.clone();
@@ -440,6 +543,25 @@ impl Inner {
         drop(read.held);
         let document = match written {
             Ok(Ok(document)) => document,
+            Ok(Err(Error::NotFound)) if age.is_none() => {
+                self.count_denied(route, "listing", 1);
+                info!(cache = %route.name, package = %listing.package, path = %request.path, "deny: what the request names is denied");
+                return Ok(with_note(
+                    with_outcome(
+                        plain(
+                            StatusCode::FORBIDDEN,
+                            &format!(
+                                "forbidden: what {} names is on this cache's denylist",
+                                request.path
+                            ),
+                        ),
+                        "denied",
+                        None,
+                    ),
+                    "denied",
+                    held.len(),
+                ));
+            }
             Ok(Err(Error::NotFound)) => {
                 self.count_withheld(route, "listing", Mode::Enforce, 1);
                 info!(cache = %route.name, package = %listing.package, path = %request.path, "min_age: withheld; what the request names is held");
@@ -447,9 +569,10 @@ impl Inner {
                     route,
                     request,
                     &format!(
-                        "withheld by min_age: what {} names was released less than {} ago",
+                        "withheld by min_age or the denylist: what {} names was released less \
+                         than {} ago, or is denied",
                         request.path,
-                        HumanAge(age)
+                        HumanAge(age.unwrap_or_default())
                     ),
                     held.len(),
                 ));
@@ -463,9 +586,13 @@ impl Inner {
                 ));
             }
         };
-        if !held.is_empty() {
-            self.count_withheld(route, "version", Mode::Enforce, held.len() as u64);
-            info!(cache = %route.name, package = %listing.package, held = held.len(), versions = %held.join(" "), "min_age: versions left out of a listing");
+        if aged_out > 0 {
+            self.count_withheld(route, "version", Mode::Enforce, aged_out as u64);
+            info!(cache = %route.name, package = %listing.package, held = aged_out, versions = %held[..aged_out].join(" "), "min_age: versions left out of a listing");
+        }
+        if !denied.is_empty() {
+            self.count_denied(route, "version", denied.len() as u64);
+            info!(cache = %route.name, package = %listing.package, denied = denied.len(), versions = %denied.join(" "), "deny: versions left out of a listing");
         }
         let entry = self
             .store_filtered(
@@ -973,7 +1100,7 @@ impl Inner {
     /// Counts held versions or refused artefacts.
     fn count_withheld(&self, route: &Route, what: &'static str, mode: Mode, count: u64) {
         let [cache, ecosystem] = attributes(route);
-        self.metrics.withheld.add(
+        self.metrics.policy.withheld.add(
             count,
             &[
                 cache,

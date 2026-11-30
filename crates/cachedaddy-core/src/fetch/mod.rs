@@ -316,6 +316,12 @@ impl Fetcher {
         self.inner.idle().await;
     }
 
+    /// Whether a fetch of `key` is in flight.
+    #[cfg(test)]
+    pub(crate) fn fetching(&self, key: &EntryKey) -> bool {
+        self.inner.in_flight(key).is_some()
+    }
+
     /// The hot index's size: entries, bytes, and entries evicted so far.
     #[cfg(test)]
     pub(crate) fn index_stats(&self) -> (usize, u64, u64) {
@@ -1043,11 +1049,20 @@ impl Inner {
         request: Request,
         plan: Plan,
     ) -> Result<Response> {
-        // A cache's minimum release age judges the request first: a listing is served filtered,
-        // a held artefact refused.
+        // A cache's minimum release age and denylist judge the request first: a listing is
+        // served filtered, a held or denied artefact refused.
         let mut released = None;
-        if let Some(policy) = route.min_age.clone() {
-            match self.aged(&route, &request, &plan, &policy).await? {
+        if let Some(deny) = &route.deny
+            && let Some(refused) = self.denied_artefact(&route, &request, &plan, deny)
+        {
+            return Ok(refused);
+        }
+        if route.min_age.is_some() || route.deny.is_some() {
+            let (policy, deny) = (route.min_age.clone(), route.deny.clone());
+            match self
+                .aged(&route, &request, &plan, policy.as_deref(), deny.as_deref())
+                .await?
+            {
                 aged::Judged::Answer(response) => return Ok(response),
                 aged::Judged::Serve(at) => released = at,
             }
@@ -1109,7 +1124,7 @@ impl Inner {
         let answer = match answer {
             Ok(answer) => answer,
             Err(Failure::Held { message, until }) => {
-                self.metrics.held.add(1, &attributes(route));
+                self.metrics.upstream.held.add(1, &attributes(route));
                 return with_outcome(
                     held_response(
                         until,
@@ -1258,15 +1273,18 @@ impl Inner {
         };
         let attributes = attributes(&route);
         // Whatever is found is pinned before it is used; a pin that had to wait for an eviction
-        // of it looks again, since what was found may be gone.
-        let (stale, pin) = loop {
+        // of it looks again, since what was found may be gone. A miss joins the key's fetch in
+        // flight, or leads one.
+        let (flight, leader, stale, pin) = loop {
+            // A fetch leaves only after its commit: see `join_or_lead`.
+            let was_in_flight = self.in_flight(&key).is_some();
             let now = SystemTime::now();
             let found = self.traced_lookup(&route, &key).await?;
             let mut stale = None;
             let mut current = None;
             match found {
                 Some(negative @ Cached::Negative { .. }) => {
-                    self.metrics.negative_hits.add(1, &attributes);
+                    self.metrics.requests.negative_hits.add(1, &attributes);
                     let response = with_outcome(remembered(&negative), "negative", None);
                     return Ok(with_served(response, &key, None, None));
                 }
@@ -1296,7 +1314,7 @@ impl Inner {
                             .serve_entry(&route, &request, &plan, &key, &entry, None, pin)
                             .await?
                         {
-                            self.metrics.hits.add(1, &attributes);
+                            self.metrics.requests.hits.add(1, &attributes);
                             let response = with_outcome(response, "hit", None);
                             return Ok(with_served(response, &key, Some(entry.fetched_at), None));
                         }
@@ -1314,22 +1332,11 @@ impl Inner {
             // The fetch, if this request leads it, holds this pin for its life: its key, and the
             // stale entry it may renew.
             let (pin, waited) = self.pins.pin(Some(&key), current).await;
-            if !waited {
-                break (stale, pin);
+            if waited {
+                continue;
             }
-        };
-
-        let (flight, leader) = {
-            let mut flights = self.flights.lock().unwrap_or_else(PoisonError::into_inner);
-            if let Some(flight) = flights.get(&key) {
-                (Arc::clone(flight), false)
-            } else {
-                let flight = Flight::new();
-                if let Some(stale) = &stale {
-                    let _ = flight.stale_fetched_at.set(stale.fetched_at);
-                }
-                flights.insert(key.clone(), Arc::clone(&flight));
-                (flight, true)
+            if let Some((flight, leader)) = self.join_or_lead(&key, stale.as_ref(), was_in_flight) {
+                break (flight, leader, stale, pin);
             }
         };
         let stale_copy = stale.clone();
@@ -1348,10 +1355,35 @@ impl Inner {
             let task = Arc::clone(&self).spawn_fetch(Arc::clone(&flight), job);
             let _ = flight.task.set(task.abort_handle());
         } else {
-            self.metrics.coalesced.add(1, &attributes);
+            self.metrics.requests.coalesced.add(1, &attributes);
         }
         self.serve_flight(&route, &request, &plan, &key, &flight, leader, stale_copy)
             .await
+    }
+
+    /// The fetch in flight for `key` to join, or a new one this request leads (renewing `stale`,
+    /// if any), and whether it leads; `None` if a fetch that `was_in_flight` before the lookup
+    /// has left since: it committed (or failed) after the lookup began, so the request looks
+    /// again rather than fetch the key a second time.
+    fn join_or_lead(
+        &self,
+        key: &EntryKey,
+        stale: Option<&Entry>,
+        was_in_flight: bool,
+    ) -> Option<(Arc<Flight>, bool)> {
+        let mut flights = self.flights.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(flight) = flights.get(key) {
+            return Some((Arc::clone(flight), false));
+        }
+        if was_in_flight {
+            return None;
+        }
+        let flight = Flight::new();
+        if let Some(stale) = stale {
+            let _ = flight.stale_fetched_at.set(stale.fetched_at);
+        }
+        flights.insert(key.clone(), Arc::clone(&flight));
+        Some((flight, true))
     }
 
     /// What the fetch has got to, once it has started; or, when the fetch revalidates `stale`
@@ -1416,8 +1448,11 @@ impl Inner {
         };
         debug!(cache = %route.name, key = %key.key, ?limit, "the revalidation is taking longer than revalidate_timeout; serving the stale copy");
         let attributes = attributes(route);
-        self.metrics.revalidate_timeouts.add(1, &attributes);
-        self.metrics.stale.add(1, &attributes);
+        self.metrics
+            .requests
+            .revalidate_timeouts
+            .add(1, &attributes);
+        self.metrics.requests.stale.add(1, &attributes);
         let response = with_outcome(response, "stale", None);
         Ok(Some(with_served(
             response,
@@ -1496,7 +1531,7 @@ impl Inner {
                 }
             }
             State::Settled(Settled::Stale(entry)) => {
-                self.metrics.stale.add(1, &attributes(route));
+                self.metrics.requests.stale.add(1, &attributes(route));
                 let (pin, _) = self.pins.pin(Some(key), Some(entry.digest)).await;
                 match self
                     .serve_entry(
@@ -1523,7 +1558,7 @@ impl Inner {
             State::Settled(Settled::Status(status, message)) => plain(status, &message),
             State::Settled(Settled::Missing(status, answer)) => missing(status, &answer),
             State::Settled(Settled::Held(until, message)) => {
-                self.metrics.held.add(1, &attributes(route));
+                self.metrics.upstream.held.add(1, &attributes(route));
                 held_response(until, &message)
             }
         };
@@ -1945,7 +1980,7 @@ impl Inner {
         };
         let mut stale = job.stale.as_ref();
         if stale.is_some() {
-            self.metrics.revalidations.add(1, &attributes);
+            self.metrics.requests.revalidations.add(1, &attributes);
         }
         if let Some(old) = stale
             && let Some(field) = route.protocol.head_validator(&job.plan)
@@ -1998,7 +2033,7 @@ impl Inner {
                     flight.settle(Settled::Stale(old.clone()));
                     return true;
                 }
-                self.metrics.misses.add(1, &attributes);
+                self.metrics.requests.misses.add(1, &attributes);
                 if job.plan.rewrite {
                     self.rewrite(flight, job, answer).await;
                 } else {
@@ -2006,7 +2041,7 @@ impl Inner {
                 }
             }
             Ok(answer) if answer.status == StatusCode::NOT_MODIFIED && stale.is_some() => {
-                self.metrics.not_modified.add(1, &attributes);
+                self.metrics.requests.not_modified.add(1, &attributes);
                 if let Some(old) = stale
                     && self.renew_entry(flight, job, old, &answer.headers).await == Renewal::Gone
                 {
@@ -2127,7 +2162,10 @@ impl Inner {
         let headers = answer.headers.clone();
         // A HEAD has no body; reading its end records the call's duration.
         let _ = answer.read_whole(0, &self.metrics).await;
-        self.metrics.not_modified.add(1, &attributes(route));
+        self.metrics
+            .requests
+            .not_modified
+            .add(1, &attributes(route));
         self.renew_entry(flight, job, old, &headers).await
     }
 
@@ -2433,6 +2471,7 @@ impl Inner {
         };
         if let Some(reason) = mismatch {
             self.metrics
+                .upstream
                 .verification_failures
                 .add(1, &attributes(route));
             error!(cache = %route.name, key = %job.key.key, reason, "verification failed; nothing stored");
@@ -2673,6 +2712,7 @@ impl Inner {
         error!(cache = %route.name, stage, %error, "the disk is full; this fetch is not stored, and eviction runs now");
         let [cache, ecosystem] = attributes(route);
         self.metrics
+            .storage
             .disk_full
             .add(1, &[cache, ecosystem, KeyValue::new("stage", stage)]);
         self.pins.disk_full();

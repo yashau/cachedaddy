@@ -663,6 +663,33 @@ logged with the principal. A few MB from the internet:
 
 ```sh
 ./purge.sh setup purge stop
+
+## The version denylist
+
+[deny.sh](deny.sh) runs on its own unit (`cachedaddy-policy`, plain HTTP on port 18157, admin on
+`127.0.0.1:28157`, data in `/var/lib/cachedaddy-policy`) with an npm cache that denies the newest
+`lodash@4.17.x` in `deny` and a PyPI cache that denies `six@1.17.0` in its `deny_file`. `resolve`
+shows a range resolving past the denied version (npm's `~4.17.0` to the 4.17.x before it, pip to
+1.16.0), the exact pins
+failing to resolve, and the artefacts, fetched as a lockfile would (`npm ci` with the version
+locked; the wheel's URL), refused with 403; `reload` denies `six@1.16.0` too in the file and
+sends SIGHUP, and pip then gets 1.15.0. `E2E_DENY_*` at its top change the packages and versions.
+A few MB from the internet:
+
+```sh
+./deny.sh setup resolve reload stop
+```
+
+[deny-downloads.sh](deny-downloads.sh) covers the protocols whose listings are signed or name no
+versions, where only downloads are refused: on the same unit, an OCI cache (ghcr.io) denying
+`ghcr.io/containerd/busybox@1.36`, a Maven cache (Maven Central) denying
+`org.apache.commons:commons-lang3@3.17` (equal to `3.17.0` as Maven compares versions) and an apt
+cache (archive.ubuntu.com, the client's own release) denying `jq@*`. `downloads` has podman, mvn
+and apt-get each refused the denied one with the cache's 403 and fetch another, and checks that
+nothing denied went upstream. `E2E_DENY_*` at its top change the entries and the packages.
+
+```sh
+./deny-downloads.sh setup downloads stop
 ```
 
 ## Round 3: the full run before a release candidate

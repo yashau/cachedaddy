@@ -126,6 +126,10 @@ change.
 - **Rate limits respected.** An upstream that answers 429, or 503 with `Retry-After`, is left
   alone until then, by every replica: stale copies are served, and misses get 503 with
   `Retry-After` instead of piling more requests on the upstream.
+- **Denylist.** `deny = ["event-stream@3.3.6", "flatmap-stream@*"]` (and a `deny_file`, read
+  again on SIGHUP): denied versions leave the listings resolvers read, and every download of one
+  is refused with 403, for npm, PyPI, crates, Go and Composer; for apt, OCI, Maven and TUF,
+  whose listings are signed or name no versions, every download of one is refused.
 - **No surprises.** Nothing falls back behind the client's back: a failure reaches the client,
   which then follows its own documented fallback. Ranges are served from storage, even while the
   object is still arriving. Metadata travels compressed (zstd, brotli, gzip), stored once per

@@ -682,7 +682,7 @@ impl Client {
                 hold = ?hold,
                 "the upstream asked the cache to slow down; holding it: stale copies are served and misses answered 503 until then"
             );
-            self.metrics.holds.add(
+            self.metrics.upstream.holds.add(
                 1,
                 &[
                     KeyValue::new("cache", call.route.name.as_str().to_owned()),
@@ -910,6 +910,7 @@ impl Client {
         group: Option<&str>,
         timeouts: Timeouts,
     ) -> Result<Answer, Failure> {
+        let duration = &self.metrics.upstream.client_duration;
         let verb = outgoing.method().clone();
         let uri = outgoing.uri().clone();
         let resend = matches!(verb, http::Method::GET | http::Method::HEAD).then(|| {
@@ -952,9 +953,7 @@ impl Client {
                     "request"
                 };
                 attributes.push(KeyValue::new("error.type", kind));
-                self.metrics
-                    .client_duration
-                    .record(started.elapsed().as_secs_f64(), &attributes);
+                duration.record(started.elapsed().as_secs_f64(), &attributes);
                 self.failed(route, group);
                 let cause = chain(&error);
                 let message = format!("{} {uri}: {kind} failed: {cause}", verb.as_str());
@@ -967,9 +966,7 @@ impl Client {
             }
             Err(_) => {
                 attributes.push(KeyValue::new("error.type", "timeout"));
-                self.metrics
-                    .client_duration
-                    .record(started.elapsed().as_secs_f64(), &attributes);
+                duration.record(started.elapsed().as_secs_f64(), &attributes);
                 self.failed(route, group);
                 return Err(Failure::Unreachable(format!(
                     "{} {uri}: no response within {}",
@@ -994,9 +991,7 @@ impl Client {
         // ends at its head. A 200's (or a part's) ends with its body.
         let recorded = !matches!(parts.status, StatusCode::OK | StatusCode::PARTIAL_CONTENT);
         if recorded {
-            self.metrics
-                .client_duration
-                .record(started.elapsed().as_secs_f64(), &attributes);
+            duration.record(started.elapsed().as_secs_f64(), &attributes);
         }
         Ok(Answer {
             status: parts.status,
@@ -1204,6 +1199,7 @@ impl Upstream {
             self.attributes.push(KeyValue::new("error.type", kind));
         }
         self.metrics
+            .upstream
             .client_duration
             .record(self.started.elapsed().as_secs_f64(), &self.attributes);
     }
@@ -1233,6 +1229,7 @@ impl Stream for Upstream {
                     let deadline = Instant::now() + this.read_timeout;
                     this.sleep.as_mut().reset(deadline);
                     this.metrics
+                        .upstream
                         .upstream_bytes
                         .add(data.len() as u64, &this.attributes[3..5]);
                     this.bytes += data.len() as u64;

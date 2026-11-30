@@ -138,6 +138,25 @@ impl Tuf {
 }
 
 impl cachedaddy_api::Protocol for Tuf {
+    /// A target file of a consistent snapshot (`targets/<dir>/<hex>.<name>`) is version `<hex>`
+    /// of the target `<dir>/<name>`: a denylist entry `trusted_root.json@<sha256>` refuses that
+    /// file, whatever signed metadata names it.
+    fn artefact_version(&self, request: &Request, _plan: &Plan) -> Option<(String, String)> {
+        match path::parse(&request.path).ok()? {
+            Target::File {
+                hash: Some(hash),
+                name,
+                ..
+            } => Some((name, hash)),
+            _ => None,
+        }
+    }
+
+    /// Digests in lowercase hex.
+    fn version_name(&self, version: &str) -> String {
+        version.trim().to_lowercase()
+    }
+
     fn classify(&self, request: &Request) -> Result<Plan> {
         if !matches!(request.method, Method::Get | Method::Head) {
             return Err(Error::Unsupported(

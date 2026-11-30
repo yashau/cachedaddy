@@ -244,7 +244,9 @@ fetches. The first request starts it on its own task; it asks the `Coordinator` 
 every 250 ms apart, and the latest renewal released when the fetch ends, or, for a fetch stopped
 at the end of a shutdown's grace, from a task of its own that the shutdown waits for up to 5 s).
 A lease another replica holds is waited for, not answered with a 503: see *Coalescing*. Every later request joins until the entry is committed and the
-fetch leaves the map, and reads the spool from byte 0. No client leaving cancels the fetch, and
+fetch leaves the map, and reads the spool from byte 0; a request whose lookup missed while the
+key's fetch was still in the map, and that finds it gone, looks up again, so it is served the
+commit rather than fetching the key twice. No client leaving cancels the fetch, and
 when the last one leaves it still runs to completion and commits, so a retry hits and a shutdown
 drain finishes it. A failure reaches every waiter: before the response head as a status (502,
 504 for a timeout), after it as an aborted body. Waiters are not retried for them: the failure is
@@ -1596,6 +1598,64 @@ shorter age) and a reload (SIGHUP).
 another replica leads (*Streaming between replicas*), so a held artefact is never streamed from
 another replica either, whatever that replica's own policy; and an artefact another replica
 stored is judged by its recorded release time, or its listing, like any other.
+
+## Version denylist
+
+Versions an operator never wants served, such as a release found to be malicious, whatever its
+age (`crates/cachedaddy-core/src/deny.rs`). A cache's `deny` lists entries `<package>@<version>`,
+or `<package>@*` for every version of a package; `deny_file` names a file of more, one a line,
+blank lines and `#` comments ignored. Both are read when the configuration is loaded and again on
+every reload (SIGHUP), so an advisory feed compiled outside the cache (a cron job writing the
+file) applies without a restart; a file that cannot be read, or holds a bad entry, rejects the
+reload and the running list stays. The last `@` splits an entry, so npm's scoped names need
+nothing special (`@scope/name@1.0.0`).
+
+```toml
+[[cache]]
+name = "npm"
+type = "npm"
+hosts = ["npm.example.org"]
+deny = ["event-stream@3.3.6", "ua-parser-js@0.7.29", "flatmap-stream@*"]
+deny_file = "/etc/cachedaddy/npm-deny.txt"
+```
+
+It goes through the protocol hooks the minimum release age uses (`Protocol::aged`, `withhold`),
+so where a protocol rewrites listings for `min_age` (npm, PyPI, crates, Go, Composer):
+- *Listings* are served without the denied versions, so a range resolves to another one, and a
+  pointer to a denied version (npm's `latest`) moves to the newest one left. The filtered listing
+  is an entry of its own, keyed by the list's digest (`#deny=<12 hex>`) besides the age, so a
+  changed list makes new ones. A listing request that names a denied version is refused with 403.
+- *Artefacts* of a denied version are refused with 403 (`forbidden: <package> <version> is on this
+  cache's denylist`, worded by the protocol's `error_document`), before any age is judged and
+  without asking upstream: 403 rather than the 404 a held version gets, since a denied version
+  never becomes available, and a client that moves on after a 404 (the go command to `direct`)
+  must not fetch it elsewhere. Which package and version a download is comes from
+  `Protocol::artefact_version`, by default the artefact `Protocol::aged` names.
+- Names are matched as the protocol normalises them (`Protocol::package_name`), versions as it
+  normalises those (`Protocol::version_name`): PyPI's PEP 440 normal form, read out of a file's
+  name where the listing names files (`1.0`, `1.0.0` and `v1.0` are one version; trailing zero
+  release segments, separators and spellings such as `alpha` or `-1` for `.post1` normalised);
+  Go's with its leading `v`; elsewhere a leading `v` or `=` dropped (semver versions are
+  otherwise compared as written: `1.0.0` and `1.0.0+build` differ, as registries list them).
+- The denylist is always enforced; a `min_age` in `report` mode reports the age and still
+  withholds what the denylist names.
+- Counted in `cachedaddy.denied` (`what`: `version` left out of a listing, `artefact` refused,
+  `listing` refused) and logged at INFO with the versions.
+
+**Downloads only**, where listings are signed or name no versions to filter, so they are never
+changed: each protocol names its downloads in `Protocol::artefact_version` alone, and a
+client pinned to a denied version is refused its download (a resolver may still pick it, and
+then fails on it).
+
+| Protocol | What is refused | Package and version |
+|---|---|---|
+| apt | `pool/` files: `.deb`, `.udeb`, `.ddeb`, `.dsc` | `<name>_<version>_<arch>.deb` and `<source>_<version>.dsc` (Debian Policy 4.5.1, dpkg-name); the version without its epoch, which file names leave out, so `jq@1:1.7.1-3` and `jq@1.7.1-3` are one entry |
+| OCI | manifests, by tag or digest (blobs are named by a refused manifest) | `<registry>/<name>` as the stats group names it (`docker.io/library/alpine`), lowercase; the tag as written (`v1.2` and `1.2` are two tags), or `sha256:<hex>` |
+| Maven | a version's files, a release's or a SNAPSHOT's, with their checksums and signatures | `groupId:artifactId` and the base version, compared as Maven's `ComparableVersion` does: case, trailing zeros and a final `final`, `ga` or `release` qualifier ignored (`1.0`, `1.0.0` and `1.0-Final` are one version) |
+| TUF | a consistent snapshot's target files (`targets/<dir>/<hex>.<name>`) | the target `<dir>/<name>` and its digest, lowercase |
+
+Cached copies of a denied version are kept, never served while it is denied; `POST /purge` (see
+*Eviction*) drops them if wanted. The generic cache names no versions, so it has no denylist.
 
 ## Protocol modules
 
@@ -4717,7 +4777,7 @@ secrets as `"<redacted>"` (or `"<redacted, read from /path>"`, see *Secrets from
 | `[stats]` | `interval`: how often counts are flushed to the metadata store (default `60s`, at least `1s`); `hourly_retention` (default `7d`), `daily_retention` (default `90d`); `max_groups`: groups counted on their own per cache and bucket (default `1000`, the rest `~other`); `clients`: named address prefixes, `{ ci = ["10.1.0.0/16"] }`; `bucket`: an hour's length (default `1h`; shorter only for tests). See *Stats history* |
 | `[min_age]` | `age` (none) and `mode` (`enforce` or `report`): the minimum release age of every cache whose protocol supports one and that sets none of its own (see *Minimum release age*) |
 | `[eviction]` | `interval`: how often the evictor runs (default `5m`, at least `1s`); `low_water`: the percentage of a size limit usage is brought down to once past it (default `95`, 1 to 100); `orphan_grace`: how long an unreferenced blob is kept before it is deleted (default `10m`); with replicas it also sets when a read is leased (after half of it) and how long the hot index serves an entry before reading the store again (a quarter, at most a minute), so keep it well above a coordinator round trip and the replicas' clock skew. The limits are `[limits] max_size` and each cache's `max_size` and `max_idle` |
-| `[[cache]]` | `name`; `type`: the protocol plugin; `hosts`: at least one, the rest aliases; `path_prefix` (default `/`); `allow`; `max_size`; `max_idle`; `max_request_body` (default `1MiB`); `fetch`, a table: `connect_timeout` (`10s`), `response_timeout` (`30s`), `read_timeout` (`60s`), `max_redirects` (`5`, at most 20), `redirect_hosts` (none), `redirect_private` (none: address prefixes a redirect or token realm on another host may reach although not public, see *The fetcher*), `negative_ttl` (the protocol's), `stale_if_error` (`1d`), `revalidate_timeout` (none: wait for every revalidation), `rate_limit_hold` (`1m`: a 429 without `Retry-After`), `max_hold` (`1h`; `0ms` turns holds on upstreams off), `headers` (upstream credentials, secrets), `trace_context` (`false`: send `traceparent` to the upstream's own origin, see *Exporters*), `parts` (`4`, from 1 to 16: connections per object fetched in parts), `part_size` (`16MiB`, at least `1MiB`), `parts_above` (`64MiB`; see *The fetcher*, *Parts*), `upstreams` (none: timeouts per upstream URL prefix, each of the three keys, the rest the table's; see *The fetcher*, *Upstream client*); `job_token`, a table: the cache's job-token validator, `type` and its keys (see below); `auth`: the `[[auth]]` schemes whose principals may use it (none: anonymous); `anonymous_from`: address prefixes admitted without a credential on a cache with `auth` (none; see *Client authentication*); `min_age`, a table: `age`, `mode`, `exempt`, `packages`, each falling back to `[min_age]` (see *Minimum release age*). Every other key is the plugin's |
+| `[[cache]]` | `name`; `type`: the protocol plugin; `hosts`: at least one, the rest aliases; `path_prefix` (default `/`); `allow`; `max_size`; `max_idle`; `max_request_body` (default `1MiB`); `fetch`, a table: `connect_timeout` (`10s`), `response_timeout` (`30s`), `read_timeout` (`60s`), `max_redirects` (`5`, at most 20), `redirect_hosts` (none), `redirect_private` (none: address prefixes a redirect or token realm on another host may reach although not public, see *The fetcher*), `negative_ttl` (the protocol's), `stale_if_error` (`1d`), `revalidate_timeout` (none: wait for every revalidation), `rate_limit_hold` (`1m`: a 429 without `Retry-After`), `max_hold` (`1h`; `0ms` turns holds on upstreams off), `headers` (upstream credentials, secrets), `trace_context` (`false`: send `traceparent` to the upstream's own origin, see *Exporters*), `parts` (`4`, from 1 to 16: connections per object fetched in parts), `part_size` (`16MiB`, at least `1MiB`), `parts_above` (`64MiB`; see *The fetcher*, *Parts*), `upstreams` (none: timeouts per upstream URL prefix, each of the three keys, the rest the table's; see *The fetcher*, *Upstream client*); `job_token`, a table: the cache's job-token validator, `type` and its keys (see below); `auth`: the `[[auth]]` schemes whose principals may use it (none: anonymous); `anonymous_from`: address prefixes admitted without a credential on a cache with `auth` (none; see *Client authentication*); `min_age`, a table: `age`, `mode`, `exempt`, `packages`, each falling back to `[min_age]` (see *Minimum release age*); `deny`: versions never served, `<package>@<version>` or `<package>@*`, and `deny_file`: a file of more, one a line, read again on every reload (see *Version denylist*). Every other key is the plugin's |
 | `[cache.job_token]`, `type = "github"` | the Actions cache's job-token validator (`cachedaddy-auth-github`): `issuer` (`https://token.actions.githubusercontent.com`, which a runtime token's `iss` must equal exactly); `jwks_url` (none: the issuer's discovery document names it); `jwks_file` (none: a pinned key set for a site without internet access, never fetched, valid until the issuer rotates its keys); `leeway` (`60s`, the clock skew allowed on `exp` and `nbf`); `refresh` (`1h`); `cooldown` (`30s`, the least time between fetches for tokens naming unknown keys); `timeout` (`10s`) |
 | `[blob]`, `[metadata]` | `type`, then the plugin's keys. Both required. `type = "fs"`: `path`. `type = "s3"`: see *Blob store*, *S3*. `type = "redb"`: `path`; `cache_size` (default `64MiB`). `type = "postgres"`: `url` (a secret) or `host`, `hostaddr`, `port`, `user`, `password` (a secret), `database`, each else from libpq's `PG*` variables; `schema` (default `cachedaddy`); `tls` (`verify-full`, `verify-ca`, `require`, `disable`; default `verify-full`); `ca_file`; `pool` (`max_connections` 16, `min_connections` 0, `acquire_timeout` `10s`, `idle_timeout` `10m`, `max_lifetime` `30m`, `statement_timeout` `30s`): see *Metadata store* |
 | `[coordination]` | `type`: `in-process` (the default when the section is left out; no keys) or `postgres`: `lease` (default `30s`, at least `1s`), `owner` (what other replicas are told holds a lease; default the host name and process id; with `[internal]`, set from it and refused here), and the connection keys of `[metadata] type = "postgres"`: see *Coalescing* |

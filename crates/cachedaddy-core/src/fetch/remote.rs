@@ -65,7 +65,8 @@ impl Endpoint {
     fn refuse(&self, conn: &Conn, refusal: replica::sign::Refusal) -> Response {
         self.inner
             .metrics
-            .replica_refusals
+            .replica
+            .refusals
             .add(1, &[KeyValue::new("reason", refusal.reason())]);
         warn!(peer = %conn.peer, reason = refusal.reason(), "refused a request on the internal listener");
         plain(StatusCode::UNAUTHORIZED, "unauthorized")
@@ -155,7 +156,7 @@ fn stream_to_peer(flight: &Arc<Flight>, streaming: Streaming) -> Response {
 
 impl Inner {
     /// The fetch in flight for `key`, if any.
-    fn in_flight(&self, key: &EntryKey) -> Option<Arc<Flight>> {
+    pub(super) fn in_flight(&self, key: &EntryKey) -> Option<Arc<Flight>> {
         self.flights
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -166,7 +167,7 @@ impl Inner {
     /// Counts a fallback to waiting for the holder's commit.
     pub(super) fn fell_back(&self, job: &Job, owner: &str, fallback: &Fallback) {
         let [cache, ecosystem] = attributes(&job.route);
-        self.metrics.replica_fallbacks.add(
+        self.metrics.replica.fallbacks.add(
             1,
             &[cache, ecosystem, KeyValue::new("reason", fallback.reason())],
         );
@@ -249,7 +250,8 @@ impl Inner {
         };
         let [cache, ecosystem] = attributes(route);
         self.metrics
-            .replica_streams
+            .replica
+            .streams
             .add(1, &[cache, ecosystem, KeyValue::new("result", result)]);
         Ok(())
     }
@@ -316,6 +318,7 @@ impl Inner {
         };
         if let Some(reason) = mismatch {
             self.metrics
+                .upstream
                 .verification_failures
                 .add(1, &attributes(route));
             error!(cache = %route.name, key = %job.key.key, reason, "verification of a body streamed from another replica failed");

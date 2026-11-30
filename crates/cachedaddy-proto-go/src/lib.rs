@@ -415,6 +415,12 @@ impl cachedaddy_api::Protocol for Go {
     fn withheld_status(&self, _request: &Request) -> u16 {
         403
     }
+
+    /// With its leading `v`, as every Go version is written (`v1.2.3`): a denylist entry
+    /// `example.com/m@1.2.3` names the same version.
+    fn version_name(&self, version: &str) -> String {
+        format!("v{}", version.trim().trim_start_matches('v'))
+    }
 }
 
 #[cfg(test)]

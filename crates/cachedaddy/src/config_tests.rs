@@ -1826,3 +1826,24 @@ fn internal_listener_mistakes_are_named() {
         ["internal.address: 127.0.0.1:9464 is another listener's"]
     );
 }
+
+#[test]
+fn deny_entries_are_package_at_version() {
+    let text = format!(
+        "{MINIMAL}\n{}",
+        r#"
+        [[cache]]
+        name = "npm"
+        type = "dummy"
+        hosts = ["npm.example.org"]
+        deny = ["left-pad@1.3.0", "@scope/name@*", "left-pad", "@1.0"]
+        "#
+    );
+    assert_eq!(
+        problems(&text, &[]),
+        [
+            "cache.npm.deny[2]: \"left-pad\" is not <package>@<version> or <package>@*",
+            "cache.npm.deny[3]: \"@1.0\" is not <package>@<version> or <package>@*",
+        ]
+    );
+}

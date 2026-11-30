@@ -35,6 +35,7 @@ use crate::settings::{Admin, Fetch, Listener};
 use crate::tests::ClosedPort;
 use crate::{Drained, InProcessCoordinator, Metrics, Route, RouteTable, Server, Spec};
 
+mod deny;
 mod dependent;
 mod hold;
 mod min_age;
@@ -968,6 +969,19 @@ impl Protocol for Proto {
         })
     }
 
+    /// `i/v/<package>/<version>/...`: a download of that version, which only this hook names (as
+    /// apt's and OCI's do); everything else as `aged` says.
+    fn artefact_version(&self, request: &Request, plan: &Plan) -> Option<(String, String)> {
+        if let Some(rest) = request.path.strip_prefix("/i/v/") {
+            let mut parts = rest.splitn(3, '/');
+            return Some((parts.next()?.to_owned(), parts.next()?.to_owned()));
+        }
+        match self.aged(request, plan)? {
+            cachedaddy_api::Aged::Artefact(a) => Some((a.package, a.version)),
+            cachedaddy_api::Aged::Listing(_) => None,
+        }
+    }
+
     fn aged(&self, request: &Request, _plan: &Plan) -> Option<cachedaddy_api::Aged> {
         min_age::aged(request)
     }
@@ -1053,6 +1067,8 @@ pub(crate) struct Setup {
     pub(crate) admin_auth: Vec<Arc<dyn cachedaddy_api::AuthScheme>>,
     /// The cache's minimum release age; none by default.
     pub(crate) min_age: Option<Arc<crate::min_age::Policy>>,
+    /// The cache's denylist; none by default.
+    pub(crate) deny: Option<Arc<crate::deny::DenyList>>,
     /// The internal listener other replicas stream from; none by default.
     pub(crate) internal: Option<crate::settings::Internal>,
     /// Timeouts of the fake upstream's own (`fetch.upstreams`, keyed by its URL and port).
@@ -1087,6 +1103,7 @@ impl Default for Setup {
             auth: Vec::new(),
             admin_auth: Vec::new(),
             min_age: None,
+            deny: None,
             internal: None,
             upstream_timeouts: None,
         }
@@ -1165,6 +1182,7 @@ impl Harness {
                 fetch
             },
             min_age: setup.min_age,
+            deny: setup.deny,
         };
         let server = Server::start(
             Spec {
@@ -2264,6 +2282,60 @@ async fn a_checksum_document_only_read_when_stored_is_waited_for_while_a_client_
     assert_eq!(h.metric("cachedaddy_verification_failures_total"), 1);
     assert_eq!(h.upstream.count("/storedwrong.sum"), 1);
     gate.add_permits(16);
+    h.stop().await;
+}
+
+/// A checksum document only read when stored, missed in the store while its fetch was
+/// committing and found no longer in flight after, is looked up again: the object is still
+/// verified against it.
+#[tokio::test]
+async fn a_checksum_document_committed_during_its_lookup_still_verifies_the_object() {
+    let put = Arc::new(Semaphore::new(0));
+    let gate = Arc::new(crate::evict::tests::Gate::new());
+    let h = Harness::with(Setup {
+        wrap: Some(Box::new({
+            let put = Arc::clone(&put);
+            let gate = Arc::clone(&gate);
+            move |blob, metadata| {
+                let blob: Arc<dyn BlobStore> = Arc::new(SlowPut {
+                    inner: blob,
+                    gate: put,
+                });
+                let metadata: Arc<dyn MetadataStore> = Arc::new(crate::evict::tests::Gated {
+                    inner: metadata,
+                    gate,
+                });
+                (blob, metadata)
+            }
+        })),
+        ..Setup::default()
+    })
+    .await;
+    // The document's client has every byte; its commit is held.
+    let document = Reply::read(h.send("GET", "/h/storedwrong.sum", &[]).await).await;
+    assert_eq!(document.status, 200);
+    // The object's fetch looks the document up in the store, reads nothing, and stops there.
+    let key = Harness::key("/h/storedwrong.sum");
+    *gate.at_get_of.lock().unwrap() = Some(key.clone());
+    let arrived = gate.arrived.notified();
+    let wrong = tokio::spawn({
+        let address = h.address;
+        async move { Reply::read(send_to(address, "/n/storedwrong").await).await }
+    });
+    arrived.await;
+    // Meanwhile the document commits and its fetch leaves.
+    put.add_permits(16);
+    while h.fetcher.fetching(&key) {
+        tokio::task::yield_now().await;
+    }
+    gate.release.add_permits(1);
+    let wrong = wrong.await.unwrap();
+    assert!(
+        wrong.body.is_err(),
+        "verified against the document committed meanwhile"
+    );
+    assert_eq!(h.metric("cachedaddy_verification_failures_total"), 1);
+    assert_eq!(h.upstream.count("/storedwrong.sum"), 1);
     h.stop().await;
 }
 
@@ -3387,6 +3459,75 @@ async fn a_shutdown_finishes_a_fetch_whose_clients_have_left() {
     assert_eq!(entry.size, len);
     let blob = FsBlobStore::open(dir.path().join("blobs")).await.unwrap();
     assert_eq!(blob.head(entry.digest).await.unwrap(), Some(len));
+}
+
+/// A request that misses a key a fetch is committing, then finds the fetch gone by the time
+/// it would join it, takes the fetch's commit: it never fetches the key again.
+#[tokio::test]
+async fn a_request_that_missed_a_commit_in_progress_is_served_from_it() {
+    let put = Arc::new(Semaphore::new(0));
+    let gate = Arc::new(crate::evict::tests::Gate::new());
+    let h = Harness::with(Setup {
+        wrap: Some(Box::new({
+            let put = Arc::clone(&put);
+            let gate = Arc::clone(&gate);
+            move |blob, metadata| {
+                let blob: Arc<dyn BlobStore> = Arc::new(SlowPut {
+                    inner: blob,
+                    gate: put,
+                });
+                let metadata: Arc<dyn MetadataStore> = Arc::new(crate::evict::tests::Gated {
+                    inner: metadata,
+                    gate,
+                });
+                (blob, metadata)
+            }
+        })),
+        ..Setup::default()
+    })
+    .await;
+    let len: u64 = 1 << 20;
+    let path = format!("/i/data/{len}");
+    // The first client has every byte; the fetch's commit is still running.
+    let first = Reply::read(h.send("GET", &path, &[]).await).await;
+    assert_eq!(first.body.unwrap(), data(len));
+    // The second misses the store, and stops there.
+    gate.at_get.store(true, Ordering::SeqCst);
+    let arrived = gate.arrived.notified();
+    let second = tokio::spawn({
+        let address = h.address;
+        let path = path.clone();
+        async move { Reply::read(send_to(address, &path).await).await }
+    });
+    arrived.await;
+    // Meanwhile the fetch commits and leaves.
+    put.add_permits(1);
+    h.fetcher.idle().await;
+    gate.release.add_permits(1);
+    let second = second.await.unwrap();
+    assert_eq!(second.status, 200);
+    assert_eq!(second.body.unwrap(), data(len));
+    assert_eq!(
+        h.upstream.count(&format!("/data/{len}")),
+        1,
+        "the key is fetched once"
+    );
+    h.stop().await;
+}
+
+/// A GET of `path` on the cache at `address`, its body unread.
+async fn send_to(address: SocketAddr, path: &str) -> http::Response<Incoming> {
+    let stream = TcpStream::connect(address).await.unwrap();
+    let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+        .await
+        .unwrap();
+    tokio::spawn(connection);
+    let request = http::Request::builder()
+        .uri(path)
+        .header("host", "cache.test")
+        .body(Empty::<Bytes>::new())
+        .unwrap();
+    sender.send_request(request).await.unwrap()
 }
 
 #[tokio::test]
