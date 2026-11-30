@@ -10,8 +10,11 @@ name: Miri
 # was most of the month's Actions minutes. The workspace forbids unsafe code, so what Miri can
 # find is UB in dependencies' unsafe code (and in how this code uses them) and in the pure logic;
 # a daily run catches it within a day of the merge. A scheduled run on a main that has not moved
-# since the last successful scheduled run stops at its first step. Not a required check (the
-# ruleset requires `ci` alone).
+# since the last run on main that tested it stops at its first step. GitHub may drop a schedule (the
+# first one, on 2026-11-30, was never created), so ci.yml dispatches this workflow on a push to
+# main when its last run on main is over 26 hours old. Not a required check (the
+# ruleset requires `ci` alone). A failure on main opens (or comments on) the issue "Miri failed on
+# main", assigned to FAILURE_ISSUE_ASSIGNEE; the next run on main that tests and passes closes it.
 on:
   # 02:37 UTC: off the hour, and outside 06:00-09:00 Pacific, when scheduled runs start late.
   schedule:
@@ -36,6 +39,8 @@ env:
   # installed only Rust on purpose: without this it fetched RustFS, PostgreSQL and the workflow
   # linters (11 s in run 46250921203) for a task that uses none of them.
   MISE_TASK_RUN_AUTO_INSTALL: "false"
+  # The account a failure issue is assigned to.
+  FAILURE_ISSUE_ASSIGNEE: yashau
 
 jobs:
   miri:
@@ -43,9 +48,15 @@ jobs:
     runs-on: ubuntu-24.04
     # Miri is slow and a runaway test would sit on a runner for six hours.
     timeout-minutes: 30
+    outputs:
+      # Whether the tests ran: a run that stopped at the skip check tested nothing.
+      ran: ${{ steps.changed.outputs.run }}
     steps:
-      # Before anything is installed: a scheduled run whose commit already passed a scheduled
-      # run has nothing new to check. A run by hand always runs.
+      # Before anything is installed: a scheduled run on a commit that a run on main already
+      # tested (scheduled, or dispatched by ci.yml's overdue check or by hand; passed or failed)
+      # has nothing new to check. A failure stays reported in its issue until a new commit
+      # passes, rather than being run again, and commented on, every day. A run by hand always
+      # runs.
       - id: changed
         env:
           GH_TOKEN: ${{ github.token }}
@@ -55,10 +66,10 @@ jobs:
         run: |
           run=true
           if [ "$EVENT" = schedule ]; then
-            last=$(gh api "repos/$REPOSITORY/actions/workflows/miri.yml/runs?event=schedule&status=success&branch=main&per_page=1" \
-              --jq '.workflow_runs[0].head_sha // ""')
+            last=$(gh api "repos/$REPOSITORY/actions/workflows/miri.yml/runs?status=completed&branch=main&per_page=20" \
+              --jq '[.workflow_runs[] | select(.conclusion == "success" or .conclusion == "failure")][0].head_sha // ""')
             if [ "$last" = "$SHA" ]; then
-              echo "main is still at $SHA, which passed the scheduled run before: nothing to check"
+              echo "main is still at $SHA, which a run on main tested before: nothing to check"
               run=false
             fi
           fi
@@ -92,3 +103,36 @@ jobs:
         if: steps.changed.outputs.run == 'true' && steps.sysroot.outputs.cache-hit != 'true'
       - run: mise run test:miri
         if: steps.changed.outputs.run == 'true'
+
+  # A failure on main opens or comments on the issue "Miri failed on main"; a run on main that
+  # tested and passed closes it (one that stopped at the skip check tested nothing, so it does
+  # not). Runs elsewhere report nothing. The only job with `issues: write`.
+  report:
+    name: report
+    needs: miri
+    if: >-
+      always() && github.ref == 'refs/heads/main'
+      && (needs.miri.result == 'failure'
+        || (needs.miri.result == 'success' && needs.miri.outputs.ran == 'true'))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read # the failed job's log
+      issues: write # the failure issue and its label
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: scripts/ci-issue.sh
+          sparse-checkout-cone-mode: false
+      - run: scripts/ci-issue.sh "$OUTCOME" "Miri failed on main"
+        env:
+          OUTCOME: ${{ needs.miri.result }}
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+          SHA: ${{ github.sha }}
+          SERVER_URL: ${{ github.server_url }}
+          API_URL: ${{ github.api_url }}
+          FAILED_JOB: miri

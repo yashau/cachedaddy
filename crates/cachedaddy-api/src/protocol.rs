@@ -35,8 +35,8 @@ pub trait Protocol: Send + Sync + Debug {
     fn classify(&self, request: &Request) -> Result<Plan>;
 
     /// Rewrites a fetched document that [`Plan::rewrite`] marked, so its links name the cache at
-    /// [`Request::base_url`]. Gets the upstream's headers and body; returns what is stored and
-    /// served.
+    /// [`Request::base_url`]. Gets the upstream's headers (the core's stored fields and the
+    /// protocol's own, [`Protocol::stored_fields`]) and body; returns what is stored and served.
     ///
     /// # Errors
     ///
@@ -154,6 +154,28 @@ pub trait Protocol: Send + Sync + Debug {
         Err(Error::NotFound)
     }
 
+    /// The plan for a request classified [`Class::Dependent`] when its
+    /// [`Protocol::dependency`] cannot be had: not found upstream, refused, or failed with
+    /// nothing cached to serve. For a protocol whose request can be served without the document,
+    /// only less well: a GitHub release asset is fetched unverified when its release's JSON (which
+    /// names its digest) is out of reach, as it would be without the JSON at all. Any class but
+    /// [`Class::Dependent`]. The default, `None`, answers the client as the dependency failed
+    /// (404 for one not found, else 502).
+    fn unresolved(&self, request: &Request) -> Option<Plan> {
+        let _ = request;
+        None
+    }
+
+    /// Whether the cache's configured upstream fields (`fetch.headers`, its credentials) go
+    /// with `upstream`, to that upstream's own origin. A protocol whose plans reach two services
+    /// with one cache may keep a token to the one it belongs to: a GitHub release cache sends its
+    /// API token to the API alone, never to the download host. The default, `true`, sends them
+    /// with every plan's upstream request.
+    fn upstream_credentials(&self, upstream: &UpstreamRequest) -> bool {
+        let _ = upstream;
+        true
+    }
+
     /// How long an upstream 404 or 410 is remembered, so clients probing many repositories (R5)
     /// do not each ask upstream. The cache's `fetch.negative_ttl` overrides it; zero turns
     /// negative caching off. The default is one minute.
@@ -224,9 +246,10 @@ pub trait Protocol: Send + Sync + Debug {
     /// Upstream response fields stored with an entry and replayed to clients, besides the ones
     /// the core always keeps (`content-type` and the rest), for clients that read an
     /// ecosystem's own metadata from them: a Maven repository's `x-checksum-sha1`, which saves
-    /// Maven Resolver and Gradle a request for the `.sha1` file. Names lowercase. Kept only for
-    /// a body stored as upstream sent it: a rewritten document never gets them, and a
-    /// pass-through answer gets them as upstream sent them. The default names none.
+    /// Maven Resolver and Gradle a request for the `.sha1` file. Names lowercase. A rewritten
+    /// document is handed them with its other fields and keeps those its rewrite returns (a
+    /// paginated answer's `Link`, pointed at the cache); a pass-through answer gets them as
+    /// upstream sent them. The default names none.
     fn stored_fields(&self) -> &'static [&'static str] {
         &[]
     }
@@ -356,6 +379,14 @@ pub trait Protocol: Send + Sync + Debug {
     fn compressible(&self, plan: &Plan) -> bool {
         let _ = plan;
         false
+    }
+
+    /// Whether the object `plan` fetches may be fetched from upstream in parts, with `Range`
+    /// (R20), when it is large and its upstream offers ranges with a strong validator. Never a
+    /// volatile index: some upstream caches answer a range of a changed file wrongly. The
+    /// default allows it for an immutable object only.
+    fn fetch_in_parts(&self, plan: &Plan) -> bool {
+        matches!(plan.class, Class::Immutable)
     }
 
     /// Upstream response fields kept with each entry of `plan`, besides the ones the core keeps

@@ -25,6 +25,7 @@ mod flight;
 mod hold;
 pub(crate) mod hygiene;
 pub(crate) mod memory;
+mod parts;
 mod range;
 mod spool;
 pub(crate) mod stream;
@@ -1050,9 +1051,7 @@ impl Inner {
         let body = if request.method == Method::Head {
             Body::empty()
         } else {
-            Body::stream(ByteStream::new(
-                answer.into_stream(route.fetch.read_timeout.0, &self.metrics),
-            ))
+            Body::stream(ByteStream::new(answer.into_stream(&self.metrics)))
         };
         let mut response = Response::new(body);
         *response.status_mut() = status;
@@ -1896,7 +1895,7 @@ impl Inner {
             }
             Ok(answer) if matches!(answer.status, StatusCode::NOT_FOUND | StatusCode::GONE) => {
                 let status = answer.status;
-                let kept = self.missing_answer(job, answer).await;
+                let kept = self.missing_answer(answer).await;
                 self.remember_missing(flight, job, status, None, kept);
             }
             // Still refused once the token flow ran.
@@ -2007,9 +2006,7 @@ impl Inner {
         let _ = flight.upstream.set(answer.elapsed);
         let headers = answer.headers.clone();
         // A HEAD has no body; reading its end records the call's duration.
-        let _ = answer
-            .read_whole(0, route.fetch.read_timeout.0, &self.metrics)
-            .await;
+        let _ = answer.read_whole(0, &self.metrics).await;
         self.metrics.not_modified.add(1, &attributes(route));
         self.renew_entry(flight, job, old, &headers).await
     }
@@ -2101,7 +2098,7 @@ impl Inner {
     /// words the answer. It costs no more than the round trip already made, and it is what the
     /// ecosystem's clients show: Go prints a `text/plain` answer's first lines (`unknown
     /// revision`), npm and cargo a JSON error's message, OCI clients `{"errors":[...]}`.
-    async fn missing_answer(&self, job: &Job, answer: Answer) -> Option<Arc<Missing>> {
+    async fn missing_answer(&self, answer: Answer) -> Option<Arc<Missing>> {
         let content_type = answer.headers.get(header::CONTENT_TYPE).cloned();
         let value = answer
             .headers
@@ -2113,11 +2110,7 @@ impl Inner {
             // A coding the cache does not decode: not kept.
             coding::Form::Other => return None,
         };
-        let read_timeout = job.route.fetch.read_timeout.0;
-        let body = answer
-            .read_whole(MAX_MISSING, read_timeout, &self.metrics)
-            .await
-            .ok()?;
+        let body = answer.read_whole(MAX_MISSING, &self.metrics).await.ok()?;
         let body = match coding {
             None => body,
             Some(coding) => {
@@ -2278,36 +2271,35 @@ impl Inner {
                 ));
             }
         };
-        let mut body = answer.into_stream(route.fetch.read_timeout.0, &self.metrics);
         // Checksum documents still being read may name any algorithm: every one is hashed.
         let later = job
             .later
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .take();
-        let mut hasher = Hashes::new(&expected, later.is_some());
-        let mut written = 0u64;
-        while let Some(chunk) = next(&mut body).await {
-            let chunk = match chunk {
-                Ok(chunk) => chunk,
-                Err(error) => {
-                    warn!(cache = %route.name, key = %job.key.key, %error, "upstream body failed");
-                    fail(error.to_string());
-                    return None;
+        let all = later.is_some();
+        let fetched = self
+            .fetch_body(
+                flight,
+                job,
+                answer,
+                &spool,
+                (expected.as_slice(), all),
+                publish,
+            )
+            .await;
+        let (hasher, written) = match fetched {
+            Ok(fetched) => fetched,
+            Err(reason) => {
+                fail(reason);
+                // The checksum work this fetch started is waited for even so: a fetch leaves
+                // only once nothing it started runs (an idle fetcher has nothing in flight).
+                if let Some(later) = later {
+                    let _ = later.await;
                 }
-            };
-            hasher.update(&chunk);
-            let len = chunk.len() as u64;
-            if let Err(error) = self.spool_write(&spool, written, chunk).await {
-                self.spool_failed(route, &error, "cannot write the spool");
-                fail(format!("cannot spool: {error}"));
                 return None;
             }
-            written += len;
-            if publish {
-                flight.wrote(len);
-            }
-        }
+        };
         let expected = with_later(job, expected, later).await;
         let (digest, wrong) = hasher.finish(&expected);
         let mismatch = if declared.is_some_and(|declared| declared != written) {
@@ -2330,6 +2322,41 @@ impl Inner {
             flight.end(End::Verified);
         }
         Some((spool, digest, written, upstream_headers))
+    }
+
+    /// Reads `answer`'s body into `spool` in order, hashing it (in every algorithm when `all`,
+    /// beside the expected digests' own), and publishes each chunk to
+    /// `flight`'s waiters when `publish`. Its hashes and length, or why it failed (logged).
+    async fn fetch_whole(
+        &self,
+        flight: &Arc<Flight>,
+        job: &Job,
+        answer: Answer,
+        spool: &Spool,
+        (expected, all): (&[Checksum], bool),
+        publish: bool,
+    ) -> std::result::Result<(Hashes, u64), String> {
+        let route = &job.route;
+        let mut body = answer.into_stream(&self.metrics);
+        let mut hasher = Hashes::new(expected, all);
+        let mut written = 0u64;
+        while let Some(chunk) = next(&mut body).await {
+            let chunk = chunk.map_err(|error| {
+                warn!(cache = %route.name, key = %job.key.key, %error, "upstream body failed");
+                error.to_string()
+            })?;
+            hasher.update(&chunk);
+            let len = chunk.len() as u64;
+            if let Err(error) = self.spool_write(spool, written, chunk).await {
+                self.spool_failed(route, &error, "cannot write the spool");
+                return Err(format!("cannot spool: {error}"));
+            }
+            written += len;
+            if publish {
+                flight.wrote(len);
+            }
+        }
+        Ok((hasher, written))
     }
 
     /// Warns that upstream failed and a client got `status` for it, with nothing cached to
@@ -2606,8 +2633,10 @@ impl Inner {
             }
             whole.extend_from_slice(&chunk);
         }
+        // The protocol's own fields go to the rewrite too, which keeps what still holds of
+        // them (a `Link` it points at the cache) in what it returns.
         let document = Document {
-            headers: entry_headers(&upstream_headers, &[], false),
+            headers: entry_headers(&upstream_headers, job.route.protocol.stored_fields(), false),
             body: whole.freeze(),
         };
         let protocol = Arc::clone(&job.route.protocol);

@@ -445,10 +445,20 @@ fn fetch_settings_are_checked() {
 
         [cache.fetch]
         connect_timeout = "0ms"
+        parts = 17
+        part_size = "512KiB"
         max_redirects = 21
         revalidate_timeout = "0s"
         redirect_hosts = ["Upper.example.org", "*.", "ok.example.org"]
         headers = { Authorization = "x", x-forwarded-for = "y", x-api-key = "bad\nvalue" }
+
+        [cache.fetch.upstreams."https://mirror.example.org"]
+        connect_timeout = "0ms"
+
+        [cache.fetch.upstreams."ftp://mirror.example.org"]
+        read_timeout = "5m"
+
+        [cache.fetch.upstreams."https://empty.example.org"]
         "#
     );
     assert_eq!(
@@ -456,13 +466,18 @@ fn fetch_settings_are_checked() {
         [
             "touches.interval: must be longer than 0ms",
             "cache.npm.fetch.connect_timeout: must be longer than 0ms",
-            "cache.npm.fetch.revalidate_timeout: must be longer than 0ms (leave it out to wait for every revalidation)",
+            "cache.npm.fetch.revalidate_timeout: must be longer than 0ms",
+            "cache.npm.fetch.parts: must be from 1 (every object whole) to 16",
+            "cache.npm.fetch.part_size: must be at least 1MiB",
             "cache.npm.fetch.max_redirects: must be at most 20",
             "cache.npm.fetch.redirect_hosts[0]: \"Upper.example.org\" is not a lowercase host name, or `*.` and one (`*.example.com`)",
             "cache.npm.fetch.redirect_hosts[1]: \"*.\" is not a lowercase host name, or `*.` and one (`*.example.com`)",
             "cache.npm.fetch.headers.Authorization: not a lowercase header name",
             "cache.npm.fetch.headers.x-forwarded-for: the core sets or strips this field itself",
             "cache.npm.fetch.headers.x-api-key: not a valid header value",
+            "cache.npm.fetch.upstreams.\"ftp://mirror.example.org\": not an http:// or https:// URL prefix with a host (and no query)",
+            "cache.npm.fetch.upstreams.\"https://empty.example.org\": sets no timeout: give connect_timeout, response_timeout or read_timeout",
+            "cache.npm.fetch.upstreams.\"https://mirror.example.org\".connect_timeout: must be longer than 0ms",
         ]
     );
 }
@@ -1467,6 +1482,10 @@ fn the_admin_listener_names_auth_schemes() {
 /// The static scheme's secrets come from files and the environment like every secret.
 #[cfg(feature = "auth-static")]
 #[test]
+#[cfg_attr(
+    miri,
+    ignore = "makes a temporary directory and a file, which Miri's isolation refuses"
+)]
 fn static_principals_take_secrets_from_files_and_the_environment() {
     use std::os::unix::fs::PermissionsExt as _;
 

@@ -36,7 +36,9 @@ use crate::{Drained, InProcessCoordinator, Metrics, Route, RouteTable, Server, S
 
 mod dependent;
 mod hold;
+mod parts;
 mod telemetry;
+mod timeouts;
 mod write;
 
 // ---------------------------------------------------------------------------------------------
@@ -393,7 +395,7 @@ async fn upstream_answer(
             &[("location", &format!("http://localhost:{port}/hello"))],
             Body::empty(),
         ),
-        ["echo"] => text(200, &[], "echoed"),
+        ["echo"] | ["uncredited", "echo"] => text(200, &[], "echoed"),
         [kind @ ("protected" | "scoped" | "own" | "far-realm"), _] => {
             let valid = if state.revoked.load(Ordering::SeqCst) {
                 "Bearer tok999"
@@ -474,6 +476,7 @@ async fn upstream_answer(
                 data_body(len, Some(Arc::clone(&state))),
             )
         }
+        ["ranged", mode, len] => parts::ranged(&state, headers, mode, len.parse().unwrap()),
         ["chunked", len] => {
             let len: u64 = len.parse().unwrap();
             reply(200, &[], data_body(len, None))
@@ -770,6 +773,22 @@ impl Protocol for Proto {
         })
     }
 
+    /// `x/<path>/fallback`: `/i/hello` when its document is out of reach.
+    fn unresolved(&self, request: &Request) -> Option<Plan> {
+        request.path.ends_with("/fallback").then(|| {
+            self.classify(&Request {
+                path: "/i/hello".to_owned(),
+                ..request.clone()
+            })
+            .unwrap()
+        })
+    }
+
+    /// Objects below `/uncredited/` never get the cache's `fetch.headers`.
+    fn upstream_credentials(&self, upstream: &UpstreamRequest) -> bool {
+        !upstream.url.contains("/uncredited/")
+    }
+
     fn synthesise(&self, request: &Request) -> Result<Document> {
         let mut headers = Headers::new();
         headers.append("content-type", "text/plain");
@@ -953,6 +972,8 @@ pub(crate) struct Setup {
     pub(crate) telemetry: Option<crate::Telemetry>,
     /// The cache's auth schemes; none by default.
     pub(crate) auth: Vec<(String, Arc<dyn cachedaddy_api::AuthScheme>)>,
+    /// Timeouts of the fake upstream's own (`fetch.upstreams`, keyed by its URL and port).
+    pub(crate) upstream_timeouts: Option<crate::settings::UpstreamTimeouts>,
 }
 
 impl Default for Setup {
@@ -981,6 +1002,7 @@ impl Default for Setup {
             coordinator: None,
             telemetry: None,
             auth: Vec::new(),
+            upstream_timeouts: None,
         }
     }
 }
@@ -1052,7 +1074,13 @@ impl Harness {
             auth: setup.auth,
             anonymous_from: Vec::new(),
             validator: None,
-            fetch: setup.fetch,
+            fetch: {
+                let mut fetch = setup.fetch;
+                if let Some(timeouts) = setup.upstream_timeouts {
+                    fetch.upstreams.insert(format!("http://{up}"), timeouts);
+                }
+                fetch
+            },
         };
         let server = Server::start(
             Spec {
@@ -1603,6 +1631,21 @@ async fn a_cache_with_auth_never_forwards_the_clients_authorization() {
     assert_eq!(
         h.upstream.seen("/echo")[0].headers["authorization"],
         "Basic dXNlcjpwYXNz"
+    );
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn the_cache_credentials_go_only_where_the_protocol_says() {
+    let h = Harness::new().await;
+    assert_eq!(h.get("/i/echo").await.status, 200);
+    assert_eq!(h.get("/i/uncredited/echo").await.status, 200);
+    let credited = &h.upstream.seen("/echo")[0].headers;
+    assert_eq!(credited["authorization"], "Basic dXNlcjpwYXNz");
+    let uncredited = &h.upstream.seen("/uncredited/echo")[0].headers;
+    assert!(
+        !uncredited.contains_key("authorization"),
+        "the cache's credentials went to an upstream they do not belong to"
     );
     h.stop().await;
 }
