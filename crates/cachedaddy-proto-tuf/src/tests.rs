@@ -250,3 +250,21 @@ fn nothing_is_coded() {
         assert!(!tuf.compressible(&plan(&tuf, target).unwrap()), "{target}");
     }
 }
+
+#[test]
+fn a_denylist_reads_a_targets_name_and_digest() {
+    let tuf = cache("");
+    let artefact = |target: &str| {
+        let request = request(Method::Get, target);
+        let plan = tuf.classify(&request).unwrap();
+        tuf.artefact_version(&request, &plan)
+    };
+    assert_eq!(
+        artefact(&format!("/targets/{TRUSTED_ROOT}.trusted_root.json")),
+        Some(("trusted_root.json".to_owned(), TRUSTED_ROOT.to_owned()))
+    );
+    // Metadata, and a target asked for by its plain name, name no digest.
+    assert_eq!(artefact("/5.root.json"), None);
+    assert_eq!(artefact("/targets/trusted_root.json"), None);
+    assert_eq!(tuf.version_name(" ABC "), "abc");
+}

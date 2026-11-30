@@ -37,13 +37,31 @@ pub struct Metrics {
     pub(crate) stats: Arc<Accumulator>,
 }
 
-/// The fetcher's instruments: upstream call durations and the `cachedaddy.*` counters, each
-/// recorded with `cache` and `ecosystem` attributes.
+/// The fetcher's instruments, by area, each recorded with `cache` and `ecosystem` attributes (and
+/// the ones each names), plus the stats history's accumulator.
 #[derive(Debug, Clone)]
 pub(crate) struct CacheMetrics {
-    /// `http.client.request.duration`: each upstream call, to its response head, or for a body
-    /// that is fetched, to its end.
-    pub(crate) client_duration: Histogram<f64>,
+    /// How requests were answered: from storage, fetched, revalidated, joined.
+    pub(crate) requests: RequestMetrics,
+    /// Upstream calls: their durations, bytes, holds and refused bodies.
+    pub(crate) upstream: UpstreamMetrics,
+    /// What the fetcher writes: full disks, coded variants.
+    pub(crate) storage: StorageMetrics,
+    /// What a cache's policies held back: its minimum release age and denylist.
+    pub(crate) policy: PolicyMetrics,
+    /// Streaming between replicas.
+    pub(crate) replica: ReplicaMetrics,
+    /// `cachedaddy.auth`: requests to a cache with auth schemes, by `result`: `allowed` (with
+    /// the `principal`, a name from the configuration), `missing` (no credential; answered with
+    /// the challenge), `refused` or `limited` (the address out of refusals).
+    pub(crate) auth: Counter<u64>,
+    /// The stats history's counts: upstream bytes and failed calls.
+    pub(crate) stats: Arc<Accumulator>,
+}
+
+/// How requests were answered: from storage, fetched, revalidated, joined.
+#[derive(Debug, Clone)]
+pub(crate) struct RequestMetrics {
     /// `cachedaddy.hits`: served from storage while fresh.
     pub(crate) hits: Counter<u64>,
     /// `cachedaddy.misses`: fetched upstream with nothing usable stored.
@@ -57,30 +75,46 @@ pub(crate) struct CacheMetrics {
     /// `cachedaddy.revalidate_timeouts`: a stale copy served because its revalidation took
     /// longer than the cache's `revalidate_timeout` (the revalidation goes on).
     pub(crate) revalidate_timeouts: Counter<u64>,
-    /// `cachedaddy.upstream.holds`: holds started on an upstream origin, by `cache`, `origin`
-    /// and `status` (429, or 503 with `Retry-After`).
-    pub(crate) holds: Counter<u64>,
-    /// `cachedaddy.held`: requests answered 503 with `Retry-After` because every upstream of
-    /// their plan was held and nothing stale could be served.
-    pub(crate) held: Counter<u64>,
     /// `cachedaddy.coalesced`: requests that joined another request's fetch (R25).
     pub(crate) coalesced: Counter<u64>,
     /// `cachedaddy.negative_hits`: answered from a remembered upstream 404 or 410.
     pub(crate) negative_hits: Counter<u64>,
     /// `cachedaddy.bytes_served`: response body bytes sent to a cache's clients.
     pub(crate) bytes_served: Counter<u64>,
+}
+
+/// Upstream calls: their durations, bytes, holds and refused bodies.
+#[derive(Debug, Clone)]
+pub(crate) struct UpstreamMetrics {
+    /// `http.client.request.duration`: each upstream call, to its response head, or for a body
+    /// that is fetched, to its end.
+    pub(crate) client_duration: Histogram<f64>,
     /// `cachedaddy.upstream_bytes`: body bytes received from upstreams.
     pub(crate) upstream_bytes: Counter<u64>,
+    /// `cachedaddy.upstream.holds`: holds started on an upstream origin, by `cache`, `origin`
+    /// and `status` (429, or 503 with `Retry-After`).
+    pub(crate) holds: Counter<u64>,
+    /// `cachedaddy.held`: requests answered 503 with `Retry-After` because every upstream of
+    /// their plan was held and nothing stale could be served.
+    pub(crate) held: Counter<u64>,
     /// `cachedaddy.verification_failures`: fetched bodies refused for a wrong digest or size.
     pub(crate) verification_failures: Counter<u64>,
+}
+
+/// What the fetcher writes: full disks, coded variants.
+#[derive(Debug, Clone)]
+pub(crate) struct StorageMetrics {
     /// `cachedaddy.disk_full`: writes that found the disk full, by `stage` (`spool` or
     /// `blob`); each failed its fetch's commit and woke the evictor.
     pub(crate) disk_full: Counter<u64>,
     /// `cachedaddy.variants`: coded variants of a compressible document derived and stored, by
     /// `coding` (`zstd`, `br`, `gzip`).
     pub(crate) variants: Counter<u64>,
-    /// The stats history's counts: upstream bytes and failed calls.
-    pub(crate) stats: Arc<Accumulator>,
+}
+
+/// What a cache's policies held back: its minimum release age and denylist.
+#[derive(Debug, Clone)]
+pub(crate) struct PolicyMetrics {
     /// `cachedaddy.min_age.withheld`: what a minimum release age held back, by `what`
     /// (`version`: left out of a listing, counted when the filtered listing is made; `artefact`:
     /// a download refused; `listing`: a document naming only a held version refused) and `mode`
@@ -89,21 +123,22 @@ pub(crate) struct CacheMetrics {
     /// `cachedaddy.denied`: what a cache's denylist held back, by `what`, as
     /// `cachedaddy.min_age.withheld` counts it.
     pub(crate) denied: Counter<u64>,
-    /// `cachedaddy.auth`: requests to a cache with auth schemes, by `result`: `allowed` (with
-    /// the `principal`, a name from the configuration), `missing` (no credential; answered with
-    /// the challenge), `refused` or `limited` (the address out of refusals).
-    pub(crate) auth: Counter<u64>,
+}
+
+/// Streaming between replicas.
+#[derive(Debug, Clone)]
+pub(crate) struct ReplicaMetrics {
     /// `cachedaddy.replica.streams`: fetches another replica led, streamed from its internal
     /// endpoint while in flight, by `result`: `complete` (verified) or `cut` (the stream broke
     /// off or failed verification; the clients' bodies were cut).
-    pub(crate) replica_streams: Counter<u64>,
+    pub(crate) streams: Counter<u64>,
     /// `cachedaddy.replica.fallbacks`: fetches another replica led that waited for its commit
     /// instead of streaming, by `reason`: `no_endpoint`, `unreachable`, `refused` or
     /// `not_in_flight`.
-    pub(crate) replica_fallbacks: Counter<u64>,
+    pub(crate) fallbacks: Counter<u64>,
     /// `cachedaddy.replica.refusals`: requests the internal listener refused, by `reason`:
     /// `malformed`, `signature`, `expired`, `replayed` or `busy`.
-    pub(crate) replica_refusals: Counter<u64>,
+    pub(crate) refusals: Counter<u64>,
 }
 
 /// The evictor's instruments.
@@ -159,104 +194,171 @@ impl EvictionMetrics {
     }
 }
 
+/// A counter of `name`.
+fn counter(meter: &Meter, name: &'static str, description: &'static str) -> Counter<u64> {
+    meter
+        .u64_counter(name)
+        .with_description(description)
+        .build()
+}
+
+/// A counter of `name`, in bytes.
+fn bytes(meter: &Meter, name: &'static str, description: &'static str) -> Counter<u64> {
+    meter
+        .u64_counter(name)
+        .with_unit("By")
+        .with_description(description)
+        .build()
+}
+
 impl CacheMetrics {
     fn new(meter: &Meter, stats: Arc<Accumulator>) -> Self {
-        let counter = |name: &'static str, description: &'static str| {
-            meter
-                .u64_counter(name)
-                .with_description(description)
-                .build()
-        };
-        let bytes = |name: &'static str, description: &'static str| {
-            meter
-                .u64_counter(name)
-                .with_unit("By")
-                .with_description(description)
-                .build()
-        };
         Self {
+            requests: RequestMetrics::new(meter),
+            upstream: UpstreamMetrics::new(meter),
+            storage: StorageMetrics::new(meter),
+            policy: PolicyMetrics::new(meter),
+            replica: ReplicaMetrics::new(meter),
+            auth: counter(
+                meter,
+                "cachedaddy.auth",
+                "Requests to caches that need credentials, by result and principal.",
+            ),
             stats,
+        }
+    }
+}
+
+impl RequestMetrics {
+    fn new(meter: &Meter) -> Self {
+        Self {
+            hits: counter(
+                meter,
+                "cachedaddy.hits",
+                "Requests served from storage while fresh.",
+            ),
+            misses: counter(
+                meter,
+                "cachedaddy.misses",
+                "Requests fetched upstream with nothing usable stored.",
+            ),
+            revalidations: counter(
+                meter,
+                "cachedaddy.revalidations",
+                "Stale entries revalidated upstream.",
+            ),
+            not_modified: counter(
+                meter,
+                "cachedaddy.not_modified",
+                "Revalidations answered 304 Not Modified.",
+            ),
+            stale: counter(
+                meter,
+                "cachedaddy.stale",
+                "Stale copies served because upstream failed.",
+            ),
+            revalidate_timeouts: counter(
+                meter,
+                "cachedaddy.revalidate_timeouts",
+                "Stale copies served because a revalidation took longer than revalidate_timeout.",
+            ),
+            coalesced: counter(
+                meter,
+                "cachedaddy.coalesced",
+                "Requests that joined another request's fetch.",
+            ),
+            negative_hits: counter(
+                meter,
+                "cachedaddy.negative_hits",
+                "Requests answered from a remembered upstream 404 or 410.",
+            ),
+            bytes_served: bytes(
+                meter,
+                "cachedaddy.bytes_served",
+                "Response body bytes sent to clients.",
+            ),
+        }
+    }
+}
+
+impl UpstreamMetrics {
+    fn new(meter: &Meter) -> Self {
+        Self {
             client_duration: meter
                 .f64_histogram("http.client.request.duration")
                 .with_unit("s")
                 .with_description("Duration of HTTP client requests.")
                 .with_boundaries(DURATION_BUCKETS.to_vec())
                 .build(),
-            hits: counter(
-                "cachedaddy.hits",
-                "Requests served from storage while fresh.",
-            ),
-            misses: counter(
-                "cachedaddy.misses",
-                "Requests fetched upstream with nothing usable stored.",
-            ),
-            revalidations: counter(
-                "cachedaddy.revalidations",
-                "Stale entries revalidated upstream.",
-            ),
-            not_modified: counter(
-                "cachedaddy.not_modified",
-                "Revalidations answered 304 Not Modified.",
-            ),
-            stale: counter(
-                "cachedaddy.stale",
-                "Stale copies served because upstream failed.",
-            ),
-            revalidate_timeouts: counter(
-                "cachedaddy.revalidate_timeouts",
-                "Stale copies served because a revalidation took longer than revalidate_timeout.",
+            upstream_bytes: bytes(
+                meter,
+                "cachedaddy.upstream_bytes",
+                "Body bytes received from upstreams.",
             ),
             holds: counter(
+                meter,
                 "cachedaddy.upstream.holds",
                 "Holds started on upstream origins that answered 429, or 503 with Retry-After.",
             ),
             held: counter(
+                meter,
                 "cachedaddy.held",
                 "Requests answered 503 because their upstreams were held.",
             ),
-            coalesced: counter(
-                "cachedaddy.coalesced",
-                "Requests that joined another request's fetch.",
-            ),
-            negative_hits: counter(
-                "cachedaddy.negative_hits",
-                "Requests answered from a remembered upstream 404 or 410.",
-            ),
-            bytes_served: bytes(
-                "cachedaddy.bytes_served",
-                "Response body bytes sent to clients.",
-            ),
-            upstream_bytes: bytes(
-                "cachedaddy.upstream_bytes",
-                "Body bytes received from upstreams.",
-            ),
-            withheld: counter(
-                "cachedaddy.min_age.withheld",
-                "Versions and artefacts a minimum release age held back.",
-            ),
-            denied: counter("cachedaddy.denied", "What a denylist held back."),
             verification_failures: counter(
+                meter,
                 "cachedaddy.verification_failures",
                 "Fetched bodies refused for a wrong digest or size.",
             ),
-            disk_full: counter("cachedaddy.disk_full", "Writes that found the disk full."),
+        }
+    }
+}
+
+impl StorageMetrics {
+    fn new(meter: &Meter) -> Self {
+        Self {
+            disk_full: counter(
+                meter,
+                "cachedaddy.disk_full",
+                "Writes that found the disk full.",
+            ),
             variants: counter(
+                meter,
                 "cachedaddy.variants",
                 "Coded variants of compressible documents derived and stored.",
             ),
-            auth: counter(
-                "cachedaddy.auth",
-                "Requests to caches that need credentials, by result and principal.",
+        }
+    }
+}
+
+impl PolicyMetrics {
+    fn new(meter: &Meter) -> Self {
+        Self {
+            withheld: counter(
+                meter,
+                "cachedaddy.min_age.withheld",
+                "Versions and artefacts a minimum release age held back.",
             ),
-            replica_streams: counter(
+            denied: counter(meter, "cachedaddy.denied", "What a denylist held back."),
+        }
+    }
+}
+
+impl ReplicaMetrics {
+    fn new(meter: &Meter) -> Self {
+        Self {
+            streams: counter(
+                meter,
                 "cachedaddy.replica.streams",
                 "Fetches another replica led, streamed from it while in flight, by result.",
             ),
-            replica_fallbacks: counter(
+            fallbacks: counter(
+                meter,
                 "cachedaddy.replica.fallbacks",
                 "Fetches another replica led that waited for its commit instead of streaming, by reason.",
             ),
-            replica_refusals: counter(
+            refusals: counter(
+                meter,
                 "cachedaddy.replica.refusals",
                 "Requests the internal listener refused, by reason.",
             ),

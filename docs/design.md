@@ -1629,7 +1629,8 @@ so where a protocol rewrites listings for `min_age` (npm, PyPI, crates, Go, Comp
   cache's denylist`, worded by the protocol's `error_document`), before any age is judged and
   without asking upstream: 403 rather than the 404 a held version gets, since a denied version
   never becomes available, and a client that moves on after a 404 (the go command to `direct`)
-  must not fetch it elsewhere.
+  must not fetch it elsewhere. Which package and version a download is comes from
+  `Protocol::artefact_version`, by default the artefact `Protocol::aged` names.
 - Names are matched as the protocol normalises them (`Protocol::package_name`), versions as it
   normalises those (`Protocol::version_name`): PyPI's PEP 440 normal form, read out of a file's
   name where the listing names files (`1.0`, `1.0.0` and `v1.0` are one version; trailing zero
@@ -1641,10 +1642,20 @@ so where a protocol rewrites listings for `min_age` (npm, PyPI, crates, Go, Comp
 - Counted in `cachedaddy.denied` (`what`: `version` left out of a listing, `artefact` refused,
   `listing` refused) and logged at INFO with the versions.
 
+**Downloads only**, where listings are signed or name no versions to filter, so they are never
+changed: each protocol names its downloads in `Protocol::artefact_version` alone, and a
+client pinned to a denied version is refused its download (a resolver may still pick it, and
+then fails on it).
+
+| Protocol | What is refused | Package and version |
+|---|---|---|
+| apt | `pool/` files: `.deb`, `.udeb`, `.ddeb`, `.dsc` | `<name>_<version>_<arch>.deb` and `<source>_<version>.dsc` (Debian Policy 4.5.1, dpkg-name); the version without its epoch, which file names leave out, so `jq@1:1.7.1-3` and `jq@1.7.1-3` are one entry |
+| OCI | manifests, by tag or digest (blobs are named by a refused manifest) | `<registry>/<name>` as the stats group names it (`docker.io/library/alpine`), lowercase; the tag as written (`v1.2` and `1.2` are two tags), or `sha256:<hex>` |
+| Maven | a version's files, a release's or a SNAPSHOT's, with their checksums and signatures | `groupId:artifactId` and the base version, compared as Maven's `ComparableVersion` does: case, trailing zeros and a final `final`, `ga` or `release` qualifier ignored (`1.0`, `1.0.0` and `1.0-Final` are one version) |
+| TUF | a consistent snapshot's target files (`targets/<dir>/<hex>.<name>`) | the target `<dir>/<name>` and its digest, lowercase |
+
 Cached copies of a denied version are kept, never served while it is denied; `POST /purge` (see
-*Eviction*) drops them if wanted. Protocols whose listings are signed or carry no versions to
-filter (apt, OCI, TUF, the generic cache) and Maven do not support it yet: they have no `aged`
-hook.
+*Eviction*) drops them if wanted. The generic cache names no versions, so it has no denylist.
 
 ## Protocol modules
 

@@ -461,3 +461,42 @@ fn checksum_files_are_read_in_every_common_form() {
         assert_eq!(read_checksum(document.as_bytes()), None, "{document:?}");
     }
 }
+
+#[test]
+fn a_denylist_reads_coordinates_and_the_base_version_and_compares_as_maven_does() {
+    let maven = cache("");
+    let artefact = |target: &str| {
+        let request = request(Method::Get, target);
+        let plan = maven.classify(&request).unwrap();
+        maven.artefact_version(&request, &plan)
+    };
+    let guava = Some(("com.google.guava:guava".to_owned(), "33.3.1-jre".to_owned()));
+    for target in [
+        "/com/google/guava/guava/33.3.1-jre/guava-33.3.1-jre.jar",
+        "/com/google/guava/guava/33.3.1-jre/guava-33.3.1-jre.pom",
+        "/com/google/guava/guava/33.3.1-jre/guava-33.3.1-jre.jar.sha1",
+        "/com/google/guava/guava/33.3.1-jre/guava-33.3.1-jre-sources.jar",
+    ] {
+        assert_eq!(artefact(target), guava, "{target}");
+    }
+    assert_eq!(
+        artefact("/org/example/lib/1.0-SNAPSHOT/lib-1.0-20240101.120000-3.jar"),
+        Some(("org.example:lib".to_owned(), "1.0-SNAPSHOT".to_owned()))
+    );
+    assert_eq!(artefact("/com/google/guava/guava/maven-metadata.xml"), None);
+    // `ComparableVersion`'s equal spellings.
+    for (spelling, form) in [
+        ("1.0", "1"),
+        ("1.0.0", "1"),
+        ("1-FINAL", "1"),
+        ("1.0.GA", "1"),
+        ("1.0-release", "1"),
+        ("2.10.0", "2.10"),
+        ("33.3.1-jre", "33.3.1-jre"),
+        ("1.0-SNAPSHOT", "1.0-snapshot"),
+        ("0", "0"),
+        ("1.0-0", "1"),
+    ] {
+        assert_eq!(maven.version_name(spelling), form, "{spelling}");
+    }
+}

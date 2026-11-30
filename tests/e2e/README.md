@@ -677,3 +677,15 @@ A few MB from the internet:
 ```sh
 ./deny.sh setup resolve reload stop
 ```
+
+[deny-downloads.sh](deny-downloads.sh) covers the protocols whose listings are signed or name no
+versions, where only downloads are refused: on the same unit, an OCI cache (ghcr.io) denying
+`ghcr.io/containerd/busybox@1.36`, a Maven cache (Maven Central) denying
+`org.apache.commons:commons-lang3@3.17` (equal to `3.17.0` as Maven compares versions) and an apt
+cache (archive.ubuntu.com, the client's own release) denying `jq@*`. `downloads` has podman, mvn
+and apt-get each refused the denied one with the cache's 403 and fetch another, and checks that
+nothing denied went upstream. `E2E_DENY_*` at its top change the entries and the packages.
+
+```sh
+./deny-downloads.sh setup downloads stop
+```

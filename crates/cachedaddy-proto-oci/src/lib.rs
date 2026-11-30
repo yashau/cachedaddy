@@ -382,6 +382,43 @@ impl cachedaddy_api::Protocol for Oci {
         self.config.negative_ttl.0
     }
 
+    /// A manifest asked for by tag or by digest is that version of its repository, named as
+    /// `<registry>/<name>` (`docker.io/library/alpine`, as the stats group names it): a
+    /// denylist entry `docker.io/library/alpine@3.20` refuses the tag,
+    /// `...@sha256:<hex>` the digest. Blobs are not refused: a manifest names them, and the
+    /// manifest is.
+    fn artefact_version(&self, request: &Request, _plan: &Plan) -> Option<(String, String)> {
+        let Some(Target::Object { name, object }) = path::parse(&request.path).ok()? else {
+            return None;
+        };
+        let repository = self.repository(&name, request.query.as_deref()).ok()?;
+        let version = match object {
+            Object::Tag(tag) => tag,
+            Object::Manifest(digest) => format!("sha256:{digest}"),
+            _ => return None,
+        };
+        Some((
+            format!("{}/{}", repository.registry, repository.name),
+            version,
+        ))
+    }
+
+    /// Registries and repository names are lowercase.
+    fn package_name(&self, name: &str) -> String {
+        name.trim().to_lowercase()
+    }
+
+    /// Tags are compared as written (case matters; `v1.2` and `1.2` are two tags), a digest in
+    /// lowercase.
+    fn version_name(&self, version: &str) -> String {
+        let version = version.trim();
+        if version.starts_with("sha256:") {
+            version.to_lowercase()
+        } else {
+            version.to_owned()
+        }
+    }
+
     fn token_request(
         &self,
         upstream: &UpstreamRequest,
