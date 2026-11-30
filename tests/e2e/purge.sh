@@ -29,6 +29,11 @@ TOKEN_FILE=$E2E_OUT/purge-token # on the orchestrating machine
 
 token() { cat "$TOKEN_FILE"; }
 
+# lib.sh's, with the token: the admin listener needs it for /metrics too.
+metrics() {
+  ssh -o BatchMode=yes "$E2E_SERVER" "curl -fsS -H $(printf %q "Authorization: Bearer $(token)") http://$E2E_ADMIN/metrics"
+}
+
 # The admin listener's answer to `POST /purge?<query>`, with `Authorization: <value>` unless
 # it is empty: the status, then the body.
 purge() { # <query> [authorization]
@@ -159,6 +164,7 @@ EOF
 
   purge)
     since=$(server_now)
+    started=$since
     npm_first=$(run_client npm first) && pip_first=$(run_client pip first)
     check $? "purge: npm and pip fetch through the cache"
     tarball=$(access_since "$since" | jq -r 'select(.cache == "npm" and (.key // "" | endswith(".tgz"))) | .key' | head -1)
@@ -198,7 +204,7 @@ EOF
     check "$ok" "purge: every PyPI request went upstream again"
     m=$(metrics)
     echo "  evictions by purge: $(metric_sum cachedaddy_evictions_total 'reason="purge"' <<<"$m")"
-    logged=$(ssh -o BatchMode=yes "$E2E_SERVER" "journalctl -u $E2E_UNIT -o cat --no-pager | grep 'entries purged on request'" |
+    logged=$(ssh -o BatchMode=yes "$E2E_SERVER" "journalctl -u $E2E_UNIT --since '$started' -o cat --no-pager | grep 'entries purged on request'" |
       jq -c '.fields | {cache, prefix, principal, client, purged, in_use}')
     printf '  %s\n' "${logged//$'\n'/$'\n  '}"
     if [ "$(echo "$logged" | jq -r .principal | sort -u)" = ops ] && [ "$(echo "$logged" | wc -l)" = 2 ]; then ok=0; else ok=1; fi
