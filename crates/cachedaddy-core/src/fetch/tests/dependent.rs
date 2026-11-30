@@ -113,3 +113,20 @@ async fn sixteen_clients_on_one_cold_dependent_request_fetch_each_document_once(
     assert_eq!(h.upstream.count(&format!("/delayed/{len}")), 1);
     Arc::into_inner(h).unwrap().stop().await;
 }
+
+#[tokio::test]
+async fn a_document_out_of_reach_plans_the_protocols_fallback() {
+    let h = Harness::new().await;
+    // Not found upstream, then remembered: the fallback each time.
+    for _ in 0..2 {
+        let reply = h.get("/x/h/fallback").await;
+        assert_eq!((reply.status, reply.text().as_str()), (200, "hello world"));
+    }
+    assert_eq!(h.upstream.count("/fallback"), 1);
+    // Its upstream is down and nothing is cached.
+    let down = h.get("/x/z/fallback").await;
+    assert_eq!((down.status, down.text().as_str()), (200, "hello world"));
+    // A protocol without a fallback for the request still answers the failure.
+    assert_eq!(h.get("/x/z/pointer/i/hello").await.status, 502);
+    h.stop().await;
+}

@@ -1,13 +1,17 @@
 //! The generic HTTP pull-through protocol of cachedaddy (`type = "http"`, R13): any upstream,
 //! an allowlist of path patterns (404 outside it), a class per pattern, and named presets for
-//! well-known upstreams (codeload, mise's version lists, GitHub release downloads).
+//! well-known upstreams (codeload, mise's version lists, GitHub release downloads, the GitHub
+//! API's release listings).
 //!
 //! It maps a request to a [`Plan`]: the key is the request's normal path (plus its query, if the
 //! cache keys queries), the upstreams are each base URL with that path appended, the class comes
 //! from the first matching rule, and the stats group is the path's leading segments. The core
-//! does the rest: redirects, ranges, revalidation, stale on failure, coalescing.
+//! does the rest: redirects, ranges, revalidation, stale on failure, coalescing. A cache with
+//! `github_api` verifies tagged GitHub release assets against their release's JSON ([`github`]);
+//! one with `rewrite_links` points a paginated answer's `Link` at itself.
 
 mod config;
+mod github;
 mod path;
 mod pattern;
 mod preset;
@@ -16,10 +20,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use cachedaddy_api::{
-    BoxFuture, CacheKey, Class, Error, Headers, Method, Plan, Request, Result, UpstreamRequest,
+    BoxFuture, CacheKey, Class, Document, Error, Headers, Method, Plan, Refusal, Request, Result,
+    UpstreamRequest,
 };
 
-pub use config::{ClassName, HttpConfig, QueryMode, Rule, Upstream};
+pub use config::{ClassName, GithubApi, HttpConfig, QueryMode, Rule, Upstream};
 pub use pattern::Pattern;
 pub use preset::Preset;
 
@@ -76,18 +81,24 @@ impl Http {
             .collect();
         (!segments.is_empty()).then(|| segments.join("/"))
     }
-}
 
-impl cachedaddy_api::Protocol for Http {
-    fn classify(&self, request: &Request) -> Result<Plan> {
-        if !matches!(request.method, Method::Get | Method::Head) {
-            return Err(Error::Unsupported(
-                "an http cache serves GET and HEAD only".to_owned(),
-            ));
-        }
-        let normal = path::normalise(&request.path)?;
-        let allowed = self.config.paths.iter().any(|p| p.matches(&normal))
-            && !self.config.deny_paths.iter().any(|p| p.matches(&normal));
+    /// The GitHub API release JSON is fetched from, when tagged assets are verified.
+    fn github_api(&self) -> Option<&Upstream> {
+        self.config.github_api.as_ref().and_then(GithubApi::url)
+    }
+
+    /// Whether `url` is on the GitHub API release JSON is fetched from.
+    fn on_github_api(&self, url: &str) -> bool {
+        self.github_api().is_some_and(|api| {
+            url.strip_prefix(api.as_str())
+                .is_some_and(|tail| tail.is_empty() || tail.starts_with(['/', '?']))
+        })
+    }
+
+    /// The plan by the cache's paths and rules alone, for a request whose path is `normal`.
+    fn plain(&self, request: &Request, normal: &str) -> Result<Plan> {
+        let allowed = self.config.paths.iter().any(|p| p.matches(normal))
+            && !self.config.deny_paths.iter().any(|p| p.matches(normal));
         if !allowed {
             return Err(Error::NotFound);
         }
@@ -99,9 +110,9 @@ impl cachedaddy_api::Protocol for Http {
                 ));
             }
             (QueryMode::Key, Some(query)) => format!("{normal}?{query}"),
-            _ => normal.clone(),
+            _ => normal.to_owned(),
         };
-        let class = self.class(&normal);
+        let class = self.class(normal);
         // A cached object is always fetched whole with GET (a HEAD that misses fills the cache);
         // a pass-through request goes upstream as the client sent it.
         let method = if class == Class::PassThrough {
@@ -124,9 +135,141 @@ impl cachedaddy_api::Protocol for Http {
             class,
             upstreams,
             expected_digest: None,
-            rewrite: false,
-            group: self.group(&normal),
+            rewrite: self.config.rewrite_links && class != Class::PassThrough,
+            group: self.group(normal),
             fresh_after: Vec::new(),
+        })
+    }
+
+    /// The plan for a request's own path, once its method is checked.
+    fn plain_request(&self, request: &Request) -> Result<Plan> {
+        self.plain(request, &path::normalise(&request.path)?)
+    }
+
+    /// The plan of a release's JSON, kept below [`github::JSON_PREFIX`]: mutable for
+    /// `github_api_ttl`, revalidated with its `ETag`, asked of the API always the same way (its
+    /// answers vary by `Accept`). The query is neither kept nor sent.
+    fn release_json(&self, api: &Upstream, normal: &str) -> Result<Plan> {
+        let (owner, repo, tag) = github::json(normal).ok_or(Error::NotFound)?;
+        let mut headers = Headers::new();
+        headers.append("accept", "application/vnd.github+json");
+        headers.append("x-github-api-version", GITHUB_API_VERSION);
+        let ttl = self
+            .config
+            .github_api_ttl
+            .map_or(config::DEFAULT_GITHUB_API_TTL, |ttl| ttl.0);
+        Ok(Plan {
+            key: CacheKey::new(normal),
+            class: Class::Mutable { ttl },
+            upstreams: vec![UpstreamRequest {
+                method: Method::Get,
+                url: format!("{}/repos/{owner}/{repo}/releases/tags/{tag}", api.as_str()),
+                headers,
+            }],
+            expected_digest: None,
+            rewrite: false,
+            group: Some(format!("{owner}/{repo}")),
+            fresh_after: Vec::new(),
+        })
+    }
+}
+
+/// The REST API version release JSON is asked in; its asset objects carry `digest`.
+const GITHUB_API_VERSION: &str = "2022-11-28";
+
+impl cachedaddy_api::Protocol for Http {
+    fn classify(&self, request: &Request) -> Result<Plan> {
+        if !matches!(request.method, Method::Get | Method::Head) {
+            return Err(Error::Unsupported(
+                "an http cache serves GET and HEAD only".to_owned(),
+            ));
+        }
+        let normal = path::normalise(&request.path)?;
+        let Some(api) = self.github_api() else {
+            return self.plain(request, &normal);
+        };
+        if normal.starts_with(github::JSON_PREFIX) {
+            return self.release_json(api, &normal);
+        }
+        let mut plan = self.plain(request, &normal)?;
+        // A tagged asset is planned from its release's JSON, which names its digest.
+        if plan.class == Class::Immutable && github::asset(&normal).is_some() {
+            plan.class = Class::Dependent;
+            plan.upstreams.clear();
+        }
+        Ok(plan)
+    }
+
+    fn dependency(&self, request: &Request) -> Result<String> {
+        let normal = path::normalise(&request.path)?;
+        github::asset(&normal)
+            .map(|asset| asset.json_path())
+            .ok_or(Error::NotFound)
+    }
+
+    /// The asset's plan with the digest its release's JSON names, if it names one: a stored copy
+    /// of another digest is fetched again. A JSON that lists no such asset, gives it no digest
+    /// or cannot be read leaves it unverified, as without the JSON.
+    fn resolve(&self, request: &Request, dependency: Document) -> Result<Plan> {
+        let normal = path::normalise(&request.path)?;
+        let mut plan = self.plain(request, &normal)?;
+        if let Some(asset) = github::asset(&normal) {
+            plan.expected_digest = github::digest(&dependency.body, &asset.name);
+        }
+        Ok(plan)
+    }
+
+    /// The asset unverified, as without the JSON, when the release's JSON is out of reach (the
+    /// API refused, rate limited, or failed with nothing cached): its download host is another
+    /// service.
+    fn unresolved(&self, request: &Request) -> Option<Plan> {
+        self.plain_request(request).ok()
+    }
+
+    /// With `github_api`, the cache's `fetch.headers` are the API's token: never sent to the
+    /// download host.
+    fn upstream_credentials(&self, upstream: &UpstreamRequest) -> bool {
+        self.github_api().is_none() || self.on_github_api(&upstream.url)
+    }
+
+    /// A release JSON the API refuses (a rate limit, or a token without access) is remembered
+    /// for the negative TTL, so a hot asset does not ask the API on every request while it lasts;
+    /// its assets are served unverified meanwhile ([`Self::unresolved`]).
+    fn upstream_refused(&self, plan: &Plan, status: u16) -> Option<Refusal> {
+        plan.upstreams
+            .first()
+            .is_some_and(|upstream| self.on_github_api(&upstream.url))
+            .then(|| Refusal {
+                status: 403,
+                message: format!(
+                    "the GitHub API answered {status}: rate limited, or the cache's token has no \
+                     access"
+                ),
+            })
+    }
+
+    fn stored_fields(&self) -> &'static [&'static str] {
+        if self.config.rewrite_links {
+            &["link"]
+        } else {
+            &[]
+        }
+    }
+
+    /// The body as it came; the `Link` field's URLs on an upstream point at the cache.
+    fn rewrite(&self, request: &Request, document: Document) -> Result<Document> {
+        let bases: Vec<&str> = self.config.upstream.iter().map(Upstream::as_str).collect();
+        let mut headers = Headers::new();
+        for (name, value) in document.headers.iter() {
+            if name.eq_ignore_ascii_case("link") {
+                headers.append(name, github::links(value, &bases, &request.base_url));
+            } else {
+                headers.append(name, value);
+            }
+        }
+        Ok(Document {
+            headers,
+            body: document.body,
         })
     }
 
@@ -148,6 +291,13 @@ impl cachedaddy_api::Protocol for Http {
         name.rsplit_once('.').is_some_and(|(stem, extension)| {
             !stem.is_empty() && TEXT.iter().any(|text| extension.eq_ignore_ascii_case(text))
         })
+    }
+
+    /// Any stored object but a text document served coded: a generic cache's large files (an
+    /// ISO, a release archive) are often mutable by path, and the parts are kept consistent by
+    /// the upstream's validator, a changed object failing the fetch.
+    fn fetch_in_parts(&self, plan: &Plan) -> bool {
+        matches!(plan.class, Class::Immutable | Class::Mutable { .. }) && !self.compressible(plan)
     }
 }
 
