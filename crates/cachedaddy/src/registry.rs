@@ -83,6 +83,8 @@ impl Registry {
         registry.metadata.add(cachedaddy_meta_redb::Factory);
         #[cfg(feature = "coord-pg")]
         registry.coordinator.add(cachedaddy_coord_pg::Factory);
+        #[cfg(feature = "dns-acmedns")]
+        registry.dns.add(cachedaddy_dns_acmedns::Factory);
         #[cfg(feature = "dns-rfc2136")]
         registry.dns.add(cachedaddy_dns_rfc2136::Factory);
         #[cfg(feature = "proto-actions")]

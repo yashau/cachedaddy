@@ -3033,6 +3033,37 @@ which the cache does not serve.
     errors, and what they declare (`needs`). One crate and one cargo feature each, registered by
     one line; each passes the `dns01` conformance suite against a fake of its service.
     docs/dns-providers.md is the guide to writing one.
+  - *acme-dns* (`type = "acme-dns"`, joohoi/acme-dns): a small authoritative server for
+    challenge records with an HTTP API, the ready-made form of a delegated challenge zone.
+    Once per name, by hand: `curl -X POST https://acme-dns.example.org/register` answers an
+    account (`username`, `password`, `subdomain`, `fulldomain`), and the name's
+    `_acme-challenge` gets a CNAME to that `fulldomain`:
+
+    ```
+    _acme-challenge.cache.example.org. CNAME d420c923-bbd7-4056-ab64-c3ca54c9b3cf.acme-dns.example.org.
+    ```
+
+    The core follows the CNAME; the provider picks the account whose `fulldomain` the record
+    is at and posts the value (`POST /update`, `X-Api-User`, `X-Api-Key`). acme-dns keeps the
+    last two values of an account and has no delete, so the provider declares
+    `Dns01Needs::rolling(2)` and its `delete` does nothing: one account serves a name and its
+    wildcard; each further name of a certificate needs its own account in `accounts`.
+
+    ```toml
+    [[dns]]
+    name = "acme-dns"
+    type = "acme-dns"
+    server = "https://acme-dns.example.org"
+
+    [[dns.accounts]]
+    fulldomain = "d420c923-bbd7-4056-ab64-c3ca54c9b3cf.acme-dns.example.org"
+    subdomain = "d420c923-bbd7-4056-ab64-c3ca54c9b3cf"
+    username = "eabcdb41-d89f-4580-826f-3e62e9755ef2"
+    password_file = "/run/credentials/cachedaddy.service/acme-dns-cache"
+    ```
+
+    Checked against acme-dns 1.0 on the test VMs: an account registered, a name's and its
+    wildcard's values posted, both served by its DNS.
   - *Production's DNS credential* (owner, 2026-11-29): production reuses infra's Cloudflare token
     for now. A delegated challenge zone (below) is the hardening option, to follow.
   - *Delegating `_acme-challenge`.* A cache need not hold a credential for its whole zone. Delegate
@@ -3565,7 +3596,7 @@ secrets as `"<redacted>"` (or `"<redacted, read from /path>"`, see *Secrets from
 | `[[auth]]` | `name` (default: the `type`); `type`; then the plugin's keys. `type = "static"`: `principals`, each `name` and one or both of a token (`token` or `token_sha256`, secrets) and `password_hash` (a secret): see *Client authentication* |
 | `[acme]` | Required by any `[[certificate]]`. `directory`: the CA's directory URL, `https://` (default Let's Encrypt's staging, `https://acme-staging-v02.api.letsencrypt.org/directory`); `accept_terms`: must be `true`; `contact`: URLs (`mailto:ops@example.org`); `ca_file`: PEM roots trusted for the CA's own HTTPS besides Mozilla's; `resolvers`: `address:port` recursive resolvers for CNAMEs, zones and nameservers (default `/etc/resolv.conf`'s); `nameservers`: `address:port` servers that must all serve a challenge record (default every NS of its zone, port 53); `propagation_timeout` (default `2m`, at least `1s`); `follow_cname` (default `true`) |
 | `[[certificate]]` | `name`; `names`: DNS names, the first the subject, `*.example.org` for a wildcard (IDNs as punycode); `dns`: the `[[dns]]` provider answering its challenges; `profile`: the CA's certificate profile (Let's Encrypt's `classic`, `tlsserver`, `shortlived`; default the CA's) |
-| `[[dns]]` | `name` (default: the `type`); `type`; then the plugin's keys. `type = "rfc2136"`: `server` (`host:port`, the zone's primary); `zone` (default: found from the SOA); `tsig_key`, `tsig_algorithm` (`hmac-sha256` default, `hmac-sha384`, `hmac-sha512`), `tsig_secret` (base64, a secret); or `unsigned = true` instead of a key; `ttl` (default `60`); `timeout` (default `10s`) |
+| `[[dns]]` | `name` (default: the `type`); `type`; then the plugin's keys. `type = "rfc2136"`: `server` (`host:port`, the zone's primary); `zone` (default: found from the SOA); `tsig_key`, `tsig_algorithm` (`hmac-sha256` default, `hmac-sha384`, `hmac-sha512`), `tsig_secret` (base64, a secret); or `unsigned = true` instead of a key; `ttl` (default `60`); `timeout` (default `10s`). `type = "acme-dns"`: `server` (the acme-dns API); `accounts`, each as `/register` answered it: `fulldomain`, `subdomain`, `username`, `password` (a secret); `timeout` (default `10s`) |
 
 Sizes are bytes or a whole number with a unit (`B`, `KiB` to `TiB`, `KB` to `TB`); durations a
 whole number with `ms`, `s`, `m`, `h` or `d`. Names are 1 to 63 of `a-z`, `0-9` and `-`, starting
