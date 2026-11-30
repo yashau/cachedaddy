@@ -20,15 +20,16 @@
 //! proxy.golang.org and sum.golang.org name in their `ETag` (`etag_sha256`); the go command's
 //! own sumdb check is the guarantee.
 
+mod aged;
 mod config;
 mod path;
 
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use cachedaddy_api::{
-    Algorithm, BoxFuture, CacheKey, Checksum, Class, Document, Error, Headers, Method, Plan,
-    Request, Result, UpstreamRequest,
+    Aged, Algorithm, Artefact, BoxFuture, CacheKey, Checksum, Class, Document, Error, Headers,
+    Listing, Method, Plan, Released, Releases, Request, Result, Source, Sourced, UpstreamRequest,
 };
 
 pub use config::{GoConfig, SumDbs, Upstream, Upstreams};
@@ -274,6 +275,145 @@ impl cachedaddy_api::Protocol for Go {
             .filter(|checksum| checksum.algorithm == Algorithm::Sha256)
             .into_iter()
             .collect()
+    }
+
+    /// `@v/list`, `@latest` and a query's `.info` are listings; a canonical version's files
+    /// (`.info`, `.mod`, `.zip`) are its artefacts, dated by its `.info` (or, for a
+    /// pseudo-version, by its own name).
+    fn aged(&self, request: &Request, _plan: &Plan) -> Option<Aged> {
+        if !matches!(request.method, Method::Get | Method::Head) {
+            return None;
+        }
+        let listing = |module: path::Module| {
+            Some(Aged::Listing(Listing {
+                package: module.path,
+                source: None,
+                view: String::new(),
+            }))
+        };
+        match self.parse(&request.path).ok()? {
+            Target::File {
+                module, version, ..
+            } if version.canonical() => Some(Aged::Artefact(Artefact {
+                listing: aged::info_source(&module.escaped, &version.version),
+                released: aged::pseudo_time(&version.version),
+                package: module.path,
+                version: version.version,
+            })),
+            Target::List(module)
+            | Target::Latest(module)
+            | Target::File {
+                module,
+                ext: Ext::Info,
+                ..
+            } => listing(module),
+            Target::File { .. } | Target::SumDb { .. } => None,
+        }
+    }
+
+    fn release_times(
+        &self,
+        request: &Request,
+        document: &Document,
+        sources: &[Sourced],
+        cutoff: SystemTime,
+    ) -> Result<Releases> {
+        match self.parse(&request.path)? {
+            Target::List(module) => {
+                let walk = aged::walk(&module.escaped, &aged::listed(document), sources, cutoff)?;
+                Ok(Releases {
+                    versions: walk.versions,
+                    more: walk.more,
+                })
+            }
+            Target::Latest(module) => {
+                let latest = aged::info(document)?;
+                if matches!(latest.1, Released::At(at) if at <= cutoff) {
+                    return Ok(Releases {
+                        versions: vec![latest],
+                        more: Vec::new(),
+                    });
+                }
+                // Held: the newest version left is found in the list, as the go command would.
+                let list = format!("/{}/@v/list", module.escaped);
+                let Some(found) = sources.iter().find(|s| s.source.path == list) else {
+                    return Ok(Releases {
+                        versions: Vec::new(),
+                        more: vec![Source::path(list)],
+                    });
+                };
+                let mut versions = vec![latest];
+                let mut more = Vec::new();
+                if let Some(list) = &found.document {
+                    let walk = aged::walk(&module.escaped, &aged::listed(list), sources, cutoff)?;
+                    let first = versions[0].0.clone();
+                    versions.extend(
+                        walk.versions
+                            .into_iter()
+                            .filter(|(version, _)| *version != first),
+                    );
+                    more = walk.more;
+                }
+                Ok(Releases { versions, more })
+            }
+            Target::File { .. } => Ok(Releases {
+                versions: vec![aged::info(document)?],
+                more: Vec::new(),
+            }),
+            Target::SumDb { .. } => Err(Error::Invalid(
+                "a checksum database has no versions".to_owned(),
+            )),
+        }
+    }
+
+    /// The list without held versions; `@latest` retargeted to the newest version left (or 403
+    /// when none is); a query's `.info` naming a held version, 403.
+    fn withhold(
+        &self,
+        request: &Request,
+        document: Document,
+        sources: &[Sourced],
+        held: &[String],
+    ) -> Result<Document> {
+        match self.parse(&request.path)? {
+            Target::List(_) => Ok(Document {
+                body: aged::withhold_list(&document, held).into(),
+                headers: document.headers,
+            }),
+            Target::Latest(module) => {
+                let (version, _) = aged::info(&document)?;
+                if !held.contains(&version) {
+                    return Ok(document);
+                }
+                let dated: Vec<(String, Released)> = sources
+                    .iter()
+                    .filter_map(|s| s.document.as_ref())
+                    .filter_map(|d| aged::info(d).ok())
+                    .collect();
+                let newest = aged::newest_left(&module.escaped, &dated, held, sources)
+                    .ok_or(Error::NotFound)?;
+                Ok(Document {
+                    body: newest.body.clone(),
+                    headers: document.headers,
+                })
+            }
+            Target::File { .. } => {
+                let (version, _) = aged::info(&document)?;
+                if held.contains(&version) {
+                    Err(Error::NotFound)
+                } else {
+                    Ok(document)
+                }
+            }
+            Target::SumDb { .. } => Err(Error::NotFound),
+        }
+    }
+
+    /// 403: after a 404 or 410 the go command tries the next `GOPROXY` entry (`direct` in its
+    /// default), which would fetch the held version from its origin; any other status stops it
+    /// (the Go modules reference, *GOPROXY protocol*).
+    fn withheld_status(&self, _request: &Request) -> u16 {
+        403
     }
 }
 
