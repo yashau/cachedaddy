@@ -2119,6 +2119,11 @@ impl Inner {
             Ok(fetched) => fetched,
             Err(reason) => {
                 fail(reason);
+                // The checksum work this fetch started is waited for even so: a fetch leaves
+                // only once nothing it started runs (an idle fetcher has nothing in flight).
+                if let Some(later) = later {
+                    let _ = later.await;
+                }
                 return None;
             }
         };
