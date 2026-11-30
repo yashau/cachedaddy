@@ -4403,12 +4403,22 @@ when full.
 `cachedaddy.*`, with `cache` and `ecosystem` attributes: so far `cachedaddy.hits`,
 `cachedaddy.misses`, `cachedaddy.revalidations`, `cachedaddy.not_modified` (304s),
 `cachedaddy.stale` (stale copies served), `cachedaddy.coalesced`, `cachedaddy.negative_hits`,
-`cachedaddy.bytes_served` and `cachedaddy.upstream_bytes` (in `By`) and
+`cachedaddy.bytes_served` and `cachedaddy.upstream_bytes` (in `By`), `cachedaddy.lookups` (with
+`kind` and `result`, below) and
 `cachedaddy.verification_failures`, `cachedaddy.disk_full` (with `stage`), `cachedaddy.auth` (with
 `result` and, when allowed, `principal`; see *Client authentication*), `cachedaddy.replica.streams`
 (with `result`) and `cachedaddy.replica.fallbacks` (with `reason`), and without `cache`
 `cachedaddy.replica.refusals` (with `reason`; see *Streaming between replicas*), `cachedaddy.min_age.withheld` (with `what`
-and `mode`; see *Minimum release age*). The evictor's:
+and `mode`; see *Minimum release age*). The request counters (`hits`, `misses`,
+`revalidations`, `not_modified`, `stale`, `revalidate_timeouts`, `coalesced`, `negative_hits`)
+count clients' requests only, so a hit ratio from them is the clients': a document the cache
+reads for another request is counted in `cachedaddy.lookups` instead, by `kind` (`dependency`:
+the document a `Class::Dependent` request is planned from, such as the release JSON behind a
+GitHub asset; `release_time`: a listing dating an artefact for a minimum release age, or a further
+document of release times; `checksum`: a document naming a download's digest) and `result`
+(`hit`, `miss`, `coalesced`, `negative`, `stale`, `revalidation`, `not_modified`,
+`revalidate_timeout`). The listing a filtered one is made from is the client's own count, since
+the client's request is answered from it alone. The evictor's:
 `cachedaddy.evictions` (entries, with `cache`, `ecosystem` and `reason`: `idle-age`,
 `max-size`, `budget`, `disk-full`, `missing-blob`), the gauges `cachedaddy.storage.used` (in
 `By`, per `cache`, and without `cache` the total, orphans included) and

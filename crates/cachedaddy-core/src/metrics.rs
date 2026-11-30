@@ -81,6 +81,11 @@ pub(crate) struct RequestMetrics {
     pub(crate) negative_hits: Counter<u64>,
     /// `cachedaddy.bytes_served`: response body bytes sent to a cache's clients.
     pub(crate) bytes_served: Counter<u64>,
+    /// `cachedaddy.lookups`: documents the cache read for another request, by `kind`
+    /// (`dependency`, `release_time`, `checksum`) and `result` (`hit`, `miss`, `coalesced`,
+    /// `negative`, `stale`, `revalidation`, `not_modified`, `revalidate_timeout`); never in the
+    /// counters above, which count clients' requests.
+    pub(crate) lookups: Counter<u64>,
 }
 
 /// Upstream calls: their durations, bytes, holds and refused bodies.
@@ -276,6 +281,11 @@ impl RequestMetrics {
                 meter,
                 "cachedaddy.bytes_served",
                 "Response body bytes sent to clients.",
+            ),
+            lookups: counter(
+                meter,
+                "cachedaddy.lookups",
+                "Documents read for other requests (dependencies, release times, checksums).",
             ),
         }
     }
