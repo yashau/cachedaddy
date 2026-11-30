@@ -67,8 +67,9 @@ set -u
 eco=$1 package=$2 run=$3 base=$5 authority=$6
 m=$HOME/.local/share/mise/installs
 newest() { find "$m/$1" -mindepth 1 -maxdepth 1 -name '[0-9]*.*.*' | sort -V | tail -1; }
-export RUSTUP_HOME=$HOME/.rustup RUSTUP_TOOLCHAIN=$(basename "$(newest rust)")
-PATH=$(newest go)/bin:$(newest rust):$PATH
+# rustup's own cargo: the toolchain comes from RUSTUP_HOME, whatever CARGO_HOME a run sets.
+export RUSTUP_HOME=$HOME/.rustup
+PATH=$(newest go)/bin:$HOME/.cargo/bin:$PATH
 work=$HOME/$4/$eco-$run
 if [ -e "$work" ]; then chmod -R u+w "$work" && rm -r -- "$work"; fi
 mkdir -p "$work" && cd "$work" || exit 1
@@ -80,7 +81,7 @@ npm)
   HOME=$work npm install --no-audit --no-fund --registry "$base/npm/" --cache "$work/cache" "$package" ;;
 pip)
   HOME=$work pip3 download --no-deps --no-cache-dir --disable-pip-version-check -d "$work/d" \
-    --index-url "$base/pypi/simple/" "$package" ;;
+    --index-url "$base/pypi/simple/" --trusted-host "${authority%:*}" "$package" ;;
 cargo)
   mkdir -p src home && echo 'fn main() {}' >src/main.rs
   printf '[package]\nname = "t"\nversion = "0.1.0"\nedition = "2021"\n\n[dependencies]\n%s = "=%s"\n' "${package%@*}" "${package#*@}" >Cargo.toml
@@ -281,15 +282,29 @@ EOF
     counts=$(both /_counts | jq -s -c .)
     asked=$(jq 'map(.forwarded + .throttled) | add' <<<"$counts")
     echo "  proxies: $counts (asked $((asked - before)) times since the hold began)"
-    if [ "$(jq 'map(.throttled) | add' <<<"$counts")" -le 2 ]; then ok=0; else ok=1; fi
-    check "$ok" "policy: each held origin was asked once (two origins), not hammered"
     answered "$since"
     m=$(metrics)
     for name in cachedaddy_upstream_holds_total cachedaddy_held_total cachedaddy_stale_total; do
       echo "  $name $(metric_sum "$name" <<<"$m")"
     done
-    if [ "$(metric_sum cachedaddy_upstream_holds_total <<<"$m")" -ge 1 ]; then ok=0; else ok=1; fi
-    check "$ok" "policy: the holds are counted"
+    # A hold lasts Retry-After: an origin is asked again only once it is over, so every 429 the
+    # proxies sent started a hold, and no two of one proxy's came closer than Retry-After.
+    throttled=$(jq 'map(.throttled) | add' <<<"$counts")
+    holds=$(metric_sum cachedaddy_upstream_holds_total <<<"$m")
+    gaps=$(on_client "$DIR" "$PROXY_PORT" "$OCI_PROXY_PORT" <<'EOF'
+for port in "$2" "$3"; do
+  grep ' 429 ' "$HOME/$1/proxy-$port.log" | cut -c1-8 | while read -r t; do date -d "$t" +%s; done |
+    awk 'NR > 1 { print $1 - last } { last = $1 }'
+done
+EOF
+    )
+    echo "  429s sent: $throttled, holds started: $holds, seconds between one proxy's 429s: ${gaps//$'\n'/ }"
+    ok=0
+    if [ "$throttled" -lt 1 ] || [ "$throttled" -gt "$holds" ]; then ok=1; fi
+    for gap in $gaps; do
+      if [ "$gap" -lt $((RETRY_AFTER - 1)) ]; then ok=1; fi
+    done
+    check "$ok" "policy: a held origin is asked again only once its Retry-After has passed"
     ssh -o BatchMode=yes "$E2E_SERVER" "journalctl -u $E2E_UNIT --since '$since' -o cat --no-pager 2>/dev/null | grep -c 'asked the cache to slow down; holding' || true" |
       sed 's/^/  WARN lines for holds: /'
     # Recovery: the proxies answer again; once the hold is over the misses install.
