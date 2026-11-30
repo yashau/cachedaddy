@@ -265,6 +265,7 @@ impl Cache {
 
             [[listener]]
             address = "127.0.0.1:0"
+            max_connections = 64
 
             [[cache]]
             name = "npm"
