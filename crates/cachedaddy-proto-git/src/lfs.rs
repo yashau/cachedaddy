@@ -389,7 +389,7 @@ impl Git {
     }
 
     /// Rewrites a batch answer so its downloads name the cache.
-    pub(crate) fn rewrite_batch(&self, request: &Request, document: Document) -> Result<Document> {
+    pub(crate) fn rewrite_batch(&self, request: &Request, document: &Document) -> Result<Document> {
         let Some((repo, _)) = split(&request.path) else {
             return Err(Error::Invalid(
                 "only a Git LFS batch answer is rewritten".to_owned(),

@@ -182,19 +182,19 @@ impl TryFrom<Written> for GitConfig {
                 .negative_ttl
                 .unwrap_or(HumanDuration(DEFAULT_NEGATIVE_TTL)),
         };
-        config.lfs_hosts = match written.lfs_hosts {
-            Some(hosts) => hosts
+        config.lfs_hosts = if let Some(hosts) = written.lfs_hosts {
+            hosts
                 .iter()
                 .map(|host| lfs_host(host))
-                .collect::<Result<_, _>>()?,
-            None => {
-                let host = config.upstream_host();
-                DEFAULT_LFS_HOSTS
-                    .iter()
-                    .find(|(server, _)| *server == host)
-                    .map(|(_, hosts)| hosts.iter().map(|&h| h.to_owned()).collect())
-                    .unwrap_or_default()
-            }
+                .collect::<Result<_, _>>()?
+        } else {
+            let host = config.upstream_host();
+            DEFAULT_LFS_HOSTS
+                .iter()
+                .find(|(server, _)| *server == host)
+                .map_or_else(Vec::new, |(_, hosts)| {
+                    hosts.iter().map(|&h| h.to_owned()).collect()
+                })
         };
         Ok(config)
     }
@@ -256,7 +256,7 @@ mod tests {
         let hf = parse("upstream = 'https://huggingface.co'").unwrap();
         assert_eq!(hf.lfs_hosts, ["*.hf.co"]);
         let other = parse("upstream = 'https://git.example.org'").unwrap();
-        assert!(other.lfs_hosts.is_empty());
+        assert_eq!(other.lfs_hosts, Vec::<String>::new());
         let set = parse(
             "upstream = 'https://git.example.org'\nlfs_hosts = ['lfs.example.net', '*.cdn.example.com']\nlfs_batch_ttl = '2m'",
         )
@@ -265,7 +265,7 @@ mod tests {
         assert_eq!(set.lfs_batch_ttl, HumanDuration(Duration::from_mins(2)));
         // An empty list turns the default off; the printed form reads back as it is.
         let none = parse("lfs_hosts = []").unwrap();
-        assert!(none.lfs_hosts.is_empty());
+        assert_eq!(none.lfs_hosts, Vec::<String>::new());
         for config in [github, hf, other, set, none] {
             let printed = toml::to_string(&config).unwrap();
             assert_eq!(parse(&printed).unwrap(), config, "{printed}");

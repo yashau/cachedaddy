@@ -280,7 +280,7 @@ impl cachedaddy_api::Protocol for Git {
     }
 
     fn rewrite(&self, request: &Request, document: Document) -> Result<Document> {
-        self.rewrite_batch(request, document)
+        self.rewrite_batch(request, &document)
     }
 
     fn negative_ttl(&self) -> Duration {

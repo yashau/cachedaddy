@@ -42,10 +42,13 @@ const LIE: &[u8] = b"what the oid of this object names\n";
 /// The SHA-256 of `bytes`, lowercase hex: a Git LFS oid.
 fn oid(bytes: &[u8]) -> String {
     use sha2::Digest as _;
+    use std::fmt::Write as _;
     sha2::Sha256::digest(bytes)
         .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
+        .fold(String::new(), |mut hex, b| {
+            let _ = write!(hex, "{b:02x}");
+            hex
+        })
 }
 
 /// A download batch as git-lfs sends it.
@@ -140,6 +143,10 @@ fn reply(status: u16, headers: &[(&str, &str)], body: Vec<u8>) -> http::Response
     response
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "one fake server, every route in one match"
+)]
 async fn answer(state: &Upstream, request: http::Request<Incoming>) -> http::Response<Full<Bytes>> {
     let target = request
         .uri()
@@ -707,6 +714,10 @@ async fn push_is_refused_and_a_repository_upstream_will_not_admit_to_is_not_foun
 }
 
 #[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one client's downloads, step by step"
+)]
 async fn lfs_downloads_are_cached_verified_and_storage_never_gets_the_servers_token() {
     let cache = Cache::start_with(
         r#"lfs_hosts = ["localhost"]
