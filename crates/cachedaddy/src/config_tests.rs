@@ -445,6 +445,14 @@ fn fetch_settings_are_checked() {
         max_redirects = 21
         redirect_hosts = ["Upper.example.org", "*.", "ok.example.org"]
         headers = { Authorization = "x", x-forwarded-for = "y", x-api-key = "bad\nvalue" }
+
+        [cache.fetch.upstreams."https://mirror.example.org"]
+        connect_timeout = "0ms"
+
+        [cache.fetch.upstreams."ftp://mirror.example.org"]
+        read_timeout = "5m"
+
+        [cache.fetch.upstreams."https://empty.example.org"]
         "#
     );
     assert_eq!(
@@ -458,6 +466,9 @@ fn fetch_settings_are_checked() {
             "cache.npm.fetch.headers.Authorization: not a lowercase header name",
             "cache.npm.fetch.headers.x-forwarded-for: the core sets or strips this field itself",
             "cache.npm.fetch.headers.x-api-key: not a valid header value",
+            "cache.npm.fetch.upstreams.\"ftp://mirror.example.org\": not an http:// or https:// URL prefix with a host (and no query)",
+            "cache.npm.fetch.upstreams.\"https://empty.example.org\": sets no timeout: give connect_timeout, response_timeout or read_timeout",
+            "cache.npm.fetch.upstreams.\"https://mirror.example.org\".connect_timeout: must be longer than 0ms",
         ]
     );
 }

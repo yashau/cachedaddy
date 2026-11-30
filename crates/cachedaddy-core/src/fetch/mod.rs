@@ -995,9 +995,7 @@ impl Inner {
         let body = if request.method == Method::Head {
             Body::empty()
         } else {
-            Body::stream(ByteStream::new(
-                answer.into_stream(route.fetch.read_timeout.0, &self.metrics),
-            ))
+            Body::stream(ByteStream::new(answer.into_stream(&self.metrics)))
         };
         let mut response = Response::new(body);
         *response.status_mut() = status;
@@ -1720,7 +1718,7 @@ impl Inner {
             }
             Ok(answer) if matches!(answer.status, StatusCode::NOT_FOUND | StatusCode::GONE) => {
                 let status = answer.status;
-                let kept = self.missing_answer(job, answer).await;
+                let kept = self.missing_answer(answer).await;
                 self.remember_missing(flight, job, status, None, kept);
             }
             // Still refused once the token flow ran.
@@ -1826,9 +1824,7 @@ impl Inner {
         let _ = flight.upstream.set(answer.elapsed);
         let headers = answer.headers.clone();
         // A HEAD has no body; reading its end records the call's duration.
-        let _ = answer
-            .read_whole(0, route.fetch.read_timeout.0, &self.metrics)
-            .await;
+        let _ = answer.read_whole(0, &self.metrics).await;
         self.metrics.not_modified.add(1, &attributes(route));
         self.renew_entry(flight, job, old, &headers).await
     }
@@ -1920,7 +1916,7 @@ impl Inner {
     /// words the answer. It costs no more than the round trip already made, and it is what the
     /// ecosystem's clients show: Go prints a `text/plain` answer's first lines (`unknown
     /// revision`), npm and cargo a JSON error's message, OCI clients `{"errors":[...]}`.
-    async fn missing_answer(&self, job: &Job, answer: Answer) -> Option<Arc<Missing>> {
+    async fn missing_answer(&self, answer: Answer) -> Option<Arc<Missing>> {
         let content_type = answer.headers.get(header::CONTENT_TYPE).cloned();
         let value = answer
             .headers
@@ -1932,11 +1928,7 @@ impl Inner {
             // A coding the cache does not decode: not kept.
             coding::Form::Other => return None,
         };
-        let read_timeout = job.route.fetch.read_timeout.0;
-        let body = answer
-            .read_whole(MAX_MISSING, read_timeout, &self.metrics)
-            .await
-            .ok()?;
+        let body = answer.read_whole(MAX_MISSING, &self.metrics).await.ok()?;
         let body = match coding {
             None => body,
             Some(coding) => {
@@ -2085,7 +2077,7 @@ impl Inner {
                 ));
             }
         };
-        let mut body = answer.into_stream(route.fetch.read_timeout.0, &self.metrics);
+        let mut body = answer.into_stream(&self.metrics);
         // Checksum documents still being read may name any algorithm: every one is hashed.
         let later = job
             .later

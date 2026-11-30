@@ -36,6 +36,7 @@ use crate::{Drained, InProcessCoordinator, Metrics, Route, RouteTable, Server, S
 
 mod dependent;
 mod telemetry;
+mod timeouts;
 mod write;
 
 // ---------------------------------------------------------------------------------------------
@@ -928,6 +929,8 @@ pub(crate) struct Setup {
     pub(crate) telemetry: Option<crate::Telemetry>,
     /// The cache's auth schemes; none by default.
     pub(crate) auth: Vec<(String, Arc<dyn cachedaddy_api::AuthScheme>)>,
+    /// Timeouts of the fake upstream's own (`fetch.upstreams`, keyed by its URL and port).
+    pub(crate) upstream_timeouts: Option<crate::settings::UpstreamTimeouts>,
 }
 
 impl Default for Setup {
@@ -956,6 +959,7 @@ impl Default for Setup {
             coordinator: None,
             telemetry: None,
             auth: Vec::new(),
+            upstream_timeouts: None,
         }
     }
 }
@@ -1027,7 +1031,13 @@ impl Harness {
             auth: setup.auth,
             anonymous_from: Vec::new(),
             validator: None,
-            fetch: setup.fetch,
+            fetch: {
+                let mut fetch = setup.fetch;
+                if let Some(timeouts) = setup.upstream_timeouts {
+                    fetch.upstreams.insert(format!("http://{up}"), timeouts);
+                }
+                fetch
+            },
         };
         let server = Server::start(
             Spec {

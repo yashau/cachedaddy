@@ -12,8 +12,8 @@ use std::time::Duration;
 
 use bytes::{Bytes, BytesMut};
 use cachedaddy_api::{
-    Challenge, Document, Headers, Method, Protocol, Secret, Stream, Token, UpstreamRequest,
-    Validators,
+    Challenge, Document, Headers, HumanDuration, Method, Protocol, Secret, Stream, Token,
+    UpstreamRequest, Validators,
 };
 use http::{HeaderMap, HeaderName, HeaderValue, StatusCode, Uri, header};
 use http_body::Body as _;
@@ -33,7 +33,7 @@ use super::hygiene::{USER_AGENT, stripped};
 use crate::metrics::CacheMetrics;
 use crate::net::AddrPrefix;
 use crate::route::Route;
-use crate::settings::host_matches;
+use crate::settings::{Timeouts, host_matches};
 use crate::telemetry::{self, SPANS};
 
 /// The most of a token endpoint's answer the core reads.
@@ -198,6 +198,8 @@ pub(crate) struct Answer {
     pub(crate) elapsed: Duration,
     /// The stats group of the request whose fetch this is, for the stats history.
     group: Option<String>,
+    /// How long its body may go without a byte: its upstream's `read_timeout`.
+    read_timeout: Duration,
 }
 
 /// One logical upstream request: what to send and with what.
@@ -776,8 +778,10 @@ impl Client {
         *outgoing.method_mut() = verb.clone();
         *outgoing.uri_mut() = uri.clone();
         *outgoing.headers_mut() = headers;
+        // The upstream's own timeouts (`fetch.upstreams`), also for its redirects.
+        let timeouts = route.fetch.timeouts(&request.url);
         let answer = self
-            .exchange(route, outgoing, guarded, extra.group)
+            .exchange(route, outgoing, guarded, extra.group, timeouts)
             .instrument(span.clone())
             .await;
         match &answer {
@@ -796,7 +800,7 @@ impl Client {
         answer
     }
 
-    /// Sends one request and waits for its head, within the cache's timeouts, recording its
+    /// Sends one request and waits for its head, within `timeouts`, recording its
     /// duration unless it is a 200, whose body ends it.
     ///
     /// A GET or HEAD that fails on a connection reused from the pool, before any of a response
@@ -809,6 +813,7 @@ impl Client {
         outgoing: http::Request<Full<Bytes>>,
         guarded: bool,
         group: Option<&str>,
+        timeouts: Timeouts,
     ) -> Result<Answer, Failure> {
         let verb = outgoing.method().clone();
         let uri = outgoing.uri().clone();
@@ -832,9 +837,9 @@ impl Client {
         }
         let fetch = &route.fetch;
         let started = Instant::now();
-        let deadline = started + fetch.response_timeout.0;
+        let deadline = started + timeouts.response;
         let guard = guarded.then_some(fetch.redirect_private.as_slice());
-        let pools = self.pools(fetch.connect_timeout.0, guard);
+        let pools = self.pools(timeouts.connect, guard);
         let mut sent = tokio::time::timeout_at(deadline, pools.pooled.request(outgoing)).await;
         if let (Ok(Err(error)), Some(again)) = (&sent, resend)
             && !error.is_connect()
@@ -874,7 +879,7 @@ impl Client {
                 return Err(Failure::Unreachable(format!(
                     "{} {uri}: no response within {}",
                     verb.as_str(),
-                    fetch.response_timeout
+                    HumanDuration(timeouts.response)
                 )));
             }
         };
@@ -907,6 +912,7 @@ impl Client {
             recorded,
             elapsed: started.elapsed(),
             group: group.map(str::to_owned),
+            read_timeout: timeouts.read,
         })
     }
 
@@ -985,9 +991,8 @@ impl Client {
                 headers.append(name.as_str(), value);
             }
         }
-        let read_timeout = route.fetch.read_timeout.0;
         let body = answer
-            .read_whole(MAX_TOKEN_ANSWER, read_timeout, &self.metrics)
+            .read_whole(MAX_TOKEN_ANSWER, &self.metrics)
             .await
             .map_err(|error| Failure::Unreachable(format!("the token answer: {error}")))?;
         let Token { value, expires_in } = protocol
@@ -1016,9 +1021,10 @@ impl Client {
 }
 
 impl Answer {
-    /// The body as a stream of chunks: each must arrive within `read_timeout`; received bytes
+    /// The body as a stream of chunks: each must arrive within its upstream's `read_timeout`; received bytes
     /// are counted; the call's duration is recorded when it ends.
-    pub(crate) fn into_stream(self, read_timeout: Duration, metrics: &CacheMetrics) -> Upstream {
+    pub(crate) fn into_stream(self, metrics: &CacheMetrics) -> Upstream {
+        let read_timeout = self.read_timeout;
         // The cache, for the stats history: the fourth attribute (see `exchange`).
         let cache = self
             .attributes
@@ -1044,10 +1050,9 @@ impl Answer {
     pub(crate) async fn read_whole(
         self,
         limit: usize,
-        read_timeout: Duration,
         metrics: &CacheMetrics,
     ) -> io::Result<Bytes> {
-        let mut stream = self.into_stream(read_timeout, metrics);
+        let mut stream = self.into_stream(metrics);
         let mut all = BytesMut::new();
         while let Some(chunk) = std::future::poll_fn(|cx| Pin::new(&mut stream).poll_next(cx)).await
         {
