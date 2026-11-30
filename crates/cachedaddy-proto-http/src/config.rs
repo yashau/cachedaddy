@@ -114,6 +114,71 @@ impl<'de> Deserialize<'de> for Upstreams {
     }
 }
 
+/// `github_api`: the GitHub REST API whose release JSON names the digest of each tagged release
+/// asset, or `false` for none. Written as a base URL (`https://api.github.com`, or a GitHub
+/// Enterprise Server's `https://<host>/api/v3`) or `false`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GithubApi {
+    /// Release assets are not verified (`false`).
+    Off,
+    /// Release assets are verified against the digests this API's release JSON names.
+    Url(Upstream),
+}
+
+impl GithubApi {
+    /// The API's base URL, when assets are verified.
+    #[must_use]
+    pub const fn url(&self) -> Option<&Upstream> {
+        match self {
+            Self::Off => None,
+            Self::Url(url) => Some(url),
+        }
+    }
+}
+
+impl Serialize for GithubApi {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Off => serializer.serialize_bool(false),
+            Self::Url(url) => url.serialize(serializer),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for GithubApi {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct UrlOrFalse;
+
+        impl Visitor<'_> for UrlOrFalse {
+            type Value = GithubApi;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("the GitHub API's base URL, or false")
+            }
+
+            fn visit_bool<E: de::Error>(self, value: bool) -> Result<GithubApi, E> {
+                if value {
+                    Err(E::custom(
+                        "give the GitHub API's base URL (https://api.github.com), or false",
+                    ))
+                } else {
+                    Ok(GithubApi::Off)
+                }
+            }
+
+            fn visit_str<E: de::Error>(self, text: &str) -> Result<GithubApi, E> {
+                Upstream::new(text).map(GithubApi::Url).map_err(E::custom)
+            }
+        }
+
+        deserializer.deserialize_any(UrlOrFalse)
+    }
+}
+
+/// How long the release JSON a tagged asset is verified against is fresh when nothing else
+/// says: a replaced asset is noticed within this long (design.md, *Generic HTTP*).
+pub const DEFAULT_GITHUB_API_TTL: Duration = Duration::from_hours(1);
+
 /// How a path is cached.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -168,6 +233,9 @@ pub(crate) struct Written {
     pub(crate) negative_ttl: Option<HumanDuration>,
     pub(crate) query: Option<QueryMode>,
     pub(crate) group: Option<usize>,
+    pub(crate) github_api: Option<GithubApi>,
+    pub(crate) github_api_ttl: Option<HumanDuration>,
+    pub(crate) rewrite_links: Option<bool>,
 }
 
 impl Written {
@@ -207,6 +275,21 @@ pub struct HttpConfig {
     pub query: QueryMode,
     /// How many leading path segments name the stats group (default `1`; `0` for none).
     pub group: usize,
+    /// The GitHub REST API whose release JSON names each tagged release asset's digest
+    /// (`/<owner>/<repo>/releases/download/<tag>/<asset>`): the asset is verified against it,
+    /// and fetched again once a revalidated JSON names another; `false` (or absent) for none.
+    /// The `github-releases` preset sets `https://api.github.com`. The cache's `fetch.headers`
+    /// then go to this API alone.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub github_api: Option<GithubApi>,
+    /// How long that release JSON is fresh before it is revalidated (default `1h`); only with
+    /// `github_api`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub github_api_ttl: Option<HumanDuration>,
+    /// Whether an answer's `Link` field (a paginated API's next and last pages) is pointed at the
+    /// cache: each URL starting with an `upstream` base gets the cache's base instead. The
+    /// `github-api` preset sets it.
+    pub rewrite_links: bool,
     /// Classification rules, first match wins. Last, so it prints after the plain keys.
     pub rules: Vec<Rule>,
 }
@@ -248,8 +331,31 @@ impl TryFrom<Written> for HttpConfig {
                 _ => {}
             }
         }
+        let github_api = written.github_api.or(base.github_api);
+        let verified = github_api.as_ref().and_then(GithubApi::url).is_some();
+        let github_api_ttl = match (verified, written.github_api_ttl) {
+            (true, ttl) => Some(
+                ttl.or(base.github_api_ttl)
+                    .unwrap_or(HumanDuration(DEFAULT_GITHUB_API_TTL)),
+            ),
+            (false, Some(_)) => {
+                return Err(
+                    "github_api_ttl: only with github_api, the API it is the TTL of".to_owned(),
+                );
+            }
+            (false, None) => None,
+        };
+        if github_api_ttl.is_some_and(|ttl| ttl.0.is_zero()) {
+            return Err("github_api_ttl: must be longer than 0ms".to_owned());
+        }
         Ok(Self {
             preset,
+            github_api,
+            github_api_ttl,
+            rewrite_links: written
+                .rewrite_links
+                .or(base.rewrite_links)
+                .unwrap_or(false),
             upstream,
             paths,
             deny_paths: written.deny_paths.or(base.deny_paths).unwrap_or_default(),

@@ -369,7 +369,7 @@ async fn upstream_answer(
             &[("location", &format!("http://localhost:{port}/hello"))],
             Body::empty(),
         ),
-        ["echo"] => text(200, &[], "echoed"),
+        ["echo"] | ["uncredited", "echo"] => text(200, &[], "echoed"),
         [kind @ ("protected" | "scoped" | "own" | "far-realm"), _] => {
             let valid = if state.revoked.load(Ordering::SeqCst) {
                 "Bearer tok999"
@@ -745,6 +745,22 @@ impl Protocol for Proto {
             path: text,
             ..request.clone()
         })
+    }
+
+    /// `x/<path>/fallback`: `/i/hello` when its document is out of reach.
+    fn unresolved(&self, request: &Request) -> Option<Plan> {
+        request.path.ends_with("/fallback").then(|| {
+            self.classify(&Request {
+                path: "/i/hello".to_owned(),
+                ..request.clone()
+            })
+            .unwrap()
+        })
+    }
+
+    /// Objects below `/uncredited/` never get the cache's `fetch.headers`.
+    fn upstream_credentials(&self, upstream: &UpstreamRequest) -> bool {
+        !upstream.url.contains("/uncredited/")
     }
 
     fn synthesise(&self, request: &Request) -> Result<Document> {
@@ -1580,6 +1596,21 @@ async fn a_cache_with_auth_never_forwards_the_clients_authorization() {
     assert_eq!(
         h.upstream.seen("/echo")[0].headers["authorization"],
         "Basic dXNlcjpwYXNz"
+    );
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn the_cache_credentials_go_only_where_the_protocol_says() {
+    let h = Harness::new().await;
+    assert_eq!(h.get("/i/echo").await.status, 200);
+    assert_eq!(h.get("/i/uncredited/echo").await.status, 200);
+    let credited = &h.upstream.seen("/echo")[0].headers;
+    assert_eq!(credited["authorization"], "Basic dXNlcjpwYXNz");
+    let uncredited = &h.upstream.seen("/uncredited/echo")[0].headers;
+    assert!(
+        !uncredited.contains_key("authorization"),
+        "the cache's credentials went to an upstream they do not belong to"
     );
     h.stop().await;
 }

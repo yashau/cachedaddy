@@ -52,7 +52,7 @@ registry line. Nothing in the core changes.
 
 | Trait | Plugins | The core guarantees | A plugin must |
 |---|---|---|---|
-| Protocol | oci, apt, npm, pypi, maven, go, crates, composer, http, git, actions, tuf | routing, access, storage, coalescing, freshness bookkeeping, revalidation, stale-on-failure, ranges, eviction, stats, metrics; every response streamed | map a request to a cache key, a class (immutable, mutable with TTL, synthesised, pass-through, write) and an upstream request; give expected digests where known; rewrite or synthesise documents (pure, bounded by the memory cap); plan a request from another cached document (`Class::Dependent`: `dependency`, `resolve`); parse a client write and word what came of it (`Class::Write`: `write_call`, `write_answer`, `streams_body`); name its stats group; optionally set its negative TTL, name an upstream's redirect hosts (`redirect_hosts`), keep a POST through a 301 or 302 (`redirect_keeps_post`), answer an upstream's token challenge (`token_request`, `token`, `token_scope`), revalidate by `HEAD` (`head_validator`), record an object under its digest too (`digest_key`), answer an upstream's final 401 or 403 (`upstream_refused`), keep upstream fields of its own with an entry (`stored_fields`), name the digests (SHA-256, SHA-1, SHA-512) a request, an answer or another document of the cache gives (`request_checksums`, `answer_checksums`, `checksum_documents`, `document_checksums`), word the core's errors (`error_document`), the `Cache-Control` clients get (`cache_control`), which documents may travel coded (`compressible`) and which upstream fields mark an older answer (`kept_headers`, `older`); never touch storage or the network directly |
+| Protocol | oci, apt, npm, pypi, maven, go, crates, composer, http, git, actions, tuf | routing, access, storage, coalescing, freshness bookkeeping, revalidation, stale-on-failure, ranges, eviction, stats, metrics; every response streamed | map a request to a cache key, a class (immutable, mutable with TTL, synthesised, pass-through, write) and an upstream request; give expected digests where known; rewrite or synthesise documents (pure, bounded by the memory cap); plan a request from another cached document (`Class::Dependent`: `dependency`, `resolve`, and `unresolved` for a plan without it); parse a client write and word what came of it (`Class::Write`: `write_call`, `write_answer`, `streams_body`); name its stats group; optionally set its negative TTL, name an upstream's redirect hosts (`redirect_hosts`), keep a POST through a 301 or 302 (`redirect_keeps_post`), answer an upstream's token challenge (`token_request`, `token`, `token_scope`), revalidate by `HEAD` (`head_validator`), record an object under its digest too (`digest_key`), answer an upstream's final 401 or 403 (`upstream_refused`), keep upstream fields of its own with an entry (`stored_fields`), keep the cache's upstream fields from an upstream they do not belong to (`upstream_credentials`), name the digests (SHA-256, SHA-1, SHA-512) a request, an answer or another document of the cache gives (`request_checksums`, `answer_checksums`, `checksum_documents`, `document_checksums`), word the core's errors (`error_document`), the `Cache-Control` clients get (`cache_control`), which documents may travel coded (`compressible`) and which upstream fields mark an older answer (`kept_headers`, `older`); never touch storage or the network directly |
 | Blob store | fs, s3 | calls `put` only with a verified hash and the exact bytes; never reads an object it has not committed | the five operations in *Blob store*; idempotent `put`; check each body against its digest and size; never show a partial object; ranged reads; durable once `put` returns |
 | Metadata store | redb, postgres | reference-changing writes go through one call each; touches arrive in batches | atomic transactions over entries, blobs and counts; the eviction queries and `evict` returning what it dropped; reconciliation's `known_blobs` and `adopt_orphans`; per cache its entries and per stats group its bytes and entries, kept with the entries (stats, Actions, ACME and export queries join with those features); safe for concurrent callers; report the memory it keeps (`memory`), counted in the cap |
 | Coordination | in-process, postgres | asks for a lease before an upstream fetch, renews it while fetching and releases the latest renewal when the fetch ends (also when it is stopped at shutdown) | grant at most one live lease per key; expire leases of a dead owner, by one clock for every replica; give every grant a fencing token larger than any before it for the key, and renew or release only by key and token; report the owner's address |
@@ -226,7 +226,11 @@ does the lookup in two pure steps around it (`crates/cachedaddy-core/src/fetch/d
 
 A dependency upstream does not have (404, 410) and a document that names no such object
 (`Error::NotFound`) answer 404; a dependency upstream fails with nothing cached, or that cannot be
-read (`Error::Invalid`), 502; one too large for the memory cap, 503. The dependent request itself
+read (`Error::Invalid`), 502; one too large for the memory cap, 503. A protocol whose request can
+be served without its document, only less well, names the plan for that
+(`Protocol::unresolved`): whenever the dependency is not answered 200 (not found, refused,
+failed, too large), that plan is served instead (a GitHub release asset unverified, as without
+its release's JSON, see *Generic HTTP*). The dependent request itself
 is never stored: its access line is the final plan's.
 
 **Look up.** The hot index, then `MetadataStore::get_entry` (the entry then joins the index,
@@ -492,7 +496,10 @@ after the connection), which is one reason the core dials itself (see *Upstream 
 fields it sets itself: `user-agent` (`cachedaddy/<version>`), `accept-encoding` (`identity`, so
 the stored bytes are upstream's bytes; `zstd, br, gzip` for a compressible document, see *Compression*), `range` (a client's never sent: only the core's own, for a part, with `If-Range`; R20) and the conditionals. The
 cache's `fetch.headers` (secrets, printed redacted) and the validators go only to the origin
-(scheme, host, port) of the plan's upstream URL, never to a redirect's other origin.
+(scheme, host, port) of the plan's upstream URL, never to a redirect's other origin; and
+`fetch.headers` only to an upstream the protocol says they belong to
+(`Protocol::upstream_credentials`, default every one: a GitHub release cache's token goes to the
+API alone, see *Generic HTTP*).
 
 **Bearer tokens.** A `401` with a `WWW-Authenticate` challenge from the upstream's own origin is
 parsed (`Challenge`: scheme and parameters) and handed to `Protocol::token_request`; if the
@@ -560,7 +567,7 @@ cache back. PyPI compares pypi.org's `X-PyPI-Last-Serial` (see *PyPI*).
 **Responses.** Stored with an entry and replayed: `cache-control` (reworded, below), `content-type`, `content-encoding`,
 `content-language`, `content-disposition`, `docker-content-digest`,
 `docker-distribution-api-version`, and the fields the protocol names (`Protocol::stored_fields`:
-a Maven repository's `x-checksum-*`), except on a rewritten document. Served: `Content-Length`, `ETag` (upstream's for bytes stored
+a Maven repository's `x-checksum-*`); a rewritten document is handed them and keeps those its rewrite returns (the `github-api` preset's `Link`, pointed at the cache). Served: `Content-Length`, `ETag` (upstream's for bytes stored
 unchanged; `"sha256-<hex>"` when upstream gave none or the document was rewritten),
 `Last-Modified`, `Accept-Ranges: bytes` (also on a cold answer streamed without upstream's
 length, since a range of it is served too, once the body is whole). A client's `If-None-Match` matching the ETag gets 304. Without `If-None-Match` (which takes precedence, RFC 9110 13.2.2), a GET or HEAD whose `If-Modified-Since` is at or after the entry's `Last-Modified` gets 304 too (13.1.3): apt sends only that, so a warm `apt-get update` downloads no unchanged `InRelease`. A rewritten document keeps the `Last-Modified` of the upstream document it came from. A date that is not an HTTP-date (IMF-fixdate, or the obsolete RFC 850 and asctime forms), or is later than now, is ignored, as is an entry with no `Last-Modified`.
@@ -1295,10 +1302,10 @@ grouping for stats (package, image, module...). Defaults below are configurable 
 | git | none: a pack for wants and no haves is keyed by its request, mutable (1 h, see *git*) | `info/refs`, v2 `ls-refs` (1 min); clone-shaped packs (1 h); other `upload-pack` requests forwarded | none |
 | actions | committed entries (written by CI, never refetched; see *GitHub Actions cache*) | none | twirp answers and signed URLs; job tokens verified |
 | tuf | metadata by version (`<N>.root.json`, a consistent snapshot's `<N>.<role>.json`), hashed targets (verified by the digest in their name) | `timestamp.json`, files by a plain name, never older than the timestamp (1 min); 404s (1 min) | none (see *TUF repositories*) |
-| http | per pattern; by preset (see *Generic HTTP*) | per pattern (10 min) | none |
+| http | per pattern; by preset (see *Generic HTTP*); a tagged GitHub release asset verified by its release's JSON | per pattern (10 min); the GitHub API's release listings (5 min, ETag) and a release's JSON (1 h) | a listing's `Link` pointed at the cache (`github-api`) |
 
-Codeload tarballs, mise's version lists and GitHub release downloads are presets of the generic
-`http` module (see *Generic HTTP*). The Maven module verifies an artefact against the SHA-256
+Codeload tarballs, mise's version lists, GitHub release downloads and the GitHub API's release
+listings are presets of the generic `http` module (see *Generic HTTP*). The Maven module verifies an artefact against the SHA-256
 its repository gives, in a field or a `.sha256` file, before committing it (see *Maven*).
 
 ## Generic HTTP
@@ -1349,6 +1356,9 @@ refused when the configuration loads, since it could never match.
 | `negative_ttl` | `1m` | how long an upstream 404 or 410 is remembered; the core's `fetch.negative_ttl` overrides it |
 | `query` | `key` | `key`: the query is part of the key and sent upstream; `strip`: dropped from both; `refuse`: 400 |
 | `group` | `1` | leading path segments naming the stats group; `0` for none |
+| `github_api` | none (`github-releases`: `https://api.github.com`) | the GitHub REST API whose release JSON names each tagged release asset's digest (a GitHub Enterprise Server's `https://<host>/api/v3`), or `false`: see *GitHub releases* below. With it, the cache's `fetch.headers` go to this API alone |
+| `github_api_ttl` | `1h` | how long a release's JSON is fresh before it is revalidated; only with `github_api` |
+| `rewrite_links` | `false` (`github-api`: `true`) | each URL in an answer's `Link` field that starts with an `upstream` base is given the cache's base instead (a paginated API's next and last pages); the document is then a rewritten one, keyed per alias, its body as upstream sent it |
 
 Upstream credentials and other extra fields go in the core's `fetch.headers` (sent only to the
 upstream's own origin); a host a redirect may lead to goes in `fetch.redirect_hosts`. Both are
@@ -1370,7 +1380,88 @@ requests only, its answers:
 |---|---|---|---|---|
 | `codeload` | `https://codeload.github.com` | `/<owner>/<repo>/<format>/**`, format `tar.gz`, `zip`, `legacy.tar.gz` or `legacy.zip` | ref a full commit id (`{sha}`): immutable; any other ref (`main`, `refs/heads/main`, `refs/tags/v1`, a short id): mutable `10m`. Group `<owner>/<repo>` | GitHub's archive docs give `github.com/<o>/<r>/archive/{refs/heads/<b>,refs/tags/<t>,<sha>}.{tar.gz,zip}`; those answer 302 to `codeload.github.com/<o>/<r>/tar.gz/<ref>` (the ref as given). codeload answers `tar.gz/main`, `tar.gz/refs/heads/main` and `legacy.zip/main` with 200, no redirect. The docs promise the same *contents* for a commit but not the same compressed bytes; the cache keeps the first bytes it fetched, which is what a client pinning a checksum needs. A branch named like a full commit id is cached as immutable |
 | `mise-versions` | `https://mise-versions.jdx.dev` | `/data/**`, `/api/github/**` | mutable `5m`. Group: the first two segments | mise reads `data/<tool>.toml` (mise's `version_list_url`), `data/index.v1.json`, `data/github/<owner>/<repo>/{releases,tags}.json` and `data/<python index>.gz`; the mise-versions docs name `/api/github/...` as the older listings. Answers carry `Cache-Control: max-age=0, must-revalidate` and an `ETag` (revalidated with 304); the data is rebuilt every 15 minutes and mise keeps its own copy an hour; an unknown tool is 404. Its `/t` usage report is outside the paths (404) |
-| `github-releases` | `https://github.com` | `/<owner>/<repo>/releases/download/**`, `/<owner>/<repo>/releases/latest/download/**` | a tag's files immutable; `latest/download` mutable `10m`. Group `<owner>/<repo>` | GitHub's docs name `releases/latest` and `releases/latest/download/<asset>`; `latest/download/<f>` answers 302 to `releases/download/<tag>/<f>` on github.com, which answers 302 to a signed `release-assets.githubusercontent.com` URL (GitHub's runner docs name that host for release assets). The cache needs `fetch.redirect_hosts = ["release-assets.githubusercontent.com"]` (the example adds `objects.githubusercontent.com`, the older asset host): a preset cannot set the core's keys. A release's assets can be deleted and uploaded again under the same name; the cache keeps the first |
+| `github-releases` | `https://github.com` | `/<owner>/<repo>/releases/download/**`, `/<owner>/<repo>/releases/latest/download/**` | a tag's files immutable, each verified by the digest its release's JSON names (`github_api`, below); `latest/download` mutable `10m`. Group `<owner>/<repo>` | GitHub's docs name `releases/latest` and `releases/latest/download/<asset>`; `latest/download/<f>` answers 302 to `releases/download/<tag>/<f>` on github.com, which answers 302 to a signed `release-assets.githubusercontent.com` URL (GitHub's runner docs name that host for release assets). The cache needs `fetch.redirect_hosts = ["release-assets.githubusercontent.com"]` (the example adds `objects.githubusercontent.com`, the older asset host): a preset cannot set the core's keys. A release's assets can be deleted and uploaded again under the same name: see *GitHub releases* |
+| `github-api` | `https://api.github.com` | `/repos/<o>/<r>/releases`, `/repos/<o>/<r>/releases/latest`, `/repos/<o>/<r>/releases/tags/<tag>`, `/repos/<o>/<r>/tags`, and `/repositories/<id>/releases` and `/tags` (the pages their `Link` names) | mutable `5m`, revalidated with the `ETag`; the `Link` pointed at the cache (`rewrite_links`). Group `repos/<o>/<r>` | GitHub's REST docs for releases, tags and pagination (checked 2026-11-30): the listings take `per_page` (at most 100) and `page`, and their `Link` names `https://api.github.com/repositories/<id>/releases?per_page=..&page=..` (seen live, `rel="next"` and `rel="last"`). Answers carry a weak `ETag` and `Vary: Accept`; a conditional request answered 304 does not count against the primary rate limit *when made with an `Authorization` header* (GitHub's best-practices page), and an anonymous one does (seen live: `x-ratelimit-remaining` fell on a 304). 60 requests an hour per address anonymously, 5000 with a token |
+
+**GitHub releases.** GitHub's REST API gives each release asset a `digest`, `sha256:<hex>`
+(GitHub's release-asset docs list it as a required field, a string or `null`; the changelog of
+2025-06-03 announced it; assets uploaded before then answer `null`, seen live on a 2024 release
+and a 2019 one). A cache with `github_api` (the `github-releases` preset's default) verifies a
+tagged asset, `/<owner>/<repo>/releases/download/<tag>/<asset>`, against it:
+
+- *Planned from the release's JSON* (`Class::Dependent`). The JSON, `GET
+  <github_api>/repos/<owner>/<repo>/releases/tags/<tag>`, is a document of the same cache, kept
+  under `/-/api/repos/<owner>/<repo>/releases/tags/<tag>` (no GitHub owner name starts with `-`,
+  so no asset path is one; served to a client asking for it too, and outside `paths`), mutable for
+  `github_api_ttl` (`1h`) and revalidated with its `ETag`. It is asked always the same way
+  (`Accept: application/vnd.github+json`, `X-GitHub-Api-Version: 2022-11-28`), since GitHub's
+  answers vary by `Accept`. The asset's plan is the preset's immutable one with the digest of
+  the asset of that name (decoded from the path) as its expected digest: a body that does not
+  match is never stored and reaches the client aborted. An asset the JSON lists with `null`, or
+  does not list, or a JSON that cannot be read, leaves the plan unverified, as before. One JSON
+  serves every asset of the release, so a release costs one API request however many of its
+  assets are fetched.
+- *Why dependent, not a checksum document.* A checksum document is read only when the object is
+  fetched, and an immutable entry is never fetched again, so it could verify the first download
+  but never notice a replaced asset. A dependent plan is made on every request, hits included,
+  from the JSON the cache holds, and the core fetches again an immutable entry whose digest
+  differs from the plan's. The cost is reading the cached JSON on each hit (a few kilobytes to a
+  few hundred for a release with hundreds of assets, parsed on the blocking pool); the API is
+  asked only when the JSON is past its TTL.
+- *A replaced asset.* An asset can be deleted and uploaded again under its name with other
+  bytes. Its stored copy is checked when the release's JSON is revalidated, not on every hit: once
+  the JSON is past its TTL, the next request for any of its assets revalidates it (a 304 when
+  nothing changed), and an asset whose digest moved is fetched again, verified against the new
+  one. Rechecking on every hit would cost an API request per download, against a rate limit; the
+  TTL bounds how long a replaced asset is served (an hour by default). `download_count` is part of
+  the JSON, so a release still being downloaded changes its `ETag` and is answered 200 rather
+  than 304 on revalidation: one request per release per TTL either way.
+- *Out of reach.* When the JSON cannot be had (the API refuses or rate-limits the cache, fails
+  with nothing cached, or does not have the tag), the asset is served unverified
+  (`Protocol::unresolved`), as it was before the JSON, since its download host is another
+  service. A 401 or 403 from the API is remembered for the negative TTL (`upstream_refused`), so a
+  hot asset does not ask the API on every request while it is refused. A stale JSON is served
+  when the API fails (5xx, unreachable), as any mutable document is.
+- *The token.* GitHub allows 60 API requests an hour per address anonymously and 5000 with a
+  token, and a 304 is free only with an `Authorization` header. The cache's `fetch.headers`
+  (`authorization_file` naming a file that holds `Bearer <token>`; a fine-grained token with no
+  permissions reads public repositories) go to `github_api` alone
+  (`Protocol::upstream_credentials`), never to github.com or the asset storage host. No client
+  credential goes upstream (R22).
+- *Not verified:* `latest/download/<asset>` (the release `latest` names may move between the
+  JSON and the download), a tag holding a `/` (its JSON's path would need an encoded `/`, which
+  the normal form refuses), and the bytes of an asset whose digest is `null`.
+
+**The GitHub API.** The `github-api` preset caches the REST API's release and tag listings, what
+tools that install from GitHub releases read: mise (`/repos/<o>/<r>/releases?per_page=100`
+following `Link`, `/tags?per_page=100`, `/releases/latest`, `/releases/tags/<tag>`), ubi and
+eget (`/releases/latest`, `/releases/tags/<tag>`, `/releases?page=`), gh (`gh release view`,
+`gh release download`: `/releases/tags/<tag>` and `/releases/latest`), aqua (`/releases/tags/<tag>`
+for an asset's digest). Each is mutable for `5m` and revalidated with its `ETag`, with the
+cache's one token, so a fleet shares one rate limit and a 304 costs none of it. A listing's
+`Link` is pointed at the cache (`rewrite_links`), so a client walks its pages through it; its
+body is left as upstream sent it, so the URLs inside (`url`, `assets[].url`,
+`browser_download_url`) still name GitHub. No other API path is served (404 without asking
+upstream): no repository, user or search endpoints, no GraphQL, no asset downloads by id.
+
+On the test VMs (anonymous, `tests/e2e/github.sh`): three real assets cold took 6.0 s and 8
+upstream requests (two release JSONs, one per release, and a redirect and a download per
+asset), each matching its release's digest or, for a 2019 asset, stored unverified; warm, 0.3 s
+and none. 16 parallel cold downloads of an 18 MB asset made one request to github.com and one to
+the storage host. mise (`ls-remote` and `install` of ripgrep) through both caches asked
+api.github.com three times cold and not at all warm; past the listings' TTL the release documents
+were answered 200 (their download counts had moved) and `/tags` 304.
+
+Client settings, checked against each tool's source on 2026-11-30:
+
+| Tool | Setting | Notes |
+|---|---|---|
+| mise | `MISE_URL_REPLACEMENTS='{"https://api.github.com/":"https://<cache>/","regex:^https://github\\.com/([^/]+/[^/]+/releases/download/)":"https://<releases cache>/$1"}'` (or `[settings.url_replacements]`) | mise's docs give exactly this pair of rules. Rerouting the API stops mise using mise-versions for GitHub metadata. mise also asks `/repos/<o>/<r>/attestations/sha256:<hex>` (on the test VMs, installing ripgrep), and for some tools `/repos/<o>/<r>` and `/repos/<o>/<r>/commits/<tag>`, which the cache answers 404; the install goes on |
+| ubi | `UBI_API_BASE_URL=https://<cache>` (`--api-base-url`) | its asset downloads use the asset's API `url` from the JSON, which still names api.github.com |
+| gh | `GH_HOST=<cache host>` treats it as GitHub Enterprise Server: REST at `https://<host>/api/v3/` (serve the cache there with `path_prefix = "/api/v3"`), GraphQL at `https://<host>/api/graphql`, which the cache does not serve | HTTPS only; `gh release list` uses GraphQL and fails; `gh release download` downloads by the asset's API URL |
+| eget, aqua | none: `https://api.github.com` is written into their code | aqua downloads public assets from `github.com/.../releases/download/...` directly, also written in |
+| Renovate | none useful: its `github-releases` and `github-tags` datasources read GraphQL | |
+| GitHub Actions (setup-* actions using `GITHUB_API_URL`) | none: `GITHUB_*` variables cannot be overwritten in a workflow (GitHub's variables reference) | an action that takes an API URL input can be given the cache |
 
 **Choices.** POST and PUT are 405 (the read-only surface, R43): the method is what is refused,
 not the request's form, and it is the status the OCI cache answers pushes with. The query is kept in the key by default, since keying is never wrong
@@ -4826,6 +4917,21 @@ behind features; conformance suites are one crate every plugin's tests use.
   ranges, restarts, eviction, throughput, logs), each ecosystem's real clients, the S3 store, and
   the PostgreSQL store and coordinator (`meta-pg.sh`: one instance, then two sharing PostgreSQL and
   S3). It is not part of the gate or CI.
+- **CI** (GitHub-hosted runners; minutes are metered while the repository is private). `ci.yml`
+  runs the gate and the server-backed suites on every pull request and every push to main: the
+  required check. `miri.yml` runs `test:miri` once a day on main (a schedule, skipped when main
+  has not moved since a run tested it) and by hand on any branch, never on pull requests: warm, it
+  is minutes of interpretation no cache shortens. GitHub's schedules are best effort (Miri's
+  first one, due 2026-11-30, was never created, with nothing wrong in the workflow or the
+  repository), so the gate job's first step, on a push to main, dispatches each scheduled
+  workflow whose last run on main is older than its period plus a margin; a job of its own would
+  be billed a minute per push. **Failures surface as issues:** a scheduled or dispatched run that
+  fails on main opens an issue with a fixed title per workflow ("Miri failed on main"), labelled
+  `ci-failure` and assigned to the account in the workflow's `FAILURE_ISSUE_ASSIGNEE`, with the
+  run, the commit and the first error lines of the failed steps; a later failure comments on it
+  while it is open, and the next run on main that passes closes it with a link. A separate
+  `report` job does it (`scripts/ci-issue.sh`, with `gh` and the job's token), the only job given
+  `issues: write`; runs on other branches report nothing.
 
 ## Build order
 
