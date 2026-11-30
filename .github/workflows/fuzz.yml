@@ -1,13 +1,23 @@
 name: Fuzz
 
 # The fuzz targets in fuzz/ (cargo fuzz, libFuzzer on the date-pinned nightly in mise.toml), each
-# for a fixed time, starting from the corpus the last run on main left (a cache) and the seeds in
-# fuzz/seeds. `mise run fuzz:all <seconds>` is the whole run; a target that crashes fails it, and
-# its crashing inputs are uploaded as the `fuzz-artifacts` artifact.
+# for a fixed time, starting from the committed corpus (fuzz/corpus.tar.zst, unpacked into
+# fuzz/corpus) and the seeds in fuzz/seeds. `mise run fuzz:all <seconds>` is the whole run; a
+# target that crashes fails it, and its crashing inputs are uploaded as the `fuzz-artifacts`
+# artifact. The corpus the run leaves (grown, then minimised) is packed again; when it differs
+# from the committed one it is uploaded as the `fuzz-corpus` artifact, and the run's summary
+# gives the command that commits it. Nobody commits it weekly: a maintainer does now and then
+# (AGENTS.md, "Fuzzing").
+#
+# The corpus is committed rather than cached: GitHub drops a cache not read for seven days, and a
+# weekly run's cache is read just under seven days later at best, so it would rarely survive. The
+# build's rust-cache entry has the same problem; a cold weekly build (about 14 minutes, run
+# 46456153632) is accepted rather than fuzzing twice a week, and the entry still serves runs by
+# hand within the week.
 #
 # Once a week on main, and by hand (`gh workflow run fuzz.yml --ref <branch> -f seconds=120`);
-# never on pull requests or pushes, for the minutes: about 20 per run with warm caches (seventeen
-# targets at 60 s, two at a time, plus the build), so under 90 a month. ci.yml dispatches it on
+# never on pull requests or pushes, for the minutes: about 25 per run with a cold build
+# (seventeen targets at 60 s, two at a time, plus the build), so about 110 a month. ci.yml dispatches it on
 # a push to main when its last run on main is over eight days old, since GitHub may drop a
 # schedule. Longer runs are done on the test VMs (AGENTS.md, "Fuzzing"). A failure on main opens
 # (or comments on) the issue "Fuzzing failed on main"; the next passing run on main closes it.
@@ -54,18 +64,15 @@ jobs:
           version: ${{ env.PINNED_MISE_VERSION }}
           # The Rust toolchains (the nightly builds the targets) and cargo-fuzz alone.
           install_args: rust github:rust-fuzz/cargo-fuzz
+          # The tools' cache: keyed on mise.lock alone and saved only on main, as in ci.yml (see
+          # the comment there).
+          cache_key: "{{cache_key_prefix}}-{{platform}}{{#if version}}-{{version}}{{/if}}{{#if install_args_hash}}-{{install_args_hash}}{{/if}}{{#if cache_period}}-p{{cache_period}}{{/if}}-${{ hashFiles('mise.lock') }}"
+          cache_save: ${{ github.ref == 'refs/heads/main' }}
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: fuzz
           # Only main writes the cache; a run by hand on a branch reads it.
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      # The corpus each run grows, kept between runs: restored from the newest run's, saved under
-      # this run's id (a cache entry cannot be overwritten). Only main saves it.
-      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: fuzz/corpus
-          key: fuzz-corpus-${{ github.run_id }}
-          restore-keys: fuzz-corpus-
       - run: mise run fuzz:build
       - run: mise run fuzz:all "$SECONDS_PER_TARGET"
         env:
@@ -77,11 +84,46 @@ jobs:
           path: fuzz/artifacts
           if-no-files-found: ignore
           retention-days: 30
-      - if: always() && github.ref == 'refs/heads/main'
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      # Packs the corpus the run left, even when a target crashed (what it found up to the crash
+      # is kept), and compares it with the committed archive. The archive is deterministic, and
+      # the comparison is of the tar inside, so a different zstd on the runner is not a change.
+      - id: corpus
+        if: always()
+        env:
+          RUN_ID: ${{ github.run_id }}
+        run: |
+          set -o pipefail
+          if [ ! -d fuzz/corpus ]; then
+            echo "No corpus to pack (the run stopped before fuzzing)." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          mise run fuzz:corpus:pack
+          before=$(git show HEAD:fuzz/corpus.tar.zst | zstd -d -q -c | sha256sum)
+          after=$(zstd -d -q -c fuzz/corpus.tar.zst | sha256sum)
+          if [ "$before" = "$after" ]; then
+            echo "The corpus is unchanged." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          # Inputs are the entries that are not directories.
+          old=$(git show HEAD:fuzz/corpus.tar.zst | zstd -d -q -c | tar -t -f - | grep -c -v '/$' || true)
+          new=$(zstd -d -q -c fuzz/corpus.tar.zst | tar -t -f - | grep -c -v '/$' || true)
+          echo "changed=true" >> "$GITHUB_OUTPUT"
+          {
+            echo "The corpus changed: $old inputs committed, $new now. It is the \`fuzz-corpus\` artifact."
+            echo "Commit it only now and then (AGENTS.md, Fuzzing); to do so, on a branch:"
+            echo
+            echo '```sh'
+            echo "gh run download $RUN_ID -n fuzz-corpus -D fuzz/corpus.new && mv fuzz/corpus.new/corpus.tar.zst fuzz/ && rmdir fuzz/corpus.new"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - if: always() && steps.corpus.outputs.changed == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          path: fuzz/corpus
-          key: fuzz-corpus-${{ github.run_id }}
+          name: fuzz-corpus
+          path: fuzz/corpus.tar.zst
+          # Already compressed.
+          compression-level: 0
+          retention-days: 30
 
   # A failure on main opens or comments on the issue; a pass on main closes it. The only job with
   # `issues: write`.
