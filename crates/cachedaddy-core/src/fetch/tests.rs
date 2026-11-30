@@ -969,6 +969,19 @@ impl Protocol for Proto {
         })
     }
 
+    /// `i/v/<package>/<version>/...`: a download of that version, which only this hook names (as
+    /// apt's and OCI's do); everything else as `aged` says.
+    fn artefact_version(&self, request: &Request, plan: &Plan) -> Option<(String, String)> {
+        if let Some(rest) = request.path.strip_prefix("/i/v/") {
+            let mut parts = rest.splitn(3, '/');
+            return Some((parts.next()?.to_owned(), parts.next()?.to_owned()));
+        }
+        match self.aged(request, plan)? {
+            cachedaddy_api::Aged::Artefact(a) => Some((a.package, a.version)),
+            cachedaddy_api::Aged::Listing(_) => None,
+        }
+    }
+
     fn aged(&self, request: &Request, _plan: &Plan) -> Option<cachedaddy_api::Aged> {
         min_age::aged(request)
     }

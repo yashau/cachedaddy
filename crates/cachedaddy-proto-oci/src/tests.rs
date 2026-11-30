@@ -533,3 +533,41 @@ fn a_repository_the_registry_still_refuses_is_name_unknown() {
         assert_eq!(value["errors"][0]["code"], "NAME_UNKNOWN", "{path}");
     }
 }
+
+#[test]
+fn a_denylist_reads_a_manifests_repository_and_tag_or_digest() {
+    let oci = cache("");
+    let artefact = |target: &str| {
+        let request = request(Method::Get, target, None);
+        let plan = oci.classify(&request).unwrap();
+        oci.artefact_version(&request, &plan)
+    };
+    let pair = |p: &str, v: &str| Some((p.to_owned(), v.to_owned()));
+    assert_eq!(
+        artefact("/v2/alpine/manifests/3.20"),
+        pair("docker.io/library/alpine", "3.20")
+    );
+    assert_eq!(
+        artefact("/v2/ghcr.io/oras-project/oras/manifests/v1.2.0"),
+        pair("ghcr.io/oras-project/oras", "v1.2.0")
+    );
+    assert_eq!(
+        artefact(&format!(
+            "/v2/ghcr.io/oras-project/oras/manifests/sha256:{HEX}"
+        )),
+        pair("ghcr.io/oras-project/oras", &format!("sha256:{HEX}"))
+    );
+    assert_eq!(
+        artefact(&format!("/v2/ghcr.io/oras-project/oras/blobs/sha256:{HEX}")),
+        None
+    );
+    assert_eq!(artefact("/v2/ghcr.io/oras-project/oras/tags/list"), None);
+    // Tags as written, digests and names in lowercase.
+    assert_eq!(oci.version_name("v1.2.0"), "v1.2.0");
+    assert_eq!(oci.version_name("SHA256:ABC"), "SHA256:ABC");
+    assert_eq!(oci.version_name("sha256:ABC"), "sha256:abc");
+    assert_eq!(
+        oci.package_name("Docker.io/Library/Alpine"),
+        "docker.io/library/alpine"
+    );
+}

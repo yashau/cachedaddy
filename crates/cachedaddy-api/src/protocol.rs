@@ -495,6 +495,22 @@ pub trait Protocol: Send + Sync + Debug {
     fn version_name(&self, version: &str) -> String {
         version.trim().trim_start_matches(['v', '=']).to_owned()
     }
+
+    /// The package and the version of what `request` (classified as `plan`) downloads, for a
+    /// cache's denylist (`deny`), which refuses it when it names that version: a `.deb` of a
+    /// package, a manifest of an image by tag or digest, a release's file in a Maven
+    /// repository, a TUF target by its digest. In the names
+    /// [`Protocol::package_name`] and [`Protocol::version_name`] normalise. `None` for
+    /// anything that is not one version's download. The default is the
+    /// [`Aged::Artefact`](crate::Aged::Artefact) [`Protocol::aged`] names, so a protocol with a
+    /// minimum release age needs nothing more; a protocol whose listings are signed or carry no
+    /// versions (and are never filtered) names its downloads here alone.
+    fn artefact_version(&self, request: &Request, plan: &Plan) -> Option<(String, String)> {
+        match self.aged(request, plan)? {
+            crate::Aged::Artefact(artefact) => Some((artefact.package, artefact.version)),
+            crate::Aged::Listing(_) => None,
+        }
+    }
 }
 
 /// How fresh the cache holds an object it serves, for [`Protocol::cache_control`].

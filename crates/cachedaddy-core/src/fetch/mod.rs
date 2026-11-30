@@ -1046,6 +1046,11 @@ impl Inner {
         // A cache's minimum release age and denylist judge the request first: a listing is
         // served filtered, a held or denied artefact refused.
         let mut released = None;
+        if let Some(deny) = &route.deny
+            && let Some(refused) = self.denied_artefact(&route, &request, &plan, deny)
+        {
+            return Ok(refused);
+        }
         if route.min_age.is_some() || route.deny.is_some() {
             let (policy, deny) = (route.min_age.clone(), route.deny.clone());
             match self

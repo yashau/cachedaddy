@@ -178,8 +178,8 @@ struct Read {
 
 impl Inner {
     /// Applies the cache's minimum release age (`policy`) and denylist (`deny`) to `request`,
-    /// classified as `plan`: a denied artefact is refused first, whatever its age; a listing is
-    /// served without the versions either holds back.
+    /// classified as `plan`: a listing is served without the versions either holds back; an
+    /// artefact is judged by its age (a denied one was refused before, by `denied_artefact`).
     pub(super) async fn aged(
         self: &Arc<Self>,
         route: &Arc<Route>,
@@ -200,13 +200,7 @@ impl Inner {
                     .await
             }
             Some(Aged::Artefact(artefact)) => {
-                if let Some(deny) = deny
-                    && deny.denies(&artefact.package, &artefact.version, |version| {
-                        route.protocol.version_name(version)
-                    })
-                {
-                    return Ok(Judged::Answer(self.denied(route, request, &artefact)));
-                }
+                // A denied version was refused before (`Inner::denied_artefact`).
                 match policy.and_then(|policy| Some((policy, policy.age_for(&artefact.package)?))) {
                     None => Ok(Judged::Serve(None)),
                     Some((policy, age)) => {
@@ -218,19 +212,34 @@ impl Inner {
         }
     }
 
-    /// The refusal of a denied version's artefact: 403, whatever the protocol refuses a held one
-    /// with, since a denied version never becomes available.
-    fn denied(&self, route: &Route, request: &Request, artefact: &Artefact) -> Response {
+    /// The refusal of `request` when it downloads a version the cache's denylist names
+    /// ([`cachedaddy_api::Protocol::artefact_version`]), before anything else is judged: 403,
+    /// whatever the protocol refuses a held one with, since a denied version never becomes
+    /// available. `None` when it is not such a download.
+    pub(super) fn denied_artefact(
+        &self,
+        route: &Route,
+        request: &Request,
+        plan: &Plan,
+        deny: &DenyList,
+    ) -> Option<Response> {
+        let protocol = &route.protocol;
+        let (package, version) = protocol.artefact_version(request, plan)?;
+        if !deny.denies(&package, &version, |v| protocol.version_name(v)) {
+            return None;
+        }
+        Some(self.denied(route, request, &package, &version))
+    }
+
+    /// The refusal of a denied version's artefact.
+    fn denied(&self, route: &Route, request: &Request, package: &str, version: &str) -> Response {
         self.count_denied(route, "artefact", 1);
-        info!(cache = %route.name, package = %artefact.package, version = %artefact.version, path = %request.path, "deny: artefact refused");
+        info!(cache = %route.name, %package, %version, path = %request.path, "deny: artefact refused");
         with_note(
             with_outcome(
                 plain(
                     StatusCode::FORBIDDEN,
-                    &format!(
-                        "forbidden: {} {} is on this cache's denylist",
-                        artefact.package, artefact.version
-                    ),
+                    &format!("forbidden: {package} {version} is on this cache's denylist"),
                 ),
                 "denied",
                 None,

@@ -115,3 +115,31 @@ async fn a_denylist_and_a_minimum_release_age_hold_back_together() {
     assert_eq!(h.get(&format!("/mz/1.1/rel/{spec}")).await.status, 200);
     h.stop().await;
 }
+
+#[tokio::test]
+async fn a_download_only_artefact_version_names_is_refused_too() {
+    let h = Harness::with(Setup {
+        deny: deny(&["tool@2.0"]),
+        ..Setup::default()
+    })
+    .await;
+    // A protocol with no listing to filter (apt, OCI, TUF, Maven) names its downloads alone.
+    let refused = h.get("/i/v/tool/2.0/hello").await;
+    assert_eq!(refused.status, 403, "{refused:?}");
+    assert!(
+        refused
+            .text()
+            .contains("tool 2.0 is on this cache's denylist"),
+        "{}",
+        refused.text()
+    );
+    assert_eq!(
+        h.upstream.count("/v/tool/2.0/hello"),
+        0,
+        "never asked upstream"
+    );
+    // Another version, or another package, goes on as usual (here to the upstream's 404).
+    assert_eq!(h.get("/i/v/tool/2.1/hello").await.status, 404);
+    assert_eq!(h.get("/i/v/other/2.0/hello").await.status, 404);
+    h.stop().await;
+}

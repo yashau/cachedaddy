@@ -372,3 +372,40 @@ fn a_repository_at_the_root_takes_every_path() {
 fn the_negative_ttl_is_the_configured_one() {
     assert_eq!(apt().negative_ttl(), Duration::from_mins(1));
 }
+
+/// What a denylist reads of a request: (package, version).
+fn artefact(path: &str) -> Option<(String, String)> {
+    let request = request(Method::Get, "http://cache.test", path);
+    let plan = apt().classify(&request).unwrap();
+    apt().artefact_version(&request, &plan)
+}
+
+#[test]
+fn a_denylist_reads_packages_and_versions_from_pool_file_names() {
+    let pair = |p: &str, v: &str| Some((p.to_owned(), v.to_owned()));
+    assert_eq!(
+        artefact("/ubuntu/pool/main/g/gcc-13/g%2b%2b-13_13.3.0-6ubuntu2%7e24.04_amd64.deb"),
+        pair("g++-13", "13.3.0-6ubuntu2~24.04")
+    );
+    assert_eq!(
+        artefact("/ubuntu/pool/main/j/jq/jq_1.7.1-3.dsc"),
+        pair("jq", "1.7.1-3")
+    );
+    assert_eq!(
+        artefact("/docker/ubuntu/pool/stable/amd64/containerd.io_2.2.0-1_amd64.deb"),
+        pair("containerd.io", "2.2.0-1")
+    );
+    // Not one version's package: source tarballs, signatures, indexes.
+    for path in [
+        "/ubuntu/pool/main/j/jq/jq_1.7.1.orig.tar.gz",
+        "/ubuntu/pool/main/j/jq/jq_1.7.1.orig.tar.gz.asc",
+        "/ubuntu/dists/noble/InRelease",
+        "/ubuntu/dists/noble/main/binary-amd64/Packages.gz",
+    ] {
+        assert_eq!(artefact(path), None, "{path}");
+    }
+    // File names carry no epoch, so an entry's epoch is dropped.
+    assert_eq!(apt().version_name("1:2.30-1"), "2.30-1");
+    assert_eq!(apt().version_name("2.30-1"), "2.30-1");
+    assert_eq!(apt().version_name("v1.0"), "v1.0");
+}

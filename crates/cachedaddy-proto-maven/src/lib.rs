@@ -150,6 +150,26 @@ impl cachedaddy_api::Protocol for Maven {
         self.config.negative_ttl.0
     }
 
+    /// A file of a version (a release's or a SNAPSHOT's, with its checksums and signature) is
+    /// that version of `groupId:artifactId`, its base version as the directory names it.
+    fn artefact_version(&self, request: &Request, _plan: &Plan) -> Option<(String, String)> {
+        let path = Path::parse(&request.path).ok()?;
+        let kind = path.kind();
+        if !matches!(kind, Kind::Release | Kind::Snapshot) {
+            return None;
+        }
+        let package = path.group(kind)?;
+        let version = path.segments.iter().rev().nth(1)?.clone();
+        Some((package, version))
+    }
+
+    /// Maven's equality of versions (`ComparableVersion`): case does not matter, and trailing
+    /// zeros and a final release qualifier (`final`, `ga`, `release`) add nothing, so `1.0`,
+    /// `1.0.0` and `1.0-Final` are one version.
+    fn version_name(&self, version: &str) -> String {
+        path::normal_version(version)
+    }
+
     fn stored_fields(&self) -> &'static [&'static str] {
         &CHECKSUM_FIELDS
     }
