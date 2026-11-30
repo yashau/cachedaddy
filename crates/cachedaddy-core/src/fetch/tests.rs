@@ -38,6 +38,7 @@ mod dependent;
 mod min_age;
 mod parts;
 mod telemetry;
+mod timeouts;
 mod write;
 
 // ---------------------------------------------------------------------------------------------
@@ -1007,6 +1008,8 @@ pub(crate) struct Setup {
     pub(crate) auth: Vec<(String, Arc<dyn cachedaddy_api::AuthScheme>)>,
     /// The cache's minimum release age; none by default.
     pub(crate) min_age: Option<Arc<crate::min_age::Policy>>,
+    /// Timeouts of the fake upstream's own (`fetch.upstreams`, keyed by its URL and port).
+    pub(crate) upstream_timeouts: Option<crate::settings::UpstreamTimeouts>,
 }
 
 impl Default for Setup {
@@ -1036,6 +1039,7 @@ impl Default for Setup {
             telemetry: None,
             auth: Vec::new(),
             min_age: None,
+            upstream_timeouts: None,
         }
     }
 }
@@ -1107,7 +1111,13 @@ impl Harness {
             auth: setup.auth,
             anonymous_from: Vec::new(),
             validator: None,
-            fetch: setup.fetch,
+            fetch: {
+                let mut fetch = setup.fetch;
+                if let Some(timeouts) = setup.upstream_timeouts {
+                    fetch.upstreams.insert(format!("http://{up}"), timeouts);
+                }
+                fetch
+            },
             min_age: setup.min_age,
         };
         let server = Server::start(

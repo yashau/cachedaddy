@@ -455,7 +455,25 @@ hyper's first ("http2 error"). When it leaves a client with a 502 or 504 and not
 serve, it is a WARN with the cache, upstream host and error, at most once per cache and host a
 minute (with the count left out). Per cache, `fetch`:
 `connect_timeout` (10 s), `response_timeout` (30 s, to the response head), `read_timeout` (60 s
-without a body byte). The plan's upstreams are tried in order on a connect error, a timeout or a
+without a body byte). **Per upstream**, `fetch.upstreams` sets any of the three for the upstreams
+whose URL a key prefixes, for a cache that lists several upstreams or mirrors (a far mirror given
+longer, a near one shorter):
+
+```toml
+[cache.fetch.upstreams."https://far-mirror.example.org"]
+connect_timeout = "20s"
+response_timeout = "2m"      # read_timeout left out: the cache's
+```
+
+A key is an `http://` or `https://` URL, an origin or with a path, without a query; it prefixes
+an upstream's URL at a boundary (the whole URL, or followed by `/`, `?`, or for an origin without
+a port, `:` and one), case aside in the scheme and host, and the longest key that does wins. What
+it leaves out is the cache's `fetch` table's, not a shorter key's. The upstream's timeouts hold
+for its request's redirects and token requests too; a token request to another origin takes its
+own URL's. Configuration loading refuses a key that is not such a URL, an entry setting none of
+the three, and a zero. Keyed by URL in the core rather than by each protocol's upstream list, so
+every protocol has it without a change, and an upstream list keeps its plain strings. The
+plan's upstreams are tried in order on a connect error, a timeout or a
 5xx; the last answer stands. Redirects (301, 302, 303, 307, 308) are followed up to
 `max_redirects` (5; one more is 502), each hop to the upstream's own host, one of
 `redirect_hosts` (exact names, or `*.example.com` for names below it) or one of the protocol's
@@ -612,8 +630,8 @@ reservation or a touch needs the room.
 `[touches] interval` (default `60s`), early when they pass an eighth of the budget, and once more
 at shutdown after the drain.
 
-**Not built yet:** streaming from another replica's fetch (in flight), per-upstream (rather than
-per-cache) timeouts. (W3C trace context upstream is built: `fetch.trace_context`, #52.)
+**Not built yet:** streaming from another replica's fetch (in flight). (W3C trace context
+upstream is built: `fetch.trace_context`, #52.)
 
 ## Blob store
 
@@ -4175,7 +4193,7 @@ secrets as `"<redacted>"` (or `"<redacted, read from /path>"`, see *Secrets from
 | `[stats]` | `interval`: how often counts are flushed to the metadata store (default `60s`, at least `1s`); `hourly_retention` (default `7d`), `daily_retention` (default `90d`); `max_groups`: groups counted on their own per cache and bucket (default `1000`, the rest `~other`); `clients`: named address prefixes, `{ ci = ["10.1.0.0/16"] }`; `bucket`: an hour's length (default `1h`; shorter only for tests). See *Stats history* |
 | `[min_age]` | `age` (none) and `mode` (`enforce` or `report`): the minimum release age of every cache whose protocol supports one and that sets none of its own (see *Minimum release age*) |
 | `[eviction]` | `interval`: how often the evictor runs (default `5m`, at least `1s`); `low_water`: the percentage of a size limit usage is brought down to once past it (default `95`, 1 to 100); `orphan_grace`: how long an unreferenced blob is kept before it is deleted (default `10m`); with replicas it also sets when a read is leased (after half of it) and how long the hot index serves an entry before reading the store again (a quarter, at most a minute), so keep it well above a coordinator round trip and the replicas' clock skew. The limits are `[limits] max_size` and each cache's `max_size` and `max_idle` |
-| `[[cache]]` | `name`; `type`: the protocol plugin; `hosts`: at least one, the rest aliases; `path_prefix` (default `/`); `allow`; `max_size`; `max_idle`; `max_request_body` (default `1MiB`); `fetch`, a table: `connect_timeout` (`10s`), `response_timeout` (`30s`), `read_timeout` (`60s`), `max_redirects` (`5`, at most 20), `redirect_hosts` (none), `redirect_private` (none: address prefixes a redirect or token realm on another host may reach although not public, see *The fetcher*), `negative_ttl` (the protocol's), `stale_if_error` (`1d`), `headers` (upstream credentials, secrets), `trace_context` (`false`: send `traceparent` to the upstream's own origin, see *Exporters*), `parts` (`4`, from 1 to 16: connections per object fetched in parts), `part_size` (`16MiB`, at least `1MiB`), `parts_above` (`64MiB`; see *The fetcher*, *Parts*); `job_token`, a table: the cache's job-token validator, `type` and its keys (see below); `auth`: the `[[auth]]` schemes whose principals may use it (none: anonymous); `anonymous_from`: address prefixes admitted without a credential on a cache with `auth` (none; see *Client authentication*); `min_age`, a table: `age`, `mode`, `exempt`, `packages`, each falling back to `[min_age]` (see *Minimum release age*). Every other key is the plugin's |
+| `[[cache]]` | `name`; `type`: the protocol plugin; `hosts`: at least one, the rest aliases; `path_prefix` (default `/`); `allow`; `max_size`; `max_idle`; `max_request_body` (default `1MiB`); `fetch`, a table: `connect_timeout` (`10s`), `response_timeout` (`30s`), `read_timeout` (`60s`), `max_redirects` (`5`, at most 20), `redirect_hosts` (none), `redirect_private` (none: address prefixes a redirect or token realm on another host may reach although not public, see *The fetcher*), `negative_ttl` (the protocol's), `stale_if_error` (`1d`), `headers` (upstream credentials, secrets), `trace_context` (`false`: send `traceparent` to the upstream's own origin, see *Exporters*), `parts` (`4`, from 1 to 16: connections per object fetched in parts), `part_size` (`16MiB`, at least `1MiB`), `parts_above` (`64MiB`; see *The fetcher*, *Parts*), `upstreams` (none: timeouts per upstream URL prefix, each of the three keys, the rest the table's; see *The fetcher*, *Upstream client*); `job_token`, a table: the cache's job-token validator, `type` and its keys (see below); `auth`: the `[[auth]]` schemes whose principals may use it (none: anonymous); `anonymous_from`: address prefixes admitted without a credential on a cache with `auth` (none; see *Client authentication*); `min_age`, a table: `age`, `mode`, `exempt`, `packages`, each falling back to `[min_age]` (see *Minimum release age*). Every other key is the plugin's |
 | `[cache.job_token]`, `type = "github"` | the Actions cache's job-token validator (`cachedaddy-auth-github`): `issuer` (`https://token.actions.githubusercontent.com`, which a runtime token's `iss` must equal exactly); `jwks_url` (none: the issuer's discovery document names it); `jwks_file` (none: a pinned key set for a site without internet access, never fetched, valid until the issuer rotates its keys); `leeway` (`60s`, the clock skew allowed on `exp` and `nbf`); `refresh` (`1h`); `cooldown` (`30s`, the least time between fetches for tokens naming unknown keys); `timeout` (`10s`) |
 | `[blob]`, `[metadata]` | `type`, then the plugin's keys. Both required. `type = "fs"`: `path`. `type = "s3"`: see *Blob store*, *S3*. `type = "redb"`: `path`; `cache_size` (default `64MiB`). `type = "postgres"`: `url` (a secret) or `host`, `hostaddr`, `port`, `user`, `password` (a secret), `database`, each else from libpq's `PG*` variables; `schema` (default `cachedaddy`); `tls` (`verify-full`, `verify-ca`, `require`, `disable`; default `verify-full`); `ca_file`; `pool` (`max_connections` 16, `min_connections` 0, `acquire_timeout` `10s`, `idle_timeout` `10m`, `max_lifetime` `30m`, `statement_timeout` `30s`): see *Metadata store* |
 | `[coordination]` | `type`: `in-process` (the default when the section is left out; no keys) or `postgres`: `lease` (default `30s`, at least `1s`), `owner` (what other replicas are told holds a lease; default the host name and process id), and the connection keys of `[metadata] type = "postgres"`: see *Coalescing* |
