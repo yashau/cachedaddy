@@ -615,7 +615,14 @@ and 5xx 3 times (`net.retry`) and waits the `Retry-After` of a 429 or 503, at mo
 command does not retry, and after a 503 does not move on to the next `GOPROXY` entry unless the
 entries are separated by `|` (a `,` moves on only after 404 or 410), so a held miss fails the
 build; dockerd retries a failed layer download 5 times, 5 s more each time, and ignores
-`Retry-After`.
+`Retry-After`. On the test VMs (2026-11-30, `tests/e2e/policy.sh`, a proxy answering 429 with
+`Retry-After: 30` in front of the caches), every warm install succeeded from stale copies, and
+each origin was asked again only once its 30 s had passed (ten 429s, ten holds); a miss during
+the hold failed in npm 9.2 after 70 s (three requests), pip 25.1 after 95 s (three requests 30 s
+apart: its pooled connection had been closed meanwhile, since an idle HTTP/1 connection lives
+`header_timeout`, 30 s, so urllib3 spent retries on the reconnects), cargo 1.100 after 30 s (four
+requests, 10 s apart), go 1.27 at once (one request) and podman 5.7 after 3 s (four requests, 1 s
+apart); each installed once the hold was over.
 
 **Slow revalidations.** With `fetch.revalidate_timeout` set, a request whose stale entry is
 being revalidated (it led the revalidation or joined it) waits at most that long for the
