@@ -99,13 +99,12 @@ fn packages_are_immutable_unverified_and_grouped_by_name() {
         Some("py3-pip")
     );
     assert_eq!(package_name("jq-1.8.0_rc1-r10.apk").as_deref(), Some("jq"));
-    for file in [
-        "jq.apk",
-        "jq-1.8.0.apk",
-        "jq-1.8.0-x1.apk",
-        "jq-1.8.0-r.apk",
-        "-1-r0.apk",
-    ] {
+    assert_eq!(package_name("jq-1.8.0.apk").as_deref(), Some("jq"));
+    assert_eq!(
+        package_name("font-noto-cjk-2.004-r1.apk").as_deref(),
+        Some("font-noto-cjk")
+    );
+    for file in ["jq.apk", "jq-r0.apk", "-1-r0.apk", "jq-1.8.0-r0.tar.gz"] {
         assert_eq!(package_name(file), None, "{file}");
     }
 }

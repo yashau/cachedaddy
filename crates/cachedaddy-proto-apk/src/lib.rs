@@ -63,17 +63,17 @@ enum Kind {
     Other,
 }
 
-/// A package's name from its file name, `<name>-<version>-r<release>.apk`.
+/// A package's name from its file name, `<name>-<version>.apk`: the name ends at the last `-`
+/// followed by a digit, which is how apk splits a `name-version` (`apk-package(5)`; the version
+/// may end in a build release, `-r<n>`).
 fn package_name(file: &str) -> Option<String> {
     let stem = file.strip_suffix(".apk")?;
-    let mut fields = stem.rsplitn(3, '-');
-    let release = fields.next()?;
-    let _version = fields.next()?;
-    let name = fields.next()?;
-    let numbered = release
-        .strip_prefix('r')
-        .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
-    (numbered && !name.is_empty()).then(|| name.to_owned())
+    let split = stem
+        .rmatch_indices('-')
+        .map(|(at, _)| at)
+        .find(|&at| stem[at + 1..].starts_with(|c: char| c.is_ascii_digit()))?;
+    let name = &stem[..split];
+    (!name.is_empty()).then(|| name.to_owned())
 }
 
 fn kind(rest: &[String]) -> Kind {
