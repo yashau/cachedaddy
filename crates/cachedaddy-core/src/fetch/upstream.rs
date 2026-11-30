@@ -12,8 +12,8 @@ use std::time::Duration;
 
 use bytes::{Bytes, BytesMut};
 use cachedaddy_api::{
-    Challenge, Document, Headers, Method, Protocol, Secret, Stream, Token, UpstreamRequest,
-    Validators,
+    Challenge, Document, Headers, HumanDuration, Method, Protocol, Secret, Stream, Token,
+    UpstreamRequest, Validators,
 };
 use http::{HeaderMap, HeaderName, HeaderValue, StatusCode, Uri, header};
 use http_body::Body as _;
@@ -33,7 +33,7 @@ use super::hygiene::{USER_AGENT, stripped};
 use crate::metrics::CacheMetrics;
 use crate::net::AddrPrefix;
 use crate::route::Route;
-use crate::settings::host_matches;
+use crate::settings::{Timeouts, host_matches};
 use crate::telemetry::{self, SPANS};
 
 /// The most of a token endpoint's answer the core reads.
@@ -196,8 +196,15 @@ pub(crate) struct Answer {
     recorded: bool,
     /// From the first request to this answer's head, redirects and token flow included.
     pub(crate) elapsed: Duration,
+    /// The URL that gave it: the last hop's, after redirects. A part of the same object is
+    /// asked there (see [`Call::at`]).
+    pub(crate) url: Uri,
+    /// Which of the plan's upstreams gave it ([`Client::first`]).
+    pub(crate) upstream: usize,
     /// The stats group of the request whose fetch this is, for the stats history.
     group: Option<String>,
+    /// How long its body may go without a byte: its upstream's `read_timeout`.
+    read_timeout: Duration,
 }
 
 /// One logical upstream request: what to send and with what.
@@ -216,6 +223,12 @@ pub(crate) struct Call<'a> {
     /// redirect's), for a protocol that must ([`cachedaddy_api::Protocol::forwards_authorization`]:
     /// the Actions cache's artifact calls to GitHub's results service, R22's one exception).
     pub(crate) authorization: Option<&'a Secret>,
+    /// Where to send the request instead of `request.url`, which still names the upstream's own
+    /// origin (for credentials and the redirect guard): the URL an earlier answer for the same
+    /// object came from, after its redirects, for a part of it.
+    pub(crate) at: Option<&'a Uri>,
+    /// A part of the object: the `Range` and the `If-Range` sent, to every hop.
+    pub(crate) range: Option<(&'a str, &'a str)>,
     /// The stats group of the request whose fetch this is ([`cachedaddy_api::Plan::group`]):
     /// the upstream bytes and errors count in it as well as in the cache.
     pub(crate) group: Option<&'a str>,
@@ -416,6 +429,15 @@ fn outgoing_headers(route: &Route, request: &UpstreamRequest, extra: &Extra<'_>)
             headers.insert(header::IF_MODIFIED_SINCE, date);
         }
     }
+    if let Some((range, if_range)) = extra.range
+        && let (Ok(range), Ok(if_range)) = (
+            HeaderValue::from_str(range),
+            HeaderValue::from_str(if_range),
+        )
+    {
+        headers.insert(header::RANGE, range);
+        headers.insert(header::IF_RANGE, if_range);
+    }
     if let Some(authorization) = extra.authorization
         && let Ok(mut value) = HeaderValue::from_str(authorization.expose())
     {
@@ -485,6 +507,8 @@ struct Extra<'a> {
     authorization: Option<&'a Secret>,
     /// The `Accept-Encoding` sent.
     accept_encoding: &'static str,
+    /// The `Range` and `If-Range` of a part.
+    range: Option<(&'a str, &'a str)>,
     /// The stats group the exchange counts in, besides the cache.
     group: Option<&'a str>,
 }
@@ -582,9 +606,14 @@ impl Client {
                 body,
                 accept_encoding,
                 authorization,
+                at: None,
+                range: None,
                 group,
             };
-            let answer = self.send(call).await;
+            let mut answer = self.send(call).await;
+            if let Ok(answer) = &mut answer {
+                answer.upstream = i;
+            }
             let retry = match &answer {
                 Ok(answer) => answer.status.is_server_error(),
                 Err(Failure::Unreachable(_)) => true,
@@ -618,8 +647,7 @@ impl Client {
         })?;
         let fetch = &call.route.fetch;
         let protocol_hosts = call.route.protocol.redirect_hosts(call.request);
-        let credentials = call.route.protocol.sends_credentials(call.request);
-        let mut uri = first;
+        let mut uri = call.at.cloned().unwrap_or(first);
         let mut verb = method(call.request.method);
         let mut body = call.body.clone();
         let mut hops = 0;
@@ -639,11 +667,12 @@ impl Client {
                 .ok_or_else(|| Failure::Refused(format!("not an http or https URL: {uri}")))?;
             let own = here == home;
             let extra = Extra {
-                credentials: own && credentials,
+                credentials: own && call.route.protocol.upstream_credentials(call.request),
                 validators: if own { call.validators } else { None },
                 bearer: if own { bearer.as_ref() } else { None },
                 authorization: if own { call.authorization } else { None },
                 accept_encoding: call.accept_encoding,
+                range: call.range,
                 group: call.group,
             };
             // A redirect to another host may reach no private address (SSRF): checked by the
@@ -777,8 +806,10 @@ impl Client {
         *outgoing.method_mut() = verb.clone();
         *outgoing.uri_mut() = uri.clone();
         *outgoing.headers_mut() = headers;
+        // The upstream's own timeouts (`fetch.upstreams`), also for its redirects.
+        let timeouts = route.fetch.timeouts(&request.url);
         let answer = self
-            .exchange(route, outgoing, guarded, extra.group)
+            .exchange(route, outgoing, guarded, extra.group, timeouts)
             .instrument(span.clone())
             .await;
         match &answer {
@@ -797,7 +828,7 @@ impl Client {
         answer
     }
 
-    /// Sends one request and waits for its head, within the cache's timeouts, recording its
+    /// Sends one request and waits for its head, within `timeouts`, recording its
     /// duration unless it is a 200, whose body ends it.
     ///
     /// A GET or HEAD that fails on a connection reused from the pool, before any of a response
@@ -810,6 +841,7 @@ impl Client {
         outgoing: http::Request<Full<Bytes>>,
         guarded: bool,
         group: Option<&str>,
+        timeouts: Timeouts,
     ) -> Result<Answer, Failure> {
         let verb = outgoing.method().clone();
         let uri = outgoing.uri().clone();
@@ -833,9 +865,9 @@ impl Client {
         }
         let fetch = &route.fetch;
         let started = Instant::now();
-        let deadline = started + fetch.response_timeout.0;
+        let deadline = started + timeouts.response;
         let guard = guarded.then_some(fetch.redirect_private.as_slice());
-        let pools = self.pools(fetch.connect_timeout.0, guard);
+        let pools = self.pools(timeouts.connect, guard);
         let mut sent = tokio::time::timeout_at(deadline, pools.pooled.request(outgoing)).await;
         if let (Ok(Err(error)), Some(again)) = (&sent, resend)
             && !error.is_connect()
@@ -875,7 +907,7 @@ impl Client {
                 return Err(Failure::Unreachable(format!(
                     "{} {uri}: no response within {}",
                     verb.as_str(),
-                    fetch.response_timeout
+                    HumanDuration(timeouts.response)
                 )));
             }
         };
@@ -891,9 +923,9 @@ impl Client {
             ));
             self.failed(route, group);
         }
-        // An answer other than 200 is a redirect, a challenge or a status: its duration ends at
-        // its head. A 200's ends with its body.
-        let recorded = parts.status != StatusCode::OK;
+        // An answer other than 200 or 206 is a redirect, a challenge or a status: its duration
+        // ends at its head. A 200's (or a part's) ends with its body.
+        let recorded = !matches!(parts.status, StatusCode::OK | StatusCode::PARTIAL_CONTENT);
         if recorded {
             self.metrics
                 .client_duration
@@ -907,7 +939,10 @@ impl Client {
             attributes,
             recorded,
             elapsed: started.elapsed(),
+            url: uri,
+            upstream: 0,
             group: group.map(str::to_owned),
+            read_timeout: timeouts.read,
         })
     }
 
@@ -960,6 +995,7 @@ impl Client {
             bearer: None,
             authorization: token_request.authorization.as_ref(),
             accept_encoding: "identity",
+            range: None,
             // A token is the cache's, whichever request needed it.
             group: None,
         };
@@ -986,9 +1022,8 @@ impl Client {
                 headers.append(name.as_str(), value);
             }
         }
-        let read_timeout = route.fetch.read_timeout.0;
         let body = answer
-            .read_whole(MAX_TOKEN_ANSWER, read_timeout, &self.metrics)
+            .read_whole(MAX_TOKEN_ANSWER, &self.metrics)
             .await
             .map_err(|error| Failure::Unreachable(format!("the token answer: {error}")))?;
         let Token { value, expires_in } = protocol
@@ -1017,9 +1052,10 @@ impl Client {
 }
 
 impl Answer {
-    /// The body as a stream of chunks: each must arrive within `read_timeout`; received bytes
+    /// The body as a stream of chunks: each must arrive within its upstream's `read_timeout`; received bytes
     /// are counted; the call's duration is recorded when it ends.
-    pub(crate) fn into_stream(self, read_timeout: Duration, metrics: &CacheMetrics) -> Upstream {
+    pub(crate) fn into_stream(self, metrics: &CacheMetrics) -> Upstream {
+        let read_timeout = self.read_timeout;
         // The cache, for the stats history: the fourth attribute (see `exchange`).
         let cache = self
             .attributes
@@ -1045,10 +1081,9 @@ impl Answer {
     pub(crate) async fn read_whole(
         self,
         limit: usize,
-        read_timeout: Duration,
         metrics: &CacheMetrics,
     ) -> io::Result<Bytes> {
-        let mut stream = self.into_stream(read_timeout, metrics);
+        let mut stream = self.into_stream(metrics);
         let mut all = BytesMut::new();
         while let Some(chunk) = std::future::poll_fn(|cx| Pin::new(&mut stream).poll_next(cx)).await
         {

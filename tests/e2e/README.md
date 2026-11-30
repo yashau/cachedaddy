@@ -447,6 +447,29 @@ the last fetch, 200 after it. `logs` checks the access lines name `ci@example.or
 `anonymous` and that no token is in the journal; `metrics` that allowed requests are counted by
 `scheme` and never by the token's principal.
 
+## The GitHub release and API caches
+
+[github.sh](github.sh) runs on its own unit (`cachedaddy-gh`, plain HTTP on port 18162, admin
+`127.0.0.1:28162`, data in `/var/lib/cachedaddy-gh`): a `github-releases` cache at `/github`
+(tagged assets verified against the digest their release's JSON names) and a `github-api` cache at
+`/github-api` (the REST API's release and tag listings, TTL `E2E_GITHUB_API_TTL`, default `1m`).
+With `E2E_GITHUB_TOKEN_FILE` (a path on the server holding `Bearer <token>`) both send it to
+api.github.com as a systemd credential; without it they ask anonymously, which the default run
+fits in (well under GitHub's 60 requests an hour). Its other variables are at its top.
+
+```sh
+./github.sh setup assets mise stop
+```
+
+- `assets` downloads `E2E_GITHUB_ASSETS` cold and warm: each sha256 equals the digest its
+  release's JSON names (or the JSON names none, for an asset from before GitHub's digests), the
+  warm run asks nothing upstream, and api.github.com is asked once per release.
+- `mise` installs `E2E_GITHUB_MISE_TOOL` straight from GitHub, then with `MISE_URL_REPLACEMENTS`
+  pointing api.github.com and the release downloads at the caches: cold, warm (nothing to
+  api.github.com) and past the listings' TTL (revalidated), each with empty mise directories,
+  listing every API path mise asked and its result; the binary equals the direct install's.
+- `stop` disables the unit and deletes its data.
+
 ## The GitHub Actions cache
 
 [actions.sh](actions.sh) runs on its own unit (`cachedaddy-actions`, plain HTTP on port 18111,

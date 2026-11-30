@@ -524,7 +524,50 @@ pub struct Fetch {
     /// from many clients belongs to the first one's trace. Needs an exporter that takes spans;
     /// never sent on a redirect to another origin.
     pub trace_context: bool,
+    /// How many connections fetch one huge object in parts (R20): its parts are asked with
+    /// `Range` at once over this many, at most [`MAX_PARTS`]. `1` fetches every object whole.
+    pub parts: u32,
+    /// The size of each part of an object fetched in parts.
+    pub part_size: ByteSize,
+    /// The smallest object fetched in parts; smaller ones, and any object whose upstream does
+    /// not offer ranges with a strong validator, are fetched whole.
+    pub parts_above: ByteSize,
+    /// Timeouts for particular upstreams, by URL prefix (`"https://mirror.example.org"`, or with
+    /// a path): each key set replaces the table's own for requests to an upstream whose URL it
+    /// prefixes (the longest prefix wins), and for that request's redirects and parts. Keys left
+    /// out are the table's. For a cache that lists several upstreams or mirrors, a slow far one
+    /// given longer, a near one shorter.
+    pub upstreams: BTreeMap<String, UpstreamTimeouts>,
 }
+
+/// One upstream's timeouts in a cache's `fetch.upstreams`; each one left out is the cache's.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct UpstreamTimeouts {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub connect_timeout: Option<HumanDuration>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub response_timeout: Option<HumanDuration>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub read_timeout: Option<HumanDuration>,
+}
+
+/// The timeouts one upstream request is made with ([`Fetch::timeouts`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Timeouts {
+    /// For a TCP connection and its TLS handshake.
+    pub connect: Duration,
+    /// For the response head, once asked.
+    pub response: Duration,
+    /// Between two bytes of the body.
+    pub read: Duration,
+}
+
+/// The most connections one object may be fetched over.
+pub const MAX_PARTS: u32 = 16;
+
+/// The smallest part an object may be split into.
+pub const MIN_PART_SIZE: u64 = 1 << 20;
 
 impl Default for Fetch {
     fn default() -> Self {
@@ -539,6 +582,10 @@ impl Default for Fetch {
             stale_if_error: HumanDuration(Duration::from_hours(24)),
             headers: BTreeMap::new(),
             trace_context: false,
+            parts: 4,
+            part_size: ByteSize(16 << 20),
+            parts_above: ByteSize(64 << 20),
+            upstreams: BTreeMap::new(),
         }
     }
 }
@@ -559,6 +606,18 @@ impl Fetch {
             if value.0.is_zero() {
                 problems.push((key.to_owned(), "must be longer than 0ms".to_owned()));
             }
+        }
+        if !(1..=MAX_PARTS).contains(&self.parts) {
+            problems.push((
+                "parts".to_owned(),
+                format!("must be from 1 (every object whole) to {MAX_PARTS}"),
+            ));
+        }
+        if self.part_size.0 < MIN_PART_SIZE {
+            problems.push((
+                "part_size".to_owned(),
+                format!("must be at least {}", ByteSize(MIN_PART_SIZE)),
+            ));
         }
         if self.max_redirects > MAX_REDIRECTS {
             problems.push((
@@ -607,7 +666,50 @@ impl Fetch {
                 ));
             }
         }
+        for (prefix, timeouts) in &self.upstreams {
+            if let Some(problem) = prefix_problem(prefix) {
+                problems.push((format!("upstreams.{prefix:?}"), problem));
+            }
+            let set = [
+                ("connect_timeout", timeouts.connect_timeout),
+                ("response_timeout", timeouts.response_timeout),
+                ("read_timeout", timeouts.read_timeout),
+            ];
+            if set.iter().all(|(_, value)| value.is_none()) {
+                problems.push((
+                    format!("upstreams.{prefix:?}"),
+                    "sets no timeout: give connect_timeout, response_timeout or read_timeout"
+                        .to_owned(),
+                ));
+            }
+            for (key, value) in set {
+                if value.is_some_and(|value| value.0.is_zero()) {
+                    problems.push((
+                        format!("upstreams.{prefix:?}.{key}"),
+                        "must be longer than 0ms".to_owned(),
+                    ));
+                }
+            }
+        }
         problems
+    }
+
+    /// The timeouts for a request to the upstream at `url`: the cache's, with those of the
+    /// longest `upstreams` prefix of it in their place.
+    #[must_use]
+    pub fn timeouts(&self, url: &str) -> Timeouts {
+        let own = self
+            .upstreams
+            .iter()
+            .filter(|(prefix, _)| prefixes(prefix, url))
+            .max_by_key(|(prefix, _)| prefix.len())
+            .map(|(_, timeouts)| timeouts);
+        let pick = |own: Option<HumanDuration>, cache: HumanDuration| own.unwrap_or(cache).0;
+        Timeouts {
+            connect: pick(own.and_then(|t| t.connect_timeout), self.connect_timeout),
+            response: pick(own.and_then(|t| t.response_timeout), self.response_timeout),
+            read: pick(own.and_then(|t| t.read_timeout), self.read_timeout),
+        }
     }
 
     /// Whether a redirect may lead to `host` (lowercase, no port): one of `redirect_hosts`.
@@ -615,6 +717,38 @@ impl Fetch {
     pub fn redirect_allowed(&self, host: &str) -> bool {
         host_matches(&self.redirect_hosts, host)
     }
+}
+
+/// Whether the `fetch.upstreams` key `prefix` prefixes `url` at a boundary: the whole URL, or
+/// followed by `/` or `?` (or by `:` and a port, for a key that is a bare origin without one),
+/// so `https://a.example` neither matches `https://a.example.org` nor `https://a.example/xy`
+/// for a key ending `/x`; a key ending with `/` matches anything below it.
+fn prefixes(prefix: &str, url: &str) -> bool {
+    let Some(rest) = url
+        .get(..prefix.len())
+        .filter(|head| head.eq_ignore_ascii_case(prefix))
+    else {
+        return false;
+    };
+    let rest = &url[rest.len()..];
+    let bare_origin = prefix
+        .split_once("://")
+        .is_some_and(|(_, authority)| !authority.contains(['/', ':']));
+    prefix.ends_with('/')
+        || rest.is_empty()
+        || rest.starts_with(['/', '?'])
+        || (bare_origin && rest.starts_with(':'))
+}
+
+/// What is wrong with a `fetch.upstreams` key, if anything: it must be an `http://` or
+/// `https://` URL with a host, without a query or fragment.
+fn prefix_problem(prefix: &str) -> Option<String> {
+    let valid = prefix.parse::<http::Uri>().is_ok_and(|uri| {
+        matches!(uri.scheme_str(), Some("http" | "https"))
+            && uri.host().is_some_and(|host| !host.is_empty())
+            && uri.query().is_none()
+    }) && !prefix.contains('#');
+    (!valid).then(|| "not an http:// or https:// URL prefix with a host (and no query)".to_owned())
 }
 
 /// Whether `host` (lowercase, no port) is one of `patterns`: exact names, or `*.example.com` for
@@ -629,4 +763,83 @@ pub fn host_matches(patterns: &[String], host: &str) -> bool {
                     .is_some_and(|label| label.ends_with('.') && label.len() > 1)
             })
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+    use std::time::Duration;
+
+    use cachedaddy_api::HumanDuration;
+
+    use super::{Fetch, Timeouts, UpstreamTimeouts, prefixes};
+
+    fn secs(n: u64) -> HumanDuration {
+        HumanDuration(Duration::from_secs(n))
+    }
+
+    #[test]
+    fn an_upstream_prefix_matches_at_a_boundary() {
+        assert!(prefixes("https://a.example", "https://a.example"));
+        assert!(prefixes("https://a.example", "https://a.example/x/y"));
+        assert!(prefixes("https://a.example", "https://a.example?q"));
+        assert!(prefixes("https://a.example", "https://a.example:8443/x"));
+        assert!(prefixes("HTTPS://A.example", "https://a.example/x"));
+        assert!(!prefixes("https://a.example", "https://a.example.org/x"));
+        assert!(!prefixes("https://a.example", "http://a.example/x"));
+        assert!(!prefixes(
+            "https://a.example:8443",
+            "https://a.example:84430/"
+        ));
+        assert!(prefixes("https://a.example/x", "https://a.example/x/y"));
+        assert!(!prefixes("https://a.example/x", "https://a.example/xy"));
+        assert!(prefixes("https://a.example/x/", "https://a.example/x/y"));
+        assert!(!prefixes("https://a.example/x/y", "https://a.example/x"));
+    }
+
+    #[test]
+    fn an_upstream_takes_its_longest_prefix_and_inherits_the_rest() {
+        let fetch = Fetch {
+            upstreams: BTreeMap::from([
+                (
+                    "https://far.example".to_owned(),
+                    UpstreamTimeouts {
+                        connect_timeout: Some(secs(20)),
+                        response_timeout: Some(secs(90)),
+                        read_timeout: None,
+                    },
+                ),
+                (
+                    "https://far.example/slow".to_owned(),
+                    UpstreamTimeouts {
+                        read_timeout: Some(secs(300)),
+                        ..UpstreamTimeouts::default()
+                    },
+                ),
+            ]),
+            ..Fetch::default()
+        };
+        let cache = Timeouts {
+            connect: Duration::from_secs(10),
+            response: Duration::from_secs(30),
+            read: Duration::from_secs(60),
+        };
+        assert_eq!(fetch.timeouts("https://near.example/a"), cache);
+        assert_eq!(
+            fetch.timeouts("https://far.example/a"),
+            Timeouts {
+                connect: Duration::from_secs(20),
+                response: Duration::from_secs(90),
+                ..cache
+            }
+        );
+        // The longest prefix alone: what it leaves out is the cache's, not the shorter key's.
+        assert_eq!(
+            fetch.timeouts("https://far.example/slow/b"),
+            Timeouts {
+                read: Duration::from_secs(300),
+                ..cache
+            }
+        );
+    }
 }

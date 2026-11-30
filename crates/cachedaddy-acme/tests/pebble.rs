@@ -40,13 +40,57 @@ fn provider() -> Arc<rustls::crypto::CryptoProvider> {
     Arc::new(rustls::crypto::ring::default_provider())
 }
 
-/// A port free a moment ago, for Pebble to listen on.
-fn free_port() -> u16 {
-    std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
+/// One Pebble test at a time. Pebble cannot report a port it chose itself, so the harness picks
+/// ports for it and Pebble binds them a moment later. While another test ran beside it, that
+/// test's own sockets (its servers, its outgoing connections) could take such a port in between,
+/// and Pebble failed to start ("address already in use"). Serially, nothing else in this process
+/// binds in that moment; the suite takes about a minute instead of 20 s.
+static ONE_AT_A_TIME: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// Ports handed out so far in this process: none is handed out twice.
+static HANDED_OUT: std::sync::Mutex<Vec<u16>> = std::sync::Mutex::new(Vec::new());
+
+/// `count` distinct ports, none handed out before in this process, each from `bind` (which
+/// returns a port and what keeps it bound). Every socket is held until all are chosen, so the
+/// system cannot hand out one port twice among them; they are released when the caller drops
+/// what is returned with them, just before Pebble binds them.
+fn distinct_ports<H>(count: usize, mut bind: impl FnMut() -> (u16, H)) -> (Vec<u16>, Vec<H>) {
+    let mut handed = HANDED_OUT
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let (mut ports, mut held) = (Vec::new(), Vec::new());
+    let mut tries = 0;
+    while ports.len() < count {
+        tries += 1;
+        assert!(tries < 1000, "no {count} distinct free ports");
+        let (port, keep) = bind();
+        if ports.contains(&port) || handed.contains(&port) {
+            continue;
+        }
+        ports.push(port);
+        held.push(keep);
+    }
+    handed.extend(&ports);
+    (ports, held)
+}
+
+/// Binds a loopback port the system chooses, keeping it bound.
+fn bind_loopback() -> (u16, std::net::TcpListener) {
+    let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    (listener.local_addr().unwrap().port(), listener)
+}
+
+#[test]
+fn ports_are_never_handed_out_twice() {
+    // A system handing out 40001 twice in a row, then 40001 again later.
+    let mut offered = [40_001_u16, 40_001, 40_002, 40_001, 40_003].into_iter();
+    let (ports, held) = distinct_ports(3, || (offered.next().unwrap(), ()));
+    assert_eq!(ports, [40_001, 40_002, 40_003]);
+    assert_eq!(held.len(), 3);
+    // Nor across calls: those three are taken for good.
+    let mut again = [40_002_u16, 40_004].into_iter();
+    let (ports, _) = distinct_ports(1, || (again.next().unwrap(), ()));
+    assert_eq!(ports, [40_004]);
 }
 
 /// One Pebble validating against one fake DNS server, in a directory of its own.
@@ -57,6 +101,8 @@ struct Lab {
     management: SocketAddr,
     dns: FakeDns,
     key: Key,
+    /// This test's turn (see [`ONE_AT_A_TIME`]); released last, after Pebble is killed.
+    _turn: tokio::sync::MutexGuard<'static, ()>,
 }
 
 impl Drop for Lab {
@@ -70,6 +116,7 @@ impl Lab {
     /// Starts Pebble issuing certificates valid for `validity`, or `None` without Pebble.
     async fn start(validity: Duration) -> Option<Self> {
         let binary = pebble_binary()?;
+        let turn = ONE_AT_A_TIME.lock().await;
         let _ = tracing_subscriber::fmt()
             .with_env_filter("cachedaddy_acme=debug,info")
             .with_test_writer()
@@ -93,16 +140,19 @@ impl Lab {
             tls.signing_key.serialize_pem(),
         )
         .unwrap();
-        let listen = SocketAddr::from((Ipv4Addr::LOCALHOST, free_port()));
-        let management = SocketAddr::from((Ipv4Addr::LOCALHOST, free_port()));
+        // Pebble listens on the first two; the others are where its validation would connect
+        // for HTTP-01 and TLS-ALPN-01, which these tests do not use.
+        let (ports, held) = distinct_ports(4, bind_loopback);
+        let listen = SocketAddr::from((Ipv4Addr::LOCALHOST, ports[0]));
+        let management = SocketAddr::from((Ipv4Addr::LOCALHOST, ports[1]));
         let config = serde_json::json!({
             "pebble": {
                 "listenAddress": listen.to_string(),
                 "managementListenAddress": management.to_string(),
                 "certificate": dir.path().join("pebble.pem"),
                 "privateKey": dir.path().join("pebble.key"),
-                "httpPort": free_port(),
-                "tlsPort": free_port(),
+                "httpPort": ports[2],
+                "tlsPort": ports[3],
                 "ocspResponderURL": "",
                 "externalAccountBindingRequired": false,
                 // A second profile, so a test can make the manager order at once by naming it.
@@ -120,14 +170,14 @@ impl Lab {
         });
         std::fs::write(dir.path().join("pebble.json"), config.to_string()).unwrap();
         let log = std::fs::File::create(dir.path().join("pebble.log")).unwrap();
+        drop(held);
         let pebble = Command::new(binary)
             .arg("-config")
             .arg(dir.path().join("pebble.json"))
             .arg("-dnsserver")
             .arg(dns.address.to_string())
-            // No random sleep before validating; every order needs fresh challenges (else a
-            // renewal reuses the valid authorisation and never touches DNS); no nonces refused
-            // at random.
+            // No random sleep before validating; orders reuse valid authorisations as rarely as
+            // Pebble allows (see the renewal test); no nonces refused at random.
             .env("PEBBLE_VA_NOSLEEP", "1")
             .env("PEBBLE_AUTHZREUSE", "0")
             .env("PEBBLE_WFE_NONCEREJECT", "0")
@@ -143,6 +193,7 @@ impl Lab {
             pebble,
             dns,
             key,
+            _turn: turn,
         };
         for _ in 0..100 {
             if TcpStream::connect(listen).await.is_ok()
@@ -463,8 +514,23 @@ async fn a_renewal_is_swapped_in_without_a_failed_handshake() {
         tokio::time::sleep(Duration::from_millis(20)).await;
     };
     assert_eq!(stored_serial(&metadata).await, Some(renewed));
-    assert_eq!(lab.dns.lock().updates, 8, "two orders, four updates each");
+    // Shut down first, so an order started since (the next renewal) has deleted its records too.
     manager.shutdown().await;
+    // Every record created was deleted: none is left, and every update that added one was
+    // matched by one that deleted it. How many there were is not fixed: even with
+    // PEBBLE_AUTHZREUSE=0, Pebble reuses an identifier's valid authorisation once in 100 (it
+    // makes a new one only when `rand.Intn(100) > 0`), and a renewal answers one challenge, one
+    // record, fewer for each identifier reused.
+    assert_eq!(
+        lab.dns.txt(CHALLENGE),
+        Vec::<String>::new(),
+        "a challenge record was left behind"
+    );
+    let updates = lab.dns.lock().updates;
+    assert!(
+        updates >= 4 && updates.is_multiple_of(2),
+        "every record added is deleted, so the updates come in pairs: {updates}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]

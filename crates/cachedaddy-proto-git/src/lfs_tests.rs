@@ -131,7 +131,7 @@ fn a_download_batch_is_mutable_rewritten_and_keyed_by_its_objects() {
         upstream.headers.get("content-type"),
         Some("application/vnd.git-lfs+json")
     );
-    assert!(git.sends_credentials(upstream));
+    assert!(git.upstream_credentials(upstream));
     assert!(!git.compressible(&plan));
     assert_eq!(
         git.cache_control(&plan, Freshness::Remaining(Duration::from_secs(5)), None)
@@ -269,7 +269,7 @@ fn an_answer_links_each_download_to_the_cache() {
     assert!(!plan.rewrite);
     assert_eq!(plan.upstreams[0].method, Method::Get);
     assert_eq!(plan.upstreams[0].url, STORAGE);
-    assert!(!git.sends_credentials(&plan.upstreams[0]));
+    assert!(!git.upstream_credentials(&plan.upstreams[0]));
     assert_eq!(git.upstream_refused(&plan, 403), None);
     assert_eq!(git.upstream_refused(&plan, 401), None);
     assert_eq!(
@@ -305,13 +305,13 @@ fn an_object_on_the_servers_own_host_gets_its_credentials() {
         .classify(&request(Method::Get, link.strip_prefix(BASE).unwrap(), b""))
         .unwrap();
     assert_eq!(plan.upstreams[0].url, href);
-    assert!(git.sends_credentials(&plan.upstreams[0]));
+    assert!(git.upstream_credentials(&plan.upstreams[0]));
     let lookalike = UpstreamRequest {
         method: Method::Get,
         url: "https://git.example.org/scmx/o".to_owned(),
         headers: Headers::new(),
     };
-    assert!(!git.sends_credentials(&lookalike));
+    assert!(!git.upstream_credentials(&lookalike));
 }
 
 #[test]

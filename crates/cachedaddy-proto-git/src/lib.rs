@@ -289,7 +289,7 @@ impl cachedaddy_api::Protocol for Git {
 
     /// The cache's `fetch.headers` are the git server's credentials: they go to its own origin
     /// (an LFS object it serves itself, too), never to a storage host an LFS batch answer links.
-    fn sends_credentials(&self, upstream: &UpstreamRequest) -> bool {
+    fn upstream_credentials(&self, upstream: &UpstreamRequest) -> bool {
         upstream
             .url
             .strip_prefix(self.config.upstream.as_str())
