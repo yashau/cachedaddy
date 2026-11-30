@@ -197,6 +197,13 @@ pub trait MetadataStore: EvictionView {
     fn memory(&self) -> u64 {
         0
     }
+
+    /// Whether one process at a time may hold the store (a file it locks, as redb's), so a
+    /// process taking over from another needs it closed first (see the handover in
+    /// docs/design.md). The default is no: a server any number of processes share.
+    fn exclusive(&self) -> bool {
+        false
+    }
 }
 
 /// The read-only queries eviction policies choose from. A [`MetadataStore`] provides them; a
