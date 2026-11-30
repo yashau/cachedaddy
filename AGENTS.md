@@ -37,9 +37,11 @@ release gate.
 Miri is not part of the gate (it is slow): `mise run test:miri` runs the pure unit tests under
 Miri on a date-pinned nightly (`mise.toml`, carrying `miri` and `rust-src`; stable stays the
 default for everything else), and `.github/workflows/miri.yml` runs it once a day on main
-(skipped when main has not moved since the last successful scheduled run) and by hand, never on
-pull requests or pushes (warm, it still takes minutes of interpretation that no cache shortens);
-a branch that changes a covered crate, the lockfiles or the toolchain pins can be checked before
+(skipped when main has not moved since the last successful run on main) and by hand, never on
+pull requests or pushes (warm, it still takes minutes of interpretation that no cache shortens).
+GitHub may drop a schedule, so the gate job, on a push to main, dispatches each scheduled workflow
+whose last run on main is overdue (ci.yml's first step; a new scheduled workflow is added to its
+list). A branch that changes a covered crate, the lockfiles or the toolchain pins can be checked before
 it merges with `gh workflow run miri.yml --ref <branch>`, or locally. It covers the `--lib`
 tests of `cachedaddy-api` and of the protocol crates the task lists (a new protocol crate is
 added there), plus an allow-list of pure modules of `cachedaddy-core` and of the binary's
