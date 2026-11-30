@@ -1,7 +1,7 @@
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use cachedaddy_api::{AuthDecision, AuthScheme as _, Credential, Principal};
+use cachedaddy_api::{AuthDecision, AuthScheme as _, Credential};
 
 use super::{Config, Static, hash_password, new_token, token_sha256};
 
@@ -25,8 +25,12 @@ fn basic(user: &str, password: &str) -> Credential {
 
 async fn who(scheme: &Static, credential: &Credential) -> Option<String> {
     match scheme.authenticate(credential).await {
-        AuthDecision::Allow(Principal(name)) => Some(name),
+        AuthDecision::Allow(principal) => {
+            assert!(principal.configured);
+            Some(principal.name)
+        }
         AuthDecision::Deny => None,
+        AuthDecision::Unavailable(reason) => panic!("unavailable: {reason}"),
     }
 }
 
@@ -175,6 +179,10 @@ fn principals_are_checked_when_the_configuration_loads() {
         (
             "[[principals]]\nname = 'a'\ntoken = 'x123456789abcdefg'\n[[principals]]\nname = 'a'\ntoken = 'y123456789abcdefg'",
             "principals[1] (\"a\"): another principal has this name",
+        ),
+        (
+            "[[principals]]\nname = 'anonymous'\ntoken = 'x123456789abcdefg'",
+            "principals[0] (\"anonymous\"): \"anonymous\" is reserved",
         ),
         (
             "[[principals]]\nname = 'a'\ntoken = 'short'",

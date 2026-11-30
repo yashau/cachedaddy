@@ -15,7 +15,8 @@
 #   maven     `mvn dependency:go-offline` through a settings.xml `<mirror>` (mirrorOf `*`), cold
 #             then warm, each into an empty local repository: the files' sha1s equal the direct
 #             run's, the warm run fetches nothing upstream, and the `.sha1` requests Maven
-#             makes are counted (the replayed `x-checksum-sha1` should spare them).
+#             makes are counted (the replayed `x-checksum-sha1` should spare them), and so are
+#             the checksum files it asks for.
 #   gradle    the Gradle build through the caches (`repositories { maven { url } }`, plugins
 #             through settings.gradle.kts `pluginManagement`), cold then warm, each with an
 #             empty Gradle home: cold writes verification metadata equal to the direct run's,
@@ -25,9 +26,12 @@
 #             each with its own local repository: upstream fetches counted against the objects
 #             fetched, and every run's files equal to the direct run's.
 #   extras    a release file's checksum fields against Central's, a 404 remembered, a path
-#             outside the layout and a deploy refused without asking upstream; a jar of Google's
+#             outside the layout and a deploy refused without asking upstream; a Central jar
+#             verified against its .sha512 (fetched beside it and kept, so the client's own request
+#             for it is a hit), and a pom without one served all the same; a jar of Google's
 #             repository verified against its .sha256 (two more caches: google, with
-#             sha256_files, and spring-milestone, an Artifactory sending x-checksum-sha256).
+#             `checksum_files = ["sha256"]`, and spring-milestone, an Artifactory sending
+#             x-checksum-sha256).
 #   stop      stops and disables the unit and deletes its data directory.
 # Needs sudo on the server; Maven, a JDK and mise on the client. Usage: maven.sh <step>...
 # Remote snippets are single-quoted on purpose: they expand on the server or the client.
@@ -57,12 +61,18 @@ STARTERS=${E2E_MAVEN_STARTERS:-'spring-boot-starter-web
 spring-boot-starter-actuator
 spring-boot-starter-validation'}
 PARALLEL=${E2E_MAVEN_PARALLEL:-16}
+# The Central cache's checksum_files, as TOML (e.g. '[]' to compare without); empty for its
+# default, ["sha512"].
+CENTRAL_CHECKSUM_FILES=${E2E_MAVEN_CENTRAL_CHECKSUM_FILES:-}
 # Sixteen JVMs on a small client: a small heap each.
 PARALLEL_OPTS=${E2E_MAVEN_PARALLEL_OPTS:--Xmx128m -XX:+UseSerialGC -XX:TieredStopAtLevel=1 -XX:ReservedCodeCacheSize=32m}
 DATA=/var/lib/$E2E_UNIT
 CENTRAL=https://repo.maven.apache.org/maven2
 # A file of Google's repository (which publishes .sha256 files) and of Spring's milestone
-# repository (Artifactory, which sends x-checksum-sha256).
+# repository (Artifactory, which sends x-checksum-sha256); a Central jar with a .sha512 beside
+# it, and a pom without one.
+SHA512_FILE=${E2E_MAVEN_SHA512_FILE:-/com/google/guava/guava/33.5.0-jre/guava-33.5.0-jre.jar}
+NO_SHA512_FILE=${E2E_MAVEN_NO_SHA512_FILE:-/com/google/guava/guava/33.3.1-jre/guava-33.3.1-jre.pom}
 GOOGLE_FILE=${E2E_MAVEN_GOOGLE_FILE:-/androidx/annotation/annotation-jvm/1.9.1/annotation-jvm-1.9.1.jar}
 SPRING_FILE=${E2E_MAVEN_SPRING_FILE:-/org/springframework/spring-core/7.0.0-M9/spring-core-7.0.0-M9.pom}
 
@@ -98,9 +108,9 @@ for step in "$@"; do
   echo "== $step"
   case $step in
   setup)
-    on_server "$E2E_BINARY" "$E2E_UNIT" "$PORT" "$E2E_ADMIN" "$HOST" <<'EOF'
+    on_server "$E2E_BINARY" "$E2E_UNIT" "$PORT" "$E2E_ADMIN" "$HOST" "$CENTRAL_CHECKSUM_FILES" <<'EOF'
 set -eu
-binary=$HOME/$1 unit=$2 port=$3 admin=$4 host=$5
+binary=$HOME/$1 unit=$2 port=$3 admin=$4 host=$5 central_checksums=$6
 user=$unit
 id "$user" >/dev/null 2>&1 ||
   sudo useradd --system --home-dir "/var/lib/$unit" --no-create-home --shell /usr/sbin/nologin "$user"
@@ -133,6 +143,7 @@ name = "maven-central"
 type = "maven"
 hosts = ["$host"]
 path_prefix = "/maven2"
+${central_checksums:+checksum_files = $central_checksums}
 
 [[cache]]
 name = "gradle-plugins"
@@ -148,7 +159,7 @@ type = "maven"
 hosts = ["$host"]
 path_prefix = "/google"
 upstream = "https://dl.google.com/dl/android/maven2"
-sha256_files = true
+checksum_files = ["sha256"]
 
 [[cache]]
 name = "spring-milestone"
@@ -375,7 +386,10 @@ EOF
       fetched=$(fetched_between "$before" "$after")
       echo "  requests $(wc -l <<<"$lines"), upstream $fetched; by result:"
       by_result <<<"$lines" | sed 's/^/    /'
-      echo "  .sha1 asked: $(jq -r '.path' <<<"$lines" | grep -c '\.sha1$'), .md5: $(jq -r '.path' <<<"$lines" | grep -c '\.md5$')"
+      for extension in sha1 md5 sha256 sha512; do
+        printf '  .%s asked: %s' "$extension" "$(jq -r '.path' <<<"$lines" | grep -c "\\.$extension\$")"
+      done
+      echo
       check "$ok" "maven: go-offline through the mirror, $run, files equal to the direct run's"
       if [ "$run" = warm ]; then
         [ "$fetched" = 0 ]
@@ -430,6 +444,10 @@ EOF
       echo "  requests $(wc -l <<<"$lines"), upstream $fetched; by cache and result:"
       jq -r '"\(.cache) \(.result)"' <<<"$lines" | sort | uniq -c | sed 's/^ */    /'
       echo "  methods: $(jq -r '.method' <<<"$lines" | sort | uniq -c | tr '\n' ' ')"
+      for extension in sha1 md5 sha256 sha512; do
+        printf '  .%s asked: %s' "$extension" "$(jq -r '.path' <<<"$lines" | grep -c "\\.$extension\$")"
+      done
+      echo
       if [ "$run" = cold ]; then
         check "$ok" "maven: gradle cold through the caches, verification metadata equal to the direct run's"
       else
@@ -478,8 +496,11 @@ EOF
     distinct=$(jq -r 'select(.result == "miss") | .path' <<<"$lines" | sort -u | wc -l)
     misses=$(jq -r 'select(.result == "miss") | .path' <<<"$lines" | wc -l)
     notfound=$(jq -r 'select(.status == 404) | .path' <<<"$lines" | sort -u | wc -l)
-    echo "  requests $(wc -l <<<"$lines"), upstream $((after - before)), distinct objects fetched $distinct, misses $misses, distinct 404s $notfound"
-    [ "$misses" = "$distinct" ] && [ "$((after - before))" -le "$((distinct + notfound))" ]
+    # Each release artefact's miss also fetches its .sha512 first (no access line of its own).
+    artefacts=$(jq -r 'select(.result == "miss") | .path' <<<"$lines" | sort -u |
+      grep -Evc '(\.(sha1|md5|sha256|sha512|asc)|maven-metadata\.xml|SNAPSHOT[^/]*)$')
+    echo "  requests $(wc -l <<<"$lines"), upstream $((after - before)), distinct objects fetched $distinct, misses $misses, distinct 404s $notfound, artefacts $artefacts"
+    [ "$misses" = "$distinct" ] && [ "$((after - before))" -le "$((distinct + notfound + artefacts))" ]
     check $? "maven: one upstream fetch per object under $PARALLEL parallel runs"
     ;;
 
@@ -513,8 +534,33 @@ status=$(curl -s -o /dev/null -w '%{http_code}' -X PUT --data x "$cache/maven2/o
 exit "$fail"
 EOF
     check $? "maven: checksum fields replayed, 404s, the strict layout and deploys"
+    # A Central artefact with a .sha512: fetched beside it and verified against, then the client's
+    # own request for it is a hit; one without: a 404, and the artefact served all the same.
+    since=$(server_now)
+    on_client "$BASE" "$CENTRAL" "$SHA512_FILE" "$NO_SHA512_FILE" <<'EOF'
+set -euo pipefail
+cache=$1 central=$2 summed=$3 unsummed=$4
+fail=0
+want=$(curl -fsS "$central$summed.sha512" | cut -d' ' -f1)
+got=$(curl -fsS "$cache/maven2$summed" | sha512sum | cut -d' ' -f1)
+[ -n "$want" ] && [ "$got" = "$want" ] || { echo "  $summed: $got, its .sha512 says $want"; fail=1; }
+[ "$(curl -fsS "$cache/maven2$summed.sha512")" = "$(curl -fsS "$central$summed.sha512")" ] ||
+  { echo "  the .sha512 served differs from Central's"; fail=1; }
+status=$(curl -s -o /dev/null -w '%{http_code}' "$cache/maven2$unsummed.sha512")
+[ "$status" = 404 ] || { echo "  $unsummed.sha512: $status"; fail=1; }
+cmp -s <(curl -fsS "$cache/maven2$unsummed") <(curl -fsS "$central$unsummed") ||
+  { echo "  $unsummed differs from Central's"; fail=1; }
+echo "  a .sha512 checked and served from the cache; a missing one breaks nothing"
+exit "$fail"
+EOF
+    check $? "maven: an artefact verified against its .sha512, one without served"
+    lines=$(access_since "$since" | jq -c 'select(.cache == "maven-central")')
+    jq -r '"  \(.result) \(.status) \(.path)"' <<<"$lines"
+    [ "$(jq -r 'select(.path | endswith(".jar.sha512")) | .result' <<<"$lines")" = hit ]
+    check $? "maven: the .sha512 the artefact's fetch kept is a hit for the client"
+    before=$(upstream_fetches maven-central)
     # The two ways an artefact is verified against upstream's SHA-256: Google's .sha256 files
-    # (fetched first), Artifactory's x-checksum-sha256 field.
+    # (fetched beside the file), Artifactory's x-checksum-sha256 field.
     since=$(server_now)
     on_client "$BASE" "$GOOGLE_FILE" "$SPRING_FILE" <<'EOF'
 set -euo pipefail
@@ -535,11 +581,11 @@ exit "$fail"
 EOF
     check $? "maven: artefacts from a .sha256 repository and an Artifactory one served intact"
     access_since "$since" | jq -r 'select(.cache == "google") | "  google: \(.result) \(.path)"'
-    # The jar's miss made two upstream requests: its .sha256, then the jar.
+    # The jar's miss made two upstream requests: the jar and its .sha256.
     google=$(upstream_fetches google)
     echo "  google upstream requests: $google"
     [ "$google" = 2 ]
-    check $? "maven: the google cache fetched the .sha256 first ($google requests for one jar)"
+    check $? "maven: the google cache fetched the .sha256 too ($google requests for one jar)"
     after=$(upstream_fetches maven-central)
     # Two HEADs and a GET of the pom are one fetch, the 404 one, the rest none.
     echo "  upstream requests: $((after - before))"

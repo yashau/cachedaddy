@@ -1,6 +1,7 @@
 //! In-process tests of the listeners, router and admin endpoints, on 127.0.0.1 ephemeral ports.
 
 mod access;
+mod admin;
 mod auth;
 
 use std::fmt::Write as _;
@@ -63,11 +64,31 @@ impl AuthScheme for Token {
         };
         Box::pin(async move {
             if allowed {
-                AuthDecision::Allow(Principal("tester".to_owned()))
+                AuthDecision::Allow(Principal::configured("tester"))
             } else {
                 AuthDecision::Deny
             }
         })
+    }
+}
+
+/// Like an identity provider's tokens: `Bearer jwt-ok` is `alice@sso`, a name the token gives (so
+/// not counted by name); `Bearer jwt-new` names a key that cannot be fetched now.
+#[derive(Debug)]
+struct Sso;
+
+impl AuthScheme for Sso {
+    fn authenticate<'a>(&'a self, credential: &'a Credential) -> BoxFuture<'a, AuthDecision> {
+        let decision = match credential {
+            Credential::Token(token) if token == "jwt-ok" => {
+                AuthDecision::Allow(Principal::claimed("alice@sso"))
+            }
+            Credential::Token(token) if token == "jwt-new" => {
+                AuthDecision::Unavailable("the issuer's keys cannot be fetched".to_owned())
+            }
+            _ => AuthDecision::Deny,
+        };
+        Box::pin(async move { decision })
     }
 }
 
@@ -144,6 +165,7 @@ fn route(name: &str, hosts: &[&str], prefix: &str) -> Route {
         max_request_body: 1024,
         protocol: Arc::new(Echo),
         auth: Vec::new(),
+        anonymous_from: Vec::new(),
         validator: None,
         fetch: crate::settings::Fetch::default(),
     }
@@ -154,7 +176,17 @@ fn caches() -> Vec<Route> {
     let mut members = route("members", &["members.example.org"], "/");
     members.allow = prefixes(&["192.0.2.0/24"]);
     let mut private = route("private", &["private.example.org"], "/");
-    private.auth = vec![Arc::new(Token)];
+    private.auth = vec![("token".to_owned(), Arc::new(Token))];
+    // Credentials needed, except from the documentation network (seen behind a trusted proxy).
+    let mut lab = route("lab", &["lab.example.org"], "/");
+    lab.auth = vec![("token".to_owned(), Arc::new(Token))];
+    lab.anonymous_from = prefixes(&["192.0.2.0/24"]);
+    // An identity provider's tokens, beside the static-like scheme.
+    let mut sso = route("sso", &["sso.example.org"], "/");
+    sso.auth = vec![
+        ("sso".to_owned(), Arc::new(Sso)),
+        ("token".to_owned(), Arc::new(Token)),
+    ];
     vec![
         route("npm", &["npm.example.org", "npm-old.example.org"], "/"),
         route("pypi", &["cache.example.org"], "/pypi"),
@@ -162,6 +194,8 @@ fn caches() -> Vec<Route> {
         route("root", &["cache.example.org"], "/"),
         members,
         private,
+        lab,
+        sso,
     ]
 }
 
@@ -172,7 +206,7 @@ fn local() -> SocketAddr {
 fn admin() -> Admin {
     Admin {
         address: local(),
-        allow: Vec::new(),
+        ..Admin::default()
     }
 }
 
@@ -181,6 +215,7 @@ async fn start_with(listener: Listener, routes: Vec<Route>, handler: Arc<dyn Han
         Spec {
             listeners: vec![listener],
             admin: admin(),
+            admin_auth: Vec::new(),
             routes: RouteTable::new(routes).unwrap(),
             certificates: crate::Certificates::new(),
         },
@@ -756,6 +791,7 @@ async fn the_stats_api_counts_routed_requests() {
         Spec {
             listeners: vec![Listener::new(local())],
             admin: admin(),
+            admin_auth: Vec::new(),
             routes: RouteTable::new(caches()).unwrap(),
             certificates: crate::Certificates::new(),
         },
@@ -1183,6 +1219,7 @@ async fn reload_swaps_routes_and_keeps_unchanged_listeners() {
         .reload(
             vec![Listener::new(local())],
             &admin(),
+            Vec::new(),
             routes,
             Duration::from_secs(1),
         )
@@ -1220,6 +1257,7 @@ async fn reload_moves_listeners_and_refuses_a_bad_configuration() {
         .reload(
             vec![broken],
             &admin(),
+            Vec::new(),
             RouteTable::default(),
             Duration::from_secs(1),
         )
@@ -1243,6 +1281,7 @@ async fn reload_moves_listeners_and_refuses_a_bad_configuration() {
         .reload(
             vec![Listener::new(moved)],
             &changed_admin,
+            Vec::new(),
             RouteTable::new(caches()).unwrap(),
             Duration::from_secs(1),
         )
@@ -1366,6 +1405,7 @@ async fn inherited_sockets_are_used_for_their_address() {
         Spec {
             listeners: vec![Listener::new(address)],
             admin: admin(),
+            admin_auth: Vec::new(),
             routes: RouteTable::new(caches()).unwrap(),
             certificates: crate::Certificates::new(),
         },

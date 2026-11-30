@@ -15,11 +15,13 @@ use crate::{BoxFuture, Result};
 ///
 /// **The core guarantees:** it runs the cache's schemes after the address allowlists and before
 /// the protocol, only for a request that carries a credential; a request is allowed when any
-/// scheme allows it, else refused with 401 and a `Basic` challenge; it limits the rate of
+/// scheme allows it, else answered 503 if a scheme was unavailable, else refused with 401 and a
+/// `Basic` challenge; it limits the rate of
 /// refused credentials per client address before asking any scheme; it logs and counts the
 /// principal, never a credential; it never sends a client's credential upstream (R22).
 ///
-/// **A plugin must:** decide from the credential alone, without upstream calls on the hot path;
+/// **A plugin must:** decide from the credential alone, without upstream calls on the hot path
+/// (fetching an issuer's new key, at most once a cooldown, is the one exception);
 /// compare secrets in constant time; keep work that is slow by design (a password hash) off the
 /// async threads and bounded in memory; never log a credential.
 pub trait AuthScheme: Send + Sync + Debug {
@@ -59,12 +61,46 @@ pub enum AuthDecision {
     Allow(Principal),
     /// Not allowed by this scheme: a credential it does not know, or a wrong secret.
     Deny,
+    /// Neither allowed nor denied: what the scheme needs to judge the credential is out of reach
+    /// for now (an identity provider's new signing key that cannot be fetched). Unless another
+    /// scheme allows the request, the core answers 503, not 401, and does not count it as a
+    /// refusal. The reason is logged; it never holds the credential.
+    Unavailable(String),
 }
 
-/// Who a request was allowed as, for logs and metrics: a principal's name from the
-/// configuration, never a credential.
+/// Who a request was allowed as, for logs and metrics; never a credential.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct Principal(pub String);
+pub struct Principal {
+    /// The name the access line carries.
+    pub name: String,
+    /// Whether the name is one of the configuration's (a `static` principal), so there are few
+    /// and metrics may carry it; a name taken from a token (a JWT's claim) is not.
+    pub configured: bool,
+}
+
+impl Principal {
+    /// A principal named in the configuration.
+    #[must_use]
+    pub fn configured(name: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            configured: true,
+        }
+    }
+
+    /// A principal named by a verified credential itself, such as a token's claim.
+    #[must_use]
+    pub fn claimed(name: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            configured: false,
+        }
+    }
+
+    /// The name logs and metrics give a request a cache admitted without a credential, from one
+    /// of its `anonymous_from` prefixes. Reserved: no scheme may allow a principal by this name.
+    pub const ANONYMOUS: &'static str = "anonymous";
+}
 
 /// Verifies the job token (a JWT) on every GitHub Actions cache call (R11).
 ///

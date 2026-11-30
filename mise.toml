@@ -79,7 +79,7 @@ run = """
 set -eu
 clippy() { cargo clippy -p cachedaddy --all-targets --locked "$@" -- -D warnings; }
 clippy --no-default-features
-for feature in auth-github auth-static blob-fs blob-s3 coord-pg dns-rfc2136 dns-route53 export-loki export-otlp export-sentry meta-pg meta-redb proto-actions proto-apt proto-composer proto-crates proto-git proto-go proto-http proto-maven proto-npm proto-oci proto-pypi proto-tuf; do
+for feature in auth-github auth-jwt auth-static blob-fs blob-s3 coord-pg dns-cloudflare dns-rfc2136 dns-route53 export-loki export-otlp export-sentry meta-pg meta-redb proto-actions proto-apt proto-composer proto-crates proto-git proto-go proto-http proto-maven proto-npm proto-oci proto-pypi proto-tuf; do
   clippy --no-default-features --features "$feature"
 done
 clippy
@@ -172,12 +172,13 @@ echo "test:s3 took $(( $(date +%s) - started ))s"
 """
 
 [tasks."test:pg"]
-description = "The PostgreSQL metadata store's and coordinator's tests against a local PostgreSQL (CI only: it starts a server)"
-# Not part of the gate: it starts a server, which never runs on the development machine. CI runs
+description = "The PostgreSQL metadata store's and coordinator's tests against a local PostgreSQL, and the two-replica tests against it and RustFS (CI only: it starts servers)"
+# Not part of the gate: it starts servers, which never run on the development machine. CI runs
 # it after the gate; elsewhere the PostgreSQL tests skip unless pointed at a server (see
 # crates/cachedaddy-meta-pg/src/testing.rs). One PostgreSQL 18 (pinned in [tools]) on a scratch
 # directory, a throwaway password, loopback only, without fsync (nothing here needs to survive a
-# crash), gone with the job. Each test makes and drops a schema of its own.
+# crash), gone with the job. Each test makes and drops a schema of its own. The two-replica tests
+# (crates/cachedaddy/tests/replicas.rs) need an S3 store too: one RustFS, as test:s3 starts it.
 run = """
 set -eu
 if [ "${CI:-}" != "true" ]; then
@@ -195,12 +196,34 @@ pg_ctl -D "$data/db" -l "$data/postgres.log" -w -t 30 \\
   -o "-c listen_addresses=127.0.0.1 -c port=5432 -c unix_socket_directories=$data -c fsync=off -c max_connections=200" \\
   start > /dev/null || { cat "$data/postgres.log" >&2; exit 1; }
 echo "PostgreSQL up after $(( $(date +%s) - started ))s"
-# The PostgreSQL crates' integration tests (the conformance suites and their own) and the binary's
-# (the dump commands), selected across the workspace so cargo resolves features as the gate did
-# and reuses its build. The other conformance suites run again with them, in under a second.
+mkdir "$data/rustfs"
+export AWS_ACCESS_KEY_ID="ci-$(od -An -N8 -tx8 /dev/urandom | tr -d ' ')"
+export AWS_SECRET_ACCESS_KEY="$(od -An -N24 -tx8 /dev/urandom | tr -d ' \\n')"
+RUSTFS_VOLUMES="$data/rustfs" RUSTFS_ADDRESS=127.0.0.1:9000 RUSTFS_CONSOLE_ENABLE=false \\
+  RUSTFS_REGION=us-east-1 RUSTFS_ACCESS_KEY="$AWS_ACCESS_KEY_ID" \\
+  RUSTFS_SECRET_KEY="$AWS_SECRET_ACCESS_KEY" rustfs server > "$data/rustfs.log" 2>&1 &
+rustfs=$!
+trap 'kill "$rustfs" 2>/dev/null || true; wait "$rustfs" 2>/dev/null || true; pg_ctl -D "$data/db" -m fast -w stop > /dev/null 2>&1 || true; rm -r -- "$data"' EXIT
+for _ in $(seq 300); do
+  curl -sf http://127.0.0.1:9000/health/ready > /dev/null && break
+  kill -0 "$rustfs" 2>/dev/null || break
+  sleep 0.1
+done
+if ! curl -sf http://127.0.0.1:9000/health/ready > /dev/null; then
+  echo "RustFS did not start:" >&2; cat "$data/rustfs.log" >&2; exit 1
+fi
+curl -sfS -X PUT --aws-sigv4 "aws:amz:us-east-1:s3" \\
+  --user "$AWS_ACCESS_KEY_ID:$AWS_SECRET_ACCESS_KEY" http://127.0.0.1:9000/cachedaddy-ci
+echo "RustFS up with a bucket after $(( $(date +%s) - started ))s"
+# The PostgreSQL crates' integration tests (the conformance suites and their own), the binary's
+# (the dump commands) and the two-replica tests, selected across the workspace so cargo resolves
+# features as the gate did and reuses its build. The other conformance suites run again with them,
+# in under a second.
 PGHOST=127.0.0.1 PGPORT=5432 PGUSER=cachedaddy PGPASSWORD="$password" PGDATABASE=postgres \\
   CACHEDADDY_TEST_PG=1 CACHEDADDY_TEST_PG_TLS=disable \\
-  cargo test --workspace --locked --test conformance --test pg --bin cachedaddy
+  CACHEDADDY_TEST_S3=1 CACHEDADDY_TEST_S3_ENDPOINT=http://127.0.0.1:9000 \\
+  CACHEDADDY_TEST_S3_BUCKET=cachedaddy-ci \\
+  cargo test --workspace --locked --test conformance --test pg --test replicas --bin cachedaddy
 echo "test:pg took $(( $(date +%s) - started ))s"
 """
 

@@ -303,6 +303,7 @@ impl Write {
             max_request_body: 1024,
             protocol: Arc::new(WriteProto),
             auth: Vec::new(),
+            anonymous_from: Vec::new(),
             validator: validator.then(|| Arc::new(Validator(scopes())) as _),
             fetch: Fetch::default(),
         };
@@ -311,8 +312,9 @@ impl Write {
                 listeners: vec![Listener::new(SocketAddr::from(([127, 0, 0, 1], 0)))],
                 admin: Admin {
                     address: SocketAddr::from(([127, 0, 0, 1], 0)),
-                    allow: Vec::new(),
+                    ..Admin::default()
                 },
+                admin_auth: Vec::new(),
                 routes: RouteTable::new(vec![route]).unwrap(),
                 certificates: crate::Certificates::new(),
             },

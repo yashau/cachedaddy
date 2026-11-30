@@ -5,6 +5,7 @@ use std::net::SocketAddr;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
+use cachedaddy_api::AuthScheme;
 use tokio::net::TcpListener;
 use tracing::{info, warn};
 
@@ -106,6 +107,9 @@ pub struct Spec {
     pub listeners: Vec<settings::Listener>,
     /// The admin listener.
     pub admin: settings::Admin,
+    /// The auth schemes `admin.auth` names, built (R43); empty leaves the admin endpoints to
+    /// `admin.allow` alone.
+    pub admin_auth: Vec<Arc<dyn AuthScheme>>,
     /// The caches.
     pub routes: RouteTable,
     /// The certificates ACME keeps, by name, for listeners whose `tls.certificate` names one.
@@ -118,6 +122,7 @@ impl fmt::Debug for Spec {
         f.debug_struct("Spec")
             .field("listeners", &self.listeners)
             .field("admin", &self.admin)
+            .field("admin_auth", &self.admin_auth.len())
             .field("caches", &self.routes.len())
             .field(
                 "certificates",
@@ -133,6 +138,7 @@ pub struct Server {
     listeners: tokio::sync::Mutex<Vec<Running>>,
     admin: Running,
     admin_configured: settings::Admin,
+    admin_service: Arc<Admin>,
     routes: SharedRoutes,
     router: Arc<Router>,
     health: Arc<Health>,
@@ -168,6 +174,7 @@ impl Server {
         let Spec {
             listeners,
             admin,
+            admin_auth,
             routes,
             certificates,
         } = spec;
@@ -187,15 +194,18 @@ impl Server {
             ));
         }
         let admin_socket = bind(admin.address, &mut inherited).await?;
+        let admin_service = Arc::new(Admin::new(
+            Arc::clone(&health),
+            metrics,
+            admin_auth,
+            admin.auth_failures,
+        ));
         let admin_running = Running::start(
             admin_socket,
             admin.address,
             settings::Listener::new(admin.address).max_connections,
             Settings::admin(&admin),
-            Arc::new(Admin {
-                health: Arc::clone(&health),
-                metrics,
-            }),
+            Arc::clone(&admin_service) as _,
         )
         .map_err(|source| StartError::Bind {
             address: admin.address,
@@ -226,6 +236,7 @@ impl Server {
             listeners: tokio::sync::Mutex::new(running),
             admin: admin_running,
             admin_configured: admin,
+            admin_service,
             routes: shared,
             router,
             health,
@@ -263,7 +274,8 @@ impl Server {
     /// drain within `grace` in the background.
     ///
     /// A changed `max_connections` on a kept listener, and any change to `[admin]`, need a
-    /// restart; they are listed in [`Reloaded::needs_restart`].
+    /// restart; they are listed in [`Reloaded::needs_restart`]. With `[admin]` unchanged, the
+    /// admin listener takes `admin_auth`, the same schemes rebuilt (so a rotated secret applies).
     ///
     /// # Errors
     ///
@@ -272,6 +284,7 @@ impl Server {
         &self,
         listeners: Vec<settings::Listener>,
         admin: &settings::Admin,
+        admin_auth: Vec<Arc<dyn AuthScheme>>,
         routes: RouteTable,
         grace: Duration,
     ) -> Result<Reloaded, StartError> {
@@ -291,7 +304,9 @@ impl Server {
             }
         }
         let mut report = Reloaded::default();
-        if admin != &self.admin_configured {
+        if admin == &self.admin_configured {
+            self.admin_service.set_auth(admin_auth);
+        } else {
             report
                 .needs_restart
                 .push("[admin] changed: the admin listener keeps its old settings".to_owned());

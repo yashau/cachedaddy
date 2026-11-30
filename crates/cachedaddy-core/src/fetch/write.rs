@@ -115,7 +115,8 @@ fn getrandom(bytes: &mut [u8]) -> Result<()> {
         .map_err(Error::Io)
 }
 
-/// An entry of `size` bytes in blob `digest`, made now.
+/// An entry of `size` bytes in blob `digest`, made now. In no stats group: the Actions cache
+/// names none.
 fn new_entry(digest: Digest, size: u64, headers: Headers, now: SystemTime) -> Entry {
     Entry {
         digest,
@@ -124,6 +125,7 @@ fn new_entry(digest: Digest, size: u64, headers: Headers, now: SystemTime) -> En
         validators: Validators::default(),
         fetched_at: now,
         last_used: now,
+        group: None,
     }
 }
 

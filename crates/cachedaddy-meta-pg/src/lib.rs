@@ -31,7 +31,7 @@ use cachedaddy_api::{self as api, BoxFuture, Error, MetadataStore, Result};
 use sqlx::migrate::{MigrateError, Migrator};
 use sqlx::{AssertSqlSafe, PgPool};
 
-pub use config::{Connection, DEFAULT_SCHEMA, Pool, Tls};
+pub use config::{Connection, DEFAULT_SCHEMA, Pool, RawConnection, Tls};
 pub use dump::{export, export_from, import, import_into};
 pub use store::{PgMetadataStore, check_counts, retried};
 
@@ -40,7 +40,7 @@ pub type Config = Connection;
 
 /// This build's schema version: the number of its last migration. A store migrated further, by a
 /// newer build, is refused.
-pub const SCHEMA_VERSION: i64 = 3;
+pub const SCHEMA_VERSION: i64 = 4;
 
 /// The migrations, embedded at build time.
 pub static MIGRATOR: Migrator = sqlx::migrate!();

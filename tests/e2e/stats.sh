@@ -17,6 +17,17 @@
 #   kill9     traffic, a wait past the flush interval, SIGKILL and start: nothing flushed is lost.
 #   rollover  traffic in one bucket and in the next: the series has a point for each with their
 #             counts, and the day sums them.
+#   storage   what /stats and /stats/top say the caches and groups hold, against the bytes on
+#             disk: the unit stopped, its metadata exported (`cachedaddy meta export`), each
+#             group's distinct blobs and each cache's measured in the blob directory; the
+#             upstream bytes per group add up to the cache's.
+#   dump      a dump v2 round trip: the unit stopped, its store exported, imported into a new
+#             store and exported again (the same bytes, stats rows included); started on the
+#             new store, /stats and /stats/top answer as before.
+#   adminauth with E2E_STATS_ADMIN_TOKEN (setup then puts `[admin] auth` on the unit, a static
+#             scheme whose principal `prometheus` has that token): the probes answer without
+#             credentials, /metrics and /stats refuse none or a wrong one (401 with a Basic
+#             challenge) and take the token as Bearer and as Basic.
 #   stop      stops and disables the unit and deletes its data directory.
 # Needs sudo on the server; npm, pip and curl on the client. Usage: stats.sh <step>...
 # Remote snippets are single-quoted on purpose: they expand on the server or the client.
@@ -41,11 +52,21 @@ PIP_PACKAGES=${E2E_STATS_PIP:-requests==2.32.3}
 INTERVAL=${E2E_STATS_INTERVAL:-5}
 BUCKET=${E2E_STATS_BUCKET:-1m}
 DATA=/var/lib/$E2E_UNIT
+# The admin listener's token, if it needs one (R43): `[admin] auth` with a static principal.
+TOKEN=${E2E_STATS_ADMIN_TOKEN:-}
+
+# The curl options that authenticate to the admin listener, quoted for the remote shell.
+admin_auth() {
+  if [ -n "$TOKEN" ]; then printf -- '-H %q' "Authorization: Bearer $TOKEN"; fi
+}
 
 stats() { # <path and query>: the admin listener's answer, from the server
   # Quoted for the remote shell, which would take each `&` of the query for its own.
-  ssh -o BatchMode=yes "$E2E_SERVER" "curl -fsS $(printf %q "http://$E2E_ADMIN$1")"
+  ssh -o BatchMode=yes "$E2E_SERVER" "curl -fsS $(admin_auth) $(printf %q "http://$E2E_ADMIN$1")"
 }
+
+# lib.sh's, with the token.
+metrics() { stats /metrics; }
 
 flushed() { sleep $((INTERVAL + 2)); }
 
@@ -118,9 +139,13 @@ for step in "$@"; do
   echo "== $step"
   case $step in
   setup)
-    on_server "$E2E_BINARY" "$E2E_UNIT" "$PORT" "$E2E_ADMIN" "$HOST" "$CLIENT_ADDR" "$INTERVAL" "$BUCKET" <<'EOF'
+    on_server "$E2E_BINARY" "$E2E_UNIT" "$PORT" "$E2E_ADMIN" "$HOST" "$CLIENT_ADDR" "$INTERVAL" "$BUCKET" "$TOKEN" <<'EOF'
 set -eu
-binary=$HOME/$1 unit=$2 port=$3 admin=$4 host=$5 client=$6 interval=$7 bucket=$8
+binary=$HOME/$1 unit=$2 port=$3 admin=$4 host=$5 client=$6 interval=$7 bucket=$8 token=$9
+admin_auth=
+if [ -n "$token" ]; then
+  admin_auth=$(printf 'auth = ["ops"]\n\n[[auth]]\nname = "ops"\ntype = "static"\n\n[[auth.principals]]\nname = "prometheus"\ntoken = "%s"' "$token")
+fi
 user=$unit
 id "$user" >/dev/null 2>&1 ||
   sudo useradd --system --home-dir "/var/lib/$unit" --no-create-home --shell /usr/sbin/nologin "$user"
@@ -137,6 +162,7 @@ memory = "512MiB"
 
 [admin]
 address = "$admin"
+$admin_auth
 
 [shutdown]
 grace = "10s"
@@ -345,6 +371,145 @@ EOF
     sum_days=$(stats "/stats?period=day&cache=pypi&from=$day_from" | jq '[.points[].requests] | add')
     [ "$sum_days" -ge "$sum_points" ]
     check $? "stats: the days hold the buckets' counts ($sum_days >= $sum_points)"
+    ;;
+
+  storage)
+    flushed
+    summary=$(stats /stats)
+    held=$(for cache in npm pypi; do
+      stats "/stats/top?by=group&cache=$cache&sort=storage_bytes&limit=1000" |
+        jq -c '.items[] | {key: "\(.cache)/\(.name)", bytes: .storage_bytes, objects, upstream: .upstream_bytes}'
+    done | jq -sc 'map({(.key): .}) | add')
+    # What the disk holds, from the store's own entries: each group's distinct blobs, measured.
+    disk=$(on_server "$E2E_UNIT" "$DATA" <<'EOF'
+set -eu
+unit=$1 data=$2
+sudo systemctl stop "$unit"
+dump=$(mktemp -p "$HOME")
+sudo -u "$unit" "/usr/local/lib/$unit/cachedaddy" meta export --config "/etc/$unit/config.toml" >"$dump"
+sudo systemctl start "$unit"
+size() { sudo stat -c %s "$data/blobs/sha256/${1:0:2}/${1:2:2}/$1"; }
+declare -A seen bytes objects cache_bytes cache_objects
+while IFS=$'\t' read -r cache group digest; do
+  cache_objects[$cache]=$((${cache_objects[$cache]:-0} + 1))
+  if [ -z "${seen[$cache $digest]:-}" ]; then
+    seen[$cache $digest]=1
+    cache_bytes[$cache]=$((${cache_bytes[$cache]:-0} + $(size "$digest")))
+  fi
+  [ "$group" = - ] && continue
+  objects[$cache/$group]=$((${objects[$cache/$group]:-0} + 1))
+  if [ -z "${seen[$cache/$group $digest]:-}" ]; then
+    seen[$cache/$group $digest]=1
+    bytes[$cache/$group]=$((${bytes[$cache/$group]:-0} + $(size "$digest")))
+  fi
+done < <(jq -r 'select(.entry) | .entry | [.cache, (.group // "-"), .digest] | @tsv' "$dump")
+rm -- "$dump"
+{
+  for key in "${!bytes[@]}"; do printf '{"key":"%s","bytes":%s,"objects":%s}\n' "$key" "${bytes[$key]}" "${objects[$key]}"; done
+  for cache in "${!cache_bytes[@]}"; do printf '{"key":"%s","bytes":%s,"objects":%s}\n' "cache:$cache" "${cache_bytes[$cache]}" "${cache_objects[$cache]}"; done
+  printf '{"key":"total","bytes":%s}\n' "$(sudo find "$data/blobs/sha256" -type f -printf '%s\n' | awk '{ s += $1 } END { print s + 0 }')"
+} | jq -sc 'map({(.key): .}) | add'
+EOF
+)
+    wait_ready
+    ok=0
+    groups=$(jq -r 'keys[] | select(contains("/"))' <<<"$disk")
+    for key in $groups; do
+      ours=$(jq -c --arg k "$key" '.[$k] | {bytes, objects}' <<<"$held")
+      theirs=$(jq -c --arg k "$key" '.[$k] | {bytes, objects}' <<<"$disk")
+      if [ "$ours" != "$theirs" ]; then echo "  $key: /stats/top $ours, disk $theirs"; ok=1; fi
+    done
+    extra=$(jq -r --argjson d "$disk" 'keys[] | select($d[.] == null)' <<<"$held")
+    if [ -n "$extra" ]; then echo "  listed but holding nothing on disk: $extra"; ok=1; fi
+    echo "  $(grep -c . <<<"$groups") groups; the largest: $(jq -c 'to_entries | max_by(.value.bytes) | {(.key): .value}' <<<"$held")"
+    check "$ok" "stats: each group's storage and objects equal its distinct blobs and entries on disk"
+    ok=0
+    for cache in npm pypi; do
+      ours=$(jq -c --arg c "$cache" '.caches[] | select(.cache == $c) | {bytes: .storage_bytes, objects}' <<<"$summary")
+      theirs=$(jq -c --arg c "cache:$cache" '.[$c] | {bytes, objects}' <<<"$disk")
+      echo "  $cache: /stats $ours, disk $theirs"
+      if [ "$ours" != "$theirs" ]; then ok=1; fi
+      up_groups=$(jq --arg c "$cache/" '[to_entries[] | select(.key | startswith($c)) | .value.upstream] | add // 0' <<<"$held")
+      up_cache=$(jq --arg c "$cache" '.caches[] | select(.cache == $c) | .["24h"].upstream_bytes' <<<"$summary")
+      echo "    upstream bytes: groups $up_groups, cache $up_cache"
+      if [ "$up_groups" -gt "$up_cache" ]; then ok=1; fi
+    done
+    ours=$(jq '.total.storage_bytes' <<<"$summary")
+    theirs=$(jq '.total.bytes' <<<"$disk")
+    echo "  total: /stats $ours, disk $theirs"
+    if [ "$ours" != "$theirs" ]; then ok=1; fi
+    check "$ok" "stats: each cache's storage and objects, and the total, equal the disk"
+    ;;
+
+  dump)
+    before=$(stats /stats | jq -c '[.caches[] | {cache, storage_bytes, objects, c: .["24h"]}]')
+    top_before=$(stats "/stats/top?by=group&sort=objects&limit=1000" | jq -c '.items')
+    result=$(on_server "$E2E_UNIT" "$DATA" <<'EOF'
+set -eu
+unit=$1 data=$2
+bin=/usr/local/lib/$unit/cachedaddy config=/etc/$unit/config.toml
+sudo systemctl stop "$unit"
+first=$(sudo -u "$unit" mktemp -p "$data")
+second=$(sudo -u "$unit" mktemp -p "$data")
+# Exported from the store, which is then moved aside for a new one the dump is imported into.
+sudo -u "$unit" sh -c "'$bin' meta export --config '$config' >'$first'" 2>&1 | sed 's/^/  export: /'
+sudo mv -- "$data/metadata.redb" "$data/metadata.redb.before-import"
+sudo -u "$unit" sh -c "'$bin' meta import --config '$config' --input '$first'" 2>&1 | sed 's/^/  import: /'
+sudo -u "$unit" sh -c "'$bin' meta export --config '$config' >'$second'" 2>&1 | sed 's/^/  again: /'
+if sudo cmp -s "$first" "$second"; then echo "  same bytes"; else echo "  DIFFERENT"; fi
+sudo tail -n 1 "$first" | sed 's/^/  end: /'
+sudo jq -c 'select(.stats) | .stats' "$first" | head -n 2 | sed 's/^/  stats row: /'
+sudo rm -- "$first" "$second" "$data/metadata.redb.before-import"
+sudo systemctl start "$unit"
+EOF
+)
+    echo "$result"
+    wait_ready
+    after=$(stats /stats | jq -c '[.caches[] | {cache, storage_bytes, objects, c: .["24h"]}]')
+    top_after=$(stats "/stats/top?by=group&sort=objects&limit=1000" | jq -c '.items')
+    ok=0
+    grep -q '  same bytes' <<<"$result" || ok=1
+    grep -q '"stats":[1-9]' <<<"$result" || ok=1
+    if [ "$before" != "$after" ]; then echo "  /stats before: $before"; echo "  /stats after:  $after"; ok=1; fi
+    if [ "$top_before" != "$top_after" ]; then echo "  /stats/top changed"; ok=1; fi
+    check "$ok" "stats: a dump v2 round trip keeps the entries, groups and history, byte for byte"
+    ;;
+
+  adminauth)
+    if [ -z "$TOKEN" ]; then
+      echo "  skipped: set E2E_STATS_ADMIN_TOKEN (16 characters or more) before setup"
+      continue
+    fi
+    # Each request made on the server: the status expected, the path, the status and challenge.
+    results=$(on_server "$E2E_ADMIN" "$TOKEN" <<'EOF'
+admin=$1 token=$2
+try() {
+  local want=$1 path=$2 got
+  shift 2
+  got=$(curl -sS -o /dev/null -D - "$@" "http://$admin$path" | tr -d '\r' |
+    awk 'NR == 1 { s = $2 } tolower($1) == "www-authenticate:" { $1 = ""; c = $0 }
+         END { print s c }')
+  echo "$want $path $got"
+}
+for probe in /livez /readyz /startupz; do try 200 "$probe"; done
+try 401 /metrics
+try 401 /stats
+try 401 /metrics -H "Authorization: Bearer wrong-token-0123456789"
+try 200 /metrics -H "Authorization: Bearer $token"
+try 200 /metrics -u "prometheus:$token"
+try 200 /stats -H "Authorization: Bearer $token"
+try 200 "/stats/top?by=group" -H "Authorization: Bearer $token"
+EOF
+)
+    ok=0
+    while read -r want path got challenge; do
+      echo "  $path: $got $challenge (expected $want)"
+      if [ "$got" != "$want" ]; then ok=1; fi
+      if [ "$want" = 401 ] && [ "$challenge" != 'Basic realm="cachedaddy-admin", charset="UTF-8"' ]; then
+        ok=1
+      fi
+    done <<<"$results"
+    check "$ok" "stats: [admin] auth refuses missing and wrong credentials, takes the token, leaves the probes open"
     ;;
 
   stop)

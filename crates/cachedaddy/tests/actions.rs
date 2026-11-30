@@ -34,8 +34,8 @@ use ring::signature::{RSA_PKCS1_SHA256, RsaKeyPair};
 use serde_json::{Value, json};
 use tokio::net::TcpStream;
 
-const KEY_PEM: &str = include_str!("../../cachedaddy-auth-github/src/testdata/current.pem");
-const OTHER_PEM: &str = include_str!("../../cachedaddy-auth-github/src/testdata/rotated.pem");
+const KEY_PEM: &str = include_str!("../../cachedaddy-jwt/testdata/current.pem");
+const OTHER_PEM: &str = include_str!("../../cachedaddy-jwt/testdata/rotated.pem");
 const SERVICE: &str = "/twirp/github.actions.results.api.v1.CacheService/";
 const HOST: &str = "actions.test";
 

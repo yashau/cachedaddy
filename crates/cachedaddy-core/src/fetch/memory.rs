@@ -9,7 +9,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use cachedaddy_api::{Entry, EntryKey, Touch};
 use tokio::sync::Notify;
@@ -51,6 +51,8 @@ struct Slot {
     cached: Cached,
     tick: u64,
     bytes: u64,
+    /// When it was read from the metadata store, or written to it.
+    checked: Instant,
 }
 
 #[derive(Default)]
@@ -116,6 +118,7 @@ fn entry_bytes(key: &EntryKey, cached: &Cached) -> u64 {
                     .last_modified
                     .as_ref()
                     .map_or(0, String::len)
+                + entry.group.as_ref().map_or(0, String::len)
         }
         Cached::Negative {
             message, answer, ..
@@ -179,10 +182,21 @@ impl Memory {
 
     /// The index's value for `key`, now the most recently used. A remembered status past its
     /// time is forgotten.
+    #[cfg(test)]
     pub(crate) fn get(&self, key: &EntryKey) -> Option<Cached> {
+        self.get_within(key, Duration::MAX)
+    }
+
+    /// [`Memory::get`], but `None` for an entry last checked against the metadata store more
+    /// than `max_age` ago, so the caller reads the store again: another replica may have evicted
+    /// or replaced it since.
+    pub(crate) fn get_within(&self, key: &EntryKey, max_age: Duration) -> Option<Cached> {
         let mut inner = self.lock();
         let inner = &mut *inner;
         let slot = inner.index.get_mut(key)?;
+        if matches!(slot.cached, Cached::Entry(_)) && slot.checked.elapsed() > max_age {
+            return None;
+        }
         if let Cached::Negative { until, .. } = slot.cached
             && until <= Instant::now()
         {
@@ -222,6 +236,7 @@ impl Memory {
                 cached,
                 tick: inner.tick,
                 bytes,
+                checked: Instant::now(),
             },
         );
     }
@@ -328,6 +343,7 @@ mod tests {
             validators: Validators::default(),
             fetched_at: SystemTime::UNIX_EPOCH,
             last_used: SystemTime::UNIX_EPOCH,
+            group: None,
         })
     }
 

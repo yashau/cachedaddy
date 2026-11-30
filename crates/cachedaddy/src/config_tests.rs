@@ -902,6 +902,36 @@ fn secrets_are_read_from_files() {
     );
 }
 
+/// The PostgreSQL coordinator's section adds keys of its own to the connection's: its `ca_file`
+/// is a path, as `[metadata]`'s is, not a secret read from a file into `ca`, and its
+/// `password_file` is one.
+#[cfg(all(feature = "coord-pg", feature = "blob-fs", feature = "meta-redb"))]
+#[test]
+#[cfg_attr(
+    miri,
+    ignore = "makes a temporary directory and files, which Miri's isolation refuses"
+)]
+fn the_coordinators_ca_file_is_a_path_and_its_password_file_a_secret() {
+    let dir = tempfile::tempdir().unwrap();
+    let password = secret_file(&dir, "password", "hunter2", 0o400);
+    let text = format!(
+        "[blob]\ntype = \"fs\"\npath = \"/var/lib/x\"\n[metadata]\ntype = \"redb\"\npath = \"/var/lib/x.redb\"\n[coordination]\ntype = \"postgres\"\nca_file = \"/etc/cachedaddy/db-ca.pem\"\npassword_file = {password:?}\nowner = \"replica-1:9465\"\n"
+    );
+    let config = parse(&text, vars(&[]), &crate::registry::Registry::compiled_in())
+        .unwrap_or_else(|problems| panic!("{problems:#?}"))
+        .config;
+    let rendered = render(&config).unwrap();
+    assert!(
+        rendered.contains("ca_file = \"/etc/cachedaddy/db-ca.pem\""),
+        "{rendered}"
+    );
+    assert!(!rendered.contains("hunter2"), "{rendered}");
+    assert!(
+        rendered.contains(&format!("\"<redacted, read from {password}>\"")),
+        "{rendered}"
+    );
+}
+
 #[test]
 #[cfg_attr(
     miri,
@@ -1287,6 +1317,60 @@ fn caches_name_their_auth_schemes() {
     assert_eq!(npm.auth.len(), 2, "the route checks with both");
     let (open, _) = table.route("open.example.org", "/").unwrap();
     assert_eq!(open.auth.len(), 0);
+    assert_eq!(npm.anonymous_from, []);
+}
+
+#[test]
+fn anonymous_prefixes_go_with_auth() {
+    let text = AUTH.replace(
+        "auth = [\"staff\", \"dummy\"]",
+        "auth = [\"staff\", \"dummy\"]\nanonymous_from = [\"10.0.0.0/8\", \"2001:db8::/32\"]",
+    );
+    let loaded = loaded(&text, &[]);
+    let printed = render(&loaded.config).unwrap();
+    assert!(
+        printed.contains("anonymous_from = [\"10.0.0.0/8\", \"2001:db8::/32\"]"),
+        "{printed}"
+    );
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let instances = runtime.block_on(loaded.plugins.build()).unwrap();
+    let table = crate::serve::routes(
+        &loaded.config,
+        &instances.caches,
+        &instances.validators,
+        &instances.auth,
+    )
+    .unwrap();
+    let (npm, _) = table.route("npm.example.org", "/").unwrap();
+    let inside: std::net::IpAddr = "10.1.2.3".parse().unwrap();
+    assert!(npm.anonymous_from.iter().any(|p| p.contains(inside)));
+    assert_eq!(npm.anonymous_from.len(), 2);
+    // A cache without auth admits everyone already: the setting would mean nothing.
+    let found = problems(
+        &AUTH.replace(
+            "hosts = [\"open.example.org\"]",
+            "hosts = [\"open.example.org\"]\nanonymous_from = [\"10.0.0.0/8\"]",
+        ),
+        &[],
+    );
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert!(
+        found[0].starts_with("cache.open.anonymous_from: a cache without `auth`"),
+        "{found:?}"
+    );
+    let found = problems(
+        &AUTH.replace(
+            "hosts = [\"open.example.org\"]",
+            "hosts = [\"open.example.org\"]\nanonymous_from = [\"not-a-prefix\"]",
+        ),
+        &[],
+    );
+    assert!(
+        found[0].starts_with("cache.open.anonymous_from"),
+        "{found:?}"
+    );
 }
 
 fn loaded_with(text: &str) -> Loaded {
@@ -1334,6 +1418,47 @@ fn auth_problems_are_named_by_their_key() {
     assert!(found[0].starts_with("auth.staff.type: "), "{found:?}");
 }
 
+#[test]
+fn the_admin_listener_names_auth_schemes() {
+    let text = format!("{AUTH}\n[admin]\nauth = [\"staff\"]\nauth_failures = {{ max = 3 }}\n");
+    let loaded = loaded_with(&text);
+    let admin = &loaded.config.admin;
+    assert_eq!(admin.auth.len(), 1);
+    assert_eq!(admin.auth[0].as_str(), "staff");
+    assert_eq!(admin.auth_failures.max, 3);
+    assert!(
+        render(&loaded.config)
+            .unwrap()
+            .contains("auth = [\"staff\"]")
+    );
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let instances = runtime.block_on(loaded.plugins.build()).unwrap();
+    let spec = crate::serve::spec_of(&loaded.config, &instances).unwrap();
+    assert_eq!(
+        spec.admin_auth.len(),
+        1,
+        "the admin listener checks with it"
+    );
+    // Unset, as before: no schemes, `allow` alone.
+    let instances = runtime.block_on(loaded_with(AUTH).plugins.build()).unwrap();
+    let spec = crate::serve::spec_of(&loaded_with(AUTH).config, &instances).unwrap();
+    assert!(spec.admin_auth.is_empty());
+
+    let found = problems(
+        &format!("{AUTH}\n[admin]\nauth = [\"nobody\"]\nauth_failures = {{ max = 0 }}\n"),
+        &[],
+    );
+    assert_eq!(
+        found,
+        [
+            "admin.auth_failures.max: must be at least 1",
+            "admin.auth[0]: no `[[auth]]` is named \"nobody\"; there are staff, dummy",
+        ]
+    );
+}
+
 /// The static scheme's secrets come from files and the environment like every secret.
 #[cfg(feature = "auth-static")]
 #[test]
@@ -1376,8 +1501,10 @@ fn static_principals_take_secrets_from_files_and_the_environment() {
     let who = |token: &str| {
         let credential = cachedaddy_api::Credential::Token(token.to_owned());
         match runtime.block_on(scheme.authenticate(&credential)) {
-            cachedaddy_api::AuthDecision::Allow(principal) => Some(principal.0),
-            cachedaddy_api::AuthDecision::Deny => None,
+            cachedaddy_api::AuthDecision::Allow(principal) => Some(principal.name),
+            cachedaddy_api::AuthDecision::Deny | cachedaddy_api::AuthDecision::Unavailable(_) => {
+                None
+            }
         }
     };
     assert_eq!(who("file-token-0123456789").as_deref(), Some("ci"));
