@@ -562,6 +562,7 @@ impl Object<'_> {
             let mut body = answer.into_stream(&inner.metrics);
             let failure = loop {
                 if got == want {
+                    body.finished();
                     break None;
                 }
                 match next(&mut body).await {

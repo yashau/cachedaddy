@@ -4417,9 +4417,11 @@ and `mode`; see *Minimum release age*). The evictor's:
 `cachedaddy.orphans.deleted` and `cachedaddy.reconciled` (with `result`: `stray-blob` or
 `missing-blob`); the gauges are recorded at the end of every pass.
 `http.client.request.duration` is recorded per upstream hop, to the response head, or for a
-fetched 200 to the end of its body, with `server.port`, `cache` and `ecosystem` besides the
-conventions' attributes, and `error.type` `connect`, `request`, `timeout`, `body`, `cancelled`
-or the 5xx status. `/metrics` uses the standard
+fetched 200 (or a part's 206) to the end of its body, with `server.port`, `cache` and
+`ecosystem` besides the conventions' attributes, and `error.type` `connect`, `request`,
+`timeout`, `body`, `cancelled` (a body dropped before the fetch had what it asked of it; a part
+read to its length, and a parts fetch's first answer read to its part's end, are complete) or
+the 5xx status. `/metrics` uses the standard
 OpenTelemetry-to-Prometheus translation: dots become underscores, the unit is suffixed and
 counters end in `_total`, e.g. `http_server_request_duration_seconds`.
 

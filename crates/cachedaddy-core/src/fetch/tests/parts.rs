@@ -197,6 +197,26 @@ async fn a_huge_object_is_fetched_in_parts_and_stored_whole() {
 }
 
 #[tokio::test]
+async fn every_part_of_a_parts_fetch_counts_as_a_completed_upstream_call() {
+    let h = Harness::with(setup()).await;
+    let path = format!("/ranged/ok/{SIZE}");
+    assert_eq!(h.get(&format!("/i{path}")).await.status, 200);
+    let text = h.metrics.render().unwrap();
+    let calls: Vec<&str> = text
+        .lines()
+        .filter(|line| line.starts_with("http_client_request_duration_seconds_count"))
+        .collect();
+    // The first answer (part 0, read to its part's end and dropped) and parts 1 to 5, each
+    // read to its length: six calls, none an error.
+    assert!(
+        calls.iter().all(|line| !line.contains("error_type")),
+        "{calls:#?}"
+    );
+    assert_eq!(h.metric("http_client_request_duration_seconds_count"), 6);
+    h.stop().await;
+}
+
+#[tokio::test]
 async fn a_small_object_or_one_without_ranges_is_fetched_whole() {
     let h = Harness::with(setup()).await;
     // Below `parts_above`.

@@ -1182,6 +1182,14 @@ pub(crate) struct Upstream {
 }
 
 impl Upstream {
+    /// The reader has all it asked for: the call ends as a success, though its body may run
+    /// on (a part read to its length before the body's end was polled, or the first answer of
+    /// a parts fetch, which is read only to its part's end). Dropped without this before its
+    /// end, the call counts as cancelled.
+    pub(crate) fn finished(&mut self) {
+        self.end(None);
+    }
+
     fn end(&mut self, error: Option<&'static str>) {
         self.done = true;
         if !std::mem::replace(&mut self.counted, true) {
