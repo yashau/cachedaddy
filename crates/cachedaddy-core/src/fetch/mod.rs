@@ -958,7 +958,7 @@ impl Inner {
         let answer = self
             .client
             .first_as(
-                route,
+                (route, plan.group.as_deref()),
                 &plan.upstreams,
                 None,
                 &request.body,
@@ -1565,6 +1565,18 @@ impl Inner {
                         )));
                     }
                     self.fetch(&flight, &job).await;
+                    // Checksum documents the object never needed (it was not found, or its
+                    // fetch failed before its body) are still waited for: the fetch leaves only
+                    // once nothing it started is running, so an idle fetcher has nothing in
+                    // flight, and a shutdown's drain covers them.
+                    let unused = job
+                        .later
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .take();
+                    if let Some(unused) = unused {
+                        let _ = unused.await;
+                    }
                     drop(renewing);
                     held.release(&job.route.name).await;
                     break;
@@ -1679,7 +1691,7 @@ impl Inner {
         let answer = self
             .client
             .first(
-                route,
+                (route, job.plan.group.as_deref()),
                 &job.plan.upstreams,
                 stale.map(|entry| &entry.validators),
                 &upstream_body(&job.request),
@@ -1787,7 +1799,7 @@ impl Inner {
         let answer = match self
             .client
             .first(
-                route,
+                (route, job.plan.group.as_deref()),
                 &heads,
                 Some(&old.validators),
                 &Bytes::new(),
@@ -2213,6 +2225,7 @@ impl Inner {
             validators: validators(&headers),
             fetched_at: now,
             last_used: now,
+            group: job.plan.group.clone(),
         };
         let also = job.route.protocol.digest_key(&job.plan, &digest);
         let committed = self
@@ -2449,6 +2462,7 @@ impl Inner {
             validators: validators(&upstream_headers),
             fetched_at: now,
             last_used: now,
+            group: job.plan.group.clone(),
         };
         if self
             .commit(

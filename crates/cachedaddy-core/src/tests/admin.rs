@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use cachedaddy_api::{AuthDecision, AuthScheme, BoxFuture, Credential, HumanDuration, Principal};
 
-use super::{PlanStub, Token, admin, caches, get, local, send, with_headers};
+use super::{PlanStub, Sso, Token, admin, caches, get, local, send, with_headers};
 use crate::settings::{Admin, AuthFailures, Listener};
 use crate::{Inherited, Metrics, RouteTable, Server, Spec};
 
@@ -22,7 +22,7 @@ impl AuthScheme for Only {
         let allowed = matches!(credential, Credential::Token(token) if token == self.0);
         Box::pin(async move {
             if allowed {
-                AuthDecision::Allow(Principal("ops".to_owned()))
+                AuthDecision::Allow(Principal::configured("ops"))
             } else {
                 AuthDecision::Deny
             }
@@ -87,6 +87,31 @@ async fn admin_auth_guards_metrics_and_stats_but_not_the_probes() {
     .await;
     assert_eq!(reply.status, 401, "{reply:?}");
     assert!(reply.body.contains("refused the credentials"), "{reply:?}");
+}
+
+#[tokio::test]
+async fn an_unavailable_scheme_gets_503_on_the_admin_listener_and_counts_no_refusal() {
+    let server = start(admin(), vec![Arc::new(Sso)]).await;
+    let address = server.admin_address();
+    let metrics = |token: &str| {
+        with_headers(
+            "localhost",
+            "/metrics",
+            &format!("Authorization: Bearer {token}\r\n"),
+        )
+    };
+    // More than the default ten refusals an address may make: none of these is one.
+    for _ in 0..12 {
+        let reply = send(address, &metrics("jwt-new")).await;
+        assert_eq!(reply.status, 503, "{reply:?}");
+        assert!(!reply.head.contains("www-authenticate"), "{reply:?}");
+        assert!(
+            reply.body.contains("cannot check the credentials"),
+            "{reply:?}"
+        );
+    }
+    assert_eq!(send(address, &metrics("jwt-ok")).await.status, 200);
+    assert_eq!(send(address, &metrics("nobody")).await.status, 401);
 }
 
 #[tokio::test]

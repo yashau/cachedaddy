@@ -3,19 +3,23 @@
 //! | Table | Key | Value |
 //! |---|---|---|
 //! | `meta` | name | `schema`, `format` (the redb major that wrote the file), `total_size`, `orphaned_size` |
-//! | `entries` | (cache, key) | digest, size, fetched-at, last-used, `ETag`, `Last-Modified`, headers |
+//! | `entries` | (cache, key) | digest, size, fetched-at, last-used, `ETag`, `Last-Modified`, headers, stats group |
 //! | `entries_by_last_used` | (cache, last-used, key) | none: the per-cache LRU index |
 //! | `blobs` | digest | size, reference count, last-used, orphaned-at |
 //! | `blobs_by_last_used` | (last-used, digest) | none: the LRU index of referenced blobs |
 //! | `blob_entries` | (digest, cache, key) | none: who refers to a blob, to evict it whole |
 //! | `cache_blobs` | (cache, digest) | how many of the cache's entries refer to the blob |
 //! | `cache_sizes` | cache | bytes of the distinct blobs the cache refers to |
+//! | `cache_objects` | cache | how many entries the cache has |
+//! | `group_blobs` | (cache, group, digest) | how many of the group's entries refer to the blob |
+//! | `group_sizes` | (cache, group) | bytes of the distinct blobs the group refers to, its entries |
 //! | `orphans` | (orphaned-at, digest) | none: unreferenced blobs, oldest first |
 //! | `stats_hourly`, `stats_daily` | (bucket start in seconds, cache, kind, name) | the twelve counts, the storage level |
 //! | `state` | key | a state document (ACME accounts and certificates) |
 //!
 //! `state` joined after schema version 2 without raising it (a read finds a store without it
-//! empty); the stats tables raised it to 3, so every store of this build has all of them.
+//! empty); the stats tables raised it to 3, the entries' stats group and the group and object
+//! counts to 4, so every store of this build has all of them.
 //!
 //! Times are nanoseconds since the Unix epoch. Every index is maintained in the same
 //! transaction as the rows it indexes, so none can drift from them.
@@ -27,14 +31,14 @@ use redb::{ReadableTable, Table, TableDefinition, WriteTransaction};
 
 /// This build's table layout. Raised with every change to a table or its encoding; a store with
 /// another version is refused at open, and moved across by export and import.
-pub(crate) const SCHEMA_VERSION: u64 = 3;
+pub(crate) const SCHEMA_VERSION: u64 = 4;
 
 /// The redb major version, which is its file format: redb promises no compatibility across
 /// majors. Kept equal to the major of the `redb` dependency.
 pub(crate) const FORMAT_VERSION: u64 = 5;
 
-/// The stored form of an entry: digest, size, fetched-at, last-used, `ETag`, `Last-Modified` and
-/// the header fields in order.
+/// The stored form of an entry: digest, size, fetched-at, last-used, `ETag`, `Last-Modified`, the
+/// header fields in order and the stats group.
 pub(crate) type EntryRow = (
     [u8; 32],
     u64,
@@ -43,6 +47,7 @@ pub(crate) type EntryRow = (
     Option<&'static str>,
     Option<&'static str>,
     Vec<(&'static str, &'static str)>,
+    Option<&'static str>,
 );
 
 /// The stored form of a blob: size, reference count, last-used, orphaned-at.
@@ -60,6 +65,12 @@ pub(crate) const BLOB_ENTRIES: TableDefinition<([u8; 32], &str, &str), ()> =
 pub(crate) const CACHE_BLOBS: TableDefinition<(&str, [u8; 32]), u64> =
     TableDefinition::new("cache_blobs");
 pub(crate) const CACHE_SIZES: TableDefinition<&str, u64> = TableDefinition::new("cache_sizes");
+pub(crate) const CACHE_OBJECTS: TableDefinition<&str, u64> = TableDefinition::new("cache_objects");
+pub(crate) const GROUP_BLOBS: TableDefinition<(&str, &str, [u8; 32]), u64> =
+    TableDefinition::new("group_blobs");
+/// A group's bytes (each blob once) and entries.
+pub(crate) const GROUP_SIZES: TableDefinition<(&str, &str), (u64, u64)> =
+    TableDefinition::new("group_sizes");
 pub(crate) const ORPHANS: TableDefinition<(u64, [u8; 32]), ()> = TableDefinition::new("orphans");
 pub(crate) const STATS_HOURLY: TableDefinition<StatsKey, StatsValue> =
     TableDefinition::new("stats_hourly");
@@ -112,11 +123,12 @@ pub(crate) struct StoredEntry {
     pub etag: Option<String>,
     pub last_modified: Option<String>,
     pub headers: Vec<(String, String)>,
+    pub group: Option<String>,
 }
 
 impl StoredEntry {
     pub(crate) fn from_row(row: <EntryRow as redb::Value>::SelfType<'_>) -> Self {
-        let (digest, size, fetched_at, last_used, etag, last_modified, headers) = row;
+        let (digest, size, fetched_at, last_used, etag, last_modified, headers, group) = row;
         Self {
             digest,
             size,
@@ -128,6 +140,7 @@ impl StoredEntry {
                 .into_iter()
                 .map(|(name, value)| (name.to_owned(), value.to_owned()))
                 .collect(),
+            group: group.map(str::to_owned),
         }
     }
 
@@ -145,6 +158,7 @@ impl StoredEntry {
         Option<&str>,
         Option<&str>,
         Vec<(&str, &str)>,
+        Option<&str>,
     ) {
         (
             self.digest,
@@ -157,6 +171,7 @@ impl StoredEntry {
                 .iter()
                 .map(|(name, value)| (name.as_str(), value.as_str()))
                 .collect(),
+            self.group.as_deref(),
         )
     }
 }
@@ -195,6 +210,9 @@ pub(crate) struct Tables<'t> {
     blob_entries: Table<'t, ([u8; 32], &'static str, &'static str), ()>,
     cache_blobs: Table<'t, (&'static str, [u8; 32]), u64>,
     cache_sizes: Table<'t, &'static str, u64>,
+    cache_objects: Table<'t, &'static str, u64>,
+    group_blobs: Table<'t, (&'static str, &'static str, [u8; 32]), u64>,
+    group_sizes: Table<'t, (&'static str, &'static str), (u64, u64)>,
     orphans: Table<'t, (u64, [u8; 32]), ()>,
     stats_hourly: Table<'t, StatsKey, StatsValue>,
     stats_daily: Table<'t, StatsKey, StatsValue>,
@@ -213,6 +231,9 @@ impl<'t> Tables<'t> {
             blob_entries: txn.open_table(BLOB_ENTRIES).map_err(backend)?,
             cache_blobs: txn.open_table(CACHE_BLOBS).map_err(backend)?,
             cache_sizes: txn.open_table(CACHE_SIZES).map_err(backend)?,
+            cache_objects: txn.open_table(CACHE_OBJECTS).map_err(backend)?,
+            group_blobs: txn.open_table(GROUP_BLOBS).map_err(backend)?,
+            group_sizes: txn.open_table(GROUP_SIZES).map_err(backend)?,
             orphans: txn.open_table(ORPHANS).map_err(backend)?,
             state: txn.open_table(STATE).map_err(backend)?,
             stats_hourly: txn.open_table(STATS_HOURLY).map_err(backend)?,
@@ -270,6 +291,38 @@ impl<'t> Tables<'t> {
     /// Stores a state document, replacing any under `key`.
     pub(crate) fn put_state(&mut self, key: &str, value: &[u8]) -> Result<()> {
         self.state.insert(key, value).map_err(backend)?;
+        Ok(())
+    }
+
+    /// Stores a state document an import read; refused if one is under `key` already.
+    pub(crate) fn insert_state(&mut self, key: &str, value: &[u8]) -> Result<()> {
+        if self.state.insert(key, value).map_err(backend)?.is_some() {
+            return Err(Error::Invalid(format!(
+                "the state document {key:?} appears twice"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Stores a stats row an import read; refused if the row is there already.
+    pub(crate) fn insert_stats(
+        &mut self,
+        daily: bool,
+        key: (u64, &str, &str, &str),
+        value: StatsValue,
+    ) -> Result<()> {
+        let table = if daily {
+            &mut self.stats_daily
+        } else {
+            &mut self.stats_hourly
+        };
+        if table.insert(key, value).map_err(backend)?.is_some() {
+            let (start, cache, kind, name) = key;
+            return Err(Error::Invalid(format!(
+                "the stats row ({}, {start}, {cache}, {kind}, {name:?}) appears twice",
+                if daily { "day" } else { "hour" }
+            )));
+        }
         Ok(())
     }
 
@@ -334,14 +387,23 @@ impl<'t> Tables<'t> {
                 .map_err(backend)?;
         }
         match old {
-            // A renewal: the same blob, so the counts stay; its last use may only rise.
-            Some(old) if old.digest == entry.digest => {
+            // A renewal: the same blob and group, so the counts stay; its last use may only rise.
+            Some(old) if old.digest == entry.digest && old.group == entry.group => {
                 self.raise_blob(entry.digest, entry.last_used)?;
             }
             old => {
-                self.add_ref(entry.digest, entry.size, entry.last_used, cache, key)?;
+                self.add_ref(
+                    entry.digest,
+                    entry.size,
+                    entry.last_used,
+                    (cache, key, entry.group.as_deref()),
+                )?;
                 if let Some(old) = old {
-                    self.remove_ref(old.digest, cache, key, entry.fetched_at)?;
+                    self.remove_ref(
+                        old.digest,
+                        (cache, key, old.group.as_deref()),
+                        entry.fetched_at,
+                    )?;
                 }
             }
         }
@@ -384,7 +446,7 @@ impl<'t> Tables<'t> {
         self.entries_by_last_used
             .remove((cache, entry.last_used, key))
             .map_err(backend)?;
-        self.remove_ref(entry.digest, cache, key, now)?;
+        self.remove_ref(entry.digest, (cache, key, entry.group.as_deref()), now)?;
         Ok(true)
     }
 
@@ -517,15 +579,14 @@ impl<'t> Tables<'t> {
         self.set_blob(digest, blob)
     }
 
-    /// One more reference to the blob, from (`cache`, `key`): its record is created if absent
-    /// and its orphaned mark cleared.
+    /// One more reference to the blob, from the entry (`cache`, `key`) of `group`: its record is
+    /// created if absent and its orphaned mark cleared; the cache's and the group's counts follow.
     fn add_ref(
         &mut self,
         digest: [u8; 32],
         size: u64,
         last_used: u64,
-        cache: &str,
-        key: &str,
+        (cache, key, group): (&str, &str, Option<&str>),
     ) -> Result<()> {
         let mut blob = if let Some(blob) = self.blob(digest)? {
             blob
@@ -569,11 +630,32 @@ impl<'t> Tables<'t> {
                 .insert(cache, size + blob.size)
                 .map_err(backend)?;
         }
+        let objects = self.cache_objects(cache)?;
+        self.cache_objects
+            .insert(cache, objects + 1)
+            .map_err(backend)?;
+        if let Some(group) = group {
+            let count = self.group_count(cache, group, digest)?;
+            self.group_blobs
+                .insert((cache, group, digest), count + 1)
+                .map_err(backend)?;
+            let (bytes, objects) = self.group_size(cache, group)?;
+            let bytes = if count == 0 { bytes + blob.size } else { bytes };
+            self.group_sizes
+                .insert((cache, group), (bytes, objects + 1))
+                .map_err(backend)?;
+        }
         Ok(())
     }
 
-    /// One reference fewer, from (`cache`, `key`); at zero the blob is orphaned at `now`.
-    fn remove_ref(&mut self, digest: [u8; 32], cache: &str, key: &str, now: u64) -> Result<()> {
+    /// One reference fewer, from the entry (`cache`, `key`) of `group`; at zero the blob is
+    /// orphaned at `now`. The cache's and the group's counts follow.
+    fn remove_ref(
+        &mut self,
+        digest: [u8; 32],
+        (cache, key, group): (&str, &str, Option<&str>),
+        now: u64,
+    ) -> Result<()> {
         let mut blob = self
             .blob(digest)?
             .ok_or_else(|| corrupt("an entry refers to a blob with no record"))?;
@@ -619,7 +701,88 @@ impl<'t> Tables<'t> {
                     .map_err(backend)?;
             }
         }
+        match self.cache_objects(cache)? {
+            0 => return Err(corrupt("a cache's count of entries")),
+            1 => {
+                self.cache_objects.remove(cache).map_err(backend)?;
+            }
+            objects => {
+                self.cache_objects
+                    .insert(cache, objects - 1)
+                    .map_err(backend)?;
+            }
+        }
+        if let Some(group) = group {
+            self.remove_group_ref(digest, blob.size, cache, group)?;
+        }
         Ok(())
+    }
+
+    /// One entry of `group` fewer, referring to the blob of `blob_size` bytes.
+    fn remove_group_ref(
+        &mut self,
+        digest: [u8; 32],
+        blob_size: u64,
+        cache: &str,
+        group: &str,
+    ) -> Result<()> {
+        let count = self.group_count(cache, group, digest)?;
+        let (bytes, objects) = self.group_size(cache, group)?;
+        let bytes = match count {
+            0 => return Err(corrupt("a group's count of a blob it refers to is zero")),
+            1 => {
+                self.group_blobs
+                    .remove((cache, group, digest))
+                    .map_err(backend)?;
+                bytes
+                    .checked_sub(blob_size)
+                    .ok_or_else(|| corrupt("a group's size"))?
+            }
+            _ => {
+                self.group_blobs
+                    .insert((cache, group, digest), count - 1)
+                    .map_err(backend)?;
+                bytes
+            }
+        };
+        let objects = objects
+            .checked_sub(1)
+            .ok_or_else(|| corrupt("a group's count of entries"))?;
+        if objects == 0 {
+            if bytes != 0 {
+                return Err(corrupt("a group with no entries has bytes"));
+            }
+            self.group_sizes.remove((cache, group)).map_err(backend)?;
+        } else {
+            self.group_sizes
+                .insert((cache, group), (bytes, objects))
+                .map_err(backend)?;
+        }
+        Ok(())
+    }
+
+    fn cache_objects(&self, cache: &str) -> Result<u64> {
+        Ok(self
+            .cache_objects
+            .get(cache)
+            .map_err(backend)?
+            .map_or(0, |count| count.value()))
+    }
+
+    fn group_count(&self, cache: &str, group: &str, digest: [u8; 32]) -> Result<u64> {
+        Ok(self
+            .group_blobs
+            .get((cache, group, digest))
+            .map_err(backend)?
+            .map_or(0, |count| count.value()))
+    }
+
+    fn group_size(&self, cache: &str, group: &str) -> Result<(u64, u64)> {
+        Ok(self
+            .group_sizes
+            .get((cache, group))
+            .map_err(backend)?
+            .map_or((0, 0), |size| size.value()))
     }
 
     fn cache_count(&self, cache: &str, digest: [u8; 32]) -> Result<u64> {

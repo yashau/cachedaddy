@@ -49,10 +49,15 @@ The contract:
   can say when every one of its nameservers has it (Route 53's `GetChange` reaching `INSYNC`),
   wait for that and declare `Dns01Needs::new().reports_propagation()`. The core then skips its
   own check.
+- **Values** are ACME's: 43 characters of base64url. The kit's are the same (`dns01::value`),
+  since some services, acme-dns among them, take nothing else.
 - **Typed errors** (`cachedaddy_api::Error`), each message naming the service's own answer:
   - `Unauthenticated`: credentials refused, or not allowed to change this zone.
   - `Unavailable`: the service did not answer in time, or failed in a way a retry may fix.
   - `Invalid`: a record the service will never take as sent.
+- **A service that cannot delete** (acme-dns keeps the last two values of an account) declares
+  `Dns01Needs::new().rolling(2)`, and its `delete` does nothing. The conformance suite then
+  does not expect records to leave, and presents at most that many at one name.
 - **Bounded.** Every call has its own timeout (a `timeout` setting, 10 s by default), so a
   service that hangs fails as `Unavailable`.
 
@@ -172,7 +177,13 @@ The cases:
 - a service that went away as `Unavailable`, within a minute.
 
 Add your own tests for what is particular to the service: its pagination, rate limits and
-error bodies. `cachedaddy-dns-rfc2136/src/conformance.rs` is a complete harness.
+error bodies.
+
+**The reference example is `cachedaddy-dns-cloudflare`**: an HTTP API provider in one file
+(`src/lib.rs`), a fake of the API (`src/fake.rs`, a hyper server keeping records in memory),
+the harness (`src/conformance.rs`, under 60 lines) and its own tests (`src/tests.rs`). Copy
+its shape. `cachedaddy-dns-rfc2136` shows a provider whose fake is a DNS server rather than an
+HTTP API.
 
 As everywhere in this repository, see each test fail first: break the behaviour, watch the case
 fail, put it back.

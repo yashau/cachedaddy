@@ -54,9 +54,9 @@ registry line. Nothing in the core changes.
 |---|---|---|---|
 | Protocol | oci, apt, npm, pypi, maven, go, crates, composer, http, git, actions, tuf | routing, access, storage, coalescing, freshness bookkeeping, revalidation, stale-on-failure, ranges, eviction, stats, metrics; every response streamed | map a request to a cache key, a class (immutable, mutable with TTL, synthesised, pass-through, write) and an upstream request; give expected digests where known; rewrite or synthesise documents (pure, bounded by the memory cap); plan a request from another cached document (`Class::Dependent`: `dependency`, `resolve`); parse a client write and word what came of it (`Class::Write`: `write_call`, `write_answer`, `streams_body`); name its stats group; optionally set its negative TTL, name an upstream's redirect hosts (`redirect_hosts`), keep a POST through a 301 or 302 (`redirect_keeps_post`), answer an upstream's token challenge (`token_request`, `token`, `token_scope`), revalidate by `HEAD` (`head_validator`), record an object under its digest too (`digest_key`), answer an upstream's final 401 or 403 (`upstream_refused`), keep upstream fields of its own with an entry (`stored_fields`), name the digests (SHA-256, SHA-1, SHA-512) a request, an answer or another document of the cache gives (`request_checksums`, `answer_checksums`, `checksum_documents`, `document_checksums`), word the core's errors (`error_document`), the `Cache-Control` clients get (`cache_control`), which documents may travel coded (`compressible`) and which upstream fields mark an older answer (`kept_headers`, `older`); never touch storage or the network directly |
 | Blob store | fs, s3 | calls `put` only with a verified hash and the exact bytes; never reads an object it has not committed | the five operations in *Blob store*; idempotent `put`; check each body against its digest and size; never show a partial object; ranged reads; durable once `put` returns |
-| Metadata store | redb, postgres | reference-changing writes go through one call each; touches arrive in batches | atomic transactions over entries, blobs and counts; the eviction queries and `evict` returning what it dropped; reconciliation's `known_blobs` and `adopt_orphans` (stats, Actions, ACME and export queries join with those features); safe for concurrent callers; report the memory it keeps (`memory`), counted in the cap |
+| Metadata store | redb, postgres | reference-changing writes go through one call each; touches arrive in batches | atomic transactions over entries, blobs and counts; the eviction queries and `evict` returning what it dropped; reconciliation's `known_blobs` and `adopt_orphans`; per cache its entries and per stats group its bytes and entries, kept with the entries (stats, Actions, ACME and export queries join with those features); safe for concurrent callers; report the memory it keeps (`memory`), counted in the cap |
 | Coordination | in-process, postgres | asks for a lease before an upstream fetch, renews it while fetching and releases the latest renewal when the fetch ends (also when it is stopped at shutdown) | grant at most one live lease per key; expire leases of a dead owner, by one clock for every replica; give every grant a fencing token larger than any before it for the key, and renew or release only by key and token; report the owner's address |
-| Auth scheme | static bearer, basic; protocol schemes registered by their protocol plugin | runs it after the address allowlist, before the protocol; logs no secret | turn request credentials into allow or deny (and a principal) without upstream calls on the hot path |
+| Auth scheme | static (bearer, basic), jwt (an OIDC issuer's tokens) | runs it after the address allowlist, before the protocol; logs no secret | turn request credentials into allow or deny (and a principal) without upstream calls on the hot path |
 | Job-token validator | GitHub Actions | runs it on every Actions cache call that carries a token; a cache without one refuses every token | verify the token's signature against cached published keys and its expiry, and return its repository id and its refs, each readable, writable or both |
 | DNS-01 provider | cloudflare, rfc2136 | asks for one TXT record per challenge and removes it after | create the record, returning once it is visible; delete it |
 | Exporter | otlp, loki, sentry (Prometheus `/metrics` is not one: it is pulled from the core on each scrape, with no queue to bound, see *Observability*) | collects the logs, spans and metric collections it `takes` into a bounded queue per signal, off the request path; batches them; sends each `Push` it encodes with its timeout and TLS settings; drops and counts (`cachedaddy.exporter.dropped`) on a full queue or a failed push, never retrying; sends what is queued at shutdown within the grace period | encode a batch into the HTTP requests that ship it, without I/O (`encode`); say which signals it takes (`takes`) and whether an answer means accepted (`accepted`); keep secrets out of errors |
@@ -121,7 +121,9 @@ a loader would add factories without changing a trait.
    fields stay, and an upstream's answer passed through is left alone.
 3. **Admit.** The listener's allowlist, then the cache's (both against the resolved client
    address; 403), then the cache's auth schemes if it has any: any scheme allowing is enough,
-   otherwise 401 with every scheme's challenge (R42). Only then is the request body read whole,
+   otherwise 503 if a scheme could not judge the credential (its issuer's keys out of reach), else
+   401 with every scheme's challenge (R42); a request without a credential from one of
+   the cache's `anonymous_from` prefixes needs none. Only then is the request body read whole,
    up to the cache's `max_request_body` (413 past it, 408 if it is slower than `body_timeout`):
    git's `upload-pack` negotiation and the Actions cache API classify by it. An upload whose
    protocol streams it (`Protocol::streams_body`, see *Client writes*) is not read here: its
@@ -523,8 +525,10 @@ integrity anyway; uv honours `max-age` and `immutable` (RFC 8246) in its HTTP ca
 Maven and the OCI clients keep no HTTP cache of these responses.
 
 **Memory cap.** Set aside first: the metadata store's own cache (`MetadataStore::memory`, redb's
-`cache_size`) and, per listener, `max_connections` times (`max_header_size` + 128 KiB) for
-connection buffers; the server refuses to start if that is not below `[limits] memory`. A fetch
+`cache_size`), per listener, `max_connections` times (`max_header_size` + 128 KiB) for
+connection buffers, and the stats accumulator's bound (`caches × (1 + max_groups + clients) ×
+2 KiB`, see *Stats history*); the server refuses to start if that is not below `[limits]
+memory`. A fetch
 reserves 512 KiB while its body arrives (waiting while none is free, so the cap is
 backpressure, never an allocation past it); a rewrite reserves three times its document; pending
 touches count too. The hot index (entries and remembered 404s, about 200 bytes plus key and
@@ -764,7 +768,7 @@ One trait, two backends: **redb** for a single node, **PostgreSQL** for replicas
 
 | Data | Notes |
 |---|---|
-| Entries | cache id + key -> blob hash, headers, validators, fetched-at, last-used; put (replacing) or inserted only where absent (`insert_entry`), listed by key prefix in byte order (`entries_with_prefix`) |
+| Entries | cache id + key -> blob hash, headers, validators, fetched-at, last-used, stats group; put (replacing) or inserted only where absent (`insert_entry`), listed by key prefix in byte order (`entries_with_prefix`) |
 | Blobs | hash -> size, reference count, last-used, orphaned-at |
 | Leases | key -> fencing token, owner replica (its internal address), holder, expires-at on the database's clock (PostgreSQL only) |
 | Stats roll-ups | hourly and daily buckets (see *Stats history*) |
@@ -774,20 +778,27 @@ One trait, two backends: **redb** for a single node, **PostgreSQL** for replicas
 Each write that changes references (add an entry, replace it, evict it) is one transaction that
 adjusts reference counts, so a count cannot drift. A cache's size counts each blob it refers to
 once, however many of its entries share it; the total counts orphans until they are forgotten,
-and the orphaned size is that part of it.
+and the orphaned size is that part of it. The same transactions keep, per cache, its entries
+(`cache_objects`) and, per stats group (R38: the protocol's `Plan::group` of the request that
+stored the entry, kept on the entry), its entries and the bytes of the distinct blobs they refer
+to (`top_groups`, `group_usage`), by a count per (cache, group, blob) as a cache's size is kept by
+a count per (cache, blob).
 
 **redb** (`cachedaddy-meta-redb`), one file:
 
 | Table | Key | Value |
 |---|---|---|
-| `meta` | name | `schema` (3), `format` (the redb major that wrote the file), `total_size`, `orphaned_size` |
-| `entries` | (cache, key) | digest, size, fetched-at, last-used, ETag, Last-Modified, headers |
+| `meta` | name | `schema` (4), `format` (the redb major that wrote the file), `total_size`, `orphaned_size` |
+| `entries` | (cache, key) | digest, size, fetched-at, last-used, ETag, Last-Modified, headers, stats group |
 | `entries_by_last_used` | (cache, last-used, key) | none: each cache's LRU order |
 | `blobs` | digest | size, reference count, last-used, orphaned-at |
 | `blobs_by_last_used` | (last-used, digest) | none: referenced blobs in LRU order |
 | `blob_entries` | (digest, cache, key) | none: who refers to a blob, to evict it whole |
 | `cache_blobs` | (cache, digest) | how many of the cache's entries refer to the blob |
 | `cache_sizes` | cache | bytes of the distinct blobs the cache refers to |
+| `cache_objects` | cache | how many entries the cache has |
+| `group_blobs` | (cache, group, digest) | how many of the group's entries refer to the blob |
+| `group_sizes` | (cache, group) | bytes of the distinct blobs the group refers to, its entries |
 | `orphans` | (orphaned-at, digest) | none: unreferenced blobs, oldest first |
 | `stats_hourly`, `stats_daily` | (bucket start in seconds, cache, kind, name) | the twelve counts, the storage level (see *Stats history*) |
 
@@ -820,11 +831,13 @@ Shared by every replica.
 
 | Table | Key | Columns |
 |---|---|---|
-| `meta` | name | `schema` (3): the version the store was last migrated to |
-| `entries` | (cache, key) | digest, size, fetched-at, last-used, ETag, Last-Modified, header names and values (two arrays, in order) |
+| `meta` | name | `schema` (4): the version the store was last migrated to |
+| `entries` | (cache, key) | digest, size, fetched-at, last-used, ETag, Last-Modified, header names and values (two arrays, in order), stats group (`grp`) |
 | `blobs` | digest | size, reference count, last-used, orphaned-at (set exactly while the count is zero) |
 | `cache_blobs` | (cache, digest) | how many of the cache's entries refer to the blob |
-| `cache_sizes` | (cache, shard) | bytes of the distinct blobs the cache refers to, in 16 shards |
+| `cache_sizes` | (cache, shard) | bytes of the distinct blobs the cache refers to and its entries, in 16 shards |
+| `group_blobs` | (cache, grp, digest) | how many of the group's entries refer to the blob |
+| `group_sizes` | (cache, grp, shard) | bytes of the distinct blobs the group refers to and its entries, in 16 shards |
 | `sizes` | shard | bytes of every blob with a record and of the orphaned ones, in 16 shards |
 | `leases` | (cache, key, part) | the coordinator's: fencing token, owner, holder, expires-at (see *Coalescing*) |
 | `stats_hourly`, `stats_daily` | (start, cache, kind, name) | the twelve counts and `storage_bytes` (see *Stats history*) |
@@ -857,15 +870,18 @@ but every conflict would abort and retry a transaction, and its predicate locks 
 unrelated keys.
 
 *No deadlocks*, by one lock order: entry rows by (cache, key), then blob rows by digest, then
-`cache_blobs` rows (taken only under their blob's lock, so never waited for), then `cache_sizes`
-rows by (cache, shard), then `sizes` rows by shard (a stats flush locks only stats rows, in key order, in a transaction of its own); several rows of a table are locked by one
+`cache_blobs` and `group_blobs` rows (taken only under their blob's lock, so never waited for),
+then `group_sizes` rows by (cache, group, shard), then `cache_sizes` rows by (cache, shard), then
+`sizes` rows by shard (a stats flush locks only stats rows, in key order, in a transaction of its own); several rows of a table are locked by one
 `select ... order by ... for update`. PostgreSQL's deadlock (40P01) and serialization (40001)
 aborts are still retried, up to five times, but logged as warnings and counted (`retried()`),
 since they mean the order is broken; the concurrency test requires none.
 
 *Counters in shards.* A blob's bytes count in shard `digest[0] % 16` of `sizes` and of its caches'
-`cache_sizes`, and a reader sums the 16: commits of different blobs on different replicas rarely
-wait on the same counter row, which one total row would make every commit do.
+`cache_sizes` and groups' `group_sizes` (an entry counts as an object in its blob's shard), and a
+reader sums the 16: commits of different blobs on different replicas rarely wait on the same
+counter row, which one total row would make every commit do. That matters for groups too: the
+layers of one image, or the files of one package, are committed at once.
 
 Tested against PostgreSQL 18.6 on a test VM: four replicas (pools of their own) with twelve writers each,
 7200 random calls over 48 keys and 10 blobs racing on the same rows (puts, renewals and
@@ -938,20 +954,29 @@ lock, and the command says so); an export reads one snapshot, and an import buil
 beside its path and renames it into place only once the whole dump has been read and checked.
 For PostgreSQL an export is one `repeatable read`, read-only transaction, so it is consistent
 even beside running servers; an import runs in one transaction that locks the tables against
-writers and refuses a store holding any blob or entry ("exists"), so a failed import leaves the
-store as empty as it found it.
+writers and refuses a store holding any blob, entry, state document or stats row ("exists"), so
+a failed import leaves the store as empty as it found it.
 
-The dump is JSON Lines: a header `{"dump":{"version":1}}`; every blob record
+The dump is JSON Lines: a header `{"dump":{"version":2}}`; every blob record
 (`{"blob":{"digest","size","last_used_ns","orphaned_at_ns"}}`); every entry
-(`{"entry":{"cache","key","digest","size","headers","etag","last_modified","fetched_at_ns","last_used_ns"}}`,
-headers as `[name, value]` pairs in order); and `{"end":{"blobs":n,"entries":n}}`, so a truncated
-dump is an error, not a smaller store. Times are nanoseconds since the Unix epoch. Reference
-counts, cache sizes and indexes are not in it: an import derives them from the entries, so they
+(`{"entry":{"cache","key","digest","size","headers","etag","last_modified","fetched_at_ns","last_used_ns","group"}}`,
+headers as `[name, value]` pairs in order, `group` the stats group or `null`); every state document (`{"state":{"key","value"}}`,
+the value in standard base64: the ACME account, certificates and failure counts, so a restored
+store serves its certificates without ordering again); every stats row (`{"stats":{"period",
+"start_s","cache","kind","name","counts"}}`, hourly rows then daily, the counts by name with
+`storage_bytes` `null` where the row has no level: the whole history, R38); and
+`{"end":{"blobs":n,"entries":n,"state":n,"stats":n}}`, so a truncated dump is an error, not a
+smaller store. Version 1 (blobs and entries only) is not read: no release wrote one, and a
+format upgrade that dropped the history and the certificates would lose what R49 promises to
+keep. Times are nanoseconds since the Unix epoch, a bucket's start seconds. Reference
+counts, cache and group sizes and objects, and indexes are not in it: an import derives them from
+the entries, so they
 cannot disagree, and a blob the dump calls referenced that no entry refers to is orphaned by the
 import. The format, its writer and its checking reader (order, version, counts, every field,
 naming the line of the first problem) are `cachedaddy_api::dump`, shared by both backends; a
-backend checks only what needs its store (an entry or a blob twice). Both list blobs by digest and
-entries by (cache, key), by bytes, so one store dumps to the same bytes from either backend:
+backend checks only what needs its store (an entry, a blob, a state document or a stats row
+twice). Both list blobs by digest, entries by (cache, key), state by key and stats rows by
+(start, cache, kind, name), by bytes, so one store dumps to the same bytes from either backend:
 tested redb to PostgreSQL and back, byte for byte, through the commands too.
 
 **Hot index.** An in-memory, bounded map of recently used entries answers most hits without
@@ -2947,7 +2972,8 @@ which the cache does not serve.
   TLS-ALPN-01; cachedaddy orders by DNS-01 only, so wildcards work and no port 80 is needed. DNS-01
   providers are plugins: RFC 2136 dynamic update first (`cachedaddy-dns-rfc2136`), built with
   hickory-proto's update messages and signed with its TSIG signer (RFC 8945, HMAC-SHA256 by
-  default); unsigned updates only when configured explicitly. Cloudflare's HTTP API next.
+  default); unsigned updates only when configured explicitly. Cloudflare's API
+  (`cachedaddy-dns-cloudflare`) with an API token.
   A renewed certificate is swapped in without a restart.
   TLS uses rustls's `ring` provider (no C toolchain or CMake to build), with ALPN offering `h2`
   and `http/1.1`.
@@ -3033,6 +3059,48 @@ which the cache does not serve.
     errors, and what they declare (`needs`). One crate and one cargo feature each, registered by
     one line; each passes the `dns01` conformance suite against a fake of its service.
     docs/dns-providers.md is the guide to writing one.
+  - *Cloudflare* (`type = "cloudflare"`): TXT records through its API v4 with an API token;
+    the zone by `zone_id` or looked up by name; an identical record counts as presented, a
+    missing one as deleted; 401, 403 and its authentication codes are `Unauthenticated`. Its
+    tokens cannot be narrower than a zone, so a token can change every record there:
+
+    ```toml
+    [[dns]]
+    name = "cloudflare"
+    type = "cloudflare"
+    api_token_file = "/run/credentials/cachedaddy.service/cloudflare"
+    ```
+  - *acme-dns* (`type = "acme-dns"`, joohoi/acme-dns): a small authoritative server for
+    challenge records with an HTTP API, the ready-made form of a delegated challenge zone.
+    Once per name, by hand: `curl -X POST https://acme-dns.example.org/register` answers an
+    account (`username`, `password`, `subdomain`, `fulldomain`), and the name's
+    `_acme-challenge` gets a CNAME to that `fulldomain`:
+
+    ```
+    _acme-challenge.cache.example.org. CNAME d420c923-bbd7-4056-ab64-c3ca54c9b3cf.acme-dns.example.org.
+    ```
+
+    The core follows the CNAME; the provider picks the account whose `fulldomain` the record
+    is at and posts the value (`POST /update`, `X-Api-User`, `X-Api-Key`). acme-dns keeps the
+    last two values of an account and has no delete, so the provider declares
+    `Dns01Needs::rolling(2)` and its `delete` does nothing: one account serves a name and its
+    wildcard; each further name of a certificate needs its own account in `accounts`.
+
+    ```toml
+    [[dns]]
+    name = "acme-dns"
+    type = "acme-dns"
+    server = "https://acme-dns.example.org"
+
+    [[dns.accounts]]
+    fulldomain = "d420c923-bbd7-4056-ab64-c3ca54c9b3cf.acme-dns.example.org"
+    subdomain = "d420c923-bbd7-4056-ab64-c3ca54c9b3cf"
+    username = "eabcdb41-d89f-4580-826f-3e62e9755ef2"
+    password_file = "/run/credentials/cachedaddy.service/acme-dns-cache"
+    ```
+
+    Checked against acme-dns 1.0 on the test VMs: an account registered, a name's and its
+    wildcard's values posted, both served by its DNS.
   - *Production's DNS credential* (owner, 2026-11-29): production reuses infra's Cloudflare token
     for now. A delegated challenge zone (below) is the hardening option, to follow.
   - *Delegating `_acme-challenge`.* A cache need not hold a credential for its whole zone. Delegate
@@ -3086,7 +3154,7 @@ which the cache does not serve.
       record went to the delegated zone and the wait asked its nameservers.
 - **Access**: anonymous by default; allowlists of address prefixes per listener and per cache
   (an IPv4 client seen through a dual-stack socket matches its IPv4 prefix); optional per-cache
-  client authentication, below. A request must pass the allowlists *and* the cache's auth.
+  client authentication, below, with prefixes that may skip it (`anonymous_from`). A request must pass the allowlists *and* the cache's auth.
 - **Actions cache**: every request's job token (a JWT) is verified against GitHub's published
   keys (fetched and cached), and its claims scope the request to repository and branch.
 
@@ -3098,8 +3166,9 @@ read-only but the Actions cache, whose job tokens are R11's, not this). A cache 
 stays anonymous.
 
 **Configuration.** Auth schemes are plugins (`AuthScheme`), instantiated as named `[[auth]]`
-sections like exporters; a cache names the ones whose principals may use it. The one plugin so
-far, `static` (`cachedaddy-auth-static`), holds a list of principals:
+sections like exporters; a cache names the ones whose principals may use it. Two plugins:
+`static` (`cachedaddy-auth-static`) holds a list of principals, and `jwt`
+(`cachedaddy-auth-jwt`) takes an identity provider's tokens (*JWT and OIDC*, below):
 
 ```toml
 [[auth]]
@@ -3141,9 +3210,153 @@ auth_failures = { max = 10, per = "1m" }   # the default
   key: a request with the same password costs one SHA-256. Only a new or wrong password runs the
   hash, on the blocking pool, at most two at a time (bounding memory, R28). A reload builds new
   instances, so a changed hash takes effect at once.
-- **Reload.** `[[auth]]` and each cache's `auth` are applied by a reload like the caches;
-  secret files are read again. A listener's `auth_failures` applies to the connections it
-  accepts after a reload; the refusal counts themselves survive reloads.
+- **Reload.** `[[auth]]` and each cache's `auth` and `anonymous_from` are applied by a reload
+  like the caches; secret files are read again. A listener's `auth_failures` applies to the
+  connections it accepts after a reload; the refusal counts themselves survive reloads.
+
+**Anonymous networks.** A cache's `anonymous_from` lists address prefixes whose requests need
+no credential, while everyone else authenticates: the office or the CI network reads freely,
+the internet signs in.
+
+```toml
+[[cache]]
+name = "npm"
+type = "npm"
+hosts = ["npm.cache.example.org"]
+auth = ["staff"]
+anonymous_from = ["10.20.0.0/16", "2001:db8:20::/48"]
+```
+
+- **Where it sits.** On the cache, beside `allow` (the other per-cache list of prefixes) and
+  `auth`, not on an `[[auth]]` scheme: a scheme is shared by the caches that name it, while which
+  networks may skip credentials differs per cache; and a scheme only judges credentials, so
+  "no credential needed here" is not a question any scheme is asked. It needs `auth` (on a cache
+  without it everyone is admitted already, so the configuration is refused as meaningless). The
+  `allow` lists still apply first: `anonymous_from` admits without a credential, it never admits
+  an address the allowlists refuse.
+- **The address** is the client address the listener resolved: the socket's, or the client a
+  trusted proxy's forwarded fields name, read only in the listener's `forwarded_headers` family
+  (*TLS and access*); the same address the allowlists and the refusal limit see. A client
+  cannot claim a place in an anonymous prefix: forwarded fields from an untrusted peer, the other
+  family's fields, and addresses a client wrote left of its proxy's entry are never read (tested
+  in `forwarded_fields_place_no_one_in_an_anonymous_prefix_unless_trusted`). A proxy's own
+  address is the client only for what it sends itself, so list a proxy in `anonymous_from` only
+  if everything it forwards may skip credentials.
+- **A credential sent from an anonymous prefix is checked** like any other: allowed, the request
+  is logged and counted as its principal; refused, it gets 401 (and counts toward
+  `auth_failures`), never admitted as anonymous instead. A client that sends a credential means
+  to be someone: a wrong token silently let in would work inside the network and fail the day the
+  client leaves it, and the logs would name nobody. Being strict costs nothing on the network,
+  where a client can simply send no credential.
+- **Logs and metrics** call a request admitted without a credential `principal="anonymous"`
+  (`cachedaddy_auth_total{result="allowed",principal="anonymous"}`); the name is reserved, so no
+  scheme may allow a principal called `anonymous`.
+
+**JWT and OIDC (`jwt`).** The `jwt` scheme (`cachedaddy-auth-jwt`) admits clients that send a
+JWT from an identity provider: Keycloak, Dex, Authentik, Okta, Entra ID, Google, or a CI system's
+own ID tokens (GitHub Actions' `id-token: write`, GitLab's `id_tokens`). Access is per scheme, not
+per principal (owner, 2026-11-29): which tokens are admitted is said by the scheme's audience and
+required claims, and a cache names the schemes it takes.
+
+```toml
+[[auth]]
+name = "sso"
+type = "jwt"
+issuer = "https://sso.example.org/realms/corp"   # discovery: <issuer>/.well-known/openid-configuration
+audience = "cachedaddy"                          # `aud` must be or hold this
+# jwks_url = "https://sso.example.org/keys"      # instead of discovery
+# jwks_file = "/etc/cachedaddy/sso-jwks.json"    # pinned, never fetched (offline sites)
+algorithms = ["RS256", "ES256"]                  # default ["RS256"]; asymmetric only
+principal_claim = "preferred_username"           # default "sub"
+leeway = "60s"                                   # on exp and nbf
+# refresh = "1h", cooldown = "10s", timeout = "10s"
+
+[auth.require]                                   # every listed claim must match
+groups = "ci"                                    # equals, or an array claim holds it
+email_verified = true
+"realm_access.roles" = ["cache-reader", "cache-admin"]   # any one of these; a dotted path
+
+# CI jobs' own ID tokens: GitHub Actions, one owner's repositories only.
+[[auth]]
+name = "actions"
+type = "jwt"
+issuer = "https://token.actions.githubusercontent.com"
+audience = "https://cache.example.org"
+principal_claim = "repository"
+
+[auth.require]
+repository_owner = "example-org"
+
+[[cache]]
+name = "npm"
+type = "npm"
+hosts = ["npm.cache.example.org"]
+auth = ["staff", "sso", "actions"]
+```
+
+- **Verification.** A token is a compact JWS whose `alg` is one of `algorithms`: `RS256`,
+  `RS384`, `RS512`, `PS256`, `PS384`, `PS512`, `ES256`, `ES384` or `EdDSA` (Ed25519). `none` and
+  the HMAC algorithms cannot even be configured: a verifier that held the shared secret could
+  mint tokens. Its key is the issuer's key with its `kid` (a token without one is tried only
+  when exactly one key could have signed it), of the type the algorithm takes (RSA for `RS*` and
+  `PS*`, P-256 for `ES256`, P-384 for `ES384`, Ed25519 for `EdDSA`) and published for that
+  algorithm if the key names one, with `use` `sig` and `key_ops` holding `verify` where given.
+  A key is never read as an HMAC secret, so a token cannot pick how its key is used (RFC 8725
+  2.1). A token's own `jwk`, `jku`, `x5u` and `x5c` headers are ignored, and a `crit` header is
+  refused (RFC 7515 4.1.11: no extensions are understood). Then `iss` must equal the issuer
+  exactly, `aud` must be or hold the audience, `exp` must be present and not past (with the
+  leeway), and `nbf`, if present, not ahead.
+- **Admission.** Every `require` claim must match: a string, integer or boolean the claim
+  equals or, for an array claim (`groups`, `roles`), holds; or a list of such values, any one of
+  which will do. A claim name is looked up as itself first (namespaced claims like
+  `https://example.org/roles` have dots), then as a dotted path through nested objects
+  (Keycloak's `realm_access.roles`). The principal is the `principal_claim`, which must be a
+  string of 1 to 256 characters without control characters and is never `anonymous` (reserved,
+  see *Anonymous networks*); a token without one is refused.
+- **Keys** (shared with the Actions job-token validator in `cachedaddy-jwt`): from the issuer's
+  OIDC discovery document, which must name the issuer and keys on the issuer's own origin (a
+  discovery document cannot send the cache to another host for keys); or from `jwks_url`; or
+  pinned in `jwks_file`. Fetched at start, again every `refresh`, and again for a token naming
+  a key not seen yet, at most once a `cooldown` and once for any number of such tokens, so tokens
+  naming made-up keys cannot make the cache hammer the issuer: the `jwt` scheme's default
+  `cooldown` is 10 s (at most six fetches a minute per scheme and replica, however many tokens
+  name unknown keys), short so that a client holding a token from a freshly rotated key waits
+  little (the Actions validator keeps its 30 s). A failed fetch keeps the last good
+  set. Redirects are not followed. Discovery and keys go over HTTPS verified against the system's
+  roots; an `http://` issuer works (for a test bed) but is logged as a warning at start, since
+  anyone on the path could forge tokens. Verifying costs one signature check and no network,
+  unless the token names a new key.
+- **Unavailable, not refused.** A token naming a key not known yet when the keys cannot be
+  fetched (the issuer is down, or within the cooldown) is neither good nor bad: the scheme
+  answers `Unavailable` (`AuthDecision::Unavailable`). If no other scheme of the cache allows the
+  request, it gets 503 (`result="unavailable"` in the log and the metric), not 401: the client's
+  credential may be fine, and a 401 would tell it otherwise. It does not count toward
+  `auth_failures`.
+- **Refusal reasons** (wrong audience, expired, a required claim missing...) are logged by the
+  scheme at `info` with the issuer, naming claims, never their values or the token. They are
+  bounded by `auth_failures` like the refusals themselves.
+- **Logs and metrics.** A principal from a token is no name from the configuration, so there
+  can be many: the access line carries it as `principal`, and the metric counts it by `scheme`
+  (the `[[auth]]` name) without `principal`. Every allowed request's metric carries `scheme`;
+  `principal` only for configured names (the `static` scheme's) and `anonymous`.
+
+**Carrying a JWT.** Clients send it the way they send any token (*Credentials*), each tested
+with the real client and ID tokens from a Dex 2.46.1 dev instance by `tests/e2e/jwt.sh`
+(2026-11-29, on the test VMs: pip 25.1.1, uv 0.13.9, npm 11.20, cargo 1.100, curl 8.18):
+
+| Client | How | What the cache sees |
+|---|---|---|
+| npm, pnpm | `.npmrc`: `//cache.example.org/npm/:_authToken=${CACHE_JWT}` (npm expands environment variables in `.npmrc`) | `Bearer <jwt>` |
+| pip | the index URL `https://__token__:${CACHE_JWT}@cache.example.org/pypi/simple/` (pip.conf or `PIP_INDEX_URL`), or `.netrc` with the JWT as the password; any user name | `Basic` with the JWT as the password |
+| uv | `UV_INDEX_CACHE_USERNAME=__token__` and `UV_INDEX_CACHE_PASSWORD=$CACHE_JWT` | `Basic` |
+| cargo | the crates cache's `auth_required = true`, `[registry] global-credential-providers = ["cargo:token"]`, `CARGO_REGISTRIES_CACHE_TOKEN=$CACHE_JWT` | the bare token |
+| curl | `-H "Authorization: Bearer $CACHE_JWT"`, or `-u __token__:$CACHE_JWT` | either |
+
+The other ecosystems' clients take the JWT as the password of their `Basic` settings in the
+table above. A JWT has only base64url characters and dots, so it needs no escaping in a URL's
+user information or a `.netrc`. JWTs expire (an IdP's access tokens in minutes; GitHub's and
+GitLab's ID tokens with the job), so they suit CI jobs that mint one per run; a long-lived client
+uses a `static` token.
 
 **Credentials.** The core reads the `Authorization` field, the same for every protocol, since
 every ecosystem's standard client sends one of three forms; the schemes see only the parsed
@@ -3192,17 +3405,22 @@ is a credential of this cache. The Actions cache authenticates by job tokens (R1
 `job_token` validator), not by `auth`: naming `auth` on it would refuse every job token.
 
 **Logs and metrics.** The access line carries `principal` (the name) when a scheme allowed the
-request; `result` is `unauthorized` for a 401 and `limited` for a 429. No credential, user name
+request (or `anonymous`); `result` is `unauthorized` for a 401, `limited` for a 429 and
+`unavailable` for a 503 when a scheme could not judge the credential. No credential, user name
 sent or token is ever logged. The counter `cachedaddy.auth` (`cachedaddy_auth_total`) counts
 requests to caches with auth by `cache`, `ecosystem` and `result` (`allowed`, `missing`,
-`refused`, `limited`), and `principal` for `allowed` only: principals come from the
-configuration, so the series are bounded; a name a client sent is never an attribute.
+`refused`, `limited`, `unavailable`); for `allowed`, by `scheme` (the `[[auth]]` name that
+allowed it) and by `principal` when the name comes from the configuration (a `static`
+principal, or `anonymous`): those series are bounded. A name a client sent is never an
+attribute, and neither is one a token names (a JWT's claim), which only the access line carries.
 
 **Admin (R43).** The admin listener (`/livez`, `/readyz`, `/startupz`, `/metrics`, `/stats`,
 `/stats/top`) is local by default and has its own `allow`. `[admin] auth` names `[[auth]]`
 schemes, as a cache does; with it, `/metrics` and the stats API need a credential one of them
 allows, read and checked as above (the same three forms, a `Basic` challenge with realm
-`cachedaddy-admin`, refusals limited per address by `[admin] auth_failures`), while the probes
+`cachedaddy-admin`, refusals limited per address by `[admin] auth_failures`, and 503 without
+counting a refusal when a scheme cannot judge the credential now, such as a `jwt` scheme whose
+issuer's new key cannot be fetched), while the probes
 stay open: the kubelet and systemd send no credentials, and they reveal only up or down. `allow`
 still comes first, probes included. Without `auth` (the default) the admin listener is as before,
 guarded by its address and `allow` alone. `[admin]` is restart-only; a reload rebuilds its
@@ -3480,10 +3698,16 @@ everything on that listener, behind `[admin] allow` (local only by default) and,
 stats groups (the protocol's `Plan::group`: a package, image, module, crate, repository), or one
 named client (`[stats] clients`). Each row has `requests` (routed to the cache, whatever the
 result), `hits`, `misses`, `revalidated`, `stale`, `coalesced`, `negative` (the access line's
-`result` of each), `errors` (5xx answers), `bytes_served`; and, on the cache row only,
-`upstream_bytes`, `upstream_errors` (calls that got no connection, no answer in time, a 5xx, a
-broken body), `evictions` and `storage_bytes`. Upstream counts are per cache only because a fetch
-is made below the request that names a group (a coalesced fetch serves many requests);
+`result` of each), `errors` (5xx answers), `bytes_served`, `upstream_bytes` and `upstream_errors`
+(calls that got no connection, no answer in time, a 5xx, a broken body); and, on the cache row
+only, `evictions` and `storage_bytes`. A fetch's upstream counts go to its cache and to the group
+of the request it fetches for, carried down to the upstream client with the plan (a token
+request's to the cache only, as the cache's own). A coalesced fetch counts once, against the
+group of the request that started it: requests coalesce only on the same key of the same cache,
+and a protocol derives the group from the key, so every request sharing the fetch names that
+group. Splitting the bytes among them would count each request's share of one transfer, which is
+not what came from upstream, and a group's upstream bytes would then depend on how many clients
+happened to ask at once. Client rows have no upstream counts: a fetch belongs to no client.
 `storage_bytes` is a level (each blob the cache refers to, once), recorded at every flush, and
 summed across caches in a series point. A client in several named prefixes counts under the
 longest; one in none counts in the totals only.
@@ -3493,8 +3717,17 @@ accumulator when it writes the access line: a read lock on a map of caches, a ha
 group and the named client, and a few relaxed atomic adds; the write lock is taken only the
 first time a group or client is seen in a bucket. The upstream body adds its bytes when it ends,
 the evictor what each pass dropped. Groups are capped per cache and bucket (`max_groups`, default
-1000): past it, a new group counts as `~other`, so a client cannot fill memory or the store with
-made-up names, and the cache's totals still count every request.
+1000): past it, a new group counts as `~other`, as does a name longer than 512 bytes (longer than
+any name a protocol makes), so a client cannot fill memory or the store with made-up names, and
+the cache's totals still count every request.
+
+**Memory (R28).** The accumulator is bounded: per cache its totals, at most `max_groups` groups
+and one row per named client, each at most 2 KiB (a name of at most 512 bytes, the map's slot of
+a `String` and twelve atomics at its load factor, and the copies a flush and a live answer take).
+That bound, `caches × (1 + max_groups + clients) × 2 KiB`, is set aside from `[limits] memory`
+at startup like the connection buffers, so the hot index never counts on it: about 2 MiB a cache
+with the defaults, 40 MiB for 20 caches, against a 1 GiB cap. A reload that adds caches is not
+set aside again until a restart (the cap's other set-asides are restart-only too).
 
 **The same events as the metrics, never counted twice.** The accumulator is fed at the call sites
 of the OpenTelemetry instruments (`http.server.request.duration`, `cachedaddy.bytes_served`,
@@ -3524,6 +3757,34 @@ job: a day's row is complete when the day ends, and nothing is lost when the hou
 Rows are small (twelve counters): with the defaults, a cache with 1000 groups a bucket has at most
 about 168,000 hourly and 90,000 daily group rows.
 
+**What groups and caches hold.** Storage per group is not a history but a level: the metadata
+store keeps, per group, the bytes of the distinct blobs its entries refer to (each blob once, as
+a cache's size) and its entries, and per cache its entries, in the same transaction as every
+change to the entries (`put_entry`, `insert_entry`, `evict`; an import derives them from the
+entries), by a count per (cache, group, blob) like the one per (cache, blob) behind a cache's
+size. So they cannot drift from the entries, whoever changes them:
+
+- *Eviction*, by any policy (a cache's size or age, the global budget, an Actions retention), goes
+  through `evict`, which gives up each dropped entry's group and cache counts with its blob's,
+  in one transaction (PostgreSQL: one statement per table, rows in the lock order).
+- *Replicas* sharing PostgreSQL move the counters only by deltas, under the documented lock order
+  (`group_blobs` under the blob's row lock, `group_sizes` rows by (cache, group, shard) before
+  `cache_sizes`), so concurrent commits add up whatever their order; the counters are sharded by
+  blob like `cache_sizes`, so the layers of one image committed at once on several replicas
+  rarely wait on one row.
+- *The orphan sweep and reconciliation* touch only blobs no entry refers to (`forget_orphan`,
+  `adopt_orphans`), which no group or cache counts.
+- *Coalescing* stores one entry per key, so a shared fetch is counted once.
+
+The conformance suite checks it on both stores (`group_usage_follows_the_entries`: puts sharing
+blobs within and across groups and caches, replacements, an entry moving between groups, inserts,
+evictions of entries and of blobs, the sweep, each step against the sums worked out from the
+entries; `concurrent_group_writers_keep_counts`), and PostgreSQL's `check_counts` recomputes the
+group and object counts after its concurrency test of four replicas. The cost is two more rows
+written per new blob of a group and a counter delta per entry change, in transactions that
+already write the cache's; the ranking (`top_groups`) reads every group of the cache, which only
+the admin API asks for.
+
 **Buckets.** An hour is `[stats] bucket` (`1h`), a day 24 of them from midnight UTC. A shorter
 bucket (it must divide an hour into whole seconds) only exists to watch buckets roll over in a
 test: with `bucket = "1m"`, a "day" is 24 minutes.
@@ -3535,17 +3796,20 @@ Unix epoch, and are rounded down to their bucket. A bad parameter is 400 with
 `{"error": "..."}`; an unknown parameter too.
 
 - `GET /stats`: every configured cache (and any other with rows in range, `configured: false`)
-  with its `ecosystem`, `storage_bytes` now, and its counts over `24h` (the last 24 hourly
-  buckets, the current one included), `7d` and `30d` (daily buckets, today included); `total`
-  sums them and adds `storage_bytes` (every blob once, orphans included) and
-  `storage_bytes_cached` (the caches' sizes added up).
+  with its `ecosystem`, `storage_bytes` and `objects` (entries) now, and its counts over `24h`
+  (the last 24 hourly buckets, the current one included), `7d` and `30d` (daily buckets, today
+  included); `total` sums them and adds `storage_bytes` (every blob once, orphans included),
+  `storage_bytes_cached` (the caches' sizes added up) and `objects`.
 - `GET /stats?period=hour|day[&from=][&to=][&cache=][&group=|&client=]`: a series, one point per
   bucket from `from` to `to` inclusive, zeros included (default: the last 24 hours or 30 days; at
   most 10,000 points). Without `cache`, every cache's rows are summed; with `group` or `client`,
   that dimension's rows instead of the caches'.
 - `GET /stats/top?by=group|client[&cache=][&window=24h|7d|30d][&sort=<count>][&limit=]`: the
   groups or named clients with the most of one count (default `requests`; any count above) over
-  the window, most first, ties by cache and name (default limit 20, at most 1000).
+  the window, most first, ties by cache and name (default limit 20, at most 1000). Groups also
+  carry `storage_bytes` and `objects` now, and `sort=storage_bytes` or `sort=objects` (groups
+  only) ranks them by what they hold now, with their counts over the window beside (zero for a
+  group nobody asked for in it).
 
 ```json
 {
@@ -3554,6 +3818,7 @@ Unix epoch, and are rounded down to their bucket. A bad parameter is 400 with
   "caches": [
     {
       "cache": "npm", "ecosystem": "npm", "configured": true, "storage_bytes": 734003200,
+      "objects": 5120,
       "24h": { "requests": 18211, "hits": 16020, "misses": 1803, "revalidated": 310,
                "stale": 0, "coalesced": 41, "negative": 37, "errors": 0,
                "bytes_served": 9321000000, "upstream_bytes": 812000000,
@@ -3562,7 +3827,8 @@ Unix epoch, and are rounded down to their bucket. A bad parameter is 400 with
     }
   ],
   "total": { "24h": { "...": "..." }, "7d": { "...": "..." }, "30d": { "...": "..." },
-             "storage_bytes": 901000000, "storage_bytes_cached": 734003200 }
+             "storage_bytes": 901000000, "storage_bytes_cached": 734003200,
+             "objects": 5120 }
 }
 ```
 
@@ -3598,15 +3864,16 @@ secrets as `"<redacted>"` (or `"<redacted, read from /path>"`, see *Secrets from
 | `[touches]` | `interval`: how often last-used times are written (default `60s`) |
 | `[stats]` | `interval`: how often counts are flushed to the metadata store (default `60s`, at least `1s`); `hourly_retention` (default `7d`), `daily_retention` (default `90d`); `max_groups`: groups counted on their own per cache and bucket (default `1000`, the rest `~other`); `clients`: named address prefixes, `{ ci = ["10.1.0.0/16"] }`; `bucket`: an hour's length (default `1h`; shorter only for tests). See *Stats history* |
 | `[eviction]` | `interval`: how often the evictor runs (default `5m`, at least `1s`); `low_water`: the percentage of a size limit usage is brought down to once past it (default `95`, 1 to 100); `orphan_grace`: how long an unreferenced blob is kept before it is deleted (default `10m`); with replicas it also sets when a read is leased (after half of it) and how long the hot index serves an entry before reading the store again (a quarter, at most a minute), so keep it well above a coordinator round trip and the replicas' clock skew. The limits are `[limits] max_size` and each cache's `max_size` and `max_idle` |
-| `[[cache]]` | `name`; `type`: the protocol plugin; `hosts`: at least one, the rest aliases; `path_prefix` (default `/`); `allow`; `max_size`; `max_idle`; `max_request_body` (default `1MiB`); `fetch`, a table: `connect_timeout` (`10s`), `response_timeout` (`30s`), `read_timeout` (`60s`), `max_redirects` (`5`, at most 20), `redirect_hosts` (none), `redirect_private` (none: address prefixes a redirect or token realm on another host may reach although not public, see *The fetcher*), `negative_ttl` (the protocol's), `stale_if_error` (`1d`), `headers` (upstream credentials, secrets), `trace_context` (`false`: send `traceparent` to the upstream's own origin, see *Exporters*); `job_token`, a table: the cache's job-token validator, `type` and its keys (see below); `auth`: the `[[auth]]` schemes whose principals may use it (none: anonymous). Every other key is the plugin's |
+| `[[cache]]` | `name`; `type`: the protocol plugin; `hosts`: at least one, the rest aliases; `path_prefix` (default `/`); `allow`; `max_size`; `max_idle`; `max_request_body` (default `1MiB`); `fetch`, a table: `connect_timeout` (`10s`), `response_timeout` (`30s`), `read_timeout` (`60s`), `max_redirects` (`5`, at most 20), `redirect_hosts` (none), `redirect_private` (none: address prefixes a redirect or token realm on another host may reach although not public, see *The fetcher*), `negative_ttl` (the protocol's), `stale_if_error` (`1d`), `headers` (upstream credentials, secrets), `trace_context` (`false`: send `traceparent` to the upstream's own origin, see *Exporters*); `job_token`, a table: the cache's job-token validator, `type` and its keys (see below); `auth`: the `[[auth]]` schemes whose principals may use it (none: anonymous); `anonymous_from`: address prefixes admitted without a credential on a cache with `auth` (none; see *Client authentication*). Every other key is the plugin's |
 | `[cache.job_token]`, `type = "github"` | the Actions cache's job-token validator (`cachedaddy-auth-github`): `issuer` (`https://token.actions.githubusercontent.com`, which a runtime token's `iss` must equal exactly); `jwks_url` (none: the issuer's discovery document names it); `jwks_file` (none: a pinned key set for a site without internet access, never fetched, valid until the issuer rotates its keys); `leeway` (`60s`, the clock skew allowed on `exp` and `nbf`); `refresh` (`1h`); `cooldown` (`30s`, the least time between fetches for tokens naming unknown keys); `timeout` (`10s`) |
 | `[blob]`, `[metadata]` | `type`, then the plugin's keys. Both required. `type = "fs"`: `path`. `type = "s3"`: see *Blob store*, *S3*. `type = "redb"`: `path`; `cache_size` (default `64MiB`). `type = "postgres"`: `url` (a secret) or `host`, `hostaddr`, `port`, `user`, `password` (a secret), `database`, each else from libpq's `PG*` variables; `schema` (default `cachedaddy`); `tls` (`verify-full`, `verify-ca`, `require`, `disable`; default `verify-full`); `ca_file`; `pool` (`max_connections` 16, `min_connections` 0, `acquire_timeout` `10s`, `idle_timeout` `10m`, `max_lifetime` `30m`, `statement_timeout` `30s`): see *Metadata store* |
 | `[coordination]` | `type`: `in-process` (the default when the section is left out; no keys) or `postgres`: `lease` (default `30s`, at least `1s`), `owner` (what other replicas are told holds a lease; default the host name and process id), and the connection keys of `[metadata] type = "postgres"`: see *Coalescing* |
 | `[[exporter]]` | `name` (default: the `type`); `type`; `queue_size` (default 2048, per signal), `batch_size` (512), `batch_interval` (`5s`), `timeout` (`10s`, per push), `ca_file` (PEM certificates trusted besides the Mozilla roots); then the plugin's keys (see *Exporters*) |
-| `[[auth]]` | `name` (default: the `type`); `type`; then the plugin's keys. `type = "static"`: `principals`, each `name` and one or both of a token (`token` or `token_sha256`, secrets) and `password_hash` (a secret): see *Client authentication* |
+| `[[auth]]` | `name` (default: the `type`); `type`; then the plugin's keys. `type = "static"`: `principals`, each `name` and one or both of a token (`token` or `token_sha256`, secrets) and `password_hash` (a secret). `type = "jwt"`: `issuer` and `audience` (required); `jwks_url` or `jwks_file` (none: discovery); `algorithms` (`["RS256"]`; asymmetric only); `principal_claim` (`sub`); `require` (none: a table of claim to value, or list of values any of which will do); `leeway` (`60s`); `refresh` (`1h`); `cooldown` (`10s`); `timeout` (`10s`). See *Client authentication* |
 | `[acme]` | Required by any `[[certificate]]`. `directory`: the CA's directory URL, `https://` (default Let's Encrypt's staging, `https://acme-staging-v02.api.letsencrypt.org/directory`); `accept_terms`: must be `true`; `contact`: URLs (`mailto:ops@example.org`); `ca_file`: PEM roots trusted for the CA's own HTTPS besides Mozilla's; `resolvers`: `address:port` recursive resolvers for CNAMEs, zones and nameservers (default `/etc/resolv.conf`'s); `nameservers`: `address:port` servers that must all serve a challenge record (default every NS of its zone, port 53); `propagation_timeout` (default `2m`, at least `1s`); `follow_cname` (default `true`) |
 | `[[certificate]]` | `name`; `names`: DNS names, the first the subject, `*.example.org` for a wildcard (IDNs as punycode); `dns`: the `[[dns]]` provider answering its challenges; `profile`: the CA's certificate profile (Let's Encrypt's `classic`, `tlsserver`, `shortlived`; default the CA's) |
-| `[[dns]]` | `name` (default: the `type`); `type`; then the plugin's keys. `type = "rfc2136"`: `server` (`host:port`, the zone's primary); `zone` (default: found from the SOA); `tsig_key`, `tsig_algorithm` (`hmac-sha256` default, `hmac-sha384`, `hmac-sha512`), `tsig_secret` (base64, a secret); or `unsigned = true` instead of a key; `ttl` (default `60`); `timeout` (default `10s`) |
+| `[[dns]]` | `name` (default: the `type`); `type`; then the plugin's keys. `type = "rfc2136"`: `server` (`host:port`, the zone's primary); `zone` (default: found from the SOA); `tsig_key`, `tsig_algorithm` (`hmac-sha256` default, `hmac-sha384`, `hmac-sha512`), `tsig_secret` (base64, a secret); or `unsigned = true` instead of a key; `ttl` (default `60`); `timeout` (default `10s`). `type = "cloudflare"`: `api_token` (a secret: `Zone:DNS:Edit` on the zone, and `Zone:Zone:Read` without `zone_id`); `zone_id` (default: looked up by the zone's name); `ttl` (default `60`; 60 at least, or 1 for automatic); `timeout` (default `10s`); `endpoint` (default Cloudflare's API, for a test double or proxy) |
+| `[[dns]]` | `name` (default: the `type`); `type`; then the plugin's keys. `type = "rfc2136"`: `server` (`host:port`, the zone's primary); `zone` (default: found from the SOA); `tsig_key`, `tsig_algorithm` (`hmac-sha256` default, `hmac-sha384`, `hmac-sha512`), `tsig_secret` (base64, a secret); or `unsigned = true` instead of a key; `ttl` (default `60`); `timeout` (default `10s`). `type = "acme-dns"`: `server` (the acme-dns API); `accounts`, each as `/register` answered it: `fulldomain`, `subdomain`, `username`, `password` (a secret); `timeout` (default `10s`) |
 
 Sizes are bytes or a whole number with a unit (`B`, `KiB` to `TiB`, `KB` to `TB`); durations a
 whole number with `ms`, `s`, `m`, `h` or `d`. Names are 1 to 63 of `a-z`, `0-9` and `-`, starting
@@ -4418,7 +4685,8 @@ removed with a `RequestHeaderModifier` filter (`remove: ["X-Forwarded-Host"]`).
 | `cachedaddy-blob-{fs,s3}` | blob stores |
 | `cachedaddy-meta-{redb,pg}` | metadata stores |
 | `cachedaddy-coord-pg` | PostgreSQL leases |
-| `cachedaddy-auth-static`, `cachedaddy-auth-github` | the `static` auth scheme; the Actions job-token validator |
+| `cachedaddy-auth-static`, `cachedaddy-auth-jwt`, `cachedaddy-auth-github` | the `static` and `jwt` auth schemes; the Actions job-token validator |
+| `cachedaddy-jwt` | JWT verification and issuer key sets (discovery, caching, rotation), shared by `cachedaddy-auth-jwt` and `cachedaddy-auth-github` |
 | `cachedaddy-dns-{cloudflare,rfc2136}` | DNS-01 providers |
 | `cachedaddy-export-{otlp,loki,sentry}` | exporters (`/metrics` is in the core) |
 

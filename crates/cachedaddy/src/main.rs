@@ -168,8 +168,8 @@ fn meta_command(command: MetaCommand) -> ExitCode {
         Ok(counts) => {
             // Standard error: an export's standard output is the dump.
             eprintln!(
-                "{done} {} blobs and {} entries",
-                counts.blobs, counts.entries
+                "{done} {} blobs, {} entries, {} state documents and {} stats rows",
+                counts.blobs, counts.entries, counts.state, counts.stats
             );
             ExitCode::SUCCESS
         }
@@ -472,7 +472,9 @@ async fn start(
         Options {
             spool: config.spool.path.clone(),
             memory: config.limits.memory.0,
-            set_aside: connection_memory(&config.listener),
+            // The stats accumulator's bound too (R28): `max_groups` rows a cache, at most.
+            set_aside: connection_memory(&config.listener)
+                + cachedaddy_core::stats::memory_bound(&config.stats, config.cache.len()),
             touch_interval: config.touches.interval.0,
             upstream_roots: None,
         },

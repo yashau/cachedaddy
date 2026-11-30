@@ -64,11 +64,31 @@ impl AuthScheme for Token {
         };
         Box::pin(async move {
             if allowed {
-                AuthDecision::Allow(Principal("tester".to_owned()))
+                AuthDecision::Allow(Principal::configured("tester"))
             } else {
                 AuthDecision::Deny
             }
         })
+    }
+}
+
+/// Like an identity provider's tokens: `Bearer jwt-ok` is `alice@sso`, a name the token gives (so
+/// not counted by name); `Bearer jwt-new` names a key that cannot be fetched now.
+#[derive(Debug)]
+struct Sso;
+
+impl AuthScheme for Sso {
+    fn authenticate<'a>(&'a self, credential: &'a Credential) -> BoxFuture<'a, AuthDecision> {
+        let decision = match credential {
+            Credential::Token(token) if token == "jwt-ok" => {
+                AuthDecision::Allow(Principal::claimed("alice@sso"))
+            }
+            Credential::Token(token) if token == "jwt-new" => {
+                AuthDecision::Unavailable("the issuer's keys cannot be fetched".to_owned())
+            }
+            _ => AuthDecision::Deny,
+        };
+        Box::pin(async move { decision })
     }
 }
 
@@ -145,6 +165,7 @@ fn route(name: &str, hosts: &[&str], prefix: &str) -> Route {
         max_request_body: 1024,
         protocol: Arc::new(Echo),
         auth: Vec::new(),
+        anonymous_from: Vec::new(),
         validator: None,
         fetch: crate::settings::Fetch::default(),
     }
@@ -155,7 +176,17 @@ fn caches() -> Vec<Route> {
     let mut members = route("members", &["members.example.org"], "/");
     members.allow = prefixes(&["192.0.2.0/24"]);
     let mut private = route("private", &["private.example.org"], "/");
-    private.auth = vec![Arc::new(Token)];
+    private.auth = vec![("token".to_owned(), Arc::new(Token))];
+    // Credentials needed, except from the documentation network (seen behind a trusted proxy).
+    let mut lab = route("lab", &["lab.example.org"], "/");
+    lab.auth = vec![("token".to_owned(), Arc::new(Token))];
+    lab.anonymous_from = prefixes(&["192.0.2.0/24"]);
+    // An identity provider's tokens, beside the static-like scheme.
+    let mut sso = route("sso", &["sso.example.org"], "/");
+    sso.auth = vec![
+        ("sso".to_owned(), Arc::new(Sso)),
+        ("token".to_owned(), Arc::new(Token)),
+    ];
     vec![
         route("npm", &["npm.example.org", "npm-old.example.org"], "/"),
         route("pypi", &["cache.example.org"], "/pypi"),
@@ -163,6 +194,8 @@ fn caches() -> Vec<Route> {
         route("root", &["cache.example.org"], "/"),
         members,
         private,
+        lab,
+        sso,
     ]
 }
 

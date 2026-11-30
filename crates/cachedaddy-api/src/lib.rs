@@ -61,7 +61,8 @@ pub use export::{
 };
 pub use factory::Factory;
 pub use metadata::{
-    BlobSummary, Entry, EntryKey, EntrySummary, EvictionView, MetadataStore, Touch, Validators,
+    BlobSummary, Entry, EntryKey, EntrySummary, EvictionView, GroupUsage, MetadataStore, Touch,
+    UsageOrder, Validators, rank_groups,
 };
 pub use names::{CacheKey, CacheName, InstanceName, InvalidName};
 pub use protocol::{

@@ -17,7 +17,8 @@ use cachedaddy::registry::Registry;
 use cachedaddy_api::{CacheKey, CacheName, EntryKey};
 use cachedaddy_core::evict::built_in;
 use cachedaddy_core::{
-    Evictor, Fetcher, InProcessCoordinator, Inherited, Metrics, Options, Server, connection_memory,
+    Evictor, Fetcher, Handler as _, InProcessCoordinator, Inherited, Metrics, Options, Server,
+    connection_memory,
 };
 use http::{HeaderMap, StatusCode};
 use http_body_util::{BodyExt as _, Empty, Full};
@@ -378,18 +379,18 @@ impl Cache {
             cache: CacheName::new("pypi").unwrap(),
             key: CacheKey::new(key),
         };
-        for _ in 0..500 {
-            if self
-                .instances
-                .metadata
-                .get_entry(key.clone())
-                .await
-                .unwrap()
-                .is_some()
-            {
-                return;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
+        // Every fetch has left once the fetcher is idle, and a fetch leaves after its
+        // commit: no timer for a loaded runner to outrun.
+        self.fetcher.idle().await;
+        if self
+            .instances
+            .metadata
+            .get_entry(key.clone())
+            .await
+            .unwrap()
+            .is_some()
+        {
+            return;
         }
         panic!("{key:?} was never committed");
     }
