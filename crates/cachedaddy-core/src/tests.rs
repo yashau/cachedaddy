@@ -3,6 +3,7 @@
 pub(crate) mod access;
 mod admin;
 mod auth;
+mod handover;
 
 use std::fmt::Write as _;
 use std::net::SocketAddr;
