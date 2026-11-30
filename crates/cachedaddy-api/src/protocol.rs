@@ -1,13 +1,13 @@
 //! The protocol trait: one ecosystem's mapping from requests to cached objects.
 
 use std::fmt::Debug;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use bytes::Bytes;
 
 use crate::{
-    CacheKey, Checksum, Digest, Error, Headers, Method, Request, Result, Secret, WriteAnswer,
-    WriteCall, WriteOutcome,
+    Aged, CacheKey, Checksum, Digest, Error, Headers, Method, Releases, Request, Result, Secret,
+    Sourced, WriteAnswer, WriteCall, WriteOutcome,
 };
 
 /// One ecosystem (npm, OCI, apt, generic HTTP...): it maps a client request to a cache key, a
@@ -375,6 +375,83 @@ pub trait Protocol: Send + Sync + Debug {
     fn older(&self, plan: &Plan, stored: &Headers, fetched: &Headers) -> bool {
         let _ = (plan, stored, fetched);
         false
+    }
+
+    /// What `request` (classified as `plan`) is to a cache's minimum release age (`min_age`): a
+    /// document listing versions, which the core serves without the versions still held, or one
+    /// version's artefact, which it refuses while that version is held. Asked only when the
+    /// cache has a policy. The default, `None`, leaves every request alone: an ecosystem whose
+    /// documents carry no release times, or are signed.
+    fn aged(&self, request: &Request, plan: &Plan) -> Option<Aged> {
+        let _ = (request, plan);
+        None
+    }
+
+    /// The release times in a document an [`Aged`] request named: the listing's own document
+    /// (`request` is then the request for it), the [`Listing::source`](crate::Listing::source),
+    /// or an [`Artefact::listing`](crate::Artefact::listing). `sources` holds the further
+    /// documents an earlier call asked for ([`Releases::more`]), in the order asked; `cutoff` is
+    /// the policy's (a version released after it is held), for a protocol that asks for further
+    /// documents only as far as they can matter. Called on a blocking-task pool with documents
+    /// that fit the memory cap.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Invalid`] if the document cannot be read: the client gets 502, never the
+    /// document unfiltered or the artefact unjudged. The default refuses.
+    fn release_times(
+        &self,
+        request: &Request,
+        document: &Document,
+        sources: &[Sourced],
+        cutoff: SystemTime,
+    ) -> Result<Releases> {
+        let _ = (request, document, sources, cutoff);
+        Err(Error::Invalid(
+            "this protocol reads no release times".to_owned(),
+        ))
+    }
+
+    /// `document` (the listing's own, or its [`Listing::source`](crate::Listing::source)),
+    /// written again without the versions in `held` and in the shape `request` asks for: every
+    /// pointer to a held version (npm's `latest`, Go's `@latest`) retargeted to the newest one
+    /// left, or dropped. `sources` are those [`Protocol::release_times`] asked for. Called on a
+    /// blocking-task pool, also when nothing is held, so a document served in another shape than
+    /// its source is still written.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::NotFound`] when what the request asks for is itself held (a query naming one
+    /// version): the client gets [`Protocol::withheld_status`]. [`Error::Invalid`] if the
+    /// document cannot be read: 502. The default refuses.
+    fn withhold(
+        &self,
+        request: &Request,
+        document: Document,
+        sources: &[Sourced],
+        held: &[String],
+    ) -> Result<Document> {
+        let _ = (request, document, sources, held);
+        Err(Error::Invalid(
+            "this protocol filters no documents".to_owned(),
+        ))
+    }
+
+    /// The status a request for a held version is refused with, worded by
+    /// [`Protocol::error_document`] like any error the core answers. The default is 404, which
+    /// clients read as "no such version"; Go's is 403, since after a 404 the go command moves on
+    /// to the next `GOPROXY` entry (`direct`), which would fetch the version anyway.
+    fn withheld_status(&self, request: &Request) -> u16 {
+        let _ = request;
+        404
+    }
+
+    /// A package name from the policy's configuration (an exemption pattern or a per-package
+    /// age) in the form [`Listing::package`](crate::Listing::package) and
+    /// [`Artefact::package`](crate::Artefact::package) use: a Python project's normal form, a crate
+    /// name in lowercase. The default keeps it as written.
+    fn package_name(&self, name: &str) -> String {
+        name.to_owned()
     }
 }
 

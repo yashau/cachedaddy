@@ -44,6 +44,7 @@ fn route() -> Route {
         anonymous_from: Vec::new(),
         validator: None,
         fetch: crate::settings::Fetch::default(),
+        min_age: None,
     }
 }
 
