@@ -78,7 +78,7 @@ pub fn routes(
             deny: deny_list(common, protocol_names.as_ref())?,
         });
     }
-    RouteTable::new(routes)
+    Ok(RouteTable::new(routes)?.with_docs(config.docs))
 }
 
 /// A cache's denylist from its `deny` and its `deny_file`, read now (at startup, and again on

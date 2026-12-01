@@ -799,7 +799,13 @@ async fn post_admin(h: &Harness, path: &str) -> (u16, serde_json::Value) {
     let response = sender.send_request(request).await.unwrap();
     let status = response.status().as_u16();
     let body = response.into_body().collect().await.unwrap().to_bytes();
-    (status, serde_json::from_slice(&body).unwrap_or_default())
+    let body: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+    // Every answer is what the admin API's document says it is.
+    let route = path.split('?').next().unwrap_or(path);
+    if let Err(mismatch) = crate::docs::schema::check_answer(route, status, &body) {
+        panic!("{route} answered {status} off its schema: {mismatch}\n{body:#}");
+    }
+    (status, body)
 }
 
 #[tokio::test]

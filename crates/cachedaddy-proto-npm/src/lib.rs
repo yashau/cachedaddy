@@ -21,6 +21,7 @@
 
 mod aged;
 mod config;
+mod describe;
 mod integrity;
 mod json;
 mod path;
@@ -292,6 +293,10 @@ fn read_only() -> Error {
 }
 
 impl cachedaddy_api::Protocol for Npm {
+    fn describe(&self, base: &cachedaddy_api::ClientBase) -> cachedaddy_api::Description {
+        describe::describe(base)
+    }
+
     /// A refused write (405) is worded as the registry words its errors, `{"error": ...}`, which
     /// npm prints after the status line (`405 Method Not Allowed - PUT <url> - <error>`); it
     /// prints nothing of a plain-text body. Other errors keep the core's text.

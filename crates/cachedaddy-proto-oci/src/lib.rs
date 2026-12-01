@@ -24,6 +24,7 @@
 
 mod accept;
 mod config;
+mod describe;
 mod path;
 mod token;
 
@@ -342,6 +343,10 @@ fn error_code(path: &str, status: u16, message: &str) -> &'static str {
 }
 
 impl cachedaddy_api::Protocol for Oci {
+    fn describe(&self, base: &cachedaddy_api::ClientBase) -> cachedaddy_api::Description {
+        describe::describe(&self.config, base)
+    }
+
     fn classify(&self, request: &Request) -> Result<Plan> {
         if matches!(request.method, Method::Post | Method::Put) {
             return Err(Error::Unsupported(

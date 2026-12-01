@@ -1,0 +1,95 @@
+# cachedaddy at cache.example.org
+
+> A read-through caching proxy for CI/CD: 8 caches of packages, images and downloads on this host, each fetched once from its upstream and then served from the cache's own storage. Point each client's standard setting at a cache's URL below; nothing else changes.
+
+Artefacts are verified against the digests their ecosystem publishes and never altered, so clients still verify end to end; indexes are fresh for a short time, then revalidated. Every cache is read-only but a GitHub Actions cache, which CI writes to. Credentials go to this cache only, never upstream.
+
+- **oci**: OCI registry mirror, at `https://cache.example.org/`
+  - Credentials: none needed.
+  - dockerd (Docker Hub), in `/etc/docker/daemon.json`: `"registry-mirrors": ["https://cache.example.org"]`
+  - containerd, nerdctl (each registry alike), in `/etc/containerd/certs.d/docker.io/hosts.toml`:
+
+    ```
+    server = "https://registry-1.docker.io"
+
+    [host."https://cache.example.org"]
+      capabilities = ["pull", "resolve"]
+    ```
+  - podman, buildah, CRI-O (each registry alike), in `/etc/containers/registries.conf`:
+
+    ```
+    [[registry]]
+    prefix = "docker.io"
+    location = "docker.io"
+
+    [[registry.mirror]]
+    location = "cache.example.org/docker.io"
+    ```
+  - docker, podman, crane (any image, by reference): `docker pull cache.example.org/ghcr.io/<repository>:<tag>`
+
+- **github**: git server mirror (read-only, with Git LFS), at `https://cache.example.org/github/`
+  - Credentials: none needed.
+  - git: `git config --global url."https://cache.example.org/github/".insteadOf "https://github.com/"`
+  - git, in CI without a config file:
+
+    ```
+    export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=url.https://cache.example.org/github/.insteadOf \
+      GIT_CONFIG_VALUE_0=https://github.com/
+    ```
+
+- **github-releases**: GitHub release downloads, at `https://cache.example.org/github-releases/`
+  - Credentials: none needed.
+  - mise: `MISE_URL_REPLACEMENTS='{"regex:^https://github\\.com/([^/]+/[^/]+/releases/download/)":"https://cache.example.org/github-releases/$1"}'`
+  - any HTTP client, in place of https://github.com/<path>: `https://cache.example.org/github-releases/<path>`
+
+- **go**: Go module proxy, at `https://cache.example.org/go/`
+  - Credentials: none needed.
+  - go: `GOPROXY=https://cache.example.org/go`
+
+- **jetstack**: Helm chart repository, at `https://cache.example.org/helm/jetstack/`
+  - Credentials: none needed.
+  - helm: `helm repo add jetstack https://cache.example.org/helm/jetstack`
+
+- **maven**: Maven repository, at `https://cache.example.org/maven2/`
+  - Credentials: none needed.
+  - Maven, in <mirrors>, in `~/.m2/settings.xml`:
+
+    ```
+    <mirror>
+      <id>cache</id>
+      <mirrorOf>central</mirrorOf>
+      <url>https://cache.example.org/maven2</url>
+    </mirror>
+    ```
+  - Gradle: `repositories { maven { url = uri("https://cache.example.org/maven2") } }`
+
+- **pypi**: PyPI index, at `https://cache.example.org/pypi/`
+  - Credentials: none needed.
+  - pip: `PIP_INDEX_URL=https://cache.example.org/pypi/simple`
+  - uv: `UV_DEFAULT_INDEX=https://cache.example.org/pypi/simple`
+  - Poetry: `poetry source add --priority=primary <name> https://cache.example.org/pypi/simple`
+  - pipx: `pipx install --index-url https://cache.example.org/pypi/simple <package>`
+
+- **tuf**: TUF repository (Sigstore), at `https://cache.example.org/tuf/`
+  - Credentials: none needed.
+  - cosign 3: `cosign initialize --mirror https://cache.example.org/tuf`
+  - sigstore-go: `tuf.DefaultOptions().WithRepositoryBaseURL("https://cache.example.org/tuf")`
+  - sigstore-js: `tufMirrorURL: "https://cache.example.org/tuf"`
+
+## Documentation
+
+- [OpenAPI document](https://cache.example.org/openapi.json): this host's caches and the paths each answers, OpenAPI 3.1 JSON
+- [API reference](https://cache.example.org/openapi): the same document as a page
+- [OCI registry mirror](https://github.com/yashau/cachedaddy/blob/main/docs/design.md#oci-registries): its layout, freshness and every client's settings
+- [git server mirror (read-only, with Git LFS)](https://github.com/yashau/cachedaddy/blob/main/docs/design.md#git): its layout, freshness and every client's settings
+- [GitHub release downloads](https://github.com/yashau/cachedaddy/blob/main/docs/design.md#generic-http): its layout, freshness and every client's settings
+- [Go module proxy](https://github.com/yashau/cachedaddy/blob/main/docs/design.md#go-modules): its layout, freshness and every client's settings
+- [Helm chart repository](https://github.com/yashau/cachedaddy/blob/main/docs/design.md#helm-chart-repositories): its layout, freshness and every client's settings
+- [Maven repository](https://github.com/yashau/cachedaddy/blob/main/docs/design.md#maven): its layout, freshness and every client's settings
+- [PyPI index](https://github.com/yashau/cachedaddy/blob/main/docs/design.md#pypi): its layout, freshness and every client's settings
+- [TUF repository (Sigstore)](https://github.com/yashau/cachedaddy/blob/main/docs/design.md#tuf-repositories): its layout, freshness and every client's settings
+
+## Optional
+
+- [cachedaddy](https://github.com/yashau/cachedaddy): the project, its README and its design
+- [Client authentication](https://github.com/yashau/cachedaddy/blob/main/docs/design.md#client-authentication): how each client sends a credential

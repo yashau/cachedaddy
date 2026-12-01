@@ -3,6 +3,7 @@
 pub(crate) mod access;
 mod admin;
 mod auth;
+mod docs;
 mod handover;
 
 use std::fmt::Write as _;

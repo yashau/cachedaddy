@@ -20,6 +20,7 @@
 //! has (`.sha512` by default on Maven Central), fetched through the cache first.
 
 mod config;
+mod describe;
 mod path;
 
 use std::sync::Arc;
@@ -123,6 +124,10 @@ fn read_checksum(document: &[u8]) -> Option<Checksum> {
 }
 
 impl cachedaddy_api::Protocol for Maven {
+    fn describe(&self, base: &cachedaddy_api::ClientBase) -> cachedaddy_api::Description {
+        describe::describe(base)
+    }
+
     fn classify(&self, request: &Request) -> Result<Plan> {
         if !matches!(request.method, Method::Get | Method::Head) {
             return Err(Error::Unsupported(

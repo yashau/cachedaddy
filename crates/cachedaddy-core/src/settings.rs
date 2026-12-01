@@ -458,6 +458,29 @@ impl Default for Spool {
     }
 }
 
+/// `[docs]`: the documents a deployment serves about itself, each on by default (design.md,
+/// *Self-description*). Applied by a reload on the client listeners; the admin listener reads it
+/// at start, as the rest of `[admin]`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Docs {
+    /// `/llms.txt` on the client listeners: each cache of the host, its URL and its clients'
+    /// settings, generated from the configuration.
+    pub llms_txt: bool,
+    /// `/openapi.json` and its page, `/openapi`: on the client listeners the host's caches, on
+    /// the admin listener the admin API.
+    pub openapi: bool,
+}
+
+impl Default for Docs {
+    fn default() -> Self {
+        Self {
+            llms_txt: true,
+            openapi: true,
+        }
+    }
+}
+
 /// `[touches]`: how last-used times reach the metadata store (R33).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]

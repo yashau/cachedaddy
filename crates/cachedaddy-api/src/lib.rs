@@ -23,6 +23,7 @@ mod auth;
 mod blob;
 mod config;
 mod coordination;
+mod describe;
 mod digest;
 mod dns01;
 pub mod dump;
@@ -51,6 +52,7 @@ pub use auth::{
 pub use blob::{BlobStore, ByteRange};
 pub use config::{ByteSize, HumanDuration, Secret};
 pub use coordination::{Acquired, Coordinator, Lease, LeaseKey};
+pub use describe::{ApiPath, ClientBase, ClientSetting, Description};
 pub use digest::{Algorithm, Checksum, Digest};
 pub use dns01::{Dns01Needs, Dns01Provider, RecordId, TxtRecord};
 pub use error::{Error, Result};

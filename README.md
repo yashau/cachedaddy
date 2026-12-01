@@ -96,7 +96,8 @@ cachedaddy will deliberately stay simple. It is a read-through cache, and only t
   packages, images or builds in it;
 - **no artifact promotion or repository management:** no staging, no release workflows, no
   virtual repositories to curate;
-- **no UI:** configuration is one TOML file, and the state is in `/metrics` and `/stats`;
+- **no UI:** configuration is one TOML file, and the state is in `/metrics` and `/stats` (the
+  `/openapi` page is documentation of the API, generated, not a console);
 - **no vulnerability database or scanner:** `min_age` and denylists are guards, not a scanner;
 - **no user and role management** beyond what a cache's access control needs: address
   allowlists, tokens, passwords and OIDC per cache.
@@ -257,6 +258,11 @@ change.
   connection refused (Linux, `SO_REUSEPORT`).
 - **systemd native:** `Type=notify-reload` readiness, reload and watchdog via `sd_notify`.
 - **Health:** `/livez`, `/readyz`, `/startupz`.
+- **Self-describing:** each host serves `/llms.txt` (its caches, their URLs, the credentials they
+  need and every client's setting, for people and AI agents) and `/openapi.json` with an
+  `/openapi` page, generated from the live configuration and showing each requester only the
+  caches it may use; the admin listener describes its own API the same way. `[docs]` turns each
+  off. See [Self-description](docs/design.md#self-description).
 - **Kubernetes:** a [Helm chart](deploy/helm/cachedaddy/README.md) for one pod on a volume or
   replicas on shared storage.
 - **Secrets** from `CACHEDADDY_*` environment variables or `<key>_file` files (systemd
@@ -349,6 +355,8 @@ npm install && pip install -r requirements.txt   # cold: fetched once; every run
 ```
 
 The admin listener on `127.0.0.1:9464` answers `/metrics`, `/stats` and the health probes.
+`http://localhost:8080/llms.txt` lists the caches and each client's setting, and
+`http://localhost:8080/openapi` their paths.
 For TLS, aliases, limits and the rest, start from the complete, commented
 [examples](docs/examples/).
 

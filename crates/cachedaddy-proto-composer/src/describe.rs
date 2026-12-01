@@ -1,0 +1,30 @@
+//! How clients use a Composer cache (design.md, *Composer*).
+
+use cachedaddy_api::{ApiPath, ClientBase, ClientSetting, Description};
+
+pub(crate) fn describe(base: &ClientBase) -> Description {
+    Description {
+        title: "Composer repository".to_owned(),
+        reference: "composer",
+        clients: vec![ClientSetting::new(
+            "Composer",
+            format!("composer config -g repos.packagist composer {}", base.url()),
+        )],
+        credentials: vec![ClientSetting::in_file(
+            "Composer",
+            "auth.json (or COMPOSER_AUTH)",
+            format!("{{\"bearer\": {{\"{}\": \"$TOKEN\"}}}}", base.authority()),
+        )],
+        paths: vec![
+            ApiPath::read(
+                "/packages.json",
+                "The repository's root, naming the cache as dist mirror",
+            ),
+            ApiPath::read("/p2/{vendor}/{package}.json", "A package's metadata"),
+            ApiPath::read(
+                "/dists/{vendor}/{package}/{version}/{dist}",
+                "A dist archive, `<reference>.<type>`, kept once fetched",
+            ),
+        ],
+    }
+}

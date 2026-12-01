@@ -364,6 +364,10 @@ impl Static {
 }
 
 impl AuthScheme for Static {
+    fn describe(&self) -> &'static str {
+        "a token, or a user name and password"
+    }
+
     fn authenticate<'a>(&'a self, credential: &'a Credential) -> BoxFuture<'a, AuthDecision> {
         Box::pin(async move {
             let allowed = match credential {

@@ -1,0 +1,421 @@
+//! The documents a deployment serves about itself, from a sample configuration through the
+//! binary's own path (the configuration loaded with the compiled-in registry, every plugin
+//! built): the generated `/llms.txt` and both `OpenAPI` documents against golden files, which
+//! `mise run lint:openapi` also validates against the `OpenAPI` 3.1 schema; every protocol
+//! describing itself; and every client setting agreeing with the README and the design, which
+//! stay the source of truth for their wording.
+//!
+//! `CACHEDADDY_BLESS=1 cargo test -p cachedaddy --test docs` rewrites the golden files.
+#![cfg(all(
+    feature = "proto-actions",
+    feature = "proto-apk",
+    feature = "proto-apt",
+    feature = "proto-composer",
+    feature = "proto-crates",
+    feature = "proto-git",
+    feature = "proto-go",
+    feature = "proto-helm",
+    feature = "proto-http",
+    feature = "proto-maven",
+    feature = "proto-npm",
+    feature = "proto-oci",
+    feature = "proto-pypi",
+    feature = "proto-rpm",
+    feature = "proto-tuf",
+    feature = "auth-static",
+    feature = "blob-fs",
+    feature = "meta-redb",
+))]
+
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
+
+use cachedaddy::config;
+use cachedaddy::registry::Registry;
+use cachedaddy_api::ClientBase;
+use cachedaddy_core::docs::{View, admin_openapi, client_openapi, llms_txt, page};
+use cachedaddy_core::{Authority, RouteTable};
+
+/// One cache of every protocol, each where the README and the design's examples put it.
+const SAMPLE: &str = r#"
+[admin]
+address = "127.0.0.1:0"
+
+[[listener]]
+address = "127.0.0.1:0"
+
+[[auth]]
+name = "staff"
+type = "static"
+principals = [{ name = "ci", token_sha256 = "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08" }]
+
+[[cache]]
+name = "oci"
+type = "oci"
+hosts = ["cache.example.org"]
+
+[[cache]]
+name = "pypi"
+type = "pypi"
+hosts = ["cache.example.org"]
+path_prefix = "/pypi"
+
+[[cache]]
+name = "maven"
+type = "maven"
+hosts = ["cache.example.org"]
+path_prefix = "/maven2"
+
+[[cache]]
+name = "go"
+type = "go"
+hosts = ["cache.example.org"]
+path_prefix = "/go"
+
+[[cache]]
+name = "github"
+type = "git"
+hosts = ["cache.example.org"]
+path_prefix = "/github"
+
+[[cache]]
+name = "jetstack"
+type = "helm"
+hosts = ["cache.example.org"]
+path_prefix = "/helm/jetstack"
+upstream = "https://charts.jetstack.io"
+
+[[cache]]
+name = "tuf"
+type = "tuf"
+hosts = ["cache.example.org"]
+path_prefix = "/tuf"
+
+[[cache]]
+name = "github-releases"
+type = "http"
+hosts = ["cache.example.org"]
+path_prefix = "/github-releases"
+preset = "github-releases"
+
+[[cache]]
+name = "npm"
+type = "npm"
+hosts = ["npm.cache.example.org", "registry.cache.example.org"]
+
+[[cache]]
+name = "crates"
+type = "crates"
+hosts = ["crates.cache.example.org"]
+auth_required = true
+auth = ["staff"]
+anonymous_from = ["10.20.0.0/16"]
+
+[[cache]]
+name = "composer"
+type = "composer"
+hosts = ["composer.cache.example.org"]
+
+[[cache]]
+name = "apt"
+type = "apt"
+hosts = ["apt.cache.example.org"]
+
+[[cache.repository]]
+path = "/ubuntu"
+upstream = "http://archive.ubuntu.com/ubuntu"
+
+[[cache]]
+name = "rpm"
+type = "rpm"
+hosts = ["rpm.cache.example.org"]
+
+[[cache.repository]]
+path = "/fedora"
+upstream = "https://dl.fedoraproject.org/pub/fedora/linux"
+
+[[cache]]
+name = "apk"
+type = "apk"
+hosts = ["apk.cache.example.org"]
+
+[[cache.repository]]
+path = "/alpine"
+upstream = "https://dl-cdn.alpinelinux.org/alpine"
+
+[[cache]]
+name = "actions"
+type = "actions"
+hosts = ["actions-cache.example.org"]
+signing_key = "0123456789abcdef0123456789abcdef"
+
+[[cache]]
+name = "github-api"
+type = "http"
+hosts = ["api.github.cache.example.org"]
+preset = "github-api"
+
+[blob]
+type = "fs"
+path = "{scratch}/blobs"
+
+[metadata]
+type = "redb"
+path = "{scratch}/metadata.redb"
+"#;
+
+/// The sample's hosts.
+const HOSTS: [&str; 9] = [
+    "cache.example.org",
+    "npm.cache.example.org",
+    "crates.cache.example.org",
+    "composer.cache.example.org",
+    "apt.cache.example.org",
+    "rpm.cache.example.org",
+    "apk.cache.example.org",
+    "actions-cache.example.org",
+    "api.github.cache.example.org",
+];
+
+/// The sample's route table, as `serve` builds it.
+async fn routes(scratch: &Path) -> RouteTable {
+    let text = SAMPLE.replace("{scratch}", &scratch.display().to_string());
+    let loaded = config::parse(
+        &text,
+        Vec::<(OsString, OsString)>::new(),
+        &Registry::compiled_in(),
+    )
+    .unwrap();
+    let instances = loaded.plugins.build().await.unwrap();
+    cachedaddy::serve::spec_of(&loaded.config, &instances)
+        .unwrap()
+        .routes
+}
+
+fn golden(name: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/golden")
+        .join(name)
+}
+
+/// Compares `actual` with the golden file `name`, or rewrites it with `CACHEDADDY_BLESS=1`.
+fn check_golden(name: &str, actual: &str) {
+    let path = golden(name);
+    if std::env::var_os("CACHEDADDY_BLESS").is_some() {
+        std::fs::write(&path, actual).unwrap();
+        return;
+    }
+    let expected = std::fs::read_to_string(&path)
+        .unwrap_or_else(|error| panic!("{}: {error}", path.display()));
+    assert!(
+        expected == actual,
+        "{name} changed: check the new text, then rewrite it with CACHEDADDY_BLESS=1\n\
+         --- expected\n{expected}\n--- actual\n{actual}"
+    );
+}
+
+fn view(routes: &RouteTable, scheme: &str, host: &str) -> View {
+    View::everything(routes, scheme, Authority::parse(host, scheme).unwrap())
+}
+
+#[tokio::test]
+async fn the_documents_of_a_sample_configuration_match_their_golden_files() {
+    let scratch = tempfile::tempdir().unwrap();
+    let routes = routes(scratch.path()).await;
+    let host = view(&routes, "https", "cache.example.org");
+    check_golden("llms.txt", &llms_txt(&host));
+    let mut spec = serde_json::to_string_pretty(&client_openapi(&host)).unwrap();
+    spec.push('\n');
+    check_golden("openapi.json", &spec);
+    let mut admin = serde_json::to_string_pretty(&admin_openapi(true)).unwrap();
+    admin.push('\n');
+    check_golden("admin-openapi.json", &admin);
+    // The page shows every operation of the document.
+    let html = page(&client_openapi(&host));
+    for path in client_openapi(&host)["paths"].as_object().unwrap().keys() {
+        assert!(html.contains(&format!("<code>{path}</code>")), "{path}");
+    }
+    // A host with credentials: how to send them, and nothing secret.
+    let crates = llms_txt(&view(&routes, "https", "crates.cache.example.org"));
+    assert!(
+        crates.contains("a token, or a user name and password"),
+        "{crates}"
+    );
+    assert!(crates.contains("some networks need none"), "{crates}");
+    assert!(
+        crates.contains("CARGO_REGISTRIES_CACHE_TOKEN=$TOKEN"),
+        "{crates}"
+    );
+    for secret in ["9f86d081", "10.20.", "staff"] {
+        assert!(!crates.contains(secret), "{secret}: {crates}");
+    }
+}
+
+/// The scheme each sample cache is reached by in the documentation's examples.
+fn scheme_of(ecosystem: &str) -> &'static str {
+    match ecosystem {
+        "apt" | "rpm" | "apk" => "http",
+        _ => "https",
+    }
+}
+
+/// The placeholders settings write for what the user fills in, as the documentation does.
+const PLACEHOLDERS: [&str; 8] = [
+    "<path>",
+    "<repository>",
+    "<tag>",
+    "<owner>",
+    "<repo>",
+    "<branch>",
+    "<package>",
+    "<name>",
+];
+
+/// The parts of a setting that are not the cache's URL nor a placeholder.
+fn fragments(setting: &str, base: &ClientBase) -> Vec<String> {
+    let mut text = setting.to_owned();
+    for name in [base.url(), base.host_path(), base.authority().to_owned()] {
+        text = text.replace(&name, "\n");
+    }
+    for placeholder in PLACEHOLDERS.iter().chain(&["<the path below the tree>"]) {
+        text = text.replace(placeholder, "\n");
+    }
+    text.lines()
+        .map(str::to_owned)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .map(|part| part.trim().to_owned())
+        .filter(|part| part.len() > 4)
+        .collect()
+}
+
+#[tokio::test]
+async fn every_setting_reads_as_the_readme_and_the_design_word_it() {
+    let scratch = tempfile::tempdir().unwrap();
+    let routes = routes(scratch.path()).await;
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let docs = std::fs::read_to_string(root.join("README.md")).unwrap()
+        + &std::fs::read_to_string(root.join("docs/design.md")).unwrap();
+    let headings: Vec<String> = docs
+        .lines()
+        .filter_map(|line| {
+            line.strip_prefix("## ")
+                .or_else(|| line.strip_prefix("### "))
+        })
+        .map(|heading| {
+            heading
+                .to_lowercase()
+                .chars()
+                .filter(|c| c.is_alphanumeric() || *c == ' ' || *c == '-')
+                .collect::<String>()
+                .replace(' ', "-")
+        })
+        .collect();
+    let mut seen = Vec::new();
+    let mut unworded = Vec::new();
+    for host in HOSTS {
+        for route in routes.on_host(host) {
+            let ecosystem = route.ecosystem.as_str();
+            seen.push(ecosystem.to_owned());
+            let base = ClientBase::new(scheme_of(ecosystem), host, route.path_prefix.as_str());
+            let description = route.protocol.describe(&base);
+            let name = route.name.as_str();
+            assert!(!description.title.is_empty(), "{name}");
+            assert!(
+                headings.iter().any(|h| h == description.reference),
+                "{name}: no heading #{} in the design",
+                description.reference
+            );
+            assert!(
+                !description.clients.is_empty(),
+                "{name}: no client settings"
+            );
+            assert!(!description.paths.is_empty(), "{name}: no paths");
+            let mut operations = Vec::new();
+            for path in &description.paths {
+                assert!(path.path.starts_with('/'), "{name}: {}", path.path);
+                assert_eq!(
+                    path.path.matches('{').count(),
+                    path.path.matches('}').count(),
+                    "{name}: {}",
+                    path.path
+                );
+                let mut names = path.parameters();
+                names.sort_unstable();
+                names.dedup();
+                assert_eq!(
+                    names.len(),
+                    path.parameters().len(),
+                    "{name}: {}",
+                    path.path
+                );
+                for method in path.methods {
+                    let operation = (path.path.clone(), format!("{method:?}"));
+                    assert!(
+                        !operations.contains(&operation),
+                        "{name}: {operation:?} twice"
+                    );
+                    operations.push(operation);
+                }
+            }
+            for setting in description.clients.iter().chain(&description.credentials) {
+                for fragment in fragments(&setting.setting, &base) {
+                    if !docs.contains(&fragment) {
+                        unworded.push(format!("{name}: {fragment:?} of {:?}", setting.setting));
+                    }
+                }
+            }
+        }
+    }
+    assert!(
+        unworded.is_empty(),
+        "in neither README.md nor docs/design.md:\n{}",
+        unworded.join("\n")
+    );
+    seen.sort_unstable();
+    seen.dedup();
+    assert_eq!(
+        seen,
+        [
+            "actions", "apk", "apt", "composer", "crates", "git", "go", "helm", "http", "maven",
+            "npm", "oci", "pypi", "rpm", "tuf"
+        ],
+        "every protocol in the box describes itself here"
+    );
+}
+
+/// Which protocols would answer the documents' paths themselves, were they at a host's root:
+/// only those the documents give way to (design.md, *Self-description*).
+#[tokio::test]
+async fn a_cache_keeps_the_paths_its_protocol_serves() {
+    let scratch = tempfile::tempdir().unwrap();
+    let routes = routes(scratch.path()).await;
+    let mut owners = Vec::new();
+    for host in HOSTS {
+        for route in routes.on_host(host) {
+            for path in ["/llms.txt", "/openapi.json", "/openapi"] {
+                let request = cachedaddy_api::Request {
+                    method: cachedaddy_api::Method::Get,
+                    path: path.to_owned(),
+                    query: None,
+                    headers: cachedaddy_api::Headers::default(),
+                    base_url: format!("https://{host}"),
+                    body: cachedaddy_api::Bytes::new(),
+                };
+                if route.protocol.classify(&request).is_ok() {
+                    owners.push(format!("{} {path}", route.ecosystem));
+                }
+            }
+        }
+    }
+    assert_eq!(
+        owners,
+        [
+            "tuf /openapi.json",
+            "npm /llms.txt",
+            "npm /openapi.json",
+            "npm /openapi"
+        ],
+        "a protocol that serves these paths keeps them: say so in the design"
+    );
+}

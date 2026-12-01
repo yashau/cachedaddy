@@ -7,7 +7,7 @@ use std::sync::Arc;
 use cachedaddy_api::{AuthScheme, CacheName, JobTokenValidator, Protocol};
 
 use crate::net::{AddrPrefix, Host, PathPrefix};
-use crate::settings::Fetch;
+use crate::settings::{Docs, Fetch};
 
 /// One cache as the router sees it: where it answers, who may use it, and its protocol.
 pub struct Route {
@@ -67,6 +67,7 @@ impl fmt::Debug for Route {
 pub struct RouteTable {
     by_host: HashMap<String, Vec<Arc<Route>>>,
     caches: usize,
+    docs: Docs,
 }
 
 impl RouteTable {
@@ -98,7 +99,31 @@ impl RouteTable {
         for entries in by_host.values_mut() {
             entries.sort_by_key(|route| std::cmp::Reverse(route.path_prefix.as_str().len()));
         }
-        Ok(Self { by_host, caches })
+        Ok(Self {
+            by_host,
+            caches,
+            docs: Docs::default(),
+        })
+    }
+
+    /// The table serving the documents `docs` turns on (`[docs]`; every one by default).
+    #[must_use]
+    pub fn with_docs(mut self, docs: Docs) -> Self {
+        self.docs = docs;
+        self
+    }
+
+    /// Which documents the client listeners serve.
+    #[must_use]
+    pub fn docs(&self) -> Docs {
+        self.docs
+    }
+
+    /// The caches answering on `host` (a name as [`Authority::host`] gives it), longest prefix
+    /// first; none for a host no cache names.
+    #[must_use]
+    pub fn on_host(&self, host: &str) -> &[Arc<Route>] {
+        self.by_host.get(host).map_or(&[], Vec::as_slice)
     }
 
     /// The cache for `host` (a name as [`Authority::host`] gives it) and `path`, and the path below its
@@ -184,6 +209,16 @@ impl Authority {
     #[must_use]
     pub fn host(&self) -> &str {
         &self.host
+    }
+
+    /// The same port on another host: how a client reaches an alias of a cache through the
+    /// listener it used.
+    #[must_use]
+    pub fn with_host(&self, host: &str) -> Self {
+        Self {
+            host: host.to_owned(),
+            port: self.port,
+        }
     }
 }
 
