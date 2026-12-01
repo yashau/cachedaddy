@@ -18,6 +18,8 @@
 
 ---
 
+cachedaddy has one goal: be a damn good caching proxy for CI/CD.
+
 Every CI job starts the same way: download the internet. The same npm tarballs, the same wheels,
 the same base image layers, the same Go modules, again and again, from registries that rate
 limit you and networks that hiccup at the worst moment.
@@ -28,37 +30,84 @@ from its own storage. No client plugins, no patched package managers (one docume
 self-hosted Actions runners, below), and nothing about your network built in: every name,
 upstream and credential is configuration.
 
-## One binary instead of a few dozen pieces
+## Built for one job
 
-Caching everything a CI fleet uses has traditionally meant running one tool per ecosystem and
-gluing them together. Those tools are good at what they do; cachedaddy's bet is that one core
-doing storage, coalescing, eviction, TLS and metrics for every protocol beats running each of
-them separately, with their own memory, stalls and stats.
+There are good tools for hosting and proxying packages, some covering many ecosystems in one
+server, and plenty of excellent single-ecosystem proxies. cachedaddy doesn't try to replace
+them. It is built for one job: making a CI fleet's downloads fast, correct and boring, from one
+small Rust binary and one TOML file, on one VM or on a cluster of replicas.
 
-| You need | Traditionally | With cachedaddy |
-|---|---|---|
-| npm, PyPI, Go, crates, Composer, Maven mirrors | a registry proxy per ecosystem (Verdaccio, devpi, Athens, ...) | one `[[cache]]` section each |
-| apt | apt-cacher-ng, approx or squid-deb-proxy | `type = "apt"` |
-| Container images | a pull-through registry (distribution, Zot, Harbor) | `type = "oci"`, Docker Hub, ghcr.io, quay.io, registry.k8s.io and gcr.io by default |
-| GitHub Actions cache | a separate cache server for self-hosted runners | `type = "actions"`, job tokens verified |
-| Release files, browser builds, tool version lists | nginx `proxy_cache` rules and scripts | `type = "http"` with presets |
-| git clones, Sigstore TUF | usually left uncached | `type = "git"`, `type = "tuf"` |
-| TLS, certificates, metrics, usage history | a TLS front end, certbot hooks, log scraping | built in: ACME, `/metrics`, OTLP, a stats API |
+## What makes it different
 
-What you get:
+**A self-hosted GitHub Actions cache.** `type = "actions"` is a cache service v2 server for
+self-hosted runners: `actions/cache`, the `setup-*` actions' caches (`setup-node`,
+`setup-python`, `setup-go`, `setup-java`), every tool built on `@actions/cache`, and BuildKit's
+`type=gha`. Entries are scoped to repository and branch by GitHub's rules, and every job token is
+verified against GitHub's published keys (or a pinned key set for sites without internet access),
+never trusted unverified: a forged or expired token is refused.
 
-- **A single binary.** Rust, no garbage collector, no runtime to install. One TOML file
-  configures every cache; `cachedaddy check-config` validates all of it before it runs.
-- **Fast.** Concurrent misses for one object make **one** upstream fetch, and every waiter streams
-  the bytes as they arrive. On the test VMs, 16 parallel cold pulls of `python:3.13-slim` made one
-  upstream fetch per blob (105 other blob requests coalesced); a warm `npm ci` of 365 packages
-  took about 4 s with **zero** upstream requests; a 4-core server served 12,100 cache hits of
-  64 KiB a second.
-- **Scalable.** One node with local disk is first class. When you outgrow it, run N stateless
-  replicas on any S3-compatible store and PostgreSQL: still one upstream fetch per object, across
-  all of them.
-- **Safe.** Every artefact is checked against the digest its protocol publishes before it is
-  stored, and its bytes are never changed. Client credentials never go upstream.
+**Replicas that stream to each other.** Run any number of stateless replicas on any S3-compatible
+store and PostgreSQL. N concurrent misses on N replicas are one upstream fetch, held by a
+PostgreSQL lease with a fencing token. A replica that finds another one already fetching streams
+the object from it, serving bytes as they arrive from the other replica's in-flight fetch
+instead of waiting for the whole object, and without asking upstream a second time. Read and
+commit leases keep one replica's eviction sweep off blobs another is reading or committing.
+
+**Correct before fast.**
+
+- **Verified before it is stored.** Every object is checked against the digest its ecosystem
+  publishes (an OCI digest, a PyPI `#sha256=`, a crate's `cksum`, an apt `by-hash` name, a Maven
+  checksum, npm's `integrity`, a Helm index digest, an RPM checksum, a GitHub release's asset
+  digest) before it is stored, and its bytes are never changed, so your clients still verify end
+  to end.
+- **Coalescing, across replicas.** Concurrent misses for one object make one upstream fetch, and
+  every waiter streams the bytes as they arrive, so a cold fleet asks upstream once per object
+  and a slow first byte never trips a client's timeout.
+- **Huge objects in parts.** A large immutable object is fetched over several connections at
+  once, each part asked by `Range`, and the whole is still verified against its digest before
+  it is stored.
+- **Honest freshness.** Freshness comes from the protocol, not from upstream cache headers:
+  immutable artefacts are kept, indexes are fresh for a per-ecosystem time and then revalidated.
+  When upstream is down, the last good index is served and the response says so.
+
+**Made for CI fleets.**
+
+- **Supply-chain guards:** `min_age` holds back versions published less than a set time ago, and
+  denylists drop bad versions from listings and refuse their downloads.
+- **Polite to upstreams:** an upstream that answers 429, or 503 with `Retry-After`, is left alone
+  until then by every replica, while stale copies keep serving.
+- **The odd downloads too:** git clones and Git LFS, Sigstore TUF metadata, GitHub release assets
+  and the GitHub API's release listings, browser builds and tool version lists.
+- **Zero-downtime restarts:** `serve --handover` starts a new binary beside the old one, which
+  drains once the new one is ready, with no connection refused; SIGHUP reloads the configuration.
+- **TLS and telemetry built in:** ACME by DNS-01 with pluggable DNS providers (RFC 2136,
+  Cloudflare, Route 53, acme-dns), Prometheus metrics, OTLP, Loki and Sentry exporters, and a
+  stats API.
+
+**Fast where it counts.** Once warm, a CI job's packages, layers and modules come from the
+cache's own storage, and indexes go upstream only when their freshness runs out. Bodies stream to
+the client and to storage at once, so nothing waits for a whole object to be buffered.
+
+## What cachedaddy is not
+
+cachedaddy will deliberately stay simple. It is a read-through cache, and only that:
+
+- **not a package registry or private artifact store:** you can't publish or host your own
+  packages, images or builds in it;
+- **no artifact promotion or repository management:** no staging, no release workflows, no
+  virtual repositories to curate;
+- **no UI:** configuration is one TOML file, and the state is in `/metrics` and `/stats`;
+- **no vulnerability database or scanner:** `min_age` and denylists are guards, not a scanner;
+- **no user and role management** beyond what a cache's access control needs: address
+  allowlists, tokens, passwords and OIDC per cache.
+
+The only writes it accepts are the cache uploads a protocol requires: the GitHub Actions cache.
+
+Why: one job done very well, a small operational surface (one binary, one file, nothing to click
+through), and disposable storage. Lose the cache and it refills from upstream; nothing in it is
+the only copy of anything, apart from the Actions cache that CI itself wrote. If you need to host
+private packages, promote builds between repositories or scan what you ship, run a full artifact
+repository for that, and let cachedaddy sit in front of the public upstreams.
 
 ## How a request flows
 
@@ -101,7 +150,7 @@ Every ecosystem is a protocol plugin, and a deployment runs any number of caches
 | **Helm chart repositories** | charts and `.prov` files (kept, verified against the index's digest), `index.yaml` (10 min), one cache per repository | `helm repo add jetstack https://cache.example.org/helm/jetstack` |
 | **Alpine apk** | packages (kept), `APKINDEX.tar.gz` (2 min), ordered upstream failover | `http://apk.cache.example.org/alpine/v3.22/main` in `/etc/apk/repositories` |
 | **Sigstore TUF** | versioned metadata and hashed targets (kept), `timestamp.json` (1 min) | `cosign initialize --mirror https://cache.example.org/tuf` |
-| **Generic HTTP** | any upstream, a path allowlist, freshness per pattern; presets for GitHub releases, codeload and mise's version lists | `MISE_URL_REPLACEMENTS`, `PLAYWRIGHT_DOWNLOAD_HOST`, `UV_PYTHON_INSTALL_MIRROR`, ... |
+| **Generic HTTP** | any upstream, a path allowlist, freshness per pattern; presets for GitHub releases (assets verified by their release's digest), the GitHub API's release and tag listings, codeload and mise's version lists | `MISE_URL_REPLACEMENTS`, `PLAYWRIGHT_DOWNLOAD_HOST`, `UV_PYTHON_INSTALL_MIRROR`, ... |
 
 "Kept" means immutable: kept until evicted. Every freshness above is a per-cache default you can
 change.
@@ -220,7 +269,7 @@ default build has them all), and configuration builds any number of instances of
 
 | Plugin kind | In the box |
 |---|---|
-| Protocols | oci, apt, npm, pypi, maven, go, crates, composer, git, actions, tuf, helm, http |
+| Protocols | oci, apt, rpm, apk, npm, pypi, maven, go, crates, composer, git, actions, tuf, helm, http |
 | Blob stores | fs, s3 |
 | Metadata stores | redb, postgres |
 | Coordination | in-process, postgres |
@@ -312,17 +361,19 @@ tested with real clients; each example is a complete, `check-config`-tested conf
 |---|---|---|
 | OCI registries | [design: OCI registries](docs/design.md#oci-registries) | [oci.toml](docs/examples/oci.toml) |
 | apt | [design: apt](docs/design.md#apt) | [apt.toml](docs/examples/apt.toml) |
+| dnf, yum, zypper | [design: RPM](docs/design.md#rpm) | [rpm.toml](docs/examples/rpm.toml) |
+| apk | [design: apk](docs/design.md#apk) | [apk.toml](docs/examples/apk.toml) |
 | npm, pnpm, Yarn, bun | [design: npm](docs/design.md#npm) | [npm.toml](docs/examples/npm.toml) |
 | pip, uv, Poetry | [design: PyPI](docs/design.md#pypi) | [pypi.toml](docs/examples/pypi.toml) |
 | Maven, Gradle, sbt | [design: Maven](docs/design.md#maven) | [maven.toml](docs/examples/maven.toml) |
 | Go | [design: Go modules](docs/design.md#go-modules) | [go.toml](docs/examples/go.toml) |
 | cargo | [design: crates](docs/design.md#crates) | [crates.toml](docs/examples/crates.toml) |
 | Composer | [design: Composer](docs/design.md#composer) | [composer.toml](docs/examples/composer.toml) |
-| git | [design: git](docs/design.md#git) | [git.toml](docs/examples/git.toml) |
+| git, Git LFS | [design: git](docs/design.md#git) | [git.toml](docs/examples/git.toml) |
 | GitHub Actions | [design: GitHub Actions cache](docs/design.md#github-actions-cache) | [actions.toml](docs/examples/actions.toml) |
 | helm (HTTP repositories) | [design: Helm chart repositories](docs/design.md#helm-chart-repositories) | [helm.toml](docs/examples/helm.toml) |
 | cosign, sigstore | [design: TUF repositories](docs/design.md#tuf-repositories) | [tuf.toml](docs/examples/tuf.toml) |
-| curl, mise, Playwright, releases | [design: Generic HTTP](docs/design.md#generic-http) | [http.toml](docs/examples/http.toml) |
+| curl, mise, Playwright, GitHub releases and API | [design: Generic HTTP](docs/design.md#generic-http) | [http.toml](docs/examples/http.toml) |
 
 With client authentication on, each client's credential setting is in
 [Client authentication](docs/design.md#client-authentication).
@@ -349,21 +400,6 @@ With client authentication on, each client's credential setting is in
   and ingress notes: [Behind a reverse proxy](docs/design.md#behind-a-reverse-proxy).
 - **Secrets managers.** Tested recipes for prick, Infisical, OpenBao Agent, systemd credentials
   and Kubernetes: [Secrets managers](docs/design.md#secrets-managers).
-
-## Why another cache?
-
-There are excellent single-ecosystem proxies, and multi-format repository managers such as Nexus
-Repository and Artifactory that also host and publish packages. cachedaddy is narrower and
-deliberately so: a **read-through cache only** (no publishing; the Actions cache is the one
-writable endpoint), with every protocol implemented natively on one shared core rather than
-fronting other servers. That buys:
-
-- **one storage, one coalescer, one eviction policy and one metrics path** for every ecosystem,
-  so a blob is stored once even when two ecosystems ship it;
-- **CI-shaped behaviour:** coalesced cold misses, first bytes within seconds, fresh-enough
-  metadata measured in minutes, stale copies when upstream is down;
-- **small-site simplicity with a path to scale:** one binary and one file on one VM, the same
-  binary and schema on a cluster.
 
 ## Documentation
 
