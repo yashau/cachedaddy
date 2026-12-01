@@ -25,6 +25,7 @@
 <p align="center">
   <a href="#-quick-start">Quick start</a> ·
   <a href="#-supported-ecosystems">Ecosystems</a> ·
+  <a href="#-built-for-ops-observability-out-of-the-box">Observability</a> ·
   <a href="#-features">Features</a> ·
   <a href="#-deployment">Deployment</a> ·
   <a href="#-documentation">Docs</a>
@@ -109,6 +110,50 @@ go upstream only when their freshness runs out. Bodies stream to the client and 
 once, so nothing waits for a whole object to be buffered. The full walk of a request, from
 listener and router through access, protocol plugin, hot index, coalescer and fetcher to the blob
 and metadata stores, is in [A request, end to end](docs/design.md#a-request-end-to-end).
+
+## 📈 Built for ops: observability out of the box
+
+Every signal an operator needs ships in the binary, and nothing leaves the machine unless you
+configure it.
+
+| Signal | What you get |
+|---|---|
+| 📊 **Prometheus `/metrics`** | hits, misses, coalesced, stale, upstream bytes and errors, holds, refused redirects, `min_age` and denylist counts, dependency lookups, exporter drops; a ServiceMonitor in the Helm chart |
+| 🔭 **OTLP** | traces, metrics and logs over HTTP or gRPC; request, fetch and upstream spans; W3C trace context |
+| 📜 **Loki** | log push with low-cardinality labels and trace ids in structured metadata |
+| 🚨 **Sentry** | errors and panics, with trace context |
+| 🧾 **Access logs** | structured JSON, one line per request, naming the cache entry served and when it was fetched |
+| 🗓️ **Stats API** | JSON history, hourly and daily, per cache and per package group |
+| 💓 **Health** | `/livez`, `/readyz`, `/startupz`; systemd readiness via `sd_notify` (`Type=notify-reload`) |
+
+> [!NOTE]
+> Exporters never block a request: each sits behind a bounded queue, and what it drops is
+> counted. The admin listener (`/metrics`, `/stats`, the probes) is local by default and can
+> require credentials with `[admin] auth`.
+
+<details>
+<summary><b>🔍 Observability details</b>: metric names, spans, access line fields, stats rows</summary>
+
+- **Metric names** follow the OpenTelemetry semantic conventions where they exist
+  (`http.server.request.duration`, `http.client.request.duration`); everything cache-specific is
+  `cachedaddy.*`, with `cache` and `ecosystem` attributes. `/metrics` uses the standard
+  OpenTelemetry-to-Prometheus translation, e.g. `http_server_request_duration_seconds`.
+- **Traces:** a request's span joins the client's trace when it sends a valid W3C `traceparent`;
+  its children are `lookup`, `fetch`, one span per upstream call and `write`.
+- **Loki labels** stay few (`service_name`, `level` and your static `labels`), nothing per
+  request; each line's `trace_id` and `span_id` are structured metadata, which Grafana links to
+  the trace.
+- **The access line** carries `cache`, `result`, `key`, `fetched_at_ms`, `upstream_ms`,
+  `principal`, `client` and `trace_id`, among others.
+- **Stats rows** count requests, hits, misses, revalidations, stale, coalesced, errors, bytes
+  served, upstream bytes and upstream errors, per cache, per stats group (a package, image,
+  module, crate or repository) and per named client prefix, with storage per group; replicas
+  sharing a store see one history.
+
+Every name and field: [Observability](docs/design.md#observability) and
+[Stats history](docs/design.md#stats-history).
+
+</details>
 
 ## 🤖 Discoverable by people and agents
 
