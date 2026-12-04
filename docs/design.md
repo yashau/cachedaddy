@@ -457,8 +457,9 @@ is fetched, and only if the document is to hand.
 
 **Rewritten documents.** Spooled and verified, then read whole within the memory cap (three
 times the document's size is reserved as it is read, decoded if it is a compressible document
-upstream sent coded; past the cap, 503), rewritten on the blocking pool, stored under the
-result's digest and served from the blob store. The rewrite names the cache as the
+upstream sent coded; room the cap has but others hold is waited for, and only a document the
+whole cap cannot hold answers 503), rewritten and hashed on the blocking pool (see *Heavy
+work*), stored under the result's digest and served from the blob store. The rewrite names the cache as the
 client reached it, so the entry's key is the plan's key plus `#base=` and the request's
 `base_url`: each alias (and each non-default port) has its own entry, while spellings of one
 name (case, a trailing dot, the default port) share one, since the authority is normalised (see
@@ -467,6 +468,27 @@ and five entries for one npm document (the Envoy run). An upstream `204 No Conte
 rewrites is a document with an empty body, served as the `200` the rewrite makes it: a module
 registry's download step answers so, its location in a field (see *Terraform and OpenTofu*). To
 any other plan a 204 is an unexpected answer (502).
+
+**Heavy work.** Work proportional to a whole document happens once per fetch, never on a hit
+(hits stream stored bytes: a rewritten document is stored plain with its codings, a filtered
+listing as an entry of its own), and never on the runtime's workers, which serve every other
+request: a rewrite, a minimum release age's filter, a checksum document's scan, a dependency's
+resolution, decoding what upstream sent coded, the digest of a document made in memory and the
+codings derived from it all run on the blocking pool. Work on a document of at least 1 MiB
+first takes one of a few slots (half the CPUs, at least one), queued in order, so a burst of big
+cold documents (a dozen 20-40 MB packuments of a popular release) cannot take every CPU nor hold
+each one's memory at once; smaller documents take milliseconds and never queue behind a big
+one. Memory for a big document is reserved whole or waited for whole, with nothing held while
+waiting, so two readers each holding part of the cap never wait on each other. What the work
+made is handed to the blob store in chunks of 256 KiB, a poll each: a store's file write can be
+done by the time it is polled again, and a store that hashes as it writes would otherwise hash
+on in one poll until the runtime's budget ran out (32 MiB, about 25 ms of a worker). A big
+buffer is also freed on the blocking pool, since handing tens of megabytes back to the kernel
+takes milliseconds. Why: a server that parses a 20-40 MB packument per request spends a
+core-second or so on each, and under CI traffic stops answering anything for tens of seconds;
+here, with 20 clients pulling eight such documents beside 300 small requests a second on four
+CPUs, the small requests' p99 inside the server stayed within 3 ms, cold, warm and while the
+big documents changed every 20 s (`tests/load/npm-bigdocs.sh`).
 
 **Compression.** Metadata documents are most of what a cold install moves: on the test VMs a
 cold npm install of about 350 packages took 430 MB from the registry, of which 52 MB were
@@ -483,7 +505,8 @@ documents, PyPI's pages, the generic cache's mutable JSON and text by extension)
   with an expected digest is never coded, since the digest pins the bytes.
 - *Variants.* Once committed, a document of at least 1 KiB (below it the coded answer saves no
   round trip) has the other two codings derived, on the blocking pool, at most half the CPUs at
-  once, each within 32 MiB of the memory cap (skipped when there is no room), streamed through
+  once (a document of at least 1 MiB in a heavy slot instead, so small ones never queue behind
+  it), each within 32 MiB of the memory cap (skipped when there is no room), streamed through
   a spool. Each is an entry of its own under `<key>#coding=<token>`, content-addressed by its
   own digest, naming the digest of the entry it came from (`cachedaddy-variant-of`, never
   served); one naming another digest is stale and ignored, and the next fetch replaces it. A

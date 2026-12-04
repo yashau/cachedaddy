@@ -28,7 +28,6 @@ use cachedaddy_api::{
 };
 use http::{HeaderValue, StatusCode, header};
 use opentelemetry::KeyValue;
-use sha2::{Digest as _, Sha256};
 use tracing::{info, warn};
 
 use super::memory::{Cached, Reservation};
@@ -466,7 +465,7 @@ impl Inner {
             }
             Err(error) => return Err(error),
         };
-        let made_from = Digest::from_bytes(Sha256::digest(&read.document.body).into());
+        let made_from = self.document_digest(&read.document.body).await?;
         let fetched_at = match served.and_then(|served| served.fetched_at) {
             Some(at) => Some(at),
             // A miss: its entry is committed by now, or soon.
@@ -542,10 +541,13 @@ impl Inner {
         let original = request.clone();
         let filter = Arc::clone(protocol);
         let held_names = held.clone();
-        let written = tokio::task::spawn_blocking(move || {
-            filter.withhold(&original, document, &sources, &held_names)
-        })
-        .await;
+        let size = document.body.len() as u64;
+        let written = self
+            .heavy
+            .run(size, move || {
+                filter.withhold(&original, document, &sources, &held_names)
+            })
+            .await;
         drop(read.held);
         let document = match written {
             Ok(Ok(document)) => document,
@@ -648,13 +650,16 @@ impl Inner {
             let request = base.clone();
             let doc = document.clone();
             let known = sources.clone();
-            let read = tokio::task::spawn_blocking(move || {
-                protocol.release_times(&request, &doc, &known, cutoff)
-            })
-            .await
-            .map_err(|error| {
-                Error::Other(format!("reading release times failed: {error}").into())
-            })?;
+            let size = doc.body.len() as u64;
+            let read = self
+                .heavy
+                .run(size, move || {
+                    protocol.release_times(&request, &doc, &known, cutoff)
+                })
+                .await
+                .map_err(|error| {
+                    Error::Other(format!("reading release times failed: {error}").into())
+                })?;
             let releases = match read {
                 Ok(releases) => releases,
                 Err(error) => return Ok(Err(bad_times(&base.path, &error.to_string()))),
@@ -752,7 +757,7 @@ impl Inner {
         judgement: &min_age::Judgement,
     ) -> Option<Entry> {
         let now = SystemTime::now();
-        let digest = Digest::from_bytes(Sha256::digest(&document.body).into());
+        let digest = self.document_digest(&document.body).await.ok()?;
         // The same filtered bytes as before keep their `Last-Modified`, so a client asking with
         // `If-Modified-Since` (Composer) gets 304; new ones are modified now, whatever the
         // document's own date, since a version maturing changes them while it stays the same.
@@ -945,7 +950,7 @@ impl Inner {
             Ok(Err(_)) | Err(Error::NotFound) => return Ok(()),
             Err(error) => return Err(error),
         };
-        let content = Digest::from_bytes(Sha256::digest(&read.document.body).into());
+        let content = self.document_digest(&read.document.body).await?;
         let entry = match self.lookup(base_key).await? {
             Some(Cached::Entry(entry)) => Some(entry.digest),
             _ => None,
