@@ -36,11 +36,10 @@ real servers, which run only in CI), beside `insn` (Performance, below). A faili
 its task locally to reproduce it. The check that must pass is the one named `ci`, which waits for
 the others. A change to documentation alone skips the Rust jobs, and `ci` still reports.
 
-**File size.** No `.rs` file may exceed 1000 lines (`wc -l`). Files already over are listed in
-`.loc-allowlist` and may not grow past their count. Split what you add into its own module, by
-responsibility, with a doc comment saying what it owns (never `part2.rs`), as a pure move that
-keeps `cargo test -- --list` identical. Only a maintainer raises a count, with the reason in the
-commit message; a listed file brought under the limit has its entry removed.
+**File size.** No `.rs` file may exceed 1000 lines (`wc -l`), with no exceptions. A change that
+would take a file past it splits the file first: into modules by responsibility, each with a doc
+comment saying what it owns (never `part2.rs`), as a pure move that keeps `cargo test -- --list`
+identical.
 
 ## Tests
 

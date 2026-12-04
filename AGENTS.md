@@ -67,12 +67,8 @@ SBOM and attestations for a person to publish. Try it with `gh workflow run rele
 <branch> -f dry_run=true`, which publishes nothing.
 **File size** (`lint:loc`, `scripts/loc-gate.sh`): no `.rs` file may exceed 1000 lines, counted raw
 (`wc -l`: blank and comment lines count, since a reader scrolls through them and they cannot be used
-to game the count). Other files (docs, golden files, lockfiles) are exempt. Files that were already
-over the limit are listed in `.loc-allowlist` with their line count, which they may not grow past;
-the list only shrinks. A file grows past its count: split what you are adding into its own module,
-or the lead raises the count with the reason in the commit message (`mise run lint:loc:reseed`
-rewrites every listed count from the tree, dropping files now within the limit; it never adds one).
-A listed file now within the limit: the task says so, and its entry is removed. Split by
+to game the count). Other files (docs, golden files, lockfiles) are exempt. There are no exceptions
+and no allowlist: a change that would take a file past the limit splits it first. Split by
 responsibility into well-named modules, each with a doc comment saying what it owns (never arbitrary
 chunks or `part2.rs`), as pure moves with the fewest visibility changes, and keep
 `cargo test -- --list` identical before and after.

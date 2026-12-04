@@ -521,14 +521,9 @@ description = "vacuum over the OpenAPI documents generated from the sample confi
 run = "vacuum lint --details --no-banner --fail-severity error crates/cachedaddy/tests/golden/openapi.json crates/cachedaddy/tests/golden/admin-openapi.json"
 
 [tasks."lint:loc"]
-description = "Fail if a Rust file is over 1000 lines, or one on .loc-allowlist grows past its count"
-# Raw lines, comments and blanks included; scripts/loc-gate.sh says why and what fails.
+description = "Fail if a Rust file is over 1000 lines"
+# Raw lines, comments and blanks included; scripts/loc-gate.sh says why.
 run = "scripts/loc-gate.sh"
-
-[tasks."lint:loc:reseed"]
-description = "Rewrite .loc-allowlist with the listed files' current counts, dropping those now within the limit"
-# For the lead, when growth of a listed file was accepted (never adds a file), then lint:loc.
-run = "scripts/loc-gate.sh --reseed"
 
 [tasks."audit"]
 description = "RustSec advisories against Cargo.lock (fetches the advisory database)"
