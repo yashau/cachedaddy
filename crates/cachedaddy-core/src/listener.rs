@@ -29,7 +29,7 @@ use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Notify, Semaphore};
 use tokio::time::{Instant, Sleep};
-use tokio_rustls::LazyConfigAcceptor;
+use tokio_rustls::TlsAcceptor;
 use tracing::{debug, info, warn};
 
 use crate::body::RequestBody;
@@ -38,10 +38,10 @@ use crate::linger::Linger;
 use crate::net::{AddrPrefix, allowed};
 use crate::settings::{self, KeyExchange, TlsSource};
 
-/// A listener's TLS: its configurations, and its handshakes' counters.
+/// A listener's TLS: the acceptor, and its handshakes' counters.
 #[derive(Clone)]
 pub(crate) struct Tls {
-    configs: Configs,
+    acceptor: TlsAcceptor,
     handshakes: Arc<cachedaddy_tls::ServerHandshakes>,
 }
 
@@ -62,7 +62,7 @@ impl Tls {
             ),
         }
         Self {
-            configs: Configs::new(resolver, kx),
+            acceptor: acceptor(resolver, kx),
             handshakes: cachedaddy_tls::ServerHandshakes::for_listener(listener),
         }
     }
@@ -197,50 +197,14 @@ fn files(cert: &Path, key: &Path) -> Result<Arc<dyn ResolvesServerCert>, String>
     Ok(Arc::new(SingleCertAndKey::from(certified)))
 }
 
-/// A listener's two TLS configurations, alike but for whose cipher suite order wins: both answer
-/// with one certificate, accept one key exchange's groups and offer HTTP/2 and HTTP/1.1 by ALPN.
-#[derive(Clone)]
-struct Configs {
-    /// The listener's order ([`cachedaddy_tls::cipher_suites`]): AES-128-GCM first.
-    server_order: Arc<rustls::ServerConfig>,
-    /// The client's, for a client that leads with ChaCha20-Poly1305 (no AES instructions).
-    client_order: Arc<rustls::ServerConfig>,
-}
-
-impl Configs {
-    fn new(resolver: Arc<dyn ResolvesServerCert>, kx: KeyExchange) -> Self {
-        let config = |resolver, ignore_client_order| {
-            let mut config = cachedaddy_tls::server_builder(kx)
-                .with_no_client_auth()
-                .with_cert_resolver(resolver);
-            config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
-            config.ignore_client_order = ignore_client_order;
-            Arc::new(config)
-        };
-        Self {
-            server_order: config(Arc::clone(&resolver), true),
-            client_order: config(resolver, false),
-        }
-    }
-
-    /// The configuration for a client whose hello offers `suites`.
-    fn for_suites(&self, suites: &[rustls::CipherSuite]) -> Arc<rustls::ServerConfig> {
-        if cachedaddy_tls::leads_with_chacha(suites) {
-            Arc::clone(&self.client_order)
-        } else {
-            Arc::clone(&self.server_order)
-        }
-    }
-
-    /// The handshake on `stream`: the client's hello, read first, picks the configuration.
-    async fn accept<IO>(&self, stream: IO) -> io::Result<tokio_rustls::server::TlsStream<IO>>
-    where
-        IO: AsyncRead + AsyncWrite + Unpin,
-    {
-        let start = LazyConfigAcceptor::new(rustls::server::Acceptor::default(), stream).await?;
-        let config = self.for_suites(start.client_hello().cipher_suites());
-        start.into_stream(config).await
-    }
+/// Builds a TLS acceptor answering with `resolver`'s certificate, accepting `kx`'s key exchange
+/// groups, offering HTTP/2 and HTTP/1.1 by ALPN.
+fn acceptor(resolver: Arc<dyn ResolvesServerCert>, kx: KeyExchange) -> TlsAcceptor {
+    let mut config = cachedaddy_tls::server_builder(kx)
+        .with_no_client_auth()
+        .with_cert_resolver(resolver);
+    config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    TlsAcceptor::from(Arc::new(config))
 }
 
 /// One accepted connection, as services see it.
@@ -609,7 +573,7 @@ async fn setup(
 ) -> io::Result<(Prefixed<Box<dyn Io>>, bool, bool)> {
     let (mut io, tls, alpn): (Box<dyn Io>, bool, Option<bool>) = match &settings.tls {
         Some(tls) => {
-            let stream = match tls.configs.accept(stream).await {
+            let stream = match tls.acceptor.accept(stream).await {
                 Ok(stream) => stream,
                 Err(error) => {
                     if tls.handshakes.failed(&error) {

@@ -10,8 +10,8 @@
 //! - [`KeyExchange`] says which groups a configuration offers or accepts: `pq-only`
 //!   (X25519MLKEM768 alone, so TLS 1.3 only) or `pq-first` (X25519MLKEM768, then X25519, P-256
 //!   and P-384). Listeners default to `pq-only`, outbound clients to `pq-first` ([`outbound`]).
-//! - [`cipher_suites`] are AES-128-GCM, AES-256-GCM and ChaCha20-Poly1305 in that order of a
-//!   listener's preference, AES-GCM from whichever library is faster on the CPU ([`AesGcm`]).
+//! - [`cipher_suites`] are aws-lc-rs's, AES-GCM from whichever library is faster on the CPU
+//!   ([`AesGcm`]).
 //! - [`ServerHandshakes`] counts a listener's handshakes by group, and those refused for want of
 //!   a shared group, without a lock.
 //! - Outbound handshakes are counted by client, host and group ([`client_handshake`]): by
@@ -177,93 +177,42 @@ pub fn aes_gcm() -> AesGcm {
     *CHOSEN.get_or_init(|| AesGcmFeatures::detect().faster())
 }
 
-/// The cipher suites of every configuration, in the order a listener prefers them: TLS 1.3's
-/// AES-128-GCM, AES-256-GCM, ChaCha20-Poly1305, then TLS 1.2's the same way (ECDSA certificates
-/// before RSA), AES-GCM from [`aes_gcm`]. AES-128-GCM first: ten AES rounds against
-/// AES-256-GCM's fourteen, a sixth to a fifth less of the cipher's time on every byte served.
-/// A key search by a quantum computer is what separates the two: AES-128 is the yardstick of
-/// NIST's first post-quantum security category, AES-256 of its fifth, and X25519MLKEM768 sits
-/// in the third. A client that wants AES-256-GCM alone still gets it. ChaCha20-Poly1305 last:
-/// on a CPU with AES instructions it costs the server about a third more per byte, so a
-/// listener takes it first only from a client that asks for it first ([`leads_with_chacha`]).
+/// The cipher suites of every configuration: aws-lc-rs's own, in its order (TLS 1.3's
+/// AES-256-GCM, AES-128-GCM, ChaCha20-Poly1305, then TLS 1.2's), with AES-GCM from
+/// [`aes_gcm`]. Listeners follow the client's order.
 #[must_use]
 pub fn cipher_suites() -> Vec<rustls::SupportedCipherSuite> {
     cipher_suites_with(aes_gcm())
 }
 
-/// [`cipher_suites`] with AES-GCM from `aes`.
+/// [`cipher_suites`] with AES-GCM from `aes`: aws-lc-rs's suites, each AES-GCM one swapped for
+/// *ring*'s of the same id under [`AesGcm::Ring`]. ChaCha20-Poly1305 stays aws-lc-rs's.
 #[must_use]
 pub fn cipher_suites_with(aes: AesGcm) -> Vec<rustls::SupportedCipherSuite> {
-    use rustls::crypto::aws_lc_rs::cipher_suite as lc;
-    use rustls::crypto::ring::cipher_suite as ring;
-    let (aes13, aes12) = match aes {
-        AesGcm::AwsLc => (
-            [lc::TLS13_AES_128_GCM_SHA256, lc::TLS13_AES_256_GCM_SHA384],
-            [
-                lc::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
-                lc::TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
-                lc::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
-                lc::TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,
-            ],
-        ),
-        AesGcm::Ring => (
-            [
-                ring::TLS13_AES_128_GCM_SHA256,
-                ring::TLS13_AES_256_GCM_SHA384,
-            ],
-            [
-                ring::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
-                ring::TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
-                ring::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
-                ring::TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,
-            ],
-        ),
-    };
-    vec![
-        aes13[0],
-        aes13[1],
-        lc::TLS13_CHACHA20_POLY1305_SHA256,
-        aes12[0],
-        aes12[1],
-        lc::TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256,
-        aes12[2],
-        aes12[3],
-        lc::TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256,
-    ]
-}
-
-/// Whether a client's offer puts ChaCha20-Poly1305 before AES-GCM: the first suite it offers
-/// that [`cipher_suites`] has (skipping GREASE and the rest) is a ChaCha20-Poly1305 one. A
-/// client does so when its CPU has no AES instructions, and AES-GCM would then cost it several
-/// times what ChaCha20-Poly1305 does; a listener follows the client's order for it and its own
-/// for every other.
-#[must_use]
-pub fn leads_with_chacha(offered: &[rustls::CipherSuite]) -> bool {
     use rustls::CipherSuite as S;
-    offered
-        .iter()
-        .find(|suite| {
-            matches!(
-                suite,
+    let suites = aws_lc_rs::default_provider().cipher_suites;
+    if aes == AesGcm::AwsLc {
+        return suites;
+    }
+    suites
+        .into_iter()
+        .map(|suite| {
+            let aes_gcm = matches!(
+                suite.suite(),
                 S::TLS13_AES_128_GCM_SHA256
                     | S::TLS13_AES_256_GCM_SHA384
-                    | S::TLS13_CHACHA20_POLY1305_SHA256
                     | S::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256
                     | S::TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384
-                    | S::TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256
                     | S::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256
                     | S::TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384
-                    | S::TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256
-            )
+            );
+            rustls::crypto::ring::ALL_CIPHER_SUITES
+                .iter()
+                .copied()
+                .find(|ring| aes_gcm && ring.suite() == suite.suite())
+                .unwrap_or(suite)
         })
-        .is_some_and(|suite| {
-            matches!(
-                suite,
-                S::TLS13_CHACHA20_POLY1305_SHA256
-                    | S::TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256
-                    | S::TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256
-            )
-        })
+        .collect()
 }
 
 /// A server configuration on [`provider`]`(kx)` and `kx`'s protocol versions, to be given its

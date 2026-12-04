@@ -11,8 +11,8 @@ use tokio::net::{TcpListener, TcpStream};
 
 use super::{
     AesGcm, AesGcmFeatures, KeyExchange, Observed, ServerHandshakes, cipher_suites,
-    cipher_suites_with, client_builder_with, client_config, client_counts, leads_with_chacha,
-    observed_provider, provider, server_builder,
+    cipher_suites_with, client_builder_with, client_config, client_counts, observed_provider,
+    provider, server_builder,
 };
 
 /// A certificate for `localhost` and the roots that trust it.
@@ -316,38 +316,34 @@ fn aes_gcm_is_rings_only_with_vaes_and_avx2_but_not_avx512() {
 }
 
 #[test]
-fn cipher_suites_prefer_aes_128_gcm_then_aes_256_gcm_then_chacha20() {
-    use rustls::CipherSuite as S;
+fn cipher_suites_keep_aws_lc_rs_order_with_aes_gcm_from_the_chosen_library() {
+    let defaults = rustls::crypto::aws_lc_rs::default_provider().cipher_suites;
+    let ring = rustls::crypto::ring::ALL_CIPHER_SUITES;
     for aes in [AesGcm::AwsLc, AesGcm::Ring] {
         let suites = cipher_suites_with(aes);
+        // The same suites in the same order: listeners follow the client's order anyway, and
+        // clients offer what aws-lc-rs offers.
         assert_eq!(
             suites
                 .iter()
                 .map(rustls::SupportedCipherSuite::suite)
                 .collect::<Vec<_>>(),
-            [
-                S::TLS13_AES_128_GCM_SHA256,
-                S::TLS13_AES_256_GCM_SHA384,
-                S::TLS13_CHACHA20_POLY1305_SHA256,
-                S::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
-                S::TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
-                S::TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256,
-                S::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
-                S::TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,
-                S::TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256,
-            ],
+            defaults
+                .iter()
+                .map(rustls::SupportedCipherSuite::suite)
+                .collect::<Vec<_>>(),
             "{aes:?}"
         );
-        // AES-GCM is the chosen library's; ChaCha20-Poly1305 is always aws-lc-rs's.
-        let want = match aes {
-            AesGcm::Ring => rustls::crypto::ring::cipher_suite::TLS13_AES_128_GCM_SHA256,
-            AesGcm::AwsLc => rustls::crypto::aws_lc_rs::cipher_suite::TLS13_AES_128_GCM_SHA256,
-        };
-        assert!(same(suites[0], want), "{aes:?}: {:?}", suites[0]);
-        assert!(same(
-            suites[2],
-            rustls::crypto::aws_lc_rs::cipher_suite::TLS13_CHACHA20_POLY1305_SHA256
-        ));
+        for (suite, default) in suites.iter().zip(&defaults) {
+            let name = format!("{:?}", suite.suite());
+            let from_ring = aes == AesGcm::Ring && name.contains("_GCM_");
+            let want = if from_ring {
+                *ring.iter().find(|r| r.suite() == suite.suite()).unwrap()
+            } else {
+                *default
+            };
+            assert!(same(*suite, want), "{aes:?}: {name} from the wrong library");
+        }
     }
     // Every configuration starts from them.
     let suites = cipher_suites();
@@ -356,27 +352,4 @@ fn cipher_suites_prefer_aes_128_gcm_then_aes_256_gcm_then_chacha20() {
         assert_eq!(offered.len(), suites.len());
         assert!(offered.iter().zip(&suites).all(|(a, b)| same(*a, *b)));
     }
-}
-
-#[test]
-fn a_client_leads_with_chacha_when_its_first_known_suite_is_chacha20() {
-    use rustls::CipherSuite as S;
-    let grease = S::Unknown(0x0a0a);
-    let chacha13 = S::TLS13_CHACHA20_POLY1305_SHA256;
-    assert!(leads_with_chacha(&[
-        grease,
-        chacha13,
-        S::TLS13_AES_128_GCM_SHA256
-    ]));
-    assert!(leads_with_chacha(&[
-        S::TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256
-    ]));
-    assert!(!leads_with_chacha(&[
-        grease,
-        S::TLS13_AES_256_GCM_SHA384,
-        chacha13
-    ]));
-    assert!(!leads_with_chacha(&[S::TLS13_AES_128_GCM_SHA256]));
-    assert!(!leads_with_chacha(&[grease]));
-    assert!(!leads_with_chacha(&[]));
 }
