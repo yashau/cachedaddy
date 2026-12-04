@@ -4591,7 +4591,9 @@ it is normalised to its canonical form, routes to a cache whose `hosts` lists th
 (written without brackets, `hosts = ["2001:db8::1"]`, any spelling), and makes a `base_url` with
 the brackets (`http://[2001:db8::1]:8080`), so every rewritten document (npm, PyPI, Composer,
 Helm and the rest) links to a valid URL. A literal with a zone, or without brackets, is no
-authority (400).
+authority (400). Clients differ: curl, pip and apt take a bracketed literal; npm (9 and 11)
+does not (it looks the bracketed text up as a name), so give an npm registry a name with an AAAA
+record.
 
 **Upstreams.** An upstream URL may name an IPv6 literal (`http://[2001:db8::5]:8080/`), and
 `fetch.upstreams` keys match it, with or without a port. The dialer resolves a name's A and AAAA
@@ -4621,7 +4623,24 @@ listener's port), sign that authority, and stream over IPv6 as over IPv4.
 **Tests.** In process, on `[::1]` (a test without IPv6 loopback passes, printing `SKIPPED`):
 dual-stack and IPv6-only listeners, sockets passed with either `IPV6_V6ONLY`, IPv6 hosts and
 `base_url`, forwarded IPv6 clients and hosts with v6 allowlists and `anonymous_from`, the
-NAT64 guard, and the configuration checks.
+NAT64 guard, and the configuration checks. Checked on the test VMs, over unique local addresses
+on one network segment (`tests/e2e/ipv6.sh`):
+- Two replicas on `[::]` with PostgreSQL (`hostaddr`, TLS) and S3 (`http://[...]:9000`) reached
+  over IPv6 alone, an upstream bound to an IPv6 address alone: curl (by literal, a second
+  spelling, and IPv4 through the same socket, logged as IPv4), pip and apt by literal, npm by a
+  name with only an AAAA record; an allowlist by IPv6 address admitting and refusing; nginx over
+  IPv6 setting `Forwarded: for="[...]"`, the forwarded client judged by its prefix; a second
+  replica streaming an object in flight from the first over `[...]:9465`, the bytes equal.
+- systemd-socket-activate on `[::]`, served over both families; the same socket with
+  `ipv6_only = true` refused; a handover on `[::]` with 400 requests over both families during
+  it, none failed.
+- k3s 1.34 single-stack IPv6 (pods and Services IPv6 alone, `ipFamilyPolicy: SingleStack`): two
+  pods ready through their probes, the client and admin Services answering an in-cluster client
+  by name, a NodePort from another host, and one pod streaming from the other by its advertised
+  `http://[<pod IP>]:9465`.
+- NAT64 (tayga, a network-specific `/96`): an IPv4-only upstream reached through it; with the
+  prefix in `fetch.nat64_prefixes`, a redirect to a private IPv4 address behind it refused and
+  one to a public address followed; without it, both refused as unique local.
 
 ## Observability
 
