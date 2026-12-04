@@ -6,7 +6,10 @@ use std::time::{Duration, SystemTime};
 use super::Harness;
 
 /// The access lines' fields, as JSON, waiting for `count` of them.
-async fn access_fields(captured: &crate::tests::Captured, count: usize) -> Vec<serde_json::Value> {
+pub(super) async fn access_fields(
+    captured: &crate::tests::Captured,
+    count: usize,
+) -> Vec<serde_json::Value> {
     crate::tests::access::access_lines(captured, count)
         .await
         .iter()

@@ -17,7 +17,7 @@ use super::{
 use crate::deny::DenyList;
 use crate::fetch::memory::Cached;
 use crate::fetch::{Hot, Inner, Lookup, plain, with_outcome};
-use crate::handler::{Response, Served};
+use crate::handler::Response;
 use crate::min_age::{self, Mode, Policy};
 use crate::route::Route;
 
@@ -100,7 +100,7 @@ impl Inner {
                 .serve_filtered(route, request, &base_plan, &key, &entry, left, None, now)
                 .await?
             {
-                return Ok(Judged::Answer(response));
+                return Ok(Judged::Answer(Box::new(response)));
             }
         }
         // One derivation per filtered entry at a time; those waiting find its result.
@@ -138,7 +138,7 @@ impl Inner {
                 deriving.remove(&key);
             }
         }
-        answer.map(Judged::Answer)
+        answer.map(|answer| Judged::Answer(Box::new(answer)))
     }
 
     /// The filtered entry and the document's, when the document is fresh, the filtered entry was
@@ -216,7 +216,7 @@ impl Inner {
                 Lookup::Client,
             )
             .await?;
-        let served = response.extensions().get::<Served>().cloned();
+        let served_at = response.body().note().served.as_ref().map(|s| s.fetched_at);
         let warning = response.headers().get(header::WARNING).cloned();
         let path = base.path.clone();
         let read = match self.read(&path, response).await {
@@ -233,7 +233,7 @@ impl Inner {
             Err(error) => return Err(error),
         };
         let made_from = self.document_digest(&read.document.body).await?;
-        let fetched_at = match served.and_then(|served| served.fetched_at) {
+        let fetched_at = match served_at.flatten() {
             Some(at) => Some(at),
             // A miss: its entry is committed by now, or soon.
             None => match self.lookup(&base_key).await? {

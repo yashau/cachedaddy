@@ -22,7 +22,7 @@ const CLIENT_GONE: &str = "client_gone";
 impl Drop for Record {
     fn drop(&mut self) {
         if !self.written {
-            self.outcome = Some(Outcome {
+            self.note.outcome = Some(Outcome {
                 result: CLIENT_GONE,
                 upstream: None,
             });
@@ -46,12 +46,16 @@ impl Tap for Record {
         let elapsed = self.started.elapsed();
         let cache = self.cache.as_ref().map(|route| route.name.as_str());
         // A handler that does not say what it did.
-        let result = self.outcome.map_or("unknown", |outcome| outcome.result);
+        let result = self
+            .note
+            .outcome
+            .map_or("unknown", |outcome| outcome.result);
         let upstream_ms = self
+            .note
             .outcome
             .and_then(|outcome| outcome.upstream)
             .map(|upstream| upstream.as_secs_f64() * 1000.0);
-        let served = self.served.as_ref();
+        let served = self.note.served.as_ref();
         let key = served.map(|served| served.key.as_str());
         let fetched_at_ms = served.and_then(|served| unix_ms(served.fetched_at?));
         let stale_fetched_at_ms = served.and_then(|served| unix_ms(served.stale_fetched_at?));
@@ -94,8 +98,8 @@ impl Tap for Record {
             key,
             fetched_at_ms,
             stale_fetched_at_ms,
-            min_age = self.min_age.map(|note| note.decision),
-            min_age_held = self.min_age.map(|note| note.held),
+            min_age = self.note.min_age.map(|note| note.decision),
+            min_age_held = self.note.min_age.map(|note| note.held),
             principal = self.principal.as_deref(),
             client = addr::AddrText::new(self.client).as_str(),
             trace_id = self.trace_id.as_str(),

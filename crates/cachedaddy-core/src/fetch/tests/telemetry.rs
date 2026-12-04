@@ -1,13 +1,15 @@
 //! Requests through the real server with an exporter taking spans: one trace per request, with
 //! child spans for the lookup, the fetch, each upstream call and the write; `traceparent` to an
-//! upstream only when its cache says so; requests that never wait on an exporter.
+//! upstream only when its cache says so; requests that never wait on an exporter; access lines
+//! that keep what was done with a request whose error the protocol worded.
 
 use std::time::Duration;
 
 use cachedaddy_api::{SpanKind, SpanRecord, Value};
 use tokio::time::Instant;
 
-use super::{Harness, Setup};
+use super::logging::access_fields;
+use super::{Harness, Reply, Setup};
 use crate::settings::Fetch;
 use crate::telemetry::tests::{ALL, Answer, Receiver, Recorder, held, install};
 use crate::telemetry::{Reason, Signal};
@@ -243,4 +245,28 @@ async fn requests_never_wait_on_an_exporter_that_hangs() {
     telemetry
         .shutdown(Instant::now() + Duration::from_millis(100))
         .await;
+}
+
+#[tokio::test]
+async fn an_error_the_protocol_words_keeps_its_result_and_entry_in_the_access_line() {
+    let (captured, _logging) = crate::tests::access::capture();
+    let h = Harness::new().await;
+    let missing = h.get("/j/unexplained").await;
+    assert!(
+        missing.text().starts_with("{\"status\":404,"),
+        "{missing:?}"
+    );
+    let refused = Reply::read(h.send("DELETE", "/j/x", &[]).await).await;
+    assert!(
+        refused.text().starts_with("{\"status\":405,"),
+        "{refused:?}"
+    );
+    let fields = access_fields(&captured, 2).await;
+    let results: Vec<&str> = fields
+        .iter()
+        .map(|f| f["result"].as_str().unwrap())
+        .collect();
+    assert_eq!(results, ["miss", "rejected"], "{fields:#?}");
+    assert_eq!(fields[0]["key"], "j/unexplained", "{fields:#?}");
+    h.stop().await;
 }
