@@ -71,7 +71,10 @@ pub async fn shared_budgets_keep_their_limit<H: MetadataHarness>() {
         let store = Arc::clone(if i % 2 == 0 { &store } else { &replica });
         let key = format!("raced-{}", i % 16);
         takes.push(tokio::spawn(async move {
-            (i % 16, grant(&*store, take(&key, 50, hour, 1 + i % 3)).await)
+            (
+                i % 16,
+                grant(&*store, take(&key, 50, hour, 1 + i % 3)).await,
+            )
         }));
     }
     let mut granted = [0; 16];
