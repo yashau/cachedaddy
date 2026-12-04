@@ -301,6 +301,35 @@ impl Authority {
     }
 }
 
+impl Authority {
+    /// Appends the authority to `out`, as [`fmt::Display`] writes it, without the formatting
+    /// machinery: a hit's base URL is made of it.
+    pub(crate) fn push_to(&self, out: &mut String) {
+        if self.host.contains(':') {
+            out.push('[');
+            out.push_str(&self.host);
+            out.push(']');
+        } else {
+            out.push_str(&self.host);
+        }
+        if let Some(port) = self.port {
+            out.push(':');
+            let mut digits = [0u8; 5];
+            let mut at = digits.len();
+            let mut n = port;
+            loop {
+                at -= 1;
+                digits[at] = b'0' + u8::try_from(n % 10).unwrap_or(0);
+                n /= 10;
+                if n == 0 {
+                    break;
+                }
+            }
+            out.extend(digits[at..].iter().map(|&digit| char::from(digit)));
+        }
+    }
+}
+
 impl fmt::Display for Authority {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         if self.host.contains(':') {
@@ -318,6 +347,23 @@ impl fmt::Display for Authority {
 #[cfg(test)]
 mod tests {
     use super::{Authority, interned};
+
+    #[test]
+    fn an_authority_is_appended_as_displayed() {
+        for (text, scheme) in [
+            ("npm.example.org", "https"),
+            ("npm.example.org:8443", "https"),
+            ("npm.example.org:1", "http"),
+            ("npm.example.org:65535", "http"),
+            ("[2001:db8::1]:8080", "http"),
+            ("[2001:db8::1]", "https"),
+        ] {
+            let authority = Authority::parse(text, scheme).unwrap();
+            let mut out = String::from("x");
+            authority.push_to(&mut out);
+            assert_eq!(out, format!("x{authority}"), "{text}");
+        }
+    }
 
     #[test]
     fn a_name_is_kept_once() {

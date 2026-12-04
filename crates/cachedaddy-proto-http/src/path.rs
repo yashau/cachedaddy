@@ -19,32 +19,31 @@ pub(crate) fn normalise(path: &str) -> Result<String> {
     let rest = path
         .strip_prefix('/')
         .ok_or_else(|| invalid("the path does not start with /"))?;
-    let mut parts: Vec<&str> = rest.split('/').collect();
-    // `split` always yields at least one part; the last is empty when the path ends in `/`.
-    let last = parts.pop().unwrap_or_default();
-    let mut segments = Vec::with_capacity(parts.len() + 1);
-    for part in parts.into_iter().filter(|part| !part.is_empty()) {
-        segments.push(segment(part)?);
-    }
-    let trailing = last.is_empty() && !segments.is_empty();
-    if !last.is_empty() {
-        segments.push(segment(last)?);
-    }
+    // Written into one string as it is checked: a hit's path costs one allocation.
     let mut normal = String::with_capacity(path.len());
-    for segment in &segments {
+    let mut any = false;
+    // `split` always yields at least one part; the last is empty when the path ends in `/`.
+    let mut parts = rest.split('/').peekable();
+    let mut trailing = false;
+    while let Some(part) = parts.next() {
+        if part.is_empty() {
+            trailing = parts.peek().is_none() && any;
+            continue;
+        }
         normal.push('/');
-        normal.push_str(segment);
+        segment(part, &mut normal)?;
+        any = true;
     }
-    if trailing || segments.is_empty() {
+    if trailing || !any {
         normal.push('/');
     }
     Ok(normal)
 }
 
-/// One segment in normal form.
-fn segment(raw: &str) -> Result<String> {
+/// Appends one segment in normal form to `normal`.
+fn segment(raw: &str, normal: &mut String) -> Result<()> {
     let bytes = raw.as_bytes();
-    let mut normal = String::with_capacity(raw.len());
+    let start = normal.len();
     let mut i = 0;
     while i < bytes.len() {
         match bytes[i] {
@@ -77,10 +76,10 @@ fn segment(raw: &str) -> Result<String> {
             }
         }
     }
-    if normal == "." || normal == ".." {
+    if matches!(&normal[start..], "." | "..") {
         return Err(invalid("the path has a . or .. segment"));
     }
-    Ok(normal)
+    Ok(())
 }
 
 const fn unreserved(byte: u8) -> bool {
@@ -93,11 +92,12 @@ fn invalid(message: &str) -> Error {
 
 /// The segments of a normal path, after its leading `/`: `/` is `[""]`, `/a/` is `["a", ""]`.
 pub(crate) fn segments(normal: &str) -> Vec<&str> {
-    normal
-        .strip_prefix('/')
-        .unwrap_or(normal)
-        .split('/')
-        .collect()
+    segments_of(normal).collect()
+}
+
+/// [`segments`], one at a time.
+pub(crate) fn segments_of(normal: &str) -> std::str::Split<'_, char> {
+    normal.strip_prefix('/').unwrap_or(normal).split('/')
 }
 
 #[cfg(test)]
