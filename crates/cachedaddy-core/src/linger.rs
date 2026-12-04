@@ -37,11 +37,10 @@ use std::time::Duration;
 
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
-use tokio::sync::watch;
 use tokio::time::{Instant, Sleep};
 use tracing::debug;
 
-use crate::listener::Phase;
+use crate::listener::{Phase, Watch};
 
 /// How often a waiting connection looks at its send queue again.
 const POLL: Duration = Duration::from_millis(10);
@@ -52,7 +51,7 @@ pub(crate) struct Linger {
     /// How long the send queue may stay the same size before the wait gives up.
     stall: Duration,
     /// The listener's phase: the wait is only for a drain.
-    phase: watch::Receiver<Phase>,
+    phase: Watch,
     /// When bytes were last written: a table read before then is too old to say none are left.
     written: std::time::Instant,
     state: State,
@@ -74,7 +73,7 @@ enum State {
 }
 
 impl Linger {
-    pub(crate) fn new(stream: TcpStream, stall: Duration, phase: watch::Receiver<Phase>) -> Self {
+    pub(crate) fn new(stream: TcpStream, stall: Duration, phase: Watch) -> Self {
         Self {
             stream,
             stall,
@@ -159,7 +158,7 @@ impl AsyncWrite for Linger {
         loop {
             match &mut this.state {
                 State::Open => {
-                    let draining = *this.phase.borrow() != Phase::Running;
+                    let draining = this.phase.now() != Phase::Running;
                     let socket = draining.then(|| Socket::of(&this.stream)).flatten();
                     // Nothing in flight (an idle keep-alive connection): close at once, without
                     // waiting for the FIN's own acknowledgement.

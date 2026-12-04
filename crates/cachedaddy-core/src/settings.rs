@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use cachedaddy_api::{ByteSize, HumanDuration, InstanceName, Secret};
+pub use cachedaddy_tls::KeyExchange;
 use serde::{Deserialize, Serialize};
 
 use crate::net::AddrPrefix;
@@ -20,8 +21,15 @@ pub struct Listener {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<InstanceName>,
     /// Where it listens, such as `[::]:443`. Unique among listeners, so it is also what
-    /// identifies a listener across a reload.
+    /// identifies a listener across a reload. `[::]` takes IPv4 clients too (as
+    /// `::ffff:a.b.c.d`, matched by their IPv4 prefixes), whatever the system's
+    /// `net.ipv6.bindv6only`, unless `ipv6_only`.
     pub address: SocketAddr,
+    /// For an IPv6 address: take IPv6 clients alone (`IPV6_V6ONLY`), so a separate listener on
+    /// `0.0.0.0` and the same port can take IPv4. Off by default: one `[::]` listener serves
+    /// both families. A change needs a restart.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ipv6_only: bool,
     /// Client address prefixes allowed; empty allows all.
     #[serde(default)]
     pub allow: Vec<AddrPrefix>,
@@ -124,6 +132,37 @@ pub struct Tls {
     /// The name of a certificate ACME keeps, swapped in on every renewal without a restart.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub certificate: Option<String>,
+    /// The key exchange clients must offer: `pq-only` (the default: X25519MLKEM768, over TLS
+    /// 1.3; a client without it fails the handshake) or `pq-first` (X25519MLKEM768 for clients
+    /// that offer it, else X25519, P-256 or P-384, and TLS 1.2), the escape hatch for clients
+    /// whose TLS library has no ML-KEM yet.
+    #[serde(default = "pq_only")]
+    pub key_exchange: KeyExchange,
+}
+
+const fn pq_only() -> KeyExchange {
+    KeyExchange::PqOnly
+}
+
+/// `[outbound]`: the TLS of every connection cachedaddy makes (upstreams, the S3 and
+/// PostgreSQL stores, ACME and its DNS providers, exporters, issuers' keys), unless a setting
+/// of its own says otherwise (a cache's `fetch.upstreams`). Restart-only: clients take it when
+/// they are built.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Outbound {
+    /// `pq-first` (the default: X25519MLKEM768 offered first, classical groups for a server
+    /// without it, each such fallback counted and warned of once per host) or `pq-only` (a
+    /// server without X25519MLKEM768 is refused).
+    pub key_exchange: KeyExchange,
+}
+
+impl Default for Outbound {
+    fn default() -> Self {
+        Self {
+            key_exchange: KeyExchange::PqFirst,
+        }
+    }
 }
 
 /// Where a listener's certificate comes from, once [`Tls`] is checked.
@@ -148,6 +187,7 @@ impl Tls {
             cert: Some(cert),
             key: Some(key),
             certificate: None,
+            key_exchange: KeyExchange::PqOnly,
         }
     }
 
@@ -158,6 +198,7 @@ impl Tls {
             cert: None,
             key: None,
             certificate: Some(name.into()),
+            key_exchange: KeyExchange::PqOnly,
         }
     }
 
@@ -207,6 +248,7 @@ impl Listener {
         Self {
             name: None,
             address,
+            ipv6_only: false,
             allow: Vec::new(),
             trusted_proxies: Vec::new(),
             forwarded_headers: ForwardedHeaders::default(),
@@ -265,7 +307,10 @@ pub struct Internal {
     /// Where it listens, such as `0.0.0.0:9465`.
     pub address: SocketAddr,
     /// The `host:port` other replicas dial, recorded in the fetch leases this replica holds:
-    /// its pod IP on Kubernetes. Default: `address`, unless that is a wildcard or port 0.
+    /// its pod IP on Kubernetes. An IPv6 address with a port is bracketed
+    /// (`[2001:db8::5]:9465`); a bare IP address of either family (`2001:db8::5`, as the
+    /// downward API gives `status.podIP`) takes `address`'s port. Default: `address`, unless
+    /// that is a wildcard or port 0.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub advertise: Option<String>,
     /// The cluster's shared secret, at least 32 bytes: requests between replicas are signed
@@ -319,7 +364,12 @@ impl Internal {
     #[must_use]
     pub fn advertised(&self) -> Option<String> {
         match &self.advertise {
-            Some(advertise) => Some(advertise.clone()),
+            // A bare IP address (a pod's, from the downward API, of either family) takes the
+            // listener's port, an IPv6 one in brackets.
+            Some(advertise) => Some(advertise.parse::<std::net::IpAddr>().map_or_else(
+                |_| advertise.clone(),
+                |ip| SocketAddr::new(ip, self.address.port()).to_string(),
+            )),
             None if self.address.ip().is_unspecified() || self.address.port() == 0 => None,
             None => Some(self.address.to_string()),
         }
@@ -657,7 +707,9 @@ pub struct Eviction {
     /// reads, as the shortest grace any sweep may use: a read from the blob store that lasts
     /// half of it is leased where every replica's sweep sees it, and the hot index serves an
     /// entry for at most a quarter of it (and a minute) before reading the metadata store again.
-    /// At least 1s; an `orphan_grace` shorter than it is the floor instead.
+    /// At least 1s; an `orphan_grace` shorter than it is the floor instead. A single node (a
+    /// metadata store one process holds, over a filesystem) has no floor: short of room, any
+    /// orphan nothing in the process uses may go.
     pub orphan_grace_min: HumanDuration,
     /// Below this much room in the blob store, orphans are deleted before their grace is out
     /// (down to `orphan_grace_min`), oldest first, until the room is back: a percentage of the
@@ -852,6 +904,12 @@ pub struct Fetch {
     /// fails the fetch, so an upstream cannot point the cache at its own network (SSRF). Empty by
     /// default.
     pub redirect_private: Vec<crate::net::AddrPrefix>,
+    /// The network's NAT64 prefixes besides the well-known `64:ff9b::/96` (RFC 6052 lengths:
+    /// /32, /40, /48, /56, /64 or /96): an address in one, reached by a redirect or token realm
+    /// on another host, is judged as the IPv4 address it translates to, so a public one is
+    /// reached and a private one refused. Empty by default; the local-use prefix
+    /// `64:ff9b:1::/48` is refused as a whole unless the prefix used inside it is listed.
+    pub nat64_prefixes: Vec<crate::net::AddrPrefix>,
     /// How long an upstream 404 or 410 is remembered; `0ms` turns it off. Absent: the protocol's
     /// default.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -889,24 +947,28 @@ pub struct Fetch {
     /// The smallest object fetched in parts; smaller ones, and any object whose upstream does
     /// not offer ranges with a strong validator, are fetched whole.
     pub parts_above: ByteSize,
-    /// Timeouts for particular upstreams, by URL prefix (`"https://mirror.example.org"`, or with
-    /// a path): each key set replaces the table's own for requests to an upstream whose URL it
-    /// prefixes (the longest prefix wins), and for that request's redirects and parts. Keys left
-    /// out are the table's. For a cache that lists several upstreams or mirrors, a slow far one
-    /// given longer, a near one shorter.
-    pub upstreams: BTreeMap<String, UpstreamTimeouts>,
+    /// Settings for particular upstreams, by URL prefix (`"https://mirror.example.org"`, or with
+    /// a path): each key set replaces the table's own (or for `key_exchange`, `[outbound]`'s)
+    /// for requests to an upstream whose URL it prefixes (the longest prefix wins), and for that
+    /// request's redirects and parts. Keys left out are the table's. For a cache that lists
+    /// several upstreams or mirrors, a slow far one given longer, a near one shorter.
+    pub upstreams: BTreeMap<String, UpstreamSettings>,
 }
 
-/// One upstream's timeouts in a cache's `fetch.upstreams`; each one left out is the cache's.
+/// One upstream's settings in a cache's `fetch.upstreams`; each one left out is the cache's.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
-pub struct UpstreamTimeouts {
+pub struct UpstreamSettings {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub connect_timeout: Option<HumanDuration>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub response_timeout: Option<HumanDuration>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub read_timeout: Option<HumanDuration>,
+    /// The key exchange offered to it: `pq-only` refuses a server without X25519MLKEM768
+    /// rather than falling back to classical groups. Absent: `[outbound] key_exchange`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub key_exchange: Option<KeyExchange>,
 }
 
 /// The timeouts one upstream request is made with ([`Fetch::timeouts`]).
@@ -935,6 +997,7 @@ impl Default for Fetch {
             max_redirects: 5,
             redirect_hosts: Vec::new(),
             redirect_private: Vec::new(),
+            nat64_prefixes: Vec::new(),
             negative_ttl: None,
             stale_if_error: HumanDuration(Duration::from_hours(24)),
             revalidate_timeout: None,
@@ -987,24 +1050,7 @@ impl Fetch {
                 format!("must be at most {MAX_REDIRECTS}"),
             ));
         }
-        for (i, pattern) in self.redirect_hosts.iter().enumerate() {
-            let name = pattern.strip_prefix("*.").unwrap_or(pattern);
-            let valid = !name.is_empty()
-                && name.split('.').all(|label| {
-                    !label.is_empty()
-                        && label
-                            .bytes()
-                            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-                });
-            if !valid {
-                problems.push((
-                    format!("redirect_hosts[{i}]"),
-                    format!(
-                        "{pattern:?} is not a lowercase host name, or `*.` and one (`*.example.com`)"
-                    ),
-                ));
-            }
-        }
+        problems.extend(self.redirect_problems());
         for name in self.headers.keys() {
             if http::HeaderName::from_bytes(name.as_bytes()).is_err()
                 || name.bytes().any(|b| b.is_ascii_uppercase())
@@ -1037,10 +1083,11 @@ impl Fetch {
                 ("response_timeout", timeouts.response_timeout),
                 ("read_timeout", timeouts.read_timeout),
             ];
-            if set.iter().all(|(_, value)| value.is_none()) {
+            if set.iter().all(|(_, value)| value.is_none()) && timeouts.key_exchange.is_none() {
                 problems.push((
                     format!("upstreams.{prefix:?}"),
-                    "sets no timeout: give connect_timeout, response_timeout or read_timeout"
+                    "sets nothing: give connect_timeout, response_timeout, read_timeout or \
+                     key_exchange"
                         .to_owned(),
                 ));
             }
@@ -1056,22 +1103,76 @@ impl Fetch {
         problems
     }
 
+    /// What is wrong with `nat64_prefixes` and `redirect_hosts`.
+    fn redirect_problems(&self) -> Vec<(String, String)> {
+        let mut problems = Vec::new();
+        for (i, prefix) in self.nat64_prefixes.iter().enumerate() {
+            if !prefix.address.is_ipv6() || !crate::net::NAT64_LENGTHS.contains(&prefix.len) {
+                problems.push((
+                format!("nat64_prefixes[{i}]"),
+                format!(
+                    "{} is not a NAT64 prefix: an IPv6 prefix of length 32, 40, 48, 56, 64 or 96",
+                    String::from(*prefix)
+                ),
+            ));
+            }
+        }
+        for (i, pattern) in self.redirect_hosts.iter().enumerate() {
+            let name = pattern.strip_prefix("*.").unwrap_or(pattern);
+            // An IP address, in its canonical form (as a redirect's host is compared).
+            let address = pattern
+                .parse::<std::net::IpAddr>()
+                .is_ok_and(|address| address.to_string() == *pattern);
+            let valid = address
+                || !name.is_empty()
+                    && name.split('.').all(|label| {
+                        !label.is_empty()
+                            && label
+                                .bytes()
+                                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+                    });
+            if !valid {
+                problems.push((
+                    format!("redirect_hosts[{i}]"),
+                    format!(
+                        "{pattern:?} is not a lowercase host name, `*.` and one (`*.example.com`), \
+                     or an IP address in its canonical form, without brackets (`2001:db8::1`)"
+                    ),
+                ));
+            }
+        }
+        problems
+    }
+
     /// The timeouts for a request to the upstream at `url`: the cache's, with those of the
     /// longest `upstreams` prefix of it in their place.
     #[must_use]
     pub fn timeouts(&self, url: &str) -> Timeouts {
-        let own = self
-            .upstreams
-            .iter()
-            .filter(|(prefix, _)| prefixes(prefix, url))
-            .max_by_key(|(prefix, _)| prefix.len())
-            .map(|(_, timeouts)| timeouts);
+        let own = self.upstream(url);
         let pick = |own: Option<HumanDuration>, cache: HumanDuration| own.unwrap_or(cache).0;
         Timeouts {
             connect: pick(own.and_then(|t| t.connect_timeout), self.connect_timeout),
             response: pick(own.and_then(|t| t.response_timeout), self.response_timeout),
             read: pick(own.and_then(|t| t.read_timeout), self.read_timeout),
         }
+    }
+
+    /// The key exchange offered to the upstream at `url`: that of the longest `upstreams`
+    /// prefix of it, if it sets one, else `[outbound]`'s ([`cachedaddy_tls::outbound`]).
+    #[must_use]
+    pub fn key_exchange(&self, url: &str) -> KeyExchange {
+        self.upstream(url)
+            .and_then(|own| own.key_exchange)
+            .unwrap_or_else(cachedaddy_tls::outbound)
+    }
+
+    /// The `upstreams` entry for `url`: the longest prefix of it.
+    fn upstream(&self, url: &str) -> Option<&UpstreamSettings> {
+        self.upstreams
+            .iter()
+            .filter(|(prefix, _)| prefixes(prefix, url))
+            .max_by_key(|(prefix, _)| prefix.len())
+            .map(|(_, own)| own)
     }
 
     /// Whether a redirect may lead to `host` (lowercase, no port): one of `redirect_hosts`.
@@ -1093,9 +1194,11 @@ fn prefixes(prefix: &str, url: &str) -> bool {
         return false;
     };
     let rest = &url[rest.len()..];
-    let bare_origin = prefix
-        .split_once("://")
-        .is_some_and(|(_, authority)| !authority.contains(['/', ':']));
+    // A bracketed IPv6 literal's colons are not a port's.
+    let bare_origin = prefix.split_once("://").is_some_and(|(_, authority)| {
+        let host_end = authority.rfind(']').map_or(0, |end| end + 1);
+        !authority.contains('/') && !authority[host_end..].contains(':')
+    });
     prefix.ends_with('/')
         || rest.is_empty()
         || rest.starts_with(['/', '?'])
@@ -1134,7 +1237,7 @@ mod tests {
 
     use cachedaddy_api::HumanDuration;
 
-    use super::{Fetch, Timeouts, UpstreamTimeouts, prefixes};
+    use super::{Fetch, KeyExchange, Timeouts, UpstreamSettings, prefixes};
 
     fn secs(n: u64) -> HumanDuration {
         HumanDuration(Duration::from_secs(n))
@@ -1160,22 +1263,87 @@ mod tests {
     }
 
     #[test]
+    fn an_upstream_prefix_with_an_ipv6_literal_matches_its_ports_and_paths() {
+        assert!(prefixes("http://[2001:db8::1]", "http://[2001:db8::1]/x"));
+        assert!(prefixes(
+            "http://[2001:db8::1]",
+            "http://[2001:db8::1]:8080/x"
+        ));
+        assert!(prefixes(
+            "http://[2001:db8::1]:8080",
+            "http://[2001:db8::1]:8080"
+        ));
+        assert!(!prefixes(
+            "http://[2001:db8::1]:8080",
+            "http://[2001:db8::1]:80800/"
+        ));
+        assert!(!prefixes("http://[2001:db8::1]", "http://[2001:db8::10]/x"));
+        assert!(prefixes(
+            "http://[2001:db8::1]/x",
+            "http://[2001:db8::1]/x/y"
+        ));
+    }
+
+    #[test]
+    fn nat64_prefixes_and_ip_literal_redirect_hosts_are_checked() {
+        let fetch = |nat64: &[&str], hosts: &[&str]| Fetch {
+            nat64_prefixes: nat64
+                .iter()
+                .map(|p| crate::net::AddrPrefix::try_from((*p).to_owned()).unwrap())
+                .collect(),
+            redirect_hosts: hosts.iter().map(|h| (*h).to_owned()).collect(),
+            ..Fetch::default()
+        };
+        assert_eq!(
+            fetch(
+                &["64:ff9b:1::/96", "2001:db8::/32"],
+                &["2001:db8::1", "192.0.2.1"]
+            )
+            .problems(),
+            []
+        );
+        let keys = |fetch: Fetch| {
+            fetch
+                .problems()
+                .into_iter()
+                .map(|(key, _)| key)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            keys(fetch(&["2001:db8::/33", "10.0.0.0/8"], &[])),
+            ["nat64_prefixes[0]", "nat64_prefixes[1]"]
+        );
+        assert_eq!(
+            keys(fetch(
+                &[],
+                &["[2001:db8::1]", "2001:DB8::1", "2001:db8:0::1"]
+            )),
+            [
+                "redirect_hosts[0]",
+                "redirect_hosts[1]",
+                "redirect_hosts[2]"
+            ]
+        );
+    }
+
+    #[test]
     fn an_upstream_takes_its_longest_prefix_and_inherits_the_rest() {
         let fetch = Fetch {
             upstreams: BTreeMap::from([
                 (
                     "https://far.example".to_owned(),
-                    UpstreamTimeouts {
+                    UpstreamSettings {
                         connect_timeout: Some(secs(20)),
                         response_timeout: Some(secs(90)),
                         read_timeout: None,
+                        key_exchange: None,
                     },
                 ),
                 (
                     "https://far.example/slow".to_owned(),
-                    UpstreamTimeouts {
+                    UpstreamSettings {
                         read_timeout: Some(secs(300)),
-                        ..UpstreamTimeouts::default()
+                        ..UpstreamSettings::default()
                     },
                 ),
             ]),
@@ -1202,6 +1370,60 @@ mod tests {
                 read: Duration::from_secs(300),
                 ..cache
             }
+        );
+    }
+
+    #[test]
+    fn an_upstream_may_be_held_to_post_quantum_key_exchange() {
+        let fetch = Fetch {
+            upstreams: BTreeMap::from([
+                (
+                    "https://pq.example".to_owned(),
+                    UpstreamSettings {
+                        key_exchange: Some(KeyExchange::PqOnly),
+                        ..UpstreamSettings::default()
+                    },
+                ),
+                (
+                    "https://pq.example/slow".to_owned(),
+                    UpstreamSettings {
+                        read_timeout: Some(secs(300)),
+                        ..UpstreamSettings::default()
+                    },
+                ),
+            ]),
+            ..Fetch::default()
+        };
+        assert!(fetch.problems().is_empty(), "{:?}", fetch.problems());
+        assert_eq!(
+            fetch.key_exchange("https://pq.example/a"),
+            KeyExchange::PqOnly
+        );
+        // `[outbound]`'s, pq-first unless the process set another.
+        assert_eq!(
+            fetch.key_exchange("https://other.example/a"),
+            cachedaddy_tls::outbound()
+        );
+        // The longest prefix alone, as for the timeouts.
+        assert_eq!(
+            fetch.key_exchange("https://pq.example/slow/b"),
+            cachedaddy_tls::outbound()
+        );
+        let empty = Fetch {
+            upstreams: BTreeMap::from([(
+                "https://pq.example".to_owned(),
+                UpstreamSettings::default(),
+            )]),
+            ..Fetch::default()
+        };
+        assert_eq!(
+            empty.problems(),
+            [(
+                "upstreams.\"https://pq.example\"".to_owned(),
+                "sets nothing: give connect_timeout, response_timeout, read_timeout or \
+                 key_exchange"
+                    .to_owned()
+            )]
         );
     }
 }

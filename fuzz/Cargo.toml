@@ -28,22 +28,27 @@ cachedaddy-jwt.workspace = true
 cachedaddy-proto-actions.workspace = true
 cachedaddy-proto-apt.workspace = true
 cachedaddy-proto-composer.workspace = true
+cachedaddy-proto-conda.workspace = true
 cachedaddy-proto-crates.workspace = true
 cachedaddy-proto-git.workspace = true
 cachedaddy-proto-go.workspace = true
 cachedaddy-proto-helm.workspace = true
+cachedaddy-proto-hex.workspace = true
 cachedaddy-proto-nuget.workspace = true
 cachedaddy-proto-http.workspace = true
+cachedaddy-proto-huggingface.workspace = true
 cachedaddy-proto-maven.workspace = true
 cachedaddy-proto-npm.workspace = true
 cachedaddy-proto-oci.workspace = true
+cachedaddy-proto-pub.workspace = true
 cachedaddy-proto-pypi.workspace = true
 cachedaddy-proto-rubygems.workspace = true
+cachedaddy-proto-swift.workspace = true
 cachedaddy-proto-terraform.workspace = true
 cachedaddy-proto-tuf.workspace = true
 http.workspace = true
 libfuzzer-sys.workspace = true
-ring.workspace = true
+aws-lc-rs.workspace = true
 serde_json.workspace = true
 toml.workspace = true
 
@@ -113,6 +118,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "proto_conda"
+path = "fuzz_targets/proto_conda.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "proto_crates"
 path = "fuzz_targets/proto_crates.rs"
 test = false
@@ -141,6 +153,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "proto_swift"
+path = "fuzz_targets/proto_swift.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "proto_terraform"
 path = "fuzz_targets/proto_terraform.rs"
 test = false
@@ -150,6 +169,20 @@ bench = false
 [[bin]]
 name = "proto_nuget"
 path = "fuzz_targets/proto_nuget.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "proto_hex"
+path = "fuzz_targets/proto_hex.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "proto_huggingface"
+path = "fuzz_targets/proto_huggingface.rs"
 test = false
 doc = false
 bench = false
@@ -178,6 +211,13 @@ bench = false
 [[bin]]
 name = "proto_oci"
 path = "fuzz_targets/proto_oci.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "proto_pub"
+path = "fuzz_targets/proto_pub.rs"
 test = false
 doc = false
 bench = false

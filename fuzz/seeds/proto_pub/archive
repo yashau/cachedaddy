@@ -1,0 +1,6 @@
+GET /packages/demo/versions/1.0.0-dev.1.tar.gz
+--
+
+--
+
+{"name":"demo","versions":[{"version":"1.0.0-dev.1","archive_url":"https://pub.dev/api/archives/demo-1.0.0-dev.1.tar.gz","archive_sha256":"0000000000000000000000000000000000000000000000000000000000000000"}]}

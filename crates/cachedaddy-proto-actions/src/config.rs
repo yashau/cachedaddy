@@ -31,6 +31,12 @@ pub struct ActionsConfig {
     /// Entries unused for longer go, unless the cache's own `max_idle` is set.
     #[serde(default = "default_idle")]
     pub idle: HumanDuration,
+    /// The share, in per cent, of the cache's `max_size` and of `max_size_per_repository` that
+    /// uploads in progress may hold. Eviction leaves an upload in progress alone, so without a
+    /// cap uploads could hold more than the limits; past it a new upload is refused (the client
+    /// saves nothing and says why). From 1 to 100.
+    #[serde(default = "default_uploads_share")]
+    pub uploads_share: u8,
     /// Whether the global budget (`[limits] max_size`) may evict this cache too. Its data cannot
     /// be refetched, so by default only its own limits do.
     #[serde(default)]
@@ -58,6 +64,10 @@ const fn default_per_repository() -> ByteSize {
     ByteSize(10 << 30)
 }
 
+const fn default_uploads_share() -> u8 {
+    50
+}
+
 const fn default_idle() -> HumanDuration {
     HumanDuration(Duration::from_hours(7 * 24))
 }
@@ -71,13 +81,19 @@ impl ActionsConfig {
     ///
     /// # Errors
     ///
-    /// A signing key shorter than 32 bytes; a results upstream that is not `https` on
-    /// `actions.githubusercontent.com`.
+    /// A signing key shorter than 32 bytes; an `uploads_share` outside 1 to 100; a results
+    /// upstream that is not `https` on `actions.githubusercontent.com`.
     pub fn check(&self) -> Result<()> {
         if self.signing_key.expose().len() < 32 {
             return Err(Error::Invalid(
                 "signing_key: must be at least 32 bytes".to_owned(),
             ));
+        }
+        if !(1..=100).contains(&self.uploads_share) {
+            return Err(Error::Invalid(format!(
+                "uploads_share: must be from 1 to 100 (per cent), not {}",
+                self.uploads_share
+            )));
         }
         let host = self
             .results_upstream

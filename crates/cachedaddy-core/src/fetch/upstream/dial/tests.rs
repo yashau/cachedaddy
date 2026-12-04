@@ -236,3 +236,60 @@ async fn a_guarded_dialer_connects_to_no_private_address_unless_allowed() {
         "the refused address was not tried"
     );
 }
+
+#[tokio::test]
+async fn a_guarded_dialer_judges_nat64_addresses_by_the_ipv4_address_behind_them() {
+    // An IPv6-only network reaches IPv4-only hosts through NAT64: a public IPv4 address behind
+    // the prefix is reached, a private one refused, with the well-known prefix and the site's.
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    let addresses: Vec<SocketAddr> = vec![
+        "[64:ff9b::808:808]:80".parse().unwrap(),
+        "[64:ff9b::a00:1]:80".parse().unwrap(),
+        "[2001:db8:64::101:101]:80".parse().unwrap(),
+        "[2001:db8:64::a9fe:a9fe]:80".parse().unwrap(),
+        "[64:ff9b:1::808:808]:80".parse().unwrap(),
+    ];
+    let mut dialer = Dialer::with(
+        Duration::from_secs(2),
+        answers(addresses),
+        loopback_only(&asked),
+    )
+    .guarded_via(
+        &prefixes(&["192.0.2.0/24"]),
+        &prefixes(&["2001:db8:64::/96"]),
+    );
+    let error = dialer.call(uri("http://cdn.example/x")).await.unwrap_err();
+    assert!(!error.refused, "some addresses were allowed: {error}");
+    let text = error.to_string();
+    for (address, kind) in [
+        ("[64:ff9b::a00:1]:80", "private"),
+        ("[2001:db8:64::a9fe:a9fe]:80", "link-local"),
+        ("[64:ff9b:1::808:808]:80", "local-use NAT64"),
+    ] {
+        let expected = format!("{address} not tried: a {kind} address");
+        assert!(text.contains(&expected), "{expected:?} not in {text:?}");
+    }
+    assert_eq!(
+        *asked.lock().unwrap(),
+        [
+            "[64:ff9b::808:808]:80".parse::<SocketAddr>().unwrap(),
+            "[2001:db8:64::101:101]:80".parse().unwrap(),
+        ],
+        "only the public addresses behind NAT64 were routed"
+    );
+
+    // redirect_private's IPv4 prefixes hold for the same address behind NAT64.
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    let mut dialer = Dialer::with(
+        Duration::from_secs(2),
+        answers(vec!["[2001:db8:64::a00:5]:80".parse().unwrap()]),
+        loopback_only(&asked),
+    )
+    .guarded_via(
+        &prefixes(&["10.0.0.0/24"]),
+        &prefixes(&["2001:db8:64::/96"]),
+    );
+    let error = dialer.call(uri("http://cdn.example/x")).await.unwrap_err();
+    assert!(!error.refused, "{error}");
+    assert_eq!(asked.lock().unwrap().len(), 1);
+}

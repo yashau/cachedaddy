@@ -1,0 +1,57 @@
+# The Helm chart's values for ipv6.sh's k3s step: two replicas on single-stack IPv6 Services,
+# S3 and PostgreSQL on the backends host's IPv6 address (@BACKENDS@, filled in by ipv6.sh),
+# streaming between each other by their IPv6 pod IPs. Credentials come from the Secret
+# "backends" the step makes from the server's environment file.
+image:
+  repository: localhost/cachedaddy
+  tag: ipv6-e2e
+  pullPolicy: Never
+replicaCount: 2
+persistence:
+  enabled: false
+service:
+  type: NodePort
+  nodePort: 30180
+  ipFamilyPolicy: SingleStack
+  ipFamilies: [IPv6]
+adminService:
+  enabled: true
+config:
+  listener:
+    - address: "[::]:8080"
+  cache:
+    - name: origin
+      type: http
+      hosts: ["origin.v6.test"]
+      upstream: "http://[@BACKENDS@]:18181"
+      paths: ["/**"]
+      class: immutable
+      fetch:
+        read_timeout: 5m
+  blob:
+    type: s3
+    endpoint: "http://[@BACKENDS@]:9000"
+    region: "@REGION@"
+    bucket: "@BUCKET@"
+    prefix: ipv6-e2e-k3s/
+  metadata:
+    type: postgres
+    host: "@BACKENDS@"
+    database: "@DATABASE@"
+    schema: ipv6_e2e_k3s
+    tls: require
+  coordination:
+    type: postgres
+    host: "@BACKENDS@"
+    database: "@DATABASE@"
+    schema: ipv6_e2e_k3s
+    tls: require
+internal:
+  enabled: true
+  secret:
+    name: cachedaddy-internal
+secretEnv:
+  - {name: PGUSER, secretName: backends, key: PGUSER}
+  - {name: PGPASSWORD, secretName: backends, key: PGPASSWORD}
+  - {name: AWS_ACCESS_KEY_ID, secretName: backends, key: AWS_ACCESS_KEY_ID}
+  - {name: AWS_SECRET_ACCESS_KEY, secretName: backends, key: AWS_SECRET_ACCESS_KEY}

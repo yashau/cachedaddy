@@ -20,7 +20,6 @@
 pub(crate) mod sign;
 
 use std::path::Path;
-use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use bytes::Bytes;
@@ -36,7 +35,7 @@ use rustls::pki_types::CertificateDer;
 use rustls::pki_types::pem::PemObject as _;
 
 use self::sign::{Keys, NONCE, SIGNATURE, Signed, TIME, hex, nonce, seconds, unhex};
-use crate::settings;
+use crate::settings::{self, KeyExchange};
 
 /// Every internal path starts so.
 pub(crate) const PREFIX: &str = "/internal/v1/flights/";
@@ -83,7 +82,7 @@ pub(crate) fn checksums_value(checksums: &[Checksum]) -> String {
 pub(crate) struct Peer {
     keys: Keys,
     tls: bool,
-    client: Client<HttpsConnector<HttpConnector>, Empty<Bytes>>,
+    client: Client<cachedaddy_tls::Observed<HttpsConnector<HttpConnector>>, Empty<Bytes>>,
 }
 
 impl std::fmt::Debug for Peer {
@@ -183,7 +182,11 @@ impl Peer {
             .pool_idle_timeout(Duration::from_secs(60))
             .pool_timer(TokioTimer::new())
             .timer(TokioTimer::new())
-            .build(connector);
+            .build(cachedaddy_tls::Observed::new(
+                connector,
+                "replica",
+                KeyExchange::PqOnly,
+            ));
         Ok(Self {
             keys,
             tls: internal.tls.is_some(),
@@ -269,7 +272,8 @@ impl Peer {
     }
 }
 
-/// Client TLS trusting the PEM certificates in `ca_file`, or the Mozilla roots without one.
+/// Client TLS trusting the PEM certificates in `ca_file`, or the Mozilla roots without one;
+/// post-quantum only, as the internal listener is (both ends are cachedaddy).
 fn client_tls(ca_file: Option<&Path>) -> Result<rustls::ClientConfig, String> {
     let roots = match ca_file {
         Some(path) => {
@@ -289,13 +293,7 @@ fn client_tls(ca_file: Option<&Path>) -> Result<rustls::ClientConfig, String> {
         }
         None => rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned()),
     };
-    Ok(rustls::ClientConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()
-    .map_err(|error| error.to_string())?
-    .with_root_certificates(roots)
-    .with_no_client_auth())
+    Ok(cachedaddy_tls::client_config(KeyExchange::PqOnly, roots))
 }
 
 #[cfg(test)]

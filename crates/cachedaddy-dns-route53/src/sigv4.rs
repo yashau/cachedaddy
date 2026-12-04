@@ -4,7 +4,7 @@
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use ring::{digest, hmac};
+use aws_lc_rs::{digest, hmac};
 
 /// AWS credentials: an access key, and a session token for temporary ones.
 #[derive(Clone)]
@@ -238,14 +238,14 @@ mod tests {
             "iam",
         );
         // The key itself is opaque in ring; its MAC of the empty string pins it.
-        let tag = ring::hmac::sign(&key, b"");
+        let tag = aws_lc_rs::hmac::sign(&key, b"");
         let expected_key = [
             0xf4, 0x78, 0x0e, 0x2d, 0x9f, 0x65, 0xfa, 0x89, 0x5f, 0x9c, 0x67, 0xb3, 0x2c, 0xe1,
             0xba, 0xf0, 0xb0, 0xd8, 0xa4, 0x35, 0x05, 0xa0, 0x00, 0xa1, 0xa9, 0xe0, 0x90, 0xd4,
             0x14, 0xdb, 0x40, 0x4d,
         ];
-        let expected = ring::hmac::sign(
-            &ring::hmac::Key::new(ring::hmac::HMAC_SHA256, &expected_key),
+        let expected = aws_lc_rs::hmac::sign(
+            &aws_lc_rs::hmac::Key::new(aws_lc_rs::hmac::HMAC_SHA256, &expected_key),
             b"",
         );
         assert_eq!(tag.as_ref(), expected.as_ref());

@@ -11,18 +11,23 @@
     feature = "proto-apk",
     feature = "proto-apt",
     feature = "proto-composer",
+    feature = "proto-conda",
     feature = "proto-crates",
     feature = "proto-git",
     feature = "proto-go",
     feature = "proto-helm",
+    feature = "proto-hex",
     feature = "proto-http",
+    feature = "proto-huggingface",
     feature = "proto-maven",
     feature = "proto-npm",
     feature = "proto-nuget",
     feature = "proto-oci",
+    feature = "proto-pub",
     feature = "proto-pypi",
     feature = "proto-rpm",
     feature = "proto-rubygems",
+    feature = "proto-swift",
     feature = "proto-terraform",
     feature = "proto-tuf",
     feature = "auth-static",
@@ -56,6 +61,12 @@ principals = [{ name = "ci", token_sha256 = "9f86d081884c7d659a2feaa0c55ad015a3b
 name = "oci"
 type = "oci"
 hosts = ["cache.example.org"]
+
+[[cache]]
+name = "pub"
+type = "pub"
+hosts = ["cache.example.org"]
+path_prefix = "/pub"
 
 [[cache]]
 name = "pypi"
@@ -95,10 +106,36 @@ path_prefix = "/helm/jetstack"
 upstream = "https://charts.jetstack.io"
 
 [[cache]]
+name = "conda"
+type = "conda"
+hosts = ["cache.example.org"]
+path_prefix = "/conda"
+upstream = "https://conda.anaconda.org"
+
+[[cache]]
+name = "anaconda"
+type = "conda"
+hosts = ["cache.example.org"]
+path_prefix = "/anaconda"
+upstream = "https://repo.anaconda.com"
+
+[[cache]]
+name = "hex"
+type = "hex"
+hosts = ["cache.example.org"]
+path_prefix = "/hex"
+
+[[cache]]
 name = "terraform"
 type = "terraform"
 hosts = ["cache.example.org"]
 path_prefix = "/terraform"
+
+[[cache]]
+name = "huggingface"
+type = "huggingface"
+hosts = ["cache.example.org"]
+path_prefix = "/hf"
 
 [[cache]]
 name = "tuf"
@@ -111,6 +148,13 @@ name = "rubygems"
 type = "rubygems"
 hosts = ["cache.example.org"]
 path_prefix = "/rubygems"
+
+[[cache]]
+name = "swift"
+type = "swift"
+hosts = ["cache.example.org"]
+path_prefix = "/swift"
+upstream = "https://registry.example.org/api/registry/swift"
 
 [[cache]]
 name = "github-releases"
@@ -212,27 +256,11 @@ const HOSTS: [&str; 10] = [
     "homebrew.cache.example.org",
 ];
 
-/// Every protocol in the box, each of which the sample holds a cache of.
-const PROTOCOLS: [&str; 18] = [
-    "actions",
-    "apk",
-    "apt",
-    "composer",
-    "crates",
-    "git",
-    "go",
-    "helm",
-    "http",
-    "maven",
-    "npm",
-    "nuget",
-    "oci",
-    "pypi",
-    "rpm",
-    "rubygems",
-    "terraform",
-    "tuf",
-];
+/// Every protocol in the box, each of which the sample holds a cache of: the registry the
+/// binary builds, so a protocol added there cannot be left out here.
+fn protocols() -> Vec<&'static str> {
+    Registry::compiled_in().protocol.types()
+}
 
 /// The sample's route table, as `serve` builds it.
 async fn routes(scratch: &Path) -> RouteTable {
@@ -432,8 +460,27 @@ async fn every_setting_reads_as_the_readme_and_the_design_word_it() {
     seen.sort_unstable();
     seen.dedup();
     assert_eq!(
-        seen, PROTOCOLS,
-        "every protocol in the box describes itself here"
+        seen,
+        protocols(),
+        "every protocol in the box has a cache in the sample and describes itself here"
+    );
+}
+
+/// Every protocol crate in the workspace is in the default build's registry, under the type its
+/// directory names, so the list above covers them all.
+#[test]
+fn every_protocol_crate_is_registered() {
+    let crates = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    let mut names: Vec<String> = std::fs::read_dir(&crates)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .filter_map(|name| name.strip_prefix("cachedaddy-proto-").map(str::to_owned))
+        .collect();
+    names.sort_unstable();
+    assert_eq!(
+        names,
+        protocols(),
+        "every crates/cachedaddy-proto-<type> is registered as <type>"
     );
 }
 
