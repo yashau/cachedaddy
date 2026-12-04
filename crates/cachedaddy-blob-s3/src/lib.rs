@@ -24,7 +24,8 @@
 //!   its own.
 //! - **Bounded memory.** The buffers of every put together come out of `upload_memory`, which
 //!   [`BlobStore::memory`] reports for the core's memory cap: a single put holds its object, a
-//!   multipart put two parts (one filling, one sending).
+//!   multipart put two parts (one filling, one sending), and up to `upload_parts` sending when
+//!   the memory has room for them as the put starts.
 //! - **The trait's range edges** (empty ranges, a start at or past the end), which S3 answers
 //!   with 416, and a ranged body that ends short, which `object_store` passes as complete.
 
@@ -88,6 +89,8 @@ pub struct S3BlobStore {
     prefix: String,
     part_size: u64,
     upload_memory: u64,
+    /// The most parts of one multipart put sent at once.
+    upload_parts: u32,
     /// Units of [`MEMORY_UNIT`] bytes of `upload_memory` not held by a put.
     memory: Arc<Semaphore>,
     /// Sends single puts signed with their digest.
@@ -224,6 +227,7 @@ impl S3BlobStore {
             prefix: config.prefix.clone(),
             part_size: config.part_size.0,
             upload_memory: config.upload_memory.0,
+            upload_parts: config.upload_parts,
             memory: Arc::new(Semaphore::new(units)),
             direct,
             uploads,
@@ -246,6 +250,26 @@ impl S3BlobStore {
             .acquire_many_owned(units)
             .await
             .expect("the semaphore is never closed"))
+    }
+
+    /// Holds the memory of a multipart put in parts of `part_size`: two, waited for (one filling,
+    /// one sending), and one more for each further part sent at once, up to `upload_parts`, as
+    /// far as the memory has them free now. Returns how many parts may be sending at once.
+    async fn reserve_parts(&self, part_size: u64) -> Result<(OwnedSemaphorePermit, usize)> {
+        let mut held = self.reserve(2 * part_size).await?;
+        let units = u32::try_from(part_size.div_ceil(MEMORY_UNIT))
+            .map_err(|_| Error::Invalid(format!("parts of {part_size} bytes")))?;
+        let mut sending = 1;
+        while sending < self.upload_parts {
+            match Arc::clone(&self.memory).try_acquire_many_owned(units) {
+                Ok(more) => {
+                    held.merge(more);
+                    sending += 1;
+                }
+                Err(_) => break,
+            }
+        }
+        Ok((held, usize::try_from(sending).expect("at most 16")))
     }
 
     async fn size_of(&self, path: &Path) -> Result<Option<u64>> {
@@ -302,7 +326,7 @@ impl S3BlobStore {
                 self.upload_memory
             )));
         }
-        let _memory = self.reserve(2 * part_size).await?;
+        let (_memory, sending) = self.reserve_parts(part_size).await?;
         let upload = self.s3.put_multipart(&path).await.map_err(backend)?;
         let mut upload = Upload(Some(WriteMultipart::new_with_chunk_size(
             upload,
@@ -310,14 +334,14 @@ impl S3BlobStore {
         )));
         let sent = async {
             let writer = upload.0.as_mut().expect("the upload is open");
-            // Bytes in the part filling now. One part sends while the next fills: a chunk that
-            // completes a part waits until the part before it is sent.
+            // Bytes in the part filling now. Up to `sending` parts send while the next fills: a
+            // chunk that completes a part waits until fewer than `sending` are in flight.
             let mut filling = 0;
             while let Some(chunk) = next(&mut body).await {
                 let chunk = check.take(chunk?)?;
                 let length = u64::try_from(chunk.len()).expect("a chunk's length fits in u64");
                 if filling + length >= part_size {
-                    writer.wait_for_capacity(1).await.map_err(backend)?;
+                    writer.wait_for_capacity(sending).await.map_err(backend)?;
                 }
                 writer.put(chunk);
                 filling = (filling + length) % part_size;
@@ -698,7 +722,7 @@ async fn next_item<T>(stream: &mut ObjectStream<T>) -> Option<object_store::Resu
 
 #[cfg(test)]
 mod tests {
-    use cachedaddy_api::{BlobStore as _, ByteStream, Bytes, Error, Stream};
+    use cachedaddy_api::{BlobStore as _, ByteSize, ByteStream, Bytes, Error, Stream};
 
     use super::{Body, Config, S3BlobStore, next};
 
@@ -759,6 +783,39 @@ mod tests {
                 .expect("released memory is reserved again")
                 .unwrap();
         drop(first);
+    }
+
+    /// A multipart put waits for two parts of memory and takes more, up to `upload_parts` sending,
+    /// only while they are free: with the defaults (64 MiB, parts of 16 MiB) a lone put sends
+    /// three at once, a put beside another holding half the memory one.
+    #[tokio::test]
+    async fn multipart_puts_send_more_parts_while_the_memory_has_room() {
+        let part = 16 << 20;
+        let store = S3BlobStore::open(&Config::new("cache")).unwrap();
+        let (alone, sending) = store.reserve_parts(part).await.unwrap();
+        assert_eq!(
+            sending, 3,
+            "four parts of memory: three sending, one filling"
+        );
+        drop(alone);
+
+        let other = store.reserve(32 << 20).await.unwrap();
+        let (beside, sending) = store.reserve_parts(part).await.unwrap();
+        assert_eq!(sending, 1, "only two parts were free");
+        let waiting = tokio::time::timeout(
+            std::time::Duration::from_millis(100),
+            store.reserve_parts(part),
+        )
+        .await;
+        assert!(waiting.is_err(), "a put went past upload_memory");
+        drop((other, beside));
+
+        let mut config = Config::new("cache");
+        config.upload_memory = ByteSize(256 << 20);
+        config.upload_parts = 6;
+        let store = S3BlobStore::open(&config).unwrap();
+        let (_held, sending) = store.reserve_parts(part).await.unwrap();
+        assert_eq!(sending, 6, "upload_parts bounds a put with memory to spare");
     }
 
     #[tokio::test]

@@ -21,6 +21,12 @@ pub const DEFAULT_PART_SIZE: ByteSize = ByteSize(16 << 20);
 /// The default bound on the upload buffers of every put together.
 pub const DEFAULT_UPLOAD_MEMORY: ByteSize = ByteSize(64 << 20);
 
+/// How many parts of one multipart put are sent at once, at most, by default.
+pub const DEFAULT_UPLOAD_PARTS: u32 = 4;
+
+/// The most parts of one multipart put `upload_parts` may send at once.
+pub const MAX_UPLOAD_PARTS: u32 = 16;
+
 /// How long an incomplete multipart upload is kept before the store aborts it, by default: a
 /// day, as long as the shortest lifecycle rule S3 allows.
 pub const DEFAULT_ABORT_UPLOADS_AFTER: HumanDuration = HumanDuration(Duration::from_hours(24));
@@ -92,8 +98,13 @@ pub struct Config {
     pub part_size: ByteSize,
     /// The memory the upload buffers of every put share (default `64MiB`, at least twice
     /// `part_size`): a single put holds its object, a multipart put two parts (one filling, one
-    /// sending), and a put waits for its share. Counted in `[limits] memory`.
+    /// sending) and more while the memory has room (see `upload_parts`), and a put waits for its
+    /// share. Counted in `[limits] memory`.
     pub upload_memory: ByteSize,
+    /// The most parts of one multipart put sent at once (default `4`, 1 to 16): a put takes one
+    /// part's memory for each beyond the first only if `upload_memory` has it free then, so
+    /// puts at once share the memory rather than wait for each other.
+    pub upload_parts: u32,
     /// Incomplete multipart uploads under the prefix started longer ago than this (default
     /// `1d`, at least `1m`) are aborted, from one replica at a time, hourly: what a crashed put
     /// left. Keep it far above the longest put, whose upload would otherwise be aborted under it.
@@ -124,6 +135,7 @@ struct Raw {
     ca_file: Option<PathBuf>,
     part_size: Option<ByteSize>,
     upload_memory: Option<ByteSize>,
+    upload_parts: Option<u32>,
     abort_uploads_after: Option<HumanDuration>,
     connect_timeout: Option<HumanDuration>,
     read_timeout: Option<HumanDuration>,
@@ -189,6 +201,12 @@ impl TryFrom<Raw> for Config {
                 "upload_memory {upload_memory} is below twice part_size {part_size}: a multipart put holds two parts, one filling and one sending"
             ));
         }
+        let upload_parts = raw.upload_parts.unwrap_or(DEFAULT_UPLOAD_PARTS);
+        if !(1..=MAX_UPLOAD_PARTS).contains(&upload_parts) {
+            return Err(format!(
+                "upload_parts {upload_parts} is outside 1 to {MAX_UPLOAD_PARTS}"
+            ));
+        }
         let abort_uploads_after = raw
             .abort_uploads_after
             .unwrap_or(DEFAULT_ABORT_UPLOADS_AFTER);
@@ -219,6 +237,7 @@ impl TryFrom<Raw> for Config {
             ca_file: raw.ca_file,
             part_size,
             upload_memory,
+            upload_parts,
             abort_uploads_after,
             connect_timeout,
             read_timeout,
@@ -242,6 +261,7 @@ impl Config {
             ca_file: None,
             part_size: DEFAULT_PART_SIZE,
             upload_memory: DEFAULT_UPLOAD_MEMORY,
+            upload_parts: DEFAULT_UPLOAD_PARTS,
             abort_uploads_after: DEFAULT_ABORT_UPLOADS_AFTER,
             connect_timeout: DEFAULT_CONNECT_TIMEOUT,
             read_timeout: DEFAULT_READ_TIMEOUT,
@@ -321,6 +341,7 @@ mod tests {
             ca_file = "/etc/cachedaddy/s3-ca.pem"
             part_size = "32MiB"
             upload_memory = "256MiB"
+            upload_parts = 8
             connect_timeout = "5s"
             read_timeout = "2m"
             "#,
@@ -334,6 +355,7 @@ mod tests {
         assert_eq!(config.url_style, UrlStyle::VirtualHosted);
         assert_eq!(config.part_size, ByteSize(32 << 20));
         assert_eq!(config.upload_memory, ByteSize(256 << 20));
+        assert_eq!(config.upload_parts, 8);
         assert_eq!(config.connect_timeout.0, Duration::from_secs(5));
         assert_eq!(config.read_timeout.0, Duration::from_mins(2));
     }
@@ -344,6 +366,7 @@ mod tests {
         assert_eq!(config, Config::new("cache"));
         assert_eq!(config.part_size, ByteSize(16 << 20));
         assert_eq!(config.upload_memory, ByteSize(64 << 20));
+        assert_eq!(config.upload_parts, 4);
         assert_eq!(config.url_style, UrlStyle::Path);
         assert_eq!(config.prefix, "");
         assert_eq!(config.connect_timeout.0, Duration::from_secs(10));
@@ -408,6 +431,14 @@ mod tests {
             (
                 "bucket = \"c\"\npart_size = \"32MiB\"\nupload_memory = \"48MiB\"",
                 "below twice part_size",
+            ),
+            (
+                "bucket = \"c\"\nupload_parts = 0",
+                "upload_parts 0 is outside 1 to 16",
+            ),
+            (
+                "bucket = \"c\"\nupload_parts = 17",
+                "upload_parts 17 is outside 1 to 16",
             ),
             (
                 "bucket = \"c\"\nread_timeout = \"500ms\"",
