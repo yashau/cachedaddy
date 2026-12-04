@@ -68,6 +68,9 @@ async-compression = { version = "0.4.54", default-features = false }
 # `aws-lc-sys` builds AWS-LC with a C compiler alone on Linux: no CMake, Go or NASM.
 aws-lc-rs = { version = "1.19.0", default-features = false, features = ["aws-lc-sys"] }
 base64 = "0.23.1"
+# bzip2 for conda's `repodata.json.bz2`, read and written again without held files; the default
+# backend is libbz2-rs-sys, a pure-Rust port (no C library).
+bzip2 = "0.6.1"
 # Client passwords: Argon2id PHC strings, and bcrypt for hashes from `htpasswd -B`.
 argon2 = "0.6.0"
 bcrypt = "0.19.3"
@@ -147,6 +150,9 @@ toml = "1.2.3"
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", default-features = false }
 webpki-roots = "1.0.12"
+# zstd streams for conda's `repodata.json.zst`, read and written again without held files; the
+# libzstd async-compression already builds in for the core's codings.
+zstd = { version = "0.14.5", default-features = false }
 # A certificate's validity, for ACME renewal; the version instant-acme uses for ARI.
 x509-parser = "0.18.1"
 

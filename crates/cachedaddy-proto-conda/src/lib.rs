@@ -22,11 +22,18 @@
 //! no document is rewritten. A package is verified with no lookup of its own: its plan names its
 //! shard (`_shard/<name>`) as the document its digest is in, which the core fetches beside it,
 //! through the subdir's shard index, and caches as clients' own requests for both would be.
+//!
+//! Under a minimum release age (`min_age`), repodata is served without the files built within
+//! the age (`repodata.rs`, streamed in its own form: `codec.rs`), the shard index and the patch
+//! log are withheld (404) so clients read repodata instead, and a package is judged by its
+//! shard's `timestamp`; a file nothing dates is let through.
 
+mod codec;
 mod config;
 mod describe;
 mod msgpack;
 mod path;
+mod repodata;
 mod shards;
 
 use std::sync::Arc;
@@ -40,7 +47,40 @@ use cachedaddy_api::{
 
 pub use config::CondaConfig;
 
+use crate::codec::Form;
 use crate::path::{SHARD_INDEX, SHARD_OF, Target};
+
+/// How a file nothing dates is judged: let through. Conda's channels leave some records without
+/// a `timestamp`, and a channel without shards dates no file.
+const UNDATED: Released = Released::At(SystemTime::UNIX_EPOCH);
+
+/// What the minimum release age makes of a subdir's file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Filtered {
+    /// Repodata in one of its forms, served without its held files.
+    Repodata(Form),
+    /// The shard index and the patch log, withheld: neither can be written again without the
+    /// held files (a shard is named by its SHA-256, which a client checks; a patch applies to
+    /// upstream's repodata alone), and the clients that ask for them fall back to repodata.
+    Withheld,
+}
+
+/// Whether the minimum release age filters `target`, and how.
+fn filtered(target: Target<'_>) -> Option<Filtered> {
+    match target {
+        Target::ShardIndex { .. }
+        | Target::Index {
+            file: "repodata.jlap",
+            ..
+        } => Some(Filtered::Withheld),
+        Target::Index { file, .. }
+            if file.starts_with("repodata.json") || file.starts_with("current_repodata.json") =>
+        {
+            Form::of(file).map(Filtered::Repodata)
+        }
+        _ => None,
+    }
+}
 
 /// The factory, registered as `type = "conda"`.
 #[derive(Debug, Clone, Copy, Default)]
@@ -289,11 +329,23 @@ impl cachedaddy_api::Protocol for Conda {
             .collect()
     }
 
-    /// A package is one file of a package's build, dated by its record in its shard. Repodata
-    /// is left alone: it lists every package of a subdir, hundreds of megabytes of it (see
-    /// design.md, *Conda*).
+    /// A package is one file of a package's build, dated by its record in its shard. A subdir's
+    /// repodata is a listing of every package's files (each judged by its own package's age),
+    /// and its shard index and patch log are withheld (see design.md, *Conda*).
     fn aged(&self, request: &Request, _plan: &Plan) -> Option<Aged> {
-        match self.target(request)? {
+        let target = self.target(request)?;
+        if let Some(filtered) = filtered(target) {
+            // A `HEAD` of repodata is passed through (`classify`): nothing is stored to filter.
+            let probe = request.method == Method::Head && filtered != Filtered::Withheld;
+            return (!probe).then(|| {
+                Aged::Listing(cachedaddy_api::Listing {
+                    package: String::new(),
+                    source: None,
+                    view: String::new(),
+                })
+            });
+        }
+        match target {
             Target::Package {
                 channel,
                 subdir,
@@ -310,14 +362,38 @@ impl cachedaddy_api::Protocol for Conda {
         }
     }
 
-    /// Each file of the shard, at its `timestamp`; a record without one is of unknown time.
+    /// Each file of the shard, at its `timestamp`, a record without one let through; of
+    /// repodata, the files built after `cutoff` (the rest cannot be held); of what is withheld,
+    /// none.
     fn release_times(
         &self,
-        _request: &Request,
+        request: &Request,
         document: &Document,
         _sources: &[Sourced],
-        _cutoff: SystemTime,
+        cutoff: SystemTime,
     ) -> Result<Releases> {
+        match self.target(request).and_then(filtered) {
+            Some(Filtered::Repodata(form)) => {
+                let read = form
+                    .reader(&document.body)
+                    .and_then(|mut reader| repodata::times(&mut reader, cutoff))
+                    .map_err(|why| Error::Invalid(format!("the repodata is {why}")))?;
+                return Ok(Releases {
+                    versions: read
+                        .into_iter()
+                        .map(|(file, at)| (file, Released::At(at)))
+                        .collect(),
+                    more: Vec::new(),
+                });
+            }
+            Some(Filtered::Withheld) => {
+                return Ok(Releases {
+                    versions: Vec::new(),
+                    more: Vec::new(),
+                });
+            }
+            None => {}
+        }
         let shard = shards::unzstd(&document.body)
             .map_err(|why| Error::Invalid(format!("the shard is {why}")))?;
         let records =
@@ -326,12 +402,60 @@ impl cachedaddy_api::Protocol for Conda {
             versions: records
                 .into_iter()
                 .map(|(file, record)| {
-                    let released = record.timestamp.map_or(Released::Unknown, Released::At);
+                    let released = record.timestamp.map_or(UNDATED, Released::At);
                     (file, released)
                 })
                 .collect(),
             more: Vec::new(),
         })
+    }
+
+    /// Repodata written again without the held files, in the form it came in; the shard index
+    /// and the patch log are refused.
+    fn withhold(
+        &self,
+        request: &Request,
+        document: Document,
+        _sources: &[Sourced],
+        held: &[String],
+    ) -> Result<Document> {
+        let form = match self.target(request).and_then(filtered) {
+            Some(Filtered::Repodata(form)) => form,
+            Some(Filtered::Withheld) => return Err(Error::NotFound),
+            None => return Err(Error::Invalid("this is not repodata".to_owned())),
+        };
+        if held.is_empty() {
+            return Ok(document);
+        }
+        let held = held.iter().map(String::as_str).collect();
+        // What is written is at most what was read, but for a coding that packs less tightly
+        // than upstream's: twice the document is the most it may take.
+        let cap = document
+            .body
+            .len()
+            .saturating_mul(2)
+            .saturating_add(1 << 20);
+        let written = form.writer(cap).and_then(|mut writer| {
+            let mut reader = form.reader(&document.body)?;
+            repodata::filter(&mut reader, &mut writer, &held)?;
+            writer.finish()
+        });
+        let body = written.map_err(|why| Error::Invalid(format!("the repodata is {why}")))?;
+        Ok(Document {
+            headers: document.headers,
+            body: body.into(),
+        })
+    }
+
+    /// A file of a subdir's repodata (`numpy-2.3.0-py312h_0.conda`) is of its package
+    /// (`numpy`), lowercase.
+    fn version_package(&self, version: &str) -> Option<String> {
+        path::package(version).map(|(name, _)| name.to_ascii_lowercase())
+    }
+
+    /// A file its shard does not date, or of a channel without shards, is let through.
+    fn undated(&self) -> Released {
+        UNDATED
     }
 
     fn package_name(&self, name: &str) -> String {

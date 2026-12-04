@@ -32,16 +32,31 @@ const UNDATED: &[u8] = b"numpy 1.10.4, built before records had times\n";
 const LIE: &[u8] = b"numpy 2.1.0, as its shard names it\n";
 const UNLISTED: &[u8] = b"zlib 1.3, in no shard\n";
 const MAIN: &[u8] = b"zlib 1.3, from a channel without shards\n";
-/// A subdir's repodata, at least 1 KiB, so the cache derives its codings.
+/// A subdir's repodata, at least 1 KiB, so the cache derives its codings: numpy's files as its
+/// shard dates them (one undated), and others'. The same text for the whole run.
 fn repodata() -> String {
-    let record = r#"{"build":"py312_0","depends":["python >=3.12"],"name":"demo","sha256":"00"}"#;
-    let records: Vec<String> = (0..16)
-        .map(|i| format!(r#""demo-1.{i}-py312_0.conda":{record}"#))
-        .collect();
-    format!(
-        r#"{{"info":{{"subdir":"linux-64"}},"packages":{{}},"packages.conda":{{{}}},"repodata_version":1}}"#,
-        records.join(",")
-    )
+    static TEXT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    TEXT.get_or_init(|| {
+        let record = r#"{"build":"py312_0","depends":["python >=3.12"],"name":"demo","sha256":"00"}"#;
+        let mut records: Vec<String> = (0..16)
+            .map(|i| format!(r#""demo-1.{i}-py312_0.conda":{record}"#))
+            .collect();
+        let day = Duration::from_hours(24);
+        for (file, ago) in [
+            ("numpy-2.2.0-py312_0.conda", 10 * day),
+            ("numpy-2.3.0-py312_0.conda", Duration::from_hours(1)),
+        ] {
+            records.push(format!(
+                r#""{file}":{{"name":"numpy","timestamp":{}}}"#,
+                millis_ago(ago)
+            ));
+        }
+        format!(
+            r#"{{"info":{{"subdir":"linux-64"}},"packages":{{"numpy-1.10.4-py27_0.tar.bz2":{{"name":"numpy"}}}},"packages.conda":{{{}}},"repodata_version":1}}"#,
+            records.join(",")
+        )
+    })
+    .clone()
 }
 
 fn sha256(bytes: &[u8]) -> [u8; 32] {
@@ -547,14 +562,42 @@ async fn a_minimum_release_age_holds_packages_by_their_shards_timestamp() {
         held.text()
     );
     assert_eq!(up.count(new), 0, "a held package is never fetched");
-    // A record without a timestamp cannot be judged: held, as the policy fails closed.
+    // A record without a timestamp is let through: conda's channels leave some files undated.
     let undated = cache
         .get("/conda-forge/linux-64/numpy-1.10.4-py27_0.tar.bz2", &[])
         .await;
-    assert_eq!(undated.status, 404, "{}", undated.text());
-    // Repodata is served as it is.
+    assert_eq!(undated.status, 200, "{}", undated.text());
+    assert_eq!(undated.body, UNDATED);
+    // So is a file its shard does not name, and one of a channel without shards.
+    let unlisted = cache
+        .get("/conda-forge/linux-64/zlib-1.3-h0_0.conda", &[])
+        .await;
+    assert_eq!(unlisted.status, 200, "{}", unlisted.text());
+    let main = cache
+        .get("/pkgs/main/linux-64/zlib-1.3-h0_0.conda", &[])
+        .await;
+    assert_eq!(main.status, 200, "{}", main.text());
+    // Repodata is served without the held file, plain and in zstd; the rest as upstream wrote it.
+    let mut expected: serde_json::Value = serde_json::from_str(&repodata()).unwrap();
+    let conda = expected["packages.conda"].as_object_mut().unwrap();
+    assert!(conda.remove("numpy-2.3.0-py312_0.conda").is_some());
     let served = cache.get("/conda-forge/linux-64/repodata.json", &[]).await;
-    assert_eq!(served.text(), repodata());
+    assert_eq!(served.status, 200, "{}", served.text());
+    let left: serde_json::Value = serde_json::from_slice(&served.body).unwrap();
+    assert_eq!(left, expected);
+    let zst = cache
+        .get("/conda-forge/linux-64/repodata.json.zst", &[])
+        .await;
+    assert_eq!(zst.status, 200, "{}", zst.text());
+    let decoded = zstd::stream::decode_all(zst.body.as_slice()).unwrap();
+    let left: serde_json::Value = serde_json::from_slice(&decoded).unwrap();
+    assert_eq!(left, expected);
+    // The shard index is withheld from clients (its shards cannot be written again without the
+    // held files), so they read repodata; the cache still reads it to judge packages.
+    let index = cache
+        .get("/conda-forge/linux-64/repodata_shards.msgpack.zst", &[])
+        .await;
+    assert_eq!(index.status, 404, "{}", index.text());
     // The shard index and the shard were each fetched once for all three.
     assert_eq!(
         up.count("/conda-forge/linux-64/repodata_shards.msgpack.zst"),
