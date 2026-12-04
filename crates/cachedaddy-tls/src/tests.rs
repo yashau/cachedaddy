@@ -10,8 +10,9 @@ use rustls::{NamedGroup, RootCertStore};
 use tokio::net::{TcpListener, TcpStream};
 
 use super::{
-    KeyExchange, Observed, ServerHandshakes, client_builder_with, client_config, client_counts,
-    observed_provider, provider, server_builder,
+    AesGcm, AesGcmFeatures, KeyExchange, Observed, ServerHandshakes, cipher_suites,
+    cipher_suites_with, client_builder_with, client_config, client_counts, observed_provider,
+    provider, server_builder,
 };
 
 /// A certificate for `localhost` and the roots that trust it.
@@ -293,4 +294,62 @@ fn each_mode_names_its_groups_and_versions() {
     );
     assert_eq!(KeyExchange::PqOnly.versions(), [&rustls::version::TLS13]);
     assert_eq!(KeyExchange::PqFirst.to_string(), "pq-first");
+}
+
+/// Whether two suites are the same library's same suite (one static each).
+fn same(a: rustls::SupportedCipherSuite, b: rustls::SupportedCipherSuite) -> bool {
+    use rustls::SupportedCipherSuite::{Tls12, Tls13};
+    match (a, b) {
+        (Tls13(a), Tls13(b)) => std::ptr::eq(a, b),
+        (Tls12(a), Tls12(b)) => std::ptr::eq(a, b),
+        _ => false,
+    }
+}
+
+#[test]
+fn aes_gcm_is_rings_only_with_vaes_and_avx2_but_not_avx512() {
+    let with = |vaes_avx2, avx512| AesGcmFeatures { vaes_avx2, avx512 }.faster();
+    assert_eq!(with(true, false), AesGcm::Ring);
+    assert_eq!(with(true, true), AesGcm::AwsLc);
+    assert_eq!(with(false, false), AesGcm::AwsLc);
+    assert_eq!(with(false, true), AesGcm::AwsLc);
+}
+
+#[test]
+fn cipher_suites_keep_aws_lc_rs_order_with_aes_gcm_from_the_chosen_library() {
+    let defaults = rustls::crypto::aws_lc_rs::default_provider().cipher_suites;
+    let ring = rustls::crypto::ring::ALL_CIPHER_SUITES;
+    for aes in [AesGcm::AwsLc, AesGcm::Ring] {
+        let suites = cipher_suites_with(aes);
+        // The same suites in the same order: listeners follow the client's order anyway, and
+        // clients offer what aws-lc-rs offers.
+        assert_eq!(
+            suites
+                .iter()
+                .map(rustls::SupportedCipherSuite::suite)
+                .collect::<Vec<_>>(),
+            defaults
+                .iter()
+                .map(rustls::SupportedCipherSuite::suite)
+                .collect::<Vec<_>>(),
+            "{aes:?}"
+        );
+        for (suite, default) in suites.iter().zip(&defaults) {
+            let name = format!("{:?}", suite.suite());
+            let from_ring = aes == AesGcm::Ring && name.contains("_GCM_");
+            let want = if from_ring {
+                *ring.iter().find(|r| r.suite() == suite.suite()).unwrap()
+            } else {
+                *default
+            };
+            assert!(same(*suite, want), "{aes:?}: {name} from the wrong library");
+        }
+    }
+    // Every configuration starts from them.
+    let suites = cipher_suites();
+    for kx in [KeyExchange::PqOnly, KeyExchange::PqFirst] {
+        let offered = provider(kx).cipher_suites;
+        assert_eq!(offered.len(), suites.len());
+        assert!(offered.iter().zip(&suites).all(|(a, b)| same(*a, *b)));
+    }
 }

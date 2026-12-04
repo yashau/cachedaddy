@@ -1,6 +1,6 @@
 [package]
 name = "cachedaddy-tls"
-description = "TLS for every connection cachedaddy makes or accepts: rustls on aws-lc-rs, post-quantum key exchange, and its handshakes counted"
+description = "TLS for every connection cachedaddy makes or accepts: rustls on aws-lc-rs, post-quantum key exchange, the faster AES-GCM per CPU, and its handshakes counted"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -14,8 +14,9 @@ http.workspace = true
 hyper-rustls = { workspace = true, features = ["aws-lc-rs", "tls12"] }
 hyper-util = { workspace = true, features = ["tokio"] }
 # `prefer-post-quantum` puts X25519MLKEM768 first in aws-lc-rs's own default provider too, which
-# clients that build their own configuration from it use (sqlx).
-rustls = { workspace = true, features = ["aws_lc_rs", "prefer-post-quantum", "std", "tls12"] }
+# clients that build their own configuration from it use (sqlx). `ring` for its AES-GCM alone,
+# the faster on CPUs with VAES and AVX2 but not AVX-512 (`AesGcm`).
+rustls = { workspace = true, features = ["aws_lc_rs", "prefer-post-quantum", "ring", "std", "tls12"] }
 rustls-platform-verifier.workspace = true
 serde.workspace = true
 tower-service.workspace = true

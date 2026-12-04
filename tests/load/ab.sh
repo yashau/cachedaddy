@@ -1,0 +1,364 @@
+#!/usr/bin/env bash
+# Warm hits of several cachedaddy builds and nginx side by side on one host, rounds alternating:
+# MB and requests per CPU-second of each server, requests/s and the p99 of small responses, per
+# case (plain HTTP or TLS, cipher suite, key exchange, one stream or many, large files, small ones
+# or a mix shaped like CI traffic). For an A/B of builds (a regression, a fix) and for the
+# comparison with nginx (AGENTS.md, target 1), on the same files, certificate and CPUs.
+#   setup    nginx unpacked from the distribution's packages into the host's run directory
+#            (`apt-get download`, `dpkg -x`; nothing installed), a test CA and certificate, the
+#            files (LOAD_AB_BIG_MB of one large file and the mix's sizes), nginx (the origin on
+#            loopback, and plain and TLS listeners) and one transient unit per build, each pinned
+#            to LOAD_AB_SERVER_CPUS with plain and TLS listeners of its own, its own data; every
+#            file fetched once through each build and checked by SHA-256
+#   compare  LOAD_AB_ROUNDS rounds; in each, every case, and in each case every server in turn
+#            (the order rotates by round, so drift weighs on all alike), after one unmeasured
+#            pass per server and case. Per run: MB/s, requests/s, the server's cores (its unit's
+#            cgroup CPU time), MB and requests per CPU-second, the host's steal, the client's CPU,
+#            p50 and p99 of the responses under 1 MiB; then the medians per server and case
+#   stop     stop every unit and remove the host's run directory and the client's files
+# Usage: ab.sh setup compare stop
+#
+# Cases (LOAD_AB_CASES, space-separated), each <files>-<transport>[-<option>]-<streams>:
+#   big-plain-1, big-plain-N       the large file over plain HTTP, 1 stream (3 times) or N at once
+#   big-aes128-1, big-aes128-N     ... over TLS 1.3 with TLS_AES_128_GCM_SHA256 (HTTP/1.1)
+#   big-aes256-*, big-chacha-*     ... TLS_AES_256_GCM_SHA384, TLS_CHACHA20_POLY1305_SHA256
+#   big-tls-N                      ... TLS with the client's default offer (the server's choice)
+#   small-plain-N, small-tls-N     a 10 KiB file, N clients each LOAD_AB_SMALL_REQUESTS times over
+#                                  one kept-alive connection
+#   hs-pq-N, hs-x25519-N           the 10 KiB file over a new TLS connection per request, the
+#                                  client offering X25519MLKEM768 alone or X25519 alone
+#   mix-tls-N, mix-plain-N         N clients each walking a list of the mix's files in a shuffled
+#                                  order over one kept-alive connection: by count 26 % 2 KiB, 52 %
+#                                  14 KiB, 15 % 300 KiB, 5.5 % 5 MiB, 1.2 % 100 MiB and a rare
+#                                  large file, which is how CI traffic's responses fall (bytes
+#                                  dominated by the large ones, requests by the small)
+# N is LOAD_AB_STREAMS (32).
+#
+# Builds (LOAD_AB_BUILDS): space-separated `label=path`, the path a cachedaddy binary on the host
+# relative to the SSH user's home; nginx is always a contestant unless LOAD_AB_NGINX=false. Build
+# i listens on LOAD_AB_PORT + 2i (plain) and + 2i + 1 (TLS), its admin on 127.0.0.1:
+# LOAD_AB_ADMIN_PORT + i; nginx on LOAD_AB_NGINX_PORT and + 1, its origin on LOAD_AB_ORIGIN_PORT.
+# LOAD_AB_KX, when set, is every build's listener `key_exchange` (builds that predate the setting
+# refuse it). Everything runs as the SSH user; the host needs systemd, passwordless sudo, curl,
+# openssl, python3, apt-get and dpkg; the client curl (with OpenSSL 3.5 or later for the hs-pq
+# case) and python3.
+# results.jsonl, one object per run: round, case, server, requests, bytes, seconds, cpu_seconds,
+# mb_per_cpu_s, req_per_cpu_s, steal_pct, client_cpu_pct, p50_ms, p99_ms (responses under 1 MiB),
+# not_200.
+# Remote snippets are single-quoted on purpose: they expand on the hosts.
+# shellcheck disable=SC2016
+
+set -euo pipefail
+: "${E2E_SERVER:?set E2E_SERVER to the SSH target of the server host}"
+: "${E2E_CLIENT:?set E2E_CLIENT to the SSH target of the client host}"
+# shellcheck source=lib.sh
+. "$(dirname "$0")/lib.sh"
+
+BUILDS=${LOAD_AB_BUILDS:?set LOAD_AB_BUILDS to label=path pairs of cachedaddy binaries on the host}
+UNIT=${LOAD_AB_UNIT:-cachedaddy-ab}
+DIR=${LOAD_AB_DIR:-load-ab}
+PORT=${LOAD_AB_PORT:-18300}
+ADMIN_PORT=${LOAD_AB_ADMIN_PORT:-28300}
+NGINX=${LOAD_AB_NGINX:-true}
+NGINX_PORT=${LOAD_AB_NGINX_PORT:-18290}
+ORIGIN_PORT=${LOAD_AB_ORIGIN_PORT:-18299}
+SERVER_CPUS=${LOAD_AB_SERVER_CPUS:-0-3}
+STREAMS=${LOAD_AB_STREAMS:-32}
+ROUNDS=${LOAD_AB_ROUNDS:-3}
+BIG_MB=${LOAD_AB_BIG_MB:-1000}
+SMALL_REQUESTS=${LOAD_AB_SMALL_REQUESTS:-500}
+HS_REQUESTS=${LOAD_AB_HS_REQUESTS:-100}
+MIX_REQUESTS=${LOAD_AB_MIX_REQUESTS:-300}
+KX=${LOAD_AB_KX:-}
+CASES=${LOAD_AB_CASES:-big-plain-1 big-plain-N big-aes128-1 big-aes128-N big-aes256-1 big-aes256-N big-chacha-N small-plain-N small-tls-N mix-tls-N}
+NAME=${LOAD_AB_NAME:-ab.load.test}
+CLIENT_DIR=${LOAD_AB_CLIENT_DIR:-load-ab}
+
+# The servers measured, as `label plain-port tls-port unit`.
+servers() {
+  local i=0 entry
+  if [ "$NGINX" = true ]; then echo "nginx $NGINX_PORT $((NGINX_PORT + 1)) $UNIT-nginx"; fi
+  for entry in $BUILDS; do
+    echo "${entry%%=*} $((PORT + 2 * i)) $((PORT + 2 * i + 1)) $UNIT-${entry%%=*}"
+    i=$((i + 1))
+  done
+}
+
+setup() {
+  record_run "$@"
+  on_server "$UNIT" "$DIR" "$NAME" "$BIG_MB" "$NGINX_PORT" "$ORIGIN_PORT" "$SERVER_CPUS" <<'EOF' | tee "$LOAD_RUN/setup.txt"
+set -eu
+unit=$1 dir=$HOME/$2 name=$3 big=$4 nport=$5 origin=$6 cpus=$7
+case $unit in cachedaddy-?*) ;; *) echo "refusing unit $unit: not cachedaddy-*" >&2; exit 1 ;; esac
+for u in $(systemctl list-units --plain --no-legend "$unit-*" | awk '{ print $1 }'); do
+  sudo systemctl stop "$u" || true
+  sudo systemctl reset-failed "$u" 2>/dev/null || true
+done
+if [ -d "$dir" ]; then rm -r --one-file-system -- "$dir"; fi
+mkdir -p "$dir/files" "$dir/nginx/temp" "$dir/tls"
+cd "$dir"
+mkdir debs
+(cd debs && apt-get download nginx nginx-common >/dev/null)
+for deb in debs/*.deb; do dpkg -x "$deb" nginx/root; done
+nginx=$dir/nginx/root/usr/sbin/nginx
+echo "nginx: $("$nginx" -v 2>&1)"
+echo "cpu: $(grep -m1 'model name' /proc/cpuinfo | cut -d: -f2- | sed 's/^ //'), $(nproc) CPUs, servers on $cpus"
+echo "kernel: $(uname -r)"
+cd tls
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 7 -subj /CN=ab-ca \
+  -keyout ca.key -out ca.pem 2>/dev/null
+openssl req -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -subj "/CN=$name" \
+  -keyout key.pem -out cert.csr 2>/dev/null
+printf 'subjectAltName=DNS:%s\n' "$name" > san.ext
+openssl x509 -req -in cert.csr -CA ca.pem -CAkey ca.key -CAcreateserial -days 7 \
+  -extfile san.ext -out cert.pem 2>/dev/null
+cd ../files
+head -c "${big}000000" /dev/urandom > big.bin
+head -c 10240 /dev/urandom > small.bin
+for size in 2048 14336 307200 5242880 104857600; do head -c "$size" /dev/urandom > "mix-$size.bin"; done
+cd ..
+workers=$(taskset -c "$cpus" nproc)
+cat > nginx/nginx.conf <<NGINX
+worker_processes $workers;
+pid $dir/nginx/nginx.pid;
+error_log $dir/nginx/error.log;
+daemon off;
+events { worker_connections 4096; }
+http {
+    access_log off;
+    sendfile on;
+    tcp_nopush on;
+    keepalive_requests 100000;
+    types { }
+    default_type application/octet-stream;
+    client_body_temp_path $dir/nginx/temp/body;
+    proxy_temp_path $dir/nginx/temp/proxy;
+    fastcgi_temp_path $dir/nginx/temp/fastcgi;
+    uwsgi_temp_path $dir/nginx/temp/uwsgi;
+    scgi_temp_path $dir/nginx/temp/scgi;
+    server {
+        listen 127.0.0.1:$origin;
+        listen $nport;
+        listen $((nport + 1)) ssl;
+        ssl_protocols TLSv1.2 TLSv1.3;
+        ssl_certificate $dir/tls/cert.pem;
+        ssl_certificate_key $dir/tls/key.pem;
+        location /files/ { alias $dir/files/; }
+    }
+}
+NGINX
+sudo systemd-run --quiet --unit="$unit-nginx" -p User="$(id -un)" -p LimitNOFILE=65536 \
+  -p CPUAffinity="$cpus" "$nginx" -p "$dir/nginx" -e "$dir/nginx/error.log" -c "$dir/nginx/nginx.conf"
+EOF
+  local entry label plain tls admin i=0
+  for entry in $BUILDS; do
+    label=${entry%%=*}
+    plain=$((PORT + 2 * i)) tls=$((PORT + 2 * i + 1)) admin=127.0.0.1:$((ADMIN_PORT + i))
+    i=$((i + 1))
+    on_server "$UNIT-$label" "$DIR" "${entry#*=}" "$NAME" "$plain" "$tls" "$admin" "$ORIGIN_PORT" \
+      "$SERVER_CPUS" "$KX" <<'EOF' | tee -a "$LOAD_RUN/setup.txt"
+set -eu
+unit=$1 dir=$HOME/$2 binary=$HOME/$3 name=$4 plain=$5 tls=$6 admin=$7 origin=$8 cpus=$9 kx=${10}
+data=$dir/$unit
+mkdir -p "$data/spool"
+kx_line=""; if [ -n "$kx" ]; then kx_line=", key_exchange = \"$kx\""; fi
+cat > "$data/config.toml" <<TOML
+[log]
+format = "json"
+
+[limits]
+memory = "1GiB"
+
+[admin]
+address = "$admin"
+
+[spool]
+path = "$data/spool"
+
+[[listener]]
+name = "http"
+address = "[::]:$plain"
+
+[[listener]]
+name = "https"
+address = "[::]:$tls"
+tls = { cert = "$dir/tls/cert.pem", key = "$dir/tls/key.pem"$kx_line }
+
+[[cache]]
+name = "files"
+type = "http"
+hosts = ["$name"]
+path_prefix = "/files"
+upstream = "http://127.0.0.1:$origin/files"
+paths = ["/**"]
+class = "immutable"
+
+[blob]
+type = "fs"
+path = "$data/blobs"
+
+[metadata]
+type = "redb"
+path = "$data/metadata.redb"
+TOML
+echo "$unit: $("$binary" version 2>&1 | head -1)"
+sudo systemd-run --quiet --unit="$unit" -p User="$(id -un)" -p LimitNOFILE=65536 \
+  -p CPUAffinity="$cpus" "$binary" serve --config "$data/config.toml"
+for _ in $(seq 1 100); do curl -fsS "http://$admin/readyz" >/dev/null 2>&1 && break; sleep 0.1; done
+curl -fsS "http://$admin/readyz" >/dev/null
+EOF
+  done
+  local ca
+  ca=$(on_server "$DIR" <<<'cat "$HOME/$1/tls/ca.pem"')
+  on_client "$CLIENT_DIR" "$ca" <<<'mkdir -p "$HOME/$1"; printf "%s\n" "$2" > "$HOME/$1/ca.pem"'
+  local want got file label plain tls unit
+  want=$(on_server "$DIR" <<<'cd "$HOME/$1/files" && sha256sum -- *.bin | sort -k2')
+  while read -r label plain tls unit; do
+    got=$(on_client "$CLIENT_DIR" "$NAME" "$E2E_SERVER_ADDR" "$plain" <<'EOF'
+cd "$HOME/$1"
+for f in big.bin small.bin mix-2048.bin mix-14336.bin mix-307200.bin mix-5242880.bin mix-104857600.bin; do
+  printf '%s  %s\n' "$(curl -fsS --resolve "$2:$4:$3" "http://$2:$4/files/$f" | sha256sum | cut -d' ' -f1)" "$f"
+done | sort -k2
+EOF
+    )
+    check "$(if [ "$got" = "$want" ]; then echo 0; else echo 1; fi)" "ab: $label serves every file whole"
+  done < <(servers)
+}
+
+# One measured run of `case` against a server's ports; prints
+# "<requests> <bytes> <seconds> <client cpu %> <p50 ms> <p99 ms> <not 200>".
+client_run() { # <case> <plain port> <tls port>
+  on_client "$1" "$2" "$3" "$CLIENT_DIR" "$NAME" "$E2E_SERVER_ADDR" "$STREAMS" "$SMALL_REQUESTS" \
+    "$HS_REQUESTS" "$MIX_REQUESTS" <<'EOF'
+set -eu
+case=$1 plain=$2 tls=$3 dir=$HOME/$4 name=$5 addr=$6 n=$7 small=$8 hs=$9 mixn=${10}
+cd "$dir"
+rm -f out.* urls.*
+opts=(--resolve "$name:$plain:$addr" --resolve "$name:$tls:$addr" --cacert ca.pem)
+streams=$n; [ "${case##*-}" = 1 ] && streams=1
+set -- ${case//-/ }
+files=$1 transport=$2
+case $transport in
+  plain) base=http://$name:$plain/files ;;
+  *) base=https://$name:$tls/files; opts+=(--http1.1) ;;
+esac
+case $transport in
+  aes128) opts+=(--tls13-ciphers TLS_AES_128_GCM_SHA256) ;;
+  aes256) opts+=(--tls13-ciphers TLS_AES_256_GCM_SHA384) ;;
+  chacha) opts+=(--tls13-ciphers TLS_CHACHA20_POLY1305_SHA256) ;;
+  pq) opts+=(--curves X25519MLKEM768) ;;
+  x25519) opts+=(--curves X25519) ;;
+esac
+list() { # <worker>: the URLs one worker fetches, one per line
+  case $files in
+    big) for _ in $(seq $([ "$streams" = 1 ] && echo 3 || echo 1)); do echo "$base/big.bin"; done ;;
+    small | hs) for _ in $(seq "$([ "$files" = hs ] && echo "$hs" || echo "$small")"); do echo "$base/small.bin"; done ;;
+    mix) python3 -I -c '
+import random, sys
+r = random.Random(int(sys.argv[2]))
+sizes = [(2048, 262), (14336, 519), (307200, 151), (5242880, 55), (104857600, 12), (0, 1)]
+names = [f"mix-{s}.bin" if s else "big.bin" for s, _ in sizes]
+for name in r.choices(names, weights=[w for _, w in sizes], k=int(sys.argv[3])):
+    print(f"{sys.argv[1]}/{name}")' "$base" "$1" "$mixn" ;;
+  esac
+}
+for w in $(seq "$streams"); do
+  list "$w" | if [ "$files" = hs ]; then cat; else awk '{ printf "url = \"%s\"\noutput = \"/dev/null\"\n", $0 }'; fi > "urls.$w"
+done
+cpu() { awk '/^cpu / { print $2 + $3 + $4 + $7 + $8, $2 + $3 + $4 + $5 + $6 + $7 + $8 + $9 }' /proc/stat; }
+read -r busy0 all0 < <(cpu)
+start=$(date +%s.%N)
+for w in $(seq "$streams"); do
+  if [ "$files" = hs ]; then
+    # A new connection (and handshake) per request: one curl per URL.
+    (while read -r url; do curl -sS "${opts[@]}" -o /dev/null -w '%{size_download} %{http_code} %{time_total}\n' "$url"; done < "urls.$w") > "out.$w" &
+  else
+    curl -sS "${opts[@]}" -w '%{size_download} %{http_code} %{time_total}\n' -K "urls.$w" > "out.$w" &
+  fi
+done
+wait
+end=$(date +%s.%N)
+read -r busy1 all1 < <(cpu)
+cpu=$(awk -v a="$busy1" -v b="$busy0" -v c="$all1" -v d="$all0" 'BEGIN { printf "%.1f", 100 * (a - b) / (c - d) }')
+cat out.* | awk '$1 < 1048576 { print $3 }' | sort -n > times
+m=$(wc -l < times)
+pct() { if [ "$m" = 0 ]; then echo 0; else sed -n "$(((m * $1 + 99) / 100))p" times | awk '{ printf "%.2f", $1 * 1000 }'; fi; }
+cat out.* | awk -v s="$start" -v e="$end" -v cpu="$cpu" -v p50="$(pct 50)" -v p99="$(pct 99)" '
+  { bytes += $1; n++; if ($2 != 200) bad++ }
+  END { printf "%d %d %.3f %s %s %s %d\n", n, bytes, e - s, cpu, p50, p99, bad + 0 }'
+rm -f out.* urls.* times
+EOF
+}
+
+# The unit's cgroup CPU in µs, and the host's steal and total jiffies.
+server_cpu() { # <unit>
+  on_server "$1" <<'EOF'
+cg=/sys/fs/cgroup$(systemctl show -p ControlGroup --value "$1")
+echo "$(awk '/^usage_usec/ { print $2 }' "$cg/cpu.stat") $(awk '/^cpu / { print $9, $2 + $3 + $4 + $5 + $6 + $7 + $8 + $9 }' /proc/stat)"
+EOF
+}
+
+measure() { # <round> <case> <label> <plain> <tls> <unit>
+  local round=$1 case=$2 label=$3 plain=$4 tls=$5 unit=$6 before after line
+  client_run "$case" "$plain" "$tls" >/dev/null # unmeasured: page cache, sessions, allocator
+  before=$(server_cpu "$unit")
+  line=$(client_run "$case" "$plain" "$tls")
+  after=$(server_cpu "$unit")
+  echo "$round $case $label $line $before $after" >>"$LOAD_RUN/runs.txt"
+  result "$(awk '{
+    n = $4; b = $5; s = $6; cpu = ($14 - $11) / 1e6; if (cpu <= 0) cpu = 1e-6
+    steal = ($16 - $13) > 0 ? 100 * ($15 - $12) / ($16 - $13) : 0
+    printf "{\"round\":%d,\"case\":\"%s\",\"server\":\"%s\",\"requests\":%d,\"bytes\":%d,\"seconds\":%s,\"cpu_seconds\":%.3f,", $1, $2, $3, n, b, s, cpu
+    printf "\"mb_per_cpu_s\":%.1f,\"req_per_cpu_s\":%.0f,\"steal_pct\":%.2f,\"client_cpu_pct\":%s,\"p50_ms\":%s,\"p99_ms\":%s,\"not_200\":%d}", b / 1e6 / cpu, n / cpu, steal, $7, $8, $9, $10
+  }' <<<"$round $case $label $line $before $after")"
+  log "$(jq -r '"round \(.round) \(.case | . + " " * (14 - length)) \(.server | . + " " * (10 - length)) \(.bytes / 1e6 / .seconds | floor | tostring | " " * (6 - length) + .) MB/s \(.requests / .seconds | floor | tostring | " " * (6 - length) + .) req/s \(.cpu_seconds / .seconds * 100 | floor / 100) cores \(.mb_per_cpu_s | floor | tostring | " " * (6 - length) + .) MB/cpu-s \(.req_per_cpu_s | tostring | " " * (7 - length) + .) req/cpu-s  p99 \(.p99_ms) ms  steal \(.steal_pct) %  client \(.client_cpu_pct) %\(if .not_200 > 0 then "  \(.not_200) not 200" else "" end)"' <<<"$(tail -1 "$LOAD_RUN/results.jsonl")")"
+  check "$(jq -r 'if .not_200 == 0 then 0 else 1 end' <<<"$(tail -1 "$LOAD_RUN/results.jsonl")")" "ab: round $round $case $label: every answer 200"
+}
+
+compare() {
+  local round case all count k label plain tls unit
+  mapfile -t all < <(servers)
+  count=${#all[@]}
+  : >"$LOAD_RUN/runs.txt"
+  for round in $(seq "$ROUNDS"); do
+    for case in $CASES; do
+      for k in $(seq 0 $((count - 1))); do
+        read -r label plain tls unit <<<"${all[$(((k + round - 1) % count))]}"
+        measure "$round" "$case" "$label" "$plain" "$tls" "$unit"
+      done
+    done
+  done
+  log "== medians over $ROUNDS rounds"
+  log "$(jq -rs '
+    def median: sort | if length % 2 == 1 then .[length / 2 | floor] else (.[length / 2 - 1] + .[length / 2]) / 2 end;
+    group_by([.case, .server]) | map({case: .[0].case, server: .[0].server,
+      mbs: (map(.bytes / 1e6 / .seconds) | median), rps: (map(.requests / .seconds) | median),
+      mbc: (map(.mb_per_cpu_s) | median), rpc: (map(.req_per_cpu_s) | median),
+      p99: (map(.p99_ms) | median), steal: (map(.steal_pct) | median)})
+    | .[] | "\(.case | . + " " * (14 - length)) \(.server | . + " " * (10 - length)) \(.mbs | floor | tostring | " " * (6 - length) + .) MB/s \(.rps | floor | tostring | " " * (6 - length) + .) req/s \(.mbc | floor | tostring | " " * (6 - length) + .) MB/cpu-s \(.rpc | floor | tostring | " " * (7 - length) + .) req/cpu-s  p99 \(.p99) ms  steal \(.steal * 100 | floor / 100) %"' "$LOAD_RUN/results.jsonl")"
+}
+
+stop() {
+  on_server "$UNIT" "$DIR" <<'EOF'
+set -eu
+unit=$1 dir=$HOME/$2
+case $unit in cachedaddy-?*) ;; *) echo "refusing unit $unit: not cachedaddy-*" >&2; exit 1 ;; esac
+for u in $(systemctl list-units --all --plain --no-legend "$unit-*" | awk '{ print $1 }'); do
+  sudo systemctl stop "$u" 2>/dev/null || true
+  sudo systemctl reset-failed "$u" 2>/dev/null || true
+done
+if [ -d "$dir" ]; then rm -r --one-file-system -- "$dir"; fi
+echo "  $unit-* and $dir removed"
+EOF
+  on_client "$CLIENT_DIR" <<<'rm -f "$HOME/$1"/ca.pem "$HOME/$1"/out.* "$HOME/$1"/urls.*; rmdir "$HOME/$1" 2>/dev/null || true'
+}
+
+for step in "$@"; do
+  case $step in
+    setup | compare | stop)
+      log "== ab $step"
+      "$step"
+      ;;
+    *) echo "unknown step $step" >&2; exit 1 ;;
+  esac
+done

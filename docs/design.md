@@ -339,7 +339,9 @@ byte outside the cipher is nginx's. On a CPU without carry-less multiply (QEMU's
 model hides it), AES-GCM falls back to portable code in *ring* (143 MB per CPU-second) and OpenSSL
 (333); there ChaCha20-Poly1305 served 880 MB per CPU-second, against nginx's 772. These figures
 were taken with *ring*; the provider is now aws-lc-rs (see *Post-quantum key exchange*), whose
-AES-256-GCM sealed 490 MB per CPU-second on such a CPU against *ring*'s 174. Small files are
+AES-256-GCM sealed 490 MB per CPU-second on such a CPU against *ring*'s 174. AES-GCM itself
+comes from whichever of the two is faster on the CPU (*Cipher suites*, under *Post-quantum key
+exchange*). Small files are
 the open gap: the request's own work (routing, the lookup, the access line's JSON, the metric
 point) costs about as much again as the kernel's, the access line alone a fifth of it.
 
@@ -6344,9 +6346,48 @@ The hybrid costs the server about 20 µs per full handshake over X25519 on the s
 sixth fewer handshakes per core) and about 2.3 KB more on the wire (ML-KEM's 1,184-byte key share
 and 1,088-byte ciphertext), which leaves it within 4% of what ring's X25519 cost before. A
 handshake happens once per connection, and clients keep connections alive. Sealing records, the
-part of a TLS hit that grows with the body, got faster with the provider: AES-256-GCM in 16 KiB
-writes, 174 MB/s per core on ring and 490 MB/s on aws-lc-rs on the same VM (ring has no fast
-GHASH without PCLMULQDQ). The release binary grows by 1.7 MB (37.3 MB to 39.0 MB stripped).
+part of a TLS hit that grows with the body, got faster with the provider on that CPU: AES-256-GCM
+in 16 KiB writes, 174 MB/s per core on ring and 490 MB/s on aws-lc-rs on the same VM (ring has no
+fast GHASH without PCLMULQDQ). On other CPUs it did not (*Cipher suites*, below). The release
+binary grows by 1.7 MB (37.3 MB to 39.0 MB stripped).
+
+**Cipher suites.** Every configuration offers aws-lc-rs's suites in its order (TLS 1.3's
+AES-256-GCM, AES-128-GCM, ChaCha20-Poly1305, then TLS 1.2's; `cachedaddy_tls::cipher_suites`),
+and a listener follows the client's order: OpenSSL's clients (Python's, curl's) get
+AES-256-GCM. Preferring AES-128-GCM on the listener was measured and left out: AES-128-GCM
+seals a sixth to a fifth faster, but on a whole TLS hit the difference was within the noise
+(1,330 MB per CPU-second forced against AES-256-GCM's 1,369, below), and it would move what
+those clients negotiate from NIST's fifth post-quantum category (AES-256) to its first (AES-128;
+X25519MLKEM768 sits in the third). ChaCha20-Poly1305 costs a server with AES instructions about
+a third more per byte (858 MB per CPU-second); clients pick it when they lack AES instructions.
+
+AES-GCM comes from the faster library on the CPU (`AesGcm`): aws-lc-rs has AES-GCM code for VAES
+with AVX-512 and for AES-NI one block at a time, but none for VAES with AVX2 alone, which *ring*
+has. Sealing 16 KiB records on one core, MB/s:
+
+| CPU features | ring AES-128 / AES-256 | aws-lc-rs AES-128 / AES-256 | ChaCha20 (either) |
+|---|---|---|---|
+| VAES and AVX2, no AVX-512 (a VM's x86-64-v3 with AES, PCLMULQDQ, VAES, SHA-NI) | 8,750-9,150 / 7,600-7,720 | 5,940 / 4,930-5,040 | 1,840-2,030 |
+| VAES and AVX-512 (the host's CPU model, Sapphire Rapids) | 8,990-9,090 / 7,620-7,670 | 13,530-14,030 / 10,420-11,800 | 1,930-1,980 |
+| AES-NI without PCLMULQDQ (QEMU's plain x86-64-v3) | 200-207 / 172-173 | 495-498 / 477-491 | 1,850-1,970 |
+
+So *ring*'s AES-GCM is used on a CPU with VAES, VPCLMULQDQ and AVX2 but not AVX-512 F, DQ, BW
+and VL (AMD Zen 3, Intel's client cores, a virtual CPU that hides AVX-512), and aws-lc-rs's
+everywhere else; key exchange, signatures, hashing and ChaCha20-Poly1305 stay aws-lc-rs's. On
+such a VM (4 vCPUs, the cachedaddy servers pinned to them, 32 curl clients on another VM,
+`tests/load/ab.sh`, medians of three alternating rounds), MB per CPU-second of the server:
+
+| Warm hits (curl's offer, so AES-256-GCM) | before (ring) | aws-lc-rs | now | nginx 1.28 |
+|---|---|---|---|---|
+| 300 MB file, TLS, 1 stream | 1,803 | 1,302-1,619 | 1,505 | 1,089-1,291 |
+| 300 MB file, TLS, 32 streams | 1,457 | 1,200-1,305 | 1,369 | 1,012-1,185 |
+| a mix of sizes shaped like CI traffic, TLS, 32 clients | 1,353 | 1,122-1,317 | 1,490 (against 1,317 in the same rounds) | 1,030-1,109 |
+| 300 MB file, plain HTTP, 32 streams | 15,500 | 14,273-17,455 | 15,428 | 17,364-19,939 |
+
+In a profile of the TLS hits, AES-GCM's share of the server's samples falls from 26% (aws-lc-rs's
+one-block AES-NI code) to 17% (*ring*'s VAES code); the rest is the kernel's copies into socket
+buffers and its zeroing of the pages it allocates for them. A TLS hit is encrypted in user space:
+it has neither `sendfile` nor kernel TLS.
 
 ### Client authentication
 
