@@ -186,6 +186,20 @@ impl api::MetadataStore for Dummy {
     fn put_state(&self, _: String, _: api::Bytes) -> BoxFuture<'_, Result<()>> {
         fail()
     }
+    /// Grants whatever is asked, as a shared store with room would.
+    fn take_budget(
+        &self,
+        take: api::BudgetTake,
+    ) -> BoxFuture<'_, Result<Option<api::BudgetGrant>>> {
+        Box::pin(async move {
+            Ok(Some(api::BudgetGrant {
+                granted: take.want,
+                left: take.limit.saturating_sub(take.want),
+                slot_left: take.window / 32,
+                retry: std::time::Duration::ZERO,
+            }))
+        })
+    }
 }
 
 impl api::Dns01Provider for Dummy {
