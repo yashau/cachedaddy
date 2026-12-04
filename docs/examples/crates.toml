@@ -24,7 +24,7 @@ max_size = "100GiB"
 # config.json, which the cache cannot read before it builds a request. `fetch.headers` goes to
 # that registry's own origin only; set it from the environment as
 # CACHEDADDY_CACHE__CRATES_PRIVATE__FETCH__HEADERS__AUTHORIZATION. Anyone the cache admits reads
-# what the token can, so the cache is limited to the office network. Search is refused rather
+# what the token can, so the cache is limited to the internal network. Search is refused rather
 # than sent to it.
 # Client: [registries] private = { index = "sparse+https://cache.example.org/crates-private/index/" }
 [[cache]]

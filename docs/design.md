@@ -4523,7 +4523,7 @@ sections like exporters; a cache names the ones whose principals may use it. Two
 
 ```toml
 [[auth]]
-name = "staff"                 # default: the type
+name = "local"                 # default: the type
 type = "static"
 
 [[auth.principals]]
@@ -4540,7 +4540,7 @@ password_hash = "$argon2id$v=19$m=19456,t=2,p=1$..."   # `cachedaddy hash-passwo
 name = "npm"
 type = "npm"
 hosts = ["npm.cache.example.org"]
-auth = ["staff"]               # any listed scheme allowing is enough
+auth = ["local"]               # any listed scheme allowing is enough
 
 [[listener]]
 address = "[::]:443"
@@ -4549,7 +4549,7 @@ auth_failures = { max = 10, per = "1m" }   # the default
 
 - **Principals.** A name (1 to 64 of ASCII letters, digits, `.`, `_`, `-`, `@`) and a token, a
   password hash, or both. Every secret key is a secret (`<key>_file`, `CACHEDADDY_*`:
-  `CACHEDADDY_AUTH__STAFF__PRINCIPALS__CI__TOKEN`), printed redacted by `check-config`. Errors
+  `CACHEDADDY_AUTH__LOCAL__PRINCIPALS__CI__TOKEN`), printed redacted by `check-config`. Errors
   are reported when the configuration loads, keyed by scheme and principal.
 - **Tokens** are machine secrets of at least 16 characters, kept as their SHA-256: with that much
   entropy a fast hash cannot be reversed, and the check costs one SHA-256 per request. Two
@@ -4566,7 +4566,7 @@ auth_failures = { max = 10, per = "1m" }   # the default
   connections it accepts after a reload; the refusal counts themselves survive reloads.
 
 **Anonymous networks.** A cache's `anonymous_from` lists address prefixes whose requests need
-no credential, while everyone else authenticates: the office or the CI network reads freely,
+no credential, while everyone else authenticates: the internal or the CI network reads freely,
 the internet signs in.
 
 ```toml
@@ -4574,7 +4574,7 @@ the internet signs in.
 name = "npm"
 type = "npm"
 hosts = ["npm.cache.example.org"]
-auth = ["staff"]
+auth = ["local"]
 anonymous_from = ["10.20.0.0/16", "2001:db8:20::/48"]
 ```
 
@@ -4642,7 +4642,7 @@ repository_owner = "example-org"
 name = "npm"
 type = "npm"
 hosts = ["npm.cache.example.org"]
-auth = ["staff", "sso", "actions"]
+auth = ["local", "sso", "actions"]
 ```
 
 - **Verification.** A token is a compact JWS whose `alg` is one of `algorithms`: `RS256`,
