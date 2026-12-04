@@ -29,6 +29,15 @@ pub const DEFAULT_ABORT_UPLOADS_AFTER: HumanDuration = HumanDuration(Duration::f
 /// whose upload it would otherwise abort.
 pub const MIN_ABORT_UPLOADS_AFTER: Duration = Duration::from_mins(1);
 
+/// How long a connection may take to open (TCP and TLS), by default.
+pub const DEFAULT_CONNECT_TIMEOUT: HumanDuration = HumanDuration(Duration::from_secs(10));
+
+/// How long a request may go without receiving a byte, by default (see [`Config::read_timeout`]).
+pub const DEFAULT_READ_TIMEOUT: HumanDuration = HumanDuration(Duration::from_secs(30));
+
+/// The shortest `connect_timeout` and `read_timeout`.
+pub const MIN_TIMEOUT: Duration = Duration::from_secs(1);
+
 /// How requests name the bucket.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -89,6 +98,13 @@ pub struct Config {
     /// `1d`, at least `1m`) are aborted, from one replica at a time, hourly: what a crashed put
     /// left. Keep it far above the longest put, whose upload would otherwise be aborted under it.
     pub abort_uploads_after: HumanDuration,
+    /// How long opening a connection, TCP and TLS, may take (default `10s`, at least `1s`).
+    pub connect_timeout: HumanDuration,
+    /// How long a request may go without receiving a byte (default `30s`, at least `1s`): from
+    /// its start until its answer begins (for a `PutObject` or a part, the time to send its
+    /// body), then between reads of the answer's body. A body that keeps arriving is never cut,
+    /// however long it takes; a stalled one is retried, a read resuming where it stopped.
+    pub read_timeout: HumanDuration,
 }
 
 /// What a configuration table says, before it is checked.
@@ -109,6 +125,8 @@ struct Raw {
     part_size: Option<ByteSize>,
     upload_memory: Option<ByteSize>,
     abort_uploads_after: Option<HumanDuration>,
+    connect_timeout: Option<HumanDuration>,
+    read_timeout: Option<HumanDuration>,
 }
 
 impl TryFrom<Raw> for Config {
@@ -179,6 +197,16 @@ impl TryFrom<Raw> for Config {
                 "abort_uploads_after {abort_uploads_after} is below 1m: a running put's upload could be aborted"
             ));
         }
+        let connect_timeout = raw.connect_timeout.unwrap_or(DEFAULT_CONNECT_TIMEOUT);
+        let read_timeout = raw.read_timeout.unwrap_or(DEFAULT_READ_TIMEOUT);
+        for (key, value) in [
+            ("connect_timeout", connect_timeout),
+            ("read_timeout", read_timeout),
+        ] {
+            if value.0 < MIN_TIMEOUT {
+                return Err(format!("{key} {value} is below 1s"));
+            }
+        }
         Ok(Self {
             endpoint: raw.endpoint,
             region: raw.region,
@@ -192,6 +220,8 @@ impl TryFrom<Raw> for Config {
             part_size,
             upload_memory,
             abort_uploads_after,
+            connect_timeout,
+            read_timeout,
         })
     }
 }
@@ -213,6 +243,8 @@ impl Config {
             part_size: DEFAULT_PART_SIZE,
             upload_memory: DEFAULT_UPLOAD_MEMORY,
             abort_uploads_after: DEFAULT_ABORT_UPLOADS_AFTER,
+            connect_timeout: DEFAULT_CONNECT_TIMEOUT,
+            read_timeout: DEFAULT_READ_TIMEOUT,
         }
     }
 }
@@ -264,6 +296,8 @@ fn prefix(raw: &str) -> Result<String, String> {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use cachedaddy_api::{ByteSize, Secret};
 
     use super::{Config, UrlStyle};
@@ -287,6 +321,8 @@ mod tests {
             ca_file = "/etc/cachedaddy/s3-ca.pem"
             part_size = "32MiB"
             upload_memory = "256MiB"
+            connect_timeout = "5s"
+            read_timeout = "2m"
             "#,
         )
         .unwrap();
@@ -298,6 +334,8 @@ mod tests {
         assert_eq!(config.url_style, UrlStyle::VirtualHosted);
         assert_eq!(config.part_size, ByteSize(32 << 20));
         assert_eq!(config.upload_memory, ByteSize(256 << 20));
+        assert_eq!(config.connect_timeout.0, Duration::from_secs(5));
+        assert_eq!(config.read_timeout.0, Duration::from_mins(2));
     }
 
     #[test]
@@ -308,6 +346,8 @@ mod tests {
         assert_eq!(config.upload_memory, ByteSize(64 << 20));
         assert_eq!(config.url_style, UrlStyle::Path);
         assert_eq!(config.prefix, "");
+        assert_eq!(config.connect_timeout.0, Duration::from_secs(10));
+        assert_eq!(config.read_timeout.0, Duration::from_secs(30));
         // A part size above half the default memory raises the memory to two parts.
         let big = parse("bucket = \"cache\"\npart_size = \"128MiB\"").unwrap();
         assert_eq!(big.upload_memory, ByteSize(256 << 20));
@@ -368,6 +408,14 @@ mod tests {
             (
                 "bucket = \"c\"\npart_size = \"32MiB\"\nupload_memory = \"48MiB\"",
                 "below twice part_size",
+            ),
+            (
+                "bucket = \"c\"\nread_timeout = \"500ms\"",
+                "read_timeout 500ms is below 1s",
+            ),
+            (
+                "bucket = \"c\"\nconnect_timeout = \"0s\"",
+                "connect_timeout 0ms is below 1s",
             ),
             (
                 "bucket = \"c\"\nurl_style = \"dns\"",
