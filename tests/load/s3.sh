@@ -506,10 +506,12 @@ hit() {
     for streams in $STREAMS; do
       for scheme in $SCHEMES; do
         for target in nginx $(store_names); do
-          wanted "$target" && run "$target" "$scheme" "$file" "$streams"
+          if wanted "$target"; then run "$target" "$scheme" "$file" "$streams"; fi
         done
       done
-      for route in "${ROUTE_NAMES[@]}"; do wanted "raw-$route" && run "raw-$route" s3 "$file" "$streams"; done
+      for route in "${ROUTE_NAMES[@]}"; do
+        if wanted "raw-$route"; then run "raw-$route" s3 "$file" "$streams"; fi
+      done
     done
   done
 }
