@@ -1141,7 +1141,10 @@ MB/s direct and 115 to 130 MB/s through the proxy, against 233 to 260 MB/s for o
 the store's check, SigV4's payload hash; a third of the fill's cycles) and two parts are in
 flight. HTTP/2 through that proxy uploaded at 61 MB/s (it buffers the whole body), which the
 store's HTTP/1.1-only client avoids. A proxy of one layer, or the RGW itself, costs less than
-the two-layer one measured here.
+the two-layer one measured here. A short CI-shaped load on S3 through the proxy (ci-load.sh, 4 and
+8 jobs, the apt, download and npm jobs) slowed its jobs as much as on the filesystem store
+(x1.1 at 4), at 2.5 to 3 times the server's CPU (12% of four against 4%) and a small-response
+p99 of 51 ms against 31.
 
 Other backends (Azure Blob, GCS, WebDAV) fit the same trait later.
 
