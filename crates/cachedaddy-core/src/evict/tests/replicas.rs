@@ -18,6 +18,7 @@ use tokio::sync::{Notify, Semaphore};
 use super::{Pass, eventually, harness_evictor, limits, test_cache};
 use crate::InProcessCoordinator;
 use crate::fetch::tests::{Harness, Reply, Setup, data, data_digest, read_some};
+use crate::hashing::HashedKey;
 
 /// Where the gated blob store stops, once when armed: a put has stored (or found) the bytes and
 /// stops before answering, so the commit's `put_entry` has not come yet.
@@ -220,7 +221,10 @@ async fn an_entry_another_replica_evicted_is_soon_read_again() {
     .await;
     assert_eq!(b.get("/i/hello").await.text(), "hello world");
     assert_eq!(b.upstream.count("/hello"), 0, "a hit on B, from A's commit");
-    assert!(b.fetcher.indexed(&Harness::key("/i/hello")));
+    assert!(
+        b.fetcher
+            .indexed(&HashedKey::new(Harness::key("/i/hello").clone()))
+    );
     let evictor = harness_evictor(
         &a,
         &limits(test_cache(None, Some(Duration::ZERO)), None, 95),

@@ -1,6 +1,6 @@
 //! The route table: which cache answers a Host and path (R16).
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::BTreeSet;
 use std::fmt;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use cachedaddy_api::{AuthScheme, CacheName, JobTokenValidator, Protocol};
 use opentelemetry::KeyValue;
 
+use crate::hashing::ConfigMap;
 use crate::net::{AddrPrefix, Host, PathPrefix};
 use crate::settings::{Docs, Fetch};
 
@@ -157,7 +158,9 @@ impl fmt::Debug for Route {
 /// table and swaps it in whole.
 #[derive(Debug, Default)]
 pub struct RouteTable {
-    by_host: HashMap<String, Vec<Arc<Route>>>,
+    /// Fixed by the configuration (each cache's hosts): foldhash. A client's `Host` is only
+    /// looked up, never added.
+    by_host: ConfigMap<String, Vec<Arc<Route>>>,
     caches: usize,
     docs: Docs,
 }
@@ -170,7 +173,7 @@ impl RouteTable {
     /// If two caches claim one host and prefix; the configuration's validation already refuses
     /// that, so this is a bug guard.
     pub fn new(routes: Vec<Route>) -> Result<Self, String> {
-        let mut by_host: HashMap<String, Vec<Arc<Route>>> = HashMap::new();
+        let mut by_host: ConfigMap<String, Vec<Arc<Route>>> = ConfigMap::default();
         let caches = routes.len();
         for route in routes {
             let route = Arc::new(route);

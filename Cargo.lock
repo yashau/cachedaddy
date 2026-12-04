@@ -619,6 +619,7 @@ dependencies = [
  "cachedaddy-conformance",
  "cachedaddy-meta-redb",
  "cachedaddy-tls",
+ "foldhash",
  "futures-core",
  "http",
  "http-body",

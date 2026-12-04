@@ -10,6 +10,7 @@ use std::sync::{Arc, OnceLock, PoisonError, RwLock, Weak};
 use cachedaddy_api::{Dimension, StatsCounts};
 
 use super::Stats;
+use crate::hashing::ConfigMap;
 use crate::net::AddrPrefix;
 use crate::settings;
 
@@ -93,8 +94,11 @@ impl Counters {
 #[derive(Debug, Default)]
 struct CacheCounters {
     total: Counters,
+    /// Grown by clients (a protocol's group names, up to `max_groups`): the standard library's
+    /// flooding-resistant hashing.
     groups: HashMap<String, Counters>,
-    clients: HashMap<String, Counters>,
+    /// Fixed by the configuration (`[stats] clients`' names): foldhash.
+    clients: ConfigMap<String, Counters>,
 }
 
 impl CacheCounters {
@@ -145,7 +149,8 @@ impl Shape {
 /// The counts since the last flush, in memory: what the request path adds to.
 #[derive(Debug, Default)]
 pub(crate) struct Accumulator {
-    caches: RwLock<HashMap<String, CacheCounters>>,
+    /// Fixed by the configuration (cache names): foldhash.
+    caches: RwLock<ConfigMap<String, CacheCounters>>,
     pub(super) shape: OnceLock<Shape>,
     /// The history flushing these counts, for the admin listener (weak: the history holds the
     /// accumulator).
@@ -271,11 +276,11 @@ impl Accumulator {
         add(&self.write().entry(cache.to_owned()).or_default().total);
     }
 
-    fn read(&self) -> std::sync::RwLockReadGuard<'_, HashMap<String, CacheCounters>> {
+    fn read(&self) -> std::sync::RwLockReadGuard<'_, ConfigMap<String, CacheCounters>> {
         self.caches.read().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn write(&self) -> std::sync::RwLockWriteGuard<'_, HashMap<String, CacheCounters>> {
+    fn write(&self) -> std::sync::RwLockWriteGuard<'_, ConfigMap<String, CacheCounters>> {
         self.caches.write().unwrap_or_else(PoisonError::into_inner)
     }
 
@@ -322,7 +327,7 @@ impl Accumulator {
 }
 
 fn rows(
-    caches: &HashMap<String, CacheCounters>,
+    caches: &ConfigMap<String, CacheCounters>,
     read: impl Fn(&Counters) -> StatsCounts,
 ) -> Vec<(String, Dimension, StatsCounts)> {
     let mut rows = Vec::new();

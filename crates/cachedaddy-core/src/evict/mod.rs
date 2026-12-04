@@ -54,6 +54,7 @@ pub use self::policy::{
 pub use self::reconcile::Reconciled;
 use crate::fetch::memory::Memory;
 use crate::fetch::{EvictionParts, Fetcher};
+use crate::hashing::HashedKey;
 use crate::leases::Holding;
 use crate::metrics::{EvictionMetrics, Metrics};
 use crate::pins::Pins;
@@ -513,7 +514,7 @@ impl Inner {
         }
         let dropped = self.metadata.evict(victims, now).await?;
         for key in &dropped {
-            self.memory.remove(key);
+            self.memory.remove(&HashedKey::new(key.clone()));
         }
         drop(block);
         self.count(config, &dropped, reason);

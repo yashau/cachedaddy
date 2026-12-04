@@ -53,7 +53,7 @@ pub use blob::{BlobStore, ByteRange, LocalBlob, Space};
 pub use config::{ByteSize, HumanDuration, Secret};
 pub use coordination::{Acquired, Coordinator, Lease, LeaseKey};
 pub use describe::{ApiPath, ClientBase, ClientSetting, Description};
-pub use digest::{Algorithm, Checksum, Digest};
+pub use digest::{Algorithm, ByDigest, Checksum, Digest, DigestHasher, DigestMap, DigestSet};
 pub use dns01::{Dns01Needs, Dns01Provider, RecordId, TxtRecord};
 pub use error::{Error, Result};
 pub use eviction::{EvictionPolicy, Victims};

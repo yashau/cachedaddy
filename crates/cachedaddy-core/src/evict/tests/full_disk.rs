@@ -13,6 +13,7 @@ use super::{
     post_admin, test_cache,
 };
 use crate::fetch::tests::{Harness, Reply, Setup};
+use crate::hashing::HashedKey;
 
 /// The filesystem store, with every put failing as a full disk does while `full` is set.
 #[derive(Debug)]
@@ -215,7 +216,8 @@ async fn a_purge_whose_store_is_handed_over_fails_cleanly_and_purging_again_fini
         "{body}"
     );
     assert!(
-        h.fetcher.indexed(&Harness::key("/i/hello")),
+        h.fetcher
+            .indexed(&HashedKey::new(Harness::key("/i/hello").clone())),
         "the hot index keeps them too"
     );
     for path in ["/i/hello", "/i/echo"] {
