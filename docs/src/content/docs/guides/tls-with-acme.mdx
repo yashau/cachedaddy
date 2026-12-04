@@ -1,0 +1,197 @@
+---
+title: "Serve over HTTPS with ACME"
+description: "Get a TLS listener with a certificate from Let's Encrypt (or any ACME CA) that cachedaddy orders and renews by itself."
+sidebar:
+  order: 3
+---
+
+At the end of this page your cache answers on `https://cache.example.org` with a certificate from
+Let's Encrypt, and renews it without you. cachedaddy orders certificates over the **DNS-01**
+challenge only: it writes a TXT record through your DNS provider's API, so it needs no port 80,
+and wildcards such as `*.cache.example.org` work.
+
+You need:
+
+- a running cachedaddy with a working configuration (blobs, metadata and a cache);
+- a DNS name for the cache, with A or AAAA records pointing at it;
+- API access to the DNS zone that holds the name: a Cloudflare API token, or an RFC 2136 server
+  (BIND, Knot, PowerDNS) with a TSIG key. Route 53 and acme-dns work too: see
+  [TLS and networking keys](/reference/configuration/tls).
+
+If you already have a certificate and key from elsewhere, skip ACME entirely: see
+[Use a certificate from files](#use-a-certificate-from-files) below.
+
+## Steps
+
+1. **Make a Cloudflare API token** with the `Zone:DNS:Edit` permission on your zone (and
+   `Zone:Zone:Read`, unless you set `zone_id`). Save it in a file only the cache's user can read,
+   since cachedaddy refuses a secret file that other users may read:
+
+   ```sh
+   install -m 0400 -o cachedaddy -g cachedaddy /dev/null /etc/cachedaddy/cloudflare-token
+   printf '%s' "$CLOUDFLARE_TOKEN" > /etc/cachedaddy/cloudflare-token
+   ```
+
+2. **Add the ACME sections** to your configuration. `[acme]` names the CA and your account,
+   `[[dns]]` the provider that answers challenges, and `[[certificate]]` the names to cover. The
+   listener then takes the certificate by its name:
+
+   ```toml
+   [acme]
+   directory = "https://acme-v02.api.letsencrypt.org/directory"
+   accept_terms = true
+   contact = ["mailto:ops@example.org"]
+
+   [[dns]]
+   name = "cloudflare"
+   type = "cloudflare"
+   api_token_file = "/etc/cachedaddy/cloudflare-token"
+
+   [[certificate]]
+   name = "main"
+   names = ["cache.example.org", "*.cache.example.org"]
+   dns = "cloudflare"
+
+   [[listener]]
+   address = "[::]:443"
+   tls = { certificate = "main" }
+   ```
+
+   `accept_terms = true` agrees to the CA's terms of service; it is required. Leave `directory`
+   out and cachedaddy uses Let's Encrypt's **staging** CA, whose certificates no client trusts:
+   handy for a first try, since staging has looser rate limits. Switching `directory` later makes
+   cachedaddy order a new certificate at once.
+
+3. **Check the configuration**, as the cache's user, so it reads the secret files as the server
+   will:
+
+   ```sh
+   sudo -u cachedaddy cachedaddy check-config --config /etc/cachedaddy/config.toml > /dev/null
+   ```
+
+   A secret file others may read is refused here, naming the fix:
+   `dns.zone: tsig_secret_file: /etc/cachedaddy/tsig-secret is readable by other users (mode
+   0444); make it readable by the server's user or group alone, such as 0400 or 0440`.
+
+   It prints every problem at its key and exits 1 if there is one.
+
+4. **Restart cachedaddy.** `[acme]`, `[[certificate]]` and `[[dns]]` take effect on a restart,
+   not a reload:
+
+   ```sh
+   systemctl restart cachedaddy
+   ```
+
+   On start, cachedaddy orders the certificate and logs each stage: `ordering the certificate`,
+   `ACME account created`, `challenge record created` for each name, and
+   `certificate issued and serving`. Until it is issued, the listener refuses TLS handshakes. cachedaddy waits for the TXT record to reach
+   every nameserver of the zone (up to `propagation_timeout`, 120 s by default) before it asks the
+   CA to validate.
+
+**Tip:** listeners accept only the post-quantum key exchange (X25519MLKEM768) by default. Most
+current clients offer it, but one built on an older TLS library fails the handshake. If you see
+that, set `tls = { certificate = "main", key_exchange = "pq-first" }`. See
+[post-quantum key exchange](/network/post-quantum).
+
+## Use RFC 2136 instead of Cloudflare
+
+If your zone is on your own DNS server, replace the `[[dns]]` section with an RFC 2136 provider
+and a TSIG key the server accepts updates from. Keep the secret in a file, as above:
+
+```toml
+[[dns]]
+name = "zone"
+type = "rfc2136"
+server = "192.0.2.53:53"
+tsig_key = "cachedaddy-acme"
+tsig_secret_file = "/etc/cachedaddy/tsig-secret"
+
+[[certificate]]
+name = "main"
+names = ["cache.example.org", "*.cache.example.org"]
+dns = "zone"
+```
+
+`tsig_algorithm` defaults to `hmac-sha256`. To keep a credential for your whole zone off the
+cache, delegate just the `_acme-challenge` names to a small zone the cache may update: see
+[ACME](/network/acme).
+
+## Where certificates are kept
+
+The ACME account, each certificate with its private key, and the record of failed orders are kept
+in the **metadata store**. On a single node that is the redb file (such as
+`/var/lib/cachedaddy/metadata.redb`); with replicas it is PostgreSQL, so every replica serves the
+same certificate. After a restart, cachedaddy serves the stored certificate before it touches the
+network. Protect and back up the metadata store as you would a private key.
+
+## Renewal
+
+You do nothing. cachedaddy renews in the window the CA suggests (ACME Renewal Information), or
+when a third of the certificate's lifetime is left, and swaps the new certificate in without a
+restart: open connections keep the old one, new handshakes get the new one. A failed order keeps
+the current certificate in service and is retried after 1 minute, 10, 100, then every 6 hours.
+With replicas, one replica orders at a time and the others pick the result up within about a
+minute.
+
+Watch these metrics on the admin listener: `cachedaddy_acme_failures` (failed orders in a row)
+and `cachedaddy_certificate_not_after_seconds` (when the served certificate expires). Alert when
+the first stays above 0 for a day, or when the second is less than two weeks away.
+
+## Use a certificate from files
+
+The simpler option, when you already get certificates another way: point the listener at a PEM
+chain and key. No `[acme]` section is needed. cachedaddy reads the files at startup and on every
+reload, so after your tool renews them, run `systemctl reload cachedaddy`.
+
+```toml
+[[listener]]
+address = "[::]:443"
+tls = { cert = "/etc/cachedaddy/cert.pem", key = "/etc/cachedaddy/key.pem" }
+```
+
+See [TLS and listeners](/network/tls) and the [listener keys](/reference/configuration/listeners).
+
+## Check it works
+
+Ask for any path over HTTPS and look at the certificate curl reports:
+
+```sh
+curl -sv -o /dev/null https://cache.example.org/ 2>&1 | grep -E 'SSL connection|subjectAltName|issuer:|expire date:'
+```
+
+You should see the post-quantum key exchange, your name matched and the CA's intermediate. From
+a run against a test CA (Pebble, whose certificates last five minutes):
+
+```text
+* SSL connection using TLSv1.3 / TLS_AES_256_GCM_SHA384 / X25519MLKEM768 / id-ecPublicKey
+*   expire date: Dec  4 19:31:24 2026 GMT
+*   issuer: CN=Pebble Intermediate CA 21ab01
+*   subjectAltName: "cache.example.org" matches cert's "cache.example.org"
+```
+
+A name under the wildcard, such as `files.cache.example.org`, matches `*.cache.example.org`.
+
+With Let's Encrypt, `issuer` names one of its intermediates and the certificate lasts 90 days or
+less. The certificate's subject may be empty: the names are in its subject alternative names.
+
+Then check the metrics (with the admin token, if `[admin] auth` is set):
+
+```sh
+curl -s http://127.0.0.1:9464/metrics | grep -E '^cachedaddy_(acme|certificate)_'
+```
+
+```text
+cachedaddy_acme_failures{certificate="main",otel_scope_name="cachedaddy"} 0
+cachedaddy_acme_orders_total{certificate="main",result="issued",otel_scope_name="cachedaddy"} 1
+cachedaddy_certificate_not_after_seconds{certificate="main",otel_scope_name="cachedaddy"} 1796411756
+```
+
+`cachedaddy_acme_orders_total{certificate="main",result="issued"}` counts the orders that worked
+since the process started; a renewal adds one, and logs `ordering the certificate` with the
+reason `the CA's renewal window has begun`.
+
+## Next
+
+- [ACME](/network/acme): how ordering, renewal and delegated challenge zones work.
+- [TLS and networking keys](/reference/configuration/tls): every key of `[acme]`, `[[certificate]]` and each provider.
+- [Require credentials from clients](/guides/client-credentials): now that traffic is encrypted, ask clients to sign in.

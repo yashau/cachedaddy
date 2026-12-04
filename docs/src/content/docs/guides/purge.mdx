@@ -1,0 +1,162 @@
+---
+title: "Purge a bad object"
+description: "Drop one cached object, or everything under a key prefix, with the admin API's purge, and check that the next request fetches it afresh."
+sidebar:
+  order: 10
+---
+
+You will find the key of a cached object, drop it with `POST /purge` on the admin listener, and
+see the next request fetch it from upstream again. The same call drops everything under a key
+prefix, or a whole cache.
+
+## When to purge
+
+cachedaddy checks every object against the digest its ecosystem publishes before storing it,
+and keeps indexes fresh on the ecosystem's schedule, so you rarely need this. Purge when:
+
+- an upstream republished or pulled something and you want clients to see the change now,
+  rather than when the entry next goes stale;
+- you want a package, an image or a whole cache gone from storage at once;
+- you are testing, and want the next request to be a cold one.
+
+## Before you start
+
+- A running cachedaddy and shell access to its machine.
+- An admin credential. A purge names who asked, so it needs `[admin] auth`; without it every
+  purge is refused with 403, and `[admin] allow` alone never permits one. If you have no admin
+  token yet, add one as below and restart (`[admin]` is read only at start):
+
+  ```toml
+  [[auth]]
+  name = "ops"
+  type = "static"
+
+  [[auth.principals]]
+  name = "operator"
+  token_sha256 = "7d70ade09e8873fa71aa1b55808ccf49c73e793f6bbd5a08034265fd4543daf2"   # from cachedaddy new-token
+
+  [admin]
+  auth = ["ops"]
+  ```
+
+  `cachedaddy new-token` prints the token on its first line and the SHA-256 for
+  `token_sha256` on its second. The steps below use the token as `$TOKEN`.
+
+## Steps
+
+1. Find the entry's key. A purge matches keys, not URLs, and the access line of a request
+   served from the cache names its key in the `key` field. For an npm tarball:
+
+   ```sh
+   journalctl -u cachedaddy --output cat | grep '"cache":"npm"' | grep -o '"key":"[^"]*lodash[^"]*"' | sort -u
+   ```
+
+   ```text
+   "key":"/lodash#base=http://cache.example.org:8080/npm"
+   "key":"/lodash/-/lodash-4.18.1.tgz"
+   ```
+
+   Keys are relative to the cache, without its `path_prefix`. One path can be several entries:
+   npm's package document is kept once per URL clients reach the cache by (the `#base=` part),
+   since the tarball links inside it are rewritten to that URL, and npm's abbreviated document
+   gets `#install-v1` as well. Each ecosystem's keys are on its page under
+   [Ecosystems](/ecosystems/overview).
+
+2. Purge it. `cache` is the cache's `name`; `prefix` drops every entry of that cache whose key
+   starts with it. Send both URL-encoded, since keys can hold `#`, `@` and `%`:
+
+   ```sh
+   curl -s -X POST -G -H "Authorization: Bearer $TOKEN" \
+     --data-urlencode 'cache=npm' \
+     --data-urlencode 'prefix=/lodash/-/lodash-4.18.1.tgz' \
+     http://127.0.0.1:9464/purge
+   ```
+
+   The answer says how many entries went, and how many were kept because they were in use:
+
+   ```json
+   {
+     "cache": "npm",
+     "in_use": 0,
+     "prefix": "/lodash/-/lodash-4.18.1.tgz",
+     "purged": 1
+   }
+   ```
+
+3. If `in_use` is above zero, purge again. An entry being streamed to a client, or whose fetch
+   is in flight, is waited for, at most 10 seconds; what is still busy after that is counted in
+   `in_use`, and the same purge sent again drops it once it is released.
+
+**Tip:** a prefix is a plain string match. `prefix=/lodash` drops every key that starts with
+those characters, `/lodash.debounce` and `/lodash-es` included. To drop one npm package's version
+documents and tarballs alone, purge `/lodash/`, and its abbreviated package document with
+`/lodash#`. To empty a whole cache, send `prefix=` with nothing after it.
+
+## What a purge removes
+
+- **The entries** whose keys start with the prefix, with their coded variants (compressed
+  copies) and rewritten copies, whose keys extend the object's.
+- **Not the bytes at once.** Each entry's blob becomes an orphan: a read already in progress, on
+  any replica, finishes, and the orphan sweep deletes the blob after the orphan grace unless
+  another entry refers to it.
+- **The remembered 404s** under the prefix, on the replica that purged.
+
+**Across replicas**, the metadata is shared, so every replica's next lookup of a purged key
+misses. What another replica still holds in memory goes within a minute at most, and the 404s it
+remembers within the cache's negative TTL. A fetch already in flight when you purge commits its
+fresh copy afterwards, which is what a purge followed by a refetch wants.
+
+Each purge is logged at warning level as `entries purged on request`, with the cache, prefix,
+principal, client and counts.
+
+## When a purge stops part way
+
+The answer's status says so:
+
+| Status | Meaning | What to do |
+|---|---|---|
+| 400 | a missing, bad or unknown parameter | `cache` and `prefix` are both required |
+| 401 | no credential, or a wrong one | send the admin token |
+| 403 | `[admin] auth` is not set | add it, as above |
+| 404 | no cache with that name | check the `name` in the configuration |
+| 500 | the metadata store failed | purge again |
+| 503 | the evictor is not running yet, or the metadata store is unavailable (as during a [handover](/operations/handover)) | purge again |
+
+When the store stopped a purge part way, the answer also has `error` and `purged`, the entries
+dropped before it stopped. Entries go in batches,
+each in one transaction, so nothing is applied in part, and the same purge sent again finishes
+the job.
+
+## Check it works
+
+Request the object again through the cache:
+
+```sh
+curl -s -o /dev/null -w '%{http_code}\n' http://cache.example.org:8080/npm/lodash/-/lodash-4.18.1.tgz
+```
+
+Its access line now has `"result":"miss"` and an `upstream_ms`: it was fetched afresh. The
+request after that is a `hit` again, with the new `fetched_at_ms`.
+
+```sh
+journalctl -u cachedaddy --output cat | grep 'lodash-4.18.1.tgz' | tail -n 2
+```
+
+```text
+{"timestamp":"2026-12-04T19:08:17.302922Z","level":"INFO","fields":{"message":"request","method":"GET","host":"cache.example.org","path":"/npm/lodash/-/lodash-4.18.1.tgz","status":200,"bytes":315640,"complete":true,"duration_ms":31.106912,"cache":"npm","result":"miss","upstream_ms":20.707555999999997,"key":"/lodash/-/lodash-4.18.1.tgz","client":"127.0.0.1","trace_id":"fd5d5bf08dcf4b8f8919206420da3a44"},"target":"cachedaddy::access"}
+{"timestamp":"2026-12-04T19:08:17.309819Z","level":"INFO","fields":{"message":"request","method":"GET","host":"cache.example.org","path":"/npm/lodash/-/lodash-4.18.1.tgz","status":200,"bytes":315640,"complete":true,"duration_ms":0.205206,"cache":"npm","result":"hit","key":"/lodash/-/lodash-4.18.1.tgz","fetched_at_ms":1796411297302,"client":"127.0.0.1","trace_id":"344bab662e7914ecd0d3d35933380e81"},"target":"cachedaddy::access"}
+```
+
+The purge itself is in the log too:
+
+```text
+{"timestamp":"2026-12-04T19:08:17.255761Z","level":"WARN","fields":{"message":"entries purged on request","cache":"npm","prefix":"/lodash/-/lodash-4.18.1.tgz","principal":"operator","client":"127.0.0.1","purged":1,"in_use":0},"target":"cachedaddy_core::admin"}
+```
+
+## Next
+
+- [Purge, reconciliation and a full disk](/concepts/eviction/purge): how a purge works beside
+  readers and replicas.
+- [Admin API](/reference/admin-api): `POST /purge` and every answer.
+- [Eviction](/concepts/eviction/overview): how entries go by themselves, by age and size.
+- [Credentials and challenges](/security/credentials): admin credentials, including passwords.

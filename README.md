@@ -597,6 +597,8 @@ plugin passes its trait's shared conformance suite. Writing a DNS provider has
 The documentation is a site in [docs/](docs/) (`mise run docs:dev` serves it locally); its pages
 are in [docs/src/content/docs/](docs/src/content/docs/):
 
+- 🚀 [Getting started](docs/src/content/docs/getting-started/overview.mdx): install, and a first cache in about ten minutes.
+- 🛠️ [How-to guides](docs/src/content/docs/guides/): one task per page, from adding a cache to running replicas.
 - 🧭 [Ecosystems](docs/src/content/docs/ecosystems/overview.mdx): each client's settings, layout and freshness.
 - ⚙️ [Configuration reference](docs/src/content/docs/reference/configuration/overview.mdx): every key and default;
   the [CLI](docs/src/content/docs/reference/cli.mdx), [metrics](docs/src/content/docs/reference/metrics.mdx) and the admin API.

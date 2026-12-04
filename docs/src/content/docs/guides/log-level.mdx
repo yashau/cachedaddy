@@ -1,0 +1,167 @@
+---
+title: "Turn up logging for a while"
+description: "Switch cachedaddy to debug logging for a set time through the admin API, without a restart, and set the permanent level in the configuration."
+sidebar:
+  order: 9
+---
+
+You will turn cachedaddy's logging up to `debug` for half an hour while you chase a problem, then
+watch it go back by itself. No restart and no edit to the configuration. At the end you will also
+know where the permanent level lives.
+
+## Before you start
+
+- A running cachedaddy and shell access to its machine.
+- An admin credential. `POST /log-level` changes how the server behaves, so it needs
+  `[admin] auth`; without it every request is refused with 403, and with it a request without
+  the token gets 401. If you already have a token for the admin listener (for Prometheus, say),
+  you can use it and skip to step 3.
+
+## Steps
+
+1. Make a token, and add a principal for it to the configuration. `cachedaddy new-token` prints
+   the token on its first line, for you, and its SHA-256 on the second, for the configuration.
+
+   ```sh
+   cachedaddy new-token
+   ```
+
+   ```toml
+   [[auth]]
+   name = "ops"
+   type = "static"
+
+   [[auth.principals]]
+   name = "operator"
+   token_sha256 = "7d70ade09e8873fa71aa1b55808ccf49c73e793f6bbd5a08034265fd4543daf2"   # the second line
+
+   [admin]
+   auth = ["ops"]
+   ```
+
+   With `auth` set, `/metrics` and the stats API need the token too; the health probes do not.
+
+2. Restart cachedaddy. `[admin]` is read only at start.
+
+   ```sh
+   sudo systemctl restart cachedaddy
+   ```
+
+3. Turn the level up. `level` is the level you want and `for` how long, at most `24h`, so
+   nobody leaves `debug` on by accident.
+
+   ```sh
+   export TOKEN=<the first line of new-token>
+   curl -s -X POST -H "Authorization: Bearer $TOKEN" \
+     'http://127.0.0.1:9464/log-level?level=debug&for=30m'
+   ```
+
+   The answer is the level in force, the configured one, and when the configured one comes
+   back:
+
+   ```json
+   {
+     "configured": "info",
+     "level": "debug",
+     "until": "2026-12-04T19:38:12Z"
+   }
+   ```
+
+   The change is logged at warning level with who asked, before it applies.
+
+4. Read the extra detail in the logs. At `debug` you also see connections closed early or
+   refused by an allowlist, fetches streamed between replicas and admin requests allowed.
+
+   ```sh
+   journalctl -u cachedaddy -f
+   ```
+
+**Tip:** for detail from one part only, `level` also takes `tracing` filter directives, such as
+`info,cachedaddy::fetch=debug`. Send it URL-encoded:
+
+```sh
+curl -s -X POST -G -H "Authorization: Bearer $TOKEN" \
+  --data-urlencode 'level=info,cachedaddy::fetch=debug' --data-urlencode 'for=15m' \
+  http://127.0.0.1:9464/log-level
+```
+
+## How it goes back
+
+When `for` runs out, the configured level returns by itself and that is logged at warning
+level. To change course earlier:
+
+- **A different temporary level:** another `POST /log-level` replaces the one in force, with its
+  own `for`.
+- **Back now:** send the configured level (the answer's `configured`) with a short `for`, such
+  as `level=info&for=1s`.
+- **A reload:** a reload that changes `[log] level` ends the temporary level. One that leaves
+  `[log] level` alone keeps it running.
+
+The temporary level lives in the process only: a restart starts at the configured level.
+
+## Set the permanent level
+
+The level the server starts at, and returns to, is `[log] level` in the configuration:
+
+```toml
+[log]
+level = "warning"
+```
+
+It is one of `error`, `warning` (or `warn`), `info` (the default) or `debug`; `trace` is for
+developers. At `info` every request writes an access line; at `warning` only failed and refused
+requests do; at `error` only failed ones. A reload applies a changed level at once, with no
+restart:
+
+```sh
+sudo systemctl reload cachedaddy
+```
+
+`cachedaddy serve --log-level <level>` overrides the configuration, on every reload too, so
+leave it off the unit if you want the file to decide.
+
+## Check it works
+
+Ask for a level change without a `for`, and see it refused with the reason:
+
+```sh
+curl -s -X POST -H "Authorization: Bearer $TOKEN" 'http://127.0.0.1:9464/log-level?level=debug'
+```
+
+It answers 400:
+
+```json
+{
+  "error": "/log-level needs level=<debug|info|warning|error> and for=<a duration, such as 10m>"
+}
+```
+
+A `for` above `24h` is refused the same way, with
+`` `for` must be longer than 0s and at most 24h ``.
+
+With the full request from step 3, the answer's `level` is `debug`, and the journal has a warning
+line `log level changed on request, until its time is up`, naming the principal and client.
+After `until`, a second warning line says
+`log level back to the configured one: the temporary level's time is up`:
+
+```sh
+journalctl -u cachedaddy --since "1 hour ago" --output cat | grep 'log level'
+```
+
+Here a 30-minute `debug` was replaced by the filter from the tip, then by `level=info&for=1s`,
+which ran out a second later:
+
+```text
+{"timestamp":"2026-12-04T19:08:12.618800Z","level":"WARN","fields":{"message":"log level changed on request, until its time is up","level":"debug","was":"info","for":"30m","principal":"operator","client":"127.0.0.1"},"target":"cachedaddy_core::admin"}
+{"timestamp":"2026-12-04T19:08:12.624406Z","level":"WARN","fields":{"message":"log level changed on request, until its time is up","level":"info,cachedaddy::fetch=debug","was":"debug","for":"15m","principal":"operator","client":"127.0.0.1"},"target":"cachedaddy_core::admin"}
+{"timestamp":"2026-12-04T19:08:12.640265Z","level":"WARN","fields":{"message":"log level changed on request, until its time is up","level":"info","was":"info,cachedaddy::fetch=debug","for":"1s","principal":"operator","client":"127.0.0.1"},"target":"cachedaddy_core::admin"}
+{"timestamp":"2026-12-04T19:08:13.640558Z","level":"WARN","fields":{"message":"log level back to the configured one: the temporary level's time is up","level":"info","was":"info"},"target":"cachedaddy_core::log_level"}
+```
+
+## Next
+
+- [Log levels](/operations/log-levels): what each level emits, and how access lines follow it.
+- [Observability keys](/reference/configuration/observability): every key of `[log]` and
+  `[admin]`.
+- [Admin API](/reference/admin-api): `POST /log-level` and its answers.
+- [Exporters](/operations/exporters): ship logs to Loki or over OTLP, each with its own level.
