@@ -5,8 +5,8 @@
 //! size counters, the coordinator's lease table, state documents (ACME) and the
 //! stats history. Each
 //! [`MetadataStore`] call is one transaction, so every count changes with the rows it describes or
-//! not at all, whichever replica makes the call (`src/store.rs` says how the locking keeps counts
-//! exact under concurrent writers).
+//! not at all, whichever replica makes the call (`src/store/mod.rs` says how the locking keeps
+//! counts exact under concurrent writers).
 //!
 //! **Versions (R49).** Schema changes are `sqlx::migrate!` migrations, run when a store opens;
 //! the `meta` table records the schema version, and a store of a newer version than this build's
