@@ -23,7 +23,7 @@ use tracing::{Instrument as _, Span, error, info_span, warn};
 use crate::auth::{self, Failures};
 use crate::body::{Body, RequestBody};
 use crate::forwarded;
-use crate::handler::{Handler, MinAgeNote, Outcome, Response, Served, Verbatim};
+use crate::handler::{Handler, Note, Outcome, Response};
 use crate::listener::{Conn, Service, Settings};
 use crate::metrics::Metrics;
 use crate::net::allowed;
@@ -125,9 +125,7 @@ impl Service for Router {
             span,
             started,
             metrics,
-            outcome: None,
-            served: None,
-            min_age: None,
+            note: Note::default(),
             group: std::sync::OnceLock::new(),
             principal: None,
             written: false,
@@ -146,8 +144,8 @@ impl Service for Router {
                 };
                 // Dropped here (the client left before the response head), the record still writes
                 // its line and point.
-                let response = serve(&routes, handler.as_ref(), request, &mut record).await;
-                record.head(&response);
+                let mut response = serve(&routes, handler.as_ref(), request, &mut record).await;
+                record.head(&mut response);
                 let (parts, body) = response.into_parts();
                 http::Response::from_parts(parts, body.tapped(Box::new(record)))
             }
@@ -190,7 +188,7 @@ fn plain(status: StatusCode, result: &'static str, message: impl Into<String>) -
         header::CONTENT_TYPE,
         HeaderValue::from_static("text/plain; charset=utf-8"),
     );
-    response.extensions_mut().insert(Outcome {
+    response.body_mut().note_mut().outcome = Some(Outcome {
         result,
         upstream: None,
     });
@@ -345,11 +343,11 @@ async fn serve(
 /// for a held upstream) is dressed, so a client that reads the protocol's errors reads why.
 fn dress(route: &Route, path: &str, response: Response) -> Response {
     let status = response.status();
-    let passed = response
-        .extensions()
-        .get::<Outcome>()
+    let note = response.body().note();
+    let passed = note
+        .outcome
         .is_some_and(|outcome| outcome.result == "pass" && outcome.upstream.is_some())
-        || response.extensions().get::<Verbatim>().is_some();
+        || note.verbatim;
     if !(status.is_client_error() || status.is_server_error()) || passed {
         return response;
     }
@@ -363,7 +361,7 @@ fn dress(route: &Route, path: &str, response: Response) -> Response {
     else {
         return response;
     };
-    let (mut parts, _) = response.into_parts();
+    let (mut parts, mut body) = response.into_parts();
     parts.headers.remove(header::CONTENT_TYPE);
     parts.headers.remove(header::CONTENT_LENGTH);
     for (name, value) in document.headers.iter() {
@@ -374,7 +372,9 @@ fn dress(route: &Route, path: &str, response: Response) -> Response {
             parts.headers.insert(name, value);
         }
     }
-    http::Response::from_parts(parts, Body::full(document.body))
+    let mut dressed = Body::full(document.body);
+    *dressed.note_mut() = std::mem::take(body.note_mut());
+    http::Response::from_parts(parts, dressed)
 }
 
 /// Runs the cache's auth schemes (R42): the principal the request was allowed as (`None` for a
@@ -743,12 +743,8 @@ struct Record {
     span: Span,
     started: Instant,
     metrics: Arc<Metrics>,
-    /// What the router or the handler did, if it said.
-    outcome: Option<Outcome>,
-    /// The entry a cached answer is about, if the handler named one.
-    served: Option<Served>,
-    /// What the cache's minimum release age did, if anything.
-    min_age: Option<MinAgeNote>,
+    /// What the router and the handler said, taken from the response's body.
+    note: Note,
     /// The stats group the protocol named for the request, once classified.
     group: std::sync::OnceLock<String>,
     /// Who the cache's auth schemes allowed the request as, if it has schemes.
@@ -758,12 +754,11 @@ struct Record {
 }
 
 impl Record {
-    /// What the response head says, for the line: its status, length, and what the handler did.
-    fn head(&mut self, response: &Response) {
+    /// What the response head says, for the line: its status, length, and what the handler did
+    /// (taken from the body, which needs it no more).
+    fn head(&mut self, response: &mut Response) {
         self.status = Some(response.status().as_u16());
-        self.outcome = response.extensions().get::<Outcome>().copied();
-        self.served = response.extensions().get::<Served>().cloned();
-        self.min_age = response.extensions().get::<MinAgeNote>().copied();
+        self.note = std::mem::take(response.body_mut().note_mut());
         self.length = response
             .headers()
             .get(header::CONTENT_LENGTH)
