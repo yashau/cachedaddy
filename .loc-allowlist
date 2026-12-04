@@ -6,7 +6,6 @@
 #
 # <lines> <path>
 1646 crates/cachedaddy-core/src/evict/tests.rs
-1205 crates/cachedaddy-core/src/fetch/aged.rs
 2978 crates/cachedaddy-core/src/fetch/mod.rs
 4146 crates/cachedaddy-core/src/fetch/tests.rs
 1201 crates/cachedaddy-core/src/fetch/tests/write.rs
