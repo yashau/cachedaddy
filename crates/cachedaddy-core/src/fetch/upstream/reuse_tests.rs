@@ -47,6 +47,7 @@ fn route() -> Route {
         fetch: crate::settings::Fetch::default(),
         min_age: None,
         deny: None,
+        uploads_cap: None,
     }
 }
 

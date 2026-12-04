@@ -555,6 +555,14 @@ fn outcomes_are_twirp_answers_the_clients_understand() {
         assert_eq!(body(&answer)["msg"], gone.explain());
     }
     assert!(Gone::Expired.explain().contains("expired unused"));
+    // Uploads at their cap: `ok: false` with the reason, which the toolkit warns with and
+    // does not retry, never a 429, which it would retry and hold the job for.
+    let refused = answer(WriteOutcome::Refused("at the cap".to_owned()));
+    assert_eq!(refused.status, 200);
+    assert_eq!(
+        body(&refused),
+        serde_json::json!({"ok": false, "signed_upload_url": "", "message": "at the cap"})
+    );
     assert_eq!(
         answer(WriteOutcome::SizeMismatch {
             claimed: 2,
@@ -605,10 +613,11 @@ fn retention_is_githubs_by_default_and_configurable() {
             max_idle: Some(Duration::from_hours(7 * 24)),
             max_size_per_repository: Some(10 << 30),
             in_global_budget: false,
+            uploads_share: Some(50),
         })
     );
     let tuned: ActionsConfig = toml::from_str(&format!(
-        "signing_key = \"{KEY}\"\nidle = \"14d\"\nmax_size_per_repository = \"50GiB\"\nin_global_budget = true"
+        "signing_key = \"{KEY}\"\nidle = \"14d\"\nmax_size_per_repository = \"50GiB\"\nin_global_budget = true\nuploads_share = 25"
     ))
     .unwrap();
     assert_eq!(
@@ -617,6 +626,7 @@ fn retention_is_githubs_by_default_and_configurable() {
             max_idle: Some(Duration::from_hours(14 * 24)),
             max_size_per_repository: Some(50 << 30),
             in_global_budget: true,
+            uploads_share: Some(25),
         })
     );
 }
@@ -629,6 +639,20 @@ fn the_configuration_is_checked() {
         ..config()
     };
     assert!(short.check().unwrap_err().to_string().contains("32 bytes"));
+    for share in [0, 101] {
+        let wrong = ActionsConfig {
+            uploads_share: share,
+            ..config()
+        };
+        assert!(
+            wrong
+                .check()
+                .unwrap_err()
+                .to_string()
+                .contains("uploads_share"),
+            "{share}"
+        );
+    }
     for upstream in [
         "http://results-receiver.actions.githubusercontent.com",
         "https://evil.example.org",

@@ -241,7 +241,27 @@ upload id, call (`block`, `blob`, `block list`, `finalize`) and reason, and coun
 The Actions protocol answers each as its clients understand a missing upload: Azure's
 `BlobNotFound` (404) for an upload request and twirp `not_found` (404) for a finalize, the
 message saying why. Neither client retries a 404: the toolkit's save logs `Failed to save:` with
-the message as a warning and the job goes on without the cache, as with any failed save.
+the message as a warning and the job goes on without the cache, as with any failed save. An
+upload request's body is read (and dropped) before the 404, up to the call's limit: answered
+while the client still sends a 64 MiB block, the client would see its connection reset (`EPIPE`)
+instead of the reason.
+
+**What uploads in progress hold is capped**, since no eviction policy may touch them: without a
+cap a burst of large saves can pin more than the cache's size and evict every committed entry to
+make room, and then each other's reservations as the hour passes. A reservation
+(`CreateCacheEntry`) is refused while the parts of live uploads already hold `uploads_share`
+(default 50%) of the repository's `max_size_per_repository`, or of the cache's `max_size` (or,
+with `in_global_budget`, of `[limits] max_size`). The refusal is twirp `ok: false` with the
+reason as its `message`, never a 429: the toolkit warns `Cache reservation failed:` with it,
+saves nothing and does not retry, and the job goes on, as with a key another job is saving. A
+429 would be retried with backoff and hold the job. Each refusal is logged at WARN (cache,
+repository, scope, version, key, which cap, bytes held, the cap) and counted in
+`cachedaddy.actions.reservations_refused` by `reason` (`repository` or `cache`). The cap is on
+what new uploads may start: uploads reserved before it was reached still finish, so the bytes
+held can pass it by what they send afterwards (at most their remaining sizes, each up to
+`max_entry_size`). An upload counts while it is live: a finished one's parts are gone, and a
+cancelled job's count until its hour unused passes. Keep the share well under 100% so committed
+entries keep the rest.
 
 *Dependent* is a request whose upstream is named by another document of the same cache: a
 Composer dist mirror request carries only a package, version, reference and type, and the
@@ -4595,6 +4615,7 @@ working). The URLs name the cache by the alias the client used.
 | `max_entry_size` | `10GiB` | the largest entry |
 | `idle` | `7d` | entries unused for longer go (GitHub's), unless the cache's `max_idle` is set |
 | `max_size_per_repository` | `10GiB` | past it, a repository's least recently used entries go (GitHub's) |
+| `uploads_share` | `50` | the per cent of the cache's size (its `max_size`, or `[limits] max_size` with `in_global_budget`) and of `max_size_per_repository` that uploads in progress may hold; past it a save is refused (*Client writes*) |
 | `in_global_budget` | `false` | whether `[limits] max_size` may evict the cache too; by default only its own limits do, since the data cannot be refetched |
 | `results_upstream` | `https://results-receiver.actions.githubusercontent.com` | where the other twirp calls go: `https` on `*.actions.githubusercontent.com` only, the one host the token may reach |
 
@@ -5475,8 +5496,8 @@ when full.
 `kind` and `result`, below) and
 `cachedaddy.verification_failures`, `cachedaddy.upstream.redirects_refused` (redirects refused for
 their host; the host is in the warning, not an attribute, since upstream chooses it),
-`cachedaddy.disk_full` (with `stage`), `cachedaddy.actions.uploads_gone` (with `reason`; see
-*Client writes*), `cachedaddy.auth` (with
+`cachedaddy.disk_full` (with `stage`), `cachedaddy.actions.uploads_gone` and
+`cachedaddy.actions.reservations_refused` (each with `reason`; see *Client writes*), `cachedaddy.auth` (with
 `result` and, when allowed, `principal`; see *Client authentication*), `cachedaddy.replica.streams`
 (with `result`) and `cachedaddy.replica.fallbacks` (with `reason`), and without `cache`
 `cachedaddy.replica.refusals` (with `reason`; see *Streaming between replicas*), `cachedaddy.min_age.withheld` (with `what`
