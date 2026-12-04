@@ -1106,7 +1106,9 @@ impl Inner {
         plan: Plan,
     ) -> Result<Response> {
         // A cache's minimum release age and denylist judge the request first: a listing is
-        // served filtered, a held or denied artefact refused.
+        // served filtered, a held or denied artefact refused. The paths a hit does not take are
+        // boxed, here and below, so a hit's future holds none of their state: a future is copied
+        // whole into its box, and theirs made a hit's 8.7 KB.
         let mut released = None;
         if let Some(deny) = &route.deny
             && let Some(refused) = self.denied_artefact(&route, &request, &plan, deny)
@@ -1115,8 +1117,7 @@ impl Inner {
         }
         if route.min_age.is_some() || route.deny.is_some() {
             let (policy, deny) = (route.min_age.clone(), route.deny.clone());
-            match self
-                .aged(&route, &request, &plan, policy.as_deref(), deny.as_deref())
+            match Box::pin(self.aged(&route, &request, &plan, policy.as_deref(), deny.as_deref()))
                 .await?
             {
                 aged::Judged::Answer(response) => return Ok(response),
@@ -1124,7 +1125,7 @@ impl Inner {
             }
         }
         let plan = if plan.class == Class::Dependent {
-            match self.resolve(&route, &request).await? {
+            match Box::pin(self.resolve(&route, &request)).await? {
                 Ok(plan) => plan,
                 Err(response) => return Ok(response),
             }
@@ -1135,8 +1136,8 @@ impl Inner {
             // Refused by `resolve`: one dependency, never a chain.
             Class::Dependent => Err(Error::NotFound),
             Class::Synthesised => Self::synthesised(&route, &request),
-            Class::PassThrough => Ok(self.pass_through(&route, &request, &plan).await),
-            Class::Write => self.write(route, request, None).await,
+            Class::PassThrough => Ok(Box::pin(self.pass_through(&route, &request, &plan)).await),
+            Class::Write => Box::pin(self.write(route, request, None)).await,
             Class::Immutable | Class::Mutable { .. } => {
                 self.cached_released(route, request, plan, released, Lookup::Client)
                     .await
@@ -1482,9 +1483,9 @@ impl Inner {
         } else {
             self.count(&route, lookup, Counted::Coalesced);
         }
-        self.serve_flight(
+        Box::pin(self.serve_flight(
             &route, &request, &plan, &key, &flight, leader, lookup, stale_copy,
-        )
+        ))
         .await
     }
 
@@ -1779,8 +1780,7 @@ impl Inner {
         pin: Pin,
     ) -> Result<Option<Response>> {
         if Self::coded(route, plan) {
-            return self
-                .serve_coded(route, request, plan, key, entry, warning, pin)
+            return Box::pin(self.serve_coded(route, request, plan, key, entry, warning, pin))
                 .await;
         }
         // The entry's head, made on its first hit; this hit sets its `Cache-Control`.
