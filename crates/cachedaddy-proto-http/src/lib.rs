@@ -78,12 +78,17 @@ impl Http {
 
     /// The stats group: the first `group` segments of a normal path, joined by `/`.
     fn group(&self, normal: &str) -> Option<String> {
-        let segments: Vec<&str> = path::segments(normal)
-            .into_iter()
+        let mut group = String::new();
+        for segment in path::segments_of(normal)
             .filter(|segment| !segment.is_empty())
             .take(self.config.group)
-            .collect();
-        (!segments.is_empty()).then(|| segments.join("/"))
+        {
+            if !group.is_empty() {
+                group.push('/');
+            }
+            group.push_str(segment);
+        }
+        (!group.is_empty()).then_some(group)
     }
 
     /// The GitHub API release JSON is fetched from, when tagged assets are verified.
@@ -128,10 +133,15 @@ impl Http {
             .config
             .upstream
             .iter()
-            .map(|base| UpstreamRequest {
-                method,
-                url: format!("{}{target}", base.as_str()),
-                headers: Headers::new(),
+            .map(|base| {
+                let mut url = String::with_capacity(base.as_str().len() + target.len());
+                url.push_str(base.as_str());
+                url.push_str(&target);
+                UpstreamRequest {
+                    method,
+                    url,
+                    headers: Headers::new(),
+                }
             })
             .collect();
         Ok(Plan {

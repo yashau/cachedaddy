@@ -28,7 +28,6 @@ use cachedaddy_api::{
 };
 use http::{HeaderValue, StatusCode, header};
 use opentelemetry::KeyValue;
-use sha2::{Digest as _, Sha256};
 use tracing::{info, warn};
 
 use super::memory::{Cached, Reservation};
@@ -389,6 +388,7 @@ impl Inner {
         let Some(Cached::Entry(base_entry)) = self.lookup(base_key).await? else {
             return Ok(None);
         };
+        let base_entry = Arc::unwrap_or_clone(base_entry);
         if base_left(base_plan, base_entry.fetched_at, now).is_zero()
             && matches!(base_plan.class, Class::Mutable { .. })
         {
@@ -397,6 +397,7 @@ impl Inner {
         let Some(Cached::Entry(entry)) = self.lookup(key).await? else {
             return Ok(None);
         };
+        let entry = Arc::unwrap_or_clone(entry);
         let made_from = entry.headers.get(FILTERED_AT).and_then(from_ms);
         let good = entry
             .headers
@@ -466,7 +467,7 @@ impl Inner {
             }
             Err(error) => return Err(error),
         };
-        let made_from = Digest::from_bytes(Sha256::digest(&read.document.body).into());
+        let made_from = self.document_digest(&read.document.body).await?;
         let fetched_at = match served.and_then(|served| served.fetched_at) {
             Some(at) => Some(at),
             // A miss: its entry is committed by now, or soon.
@@ -491,7 +492,9 @@ impl Inner {
                 .and_then(from_ms)
                 .is_none_or(|until| now < until)
         {
-            let entry = self.renew_filtered(route, key, entry, fetched_at).await;
+            let entry = self
+                .renew_filtered(route, key, Arc::unwrap_or_clone(entry), fetched_at)
+                .await;
             if let Some(response) = self
                 .serve_filtered(
                     route,
@@ -542,10 +545,13 @@ impl Inner {
         let original = request.clone();
         let filter = Arc::clone(protocol);
         let held_names = held.clone();
-        let written = tokio::task::spawn_blocking(move || {
-            filter.withhold(&original, document, &sources, &held_names)
-        })
-        .await;
+        let size = document.body.len() as u64;
+        let written = self
+            .heavy
+            .run(size, move || {
+                filter.withhold(&original, document, &sources, &held_names)
+            })
+            .await;
         drop(read.held);
         let document = match written {
             Ok(Ok(document)) => document,
@@ -648,13 +654,16 @@ impl Inner {
             let request = base.clone();
             let doc = document.clone();
             let known = sources.clone();
-            let read = tokio::task::spawn_blocking(move || {
-                protocol.release_times(&request, &doc, &known, cutoff)
-            })
-            .await
-            .map_err(|error| {
-                Error::Other(format!("reading release times failed: {error}").into())
-            })?;
+            let size = doc.body.len() as u64;
+            let read = self
+                .heavy
+                .run(size, move || {
+                    protocol.release_times(&request, &doc, &known, cutoff)
+                })
+                .await
+                .map_err(|error| {
+                    Error::Other(format!("reading release times failed: {error}").into())
+                })?;
             let releases = match read {
                 Ok(releases) => releases,
                 Err(error) => return Ok(Err(bad_times(&base.path, &error.to_string()))),
@@ -752,12 +761,12 @@ impl Inner {
         judgement: &min_age::Judgement,
     ) -> Option<Entry> {
         let now = SystemTime::now();
-        let digest = Digest::from_bytes(Sha256::digest(&document.body).into());
+        let digest = self.document_digest(&document.body).await.ok()?;
         // The same filtered bytes as before keep their `Last-Modified`, so a client asking with
         // `If-Modified-Since` (Composer) gets 304; new ones are modified now, whatever the
         // document's own date, since a version maturing changes them while it stays the same.
         let previous = match self.lookup(key).await {
-            Ok(Some(Cached::Entry(entry))) => Some(entry),
+            Ok(Some(Cached::Entry(entry))) => Some(Arc::unwrap_or_clone(entry)),
             _ => None,
         };
         let last_modified = match previous {
@@ -838,7 +847,7 @@ impl Inner {
         match self.metadata.put_entry(key.clone(), renewed.clone()).await {
             Ok(()) => {
                 self.memory
-                    .insert(key.clone(), Cached::Entry(renewed.clone()));
+                    .insert(key.clone(), Cached::Entry(Arc::new(renewed.clone())));
                 renewed
             }
             Err(error) => {
@@ -945,7 +954,7 @@ impl Inner {
             Ok(Err(_)) | Err(Error::NotFound) => return Ok(()),
             Err(error) => return Err(error),
         };
-        let content = Digest::from_bytes(Sha256::digest(&read.document.body).into());
+        let content = self.document_digest(&read.document.body).await?;
         let entry = match self.lookup(base_key).await? {
             Some(Cached::Entry(entry)) => Some(entry.digest),
             _ => None,

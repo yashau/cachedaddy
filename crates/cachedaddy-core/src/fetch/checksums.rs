@@ -45,10 +45,13 @@ impl Inner {
             let path = source.path.clone();
             let protocol = Arc::clone(protocol);
             let request = job.request.clone();
-            let read = tokio::task::spawn_blocking(move || {
-                protocol.document_checksums(&request, &source, document)
-            })
-            .await;
+            let size = document.body.len() as u64;
+            let read = self
+                .heavy
+                .run(size, move || {
+                    protocol.document_checksums(&request, &source, document)
+                })
+                .await;
             drop(held);
             return match read {
                 Ok(checksums) => {
@@ -209,7 +212,7 @@ impl Inner {
         key: &EntryKey,
     ) -> Option<(Document, Vec<Reservation>)> {
         let entry = match self.lookup(key).await {
-            Ok(Some(Cached::Entry(entry))) => entry,
+            Ok(Some(Cached::Entry(entry))) => Arc::unwrap_or_clone(entry),
             Ok(_) => return None,
             Err(error) => {
                 warn!(cache, path, %error, "cannot look up a checksum document; the object is not verified by it");

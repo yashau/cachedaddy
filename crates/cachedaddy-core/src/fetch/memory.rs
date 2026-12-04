@@ -23,8 +23,9 @@ const TOUCH_OVERHEAD: u64 = 96;
 /// What the hot index holds for a key.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Cached {
-    /// A stored entry, as the metadata store has it.
-    Entry(Entry),
+    /// A stored entry, as the metadata store has it; shared, so a hit takes it without copying
+    /// its fields.
+    Entry(Arc<Entry>),
     /// Upstream answered this status (404 or 410, or a final 401 or 403 its protocol answers
     /// with a 4xx); remembered until `until`.
     Negative {
@@ -201,6 +202,7 @@ impl Memory {
     pub(crate) fn get_within(&self, key: &EntryKey, max_age: Duration) -> Option<Cached> {
         let mut inner = self.lock();
         let inner = &mut *inner;
+        let quarter = inner.index.len() as u64 / 4;
         let slot = inner.index.get_mut(key)?;
         if matches!(slot.cached, Cached::Entry(_)) && slot.checked.elapsed() > max_age {
             return None;
@@ -213,10 +215,16 @@ impl Memory {
             inner.index_bytes -= slot.bytes;
             return None;
         }
-        inner.tick += 1;
-        inner.order.remove(&slot.tick);
-        slot.tick = inner.tick;
-        inner.order.insert(slot.tick, key.clone());
+        // Approximately least recently used: a slot among the newest quarter of the order stays
+        // where it is, so a hot entry costs no reordering (and no key copy) on each use. It can
+        // then go before at most that quarter of the index, never before the older rest.
+        let since = inner.tick - slot.tick;
+        if since >= quarter {
+            inner.tick += 1;
+            inner.order.remove(&slot.tick);
+            slot.tick = inner.tick;
+            inner.order.insert(slot.tick, key.clone());
+        }
         Some(slot.cached.clone())
     }
 
@@ -348,6 +356,7 @@ impl Memory {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
     use std::time::{Duration, SystemTime};
 
     use cachedaddy_api::{CacheKey, CacheName, Digest, Entry, EntryKey, Headers, Validators};
@@ -363,7 +372,7 @@ mod tests {
     }
 
     fn entry() -> Cached {
-        Cached::Entry(Entry {
+        Cached::Entry(Arc::new(Entry {
             digest: Digest::from_bytes([0; 32]),
             size: 1,
             headers: Headers::new(),
@@ -371,11 +380,27 @@ mod tests {
             fetched_at: SystemTime::UNIX_EPOCH,
             last_used: SystemTime::UNIX_EPOCH,
             group: None,
-        })
+        }))
     }
 
     /// Bytes one test entry takes.
     const ONE: u64 = ENTRY_OVERHEAD + 8;
+
+    #[test]
+    fn a_hit_among_the_newest_quarter_keeps_its_place() {
+        let memory = Memory::new(1000 + 8 * ONE, 1000).unwrap();
+        for n in 0..8 {
+            memory.insert(key(n), entry());
+        }
+        let tick = |n| memory.lock().index[&key(n)].tick;
+        let (six, seven) = (tick(6), tick(7));
+        assert!(memory.get(&key(6)).is_some());
+        assert!(memory.get(&key(7)).is_some());
+        assert_eq!((tick(6), tick(7)), (six, seven), "the newest quarter stays");
+        assert!(memory.get(&key(5)).is_some());
+        assert!(tick(5) > seven, "an older one moves to the newest");
+        assert_eq!(memory.lock().order.len(), 8);
+    }
 
     #[test]
     fn the_index_evicts_least_recently_used_first() {
