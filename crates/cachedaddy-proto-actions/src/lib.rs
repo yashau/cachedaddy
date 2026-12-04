@@ -282,14 +282,11 @@ impl Actions {
         if matches!(call, WriteCall::Upload { .. } | WriteCall::Assemble { .. }) {
             let (status, document) = match outcome {
                 WriteOutcome::Stored => (201, azure::created(&seed, &http_date(now))),
-                WriteOutcome::NoUpload => (
-                    404,
-                    azure::error(
-                        "BlobNotFound",
-                        "no such upload: it was committed, or it expired",
-                        &seed,
-                    ),
-                ),
+                // Azure's SDK retries no 404, and the toolkit's save warns with the message
+                // and goes on without the cache: the job does not fail.
+                WriteOutcome::Gone(gone) => {
+                    (404, azure::error("BlobNotFound", gone.explain(), &seed))
+                }
                 WriteOutcome::MissingBlock(block) => (
                     400,
                     azure::error(
@@ -334,10 +331,8 @@ impl Actions {
                 Code::AlreadyExists,
                 "cache entry with the same key, version, and scope already exists",
             ),
-            WriteOutcome::NoUpload => twirp_error(
-                Code::NotFound,
-                "no upload for this key and version: reserve it first; it may have expired",
-            ),
+            // The toolkit retries no 404: its save warns `Failed to save: ...` with the message.
+            WriteOutcome::Gone(gone) => twirp_error(Code::NotFound, gone.explain()),
             WriteOutcome::SizeMismatch { claimed, stored } => twirp_error(
                 Code::InvalidArgument,
                 &format!("size_bytes is {claimed}, but {stored} bytes were uploaded"),

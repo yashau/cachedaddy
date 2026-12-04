@@ -4,8 +4,8 @@
 use std::time::Duration;
 
 use cachedaddy_api::{
-    Class, Headers, JobToken, Method, Protocol as _, Record, Request, Retention, Secret, Upload,
-    WriteCall, WriteOutcome,
+    Class, Gone, Headers, JobToken, Method, Protocol as _, Record, Request, Retention, Secret,
+    Upload, WriteCall, WriteOutcome,
 };
 
 use super::{Actions, ActionsConfig, http_date};
@@ -422,10 +422,17 @@ fn uploads_are_answered_as_azure_does() {
     assert!(
         String::from_utf8_lossy(&missing.document.body).contains("<Code>InvalidBlockList</Code>")
     );
-    assert_eq!(
-        a.answer_at(&put, &call, WriteOutcome::NoUpload, NOW).status,
-        404
-    );
+    // A gone upload: Azure's 404, which the SDK does not retry, saying why.
+    for gone in [Gone::Committed, Gone::Replaced, Gone::Expired] {
+        let answer = a.answer_at(&put, &call, WriteOutcome::Gone(gone), NOW);
+        assert_eq!(answer.status, 404, "{gone}");
+        assert_eq!(
+            answer.document.headers.get("x-ms-error-code"),
+            Some("BlobNotFound")
+        );
+        let text = String::from_utf8_lossy(&answer.document.body).into_owned();
+        assert!(text.contains(gone.explain()), "{gone}: {text}");
+    }
     assert_eq!(
         a.answer_at(&put, &call, WriteOutcome::TooLarge { limit: 1 }, NOW)
             .status,
@@ -534,7 +541,20 @@ fn outcomes_are_twirp_answers_the_clients_understand() {
         committed,
         serde_json::json!({"ok": true, "entry_id": "42", "message": ""})
     );
-    assert_eq!(answer(WriteOutcome::NoUpload).status, 404);
+    // A gone upload: twirp's not_found, which the toolkit does not retry, its message the
+    // reason the job's save warning shows.
+    for gone in [
+        Gone::Committed,
+        Gone::Replaced,
+        Gone::Expired,
+        Gone::Incomplete,
+    ] {
+        let answer = answer(WriteOutcome::Gone(gone));
+        assert_eq!(answer.status, 404, "{gone}");
+        assert_eq!(body(&answer)["code"], "not_found");
+        assert_eq!(body(&answer)["msg"], gone.explain());
+    }
+    assert!(Gone::Expired.explain().contains("expired unused"));
     assert_eq!(
         answer(WriteOutcome::SizeMismatch {
             claimed: 2,
