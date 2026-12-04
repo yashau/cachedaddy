@@ -18,6 +18,12 @@
 #            file on the filesystem): the write's MB/s, and the unit's CPU from the request to
 #            the object's arrival, per GB. Per route, the S3 service's own rate: the big file
 #            sent with one PutObject and read back with one GetObject by curl (`raw`)
+#   fills    per store, LOAD_S3_FILLS new files of LOAD_S3_FILL_KIB each (default 2000 of 10 KiB,
+#            each up to part_size: one PutObject each) fetched cold by LOAD_S3_FILL_CLIENTS clients
+#            at once (32), plain HTTP: the time until every object is in the store (counted with
+#            a listing, or the filesystem store's files), fills per second and the unit's CPU per
+#            fill. It reads what each small cold fill costs the store, which one fill cannot
+#            show. Run after `setup`; it can run again (each run makes new files)
 #   hit      warm hits, every file, LOAD_S3_STREAMS clients at once (default "1 32"), each over
 #            one kept-alive connection, from curl pinned to LOAD_S3_CLIENT_CPUS on the same host:
 #            nginx, the filesystem store and each route, plain HTTP and TLS; and each route's
@@ -34,7 +40,7 @@
 #   clean    stops the units, deletes the host's directory, aborts every multipart upload and
 #            deletes every object under LOAD_S3_PREFIX on each route (listed first, then
 #            checked empty); nothing else in the bucket is touched
-# Usage: s3.sh setup fill hit profile clean   (and `restart` between them after a host restart)
+# Usage: s3.sh setup fill fills hit profile clean   (`restart` between them after a host restart)
 #
 # A route is `name=/path/on/the/server/to/route.env`, LOAD_S3_ROUTES holds them space-separated
 # (required). The file (mode 0600, read with sudo) sets S3_ENDPOINT (`https://host[:port]`),
@@ -58,11 +64,14 @@
 # LOAD_S3_LARGE_GIB (bytes per large run, about 4 GiB, split over the clients, each at least one
 # request), LOAD_S3_MID_MIB (100), LOAD_S3_BIG_MIB (1024), LOAD_S3_PREFIX (default
 # bench/<UTC date>/), LOAD_S3_PORT (the first of the ports used, 18300; LOAD_S3_ADMIN_PORT 28300),
-# LOAD_PROFILE_SECONDS (each profile's longest, 20).
+# LOAD_PROFILE_SECONDS (each profile's longest, 20); `fills`: LOAD_S3_FILLS (2000),
+# LOAD_S3_FILL_KIB (10), LOAD_S3_FILL_CLIENTS (32), and LOAD_S3_TARGETS chooses the stores.
 # results.jsonl: {"step":"hit","target","scheme","file","streams","requests","seconds","req_s",
 # "mb_s","ttfb_p50_ms","ttfb_p99_ms","total_p50_ms","total_p99_ms","cpu_s","cpu_ms_per_req",
 # "cpu_s_per_gb","not_200","peers","http","s3_handshakes"}; {"step":"fill","target","file","bytes",
-# "fetch_s","fetch_mb_s","ttfb_ms","store_s","store_mb_s","cpu_s","cpu_s_per_gb"}; {"step":"raw",
+# "fetch_s","fetch_mb_s","ttfb_ms","store_s","store_mb_s","cpu_s","cpu_s_per_gb"};
+# {"step":"fills","target","files","kib","clients","ok","stored","fetch_s","store_s","fills_s",
+# "cpu_s","cpu_ms_per_fill"}; {"step":"raw",
 # "route","op","http","bytes","seconds","mb_s","ttfb_ms","peer"}; {"step":"profile","name","weight",
 # "sha256_weight","sha256_pct"}. Every client request is HTTP/1.1 (the store's client speaks
 # nothing else); `fill` also sends the raw PUT and GET with the version curl negotiates.
@@ -92,6 +101,9 @@ MID_MIB=${LOAD_S3_MID_MIB:-100}
 BIG_MIB=${LOAD_S3_BIG_MIB:-1024}
 PREFIX=${LOAD_S3_PREFIX:-bench/$(date -u +%Y%m%d)/}
 PROFILE_SECONDS=${LOAD_PROFILE_SECONDS:-20}
+FILLS=${LOAD_S3_FILLS:-2000}
+FILL_KIB=${LOAD_S3_FILL_KIB:-10}
+FILL_CLIENTS=${LOAD_S3_FILL_CLIENTS:-32}
 NAME=s3.load.example.test
 case $PREFIX in */) ;; *) PREFIX=$PREFIX/ ;; esac
 case $PREFIX in /* | *..* | "") echo "LOAD_S3_PREFIX must be a relative key prefix" >&2; exit 2 ;; esac
@@ -469,6 +481,66 @@ EOF
   done
 }
 
+# A burst of small cold fills per store: FILLS new files, FILL_CLIENTS clients at once, and the
+# time until all of them are in the store.
+fills() {
+  local tag store where prefix base resolve c0 c2 out t0 t1 t2 ok stored
+  tag=$(date -u +%Y%m%dT%H%M%S)
+  on_server "$DIR" "$tag" "$FILLS" "$FILL_KIB" <<'EOF'
+set -eu
+d=$HOME/$1/files/fills/$2; mkdir -p "$d"
+for i in $(seq "$3"); do head -c $(($4 * 1024)) /dev/urandom >"$d/f$i.bin"; done
+EOF
+  for store in $(store_names); do
+    wanted "$store" || continue
+    if [ "$store" = fs ]; then
+      where="\$HOME/$DIR/data/fs/blobs" prefix=-
+    else
+      where=$(env_of "$store") prefix=${PREFIX}$store/sha256/
+    fi
+    read -r base _ resolve <<<"$(target_url "$store" http "fills/$tag")"
+    c0=$(cpu_us "$UNIT-$store")
+    out=$(on_server "$DIR" "$where" "$prefix" "$base" "$resolve" "$FILLS" "$FILL_CLIENTS" "$CLIENT_CPUS" <<'EOF'
+set -eu
+dir=$HOME/$1 where=${2/\$HOME/$HOME} prefix=$3 base=$4 resolve=$5 n=$6 clients=$7 cpus=$8
+count() {
+  if [ "$prefix" = - ]; then find "$where" -type f 2>/dev/null | wc -l
+  else bash "$dir/helper.sh" ls "$where" "$prefix" | wc -l; fi
+}
+before=$(count)
+t0=$(date +%s.%N)
+for w in $(seq "$clients"); do
+  for i in $(seq "$w" "$clients" "$n"); do printf 'url = "%s/f%d.bin"\noutput = "/dev/null"\n' "$base" "$i"; done |
+    taskset -c "$cpus" curl -s --http1.1 --resolve "$resolve" -w '%{http_code}\n' -K - >"$dir/fills.$w" &
+done
+wait
+t1=$(date +%s.%N)
+ok=$(cat "$dir"/fills.* | grep -c '^200$' || true)
+rm -f "$dir"/fills.*
+stored=0
+for _ in $(seq 3000); do
+  stored=$(($(count) - before)); [ "$stored" -lt "$n" ] || break; sleep 0.1
+done
+t2=$(date +%s.%N)
+echo "$t0 $t1 $t2 $ok $stored"
+EOF
+    )
+    c2=$(cpu_us "$UNIT-$store")
+    read -r t0 t1 t2 ok stored <<<"$out"
+    check "$(holds [ "$ok" = "$FILLS" ])" "s3 fills $store: $ok of $FILLS answered 200"
+    check "$(holds [ "$stored" -ge "$FILLS" ])" "s3 fills $store: $stored of $FILLS in the store"
+    out=$(jq -nc --arg t "$store" --argjson n "$FILLS" --argjson k "$FILL_KIB" --argjson c "$FILL_CLIENTS" \
+      --argjson ok "$ok" --argjson st "$stored" --argjson t0 "$t0" --argjson t1 "$t1" --argjson t2 "$t2" \
+      --argjson cpu "$((c2 - c0))" '
+      {step: "fills", target: $t, files: $n, kib: $k, clients: $c, ok: $ok, stored: $st,
+       fetch_s: (($t1 - $t0) * 1000 | round / 1000), store_s: (($t2 - $t0) * 1000 | round / 1000),
+       fills_s: ($n / ($t2 - $t0) | round), cpu_s: ($cpu / 1e6 * 1000 | round / 1000),
+       cpu_ms_per_fill: ($cpu / 1e3 / $n * 1000 | round / 1000)}')
+    result "$out"
+    log "$(jq -r '"fills \(.target): \(.files) of \(.kib) KiB, \(.clients) clients: fetched in \(.fetch_s) s, all in the store after \(.store_s) s (\(.fills_s) fills/s), CPU \(.cpu_ms_per_fill) ms/fill"' <<<"$out")"
+  done
+}
+
 # One measured run; logs and records it.
 run() { # <target> <scheme> <file> <streams>
   local target=$1 scheme=$2 file=$3 streams=$4 size per url ca resolve unit=- env=- pid=- out h0 h1
@@ -605,7 +677,7 @@ EOF
 
 for step in "$@"; do
   case $step in
-    setup | fill | hit | profile | restart | clean) log "== s3 $step"; "$step" ;;
+    setup | fill | fills | hit | profile | restart | clean) log "== s3 $step"; "$step" ;;
     *) echo "unknown step $step" >&2; exit 2 ;;
   esac
 done
