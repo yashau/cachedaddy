@@ -2772,6 +2772,426 @@
         ]
       }
     },
+    "/swift/availability": {
+      "get": {
+        "operationId": "swift-5-get",
+        "responses": {
+          "200": {
+            "description": "the object, from the cache or fetched upstream now"
+          },
+          "404": {
+            "description": "not here, or a path the cache does not serve"
+          },
+          "default": {
+            "description": "an error, worded as the ecosystem's clients read errors"
+          }
+        },
+        "summary": "Says the registry is available",
+        "tags": [
+          "swift"
+        ]
+      },
+      "head": {
+        "operationId": "swift-5-head",
+        "responses": {
+          "200": {
+            "description": "the object, from the cache or fetched upstream now"
+          },
+          "404": {
+            "description": "not here, or a path the cache does not serve"
+          },
+          "default": {
+            "description": "an error, worded as the ecosystem's clients read errors"
+          }
+        },
+        "summary": "Says the registry is available",
+        "tags": [
+          "swift"
+        ]
+      }
+    },
+    "/swift/identifiers": {
+      "get": {
+        "operationId": "swift-4-get",
+        "responses": {
+          "200": {
+            "description": "the object, from the cache or fetched upstream now"
+          },
+          "404": {
+            "description": "not here, or a path the cache does not serve"
+          },
+          "default": {
+            "description": "an error, worded as the ecosystem's clients read errors"
+          }
+        },
+        "summary": "The packages registered for `?url=`, a source repository's URL",
+        "tags": [
+          "swift"
+        ]
+      },
+      "head": {
+        "operationId": "swift-4-head",
+        "responses": {
+          "200": {
+            "description": "the object, from the cache or fetched upstream now"
+          },
+          "404": {
+            "description": "not here, or a path the cache does not serve"
+          },
+          "default": {
+            "description": "an error, worded as the ecosystem's clients read errors"
+          }
+        },
+        "summary": "The packages registered for `?url=`, a source repository's URL",
+        "tags": [
+          "swift"
+        ]
+      }
+    },
+    "/swift/{scope}/{name}": {
+      "get": {
+        "operationId": "swift-0-get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "scope",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "the object, from the cache or fetched upstream now"
+          },
+          "404": {
+            "description": "not here, or a path the cache does not serve"
+          },
+          "default": {
+            "description": "an error, worded as the ecosystem's clients read errors"
+          }
+        },
+        "summary": "A package's releases; `.json` may be appended, and a registry's page links are followed",
+        "tags": [
+          "swift"
+        ]
+      },
+      "head": {
+        "operationId": "swift-0-head",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "scope",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "the object, from the cache or fetched upstream now"
+          },
+          "404": {
+            "description": "not here, or a path the cache does not serve"
+          },
+          "default": {
+            "description": "an error, worded as the ecosystem's clients read errors"
+          }
+        },
+        "summary": "A package's releases; `.json` may be appended, and a registry's page links are followed",
+        "tags": [
+          "swift"
+        ]
+      }
+    },
+    "/swift/{scope}/{name}/{version}": {
+      "get": {
+        "operationId": "swift-1-get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "scope",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "version",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "the object, from the cache or fetched upstream now"
+          },
+          "404": {
+            "description": "not here, or a path the cache does not serve"
+          },
+          "default": {
+            "description": "an error, worded as the ecosystem's clients read errors"
+          }
+        },
+        "summary": "A release's metadata, with its source archive's checksum and signature",
+        "tags": [
+          "swift"
+        ]
+      },
+      "head": {
+        "operationId": "swift-1-head",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "scope",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "version",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "the object, from the cache or fetched upstream now"
+          },
+          "404": {
+            "description": "not here, or a path the cache does not serve"
+          },
+          "default": {
+            "description": "an error, worded as the ecosystem's clients read errors"
+          }
+        },
+        "summary": "A release's metadata, with its source archive's checksum and signature",
+        "tags": [
+          "swift"
+        ]
+      }
+    },
+    "/swift/{scope}/{name}/{version}.zip": {
+      "get": {
+        "operationId": "swift-3-get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "scope",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "version",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "the object, from the cache or fetched upstream now"
+          },
+          "404": {
+            "description": "not here, or a path the cache does not serve"
+          },
+          "default": {
+            "description": "an error, worded as the ecosystem's clients read errors"
+          }
+        },
+        "summary": "A release's source archive, verified against its metadata's checksum",
+        "tags": [
+          "swift"
+        ]
+      },
+      "head": {
+        "operationId": "swift-3-head",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "scope",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "version",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "the object, from the cache or fetched upstream now"
+          },
+          "404": {
+            "description": "not here, or a path the cache does not serve"
+          },
+          "default": {
+            "description": "an error, worded as the ecosystem's clients read errors"
+          }
+        },
+        "summary": "A release's source archive, verified against its metadata's checksum",
+        "tags": [
+          "swift"
+        ]
+      }
+    },
+    "/swift/{scope}/{name}/{version}/Package.swift": {
+      "get": {
+        "operationId": "swift-2-get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "scope",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "version",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "the object, from the cache or fetched upstream now"
+          },
+          "404": {
+            "description": "not here, or a path the cache does not serve"
+          },
+          "default": {
+            "description": "an error, worded as the ecosystem's clients read errors"
+          }
+        },
+        "summary": "A release's manifest; `?swift-version=` names a version-specific one",
+        "tags": [
+          "swift"
+        ]
+      },
+      "head": {
+        "operationId": "swift-2-head",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "scope",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "version",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "the object, from the cache or fetched upstream now"
+          },
+          "404": {
+            "description": "not here, or a path the cache does not serve"
+          },
+          "default": {
+            "description": "an error, worded as the ecosystem's clients read errors"
+          }
+        },
+        "summary": "A release's manifest; `?swift-version=` names a version-specific one",
+        "tags": [
+          "swift"
+        ]
+      }
+    },
     "/terraform/modules/{host}/{namespace}/{name}/{system}/versions": {
       "get": {
         "operationId": "terraform-3-get",
@@ -4000,6 +4420,14 @@
         "url": "https://github.com/yashau/cachedaddy/blob/main/docs/design.md#rubygems"
       },
       "name": "rubygems"
+    },
+    {
+      "description": "The Swift package registry cache at `https://cache.example.org/swift/`. No credentials needed.",
+      "externalDocs": {
+        "description": "Swift package registry: layout, freshness and every client's settings",
+        "url": "https://github.com/yashau/cachedaddy/blob/main/docs/design.md#swift-package-registry"
+      },
+      "name": "swift"
     },
     {
       "description": "The Terraform and OpenTofu provider mirror and module registry cache at `https://cache.example.org/terraform/`. No credentials needed.",

@@ -127,6 +127,8 @@ impl Registry {
         registry.protocol.add(cachedaddy_proto_rpm::Factory);
         #[cfg(feature = "proto-rubygems")]
         registry.protocol.add(cachedaddy_proto_rubygems::Factory);
+        #[cfg(feature = "proto-swift")]
+        registry.protocol.add(cachedaddy_proto_swift::Factory);
         #[cfg(feature = "proto-terraform")]
         registry.protocol.add(cachedaddy_proto_terraform::Factory);
         #[cfg(feature = "proto-tuf")]

@@ -24,6 +24,7 @@
     feature = "proto-pypi",
     feature = "proto-rpm",
     feature = "proto-rubygems",
+    feature = "proto-swift",
     feature = "proto-terraform",
     feature = "proto-tuf",
     feature = "auth-static",
@@ -128,6 +129,13 @@ hosts = ["cache.example.org"]
 path_prefix = "/rubygems"
 
 [[cache]]
+name = "swift"
+type = "swift"
+hosts = ["cache.example.org"]
+path_prefix = "/swift"
+upstream = "https://registry.example.org/api/registry/swift"
+
+[[cache]]
 name = "github-releases"
 type = "http"
 hosts = ["cache.example.org"]
@@ -228,7 +236,7 @@ const HOSTS: [&str; 10] = [
 ];
 
 /// Every protocol in the box, each of which the sample holds a cache of.
-const PROTOCOLS: [&str; 19] = [
+const PROTOCOLS: [&str; 20] = [
     "actions",
     "apk",
     "apt",
@@ -246,6 +254,7 @@ const PROTOCOLS: [&str; 19] = [
     "pypi",
     "rpm",
     "rubygems",
+    "swift",
     "terraform",
     "tuf",
 ];

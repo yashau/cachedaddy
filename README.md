@@ -17,7 +17,7 @@
 </p>
 
 <p align="center">
-  📦 <b>20 ecosystems</b> &nbsp;·&nbsp; 🔐 <b>verified before stored</b><br>
+  📦 <b>21 ecosystems</b> &nbsp;·&nbsp; 🔐 <b>verified before stored</b><br>
   🔁 <b>one upstream fetch per object</b> &nbsp;·&nbsp; 🎬 <b>self-hosted Actions cache</b><br>
   🌍 <b>replicas that stream to each other</b> &nbsp;·&nbsp; 🦀 <b>one binary, one TOML file</b>
 </p>
@@ -212,12 +212,12 @@ repository for that, and let cachedaddy sit in front of the public upstreams.
 ## 📦 Supported ecosystems
 
 Every ecosystem is a protocol plugin, and a deployment runs any number of caches of each type
-(two npm registries, five PyPI indexes, a dozen HTTP upstreams). 20 of them are built, in four
+(two npm registries, five PyPI indexes, a dozen HTTP upstreams). 21 of them are built, in four
 groups:
 
 | Group | Ecosystems |
 |---|---|
-| 🧑‍💻 Language registries | 🟥 npm · 🐍 PyPI · ☕ Maven · 🐹 Go · 🦀 crates · 🎼 Composer · 💎 RubyGems · 🔷 NuGet · 🟢 Conda |
+| 🧑‍💻 Language registries | 🟥 npm · 🐍 PyPI · ☕ Maven · 🐹 Go · 🦀 crates · 🎼 Composer · 💎 RubyGems · 🔷 NuGet · 🟢 Conda · 🕊️ Swift |
 | 🐧 OS packages | 🍥 apt · 🎩 RPM · 🏔️ apk · 🍺 Homebrew |
 | 🏗️ Containers and infra | 🐳 OCI · ⎈ Helm · 🌍 Terraform/OpenTofu |
 | 🧰 CI and tooling | 🎬 GitHub Actions cache · 🌿 git and Git LFS · ✍️ Sigstore TUF · 🌐 Generic HTTP |
@@ -225,7 +225,7 @@ groups:
 Expand a group for what is cached and the one client setting that points at it.
 
 <details>
-<summary><b>🧑‍💻 Language registries</b> (9 ecosystems)</summary>
+<summary><b>🧑‍💻 Language registries</b> (10 ecosystems)</summary>
 
 | Ecosystem | What's cached | Point the client at it |
 |---|---|---|
@@ -238,6 +238,7 @@ Expand a group for what is cached and the one client setting that points at it.
 | 💎 **RubyGems** | gems (kept, sha256-verified against `/info`), gemspecs (kept), `/info/<gem>` (1 min), `/versions` and the Marshal indexes (5 min), served by range for Bundler's appends | `bundle config set --global mirror.https://rubygems.org https://cache.example.org/rubygems/` |
 | 🔷 **NuGet** | packages (kept, SHA-512-verified on nuget.org), version lists and registrations (10 min), the service index (1 h) pointing every resource at the cache; search passed through | `<add key="cache" value="https://cache.example.org/nuget/v3/index.json" />` after `<clear />` in `nuget.config`, or `dotnet nuget add source` |
 | 🟢 **Conda** | packages (kept, verified against their shard's sha256), shards (kept), repodata in every form (10 min), shard indexes (1 min); conda-forge, bioconda, `defaults` | `channel_alias: https://cache.example.org/conda` in `.condarc` (conda, mamba, micromamba); a `[mirrors]` entry for pixi |
+| 🕊️ **Swift packages** | source archives (kept, sha256-verified against their release metadata) and manifests (kept), release lists and `/identifiers` (10 min), release metadata (1 h); any SE-0292 registry, links pointed at the cache | `swift package-registry set --global https://cache.example.org/swift` |
 
 </details>
 
@@ -282,11 +283,11 @@ Not built yet, so not in the count above. The same plugin shape applies to each:
 feature and one registry line.
 
 <details>
-<summary><b>🔮 13 more ecosystems on the roadmap</b></summary>
+<summary><b>🔮 12 more ecosystems on the roadmap</b></summary>
 
 | Group | Planned |
 |---|---|
-| 🧑‍💻 Language registries | 🎯 pub.dev · 💧 Hex · 🕊️ Swift · 📐 CRAN · 🔴 Julia · 🐪 CPAN · 🧱 Conan |
+| 🧑‍💻 Language registries | 🎯 pub.dev · 💧 Hex · 📐 CRAN · 🔴 Julia · 🐪 CPAN · 🧱 Conan |
 | 🐧 OS packages | 🏹 pacman · 😈 FreeBSD pkg |
 | 🏗️ Containers and infra | 🅰️ Ansible Galaxy · 🔪 Chef Supermarket |
 | 🧰 CI and tooling | 🛡️ Go vulnerability database · 🤗 Hugging Face Hub |
@@ -397,6 +398,7 @@ tested with real clients; each example is a complete, `check-config`-tested conf
 | 🎼 Composer | [design: Composer](docs/design.md#composer) | [composer.toml](docs/examples/composer.toml) |
 | 🟢 conda, mamba, micromamba, pixi | [design: Conda](docs/design.md#conda) | [conda.toml](docs/examples/conda.toml) |
 | 💎 Bundler, RubyGems | [design: RubyGems](docs/design.md#rubygems) | [rubygems.toml](docs/examples/rubygems.toml) |
+| 🕊️ SwiftPM | [design: Swift package registry](docs/design.md#swift-package-registry) | [swift.toml](docs/examples/swift.toml) |
 | 🌿 git, Git LFS | [design: git](docs/design.md#git) | [git.toml](docs/examples/git.toml) |
 | 🎬 GitHub Actions | [design: GitHub Actions cache](docs/design.md#github-actions-cache) | [actions.toml](docs/examples/actions.toml) |
 | ⎈ helm (HTTP repositories) | [design: Helm chart repositories](docs/design.md#helm-chart-repositories) | [helm.toml](docs/examples/helm.toml) |
@@ -543,7 +545,7 @@ default build has them all), and configuration builds any number of instances of
 
 | Plugin kind | In the box |
 |---|---|
-| Protocols | oci, apt, rpm, apk, npm, pypi, maven, go, crates, composer, conda, rubygems, git, actions, tuf, helm, terraform, http |
+| Protocols | oci, apt, rpm, apk, npm, pypi, maven, go, crates, composer, conda, rubygems, swift, git, actions, tuf, helm, terraform, http |
 | Blob stores | fs, s3 |
 | Metadata stores | redb, postgres |
 | Coordination | in-process, postgres |

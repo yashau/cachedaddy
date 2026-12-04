@@ -10,7 +10,7 @@ publish.workspace = true
 
 # One feature per plugin crate, each gating its registry line; the default build has them all.
 [features]
-default = ["auth-github", "auth-jwt", "auth-static", "blob-fs", "blob-s3", "coord-pg", "dns-acmedns", "dns-cloudflare", "dns-rfc2136", "dns-route53", "export-loki", "export-otlp", "export-sentry", "meta-pg", "meta-redb", "proto-actions", "proto-apk", "proto-apt", "proto-composer", "proto-conda", "proto-crates", "proto-git", "proto-go", "proto-helm", "proto-http", "proto-maven", "proto-npm", "proto-nuget", "proto-oci", "proto-pypi", "proto-rpm", "proto-rubygems", "proto-terraform", "proto-tuf"]
+default = ["auth-github", "auth-jwt", "auth-static", "blob-fs", "blob-s3", "coord-pg", "dns-acmedns", "dns-cloudflare", "dns-rfc2136", "dns-route53", "export-loki", "export-otlp", "export-sentry", "meta-pg", "meta-redb", "proto-actions", "proto-apk", "proto-apt", "proto-composer", "proto-conda", "proto-crates", "proto-git", "proto-go", "proto-helm", "proto-http", "proto-maven", "proto-npm", "proto-nuget", "proto-oci", "proto-pypi", "proto-rpm", "proto-rubygems", "proto-swift", "proto-terraform", "proto-tuf"]
 auth-github = ["dep:cachedaddy-auth-github"]
 auth-jwt = ["dep:cachedaddy-auth-jwt"]
 auth-static = ["dep:cachedaddy-auth-static"]
@@ -43,6 +43,7 @@ proto-oci = ["dep:cachedaddy-proto-oci"]
 proto-pypi = ["dep:cachedaddy-proto-pypi"]
 proto-rpm = ["dep:cachedaddy-proto-rpm"]
 proto-rubygems = ["dep:cachedaddy-proto-rubygems"]
+proto-swift = ["dep:cachedaddy-proto-swift"]
 proto-terraform = ["dep:cachedaddy-proto-terraform"]
 proto-tuf = ["dep:cachedaddy-proto-tuf"]
 
@@ -83,6 +84,7 @@ cachedaddy-proto-oci = { workspace = true, optional = true }
 cachedaddy-proto-pypi = { workspace = true, optional = true }
 cachedaddy-proto-rpm = { workspace = true, optional = true }
 cachedaddy-proto-rubygems = { workspace = true, optional = true }
+cachedaddy-proto-swift = { workspace = true, optional = true }
 cachedaddy-proto-terraform = { workspace = true, optional = true }
 cachedaddy-proto-tuf = { workspace = true, optional = true }
 clap.workspace = true
