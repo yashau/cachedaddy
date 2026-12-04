@@ -45,6 +45,8 @@ pub(crate) struct Pins {
     /// The shortest orphan grace the evictor sweeps with, in milliseconds, which the fetcher's
     /// cross-replica bounds derive from (0 until an evictor sets it: the default's).
     orphan_grace_ms: AtomicU64,
+    /// The room writes have taken ahead on each local disk, which the sweep frees room for.
+    pub(crate) reserved: Arc<crate::reserve::Reservations>,
     /// Pins waiting for a block to be lifted now, for tests to know a waiter has arrived.
     #[cfg(test)]
     waiting: std::sync::atomic::AtomicUsize,

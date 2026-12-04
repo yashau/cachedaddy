@@ -620,16 +620,20 @@ check each is the SHA-256 its record names and that every URL is the cache's (fe
 again through it); the warm run must fetch nothing upstream (micromamba's `HEAD` probes of
 `repodata.json.zst` are passed through by design, and a shard index past its TTL is revalidated).
 micromamba keeps shards below `XDG_CACHE_HOME`, so each create gets its own. The memory-heavy
-steps (`pixi`, `parallel`) hold `E2E_CONDA_CLIENT_LOCK` (`/tmp/cachedaddy-client.lock`) on the
+steps (`pixi`, `parallel`, `minage`) hold `E2E_CONDA_CLIENT_LOCK` (`/tmp/cachedaddy-client.lock`) on the
 client, for a client shared with other runs. micromamba reads sharded repodata, so a create fetches the shard index
 of each subdir and one shard per package its solve looks at (about 1,700 for these specs).
 `pixi` installs a workspace of the same specs directly, then installs that lock file through the
 cache (a `[mirrors]` entry) and expects the lock file unchanged. `parallel` runs 16 creates at
 once on an empty store and expects each object fetched upstream once. `repodata` fetches
 conda-forge's `repodata.json.zst` (linux-64 and noarch) through the cache, cold and warm, equal to
-the upstream's, and linux-64's `repodata.json` in each coding. `minage` expects the direct
-environment's youngest package refused through `/conda-held` and its oldest served, and a create
-through it to fail. Anaconda's `defaults` (repo.anaconda.com) are not exercised: their terms of
+the upstream's, and linux-64's `repodata.json` in each coding. `minage` (after `direct`, and
+`pixi` for its comparison) expects through `/conda-held` the shard indexes and `repodata.jlap`
+withheld (404), repodata in each form (linux-64's and noarch's `.zst`, noarch's `.bz2`, plain and
+`current_repodata.json.zst`) lacking exactly the files built within the age, against the same
+through `/conda`, with every undated file kept; micromamba and pixi then create the environment
+with no build younger than the age, older builds where the direct environment has young ones, and
+an undated build with no dependencies installs by its exact spec. Anaconda's `defaults` (repo.anaconda.com) are not exercised: their terms of
 service are for an operator to settle (design.md, *Conda*).
 
 ## The Hex cache

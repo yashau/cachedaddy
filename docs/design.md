@@ -52,7 +52,7 @@ registry line. Nothing in the core changes.
 
 | Trait | Plugins | The core guarantees | A plugin must |
 |---|---|---|---|
-| Protocol | oci, apt, rpm, apk, npm, pypi, maven, go, crates, composer, conda, pub, rubygems, swift, http, git, actions, tuf, helm, nuget, terraform, huggingface | routing, access, storage, coalescing, freshness bookkeeping, revalidation, stale-on-failure, ranges, eviction, stats, metrics; every response streamed | map a request to a cache key, a class (immutable, mutable with TTL, synthesised, pass-through, write) and an upstream request; give expected digests where known; rewrite or synthesise documents (pure, bounded by the memory cap); plan a request from another cached document (`Class::Dependent`: `dependency`, `resolve`, and `unresolved` for a plan without it); parse a client write and word what came of it (`Class::Write`: `write_call`, `write_answer`, `streams_body`); name its stats group; optionally set its negative TTL, name an upstream's redirect hosts (`redirect_hosts`), carry fields of its redirect to another host onto that host's answer (`redirect_fields`), keep a POST through a 301 or 302 (`redirect_keeps_post`), answer an upstream's token challenge (`token_request`, `token`, `token_scope`), revalidate by `HEAD` (`head_validator`), record an object under its digest too (`digest_key`), answer an upstream's final 401 or 403 (`upstream_refused`), keep upstream fields of its own with an entry (`stored_fields`), keep the cache's upstream fields from an upstream they do not belong to (`upstream_credentials`), name the digests (SHA-256, SHA-1, SHA-512) a request, an answer or another document of the cache gives (`request_checksums`, `answer_checksums`, `checksum_documents`, `document_checksums`), word the core's errors (`error_document`), the `Cache-Control` clients get (`cache_control`), which documents may travel coded (`compressible`) and which upstream fields mark an older answer (`kept_headers`, `older`); for a minimum release age, say what a request is (`aged`), read release times (`release_times`), write a listing without held versions (`withhold`), the status a held version is refused with (`withheld_status`), the `ETag` of a listing it wrote, for clients that check one (`written_etag`) and package names' normal form (`package_name`); describe how clients use it, for the documents a deployment serves about itself (`describe`, see *Self-description*); never touch storage or the network directly |
+| Protocol | oci, apt, rpm, apk, npm, pypi, maven, go, crates, composer, conda, pub, rubygems, swift, http, git, actions, tuf, helm, nuget, terraform, huggingface | routing, access, storage, coalescing, freshness bookkeeping, revalidation, stale-on-failure, ranges, eviction, stats, metrics; every response streamed | map a request to a cache key, a class (immutable, mutable with TTL, synthesised, pass-through, write) and an upstream request; give expected digests where known; rewrite or synthesise documents (pure, bounded by the memory cap); plan a request from another cached document (`Class::Dependent`: `dependency`, `resolve`, and `unresolved` for a plan without it); parse a client write and word what came of it (`Class::Write`: `write_call`, `write_answer`, `streams_body`); name its stats group; optionally set its negative TTL, name an upstream's redirect hosts (`redirect_hosts`), carry fields of its redirect to another host onto that host's answer (`redirect_fields`), keep a POST through a 301 or 302 (`redirect_keeps_post`), answer an upstream's token challenge (`token_request`, `token`, `token_scope`), revalidate by `HEAD` (`head_validator`), record an object under its digest too (`digest_key`), answer an upstream's final 401 or 403 (`upstream_refused`), keep upstream fields of its own with an entry (`stored_fields`), keep the cache's upstream fields from an upstream they do not belong to (`upstream_credentials`), name the digests (SHA-256, SHA-1, SHA-512) a request, an answer or another document of the cache gives (`request_checksums`, `answer_checksums`, `checksum_documents`, `document_checksums`), word the core's errors (`error_document`), the `Cache-Control` clients get (`cache_control`), which documents may travel coded (`compressible`) and which upstream fields mark an older answer (`kept_headers`, `older`); for a minimum release age, say what a request is (`aged`), read release times (`release_times`), write a listing without held versions (`withhold`), the status a held version is refused with (`withheld_status`), the `ETag` of a listing it wrote, for clients that check one (`written_etag`), package names' normal form (`package_name`), the package of each version of a listing of several packages (`version_package`) and how an artefact its listing does not date is judged (`undated`); describe how clients use it, for the documents a deployment serves about itself (`describe`, see *Self-description*); never touch storage or the network directly |
 | Blob store | fs, s3 | calls `put` only with a verified hash and the exact bytes; never reads an object it has not committed | the five operations in *Blob store*; idempotent `put`; check each body against its digest and size; never show a partial object; ranged reads; durable once `put` returns |
 | Metadata store | redb, postgres | reference-changing writes go through one call each; touches arrive in batches | atomic transactions over entries, blobs and counts; the eviction queries and `evict` returning what it dropped; reconciliation's `known_blobs` and `adopt_orphans`; per cache its entries and per stats group its bytes and entries, kept with the entries (stats, Actions, ACME and export queries join with those features); safe for concurrent callers; report the memory it keeps (`memory`), counted in the cap; a shared store counts the request budgets of the replicas (`take_budget`) |
 | Coordination | in-process, postgres | asks for a lease before an upstream fetch, renews it while fetching and releases the latest renewal when the fetch ends (also when it is stopped at shutdown) | grant at most one live lease per key; expire leases of a dead owner, by one clock for every replica; give every grant a fencing token larger than any before it for the key, and renew or release only by key and token; report the owner's address |
@@ -1829,6 +1829,57 @@ where the margin is what is orphaned between two passes (at most a second of chu
 busiest), plus the orphans that reads still hold. Short of room, the orphans are held to that
 margin at any churn. The grace then only keeps orphans for reuse while the disk has room.
 
+**Room is taken before a write, not found missing during it** (`crates/cachedaddy-core/src/reserve.rs`,
+`fetch/room.rs`). Free space alone tells the sweep only what has landed. Writes already under way
+can land within one sweep interval and fill the disk from its mark: an Actions block list joins a
+whole upload (gigabytes) while its blocks are still stored, and eight at once added 8 GB in 10 s
+on a load run, filling a disk that sat at `free_space_low` with tens of gigabytes of orphans the
+sweep could have freed. Every blob the core stores has its size known before its first byte, and so
+does a body with a `Content-Length`, so each such write reserves its size on its disk first.
+The reservation counts what is still to be written: bytes come off as they pass to the store, and
+the rest when the write ends. With that:
+
+- **The sweep counts reservations as used.** Its shortfall is `free_space_low` less (free space
+  less what is reserved), so short of room it frees orphans for writes still to come.
+- **A write that would leave less than the mark free waits for one pass.** It wakes the evictor and
+  waits for a pass that started after it reserved, whose sweep has counted it (a pass already
+  running may have measured the room without it). Other writers reserve while that pass frees
+  room for the ones it counted, so while passes free all they lack the writer checks and waits
+  again, at most 30 s in all; a pass that could not free all it lacked (no orphan left that it may
+  delete) ends the wait at once. On a load run, refusing after a single pass turned away two
+  writers short by a few megabytes, beside tens of gigabytes of orphans. If there is still not room above the
+  mark, the write is refused before its first byte: not stored, logged at WARN, counted in
+  `cachedaddy.writes_refused` (by `stage`), and the evictor runs its full-disk round, as a write
+  that found the disk full would have had it do. No write fails part-way, and no other write fails
+  with it.
+- **Reserved writes never cut into the mark.** The mark is kept for what is not reserved: bodies of
+  unknown length (chunked), the metadata store, and other files on the disk. It does not need to
+  grow with the write rate: writes of known size are reserved whatever their rate, and what is left
+  is what lands unreserved between two passes (at most a second of it).
+
+What each refused write means to its client:
+
+| Write | Refused | The client |
+|---|---|---|
+| A fill's blob | after the client was served from the spool | gets the body; it is not stored, so a later request fetches again |
+| A fill's spool, with a `Content-Length` | before the body is read | 503 with `Retry-After: 10` and the reason (a stale copy is not served: upstream did not fail) |
+| An Actions `Put Blob` or `Put Block` | after the body is spooled | 503 (Azure `ServerBusy`), which the Azure SDK retries with backoff; if every try fails, the toolkit warns `Failed to save` and the job goes on |
+| An Actions `Put Block List` (the join) | before the joined blob is written | the same 503, retried the same way |
+
+A finalize writes no blob, so it is never refused for room.
+
+**Where there is room to reserve.** Only disks whose free space is measured: the filesystem blob
+store's (`BlobStore::space`), and the spool's. An object store reports no room and has nothing to
+reserve. The spool shares the blob store's count when it is on the same filesystem (the device ids
+match, `Space::device`), so the sweep frees room for it too. On a disk of its own (an object store's
+node) it has its own count, which only the other spools there take from; with no sweep to free room
+there, a body that does not fit is refused at once.
+
+**One process's count is the whole count.** The filesystem store and redb are single-node (the Helm
+chart refuses replicas without S3 and PostgreSQL), and replicas share only the object store, each
+spooling on its own disk. So no other process writes to a disk whose room is reserved, and nothing
+needs sharing between replicas.
+
 **On the filesystem store** a client already reading a blob is safe even without its pin: the
 read holds the file open, and on Linux an open file outlives its unlink (tested in
 `cachedaddy-blob-fs`). **On S3** the pins are what keep a read whole on one node; across replicas,
@@ -2036,8 +2087,10 @@ min_age = { exempt = ["@myorg/*"], packages = { "left-pad" = "7d" } }
 
 **How it is judged** (`crates/cachedaddy-core/src/min_age.rs`, pure, run under Miri;
 `crates/cachedaddy-core/src/fetch/aged.rs`). A cache with a policy asks its protocol what each
-request is (`Protocol::aged`, pure like `classify`): a `Listing` of a package, read from the
-plan's own document or from another of the cache (`source`: npm's full packument, the only one
+request is (`Protocol::aged`, pure like `classify`): a `Listing` of a package (or of several
+packages' versions, its `package` empty: a conda subdir's repodata, whose times are read as far
+back as the longest age that applies, each version then judged by its own package's age, named by
+`Protocol::version_package`), read from the plan's own document or from another of the cache (`source`: npm's full packument, the only one
 with release times, for a request for the abbreviated one), in a `view` (the shape served, part of
 the filtered entry's key); or an `Artefact` of a package's version, with the document that dates
 it (`listing`). The core then:
@@ -2075,7 +2128,9 @@ maturity. One request at a time makes a given filtered entry; the others wait an
 **Artefacts** are judged before their fetch: by the time the request carries (a Go
 pseudo-version names its commit time), else by the time recorded with the artefact's entry when
 it was committed (`cachedaddy-released`, never served), so a hit costs no listing, else by the
-listing. A version the listing does not name is of unknown time: held. An artefact cached before
+listing. A version the listing does not name is of unknown time: held, unless the protocol says
+its registry leaves files undated by design (`Protocol::undated`: conda lets them through). An
+artefact cached before
 the policy (or a stricter one) was set is judged like any other; nothing already stored is
 served unjudged.
 
@@ -2101,7 +2156,7 @@ back), and `result` `filtered` or `withheld`.
 | Go | `@v/list` (each version's `.info`, from the newest down to the newest release old enough), `@latest` (its own `Time`; when held, retargeted to the newest version left from the list), a query's `.info` | a canonical version's `.info`, `.mod` and `.zip`, by its `.info`; a pseudo-version by the time in its name | 403 for anything held; a pseudo-version is held like a release (a commit made an hour ago is as new as a tag); `Time` is the commit's; versions below the newest old release are listed undated and judged only when asked for |
 | Composer | `/p2/<vendor>/<name>.json` (each version's `time`) | dist mirror requests, by the metadata file | expanded, filtered and minified again (composer/metadata-minifier's format); dev versions (`~dev.json`, branches) not judged (the owner's decision, 2026-11-30): a branch is not a release, and its `time` is only its last commit's; Composer fetches a refused archive from `dist.url` itself, so the listing filter is what holds it back |
 | RubyGems | `/info/<gem>` (each line's `created_at`, the compact index's version 2 format) | gems and gemspecs, by the info file | judged per line, so each platform of a version on its own; lines dropped byte for byte; the written file's `ETag` is its MD5 and its `Repr-Digest` its SHA-256, which Bundler checks; `/versions` is served as upstream wrote it (filtering it would need every gem's info file, and would break its appends), so its MD5 for a gem with a held version differs from the info file served and Bundler asks for that file again on each run (304); a line without `created_at` (a server of the version 1 format) is held, where Bundler's own cooldown lets it through |
-| conda | none: repodata lists a whole subdir (conda-forge's `linux-64/repodata.json` was 477 MB on 2026-12-04), and shards are named by their own SHA-256, so neither is filtered | packages (`.conda`, `.tar.bz2`), each file by its record's `timestamp` in its package's shard, found through the subdir's shard index | judged per file, like PyPI; refused with 404; a record without a `timestamp` (about 4 % of conda-forge's, all old builds) is held; a channel without sharded repodata cannot date anything, so every package of it is held; a resolver still picks a held build and the download fails, so pin an older one or use a client's own setting (pixi's `exclude-newer`) |
+| conda | a subdir's `repodata.json` and `current_repodata.json`, plain, `.zst` and `.bz2` (each record's `timestamp`), a listing of every package's files, each judged by its own package's age; the shard index and `repodata.jlap` are withheld (404), so clients read repodata | packages (`.conda`, `.tar.bz2`), each file by its record's `timestamp` in its package's shard, found through the subdir's shard index | judged per file, like PyPI; refused with 404; held files' members dropped from `packages` and `packages.conda` as the document streams, every other byte kept, and the document written again in the form it came in (zstd at level 3, bzip2 at its default); a record without a `timestamp` (about 4 % of conda-forge's, all old builds) is let through, never held, and so is a package its shard does not name or of a channel without shards; a filtered shard would no longer match the SHA-256 that names it, which clients check, and the index has no times to tell which shards to rewrite, so sharded repodata is withheld instead |
 | pub | `/api/packages/<package>` and a version's own document (`/api/packages/<package>/versions/<version>`), each version's `published` | archives, by the listing | `published` is pub.dev's own (the repository spec does not name it), so a version without it is let through, never held, and a repository that sends none dates nothing; one whose `published` is not an RFC 3339 time is held; held versions are dropped from `versions`, every byte of the others kept; a held `latest` becomes the newest version left (one not retracted before one that is, a release before a pre-release); a listing left with no version, and a held version's document, are 404 in the spec's error object |
 
 **On the test VMs** (`tests/e2e/min-age.sh`, 2026-11-30, a 3-day age, the AWS SDKs): through the
@@ -2153,7 +2208,9 @@ deny_file = "/etc/cachedaddy/npm-deny.txt"
 ```
 
 It goes through the protocol hooks the minimum release age uses (`Protocol::aged`, `withhold`),
-so where a protocol rewrites listings for `min_age` (npm, PyPI, crates, Go, Composer, pub):
+so where a protocol rewrites listings for `min_age` (npm, PyPI, crates, Go, Composer, pub; not a
+listing of several packages, such as conda's repodata, whose denied files are refused at their
+download alone):
 - *Listings* are served without the denied versions, so a range resolves to another one, and a
   pointer to a denied version (npm's `latest`) moves to the newest one left. The filtered listing
   is an entry of its own, keyed by the list's digest (`#deny=<12 hex>`) besides the age, so a
@@ -4067,12 +4124,35 @@ neither.
 
 **Minimum release age.** A package is judged per file by its record's `timestamp` in its shard
 (milliseconds; a value below 10^11 is read as seconds); see *Minimum release age* for the table.
-Listings are not filtered: repodata is too large to rewrite whole, and a filtered shard would no
-longer match its name, which the index gives and a client may check. So a held build is still in
-the metadata a resolver reads, and an install that picks it fails at the download (404, "withheld
-by min_age"); the policy keeps it out of every environment, and a client's own setting (pixi's
-`exclude-newer`) steers its resolver. A record without a `timestamp` cannot be judged and is held,
-and so is every package of a channel without shards.
+A record without a `timestamp`, a file its shard does not name and every file of a channel
+without shards are let through (`Protocol::undated`): conda's channels leave old builds undated.
+
+A subdir's repodata (`repodata.json`, `current_repodata.json`, each plain, `.zst` or `.bz2`) is a
+listing of every package's files (`Listing::package` empty), so a resolver never sees a held
+build: `release_times` reads the document as a stream (`crates/cachedaddy-proto-conda/src/
+repodata.rs`, one record held at a time, at most 16 MiB) and names only the files built after the
+cutoff of the longest age that applies (22,456 of conda-forge's 827,433 `linux-64` files were
+built within the 30 days before 2026-12-04); each is judged by its own package's age; `withhold` streams the document
+again, decoded (`codec.rs`: libzstd with a 128 MiB window limit, bzip2's pure-Rust port; 4 GiB
+decoded at most), the held files' members dropped and every other byte copied, into the same form
+(zstd level 3 with a checksum, bzip2 at its default level; at most twice the document). Nothing
+held: the document is served as upstream sent it. The filtered entry is made again when upstream's
+document changes (every `repodata_ttl` at most) or its first held build matures, one request at a
+time, the others waiting for it. Both run in the heavy-work slots, and the
+document is held whole within the memory cap like any listing: conda-forge's `linux-64`
+`repodata.json.zst` (61.5 MB) needs 185 MB of it, the plain `repodata.json` (477 MB) 1.4 GB,
+and a document that cannot fit is answered 503 (mamba, micromamba, pixi and conda read the
+`.zst` form first). No hash of repodata is checked by clients beyond the `ETag` of a conditional
+request, which is the filtered entry's own.
+
+The shard index and `repodata.jlap` are withheld with 404 while a policy enforces: a shard is
+named by its SHA-256, which rattler checks (and keeps shards under), so a shard without its held
+records would need a new name and a rewritten index, and the index has no times to say which
+shards hold a recent build without reading every one of them; a patch log applies to upstream's
+repodata, and conda's own copy would no longer match it. Clients fall back to repodata: rattler
+(pixi) and libmamba take a 404 for the index as "no shards" and read `repodata.json.zst`; conda
+takes a 404 for the patch log as "no patches". The cache still reads both itself, to verify and
+date packages. In report mode both are served.
 
 **Clients.**
 - conda, mamba and micromamba, in `.condarc`: `channel_alias: https://cache.example.org/conda`
@@ -4100,8 +4180,19 @@ joined a fetch under way). `repodata.json.zst` through the cache matched the ups
 linux-64 in 1.3 s cold, 0.5 s warm); `repodata.json` came from upstream gzip-coded (76.0 MB) and
 its zstd and brotli variants (78.0 MB and 84.4 MB) were derived in the background once it was
 stored (not yet ten seconds later: clients asking only zstd got it decoded meanwhile).
-With a 30-day `min_age`, a 14-hour-old `libzlib` build was refused, an old `_openmp_mutex` served,
-and a create failed at its downloads with micromamba's "status 404".
+With a 30-day `min_age` (`/conda-held`, 2026-12-04, a 2 GiB memory cap, peak 1.2 GB): the shard
+indexes and `repodata.jlap` were 404; `linux-64/repodata.json.zst` came through in 7.9 s cold
+(fetched and filtered; 75.7 MB written at zstd level 3 against upstream's 61.5 MB), without the
+22,456 of its 827,433 files built within the age and with all 33,134 undated ones; noarch's (8,651 of
+399,068 left out) the same in `.zst` (3.5 s), `.bz2` (27.5 s, bzip2's encoder being slow), plain
+(194 MB, 23.1 s) and `current_repodata.json.zst`, every other member equal to the unfiltered
+document's. micromamba created the environment through it, falling back from the withheld shard
+index to `repodata.json.zst`, with no build younger than 30 days: 12 of the direct environment's
+34 packages came as older builds (`libzlib` 1.3.2 build 4, 0.9 days old, became build 3, 128 days
+old; `pandas` 3.1.2, 3.8 days old, became 3.1.0; `pip` 26.3 became 26.2.2). pixi 0.84.2 solved the
+same way (9 of its 36 packages older than its direct lock's). An undated build
+(`ag-grid-14.1.1-0.tar.bz2`, no `timestamp` in its record) installed through the policy by its
+exact spec.
 
 **Anaconda's terms.** Anaconda's terms of service govern who may use the `defaults` channels
 (repo.anaconda.com) and on what terms; caching them does not change that, and whether a
@@ -6725,8 +6816,9 @@ when full.
 `kind` and `result`, below) and
 `cachedaddy.verification_failures`, `cachedaddy.upstream.redirects_refused` (redirects refused for
 their host; the host is in the warning, not an attribute, since upstream chooses it),
-`cachedaddy.disk_full` (with `stage`), `cachedaddy.actions.uploads_gone` and
-`cachedaddy.actions.reservations_refused` (each with `reason`; see *Client writes*), `cachedaddy.auth` (with
+`cachedaddy.disk_full` and `cachedaddy.writes_refused` (each with `stage`; see *Sizing the disk*),
+`cachedaddy.actions.uploads_gone` and `cachedaddy.actions.reservations_refused` (each with
+`reason`; see *Client writes*), `cachedaddy.auth` (with
 `result` and, when allowed, `principal`; see *Client authentication*), `cachedaddy.replica.streams`
 (with `result`) and `cachedaddy.replica.fallbacks` (with `reason`), and without `cache`
 `cachedaddy.replica.refusals` (with `reason`; see *Streaming between replicas*), `cachedaddy.min_age.withheld` (with `what`
@@ -8503,6 +8595,8 @@ docs.rs page or repository. Only what is listed here was verified.
 | httpdate | 1.0.3 (2023-08-13), already in the build through hyper | `parse_http_date` reads all three HTTP-date forms (IMF-fixdate, RFC 850, asctime) to a `SystemTime` | `If-Modified-Since` against an entry's `Last-Modified` |
 | async-compression | 0.4.54 (2026-11-24), MIT or Apache-2.0, Nullus157 | features `tokio`, `gzip`, `zstd`, `brotli` (default features off): `tokio::bufread` encoders (`with_quality`, `Level::Precise`) and decoders over an `AsyncBufRead`; `GzipDecoder::multiple_members`; `ZstdDecoder::new_for_http` (the window bounded as RFC 8878 asks of HTTP). Its codecs are `compression-codecs` 0.4.49 over flate2 1.1.11 (miniz_oxide 0.9.1, pure Rust), zstd 0.14.5 (zstd-sys 2.2.0, libzstd 1.6.0, built with `cc`; BSD-3-Clause) and brotli 9.1.3 with brotli-decompressor 6.4.0 (Dropbox, pure Rust; BSD-3-Clause and MIT) | compressible documents: decoding as they stream, deriving variants (see *The fetcher*, *Compression*) |
 | ruzstd | 0.9.1 (2026-10-11), MIT | a zstd decoder in pure Rust (`decoding::StreamingDecoder`, an `io::Read`), so Miri runs it, unlike zstd's C library; feature `std`, default features off; checked on 2026-12-04 | conda's shard index and shards, decoded within the protocol, at most 64 MiB each |
+| zstd | 0.14.5, BSD-3-Clause (as libzstd) | the libzstd async-compression already builds in; `stream::read::Decoder` (with `window_log_max`) and `stream::write::Encoder`, default features off; checked on 2026-12-04 | conda's `repodata.json.zst` decoded and written again without held files, as streams (ruzstd only decodes) |
+| bzip2 | 0.6.1, MIT or Apache-2.0, with libbz2-rs-sys 0.2.7 (the bzip2-1.0.6 licence, libbzip2's own) | `read::MultiBzDecoder`, `write::BzEncoder` over its default backend, a pure-Rust port of libbzip2 (no C library); checked on 2026-12-04 | conda's `repodata.json.bz2`, the same way |
 | listenfd | 1.0.2 (2025-01-19) | reads `LISTEN_FDS` (and `LISTEN_PID`), validates each descriptor as a TCP socket, marks it close-on-exec; the `unsafe` stays in that crate (cachedaddy forbids its own) | systemd socket activation |
 | rustix | 1.1.6, already in the build through tempfile | feature `time`: `clock_gettime(ClockId::Monotonic)`, safe, on Linux through raw system calls (no libc) | `MONOTONIC_USEC` for sd_notify; the datagram itself is std's `UnixDatagram` (`SocketAddrExt::from_abstract_name` for `@` names) |
 | sd-notify | 0.5.0, MIT or Apache-2.0 | pure Rust over libc; opens a socket per message; its variants that unset `NOTIFY_SOCKET` are `unsafe` (`remove_var`) | not used: the protocol is a few lines, and only the clock needs `unsafe`, which rustix keeps |

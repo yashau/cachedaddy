@@ -11,7 +11,7 @@ use hyper_util::rt::{TokioExecutor, TokioIo};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::TcpStream;
 
-use super::{Captured, caches, gate, get, local, post, send, start, start_with};
+use super::{Captured, caches, gate, get, local, post, send, start, start_with, with_headers};
 use crate::settings::Listener;
 use crate::{Body, Handler, Response, Route};
 
@@ -234,4 +234,60 @@ async fn a_streamed_body_sent_whole_is_complete_on_http1_and_http2() {
             "{line}"
         );
     }
+}
+
+#[tokio::test]
+async fn every_request_gets_one_access_line() {
+    let captured = Captured::default();
+    let writer = captured.clone();
+    // With exactly one dispatcher registered, tracing-core computes a new callsite's interest
+    // from the default of whichever thread reaches it first, and caches it for every thread: a
+    // parallel test reaching the access line first, with no subscriber, would disable it here
+    // too. A second dispatcher, kept alive for the test, makes it ask every dispatcher instead.
+    let _second = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+    // A current-thread runtime: the server's tasks run on this thread, under this subscriber.
+    let _logging = tracing::subscriber::set_default(
+        tracing_subscriber::fmt()
+            .json()
+            .with_writer(move || writer.clone())
+            .finish(),
+    );
+    let (_server, address) = start(Listener::new(local())).await;
+    let request = with_headers(
+        "npm.example.org",
+        "/lodash?token=secret",
+        "traceparent: 00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01\r\n",
+    );
+    let reply = send(address, &request).await;
+    assert_eq!(reply.status, 501);
+    let mut line = String::new();
+    for _ in 0..50 {
+        let text = String::from_utf8(captured.0.lock().unwrap().clone()).unwrap();
+        if let Some(found) = text
+            .lines()
+            .find(|l| l.contains("\"target\":\"cachedaddy::access\""))
+        {
+            line = found.to_owned();
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    for field in [
+        "\"method\":\"GET\"",
+        "\"host\":\"npm.example.org\"",
+        "\"path\":\"/lodash\"",
+        "\"status\":501",
+        &format!("\"bytes\":{}", reply.body.len()),
+        "\"complete\":true",
+        "\"duration_ms\":",
+        "\"cache\":\"npm\"",
+        "\"client\":\"127.0.0.1\"",
+        "\"trace_id\":\"4bf92f3577b34da6a3ce929d0e0e4736\"",
+    ] {
+        assert!(line.contains(field), "{field} missing from {line:?}");
+    }
+    assert!(
+        !line.contains("secret"),
+        "the query string was logged: {line}"
+    );
 }

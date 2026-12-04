@@ -122,6 +122,8 @@ hyper-util = { workspace = true, features = ["tokio"] }
 md-5.workspace = true
 sha2.workspace = true
 tempfile.workspace = true
+# Decodes the conda tests' repodata, written again in zstd without its held files.
+zstd.workspace = true
 # The PostgreSQL tests' shared harness, for the dump commands between redb and PostgreSQL.
 cachedaddy-meta-pg = { workspace = true, features = ["testing"] }
 tokio = { workspace = true, features = ["io-util", "macros", "net", "rt-multi-thread", "time"] }

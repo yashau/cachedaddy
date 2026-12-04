@@ -359,6 +359,7 @@ impl BlobStore for FsBlobStore {
             Ok(Some(Space {
                 total: stat.f_blocks.saturating_mul(stat.f_frsize),
                 available: stat.f_bavail.saturating_mul(stat.f_frsize),
+                device: Some(rustix::fs::stat(&objects)?.st_dev),
             }))
         }))
     }

@@ -10,17 +10,20 @@ use std::fs::File;
 use std::io;
 use std::os::unix::fs::FileExt as _;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use bytes::{Bytes, BytesMut};
+
+use crate::reserve::Reservation;
 
 /// The size of each read from a spool.
 pub(crate) const CHUNK: u64 = 64 * 1024;
 
-/// One spool file.
+/// One spool file, and the room reserved for it on the disk, if any, which its writes take off.
 #[derive(Debug, Clone)]
 pub(crate) struct Spool {
     file: Arc<File>,
+    room: Arc<OnceLock<Reservation>>,
 }
 
 impl Spool {
@@ -32,13 +35,25 @@ impl Spool {
     pub(crate) fn create(dir: &Path) -> io::Result<Self> {
         Ok(Self {
             file: Arc::new(tempfile::tempfile_in(dir)?),
+            room: Arc::default(),
         })
+    }
+
+    /// Keeps `room`, reserved for this spool's body, until the last holder of the spool drops
+    /// it; each write takes its bytes off.
+    pub(crate) fn hold(&self, room: Reservation) {
+        let _ = self.room.set(room);
     }
 
     /// Writes `chunk` at `offset`, on the blocking pool.
     pub(crate) async fn write_at(&self, offset: u64, chunk: Bytes) -> io::Result<()> {
         let file = Arc::clone(&self.file);
-        blocking(move || file.write_all_at(&chunk, offset)).await
+        let len = chunk.len() as u64;
+        blocking(move || file.write_all_at(&chunk, offset)).await?;
+        if let Some(room) = self.room.get() {
+            room.wrote(len);
+        }
+        Ok(())
     }
 
     /// Reads up to [`CHUNK`] bytes at `offset`, at most `limit` of them, on the blocking pool.
