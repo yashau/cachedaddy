@@ -76,7 +76,7 @@ const CACHE_KEYS: [&str; 16] = [
 ];
 
 /// The keys of an `[[exporter]]` table the core reads; every other key is the exporter plugin's.
-const EXPORTER_KEYS: [&str; 7] = [
+const EXPORTER_KEYS: [&str; 10] = [
     "name",
     "type",
     "queue_size",
@@ -84,6 +84,9 @@ const EXPORTER_KEYS: [&str; 7] = [
     "batch_interval",
     "timeout",
     "ca_file",
+    "access",
+    "access_sample",
+    "access_slow",
 ];
 
 /// The coordinator when `[coordination]` is left out: leases within this process.
@@ -285,6 +288,9 @@ pub struct Log {
     /// Which events to log: a level (`info`, the default) or `tracing` filter directives
     /// (`info,cachedaddy=debug`).
     pub level: String,
+    /// Whether stdout gets the access lines (target `cachedaddy::access`, one per request).
+    /// Exporters choose theirs with their own `access`.
+    pub access: bool,
 }
 
 impl Default for Log {
@@ -292,6 +298,7 @@ impl Default for Log {
         Self {
             format: LogFormat::Json,
             level: "info".to_owned(),
+            access: true,
         }
     }
 }

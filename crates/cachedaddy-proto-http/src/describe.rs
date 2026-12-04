@@ -31,6 +31,10 @@ pub(crate) fn describe(config: &HttpConfig, base: &ClientBase) -> Description {
             ),
             ClientSetting::new("ubi", format!("UBI_API_BASE_URL={url}")),
         ]),
+        Some(Preset::HomebrewApi) => clients.push(ClientSetting::new(
+            "Homebrew (brew)",
+            format!("HOMEBREW_API_DOMAIN={url}"),
+        )),
         _ => {}
     }
     clients.push(ClientSetting::new(
@@ -53,6 +57,7 @@ pub(crate) fn describe(config: &HttpConfig, base: &ClientBase) -> Description {
             Some(Preset::MiseVersions) => "mise's version lists",
             Some(Preset::GithubReleases) => "GitHub release downloads",
             Some(Preset::GithubApi) => "GitHub API release listings",
+            Some(Preset::HomebrewApi) => "Homebrew's JSON API",
             None => "HTTP download cache",
         }
         .to_owned(),
