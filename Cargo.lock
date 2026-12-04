@@ -358,6 +358,7 @@ dependencies = [
  "cachedaddy-proto-apk",
  "cachedaddy-proto-apt",
  "cachedaddy-proto-composer",
+ "cachedaddy-proto-conda",
  "cachedaddy-proto-crates",
  "cachedaddy-proto-git",
  "cachedaddy-proto-go",
@@ -717,6 +718,7 @@ dependencies = [
  "cachedaddy-proto-actions",
  "cachedaddy-proto-apt",
  "cachedaddy-proto-composer",
+ "cachedaddy-proto-conda",
  "cachedaddy-proto-crates",
  "cachedaddy-proto-git",
  "cachedaddy-proto-go",
@@ -837,6 +839,17 @@ dependencies = [
  "httpdate",
  "serde",
  "serde_json",
+ "toml",
+]
+
+[[package]]
+name = "cachedaddy-proto-conda"
+version = "0.0.0"
+dependencies = [
+ "bytes",
+ "cachedaddy-api",
+ "ruzstd",
+ "serde",
  "toml",
 ]
 
@@ -2847,6 +2860,12 @@ name = "rustversion"
 version = "1.0.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f"
+
+[[package]]
+name = "ruzstd"
+version = "0.9.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "69e4ce4a039f42bf25920b95667e4d789e98749ab11bbb8d2c2936f788421bb5"
 
 [[package]]
 name = "ryu"

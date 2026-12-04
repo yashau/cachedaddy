@@ -48,7 +48,7 @@ cachedaddy-blob-fs.workspace = true
 cachedaddy-conformance.workspace = true
 cachedaddy-meta-redb.workspace = true
 rcgen = { workspace = true, features = ["crypto", "pem", "ring"] }
-tokio = { workspace = true, features = ["rt-multi-thread"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "test-util"] }
 tracing-subscriber = { workspace = true, features = ["fmt", "json"] }
 
 [lints]

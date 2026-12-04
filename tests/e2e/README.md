@@ -518,6 +518,41 @@ warm run must make no upstream request. `parallel` runs 16 helm homes at once on
 and expects each index and chart fetched upstream once; `dependency` runs `helm dependency
 update` for a chart whose dependency names the cache as its repository.
 
+## The conda channel cache
+
+[conda.sh](conda.sh) runs on its own unit (`cachedaddy-conda`, plain HTTP on port 18153, admin on
+`127.0.0.1:28153`, data in `/var/lib/cachedaddy-conda`): a `conda` cache of conda.anaconda.org at
+`/conda`, every default, and the same at `/conda-held` with a minimum release age
+(`E2E_CONDA_MIN_AGE`, 30 days, so some package of the environment is young enough to be held).
+`setup` installs micromamba and pixi on the client with mise, at the versions `E2E_CONDA_MICROMAMBA`
+and `E2E_CONDA_PIXI`. The variables `E2E_CONDA_*` at its top change the port, the channel, the
+specs (`python=3.13 numpy pandas`) and the parallel run. About 1.5 GB from the internet, most of
+it repodata (`repodata`) and the direct and cold creates' packages:
+
+```sh
+./conda.sh setup direct fresh cold warm pixi parallel repodata minage extras stop
+```
+
+Every create has its own package cache (`CONDA_PKGS_DIRS`) and root prefix, and through the cache
+`HTTPS_PROXY` points at a closed port, so the client reaches nothing but the cache. `direct`
+creates the environment straight from conda.anaconda.org; `cold` and `warm` create it through the
+cache (`channel_alias`) and compare each package's file name and SHA-256 with the direct run's,
+check each is the SHA-256 its record names and that every URL is the cache's (fetching each
+again through it); the warm run must fetch nothing upstream (micromamba's `HEAD` probes of
+`repodata.json.zst` are passed through by design, and a shard index past its TTL is revalidated).
+micromamba keeps shards below `XDG_CACHE_HOME`, so each create gets its own. The memory-heavy
+steps (`pixi`, `parallel`) hold `E2E_CONDA_CLIENT_LOCK` (`/tmp/cachedaddy-client.lock`) on the
+client, for a client shared with other runs. micromamba reads sharded repodata, so a create fetches the shard index
+of each subdir and one shard per package its solve looks at (about 1,700 for these specs).
+`pixi` installs a workspace of the same specs directly, then installs that lock file through the
+cache (a `[mirrors]` entry) and expects the lock file unchanged. `parallel` runs 16 creates at
+once on an empty store and expects each object fetched upstream once. `repodata` fetches
+conda-forge's `repodata.json.zst` (linux-64 and noarch) through the cache, cold and warm, equal to
+the upstream's, and linux-64's `repodata.json` in each coding. `minage` expects the direct
+environment's youngest package refused through `/conda-held` and its oldest served, and a create
+through it to fail. Anaconda's `defaults` (repo.anaconda.com) are not exercised: their terms of
+service are for an operator to settle (design.md, *Conda*).
+
 ## The Homebrew caches
 
 [homebrew.sh](homebrew.sh) runs on its own unit (`cachedaddy-homebrew`, plain HTTP on port

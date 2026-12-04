@@ -11,6 +11,7 @@
     feature = "proto-apk",
     feature = "proto-apt",
     feature = "proto-composer",
+    feature = "proto-conda",
     feature = "proto-crates",
     feature = "proto-git",
     feature = "proto-go",
@@ -93,6 +94,20 @@ type = "helm"
 hosts = ["cache.example.org"]
 path_prefix = "/helm/jetstack"
 upstream = "https://charts.jetstack.io"
+
+[[cache]]
+name = "conda"
+type = "conda"
+hosts = ["cache.example.org"]
+path_prefix = "/conda"
+upstream = "https://conda.anaconda.org"
+
+[[cache]]
+name = "anaconda"
+type = "conda"
+hosts = ["cache.example.org"]
+path_prefix = "/anaconda"
+upstream = "https://repo.anaconda.com"
 
 [[cache]]
 name = "terraform"
@@ -213,11 +228,12 @@ const HOSTS: [&str; 10] = [
 ];
 
 /// Every protocol in the box, each of which the sample holds a cache of.
-const PROTOCOLS: [&str; 18] = [
+const PROTOCOLS: [&str; 19] = [
     "actions",
     "apk",
     "apt",
     "composer",
+    "conda",
     "crates",
     "git",
     "go",

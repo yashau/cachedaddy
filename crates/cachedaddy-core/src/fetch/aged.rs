@@ -1075,6 +1075,19 @@ impl Inner {
     ) -> Result<std::result::Result<Released, Response>> {
         let base = source_request(request, &artefact.listing);
         let plan = route.protocol.classify(&base)?;
+        // A listing whose own path is in another document (a conda package's shard, by the hash
+        // its subdir's shard index gives): planned from that one first.
+        let plan = if plan.class == Class::Dependent {
+            match self.resolve(route, &base).await {
+                Ok(Ok(plan)) => plan,
+                Ok(Err(answer)) => return Ok(Err(answer)),
+                // No listing: no such package, so no such artefact either.
+                Err(Error::NotFound) => return Ok(Ok(Released::Unknown)),
+                Err(error) => return Err(error),
+            }
+        } else {
+            plan
+        };
         cacheable(&base, &plan)?;
         let response = Arc::clone(self)
             .cached(
