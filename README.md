@@ -91,27 +91,17 @@ of a warm hit and a cold fill under Cachegrind and fails on a rise over 2%, and 
 [load tests](tests/load/README.md) measure throughput per CPU-second against nginx on the same
 machine.
 
-```mermaid
----
-config:
-  xyChart:
-    width: 720
-    height: 320
-  themeVariables:
-    xyChart:
-      plotColorPalette: "#4a7fb5, #c0504d"
----
-xychart-beta
-    title "Warm hits, plain HTTP: cachedaddy as % of nginx per CPU-second"
-    x-axis ["1 GB, 1 stream: 103%", "1 GB, 32 streams: 90%", "10 KiB, 32 clients: 62%"]
-    y-axis "% of nginx" 0 --> 120
-    bar [103, 90, 62]
-    line [80, 80, 80]
-```
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/perf-dark.svg">
+  <img src="docs/assets/perf-light.svg" alt="Warm hits over plain HTTP, cachedaddy as a share of nginx's throughput per CPU-second: 1000 MB file 82% with 1 stream and 92% with 32; a CI-shaped mix of sizes 85%; 10 KiB files 71% with 1 client and 69% with 32, below the 80% target" width="580">
+</picture>
 
-Large files keep pace with nginx; small files are below the 80% target (the red line). Bars are
-the middle of each measured range, rounded down, on 4 vCPUs; machines, ranges and history are in
-[Serving a hit](docs/design.md#a-request-end-to-end).
+Large files and the CI-shaped mix meet the 80% target; small files don't yet.¹ Method and raw
+numbers: [Serving a hit](docs/design.md#a-request-end-to-end).
+
+<sub>¹ nginx sends a static file. On every hit cachedaddy also routes the request to its cache
+and protocol, looks the entry up and checks its freshness, pins it and records the read for
+eviction, and writes a metric point and a JSON access line.</sub>
 
 ## 📈 Built for ops
 
