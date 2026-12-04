@@ -170,9 +170,11 @@ impl cachedaddy_api::Protocol for Hex {
                 },
                 Some(name),
             ),
-            // Planned from the package's registry file, which names its checksum.
+            // Planned from the package's registry file, which names its checksum: `resolve`
+            // makes the plan that fetches it.
             Target::Tarball(release) => Plan {
                 class: Class::Dependent,
+                upstreams: Vec::new(),
                 ..self.tarball(&release, None)
             },
             Target::Docs(release) => Self::plan(
