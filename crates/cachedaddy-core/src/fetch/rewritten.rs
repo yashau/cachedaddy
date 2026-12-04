@@ -7,8 +7,9 @@ use std::sync::Arc;
 use std::time::SystemTime;
 
 use cachedaddy_api::{Digest, Document, Entry};
-use http::{StatusCode, header};
+use http::{HeaderMap, StatusCode, header};
 use sha2::{Digest as _, Sha256};
+use tokio::task::JoinError;
 
 use super::flight::{Flight, Settled};
 use super::heavy::{Unread, chunked, discard, read_whole};
@@ -30,21 +31,10 @@ impl Inner {
         // A compressible document is rewritten decoded; the result is stored plain, and its
         // codings derived from it.
         let coding = if coded {
-            let value = upstream_headers
-                .get(header::CONTENT_ENCODING)
-                .and_then(|v| v.to_str().ok());
-            match coding::Form::of(value) {
-                coding::Form::Identity => None,
-                coding::Form::Coded(coding) => Some(coding),
-                coding::Form::Other => {
-                    flight.settle(Settled::Status(
-                        StatusCode::BAD_GATEWAY,
-                        format!(
-                            "bad gateway: the upstream document is in a coding the cache does not decode ({})",
-                            value.unwrap_or_default()
-                        )
-                        .into(),
-                    ));
+            match upstream_coding(&upstream_headers) {
+                Ok(coding) => coding,
+                Err(message) => {
+                    flight.settle(Settled::Status(StatusCode::BAD_GATEWAY, message.into()));
                     return;
                 }
             }
@@ -81,19 +71,13 @@ impl Inner {
                 let digest = Digest::from_bytes(Sha256::digest(&document.body).into());
                 Ok::<_, Failed>((document, digest, held))
             })
-            .await;
+            .await
+            .unwrap_or_else(|error| Err(Failed::Panicked(error)));
         let (document, digest, held) = match done {
-            Ok(Ok(done)) => done,
-            Ok(Err(failed)) => {
+            Ok(done) => done,
+            Err(failed) => {
                 let (status, message) = failed.answer(coding.is_some());
                 flight.settle(Settled::Status(status, message.into()));
-                return;
-            }
-            Err(error) => {
-                flight.settle(Settled::Status(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    format!("internal server error: the rewrite failed: {error}").into(),
-                ));
                 return;
             }
         };
@@ -147,12 +131,30 @@ impl Inner {
     }
 }
 
+/// The coding upstream sent a compressible document in (`None` for none), or why the cache
+/// cannot decode it.
+fn upstream_coding(headers: &HeaderMap) -> Result<Option<coding::Coding>, String> {
+    let value = headers
+        .get(header::CONTENT_ENCODING)
+        .and_then(|v| v.to_str().ok());
+    match coding::Form::of(value) {
+        coding::Form::Identity => Ok(None),
+        coding::Form::Coded(coding) => Ok(Some(coding)),
+        coding::Form::Other => Err(format!(
+            "bad gateway: the upstream document is in a coding the cache does not decode ({})",
+            value.unwrap_or_default()
+        )),
+    }
+}
+
 /// Why a document could not be rewritten.
 enum Failed {
     /// It could not be read whole.
     Read(Unread),
     /// The protocol refused it.
     Rewrite(cachedaddy_api::Error),
+    /// The work on it panicked.
+    Panicked(JoinError),
 }
 
 impl From<Unread> for Failed {
@@ -182,6 +184,10 @@ impl Failed {
             Self::Rewrite(error) => (
                 StatusCode::BAD_GATEWAY,
                 format!("bad gateway: the upstream document cannot be rewritten: {error}"),
+            ),
+            Self::Panicked(error) => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("internal server error: the rewrite failed: {error}"),
             ),
         }
     }
