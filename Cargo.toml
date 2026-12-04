@@ -3,7 +3,10 @@ resolver = "3"
 members = ["crates/*", "fuzz"]
 
 [workspace.package]
-version = "0.0.0"
+# What every build that is not a release says it is (`cachedaddy 0.0.0-dev`). A release build
+# takes its version from its tag instead (CalVer, `2026.12.0`): the release workflow stamps it here
+# and in Cargo.lock in its own checkout (`scripts/release-version.sh stamp`), never committed.
+version = "0.0.0-dev"
 edition = "2024"
 # Kept in step with the toolchain pin in mise.toml and rust-toolchain.toml.
 rust-version = "1.100"
