@@ -1046,6 +1046,28 @@ bucket's owner can set a lifecycle configuration: RGW accepted, returned and del
 not watched: a day is the smallest age, and RGW runs lifecycle in a daily window
 (`rgw_lifecycle_work_time`, by default 00:00 to 06:00).
 
+**Speed against RGW** ([tests/load/s3.sh](../tests/load/README.md), 2026-12-04: a 4-vCPU
+server with SHA and carry-less multiply instructions on a host with a 100 Gb/s link, an RGW of
+four gateways behind one name, reached two ways: direct to the RGW over HTTP/1.1, and through an HTTP proxy of two layers that
+offers HTTP/2). A warm hit from S3 costs what the RGW costs and little more: its time to first
+byte is the RGW's own within 0 to 1 ms, and its throughput the RGW's (one 1 GiB download at 394
+MB/s direct and 217 MB/s through the proxy, against 403 and 218 MB/s from curl straight to the
+RGW; 32 at once about 350 MB/s, the RGW's aggregate). It is the RGW's pace, not the filesystem's:
+3.2 GB/s for the same download from the filesystem store, and 10.8k (direct) and 8.3k (proxy)
+small hits/s at 32 clients against 28.9k. The CPU is higher: 0.27 ms per small hit against 0.05
+on the filesystem, and 1.2 (direct) to 1.7 (proxy) s per GB against 0.07. A small hit's goes to
+`object_store`'s request (SigV4 signing alone 13%: the signing key derived again per request),
+malloc and its arena lock (about 30%, under `MALLOC_ARENA_MAX=2`) and waking the client's
+connection task; a large hit's to decrypting TLS (ChaCha20 through the proxy, which prefers it;
+AES-GCM direct), the socket reads and a user-space copy to the client (no `sendfile`). A cold
+fill streams in as fast as from the filesystem store; its write reaches the RGW at 134 to 164
+MB/s direct and 115 to 130 MB/s through the proxy, against 233 to 260 MB/s for one
+`PutObject` by curl over HTTP/1.1: SHA-256 runs three times over the body (the fetch's check,
+the store's check, SigV4's payload hash; a third of the fill's cycles) and two parts are in
+flight. HTTP/2 through that proxy uploaded at 61 MB/s (it buffers the whole body), which the
+store's HTTP/1.1-only client avoids. A proxy of one layer, or the RGW itself, costs less than
+the two-layer one measured here.
+
 Other backends (Azure Blob, GCS, WebDAV) fit the same trait later.
 
 ## Metadata store

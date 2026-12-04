@@ -39,14 +39,15 @@ printf "{\"hostname\":\"%s\",\"os\":\"%s\",\"kernel\":\"%s\",\"cpu\":\"%s\",\"cp
   "$(PATH=$HOME/.local/share/mise/shims:$PATH v node --version)" "$(v openssl version)"
 '
 
-# Writes meta.json. The server's binary commit is ~/cachedaddy/COMMIT (tests/lab's `source`
-# step writes it) and the binary's own --version. Arguments: the script's arguments.
+# Writes meta.json. The server's binary commit is a COMMIT file beside the binary, else
+# ~/cachedaddy/COMMIT (tests/lab's `source` step writes it), and the binary's own --version.
+# Arguments: the script's arguments.
 record_run() {
   local server client binary
   server=$(on_server <<<"$HOST_FACTS")
   client=$(on_client <<<"$HOST_FACTS")
   binary=$(on_server "${E2E_BINARY:-cachedaddy/target/release/cachedaddy}" <<<'
-printf "{\"version\":\"%s\",\"commit\":\"%s\"}\n" "$("$HOME/$1" version 2>/dev/null | head -1)" "$(cat "$HOME/cachedaddy/COMMIT" 2>/dev/null)"')
+printf "{\"version\":\"%s\",\"commit\":\"%s\"}\n" "$("$HOME/$1" version 2>/dev/null | head -1)" "$(cat "$(dirname "$HOME/$1")/COMMIT" 2>/dev/null || cat "$HOME/cachedaddy/COMMIT" 2>/dev/null)"')
   {
     printf '{"script":"%s","args":%s,"started":"%s","checkout_commit":"%s",' "$LOAD_SCRIPT" \
       "$(printf '%s\n' "$@" | jq -R . | jq -cs .)" "$(date -u +%FT%TZ)" "$(git -C "$LOAD_DIR" rev-parse HEAD 2>/dev/null)"

@@ -16,7 +16,7 @@ with [tests/lab](lab/README.md) on any Linux machines reached over SSH.
 | Miri | no undefined behaviour in the pure unit tests | `mise run test:miri` (date-pinned nightly) | daily on main ([miri.yml](../.github/workflows/miri.yml)), or by hand | about 15 min |
 | Fuzzing | no panic or hang on hostile input in every parser of untrusted input | [fuzz/](../fuzz) (seeds and corpus committed) | `mise run fuzz:all <seconds>`; weekly in CI ([fuzz.yml](../.github/workflows/fuzz.yml)); long runs on a lab host | 15 min at 60 s a target |
 | End to end | the real binary as a systemd service with real clients (npm, pip, cargo, Maven, Go, apt, docker/podman, helm, git, ...) and real upstreams; restarts, eviction, TLS, the stores on real servers, replicas, the Actions cache | [tests/e2e](e2e/README.md) | on lab hosts: see its README | minutes per script; a full round is a day |
-| Load and performance | the performance targets: warm hits against nginx, the CI-shaped load, big transfers, big documents, profiles | [tests/load](load/README.md) | on lab hosts: see its README | 10 to 90 min per script |
+| Load and performance | the performance targets: warm hits against nginx, the CI-shaped load, big transfers, big documents, the S3 store against its service, profiles | [tests/load](load/README.md) | on lab hosts: see its README | 10 to 90 min per script |
 | The lab | the hosts the last two need, from bare Ubuntu | [tests/lab](lab/README.md) | `tests/lab/lab.sh all` | about 15 min (most of it apt and the first build) |
 
 The development machine runs the gate's static checks and small in-process tests at most; the
