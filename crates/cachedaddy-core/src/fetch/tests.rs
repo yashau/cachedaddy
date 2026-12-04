@@ -505,6 +505,8 @@ async fn upstream_answer(
             })),
         ),
         ["doc"] => text(200, &[("content-type", "text/plain")], "see {{BASE}}/file"),
+        // A module registry's download step: no content, the answer in a field.
+        ["nocontent"] => reply(204, &[("x-sum-sha1", "elsewhere")], Body::empty()),
         ["coded", coding, len] => coded_answer(headers, Some(coding), len.parse().unwrap()).await,
         ["packument", len] => coded_answer(headers, None, len.parse().unwrap()).await,
         ["cc"] => text(
@@ -3010,6 +3012,17 @@ async fn synthesised_pass_through_and_rewritten_documents() {
     assert_eq!(doc.header("content-type"), "text/plain");
     assert_eq!(h.get("/r/doc").await.text(), "see http://cache.test/file");
     assert_eq!(h.upstream.count("/doc"), 1);
+
+    // A 204 is a document with no body when the protocol rewrites it: stored and served as the
+    // rewrite returns it, a 200; any other plan still finds it unexpected.
+    for _ in 0..2 {
+        let empty = h.get("/r/nocontent").await;
+        assert_eq!(empty.status, 200);
+        assert_eq!(empty.text(), "");
+        assert_eq!(empty.header("x-sum-sha1"), "elsewhere");
+    }
+    assert_eq!(h.upstream.count("/nocontent"), 1);
+    assert_eq!(h.get("/i/nocontent").await.status, 502);
     h.stop().await;
 }
 

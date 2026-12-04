@@ -2127,7 +2127,12 @@ impl Inner {
             let _ = flight.upstream.set(answer.elapsed);
         }
         match answer {
-            Ok(answer) if answer.status == StatusCode::OK => {
+            // A 204 to a plan that rewrites is a document with no body: the rewrite makes it what
+            // clients are served (a module registry's download step names its answer in a field).
+            Ok(answer)
+                if answer.status == StatusCode::OK
+                    || (answer.status == StatusCode::NO_CONTENT && job.plan.rewrite) =>
+            {
                 if let Some(old) = stale
                     && route.protocol.older(
                         &job.plan,
