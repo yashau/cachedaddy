@@ -42,7 +42,7 @@ git = { "github.com" = "/github" }
 # its API only (`credentials = true`: never to the public registries, never to a download host).
 # Set them from the environment as CACHEDADDY_CACHE__TERRAFORM__FETCH__HEADERS__AUTHORIZATION
 # (`Bearer <token>`). Client credentials are never sent upstream, so anyone the cache admits reads
-# what this token can: the cache is limited to the office network.
+# what this token can: the cache is limited to the internal network.
 allow = ["10.0.0.0/8"]
 fetch = { headers = { authorization = "<set from the environment>" } }
 
