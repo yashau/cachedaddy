@@ -11,7 +11,7 @@ use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::TcpStream;
 
 use super::super::{Certificates, Conn, Running, Service, Settings};
-use super::{Parsed, parse, read_after};
+use super::{Framing, Parsed, declared_length, encode_head, frame, parse, read_after};
 use crate::body::{Body, RequestBody};
 use crate::handler::Response;
 use crate::settings;
@@ -417,6 +417,79 @@ fn only_bodiless_get_and_head_are_taken() {
     };
     assert_eq!(len, 38);
     assert!(!head.keep_alive, "close is a token, any case");
+}
+
+#[test]
+fn a_parsed_head_keeps_its_target_and_fields_exactly() {
+    let head = b"GET /a/b?c=d%20e HTTP/1.1\r\nHost: example.org\r\nX-Empty:\r\n\
+                 Accept:  text/plain \r\nX-Text: caf\xc3\xa9\r\n\r\nGET /next";
+    let Parsed::Head(head, len) = parse(head) else {
+        panic!("a head");
+    };
+    assert_eq!(len, 95);
+    assert_eq!(head.parts.uri, "/a/b?c=d%20e");
+    let fields: Vec<(&str, &[u8])> = head
+        .parts
+        .headers
+        .iter()
+        .map(|(name, value)| (name.as_str(), value.as_bytes()))
+        .collect();
+    assert_eq!(
+        fields,
+        [
+            ("host", &b"example.org"[..]),
+            ("x-empty", b""),
+            ("accept", b"text/plain"),
+            ("x-text", "caf\u{e9}".as_bytes()),
+        ]
+    );
+}
+
+#[test]
+fn a_response_head_keeps_a_handlers_length_and_ends_with_its_date() {
+    let head = |headers: &mut http::HeaderMap, framing, declared| {
+        let dated = frame(headers, framing, declared, http::Version::HTTP_11, true);
+        let head = encode_head(
+            http::Version::HTTP_11,
+            http::StatusCode::OK,
+            headers,
+            !dated,
+            0,
+        );
+        String::from_utf8(head).unwrap()
+    };
+    let mut headers = http::HeaderMap::new();
+    headers.insert("x-a", "1".parse().unwrap());
+    headers.insert("content-length", "5".parse().unwrap());
+    headers.insert("x-b", "2".parse().unwrap());
+    let text = head(&mut headers, Framing::Length(5), Some(5));
+    let (fields, date) = text.rsplit_once("date: ").expect("a date");
+    assert_eq!(
+        fields,
+        "HTTP/1.1 200 OK\r\nx-a: 1\r\ncontent-length: 5\r\nx-b: 2\r\n"
+    );
+    let date = date.strip_suffix("\r\n\r\n").unwrap();
+    let date = httpdate::parse_http_date(date).unwrap();
+    let off = date
+        .duration_since(std::time::SystemTime::now())
+        .unwrap_or_else(|e| e.duration());
+    assert!(off < Duration::from_secs(5), "{text}");
+
+    // A length the body makes is written, and a handler's own date kept, not doubled.
+    let mut headers = http::HeaderMap::new();
+    headers.insert("date", "Tue, 01 Dec 2026 00:00:00 GMT".parse().unwrap());
+    assert_eq!(
+        head(&mut headers, Framing::Length(7), None),
+        "HTTP/1.1 200 OK\r\ndate: Tue, 01 Dec 2026 00:00:00 GMT\r\ncontent-length: 7\r\n\r\n"
+    );
+
+    // Only digits go out as the handler wrote them.
+    let declared = |value: &str| declared_length(&value.parse().unwrap());
+    assert_eq!(declared("5"), Some(5));
+    assert_eq!(declared("05"), Some(5));
+    for odd in ["+5", "", " 5", "5 ", "-0", "0x5"] {
+        assert_eq!(declared(odd), None, "{odd:?}");
+    }
 }
 
 /// Sends a request every `gap`, `count` times, on one connection, each answered before the next;

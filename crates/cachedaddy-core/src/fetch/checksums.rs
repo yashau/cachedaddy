@@ -18,6 +18,7 @@ use http::{StatusCode, header};
 use http_body_util::BodyExt as _;
 use tracing::{debug, warn};
 
+use super::hot::Hot;
 use super::memory::{Cached, Reservation};
 use super::stream::next;
 use super::{Inner, Lookup};
@@ -212,7 +213,7 @@ impl Inner {
         key: &EntryKey,
     ) -> Option<(Document, Vec<Reservation>)> {
         let entry = match self.lookup(key).await {
-            Ok(Some(Cached::Entry(entry))) => Arc::unwrap_or_clone(entry),
+            Ok(Some(Cached::Entry(entry))) => Hot::into_entry(entry),
             Ok(_) => return None,
             Err(error) => {
                 warn!(cache, path, %error, "cannot look up a checksum document; the object is not verified by it");
