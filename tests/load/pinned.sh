@@ -14,54 +14,47 @@
 #            cgroup's CPU time), requests per CPU-second, and per request the user and kernel
 #            instructions and cycles (`perf stat` on the unit's processes); then the medians
 #            and cachedaddy's share of nginx's requests per CPU-second
-#   stop     stop both units and remove the run directory
+#   stop     stop both units and remove the host's run directory
 # Usage: pinned.sh setup compare stop
 #
-# The host needs curl, perf, systemd and passwordless sudo, and for the unpacking apt-get and
-# dpkg. Rounds alternate the servers so that what else the host runs weighs on both alike; on a
-# shared host, read the medians and the instruction counts (which other load barely moves)
-# rather than one run. nginx logs nothing (tests/load/serve.sh's configuration); cachedaddy logs
-# its JSON access lines unless PINNED_ACCESS=false.
-# Everything is an environment variable: LOAD_HOST (SSH target, required), LOAD_BINARY (the
-# cachedaddy binary on the host, relative to the SSH user's home), LOAD_OUT (results on this
-# machine, default ./load-out/pinned-<time>), and the PINNED_* below.
+# Everything runs on E2E_SERVER, the clients too (E2E_CLIENT defaults to it and is only described
+# in meta.json). The host needs curl, perf, systemd and passwordless sudo, and for the unpacking
+# apt-get and dpkg. Rounds alternate the servers so that what else the host runs weighs on both
+# alike; on a shared host, read the medians and the instruction counts (which other load barely
+# moves) rather than one run. nginx logs nothing (serve.sh's configuration); cachedaddy writes its
+# JSON access lines unless LOAD_PINNED_ACCESS=false.
+# Variables: E2E_BINARY (the cachedaddy binary on the host, relative to the SSH user's home) and
+# the LOAD_PINNED_* below; the run directory is lib.sh's.
+# results.jsonl, one object per run: server, round, requests, seconds, cpu_seconds,
+# req_per_cpu_s, and per request instructions_user, instructions_kernel, cycles_user,
+# cycles_kernel; not_200.
 # Remote snippets are single-quoted on purpose: they expand on the host.
 # shellcheck disable=SC2016
 
 set -euo pipefail
+: "${E2E_SERVER:?set E2E_SERVER to the SSH target of the host}"
+export E2E_CLIENT=${E2E_CLIENT:-$E2E_SERVER}
+# shellcheck source=lib.sh
+. "$(dirname "$0")/lib.sh"
 
-: "${LOAD_HOST:?set LOAD_HOST to the SSH target of the host}"
-BINARY=${LOAD_BINARY:-cachedaddy/target/release/cachedaddy}
-OUT=${LOAD_OUT:-./load-out/pinned-$(date +%Y%m%d-%H%M%S)}
-UNIT=${PINNED_UNIT:-cachedaddy-pinned}
-DIR=${PINNED_DIR:-load-pinned}
-PORT=${PINNED_PORT:-18260}
-ADMIN=${PINNED_ADMIN:-127.0.0.1:28260}
-ORIGIN_PORT=${PINNED_ORIGIN_PORT:-18270}
-NGINX_PORT=${PINNED_NGINX_PORT:-18280}
-SERVER_CPUS=${PINNED_SERVER_CPUS:-0-3}
-CLIENT_CPUS=${PINNED_CLIENT_CPUS:-4-15}
-CLIENTS=${PINNED_CLIENTS:-32}
-REQUESTS=${PINNED_REQUESTS:-1000}
-ROUNDS=${PINNED_ROUNDS:-3}
-ACCESS=${PINNED_ACCESS:-true}
-mkdir -p "$OUT"
-out=$OUT/pinned.txt
-log() { echo "$*" | tee -a "$out"; }
-
-# Runs the script on standard input on the host, with the arguments given, each quoted for the
-# remote shell.
-on_host() { ssh -o BatchMode=yes "$LOAD_HOST" "bash -s --$(printf ' %q' "$@")"; }
-
-check() {
-  local ok=$1
-  shift
-  if [ "$ok" = 0 ]; then echo "PASS $*"; else echo "FAIL $*"; fi | tee -a "$OUT/checks.txt"
-}
+BINARY=${E2E_BINARY:-cachedaddy/target/release/cachedaddy}
+UNIT=${LOAD_PINNED_UNIT:-cachedaddy-pinned}
+DIR=${LOAD_PINNED_DIR:-load-pinned}
+PORT=${LOAD_PINNED_PORT:-18260}
+ADMIN=${LOAD_PINNED_ADMIN:-127.0.0.1:28260}
+ORIGIN_PORT=${LOAD_PINNED_ORIGIN_PORT:-18270}
+NGINX_PORT=${LOAD_PINNED_NGINX_PORT:-18280}
+SERVER_CPUS=${LOAD_PINNED_SERVER_CPUS:-0-3}
+CLIENT_CPUS=${LOAD_PINNED_CLIENT_CPUS:-4-15}
+CLIENTS=${LOAD_PINNED_CLIENTS:-32}
+REQUESTS=${LOAD_PINNED_REQUESTS:-1000}
+ROUNDS=${LOAD_PINNED_ROUNDS:-3}
+ACCESS=${LOAD_PINNED_ACCESS:-true}
 
 setup() {
-  on_host "$UNIT" "$DIR" "$BINARY" "$PORT" "$ADMIN" "$ORIGIN_PORT" "$NGINX_PORT" \
-    "$SERVER_CPUS" "$ACCESS" <<'EOF' | tee -a "$out"
+  record_run "$@"
+  on_server "$UNIT" "$DIR" "$BINARY" "$PORT" "$ADMIN" "$ORIGIN_PORT" "$NGINX_PORT" \
+    "$SERVER_CPUS" "$ACCESS" <<'EOF' | tee "$LOAD_RUN/setup.txt"
 set -eu
 unit=$1 dir=$HOME/$2 binary=$HOME/$3 port=$4 admin=$5 origin=$6 nport=$7 cpus=$8 access=$9
 case $unit in cachedaddy-?*) ;; *) echo "refusing unit $unit: not cachedaddy-*" >&2; exit 1 ;; esac
@@ -159,14 +152,15 @@ for p in "$nport" "$port"; do
   if [ "$got" = "$want" ]; then echo "PASS port $p serves the file"; else echo "FAIL port $p"; fi
 done
 EOF
-  check "$(if grep -q '^FAIL port' "$out"; then echo 1; else echo 0; fi)" \
+  on_server "$DIR" <<<'cat "$HOME/$1/config.toml"' >"$LOAD_RUN/config.toml"
+  check "$(if grep -q '^FAIL port' "$LOAD_RUN/setup.txt"; then echo 1; else echo 0; fi)" \
     "pinned: both servers serve the file whole"
 }
 
 # One measured run, after an unmeasured one; prints
 # "<requests> <seconds> <cpu µs> <instr:u> <instr:k> <cycles:u> <cycles:k> <not 200>".
 measure() { # <unit> <port>
-  on_host "$1" "$2" "$DIR" "$CLIENT_CPUS" "$CLIENTS" "$REQUESTS" <<'EOF'
+  on_server "$1" "$2" "$DIR" "$CLIENT_CPUS" "$CLIENTS" "$REQUESTS" <<'EOF'
 set -eu
 unit=$1 port=$2 dir=$HOME/$3 cpus=$4 clients=$5 requests=$6
 cd "$dir"
@@ -194,12 +188,17 @@ EOF
 
 compare() {
   local round server unit port line
-  : >"$OUT/runs.txt"
+  : >"$LOAD_RUN/runs.txt"
   for round in $(seq "$ROUNDS"); do
     for server in nginx cachedaddy; do
       if [ "$server" = nginx ]; then unit=$UNIT-nginx port=$NGINX_PORT; else unit=$UNIT port=$PORT; fi
       line=$(measure "$unit" "$port")
-      echo "$server $line" >>"$OUT/runs.txt"
+      echo "$server $line" >>"$LOAD_RUN/runs.txt"
+      result "$(awk -v r="$round" '{
+        n = $2; cpu = $4 / 1e6
+        printf "{\"server\":\"%s\",\"round\":%d,\"requests\":%d,\"seconds\":%s,\"cpu_seconds\":%.6f,\"req_per_cpu_s\":%.0f,", $1, r, n, $3, cpu, n / cpu
+        printf "\"instructions_user\":%.0f,\"instructions_kernel\":%.0f,\"cycles_user\":%.0f,\"cycles_kernel\":%.0f,\"not_200\":%d}", $5 / n, $6 / n, $7 / n, $8 / n, $9
+      }' <<<"$server $line")"
       log "$(awk -v r="$round" '{
         n = $2; s = $3; cpu = $4 / 1e6
         printf "round %d %-10s %7.0f req/s %4.2f cores %7.0f req/cpu-s  per request: %6.0f + %6.0f instr (user + kernel)  %6.0f + %6.0f cycles%s",
@@ -218,11 +217,11 @@ compare() {
     END {
       for (k in c) printf "median %-10s %7.0f req/cpu-s  %6.0f cycles/request  %6.0f user instr/request\n", k, median(k, r), median(k, cy), median(k, iu)
       printf "cachedaddy at %.0f%% of nginx'"'"'s requests per CPU-second", 100 * median("cachedaddy", r) / median("nginx", r)
-    }' "$OUT/runs.txt")"
+    }' "$LOAD_RUN/runs.txt")"
 }
 
 stop() {
-  on_host "$UNIT" "$DIR" <<'EOF'
+  on_server "$UNIT" "$DIR" <<'EOF'
 set -eu
 unit=$1 dir=$HOME/$2
 case $unit in cachedaddy-?*) ;; *) echo "refusing unit $unit: not cachedaddy-*" >&2; exit 1 ;; esac
