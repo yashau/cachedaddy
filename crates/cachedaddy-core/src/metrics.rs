@@ -55,6 +55,8 @@ pub(crate) struct CacheMetrics {
     /// the `principal`, a name from the configuration), `missing` (no credential; answered with
     /// the challenge), `refused` or `limited` (the address out of refusals).
     pub(crate) auth: Counter<u64>,
+    /// The Actions cache's uploads.
+    pub(crate) actions: ActionsMetrics,
     /// The stats history's counts: upstream bytes and failed calls.
     pub(crate) stats: Arc<Accumulator>,
 }
@@ -124,6 +126,28 @@ pub(crate) struct StorageMetrics {
     /// `cachedaddy.variants`: coded variants of a compressible document derived and stored, by
     /// `coding` (`zstd`, `br`, `gzip`).
     pub(crate) variants: Counter<u64>,
+}
+
+/// The Actions cache's uploads.
+#[derive(Debug, Clone)]
+pub(crate) struct ActionsMetrics {
+    /// `cachedaddy.actions.uploads_gone`: requests to an upload that was not there, by `cache`
+    /// and `reason`: `committed` (finalized already), `replaced` (it expired unused and another
+    /// save took its record), `expired` (unused past its time to live, removed, or never
+    /// reserved) or `incomplete` (finalized with nothing uploaded). Each is also logged at WARN.
+    pub(crate) uploads_gone: Counter<u64>,
+}
+
+impl ActionsMetrics {
+    fn new(meter: &Meter) -> Self {
+        Self {
+            uploads_gone: counter(
+                meter,
+                "cachedaddy.actions.uploads_gone",
+                "Requests to an Actions cache upload that was not there, by reason.",
+            ),
+        }
+    }
 }
 
 /// What a cache's policies held back: its minimum release age and denylist.
@@ -233,6 +257,7 @@ impl CacheMetrics {
             storage: StorageMetrics::new(meter),
             policy: PolicyMetrics::new(meter),
             replica: ReplicaMetrics::new(meter),
+            actions: ActionsMetrics::new(meter),
             auth: counter(
                 meter,
                 "cachedaddy.auth",

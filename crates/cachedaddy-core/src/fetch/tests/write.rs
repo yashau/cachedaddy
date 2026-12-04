@@ -24,6 +24,7 @@ use hyper_util::rt::TokioIo;
 use tokio::net::TcpStream;
 
 use super::Reply;
+use crate::evict::{CacheLimits, Evictor, Limits, built_in};
 use crate::fetch::{Fetcher, Options};
 use crate::net::{Host, PathPrefix};
 use crate::settings::{Admin, Fetch, Listener};
@@ -239,7 +240,7 @@ impl Protocol for WriteProto {
             WriteOutcome::Denied { .. } => 403,
             WriteOutcome::Unauthenticated(_) => 401,
             WriteOutcome::Unavailable(_) => 503,
-            WriteOutcome::NoUpload => 404,
+            WriteOutcome::Gone(_) => 404,
             WriteOutcome::TooLarge { .. } => 413,
             WriteOutcome::SizeMismatch { .. } | WriteOutcome::MissingBlock(_) => 400,
             _ => 200,
@@ -261,6 +262,8 @@ struct Write {
     blob: Arc<dyn BlobStore>,
     metadata: Arc<dyn MetadataStore>,
     coordinator: Arc<InProcessCoordinator>,
+    fetcher: Arc<Fetcher>,
+    metrics: Arc<Metrics>,
 }
 
 impl Write {
@@ -346,8 +349,8 @@ impl Write {
                 routes: RouteTable::new(vec![route]).unwrap(),
                 certificates: crate::Certificates::new(),
             },
-            fetcher as _,
-            metrics,
+            Arc::clone(&fetcher) as _,
+            Arc::clone(&metrics),
             crate::Inherited::default(),
         )
         .await
@@ -360,7 +363,34 @@ impl Write {
             blob,
             metadata,
             coordinator,
+            fetcher,
+            metrics,
         }
+    }
+
+    /// An evictor over this replica with the Actions cache's limits: `per_repository` a
+    /// repository, entries unused for `max_idle` go, outside the global budget; low water 95%.
+    async fn evictor(&self, per_repository: Option<u64>, max_idle: Option<Duration>) -> Evictor {
+        let limits = Limits {
+            caches: vec![CacheLimits {
+                name: CacheName::new("actions").unwrap(),
+                ecosystem: "write".to_owned(),
+                max_size: None,
+                max_idle,
+                max_size_per_repository: per_repository,
+                outside_budget: true,
+                uploads: true,
+            }],
+            max_size: None,
+            low_water: 95,
+        };
+        Evictor::new(
+            &self.fetcher,
+            &self.metrics,
+            crate::settings::Eviction::default(),
+            built_in(&limits).await.unwrap(),
+            vec![(CacheName::new("actions").unwrap(), "write".to_owned())],
+        )
     }
 
     async fn stop(mut self) {
@@ -605,12 +635,12 @@ async fn a_reservation_is_exclusive_and_an_entry_immutable() {
     assert_eq!(again.status, 409, "a committed entry is never replaced");
     assert_eq!(
         w.finalize("main", "k", 3).await.text(),
-        "NoUpload",
+        "Gone(Committed)",
         "the reservation went with the commit"
     );
     assert_eq!(
         w.upload(&first, None, b"two").await.text(),
-        "NoUpload",
+        "Gone(Committed)",
         "an upload URL dies with its reservation"
     );
     let found = w.download(&record("refs/heads/main", "k"), None).await;
@@ -631,11 +661,12 @@ async fn an_abandoned_reservation_is_taken_over_once_expired() {
         .unwrap()
         .unwrap();
     entry.fetched_at = SystemTime::now() - Duration::from_hours(2);
+    entry.last_used = entry.fetched_at;
     w.metadata.put_entry(reserved, entry).await.unwrap();
 
     let new = w.reserve("main", "k").await;
     assert_ne!(new.id, old.id);
-    assert_eq!(w.upload(&old, None, b"old").await.text(), "NoUpload");
+    assert_eq!(w.upload(&old, None, b"old").await.text(), "Gone(Replaced)");
     assert_eq!(w.upload(&new, None, b"new").await.text(), "Stored");
     assert_eq!(w.finalize("main", "k", 3).await.status, 200);
     w.stop().await;
@@ -851,10 +882,10 @@ async fn an_upload_is_checked_for_size_and_its_upload() {
         id: "0".repeat(32),
         ..upload.clone()
     };
-    assert_eq!(w.upload(&forged, None, b"x").await.text(), "NoUpload");
+    assert_eq!(w.upload(&forged, None, b"x").await.text(), "Gone(Replaced)");
     assert_eq!(
         w.finalize("main", "k", 3).await.text(),
-        "NoUpload",
+        "Gone(Incomplete)",
         "nothing uploaded yet"
     );
     assert_eq!(w.upload(&upload, None, b"abc").await.text(), "Stored");
@@ -887,5 +918,275 @@ async fn an_entry_whose_blob_is_gone_is_dropped_and_the_search_goes_on() {
             .unwrap(),
         None
     );
+    w.stop().await;
+}
+
+#[tokio::test]
+async fn a_slow_upload_survives_eviction_under_its_repositorys_limit() {
+    // As under load: one save's blocks spaced out while the same repository's other jobs save
+    // and the evictor keeps the repository under its limit, its least recently used first.
+    let w = Write::new().await;
+    let evictor = w.evictor(Some(300_000), None).await;
+    let upload = w.reserve("main", "slow").await;
+    let blocks = ["AA", "AQ", "Ag", "Aw"];
+    let mut expected = Vec::new();
+    for (i, block) in blocks.iter().enumerate() {
+        let n = u8::try_from(i).unwrap();
+        w.save("main", &format!("other-{i}"), &bytes(10 + n, 100_000))
+            .await;
+        let data = bytes(n, 50_000);
+        let stored = w.upload(&upload, Some(block), &data).await;
+        assert_eq!(stored.text(), "Stored", "block {i}");
+        expected.extend_from_slice(&data);
+        evictor.pass().await.unwrap();
+    }
+    let path = format!(
+        "/assemble?{}&id={}&blocks={}",
+        record_query(&upload.record),
+        upload.id,
+        blocks.join(",")
+    );
+    assert_eq!(w.send("PUT", &path, &[], Vec::new()).await.text(), "Stored");
+    evictor.pass().await.unwrap();
+    let committed = w.finalize("main", "slow", expected.len()).await;
+    assert_eq!(committed.status, 200, "{}", committed.text());
+    let got = w.download(&record("refs/heads/main", "slow"), None).await;
+    assert_eq!(got.body.as_deref().unwrap(), &expected[..]);
+    assert_eq!(
+        w.lookup("main", &["other-0"]).await.text(),
+        "Miss",
+        "the limit was kept: the repository's least recently used entry went"
+    );
+    w.stop().await;
+}
+
+impl Write {
+    /// The entry at `key`, which must be there.
+    async fn entry(&self, key: &str) -> cachedaddy_api::Entry {
+        self.metadata
+            .get_entry(Self::key(key))
+            .await
+            .unwrap()
+            .unwrap_or_else(|| panic!("no entry {key}"))
+    }
+
+    /// Makes the entry at `key` made and last used `ago`, as time passing would.
+    async fn age(&self, key: &str, ago: Duration) {
+        let mut entry = self.entry(key).await;
+        entry.fetched_at = SystemTime::now() - ago;
+        entry.last_used = entry.fetched_at;
+        self.metadata
+            .put_entry(Self::key(key), entry)
+            .await
+            .unwrap();
+    }
+
+    /// `cachedaddy.actions.uploads_gone` for `reason`.
+    fn gone(&self, reason: &str) -> u64 {
+        let label = format!("reason=\"{reason}\"");
+        self.metrics
+            .render()
+            .unwrap()
+            .lines()
+            .filter(|line| line.starts_with("cachedaddy_actions_uploads_gone_total"))
+            .filter(|line| line.contains(&label))
+            .filter_map(|line| line.rsplit(' ').next()?.parse::<u64>().ok())
+            .sum()
+    }
+
+    async fn assemble(&self, upload: &Upload, blocks: &str) -> Reply {
+        let path = format!(
+            "/assemble?{}&id={}&blocks={blocks}",
+            record_query(&upload.record),
+            upload.id
+        );
+        self.send("PUT", &path, &[], Vec::new()).await
+    }
+}
+
+#[tokio::test]
+async fn each_request_of_an_upload_renews_it_and_eviction_leaves_it_until_it_expires() {
+    let w = Write::new().await;
+    // Entries unused for ten minutes go: far less than an upload's time to live.
+    let evictor = w.evictor(None, Some(Duration::from_mins(10))).await;
+    let upload = w.reserve("main", "slow").await;
+    let reserved = "r/1/v1/refs%2Fheads%2Fmain/slow";
+    let first = format!("p/1/{}/block/AA", upload.id);
+    let second = format!("p/1/{}/block/Ag", upload.id);
+    assert_eq!(
+        w.upload(&upload, Some("AA"), b"first").await.text(),
+        "Stored"
+    );
+    // Fifty minutes pass before the next block.
+    w.age(reserved, Duration::from_mins(50)).await;
+    w.age(&first, Duration::from_mins(50)).await;
+    assert_eq!(
+        evictor.pass().await.unwrap().evicted,
+        0,
+        "an upload within its time to live is never evicted"
+    );
+    assert_eq!(
+        w.upload(&upload, Some("Ag"), b"second").await.text(),
+        "Stored"
+    );
+    let renewed = w.entry(reserved).await;
+    let a_minute_ago = SystemTime::now() - Duration::from_mins(1);
+    assert!(
+        renewed.last_used > a_minute_ago,
+        "a block renews its upload's reservation"
+    );
+    assert_eq!(
+        w.entry(&second).await.last_used,
+        renewed.last_used,
+        "and the part it stored, at the same time"
+    );
+    // Reserved two hours ago but used a moment ago: still the record's upload, and the first
+    // block, older than the time to live, is held with the upload's newest part.
+    let mut entry = renewed;
+    entry.fetched_at = SystemTime::now() - Duration::from_hours(2);
+    w.metadata
+        .put_entry(Write::key(reserved), entry)
+        .await
+        .unwrap();
+    w.age(&first, Duration::from_mins(70)).await;
+    assert_eq!(
+        w.call("main", "/reserve?version=v1&key=slow").await.text(),
+        "Exists"
+    );
+    assert_eq!(evictor.pass().await.unwrap().evicted, 0);
+    assert_eq!(w.assemble(&upload, "AA,Ag").await.text(), "Stored");
+    assert_eq!(w.finalize("main", "slow", 11).await.status, 200);
+    let got = w.download(&record("refs/heads/main", "slow"), None).await;
+    assert_eq!(got.body.as_deref().unwrap(), b"firstsecond");
+    w.stop().await;
+}
+
+#[tokio::test]
+async fn an_expired_upload_is_refused_with_its_reason_logged_at_warn_and_counted() {
+    let captured = crate::tests::Captured::default();
+    let writer = captured.clone();
+    // As in the router's access-line test: a second dispatcher keeps callsite interest from
+    // being decided by a parallel test with no subscriber.
+    let _second = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+    let _logging = tracing::subscriber::set_default(
+        tracing_subscriber::fmt()
+            .json()
+            .with_writer(move || writer.clone())
+            .finish(),
+    );
+    let w = Write::new().await;
+    let evictor = w.evictor(None, Some(Duration::from_mins(10))).await;
+    let upload = w.reserve("main", "late").await;
+    assert_eq!(
+        w.upload(&upload, Some("AA"), b"first").await.text(),
+        "Stored"
+    );
+    // The job went away for longer than the upload's time to live.
+    w.age("r/1/v1/refs%2Fheads%2Fmain/late", Duration::from_mins(61))
+        .await;
+    w.age(
+        &format!("p/1/{}/block/AA", upload.id),
+        Duration::from_mins(61),
+    )
+    .await;
+    // Expired, though its entries are still there: refused, so it never comes back.
+    let late = w.upload(&upload, Some("Ag"), b"second").await;
+    assert_eq!(
+        (late.status, late.text()),
+        (404, "Gone(Expired)".to_owned())
+    );
+    assert_eq!(
+        evictor.pass().await.unwrap().evicted,
+        2,
+        "past its time to live, eviction takes the reservation and the block"
+    );
+    let finalize = w.finalize("main", "late", 11).await;
+    assert_eq!(
+        (finalize.status, finalize.text()),
+        (404, "Gone(Expired)".to_owned())
+    );
+    assert_eq!(w.gone("expired"), 2);
+    // A new save takes the record; the old upload is told it was replaced.
+    let new = w.reserve("main", "late").await;
+    assert_eq!(
+        w.upload(&upload, Some("Ag"), b"x").await.text(),
+        "Gone(Replaced)"
+    );
+    assert_eq!(w.upload(&new, None, b"new").await.text(), "Stored");
+    assert_eq!(w.finalize("main", "late", 3).await.status, 200);
+    assert_eq!(
+        w.upload(&new, None, b"again").await.text(),
+        "Gone(Committed)"
+    );
+    assert_eq!((w.gone("replaced"), w.gone("committed")), (1, 1));
+
+    let text = String::from_utf8(captured.0.lock().unwrap().clone()).unwrap();
+    let warnings: Vec<&str> = text
+        .lines()
+        .filter(|l| l.contains("an Actions cache upload is gone"))
+        .collect();
+    assert_eq!(warnings.len(), 4, "one a refused request: {warnings:#?}");
+    let id = format!("\"upload\":\"{}\"", upload.id);
+    for field in [
+        "\"level\":\"WARN\"",
+        "\"cache\":\"actions\"",
+        "\"repository\":\"1\"",
+        "\"key\":\"late\"",
+        "\"call\":\"block\"",
+        "\"reason\":\"expired\"",
+        "expired unused",
+        id.as_str(),
+    ] {
+        assert!(warnings[0].contains(field), "{field} in {}", warnings[0]);
+    }
+    assert!(
+        warnings[1].contains("\"call\":\"finalize\""),
+        "{}",
+        warnings[1]
+    );
+    w.stop().await;
+}
+
+#[tokio::test]
+async fn concurrent_saves_of_one_key_reserve_and_finalize_it_once() {
+    let w = Write::new().await;
+    let reserve = || w.call("main", "/reserve?version=v1&key=race");
+    let all = tokio::join!(
+        reserve(),
+        reserve(),
+        reserve(),
+        reserve(),
+        reserve(),
+        reserve()
+    );
+    let replies = [all.0, all.1, all.2, all.3, all.4, all.5];
+    let texts: Vec<String> = replies.iter().map(Reply::text).collect();
+    let won: Vec<&Reply> = replies.iter().filter(|r| r.status == 200).collect();
+    assert_eq!(won.len(), 1, "one reservation: {texts:?}");
+    for lost in replies.iter().filter(|r| r.status != 200) {
+        assert_eq!((lost.status, lost.text()), (409, "Exists".to_owned()));
+    }
+    let upload = parse_upload(&won[0].text());
+    assert_eq!(w.upload(&upload, None, b"bytes").await.text(), "Stored");
+    // Finalizes racing each other: one commits, the others are told it was committed.
+    let finalize = || w.finalize("main", "race", 5);
+    let all = tokio::join!(finalize(), finalize(), finalize());
+    let answers: Vec<String> = [all.0, all.1, all.2].iter().map(Reply::text).collect();
+    assert_eq!(
+        answers
+            .iter()
+            .filter(|t| t.starts_with("Committed"))
+            .count(),
+        1,
+        "{answers:?}"
+    );
+    for answer in answers.iter().filter(|t| !t.starts_with("Committed")) {
+        assert!(
+            ["Exists", "Gone(Committed)"].contains(&answer.as_str()),
+            "{answers:?}"
+        );
+    }
+    let got = w.download(&record("refs/heads/main", "race"), None).await;
+    assert_eq!(got.body.as_deref().unwrap(), b"bytes");
     w.stop().await;
 }

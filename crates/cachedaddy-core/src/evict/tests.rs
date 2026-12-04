@@ -59,6 +59,7 @@ fn cache(cache: &str, max_size: Option<u64>, max_idle: Option<Duration>) -> Cach
         max_idle,
         max_size_per_repository: None,
         outside_budget: false,
+        uploads: false,
     }
 }
 
@@ -280,6 +281,7 @@ fn writing(cache_name: &str, per_repository: Option<u64>, outside_budget: bool) 
     CacheLimits {
         max_size_per_repository: per_repository,
         outside_budget,
+        uploads: true,
         ..cache(cache_name, None, None)
     }
 }
@@ -334,6 +336,58 @@ async fn a_repository_past_its_size_loses_its_least_recently_used_and_no_other_d
     );
     assert_eq!(s.evictions("actions", "repository-size"), 2);
     assert_eq!(evictor.pass().await.unwrap().evicted, 0);
+}
+
+#[tokio::test]
+async fn a_size_limit_never_takes_an_upload_in_progress_and_takes_an_expired_one() {
+    // The cache's own size, and the global budget for a cache inside it: each meets its limit
+    // from the other entries. The upload in progress: its reservation, used 50 minutes ago, and
+    // its blocks, one older than its time to live (an hour) but held with the newest. Another
+    // upload, unused for two hours, has expired.
+    let budget = limits(vec![writing("actions", None, false)], Some(500), 95);
+    let own = limits(
+        vec![CacheLimits {
+            max_size: Some(500),
+            ..writing("actions", None, true)
+        }],
+        None,
+        95,
+    );
+    for (limits, reason) in [(own, "max-size"), (budget, "budget")] {
+        let s = Store::new().await;
+        s.put("actions", "p/1/old/whole", 1, 100, mins(120)).await;
+        s.put("actions", "p/1/up/block/a", 2, 100, mins(90)).await;
+        s.put("actions", "r/1/v/refs%2Fheads%2Fmain/k", 3, 0, mins(50))
+            .await;
+        for i in 0..4 {
+            s.put(
+                "actions",
+                &format!("e/1/v/refs%2Fheads%2Fmain/e{i}"),
+                10 + i,
+                100,
+                mins(40 - 10 * i),
+            )
+            .await;
+        }
+        s.put("actions", "p/1/up/block/b", 4, 100, mins(1)).await;
+        // 700 bytes, past 500: down to 475, so 225 go: the expired upload and the two least
+        // recently used entries; the upload in progress, older than both, stays.
+        let evictor = s.evictor(&limits, mins(10)).await;
+        assert_eq!(evictor.pass().await.unwrap().evicted, 3, "{reason}");
+        let mut left = s.keys("actions").await;
+        left.sort();
+        assert_eq!(
+            left,
+            [
+                "e/1/v/refs%2Fheads%2Fmain/e2",
+                "e/1/v/refs%2Fheads%2Fmain/e3",
+                "p/1/up/block/a",
+                "p/1/up/block/b",
+                "r/1/v/refs%2Fheads%2Fmain/k",
+            ],
+            "{reason}"
+        );
+    }
 }
 
 #[tokio::test]
