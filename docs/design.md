@@ -6019,8 +6019,8 @@ behind features; conformance suites are one crate every plugin's tests use.
 - **Conformance suites** against every plugin on every PR: every protocol plugin in process;
   blob stores filesystem and S3; metadata stores redb and PostgreSQL; the in-process and
   PostgreSQL coordinators. CI starts RustFS (local S3-compatible server), pinned through mise's
-  `github:` backend with a locked checksum (`mise run test:s3`, after the gate: one process and
-  one bucket, gone with the job), and PostgreSQL 18 the same way (`mise run test:pg`: theseus-rs's
+  `github:` backend with a locked checksum (`mise run test:s3`, beside the gate once its tests are
+  done: one process and one bucket, gone with the job), and PostgreSQL 18 the same way (`mise run test:pg`: theseus-rs's
   prebuilt PostgreSQL binaries, `initdb` on a scratch directory with a throwaway password, loopback
   only, without fsync; each test makes and drops a schema of its own). A pinned service container
   (an image by digest) was the alternative; mise keeps one way of pinning every tool, needs no
@@ -6066,7 +6066,12 @@ behind features; conformance suites are one crate every plugin's tests use.
   and cachedaddy reads only the parsed message's id, response code and signature.
 - **CI** (GitHub-hosted runners; minutes are metered while the repository is private). `ci.yml`
   runs the gate and the server-backed suites on every pull request and every push to main: the
-  required check. `miri.yml` runs `test:miri` once a day on main (a schedule, skipped when main
+  required check. A change to documentation alone (`scripts/ci-scope.sh`: Markdown at the top
+  level, in `docs/` or `tests/e2e/`, and `docs/assets/`) runs nothing beyond a check of what it
+  touches, and with `README.md` or this file among it only the test that reads them
+  (`mise run test:docs`); the job still reports as `ci`. Only the Rust toolchains `mise.toml`
+  pins stay installed (`scripts/ci-rust-toolchains.sh`), as the build cache's key hashes every
+  installed toolchain and the runner image's own stable moves with each image. `miri.yml` runs `test:miri` once a day on main (a schedule, skipped when main
   has not moved since a run tested it) and by hand on any branch, never on pull requests: warm, it
   is minutes of interpretation no cache shortens. GitHub's schedules are best effort (Miri's
   first one, due 2026-11-30, was never created, with nothing wrong in the workflow or the

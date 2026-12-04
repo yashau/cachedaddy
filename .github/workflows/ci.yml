@@ -107,6 +107,35 @@ jobs:
             gh api -X DELETE "repos/$REPOSITORY/actions/caches/$id" \
               || echo "::warning::could not delete cache $key"
           done <<< "$stale"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          # The tested commit's parent too, which the scope step compares it with.
+          fetch-depth: 2
+      # What the change touches decides what runs (scripts/ci-scope.sh): documentation that
+      # nothing builds, tests or lints needs nothing; README.md and docs/design.md need the one
+      # test that reads them; anything else, or a change that cannot be told, the whole gate. On
+      # a pull request the commit is the merge of the branch into main, so its first parent is
+      # main and the difference is the branch's own. On a push to main it is the merge just
+      # pushed, compared with the commit main was at, when that is its first parent (one merge
+      # per push); otherwise, the whole gate. The job always ends green or red under the name
+      # `ci`, the required check, so a documentation change needs no exception to the ruleset.
+      # Measured: README pull requests (#118, #119, #121) took 8 to 12 minutes each for the full
+      # gate.
+      - id: scope
+        name: what the change touches
+        env:
+          EVENT: ${{ github.event_name }}
+          BEFORE: ${{ github.event.before }}
+        run: |
+          base=""
+          if [ "$EVENT" = pull_request ] && git rev-parse -q --verify HEAD^2 > /dev/null; then
+            base=$(git rev-parse HEAD^1)
+          elif [ "$EVENT" = push ] && [ "$(git rev-parse -q --verify HEAD^1 || true)" = "$BEFORE" ]; then
+            base=$BEFORE
+          fi
+          scripts/ci-scope.sh "$base" | tee scope.txt
+          tail -n 1 scope.txt >> "$GITHUB_OUTPUT"
       # The runner's disk: ubuntu-24.04 has 72 GB with about 10 GB free, and the gate needs more.
       # Measured on 2026-11-30 (throwaway run 46494440375): 6.1 GB free once the build cache is
       # restored (3.6 GB), and the test build alone grows target/ from 4.0 to 8.9 GB, leaving
@@ -116,6 +145,7 @@ jobs:
       # 22 GB takes longer than the steps until the first build, which do not wait for it. Each
       # path is removed by name; a path a new image lacks is skipped.
       - name: free disk space
+        if: steps.scope.outputs.scope == 'full'
         run: |
           df -h /
           for path in /usr/local/lib/android /usr/share/dotnet /usr/local/.ghcup; do
@@ -123,10 +153,8 @@ jobs:
               sudo nohup rm -r -- "$path" >/dev/null 2>&1 &
             fi
           done
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
       - uses: jdx/mise-action@d5574b52816a478f9d4e6529a3f6ff17a8a36785 # v5.2.8
+        if: steps.scope.outputs.scope != 'none'
         with:
           version: ${{ env.PINNED_MISE_VERSION }}
           # The tools' cache is keyed on mise.lock (every tool's version and options) instead of
@@ -144,8 +172,14 @@ jobs:
           log_level: debug
       # mise-action exports its log level to every later step; the gate's own mise runs go
       # back to info.
-      - run: echo "MISE_LOG_LEVEL=info" >> "$GITHUB_ENV"
+      - if: steps.scope.outputs.scope != 'none'
+        run: echo "MISE_LOG_LEVEL=info" >> "$GITHUB_ENV"
+      # Only the pinned toolchains may be in the build cache's key (see the script): the image's
+      # own stable made every run on the ubuntu24 image of 2026-11-29 miss the cache.
+      - if: steps.scope.outputs.scope != 'none'
+        run: scripts/ci-rust-toolchains.sh
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: steps.scope.outputs.scope != 'none'
         with:
           # Only main writes the cache; PRs read it. Otherwise concurrent PRs overwrite each
           # other's entries and nobody gets a hit.
@@ -154,25 +188,26 @@ jobs:
       # goes to this one step, read-only, and not to `mise run ci` below: that runs cargo and
       # build scripts, which must never see a token. With no token the gate's own lint:zizmor
       # stays offline, so the audits are not run twice.
-      - run: mise run lint:zizmor
+      - if: steps.scope.outputs.scope == 'full'
+        run: mise run lint:zizmor
         env:
           GH_TOKEN: ${{ github.token }}
           # Debug level makes the log show which audits ran, or were skipped for want of a token.
           RUST_LOG: zizmor=debug
-      - run: mise run ci
+      # The gate, and beside it the suites against real servers: the S3 blob store against one
+      # RustFS (test:s3), the PostgreSQL metadata store and coordinator, and the two-replica
+      # tests, against PostgreSQL 18 and RustFS (test:pg), and ACME against Pebble (test:acme),
+      # all pinned in mise.toml. test:s3 and test:pg wait for the gate's test task (`wait_for`),
+      # so they reuse its build and do not slow its timing-sensitive tests; test:acme, which
+      # mostly waits out a 40-second certificate, starts with the gate. They used to run after
+      # the gate, adding 75 to 105 s (s3, pg and acme on 2026-12-01: 7 + 36 + 61 s) that now
+      # overlap the end of lint:features, the gate's longest task.
+      - if: steps.scope.outputs.scope == 'full'
+        run: "mise run ci ::: test:s3 ::: test:pg ::: test:acme"
+      # README.md and docs/design.md with other documentation alone: the test that reads them.
+      - if: steps.scope.outputs.scope == 'docs'
+        run: mise run test:docs
       # What the gate left, so a shrinking margin shows before the disk fills.
       - name: disk after the gate
-        if: always()
+        if: always() && steps.scope.outputs.scope == 'full'
         run: df -h / && du -sh target || true
-      # The S3 blob store against a real S3-compatible server: one RustFS process (pinned in
-      # mise.toml) with a bucket that lasts as long as the job. After the gate, so it reuses the
-      # gate's build; the gate's own run of these tests skips them.
-      - run: mise run test:s3
-      # The PostgreSQL metadata store and coordinator against a real server: one PostgreSQL 18
-      # (pinned in mise.toml) on a scratch directory, gone with the job; each test has a schema of
-      # its own. After the gate, so it reuses the gate's build.
-      - run: mise run test:pg
-      # ACME against Pebble (pinned in mise.toml): each test starts its own on loopback, with the
-      # RFC 2136 provider updating an in-process DNS server Pebble validates against. After the
-      # gate, so it reuses the gate's build.
-      - run: mise run test:acme

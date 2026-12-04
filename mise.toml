@@ -101,6 +101,13 @@ clippy
 description = "Unit and in-process tests"
 run = "cargo test --workspace --locked"
 
+[tasks."test:docs"]
+description = "The tests that read README.md and docs/design.md (part of test)"
+# What CI runs instead of the gate for a change to those two files and other documentation alone
+# (scripts/ci-scope.sh): crates/cachedaddy/tests/docs.rs is the only code that reads them. Across
+# the workspace, so cargo resolves features as the gate does and reuses the cached build.
+run = "cargo test --workspace --locked --test docs"
+
 [tasks."miri:setup"]
 description = "Build the standard library Miri runs against (once; test:miri would do it on first use)"
 # Split from test:miri so CI can cache the sysroot (~/.cache/miri) and skip this step on a hit.
@@ -252,9 +259,12 @@ fi
 [tasks."test:s3"]
 description = "The S3 blob store's tests against a local RustFS (CI only: it starts a server)"
 # Not part of the gate: it starts a server, which never runs on the development machine. CI runs
-# it after the gate; elsewhere the S3 tests skip unless pointed at a server (see
-# crates/cachedaddy-blob-s3/tests/common/mod.rs). One RustFS process on a scratch directory with
-# throwaway keys, one bucket, both gone with the job.
+# it beside the gate (`mise run ci ::: test:s3 ::: test:pg ::: test:acme`), once the gate's test
+# task is done (`wait_for`), so it reuses that build and does not slow those tests; elsewhere the
+# S3 tests skip unless pointed at a server (see crates/cachedaddy-blob-s3/tests/common/mod.rs).
+# One RustFS process on a scratch directory with throwaway keys, one bucket, both gone with the
+# job.
+wait_for = ["test"]
 run = """
 set -eu
 if [ "${CI:-}" != "true" ]; then
@@ -297,11 +307,14 @@ echo "test:s3 took $(( $(date +%s) - started ))s"
 [tasks."test:pg"]
 description = "The PostgreSQL metadata store's and coordinator's tests against a local PostgreSQL, and the two-replica tests against it and RustFS (CI only: it starts servers)"
 # Not part of the gate: it starts servers, which never run on the development machine. CI runs
-# it after the gate; elsewhere the PostgreSQL tests skip unless pointed at a server (see
-# crates/cachedaddy-meta-pg/src/testing.rs). One PostgreSQL 18 (pinned in [tools]) on a scratch
-# directory, a throwaway password, loopback only, without fsync (nothing here needs to survive a
-# crash), gone with the job. Each test makes and drops a schema of its own. The two-replica tests
-# (crates/cachedaddy/tests/replicas.rs) need an S3 store too: one RustFS, as test:s3 starts it.
+# it beside the gate as test:s3 is, once the gate's test task and test:s3 are done (`wait_for`:
+# both start RustFS on port 9000); elsewhere the PostgreSQL tests skip unless pointed at a server
+# (see crates/cachedaddy-meta-pg/src/testing.rs). One PostgreSQL 18 (pinned in [tools]) on a
+# scratch directory, a throwaway password, loopback only, without fsync (nothing here needs to
+# survive a crash), gone with the job. Each test makes and drops a schema of its own. The
+# two-replica tests (crates/cachedaddy/tests/replicas.rs) need an S3 store too: one RustFS, as
+# test:s3 starts it.
+wait_for = ["test", "test:s3"]
 run = """
 set -eu
 if [ "${CI:-}" != "true" ]; then
@@ -353,10 +366,10 @@ echo "test:pg took $(( $(date +%s) - started ))s"
 [tasks."test:acme"]
 description = "ACME against Pebble, Let's Encrypt's test CA, with RFC 2136 updates signed by TSIG (CI only: it starts servers)"
 # Not part of the gate: each test starts a Pebble (pinned in [tools]) on loopback, which never runs
-# on the development machine. CI runs it after the gate; elsewhere the Pebble tests pass without
-# doing anything (see crates/cachedaddy-acme/tests/pebble.rs). The renewal test waits out a
-# 40-second certificate and the tests run one at a time (see ONE_AT_A_TIME), so this takes about
-# a minute.
+# on the development machine. CI runs it beside the gate from the start: its cargo waits for the
+# build like any other, and its minute is mostly the renewal test waiting out a 40-second
+# certificate, with the tests one at a time (see ONE_AT_A_TIME), so it takes little from the gate.
+# Elsewhere the Pebble tests pass without doing anything (see crates/cachedaddy-acme/tests/pebble.rs).
 run = """
 set -eu
 if [ "${CI:-}" != "true" ]; then
