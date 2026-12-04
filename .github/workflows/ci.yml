@@ -1,17 +1,32 @@
 name: CI
 
+# The gate as parallel jobs, each running a group of the tasks `mise run ci` runs locally
+# (mise.toml: ci:lint, audit, ci:clippy, test), plus the suites against real servers and the
+# instruction counts. The job named `ci` at the end is the required check: it waits for every
+# other gate job and passes only when each passed or was skipped on purpose.
+#
+#   scope ─┬─ lint     fmt, workflow/manifest/Dockerfile/OpenAPI/lock/file-size linters (no build)
+#          ├─ audit    cargo audit over Cargo.lock
+#          ├─ clippy   lint + lint:features (its own check-build cache)
+#          └─ test     cargo test, then test:s3 and test:pg on its build; test:acme beside it
+#   insn               instruction counts, PR against its base (no scope: it decides for itself)
+#   ci                 needs all of the above; the required check
+#   housekeeping       push to main only: overdue schedules, superseded caches (not in the gate)
+
 on:
   push:
     branches: [main]
   pull_request:
     branches: [main]
 
-# Least privilege. Nothing here writes to the repository.
+# Least privilege: nothing in the gate writes to the repository. A pull request from a fork gets a
+# read-only token and no secrets, and no job here uses a secret. Only `housekeeping`, which runs
+# on a push to main alone, holds a write scope (`actions`). There is no pull_request_target.
 permissions:
   contents: read
 
-# Cancel superseded runs on a pull request, never on main: a main run feeds the cache that
-# every PR reads from, and a cancelled main run leaves it stale.
+# Cancel superseded runs on a pull request, never on main: a main run feeds the caches that every
+# PR reads from, and a cancelled main run leaves them stale.
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
@@ -27,101 +42,36 @@ env:
   CARGO_INCREMENTAL: "0"
   # Line tables only, not full debug info: backtraces keep their files and lines, while the
   # target directory (the cache that every run restores) and the linking of the dozens of test
-  # binaries shrink. The gate's time is mostly codegen and linking of the workspace's own test
+  # binaries shrink. The test job's time is mostly codegen and linking of the workspace's own test
   # binaries, which no cache holds.
   CARGO_PROFILE_DEV_DEBUG: line-tables-only
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: "1"
+  # Each job installs only the tools its tasks use (mise-action's install_args); without this,
+  # `mise run` would install every other tool in mise.toml before its first task.
+  MISE_TASK_RUN_AUTO_INSTALL: "false"
 
 jobs:
-  # Named `ci` because it is the required check: rename it and branch protection must follow.
-  ci:
-    name: ci
+  # What the change touches decides what runs (scripts/ci-scope.sh): documentation that nothing
+  # builds, tests or lints needs nothing; README.md and docs/design.md need the one test that
+  # reads them; anything else, or a change that cannot be told, every job. On a pull request the
+  # commit is the merge of the branch into main, so its first parent is main and the difference is
+  # the branch's own. On a push to main it is the merge just pushed, compared with the commit main
+  # was at, when that is its first parent (one merge per push); otherwise, everything. `ci` tells
+  # a job skipped for its scope from one that failed, so a documentation change needs no exception
+  # to the ruleset.
+  scope:
+    name: scope
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    # actions: write is for the first two steps alone (dispatching an overdue scheduled workflow,
-    # deleting superseded caches). No other step is given the token: checkout does not persist it
-    # and mise-action keeps it local.
-    permissions:
-      contents: read
-      actions: write # dispatches overdue scheduled workflows, deletes superseded caches (first two steps only)
+    timeout-minutes: 5
+    outputs:
+      scope: ${{ steps.scope.outputs.scope }}
     steps:
-      # GitHub's schedules are best effort: Miri's daily cron was on main from #32, yet its first
-      # due run (02:37 UTC on 2026-11-30) was never created, with nothing wrong in the workflow or
-      # the repository's settings. So every push to main also checks each scheduled workflow and
-      # dispatches it on main when its last run there (of any event) is older than its period plus
-      # a margin for a late schedule. A step here, not a job: a job of its own is billed a full
-      # minute per push. Two seconds, before anything is installed. A failed check warns and never
-      # fails the gate, since the schedule may yet fire. `gh` is the runner image's.
-      - name: dispatch overdue scheduled workflows
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-        env:
-          GH_TOKEN: ${{ github.token }}
-          REPOSITORY: ${{ github.repository }}
-        run: |
-          now=$(date +%s)
-          # <workflow file> <hours>: the period plus a margin, so a schedule that is merely late
-          # is not doubled by a dispatch.
-          while read -r workflow hours; do
-            if ! last=$(gh api "repos/$REPOSITORY/actions/workflows/$workflow/runs?branch=main&per_page=1" \
-                --jq '.workflow_runs[0].created_at // ""'); then
-              echo "::warning::could not read the runs of $workflow; not dispatching it"
-              continue
-            fi
-            if [ -n "$last" ] && [ $(( now - $(date -d "$last" +%s) )) -lt $(( hours * 3600 )) ]; then
-              echo "$workflow last ran on main at $last: not overdue"
-              continue
-            fi
-            echo "$workflow last ran on main at ${last:-never}, over ${hours} h ago: dispatching it"
-            gh workflow run "$workflow" --repo "$REPOSITORY" --ref main \
-              || echo "::warning::could not dispatch $workflow"
-          done <<'EOF'
-          miri.yml 26
-          fuzz.yml 192
-          EOF
-      # The repository's caches share a 10 GB budget, beyond which GitHub evicts the least
-      # recently used: the weekly fuzz build and the daily Miri caches first. Only main saves
-      # caches (every cache step below and in miri.yml and fuzz.yml), but each save under a new
-      # key (a new Cargo.lock or manifest for rust-cache, a new mise.lock) leaves the previous
-      # entry behind, never read again: seven superseded 0.8-0.9 GB gate caches were on main on
-      # 2026-11-30. So each push to main keeps the newest entry of each kind on main and deletes
-      # the rest. An entry's kind is its key without the last `-` segment (the hash that
-      # changes), so each workflow's caches are their own kinds. Nothing outside main is
-      # touched. A failed list or delete warns and never fails the gate.
-      - name: delete superseded caches
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-        env:
-          GH_TOKEN: ${{ github.token }}
-          REPOSITORY: ${{ github.repository }}
-        run: |
-          set -o pipefail
-          if ! stale=$(gh api --paginate --slurp "repos/$REPOSITORY/actions/caches?ref=refs/heads/main&per_page=100" \
-              | jq -r '[.[].actions_caches[]] | group_by(.key | sub("-[^-]*$"; "")) | .[]
-                  | sort_by(.created_at) | .[:-1][] | "\(.id) \(.size_in_bytes) \(.key)"'); then
-            echo "::warning::could not list the caches on main; deleting none"
-            exit 0
-          fi
-          while read -r id size key; do
-            [ -n "$id" ] || continue
-            echo "deleting superseded cache $key ($(( size / 1048576 )) MB)"
-            gh api -X DELETE "repos/$REPOSITORY/actions/caches/$id" \
-              || echo "::warning::could not delete cache $key"
-          done <<< "$stale"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-          # The tested commit's parent too, which the scope step compares it with.
+          # The tested commit's parent too, which the scope is worked out against.
           fetch-depth: 2
-      # What the change touches decides what runs (scripts/ci-scope.sh): documentation that
-      # nothing builds, tests or lints needs nothing; README.md and docs/design.md need the one
-      # test that reads them; anything else, or a change that cannot be told, the whole gate. On
-      # a pull request the commit is the merge of the branch into main, so its first parent is
-      # main and the difference is the branch's own. On a push to main it is the merge just
-      # pushed, compared with the commit main was at, when that is its first parent (one merge
-      # per push); otherwise, the whole gate. The job always ends green or red under the name
-      # `ci`, the required check, so a documentation change needs no exception to the ruleset.
-      # Measured: README pull requests (#118, #119, #121) took 8 to 12 minutes each for the full
-      # gate.
       - id: scope
         name: what the change touches
         env:
@@ -134,83 +84,146 @@ jobs:
           elif [ "$EVENT" = push ] && [ "$(git rev-parse -q --verify HEAD^1 || true)" = "$BEFORE" ]; then
             base=$BEFORE
           fi
-          scripts/ci-scope.sh "$base" | tee scope.txt
-          tail -n 1 scope.txt >> "$GITHUB_OUTPUT"
-      # The runner's disk: ubuntu-24.04 has 72 GB with about 10 GB free, and the gate needs more.
-      # Measured on 2026-11-30 (throwaway run 46494440375): 6.1 GB free once the build cache is
-      # restored (3.6 GB), and the test build alone grows target/ from 4.0 to 8.9 GB, leaving
-      # 645 MB; run beside lint:features (the gate runs its tasks at once), it filled the disk
-      # (`No space left on device` in run 46470852048). The image's Android SDK (12 GB), .NET
-      # (6.3 GB) and GHC (3.7 GB) are never used here, so they go, in the background: deleting
-      # 22 GB takes longer than the steps until the first build, which do not wait for it. Each
-      # path is removed by name; a path a new image lacks is skipped.
-      - name: free disk space
-        if: steps.scope.outputs.scope == 'full'
-        run: |
-          df -h /
-          for path in /usr/local/lib/android /usr/share/dotnet /usr/local/.ghcup; do
-            if [ -e "$path" ]; then
-              sudo nohup rm -r -- "$path" >/dev/null 2>&1 &
-            fi
-          done
+          scripts/ci-scope.sh "$base" | tee "$RUNNER_TEMP/scope.txt"
+          tail -n 1 "$RUNNER_TEMP/scope.txt" >> "$GITHUB_OUTPUT"
+
+  # The gate's checks that build no Rust (`mise run ci:lint`): rustfmt, the workflow linters, the
+  # lock, the Kubernetes manifests and chart, the Dockerfile, the OpenAPI golden files and the
+  # file-size rule. Seconds of checking; the job is mostly installing their tools.
+  lint:
+    name: lint
+    needs: scope
+    if: needs.scope.outputs.scope == 'full'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: jdx/mise-action@d5574b52816a478f9d4e6529a3f6ff17a8a36785 # v5.2.8
-        if: steps.scope.outputs.scope != 'none'
         with:
           version: ${{ env.PINNED_MISE_VERSION }}
+          # Only what ci:lint runs: Rust (rustfmt) and the linters.
+          install_args: >-
+            rust aqua:rhysd/actionlint aqua:zizmorcore/zizmor aqua:suzuki-shunsuke/pinact
+            aqua:koalaman/shellcheck aqua:yannh/kubeconform aqua:helm/helm
+            aqua:hadolint/hadolint aqua:daveshanley/vacuum
           # The tools' cache is keyed on mise.lock (every tool's version and options) instead of
           # the action's default, a hash of all of mise.toml: mise.toml holds the tasks too, which
-          # change in most pull requests, so the default key missed on nearly every run (each
-          # main push from 2026-11-30 reinstalled every tool, about 30 s) and every pull request
-          # saved 270 MB of its own. Only main saves it.
+          # change in most pull requests, so the default key missed on nearly every run and every
+          # pull request saved 270 MB of its own. Only main saves it. The install_args are in the
+          # key, so each job's set of tools is cached apart. The same in every job below.
           cache_key: "{{cache_key_prefix}}-{{platform}}{{#if version}}-{{version}}{{/if}}{{#if install_args_hash}}-{{install_args_hash}}{{/if}}{{#if cache_period}}-p{{cache_period}}{{/if}}-${{ hashFiles('mise.lock') }}"
           cache_save: ${{ github.ref == 'refs/heads/main' }}
           # Debug logging for the tool install, so a failed download shows each URL mise fetched
-          # and its HTTP status. On 2026-12-01 three runs of #120 failed `mise install --locked`
-          # from a cold cache: cargo-audit (and once oxipng) got a body of a few hundred bytes
-          # whose hash differed on every attempt, while the same lock installs cleanly at other
-          # times. The cause is not yet known; this is here to catch it.
+          # and its HTTP status. On 2026-12-01 three runs failed `mise install --locked` from a
+          # cold cache: cargo-audit (and once oxipng) got a body of a few hundred bytes whose hash
+          # differed on every attempt, while the same lock installs cleanly at other times. The
+          # cause is not yet known; this is here to catch it (in every job below too).
           log_level: debug
-      # mise-action exports its log level to every later step; the gate's own mise runs go
-      # back to info.
-      - if: steps.scope.outputs.scope != 'none'
-        run: echo "MISE_LOG_LEVEL=info" >> "$GITHUB_ENV"
-      # Only the pinned toolchains may be in the build cache's key (see the script): the image's
-      # own stable made every run on the ubuntu24 image of 2026-11-29 miss the cache.
-      - if: steps.scope.outputs.scope != 'none'
-        run: scripts/ci-rust-toolchains.sh
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        if: steps.scope.outputs.scope != 'none'
-        with:
-          # Only main writes the cache; PRs read it. Otherwise concurrent PRs overwrite each
-          # other's entries and nobody gets a hit.
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+      # mise-action exports its log level to every later step; the tasks go back to info.
+      - run: echo "MISE_LOG_LEVEL=info" >> "$GITHUB_ENV"
       # The online audits (impostor commits, known-vulnerable actions) need a GitHub token. It
-      # goes to this one step, read-only, and not to `mise run ci` below: that runs cargo and
-      # build scripts, which must never see a token. With no token the gate's own lint:zizmor
-      # stays offline, so the audits are not run twice.
-      - if: steps.scope.outputs.scope == 'full'
-        run: mise run lint:zizmor
+      # goes to this one step, read-only, and not to ci:lint below. With no token ci:lint's own
+      # lint:zizmor stays offline (a tenth of a second), so the audits are not run twice.
+      - run: mise run lint:zizmor
         env:
           GH_TOKEN: ${{ github.token }}
           # Debug level makes the log show which audits ran, or were skipped for want of a token.
           RUST_LOG: zizmor=debug
-      # The gate, and beside it the suites against real servers: the S3 blob store against one
-      # RustFS (test:s3), the PostgreSQL metadata store and coordinator, and the two-replica
-      # tests, against PostgreSQL 18 and RustFS (test:pg), and ACME against Pebble (test:acme),
-      # all pinned in mise.toml. test:s3 and test:pg wait for the gate's test task (`wait_for`),
-      # so they reuse its build and do not slow its timing-sensitive tests; test:acme, which
-      # mostly waits out a 40-second certificate, starts with the gate. They used to run after
-      # the gate, adding 75 to 105 s (s3, pg and acme on 2026-12-01: 7 + 36 + 61 s) that now
-      # overlap the end of lint:features, the gate's longest task.
-      - if: steps.scope.outputs.scope == 'full'
-        run: "mise run ci ::: test:s3 ::: test:pg ::: test:acme"
-      # README.md and docs/design.md with other documentation alone: the test that reads them.
-      - if: steps.scope.outputs.scope == 'docs'
+      - run: mise run ci:lint
+
+  # RustSec advisories against Cargo.lock (`mise run audit`). A job of its own, so that an
+  # advisory published overnight, which fails a change that did not cause it, is named as such.
+  audit:
+    name: audit
+    needs: scope
+    if: needs.scope.outputs.scope == 'full'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: jdx/mise-action@d5574b52816a478f9d4e6529a3f6ff17a8a36785 # v5.2.8
+        with:
+          version: ${{ env.PINNED_MISE_VERSION }}
+          install_args: rust aqua:rustsec/rustsec/cargo-audit
+          cache_key: "{{cache_key_prefix}}-{{platform}}{{#if version}}-{{version}}{{/if}}{{#if install_args_hash}}-{{install_args_hash}}{{/if}}{{#if cache_period}}-p{{cache_period}}{{/if}}-${{ hashFiles('mise.lock') }}"
+          cache_save: ${{ github.ref == 'refs/heads/main' }}
+          log_level: debug
+      - run: echo "MISE_LOG_LEVEL=info" >> "$GITHUB_ENV"
+      - run: mise run audit
+
+  # Clippy over the workspace and over each feature set (`mise run ci:clippy`: lint and
+  # lint:features). Apart from the tests: clippy's check build shares nothing with the test build,
+  # and the two in one job fought over the runner's four CPUs. Its own build cache (rust-cache
+  # keys on the job's name), check metadata only.
+  clippy:
+    name: clippy
+    needs: scope
+    if: needs.scope.outputs.scope == 'full'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: jdx/mise-action@d5574b52816a478f9d4e6529a3f6ff17a8a36785 # v5.2.8
+        with:
+          version: ${{ env.PINNED_MISE_VERSION }}
+          install_args: rust
+          cache_key: "{{cache_key_prefix}}-{{platform}}{{#if version}}-{{version}}{{/if}}{{#if install_args_hash}}-{{install_args_hash}}{{/if}}{{#if cache_period}}-p{{cache_period}}{{/if}}-${{ hashFiles('mise.lock') }}"
+          cache_save: ${{ github.ref == 'refs/heads/main' }}
+          log_level: debug
+      - run: echo "MISE_LOG_LEVEL=info" >> "$GITHUB_ENV"
+      # Only the pinned toolchains may be in the build cache's key (see the script): the image's
+      # own stable made every run on the ubuntu24 image of 2026-11-29 miss the cache.
+      - run: scripts/ci-rust-toolchains.sh
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          # Only main writes the cache; pull requests read it. Otherwise concurrent pull requests
+          # overwrite each other's entries and nobody gets a hit. The same in the test job.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: mise run ci:clippy
+
+  # The workspace's tests, and beside them the suites against real servers (`mise run ci:test`):
+  # the S3 blob store against one RustFS (test:s3), the PostgreSQL metadata store and coordinator
+  # and the two-replica tests against PostgreSQL 18 and RustFS (test:pg), and ACME against Pebble
+  # (test:acme), all pinned in mise.toml. test:s3 and test:pg wait for the test task (`wait_for`),
+  # so they reuse its build and do not slow its timing-sensitive tests; test:acme, which mostly
+  # waits out a 40-second certificate, starts with it. One job rather than one per suite: a job of
+  # its own would build the workspace's tests again for seconds of testing (test:s3 took 6 s and
+  # test:pg 28 s on 2026-12-04), and test:acme's wait overlaps the other tests. For README.md and
+  # docs/design.md with other documentation alone, only the test that reads them (test:docs).
+  test:
+    name: test
+    needs: scope
+    if: needs.scope.outputs.scope == 'full' || needs.scope.outputs.scope == 'docs'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: jdx/mise-action@d5574b52816a478f9d4e6529a3f6ff17a8a36785 # v5.2.8
+        with:
+          version: ${{ env.PINNED_MISE_VERSION }}
+          install_args: >-
+            rust github:rustfs/rustfs github:theseus-rs/postgresql-binaries
+            github:letsencrypt/pebble
+          cache_key: "{{cache_key_prefix}}-{{platform}}{{#if version}}-{{version}}{{/if}}{{#if install_args_hash}}-{{install_args_hash}}{{/if}}{{#if cache_period}}-p{{cache_period}}{{/if}}-${{ hashFiles('mise.lock') }}"
+          cache_save: ${{ github.ref == 'refs/heads/main' }}
+          log_level: debug
+      - run: echo "MISE_LOG_LEVEL=info" >> "$GITHUB_ENV"
+      - run: scripts/ci-rust-toolchains.sh
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - if: needs.scope.outputs.scope == 'full'
+        run: mise run ci:test
+      - if: needs.scope.outputs.scope == 'docs'
         run: mise run test:docs
-      # What the gate left, so a shrinking margin shows before the disk fills.
-      - name: disk after the gate
-        if: always() && steps.scope.outputs.scope == 'full'
-        run: df -h / && du -sh target || true
 
   # The instruction counts of the hit and write paths (AGENTS.md, Performance, target 4;
   # scripts/insn-bench.sh): a warm small and large hit and a cold 1 MiB fill under Cachegrind,
@@ -218,10 +231,9 @@ jobs:
   # and no performance counter is needed (hosted runners expose none). On a pull request the base
   # (main as the branch merges into it) is built and counted in the same job, with the same
   # toolchain, and a count that rose more than 2% fails; the table is in the job's summary. On a
-  # push to main the counts are recorded and the build cache saved. A job of its own beside the
-  # gate, not a step of it: the release build (both sides) would add its minutes to the gate's,
-  # and its disk to the gate's tight margin. It stops after its first steps when the change
-  # touches nothing the bench links (most protocol and documentation changes).
+  # push to main the counts are recorded and the build cache saved. A release build of both sides,
+  # so a job of its own with its own cache. It stops after its first steps when the change touches
+  # nothing the bench links (most protocol and documentation changes), so it needs no scope.
   insn:
     name: insn
     runs-on: ubuntu-24.04
@@ -229,9 +241,6 @@ jobs:
     permissions:
       contents: read
       pull-requests: read # its labels: `insn-regression-accepted` accepts a rise
-    env:
-      # Only what this job installs (Rust and Valgrind), not every tool in mise.toml.
-      MISE_TASK_RUN_AUTO_INSTALL: "false"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -255,12 +264,11 @@ jobs:
         with:
           version: ${{ env.PINNED_MISE_VERSION }}
           install_args: rust conda:valgrind
-          # Keyed on mise.lock and saved only on main, as above.
           cache_key: "{{cache_key_prefix}}-{{platform}}{{#if version}}-{{version}}{{/if}}{{#if install_args_hash}}-{{install_args_hash}}{{/if}}{{#if cache_period}}-p{{cache_period}}{{/if}}-${{ hashFiles('mise.lock') }}"
           cache_save: ${{ github.ref == 'refs/heads/main' }}
       - run: scripts/ci-rust-toolchains.sh
       # Whether the change touches a crate the bench links (cargo tree), a lockfile, the
-      # toolchain or this job; without a base (a push of several commits), it measures.
+      # toolchain or this workflow; without a base (a push of several commits), it measures.
       - id: affects
         env:
           BASE: ${{ steps.base.outputs.base }}
@@ -271,7 +279,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         if: steps.affects.outputs.relevant == 'true'
         with:
-          # The release build's own cache, apart from the gate's debug one.
+          # The release build's own cache, apart from the debug ones.
           shared-key: insn
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: count and compare
@@ -303,3 +311,111 @@ jobs:
             fi
           fi
           exit "$status"
+
+  # The required check: the ruleset requires `ci` alone, and the merge tooling reads it, so a
+  # rename must be followed in both. It passes only when every job above succeeded, or was skipped
+  # because the change's scope does not need it. `always()`, so that it fails when a job failed or
+  # was cancelled: a required check that is skipped would count as passed.
+  ci:
+    name: ci
+    needs: [scope, lint, audit, clippy, test, insn]
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: every job passed, or was not needed
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: |
+          scope=$(jq -r '.scope.outputs.scope // ""' <<< "$NEEDS")
+          # The jobs each scope runs (their `if:` above); any other may be skipped. With no scope
+          # (the scope job failed), every job is needed, so the check fails.
+          case "$scope" in
+            full) runs="lint audit clippy test insn" ;;
+            docs) runs="test insn" ;;
+            none) runs="insn" ;;
+            *) runs="lint audit clippy test insn" ;;
+          esac
+          failed=0
+          for job in $(jq -r 'keys[]' <<< "$NEEDS"); do
+            result=$(jq -r --arg job "$job" '.[$job].result' <<< "$NEEDS")
+            case " scope $runs " in *" $job "*) needed=true ;; *) needed=false ;; esac
+            if [ "$result" = success ] || { [ "$result" = skipped ] && [ "$needed" = false ]; }; then
+              echo "$job: $result"
+            else
+              echo "::error::$job: $result (scope: ${scope:-none known}; needed: $needed)"
+              failed=1
+            fi
+          done
+          exit "$failed"
+
+  # On a push to main only, beside the gate and not part of it (`ci` does not wait for it). A job
+  # of its own so that no gate job holds `actions: write`. Nothing is installed; each step warns
+  # rather than fails.
+  housekeeping:
+    name: housekeeping
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: write # dispatches overdue scheduled workflows, deletes superseded caches
+    steps:
+      # GitHub's schedules are best effort: Miri's daily cron was on main from #32, yet its first
+      # due run (02:37 UTC on 2026-11-30) was never created, with nothing wrong in the workflow or
+      # the repository's settings. So every push to main also checks each scheduled workflow and
+      # dispatches it on main when its last run there (of any event) is older than its period plus
+      # a margin for a late schedule. A failed check warns, since the schedule may yet fire. `gh`
+      # is the runner image's.
+      - name: dispatch overdue scheduled workflows
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+        run: |
+          now=$(date +%s)
+          # <workflow file> <hours>: the period plus a margin, so a schedule that is merely late
+          # is not doubled by a dispatch.
+          while read -r workflow hours; do
+            if ! last=$(gh api "repos/$REPOSITORY/actions/workflows/$workflow/runs?branch=main&per_page=1" \
+                --jq '.workflow_runs[0].created_at // ""'); then
+              echo "::warning::could not read the runs of $workflow; not dispatching it"
+              continue
+            fi
+            if [ -n "$last" ] && [ $(( now - $(date -d "$last" +%s) )) -lt $(( hours * 3600 )) ]; then
+              echo "$workflow last ran on main at $last: not overdue"
+              continue
+            fi
+            echo "$workflow last ran on main at ${last:-never}, over ${hours} h ago: dispatching it"
+            gh workflow run "$workflow" --repo "$REPOSITORY" --ref main \
+              || echo "::warning::could not dispatch $workflow"
+          done <<'EOF'
+          miri.yml 26
+          fuzz.yml 192
+          EOF
+      # The repository's caches share a 10 GB budget, beyond which GitHub evicts the least
+      # recently used: the weekly fuzz build and the daily Miri caches first. Only main saves
+      # caches (every cache step here and in miri.yml and fuzz.yml), but each save under a new
+      # key (a new Cargo.lock or manifest for rust-cache, a new mise.lock) leaves the previous
+      # entry behind, never read again. So each push to main keeps the newest entry of each kind
+      # on main and deletes the rest. An entry's kind is its key without the last `-` segment
+      # (the hash that changes), so each job's caches are their own kinds. Nothing outside main
+      # is touched. A failed list or delete warns.
+      - name: delete superseded caches
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+        run: |
+          set -o pipefail
+          if ! stale=$(gh api --paginate --slurp "repos/$REPOSITORY/actions/caches?ref=refs/heads/main&per_page=100" \
+              | jq -r '[.[].actions_caches[]] | group_by(.key | sub("-[^-]*$"; "")) | .[]
+                  | sort_by(.created_at) | .[:-1][] | "\(.id) \(.size_in_bytes) \(.key)"'); then
+            echo "::warning::could not list the caches on main; deleting none"
+            exit 0
+          fi
+          while read -r id size key; do
+            [ -n "$id" ] || continue
+            echo "deleting superseded cache $key ($(( size / 1048576 )) MB)"
+            gh api -X DELETE "repos/$REPOSITORY/actions/caches/$id" \
+              || echo "::warning::could not delete cache $key"
+          done <<< "$stale"

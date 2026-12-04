@@ -28,6 +28,13 @@ Dockerfile and OpenAPI linters (`lint:k8s`, `lint:docker`, `lint:openapi`), the 
 (`lint:loc`) and `cargo audit` (an advisory that cannot be fixed yet is ignored in
 `.cargo/audit.toml` with its reason and a date to revisit).
 
+**In CI** the same tasks run as parallel jobs, one per group of the gate: `lint` (`mise run
+ci:lint`: rustfmt and the linters, no build), `audit`, `clippy` (`mise run ci:clippy`) and `test`
+(`mise run ci:test`: `cargo test`, then the S3, PostgreSQL and ACME suites against real servers,
+which run only in CI), beside `insn` (Performance, below). A failing job names what failed; run
+its task locally to reproduce it. The check that must pass is the one named `ci`, which waits for
+the others. A change to documentation alone skips the Rust jobs, and `ci` still reports.
+
 **File size.** No `.rs` file may exceed 1000 lines (`wc -l`). Files already over are listed in
 `.loc-allowlist` and may not grow past their count. Split what you add into its own module, by
 responsibility, with a doc comment saying what it owns (never `part2.rs`), as a pure move that
