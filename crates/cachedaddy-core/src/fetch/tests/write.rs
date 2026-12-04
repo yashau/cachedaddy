@@ -334,6 +334,7 @@ impl Write {
             fetch: Fetch::default(),
             min_age: None,
             deny: None,
+            labels: crate::route::Labels::default(),
         };
         let server = Server::start(
             Spec {

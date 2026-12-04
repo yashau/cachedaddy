@@ -3,9 +3,10 @@
 use std::collections::HashMap;
 use std::fmt;
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use cachedaddy_api::{AuthScheme, CacheName, JobTokenValidator, Protocol};
+use opentelemetry::KeyValue;
 
 use crate::net::{AddrPrefix, Host, PathPrefix};
 use crate::settings::{Docs, Fetch};
@@ -46,9 +47,26 @@ pub struct Route {
     pub min_age: Option<Arc<crate::min_age::Policy>>,
     /// Its version denylist, if it has one (see [`crate::deny`]).
     pub deny: Option<Arc<crate::deny::DenyList>>,
+    /// Its metrics' attributes, made on first use: `Labels::default()`.
+    pub labels: Labels,
 }
 
+/// A route's `cache` and `ecosystem` metric attributes, made once: a request's counters and
+/// histograms take clones, which share the strings, rather than copies of them.
+#[derive(Debug, Default)]
+pub struct Labels(OnceLock<[KeyValue; 2]>);
+
 impl Route {
+    /// Its `cache` and `ecosystem` metric attributes.
+    pub(crate) fn labels(&self) -> &[KeyValue; 2] {
+        self.labels.0.get_or_init(|| {
+            [
+                KeyValue::new("cache", Arc::<str>::from(self.name.as_str())),
+                KeyValue::new("ecosystem", Arc::<str>::from(self.ecosystem.as_str())),
+            ]
+        })
+    }
+
     /// Whether it answers on the listener configured at `listener`.
     #[must_use]
     pub fn on(&self, listener: SocketAddr) -> bool {

@@ -1202,6 +1202,7 @@ impl Harness {
             },
             min_age: setup.min_age,
             deny: setup.deny,
+            labels: crate::route::Labels::default(),
         };
         let server = Server::start(
             Spec {
