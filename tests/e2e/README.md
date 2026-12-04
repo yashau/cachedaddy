@@ -545,6 +545,38 @@ run must make no upstream request. `tools` makes a `nuget.config` with `dotnet n
 the cache refuses with 405. `parallel` runs 16 restores at once on an empty store and expects
 each object fetched upstream once.
 
+## The Terraform and OpenTofu registry cache
+
+[terraform.sh](terraform.sh) runs on its own unit (`cachedaddy-terraform`, HTTPS on port 18150
+with a test CA it makes, admin on `127.0.0.1:28150`, data in `/var/lib/cachedaddy-terraform`): a
+`terraform` cache at `/terraform` for registry.terraform.io and registry.opentofu.org, whose module
+sources on github.com point at a `git` cache at `/github`. The provider mirror protocol is HTTPS
+only, so the client trusts the test CA beside its system roots (`SSL_CERT_FILE`, and
+`GIT_SSL_CAINFO` for git's clone of a module). It needs mise on the client, which installs the CLIs
+(`E2E_TF_CLIS`, terraform and OpenTofu by default); `E2E_TF_HOST` is the name (or address) the
+client reaches the server at and the certificate names. The variables `E2E_TF_*` at its top change
+the port, the CLIs, the providers (aws, random and null by default), the registry module and the
+parallel run. About 1 GB from the internet, mostly the aws provider (some 150 MB per platform and
+registry):
+
+```sh
+./terraform.sh setup direct fresh cold warm parallel stop
+```
+
+Every `init` has its own data directory (`TF_DATA_DIR`) and CLI configuration
+(`TF_CLI_CONFIG_FILE`): `provider_installation { network_mirror { ... } }` and a `host` block for the
+registry's `modules.v1`, and through the cache `HTTPS_PROXY` points at a closed port, so the CLI and
+git reach nothing but the cache. `direct` inits straight from each CLI's registry and keeps the lock
+file; `cold` and `warm` init through the cache with no lock file and check its lock file holds one
+`h1:` per provider and only hashes the direct one has (a mirror install records the installed
+platform's hashes only, see design.md, *Terraform and OpenTofu*), then init again through the cache
+from the direct lock file and check it is left unchanged; each runs `validate`, which starts every
+provider. The warm run must make no request of the registries (the git cache revalidates a
+repository's refs after its own one-minute `refs_ttl`). `parallel` runs 16 cold inits at once, from
+one SSH session, on an empty store, without `validate` (16 aws providers at once do not fit a small
+client's memory), expects the same lock file from each and each object of the terraform cache
+fetched upstream once.
+
 ## The TUF repository cache
 
 [tuf.sh](tuf.sh) runs on its own unit (`cachedaddy-tuf`, plain HTTP on port 18110, admin on

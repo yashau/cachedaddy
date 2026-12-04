@@ -42,8 +42,8 @@ pub(crate) struct Pins {
     /// Wakes the evictor: a commit may have pushed a budget over, or a disk is full.
     pub(crate) wake: Notify,
     disk_full: AtomicBool,
-    /// The evictor's orphan grace in milliseconds, which the fetcher's cross-replica bounds
-    /// derive from (0 until an evictor sets it: the default grace).
+    /// The shortest orphan grace the evictor sweeps with, in milliseconds, which the fetcher's
+    /// cross-replica bounds derive from (0 until an evictor sets it: the default's).
     orphan_grace_ms: AtomicU64,
     /// Pins waiting for a block to be lifted now, for tests to know a waiter has arrived.
     #[cfg(test)]
@@ -196,17 +196,17 @@ impl Pins {
         })
     }
 
-    /// Sets the orphan grace the evictor sweeps with.
+    /// Sets the shortest orphan grace the evictor sweeps with (`Eviction::grace_floor`).
     pub(crate) fn set_orphan_grace(&self, grace: Duration) {
         let ms = u64::try_from(grace.as_millis()).unwrap_or(u64::MAX).max(1);
         self.orphan_grace_ms.store(ms, Ordering::Relaxed);
     }
 
-    /// The orphan grace the evictor sweeps with: an orphaned blob's bytes stay at least this
-    /// long, on every replica's sweep.
+    /// The shortest orphan grace the evictor sweeps with, short of room or not: an orphaned
+    /// blob's bytes stay at least this long, on every replica's sweep.
     pub(crate) fn orphan_grace(&self) -> Duration {
         match self.orphan_grace_ms.load(Ordering::Relaxed) {
-            0 => crate::settings::Eviction::default().orphan_grace.0,
+            0 => crate::settings::Eviction::default().grace_floor(),
             ms => Duration::from_millis(ms),
         }
     }

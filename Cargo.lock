@@ -370,6 +370,7 @@ dependencies = [
  "cachedaddy-proto-pypi",
  "cachedaddy-proto-rpm",
  "cachedaddy-proto-rubygems",
+ "cachedaddy-proto-terraform",
  "cachedaddy-proto-tuf",
  "clap",
  "flate2",
@@ -493,6 +494,7 @@ version = "0.0.0"
 dependencies = [
  "cachedaddy-api",
  "cachedaddy-conformance",
+ "rustix 1.1.6",
  "serde",
  "sha2",
  "tempfile",
@@ -724,6 +726,7 @@ dependencies = [
  "cachedaddy-proto-oci",
  "cachedaddy-proto-pypi",
  "cachedaddy-proto-rubygems",
+ "cachedaddy-proto-terraform",
  "cachedaddy-proto-tuf",
  "http",
  "libfuzzer-sys",
@@ -964,6 +967,17 @@ dependencies = [
  "http",
  "md-5",
  "serde",
+ "sha2",
+ "toml",
+]
+
+[[package]]
+name = "cachedaddy-proto-terraform"
+version = "0.0.0"
+dependencies = [
+ "cachedaddy-api",
+ "serde",
+ "serde_json",
  "sha2",
  "toml",
 ]
