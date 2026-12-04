@@ -8039,6 +8039,7 @@ removed with a `RequestHeaderModifier` filter (`remove: ["X-Forwarded-Host"]`).
 | `cachedaddy` | the binary and its library: configuration loading, the plugin registry (one feature-gated line per plugin), logging, signals |
 | `cachedaddy-api` | every plugin trait and the owned types they exchange |
 | `cachedaddy-conformance` | the shared test suite for each trait |
+| `cachedaddy-bench` | the instruction-count benchmarks of the hit and write paths (*Testing*) |
 | `cachedaddy-core` | listeners, router, request pipeline, admin endpoints, metrics, the fetcher (coalescer, upstream client, spool, freshness, hot index, memory budget, touches), the pins, the evictor with the built-in policies, the orphan sweep and startup reconciliation, the in-process coordinator, the stats history, and the `Certificates` resolvers listeners take |
 | `cachedaddy-acme` | ACME: the manager (one task per certificate), orders, the DNS lookups around a challenge, its state in the metadata store; in every build, beside the core |
 | `cachedaddy-proto-{http,oci,apt,rpm,apk,npm,pypi,maven,go,crates,composer,rubygems,swift,git,actions,tuf,helm,nuget,terraform}` | protocol plugins, one per ecosystem |
@@ -8117,6 +8118,40 @@ behind features; conformance suites are one crate every plugin's tests use.
   grows a lot or a crash is found), not weekly. Longer runs happen on the test VMs. The DNS messages of RFC 2136
   answers have no target: they are parsed by hickory-proto, which has fuzz targets of its own,
   and cachedaddy reads only the parsed message's id, response code and signature.
+- **Instruction counts** ([crates/cachedaddy-bench](../crates/cachedaddy-bench/benches/insn.rs),
+  `scripts/insn-bench.sh`, `mise run bench:insn [<base>]`): the performance targets' check against
+  regressions (AGENTS.md, target 4). The bench builds a cache as `serve` does (the configuration
+  through the compiled-in registry, the filesystem and redb stores on a scratch directory on disk,
+  the fetcher, the server, JSON access lines through the log writer thread, the metrics) with a
+  fake upstream inside the process, on one current-thread runtime, and drives it over one kept-alive
+  plain HTTP/1.1 connection on loopback: a warm hit of a 10 KiB entry (its body read onto its head),
+  of a 4 MiB one (`sendfile`, two windows), and a cold fill of a new 1 MiB object, hashed while it
+  streams and committed. Valgrind's Cachegrind counts every instruction of the process, in every
+  thread, on a simulated CPU, so the count does not move with the host's load and needs no hardware
+  counter (GitHub's hosted runners expose none, so `perf stat -e instructions:u`, which
+  `tests/load/pinned.sh` uses on a lab host, cannot run there). Setup is left out by difference:
+  each scenario runs twice, with two iteration counts, in processes that exit without their
+  teardown, and the extra iterations' instructions are divided by their number. Valgrind's client
+  requests would mark the counted window instead, but the crate that makes them generates its
+  bindings with bindgen (libclang) and a C compiler at build time, which every build of the
+  workspace would then need; Callgrind's windows set by function name (`--toggle-collect`,
+  `--zero-before`) count only the thread that enters the function, and the redb writer and the
+  blocking pool do part of a fill's work on threads of their own. Under Cachegrind's
+  CPU, which has no SHA extensions, SHA-256 runs in software and is most of a fill's count, so the
+  fill is also counted beside SHA-256. A scratch directory on tmpfs is refused: it cannot read
+  without waiting, so a hit there is read and written instead of sent with `sendfile`.
+  Five runs of each on a 32-CPU build VM shared with other builds: per small hit 76,179 to 76,500
+  instructions, per large hit 74,966 to 75,457, per fill 116,610,602 to 116,635,373; at most 0.65%
+  apart (what is left varies with the time a run takes: the `date` field formatted once a second,
+  the runtime's timer wheel). The 2% threshold is three times that. A large hit costs what a small
+  one does, as `sendfile` should make it; a fill is 116.6 million, 112.3 million of it SHA-256,
+  since the filesystem store hashes each blob again as it writes it, to check its digest, and
+  4.3 million beside it.
+  CI's `insn` job runs it on every pull request that touches a crate the bench links (by `cargo
+  tree`), a lockfile, the toolchain pin or the job: the base (main, as the branch merges into it)
+  is built in a worktree and counted in the same job with the same toolchain, and a count more
+  than 2% above the base's fails the job, with the table in its summary. An intended rise is
+  explained in the pull request and labelled `insn-regression-accepted`.
 - **CI** (GitHub-hosted runners; minutes are metered while the repository is private). `ci.yml`
   runs the gate and the server-backed suites on every pull request and every push to main: the
   required check. A change to documentation alone (`scripts/ci-scope.sh`: Markdown at the top
