@@ -8,8 +8,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use cachedaddy_api::{
     BlobSummary, BoxFuture, BoxStream, ByteSize, CacheKey, CacheName, Digest, Dimension, Entry,
-    EntryKey, EntrySummary, Error, EvictionView, MetadataStore, Period, Result, StatsCounts,
-    StatsFlush, StatsQuery, StatsRow, Touch, Victims,
+    EntryKey, EntrySummary, Error, EvictionView, MetadataStore, Orphan, Period, Result,
+    StatsCounts, StatsFlush, StatsQuery, StatsRow, Touch, Victims,
 };
 use cachedaddy_meta_redb::RedbMetadataStore;
 use serde_json::Value;
@@ -117,7 +117,7 @@ impl MetadataStore for Store {
     fn evict(&self, victims: Victims, now: SystemTime) -> BoxFuture<'_, Result<Vec<EntryKey>>> {
         self.inner.evict(victims, now)
     }
-    fn orphans(&self, before: SystemTime) -> BoxStream<'_, Result<Digest>> {
+    fn orphans(&self, before: SystemTime) -> BoxStream<'_, Result<Orphan>> {
         self.inner.orphans(before)
     }
     fn forget_orphan(&self, digest: Digest) -> BoxFuture<'_, Result<bool>> {

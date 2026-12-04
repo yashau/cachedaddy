@@ -504,7 +504,11 @@ async fn imports_refuse_and_leave_the_store_as_they_found_it() {
         .await
         .unwrap();
     let later = UNIX_EPOCH + Duration::from_hours(24 * 365 * 300);
-    assert_eq!(collect(empty.store.orphans(later)).await.unwrap(), [digest]);
+    let orphans = collect(empty.store.orphans(later)).await.unwrap();
+    assert_eq!(
+        orphans.iter().map(|o| o.digest).collect::<Vec<_>>(),
+        [digest]
+    );
     assert_eq!(empty.store.orphaned_size().await.unwrap(), 5);
     assert!(empty.store.forget_orphan(digest).await.unwrap());
     assert_eq!(empty.store.total_size().await.unwrap(), 0);
