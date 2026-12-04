@@ -67,7 +67,7 @@ fetch = { response_timeout = "120s" }
 # own origin only; set it from the environment as
 # CACHEDADDY_CACHE__GIT_PRIVATE__FETCH__HEADERS__AUTHORIZATION (`Basic <base64 of user:token>`).
 # Client credentials are never sent upstream, so anyone the cache admits reads what this
-# account can: the cache is limited to the office network.
+# account can: the cache is limited to the internal network.
 [[cache]]
 name = "git-private"
 type = "git"

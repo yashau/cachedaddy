@@ -1,0 +1,7 @@
+GET /providers/registry.terraform.io/hashicorp/null/3.2.4.json
+--
+
+--
+content-type: application/json
+
+{"protocols":["5.0"],"os":"linux","arch":"amd64","filename":"terraform-provider-null_3.2.4_linux_amd64.zip","download_url":"https://releases.hashicorp.com/terraform-provider-null/3.2.4/terraform-provider-null_3.2.4_linux_amd64.zip","shasums_url":"https://releases.hashicorp.com/terraform-provider-null/3.2.4/terraform-provider-null_3.2.4_SHA256SUMS","shasums_signature_url":"https://releases.hashicorp.com/terraform-provider-null/3.2.4/terraform-provider-null_3.2.4_SHA256SUMS.sig","shasum":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","signing_keys":{"gpg_public_keys":[{"key_id":"0123456789ABCDEF"}]}}

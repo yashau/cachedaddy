@@ -561,6 +561,20 @@ fn the_cores_errors_are_worded_for_each_client() {
         Some("RequestBodyTooLarge")
     );
     assert!(a.error_document("/", 404, "not found").is_none());
+    // A forwarded artifact call whose upstream did not answer: `unavailable`, which the
+    // artifact client retries and whose message it shows.
+    for status in [502, 503, 504] {
+        let forwarded = a
+            .error_document(
+                "/twirp/github.actions.results.api.v1.ArtifactService/CreateArtifact",
+                status,
+                "bad gateway: results-receiver.actions.githubusercontent.com cannot be reached",
+            )
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&forwarded.body).unwrap();
+        assert_eq!(body["code"], "unavailable", "{status}");
+        assert!(body["msg"].as_str().unwrap().starts_with("bad gateway"));
+    }
 }
 
 #[test]

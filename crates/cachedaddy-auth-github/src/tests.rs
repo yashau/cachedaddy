@@ -83,6 +83,7 @@ fn claims(issuer: &str) -> Value {
         "iss": issuer,
         "nbf": iat - 300,
         "repository_id": "1475932642",
+        "repository_owner_id": "2152657",
         "repository_visibility": "private",
         "runner_type": "self-hosted",
         "scp": "Actions.Results:a:b Actions.GenericRead:00000000-0000-0000-0000-000000000000",
@@ -495,7 +496,7 @@ fn the_defaults_are_githubs() {
     assert_eq!(config.issuer, "https://token.actions.githubusercontent.com");
     assert_eq!(config.leeway.0, Duration::from_secs(60));
     assert!(
-        toml::from_str::<Config>("audience = \"x\"").is_err(),
+        toml::from_str::<Config>("audiences = \"x\"").is_err(),
         "unknown keys are refused"
     );
 }
@@ -589,4 +590,176 @@ async fn keys_at_another_origin_than_the_issuers_are_not_fetched() {
         "the other origin's keys are never fetched"
     );
     assert_eq!(issuer.fetches(), 0);
+}
+
+/// Claims shaped like the ID token a job with `id-token: write` requests (2026-12-04): the same
+/// issuer and keys as runtime tokens, the repository too, but no `scp` and no `ac`.
+fn id_token_claims(issuer: &str, aud: &str) -> Value {
+    let iat = now();
+    json!({
+        "aud": aud,
+        "exp": iat + 300,
+        "iat": iat,
+        "iss": issuer,
+        "jti": "6b1c6f2e-0000-0000-0000-000000000000",
+        "nbf": iat - 300,
+        "ref": "refs/heads/main",
+        "repository": "example-org/example",
+        "repository_id": "1475932642",
+        "repository_owner": "example-org",
+        "repository_owner_id": "2152657",
+        "sub": "repo:example-org/example:ref:refs/heads/main",
+    })
+}
+
+#[tokio::test]
+async fn tokens_of_the_same_issuer_that_are_not_runtime_tokens_are_refused() {
+    let current = key_pair(CURRENT);
+    let issuer = Issuer::start(json!({"keys": [jwk(&current, "k1")]})).await;
+    let url = issuer.url();
+    let validator = GithubValidator::start(config(&url)).await.unwrap();
+    // An ID token with its default audience (the owner's URL), or one the job chose.
+    for aud in [
+        "https://github.com/example-org",
+        "https://cache.example.org",
+    ] {
+        let token = sign(&current, &header("k1"), &id_token_claims(&url, aud));
+        assert!(
+            refused(&validator, token).await.contains("audience"),
+            "{aud}"
+        );
+    }
+    // An ID token asked for with a results-service audience: no results scope.
+    let vso = "vso:6ffd4cd6-bd3a-44a6-86cc-bded83adaed8";
+    let token = sign(&current, &header("k1"), &id_token_claims(&url, vso));
+    assert!(
+        refused(&validator, token)
+            .await
+            .contains("results-service scope")
+    );
+    // ... even with cache scopes in it: the results scope is still missing.
+    let mut with_ac = id_token_claims(&url, vso);
+    with_ac["ac"] = claims(&url)["ac"].clone();
+    let token = sign(&current, &header("k1"), &with_ac);
+    assert!(
+        refused(&validator, token)
+            .await
+            .contains("results-service scope")
+    );
+    let with = |change: &dyn Fn(&mut Value)| {
+        let mut claims = claims(&url);
+        change(&mut claims);
+        sign(&current, &header("k1"), &claims)
+    };
+    // A runtime token's other scopes, without the results service's.
+    let token = with(&|c| c["scp"] = json!("Actions.Runner:a:b Actions.GenericRead:c"));
+    assert!(
+        refused(&validator, token)
+            .await
+            .contains("results-service scope")
+    );
+    for aud in [
+        json!(null),
+        json!("vso:"),
+        json!(["https://example.org"]),
+        json!(7),
+    ] {
+        let token = with(&|c| c["aud"] = aud.clone());
+        assert!(
+            refused(&validator, token).await.contains("audience"),
+            "{aud}"
+        );
+    }
+    // An audience list holding the results service's is taken.
+    let token = with(&|c| c["aud"] = json!(["https://example.org", "vso:1"]));
+    assert_eq!(validator.validate(token).await.unwrap(), expected());
+}
+
+#[tokio::test]
+async fn an_audience_set_must_be_the_tokens_exactly() {
+    let current = key_pair(CURRENT);
+    let issuer = Issuer::start(json!({"keys": [jwk(&current, "k1")]})).await;
+    let url = issuer.url();
+    let validator = GithubValidator::start(Config {
+        audience: Some("vso:6ffd4cd6-bd3a-44a6-86cc-bded83adaed8".to_owned()),
+        ..config(&url)
+    })
+    .await
+    .unwrap();
+    let token = sign(&current, &header("k1"), &claims(&url));
+    assert_eq!(validator.validate(token).await.unwrap(), expected());
+    let mut other = claims(&url);
+    other["aud"] = json!("vso:00000000-0000-0000-0000-000000000000");
+    let token = sign(&current, &header("k1"), &other);
+    assert!(refused(&validator, token).await.contains("audience"));
+}
+
+#[tokio::test]
+async fn owners_and_repositories_limit_who_may_use_the_cache() {
+    let current = key_pair(CURRENT);
+    let issuer = Issuer::start(json!({"keys": [jwk(&current, "k1")]})).await;
+    let url = issuer.url();
+    let start = |owners: &[&str], repositories: &[&str]| {
+        GithubValidator::start(Config {
+            repository_owner_ids: owners.iter().map(|&o| o.to_owned()).collect(),
+            repository_ids: repositories.iter().map(|&r| r.to_owned()).collect(),
+            ..config(&url)
+        })
+    };
+    let token = |change: &dyn Fn(&mut Value)| {
+        let mut claims = claims(&url);
+        change(&mut claims);
+        sign(&current, &header("k1"), &claims)
+    };
+    let owners = start(&["1", "2152657"], &[]).await.unwrap();
+    assert_eq!(owners.validate(token(&|_| {})).await.unwrap(), expected());
+    // A numeric owner id is read too.
+    let numeric = token(&|c| c["repository_owner_id"] = json!(2_152_657_u64));
+    assert_eq!(owners.validate(numeric).await.unwrap(), expected());
+    // Another owner's job, or a token naming no owner.
+    let other = token(&|c| c["repository_owner_id"] = json!("9"));
+    assert!(refused(&owners, other).await.contains("owner"));
+    let none = token(&|c| {
+        c.as_object_mut().unwrap().remove("repository_owner_id");
+    });
+    assert!(refused(&owners, none).await.contains("owner"));
+
+    let repositories = start(&["2152657"], &["1475932642"]).await.unwrap();
+    assert_eq!(
+        repositories.validate(token(&|_| {})).await.unwrap(),
+        expected()
+    );
+    let other = token(&|c| c["repository_id"] = json!("1475932643"));
+    assert!(
+        refused(&repositories, other)
+            .await
+            .contains("repository is not")
+    );
+}
+
+#[test]
+fn owner_and_repository_ids_are_numeric() {
+    let config: Config =
+        toml::from_str("repository_owner_ids = [2152657, \"1\"]\nrepository_ids = [\"42\"]")
+            .unwrap();
+    assert_eq!(config.repository_owner_ids, ["2152657", "1"]);
+    assert_eq!(config.repository_ids, ["42"]);
+    for bad in [
+        "repository_owner_ids = [\"example-org\"]",
+        "repository_ids = [\"\"]",
+        "repository_ids = [-1]",
+    ] {
+        assert!(toml::from_str::<Config>(bad).is_err(), "{bad}");
+    }
+    // Printed back as they are read.
+    let printed = toml::to_string(&config).unwrap();
+    assert!(
+        printed.contains("repository_owner_ids = [\"2152657\", \"1\"]"),
+        "{printed}"
+    );
+    assert!(
+        !toml::to_string(&Config::default())
+            .unwrap()
+            .contains("repository")
+    );
 }

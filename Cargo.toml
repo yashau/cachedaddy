@@ -47,9 +47,12 @@ cachedaddy-proto-helm = { path = "crates/cachedaddy-proto-helm" }
 cachedaddy-proto-http = { path = "crates/cachedaddy-proto-http" }
 cachedaddy-proto-maven = { path = "crates/cachedaddy-proto-maven" }
 cachedaddy-proto-npm = { path = "crates/cachedaddy-proto-npm" }
+cachedaddy-proto-nuget = { path = "crates/cachedaddy-proto-nuget" }
 cachedaddy-proto-oci = { path = "crates/cachedaddy-proto-oci" }
 cachedaddy-proto-pypi = { path = "crates/cachedaddy-proto-pypi" }
 cachedaddy-proto-rpm = { path = "crates/cachedaddy-proto-rpm" }
+cachedaddy-proto-rubygems = { path = "crates/cachedaddy-proto-rubygems" }
+cachedaddy-proto-terraform = { path = "crates/cachedaddy-proto-terraform" }
 cachedaddy-proto-tuf = { path = "crates/cachedaddy-proto-tuf" }
 cachedaddy-tls = { path = "crates/cachedaddy-tls" }
 # Structure-aware fuzz inputs: the fuzz targets build typed inputs from libFuzzer's bytes.
@@ -85,6 +88,9 @@ instant-acme = { version = "0.8.5", default-features = false }
 # libFuzzer, for the fuzz targets in fuzz/ (cargo fuzz).
 libfuzzer-sys = "0.4.13"
 listenfd = "1.0.2"
+# MD5, only for the ETag of a RubyGems compact index file written without its held versions:
+# Bundler 2.4 takes that ETag for the file's MD5. Already in the build through sqlx.
+md-5 = "0.11.0"
 object_store = { version = "0.14.2", default-features = false }
 opentelemetry = { version = "0.33.1", default-features = false }
 opentelemetry-prometheus = { version = "0.33.1", default-features = false }
@@ -101,8 +107,8 @@ rcgen = { version = "0.14.10", default-features = false }
 # offline export, upgrade, import (design.md, "Format upgrades").
 redb = "5.0.0"
 reqwest = { version = "0.13.5", default-features = false }
-# CLOCK_MONOTONIC for sd_notify's MONOTONIC_USEC, without unsafe code of our own; already in the
-# build through tempfile.
+# CLOCK_MONOTONIC for sd_notify's MONOTONIC_USEC, and statvfs for the filesystem blob store's free
+# space, without unsafe code of our own; already in the build through tempfile.
 rustix = { version = "1.1.6", default-features = false }
 rustls = { version = "0.23.46", default-features = false }
 # The system's trusted roots for reqwest clients given a TLS configuration of our own (the S3

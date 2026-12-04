@@ -13,7 +13,7 @@ use bytes::Bytes;
 use cachedaddy_api::{
     BlobStore, BlobSummary, BoxFuture, BoxStream, ByteRange, ByteSize, ByteStream, CacheKey,
     CacheName, Digest, Entry, EntryKey, EntrySummary, Error, EvictionView, Headers, MetadataStore,
-    Result, Stream, Touch, Validators, Victims,
+    Orphan, Result, Stream, Touch, Validators, Victims,
 };
 use cachedaddy_blob_fs::FsBlobStore;
 use cachedaddy_conformance::support::{body_of, data, sha256};
@@ -28,6 +28,7 @@ use crate::fetch::{Fetcher, Options};
 use crate::{InProcessCoordinator, Metrics, settings};
 
 mod replicas;
+mod room;
 
 // ---------------------------------------------------------------------------------------------
 // Helpers.
@@ -66,7 +67,8 @@ fn mins(n: u64) -> Duration {
     Duration::from_secs(60 * n)
 }
 
-/// An evictor over `fetcher` for `limits`, with `grace` as the orphan grace.
+/// An evictor over `fetcher` for `limits`, with `grace` as the orphan grace and no early sweep
+/// for want of room (whatever room the machine running the tests has).
 async fn evictor(
     fetcher: &Fetcher,
     metrics: &Metrics,
@@ -74,10 +76,21 @@ async fn evictor(
     grace: Duration,
 ) -> Evictor {
     let settings = settings::Eviction {
-        interval: settings::Eviction::default().interval,
         low_water: limits.low_water,
         orphan_grace: cachedaddy_api::HumanDuration(grace),
+        free_space_low: settings::SpaceMark::Percent(0),
+        ..settings::Eviction::default()
     };
+    evictor_with(fetcher, metrics, limits, settings).await
+}
+
+/// An evictor over `fetcher` for `limits`, with `settings`.
+async fn evictor_with(
+    fetcher: &Fetcher,
+    metrics: &Metrics,
+    limits: &Limits,
+    settings: settings::Eviction,
+) -> Evictor {
     let caches = limits
         .caches
         .iter()
@@ -132,9 +145,15 @@ struct Store {
 
 impl Store {
     async fn new() -> Self {
+        Self::with(|blob| blob).await
+    }
+
+    /// A store whose filesystem blob store is wrapped by `wrap`.
+    async fn with(wrap: impl FnOnce(Arc<dyn BlobStore>) -> Arc<dyn BlobStore>) -> Self {
         let dir = tempfile::tempdir().unwrap();
-        let blob: Arc<dyn BlobStore> =
-            Arc::new(FsBlobStore::open(dir.path().join("blobs")).await.unwrap());
+        let blob: Arc<dyn BlobStore> = wrap(Arc::new(
+            FsBlobStore::open(dir.path().join("blobs")).await.unwrap(),
+        ));
         let metadata: Arc<dyn MetadataStore> = Arc::new(
             RedbMetadataStore::open(dir.path().join("meta.redb"), ByteSize(1 << 20))
                 .await
@@ -333,6 +352,56 @@ async fn a_repository_past_its_size_loses_its_least_recently_used_and_no_other_d
         "repository 1's least recently used went; repository 2's older entries stayed"
     );
     assert_eq!(s.evictions("actions", "repository-size"), 2);
+    assert_eq!(evictor.pass().await.unwrap().evicted, 0);
+}
+
+#[tokio::test]
+async fn an_actions_caches_own_max_size_caps_all_its_repositories_outside_the_budget() {
+    let s = Store::new().await;
+    // Three repositories, each under its 500 a repository, 1100 together: entries of 100, each
+    // repository's older than the next one's, so the least recently used are spread over them.
+    let mut n = 0;
+    for (repository, entries) in [(1, 4), (2, 4), (3, 3)] {
+        for i in 0..entries {
+            n += 1;
+            let age = 120 - 10 * i - repository;
+            s.put(
+                "actions",
+                &format!("e/{repository}/v/refs%2Fheads%2Fmain/k{i}"),
+                n,
+                100,
+                mins(age),
+            )
+            .await;
+        }
+    }
+    // The cache's own max_size, 800, is its budget: the global one (100) does not reach it.
+    let mut actions = writing("actions", Some(500), true);
+    actions.max_size = Some(800);
+    let evictor = s
+        .evictor(&limits(vec![actions], Some(100), 95), mins(10))
+        .await;
+    // Down to 95% of 800, 760: four go, the least recently used of all three repositories.
+    assert_eq!(evictor.pass().await.unwrap().evicted, 4);
+    assert_eq!(s.size("actions").await, 700);
+    let mut left = s.keys("actions").await;
+    left.sort();
+    assert_eq!(
+        left,
+        [
+            "e/1/v/refs%2Fheads%2Fmain/k2",
+            "e/1/v/refs%2Fheads%2Fmain/k3",
+            "e/2/v/refs%2Fheads%2Fmain/k1",
+            "e/2/v/refs%2Fheads%2Fmain/k2",
+            "e/2/v/refs%2Fheads%2Fmain/k3",
+            "e/3/v/refs%2Fheads%2Fmain/k1",
+            "e/3/v/refs%2Fheads%2Fmain/k2",
+        ],
+        "the least recently used of the whole cache went, whichever repository"
+    );
+    assert_eq!(s.evictions("actions", "max-size"), 4);
+    assert_eq!(s.evictions("actions", "repository-size"), 0);
+    assert_eq!(s.evictions("actions", "budget"), 0);
     assert_eq!(evictor.pass().await.unwrap().evicted, 0);
 }
 
@@ -993,12 +1062,12 @@ pub(crate) struct Gated {
 
 /// A listing handed over only after a future resolves.
 struct Later<'a> {
-    pending: Option<BoxFuture<'a, Result<Vec<Digest>>>>,
-    items: VecDeque<Digest>,
+    pending: Option<BoxFuture<'a, Result<Vec<Orphan>>>>,
+    items: VecDeque<Orphan>,
 }
 
 impl Stream for Later<'_> {
-    type Item = Result<Digest>;
+    type Item = Result<Orphan>;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         if let Some(pending) = self.pending.as_mut() {
@@ -1110,7 +1179,7 @@ impl MetadataStore for Gated {
         }
         self.inner.evict(victims, now)
     }
-    fn orphans(&self, before: SystemTime) -> BoxStream<'_, Result<Digest>> {
+    fn orphans(&self, before: SystemTime) -> BoxStream<'_, Result<Orphan>> {
         if !self.gate.at_listing.swap(false, Ordering::SeqCst) {
             return self.inner.orphans(before);
         }

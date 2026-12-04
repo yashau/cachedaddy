@@ -51,6 +51,54 @@ pub struct Config {
     /// How long a fetch of the discovery document or the key set may take.
     #[serde(default = "default_timeout")]
     pub timeout: HumanDuration,
+    /// The audience a token's `aud` must be. Unset, it must be a results-service audience
+    /// (`vso:<guid>`), which every runtime token carries and the ID tokens a job requests by
+    /// default do not.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audience: Option<String>,
+    /// The repository owners (`repository_owner_id`, GitHub's numeric id of the user or
+    /// organisation) whose jobs may use the cache. Empty: any. GitHub's issuer signs runtime
+    /// tokens for every repository on github.com, so a cache reachable from the internet names
+    /// its owners here.
+    #[serde(default, skip_serializing_if = "Vec::is_empty", with = "ids")]
+    pub repository_owner_ids: Vec<String>,
+    /// The repositories (`repository_id`, numeric) whose jobs may use the cache. Empty: any of
+    /// the owners'.
+    #[serde(default, skip_serializing_if = "Vec::is_empty", with = "ids")]
+    pub repository_ids: Vec<String>,
+}
+
+/// Numeric GitHub ids, written as numbers or strings, kept as strings (as tokens carry them).
+mod ids {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Id {
+        Number(u64),
+        Text(String),
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Vec<String>, D::Error> {
+        let ids = Vec::<Id>::deserialize(deserializer)?;
+        ids.into_iter()
+            .map(|id| match id {
+                Id::Number(n) => Ok(n.to_string()),
+                Id::Text(text) if !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit()) => {
+                    Ok(text)
+                }
+                Id::Text(text) => Err(serde::de::Error::custom(format!(
+                    "{text:?} is not a numeric GitHub id"
+                ))),
+            })
+            .collect()
+    }
+
+    pub fn serialize<S: Serializer>(ids: &[String], serializer: S) -> Result<S::Ok, S::Error> {
+        ids.serialize(serializer)
+    }
 }
 
 fn default_issuer() -> String {
@@ -83,6 +131,9 @@ impl Default for Config {
             refresh: default_refresh(),
             cooldown: default_cooldown(),
             timeout: default_timeout(),
+            audience: None,
+            repository_owner_ids: Vec::new(),
+            repository_ids: Vec::new(),
         }
     }
 }
@@ -105,6 +156,7 @@ impl cachedaddy_api::Factory for Factory {
 pub struct GithubValidator {
     keys: Arc<Keys>,
     leeway: Duration,
+    expect: jwt::Expect,
 }
 
 impl fmt::Debug for GithubValidator {
@@ -140,15 +192,20 @@ impl GithubValidator {
         Ok(Arc::new(Self {
             keys,
             leeway: config.leeway.0,
+            expect: jwt::Expect {
+                audience: config.audience,
+                owners: config.repository_owner_ids,
+                repositories: config.repository_ids,
+            },
         }))
     }
 
     async fn check(&self, token: &str) -> Result<JobScope> {
-        // The audience is a per-run `vso:<guid>`: not checked.
+        // The audience, and what else tells a runtime token from an ID token of the same issuer,
+        // is checked by `jwt::scope`.
         match self.keys.verify(token, None, self.leeway).await {
-            Ok(claims) => {
-                jwt::scope(&claims).map_err(|refusal| Error::Unauthenticated(refusal.to_owned()))
-            }
+            Ok(claims) => jwt::scope(&claims, &self.expect)
+                .map_err(|refusal| Error::Unauthenticated(refusal.to_owned())),
             Err(Failure::Refused(refusal)) => Err(Error::Unauthenticated(refusal.to_string())),
             // A key not seen may be a new one: unavailable (the client retries), not refused.
             Err(Failure::Unavailable(reason)) => Err(Error::Unavailable(format!(

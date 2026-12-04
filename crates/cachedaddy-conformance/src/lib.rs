@@ -155,6 +155,7 @@ macro_rules! metadata_store_tests {
             strays_are_adopted_as_orphans,
             shared_blob_kept_while_referenced,
             orphans_are_forgotten_in_two_steps,
+            orphans_are_listed_oldest_first,
             concurrent_writers_keep_counts,
             insert_never_replaces,
             concurrent_inserts_insert_once,

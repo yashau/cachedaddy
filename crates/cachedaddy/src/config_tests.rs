@@ -4,7 +4,7 @@ use std::ffi::OsString;
 use std::time::Duration;
 
 use cachedaddy_api::{ByteSize, HumanDuration};
-use cachedaddy_core::settings::ForwardedHeaders;
+use cachedaddy_core::settings::{ForwardedHeaders, SpaceMark};
 
 use crate::config::{
     Eviction, LoadError, Loaded, LogFormat, Problem, load, parse, render, restart_only_changes,
@@ -38,13 +38,16 @@ interval = "30s"
 interval = "2m"
 low_water = 90
 orphan_grace = "20m"
+orphan_grace_min = "45s"
+free_space_low = "15GiB"
+capacity = "2TB"
 
 [stats]
 interval = "30s"
 hourly_retention = "14d"
 daily_retention = "365d"
 max_groups = 500
-clients = { ci = ["10.1.0.0/16"], office = ["192.0.2.0/24", "2001:db8::/32"] }
+clients = { ci = ["10.1.0.0/16"], apps = ["192.0.2.0/24", "2001:db8::/32"] }
 bucket = "1h"
 
 [[listener]]
@@ -201,6 +204,9 @@ fn parses_every_section() {
             interval: HumanDuration(Duration::from_mins(2)),
             low_water: 90,
             orphan_grace: HumanDuration(Duration::from_mins(20)),
+            orphan_grace_min: HumanDuration(Duration::from_secs(45)),
+            free_space_low: SpaceMark::Bytes(ByteSize(15 << 30)),
+            capacity: Some(ByteSize(2_000_000_000_000)),
         }
     );
     assert_eq!(
@@ -287,7 +293,7 @@ fn the_stats_section_loads() {
         HumanDuration(Duration::from_hours(24 * 365))
     );
     assert_eq!(stats.max_groups, 500);
-    assert_eq!(stats.clients["office"].len(), 2);
+    assert_eq!(stats.clients["apps"].len(), 2);
     assert_eq!(stats.clients["ci"][0].len, 16);
 }
 
@@ -372,9 +378,63 @@ fn eviction_settings_are_checked() {
     assert_eq!(
         problems(&text, &[]),
         [
-            "eviction.max_size: unknown field `max_size`, expected one of `interval`, `low_water`, `orphan_grace`"
+            "eviction.max_size: unknown field `max_size`, expected one of `interval`, `low_water`, `orphan_grace`, `orphan_grace_min`, `free_space_low`, `capacity`"
         ]
     );
+}
+
+#[test]
+fn early_orphan_sweeping_is_validated() {
+    let eviction = |table: &str| format!("{MINIMAL}\n[eviction]\n{table}\n");
+    let defaults = loaded(&eviction(""), &[]).config.eviction;
+    assert_eq!(
+        defaults.orphan_grace_min,
+        HumanDuration(Duration::from_mins(1))
+    );
+    assert_eq!(defaults.free_space_low, SpaceMark::Percent(10));
+    assert_eq!(defaults.capacity, None);
+    assert_eq!(defaults.grace_floor(), Duration::from_mins(1));
+
+    let set = loaded(
+        &eviction("free_space_low = \"0%\"\norphan_grace = \"20s\""),
+        &[],
+    )
+    .config
+    .eviction;
+    assert!(set.free_space_low.is_off());
+    assert_eq!(
+        set.grace_floor(),
+        Duration::from_secs(20),
+        "a shorter grace is the floor"
+    );
+    let set = loaded(&eviction("free_space_low = 1073741824"), &[])
+        .config
+        .eviction;
+    assert_eq!(set.free_space_low, SpaceMark::Bytes(ByteSize(1 << 30)));
+
+    assert_eq!(
+        problems(
+            &eviction("orphan_grace_min = \"500ms\"\nfree_space_low = \"51%\"\ncapacity = 0"),
+            &[]
+        ),
+        [
+            "eviction.orphan_grace_min: must be at least 1s: it is what keeps a read on another replica from losing its bytes",
+            "eviction.free_space_low: must be a percentage from 0 to 50, or a size",
+            "eviction.capacity: must be more than 0 (leave it out for none)",
+        ]
+    );
+    assert_eq!(
+        problems(
+            &eviction("free_space_low = \"100GiB\"\ncapacity = \"100GiB\""),
+            &[]
+        ),
+        ["eviction.free_space_low: must be less than capacity (100GiB)"]
+    );
+    for bad in ["\"10.5%\"", "\"-1%\"", "\"300%\"", "\"ten\""] {
+        let found = problems(&eviction(&format!("free_space_low = {bad}")), &[]);
+        assert_eq!(found.len(), 1, "{bad}: {found:?}");
+        assert!(found[0].starts_with("eviction"), "{bad}: {found:?}");
+    }
 }
 
 #[test]
@@ -1317,7 +1377,7 @@ address = "127.0.0.1:8080"
 auth_failures = { max = 5, per = "10m" }
 
 [[auth]]
-name = "staff"
+name = "local"
 type = "dummy"
 token = "a-secret"
 
@@ -1328,7 +1388,7 @@ type = "dummy"
 name = "npm"
 type = "dummy"
 hosts = ["npm.example.org"]
-auth = ["staff", "dummy"]
+auth = ["local", "dummy"]
 
 [[cache]]
 name = "open"
@@ -1348,14 +1408,14 @@ fn caches_name_their_auth_schemes() {
     let config = &loaded.config;
     let names: Vec<&str> = config.auth.iter().map(|a| a.name.as_str()).collect();
     // An unnamed scheme is named by its type.
-    assert_eq!(names, ["staff", "dummy"]);
+    assert_eq!(names, ["local", "dummy"]);
     let npm: Vec<&str> = config.cache[0]
         .common
         .auth
         .iter()
         .map(cachedaddy_api::InstanceName::as_str)
         .collect();
-    assert_eq!(npm, ["staff", "dummy"]);
+    assert_eq!(npm, ["local", "dummy"]);
     assert_eq!(config.cache[1].common.auth, []);
     assert_eq!(config.listener[0].auth_failures.max, 5);
     assert_eq!(
@@ -1365,7 +1425,7 @@ fn caches_name_their_auth_schemes() {
     let printed = render(config).unwrap();
     assert!(printed.contains("[[auth]]"), "{printed}");
     assert!(
-        printed.contains("auth = [\"staff\", \"dummy\"]"),
+        printed.contains("auth = [\"local\", \"dummy\"]"),
         "{printed}"
     );
     assert!(!printed.contains("a-secret"), "{printed}");
@@ -1401,8 +1461,8 @@ fn caches_name_their_auth_schemes() {
 #[test]
 fn anonymous_prefixes_go_with_auth() {
     let text = AUTH.replace(
-        "auth = [\"staff\", \"dummy\"]",
-        "auth = [\"staff\", \"dummy\"]\nanonymous_from = [\"10.0.0.0/8\", \"2001:db8::/32\"]",
+        "auth = [\"local\", \"dummy\"]",
+        "auth = [\"local\", \"dummy\"]\nanonymous_from = [\"10.0.0.0/8\", \"2001:db8::/32\"]",
     );
     let loaded = loaded(&text, &[]);
     let printed = render(&loaded.config).unwrap();
@@ -1462,8 +1522,8 @@ fn auth_problems_are_named_by_their_key() {
     let found = problems(
         &AUTH
             .replace(
-                "auth = [\"staff\", \"dummy\"]",
-                "auth = [\"staff\", \"nobody\"]",
+                "auth = [\"local\", \"dummy\"]",
+                "auth = [\"local\", \"nobody\"]",
             )
             .replace("max = 5, per = \"10m\"", "max = 0, per = \"0s\""),
         &[],
@@ -1473,43 +1533,43 @@ fn auth_problems_are_named_by_their_key() {
         [
             "listener[0].auth_failures.max: must be at least 1",
             "listener[0].auth_failures.per: must be longer than 0ms",
-            "cache.npm.auth[1]: no `[[auth]]` is named \"nobody\"; there are staff, dummy",
+            "cache.npm.auth[1]: no `[[auth]]` is named \"nobody\"; there are local, dummy",
         ]
     );
-    let found = problems(&AUTH.replace("name = \"staff\"", "name = \"dummy\""), &[]);
+    let found = problems(&AUTH.replace("name = \"local\"", "name = \"dummy\""), &[]);
     assert_eq!(
         found,
         [
             "auth.dummy.name: another auth scheme is named \"dummy\"",
-            "cache.npm.auth[0]: no `[[auth]]` is named \"staff\"; there are dummy, dummy",
+            "cache.npm.auth[0]: no `[[auth]]` is named \"local\"; there are dummy, dummy",
         ]
     );
     // A scheme whose settings are wrong is reported once, not again for each cache naming it.
     let found = problems(&AUTH.replace("token = \"a-secret\"", "secret = 1"), &[]);
     assert_eq!(found.len(), 1, "{found:?}");
     assert!(
-        found[0].starts_with("auth.staff.secret: unknown field `secret`"),
+        found[0].starts_with("auth.local.secret: unknown field `secret`"),
         "{found:?}"
     );
     let found = problems(
         &AUTH.replace("type = \"dummy\"\ntoken", "type = \"ldap\"\ntoken"),
         &[],
     );
-    assert!(found[0].starts_with("auth.staff.type: "), "{found:?}");
+    assert!(found[0].starts_with("auth.local.type: "), "{found:?}");
 }
 
 #[test]
 fn the_admin_listener_names_auth_schemes() {
-    let text = format!("{AUTH}\n[admin]\nauth = [\"staff\"]\nauth_failures = {{ max = 3 }}\n");
+    let text = format!("{AUTH}\n[admin]\nauth = [\"local\"]\nauth_failures = {{ max = 3 }}\n");
     let loaded = loaded_with(&text);
     let admin = &loaded.config.admin;
     assert_eq!(admin.auth.len(), 1);
-    assert_eq!(admin.auth[0].as_str(), "staff");
+    assert_eq!(admin.auth[0].as_str(), "local");
     assert_eq!(admin.auth_failures.max, 3);
     assert!(
         render(&loaded.config)
             .unwrap()
-            .contains("auth = [\"staff\"]")
+            .contains("auth = [\"local\"]")
     );
     let runtime = tokio::runtime::Builder::new_current_thread()
         .build()
@@ -1534,7 +1594,7 @@ fn the_admin_listener_names_auth_schemes() {
         found,
         [
             "admin.auth_failures.max: must be at least 1",
-            "admin.auth[0]: no `[[auth]]` is named \"nobody\"; there are staff, dummy",
+            "admin.auth[0]: no `[[auth]]` is named \"nobody\"; there are local, dummy",
         ]
     );
 }
@@ -1554,7 +1614,7 @@ fn static_principals_take_secrets_from_files_and_the_environment() {
     std::fs::write(&token, "file-token-0123456789\n").unwrap();
     std::fs::set_permissions(&token, std::fs::Permissions::from_mode(0o600)).unwrap();
     let text = format!(
-        "[[auth]]\nname = 'staff'\ntype = 'static'\n\n[[auth.principals]]\nname = 'ci'\ntoken_file = '{}'\n\n[[auth.principals]]\nname = 'bot'\ntoken = 'placeholder-0123456789'\n{MINIMAL}",
+        "[[auth]]\nname = 'local'\ntype = 'static'\n\n[[auth.principals]]\nname = 'ci'\ntoken_file = '{}'\n\n[[auth.principals]]\nname = 'bot'\ntoken = 'placeholder-0123456789'\n{MINIMAL}",
         token.display()
     );
     let mut registry = dummy::registry();
@@ -1562,7 +1622,7 @@ fn static_principals_take_secrets_from_files_and_the_environment() {
     let parsed = parse(
         &text,
         vars(&[(
-            "CACHEDADDY_AUTH__STAFF__PRINCIPALS__BOT__TOKEN",
+            "CACHEDADDY_AUTH__LOCAL__PRINCIPALS__BOT__TOKEN",
             "env-token-0123456789",
         )]),
         &registry,
@@ -1602,7 +1662,7 @@ fn static_principals_take_secrets_from_files_and_the_environment() {
     };
     assert_eq!(found.len(), 1, "{found:?}");
     assert!(
-        found[0].starts_with("auth.staff: principals[1] (\"bot\"): a token has at least 16"),
+        found[0].starts_with("auth.local: principals[1] (\"bot\"): a token has at least 16"),
         "{found:?}"
     );
 }
