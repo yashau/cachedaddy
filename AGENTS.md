@@ -128,3 +128,5 @@ for any change that touches the serve, fetch or store paths:
 - Docs and examples describe the general case. Never use a particular deployment's names, hosts, numbers or
   history ("the platform's …", "an earlier cache's name") in code, defaults, docs, examples, tests or commits; use
   `example.org`-style names and general guidance. Deployment specifics live in that deployment's own repository.
+- A change in behaviour updates [docs/design.md](docs/design.md) (and the README, where it describes the
+  behaviour) in the same PR.
