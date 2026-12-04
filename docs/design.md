@@ -5354,7 +5354,7 @@ Maven's `<server>`, in `settings.xml`'s `<servers>`, its `<id>` the mirror's:
 
 | Signal | Default | When configured |
 |---|---|---|
-| Logs | JSON (or pretty) to stdout, one access line per request with trace id | OTLP logs; Loki |
+| Logs | JSON (or pretty) to stdout, one access line per request with trace id (`[log] access = false` leaves them out) | OTLP logs; Loki: the server's own lines at the exporter's level, and only failed requests' access lines unless its `access` says more (see *Exporters*) |
 | Metrics | Prometheus `/metrics`; JSON stats API | OTLP metrics |
 | Traces | off | OTLP, sampling configurable; W3C context sent upstream |
 | Errors | logged | Sentry, with module, upstream and trace id; panics caught |
@@ -5451,12 +5451,31 @@ Each `[[exporter]]` is a plugin that only encodes; the core collects, queues, ba
 so every exporter runs on one bounded path (R37):
 
 - **Collection.** A `tracing` layer beside the stdout one turns events into log records and the
-  core's own spans (target `cachedaddy::span`) into span records; it sees what stdout sees, after
-  `[log] level`. Spans are never created unless an exporter is configured, and never reach
+  core's own spans (target `cachedaddy::span`) into span records; it sees what `[log] level`
+  passes (the access lines too, whatever `[log] access` says: each exporter's own `access`
+  chooses them, below). Spans are never created unless an exporter is configured, and never reach
   stdout, whose lines stay as they are. Metrics come from an OpenTelemetry periodic reader per
   exporter that takes them, on the same instruments as `/metrics`, cumulative, at the exporter's
   interval. The layer and the readers only `try_send` into the exporter's queue for that signal;
   a full queue drops the record and counts it. Nothing on a request's path waits on an exporter.
+- **Access lines.** One per request is too many to ship by default, so each exporter that takes
+  logs chooses its own with `access`: `errors` (the default) ships only the lines of requests
+  that went wrong: a 5xx (an upstream that failed or answered 5xx, a body that failed
+  verification before its head, the router's own 500 or 503), a client that left before the
+  response head (`client_gone`), a body that did not go out whole (`complete` false: an
+  upstream or verification failure mid-stream, or a client that left mid-body), and with
+  `access_slow = "10s"` any request that took at least that long (off by default). A 4xx is not
+  an error: a cache answers 404 to probes and 401 to clients that authenticate on a challenge
+  all day; use `all` to ship them. `all` ships every line, or with `access_sample` (0.0 to 1.0,
+  default 1.0) that share of requests by trace id, the same test a trace sampled at that ratio
+  passes (`sample_ratio` without the client's flag), so a kept line's trace is kept too; a failed
+  request's line always goes. `none` ships none. The layer decides from the line's status,
+  `complete`, `result`, `duration_ms` and (only when sampling, and no span gave it) its trace
+  id, before it formats a field or allocates a record: a line no exporter ships costs a few
+  comparisons. Each line an exporter's `access` leaves out is counted in
+  `cachedaddy.exporter.access_filtered` (by `exporter`), so its operators see what they are not
+  shipping. Every other line follows the exporter's level alone; stdout keeps every access line
+  unless `[log] access = false`.
 - **Sending.** One task per exporter and signal takes up to `batch_size` records, or what has
   arrived after `batch_interval`, has the plugin encode them, and posts each push with the core's
   own HTTP client (rustls, the Mozilla roots plus `ca_file`; HTTP/2 by prior knowledge or ALPN
@@ -5468,7 +5487,9 @@ so every exporter runs on one bounded path (R37):
   `WARN`, the HTTP and TLS stacks' (`hyper`, `h2`, `rustls`) are never exported.
 - **Counted.** `cachedaddy.exporter.exported` (by `exporter`, `signal`) and
   `cachedaddy.exporter.dropped` (by `exporter`, `signal`, `reason`: `queue_full`, `failed`,
-  `shutdown`), on `/metrics` and to every metrics exporter.
+  `shutdown`), and `cachedaddy.exporter.access_filtered` (by `exporter`, for one taking logs: the
+  access lines its `access` left out, by choice rather than loss), on `/metrics` and to every
+  metrics exporter.
 - **Shutdown.** After the drain and the last touches, the metrics are collected once more and
   every queue is sent, until the end of `shutdown.grace` from SIGTERM (at least one second);
   whatever is still queued then is dropped and counted (`reason="shutdown"`).
@@ -5534,6 +5555,9 @@ batch_size = 512
 batch_interval = "5s"
 timeout = "10s"
 # ca_file = "/etc/cachedaddy/collector-ca.pem"
+access = "errors"                             # the default; or "all", "none"
+# access_sample = 0.1                         # with "all": a tenth of requests, by trace id
+# access_slow = "10s"                         # a slower request counts as an error; off by default
 ```
 
 **Loki** (`type = "loki"`): log lines pushed as JSON to `<url>/loki/api/v1/push` (gzip if
@@ -5555,6 +5579,10 @@ headers = { authorization_file = "/run/credentials/cachedaddy.service/loki" }
 labels = { env = "prod", instance = "cache-1" }
 level = "info"                            # the default
 compression = "gzip"                      # default "none"
+access = "errors"                         # the default: failed requests' access lines only
+# access = "all"                          # every request's, or with access_sample a share of them
+# access_sample = 0.01
+# access_slow = "10s"                     # also ship requests that took this long; off by default
 ```
 
 **Sentry** (`type = "sentry"`): error lines (and warnings, with `level = "warn"`) as Sentry
@@ -5851,7 +5879,7 @@ secrets as `"<redacted>"` (or `"<redacted, read from /path>"`, see *Secrets from
 
 | Section | Keys |
 |---|---|
-| `[log]` | `format`: `json` (default) or `pretty`, overridden by `serve --log-format`; `level`: `info` (default) or `tracing` filter directives |
+| `[log]` | `format`: `json` (default) or `pretty`, overridden by `serve --log-format`; `level`: `info` (default) or `tracing` filter directives; `access` (default `true`): whether stdout gets the access lines (exporters choose theirs with their own `access`) |
 | `[limits]` | `memory`: the memory cap (default `1GiB`); `max_size`: the global storage budget (optional) |
 | `[admin]` | `address` (default `127.0.0.1:9464`, local only); `allow`; `auth` (`[[auth]]` names: credentials for all but the probes) and `auth_failures` (as a listener's). Serves `/livez`, `/readyz`, `/startupz`, `/metrics`, `/stats`, `/stats/top`, `/openapi.json`, `/openapi`, and with `auth` `POST /purge`; never a client listener's address |
 | `[docs]` | `llms_txt` (default `true`): `/llms.txt` on the client listeners; `openapi` (default `true`): `/openapi.json` and `/openapi` on the client listeners and the admin listener. See *Self-description* |
@@ -5868,7 +5896,7 @@ secrets as `"<redacted>"` (or `"<redacted, read from /path>"`, see *Secrets from
 | `[cache.job_token]`, `type = "github"` | the Actions cache's job-token validator (`cachedaddy-auth-github`): `issuer` (`https://token.actions.githubusercontent.com`, which a runtime token's `iss` must equal exactly); `jwks_url` (none: the issuer's discovery document names it); `jwks_file` (none: a pinned key set for a site without internet access, never fetched, valid until the issuer rotates its keys); `leeway` (`60s`, the clock skew allowed on `exp` and `nbf`); `refresh` (`1h`); `cooldown` (`30s`, the least time between fetches for tokens naming unknown keys); `timeout` (`10s`); `audience` (none: `aud` must be a results-service `vso:` audience; set, exactly this); `repository_owner_ids` and `repository_ids` (numeric ids, as numbers or strings; one of them required unless the cache is reachable only from private prefixes, see *Job tokens*) |
 | `[blob]`, `[metadata]` | `type`, then the plugin's keys. Both required. `type = "fs"`: `path`. `type = "s3"`: see *Blob store*, *S3*. `type = "redb"`: `path`; `cache_size` (default `64MiB`). `type = "postgres"`: `url` (a secret) or `host`, `hostaddr`, `port`, `user`, `password` (a secret), `database`, each else from libpq's `PG*` variables; `schema` (default `cachedaddy`); `tls` (`verify-full`, `verify-ca`, `require`, `disable`; default `verify-full`); `ca_file`; `pool` (`max_connections` 16, `min_connections` 0, `acquire_timeout` `10s`, `idle_timeout` `10m`, `max_lifetime` `30m`, `statement_timeout` `30s`): see *Metadata store* |
 | `[coordination]` | `type`: `in-process` (the default when the section is left out; no keys) or `postgres`: `lease` (default `30s`, at least `1s`), `owner` (what other replicas are told holds a lease; default the host name and process id; with `[internal]`, set from it and refused here), and the connection keys of `[metadata] type = "postgres"`: see *Coalescing* |
-| `[[exporter]]` | `name` (default: the `type`); `type`; `queue_size` (default 2048, per signal), `batch_size` (512), `batch_interval` (`5s`), `timeout` (`10s`, per push), `ca_file` (PEM certificates trusted besides the Mozilla roots); then the plugin's keys (see *Exporters*) |
+| `[[exporter]]` | `name` (default: the `type`); `type`; `queue_size` (default 2048, per signal), `batch_size` (512), `batch_interval` (`5s`), `timeout` (`10s`, per push), `ca_file` (PEM certificates trusted besides the Mozilla roots); for an exporter taking logs, `access`: the access lines it ships, `errors` (default: failed requests only; a 4xx is not a failure), `all` or `none`, `access_sample` (default `1.0`: with `all`, the share of requests by trace id; failures always go) and `access_slow` (none: a request taking at least this long counts as failed); then the plugin's keys (see *Exporters*) |
 | `[[auth]]` | `name` (default: the `type`); `type`; then the plugin's keys. `type = "static"`: `principals`, each `name` and one or both of a token (`token` or `token_sha256`, secrets) and `password_hash` (a secret). `type = "jwt"`: `issuer` and `audience` (required); `jwks_url` or `jwks_file` (none: discovery); `algorithms` (`["RS256"]`; asymmetric only); `principal_claim` (`sub`); `require` (none: a table of claim to value, or list of values any of which will do); `leeway` (`60s`); `refresh` (`1h`); `cooldown` (`10s`); `timeout` (`10s`). See *Client authentication* |
 | `[acme]` | Required by any `[[certificate]]`. `directory`: the CA's directory URL, `https://` (default Let's Encrypt's staging, `https://acme-staging-v02.api.letsencrypt.org/directory`); `accept_terms`: must be `true`; `contact`: URLs (`mailto:ops@example.org`); `ca_file`: PEM roots trusted for the CA's own HTTPS besides Mozilla's; `resolvers`: `address:port` recursive resolvers for CNAMEs, zones and nameservers (default `/etc/resolv.conf`'s); `nameservers`: `address:port` servers that must all serve a challenge record (default every NS of its zone, port 53); `propagation_timeout` (default `2m`, at least `1s`); `follow_cname` (default `true`) |
 | `[[certificate]]` | `name`; `names`: DNS names, the first the subject, `*.example.org` for a wildcard (IDNs as punycode); `dns`: the `[[dns]]` provider answering its challenges; `profile`: the CA's certificate profile (Let's Encrypt's `classic`, `tlsserver`, `shortlived`; default the CA's) |

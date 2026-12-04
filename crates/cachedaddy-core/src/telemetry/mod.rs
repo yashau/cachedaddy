@@ -25,7 +25,9 @@ use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
-use cachedaddy_api::{Batch, Exporter, Level, LogRecord, Metric, SpanRecord, Takes, TraceId};
+use cachedaddy_api::{
+    Batch, Exporter, Level, LogRecord, Metric, Sampler, SpanRecord, Takes, TraceId,
+};
 use opentelemetry::KeyValue;
 use opentelemetry::metrics::Meter;
 use opentelemetry_sdk::metrics::PeriodicReader;
@@ -36,12 +38,12 @@ use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
 use tracing_subscriber::Layer as _;
 
-use crate::settings::Export;
+use crate::settings::{AccessLines, Export};
 
-pub use layer::SPANS;
+pub use layer::{ACCESS, SPANS};
 pub(crate) use layer::{end, random, traceparent};
 
-use layer::OWN;
+use layer::{Access, OWN};
 use send::Sender;
 
 /// The target of the error line a panic is logged as.
@@ -134,6 +136,7 @@ pub struct ExporterSpec {
 pub(crate) struct Counts {
     exported: [AtomicU64; 3],
     dropped: [[AtomicU64; 3]; 3],
+    access_filtered: AtomicU64,
 }
 
 impl Counts {
@@ -154,12 +157,61 @@ impl Counts {
     pub(crate) fn dropped_of(&self, signal: Signal, reason: Reason) -> u64 {
         self.dropped[signal as usize][reason as usize].load(Ordering::Relaxed)
     }
+
+    /// How many access lines the exporter's `access` left out.
+    pub(crate) fn access_filtered(&self) -> u64 {
+        self.access_filtered.load(Ordering::Relaxed)
+    }
+}
+
+/// Which access lines one exporter ships: its `access`, `access_sample` and `access_slow`.
+#[derive(Debug, Clone, Copy)]
+struct AccessPolicy {
+    lines: AccessLines,
+    sample: Sampler,
+    slow_ms: Option<f64>,
+}
+
+impl AccessPolicy {
+    fn new(settings: &Export) -> Self {
+        Self {
+            lines: settings.access,
+            sample: Sampler {
+                ratio: settings.access_sample,
+                parent_based: false,
+            },
+            slow_ms: settings
+                .access_slow
+                .map(|slow| slow.0.as_secs_f64() * 1000.0),
+        }
+    }
+
+    /// Whether it samples the lines of `all` by trace id.
+    fn samples(&self) -> bool {
+        self.lines == AccessLines::All && self.sample.ratio < 1.0
+    }
+
+    fn ships(&self, line: &Access) -> bool {
+        let failed = || line.failed() || self.slow_ms.is_some_and(|slow| line.duration_ms >= slow);
+        match self.lines {
+            AccessLines::None => false,
+            AccessLines::Errors => failed(),
+            AccessLines::All => {
+                !self.samples()
+                    || failed()
+                    || line
+                        .trace
+                        .is_some_and(|trace| self.sample.keeps(trace, None))
+            }
+        }
+    }
 }
 
 /// One exporter's queues and counts.
 pub(crate) struct Sink {
     name: String,
     takes: Takes,
+    access: AccessPolicy,
     logs: Option<mpsc::Sender<LogRecord>>,
     spans: Option<mpsc::Sender<SpanRecord>>,
     metrics: Option<mpsc::Sender<Vec<Metric>>>,
@@ -199,6 +251,8 @@ pub(crate) struct Hub {
     logs: AtomicU8,
     /// Whether some exporter takes spans.
     spans: AtomicBool,
+    /// Whether some exporter samples access lines by trace id.
+    access_trace: AtomicBool,
 }
 
 impl Hub {
@@ -223,9 +277,36 @@ impl Hub {
         })
     }
 
-    pub(crate) fn log(&self, record: &LogRecord) {
+    /// Whether some exporter samples access lines by trace id, so a line's trace is needed.
+    pub(crate) fn access_trace(&self) -> bool {
+        self.access_trace.load(Ordering::Relaxed)
+    }
+
+    /// Queues a log line at `level` for every exporter taking it. `access` is what decides an
+    /// access line's fate, `None` for any other line. The record is made only if some exporter
+    /// takes it; an access line an exporter's `access` leaves out is counted.
+    pub(crate) fn log(
+        &self,
+        level: Level,
+        access: Option<&Access>,
+        record: impl FnOnce() -> LogRecord,
+    ) {
+        let mut maker = Some(record);
+        let mut line = None;
         for sink in self.sinks() {
-            if sink.takes.logs.is_some_and(|level| record.level <= level) {
+            if sink.takes.logs.is_none_or(|taken| level > taken) {
+                continue;
+            }
+            if let Some(access) = access
+                && !sink.access.ships(access)
+            {
+                sink.counts.access_filtered.fetch_add(1, Ordering::Relaxed);
+                continue;
+            }
+            if line.is_none() {
+                line = maker.take().map(|make| make());
+            }
+            if let Some(record) = &line {
                 sink.queue(sink.logs.as_ref(), Signal::Logs, record.clone());
             }
         }
@@ -299,6 +380,7 @@ impl Telemetry {
         let mut tasks = Vec::new();
         let mut logs = 0;
         let mut spans = false;
+        let mut access_trace = false;
         for exporter in exporters {
             let sender = Sender::new(exporter.settings.ca_file.as_deref())
                 .map_err(|error| format!("exporter.{}.ca_file: {error}", exporter.name))?;
@@ -314,9 +396,12 @@ impl Telemetry {
                 logs = logs.max(level as u8 + 1);
             }
             spans |= takes.spans.is_some();
+            let access = AccessPolicy::new(&exporter.settings);
+            access_trace |= takes.logs.is_some() && access.samples();
             let sink = Arc::new(Sink {
                 name: exporter.name,
                 takes,
+                access,
                 logs: log_tx,
                 spans: span_tx,
                 metrics: metric_tx,
@@ -359,6 +444,7 @@ impl Telemetry {
             .map_err(|_| "the exporters were started already".to_owned())?;
         self.hub.logs.store(logs, Ordering::Relaxed);
         self.hub.spans.store(spans, Ordering::Relaxed);
+        self.hub.access_trace.store(access_trace, Ordering::Relaxed);
         tracing::callsite::rebuild_interest_cache();
         let mut workers = self.workers.lock().unwrap_or_else(PoisonError::into_inner);
         workers.tasks = tasks;
@@ -427,6 +513,21 @@ impl Telemetry {
                                 ],
                             );
                         }
+                    }
+                }
+            })
+            .build();
+        let hub = Arc::clone(&self.hub);
+        meter
+            .u64_observable_counter("cachedaddy.exporter.access_filtered")
+            .with_description("Access lines an exporter's `access` setting left out.")
+            .with_callback(move |observer| {
+                for sink in hub.sinks() {
+                    if sink.takes.logs.is_some() {
+                        observer.observe(
+                            sink.counts.access_filtered(),
+                            &[KeyValue::new("exporter", sink.name.clone())],
+                        );
                     }
                 }
             })
