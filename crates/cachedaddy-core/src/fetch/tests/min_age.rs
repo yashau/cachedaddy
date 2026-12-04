@@ -10,6 +10,7 @@
 //! - `/mf/rel/...`: a package the policy exempts.
 //! - `/mz/<version>/rel/...` and `/mg/...`: an artefact of a version of that listing, refused
 //!   with 404 or 403.
+//! - `/md/<version>/rel/...`: the same, dated by a listing planned from another document.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -82,6 +83,16 @@ pub(crate) fn aged(request: &Request) -> Option<Aged> {
                 version: version.to_owned(),
                 released: None,
                 listing: Source::path(format!("/ml/{listed}")),
+            }))
+        }
+        // Its listing's own path is in another document (`x`, `pointer`).
+        "md" => {
+            let (version, listed) = rest.split_once('/')?;
+            Some(Aged::Artefact(Artefact {
+                package: PACKAGE.to_owned(),
+                version: version.to_owned(),
+                released: None,
+                listing: Source::path(format!("/x/i/pointer/ml/{listed}")),
             }))
         }
         _ => None,
@@ -353,6 +364,27 @@ async fn a_held_artefact_is_refused_and_an_old_one_served_with_its_time_recorded
     assert!(entry.headers.get("cachedaddy-released").is_some());
     assert_eq!(h.upstream.count(&format!("/rel/{spec}")), 1);
     assert_eq!(h.metric("cachedaddy_min_age_withheld_total"), 3);
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn an_artefact_is_dated_by_a_listing_planned_from_another_document() {
+    let h = harness(Duration::from_secs(3 * DAY), Mode::Enforce).await;
+    let spec = format!("1.0:{},1.1:60", 10 * DAY);
+    let refused = h.get(&format!("/md/1.1/rel/{spec}")).await;
+    assert_eq!(refused.status, 404, "{}", refused.text());
+    assert!(
+        refused.text().contains("withheld by min_age"),
+        "{}",
+        refused.text()
+    );
+    assert_eq!(h.upstream.count("/blob/1.1"), 0);
+    let served = h.get(&format!("/md/1.0/rel/{spec}")).await;
+    assert_eq!(served.status, 200, "{}", served.text());
+    assert_eq!(served.text(), "artefact 1.0");
+    // The document naming the listing and the listing, each fetched once.
+    assert_eq!(h.upstream.count(&format!("/pointer/ml/rel/{spec}")), 1);
+    assert_eq!(h.upstream.count(&format!("/rel/{spec}")), 1);
     h.stop().await;
 }
 

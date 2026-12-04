@@ -697,8 +697,8 @@ impl Protocol for Proto {
         match kind {
             // `j`: its errors are worded by the protocol; `q`: so are they, and a final 401 or
             // 403 is answered as a 404; `c` and `n`: checked against a checksum document
-            // ([`Proto::checksum_documents`]).
-            "i" | "j" | "q" | "c" | "n" | "mi" => {}
+            // ([`Proto::checksum_documents`]); `o`: against one planned from another document.
+            "i" | "j" | "q" | "c" | "n" | "o" | "mi" => {}
             // `k`: the protocol names `localhost` as a redirect host for it; `y`: a POST keeps
             // its method and body through a 301 or 302.
             "k" | "y" => {
@@ -768,7 +768,8 @@ impl Protocol for Proto {
                 }
             }
             // ... and artefacts (`mi/info/...`, plain, dates a `names` listing): `mz/<version>/rel/<spec>`, refused with 404, `mg/...` with 403.
-            "mz" | "mg" => {
+            // `md/...`: dated by a listing planned from another document.
+            "mz" | "mg" | "md" => {
                 let (version, _) = rest.split_once('/').ok_or(Error::NotFound)?;
                 plan.upstreams = vec![upstream(format!("{}/blob/{version}", self.upstream))];
             }
@@ -903,6 +904,9 @@ impl Protocol for Proto {
         };
         if let Some(rest) = request.path.strip_prefix("/c/") {
             vec![document(format!("/i/{rest}.sha256"), true)]
+        } else if let Some(rest) = request.path.strip_prefix("/o/") {
+            // Planned from a document naming its path (`x`, `pointer`).
+            vec![document(format!("/x/i/pointer/i/{rest}.sha256"), true)]
         } else if let Some(rest) = request.path.strip_prefix("/n/") {
             vec![
                 document(format!("/h/{rest}.none"), false),
@@ -2276,6 +2280,47 @@ async fn a_published_checksum_file_is_fetched_first_and_verifies_the_body() {
     assert_eq!(h.get("/i/nosum.sha256").await.status, 404);
     assert_eq!(h.upstream.count("/checked.sha256"), 1);
     assert_eq!(h.upstream.count("/nosum.sha256"), 1);
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn a_checksum_document_planned_from_another_document_verifies_the_body() {
+    let h = Harness::new().await;
+    for _ in 0..2 {
+        assert_eq!(h.get("/o/checked").await.text(), "checked body");
+    }
+    // The document naming it and the checksum file, each asked once; a hit asks for neither.
+    assert_eq!(h.upstream.count("/checked"), 1);
+    assert_eq!(h.upstream.count("/pointer/i/checked.sha256"), 1);
+    assert_eq!(h.upstream.count("/checked.sha256"), 1);
+    // Both are the entries clients asking for them get.
+    assert_eq!(
+        h.get("/i/checked.sha256").await.text(),
+        format!("{}  checked\n", hex(b"checked body"))
+    );
+    assert_eq!(h.upstream.count("/checked.sha256"), 1);
+
+    let wrong = h.get("/o/wrongsum").await;
+    assert!(wrong.body.is_err(), "a mismatch is an aborted stream");
+    assert!(
+        h.metadata
+            .get_entry(Harness::key("/o/wrongsum"))
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(h.metric("cachedaddy_verification_failures_total"), 1);
+
+    // The document it names is not found: stored unverified.
+    assert_eq!(h.get("/o/nosum").await.text(), "unsummed body");
+    assert_eq!(h.upstream.count("/nosum.sha256"), 1);
+    assert!(
+        h.metadata
+            .get_entry(Harness::key("/o/nosum"))
+            .await
+            .unwrap()
+            .is_some()
+    );
     h.stop().await;
 }
 
