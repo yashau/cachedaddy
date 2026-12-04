@@ -11,7 +11,6 @@
 use std::fmt::{self, Write as _};
 use std::hash::{BuildHasher as _, RandomState};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::SystemTime;
 
 use cachedaddy_api::{
@@ -82,12 +81,21 @@ impl State {
     }
 }
 
-/// A fresh random 64-bit number, never zero. Each `RandomState` is freshly keyed, so these are
-/// unpredictable; ids need no more.
+/// A fresh random 64-bit number, never zero: a count hashed with `SipHash` under a random key, both
+/// the thread's own, so these are unpredictable (ids need no more) and cost no shared counter.
 pub(crate) fn random() -> u64 {
-    static SEQUENCE: AtomicU64 = AtomicU64::new(0);
+    use std::cell::Cell;
+    thread_local! {
+        static KEY: RandomState = RandomState::new();
+        static COUNT: Cell<u64> = const { Cell::new(0) };
+    }
     loop {
-        let value = RandomState::new().hash_one(SEQUENCE.fetch_add(1, Ordering::Relaxed));
+        let count = COUNT.with(|count| {
+            let next = count.get().wrapping_add(1);
+            count.set(next);
+            next
+        });
+        let value = KEY.with(|key| key.hash_one(count));
         if value != 0 {
             return value;
         }

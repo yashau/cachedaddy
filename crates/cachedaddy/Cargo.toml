@@ -94,6 +94,7 @@ clap.workspace = true
 futures-core.workspace = true
 rustix = { workspace = true, features = ["time"] }
 serde.workspace = true
+serde_json.workspace = true
 serde_path_to_error.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["fs", "io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
@@ -115,7 +116,6 @@ hyper = { workspace = true, features = ["client", "http1", "server"] }
 hyper-util = { workspace = true, features = ["tokio"] }
 # The ETag a RubyGems info file is served with, its MD5.
 md-5.workspace = true
-serde_json.workspace = true
 sha2.workspace = true
 tempfile.workspace = true
 # The PostgreSQL tests' shared harness, for the dump commands between redb and PostgreSQL.

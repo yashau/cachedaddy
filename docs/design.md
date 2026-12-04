@@ -250,7 +250,9 @@ pin and read lease until it ends:
   whose first and last pages the page cache does not hold (checked with a one-byte `preadv2`
   with `RWF_NOWAIT`) is read on the blocking pool and written instead, so a cold object never
   stalls a runtime thread on the disk, and the read brings its pages in for the windows after.
-  No user-space copy, buffer or frame per chunk.
+  No user-space copy, buffer or frame per chunk. A whole body under 16 KiB that the page cache
+  holds is read onto the end of the head with one `preadv2` (`RWF_NOWAIT`) and goes out with it
+  in one `write`: one system call fewer per small hit, and one segment.
 - *TLS and HTTP/2*: read 64 KiB at a time on the request's own thread, with `preadv2` and
   `RWF_NOWAIT`, which copies what the page cache holds and never waits for the disk; only bytes
   not cached go to the blocking pool. A 64 KiB step is one of the two chunks a connection's
@@ -286,7 +288,32 @@ model hides it), AES-GCM falls back to portable code in *ring* (143 MB per CPU-s
 were taken with *ring*; the provider is now aws-lc-rs (see *Post-quantum key exchange*), whose
 AES-256-GCM sealed 490 MB per CPU-second on such a CPU against *ring*'s 174. Small files are
 the open gap: the request's own work (routing, the lookup, the access line's JSON, the metric
-point) costs about as much again as the kernel's, the access line alone a fifth of it. A small
+point) costs about as much again as the kernel's, the access line alone a fifth of it.
+
+[tests/load/pinned.sh](../tests/load/pinned.sh) measures small hits on one host, nginx and
+cachedaddy each a unit pinned to the same 4 CPUs and the curl clients on others, rounds
+alternating, with the instructions and cycles per request from `perf stat`. On a 32-CPU build VM
+(Xeon Gold 6426Y), 32 clients × 1,000 kept-alive 10 KiB hits, access lines on, medians of five
+rounds:
+
+| | requests per CPU-second | cycles per request (user + kernel) | instructions per request (user + kernel) |
+|---|---|---|---|
+| nginx | 53,600-56,100 | 9,200-10,400 + 36,400-41,800 | 13,600 + 36,200 |
+| cachedaddy at 4964d4b | 23,500 (44%) | 80,000 + 48,000 | 97,800 + 39,900 |
+| cachedaddy now | 31,800 (57%) | 60,000 + 35,800 | 63,700 + 21,400 |
+
+What changed: the access line's JSON is written by a formatter of the core's own into a
+thread-local buffer, byte for byte `tracing-subscriber`'s format, and reaches stdout through a
+writer thread that gathers lines (see *The JSON lines*); a small body goes out with its head (above); a read's
+lease is a slot in a table rather than a task (*Eviction*); a connection's timers note the time
+when bytes move and are reset only when they fire early, and its wait for a drain or a cut is an
+atomic load and a waker kept per connection, not a lock per poll; the per-request metric
+attributes share interned strings rather than reference counts every core writes to. The kernel's
+share is now below nginx's (one `recvfrom`, one `preadv2` and one `sendto` per hit, where nginx
+also opens and `sendfile`s); the gap is user space, about 60,000 cycles to nginx's 9,000: the hit
+path's lookups, pins and read marks (about a fifth of it), the router and the response's
+`HeaderMap`, the OpenTelemetry measurements (a hash, a map lookup and a lock per instrument per
+request), allocation and the runtime's scheduling. A small
 request's latency while 32 large downloads ran on the same server was as nginx's (TLS p99 3.9 to
 7.6 ms against 5.2 to 6.9; plain 7.9 to 8.3 against 7.5 to 8.0, both at the link's limit).
 
@@ -1556,7 +1583,9 @@ without its fix:
    from the blob store for half the orphan grace takes one, renews it while it streams and
    releases it when it ends or its client leaves; the sweep, holding the blob's lease, skips a
    blob any replica has a live read lease of (`Coordinator::reading`). Short reads, nearly all of
-   them, cost nothing.
+   them, cost nothing: a read registers in a slot of a process-wide table (a lock, no task, no
+   allocation once the table has grown), and one watcher task, running only while reads are
+   registered, sleeps until the earliest is due and leases the reads that come due.
 4. *A read that starts late.* The read lease is taken half a grace in, so it must be in place
    before any sweep may delete: an orphan is deleted no sooner than the shortest grace after it
    was orphaned (`orphan_grace_min` short of room, above; "the grace" in this item), so a read
@@ -6234,6 +6263,19 @@ running.
 layer, and a change rebuilds the call sites' interest, so a level left out still costs nothing at
 its call site (the static max-level check: 0 ns measured per disabled `debug!`). A line that is
 written pays the reload layer's read lock, about 20 to 40 ns on a 1.2 µs JSON access line.
+
+**The JSON lines.** stdout's JSON lines are formatted by the core's own formatter, which writes
+`tracing-subscriber`'s JSON format byte for byte (`timestamp`, `level`, `fields`, `target`, the
+timestamp RFC 3339 in microseconds, its date worked out once a second) into a thread-local
+buffer, without the format's intermediate map; an event inside a span, or one logged while a line
+is being formatted, takes `tracing-subscriber`'s own formatter. The line is then copied into a
+shared buffer that a thread of its own (`log-writer`) writes: the first line into an empty buffer
+wakes it, and it lets more join for up to 10 ms or until 64 KiB wait, then writes them in one
+`write`. Busy, one system call carries hundreds of lines, and a request's thread makes none. A
+line reaches stdout at most 10 ms after it is logged. The buffer holds at most 1 MiB: when the
+reader of stdout falls that far behind, logging waits for it, as a direct write would. At exit
+the buffer is written out before the process ends; anything logged after that is written directly.
+Pretty lines are written directly.
 
 ### Exporters
 

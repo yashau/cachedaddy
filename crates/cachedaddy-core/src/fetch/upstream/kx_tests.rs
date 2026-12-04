@@ -44,6 +44,7 @@ fn route(fetch: Fetch) -> Route {
         fetch,
         min_age: None,
         deny: None,
+        labels: crate::route::Labels::default(),
     }
 }
 

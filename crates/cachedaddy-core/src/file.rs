@@ -65,7 +65,7 @@ pub(crate) async fn read_at(file: &Arc<File>, offset: u64, len: usize) -> io::Re
 /// What the page cache holds of `buffer.len()` bytes at `offset`, read without waiting for the
 /// disk: the count, or `None` when nothing could be read that way.
 #[cfg(target_os = "linux")]
-fn cached(file: &File, buffer: &mut [u8], offset: u64) -> Option<usize> {
+pub(crate) fn cached(file: &File, buffer: &mut [u8], offset: u64) -> Option<usize> {
     use rustix::io::{IoSliceMut, ReadWriteFlags, preadv2};
     match preadv2(
         file,
@@ -79,7 +79,7 @@ fn cached(file: &File, buffer: &mut [u8], offset: u64) -> Option<usize> {
 }
 
 #[cfg(not(target_os = "linux"))]
-fn cached(_: &File, _: &mut [u8], _: u64) -> Option<usize> {
+pub(crate) fn cached(_: &File, _: &mut [u8], _: u64) -> Option<usize> {
     None
 }
 

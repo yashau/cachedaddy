@@ -77,6 +77,7 @@ pub fn routes(
                 .map(Arc::new)
             },
             deny: deny_list(common, protocol_names.as_ref())?,
+            labels: cachedaddy_core::Labels::default(),
         });
     }
     Ok(RouteTable::new(routes)?.with_docs(config.docs))

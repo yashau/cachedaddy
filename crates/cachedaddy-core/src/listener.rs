@@ -27,7 +27,7 @@ use rustls::server::ResolvesServerCert;
 use rustls::sign::{CertifiedKey, SingleCertAndKey};
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{Notify, Semaphore, watch};
+use tokio::sync::{Notify, Semaphore};
 use tokio::time::{Instant, Sleep};
 use tokio_rustls::TlsAcceptor;
 use tracing::{debug, info, warn};
@@ -69,6 +69,10 @@ impl Tls {
 }
 
 pub(crate) mod h1;
+mod phase;
+
+use phase::Phases;
+pub(crate) use phase::Watch;
 
 /// A listener's settings as connections use them. A reload swaps in new settings; connections
 /// accepted after that use them, earlier ones keep theirs.
@@ -224,8 +228,8 @@ pub(crate) trait Service: Send + Sync + 'static {
     ) -> BoxFuture<'static, Response>;
 }
 
-/// Where a listener is in its life.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Where a listener is in its life, in the order it goes through them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Phase {
     /// Accepting and serving.
     Running,
@@ -282,7 +286,7 @@ pub(crate) struct Running {
     /// Whether it was bound IPv6-only; a change needs a restart.
     pub(crate) ipv6_only: bool,
     settings: Arc<RwLock<Arc<Settings>>>,
-    phase: watch::Sender<Phase>,
+    phase: Phases,
     tracker: Arc<Tracker>,
 }
 
@@ -297,13 +301,13 @@ impl Running {
     ) -> io::Result<Self> {
         let local = listener.local_addr()?;
         let settings = Arc::new(RwLock::new(Arc::new(settings)));
-        let (phase, _) = watch::channel(Phase::Running);
+        let phase = Phases::new();
         let tracker = Arc::new(Tracker::default());
         let accept = Accept {
             listener,
             settings: Arc::clone(&settings),
             slots: Arc::new(Semaphore::new(max_connections)),
-            phase: phase.subscribe(),
+            phase: phase.watch(),
             tracker: Arc::clone(&tracker),
             service,
         };
@@ -335,12 +339,12 @@ impl Running {
     /// Stops accepting (the socket closes) and asks every connection to finish its requests and
     /// close.
     pub(crate) fn drain(&self) {
-        self.phase.send_replace(Phase::Draining);
+        self.phase.set(Phase::Draining);
     }
 
     /// Cuts every connection.
     pub(crate) fn abort(&self) {
-        self.phase.send_replace(Phase::Abort);
+        self.phase.set(Phase::Abort);
     }
 
     /// Open connections, and the accept loop if it is still running.
@@ -370,30 +374,30 @@ impl Running {
 
 impl Drop for Running {
     fn drop(&mut self) {
-        self.phase.send_replace(Phase::Abort);
+        self.phase.set(Phase::Abort);
     }
 }
 
-/// Waits until `phase` leaves [`Phase::Running`] (or its sender is gone).
-async fn stopping(phase: &mut watch::Receiver<Phase>) {
-    let _ = phase.wait_for(|phase| *phase != Phase::Running).await;
+/// Waits until `phase` leaves [`Phase::Running`].
+async fn stopping(phase: &Watch) {
+    phase.reached(Phase::Draining).await;
 }
 
 struct Accept {
     listener: TcpListener,
     settings: Arc<RwLock<Arc<Settings>>>,
     slots: Arc<Semaphore>,
-    phase: watch::Receiver<Phase>,
+    phase: Watch,
     tracker: Arc<Tracker>,
     service: Arc<dyn Service>,
 }
 
 impl Accept {
-    async fn run(mut self) {
+    async fn run(self) {
         loop {
             let slot = tokio::select! {
                 biased;
-                () = stopping(&mut self.phase) => return,
+                () = stopping(&self.phase) => return,
                 slot = Arc::clone(&self.slots).acquire_owned() => match slot {
                     Ok(slot) => slot,
                     Err(_) => return,
@@ -401,7 +405,7 @@ impl Accept {
             };
             let (stream, peer) = tokio::select! {
                 biased;
-                () = stopping(&mut self.phase) => return,
+                () = stopping(&self.phase) => return,
                 accepted = self.listener.accept() => match accepted {
                     Ok(accepted) => accepted,
                     Err(error) => {
@@ -433,7 +437,7 @@ impl Accept {
                 peer,
                 settings,
                 service: Arc::clone(&self.service),
-                phase: self.phase.clone(),
+                phase: self.phase.subscribe(),
             };
             tokio::spawn(async move {
                 connection.run().await;
@@ -455,11 +459,11 @@ struct Connection {
     peer: SocketAddr,
     settings: Arc<Settings>,
     service: Arc<dyn Service>,
-    phase: watch::Receiver<Phase>,
+    phase: Watch,
 }
 
 impl Connection {
-    async fn run(mut self) {
+    async fn run(self) {
         let _ = self.stream.set_nodelay(true);
         let settings = Arc::clone(&self.settings);
         // While draining, its close waits until the client has every byte (see `linger`).
@@ -478,7 +482,7 @@ impl Connection {
             let sniff = tokio::time::timeout(settings.header_timeout, sniff(&mut stream));
             let sniffed = tokio::select! {
                 biased;
-                () = stopping(&mut self.phase) => return,
+                () = stopping(&self.phase) => return,
                 sniffed = sniff => sniffed,
             };
             let (seen, http2) = match sniffed {
@@ -496,11 +500,10 @@ impl Connection {
             let seen = if http2 {
                 seen
             } else {
-                let mut phase = self.phase.clone();
                 let ended = tokio::select! {
                     biased;
-                    () = aborted(&mut self.phase) => return,
-                    ended = h1::serve(&mut stream, seen, &conn, &self.service, &mut phase) => ended,
+                    () = self.phase.reached(Phase::Abort) => return,
+                    ended = h1::serve(&mut stream, seen, &conn, &self.service, &self.phase) => ended,
                 };
                 match ended {
                     h1::Ended::Closed => return,
@@ -508,13 +511,13 @@ impl Connection {
                 }
             };
             let io = Prefixed::new(seen, Box::new(stream) as Box<dyn Io>);
-            hyper_serve(io, http2, conn, self.service, &mut self.phase, self.peer).await;
+            hyper_serve(io, http2, conn, self.service, &self.phase, self.peer).await;
             return;
         }
         let setup = tokio::time::timeout(settings.header_timeout, setup(stream, &settings));
         let setup = tokio::select! {
             biased;
-            () = stopping(&mut self.phase) => return,
+            () = stopping(&self.phase) => return,
             setup = setup => setup,
         };
         let (io, tls, http2) = match setup {
@@ -528,15 +531,7 @@ impl Connection {
                 return;
             }
         };
-        hyper_serve(
-            io,
-            http2,
-            conn(tls),
-            self.service,
-            &mut self.phase,
-            self.peer,
-        )
-        .await;
+        hyper_serve(io, http2, conn(tls), self.service, &self.phase, self.peer).await;
     }
 }
 
@@ -546,7 +541,7 @@ async fn hyper_serve(
     http2: bool,
     conn: Arc<Conn>,
     service: Arc<dyn Service>,
-    phase: &mut watch::Receiver<Phase>,
+    phase: &Watch,
     peer: SocketAddr,
 ) {
     let settings = Arc::clone(&conn.settings);
@@ -569,11 +564,6 @@ async fn hyper_serve(
             .max_header_size(settings.max_header_size);
         drive(builder.serve_connection(io, service), phase, peer).await;
     }
-}
-
-/// Waits until the listener cuts its connections.
-async fn aborted(phase: &mut watch::Receiver<Phase>) {
-    let _ = phase.wait_for(|phase| *phase == Phase::Abort).await;
 }
 
 /// The TLS handshake, if any, and the protocol: by ALPN, or by the first bytes.
@@ -662,19 +652,21 @@ where
 
 /// Runs a connection to its end, finishing gracefully when the listener drains and dropping it
 /// when the listener aborts.
-async fn drive(conn: impl Graceful, phase: &mut watch::Receiver<Phase>, peer: SocketAddr) {
+async fn drive(conn: impl Graceful, phase: &Watch, peer: SocketAddr) {
     let mut conn = pin!(conn);
     let mut draining = false;
     loop {
-        let now = *phase.borrow_and_update();
-        match now {
+        let next = match phase.now() {
             Phase::Abort => return,
-            Phase::Draining if !draining => {
-                draining = true;
-                conn.as_mut().graceful();
+            Phase::Draining => {
+                if !draining {
+                    draining = true;
+                    conn.as_mut().graceful();
+                }
+                Phase::Abort
             }
-            _ => {}
-        }
+            Phase::Running => Phase::Draining,
+        };
         tokio::select! {
             ended = conn.as_mut() => {
                 if let Err(error) = ended {
@@ -682,20 +674,22 @@ async fn drive(conn: impl Graceful, phase: &mut watch::Receiver<Phase>, peer: So
                 }
                 return;
             }
-            changed = phase.changed() => {
-                if changed.is_err() {
-                    return;
-                }
-            }
+            () = phase.reached(next) => {}
         }
     }
 }
 
 /// Closes a connection on which nothing moves either way for `timeout`.
+///
+/// Bytes that move only note the time: the timer keeps the deadline it was set to, and when it
+/// fires before the true one (something moved since) it is set again, so a busy connection
+/// touches the runtime's timers once a timeout rather than on every read and write.
 struct IdleIo<T> {
     inner: T,
     timeout: Duration,
-    deadline: Pin<Box<Sleep>>,
+    /// When bytes last moved.
+    moved: Instant,
+    timer: Pin<Box<Sleep>>,
 }
 
 impl<T> IdleIo<T> {
@@ -703,21 +697,27 @@ impl<T> IdleIo<T> {
         Self {
             inner,
             timeout,
-            deadline: Box::pin(tokio::time::sleep(timeout)),
+            moved: Instant::now(),
+            timer: Box::pin(tokio::time::sleep(timeout)),
         }
     }
 
     fn moved(&mut self) {
-        let deadline = Instant::now() + self.timeout;
-        self.deadline.as_mut().reset(deadline);
+        self.moved = Instant::now();
     }
 
     fn expired<R>(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<R>> {
-        ready!(self.deadline.as_mut().poll(cx));
-        Poll::Ready(Err(io::Error::new(
-            io::ErrorKind::TimedOut,
-            "the connection was idle too long",
-        )))
+        loop {
+            ready!(self.timer.as_mut().poll(cx));
+            let deadline = self.moved + self.timeout;
+            if Instant::now() >= deadline {
+                return Poll::Ready(Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "the connection was idle too long",
+                )));
+            }
+            self.timer.as_mut().reset(deadline);
+        }
     }
 }
 

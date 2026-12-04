@@ -12,6 +12,7 @@ hosts up with [tests/lab](../lab/README.md) first.
 | [ci-load.sh](ci-load.sh) | CI-shaped load: 1 to 100 concurrent jobs (npm, pnpm, pip, a PyTorch wheel, image pulls, apt, release archives, Actions cache saves and restores) against real upstreams, warm; each job's slowdown against its time alone, the server's CPU, memory and connections, requests/s, MB/s, hits and small responses' p99 | 2 | about 90 min for the full steps; 10 min for a short run |
 | [big.sh](big.sh) | multi-gigabyte files filled cold and served warm, one and many at once, with a probe of small requests beside them; MB/s, MB per server CPU-second, the probe's p50/p99/max, the origin-to-server ceiling | 1, 3 | about 10 min with 4 x 4 GiB |
 | [profile.sh](profile.sh) | a CPU profile of any running unit under its load: the hottest functions and a flame graph; with `LOAD_PROFILE_EXPECT="h1::serve sendfile"` (a plain-HTTP warm hit) it fails when those frames are missing, so a profile of an older binary or another path is not taken for the hit path | 5 | the profile's length (15 s) plus a minute |
+| [pinned.sh](pinned.sh) | warm 10 KiB hits against nginx on one host, both pinned to the same CPUs and the clients on others, rounds alternating: requests per CPU-second, and per request the user and kernel instructions and cycles (`perf stat`); the medians and cachedaddy's share of nginx | 1 | about 2 min for three rounds |
 | [serve.sh](serve.sh) (its own `LOAD_SERVER`, `LOAD_CLIENT` and `LOAD_OUT` for now; moves to `lib.sh` in a follow-up) | warm hits against nginx on the same host, file and certificate: plain HTTP, TLS with AES-256-GCM and with ChaCha20-Poly1305, HTTP/2; one stream and 32; a 10 KiB file's requests/s; MB and requests per CPU-second; the suite each negotiates | 1 | about 15 min |
 | `npm-bigdocs.sh` (lands with #155) | 20 to 40 MB npm documents fetched, rewritten and served beside 300 small requests a second: the small ones' p99 against their baseline, cold, warm and with the big documents changing upstream | 1, 2 | about 10 min |
 
@@ -75,6 +76,23 @@ judged at `LOAD_TARGET_STEP` (60): median slowdown within 1.2x, under 70 % CPU, 
 Upstreams are the internet, so a step's time includes theirs for whatever expired (npm's metadata,
 image tags): compare runs from the same network. The files fetched are immutable releases and
 long-lived tags (`LOAD_IMAGES`, `LOAD_HTTP_FILES`, `LOAD_APT_PACKAGES` change them).
+
+### pinned.sh
+
+The quick check of the small-hit path against nginx, on one host (`E2E_SERVER`; the clients run
+there too). nginx comes from the distribution's packages unpacked into the run's directory on the
+host (`apt-get download`, `dpkg -x`), so nothing is installed; an nginx already on the `PATH` is
+used as it is. nginx and cachedaddy each run as a transient unit pinned to
+`LOAD_PINNED_SERVER_CPUS` (default `0-3`), the curl clients on `LOAD_PINNED_CLIENT_CPUS` (default
+`4-15`), and each round measures nginx, then cachedaddy. The CPU is the unit's cgroup's, so nginx's
+workers count; the instruction and cycle counts are `perf stat` over the unit's processes. On a
+host other work shares, the cycles move between runs and the instruction counts barely do: read
+the medians, and the instructions for a change's effect.
+
+```sh
+E2E_SERVER=admin@build.example.test E2E_BINARY=cachedaddy/target/profiling/cachedaddy \
+  LOAD_PINNED_SERVER_CPUS=28-31 LOAD_PINNED_CLIENT_CPUS=16-27 ./pinned.sh setup compare stop
+```
 
 ## CPU features
 

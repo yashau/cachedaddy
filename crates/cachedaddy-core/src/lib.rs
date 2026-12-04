@@ -45,7 +45,7 @@ pub use fetch::{Endpoint, Fetcher, Options, connection_memory};
 pub use handler::{Handler, MinAgeNote, Outcome, Response, Served};
 pub use listener::Certificates;
 pub use metrics::Metrics;
-pub use route::{Authority, Route, RouteTable};
+pub use route::{Authority, Labels, Route, RouteTable};
 pub use server::{Drained, Inherited, Reloaded, Server, Spec, StartError};
 pub use stats::{Clock, Stats, SystemClock};
 pub use telemetry::{ExporterSpec, Telemetry};
