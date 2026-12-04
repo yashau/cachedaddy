@@ -1,0 +1,50 @@
+# Hugging Face Hub caches on one node: filesystem blobs, redb metadata.
+# `cachedaddy check-config --config docs/examples/huggingface.toml` prints it resolved, defaults
+# filled in. The reference is design.md, "Hugging Face Hub".
+#
+# Clients point huggingface_hub (and so the hf CLI, transformers and sentence-transformers) at
+# the cache:
+#   export HF_ENDPOINT=https://cache.example.org/hf
+#   hf download example-org/demo-model
+# Git and Git LFS clones of Hub repositories go through a `git` cache instead.
+
+[[listener]]
+address = "[::]:443"
+tls = { cert = "/etc/cachedaddy/cert.pem", key = "/etc/cachedaddy/key.pem" }
+
+[[listener]]
+address = "[::]:8080"
+
+# Public repositories, every default: anonymous to the Hub, metadata (and so which commit a branch
+# names) fresh for a minute, files kept by commit until evicted.
+[[cache]]
+name = "hf"
+type = "huggingface"
+hosts = ["cache.example.org"]
+path_prefix = "/hf"
+
+# With the cache's own token, for the Hub's higher rate limits and the private and gated
+# repositories that account can read; set it from the environment as
+# CACHEDADDY_CACHE__HF_TEAM__FETCH__HEADERS__AUTHORIZATION (`Bearer hf_...`). It goes to the Hub
+# alone, never to its CDN. Client tokens are never sent upstream, so anyone the cache admits reads
+# what this account can: the cache is limited to the internal network. Metadata fresh for ten
+# minutes.
+[[cache]]
+name = "hf-team"
+type = "huggingface"
+hosts = ["cache.example.org"]
+path_prefix = "/hf-team"
+metadata_ttl = "10m"
+allow = ["10.0.0.0/8"]
+fetch = { headers = { authorization = "<set from the environment>" } }
+
+[limits]
+memory = "1GiB"
+
+[blob]
+type = "fs"
+path = "/var/lib/cachedaddy/blobs"
+
+[metadata]
+type = "redb"
+path = "/var/lib/cachedaddy/metadata.redb"

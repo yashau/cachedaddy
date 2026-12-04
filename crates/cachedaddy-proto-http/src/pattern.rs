@@ -4,7 +4,7 @@ use std::fmt;
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-use crate::path::segments;
+use crate::path::{segments, segments_of};
 
 /// A path pattern, matched against a request's normal path (see [`crate::path::normalise`])
 /// segment by segment, case-sensitively:
@@ -105,7 +105,20 @@ impl Pattern {
     /// Whether `normal`, a path in normal form, matches.
     #[must_use]
     pub fn matches(&self, normal: &str) -> bool {
-        segments_match(&self.segments, &segments(normal))
+        if let [Segment::Any] = self.segments.as_slice() {
+            return true;
+        }
+        // On the stack for any usual depth: matching is per request, for each pattern.
+        let mut stack = [""; 32];
+        let mut count = 0;
+        for segment in segments_of(normal) {
+            if count == stack.len() {
+                return segments_match(&self.segments, &segments(normal));
+            }
+            stack[count] = segment;
+            count += 1;
+        }
+        segments_match(&self.segments, &stack[..count])
     }
 }
 
@@ -168,6 +181,16 @@ mod tests {
 
     fn matches(pattern: &str, path: &str) -> bool {
         Pattern::new(pattern).unwrap().matches(path)
+    }
+
+    #[test]
+    fn paths_deeper_than_the_stack_still_match() {
+        let deep = "/a".repeat(40);
+        assert!(matches("/**", &deep));
+        assert!(matches("/a/**/a", &deep));
+        assert!(matches(&deep, &deep));
+        assert!(!matches(&format!("{deep}/b"), &deep));
+        assert!(!matches("/a/**/b", &deep));
     }
 
     #[test]

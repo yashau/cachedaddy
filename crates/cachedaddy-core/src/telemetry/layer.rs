@@ -8,10 +8,9 @@
 //! of the static one), `otel.kind` (`server`, `client`, else internal) and `otel.status_message`
 //! (set when it failed).
 
-use std::fmt;
+use std::fmt::{self, Write as _};
 use std::hash::{BuildHasher as _, RandomState};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::SystemTime;
 
 use cachedaddy_api::{
@@ -21,7 +20,6 @@ use tracing::field::{Field, Visit};
 use tracing::span::{Attributes as SpanAttributes, Id, Record};
 use tracing::subscriber::Interest;
 use tracing::{Event, Metadata, Subscriber};
-use tracing_subscriber::EnvFilter;
 use tracing_subscriber::filter::LevelFilter;
 use tracing_subscriber::layer::{Context, Filter, Layer};
 use tracing_subscriber::registry::LookupSpan;
@@ -83,12 +81,21 @@ impl State {
     }
 }
 
-/// A fresh random 64-bit number, never zero. Each `RandomState` is freshly keyed, so these are
-/// unpredictable; ids need no more.
+/// A fresh random 64-bit number, never zero: a count hashed with `SipHash` under a random key, both
+/// the thread's own, so these are unpredictable (ids need no more) and cost no shared counter.
 pub(crate) fn random() -> u64 {
-    static SEQUENCE: AtomicU64 = AtomicU64::new(0);
+    use std::cell::Cell;
+    thread_local! {
+        static KEY: RandomState = RandomState::new();
+        static COUNT: Cell<u64> = const { Cell::new(0) };
+    }
     loop {
-        let value = RandomState::new().hash_one(SEQUENCE.fetch_add(1, Ordering::Relaxed));
+        let count = COUNT.with(|count| {
+            let next = count.get().wrapping_add(1);
+            count.set(next);
+            next
+        });
+        let value = KEY.with(|key| key.hash_one(count));
         if value != 0 {
             return value;
         }
@@ -154,6 +161,113 @@ impl Visit for Fields {
     }
     fn record_debug(&mut self, field: &Field, value: &dyn fmt::Debug) {
         self.push(field, Value::Str(format!("{value:?}")));
+    }
+}
+
+/// The target of the access lines, one per request (see the router).
+pub const ACCESS: &str = "cachedaddy::access";
+
+/// What decides whether an access line ships, read from its fields without formatting any but
+/// the trace id, and that only when an exporter samples by it and no span gave it.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Access {
+    /// The response's status; none when the client left before the response head.
+    pub(crate) status: Option<u64>,
+    /// Whether the body went out whole.
+    pub(crate) complete: bool,
+    /// How long the request took.
+    pub(crate) duration_ms: f64,
+    /// The router or handler said `error`.
+    pub(crate) error_result: bool,
+    /// The request's trace.
+    pub(crate) trace: Option<TraceId>,
+    /// Whether to read the trace from the `trace_id` field.
+    pub(crate) want_trace: bool,
+}
+
+impl Default for Access {
+    fn default() -> Self {
+        Self {
+            status: None,
+            complete: true,
+            duration_ms: 0.0,
+            error_result: false,
+            trace: None,
+            want_trace: false,
+        }
+    }
+}
+
+impl Access {
+    /// Whether the request went wrong: a 5xx, no response, a body cut short, or an `error`. A
+    /// 4xx did not: a cache answers 404 to probes all day.
+    pub(crate) fn failed(&self) -> bool {
+        self.status.is_none_or(|status| status >= 500) || !self.complete || self.error_result
+    }
+
+    fn trace_from(&mut self, text: &str) {
+        self.trace = unhex::<16>(text).map(TraceId);
+    }
+}
+
+impl Visit for Access {
+    fn record_u64(&mut self, field: &Field, value: u64) {
+        match field.name() {
+            "status" => self.status = Some(value),
+            "duration_ms" => {
+                self.duration_ms = f64::from(u32::try_from(value).unwrap_or(u32::MAX));
+            }
+            _ => {}
+        }
+    }
+    fn record_i64(&mut self, field: &Field, value: i64) {
+        if let Ok(value) = u64::try_from(value) {
+            self.record_u64(field, value);
+        }
+    }
+    fn record_f64(&mut self, field: &Field, value: f64) {
+        if field.name() == "duration_ms" {
+            self.duration_ms = value;
+        }
+    }
+    fn record_bool(&mut self, field: &Field, value: bool) {
+        if field.name() == "complete" {
+            self.complete = value;
+        }
+    }
+    fn record_str(&mut self, field: &Field, value: &str) {
+        match field.name() {
+            "result" => self.error_result = value == "error",
+            "trace_id" if self.want_trace => self.trace_from(value),
+            _ => {}
+        }
+    }
+    fn record_debug(&mut self, field: &Field, value: &dyn fmt::Debug) {
+        if self.want_trace && field.name() == "trace_id" {
+            let mut hex = Hex::default();
+            if write!(hex, "{value:?}").is_ok()
+                && let Ok(text) = std::str::from_utf8(&hex.bytes[..hex.len])
+            {
+                self.trace_from(text);
+            }
+        }
+    }
+}
+
+/// A trace id's 32 hex digits, written on the stack.
+#[derive(Default)]
+struct Hex {
+    bytes: [u8; 32],
+    len: usize,
+}
+
+impl fmt::Write for Hex {
+    fn write_str(&mut self, text: &str) -> fmt::Result {
+        let end = self.len + text.len();
+        let slot = self.bytes.get_mut(self.len..end).ok_or(fmt::Error)?;
+        slot.copy_from_slice(text.as_bytes());
+        self.len = end;
+        Ok(())
     }
 }
 
@@ -255,22 +369,33 @@ where
     }
 
     fn on_event(&self, event: &Event<'_>, ctx: Context<'_, S>) {
-        let mut fields = Fields::default();
-        event.record(&mut fields);
         let context = ctx
             .event_span(event)
             .and_then(|span| span.extensions().get::<State>().map(|s| s.context));
         let meta = event.metadata();
-        let record = LogRecord {
-            time: SystemTime::now(),
-            level: level(*meta.level()),
-            target: meta.target().to_owned(),
-            message: fields.message.unwrap_or_default(),
-            fields: fields.values,
-            trace_id: context.map(|c| c.trace),
-            span_id: context.map(|c| c.span),
-        };
-        self.hub.log(&record);
+        // An access line is weighed before anything is formatted or allocated for it.
+        let access = (meta.target() == ACCESS).then(|| {
+            let mut access = Access {
+                trace: context.map(|c| c.trace),
+                want_trace: context.is_none() && self.hub.access_trace(),
+                ..Access::default()
+            };
+            event.record(&mut access);
+            access
+        });
+        self.hub.log(level(*meta.level()), access.as_ref(), || {
+            let mut fields = Fields::default();
+            event.record(&mut fields);
+            LogRecord {
+                time: SystemTime::now(),
+                level: level(*meta.level()),
+                target: meta.target().to_owned(),
+                message: fields.message.unwrap_or_default(),
+                fields: fields.values,
+                trace_id: context.map(|c| c.trace),
+                span_id: context.map(|c| c.span),
+            }
+        });
     }
 }
 
@@ -300,16 +425,18 @@ fn excluded(meta: &Metadata<'_>) -> bool {
 /// Which events and spans reach the exporters' layer: events the `[log] level` filter passes,
 /// at a level some exporter takes; the core's spans while some exporter takes spans. Decided per
 /// call, since exporters start after the layer is installed.
-pub(crate) struct Gate {
+pub(crate) struct Gate<F> {
     pub(crate) hub: Arc<Hub>,
-    pub(crate) events: EnvFilter,
+    /// The `[log] level` filter (one that can be reloaded, in the binary).
+    pub(crate) events: F,
     /// Whether any exporter is configured, so spans may be wanted.
     pub(crate) spans_possible: bool,
 }
 
-impl<S> Filter<S> for Gate
+impl<S, F> Filter<S> for Gate<F>
 where
     S: Subscriber + for<'a> LookupSpan<'a>,
+    F: Filter<S>,
 {
     fn enabled(&self, meta: &Metadata<'_>, cx: &Context<'_, S>) -> bool {
         if meta.is_span() {

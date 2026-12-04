@@ -112,14 +112,26 @@ keep the default's `path` and be refused.
 
 {{/*
 The address a pod names in the leases it holds, from its environment (POD_IP, POD_NAME,
-POD_NAMESPACE): its IP, or its name under the headless internal Service.
+POD_NAMESPACE): its IP, bare (cachedaddy adds the internal port, and brackets an IPv6 address),
+or its name under the headless internal Service.
 */}}
 {{- define "cachedaddy.advertise" -}}
 {{- if eq .Values.internal.advertise "dns" -}}
 {{- printf "$(POD_NAME).%s-internal.$(POD_NAMESPACE).svc:%v" (include "cachedaddy.fullname" .) .Values.internal.port -}}
 {{- else -}}
-{{- printf "$(POD_IP):%v" .Values.internal.port -}}
+$(POD_IP)
 {{- end -}}
+{{- end -}}
+
+{{/* A Service's IP families (service.ipFamilyPolicy, service.ipFamilies), when set. */}}
+{{- define "cachedaddy.ipFamilies" -}}
+{{- with .Values.service.ipFamilyPolicy }}
+ipFamilyPolicy: {{ . }}
+{{- end }}
+{{- with .Values.service.ipFamilies }}
+ipFamilies:
+  {{- toYaml . | nindent 2 }}
+{{- end }}
 {{- end -}}
 
 {{/* The configuration file, as TOML. */}}

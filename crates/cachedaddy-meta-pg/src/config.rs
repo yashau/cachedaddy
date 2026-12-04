@@ -394,4 +394,23 @@ mod tests {
         assert_eq!(options.get_host(), "db");
         assert!(matches!(options.get_ssl_mode(), PgSslMode::VerifyFull));
     }
+
+    #[test]
+    fn an_ipv6_server_is_reached_by_its_address() {
+        // In a URL the address is bracketed (sqlx connects to it without the brackets, and
+        // names it so to TLS); as `host` it is written bare.
+        for text in [
+            "url = 'postgres://cachedaddy@[2001:db8::5]:5433/cache'",
+            "host = '2001:db8::5'\nport = 5433",
+        ] {
+            let options = parse(text).unwrap().options().unwrap();
+            assert_eq!(
+                options.get_host().trim_matches(['[', ']']),
+                "2001:db8::5",
+                "{text}"
+            );
+            assert_eq!(options.get_port(), 5433, "{text}");
+        }
+        assert!(parse("host = 'db.example.org'\nhostaddr = '2001:db8::5'").is_ok());
+    }
 }

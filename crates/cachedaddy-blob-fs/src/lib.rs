@@ -13,23 +13,32 @@
 //! A failed, short or mismatched body, or a cancelled put, removes its temporary file, and a
 //! reader never sees a partial object, since objects appear only by rename.
 //!
+//! Reads by the core go through [`BlobStore::open_local`], which keeps the most recently opened
+//! objects open (up to [`OPEN_FILES`], each for at most [`OPEN_FOR`]): a hit on a hot object then
+//! costs no `open` or `fstat`, which on a busy server serving small files was a trip to the
+//! blocking pool and a sixth of its time. An object is immutable under its digest, so an open
+//! file is always its bytes; [`BlobStore::delete`] forgets it at once, so its space is freed as
+//! soon as the readers that have it are done, and the age limit bounds how long a file another
+//! process removed (a replica sharing the directory) keeps its space.
+//!
 //! Opening a store removes what crashed processes left in `tmp/`: every directory whose lock no
 //! process holds. A directory whose lock is held belongs to a running process (the old process
 //! during a binary upgrade's handover, say) and is left alone.
 
+use std::collections::HashMap;
 use std::fmt;
 use std::fs::{self, File, TryLockError};
 use std::io::{self, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use cachedaddy_api::{
-    self as api, BlobStore, BoxFuture, BoxStream, ByteRange, ByteStream, Digest, Error, Result,
-    Space, Stream,
+    self as api, BlobStore, BoxFuture, BoxStream, ByteRange, ByteStream, Digest, Error, LocalBlob,
+    Result, Space, Stream,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
@@ -37,8 +46,15 @@ use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use tokio::sync::mpsc;
 use tokio_util::io::ReaderStream;
 
-/// The chunk size of a read.
+/// The chunk size of a read through [`BlobStore::get`] (the core serves hits from
+/// [`BlobStore::open_local`] instead).
 const READ_CHUNK: usize = 64 * 1024;
+
+/// How many objects [`BlobStore::open_local`] keeps open.
+const OPEN_FILES: usize = 1024;
+
+/// How long [`BlobStore::open_local`] keeps an object open after opening it.
+const OPEN_FOR: Duration = Duration::from_secs(30);
 
 /// The configuration of `[blob] type = "fs"`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -72,6 +88,16 @@ pub struct FsBlobStore {
     lock: (PathBuf, File),
     /// Numbers this store's temporary files.
     next_temp: AtomicU64,
+    /// Objects kept open for [`BlobStore::open_local`].
+    open: Mutex<HashMap<Digest, Opened>>,
+}
+
+/// An object kept open.
+#[derive(Clone)]
+struct Opened {
+    file: Arc<File>,
+    size: u64,
+    at: Instant,
 }
 
 impl fmt::Debug for FsBlobStore {
@@ -103,6 +129,7 @@ impl FsBlobStore {
                 tmp,
                 lock,
                 next_temp: AtomicU64::new(0),
+                open: Mutex::new(HashMap::new()),
             })
         })
         .await
@@ -193,6 +220,55 @@ impl FsBlobStore {
     }
 }
 
+impl FsBlobStore {
+    fn open_files(&self) -> std::sync::MutexGuard<'_, HashMap<Digest, Opened>> {
+        self.open
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// The object's file if it is kept open and young enough.
+    fn kept(&self, digest: Digest) -> Option<Opened> {
+        let mut open = self.open_files();
+        match open.get(&digest) {
+            Some(opened) if opened.at.elapsed() < OPEN_FOR => Some(opened.clone()),
+            Some(_) => {
+                open.remove(&digest);
+                None
+            }
+            None => None,
+        }
+    }
+
+    /// Keeps `file` open, first dropping the files past their age and, if still full, the
+    /// oldest half.
+    fn keep(&self, digest: Digest, file: Arc<File>, size: u64) {
+        let mut open = self.open_files();
+        if open.len() >= OPEN_FILES {
+            open.retain(|_, opened| opened.at.elapsed() < OPEN_FOR);
+        }
+        if open.len() >= OPEN_FILES {
+            let mut ages: Vec<Instant> = open.values().map(|opened| opened.at).collect();
+            ages.sort_unstable();
+            let cut = ages[ages.len() / 2];
+            open.retain(|_, opened| opened.at > cut);
+        }
+        open.insert(
+            digest,
+            Opened {
+                file,
+                size,
+                at: Instant::now(),
+            },
+        );
+    }
+
+    /// Stops keeping the object's file open.
+    fn forget(&self, digest: Digest) {
+        self.open_files().remove(&digest);
+    }
+}
+
 impl Drop for FsBlobStore {
     fn drop(&mut self) {
         // Every put has finished (each borrows the store), so the directory is empty. Best
@@ -215,8 +291,39 @@ impl BlobStore for FsBlobStore {
         Box::pin(async move { size_of(&self.path_of(digest)).await })
     }
 
+    /// The object's file: one kept open, or opened and measured in one step on the blocking
+    /// pool and kept.
+    fn open_local(&self, digest: Digest) -> BoxFuture<'_, Result<Option<LocalBlob>>> {
+        Box::pin(async move {
+            if let Some(opened) = self.kept(digest) {
+                return Ok(Some(LocalBlob {
+                    file: opened.file,
+                    size: opened.size,
+                }));
+            }
+            let path = self.path_of(digest);
+            let opened = tokio::task::spawn_blocking(move || {
+                let file = File::open(path)?;
+                let size = file.metadata()?.len();
+                Ok::<_, io::Error>((file, size))
+            })
+            .await
+            .map_err(io::Error::other)?;
+            match opened {
+                Ok((file, size)) => {
+                    let file = Arc::new(file);
+                    self.keep(digest, Arc::clone(&file), size);
+                    Ok(Some(LocalBlob { file, size }))
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => Err(Error::NotFound),
+                Err(error) => Err(error.into()),
+            }
+        })
+    }
+
     fn delete(&self, digest: Digest) -> BoxFuture<'_, Result<()>> {
         Box::pin(async move {
+            self.forget(digest);
             match tokio::fs::remove_file(self.path_of(digest)).await {
                 Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error.into()),
                 _ => Ok(()),
@@ -262,6 +369,11 @@ impl BlobStore for FsBlobStore {
                 available: stat.f_bavail.saturating_mul(stat.f_frsize),
             }))
         }))
+    }
+
+    /// A read holds the object's file open, and an open file keeps its bytes after the unlink.
+    fn open_reads_outlive_delete(&self) -> bool {
+        true
     }
 }
 

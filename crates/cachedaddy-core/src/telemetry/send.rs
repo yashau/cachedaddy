@@ -4,11 +4,11 @@
 //! upstream client's guard against private addresses does not apply here.
 
 use std::path::Path;
-use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
 use cachedaddy_api::{Answer, Headers, Push};
+use cachedaddy_tls::Observed;
 use http::{HeaderName, HeaderValue, Method, Request, header};
 use http_body::Body as _;
 use http_body_util::{BodyExt as _, Full};
@@ -27,7 +27,7 @@ const KEPT: usize = 4096;
 /// The most of an answer's body read at all; past it the answer is cut off.
 const READ: usize = 1 << 20;
 
-type Pool = Client<HttpsConnector<HttpConnector>, Full<Bytes>>;
+type Pool = Client<Observed<HttpsConnector<HttpConnector>>, Full<Bytes>>;
 
 /// An exporter's HTTP client.
 #[derive(Debug, Clone)]
@@ -56,13 +56,8 @@ impl Sender {
                     .map_err(|error| format!("{}: {error}", path.display()))?;
             }
         }
-        let tls = rustls::ClientConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
-        ))
-        .with_safe_default_protocol_versions()
-        .map_err(|error| error.to_string())?
-        .with_root_certificates(roots)
-        .with_no_client_auth();
+        let kx = cachedaddy_tls::outbound();
+        let tls = cachedaddy_tls::client_config(kx, roots);
         let mut http = HttpConnector::new();
         http.enforce_http(false);
         http.set_connect_timeout(Some(Duration::from_secs(10)));
@@ -86,8 +81,8 @@ impl Sender {
                 .clone()
         };
         Ok(Self {
-            any: build(false).build(any),
-            h2: build(true).build(h2),
+            any: build(false).build(Observed::new(any, "exporter", kx)),
+            h2: build(true).build(Observed::new(h2, "exporter", kx)),
         })
     }
 

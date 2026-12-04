@@ -1,7 +1,10 @@
 //! The sweep short of room: below `free_space_low`, or after a write found the disk full, the
 //! oldest orphans go before their grace is out, down to `orphan_grace_min` and no further, and
 //! only as many as free the shortfall; with room, none does. The blob store is wrapped to report
-//! whatever room a test sets, so nothing here depends on the disk the tests run on.
+//! whatever room a test sets, so nothing here depends on the disk the tests run on. The wrapper
+//! hides that a filesystem's open reads outlive a delete, so the stores here stand for ones other
+//! processes may read, and keep `orphan_grace_min`; [`single`] stores show a single node's
+//! sweep, which has no such floor.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -35,11 +38,13 @@ impl Room {
     }
 }
 
-/// A blob store that reports the room `room` says, and otherwise is `inner`.
+/// A blob store that reports the room `room` says, and otherwise is `inner`; its open reads
+/// outlive a delete if `outlive` says so.
 #[derive(Debug)]
 struct Roomy {
     inner: Arc<dyn BlobStore>,
     room: Arc<Room>,
+    outlive: bool,
 }
 
 impl BlobStore for Roomy {
@@ -65,6 +70,9 @@ impl BlobStore for Roomy {
         };
         Box::pin(async move { Ok(Some(space)) })
     }
+    fn open_reads_outlive_delete(&self) -> bool {
+        self.outlive && self.inner.open_reads_outlive_delete()
+    }
 }
 
 /// Grace 10 minutes, at least 1 minute short of room, which is below 10%.
@@ -77,10 +85,31 @@ fn short_of_room() -> settings::Eviction {
     }
 }
 
-/// A store whose blob store reports `room`.
+/// A store whose blob store reports `room`, standing for one other processes may read.
 async fn roomy(room: &Arc<Room>) -> Store {
     let room = Arc::clone(room);
-    Store::with(move |inner| Arc::new(Roomy { inner, room })).await
+    Store::with(move |inner| {
+        Arc::new(Roomy {
+            inner,
+            room,
+            outlive: false,
+        })
+    })
+    .await
+}
+
+/// A single node's store whose blob store reports `room`: redb, which one process holds, over
+/// a filesystem, whose open reads outlive a delete.
+async fn single(room: &Arc<Room>) -> Store {
+    let room = Arc::clone(room);
+    Store::with(move |inner| {
+        Arc::new(Roomy {
+            inner,
+            room,
+            outlive: true,
+        })
+    })
+    .await
 }
 
 /// Stores `size` bytes from `seed` for an entry `k` of cache `a`, then evicts it as of `ago`, so
@@ -197,6 +226,45 @@ async fn the_grace_never_shortens_below_the_minimum() {
     s.fetcher.eviction_parts().pins.disk_full();
     assert_eq!(evictor.pass().await.unwrap().deleted, 0);
     assert!(stored(&s, within_min).await, "not even for a full disk");
+}
+
+/// On a single node nothing outside the process can be reading an orphan, so short of room the
+/// oldest go whatever their age, down to one orphaned just now, and only what a read here uses
+/// stays, until the read ends. What orphans hold on the disk is then what was orphaned since the
+/// last pass, not `orphan_grace_min` of churn.
+#[tokio::test]
+async fn on_a_single_node_short_of_room_orphans_go_whatever_their_age() {
+    let room = Room::new(1000, 0);
+    let s = single(&room).await;
+    let past_min = orphan(&s, "past-min", 1, 30, mins(2)).await;
+    let within_min = orphan(&s, "within-min", 2, 30, Duration::from_secs(30)).await;
+    let read = orphan(&s, "read", 3, 30, Duration::from_secs(5)).await;
+    let just = orphan(&s, "just", 4, 30, Duration::ZERO).await;
+    let pins = s.fetcher.eviction_parts().pins;
+    let (reading, _) = pins.pin(None, Some(read)).await;
+
+    let none = limits(Vec::new(), None, 95);
+    let evictor = evictor_with(&s.fetcher, &s.metrics, &none, short_of_room()).await;
+    assert_eq!(evictor.pass().await.unwrap().deleted, 3);
+    assert!(!stored(&s, past_min).await);
+    assert!(
+        !stored(&s, within_min).await,
+        "younger than orphan_grace_min, and gone"
+    );
+    assert!(!stored(&s, just).await, "orphaned just now, and gone");
+    assert!(stored(&s, read).await, "in use here: kept");
+    assert_eq!(s.metadata.orphaned_size().await.unwrap(), 30);
+    assert!(
+        grace_in_effect(&s.metrics) < 60.0,
+        "the grace in effect went below orphan_grace_min"
+    );
+
+    // The read ends: a full disk takes it too.
+    drop(reading);
+    pins.disk_full();
+    assert_eq!(evictor.pass().await.unwrap().deleted, 1);
+    assert!(!stored(&s, read).await);
+    assert_eq!(s.metadata.orphaned_size().await.unwrap(), 0);
 }
 
 #[tokio::test]
@@ -339,7 +407,11 @@ async fn orphaned_hello_short_of_room() -> (Harness, Arc<Gate>, Arc<super::Evict
     let room = Room::new(1000, 0);
     let setup = Setup {
         wrap: Some(Box::new(move |blob, metadata| {
-            let blob: Arc<dyn BlobStore> = Arc::new(Roomy { inner: blob, room });
+            let blob: Arc<dyn BlobStore> = Arc::new(Roomy {
+                inner: blob,
+                room,
+                outlive: false,
+            });
             let gated: Arc<dyn MetadataStore> = Arc::new(Gated {
                 inner: metadata,
                 gate: shared,

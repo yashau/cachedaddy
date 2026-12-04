@@ -55,6 +55,8 @@ pub(crate) struct CacheMetrics {
     /// the `principal`, a name from the configuration), `missing` (no credential; answered with
     /// the challenge), `refused` or `limited` (the address out of refusals).
     pub(crate) auth: Counter<u64>,
+    /// The Actions cache's uploads.
+    pub(crate) actions: ActionsMetrics,
     /// The stats history's counts: upstream bytes and failed calls.
     pub(crate) stats: Arc<Accumulator>,
 }
@@ -124,6 +126,28 @@ pub(crate) struct StorageMetrics {
     /// `cachedaddy.variants`: coded variants of a compressible document derived and stored, by
     /// `coding` (`zstd`, `br`, `gzip`).
     pub(crate) variants: Counter<u64>,
+}
+
+/// The Actions cache's uploads.
+#[derive(Debug, Clone)]
+pub(crate) struct ActionsMetrics {
+    /// `cachedaddy.actions.uploads_gone`: requests to an upload that was not there, by `cache`
+    /// and `reason`: `committed` (finalized already), `replaced` (it expired unused and another
+    /// save took its record), `expired` (unused past its time to live, removed, or never
+    /// reserved) or `incomplete` (finalized with nothing uploaded). Each is also logged at WARN.
+    pub(crate) uploads_gone: Counter<u64>,
+}
+
+impl ActionsMetrics {
+    fn new(meter: &Meter) -> Self {
+        Self {
+            uploads_gone: counter(
+                meter,
+                "cachedaddy.actions.uploads_gone",
+                "Requests to an Actions cache upload that was not there, by reason.",
+            ),
+        }
+    }
 }
 
 /// What a cache's policies held back: its minimum release age and denylist.
@@ -258,6 +282,7 @@ impl CacheMetrics {
             storage: StorageMetrics::new(meter),
             policy: PolicyMetrics::new(meter),
             replica: ReplicaMetrics::new(meter),
+            actions: ActionsMetrics::new(meter),
             auth: counter(
                 meter,
                 "cachedaddy.auth",
@@ -475,6 +500,7 @@ impl Metrics {
             .with_boundaries(DURATION_BUCKETS.to_vec())
             .build();
         telemetry.instrument(&meter);
+        tls(&meter);
         let stats = Arc::new(Accumulator::default());
         let cache = CacheMetrics::new(&meter, Arc::clone(&stats));
         let eviction = EvictionMetrics::new(&meter, Arc::clone(&stats));
@@ -525,6 +551,72 @@ impl Metrics {
             .map_err(|error| error.to_string())?;
         String::from_utf8(text).map_err(|error| error.to_string())
     }
+}
+
+/// The TLS handshakes cachedaddy-tls counts, read when the metrics are collected: by listener
+/// and group, those listeners refused, and the outbound ones by client, host and group (a
+/// classical group being a fallback) and those refused under `pq-only`.
+fn tls(meter: &Meter) {
+    meter
+        .u64_observable_counter("cachedaddy.tls.handshakes")
+        .with_description("TLS handshakes a listener completed, by key exchange group.")
+        .with_callback(|observer| {
+            for (listener, group, n) in cachedaddy_tls::counts().server {
+                observer.observe(
+                    n,
+                    &[
+                        KeyValue::new("listener", listener),
+                        KeyValue::new("group", group),
+                    ],
+                );
+            }
+        })
+        .build();
+    meter
+        .u64_observable_counter("cachedaddy.tls.refused")
+        .with_description(
+            "TLS handshakes a listener refused for want of a shared key exchange group: under \
+             pq-only, clients without X25519MLKEM768.",
+        )
+        .with_callback(|observer| {
+            for (listener, n) in cachedaddy_tls::counts().server_refused {
+                observer.observe(n, &[KeyValue::new("listener", listener)]);
+            }
+        })
+        .build();
+    meter
+        .u64_observable_counter("cachedaddy.tls.client.handshakes")
+        .with_description(
+            "Outbound TLS handshakes, by client, host and key exchange group; a classical group \
+             is a fallback from X25519MLKEM768.",
+        )
+        .with_callback(|observer| {
+            for (client, host, group, n) in cachedaddy_tls::counts().client {
+                observer.observe(
+                    n,
+                    &[
+                        KeyValue::new("client", client),
+                        KeyValue::new("host", host),
+                        KeyValue::new("group", group),
+                    ],
+                );
+            }
+        })
+        .build();
+    meter
+        .u64_observable_counter("cachedaddy.tls.client.refused")
+        .with_description(
+            "Outbound TLS handshakes refused under pq-only: the server offers no X25519MLKEM768.",
+        )
+        .with_callback(|observer| {
+            for (client, host, n) in cachedaddy_tls::counts().client_refused {
+                observer.observe(
+                    n,
+                    &[KeyValue::new("client", client), KeyValue::new("host", host)],
+                );
+            }
+        })
+        .build();
 }
 
 impl Drop for Metrics {

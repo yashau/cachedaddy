@@ -16,9 +16,10 @@ testing = []
 cachedaddy-api.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-# PostgreSQL only, on tokio, TLS with rustls on ring (like the rest of the binary) and Mozilla's
+# PostgreSQL only, on tokio, TLS with rustls on AWS-LC (its default provider, which offers
+# X25519MLKEM768 first: sqlx takes no TLS configuration of ours) and Mozilla's
 # roots built in; `migrate` and `macros` for the embedded migrations (`sqlx::migrate!`).
-sqlx = { workspace = true, features = ["macros", "migrate", "postgres", "runtime-tokio", "tls-rustls-ring-webpki"] }
+sqlx = { workspace = true, features = ["macros", "migrate", "postgres", "runtime-tokio", "tls-rustls-aws-lc-rs"] }
 tokio = { workspace = true, features = ["rt", "sync", "time"] }
 tracing.workspace = true
 

@@ -1,0 +1,4 @@
+GET /x HTTP/1.1
+content-length: 0
+connection: close, TE
+

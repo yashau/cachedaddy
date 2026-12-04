@@ -327,15 +327,11 @@ impl Replica {
             metrics,
             Inherited::default(),
         )
-        .await
         .unwrap();
         let address = server.addresses().await[0];
         if let Some(endpoint) = endpoint {
             let inherited = Inherited::from_sockets(socket.into_iter().collect());
-            server
-                .start_internal_from(endpoint, inherited)
-                .await
-                .unwrap();
+            server.start_internal_from(endpoint, inherited).unwrap();
         }
         Self {
             address,

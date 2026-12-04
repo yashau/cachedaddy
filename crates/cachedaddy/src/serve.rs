@@ -77,6 +77,7 @@ pub fn routes(
                 .map(Arc::new)
             },
             deny: deny_list(common, protocol_names.as_ref())?,
+            labels: cachedaddy_core::Labels::default(),
         });
     }
     Ok(RouteTable::new(routes)?.with_docs(config.docs))
@@ -190,6 +191,7 @@ pub fn eviction_limits(config: &Config, protocols: &[(CacheName, Arc<dyn Protoco
                         .or_else(|| retention.and_then(|r| r.max_idle)),
                     max_size_per_repository: retention.and_then(|r| r.max_size_per_repository),
                     outside_budget: retention.is_some_and(|r| !r.in_global_budget),
+                    uploads: retention.is_some(),
                 }
             })
             .collect(),
@@ -574,6 +576,7 @@ mod tests {
                     c.max_idle,
                     c.max_size_per_repository,
                     c.outside_budget,
+                    c.uploads,
                 )
             })
             .collect();
@@ -585,13 +588,15 @@ mod tests {
                     "actions",
                     Some(std::time::Duration::from_hours(168)),
                     Some(10 << 30),
+                    true,
                     true
                 ),
                 (
                     "budgeted",
                     Some(std::time::Duration::from_hours(24)),
                     Some(10 << 30),
-                    false
+                    false,
+                    true
                 ),
             ]
         );
@@ -688,7 +693,6 @@ mod tests {
             metrics,
             Inherited::default(),
         )
-        .await
         .unwrap();
         let mut stream = tokio::net::TcpStream::connect(server.addresses().await[0])
             .await

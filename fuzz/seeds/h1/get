@@ -1,0 +1,4 @@
+GET /npm/left-pad HTTP/1.1
+Host: npm.example.org
+Accept: */*
+
