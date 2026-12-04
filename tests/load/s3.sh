@@ -65,7 +65,9 @@
 # request), LOAD_S3_MID_MIB (100), LOAD_S3_BIG_MIB (1024), LOAD_S3_PREFIX (default
 # bench/<UTC date>/), LOAD_S3_PORT (the first of the ports used, 18300; LOAD_S3_ADMIN_PORT 28300),
 # LOAD_PROFILE_SECONDS (each profile's longest, 20); `fills`: LOAD_S3_FILLS (2000),
-# LOAD_S3_FILL_KIB (10), LOAD_S3_FILL_CLIENTS (32), and LOAD_S3_TARGETS chooses the stores.
+# LOAD_S3_FILL_KIB (10), LOAD_S3_FILL_CLIENTS (32), and LOAD_S3_TARGETS chooses the stores;
+# LOAD_S3_BLOB_EXTRA: lines added to every S3 unit's `[blob]` table (`upload_memory = "256MiB"`,
+# say), as a `setup` or `restart` starts it.
 # results.jsonl: {"step":"hit","target","scheme","file","streams","requests","seconds","req_s",
 # "mb_s","ttfb_p50_ms","ttfb_p99_ms","total_p50_ms","total_p99_ms","cpu_s","cpu_ms_per_req",
 # "cpu_s_per_gb","not_200","peers","http","s3_handshakes"}; {"step":"fill","target","file","bytes",
@@ -104,6 +106,7 @@ PROFILE_SECONDS=${LOAD_PROFILE_SECONDS:-20}
 FILLS=${LOAD_S3_FILLS:-2000}
 FILL_KIB=${LOAD_S3_FILL_KIB:-10}
 FILL_CLIENTS=${LOAD_S3_FILL_CLIENTS:-32}
+BLOB_EXTRA=${LOAD_S3_BLOB_EXTRA:-}
 NAME=s3.load.example.test
 case $PREFIX in */) ;; *) PREFIX=$PREFIX/ ;; esac
 case $PREFIX in /* | *..* | "") echo "LOAD_S3_PREFIX must be a relative key prefix" >&2; exit 2 ;; esac
@@ -335,10 +338,10 @@ start_unit() { # <store> <fresh>
   local store=$1 env=-
   [ "$store" = fs ] || env=$(env_of "$store")
   on_server "$UNIT-$store" "$DIR" "$BINARY" "$store" "$(port_of "$store")" "$(admin_of "$store")" \
-    "$PORT" "$SERVER_CPUS" "$NAME" "$env" "$PREFIX$store/" "$2" <<'EOF'
+    "$PORT" "$SERVER_CPUS" "$NAME" "$env" "$PREFIX$store/" "$2" "$BLOB_EXTRA" <<'EOF'
 set -eu
 unit=$1 dir=$HOME/$2 binary=$HOME/$3 store=$4 port=$5 admin=$6 origin=$7 cpus=$8 name=$9 env=${10} prefix=${11}
-fresh=${12}
+fresh=${12} extra=${13}
 sudo systemctl stop "$unit" 2>/dev/null || true; sudo systemctl reset-failed "$unit" 2>/dev/null || true
 data=$dir/data/$store
 if [ "$fresh" = 1 ] && [ -d "$data" ]; then rm -r --one-file-system -- "$data"; fi
@@ -349,7 +352,8 @@ else
   blob=$(sudo cat "$env" | (set -a; eval "$(cat)"; set +a
     printf '[blob]\ntype = "s3"\nendpoint = "%s"\nregion = "%s"\nbucket = "%s"\nprefix = "%s"\n' \
       "$S3_ENDPOINT" "${S3_REGION:-${AWS_REGION:-us-east-1}}" "$S3_BUCKET" "$prefix"
-    if [ -n "${S3_CA_FILE:-}" ]; then printf 'ca_file = "%s"\n' "$S3_CA_FILE"; fi))
+    if [ -n "${S3_CA_FILE:-}" ]; then printf 'ca_file = "%s"\n' "$S3_CA_FILE"; fi
+    if [ -n "$extra" ]; then printf '%s\n' "$extra"; fi))
 fi
 cat >"$dir/config-$store.toml" <<TOML
 [log]
