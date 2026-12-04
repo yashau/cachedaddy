@@ -386,7 +386,12 @@ async fn metrics_collections_reach_the_exporter() {
         opentelemetry::KeyValue::new("cache", "npm"),
         opentelemetry::KeyValue::new("ecosystem", "npm"),
     ];
-    metrics.cache.requests.hits.add(3, &attributes);
+    metrics
+        .cache
+        .requests
+        .tallies
+        .series(&attributes)
+        .add(crate::metrics::Count::Hit, 3);
     metrics.flush().await;
     telemetry.shutdown(soon()).await;
     let collections = recorder.metric_batches();

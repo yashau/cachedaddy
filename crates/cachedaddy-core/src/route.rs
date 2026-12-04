@@ -66,9 +66,20 @@ pub struct UploadsCap {
 
 /// A route's `cache` and `ecosystem` metric attributes, made once. Their strings are
 /// [`interned`], so the clones a request's counters and histograms take are copies of a pointer:
-/// a shared reference count would be one cache line every core's requests write to.
+/// a shared reference count would be one cache line every core's requests write to. Also the
+/// route's request counts, found once ([`crate::metrics::Tallies`]).
 #[derive(Debug, Default)]
-pub struct Labels(OnceLock<[KeyValue; 2]>);
+pub struct Labels {
+    made: OnceLock<Made>,
+    tally: crate::metrics::TallySlot,
+}
+
+#[derive(Debug)]
+struct Made {
+    attributes: [KeyValue; 2],
+    /// The interned name and ecosystem: one pointer each per distinct string, for ever.
+    names: (&'static str, &'static str),
+}
 
 /// `name`, kept for the life of the process: each distinct name is leaked once, the first time
 /// it is seen, so configurations reloaded again and again leak no more than their names.
@@ -86,11 +97,30 @@ pub(crate) fn interned(name: &str) -> &'static str {
 impl Route {
     /// Its `cache` and `ecosystem` metric attributes.
     pub(crate) fn labels(&self) -> &[KeyValue; 2] {
-        self.labels.0.get_or_init(|| {
-            [
-                KeyValue::new("cache", interned(self.name.as_str())),
-                KeyValue::new("ecosystem", interned(self.ecosystem.as_str())),
-            ]
+        &self.made().attributes
+    }
+
+    /// The interned `cache` and `ecosystem` of [`Route::labels`]: equal strings are one pointer.
+    pub(crate) fn label_names(&self) -> (&'static str, &'static str) {
+        self.made().names
+    }
+
+    /// Where its request counts are kept, once found.
+    pub(crate) fn tally_slot(&self) -> &crate::metrics::TallySlot {
+        &self.labels.tally
+    }
+
+    fn made(&self) -> &Made {
+        self.labels.made.get_or_init(|| {
+            let cache = interned(self.name.as_str());
+            let ecosystem = interned(self.ecosystem.as_str());
+            Made {
+                attributes: [
+                    KeyValue::new("cache", cache),
+                    KeyValue::new("ecosystem", ecosystem),
+                ],
+                names: (cache, ecosystem),
+            }
         })
     }
 

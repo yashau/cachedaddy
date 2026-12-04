@@ -156,7 +156,7 @@ fn prefixes(texts: &[&str]) -> Vec<AddrPrefix> {
         .collect()
 }
 
-fn route(name: &str, hosts: &[&str], prefix: &str) -> Route {
+pub(crate) fn route(name: &str, hosts: &[&str], prefix: &str) -> Route {
     Route {
         name: CacheName::new(name).unwrap(),
         ecosystem: "echo".to_owned(),
