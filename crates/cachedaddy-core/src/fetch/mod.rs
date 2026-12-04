@@ -68,7 +68,7 @@ use self::stream::{next, unfold};
 use self::upstream::{Answer, Client, Failure};
 use crate::body::Body;
 use crate::handler::{Handler, Outcome, Response, Served, Verbatim};
-use crate::leases::{Holding, ReadMark};
+use crate::leases::{Holding, ReadMark, ReadMarks};
 use crate::metrics::{CacheMetrics, Metrics};
 use crate::pins::{Pin, Pins};
 use crate::route::Route;
@@ -256,6 +256,8 @@ struct Inner {
     /// Told each time a fetch leaves `flights`.
     left: watch::Sender<()>,
     pins: Arc<Pins>,
+    /// The reads of blobs going on, marked on the coordinator once they last.
+    reads: ReadMarks,
     spool: PathBuf,
     metrics: CacheMetrics,
     /// Upstream hosts' failures warned of, per cache.
@@ -304,6 +306,7 @@ impl Fetcher {
         let inner = Arc::new(Inner {
             blob,
             metadata,
+            reads: ReadMarks::new(Arc::clone(&coordinator)),
             coordinator,
             client,
             memory,
@@ -591,10 +594,7 @@ fn length(value: u64) -> HeaderValue {
 }
 
 fn attributes(route: &Route) -> [KeyValue; 2] {
-    [
-        KeyValue::new("cache", route.name.as_str().to_owned()),
-        KeyValue::new("ecosystem", route.ecosystem.clone()),
-    ]
+    route.labels().clone()
 }
 
 /// The upstream fields an entry keeps.
@@ -1133,11 +1133,7 @@ impl Inner {
     /// A read of `digest` from the blob store, to be marked where every replica's sweep sees it
     /// once it has lasted half the shortest orphan grace ([`ReadMark`]).
     fn read_mark(&self, digest: Digest) -> ReadMark {
-        ReadMark::start(
-            Arc::clone(&self.coordinator),
-            digest,
-            self.pins.orphan_grace() / 2,
-        )
+        self.reads.start(digest, self.pins.orphan_grace() / 2)
     }
 
     async fn serve(

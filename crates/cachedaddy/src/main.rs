@@ -289,7 +289,8 @@ fn serve(
         let log = &loaded.config.log;
         let telemetry = Telemetry::new();
         let exporters = !loaded.config.exporter.is_empty();
-        let level = match logging::init(
+        // `_flush` is held to the end: dropping it writes the lines still buffered.
+        let (level, _flush) = match logging::init(
             log_format.unwrap_or(log.format),
             log_level.as_deref().unwrap_or(&log.level),
             log.access,

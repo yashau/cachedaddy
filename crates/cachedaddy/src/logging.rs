@@ -14,29 +14,44 @@ use tracing_subscriber::{EnvFilter, Layer as _, reload};
 
 use crate::config::LogFormat;
 
+mod json;
+mod out;
+
+pub use out::Flush;
+use out::Stdout;
+
 /// Installs the process's log subscriber: `format` to stdout, filtered by `level` (a mode, or
 /// `tracing` filter directives; see [`log_level::filter`]) and, unless `access`, without the
 /// access lines; and `telemetry`'s layer for the exporters, which sees what `level` passes (the
 /// access lines too: each exporter chooses its own). `exporters` says whether any exporter is
 /// configured: without one, the core's spans are never created. The spans never reach stdout,
 /// whose lines stay as they are. Panics are logged too, as error lines (target
-/// `cachedaddy::panic`). Returns the level, to change while the process runs.
+/// `cachedaddy::panic`). Returns the level, to change while the process runs, and for JSON
+/// lines, which reach stdout through a writer thread ([`out`]), the [`Flush`] to keep until the
+/// process is done: dropping it writes what is left.
 ///
 /// # Errors
 ///
-/// If `level` is not a level, or a subscriber is already installed.
+/// If `level` is not a level, the writer thread cannot start, or a subscriber is already
+/// installed.
 pub fn init(
     format: LogFormat,
     level: &str,
     access: bool,
     telemetry: &Telemetry,
     exporters: bool,
-) -> Result<Arc<LogLevel>, String> {
-    let (subscriber, level) =
-        subscriber(format, level, access, telemetry, exporters, std::io::stdout)?;
+) -> Result<(Arc<LogLevel>, Option<Flush>), String> {
+    let (writer, flush) = match format {
+        LogFormat::Json => {
+            let (out, flush) = out::Out::stdout().map_err(|error| error.to_string())?;
+            (Stdout::Gathered(out), Some(flush))
+        }
+        LogFormat::Pretty => (Stdout::Direct, None),
+    };
+    let (subscriber, level) = subscriber(format, level, access, telemetry, exporters, writer)?;
     subscriber.try_init().map_err(|error| error.to_string())?;
     cachedaddy_core::telemetry::log_panics();
-    Ok(level)
+    Ok((level, flush))
 }
 
 /// The subscriber [`init`] installs, writing to `writer`, and its level.
@@ -59,6 +74,7 @@ where
     let stdout = match format {
         LogFormat::Json => tracing_subscriber::fmt::layer()
             .json()
+            .event_format(json::Lines::new())
             .with_writer(writer)
             .with_filter(to_stdout)
             .boxed(),
