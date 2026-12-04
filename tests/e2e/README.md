@@ -228,6 +228,49 @@ from the internet, most of it the toolchain (each fetch of the project is 12 MB)
   - a refused `cargo publish`.
 - `stop` disables the unit and deletes its data.
 
+## The RubyGems cache
+
+[rubygems.sh](rubygems.sh) runs on its own unit (`cachedaddy-rubygems`, plain HTTP on port
+18151, admin on `127.0.0.1:28151`, data in `/var/lib/cachedaddy-rubygems`): RubyGems.org at
+`/rubygems`. It needs `E2E_SERVER`, `E2E_CLIENT` and the binary; the client gets Ruby, Bundler
+and a compiler from its own distribution (apt). `E2E_RUBYGEMS_*` at its top change the port, the
+Gemfile's gems, the parallel run, Bundler's `--jobs` and the gem `minage` expects a young release
+of. Each run of the project fetches its gems and `/versions` (24 MB), so a whole round is a few
+hundred MB from the internet:
+
+```sh
+./rubygems.sh setup client direct fresh install source parallel revalidate gem extras minage stop
+```
+
+- `direct` runs `bundle install` for a Gemfile of Rails, Puma, sqlite3, Sidekiq and rspec-rails,
+  straight from RubyGems.org, into an empty Bundler home and path.
+- `install` runs `bundle install` through the cache as Bundler's mirror of RubyGems.org
+  (`bundle config set mirror.https://rubygems.org`), and compares every `.gem`'s sha256 and the
+  `Gemfile.lock` with the direct run's:
+  - cold, resolving with no lockfile;
+  - warm, frozen to the direct run's lockfile, which must make no upstream request.
+- `source` installs with the cache as the Gemfile's `source`.
+- `parallel` runs 16 cold frozen `bundle cache --no-install` at once (resolving and downloading
+  every gem as `bundle install` does, without building extensions), each with its own Bundler
+  home and path, compares each run's gems with the direct run's, and counts the upstream
+  fetches (answers with a body; a run past `index_ttl` may also revalidate, 304) against the
+  objects. Each Bundler holds about 265 MB: on a 4 GB client the OOM killer may take a few once
+  their gems are down, which the step reports apart.
+- `revalidate` installs twice with one Bundler home: the second asks `/versions` by range from
+  its copy's size, with its `ETag`, and the cache answers 206 or 304.
+- `gem` adds the cache with `gem sources --add` and installs a gem with `gem install`.
+- `extras` checks:
+  - `/versions` whole (its `ETag` the file's MD5, its `Repr-Digest` its SHA-256), by range (206
+    with the whole file's digest), and with its `ETag` (304);
+  - a gem against its info file's `checksum`;
+  - a missing gem's remembered 404;
+  - a refused `gem push`, push and yank (405) without asking upstream.
+- `minage` restarts the unit with a 3-day `[min_age]`: the young versions of a gem released often
+  (aws-sdk-core) are left out of its info file, whose `ETag` is still its MD5; `bundle lock`
+  resolves an older one, a pin of the newest fails, and its `.gem` is 404. The unit is restarted
+  without it.
+- `stop` disables the unit and deletes its data.
+
 ## The Composer cache
 
 [composer.sh](composer.sh) runs on its own unit (`cachedaddy-composer`, plain HTTP on port

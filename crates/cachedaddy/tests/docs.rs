@@ -21,6 +21,7 @@
     feature = "proto-oci",
     feature = "proto-pypi",
     feature = "proto-rpm",
+    feature = "proto-rubygems",
     feature = "proto-tuf",
     feature = "auth-static",
     feature = "blob-fs",
@@ -90,6 +91,12 @@ name = "tuf"
 type = "tuf"
 hosts = ["cache.example.org"]
 path_prefix = "/tuf"
+
+[[cache]]
+name = "rubygems"
+type = "rubygems"
+hosts = ["cache.example.org"]
+path_prefix = "/rubygems"
 
 [[cache]]
 name = "github-releases"
@@ -378,7 +385,7 @@ async fn every_setting_reads_as_the_readme_and_the_design_word_it() {
         seen,
         [
             "actions", "apk", "apt", "composer", "crates", "git", "go", "helm", "http", "maven",
-            "npm", "oci", "pypi", "rpm", "tuf"
+            "npm", "oci", "pypi", "rpm", "rubygems", "tuf"
         ],
         "every protocol in the box describes itself here"
     );
