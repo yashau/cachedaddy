@@ -12,6 +12,5 @@
 1201 crates/cachedaddy-core/src/fetch/tests/write.rs
 1546 crates/cachedaddy-core/src/fetch/upstream.rs
 1027 crates/cachedaddy-core/src/router.rs
-1429 crates/cachedaddy-core/src/settings.rs
 1514 crates/cachedaddy-core/src/tests.rs
 2102 crates/cachedaddy/src/config_tests.rs
