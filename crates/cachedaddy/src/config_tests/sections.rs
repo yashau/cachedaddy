@@ -453,3 +453,69 @@ fn listener_limits_are_checked() {
         ]
     );
 }
+
+/// `timeout` and `ca_file` in a `[[dns]]` or `[[auth]]` table are the plugin's: only an
+/// exporter's are the core's. Each reaches the plugin's settings, and `check-config` prints it
+/// once, with none of an exporter's keys.
+#[test]
+fn a_dns_or_auth_tables_timeout_and_ca_file_are_the_plugins() {
+    let text = format!(
+        "{MINIMAL}\n{}",
+        r#"
+        [[dns]]
+        name = "primary"
+        type = "dummy"
+        timeout = "7s"
+        ca_file = "/etc/cachedaddy/dns-ca.pem"
+
+        [[auth]]
+        name = "tokens"
+        type = "dummy"
+        timeout = "9s"
+        ca_file = "/etc/cachedaddy/auth-ca.pem"
+        "#
+    );
+    let config = loaded(&text, &[]).config;
+    let printed = [
+        (
+            toml::to_string(&config.dns[0]).unwrap(),
+            &config.dns[0].settings,
+            "7s",
+            "dns",
+        ),
+        (
+            toml::to_string(&config.auth[0]).unwrap(),
+            &config.auth[0].settings,
+            "9s",
+            "auth",
+        ),
+    ];
+    for (printed, settings, timeout, kind) in printed {
+        assert_eq!(
+            settings.get("timeout").and_then(|v| v.as_str()),
+            Some(timeout),
+            "{settings:?}"
+        );
+        let ca_file = format!("/etc/cachedaddy/{kind}-ca.pem");
+        assert_eq!(
+            settings.get("ca_file").and_then(|v| v.as_str()),
+            Some(ca_file.as_str()),
+            "{settings:?}"
+        );
+        for key in ["timeout", "ca_file"] {
+            let lines = printed
+                .lines()
+                .filter(|line| line.starts_with(&format!("{key} =")))
+                .count();
+            assert_eq!(lines, 1, "{key} printed once: {printed}");
+        }
+        for key in ["queue_size", "batch_size", "batch_interval", "access"] {
+            assert!(
+                !printed
+                    .lines()
+                    .any(|line| line.starts_with(&format!("{key} ="))),
+                "no exporter key {key}: {printed}"
+            );
+        }
+    }
+}
