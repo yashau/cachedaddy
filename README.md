@@ -17,7 +17,7 @@
 </p>
 
 <p align="center">
-  🎬 <b>self-hosted Actions cache</b> &nbsp;·&nbsp; 🔀 <b>replicas that stream to each other</b><br>
+  🎬 <b>self-hosted Actions cache</b> &nbsp;·&nbsp; 🔀 <b>streams another replica's fetch while it's still arriving</b><br>
   🔐 <b>verified before stored</b> &nbsp;·&nbsp; 🔁 <b>one upstream fetch per object</b><br>
   ⚡ <b>measured against nginx</b> &nbsp;·&nbsp; 🦀 <b>one binary, one TOML file</b>
 </p>
@@ -63,14 +63,12 @@ against GitHub's keys: a forged or expired one is refused. It needs a patched ru
 artifact calls pass through the cache too, so run it where that is acceptable, or as replicas
 ([design](docs/design.md#github-actions-cache)).
 
-### 🔀 Replicas that stream to each other
+### 🔀 Streams from another replica's fetch in flight
 
-Run any number of stateless replicas on one S3-compatible bucket and PostgreSQL. When clients on
-several replicas miss the same object at once, one replica fetches it from upstream and the
-others stream it from that replica while it is still arriving: their clients get bytes as they
-land, checked against the same digests, and upstream is asked once. The lease that holds the
-fetch names the replica fetching, so there is no peer list to maintain
-([design](docs/design.md#coalescing)).
+When clients on several replicas miss the same object, one replica fetches it and the others
+stream from that fetch as it arrives, so upstream is asked once fleet-wide and no client waits
+for the fill to finish. Each replica checks the bytes against the same digests, and the fetch's
+lease names who is fetching, so there is no peer list to keep ([design](docs/design.md#coalescing)).
 
 Say a release branch merges and 40 runners, spread over three replicas, pull the same new 2 GB
 image at once. One replica fetches it from upstream; the other two each open one stream from it
@@ -487,7 +485,7 @@ The full list, by area. Click to expand.
 </details>
 
 <details>
-<summary><b>🔀 Replicas</b>: stateless, leases with fencing tokens, streaming between replicas</summary>
+<summary><b>🖥️ Replicas</b>: stateless, on shared S3 and PostgreSQL, leases with fencing tokens</summary>
 
 - 🧱 **Stateless replicas** behind any load balancer, sharing an S3 bucket and PostgreSQL; add,
   kill or reschedule one at any time.
