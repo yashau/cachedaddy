@@ -1488,6 +1488,370 @@
         ]
       }
     },
+    "/rubygems/gems/{file}": {
+      "get": {
+        "operationId": "rubygems-3-get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "file",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "the object, from the cache or fetched upstream now"
+          },
+          "404": {
+            "description": "not here, or a path the cache does not serve"
+          },
+          "default": {
+            "description": "an error, worded as the ecosystem's clients read errors"
+          }
+        },
+        "summary": "A gem, `<name>-<version>[-<platform>].gem`, verified against its checksum",
+        "tags": [
+          "rubygems"
+        ]
+      },
+      "head": {
+        "operationId": "rubygems-3-head",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "file",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "the object, from the cache or fetched upstream now"
+          },
+          "404": {
+            "description": "not here, or a path the cache does not serve"
+          },
+          "default": {
+            "description": "an error, worded as the ecosystem's clients read errors"
+          }
+        },
+        "summary": "A gem, `<name>-<version>[-<platform>].gem`, verified against its checksum",
+        "tags": [
+          "rubygems"
+        ]
+      }
+    },
+    "/rubygems/info/{gem}": {
+      "get": {
+        "operationId": "rubygems-1-get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "gem",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "the object, from the cache or fetched upstream now"
+          },
+          "404": {
+            "description": "not here, or a path the cache does not serve"
+          },
+          "default": {
+            "description": "an error, worded as the ecosystem's clients read errors"
+          }
+        },
+        "summary": "A gem's versions, dependencies and checksums; read by range",
+        "tags": [
+          "rubygems"
+        ]
+      },
+      "head": {
+        "operationId": "rubygems-1-head",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "gem",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "the object, from the cache or fetched upstream now"
+          },
+          "404": {
+            "description": "not here, or a path the cache does not serve"
+          },
+          "default": {
+            "description": "an error, worded as the ecosystem's clients read errors"
+          }
+        },
+        "summary": "A gem's versions, dependencies and checksums; read by range",
+        "tags": [
+          "rubygems"
+        ]
+      }
+    },
+    "/rubygems/latest_specs.4.8.gz": {
+      "get": {
+        "operationId": "rubygems-6-get",
+        "responses": {
+          "200": {
+            "description": "the object, from the cache or fetched upstream now"
+          },
+          "404": {
+            "description": "not here, or a path the cache does not serve"
+          },
+          "default": {
+            "description": "an error, worded as the ecosystem's clients read errors"
+          }
+        },
+        "summary": "Every gem's latest versions, gzipped Marshal",
+        "tags": [
+          "rubygems"
+        ]
+      },
+      "head": {
+        "operationId": "rubygems-6-head",
+        "responses": {
+          "200": {
+            "description": "the object, from the cache or fetched upstream now"
+          },
+          "404": {
+            "description": "not here, or a path the cache does not serve"
+          },
+          "default": {
+            "description": "an error, worded as the ecosystem's clients read errors"
+          }
+        },
+        "summary": "Every gem's latest versions, gzipped Marshal",
+        "tags": [
+          "rubygems"
+        ]
+      }
+    },
+    "/rubygems/names": {
+      "get": {
+        "operationId": "rubygems-2-get",
+        "responses": {
+          "200": {
+            "description": "the object, from the cache or fetched upstream now"
+          },
+          "404": {
+            "description": "not here, or a path the cache does not serve"
+          },
+          "default": {
+            "description": "an error, worded as the ecosystem's clients read errors"
+          }
+        },
+        "summary": "Every gem's name",
+        "tags": [
+          "rubygems"
+        ]
+      },
+      "head": {
+        "operationId": "rubygems-2-head",
+        "responses": {
+          "200": {
+            "description": "the object, from the cache or fetched upstream now"
+          },
+          "404": {
+            "description": "not here, or a path the cache does not serve"
+          },
+          "default": {
+            "description": "an error, worded as the ecosystem's clients read errors"
+          }
+        },
+        "summary": "Every gem's name",
+        "tags": [
+          "rubygems"
+        ]
+      }
+    },
+    "/rubygems/prerelease_specs.4.8.gz": {
+      "get": {
+        "operationId": "rubygems-7-get",
+        "responses": {
+          "200": {
+            "description": "the object, from the cache or fetched upstream now"
+          },
+          "404": {
+            "description": "not here, or a path the cache does not serve"
+          },
+          "default": {
+            "description": "an error, worded as the ecosystem's clients read errors"
+          }
+        },
+        "summary": "Every gem's pre-release versions, gzipped Marshal",
+        "tags": [
+          "rubygems"
+        ]
+      },
+      "head": {
+        "operationId": "rubygems-7-head",
+        "responses": {
+          "200": {
+            "description": "the object, from the cache or fetched upstream now"
+          },
+          "404": {
+            "description": "not here, or a path the cache does not serve"
+          },
+          "default": {
+            "description": "an error, worded as the ecosystem's clients read errors"
+          }
+        },
+        "summary": "Every gem's pre-release versions, gzipped Marshal",
+        "tags": [
+          "rubygems"
+        ]
+      }
+    },
+    "/rubygems/quick/Marshal.4.8/{file}": {
+      "get": {
+        "operationId": "rubygems-4-get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "file",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "the object, from the cache or fetched upstream now"
+          },
+          "404": {
+            "description": "not here, or a path the cache does not serve"
+          },
+          "default": {
+            "description": "an error, worded as the ecosystem's clients read errors"
+          }
+        },
+        "summary": "A gem's specification, `<name>-<version>[-<platform>].gemspec.rz`",
+        "tags": [
+          "rubygems"
+        ]
+      },
+      "head": {
+        "operationId": "rubygems-4-head",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "file",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "the object, from the cache or fetched upstream now"
+          },
+          "404": {
+            "description": "not here, or a path the cache does not serve"
+          },
+          "default": {
+            "description": "an error, worded as the ecosystem's clients read errors"
+          }
+        },
+        "summary": "A gem's specification, `<name>-<version>[-<platform>].gemspec.rz`",
+        "tags": [
+          "rubygems"
+        ]
+      }
+    },
+    "/rubygems/specs.4.8.gz": {
+      "get": {
+        "operationId": "rubygems-5-get",
+        "responses": {
+          "200": {
+            "description": "the object, from the cache or fetched upstream now"
+          },
+          "404": {
+            "description": "not here, or a path the cache does not serve"
+          },
+          "default": {
+            "description": "an error, worded as the ecosystem's clients read errors"
+          }
+        },
+        "summary": "Every gem's versions, gzipped Marshal",
+        "tags": [
+          "rubygems"
+        ]
+      },
+      "head": {
+        "operationId": "rubygems-5-head",
+        "responses": {
+          "200": {
+            "description": "the object, from the cache or fetched upstream now"
+          },
+          "404": {
+            "description": "not here, or a path the cache does not serve"
+          },
+          "default": {
+            "description": "an error, worded as the ecosystem's clients read errors"
+          }
+        },
+        "summary": "Every gem's versions, gzipped Marshal",
+        "tags": [
+          "rubygems"
+        ]
+      }
+    },
+    "/rubygems/versions": {
+      "get": {
+        "operationId": "rubygems-0-get",
+        "responses": {
+          "200": {
+            "description": "the object, from the cache or fetched upstream now"
+          },
+          "404": {
+            "description": "not here, or a path the cache does not serve"
+          },
+          "default": {
+            "description": "an error, worded as the ecosystem's clients read errors"
+          }
+        },
+        "summary": "Every gem's versions, appended to; read by range",
+        "tags": [
+          "rubygems"
+        ]
+      },
+      "head": {
+        "operationId": "rubygems-0-head",
+        "responses": {
+          "200": {
+            "description": "the object, from the cache or fetched upstream now"
+          },
+          "404": {
+            "description": "not here, or a path the cache does not serve"
+          },
+          "default": {
+            "description": "an error, worded as the ecosystem's clients read errors"
+          }
+        },
+        "summary": "Every gem's versions, appended to; read by range",
+        "tags": [
+          "rubygems"
+        ]
+      }
+    },
     "/terraform/modules/{host}/{namespace}/{name}/{system}/versions": {
       "get": {
         "operationId": "terraform-3-get",
@@ -2684,6 +3048,14 @@
         "url": "https://github.com/yashau/cachedaddy/blob/main/docs/design.md#pypi"
       },
       "name": "pypi"
+    },
+    {
+      "description": "The RubyGems gem server (compact index) cache at `https://cache.example.org/rubygems/`. No credentials needed.",
+      "externalDocs": {
+        "description": "RubyGems gem server (compact index): layout, freshness and every client's settings",
+        "url": "https://github.com/yashau/cachedaddy/blob/main/docs/design.md#rubygems"
+      },
+      "name": "rubygems"
     },
     {
       "description": "The Terraform and OpenTofu provider mirror and module registry cache at `https://cache.example.org/terraform/`. No credentials needed.",

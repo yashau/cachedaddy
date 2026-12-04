@@ -368,6 +368,7 @@ dependencies = [
  "cachedaddy-proto-oci",
  "cachedaddy-proto-pypi",
  "cachedaddy-proto-rpm",
+ "cachedaddy-proto-rubygems",
  "cachedaddy-proto-terraform",
  "cachedaddy-proto-tuf",
  "clap",
@@ -378,6 +379,7 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
+ "md-5",
  "ring",
  "rustix 1.1.6",
  "serde",
@@ -720,6 +722,7 @@ dependencies = [
  "cachedaddy-proto-npm",
  "cachedaddy-proto-oci",
  "cachedaddy-proto-pypi",
+ "cachedaddy-proto-rubygems",
  "cachedaddy-proto-terraform",
  "cachedaddy-proto-tuf",
  "http",
@@ -937,6 +940,19 @@ dependencies = [
  "cachedaddy-api",
  "cachedaddy-mirror",
  "quick-xml",
+ "serde",
+ "sha2",
+ "toml",
+]
+
+[[package]]
+name = "cachedaddy-proto-rubygems"
+version = "0.0.0"
+dependencies = [
+ "base64 0.23.1",
+ "cachedaddy-api",
+ "http",
+ "md-5",
  "serde",
  "sha2",
  "toml",

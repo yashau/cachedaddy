@@ -21,6 +21,7 @@
     feature = "proto-oci",
     feature = "proto-pypi",
     feature = "proto-rpm",
+    feature = "proto-rubygems",
     feature = "proto-terraform",
     feature = "proto-tuf",
     feature = "auth-static",
@@ -97,6 +98,12 @@ name = "tuf"
 type = "tuf"
 hosts = ["cache.example.org"]
 path_prefix = "/tuf"
+
+[[cache]]
+name = "rubygems"
+type = "rubygems"
+hosts = ["cache.example.org"]
+path_prefix = "/rubygems"
 
 [[cache]]
 name = "github-releases"
@@ -185,7 +192,7 @@ const HOSTS: [&str; 9] = [
 ];
 
 /// Every protocol in the box, each of which the sample holds a cache of.
-const PROTOCOLS: [&str; 16] = [
+const PROTOCOLS: [&str; 17] = [
     "actions",
     "apk",
     "apt",
@@ -200,6 +207,7 @@ const PROTOCOLS: [&str; 16] = [
     "oci",
     "pypi",
     "rpm",
+    "rubygems",
     "terraform",
     "tuf",
 ];
