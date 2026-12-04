@@ -32,6 +32,7 @@
 mod config;
 mod conn;
 mod direct;
+mod hedge;
 mod sign;
 mod uploads;
 
@@ -177,7 +178,13 @@ impl S3BlobStore {
             .unwrap_or_else(|| "us-east-1".to_owned());
         let keys = Arc::new(sign::Keys::new(&bucket_url, &region));
         let pool = own_connections(config, &bucket_url, keys.host(), &host, extra);
-        let signer = HttpClient::new(sign::Signer::new(client, Arc::clone(&keys), pool.clone()));
+        let hedge = config.hedge_after.map(|after| after.0);
+        let signer = HttpClient::new(sign::Signer::new(
+            client,
+            Arc::clone(&keys),
+            pool.clone(),
+            hedge,
+        ));
         let uploads = uploads::Uploads {
             client: signer.clone(),
             bucket_url: bucket_url.clone(),
@@ -198,7 +205,7 @@ impl S3BlobStore {
         let reads = builder
             .with_skip_signature(true)
             .with_credentials(Arc::clone(s3.credentials()))
-            .with_http_connector(sign::Connector(Arc::clone(&keys), pool))
+            .with_http_connector(sign::Connector(Arc::clone(&keys), pool, hedge))
             .with_client_options(options)
             .build()
             .map_err(backend)?;

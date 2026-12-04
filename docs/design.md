@@ -1142,6 +1142,19 @@ needs:
   at 32 clients, four each), the CPU per small hit fell from 0.20 to 0.17 ms and futex calls
   from 6 to 10% of the profile to 5 to 7%; the hits per second stay the RGW's (12k to 16k), and
   large hits and fills are unchanged.
+- **Hedged reads** (`hedge_after`, off by default). A slow first byte from S3 is usually one
+  slow server behind the endpoint (a cold disk, a busy gateway), not a slow store. With
+  `hedge_after` set, a `GetObject` whose answer has not begun within that long is sent once
+  more, on another connection, and whichever answer begins first is read; the other request is
+  dropped and its connection closed. A failure of one waits for the other (both failing give the
+  first's error). Only the wait for the head is hedged, never a body, and only `GET`s to the
+  bucket's host: `HeadObject`, puts and multipart requests are never sent twice. Each hedge is a
+  second request, so the threshold belongs above the store's usual time to first byte (its p95
+  or p99); unset, a read costs one branch more, and set, one timer per `GetObject`, nothing per
+  chunk. Against a healthy RGW (`s3.sh` hits, two runs each, off against `10ms` and `2ms`) it
+  changed nothing measurable: 0.16 to 0.21 ms of CPU per small hit and a small hit's p99 of 1.5
+  to 4.7 ms either way. That RGW has no slow server to hedge around; the tests show the case it
+  is for, an answer 2 s late replaced by another after `hedge_after`.
 - **Puts.** The core calls `put` once the body is in the spool and verified, with a stream that
   reads it back. An object already there with the same size makes a put a no-op (another size
   is refused). A body up to `part_size` is read into memory, checked against its size, and sent
@@ -1270,6 +1283,7 @@ is fetched again.
 | `upload_parts` | `4`, 1 to 16 | the most parts of one multipart put sent at once, while `upload_memory` has room for them |
 | `abort_uploads_after` | `1d`, at least `1m` | incomplete multipart uploads under the prefix older than this are aborted (*Interrupted uploads*); keep it far above the longest put |
 | `connect_timeout` | `10s`, at least `1s` | how long opening a connection, TCP and TLS, may take |
+| `hedge_after` | none (off), at least `1ms`, below `read_timeout` | a `GetObject` with no answer this long is sent once more on another connection, and the first answer to begin is read (*Hedged reads*, above) |
 | `read_timeout` | `30s`, at least `1s` | how long a request may go without receiving a byte: until its answer begins (a put's whole body or part goes up in that time), then between reads of its body; a stalled read resumes where it stopped (*Timeouts*, above) |
 
 With no keys, `object_store`'s chain reads `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` and

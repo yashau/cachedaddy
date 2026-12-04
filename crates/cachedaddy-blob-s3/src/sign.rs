@@ -23,7 +23,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, PoisonError, RwLock};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use aws_lc_rs::{digest, hmac};
 
@@ -462,11 +462,32 @@ pub(crate) struct Signer {
     inner: HttpClient,
     keys: Arc<Keys>,
     pool: Option<Arc<Pool>>,
+    /// `hedge_after`: a `GET` to the bucket's host is hedged ([`crate::hedge`]).
+    hedge: Option<Duration>,
 }
 
 impl Signer {
-    pub(crate) fn new(inner: HttpClient, keys: Arc<Keys>, pool: Option<Arc<Pool>>) -> Self {
-        Self { inner, keys, pool }
+    pub(crate) fn new(
+        inner: HttpClient,
+        keys: Arc<Keys>,
+        pool: Option<Arc<Pool>>,
+        hedge: Option<Duration>,
+    ) -> Self {
+        Self {
+            inner,
+            keys,
+            pool,
+            hedge,
+        }
+    }
+
+    /// Sends a signed request for the bucket's host: on the store's own connections, or through
+    /// reqwest when there are none.
+    async fn send(&self, request: HttpRequest) -> Result<HttpResponse, HttpError> {
+        match &self.pool {
+            Some(pool) => pool.send(request).await,
+            None => self.inner.execute(request).await,
+        }
     }
 }
 
@@ -480,20 +501,27 @@ impl HttpService for Signer {
         Self: 'async_trait,
     {
         Box::pin(async move {
-            if self.keys.ours(&request) {
-                self.keys.sign(&mut request).await?;
-                if let Some(pool) = &self.pool {
-                    return pool.send(request).await;
-                }
+            if !self.keys.ours(&request) {
+                return self.inner.execute(request).await;
             }
-            self.inner.execute(request).await
+            self.keys.sign(&mut request).await?;
+            match self.hedge {
+                Some(after) if request.method() == http::Method::GET => {
+                    crate::hedge::hedged(request, after, |request| self.send(request)).await
+                }
+                _ => self.send(request).await,
+            }
         })
     }
 }
 
 /// Builds `object_store`'s clients as [`Signer`]s around its reqwest client.
 #[derive(Debug)]
-pub(crate) struct Connector(pub(crate) Arc<Keys>, pub(crate) Option<Arc<Pool>>);
+pub(crate) struct Connector(
+    pub(crate) Arc<Keys>,
+    pub(crate) Option<Arc<Pool>>,
+    pub(crate) Option<Duration>,
+);
 
 impl HttpConnector for Connector {
     fn connect(&self, options: &ClientOptions) -> object_store::Result<HttpClient> {
@@ -502,6 +530,7 @@ impl HttpConnector for Connector {
             inner,
             Arc::clone(&self.0),
             self.1.clone(),
+            self.2,
         )))
     }
 }

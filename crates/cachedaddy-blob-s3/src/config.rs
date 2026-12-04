@@ -44,6 +44,9 @@ pub const DEFAULT_READ_TIMEOUT: HumanDuration = HumanDuration(Duration::from_sec
 /// The shortest `connect_timeout` and `read_timeout`.
 pub const MIN_TIMEOUT: Duration = Duration::from_secs(1);
 
+/// The shortest `hedge_after`.
+pub const MIN_HEDGE_AFTER: Duration = Duration::from_millis(1);
+
 /// How requests name the bucket.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -116,6 +119,12 @@ pub struct Config {
     /// body), then between reads of the answer's body. A body that keeps arriving is never cut,
     /// however long it takes; a stalled one is retried, a read resuming where it stopped.
     pub read_timeout: HumanDuration,
+    /// Hedged reads (off by default): a `GetObject` whose answer has not begun within this
+    /// long (at least `1ms`, below `read_timeout`) is sent once more on another connection, and
+    /// whichever answer begins first is read. Set above the store's usual time to first byte
+    /// (its p95 or p99), since each hedge is a second request.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hedge_after: Option<HumanDuration>,
 }
 
 /// What a configuration table says, before it is checked.
@@ -139,6 +148,7 @@ struct Raw {
     abort_uploads_after: Option<HumanDuration>,
     connect_timeout: Option<HumanDuration>,
     read_timeout: Option<HumanDuration>,
+    hedge_after: Option<HumanDuration>,
 }
 
 impl TryFrom<Raw> for Config {
@@ -215,16 +225,7 @@ impl TryFrom<Raw> for Config {
                 "abort_uploads_after {abort_uploads_after} is below 1m: a running put's upload could be aborted"
             ));
         }
-        let connect_timeout = raw.connect_timeout.unwrap_or(DEFAULT_CONNECT_TIMEOUT);
-        let read_timeout = raw.read_timeout.unwrap_or(DEFAULT_READ_TIMEOUT);
-        for (key, value) in [
-            ("connect_timeout", connect_timeout),
-            ("read_timeout", read_timeout),
-        ] {
-            if value.0 < MIN_TIMEOUT {
-                return Err(format!("{key} {value} is below 1s"));
-            }
-        }
+        let (connect_timeout, read_timeout, hedge_after) = timeouts(&raw)?;
         Ok(Self {
             endpoint: raw.endpoint,
             region: raw.region,
@@ -241,8 +242,31 @@ impl TryFrom<Raw> for Config {
             abort_uploads_after,
             connect_timeout,
             read_timeout,
+            hedge_after,
         })
     }
+}
+
+/// `connect_timeout`, `read_timeout` and `hedge_after`, defaulted and checked.
+fn timeouts(raw: &Raw) -> Result<(HumanDuration, HumanDuration, Option<HumanDuration>), String> {
+    let connect_timeout = raw.connect_timeout.unwrap_or(DEFAULT_CONNECT_TIMEOUT);
+    let read_timeout = raw.read_timeout.unwrap_or(DEFAULT_READ_TIMEOUT);
+    for (key, value) in [
+        ("connect_timeout", connect_timeout),
+        ("read_timeout", read_timeout),
+    ] {
+        if value.0 < MIN_TIMEOUT {
+            return Err(format!("{key} {value} is below 1s"));
+        }
+    }
+    if let Some(hedge_after) = raw.hedge_after
+        && !(MIN_HEDGE_AFTER..read_timeout.0).contains(&hedge_after.0)
+    {
+        return Err(format!(
+            "hedge_after {hedge_after} is outside 1ms to read_timeout ({read_timeout})"
+        ));
+    }
+    Ok((connect_timeout, read_timeout, raw.hedge_after))
 }
 
 impl Config {
@@ -265,6 +289,7 @@ impl Config {
             abort_uploads_after: DEFAULT_ABORT_UPLOADS_AFTER,
             connect_timeout: DEFAULT_CONNECT_TIMEOUT,
             read_timeout: DEFAULT_READ_TIMEOUT,
+            hedge_after: None,
         }
     }
 }
@@ -344,6 +369,7 @@ mod tests {
             upload_parts = 8
             connect_timeout = "5s"
             read_timeout = "2m"
+            hedge_after = "150ms"
             "#,
         )
         .unwrap();
@@ -358,6 +384,10 @@ mod tests {
         assert_eq!(config.upload_parts, 8);
         assert_eq!(config.connect_timeout.0, Duration::from_secs(5));
         assert_eq!(config.read_timeout.0, Duration::from_mins(2));
+        assert_eq!(
+            config.hedge_after,
+            Some(cachedaddy_api::HumanDuration(Duration::from_millis(150)))
+        );
     }
 
     #[test]
@@ -371,6 +401,7 @@ mod tests {
         assert_eq!(config.prefix, "");
         assert_eq!(config.connect_timeout.0, Duration::from_secs(10));
         assert_eq!(config.read_timeout.0, Duration::from_secs(30));
+        assert_eq!(config.hedge_after, None, "reads are not hedged by default");
         // A part size above half the default memory raises the memory to two parts.
         let big = parse("bucket = \"cache\"\npart_size = \"128MiB\"").unwrap();
         assert_eq!(big.upload_memory, ByteSize(256 << 20));
@@ -447,6 +478,14 @@ mod tests {
             (
                 "bucket = \"c\"\nconnect_timeout = \"0s\"",
                 "connect_timeout 0ms is below 1s",
+            ),
+            (
+                "bucket = \"c\"\nhedge_after = \"0s\"",
+                "hedge_after 0ms is outside 1ms to read_timeout (30s)",
+            ),
+            (
+                "bucket = \"c\"\nhedge_after = \"30s\"",
+                "hedge_after 30s is outside 1ms to read_timeout (30s)",
             ),
             (
                 "bucket = \"c\"\nurl_style = \"dns\"",
