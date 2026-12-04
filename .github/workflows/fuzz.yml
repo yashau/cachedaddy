@@ -68,6 +68,9 @@ jobs:
           # the comment there).
           cache_key: "{{cache_key_prefix}}-{{platform}}{{#if version}}-{{version}}{{/if}}{{#if install_args_hash}}-{{install_args_hash}}{{/if}}{{#if cache_period}}-p{{cache_period}}{{/if}}-${{ hashFiles('mise.lock') }}"
           cache_save: ${{ github.ref == 'refs/heads/main' }}
+      # Only the pinned toolchains may be in the build cache's key (see the script): the image's
+      # own stable changes it with every new image.
+      - run: scripts/ci-rust-toolchains.sh
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: fuzz
