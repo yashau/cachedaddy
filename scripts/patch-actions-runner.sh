@@ -9,7 +9,9 @@
 #   With a cache URL (e.g. https://actions-cache.example.org/), also sets ACTIONS_RESULTS_URL in
 #   the runner's .env, which the runner loads at start.
 # Then register (or keep) the runner with `./config.sh --disableupdate ...`: a self-update brings
-# back the stock binary. Run it again after installing a new runner release. Checked against
+# back the stock binary. Run it again after installing a new runner release: GitHub stops giving
+# jobs to a runner not updated within 30 days of a release (design.md, "How long a runner may go
+# without updating"). Checked against
 # actions/runner v2.338.2. Idempotent: an already patched runner is left as it is.
 set -euo pipefail
 

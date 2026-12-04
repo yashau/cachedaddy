@@ -3998,7 +3998,34 @@ unused name and the variable comes from the runner's own environment, set in its
 `ACTIONS_RESULTS_URL=https://actions-cache.example.org/`. Checked against actions/runner
 v2.338.2 (2026-10-26). Register the runner with `./config.sh --disableupdate`, since a
 self-update would bring back the stock binary (and send caches to GitHub again); patch each new
-release. Container actions (`runs: using: docker`) get only the variables the runner passes, so
+release.
+
+**How long a runner may go without updating.** GitHub states two windows, and the shorter is the
+one to plan for:
+- The changelog of 2026-06-12, *[Minimum version enforcement timeline for self-hosted
+  runners](https://github.blog/changelog/2026-06-12-github-actions-minimum-version-enforcement-timeline-for-self-hosted-runners/)*,
+  for github.com (Enterprise Cloud, and Enterprise Cloud with data residency; not Enterprise
+  Server): runners must keep "installing each new runner release within 30 days of its
+  publication"; one that is not updated within 30 days of an update becoming available, "the
+  GitHub Actions service will stop queuing jobs to it". Full enforcement began on
+  2026-07-31 (data residency) and 2026-09-25 (Enterprise Cloud), after brownouts that first
+  blocked registration, then jobs. Registering at all needs v2.329.0 or later. Runners that
+  update themselves meet it "as long as they can reach the update service"; with
+  `--disableupdate`, upgrading is the operator's job.
+- The reference, *[Self-hosted runners: runner software updates on self-hosted
+  runners](https://docs.github.com/en/actions/reference/runners/self-hosted-runners)*, still says
+  "you must update your runner version within 63 days of a newer version being made
+  available", after which "the GitHub Actions service will not assign jobs to it".
+- Both say a critical security update stops jobs at once: "the service will not assign jobs
+  until the runner is updated".
+
+At the deadline nothing fails loudly on the runner: it stays registered and online, and GitHub
+stops giving it jobs, which wait in the queue for another runner with the labels, or until they
+time out. So a patched fleet needs a routine within the 30 days: when actions/runner publishes a
+release, install it, run `scripts/patch-actions-runner.sh` (it refuses a release whose
+`Runner.Worker.dll` no longer holds the one string, and then the patch must be checked again),
+and restart the runner. Releases have come every two to six weeks (v2.336.0 2026-07-20, v2.337.0
+2026-08-26, v2.338.0 2026-10-06, v2.338.1 2026-10-22, v2.338.2 2026-10-26). Container actions (`runs: using: docker`) get only the variables the runner passes, so
 they lose the cache (falcondev's issue #126 reports it; not checked here); JavaScript and composite actions, and BuildKit through
 `docker/setup-buildx-action`, keep it. The runner sets `ACTIONS_CACHE_SERVICE_V2` from the job
 (github.com set it in the runs checked on 2026-11-29); without it the toolkit falls back to v1,
