@@ -1068,7 +1068,7 @@ spool is also what waiting clients read). Then:
 ### S3
 
 A thin adapter from the trait to the `object_store` crate's S3 client (`AmazonS3`), which does
-the S3 work: SigV4 signing, the AWS credential chain, path-style or virtual-hosted requests, TLS
+the S3 work: the AWS credential chain, SigV4 signing of multipart uploads, path-style or virtual-hosted requests, TLS
 (reqwest with rustls on `aws-lc-rs`, the system's roots plus `ca_file`), retries with backoff (its
 defaults: up to 10 retries within 3 minutes, of 5xx, 429 and 408 answers and of connection
 errors; each part of a multipart upload is retried on its own), multipart uploads and their
@@ -1077,13 +1077,27 @@ needs:
 
 - **Keys.** `<prefix>sha256/<2 hex>/<2 hex>/<64 hex>` in one bucket, so a bucket can be shared
   under a prefix.
+- **Signing.** `object_store` signs each request from scratch: it derives the SigV4 signing key
+  (four HMACs of the date, region, service and `aws4_request` under the secret) and builds the
+  canonical request in several strings, an eighth of a small hit's CPU. Every request but a
+  multipart upload's goes out unsigned (`skip_signature`) through the store's own signer, an
+  `HttpService` in front of `object_store`'s client: it keeps the derived key until the UTC day
+  or the credential changes (the credential still comes from `object_store`'s provider, so
+  refreshed and session credentials work) and builds the canonical request in one buffer, so a
+  request costs one SHA-256 of the canonical request and one HMAC. It signs only requests to the
+  bucket's host, as `object_store` would (every header but `authorization`, `content-length` and
+  `user-agent`, the path as sent, the query canonicalized), and checks itself against the SigV4
+  documentation's examples. A body is signed by the hash the request carries (a blob's digest),
+  the empty body's, a small in-memory body's hash, or `UNSIGNED-PAYLOAD` over TLS; it refuses a
+  streamed body over plain HTTP. Multipart uploads stay with `object_store`'s signer, a request
+  per part.
 - **Puts.** The core calls `put` once the body is in the spool and verified, with a stream that
   reads it back. A put asks `HeadObject` first: an object already there with the same size is a
   no-op, which makes puts idempotent without conditional writes (another size is refused). A
   body up to `part_size` is read into memory, checked against its size, and sent in one
   `PutObject` signed with the blob's digest as its payload hash (`x-amz-content-sha256`), built
-  and signed by the store with `object_store`'s signer, since `object_store` hashes every body it
-  signs and takes no digest: nothing hashes it here, and S3 refuses a body that does not hash to
+  by the store and signed by its signer, since `object_store` hashes every body it signs and
+  takes no digest: nothing hashes it here, and S3 refuses a body that does not hash to
   it (`XAmzContentSHA256Mismatch`, which RustFS and RGW enforce too), over plain HTTP as well. It
   is retried as `object_store` retries a put. A larger one is a multipart upload
   (`WriteMultipart`) in parts of `part_size`, one part sending while the next fills; it is
@@ -1286,7 +1300,9 @@ RGW; 32 at once about 350 MB/s, the RGW's aggregate). It is the RGW's pace, not 
 3.2 GB/s for the same download from the filesystem store, and 10.8k (direct) and 8.3k (proxy)
 small hits/s at 32 clients against 28.9k. The CPU is higher: 0.27 ms per small hit against 0.05
 on the filesystem, and 1.2 (direct) to 1.7 (proxy) s per GB against 0.07. A small hit's goes to
-`object_store`'s request (SigV4 signing alone 13%: the signing key derived again per request),
+`object_store`'s request (SigV4 signing alone 13%, the signing key derived again per request,
+until the store's own signer kept the key for the day: signing fell to 2% of a small hit, and a
+small hit at 32 clients from 0.25 to 0.20 ms of CPU, 12.0k to 13.7k hits/s, four runs each),
 malloc and its arena lock (about 30%, under `MALLOC_ARENA_MAX=2`) and waking the client's
 connection task; a large hit's to decrypting TLS (ChaCha20 through the proxy, which prefers it;
 AES-GCM direct), the socket reads and a user-space copy to the client (no `sendfile`). A cold
