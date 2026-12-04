@@ -446,7 +446,7 @@ impl Drop for Driven {
 }
 
 /// A copy of a request whose body is in memory, for sending once more.
-fn copy(request: &http::Request<HttpRequestBody>) -> http::Request<HttpRequestBody> {
+pub(crate) fn copy(request: &http::Request<HttpRequestBody>) -> http::Request<HttpRequestBody> {
     let mut again = http::Request::new(request.body().clone());
     *again.method_mut() = request.method().clone();
     *again.uri_mut() = request.uri().clone();
