@@ -7,11 +7,12 @@
 //! - `tmp/`: puts in progress. Each open store has its own directory there, `tmp/<id>/`, held
 //!   by an exclusive lock on `tmp/<id>.lock` for as long as the store is open.
 //!
-//! A put streams its body into a new file in the store's own temporary directory, hashing as it
-//! goes; checks the size and digest; fsyncs the file; renames it into place, atomic because both
+//! A put streams its body into a new file in the store's own temporary directory; checks its
+//! size (not its digest, which the core verified before the put: hashing it again would cost
+//! every cold fill a second pass); fsyncs the file; renames it into place, atomic because both
 //! are on one filesystem; and fsyncs the directory, so the object is durable once `put` returns.
-//! A failed, short or mismatched body, or a cancelled put, removes its temporary file, and a
-//! reader never sees a partial object, since objects appear only by rename.
+//! A failed, short or long body, or a cancelled put, removes its temporary file, and a reader
+//! never sees a partial object, since objects appear only by rename.
 //!
 //! Reads by the core go through [`BlobStore::open_local`], which keeps the most recently opened
 //! objects open (up to [`OPEN_FILES`], each for at most [`OPEN_FOR`]): a hit on a hot object then
@@ -41,7 +42,6 @@ use cachedaddy_api::{
     Result, Space, Stream,
 };
 use serde::{Deserialize, Serialize};
-use sha2::{Digest as _, Sha256};
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use tokio::sync::mpsc;
 use tokio_util::io::ReaderStream;
@@ -161,7 +161,6 @@ impl FsBlobStore {
             .create_new(true)
             .open(temp.path())
             .await?;
-        let mut hasher = Sha256::new();
         let mut received = 0u64;
         while let Some(chunk) = next(&mut body).await {
             let chunk = chunk?;
@@ -171,18 +170,11 @@ impl FsBlobStore {
                     "the body of {digest:?} is longer than its size, {size} bytes"
                 )));
             }
-            hasher.update(&chunk);
             file.write_all(&chunk).await?;
         }
         if received < size {
             return Err(Error::Invalid(format!(
                 "the body of {digest:?} ended after {received} of {size} bytes"
-            )));
-        }
-        let actual = Digest::from_bytes(hasher.finalize().into());
-        if actual != digest {
-            return Err(Error::Invalid(format!(
-                "the body hashes to {actual:?}, not {digest:?}"
             )));
         }
         file.flush().await?;

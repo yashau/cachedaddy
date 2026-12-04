@@ -1001,17 +1001,31 @@ Content-addressed: every object is stored once under its SHA-256, whichever cach
 | `memory()` | The bytes the store keeps for itself (upload buffers), set aside from the memory cap (default none). |
 | `space()` | Its room: the size of what holds it and what it can still write, for the sweep short of room (*Eviction*). Default: unknown (S3; `[eviction] capacity` stands in). |
 
-A store checks every body against its digest and size, and an object appears whole or not at all:
-never during a put, nor after one fails or is cancelled.
+A store checks every body against its size, and an object appears whole or not at all: never
+during a put, nor after one fails or is cancelled. It does not hash the body: the core verified
+the digest once, as the bytes arrived, and calls `put` only with verified bytes (*Verify once*,
+below). A backend that checks the digest for free may refuse a mismatch (S3 checks a single put
+against the payload hash it is signed with, below).
+
+**Verify once.** A cold fill hashes each byte once, in the core while it downloads. The stores
+used to hash again (the filesystem's put, the S3 store's put) and S3's request signing a third
+time (`object_store` signs a body by its SHA-256): SHA-256 was over a third of a cold fill's CPU on
+S3. Now the filesystem store only counts; the S3 store signs a single `PutObject` with the digest
+itself and sends multipart parts over TLS unsigned (*S3*, *Puts*). Measured with
+[tests/load/s3-fill.sh](../tests/load/s3-fill.sh) (one host, RustFS 1.0.6, four 1 GiB cold fills
+in parts of 16 MiB, three runs each): the process's CPU per GB fell from 4.9 to 5.5 s to 3.6 to
+3.8 s over TLS, where SHA-256 went from 39% of the samples (26% `sha2`, the core's pass and the
+store's; 13% AWS-LC, the signing) to 18% (the core's pass alone), and from 4.7 to 4.9 s to 4.0 s
+over plain HTTP, where the parts are still signed by their hash.
 
 The hash is known only at the end of a download, so every fetch spools to local disk first (the
 spool is also what waiting clients read). Then:
 
 - **Filesystem** (first, `cachedaddy-blob-fs`): objects at `<path>/sha256/ab/cd/<hex>`. A put
-  streams into a file in the store's own temporary directory, `<path>/tmp/<id>/`, hashing as it
-  goes; checks size and digest; fsyncs the file; renames it into place, atomic on one
-  filesystem; and fsyncs the directories whose entries changed. A failed, mismatched or
-  cancelled put removes its temporary file. Each open store holds an exclusive lock on
+  streams into a file in the store's own temporary directory, `<path>/tmp/<id>/`; checks its
+  size; fsyncs the file; renames it into place, atomic on one filesystem; and fsyncs the
+  directories whose entries changed. A failed, short or long or cancelled put removes its
+  temporary file. Each open store holds an exclusive lock on
   `<path>/tmp/<id>.lock`; opening a store removes every temporary directory whose lock no process
   holds, so a crash leaves nothing for long, while a running process's puts (the old process
   during a binary upgrade) are left alone. `get` seeks to the range's start and streams 64 KiB
@@ -1039,10 +1053,19 @@ needs:
 - **Puts.** The core calls `put` once the body is in the spool and verified, with a stream that
   reads it back. A put asks `HeadObject` first: an object already there with the same size is a
   no-op, which makes puts idempotent without conditional writes (another size is refused). A
-  body up to `part_size` is read into memory, checked against its size and digest, and sent in
-  one `PutObject`. A larger one is a multipart upload (`WriteMultipart`) in parts of
-  `part_size`, one part sending while the next fills, hashed as it is read; it is completed only
-  once the whole body has the right size and digest, and aborted otherwise. A body longer than
+  body up to `part_size` is read into memory, checked against its size, and sent in one
+  `PutObject` signed with the blob's digest as its payload hash (`x-amz-content-sha256`), built
+  and signed by the store with `object_store`'s signer, since `object_store` hashes every body it
+  signs and takes no digest: nothing hashes it here, and S3 refuses a body that does not hash to
+  it (`XAmzContentSHA256Mismatch`, which RustFS and RGW enforce too), over plain HTTP as well. It
+  is retried as `object_store` retries a put. A larger one is a multipart upload
+  (`WriteMultipart`) in parts of `part_size`, one part sending while the next fills; it is
+  completed only once the whole body has the right size, and aborted otherwise. A part needs its
+  own payload hash to be signed, which no hash of the whole blob gives: over TLS the parts go as
+  `UNSIGNED-PAYLOAD` (S3 allows it; TLS keeps them from being changed on the way, and the core
+  verified the bytes), and over plain HTTP each part is signed by its SHA-256, a second pass over
+  the bytes that is what protects them there. (Per-part hashes taken during the download would be
+  a second pass too, and streaming `aws-chunked` signatures hash every chunk.) A body longer than
   its size is refused at the chunk that makes it so. An object above 10,000 parts' worth gets
   parts of `size / 10000`, rounded up to a MiB. S3 shows an object only once `PutObject` or
   `CompleteMultipartUpload` succeeds, so no partial object is ever visible. A put dropped part
@@ -1201,7 +1224,8 @@ the flexible checksum headers (`x-amz-checksum-crc32`, `-crc64nvme`, `-sha256`,
 `x-amz-checksum-algorithm` on `CreateMultipartUpload`) are neither checked nor stored (a wrong
 CRC32 is accepted, `GetObjectAttributes` returns an empty `Checksum`) on this endpoint; whether
 the proxy or RGW drops them was not settled (user metadata headers do pass through it).
-`object_store` 0.14 sends none of them, and the store's own SHA-256 is what verifies a body.
+`object_store` 0.14 sends none of them; the core's SHA-256 is what verifies a body, and a single
+put's payload hash (the digest) lets the server check it again.
 
 **End to end** ([tests/e2e/s3-rgw.sh](../tests/e2e/README.md), redb metadata, the single-node
 default): `npm install` of the e2e project (365 packages) cold in 183 to 191 s with 612
