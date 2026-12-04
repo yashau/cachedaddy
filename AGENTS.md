@@ -17,7 +17,8 @@ Read [docs/design.md](docs/design.md) before changing architecture.
 - **CI** runs on GitHub-hosted runners, free now the repository is public. The gate runs as
   parallel jobs, each calling a group of the gate's mise tasks (never re-implementing one inline),
   with build caching on (main saves, pull requests read), superseded runs on a pull request
-  cancelled, and one aggregate job named `ci` as the required check (below).
+  cancelled, and one aggregate job named `ci` as the required check (below). Releases are
+  `release.yml`, from a CalVer tag only the owner pushes ([RELEASING.md](RELEASING.md)).
 - Scratch files stay out of the repository and out of a RAM-backed `/tmp`. Never `rm -rf`;
   delete by exact path.
 
@@ -48,8 +49,17 @@ Kubernetes manifests in `docs/examples` and the Helm chart), `lint:docker` (hado
 size, below), and `audit` (cargo audit over `Cargo.lock`: a known vulnerability or warning fails,
 ignores go in `.cargo/audit.toml` with their reason and a revisit date; it fetches the advisory
 database, falling back to a copy updated within three days). `mise run audit:bin <path>` checks a
-built binary's embedded dependency list (cargo auditable); the image workflow runs it as its
-release gate.
+built binary's embedded dependency list (cargo auditable); the image and release workflows run
+it as their release gate (`scripts/verify-auditable.sh`).
+**Releases** ([RELEASING.md](RELEASING.md)): CalVer tags `vYYYY.M.N` (UTC year, month without a
+leading zero, N from 0 within the month), pushed by the owner alone; never push a tag.
+`mise run release:next` prints the next tag and the commands, and pushes nothing. A pushed tag
+starts `release.yml`: it checks the tag (`scripts/release-version.sh`: the form, this month, the
+next number; `mise run test:release` tests it, in `ci:lint`), runs the gate (ci.yml, called),
+builds the x86_64 and aarch64 binaries and the image with the version stamped from the tag
+(never committed; other builds say `0.0.0-dev`), and drafts a GitHub Release with checksums, an
+SBOM and attestations for a person to publish. Try it with `gh workflow run release.yml --ref
+<branch> -f dry_run=true`, which publishes nothing.
 **File size** (`lint:loc`, `scripts/loc-gate.sh`): no `.rs` file may exceed 1000 lines, counted raw
 (`wc -l`: blank and comment lines count, since a reader scrolls through them and they cannot be used
 to game the count). Other files (docs, golden files, lockfiles) are exempt. Files that were already
@@ -66,7 +76,7 @@ Miri on a date-pinned nightly (`mise.toml`, carrying `miri` and `rust-src`; stab
 default for everything else), and `.github/workflows/miri.yml` runs it once a day on main
 (skipped when main has not moved since a run on main tested it) and by hand, never on
 pull requests or pushes (warm, it still takes minutes of interpretation that no cache shortens).
-GitHub may drop a schedule, so ci.yml's `housekeeping` job, on a push to main, dispatches each
+GitHub may drop a schedule, so `housekeeping.yml`, on a push to main, dispatches each
 scheduled workflow whose last run on main is overdue (a new scheduled workflow is added to its
 list). **Where scheduled failures surface:** a failed run of a scheduled workflow on main opens
 an issue titled "<Workflow> failed on main" (label `ci-failure`, assigned to the workflow's

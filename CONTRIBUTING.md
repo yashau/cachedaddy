@@ -77,6 +77,12 @@ A cache that slows its clients is a bug. For changes to the serve, fetch or stor
    release.
 5. A performance PR states throughput per core before and after, and shows the profile behind it.
 
+## Releases
+
+Releases use CalVer tags (`v2026.12.0`), which only the owner pushes. The release workflow builds,
+checks and drafts each release. [RELEASING.md](RELEASING.md) has the steps, the version rules and
+the dry run.
+
 ## Pull requests
 
 - Branch from the latest `main` (from a fork if you cannot push) and open a PR. Never push to

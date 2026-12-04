@@ -8247,8 +8247,9 @@ pod's group) and the override set, and was refused with the files at `0644`.
 
 The `Dockerfile` at the repository's root builds `ghcr.io/yashau/cachedaddy` for amd64 and
 arm64; `.github/workflows/image.yml` pushes it, with BuildKit's provenance and SBOM
-attestations, on a `v*` tag or by hand, never on a pull request, and signs it with GitHub artifact
-attestations.
+attestations, from the release workflow (a CalVer tag, `2026.12.0`, `2026.12` and `latest`;
+RELEASING.md) or by hand (`sha-<commit>`), never on a pull request, and signs it with GitHub
+artifact attestations.
 
 - **Base: distroless `cc` (Debian 13), the binary linked dynamically against glibc.** The binary
   needs only glibc, libm and libgcc_s: TLS is rustls with `aws-lc-rs` (no OpenSSL), and the only
@@ -8289,9 +8290,10 @@ attestations.
 
   (Copy the binary out of the image with `docker create` and `docker cp`: the image has no
   shell.) **Release gate:** before pushing, the image workflow exports both platforms'
-  filesystems and runs `cargo audit bin` on each binary; it fails unless the output has the line
+  filesystems and runs `cargo audit bin` on each binary, as the release workflow does on the
+  release binaries (`scripts/verify-auditable.sh`); it fails unless the output has the line
   `Found 'cargo auditable' data in … (N dependencies)` with N of at least 100, and fails on any
-  known vulnerability or warning (unmaintained, unsound, yanked), as the owner's prick does.
+  known vulnerability or warning (unmaintained, unsound, yanked).
   Matching that exact line matters: on a binary without the section, `cargo audit bin` guesses about
   100 crates from panic messages, warns that the report is incomplete and exits 0, which looks like
   a clean result. Ignores live in `.cargo/audit.toml`, each with why, what pulls the crate in, what
@@ -8716,9 +8718,14 @@ behind features; conformance suites are one crate every plugin's tests use.
   once a day on main (a schedule, skipped when main has not moved since a run tested it) and by
   hand on any branch, never on pull requests: warm, it is minutes of interpretation no cache
   shortens. GitHub's schedules are best effort (Miri's first one, due 2026-11-30, was never
-  created, with nothing wrong in the workflow or the repository), so on a push to main ci.yml's
-  `housekeeping` job (not part of the gate, and the only one holding `actions: write`) dispatches
-  each scheduled workflow whose last run on main is older than its period plus a margin.
+  created, with nothing wrong in the workflow or the repository), so on a push to main
+  `housekeeping.yml` (not part of the gate, and the only workflow holding `actions: write`)
+  dispatches each scheduled workflow whose last run on main is older than its period plus a
+  margin. **Releases** (`release.yml`, RELEASING.md): a CalVer tag `vYYYY.M.N` pushed by the
+  owner is checked (`scripts/release-version.sh`), the gate runs on it (ci.yml, called), the
+  binaries for x86_64 and aarch64 Linux and the image are built with the version stamped from the
+  tag, and a draft GitHub Release is made with checksums, an SBOM and attestations; by hand, the
+  same as a dry run that publishes nothing.
   **Failures surface as issues:** a scheduled or dispatched run that
   fails on main opens an issue with a fixed title per workflow ("Miri failed on main"), labelled
   `ci-failure` and assigned to the account in the workflow's `FAILURE_ISSUE_ASSIGNEE`, with the
@@ -8726,7 +8733,7 @@ behind features; conformance suites are one crate every plugin's tests use.
   while it is open, and the next run on main that passes closes it with a link. A separate
   `report` job does it (`scripts/ci-issue.sh`, with `gh` and the job's token), the only job given
   `issues: write`; runs on other branches report nothing. `fuzz.yml` (weekly) works the same way
-  ("Fuzzing failed on main"), and the housekeeping job's dispatch covers it with an eight-day period.
+  ("Fuzzing failed on main"), and housekeeping.yml's dispatch covers it with an eight-day period.
 
 ## Build order
 

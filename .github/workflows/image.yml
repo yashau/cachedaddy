@@ -3,15 +3,37 @@ name: Image
 # Builds the container image (Dockerfile) for amd64 and arm64 and pushes it to GHCR, with
 # BuildKit's provenance and SBOM attestations beside it, then signs it with GitHub artifact
 # attestations (SLSA build provenance and an SBOM of the crates, pushed to GHCR beside it). Before
-# anything is pushed, each architecture's binary is taken out of the image and checked with
-# `cargo audit bin`: it must carry its embedded dependency list (cargo auditable) and no crate in
-# it may have a known vulnerability. Only on a release tag or by hand, never on pull requests: CI
-# minutes are metered, and the gate already builds the code. The arm64 image is cross-compiled on
-# the amd64 runner (no emulation).
+# anything is pushed, each architecture's binary is taken out of the image and checked
+# (scripts/verify-auditable.sh): it must carry its embedded dependency list (cargo auditable) and
+# no crate in it may have a known vulnerability. The arm64 image is cross-compiled on the amd64
+# runner (no emulation).
+#
+# Run in two ways, never on pull requests (the gate already builds the code):
+#
+# - From the release workflow (release.yml, `workflow_call`), once the tag is validated and the
+#   gate has passed: the version is stamped into the build (`cachedaddy --version` says it) and
+#   the image is tagged `<version>` (2026.12.0), `<year>.<month>` (2026.12, moving) and `latest`
+#   (moving), and `sha-<commit>`. With `push: false` (the release's dry run) it builds and
+#   checks both architectures and pushes nothing.
+# - By hand (`gh workflow run image.yml --ref <branch>`): a development build (0.0.0-dev),
+#   tagged `sha-<commit>` only, pushed unless `-f push=false`.
 on:
-  push:
-    tags: ["v*"]
+  workflow_call:
+    inputs:
+      version:
+        description: The release version (2026.12.0), stamped into the build; empty for none
+        type: string
+        default: ""
+      push:
+        description: Push the image and its attestations
+        type: boolean
+        required: true
   workflow_dispatch:
+    inputs:
+      push:
+        description: Push the image (tagged sha-<commit>)
+        type: boolean
+        default: true
 
 permissions: {}
 
@@ -29,6 +51,8 @@ jobs:
     name: image
     runs-on: ubuntu-24.04
     timeout-minutes: 60
+    # The writes are for the push and attestation steps alone, which run only with `push`; a
+    # caller must grant them even for a dry run, since they are this job's.
     permissions:
       contents: read # checkout
       packages: write # push the image and its attestation to GHCR
@@ -46,6 +70,13 @@ jobs:
       # so the same commit builds the same image.
       - name: Commit time
         run: echo "SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)" >> "$GITHUB_ENV"
+      # A release's version, from its tag (validated by release.yml), into Cargo.toml and
+      # Cargo.lock of this checkout, which the build copies in. Never committed.
+      - name: Stamp the version
+        if: inputs.version != ''
+        env:
+          VERSION: ${{ inputs.version }}
+        run: scripts/release-version.sh stamp "$VERSION"
       # buildx and BuildKit pinned, rather than whatever the runner image or the action picks.
       # Nothing is cached: a release build reads no cache another workflow could have written.
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
@@ -73,79 +104,33 @@ jobs:
           install_args: aqua:rustsec/rustsec/cargo-audit
           cache: false
       # HARD GATE: every shipped binary carries a readable embedded dependency list and no known
-      # vulnerability. A binary without the list is worse than a failed check, because
-      # `cargo audit bin` still passes it: on a plain `cargo build` binary it guesses crates from
-      # panic messages, warns "was not built with 'cargo auditable', the report will be incomplete
-      # (101 dependencies recovered)" and exits 0, reading like a clean result (seen on the test
-      # VMs). So the check is keyed on the line that attests the list was found, as
-      # `cargo audit bin` (0.23) prints it:
-      #
-      #   Found 'cargo auditable' data in .../cachedaddy (279 dependencies)
-      #
-      # and not on any count in brackets: the line above has one too, as does `cargo audit` on a
-      # Cargo.lock ("(N crate dependencies)"), and a check written against that wording never
-      # matches a binary (the owner's prick release workflow shipped exactly that bug, failing on
-      # every binary, in a step that had never run). If cargo-audit changes the wording, this
-      # fails closed and the pattern moves with the pin. Ignores live in .cargo/audit.toml, each
-      # with its reason; vulnerabilities and warnings (unmaintained, unsound, yanked) both fail.
+      # vulnerability (the script says why it is keyed on the line it is).
       - name: Verify embedded audit data
         env:
           ROOTFS: ${{ runner.temp }}/rootfs
-          # `mise run` would otherwise install every tool in mise.toml first (the Rust toolchains
-          # among them) though the task needs only cargo-audit.
-          MISE_TASK_RUN_AUTO_INSTALL: "false"
-          # The binary links a few hundred crates; anything below this means the list was lost,
-          # not that the tree shrank.
-          MIN_EMBEDDED_CRATES: "100"
         run: |
-          set -euo pipefail
-          failed=0
-          for platform in linux_amd64 linux_arm64; do
-            bin="$ROOTFS/$platform/usr/local/bin/cachedaddy"
-            if [ ! -f "$bin" ]; then
-              echo "::error::No binary at ${bin}; the build's output layout changed."
-              failed=1
-              continue
-            fi
-            echo "::group::cargo audit bin ${platform}"
-            status=0
-            out="$(mise run audit:bin "$bin" 2>&1)" || status=$?
-            printf '%s\n' "$out"
-            echo "::endgroup::"
-            count="$(
-              printf '%s\n' "$out" \
-                | sed -n "s/.*Found 'cargo auditable' data in .*(\([0-9][0-9]*\) dependencies).*/\1/p" \
-                | head -n 1
-            )"
-            if [ -z "$count" ] || [ "$count" -lt "$MIN_EMBEDDED_CRATES" ]; then
-              echo "::error::The ${platform} binary carries no readable embedded dependency list (found '${count:-none}', need >= ${MIN_EMBEDDED_CRATES}). Was it built with cargo auditable?"
-              failed=1
-              continue
-            fi
-            if [ "$status" -ne 0 ]; then
-              echo "::error::cargo audit bin reported findings for the ${platform} binary (exit ${status})."
-              failed=1
-              continue
-            fi
-            echo "${platform}: ${count} embedded crates, no known vulnerabilities"
-          done
-          [ "$failed" -eq 0 ]
+          scripts/verify-auditable.sh \
+            "$ROOTFS/linux_amd64/usr/local/bin/cachedaddy" "$ROOTFS/linux_arm64/usr/local/bin/cachedaddy"
       - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        if: inputs.push
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ github.token }}
-      # Tags: on v1.2.3, `1.2.3` and `1.2`; by hand, `sha-<commit>`. Labels and annotations carry
-      # the version, the commit and the source.
+      # Tags: for a release, `2026.12.0`, `2026.12` and `latest`; always `sha-<commit>`. Labels
+      # and annotations carry the version, the commit and the source.
       - id: meta
         uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
         with:
           images: ghcr.io/${{ github.repository }}
+          flavor: latest=false
           tags: |
-            type=semver,pattern={{version}}
-            type=semver,pattern={{major}}.{{minor}}
+            type=semver,pattern={{version}},value=${{ inputs.version }},enable=${{ inputs.version != '' }}
+            type=semver,pattern={{major}}.{{minor}},value=${{ inputs.version }},enable=${{ inputs.version != '' }}
+            type=raw,value=latest,enable=${{ inputs.version != '' }}
             type=sha,format=long
       - id: build
+        if: inputs.push
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
@@ -157,15 +142,26 @@ jobs:
           outputs: type=registry,rewrite-timestamp=true
           provenance: mode=max
           sbom: true
+      # What a push would carry, so a dry run shows it.
+      - name: Tags
+        env:
+          TAGS: ${{ steps.meta.outputs.tags }}
+          PUSH: ${{ inputs.push }}
+        run: |
+          {
+            echo "### Image tags (pushed: $PUSH)"
+            echo
+            printf '%s\n' "$TAGS" | sed 's/^/- /'
+          } >> "$GITHUB_STEP_SUMMARY"
       # GitHub artifact attestations, signed with a short-lived Sigstore certificate issued to this
-      # workflow and pushed to GHCR beside the image. The repository must be public: on GitHub
-      # Free, Pro and Team, attestations are for public repositories only. They run on a dispatch
-      # too, because a dispatched image is pushed (`sha-<commit>`) and can be pulled.
-      # Verify with `gh attestation verify oci://ghcr.io/yashau/cachedaddy:<tag> --owner yashau`.
+      # workflow and pushed to GHCR beside the image (attestations are for public repositories on
+      # GitHub Free, Pro and Team). Verify with
+      # `gh attestation verify oci://ghcr.io/yashau/cachedaddy:<tag> --owner yashau`.
       #
       # Provenance for the image index's digest, which names each platform's manifest and
       # BuildKit's own SBOM and provenance manifests by digest, so those are covered too.
       - name: Attest provenance
+        if: inputs.push
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-name: ghcr.io/${{ github.repository }}
@@ -176,6 +172,7 @@ jobs:
       # the list cargo auditable embeds; this one is the source's view, signed by this workflow.
       # Syft is the version pinned by the action's commit, stated here so a bump is visible.
       - name: Generate SBOM
+        if: inputs.push
         uses: anchore/sbom-action@66cbf4bc1f1c0d2edc94016e65bc221b6bb0ad6c # v0.24.3
         with:
           path: .
@@ -185,6 +182,7 @@ jobs:
           upload-artifact: false
           upload-release-assets: false
       - name: Attest SBOM
+        if: inputs.push
         uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:
           subject-name: ghcr.io/${{ github.repository }}
