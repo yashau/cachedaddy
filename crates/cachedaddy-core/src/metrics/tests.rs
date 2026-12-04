@@ -18,6 +18,7 @@ struct Reference {
     counters: Vec<(Count, Counter<u64>)>,
     durations: Histogram<f64>,
     uploads_gone: Counter<u64>,
+    reservations_refused: Counter<u64>,
 }
 
 impl Reference {
@@ -55,6 +56,12 @@ impl Reference {
             .u64_counter("cachedaddy.actions.uploads_gone")
             .with_description("Requests to an Actions cache upload that was not there, by reason.")
             .build();
+        let reservations_refused = meter
+            .u64_counter("cachedaddy.actions.reservations_refused")
+            .with_description(
+                "Actions cache reservations refused while uploads in progress held their cap.",
+            )
+            .build();
         let durations = meter
             .f64_histogram("http.server.request.duration")
             .with_unit("s")
@@ -67,6 +74,7 @@ impl Reference {
             counters,
             durations,
             uploads_gone,
+            reservations_refused,
         }
     }
 
@@ -116,7 +124,8 @@ fn render(registry: &prometheus::Registry) -> String {
 
 /// The lines of the families both export, sorted.
 fn families(text: &str) -> Vec<String> {
-    const NAMES: [&str; 11] = [
+    const NAMES: [&str; 12] = [
+        "cachedaddy_actions_reservations_refused_total",
         "cachedaddy_actions_uploads_gone_total",
         "http_server_request_duration_seconds",
         "cachedaddy_hits_total",
@@ -202,7 +211,8 @@ fn counts_and_durations_export_as_the_synchronous_instruments_did() {
     for thread in threads {
         thread.join().unwrap();
     }
-    // A rare path's counter (an upload gone, counted beside its WARN line) stays synchronous:
+    // The rare paths' counters (an upload gone, a reservation refused, each counted beside its
+    // WARN line) stay synchronous:
     // it is exported beside the observable ones as it was.
     for (reason, n) in [("committed", 2), ("expired", 1), ("incomplete", 3)] {
         let attributes = [
@@ -211,6 +221,18 @@ fn counts_and_durations_export_as_the_synchronous_instruments_did() {
         ];
         metrics.cache.actions.uploads_gone.add(n, &attributes);
         reference.uploads_gone.add(n, &attributes);
+    }
+    for (reason, n) in [("repository", 4), ("cache", 1)] {
+        let attributes = [
+            KeyValue::new("cache", "actions".to_owned()),
+            KeyValue::new("reason", reason),
+        ];
+        metrics
+            .cache
+            .actions
+            .reservations_refused
+            .add(n, &attributes);
+        reference.reservations_refused.add(n, &attributes);
     }
     let ours = families(&metrics.render().unwrap());
     let theirs = families(&reference.render());
@@ -224,6 +246,12 @@ fn counts_and_durations_export_as_the_synchronous_instruments_did() {
         theirs
             .iter()
             .any(|line| line.starts_with("cachedaddy_actions_uploads_gone_total{")),
+        "{theirs:#?}"
+    );
+    assert!(
+        theirs
+            .iter()
+            .any(|line| line.starts_with("cachedaddy_actions_reservations_refused_total{")),
         "{theirs:#?}"
     );
     assert!(

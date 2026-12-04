@@ -175,6 +175,7 @@ pub(crate) fn route(name: &str, hosts: &[&str], prefix: &str) -> Route {
         fetch: crate::settings::Fetch::default(),
         min_age: None,
         deny: None,
+        uploads_cap: None,
         labels: crate::route::Labels::default(),
     }
 }
