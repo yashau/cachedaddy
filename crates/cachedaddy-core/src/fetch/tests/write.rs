@@ -260,6 +260,7 @@ struct Write {
     address: SocketAddr,
     blob: Arc<dyn BlobStore>,
     metadata: Arc<dyn MetadataStore>,
+    coordinator: Arc<InProcessCoordinator>,
 }
 
 impl Write {
@@ -276,12 +277,36 @@ impl Write {
                 .await
                 .unwrap(),
         );
+        let coordinator = Arc::new(InProcessCoordinator::new());
+        Self::on(dir, blob, metadata, coordinator, validator).await
+    }
+
+    /// Another replica of this cache: its own server, fetcher, hot index and spool directory, on
+    /// the same blob store, metadata store and coordinator, as replicas share S3 and PostgreSQL.
+    async fn replica(&self) -> Self {
+        Self::on(
+            tempfile::tempdir().unwrap(),
+            Arc::clone(&self.blob),
+            Arc::clone(&self.metadata),
+            Arc::clone(&self.coordinator),
+            true,
+        )
+        .await
+    }
+
+    async fn on(
+        dir: tempfile::TempDir,
+        blob: Arc<dyn BlobStore>,
+        metadata: Arc<dyn MetadataStore>,
+        coordinator: Arc<InProcessCoordinator>,
+        validator: bool,
+    ) -> Self {
         let metrics = Arc::new(Metrics::new().unwrap());
         let fetcher = Arc::new(
             Fetcher::new(
                 Arc::clone(&blob),
                 Arc::clone(&metadata),
-                Arc::new(InProcessCoordinator::new()),
+                Arc::clone(&coordinator) as _,
                 &metrics,
                 Options {
                     spool: dir.path().join("spool"),
@@ -334,6 +359,7 @@ impl Write {
             address,
             blob,
             metadata,
+            coordinator,
         }
     }
 
@@ -657,6 +683,53 @@ async fn blocks_are_joined_in_the_order_listed() {
         assert_eq!(w.metadata.get_entry(key).await.unwrap(), None);
     }
     w.stop().await;
+}
+
+#[tokio::test]
+async fn an_upload_spread_over_replicas_is_joined_and_committed_on_any_of_them() {
+    // Replicas behind a load balancer that sends each request anywhere: every step of one
+    // upload on a different replica than the step before.
+    let a = Write::new().await;
+    let b = a.replica().await;
+    let upload = a.reserve("main", "spread").await;
+    let (one, two, three) = (bytes(4, 300_000), bytes(5, 120_000), bytes(6, 70_000));
+    let (r1, r2, r3) = tokio::join!(
+        a.upload(&upload, Some("AQ"), &one),
+        b.upload(&upload, Some("Ag"), &two),
+        a.upload(&upload, Some("Aw"), &three),
+    );
+    for reply in [r1, r2, r3] {
+        assert_eq!(reply.text(), "Stored");
+    }
+    // The block list on B names blocks A stored, and the upload is committed on A.
+    let path = format!(
+        "/assemble?{}&id={}&blocks=Aw,AQ,Ag",
+        record_query(&upload.record),
+        upload.id
+    );
+    assert_eq!(b.send("PUT", &path, &[], Vec::new()).await.text(), "Stored");
+    let total = one.len() + two.len() + three.len();
+    let committed = a.finalize("main", "spread", total).await;
+    assert_eq!(committed.status, 200, "{}", committed.text());
+    // Found and read whole on B, and a second save of it refused on B.
+    assert_eq!(b.found("main", &["spread"]).await, "spread");
+    let mut expected = three.clone();
+    expected.extend_from_slice(&one);
+    expected.extend_from_slice(&two);
+    let got = b.download(&record("refs/heads/main", "spread"), None).await;
+    assert_eq!(got.body.as_deref().unwrap(), &expected[..]);
+    let again = b
+        .call("main", "/reserve?version=v1&key=spread")
+        .await
+        .text();
+    assert_eq!(again, "Exists");
+    // A whole upload stored on B is committed on A too.
+    let whole = b.reserve("main", "whole").await;
+    assert_eq!(b.upload(&whole, None, &one).await.text(), "Stored");
+    assert_eq!(a.finalize("main", "whole", one.len()).await.status, 200);
+    assert_eq!(a.found("main", &["whole"]).await, "whole");
+    b.stop().await;
+    a.stop().await;
 }
 
 #[tokio::test]

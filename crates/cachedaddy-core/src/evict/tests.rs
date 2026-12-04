@@ -337,6 +337,56 @@ async fn a_repository_past_its_size_loses_its_least_recently_used_and_no_other_d
 }
 
 #[tokio::test]
+async fn an_actions_caches_own_max_size_caps_all_its_repositories_outside_the_budget() {
+    let s = Store::new().await;
+    // Three repositories, each under its 500 a repository, 1100 together: entries of 100, each
+    // repository's older than the next one's, so the least recently used are spread over them.
+    let mut n = 0;
+    for (repository, entries) in [(1, 4), (2, 4), (3, 3)] {
+        for i in 0..entries {
+            n += 1;
+            let age = 120 - 10 * i - repository;
+            s.put(
+                "actions",
+                &format!("e/{repository}/v/refs%2Fheads%2Fmain/k{i}"),
+                n,
+                100,
+                mins(age),
+            )
+            .await;
+        }
+    }
+    // The cache's own max_size, 800, is its budget: the global one (100) does not reach it.
+    let mut actions = writing("actions", Some(500), true);
+    actions.max_size = Some(800);
+    let evictor = s
+        .evictor(&limits(vec![actions], Some(100), 95), mins(10))
+        .await;
+    // Down to 95% of 800, 760: four go, the least recently used of all three repositories.
+    assert_eq!(evictor.pass().await.unwrap().evicted, 4);
+    assert_eq!(s.size("actions").await, 700);
+    let mut left = s.keys("actions").await;
+    left.sort();
+    assert_eq!(
+        left,
+        [
+            "e/1/v/refs%2Fheads%2Fmain/k2",
+            "e/1/v/refs%2Fheads%2Fmain/k3",
+            "e/2/v/refs%2Fheads%2Fmain/k1",
+            "e/2/v/refs%2Fheads%2Fmain/k2",
+            "e/2/v/refs%2Fheads%2Fmain/k3",
+            "e/3/v/refs%2Fheads%2Fmain/k1",
+            "e/3/v/refs%2Fheads%2Fmain/k2",
+        ],
+        "the least recently used of the whole cache went, whichever repository"
+    );
+    assert_eq!(s.evictions("actions", "max-size"), 4);
+    assert_eq!(s.evictions("actions", "repository-size"), 0);
+    assert_eq!(s.evictions("actions", "budget"), 0);
+    assert_eq!(evictor.pass().await.unwrap().evicted, 0);
+}
+
+#[tokio::test]
 async fn the_global_budget_leaves_a_cache_kept_outside_it_alone() {
     let s = Store::new().await;
     // The Actions cache's blobs are the least recently used of all, and alone exceed the budget.
