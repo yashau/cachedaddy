@@ -21,8 +21,9 @@ sidebar:
 
 The `Dockerfile` at the repository's root builds `ghcr.io/yashau/cachedaddy` for amd64 and
 arm64; `.github/workflows/image.yml` pushes it, with BuildKit's provenance and SBOM
-attestations, on a `v*` tag or by hand, never on a pull request, and signs it with GitHub artifact
-attestations.
+attestations, from the release workflow (a CalVer tag: `2026.12.0`, `2026.12` and `latest`; see
+*Releases* below) or by hand (`sha-<commit>`), never on a pull request, and signs it with GitHub
+artifact attestations.
 
 - **Base: distroless `cc` (Debian 13), the binary linked dynamically against glibc.** The binary
   needs only glibc, libm and libgcc_s: TLS is rustls with `aws-lc-rs` (no OpenSSL), and the only
@@ -63,9 +64,10 @@ attestations.
 
   (Copy the binary out of the image with `docker create` and `docker cp`: the image has no
   shell.) **Release gate:** before pushing, the image workflow exports both platforms'
-  filesystems and runs `cargo audit bin` on each binary; it fails unless the output has the line
+  filesystems and runs `cargo audit bin` on each binary, as the release workflow does on the
+  release binaries (`scripts/verify-auditable.sh`); it fails unless the output has the line
   `Found 'cargo auditable' data in … (N dependencies)` with N of at least 100, and fails on any
-  known vulnerability or warning (unmaintained, unsound, yanked), as the owner's prick does.
+  known vulnerability or warning (unmaintained, unsound, yanked).
   Matching that exact line matters: on a binary without the section, `cargo audit bin` guesses about
   100 crates from panic messages, warns that the report is incomplete and exits 0, which looks like
   a clean result. Ignores live in `.cargo/audit.toml`, each with why, what pulls the crate in, what
@@ -132,3 +134,26 @@ attestations.
   was lost, since the network outlives the process there). The drain now waits for each
   connection's send queue (see [*Shutdown, restart and health*](/operations/shutdown)): 11 of 11 such downloads complete,
   each close waiting 45 to 500 ms for up to 3.7 MB to be acknowledged.
+
+## Releases
+
+Releases are tagged `vYYYY.M.N` (CalVer: the UTC year, the month without a leading zero, and the
+month's release count from 0, as in `v2026.12.0`). Each GitHub Release holds:
+
+- `cachedaddy-<version>-x86_64-unknown-linux-gnu.tar.gz` and
+  `cachedaddy-<version>-aarch64-unknown-linux-gnu.tar.gz`: the binary (built with `cargo
+  auditable`, linked against glibc 2.35 or newer), the licence and the README;
+- `SHA256SUMS`, and `cachedaddy-<version>.spdx.json`, an SPDX SBOM of the crates;
+- GitHub artifact attestations of each archive: SLSA build provenance and the SBOM.
+
+The image of the same release is `ghcr.io/yashau/cachedaddy:<version>`, with `<year>.<month>` and
+`latest` moving with each release. `cachedaddy --version` prints the version. Verify a download
+and the image:
+
+```sh
+sha256sum -c --ignore-missing SHA256SUMS
+gh attestation verify cachedaddy-<version>-x86_64-unknown-linux-gnu.tar.gz --repo yashau/cachedaddy
+gh attestation verify oci://ghcr.io/yashau/cachedaddy:<version> --repo yashau/cachedaddy
+```
+
+How a release is made is in the repository's `RELEASING.md`.

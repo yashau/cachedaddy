@@ -50,7 +50,10 @@ ENV RUSTUP_TOOLCHAIN=1.100.0 \
     CARGO_TERM_COLOR=never
 # A C cross compiler and the Rust target, only when the target is not the builder's own
 # architecture (aws-lc-sys and zstd-sys compile C, with the C compiler alone: no CMake).
-# The packages' versions are pinned by the snapshot, not by name (DL3008).
+# The packages' versions are pinned by the snapshot, not by name (DL3008). A snapshot's
+# trixie-updates and trixie-security Release files carry a Valid-Until a week or so on, after
+# which apt refuses them as expired; a snapshot is a fixed point in time, so that date is not
+# checked (the signatures still are).
 # hadolint ignore=DL3008
 RUN set -eu; \
     case "$TARGETARCH" in \
@@ -60,7 +63,7 @@ RUN set -eu; \
     esac; \
     echo "$triple" > /triple; \
     if [ "$TARGETARCH" != "$BUILDARCH" ]; then \
-      apt-get update -q --snapshot "$DEBIAN_SNAPSHOT"; \
+      apt-get update -q --snapshot "$DEBIAN_SNAPSHOT" -o Acquire::Check-Valid-Until=false; \
       apt-get install -y -q --no-install-recommends --snapshot "$DEBIAN_SNAPSHOT" \
         "gcc-$gnu-linux-gnu" "libc6-dev-$deb-cross"; \
       rm -r /var/lib/apt/lists; \
