@@ -1388,7 +1388,7 @@ async fn tls_serves_both_protocols_by_alpn() {
     roots.add(certified.cert.der().clone()).unwrap();
     for alpn in [&b"h2"[..], b"http/1.1"] {
         let mut config = rustls::ClientConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
+            rustls::crypto::aws_lc_rs::default_provider(),
         ))
         .with_safe_default_protocol_versions()
         .unwrap()

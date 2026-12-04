@@ -4,7 +4,7 @@
 #
 #   docker buildx build --platform linux/amd64,linux/arm64 -t cachedaddy .
 #
-# The binary is dynamically linked against glibc (it carries ring's and zstd's C code, and needs
+# The binary is dynamically linked against glibc (it carries AWS-LC's and zstd's C code, and needs
 # no other C library: no OpenSSL), so the base is distroless `cc` (glibc, libgcc, CA
 # certificates, a `nonroot` user, 65532) rather than `static`; docs/design.md, "Container image",
 # has why it is not a static musl build. The build stage runs on the builder's own platform and
@@ -49,7 +49,7 @@ ENV RUSTUP_TOOLCHAIN=1.100.0 \
     CARGO_INCREMENTAL=0 \
     CARGO_TERM_COLOR=never
 # A C cross compiler and the Rust target, only when the target is not the builder's own
-# architecture (ring and zstd-sys compile C).
+# architecture (aws-lc-sys and zstd-sys compile C, with the C compiler alone: no CMake).
 # The packages' versions are pinned by the snapshot, not by name (DL3008).
 # hadolint ignore=DL3008
 RUN set -eu; \

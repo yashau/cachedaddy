@@ -13,14 +13,14 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use aws_lc_rs::rand::SystemRandom;
+use aws_lc_rs::signature::{self, EcdsaKeyPair, Ed25519KeyPair, KeyPair as _, RsaKeyPair};
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use http_body_util::Full;
 use hyper::body::{Bytes, Incoming};
 use hyper::service::service_fn;
 use hyper_util::rt::TokioIo;
-use ring::rand::SystemRandom;
-use ring::signature::{self, EcdsaKeyPair, Ed25519KeyPair, KeyPair as _, RsaKeyPair};
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
 
@@ -59,7 +59,7 @@ impl TestKey {
         let rng = SystemRandom::new();
         let alg = &signature::ECDSA_P256_SHA256_FIXED_SIGNING;
         let pkcs8 = EcdsaKeyPair::generate_pkcs8(alg, &rng).unwrap();
-        Self::P256(EcdsaKeyPair::from_pkcs8(alg, pkcs8.as_ref(), &rng).unwrap())
+        Self::P256(EcdsaKeyPair::from_pkcs8(alg, pkcs8.as_ref()).unwrap())
     }
 
     /// A new P-384 key.
@@ -68,7 +68,7 @@ impl TestKey {
         let rng = SystemRandom::new();
         let alg = &signature::ECDSA_P384_SHA384_FIXED_SIGNING;
         let pkcs8 = EcdsaKeyPair::generate_pkcs8(alg, &rng).unwrap();
-        Self::P384(EcdsaKeyPair::from_pkcs8(alg, pkcs8.as_ref(), &rng).unwrap())
+        Self::P384(EcdsaKeyPair::from_pkcs8(alg, pkcs8.as_ref()).unwrap())
     }
 
     /// A new Ed25519 key.
@@ -94,7 +94,7 @@ impl TestKey {
     pub fn modulus(&self) -> Vec<u8> {
         match self {
             Self::Rsa(pair) => {
-                let public: ring::rsa::PublicKeyComponents<Vec<u8>> = pair.public().into();
+                let public: aws_lc_rs::rsa::PublicKeyComponents<Vec<u8>> = pair.public_key().into();
                 public.n
             }
             _ => Vec::new(),
@@ -106,7 +106,7 @@ impl TestKey {
     pub fn jwk(&self, kid: &str) -> Value {
         let mut jwk = match self {
             Self::Rsa(pair) => {
-                let public: ring::rsa::PublicKeyComponents<Vec<u8>> = pair.public().into();
+                let public: aws_lc_rs::rsa::PublicKeyComponents<Vec<u8>> = pair.public_key().into();
                 json!({
                     "kty": "RSA",
                     "n": URL_SAFE_NO_PAD.encode(&public.n),
@@ -156,7 +156,7 @@ impl TestKey {
                     "PS512" => &signature::RSA_PSS_SHA512,
                     _ => &signature::RSA_PKCS1_SHA256,
                 };
-                let mut out = vec![0; pair.public().modulus_len()];
+                let mut out = vec![0; pair.public_modulus_len()];
                 pair.sign(padding, &rng, signed.as_bytes(), &mut out)
                     .unwrap();
                 out
@@ -201,8 +201,8 @@ pub fn hmac_signed(header: &Value, claims: &Value, secret: &[u8]) -> String {
         URL_SAFE_NO_PAD.encode(header.to_string()),
         URL_SAFE_NO_PAD.encode(claims.to_string())
     );
-    let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, secret);
-    let tag = ring::hmac::sign(&key, signed.as_bytes());
+    let key = aws_lc_rs::hmac::Key::new(aws_lc_rs::hmac::HMAC_SHA256, secret);
+    let tag = aws_lc_rs::hmac::sign(&key, signed.as_bytes());
     format!("{signed}.{}", URL_SAFE_NO_PAD.encode(tag.as_ref()))
 }
 

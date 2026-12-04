@@ -16,8 +16,8 @@ use cachedaddy_api::{
 pub use cachedaddy_core::min_age::{Defaults as MinAgeDefaults, Settings as MinAgeSettings};
 pub use cachedaddy_core::net::{AddrPrefix, Host, PathPrefix};
 pub use cachedaddy_core::settings::{
-    Admin, Docs, Eviction, Export, Fetch, Internal, Listener, Shutdown, Spool, Stats, Tls,
-    TlsSource, Touches,
+    Admin, Docs, Eviction, Export, Fetch, Internal, Listener, Outbound, Shutdown, Spool, Stats,
+    Tls, TlsSource, Touches,
 };
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -29,13 +29,14 @@ use crate::registry::{Builder, PrepareError, Registry, Slot};
 use crate::secrets::Files;
 
 /// The top-level sections.
-const SECTIONS: [&str; 22] = [
+const SECTIONS: [&str; 23] = [
     "log",
     "limits",
     "admin",
     "docs",
     "internal",
     "shutdown",
+    "outbound",
     "handover",
     "spool",
     "touches",
@@ -107,6 +108,8 @@ pub struct Config {
     pub internal: Option<Internal>,
     /// `[shutdown]`.
     pub shutdown: Shutdown,
+    /// `[outbound]`: the key exchange the connections cachedaddy makes offer.
+    pub outbound: Outbound,
     /// `[handover]`: lets a new process take over from this one; off if absent.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub handover: Option<Handover>,
@@ -156,10 +159,11 @@ pub struct Config {
 const FILES: &str = "#files";
 
 /// The sections a reload does not apply, as [`restart_only_changes`] names them.
-pub const RESTART_ONLY: [&str; 15] = [
+pub const RESTART_ONLY: [&str; 16] = [
     "log",
     "limits",
     "internal",
+    "outbound",
     "handover",
     "spool",
     "touches",
@@ -203,6 +207,7 @@ pub fn restart_only_changes(running: &Config, reloaded: &Config) -> Vec<&'static
         running.log != reloaded.log,
         running.limits != reloaded.limits,
         running.internal != reloaded.internal,
+        running.outbound != reloaded.outbound,
         running.handover != reloaded.handover,
         running.spool != reloaded.spool,
         running.touches != reloaded.touches,
@@ -781,6 +786,7 @@ fn sections(mut table: Table, registry: &Registry, p: &mut Problems) -> Option<L
     let mut admin = Admin::default();
     let mut docs = Docs::default();
     let mut shutdown = Shutdown::default();
+    let mut outbound = Outbound::default();
     let mut handover = None;
     let mut spool = Spool::default();
     let mut touches = Touches::default();
@@ -817,6 +823,7 @@ fn sections(mut table: Table, registry: &Registry, p: &mut Problems) -> Option<L
             "admin" => admin = p.parse(value, "admin").unwrap_or_default(),
             "docs" => docs = p.parse(value, "docs").unwrap_or_default(),
             "shutdown" => shutdown = p.parse(value, "shutdown").unwrap_or_default(),
+            "outbound" => outbound = p.parse(value, "outbound").unwrap_or_default(),
             "handover" => handover = p.parse::<Handover>(value, "handover"),
             "spool" => spool = p.parse(value, "spool").unwrap_or_default(),
             "touches" => touches = p.parse(value, "touches").unwrap_or_default(),
@@ -975,6 +982,7 @@ fn sections(mut table: Table, registry: &Registry, p: &mut Problems) -> Option<L
             docs,
             internal,
             shutdown,
+            outbound,
             handover,
             spool,
             touches,

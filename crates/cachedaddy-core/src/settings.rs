@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use cachedaddy_api::{ByteSize, HumanDuration, InstanceName, Secret};
+pub use cachedaddy_tls::KeyExchange;
 use serde::{Deserialize, Serialize};
 
 use crate::net::AddrPrefix;
@@ -124,6 +125,37 @@ pub struct Tls {
     /// The name of a certificate ACME keeps, swapped in on every renewal without a restart.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub certificate: Option<String>,
+    /// The key exchange clients must offer: `pq-only` (the default: X25519MLKEM768, over TLS
+    /// 1.3; a client without it fails the handshake) or `pq-first` (X25519MLKEM768 for clients
+    /// that offer it, else X25519, P-256 or P-384, and TLS 1.2), the escape hatch for clients
+    /// whose TLS library has no ML-KEM yet.
+    #[serde(default = "pq_only")]
+    pub key_exchange: KeyExchange,
+}
+
+const fn pq_only() -> KeyExchange {
+    KeyExchange::PqOnly
+}
+
+/// `[outbound]`: the TLS of every connection cachedaddy makes (upstreams, the S3 and
+/// PostgreSQL stores, ACME and its DNS providers, exporters, issuers' keys), unless a setting
+/// of its own says otherwise (a cache's `fetch.upstreams`). Restart-only: clients take it when
+/// they are built.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Outbound {
+    /// `pq-first` (the default: X25519MLKEM768 offered first, classical groups for a server
+    /// without it, each such fallback counted and warned of once per host) or `pq-only` (a
+    /// server without X25519MLKEM768 is refused).
+    pub key_exchange: KeyExchange,
+}
+
+impl Default for Outbound {
+    fn default() -> Self {
+        Self {
+            key_exchange: KeyExchange::PqFirst,
+        }
+    }
 }
 
 /// Where a listener's certificate comes from, once [`Tls`] is checked.
@@ -148,6 +180,7 @@ impl Tls {
             cert: Some(cert),
             key: Some(key),
             certificate: None,
+            key_exchange: KeyExchange::PqOnly,
         }
     }
 
@@ -158,6 +191,7 @@ impl Tls {
             cert: None,
             key: None,
             certificate: Some(name.into()),
+            key_exchange: KeyExchange::PqOnly,
         }
     }
 
@@ -701,24 +735,28 @@ pub struct Fetch {
     /// The smallest object fetched in parts; smaller ones, and any object whose upstream does
     /// not offer ranges with a strong validator, are fetched whole.
     pub parts_above: ByteSize,
-    /// Timeouts for particular upstreams, by URL prefix (`"https://mirror.example.org"`, or with
-    /// a path): each key set replaces the table's own for requests to an upstream whose URL it
-    /// prefixes (the longest prefix wins), and for that request's redirects and parts. Keys left
-    /// out are the table's. For a cache that lists several upstreams or mirrors, a slow far one
-    /// given longer, a near one shorter.
-    pub upstreams: BTreeMap<String, UpstreamTimeouts>,
+    /// Settings for particular upstreams, by URL prefix (`"https://mirror.example.org"`, or with
+    /// a path): each key set replaces the table's own (or for `key_exchange`, `[outbound]`'s)
+    /// for requests to an upstream whose URL it prefixes (the longest prefix wins), and for that
+    /// request's redirects and parts. Keys left out are the table's. For a cache that lists
+    /// several upstreams or mirrors, a slow far one given longer, a near one shorter.
+    pub upstreams: BTreeMap<String, UpstreamSettings>,
 }
 
-/// One upstream's timeouts in a cache's `fetch.upstreams`; each one left out is the cache's.
+/// One upstream's settings in a cache's `fetch.upstreams`; each one left out is the cache's.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
-pub struct UpstreamTimeouts {
+pub struct UpstreamSettings {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub connect_timeout: Option<HumanDuration>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub response_timeout: Option<HumanDuration>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub read_timeout: Option<HumanDuration>,
+    /// The key exchange offered to it: `pq-only` refuses a server without X25519MLKEM768
+    /// rather than falling back to classical groups. Absent: `[outbound] key_exchange`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub key_exchange: Option<KeyExchange>,
 }
 
 /// The timeouts one upstream request is made with ([`Fetch::timeouts`]).
@@ -849,10 +887,11 @@ impl Fetch {
                 ("response_timeout", timeouts.response_timeout),
                 ("read_timeout", timeouts.read_timeout),
             ];
-            if set.iter().all(|(_, value)| value.is_none()) {
+            if set.iter().all(|(_, value)| value.is_none()) && timeouts.key_exchange.is_none() {
                 problems.push((
                     format!("upstreams.{prefix:?}"),
-                    "sets no timeout: give connect_timeout, response_timeout or read_timeout"
+                    "sets nothing: give connect_timeout, response_timeout, read_timeout or \
+                     key_exchange"
                         .to_owned(),
                 ));
             }
@@ -872,18 +911,31 @@ impl Fetch {
     /// longest `upstreams` prefix of it in their place.
     #[must_use]
     pub fn timeouts(&self, url: &str) -> Timeouts {
-        let own = self
-            .upstreams
-            .iter()
-            .filter(|(prefix, _)| prefixes(prefix, url))
-            .max_by_key(|(prefix, _)| prefix.len())
-            .map(|(_, timeouts)| timeouts);
+        let own = self.upstream(url);
         let pick = |own: Option<HumanDuration>, cache: HumanDuration| own.unwrap_or(cache).0;
         Timeouts {
             connect: pick(own.and_then(|t| t.connect_timeout), self.connect_timeout),
             response: pick(own.and_then(|t| t.response_timeout), self.response_timeout),
             read: pick(own.and_then(|t| t.read_timeout), self.read_timeout),
         }
+    }
+
+    /// The key exchange offered to the upstream at `url`: that of the longest `upstreams`
+    /// prefix of it, if it sets one, else `[outbound]`'s ([`cachedaddy_tls::outbound`]).
+    #[must_use]
+    pub fn key_exchange(&self, url: &str) -> KeyExchange {
+        self.upstream(url)
+            .and_then(|own| own.key_exchange)
+            .unwrap_or_else(cachedaddy_tls::outbound)
+    }
+
+    /// The `upstreams` entry for `url`: the longest prefix of it.
+    fn upstream(&self, url: &str) -> Option<&UpstreamSettings> {
+        self.upstreams
+            .iter()
+            .filter(|(prefix, _)| prefixes(prefix, url))
+            .max_by_key(|(prefix, _)| prefix.len())
+            .map(|(_, own)| own)
     }
 
     /// Whether a redirect may lead to `host` (lowercase, no port): one of `redirect_hosts`.
@@ -946,7 +998,7 @@ mod tests {
 
     use cachedaddy_api::HumanDuration;
 
-    use super::{Fetch, Timeouts, UpstreamTimeouts, prefixes};
+    use super::{Fetch, KeyExchange, Timeouts, UpstreamSettings, prefixes};
 
     fn secs(n: u64) -> HumanDuration {
         HumanDuration(Duration::from_secs(n))
@@ -977,17 +1029,18 @@ mod tests {
             upstreams: BTreeMap::from([
                 (
                     "https://far.example".to_owned(),
-                    UpstreamTimeouts {
+                    UpstreamSettings {
                         connect_timeout: Some(secs(20)),
                         response_timeout: Some(secs(90)),
                         read_timeout: None,
+                        key_exchange: None,
                     },
                 ),
                 (
                     "https://far.example/slow".to_owned(),
-                    UpstreamTimeouts {
+                    UpstreamSettings {
                         read_timeout: Some(secs(300)),
-                        ..UpstreamTimeouts::default()
+                        ..UpstreamSettings::default()
                     },
                 ),
             ]),
@@ -1014,6 +1067,60 @@ mod tests {
                 read: Duration::from_secs(300),
                 ..cache
             }
+        );
+    }
+
+    #[test]
+    fn an_upstream_may_be_held_to_post_quantum_key_exchange() {
+        let fetch = Fetch {
+            upstreams: BTreeMap::from([
+                (
+                    "https://pq.example".to_owned(),
+                    UpstreamSettings {
+                        key_exchange: Some(KeyExchange::PqOnly),
+                        ..UpstreamSettings::default()
+                    },
+                ),
+                (
+                    "https://pq.example/slow".to_owned(),
+                    UpstreamSettings {
+                        read_timeout: Some(secs(300)),
+                        ..UpstreamSettings::default()
+                    },
+                ),
+            ]),
+            ..Fetch::default()
+        };
+        assert!(fetch.problems().is_empty(), "{:?}", fetch.problems());
+        assert_eq!(
+            fetch.key_exchange("https://pq.example/a"),
+            KeyExchange::PqOnly
+        );
+        // `[outbound]`'s, pq-first unless the process set another.
+        assert_eq!(
+            fetch.key_exchange("https://other.example/a"),
+            cachedaddy_tls::outbound()
+        );
+        // The longest prefix alone, as for the timeouts.
+        assert_eq!(
+            fetch.key_exchange("https://pq.example/slow/b"),
+            cachedaddy_tls::outbound()
+        );
+        let empty = Fetch {
+            upstreams: BTreeMap::from([(
+                "https://pq.example".to_owned(),
+                UpstreamSettings::default(),
+            )]),
+            ..Fetch::default()
+        };
+        assert_eq!(
+            empty.problems(),
+            [(
+                "upstreams.\"https://pq.example\"".to_owned(),
+                "sets nothing: give connect_timeout, response_timeout, read_timeout or \
+                 key_exchange"
+                    .to_owned()
+            )]
         );
     }
 }
