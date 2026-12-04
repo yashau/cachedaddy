@@ -177,6 +177,46 @@ async fn the_upstream_gets_traceparent_only_when_its_cache_says_so() {
 }
 
 #[tokio::test]
+async fn by_default_an_exporter_gets_only_the_access_lines_of_failed_requests() {
+    let receiver = Receiver::start(Answer::Take).await;
+    let logs = cachedaddy_api::Takes {
+        logs: Some(cachedaddy_api::Level::Info),
+        spans: None,
+        metrics: None,
+    };
+    let recorder = Recorder::new(&receiver, logs);
+    let settings = crate::settings::Export {
+        access: crate::settings::AccessLines::default(),
+        ..held(4096)
+    };
+    let (telemetry, _guard) = install(recorder.clone(), settings);
+    let harness = Harness::with(Setup {
+        telemetry: Some(telemetry.clone()),
+        ..Setup::default()
+    })
+    .await;
+    assert_eq!(harness.get("/i/hello").await.status, 200);
+    assert_eq!(harness.get("/i/missing").await.status, 404);
+    assert_eq!(harness.get("/x/z/pointer/i/hello").await.status, 502);
+    assert_eq!(
+        harness.metric("cachedaddy_exporter_access_filtered_total"),
+        2
+    );
+    harness.stop().await;
+    telemetry.shutdown(soon()).await;
+    let paths: Vec<_> = recorder
+        .logs()
+        .into_iter()
+        .filter(|log| log.target == crate::telemetry::ACCESS)
+        .map(|log| {
+            let path = log.fields.iter().find(|(k, _)| k == "path");
+            path.map_or_default(|(_, v)| v.to_string())
+        })
+        .collect();
+    assert_eq!(paths, ["/x/z/pointer/i/hello"]);
+}
+
+#[tokio::test]
 async fn requests_never_wait_on_an_exporter_that_hangs() {
     // The endpoint never answers and the push never times out: an exporter on the request path
     // would hold every request forever.

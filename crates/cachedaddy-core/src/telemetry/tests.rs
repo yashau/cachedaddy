@@ -23,9 +23,9 @@ use tracing::subscriber::DefaultGuard;
 use tracing_subscriber::EnvFilter;
 use tracing_subscriber::layer::SubscriberExt as _;
 
-use super::{ExporterSpec, Reason, SPANS, Signal, Telemetry};
+use super::{ACCESS, ExporterSpec, Reason, SPANS, Signal, Telemetry};
 use crate::Metrics;
-use crate::settings::Export;
+use crate::settings::{AccessLines, Export};
 
 /// How the receiver answers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -159,7 +159,8 @@ pub(crate) const ALL: Takes = Takes {
     metrics: Some(Duration::from_hours(1)),
 };
 
-/// Settings that send a batch only when it is full or at shutdown, so a test decides when.
+/// Settings that send a batch only when it is full or at shutdown, so a test decides when, and
+/// every access line.
 pub(crate) fn held(queue_size: usize) -> Export {
     Export {
         queue_size,
@@ -167,6 +168,9 @@ pub(crate) fn held(queue_size: usize) -> Export {
         batch_interval: HumanDuration(Duration::from_hours(1)),
         timeout: HumanDuration(Duration::from_hours(1)),
         ca_file: None,
+        access: AccessLines::All,
+        access_sample: 1.0,
+        access_slow: None,
     }
 }
 
@@ -453,4 +457,216 @@ async fn the_level_an_exporter_takes_filters_its_logs() {
     let messages: Vec<_> = recorder.logs().into_iter().map(|l| l.message).collect();
     assert_eq!(messages, ["odd", "broken", "in a span nobody takes"]);
     assert_eq!(recorder.spans(), Vec::new());
+}
+
+/// Logs at `info`, nothing else.
+const LOGS: Takes = Takes {
+    logs: Some(Level::Info),
+    spans: None,
+    metrics: None,
+};
+
+/// A trace a sampler at 0.5 keeps (its last eight bytes are small), and one it does not.
+const KEPT: &str = "4bf92f3577b34da60000000000000001";
+const THINNED: &str = "4bf92f3577b34da6ffffffffffffffff";
+
+/// An access line as the router writes it: `status` none when the client left first.
+fn access(status: Option<u16>, complete: bool, duration_ms: f64, result: &str, trace: &str) {
+    let trace = trace.to_owned();
+    tracing::info!(
+        target: ACCESS,
+        method = %"GET",
+        host = "cache.example.org",
+        path = %"/p",
+        status,
+        bytes = 7_u64,
+        complete,
+        duration_ms,
+        cache = "npm",
+        result,
+        client = %"192.0.2.1",
+        trace_id = %trace,
+        "request"
+    );
+}
+
+/// One of each: a hit, a 404, a 503, a client that left, a body cut short; then two of the
+/// server's own lines.
+fn requests() {
+    access(Some(200), true, 3.0, "hit", KEPT);
+    access(Some(404), true, 3.0, "negative", KEPT);
+    access(Some(503), true, 3.0, "error", KEPT);
+    access(None, false, 3.0, "client_gone", KEPT);
+    access(Some(200), false, 3.0, "miss", KEPT);
+    tracing::info!("listening");
+    tracing::warn!("odd");
+}
+
+/// What reached the exporter with `settings`: the access lines' statuses (0 for none) and the
+/// other lines' messages; and how many access lines it left out.
+async fn shipped(settings: Export) -> (Vec<i64>, Vec<String>, u64) {
+    let receiver = Receiver::start(Answer::Take).await;
+    let recorder = Recorder::new(&receiver, LOGS);
+    let (telemetry, _guard) = install(recorder.clone(), settings);
+    requests();
+    let filtered = telemetry.sink("rec").unwrap().counts.access_filtered();
+    telemetry.shutdown(soon()).await;
+    let (lines, others): (Vec<_>, Vec<_>) = recorder
+        .logs()
+        .into_iter()
+        .partition(|log| log.target == ACCESS);
+    let statuses = lines
+        .iter()
+        .map(|line| match field(&line.fields, "status") {
+            Some(Value::I64(status)) => *status,
+            _ => 0,
+        })
+        .collect();
+    (
+        statuses,
+        others.into_iter().map(|log| log.message).collect(),
+        filtered,
+    )
+}
+
+#[tokio::test]
+async fn by_default_only_failed_requests_access_lines_are_exported() {
+    let (statuses, others, filtered) = shipped(Export {
+        access: AccessLines::default(),
+        ..held(64)
+    })
+    .await;
+    // The 503, the client that left, the body cut short; not the hit, nor the 404.
+    assert_eq!(statuses, [503, 0, 200]);
+    assert_eq!(filtered, 2);
+    // The server's own lines follow the level alone.
+    assert_eq!(others, ["listening", "odd"]);
+}
+
+#[tokio::test]
+async fn access_all_and_none_ship_every_line_and_none() {
+    let (statuses, others, filtered) = shipped(held(64)).await;
+    assert_eq!(statuses, [200, 404, 503, 0, 200]);
+    assert_eq!((others.len(), filtered), (2, 0));
+    let (statuses, others, filtered) = shipped(Export {
+        access: AccessLines::None,
+        ..held(64)
+    })
+    .await;
+    assert_eq!(statuses, Vec::<i64>::new());
+    assert_eq!(others, ["listening", "odd"]);
+    assert_eq!(filtered, 5);
+}
+
+#[tokio::test]
+async fn access_sample_thins_by_trace_id_and_keeps_errors() {
+    let receiver = Receiver::start(Answer::Take).await;
+    let recorder = Recorder::new(&receiver, LOGS);
+    let settings = Export {
+        access_sample: 0.5,
+        ..held(64)
+    };
+    let (telemetry, _guard) = install(recorder.clone(), settings);
+    access(Some(200), true, 3.0, "hit", KEPT);
+    access(Some(200), true, 3.0, "hit", THINNED);
+    access(Some(502), true, 3.0, "error", THINNED);
+    let sink = telemetry.sink("rec").unwrap();
+    telemetry.shutdown(soon()).await;
+    let lines: Vec<_> = recorder
+        .logs()
+        .into_iter()
+        .map(|line| {
+            let status = field(&line.fields, "status").cloned();
+            let trace = field(&line.fields, "trace_id").cloned();
+            (status, trace)
+        })
+        .collect();
+    let line = |status, trace: &str| (Some(Value::I64(status)), Some(Value::Str(trace.into())));
+    assert_eq!(lines, [line(200, KEPT), line(502, THINNED)]);
+    assert_eq!(sink.counts.access_filtered(), 1);
+}
+
+#[tokio::test]
+async fn access_slow_makes_a_slow_request_an_error() {
+    let receiver = Receiver::start(Answer::Take).await;
+    let recorder = Recorder::new(&receiver, LOGS);
+    let settings = Export {
+        access: AccessLines::Errors,
+        access_slow: Some(HumanDuration(Duration::from_secs(1))),
+        ..held(64)
+    };
+    let (telemetry, _guard) = install(recorder.clone(), settings);
+    access(Some(200), true, 999.0, "miss", KEPT);
+    access(Some(200), true, 1500.0, "miss", KEPT);
+    telemetry.shutdown(soon()).await;
+    let durations: Vec<_> = recorder
+        .logs()
+        .into_iter()
+        .filter_map(|line| field(&line.fields, "duration_ms").cloned())
+        .collect();
+    assert_eq!(durations, [Value::F64(1500.0)]);
+}
+
+#[tokio::test]
+async fn access_lines_left_out_are_counted_per_exporter() {
+    let receiver = Receiver::start(Answer::Take).await;
+    let recorder = Recorder::new(&receiver, LOGS);
+    let settings = Export {
+        access: AccessLines::default(),
+        ..held(64)
+    };
+    let (telemetry, _guard) = install(recorder.clone(), settings);
+    requests();
+    let metrics = Metrics::with_telemetry(&telemetry).unwrap();
+    let text = metrics.render().unwrap();
+    assert!(
+        text.contains(
+            r#"cachedaddy_exporter_access_filtered_total{exporter="rec",otel_scope_name="cachedaddy"} 2"#
+        ),
+        "{text}"
+    );
+    telemetry.shutdown(soon()).await;
+}
+
+#[tokio::test]
+async fn an_exporter_below_info_counts_no_access_line_as_filtered() {
+    // Beside one taking `info`, so the access lines reach the exporters' layer at all.
+    let receiver = Receiver::start(Answer::Take).await;
+    let warn = Takes {
+        logs: Some(Level::Warn),
+        ..LOGS
+    };
+    let (info, warned) = (
+        Recorder::new(&receiver, LOGS),
+        Recorder::new(&receiver, warn),
+    );
+    let telemetry = Telemetry::new();
+    let subscriber =
+        tracing_subscriber::registry().with(telemetry.layer(EnvFilter::new("trace"), true));
+    let _guard = tracing::subscriber::set_default(subscriber);
+    let errors = Export {
+        access: AccessLines::Errors,
+        ..held(64)
+    };
+    telemetry
+        .start(vec![
+            ExporterSpec {
+                name: "info".to_owned(),
+                plugin: info,
+                settings: errors.clone(),
+            },
+            ExporterSpec {
+                name: "warn".to_owned(),
+                plugin: warned.clone(),
+                settings: errors,
+            },
+        ])
+        .unwrap();
+    requests();
+    assert_eq!(telemetry.sink("info").unwrap().counts.access_filtered(), 2);
+    // Its level left them out, not its `access`.
+    assert_eq!(telemetry.sink("warn").unwrap().counts.access_filtered(), 0);
+    telemetry.shutdown(soon()).await;
+    let messages: Vec<_> = warned.logs().into_iter().map(|l| l.message).collect();
+    assert_eq!(messages, ["odd"]);
 }
