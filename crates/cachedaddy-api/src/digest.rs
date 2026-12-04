@@ -31,6 +31,19 @@ impl Digest {
     }
 }
 
+impl Digest {
+    /// Appends the lowercase hex (64 characters) to `out`, as [`fmt::Display`] writes it,
+    /// without the formatting machinery.
+    pub fn push_hex(&self, out: &mut String) {
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        out.reserve(64);
+        for byte in self.0 {
+            out.push(char::from(HEX[usize::from(byte >> 4)]));
+            out.push(char::from(HEX[usize::from(byte & 0x0f)]));
+        }
+    }
+}
+
 impl fmt::Display for Digest {
     /// Lowercase hex, 64 characters.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -198,6 +211,14 @@ fn base64(text: &str) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::{Algorithm, Checksum, Digest};
+
+    #[test]
+    fn hex_is_appended_as_displayed() {
+        let digest = Digest::from_bytes(std::array::from_fn(|n| u8::try_from(n * 9 % 256).unwrap()));
+        let mut text = String::from("x");
+        digest.push_hex(&mut text);
+        assert_eq!(text, format!("x{digest}"));
+    }
 
     #[test]
     fn checksums_read_hex_and_sri() {
