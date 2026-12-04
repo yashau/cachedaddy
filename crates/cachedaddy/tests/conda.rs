@@ -14,7 +14,6 @@ use std::time::{Duration, SystemTime};
 use bytes::Bytes;
 use cachedaddy::config::{self, Instances};
 use cachedaddy::registry::Registry;
-use cachedaddy_api::CacheName;
 use cachedaddy_core::{
     Fetcher, InProcessCoordinator, Inherited, Metrics, Options, Server, connection_memory,
 };
@@ -23,6 +22,8 @@ use http_body_util::{BodyExt as _, Full};
 use hyper::body::Incoming;
 use hyper_util::rt::TokioIo;
 use tokio::net::{TcpListener, TcpStream};
+
+mod common;
 
 /// The packages the fake channel serves; any bytes do here.
 const OLD: &[u8] = b"numpy 2.2.0, built ten days ago\n";
@@ -340,18 +341,13 @@ impl Cache {
         }
     }
 
-    /// Whether the cache holds an entry under `key`.
+    /// Whether the cache holds an entry under `key` once every fetch has finished
+    /// ([`common::settled_keys`]).
     async fn holds(&self, key: &str) -> bool {
-        let mut listing = self
-            .instances
-            .metadata
-            .entries_by_last_used(CacheName::new("conda").unwrap());
-        while let Some(entry) = std::future::poll_fn(|cx| listing.as_mut().poll_next(cx)).await {
-            if entry.unwrap().key.key.as_str() == key {
-                return true;
-            }
-        }
-        false
+        common::settled_keys(&self.fetcher, self.instances.metadata.as_ref(), "conda")
+            .await
+            .iter()
+            .any(|held| held == key)
     }
 
     /// A `GET` as conda sends it.
@@ -428,16 +424,12 @@ async fn repodata_is_cached_and_packages_are_verified_against_their_shard() {
     let plain = cache.get("/conda-forge/linux-64/repodata.json", &[]).await;
     assert_eq!(plain.status, 200, "{}", plain.text());
     assert_eq!(plain.text(), repodata());
-    // Its codings are derived once it is stored.
-    for _ in 0..200 {
-        if cache
+    // Its codings are derived once it is stored, by the fetch that stored it.
+    assert!(
+        cache
             .holds("/conda-forge/linux-64/repodata.json#coding=gzip")
             .await
-        {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+    );
     let coded = cache
         .get(
             "/conda-forge/linux-64/repodata.json",
@@ -502,7 +494,6 @@ async fn repodata_is_cached_and_packages_are_verified_against_their_shard() {
         "a mismatch is refused: {lied:?}"
     );
     assert_ne!(lied.body, LIE);
-    tokio::time::sleep(Duration::from_millis(100)).await;
     assert!(!cache.holds(lie).await, "the mismatch is not stored");
 
     // A package its shard index does not name, and one of a channel without shards: served

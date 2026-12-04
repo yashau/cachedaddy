@@ -13,11 +13,12 @@ with [tests/lab](lab/README.md) on any Linux machines reached over SSH.
 | Conformance | every blob store, metadata store and coordinator meets the same contract | [crates/cachedaddy-conformance](../crates/cachedaddy-conformance), run by each store's `tests/conformance.rs` | with `test`; PostgreSQL and S3 with the next row | with `test` |
 | Stores against real servers | the S3 blob store against RustFS, the PostgreSQL metadata store and coordinator against PostgreSQL, ACME against Pebble with RFC 2136 | `crates/cachedaddy-blob-s3/tests`, `crates/cachedaddy-meta-pg/tests`, `crates/cachedaddy-coord-pg/tests`, `crates/cachedaddy-acme/tests` | `mise run test:s3`, `test:pg`, `test:acme` (they start local servers, pinned in mise.toml: run them in CI or on a lab host with `CI=true`) | 1 to 2 min each |
 | The gate | formatting, clippy for every feature set, the tests, the workflow and manifest linters, the advisory audit | [mise.toml](../mise.toml) `ci` | `mise run ci`; CI on every pull request | about 9 min in CI |
+| Instruction counts | the hit and write paths cost no more than on main: instructions per warm 10 KiB and 4 MiB hit and per cold 1 MiB fill, through the path as served (router, lookup, hot index, headers, access line, metrics; the fill hashed while it streams and committed to the filesystem and redb stores) | [crates/cachedaddy-bench](../crates/cachedaddy-bench/benches/insn.rs), [scripts/insn-bench.sh](../scripts/insn-bench.sh) | `mise run bench:insn [<base>]` (Cachegrind, a release build; Linux); CI's `insn` job on every pull request that touches a crate the bench links, against its base built in the same job: a rise over 2% fails | INSN_TIME |
 | Miri | no undefined behaviour in the pure unit tests | `mise run test:miri` (date-pinned nightly) | daily on main ([miri.yml](../.github/workflows/miri.yml)), or by hand | about 15 min |
 | Fuzzing | no panic or hang on hostile input in every parser of untrusted input | [fuzz/](../fuzz) (seeds and corpus committed) | `mise run fuzz:all <seconds>`; weekly in CI ([fuzz.yml](../.github/workflows/fuzz.yml)); long runs on a lab host | 15 min at 60 s a target |
-| End to end | the real binary as a systemd service with real clients (npm, pip, cargo, Maven, Go, apt, docker/podman, helm, git, ...) and real upstreams; restarts, eviction, TLS, the stores on real servers, replicas, the Actions cache | [tests/e2e](e2e/README.md) | on lab hosts: see its README | minutes per script; a full round is a day |
-| Load and performance | the performance targets: warm hits against nginx, the CI-shaped load, big transfers, big documents, profiles | [tests/load](load/README.md) | on lab hosts: see its README | 10 to 90 min per script |
-| The lab | the hosts the last two need, from bare Ubuntu | [tests/lab](lab/README.md) | `tests/lab/lab.sh all` | about 15 min (most of it apt and the first build) |
+| End to end | the real binary as a systemd service with real clients (npm, pip, cargo, Maven, Go, apt, docker/podman, helm, git, ...) and real upstreams; restarts, eviction, TLS, the stores on real servers, replicas, the Actions cache, ACME certificates issued and renewed over DNS-01, IPv6-only networks with NAT64 and k3s | [tests/e2e](e2e/README.md) | on lab hosts: see its README | minutes per script; a full round is a day |
+| Load and performance | the performance targets: warm hits against nginx, the CI-shaped load, big transfers, big documents, Actions uploads under eviction, profiles | [tests/load](load/README.md) | on lab hosts: see its README | 10 to 90 min per script |
+| The lab | the hosts the last two need, from bare Ubuntu, with a role for every script: `all` for most, the optional `acme` (Pebble, BIND and unbound) and `ipv6` (tayga, k3s, the image) for acme.sh and ipv6.sh | [tests/lab](lab/README.md) | `tests/lab/lab.sh all`, then `acme ipv6` | about 15 min (most of it apt and the first build), the optional roles 2 more |
 
 The development machine runs the gate's static checks and small in-process tests at most; the
 build, servers, containers and every end-to-end or load test run on disposable hosts
@@ -48,12 +49,12 @@ the lab 13, the end-to-end smoke 1.5, the short CI-shaped load 6, the big transf
 
 | What | Pinned in |
 |---|---|
-| Rust (stable and the nightly for Miri and fuzzing), every linter, RustFS, PostgreSQL and Pebble for the CI tests, cargo-fuzz, cargo-audit | [mise.toml](../mise.toml), [mise.lock](../mise.lock), [rust-toolchain.toml](../rust-toolchain.toml) |
+| Rust (stable and the nightly for Miri and fuzzing), every linter, RustFS, PostgreSQL and Pebble for the CI tests, cargo-fuzz, cargo-audit, Valgrind for the instruction counts | [mise.toml](../mise.toml), [mise.lock](../mise.lock), [rust-toolchain.toml](../rust-toolchain.toml) |
 | GitHub Actions | each workflow, by commit SHA (`lint:pinact`) |
 | mise itself | the workflows' `PINNED_MISE_VERSION` and [tests/lab/versions.sh](lab/versions.sh) |
-| The lab's tools (sccache, inferno, the backends' servers, the client's package managers) | [tests/lab](lab/README.md#pinned-versions) |
+| The lab's tools (sccache, inferno, the backends' servers, the client's package managers, Pebble, k3s) | [tests/lab](lab/README.md#pinned-versions): [versions.sh](lab/versions.sh) and each role's `mise.toml` with its lock |
 | The end-to-end scripts' own downloads (Envoy, crane, ...) | at the top of each script, with its SHA-256 |
 | The load tests' inputs (an npm lockfile, the images and release archives fetched) | [tests/load/ci-load](load/ci-load) and the variables at the top of each script |
 
-Ubuntu's own packages (nginx, perf, podman, curl) follow the release's updates; every load run
+Ubuntu's own packages (nginx, perf, podman, curl, BIND, unbound, tayga) follow the release's updates; every load run
 records their versions in its `meta.json`.

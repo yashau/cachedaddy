@@ -241,7 +241,27 @@ upload id, call (`block`, `blob`, `block list`, `finalize`) and reason, and coun
 The Actions protocol answers each as its clients understand a missing upload: Azure's
 `BlobNotFound` (404) for an upload request and twirp `not_found` (404) for a finalize, the
 message saying why. Neither client retries a 404: the toolkit's save logs `Failed to save:` with
-the message as a warning and the job goes on without the cache, as with any failed save.
+the message as a warning and the job goes on without the cache, as with any failed save. An
+upload request's body is read (and dropped) before the 404, up to the call's limit: answered
+while the client still sends a 64 MiB block, the client would see its connection reset (`EPIPE`)
+instead of the reason.
+
+**What uploads in progress hold is capped**, since no eviction policy may touch them: without a
+cap a burst of large saves can pin more than the cache's size and evict every committed entry to
+make room, and then each other's reservations as the hour passes. A reservation
+(`CreateCacheEntry`) is refused while the parts of live uploads already hold `uploads_share`
+(default 50%) of the repository's `max_size_per_repository`, or of the cache's `max_size` (or,
+with `in_global_budget`, of `[limits] max_size`). The refusal is twirp `ok: false` with the
+reason as its `message`, never a 429: the toolkit warns `Cache reservation failed:` with it,
+saves nothing and does not retry, and the job goes on, as with a key another job is saving. A
+429 would be retried with backoff and hold the job. Each refusal is logged at WARN (cache,
+repository, scope, version, key, which cap, bytes held, the cap) and counted in
+`cachedaddy.actions.reservations_refused` by `reason` (`repository` or `cache`). The cap is on
+what new uploads may start: uploads reserved before it was reached still finish, so the bytes
+held can pass it by what they send afterwards (at most their remaining sizes, each up to
+`max_entry_size`). An upload counts while it is live: a finished one's parts are gone, and a
+cancelled job's count until its hour unused passes. Keep the share well under 100% so committed
+entries keep the rest.
 
 *Dependent* is a request whose upstream is named by another document of the same cache: a
 Composer dist mirror request carries only a package, version, reference and type, and the
@@ -934,6 +954,20 @@ needs:
   The trait's edges that S3 lacks are settled with a `HeadObject`: an empty range, and a start at
   or past the end (S3 answers 416, the empty object's included). A ranged body that ends cleanly
   but short is an error, not a short object (`object_store` passes it on as complete).
+- **Timeouts.** No bound on a whole request: `object_store`'s default (30 s) cut every body that
+  took longer (a large object read by many clients at once) and resumed it with a ranged
+  `GetObject` on a new connection, one more request and TLS handshake every 30 s, and a body
+  slower than about 30 s times its retries failed outright. Instead a request may go
+  `read_timeout` (default `30s`) without receiving a byte: from its start until its answer
+  begins, then between reads of its body. A body that keeps arriving streams on its one request however long it takes; a
+  stalled one is resumed as above. Opening a connection, TCP and TLS, has `connect_timeout`
+  (default `10s`). The other requests (`HeadObject`, listing, `DeleteObject`, the multipart
+  calls) are bounded the same way, and a timeout is retried as `object_store` retries one: an
+  idempotent request (each the store sends but `DeleteObject`, which the next sweep sends again)
+  up to 10 times within 3 minutes. For a `PutObject` or a part, the answer begins only once
+  its body is sent, so the whole part must go up within `read_timeout`: 16 MiB in 30 s is
+  0.56 MB/s per part in flight, ample on a LAN; raise it (or lower `part_size`) for a slow link to
+  the store.
 - **Deletes** are single `DeleteObject`s: `object_store`'s bulk `DeleteObjects` is turned off,
   since the core deletes one blob at a time and not every S3-compatible store has the bulk call.
 - **Listing** is `ListObjectsV2` under the whole key segments the hex prefix allows
@@ -995,6 +1029,8 @@ is fetched again.
 | `part_size` | `16MiB` | the single-put limit and the multipart part size, 5 MiB to 5 GiB |
 | `upload_memory` | `64MiB`, at least twice `part_size` | the memory every put's buffers share, counted in `[limits] memory` |
 | `abort_uploads_after` | `1d`, at least `1m` | incomplete multipart uploads under the prefix older than this are aborted (*Interrupted uploads*); keep it far above the longest put |
+| `connect_timeout` | `10s`, at least `1s` | how long opening a connection, TCP and TLS, may take |
+| `read_timeout` | `30s`, at least `1s` | how long a request may go without receiving a byte: until its answer begins (a put's whole body or part goes up in that time), then between reads of its body; a stalled read resumes where it stopped (*Timeouts*, above) |
 
 With no keys, `object_store`'s chain reads `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` and
 `AWS_SESSION_TOKEN`, then web identity (`AWS_WEB_IDENTITY_TOKEN_FILE` with `AWS_ROLE_ARN`), the
@@ -5361,6 +5397,7 @@ working). The URLs name the cache by the alias the client used.
 | `max_entry_size` | `10GiB` | the largest entry |
 | `idle` | `7d` | entries unused for longer go (GitHub's), unless the cache's `max_idle` is set |
 | `max_size_per_repository` | `10GiB` | past it, a repository's least recently used entries go (GitHub's) |
+| `uploads_share` | `50` | the per cent of the cache's size (its `max_size`, or `[limits] max_size` with `in_global_budget`) and of `max_size_per_repository` that uploads in progress may hold; past it a save is refused (*Client writes*) |
 | `in_global_budget` | `false` | whether `[limits] max_size` may evict the cache too; by default only its own limits do, since the data cannot be refetched |
 | `results_upstream` | `https://results-receiver.actions.githubusercontent.com` | where the other twirp calls go: `https` on `*.actions.githubusercontent.com` only, the one host the token may reach |
 
@@ -6494,8 +6531,8 @@ when full.
 `kind` and `result`, below) and
 `cachedaddy.verification_failures`, `cachedaddy.upstream.redirects_refused` (redirects refused for
 their host; the host is in the warning, not an attribute, since upstream chooses it),
-`cachedaddy.disk_full` (with `stage`), `cachedaddy.actions.uploads_gone` (with `reason`; see
-*Client writes*), `cachedaddy.auth` (with
+`cachedaddy.disk_full` (with `stage`), `cachedaddy.actions.uploads_gone` and
+`cachedaddy.actions.reservations_refused` (each with `reason`; see *Client writes*), `cachedaddy.auth` (with
 `result` and, when allowed, `principal`; see *Client authentication*), `cachedaddy.replica.streams`
 (with `result`) and `cachedaddy.replica.fallbacks` (with `reason`), and without `cache`
 `cachedaddy.replica.refusals` (with `reason`; see *Streaming between replicas*), `cachedaddy.min_age.withheld` (with `what`
@@ -6545,6 +6582,30 @@ transfer, with `http.request.method` (`_OTHER` for unknown methods), `http.respo
 code, when the client left before the response head) and, for a
 routed request only, `server.address` (the cache host), `cache` and `ecosystem`, so a client
 cannot mint series with made-up hosts.
+
+**Metrics on the hot path.** Every request records a duration and one or two counts, so these
+must cost little next to serving a small hit. A synchronous OpenTelemetry instrument builds its
+attribute list, hashes it, takes the instrument's shared read lock and finds the series, on every
+call; for a 10 KiB hit that was about a tenth of the user-space instructions. So:
+- *The request counts* (`cachedaddy.hits`, `misses`, `revalidations`, `not_modified`, `stale`,
+  `revalidate_timeouts`, `coalesced`, `negative_hits` and `bytes_served`) are observable counters.
+  A request adds a relaxed atomic to its thread's stripe of its cache's counts (16 stripes on cache
+  lines of their own, a thread taking one in turn), found once per route and kept for the process,
+  so a reload counts on; the counters' callbacks sum the stripes at collection. A series is
+  exported once something was added to it, as before.
+- *`http.server.request.duration`* cannot be read that way: OpenTelemetry has no observable
+  histogram. It is recorded through handles bound to each attribute set (opentelemetry's
+  `experimental_metrics_bound_instruments`), which each thread keeps, up to 1,024, by a key of
+  values the request already has (the interned cache and ecosystem, the host's place among the
+  cache's hosts, method, scheme, version and status), so the attributes are built and hashed once
+  per set rather than per request. The feature is experimental: its API may change between
+  releases, so `opentelemetry` and `opentelemetry_sdk` are pinned to exact versions, and its use is
+  confined to one module of the core (`metrics/bound.rs`), whose fallback, a plain `record` with
+  the attribute list kept per set the same way, changes nothing else. Measured with
+  [tests/load/pinned.sh](../tests/load/pinned.sh) (10 KiB hits): bound handles 51,700 user
+  instructions per request, the fallback 54,700, before either 57,000.
+- A test records the same requests from several threads both ways, through these and through the
+  synchronous instruments as they were, and compares every line of the families in `/metrics`.
 
 The access line (target `cachedaddy::access`) has `method`, `host`, `path` (without the query,
 which may hold tokens), `status`, `bytes` sent, `complete` (false when the body failed or the
@@ -8055,6 +8116,7 @@ removed with a `RequestHeaderModifier` filter (`remove: ["X-Forwarded-Host"]`).
 | `cachedaddy` | the binary and its library: configuration loading, the plugin registry (one feature-gated line per plugin), logging, signals |
 | `cachedaddy-api` | every plugin trait and the owned types they exchange |
 | `cachedaddy-conformance` | the shared test suite for each trait |
+| `cachedaddy-bench` | the instruction-count benchmarks of the hit and write paths (*Testing*) |
 | `cachedaddy-core` | listeners, router, request pipeline, admin endpoints, metrics, the fetcher (coalescer, upstream client, spool, freshness, hot index, memory budget, touches), the pins, the evictor with the built-in policies, the orphan sweep and startup reconciliation, the in-process coordinator, the stats history, and the `Certificates` resolvers listeners take |
 | `cachedaddy-acme` | ACME: the manager (one task per certificate), orders, the DNS lookups around a challenge, its state in the metadata store; in every build, beside the core |
 | `cachedaddy-proto-{http,oci,apt,rpm,apk,npm,pypi,maven,go,crates,composer,rubygems,swift,git,actions,tuf,helm,nuget,terraform}` | protocol plugins, one per ecosystem |
@@ -8133,6 +8195,40 @@ behind features; conformance suites are one crate every plugin's tests use.
   grows a lot or a crash is found), not weekly. Longer runs happen on the test VMs. The DNS messages of RFC 2136
   answers have no target: they are parsed by hickory-proto, which has fuzz targets of its own,
   and cachedaddy reads only the parsed message's id, response code and signature.
+- **Instruction counts** ([crates/cachedaddy-bench](../crates/cachedaddy-bench/benches/insn.rs),
+  `scripts/insn-bench.sh`, `mise run bench:insn [<base>]`): the performance targets' check against
+  regressions (AGENTS.md, target 4). The bench builds a cache as `serve` does (the configuration
+  through the compiled-in registry, the filesystem and redb stores on a scratch directory on disk,
+  the fetcher, the server, JSON access lines through the log writer thread, the metrics) with a
+  fake upstream inside the process, on one current-thread runtime, and drives it over one kept-alive
+  plain HTTP/1.1 connection on loopback: a warm hit of a 10 KiB entry (its body read onto its head),
+  of a 4 MiB one (`sendfile`, two windows), and a cold fill of a new 1 MiB object, hashed while it
+  streams and committed. Valgrind's Cachegrind counts every instruction of the process, in every
+  thread, on a simulated CPU, so the count does not move with the host's load and needs no hardware
+  counter (GitHub's hosted runners expose none, so `perf stat -e instructions:u`, which
+  `tests/load/pinned.sh` uses on a lab host, cannot run there). Setup is left out by difference:
+  each scenario runs twice, with two iteration counts, in processes that exit without their
+  teardown, and the extra iterations' instructions are divided by their number. Valgrind's client
+  requests would mark the counted window instead, but the crate that makes them generates its
+  bindings with bindgen (libclang) and a C compiler at build time, which every build of the
+  workspace would then need; Callgrind's windows set by function name (`--toggle-collect`,
+  `--zero-before`) count only the thread that enters the function, and the redb writer and the
+  blocking pool do part of a fill's work on threads of their own. Under Cachegrind's
+  CPU, which has no SHA extensions, SHA-256 runs in software and is most of a fill's count, so the
+  fill is also counted beside SHA-256. A scratch directory on tmpfs is refused: it cannot read
+  without waiting, so a hit there is read and written instead of sent with `sendfile`.
+  Ten runs of each on a 32-CPU build VM shared with other builds: per small hit 76,179 to 76,500
+  instructions, per large hit 74,966 to 75,516, per fill 116,610,602 to 116,639,915 (beside
+  SHA-256, 4,289,011 to 4,309,440); at most 0.75% apart (what is left varies with the time a run
+  takes: the `date` field formatted once a second, the runtime's timer wheel). The 2% threshold is
+  nearly three times that. A large hit costs what a small one does, as `sendfile` should make it;
+  a fill is 116.6 million, 112.3 million of it SHA-256, since the filesystem store hashes each blob
+  again as it writes it, to check its digest.
+  CI's `insn` job runs it on every pull request that touches a crate the bench links (by `cargo
+  tree`), a lockfile, the toolchain pin or the job: the base (main, as the branch merges into it)
+  is built in a worktree and counted in the same job with the same toolchain, and a count more
+  than 2% above the base's fails the job, with the table in its summary. An intended rise is
+  explained in the pull request and labelled `insn-regression-accepted`.
 - **CI** (GitHub-hosted runners; minutes are metered while the repository is private). `ci.yml`
   runs the gate and the server-backed suites on every pull request and every push to main: the
   required check. A change to documentation alone (`scripts/ci-scope.sh`: Markdown at the top

@@ -98,12 +98,14 @@ listenfd = "1.0.2"
 # Bundler 2.4 takes that ETag for the file's MD5. Already in the build through sqlx.
 md-5 = "0.11.0"
 object_store = { version = "0.14.2", default-features = false }
-opentelemetry = { version = "0.33.1", default-features = false }
+# Exact: the core uses the experimental bound instruments (design.md, *Metrics on the hot path*),
+# whose API an update may change.
+opentelemetry = { version = "=0.33.1", default-features = false }
 opentelemetry-prometheus = { version = "0.33.1", default-features = false }
 # The OTLP messages alone (prost structs), without tonic: the core sends them over its own HTTP
 # client, gRPC included.
 opentelemetry-proto = { version = "0.33.1", default-features = false }
-opentelemetry_sdk = { version = "0.33.1", default-features = false }
+opentelemetry_sdk = { version = "=0.33.1", default-features = false }
 prometheus = { version = "0.14.0", default-features = false }
 prost = { version = "0.14.6", default-features = false, features = ["std"] }
 # The S3 store's ListMultipartUploads answer; the version object_store already uses.

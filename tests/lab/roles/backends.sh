@@ -30,7 +30,10 @@ if [ ! -f "$pgdata/PG_VERSION" ]; then
 fi
 install -m 0644 -o postgres -g postgres "$up/pg-cert.pem" "$pgdata/server.crt"
 install -m 0600 -o postgres -g postgres "$up/pg-key.pem" "$pgdata/server.key"
-cat >"$pgdata/conf.d.lab.conf" <<CONF
+# Settings in conf.d/, which postgresql.conf includes last: the lab's own, and those a test adds
+# for its run (tests/e2e/ipv6.sh's listen addresses).
+install -d -m 0700 -o postgres -g postgres "$pgdata/conf.d"
+cat >"$pgdata/conf.d/00-lab.conf" <<CONF
 listen_addresses = '*'
 password_encryption = scram-sha-256
 ssl = on
@@ -39,9 +42,9 @@ ssl_key_file = 'server.key'
 max_connections = 300
 unix_socket_directories = '/run/postgresql'
 CONF
-chown postgres:postgres "$pgdata/conf.d.lab.conf"
-grep -q "^include_if_exists = 'conf.d.lab.conf'" "$pgdata/postgresql.conf" ||
-  echo "include_if_exists = 'conf.d.lab.conf'" >>"$pgdata/postgresql.conf"
+chown postgres:postgres "$pgdata/conf.d/00-lab.conf"
+grep -q "^include_dir = 'conf.d'" "$pgdata/postgresql.conf" ||
+  echo "include_dir = 'conf.d'" >>"$pgdata/postgresql.conf"
 {
   echo "local all postgres peer"
   for cidr in "$@"; do echo "hostssl cachedaddy cachedaddy $cidr scram-sha-256"; done

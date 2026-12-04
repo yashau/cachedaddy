@@ -271,7 +271,7 @@ impl Connection {
             options = options.application_name("cachedaddy");
         }
         // Every session: the store's schema alone on the search path, READ COMMITTED whatever
-        // the server's default (the locking in `store.rs` is designed for it), and a bound on
+        // the server's default (the locking in `store/mod.rs` is designed for it), and a bound on
         // every statement.
         Ok(options.options([
             ("search_path", self.schema.clone()),

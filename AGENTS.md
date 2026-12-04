@@ -111,7 +111,10 @@ for any change that touches the serve, fetch or store paths:
    small files stays under 50 ms (`tests/load/ci-load.sh`).
 3. **Writes at line rate.** Cold fills and uploads hash once while streaming and keep up with the link.
 4. **No regressions.** The hit- and write-path instruction-count benchmarks run on every PR and fail on a
-   regression; the load run passes before every release.
+   regression: CI's `insn` job counts a warm 10 KiB and 4 MiB hit and a cold 1 MiB fill under Cachegrind,
+   for the PR and for its base built in the same job, and fails when a count rises more than 2%
+   (`mise run bench:insn [<base>]` on a build machine; `crates/cachedaddy-bench`). An intended rise is
+   explained in the PR and labelled `insn-regression-accepted`. The load run passes before every release.
 5. **Numbers, not adjectives.** A performance-relevant PR states before/after throughput per core and shows
    the profile it was based on.
 

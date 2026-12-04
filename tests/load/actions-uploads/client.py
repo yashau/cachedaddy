@@ -7,7 +7,9 @@ The cache is reached at LOAD_ADDR (host:port, plain HTTP) with LOAD_HOST as the 
 the signed URLs it answers are followed the same way, so the client needs no resolver change.
 
 Usage: client.py save|restore <token> <key> <MiB>
-Exit: 0 done, 3 restore missed, 4 an HTTP error (its status and body printed), 5 a short body."""
+Exit: 0 done, 3 restore missed, 4 an HTTP error (its status and body printed), 5 a short body,
+6 a save refused (`ok: false`: uploads in progress at their cap), which the toolkit skips with a
+warning and the job passes."""
 import base64
 import http.client
 import json
@@ -52,7 +54,11 @@ def call(token, method, body):
 
 
 def save(token, key, version, mib):
-    upload = path_of(call(token, "CreateCacheEntry", {"key": key, "version": version})["signed_upload_url"])
+    created = call(token, "CreateCacheEntry", {"key": key, "version": version})
+    if not created.get("ok"):
+        print("refused", key, created.get("message", ""))
+        sys.exit(6)
+    upload = path_of(created["signed_upload_url"])
     sep = "&" if "?" in upload else "?"
     ids, left, data, i = [], mib << 20, os.urandom(BLOCK), 0
     while left > 0:

@@ -47,15 +47,39 @@ pub struct Route {
     pub min_age: Option<Arc<crate::min_age::Policy>>,
     /// Its version denylist, if it has one (see [`crate::deny`]).
     pub deny: Option<Arc<crate::deny::DenyList>>,
+    /// The most bytes its uploads in progress may hold (a writing cache's); `None` for no cap.
+    pub uploads_cap: Option<UploadsCap>,
     /// Its metrics' attributes, made on first use: `Labels::default()`.
     pub labels: Labels,
 }
 
+/// The most bytes a writing cache's uploads in progress may hold before it refuses a new
+/// reservation. An upload in progress is never evicted, so without a cap a burst of large saves
+/// could pin more than the cache's size and evict every committed entry to make room.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct UploadsCap {
+    /// Over the whole cache; `None` for no cap.
+    pub cache: Option<u64>,
+    /// For each repository; `None` for no cap.
+    pub repository: Option<u64>,
+}
+
 /// A route's `cache` and `ecosystem` metric attributes, made once. Their strings are
 /// [`interned`], so the clones a request's counters and histograms take are copies of a pointer:
-/// a shared reference count would be one cache line every core's requests write to.
+/// a shared reference count would be one cache line every core's requests write to. Also the
+/// route's request counts, found once ([`crate::metrics::Tallies`]).
 #[derive(Debug, Default)]
-pub struct Labels(OnceLock<[KeyValue; 2]>);
+pub struct Labels {
+    made: OnceLock<Made>,
+    tally: crate::metrics::TallySlot,
+}
+
+#[derive(Debug)]
+struct Made {
+    attributes: [KeyValue; 2],
+    /// The interned name and ecosystem: one pointer each per distinct string, for ever.
+    names: (&'static str, &'static str),
+}
 
 /// `name`, kept for the life of the process: each distinct name is leaked once, the first time
 /// it is seen, so configurations reloaded again and again leak no more than their names.
@@ -73,11 +97,30 @@ pub(crate) fn interned(name: &str) -> &'static str {
 impl Route {
     /// Its `cache` and `ecosystem` metric attributes.
     pub(crate) fn labels(&self) -> &[KeyValue; 2] {
-        self.labels.0.get_or_init(|| {
-            [
-                KeyValue::new("cache", interned(self.name.as_str())),
-                KeyValue::new("ecosystem", interned(self.ecosystem.as_str())),
-            ]
+        &self.made().attributes
+    }
+
+    /// The interned `cache` and `ecosystem` of [`Route::labels`]: equal strings are one pointer.
+    pub(crate) fn label_names(&self) -> (&'static str, &'static str) {
+        self.made().names
+    }
+
+    /// Where its request counts are kept, once found.
+    pub(crate) fn tally_slot(&self) -> &crate::metrics::TallySlot {
+        &self.labels.tally
+    }
+
+    fn made(&self) -> &Made {
+        self.labels.made.get_or_init(|| {
+            let cache = interned(self.name.as_str());
+            let ecosystem = interned(self.ecosystem.as_str());
+            Made {
+                attributes: [
+                    KeyValue::new("cache", cache),
+                    KeyValue::new("ecosystem", ecosystem),
+                ],
+                names: (cache, ecosystem),
+            }
         })
     }
 
@@ -105,6 +148,7 @@ impl fmt::Debug for Route {
             .field("fetch", &self.fetch)
             .field("min_age", &self.min_age)
             .field("deny", &self.deny.as_ref().map(|d| d.tag().to_owned()))
+            .field("uploads_cap", &self.uploads_cap)
             .finish_non_exhaustive()
     }
 }
