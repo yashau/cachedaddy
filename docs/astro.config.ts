@@ -40,7 +40,9 @@ const nimbusConfig = defineNimbusConfig({
   sidebar: {
     items: [
       "index",
-      group("Ecosystems", "ecosystems", false),
+      group("Getting started", "getting-started", false),
+      group("How-to guides", "guides", false),
+      group("Ecosystems", "ecosystems"),
       group("GitHub Actions cache", "actions-cache"),
       group("Deployment", "deployment"),
       group("Configuration", "configuration"),

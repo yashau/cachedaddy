@@ -1,0 +1,121 @@
+---
+title: "Install cachedaddy"
+description: "Build the cachedaddy binary from source with the pinned toolchain, or run the container image, and check the version."
+sidebar:
+  order: 2
+---
+
+At the end of this page you will have a `cachedaddy` binary on your path, or the container image
+ready to run, and you will have checked its version. There are two ways in: build from source, or
+use the image.
+
+## Before you start
+
+- **Linux.** cachedaddy targets Linux, on amd64 and arm64. Some features are Linux only: the
+  [handover](/operations/handover) (`serve --handover`) is a configuration error on other
+  systems, the process metrics such as `process_cpu_seconds_total` are recorded on Linux only,
+  and a shutdown waits for each connection's unsent bytes only on Linux
+  ([Shutdown, restart and health](/operations/shutdown)).
+- **To build from source:** git, [mise](https://mise.jdx.dev/) and a C compiler such as gcc. The
+  TLS library (AWS-LC) and zstd are compiled in, so the build needs a C compiler and nothing
+  else: no CMake, Go or OpenSSL.
+- **To use the image:** Docker, Podman or another OCI runtime.
+
+## Build from source
+
+1. Clone the repository and go into it.
+
+   ```sh
+   git clone https://github.com/yashau/cachedaddy.git
+   cd cachedaddy
+   ```
+
+2. Install the pinned toolchain. Every tool is pinned in `mise.toml`, the Rust toolchain
+   included, so this gives you the exact compiler the project is tested with.
+
+   ```sh
+   mise install
+   ```
+
+   **Tip:** if your shell does not activate mise, prefix the next command with `mise exec --`.
+   With rustup instead of mise, `rust-toolchain.toml` pins the same Rust version and rustup
+   picks it up by itself.
+
+3. Build the release binary. `--locked` builds exactly the dependency versions in
+   `Cargo.lock`.
+
+   ```sh
+   cargo build --release --locked -p cachedaddy
+   ```
+
+   The binary lands in `target/release/cachedaddy`.
+
+4. Copy it onto your path.
+
+   ```sh
+   sudo install -m 0755 target/release/cachedaddy /usr/local/bin/cachedaddy
+   ```
+
+   `/usr/local/bin/cachedaddy` is also where the [systemd guide](/guides/systemd) expects it.
+
+## Use the container image
+
+The image is `ghcr.io/yashau/cachedaddy`, for amd64 and arm64. It is published when a release is
+tagged, so its tags appear with releases. Until there is a release, build from source.
+
+What the image expects:
+
+- It runs as the non-root user 65532, and with a read-only root filesystem (`--read-only`).
+- `/var/lib/cachedaddy` is the one writable path: mount a volume there. It holds the spool, and
+  by default the blobs and the redb metadata.
+- The default command is `serve --config /etc/cachedaddy/config.toml`, so mount your
+  configuration at that path.
+- Ports by convention: 8080 for clients, 9464 for the admin listener. The admin listener binds
+  to `127.0.0.1:9464` unless the configuration says otherwise, so move `[admin] address` off
+  loopback if your orchestrator probes it.
+- `MALLOC_ARENA_MAX=2` is set, to bound glibc's memory arenas
+  ([Memory](/concepts/storage/memory)).
+
+Run it like this, with a configuration such as the one in the [quick start](/getting-started/quick-start):
+
+```sh
+docker run --read-only -p 8080:8080 \
+  -v cachedaddy:/var/lib/cachedaddy \
+  -v "$PWD/config.toml:/etc/cachedaddy/config.toml:ro" \
+  ghcr.io/yashau/cachedaddy:<version>
+```
+
+Each released image is signed with GitHub artifact attestations. Verify one with the GitHub CLI
+before you run it:
+
+```sh
+gh attestation verify oci://ghcr.io/yashau/cachedaddy:<tag> --owner yashau
+```
+
+The details of the image, its base and its attestations are in
+[Container image](/deployment/overview#container-image).
+
+## Check it works
+
+Print the version:
+
+```sh
+cachedaddy version
+```
+
+It prints the name and the version:
+
+```text
+cachedaddy <version>
+```
+
+From the image, run the same subcommand in place of the default one:
+
+```sh
+docker run --rm ghcr.io/yashau/cachedaddy:<version> version
+```
+
+## Next
+
+- [Quick start](/getting-started/quick-start): write a configuration and serve your first cache.
+- [Command line](/reference/cli): every subcommand and flag.

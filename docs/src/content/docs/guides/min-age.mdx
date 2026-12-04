@@ -1,0 +1,147 @@
+---
+title: "Hold back brand-new releases"
+description: "Set a minimum release age so your clients install only versions that have been public for a few days, and block versions you never want served."
+sidebar:
+  order: 11
+---
+
+Malicious versions of popular packages are usually found and pulled within hours or days of
+being published. If your builds only ever install versions that have been public for a few days,
+most of those attacks pass them by. On this page you set a **minimum release age** on the cache,
+so it covers every client and tool behind it at once, and a **denylist** for specific versions
+you never want served, whatever their age.
+
+You need a running cachedaddy with caches for the ecosystems you want to protect.
+
+## Which ecosystems it covers
+
+A minimum release age needs the registry to say when each version was published. It works for
+**npm, PyPI, crates, Go, Composer, RubyGems, conda, Hex and pub**. Protocols without release times
+(OCI, apt, TUF, git, the generic HTTP cache) ignore it. The denylist covers more: see
+[Block specific versions](#block-specific-versions).
+
+## Steps
+
+1. **Try it in report mode first.** Add a top-level `[min_age]` to your configuration. It applies
+   to every cache whose protocol supports it:
+
+   ```toml
+   [min_age]
+   age = "3d"
+   mode = "report"
+   ```
+
+   In `report` mode, cachedaddy judges every request exactly as it would when enforcing, logs and
+   counts what it would hold back, but serves everything. Reload to apply it:
+
+   ```sh
+   systemctl reload cachedaddy
+   ```
+
+2. **Watch what it would hold** for a day or two. Each would-be hold is logged at INFO as
+   `min_age report: ...` and counted:
+
+   ```sh
+   curl -s http://127.0.0.1:9464/metrics | grep cachedaddy_min_age_withheld_total
+   ```
+
+3. **Exempt what you trust.** Your own organisation's packages, for instance, should install the
+   moment you publish them. A cache's own `min_age` table overrides the top-level one key by key:
+
+   ```toml
+   [[cache]]
+   name = "npm"
+   type = "npm"
+   hosts = ["npm.cache.example.org"]
+   min_age = { exempt = ["@example/*"], packages = { "left-pad" = "7d" } }
+   ```
+
+   - `exempt` lists packages never held, as patterns of the protocol's package names: `*` matches
+     any run of characters but `/`, and `**` any run at all (`github.com/example/**` for Go).
+   - `packages` gives one package an age of its own, which wins over `exempt` and `age`;
+     `"0ms"` exempts just that one.
+
+4. **Enforce.** Change `mode` to `"enforce"` (or remove it: enforce is the default) and reload:
+
+   ```toml
+   [min_age]
+   age = "3d"
+   ```
+
+## What clients see
+
+- **Listings** (a packument, a project page, an index file, a version list) are served without
+  the held versions. A resolver given a range picks the newest version old enough, as if the new
+  one did not exist yet. Pointers move too: npm's `latest` and Go's `@latest` name the newest
+  version left.
+- **Downloads** of a held version (a tarball, a wheel, a crate) are refused, so an install from a
+  lockfile that pins a too-young version fails rather than slipping through. The status is 404,
+  which clients read as "no such version", except for Go, which gets 403 so the go command does
+  not fall back to fetching the version from its origin. The message says what is held and why.
+
+An exact pin of a held version fails in the client's own words: npm `ETARGET`, pip "No matching
+distribution", cargo "failed to select a version", go `403 Forbidden`.
+
+## Let an urgent fix through
+
+There is no header or flag that skips the policy: any client could send it. When you need a
+version before it matures (a security fix, say), give its package a shorter age, or none, and
+reload:
+
+```toml
+[[cache]]
+name = "pypi"
+type = "pypi"
+hosts = ["pypi.cache.example.org"]
+min_age = { packages = { "cryptography" = "0ms" } }
+```
+
+Remove the entry once the version has matured.
+
+## Block specific versions
+
+The denylist refuses versions you never want served, such as a release found to be malicious,
+whatever their age. List entries as `<package>@<version>`, or `<package>@*` for every version, on
+the cache itself or in a file:
+
+```toml
+[[cache]]
+name = "npm"
+type = "npm"
+hosts = ["npm.cache.example.org"]
+deny = ["event-stream@3.3.6", "flatmap-stream@*"]
+deny_file = "/etc/cachedaddy/npm-deny.txt"
+```
+
+The file holds one entry a line, with `#` comments. cachedaddy reads it again on every reload, so
+a job that compiles an advisory feed into the file and then runs `systemctl reload cachedaddy`
+updates the list without a restart. A file that cannot be read, or holds a bad entry, rejects the
+reload and the running list stays.
+
+Denied versions are left out of listings where the protocol rewrites them (npm, PyPI, crates, Go,
+Composer, pub), and their downloads get 403. apt, OCI, Maven and TUF refuse the downloads alone.
+The denylist is always enforced, even while `min_age` is in report mode. See
+[version denylist](/concepts/denylist) for how each protocol names versions.
+
+## Check it works
+
+Ask for a listing through the cache and compare it with the registry. For npm, the newest version
+through the cache is older than the registry's while that one is younger than your age:
+
+```sh
+npm view @aws-sdk/client-s3 version --registry https://npm.cache.example.org/
+npm view @aws-sdk/client-s3 version --registry https://registry.npmjs.org/
+```
+
+The access line for a filtered listing has `"min_age":"filtered"` and `min_age_held`, the number
+of versions held back; a refused download has `"result":"withheld"`. The counter shows the rest:
+
+```sh
+curl -s http://127.0.0.1:9464/metrics | grep -E 'cachedaddy_(min_age_withheld|denied)_total'
+```
+
+## Next
+
+- [Minimum release age](/concepts/min-age): how listings are filtered, per ecosystem, and the limits.
+- [Version denylist](/concepts/denylist): what each protocol refuses.
+- [Cache keys](/reference/configuration/caches) and [server keys](/reference/configuration/server): `min_age`, `deny` and `deny_file`.

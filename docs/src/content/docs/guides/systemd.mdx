@@ -1,0 +1,161 @@
+---
+title: "Run cachedaddy with systemd"
+description: "Run cachedaddy as a hardened systemd service that starts at boot, reloads on demand and logs to the journal."
+sidebar:
+  order: 2
+---
+
+You will run cachedaddy as a systemd service: its own system user, its configuration in
+`/etc/cachedaddy`, its data in `/var/lib/cachedaddy`, started at boot, reloaded with
+`systemctl reload`, and logging to the journal. The unit here is the one the end-to-end tests
+use.
+
+## Before you start
+
+- The binary at `/usr/local/bin/cachedaddy` ([Install cachedaddy](/getting-started/install)).
+- A configuration file, such as the one from the [quick start](/getting-started/quick-start).
+- systemd 253 or later for `Type=notify-reload`. Older systemd (Debian 12 and RHEL 9 have 252)
+  works too, with the change in step 4.
+
+## Steps
+
+1. Create a system user for the service, with no login shell.
+
+   ```sh
+   sudo useradd --system --home-dir /var/lib/cachedaddy --no-create-home \
+     --shell /usr/sbin/nologin cachedaddy
+   ```
+
+2. Create the configuration directory, readable by the service's group only, and install the
+   configuration into it.
+
+   ```sh
+   sudo install -d -m 0750 -o root -g cachedaddy /etc/cachedaddy
+   sudo install -m 0640 -o root -g cachedaddy config.toml /etc/cachedaddy/config.toml
+   ```
+
+   You do not need to create `/var/lib/cachedaddy`: the unit's `StateDirectory=` makes it, owned
+   by the service user.
+
+3. Write the unit to `/etc/systemd/system/cachedaddy.service`:
+
+   ```ini
+   [Unit]
+   Description=cachedaddy download cache
+   After=network-online.target
+   Wants=network-online.target
+
+   [Service]
+   # Started once every listener serves; systemd sends the reload's SIGHUP itself (systemd 253+).
+   Type=notify-reload
+   User=cachedaddy
+   Group=cachedaddy
+   # Bound glibc's malloc arenas, so freed memory is not held per thread.
+   Environment=MALLOC_ARENA_MAX=2
+   ExecStart=/usr/local/bin/cachedaddy serve --config /etc/cachedaddy/config.toml
+   KillSignal=SIGTERM
+   # Longer than [shutdown] grace (30s by default), so the drain can finish.
+   TimeoutStopSec=45
+   Restart=on-failure
+   RestartSec=2
+   LimitNOFILE=65536
+   # Lets it bind ports below 1024, such as 443, and nothing else.
+   AmbientCapabilities=CAP_NET_BIND_SERVICE
+   CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+   NoNewPrivileges=yes
+   ProtectSystem=strict
+   ProtectHome=yes
+   PrivateTmp=yes
+   ReadWritePaths=/var/lib/cachedaddy
+   StateDirectory=cachedaddy
+   StateDirectoryMode=0750
+
+   [Install]
+   WantedBy=multi-user.target
+   ```
+
+   What it does:
+
+   - `Type=notify-reload`: cachedaddy tells systemd when every listener serves, so
+     `systemctl start` returns only then, and `systemctl reload` returns once the reload is
+     applied or rejected.
+   - `MALLOC_ARENA_MAX=2` keeps glibc from growing a memory arena per thread
+     ([Memory](/concepts/storage/memory)).
+   - `TimeoutStopSec=45` sits above the default `[shutdown] grace` of 30 seconds. If you raise
+     the grace, raise this too.
+   - The hardening: no new privileges, the whole filesystem read-only (`ProtectSystem=strict`)
+     except `/var/lib/cachedaddy`, no access to home directories, a private `/tmp`, and one
+     capability, to bind low ports.
+
+   If your blobs, metadata or spool live somewhere other than `/var/lib/cachedaddy`, add that
+   path to `ReadWritePaths=`.
+
+4. Only on systemd older than 253: replace `Type=notify-reload` with these two lines. Start
+   behaves the same; `systemctl reload` then returns once the signal is sent, not once the
+   reload is applied.
+
+   ```ini
+   Type=notify
+   ExecReload=/bin/kill -HUP $MAINPID
+   ```
+
+5. Check the configuration as the service user, so file permissions are checked too.
+
+   ```sh
+   sudo -u cachedaddy /usr/local/bin/cachedaddy check-config --config /etc/cachedaddy/config.toml > /dev/null
+   ```
+
+6. Load the unit, then enable and start it.
+
+   ```sh
+   sudo systemctl daemon-reload
+   sudo systemctl enable --now cachedaddy
+   ```
+
+## Check it works
+
+The service is active, and its status line says how many caches it serves:
+
+```sh
+systemctl status cachedaddy
+```
+
+```text
+     Active: active (running)
+     Status: "serving 1 cache"
+```
+
+The startup lines are in the journal. Follow it to see one access line per request:
+
+```sh
+journalctl -u cachedaddy -f
+```
+
+The readiness probe on the admin listener answers `ok`:
+
+```sh
+curl -s http://127.0.0.1:9464/readyz
+```
+
+## Day to day
+
+- **Change the configuration:** edit `/etc/cachedaddy/config.toml`, run the `check-config` from
+  step 5, then `sudo systemctl reload cachedaddy`. A bad file is rejected and the running
+  configuration stays; the status line then says
+  `reload rejected (see the log); the running configuration stays`. Some sections need a
+  restart; [Add a cache](/guides/add-a-cache#what-a-reload-applies-and-what-needs-a-restart)
+  lists them.
+- **Restart or upgrade:** `sudo systemctl restart cachedaddy`. It drains in-flight requests for up
+  to `[shutdown] grace` first, and new connections wait in the backlog meanwhile. To upgrade
+  without that wait, see [Shutdown, restart and health](/operations/shutdown), which covers socket
+  activation.
+- **Read the logs:** `journalctl -u cachedaddy`. The lines are JSON; `--output cat` drops the
+  journal's prefix so you can pipe them to `jq`.
+
+## Next
+
+- [Secrets managers](/configuration/secrets-managers): give the service its credentials with
+  systemd credentials and other tools.
+- [Monitor cachedaddy with Prometheus](/guides/monitoring): scrape its metrics.
+- [Turn up logging for a while](/guides/log-level): more detail without a restart.
+- [Shutdown, restart and health](/operations/shutdown): readiness, the drain and upgrades.

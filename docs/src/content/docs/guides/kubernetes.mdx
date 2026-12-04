@@ -1,0 +1,214 @@
+---
+title: "Deploy on Kubernetes with Helm"
+description: "Install cachedaddy on Kubernetes with its Helm chart: one pod on a volume first, then replicas on S3 and PostgreSQL."
+sidebar:
+  order: 7
+---
+
+The repository carries a Helm chart, `deploy/helm/cachedaddy`. On this page you install it as one
+pod on a persistent volume, check it serves, and then turn it into several replicas sharing an
+S3 bucket and PostgreSQL. You write the configuration as YAML in the chart's values; the chart
+renders it to cachedaddy's TOML.
+
+You need:
+
+- a Kubernetes cluster, `kubectl` and Helm 3;
+- a checkout of the repository (the chart is installed from it);
+- the image. `ghcr.io/yashau/cachedaddy` is published on release tags; until a release, build the
+  `Dockerfile` at the repository's root and push it to a registry your cluster can pull from.
+
+## Steps
+
+1. **Write a values file**, `my-values.yaml`. This one runs npm and PyPI caches on one pod with
+   a 200 GiB volume, behind an ingress controller:
+
+   ```yaml
+   image:
+     repository: registry.example.org/cachedaddy
+     tag: "0.1.0"
+
+   config:
+     listener:
+       - address: "[::]:8080"
+         # The ingress controller's pod network, so its forwarded headers are trusted.
+         trusted_proxies: ["10.42.0.0/16"]
+     cache:
+       - name: npm
+         type: npm
+         hosts: ["npm.cache.example.org"]
+       - name: pypi
+         type: pypi
+         hosts: ["pypi.cache.example.org"]
+
+   persistence:
+     size: 200Gi
+
+   ingress:
+     enabled: true
+     className: nginx
+     hosts:
+       - host: npm.cache.example.org
+       - host: pypi.cache.example.org
+   ```
+
+   `config` takes cachedaddy's own keys: each map becomes a TOML table and each list of maps an
+   array of tables (`listener` is `[[listener]]`). Keep a listener on port 8080, the container
+   port the Service targets. Left out, the stores are the single-node ones on the volume:
+   filesystem blobs and redb at `/var/lib/cachedaddy`.
+
+2. **Check what it renders** (optional, but it catches mistakes early):
+
+   ```sh
+   helm template cache deploy/helm/cachedaddy --values my-values.yaml \
+     --show-only templates/configmap.yaml
+   ```
+
+   The chart refuses values it cannot run, with the reason. Run `cachedaddy check-config` on the
+   rendered `config.toml` to check the configuration itself.
+
+3. **Install:**
+
+   ```sh
+   helm install cache deploy/helm/cachedaddy --namespace cachedaddy --create-namespace \
+     --values my-values.yaml
+   ```
+
+   One pod starts, with the `Recreate` strategy: two pods must never open the same redb file,
+   and a `ReadWriteOnce` volume attaches to one node. Changing the values later and running
+   `helm upgrade` restarts the pod with the new configuration.
+
+## Secrets
+
+Never put a secret in `config`: it lands in a ConfigMap. Create a Secret and hand it to the pod
+in one of two ways:
+
+- `secretFiles` mounts a Secret as files, which the configuration names with a `<key>_file`
+  key. The chart mounts them with mode `0440`, since cachedaddy refuses a secret file other
+  users may read.
+- `secretEnv` sets an environment variable from a Secret's key: a `CACHEDADDY_*` override of a
+  secret setting, or `PGPASSWORD` and the like.
+
+The replicas example below uses both.
+
+## Probes and shutdown
+
+The chart's probes use the admin listener (port 9464, never on the client Service):
+`/startupz` until every listener is bound, `/livez` while the process runs, and `/readyz` while
+it serves and its blob store answers. On termination the pod sleeps `preStopSleepSeconds` (5 s)
+so endpoints drop it, then drains for up to `config.shutdown.grace` (30 s). The termination grace
+period is derived from those two, so you rarely set it yourself.
+
+## Check it works
+
+Wait for the rollout, then ask the cache through its Service:
+
+```sh
+kubectl -n cachedaddy rollout status deployment/cache-cachedaddy
+kubectl -n cachedaddy port-forward svc/cache-cachedaddy 8080:80 &
+curl -s -o /dev/null -w '%{http_code}\n' -H 'Host: npm.cache.example.org' http://127.0.0.1:8080/left-pad
+```
+
+```text
+200
+```
+
+The chart's name is added to the release's, so the release `cache` makes
+`deployment/cache-cachedaddy`. `kubectl -n cachedaddy logs deployment/cache-cachedaddy` shows
+the access line, with `"result":"miss"` the first time and `"result":"hit"` after.
+
+## Scale to replicas
+
+More than one replica needs shared storage: blobs in S3, metadata and leases in PostgreSQL, and
+no volume (each pod spools on an `emptyDir`). The chart refuses any other combination with more
+than one replica. See [Run several replicas](/guides/replicas) for what is shared.
+
+1. **Create the Secrets** for the bucket, the database and the replicas' shared secret:
+
+   ```sh
+   kubectl -n cachedaddy create secret generic cachedaddy-s3 \
+     --from-literal=access-key-id="$S3_ACCESS_KEY_ID" \
+     --from-literal=secret-access-key="$S3_SECRET_ACCESS_KEY"
+   kubectl -n cachedaddy create secret generic cachedaddy-pg --from-literal=password="$PG_PASSWORD"
+   kubectl -n cachedaddy create secret generic cachedaddy-internal \
+     --from-literal=secret="$(openssl rand -hex 32)"
+   ```
+
+2. **Add these to your values:**
+
+   ```yaml
+   replicaCount: 3
+
+   persistence:
+     enabled: false
+
+   config:
+     blob:
+       type: s3
+       endpoint: "https://s3.example.org"
+       bucket: cachedaddy
+       access_key_id_file: /run/secrets/cachedaddy/s3/access-key-id
+       secret_access_key_file: /run/secrets/cachedaddy/s3/secret-access-key
+     metadata:
+       type: postgres
+       host: postgres.example.org
+       user: cachedaddy
+       database: cachedaddy
+     coordination:
+       type: postgres
+       host: postgres.example.org
+       user: cachedaddy
+       database: cachedaddy
+
+   secretEnv:
+     - name: PGPASSWORD
+       secretName: cachedaddy-pg
+       key: password
+
+   secretFiles:
+     - secretName: cachedaddy-s3
+       mountPath: /run/secrets/cachedaddy/s3
+
+   internal:
+     enabled: true
+     secret:
+       name: cachedaddy-internal
+     networkPolicy:
+       enabled: true
+
+   topologySpreadConstraints:
+     - maxSkew: 1
+       topologyKey: kubernetes.io/hostname
+       whenUnsatisfiable: ScheduleAnyway
+       labelSelector:
+         matchLabels:
+           app.kubernetes.io/name: cachedaddy
+   ```
+
+   - `PGPASSWORD` serves both `metadata` and `coordination`: connection keys left out come from
+     libpq's environment variables.
+   - `internal.enabled` runs the internal listener, so a pod streams a download another pod is
+     fetching instead of waiting for it; each pod advertises its pod IP. The chart writes
+     `config.internal` itself, so leave that key out.
+   - `topologySpreadConstraints` keeps the pods on different nodes where it can.
+
+3. **Upgrade:**
+
+   ```sh
+   helm upgrade cache deploy/helm/cachedaddy --namespace cachedaddy --values my-values.yaml
+   ```
+
+   With replicas, pods are replaced by a rolling update gated by `/readyz`. The old pod's
+   volume claim is deleted with it unless `persistence.keep` was `true`; the replicas start from
+   an empty bucket and fill as clients ask.
+
+## Plain manifests
+
+Not using Helm? [docs/examples/kubernetes.yaml](https://github.com/yashau/cachedaddy/blob/main/docs/examples/kubernetes.yaml)
+holds plain manifests for the same single-pod shape.
+
+## Next
+
+- [Helm chart](/deployment/helm): what the chart builds, and IPv6-only clusters.
+- [The chart's README](https://github.com/yashau/cachedaddy/blob/main/deploy/helm/cachedaddy/README.md) and [values.yaml](https://github.com/yashau/cachedaddy/blob/main/deploy/helm/cachedaddy/values.yaml): every value, documented.
+- [Serve over HTTPS with ACME](/guides/tls-with-acme): TLS in cachedaddy itself, instead of at the ingress.
+- [Observability](/operations/observability): `serviceMonitor.enabled` for Prometheus.

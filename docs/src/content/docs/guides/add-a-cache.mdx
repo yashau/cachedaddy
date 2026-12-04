@@ -1,0 +1,140 @@
+---
+title: "Add a cache for another ecosystem"
+description: "Add PyPI and Go caches to a running cachedaddy, reload it without a restart, and point the clients at them."
+sidebar:
+  order: 1
+---
+
+You will add a PyPI cache and a Go module cache to a server that is already running, apply them
+with a reload (no restart, no dropped connections), and point pip and go at them. Every other
+ecosystem is added the same way.
+
+## Before you start
+
+- A running cachedaddy and its configuration file. This page uses `/etc/cachedaddy/config.toml`,
+  a plain HTTP listener on port 8080, and the host name `cache.example.org`; use your own.
+- Shell access to the machine, to check the file and send the reload.
+
+## Steps
+
+1. Add one `[[cache]]` table per ecosystem to the configuration. Each needs a unique `name`, a
+   `type` (the protocol), the `hosts` clients reach it by, and here a `path_prefix`, so several
+   caches can share one host name. A host and prefix pair belongs to one cache only.
+
+   ```toml
+   [[cache]]
+   name = "pypi"
+   type = "pypi"
+   hosts = ["cache.example.org"]
+   path_prefix = "/pypi"
+
+   [[cache]]
+   name = "go"
+   type = "go"
+   hosts = ["cache.example.org"]
+   path_prefix = "/go"
+   ```
+
+   Both use their protocol's defaults: pypi.org with its files from files.pythonhosted.org, and
+   proxy.golang.org with the checksum database sum.golang.org proxied below the cache. Set
+   `upstream` to cache another index or proxy.
+
+2. Check the file. It prints the configuration resolved, or every problem at its key.
+
+   ```sh
+   cachedaddy check-config --config /etc/cachedaddy/config.toml > /dev/null
+   ```
+
+   No output and exit status 0 means it is valid. Warnings, if any, go to standard error.
+
+3. Reload. Under systemd:
+
+   ```sh
+   sudo systemctl reload cachedaddy
+   ```
+
+   Without systemd, send the process SIGHUP:
+
+   ```sh
+   sudo pkill -HUP -x cachedaddy
+   ```
+
+   A reload loads the file beside the running configuration, prepares it in full, then swaps the
+   route table at once. New caches serve from the next request; open connections stay open. If
+   anything is wrong with the file, the reload is rejected and the running configuration stays.
+
+4. Point the clients at the new caches. For pip, set the index URL; over plain HTTP pip also
+   needs the host marked trusted:
+
+   ```sh
+   export PIP_INDEX_URL=http://cache.example.org:8080/pypi/simple
+   export PIP_TRUSTED_HOST=cache.example.org
+   ```
+
+   For go, make the cache the only proxy and leave `GOSUMDB` alone. go finds the checksum
+   database through the cache and verifies every module against it, so plain HTTP is safe:
+
+   ```sh
+   export GOPROXY=http://cache.example.org:8080/go
+   ```
+
+## What a reload applies, and what needs a restart
+
+A reload applies every `[[cache]]` key, so adding, changing and removing caches never needs a
+restart. It also applies `[[auth]]`, new and removed listeners, a listener's allowlists, TLS files
+and timeouts, `[shutdown] grace` and `[log] level`.
+
+Some sections are read only at start: a kept listener's `max_connections`, `[admin]`,
+`[internal]`, `[log]`'s `format` and `access`, `[limits]`, `[spool]`, `[touches]`, `[eviction]`,
+`[stats]`, `[blob]`, `[metadata]`, `[coordination]` and the exporters. A reload that changes one
+of them logs `SIGHUP: these sections changed and apply only after a restart`, naming each. The
+full rules are in [Configuration file](/configuration/file).
+
+## Check it works
+
+The server logs the reload with the number of caches and the ones added:
+
+```sh
+journalctl -u cachedaddy --since "5 minutes ago" | grep 'SIGHUP: configuration applied'
+```
+
+Under systemd, the unit's status line says so too:
+
+```sh
+systemctl status cachedaddy
+```
+
+```text
+     Status: "serving 3 caches; configuration reloaded"
+```
+
+A rejected reload says `reload rejected (see the log); the running configuration stays`
+instead, and the log line `SIGHUP: reload rejected; the running configuration stays` gives the
+reason.
+
+Then fetch through each new cache:
+
+```sh
+pip download --no-cache-dir --dest ./wheels requests
+go mod download -json golang.org/x/text@latest
+```
+
+The access lines for these requests carry `"cache":"pypi"` and `"cache":"go"`. The server's
+`/llms.txt` now lists the new caches with each client's setting:
+
+```sh
+curl -s http://cache.example.org:8080/llms.txt
+```
+
+## Next
+
+- [Ecosystems](/ecosystems/overview): every other cache type, from container images
+  ([OCI](/ecosystems/oci)) and [apt](/ecosystems/apt) to [Maven](/ecosystems/maven),
+  [cargo](/ecosystems/crates) and [generic HTTP](/ecosystems/http), each with its keys and
+  client settings.
+- [PyPI](/ecosystems/pypi) and [Go modules](/ecosystems/go): uv, Poetry, other indexes and
+  other proxies.
+- [Cache keys](/reference/configuration/caches): the keys every cache takes, such as
+  `max_size`, `allow` and `auth`.
+- [Complete examples](https://github.com/yashau/cachedaddy/tree/main/docs/examples): a tested
+  configuration for every ecosystem.

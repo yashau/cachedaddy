@@ -1,0 +1,190 @@
+---
+title: "Monitor cachedaddy with Prometheus"
+description: "Scrape cachedaddy's /metrics with Prometheus, graph its hit ratio, upstream errors and disk use, and probe its health."
+sidebar:
+  order: 8
+---
+
+You will have Prometheus scraping cachedaddy's metrics, a handful of queries worth graphing and
+alerting on, a quick way to read the numbers without Prometheus, and the health probes. Metrics
+need no exporter: the admin listener serves them.
+
+## Before you start
+
+- A running cachedaddy, and access to its configuration.
+- A Prometheus server that can reach the cachedaddy machine. This page puts it in
+  `192.0.2.0/24`; use your own network.
+
+## Steps
+
+1. Look at the metrics locally. The admin listener is on `127.0.0.1:9464` by default and serves
+   `/metrics` in the Prometheus format:
+
+   ```sh
+   curl -s http://127.0.0.1:9464/metrics | grep '^cachedaddy_'
+   ```
+
+   A series appears once something was recorded in it, so a fresh server shows few.
+
+2. Make a token for Prometheus. The first line is the token, for Prometheus; the second is its
+   SHA-256, for cachedaddy.
+
+   ```sh
+   cachedaddy new-token
+   ```
+
+   Save the first line on the Prometheus server as `/etc/prometheus/cachedaddy-token`, readable
+   by Prometheus only.
+
+3. Open the admin listener to Prometheus, and require the token. Add to the configuration:
+
+   ```toml
+   [[auth]]
+   name = "ops"
+   type = "static"
+
+   [[auth.principals]]
+   name = "prometheus"
+   token_sha256 = "7d70ade09e8873fa71aa1b55808ccf49c73e793f6bbd5a08034265fd4543daf2"   # the second line
+
+   [admin]
+   address = "[::]:9464"
+   allow = ["127.0.0.0/8", "::1/128", "192.0.2.0/24"]
+   auth = ["ops"]
+   ```
+
+   `allow` lets in only the local machine and the Prometheus network. With `auth` set,
+   `/metrics` and the stats API need a credential, while the health probes stay open. Leave
+   `auth` out and the admin listener is guarded by its address and `allow` alone.
+
+4. Restart cachedaddy. `[admin]` is read only at start, so a reload does not apply it.
+
+   ```sh
+   sudo systemctl restart cachedaddy
+   ```
+
+5. Add a scrape job to Prometheus. Prometheus sends the token as `Authorization: Bearer` and
+   rereads the file on every scrape.
+
+   ```yaml
+   scrape_configs:
+     - job_name: cachedaddy
+       authorization:
+         credentials_file: /etc/prometheus/cachedaddy-token
+       static_configs:
+         - targets: ["cache.example.org:9464"]
+   ```
+
+   On Kubernetes, the Helm chart can create a ServiceMonitor instead
+   ([Helm chart](/deployment/helm)).
+
+6. Reload Prometheus and open its targets page: the `cachedaddy` target should be `UP`.
+
+## What to graph and alert on
+
+Names in `/metrics` are the OpenTelemetry names translated: dots become underscores, a unit
+becomes a suffix, and counters end in `_total`. Every cache-specific series has `cache` and
+`ecosystem` labels. The full list is in [Metrics and access lines](/reference/metrics).
+
+**Hit ratio, per cache.** Hits are requests served from storage while fresh; misses went upstream
+with nothing usable stored.
+
+```text
+sum by (cache) (rate(cachedaddy_hits_total[5m]))
+/
+(sum by (cache) (rate(cachedaddy_hits_total[5m])) + sum by (cache) (rate(cachedaddy_misses_total[5m])))
+```
+
+A ratio that drops and stays down after a deploy usually means clients stopped reaching the
+cache or the disk is too small for what they pull.
+
+**Upstream errors.** Each upstream call is recorded in `http_client_request_duration_seconds`,
+with `error_type` set when it failed (`connect`, `timeout`, a 5xx status and so on):
+
+```text
+sum by (cache, error_type) (rate(http_client_request_duration_seconds_count{error_type!=""}[5m]))
+```
+
+Two related counters: `cachedaddy_stale_total` counts stale copies served because upstream
+failed, and `cachedaddy_held_total` counts requests answered 503 because every upstream was
+holding off after a rate limit and nothing stale was stored. Alert on a sustained rise in
+`cachedaddy_held_total`.
+
+**Errors to clients.** 5xx answers to your clients, per cache:
+
+```text
+sum by (cache) (rate(http_server_request_duration_seconds_count{http_response_status_code=~"5.."}[5m]))
+```
+
+**Disk room.** `cachedaddy_storage_used_bytes` is the bytes stored per cache, and without a
+`cache` label the total, orphans included. Two counters mean the disk ran short:
+`cachedaddy_writes_refused_total` (writes refused up front for want of room) and
+`cachedaddy_disk_full_total` (writes that hit a full disk). Alert on any increase in either:
+
+```text
+increase(cachedaddy_disk_full_total[15m]) > 0 or increase(cachedaddy_writes_refused_total[15m]) > 0
+```
+
+cachedaddy does not report the filesystem's free space itself; if you run node_exporter, its
+`node_filesystem_avail_bytes` for the disk under `/var/lib/cachedaddy` covers that.
+[Sizing the disk](/concepts/eviction/disk) explains how much room a store needs.
+
+**Verification failures.** `cachedaddy_verification_failures_total` counts bodies an upstream
+sent with the wrong digest or size, which were refused. Any increase is worth a look.
+
+**Certificates.** With certificates from ACME, `cachedaddy_certificate_not_after_seconds` is
+when the served certificate expires; alert when
+`cachedaddy_certificate_not_after_seconds - time()` drops below a couple of weeks.
+
+## A quick look without Prometheus
+
+`/stats` on the admin listener gives every cache's counts over the last 24 hours, 7 days and 30
+days as JSON, kept in the metadata store, so they survive restarts. With `[admin] auth` set,
+send the token:
+
+```sh
+curl -s -H "Authorization: Bearer $TOKEN" http://127.0.0.1:9464/stats
+```
+
+`/stats/top` ranks packages (or named client networks) by a count, such as the ten most
+requested packages of the last day:
+
+```sh
+curl -s -H "Authorization: Bearer $TOKEN" 'http://127.0.0.1:9464/stats/top?sort=requests&limit=10'
+```
+
+Every parameter is in [Stats history](/operations/stats-history) and the
+[admin API reference](/reference/admin-api).
+
+## Health probes
+
+The admin listener answers three probes, without credentials even when `[admin] auth` is set:
+
+| Path | Answers 200 `ok` when |
+|---|---|
+| `/livez` | the process answers |
+| `/startupz` | every listener is bound and serving; 503 until then |
+| `/readyz` | started, not draining, and the blob store answers its probe; 503 otherwise |
+
+`allow` still applies to them, so the prober's address must be allowed.
+
+## Check it works
+
+From the Prometheus server, with the token:
+
+```sh
+curl -s -H "Authorization: Bearer $(cat /etc/prometheus/cachedaddy-token)" \
+  http://cache.example.org:9464/metrics | grep -c '^cachedaddy_'
+```
+
+It prints a count above zero once the cache has served something. Without the token the same
+request gets 401. In Prometheus, the query `up{job="cachedaddy"}` returns 1.
+
+## Next
+
+- [Observability](/operations/observability): logs, metrics and traces, and what each costs.
+- [Exporters](/operations/exporters): push metrics, traces and logs over OTLP, to Loki or to
+  Sentry instead.
+- [Credentials and challenges](/security/credentials): admin credentials in full, including
+  passwords and the Prometheus Operator.
+- [Turn up logging for a while](/guides/log-level): when a graph says something is wrong.

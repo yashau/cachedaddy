@@ -1,0 +1,49 @@
+---
+title: "Getting started"
+description: "What cachedaddy does for you, what you need to run it, and the path through these pages."
+sidebar:
+  order: 1
+  label: "Overview"
+---
+
+cachedaddy is a caching proxy for package managers, registries and CI. You point each client's
+standard setting at it (npm's `registry`, `PIP_INDEX_URL`, `GOPROXY`, a registry mirror and so
+on). The first request for a package goes upstream; cachedaddy checks it, stores it once, and
+serves every later request for it from its own disk.
+
+What that gets you:
+
+- **Faster installs.** A warm hit comes from local disk, not from the internet.
+- **Fewer upstream calls.** Many clients asking for the same file at once share one fetch, so
+  upstream rate limits bite less.
+- **Builds that keep going.** When an upstream is down, cachedaddy serves the last good index it
+  has and says so.
+
+It is one binary and one TOML file. Each cache in the file serves one ecosystem, so one server
+can cache npm, PyPI, Go modules, container images and more side by side.
+
+## What you need
+
+- **A Linux machine, or a container runtime.** cachedaddy is built and tested on Linux. You can
+  build the binary from source or run the container image.
+- **Disk for the cache.** Blobs, the metadata database and the spool for downloads in flight
+  live under one directory, `/var/lib/cachedaddy` by convention. Give it room for what your
+  clients pull; [Sizing the disk](/concepts/eviction/disk) has the arithmetic.
+- **A few minutes.** The quick start runs one cache in about ten.
+
+## The path through these pages
+
+1. [Install cachedaddy](/getting-started/install): build the binary or pull the image, and check
+   the version.
+2. [Quick start](/getting-started/quick-start): one npm cache on one machine, an install served
+   from it, and a way to see that it hit.
+3. How-to guides, one task each:
+   - [Add a cache for another ecosystem](/guides/add-a-cache)
+   - [Run cachedaddy with systemd](/guides/systemd)
+   - [Monitor cachedaddy with Prometheus](/guides/monitoring)
+   - [Turn up logging for a while](/guides/log-level)
+   - [Purge a bad object](/guides/purge)
+
+When you need every key and default, go to the
+[configuration reference](/reference/configuration/overview). For your client's exact settings,
+see its page under [Ecosystems](/ecosystems/overview).
