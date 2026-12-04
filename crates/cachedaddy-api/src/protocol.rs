@@ -678,6 +678,9 @@ pub struct Retention {
     pub max_size_per_repository: Option<u64>,
     /// Whether the global budget may evict it too; otherwise only its own limits do.
     pub in_global_budget: bool,
+    /// For a cache that takes uploads: the share, in per cent, of its `max_size` and of
+    /// `max_size_per_repository` that uploads in progress may hold before a new one is refused.
+    pub uploads_share: Option<u8>,
 }
 
 /// What the core does with one request.

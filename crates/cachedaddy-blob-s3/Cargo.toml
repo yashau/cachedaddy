@@ -27,7 +27,7 @@ tracing.workspace = true
 cachedaddy-conformance.workspace = true
 rcgen = { workspace = true, features = ["crypto", "pem", "aws_lc_rs"] }
 tempfile.workspace = true
-tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt-multi-thread", "test-util", "time"] }
 toml.workspace = true
 
 [lints]
