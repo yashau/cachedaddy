@@ -26,6 +26,7 @@ Artefacts are verified against the digests their ecosystem publishes and never a
     location = "cache.example.org/docker.io"
     ```
   - docker, podman, crane (any image, by reference): `docker pull cache.example.org/ghcr.io/<repository>:<tag>`
+  - Homebrew (brew), bottles: `HOMEBREW_ARTIFACT_DOMAIN=https://cache.example.org/v2/ghcr.io`
 
 - **github**: git server mirror (read-only, with Git LFS), at `https://cache.example.org/github/`
   - Credentials: none needed.
