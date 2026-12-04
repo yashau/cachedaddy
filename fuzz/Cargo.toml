@@ -45,7 +45,7 @@ cachedaddy-proto-terraform.workspace = true
 cachedaddy-proto-tuf.workspace = true
 http.workspace = true
 libfuzzer-sys.workspace = true
-ring.workspace = true
+aws-lc-rs.workspace = true
 serde_json.workspace = true
 toml.workspace = true
 

@@ -474,6 +474,18 @@ async fn run(
         warnings,
     } = loaded;
     info!(version = env!("CARGO_PKG_VERSION"), config = %path.display(), "starting");
+    // Before any client is built: each takes it then.
+    cachedaddy_tls::set_outbound(config.outbound.key_exchange);
+    info!(
+        key_exchange = %config.outbound.key_exchange,
+        "outbound TLS: {}",
+        match config.outbound.key_exchange {
+            cachedaddy_tls::KeyExchange::PqOnly =>
+                "X25519MLKEM768 only; a server without it is refused",
+            cachedaddy_tls::KeyExchange::PqFirst =>
+                "X25519MLKEM768 first; a server without it gets a classical group, counted and warned of",
+        }
+    );
     for warning in warnings {
         warn!(key = warning.key, "{}", warning.message);
     }
