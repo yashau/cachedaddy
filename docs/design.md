@@ -100,7 +100,8 @@ a loader would add factories without changing a trait.
 1. **Accept.** A listener accepts TCP, with TLS if configured, up to its connection cap. A peer
    outside the listener's allowlist that is not a trusted proxy is closed at once. The client
    address and scheme are the socket's, or the forwarded headers' when the peer is a configured
-   trusted proxy (R44, see *TLS and access*).
+   trusted proxy (R44, see *TLS and access*). Plain HTTP/1 requests without a body are parsed by
+   the core itself and the rest by hyper (see *TLS and access*, *Listeners*).
 2. **Route.** Methods other than GET, HEAD, POST and PUT get 405. The router picks one cache by
    Host (HTTP/2's authority, or a trusted proxy's forwarded host) and the longest matching path
    prefix, matched by whole segments (`/pypi` matches `/pypi/x`, not `/pypix`). Unknown names and
@@ -141,7 +142,8 @@ a loader would add factories without changing a trait.
    `Fetcher` (see *The fetcher*).
 5. **Look up.** The hot index maps the key to an entry: blob hash, size, headers to replay,
    validators (ETag, Last-Modified), fetched-at. A fresh entry is served from the blob store,
-   honouring `Range` (R20). The entry's last-used time is marked in memory (see *Touches*).
+   honouring `Range` (R20), from the object's own file where the store keeps one (see *The
+   fetcher*, *Serving a hit*). The entry's last-used time is marked in memory (see *Touches*).
 6. **Miss or stale.** The coalescer finds or starts the one fetch for this key (R25). Every
    waiter streams from that fetch's spool as bytes arrive.
 7. **Fetch.** The fetcher strips client credentials, cookies and forwarding headers, verifies
@@ -237,6 +239,54 @@ is never stored: its access line is the final plan's.
 unless an eviction ran meanwhile). A fresh entry whose blob is gone from the blob store is
 fetched again. A hit is touched in memory, and pinned while it streams, as a fetch pins its key
 and a commit its digest, so eviction leaves them alone (see *Eviction*).
+
+**Serving a hit.** Nothing is hashed or checked again: an object was verified once, before its
+commit, and the store keeps it under that digest. A store whose objects are local files hands
+the core the file itself (`BlobStore::open_local`; the filesystem store, which keeps a hot
+object's file open), and the body is a span of that file (`Body::file`), held with the entry's
+pin and read lease until it ends:
+- *Plain HTTP/1* (the core's own HTTP/1 path, see *Listeners*): the head is written, then the span
+  goes straight from the page cache to the socket with `sendfile`, in windows of 2 MiB. A window
+  whose first and last pages the page cache does not hold (checked with a one-byte `preadv2`
+  with `RWF_NOWAIT`) is read on the blocking pool and written instead, so a cold object never
+  stalls a runtime thread on the disk, and the read brings its pages in for the windows after.
+  No user-space copy, buffer or frame per chunk.
+- *TLS and HTTP/2*: read 64 KiB at a time on the request's own thread, with `preadv2` and
+  `RWF_NOWAIT`, which copies what the page cache holds and never waits for the disk; only bytes
+  not cached go to the blocking pool. A 64 KiB step is one of the two chunks a connection's
+  memory allows for its body (*Memory cap*); 256 KiB steps served TLS at the same rate per
+  CPU-second.
+- Another store (S3) streams through `BlobStore::get`, as before.
+The access line and the request's metric point are written once, when the body ends (step 10 of
+*A request, end to end*); nothing is counted, logged or allocated per chunk.
+
+Measured with [tests/load/serve.sh](../tests/load/serve.sh) on the test VMs (4 vCPUs, the host's
+CPU model with AES-NI, VAES and carry-less multiply; a 1 GB object, warm), against nginx 1.28 with
+`sendfile on` serving the same file with the same certificate on the same VM; MB per CPU-second
+of the server process, 32 streams at once (one stream in brackets):
+
+| | before (d97bf5c) | now | nginx |
+|---|---|---|---|
+| plain HTTP | 1,350 (1,395) | 19,900-22,100 (21,400-25,000) | 19,500-26,900 (20,000-25,000) |
+| TLS, AES-256-GCM | 1,009 (984) | 1,546-1,746 (1,540-1,960) | 1,520-1,752 (1,630-1,830) |
+| TLS, ChaCha20-Poly1305 | 743 (763) | 900-1,060 (1,040-1,130) | 1,150-1,270 (1,180-1,240) |
+| TLS by default, HTTP/2 | 802 | 1,190-1,320 | 1,474-1,720 |
+| 10 KiB files, plain (requests) | 9,357 | 20,000-22,200 | 42,700-52,500 |
+| 10 KiB files, TLS (requests) | 8,602 | 15,900-17,700 | 30,200-37,600 |
+
+Before, a hit was read through `tokio::fs` 64 KiB at a time, each read a hand-off to a blocking
+pool thread and back (a third of a busy server's time in futex wake-ups and the pool's lock),
+copied twice in user space and written through hyper: 1.35 GB per CPU-second on plain HTTP. Plain
+HTTP now matches nginx. TLS with AES-GCM matches it too: what is left is the cipher and the
+kernel's copies (a TLS record must be encrypted in memory). With ChaCha20, *ring*'s AVX2 code is
+about half as fast as OpenSSL's AVX-512 code on this CPU, and that is the whole gap: the cost per
+byte outside the cipher is nginx's. On a CPU without carry-less multiply (QEMU's plain x86-64-v3
+model hides it), AES-GCM falls back to portable code in *ring* (143 MB per CPU-second) and OpenSSL
+(333); there ChaCha20-Poly1305 served 880 MB per CPU-second, against nginx's 772. Small files are
+the open gap: the request's own work (routing, the lookup, the access line's JSON, the metric
+point) costs about as much again as the kernel's, the access line alone a fifth of it. A small
+request's latency while 32 large downloads ran on the same server was as nginx's (TLS p99 3.9 to
+7.6 ms against 5.2 to 6.9; plain 7.9 to 8.3 against 7.5 to 8.0, both at the link's limit).
 
 **Coalescing and cancellation.** One fetch per (cache, key) at a time, in a map of in-flight
 fetches. The first request starts it on its own task; it asks the `Coordinator` for a lease first
@@ -719,6 +769,7 @@ Content-addressed: every object is stored once under its SHA-256, whichever cach
 | `put(hash, size, stream)` | Writes the object under its hash. Idempotent: same hash, same bytes, so concurrent puts are safe without conditional writes. |
 | `get(hash, range)` | Streams the object or a byte range; a range starting at the end is empty, one starting past it or ending before its start is invalid. |
 | `head(hash)` | Size, or absent. |
+| `open_local(hash)` | The object as a local file opened for reading, with its size, for a store that keeps its objects as files on this machine; absent (the default) otherwise. The file is the whole object and never changes while open. |
 | `delete(hash)` | Removes it; absent is success. |
 | `list(prefix)` | Digests starting with a prefix of lowercase hex; for startup reconciliation only. |
 | `probe()` | A cheap request that changes nothing and needs the store reachable and its credentials accepted, for `/readyz` (default: answers at once). |
@@ -738,8 +789,11 @@ spool is also what waiting clients read). Then:
   cancelled put removes its temporary file. Each open store holds an exclusive lock on
   `<path>/tmp/<id>.lock`; opening a store removes every temporary directory whose lock no process
   holds, so a crash leaves nothing for long, while a running process's puts (the old process
-  during a binary upgrade) are left alone. Reads seek to the range's start and stream 64 KiB
-  chunks.
+  during a binary upgrade) are left alone. `get` seeks to the range's start and streams 64 KiB
+  chunks; `open_local` opens and measures a file in one trip to the blocking pool and keeps the
+  last 1024 opened for 30 s, so a hot object's hit costs no `open` or `fstat` (a sixth of a busy
+  server's time on small files before); `delete` forgets an object's file at once, so its space
+  is freed as soon as the readers that have it are done.
   Its probe checks that the objects directory is there; its room is the filesystem's
   (`statvfs`: its size, and what an unprivileged process can still write), so the spool and the
   metadata store on the same disk count too.
@@ -4683,8 +4737,22 @@ which the cache does not serve.
   A renewed certificate is swapped in without a restart.
   TLS uses rustls's `ring` provider (no C toolchain or CMake to build), with ALPN offering `h2`
   and `http/1.1`.
-- **Listeners** are hyper 1 servers, HTTP/1.1 and HTTP/2 on every listener: by ALPN over TLS,
-  by HTTP/2's connection preface on plain TCP (prior knowledge). The HTTP/1.1 upgrade to HTTP/2
+- **Listeners** serve HTTP/1.1 and HTTP/2 on every listener: by ALPN over TLS, by HTTP/2's
+  connection preface on plain TCP (prior knowledge). A plain HTTP/1 connection is served by the
+  core's own HTTP/1 path (`listener/h1.rs`) for as long as its requests are `GET` or `HEAD`
+  without a body: each head is parsed with httparse (hyper's own parser, and a fuzz target), the
+  request handed to the router as hyper would hand it over, and the response written there, a
+  file's span with `sendfile` (*Serving a hit*). The first request that is anything else (another
+  method, a body or a `Content-Length` other than 0, `Transfer-Encoding`, `Expect`, `Upgrade`, a
+  head the parser refuses or larger than `max_header_size`) hands the connection to hyper for the
+  rest of its life, with every byte read so far replayed first, so hyper answers it, its errors
+  (400, 431) included, exactly as it would have from the start. The responses follow hyper's
+  rules: `HTTP/1.0` to an HTTP/1.0 client, `Content-Length` when the length is known, else chunked
+  (HTTP/1.1) or delimited by the close (HTTP/1.0); no body for `HEAD`, 204 and 304; a `date`
+  field; keep-alive unless either side says `close` or the listener drains; a body that fails
+  after its head closes the connection without its last chunk; a client that closes the
+  connection while its answer is prepared drops it; `header_timeout` holds for every head and
+  between requests. Everything else (TLS, HTTP/2, requests with a body) is served by hyper 1. The HTTP/1.1 upgrade to HTTP/2
   (`Upgrade: h2c`, which cargo and other libcurl clients asking for HTTP/2 send over plain HTTP)
   is ignored, and the request is answered over HTTP/1.1, as RFC 7540 allows. Taking it would mean
   answering the upgraded request on HTTP/2 stream 1, which neither hyper nor h2 can do: h2's
@@ -6778,6 +6846,13 @@ behind features; conformance suites are one crate every plugin's tests use.
   ranges, restarts, eviction, throughput, logs), each ecosystem's real clients, the S3 store, and
   the PostgreSQL store and coordinator (`meta-pg.sh`: one instance, then two sharing PostgreSQL and
   S3). It is not part of the gate or CI.
+- **Load tests** in [tests/load](../tests/load), on the same two hosts. `serve.sh` measures a
+  warm hit's cost against nginx on the same server, file and certificate: MB and requests per
+  CPU-second of the server, plain HTTP, TLS with each cipher and HTTP/2, one stream and 32; small
+  files; a small request's latency alone and beside 32 large downloads; and `perf` profiles (with
+  flame graphs where inferno is installed). Its run directory starts with the binary's version
+  and the server's CPU flags, since AES-GCM's cost depends on them. Rerun it after a change to the
+  serving path (*Serving a hit* has its last numbers).
 - **Fuzzing** (`fuzz/`, cargo fuzz on libFuzzer, the nightly in `mise.toml`, AddressSanitizer
   and debug assertions on) where untrusted bytes meet a parser. Every protocol plugin has a target
   that drives its whole pure interface with a request and a document: classify, rewrite,
