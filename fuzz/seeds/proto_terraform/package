@@ -1,0 +1,7 @@
+GET /providers/registry.opentofu.org/hashicorp/null/3.2.4/terraform-provider-null_3.2.4_linux_amd64.zip
+--
+
+--
+content-type: application/json
+
+{"os":"linux","arch":"amd64","download_url":"https://github.com/opentofu/terraform-provider-null/releases/download/v3.2.4/terraform-provider-null_3.2.4_linux_amd64.zip","shasums_url":"../../../files/SHA256SUMS","shasum":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}

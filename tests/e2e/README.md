@@ -474,6 +474,35 @@ warm run must make no upstream request. `parallel` runs 16 helm homes at once on
 and expects each index and chart fetched upstream once; `dependency` runs `helm dependency
 update` for a chart whose dependency names the cache as its repository.
 
+## The Terraform and OpenTofu registry cache
+
+[terraform.sh](terraform.sh) runs on its own unit (`cachedaddy-terraform`, HTTPS on port 18150
+with a test CA it makes, admin on `127.0.0.1:28150`, data in `/var/lib/cachedaddy-terraform`): a
+`terraform` cache at `/terraform` for registry.terraform.io and registry.opentofu.org, whose module
+sources on github.com point at a `git` cache at `/github`. The provider mirror protocol is HTTPS
+only, so the client trusts the test CA beside its system roots (`SSL_CERT_FILE`, and
+`GIT_SSL_CAINFO` for git's clone of a module). It needs mise on the client, which installs the CLIs
+(`E2E_TF_CLIS`, terraform and OpenTofu by default); `E2E_TF_HOST` is the name (or address) the
+client reaches the server at and the certificate names. The variables `E2E_TF_*` at its top change
+the port, the CLIs, the providers (aws, random and null by default), the registry module and the
+parallel run. About 1 GB from the internet, mostly the aws provider (some 150 MB per platform and
+registry):
+
+```sh
+./terraform.sh setup direct fresh cold warm parallel stop
+```
+
+Every `init` has its own data directory (`TF_DATA_DIR`) and CLI configuration
+(`TF_CLI_CONFIG_FILE`): `provider_installation { network_mirror { ... } }` and a `host` block for the
+registry's `modules.v1`, and through the cache `HTTPS_PROXY` points at a closed port, so the CLI and
+git reach nothing but the cache. `direct` inits straight from each CLI's registry and keeps the lock
+file; `cold` and `warm` init through the cache with no lock file and check the lock file's hashes are
+the direct one's `h1:` (a mirror install records the installed platform's `h1:` only, see design.md,
+*Terraform and OpenTofu*), then init again through the cache from the direct lock file and check it
+is left unchanged; each runs `validate`, which starts every provider. The warm run must make no
+upstream request. `parallel` runs 16 cold inits at once on an empty store and expects each object
+fetched upstream once.
+
 ## The TUF repository cache
 
 [tuf.sh](tuf.sh) runs on its own unit (`cachedaddy-tuf`, plain HTTP on port 18110, admin on

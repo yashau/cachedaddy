@@ -50,6 +50,7 @@ cachedaddy-proto-npm = { path = "crates/cachedaddy-proto-npm" }
 cachedaddy-proto-oci = { path = "crates/cachedaddy-proto-oci" }
 cachedaddy-proto-pypi = { path = "crates/cachedaddy-proto-pypi" }
 cachedaddy-proto-rpm = { path = "crates/cachedaddy-proto-rpm" }
+cachedaddy-proto-terraform = { path = "crates/cachedaddy-proto-terraform" }
 cachedaddy-proto-tuf = { path = "crates/cachedaddy-proto-tuf" }
 # Structure-aware fuzz inputs: the fuzz targets build typed inputs from libFuzzer's bytes.
 arbitrary = { version = "1.5.0", features = ["derive"] }

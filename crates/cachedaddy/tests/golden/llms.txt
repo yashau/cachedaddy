@@ -1,6 +1,6 @@
 # cachedaddy at cache.example.org
 
-> A read-through caching proxy for CI/CD: 8 caches of packages, images and downloads on this host, each fetched once from its upstream and then served from the cache's own storage. Point each client's standard setting at a cache's URL below; nothing else changes.
+> A read-through caching proxy for CI/CD: 9 caches of packages, images and downloads on this host, each fetched once from its upstream and then served from the cache's own storage. Point each client's standard setting at a cache's URL below; nothing else changes.
 
 Artefacts are verified against the digests their ecosystem publishes and never altered, so clients still verify end to end; indexes are fresh for a short time, then revalidated. Every cache is read-only but a GitHub Actions cache, which CI writes to. Credentials go to this cache only, never upstream.
 
@@ -70,6 +70,47 @@ Artefacts are verified against the digests their ecosystem publishes and never a
   - Poetry: `poetry source add --priority=primary <name> https://cache.example.org/pypi/simple`
   - pipx: `pipx install --index-url https://cache.example.org/pypi/simple <package>`
 
+- **terraform**: Terraform and OpenTofu provider mirror and module registry, at `https://cache.example.org/terraform/`
+  - Credentials: none needed.
+  - terraform (providers), in `~/.terraformrc`:
+
+    ```
+    provider_installation {
+      network_mirror {
+        url = "https://cache.example.org/terraform/providers/"
+      }
+    }
+    ```
+  - tofu (providers), in `~/.tofurc`:
+
+    ```
+    provider_installation {
+      network_mirror {
+        url = "https://cache.example.org/terraform/providers/"
+      }
+    }
+    ```
+  - terraform (modules), in `~/.terraformrc`:
+
+    ```
+    host "registry.terraform.io" {
+      services = {
+        "modules.v1"   = "https://cache.example.org/terraform/modules/registry.terraform.io/"
+        "providers.v1" = "https://registry.terraform.io/v1/providers/"
+      }
+    }
+    ```
+  - tofu (modules), in `~/.tofurc`:
+
+    ```
+    host "registry.opentofu.org" {
+      services = {
+        "modules.v1"   = "https://cache.example.org/terraform/modules/registry.opentofu.org/"
+        "providers.v1" = "https://registry.opentofu.org/v1/providers/"
+      }
+    }
+    ```
+
 - **tuf**: TUF repository (Sigstore), at `https://cache.example.org/tuf/`
   - Credentials: none needed.
   - cosign 3: `cosign initialize --mirror https://cache.example.org/tuf`
@@ -87,6 +128,7 @@ Artefacts are verified against the digests their ecosystem publishes and never a
 - [Helm chart repository](https://github.com/yashau/cachedaddy/blob/main/docs/design.md#helm-chart-repositories): its layout, freshness and every client's settings
 - [Maven repository](https://github.com/yashau/cachedaddy/blob/main/docs/design.md#maven): its layout, freshness and every client's settings
 - [PyPI index](https://github.com/yashau/cachedaddy/blob/main/docs/design.md#pypi): its layout, freshness and every client's settings
+- [Terraform and OpenTofu provider mirror and module registry](https://github.com/yashau/cachedaddy/blob/main/docs/design.md#terraform-and-opentofu): its layout, freshness and every client's settings
 - [TUF repository (Sigstore)](https://github.com/yashau/cachedaddy/blob/main/docs/design.md#tuf-repositories): its layout, freshness and every client's settings
 
 ## Optional

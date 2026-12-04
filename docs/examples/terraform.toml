@@ -1,0 +1,71 @@
+# A Terraform and OpenTofu registry cache on one node: filesystem blobs, redb metadata, with a
+# git cache for the modules the registries keep on GitHub. `cachedaddy check-config --config
+# docs/examples/terraform.toml` prints it resolved, defaults filled in. The reference is
+# design.md, "Terraform and OpenTofu".
+#
+# The provider mirror protocol is HTTPS only: both CLIs refuse a mirror URL of any other scheme.
+# Clients set, in ~/.terraformrc (terraform) or ~/.tofurc (tofu):
+#
+#   provider_installation {
+#     network_mirror {
+#       url = "https://cache.example.org/terraform/providers/"
+#     }
+#   }
+#
+# and, for modules, a host block for the registry their addresses name:
+#
+#   host "registry.terraform.io" {
+#     services = {
+#       "modules.v1"   = "https://cache.example.org/terraform/modules/registry.terraform.io/"
+#       "providers.v1" = "https://registry.terraform.io/v1/providers/"
+#     }
+#   }
+#
+# (`registry.opentofu.org` for tofu), then `terraform init` or `tofu init` as usual.
+
+[[listener]]
+address = "[::]:443"
+tls = { cert = "/etc/cachedaddy/cert.pem", key = "/etc/cachedaddy/key.pem" }
+
+# registry.terraform.io and registry.opentofu.org, every default: version listings fresh for 10
+# minutes, a version's documents for 24 hours, packages kept. Module sources on github.com point
+# at the git cache below; any other git host is left as the registry names it.
+[[cache]]
+name = "terraform"
+type = "terraform"
+hosts = ["cache.example.org"]
+path_prefix = "/terraform"
+git = { "github.com" = "/github" }
+
+#
+# A private registry besides the public ones, reached with the cache's own credentials, sent to
+# its API only (`credentials = true`: never to the public registries, never to a download host).
+# Set them from the environment as CACHEDADDY_CACHE__TERRAFORM__FETCH__HEADERS__AUTHORIZATION
+# (`Bearer <token>`). Client credentials are never sent upstream, so anyone the cache admits reads
+# what this token can: the cache is limited to the office network.
+allow = ["10.0.0.0/8"]
+fetch = { headers = { authorization = "<set from the environment>" } }
+
+[[cache.registry]]
+host = "registry.example.com"
+providers = "https://registry.example.com/api/v1/providers/"
+modules = "https://registry.example.com/api/v1/modules/"
+download_hosts = ["downloads.example.com"]
+credentials = true
+
+[[cache]]
+name = "github"
+type = "git"
+hosts = ["cache.example.org"]
+path_prefix = "/github"
+
+[limits]
+memory = "1GiB"
+
+[blob]
+type = "fs"
+path = "/var/lib/cachedaddy/blobs"
+
+[metadata]
+type = "redb"
+path = "/var/lib/cachedaddy/metadata.redb"
