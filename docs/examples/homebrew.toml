@@ -1,0 +1,46 @@
+# Homebrew on one node: its JSON API and its bottles, under one name; filesystem blobs, redb
+# metadata. `cachedaddy check-config --config docs/examples/homebrew.toml` prints it resolved,
+# the preset expanded. The reference is design.md, "Homebrew".
+#
+# Clients (macOS and Linux alike):
+#   export HOMEBREW_API_DOMAIN=https://homebrew.cache.example.org/api
+#   export HOMEBREW_ARTIFACT_DOMAIN=https://homebrew.cache.example.org
+# brew then reads the signed API files and fetches every bottle (and Portable Ruby) through the
+# cache. Not HOMEBREW_BOTTLE_DOMAIN: brew treats that as a mirror of bottle files by name, which
+# this cache is not, and falls back to ghcr.io for every bottle.
+
+[[listener]]
+address = "[::]:443"
+tls = { cert = "/etc/cachedaddy/cert.pem", key = "/etc/cachedaddy/key.pem" }
+
+# Bottles: OCI blobs of ghcr.io/homebrew/core, asked for at ghcr.io's own paths
+# (/v2/homebrew/core/<formula>/blobs/sha256:<hex> and the manifests by digest). ghcr.io is the
+# default registry, so those names need no registry in front; each object is verified against
+# its digest and kept. ghcr.io sends blobs to pkg-containers.githubusercontent.com, which the
+# cache follows by default (check-config prints it under redirect_hosts).
+[[cache]]
+name = "homebrew"
+type = "oci"
+hosts = ["homebrew.cache.example.org"]
+default_registry = "ghcr.io"
+max_size = "50GiB"
+max_idle = "30d"
+[cache.registries."ghcr.io"]
+
+# The JSON API (formulae.brew.sh/api): the signed files brew reads, served untouched, fresh for
+# 5 minutes and then revalidated with their ETag. A longer prefix of the same name wins, so
+# /api/... comes here.
+[[cache]]
+name = "homebrew-api"
+type = "http"
+hosts = ["homebrew.cache.example.org"]
+path_prefix = "/api"
+preset = "homebrew-api"
+
+[blob]
+type = "fs"
+path = "/var/lib/cachedaddy/blobs"
+
+[metadata]
+type = "redb"
+path = "/var/lib/cachedaddy/metadata.redb"

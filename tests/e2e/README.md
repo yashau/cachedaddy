@@ -474,6 +474,35 @@ warm run must make no upstream request. `parallel` runs 16 helm homes at once on
 and expects each index and chart fetched upstream once; `dependency` runs `helm dependency
 update` for a chart whose dependency names the cache as its repository.
 
+## The Homebrew caches
+
+[homebrew.sh](homebrew.sh) runs on its own unit (`cachedaddy-homebrew`, plain HTTP on port
+18154, admin on `127.0.0.1:28154`, data in `/var/lib/cachedaddy-homebrew`): under one name, an
+`oci` cache at the root whose default registry is ghcr.io (bottles, `HOMEBREW_ARTIFACT_DOMAIN`)
+and the `homebrew-api` preset at `/api` (`HOMEBREW_API_DOMAIN`). `client` installs Homebrew on
+Linux in its default prefix with the official installer (pinned by commit) and pins brew to a
+tag; it needs sudo on the client, as the installer does. The variables `E2E_HOMEBREW_*` at its
+top change the port, the installer's commit, brew's tag, the formulae and the parallel run.
+About 200 MB from the internet:
+
+```sh
+./homebrew.sh setup client direct fresh cold warm parallel ruby tarball bottle-domain stop
+```
+
+`direct` empties the prefix and installs the formulae (`jq wget` by default, with their
+dependencies) straight from upstream with a fresh `HOMEBREW_CACHE`, checking each bottle's
+SHA-256 is the one the API names; `cold` and `warm` do the same through the cache with
+`HOMEBREW_ARTIFACT_DOMAIN_NO_FALLBACK` set, so a bottle the cache failed is an error rather than
+a silent download from ghcr.io, and compare every bottle with the direct install's; the warm run
+must make no upstream request. `parallel` runs 16 `brew fetch --deps` at once on an empty store,
+each with its own `HOMEBREW_CACHE`, and expects each object fetched upstream once; 16 brew
+processes need most of a 4 GB client's memory, so the run takes the client lock
+`E2E_CLIENT_LOCK` (`/tmp/cachedaddy-client.lock`) first. `ruby` reinstalls Portable Ruby through
+the cache (`brew vendor-install ruby`); `tarball` shows that `HOMEBREW_ARTIFACT_DOMAIN` leaves a
+source archive's URL alone; `bottle-domain` shows that `HOMEBREW_BOTTLE_DOMAIN` asks for bottles
+by file name, which the cache answers 404, so brew falls back to ghcr.io (design.md, *Homebrew*).
+`stop` also empties the client's prefix of formulae.
+
 ## The TUF repository cache
 
 [tuf.sh](tuf.sh) runs on its own unit (`cachedaddy-tuf`, plain HTTP on port 18110, admin on

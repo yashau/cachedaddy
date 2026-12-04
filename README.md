@@ -17,7 +17,7 @@
 </p>
 
 <p align="center">
-  📦 <b>15 ecosystems</b> &nbsp;·&nbsp; 🔐 <b>verified before stored</b><br>
+  📦 <b>16 ecosystems</b> &nbsp;·&nbsp; 🔐 <b>verified before stored</b><br>
   🔁 <b>one upstream fetch per object</b> &nbsp;·&nbsp; 🎬 <b>self-hosted Actions cache</b><br>
   🌍 <b>replicas that stream to each other</b> &nbsp;·&nbsp; 🦀 <b>one binary, one TOML file</b>
 </p>
@@ -210,13 +210,13 @@ repository for that, and let cachedaddy sit in front of the public upstreams.
 ## 📦 Supported ecosystems
 
 Every ecosystem is a protocol plugin, and a deployment runs any number of caches of each type
-(two npm registries, five PyPI indexes, a dozen HTTP upstreams). 15 of them are built, in four
+(two npm registries, five PyPI indexes, a dozen HTTP upstreams). 16 of them are built, in four
 groups:
 
 | Group | Ecosystems |
 |---|---|
 | 🧑‍💻 Language registries | 🟥 npm · 🐍 PyPI · ☕ Maven · 🐹 Go · 🦀 crates · 🎼 Composer |
-| 🐧 OS packages | 🍥 apt · 🎩 RPM · 🏔️ apk |
+| 🐧 OS packages | 🍥 apt · 🎩 RPM · 🏔️ apk · 🍺 Homebrew |
 | 🏗️ Containers and infra | 🐳 OCI · ⎈ Helm |
 | 🧰 CI and tooling | 🎬 GitHub Actions cache · 🌿 git and Git LFS · ✍️ Sigstore TUF · 🌐 Generic HTTP |
 
@@ -237,13 +237,14 @@ Expand a group for what is cached and the one client setting that points at it.
 </details>
 
 <details>
-<summary><b>🐧 OS packages</b> (3 ecosystems)</summary>
+<summary><b>🐧 OS packages</b> (4 ecosystems)</summary>
 
 | Ecosystem | What's cached | Point the client at it |
 |---|---|---|
 | 🍥 **apt** | `pool/` files and `by-hash` indexes (kept), `InRelease` and indexes (2 min), ordered upstream failover | `deb http://apt.cache.example.org/ubuntu noble main` |
 | 🎩 **RPM** (dnf, yum, zypper) | packages and metadata named by checksum (kept, metadata verified against `repomd.xml`), `repomd.xml` and its signature (2 min), ordered upstream failover | `baseurl=http://rpm.cache.example.org/fedora/updates/$releasever/Everything/$basearch/` in place of `metalink=` |
 | 🏔️ **Alpine apk** | packages (kept), `APKINDEX.tar.gz` (2 min), ordered upstream failover | `http://apk.cache.example.org/alpine/v3.22/main` in `/etc/apk/repositories` |
+| 🍺 **Homebrew** | bottles and their manifests from ghcr.io (kept, verified by digest), the signed JSON API (5 min, served untouched); an `oci` cache and the `homebrew-api` preset under one name | `HOMEBREW_ARTIFACT_DOMAIN=https://homebrew.cache.example.org` and `HOMEBREW_API_DOMAIN=https://homebrew.cache.example.org/api` |
 
 </details>
 
@@ -265,7 +266,7 @@ Expand a group for what is cached and the one client setting that points at it.
 | 🎬 **GitHub Actions cache** | cache service v2 entries, scoped to repository and branch by GitHub's rules | `ACTIONS_RESULTS_URL=https://actions-cache.example.org/` on a [patched runner](docs/design.md#github-actions-cache) |
 | 🌿 **git** | `info/refs` (1 min), clone-shaped packs (1 h), Git LFS objects (kept, sha256-verified) and batch answers (10 min); read-only | `git config --global url."https://cache.example.org/github/".insteadOf "https://github.com/"` |
 | ✍️ **Sigstore TUF** | versioned metadata and hashed targets (kept), `timestamp.json` (1 min) | `cosign initialize --mirror https://cache.example.org/tuf` |
-| 🌐 **Generic HTTP** | any upstream, a path allowlist, freshness per pattern; presets for GitHub releases (assets verified by their release's digest), the GitHub API's release and tag listings, codeload and mise's version lists | `MISE_URL_REPLACEMENTS`, `PLAYWRIGHT_DOWNLOAD_HOST`, ... |
+| 🌐 **Generic HTTP** | any upstream, a path allowlist, freshness per pattern; presets for GitHub releases (assets verified by their release's digest), the GitHub API's release and tag listings, codeload, mise's version lists and Homebrew's JSON API | `MISE_URL_REPLACEMENTS`, `PLAYWRIGHT_DOWNLOAD_HOST`, ... |
 
 </details>
 
@@ -275,12 +276,12 @@ Not built yet, so not in the count above. The same plugin shape applies to each:
 feature and one registry line.
 
 <details>
-<summary><b>🔮 18 more ecosystems on the roadmap</b></summary>
+<summary><b>🔮 17 more ecosystems on the roadmap</b></summary>
 
 | Group | Planned |
 |---|---|
 | 🧑‍💻 Language registries | 🟢 Conda · 💎 RubyGems · 🔷 NuGet · 🎯 pub.dev · 💧 Hex · 🕊️ Swift · 📐 CRAN · 🔴 Julia · 🐪 CPAN · 🧱 Conan |
-| 🐧 OS packages | 🏹 pacman · 😈 FreeBSD pkg · 🍺 Homebrew |
+| 🐧 OS packages | 🏹 pacman · 😈 FreeBSD pkg |
 | 🏗️ Containers and infra | 🌍 Terraform/OpenTofu · 🅰️ Ansible Galaxy · 🔪 Chef Supermarket |
 | 🧰 CI and tooling | 🛡️ Go vulnerability database · 🤗 Hugging Face Hub |
 

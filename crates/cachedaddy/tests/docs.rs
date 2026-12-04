@@ -155,6 +155,19 @@ type = "http"
 hosts = ["api.github.cache.example.org"]
 preset = "github-api"
 
+[[cache]]
+name = "homebrew-api"
+type = "http"
+hosts = ["homebrew.cache.example.org"]
+path_prefix = "/api"
+preset = "homebrew-api"
+
+[[cache]]
+name = "homebrew"
+type = "oci"
+hosts = ["homebrew.cache.example.org"]
+default_registry = "ghcr.io"
+
 [blob]
 type = "fs"
 path = "{scratch}/blobs"
@@ -165,7 +178,7 @@ path = "{scratch}/metadata.redb"
 "#;
 
 /// The sample's hosts.
-const HOSTS: [&str; 9] = [
+const HOSTS: [&str; 10] = [
     "cache.example.org",
     "npm.cache.example.org",
     "crates.cache.example.org",
@@ -175,6 +188,7 @@ const HOSTS: [&str; 9] = [
     "apk.cache.example.org",
     "actions-cache.example.org",
     "api.github.cache.example.org",
+    "homebrew.cache.example.org",
 ];
 
 /// The sample's route table, as `serve` builds it.
