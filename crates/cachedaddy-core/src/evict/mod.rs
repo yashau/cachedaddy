@@ -5,8 +5,8 @@
 //! second): write the pending touches, so the policies see current last-used times; run each
 //! policy in order, applying its victims (less anything pinned, see [`crate::pins`]) with one
 //! `MetadataStore::evict` call and dropping what it returns from the hot index before the next
-//! policy reads the view; after a full disk, one emergency round; then the orphan sweep; then
-//! the storage gauges.
+//! policy reads the view; then the orphan sweep; after a full disk, one emergency round, less
+//! what the sweep freed; then the storage gauges.
 //!
 //! **The orphan sweep**, on one replica at a time (the coordinator's [`LeaseKey::Sweep`]), lists
 //! `orphans(now - grace)` and for each blob not in use blocks it, takes the blob's lease on the
@@ -16,6 +16,13 @@
 //! the lease first, so the sweep skips it, or waits for the lease and then puts the bytes again;
 //! either way no entry refers to bytes that are gone. The same pass, at most hourly, has the
 //! blob store clean what crashed puts left (`BlobStore::clean`).
+//!
+//! **Short of room** (the blob store below `free_space_low`, or a write found the disk full), the
+//! sweep lists `orphans(now - orphan_grace_min)` instead, oldest first, and deletes the oldest
+//! until it has freed the shortfall, the same way, blob by blob: what keeps a commit's bytes is
+//! the pin, the block, the blob's lease and `forget_orphan`, none of which depends on the grace.
+//! What does is a read on another replica, whose bounds derive from the shortest grace a sweep
+//! may use ([`settings::Eviction::grace_floor`]).
 
 mod policy;
 mod reconcile;
@@ -30,7 +37,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use cachedaddy_api::{
-    BlobStore, CacheName, Coordinator, EntryKey, EvictionPolicy, EvictionView, LeaseKey,
+    BlobStore, ByteSize, CacheName, Coordinator, EntryKey, EvictionPolicy, EvictionView, LeaseKey,
     MetadataStore, Result, Stream, Victims,
 };
 use opentelemetry::KeyValue;
@@ -69,6 +76,28 @@ const LEASE_MARGIN: Duration = Duration::from_secs(5);
 /// The next item of a stream.
 pub(crate) async fn next<S: Stream + Unpin + ?Sized>(stream: &mut S) -> Option<S::Item> {
     std::future::poll_fn(|cx| Pin::new(&mut *stream).poll_next(cx)).await
+}
+
+/// What a sweep did.
+#[derive(Debug, Clone, Copy, Default)]
+struct Swept {
+    /// Orphaned blobs deleted.
+    deleted: u64,
+    /// Their bytes.
+    freed: u64,
+    /// The bytes of those deleted before their full grace.
+    early: u64,
+    /// When the youngest of those was orphaned.
+    youngest_early: Option<SystemTime>,
+}
+
+/// How much room the blob store lacks, and why (the `trigger` of
+/// `cachedaddy.orphans.early_sweeps`).
+#[derive(Debug, Clone, Copy)]
+struct Short {
+    trigger: &'static str,
+    /// Bytes to free; `u64::MAX` for a full disk, which frees all it may.
+    bytes: u64,
 }
 
 /// What one pass did.
@@ -115,6 +144,8 @@ struct Inner {
     /// One pass at a time.
     passing: tokio::sync::Mutex<()>,
     last_emergency: Mutex<Option<Instant>>,
+    /// When this replica last warned that the sweep could not free the room it lacks.
+    last_short: Mutex<Option<Instant>>,
     /// When this replica last had the blob store cleaned.
     last_clean: Mutex<Option<Instant>>,
     stop: tokio::sync::Notify,
@@ -138,8 +169,9 @@ impl Evictor {
             pins,
             memory,
         } = fetcher.eviction_parts();
-        // The fetcher's bounds for reads other replicas' sweeps must not cut derive from it.
-        pins.set_orphan_grace(settings.orphan_grace.0);
+        // The fetcher's bounds for reads other replicas' sweeps must not cut derive from the
+        // shortest grace a sweep may use, short of room.
+        pins.set_orphan_grace(settings.grace_floor());
         Self {
             inner: Arc::new(Inner {
                 blob,
@@ -155,6 +187,7 @@ impl Evictor {
                 })),
                 passing: tokio::sync::Mutex::new(()),
                 last_emergency: Mutex::new(None),
+                last_short: Mutex::new(None),
                 last_clean: Mutex::new(None),
                 stop: tokio::sync::Notify::new(),
             }),
@@ -363,10 +396,14 @@ impl Inner {
                 .apply(&config, named.reason, &*named.policy, now)
                 .await?;
         }
-        if self.pins.take_disk_full() {
-            pass.evicted += self.emergency(&config, now).await?;
+        let disk_full = self.pins.take_disk_full();
+        // A sweep that failed frees nothing; a full disk still has its emergency.
+        let swept = self.sweep(now, disk_full).await;
+        if disk_full {
+            let freed = swept.as_ref().map_or(0, |swept| swept.freed);
+            pass.evicted += self.emergency(&config, now, freed).await?;
         }
-        pass.deleted = self.sweep(now).await?;
+        pass.deleted = swept?.deleted;
         self.gauges(&config).await?;
         Ok(pass)
     }
@@ -397,8 +434,9 @@ impl Inner {
     }
 
     /// A write found the disk full: free the least recently used blobs, a low-water share of
-    /// what entries refer to, at most once an interval, whatever the limits say.
-    async fn emergency(&self, config: &Config, now: SystemTime) -> Result<u64> {
+    /// what entries refer to, at most once an interval, whatever the limits say. What this
+    /// pass's sweep `freed` of orphans counts toward it.
+    async fn emergency(&self, config: &Config, now: SystemTime, freed: u64) -> Result<u64> {
         {
             let mut last = self
                 .last_emergency
@@ -415,6 +453,14 @@ impl Inner {
             u64::try_from(u128::from(used) * u128::from(self.settings.low_water.min(100)) / 100)
                 .unwrap_or(used);
         let mut over = (used - keep).max(u64::from(used > 0));
+        if freed > 0 && freed >= over {
+            warn!(
+                freed,
+                "a disk is full: deleting orphaned blobs early freed enough; no entry is evicted"
+            );
+            return Ok(0);
+        }
+        over -= freed;
         warn!(
             bytes = over,
             "a disk is full: evicting the least recently used blobs now"
@@ -527,41 +573,104 @@ impl Inner {
     }
 
     /// Deletes the blobs orphaned before the grace period that are still unreferenced and not
-    /// in use, here or on another replica; then, at most hourly, has the blob store clean what
-    /// crashed puts left. Only while this replica holds the sweep's lease: another replica
-    /// sweeping now skips it. Returns how many blobs it deleted.
-    async fn sweep(&self, now: SystemTime) -> Result<u64> {
+    /// in use, here or on another replica; short of room, the oldest orphans past
+    /// `orphan_grace_min` too, until the shortfall is freed. Then, at most hourly, has the blob
+    /// store clean what crashed puts left. Only while this replica holds the sweep's lease:
+    /// another replica sweeping now skips it.
+    async fn sweep(&self, now: SystemTime, disk_full: bool) -> Result<Swept> {
         let Some(sweeping) = Holding::try_acquire(&self.coordinator, LeaseKey::Sweep).await? else {
             debug!("another replica is sweeping orphans; this pass leaves them to it");
-            return Ok(0);
+            return Ok(Swept::default());
         };
-        let deleted = self.sweep_orphans(now, &sweeping).await;
-        if deleted.is_ok() && sweeping.holds_for(LEASE_MARGIN) {
+        let short = self.shortfall(disk_full).await;
+        let swept = self.sweep_orphans(now, &sweeping, short).await;
+        if swept.is_ok() && sweeping.holds_for(LEASE_MARGIN) {
             self.clean().await;
         }
         sweeping.release().await;
-        deleted
+        swept
     }
 
-    async fn sweep_orphans(&self, now: SystemTime, sweeping: &Holding) -> Result<u64> {
-        let before = now
-            .checked_sub(self.settings.orphan_grace.0)
-            .unwrap_or(UNIX_EPOCH);
-        let mut deleted = 0;
+    /// How much room the blob store lacks, and why, if it lacks any and the grace may shorten
+    /// (`orphan_grace_min` is shorter than `orphan_grace`). A full disk lacks an unknown amount:
+    /// everything past the shortest grace goes.
+    async fn shortfall(&self, disk_full: bool) -> Option<Short> {
+        if self.settings.grace_floor() >= self.settings.orphan_grace.0 {
+            return None;
+        }
+        if disk_full {
+            return Some(Short {
+                trigger: "disk-full",
+                bytes: u64::MAX,
+            });
+        }
+        let mark = self.settings.free_space_low;
+        if mark.is_off() {
+            return None;
+        }
+        let mut short = 0;
+        match self.blob.space().await {
+            Ok(Some(space)) => short = mark.of(space.total).saturating_sub(space.available),
+            Ok(None) => {}
+            Err(error) => {
+                warn!(%error, "cannot read the blob store's free space; sweeping as if it had room");
+            }
+        }
+        if let Some(ByteSize(capacity)) = self.settings.capacity {
+            match self.metadata.total_size().await {
+                Ok(stored) => {
+                    let room = capacity.saturating_sub(stored);
+                    short = short.max(mark.of(capacity).saturating_sub(room));
+                }
+                Err(error) => {
+                    warn!(%error, "cannot read what the blob store holds; sweeping as if it had room");
+                }
+            }
+        }
+        (short > 0).then_some(Short {
+            trigger: "free-space",
+            bytes: short,
+        })
+    }
+
+    async fn sweep_orphans(
+        &self,
+        now: SystemTime,
+        sweeping: &Holding,
+        short: Option<Short>,
+    ) -> Result<Swept> {
+        let grace = self.settings.orphan_grace.0;
+        let floor = self.settings.grace_floor();
+        // Orphans before `due` are past their full grace; short of room, those before `before`
+        // may go too, oldest first, until `need` bytes are freed.
+        let due = now.checked_sub(grace).unwrap_or(UNIX_EPOCH);
+        let before = match short {
+            Some(_) => now.checked_sub(floor).unwrap_or(UNIX_EPOCH),
+            None => due,
+        };
+        let need = short.map_or(0, |short| short.bytes);
+        let mut swept = Swept::default();
         'rounds: for _ in 0..MAX_ROUNDS {
             let mut batch = Vec::new();
             {
                 let mut orphans = self.metadata.orphans(before);
                 while batch.len() < Victims::MAX {
                     match next(&mut orphans).await {
-                        Some(digest) => batch.push(digest?),
+                        Some(orphan) => batch.push(orphan?),
                         None => break,
                     }
                 }
             }
             let full = batch.len() == Victims::MAX;
             let mut forgotten = 0;
-            for digest in batch {
+            for orphan in batch {
+                let digest = orphan.digest;
+                // Oldest first: once this one is within its grace and enough is freed, so is
+                // every one after it.
+                let within = orphan.orphaned_at >= due;
+                if within && swept.freed >= need {
+                    break 'rounds;
+                }
                 if !sweeping.holds_for(LEASE_MARGIN) {
                     warn!("the sweep's lease is running out; the rest waits for a later pass");
                     break 'rounds;
@@ -588,7 +697,12 @@ impl Inner {
                     warn!(%digest, %error, "cannot delete an orphaned blob; it is kept as an orphan for the next sweep");
                     self.readopt(digest, now).await;
                 } else {
-                    deleted += 1;
+                    swept.deleted += 1;
+                    swept.freed = swept.freed.saturating_add(orphan.size);
+                    if within {
+                        swept.early += orphan.size;
+                        swept.youngest_early = swept.youngest_early.max(Some(orphan.orphaned_at));
+                    }
                 }
                 lease.release().await;
                 drop(block);
@@ -597,10 +711,69 @@ impl Inner {
                 break;
             }
         }
-        if deleted > 0 {
-            self.metrics.orphans_deleted.add(deleted, &[]);
+        self.record_sweep(now, short, &swept);
+        Ok(swept)
+    }
+
+    /// Counts what a sweep deleted, early or not, and records the grace in effect: the
+    /// configured one; after an early sweep, the age of the youngest orphan it deleted; short of
+    /// room with nothing it could delete early, the shortest. Warns if it is still short.
+    fn record_sweep(&self, now: SystemTime, short: Option<Short>, swept: &Swept) {
+        let grace = self.settings.orphan_grace.0;
+        let floor = self.settings.grace_floor();
+        if swept.deleted > 0 {
+            self.metrics.orphans_deleted.add(swept.deleted, &[]);
         }
-        Ok(deleted)
+        let in_effect = match (short, swept.youngest_early) {
+            (Some(short), Some(youngest)) => {
+                let in_effect = now.duration_since(youngest).unwrap_or_default().max(floor);
+                self.metrics
+                    .early_sweeps
+                    .add(1, &[KeyValue::new("trigger", short.trigger)]);
+                self.metrics.deleted_early.add(swept.early, &[]);
+                info!(
+                    trigger = short.trigger,
+                    bytes = swept.early,
+                    grace = ?in_effect,
+                    "the blob store is short of room: deleted orphaned blobs before their grace was out"
+                );
+                in_effect
+            }
+            // Short, and what was past its grace freed enough.
+            (Some(short), None) if swept.freed >= short.bytes => grace,
+            // Short, and nothing past the shortest grace could go.
+            (Some(_), None) => floor,
+            (None, _) => grace,
+        };
+        self.metrics
+            .orphan_grace
+            .record(in_effect.as_secs_f64(), &[]);
+        if let Some(short) = short
+            && short.trigger == "free-space"
+            && swept.freed < short.bytes
+        {
+            self.still_short(short.bytes - swept.freed);
+        }
+    }
+
+    /// Warns, at most once an interval, that the sweep could not free the room the blob store
+    /// lacks: what entries refer to (or orphans in use, or younger than `orphan_grace_min`)
+    /// fills it.
+    fn still_short(&self, bytes: u64) {
+        {
+            let mut last = self
+                .last_short
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if last.is_some_and(|at| at.elapsed() < self.settings.interval.0) {
+                return;
+            }
+            *last = Some(Instant::now());
+        }
+        warn!(
+            bytes,
+            "the blob store is still short of room after deleting every orphan it could; the size limits leave too little headroom"
+        );
     }
 
     /// Has the blob store clean what crashed puts left, if this replica has not for an hour.

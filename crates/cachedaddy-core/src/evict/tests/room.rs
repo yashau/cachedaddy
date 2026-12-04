@@ -1,0 +1,423 @@
+//! The sweep short of room: below `free_space_low`, or after a write found the disk full, the
+//! oldest orphans go before their grace is out, down to `orphan_grace_min` and no further, and
+//! only as many as free the shortfall; with room, none does. The blob store is wrapped to report
+//! whatever room a test sets, so nothing here depends on the disk the tests run on.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime};
+
+use cachedaddy_api::{
+    Acquired, BlobStore, BoxFuture, BoxStream, ByteRange, ByteSize, ByteStream, Digest,
+    HumanDuration, LeaseKey, MetadataStore, Result, Space, Victims,
+};
+use cachedaddy_conformance::support::sha256;
+
+use super::{
+    Gate, Gated, Pass, Store, eventually, evictor_with, key, limits, metric, mins, test_cache,
+};
+use crate::fetch::tests::{Harness, Reply, Setup};
+use crate::settings::{self, SpaceMark};
+
+/// The room a [`Roomy`] store reports.
+#[derive(Debug)]
+struct Room {
+    total: u64,
+    available: AtomicU64,
+}
+
+impl Room {
+    fn new(total: u64, available: u64) -> Arc<Self> {
+        Arc::new(Self {
+            total,
+            available: AtomicU64::new(available),
+        })
+    }
+}
+
+/// A blob store that reports the room `room` says, and otherwise is `inner`.
+#[derive(Debug)]
+struct Roomy {
+    inner: Arc<dyn BlobStore>,
+    room: Arc<Room>,
+}
+
+impl BlobStore for Roomy {
+    fn put(&self, digest: Digest, size: u64, body: ByteStream) -> BoxFuture<'_, Result<()>> {
+        self.inner.put(digest, size, body)
+    }
+    fn get(&self, digest: Digest, range: ByteRange) -> BoxFuture<'_, Result<ByteStream>> {
+        self.inner.get(digest, range)
+    }
+    fn head(&self, digest: Digest) -> BoxFuture<'_, Result<Option<u64>>> {
+        self.inner.head(digest)
+    }
+    fn delete(&self, digest: Digest) -> BoxFuture<'_, Result<()>> {
+        self.inner.delete(digest)
+    }
+    fn list(&self, prefix: String) -> BoxStream<'_, Result<Digest>> {
+        self.inner.list(prefix)
+    }
+    fn space(&self) -> BoxFuture<'_, Result<Option<Space>>> {
+        let space = Space {
+            total: self.room.total,
+            available: self.room.available.load(Ordering::SeqCst),
+        };
+        Box::pin(async move { Ok(Some(space)) })
+    }
+}
+
+/// Grace 10 minutes, at least 1 minute short of room, which is below 10%.
+fn short_of_room() -> settings::Eviction {
+    settings::Eviction {
+        orphan_grace: HumanDuration(mins(10)),
+        orphan_grace_min: HumanDuration(mins(1)),
+        free_space_low: SpaceMark::Percent(10),
+        ..settings::Eviction::default()
+    }
+}
+
+/// A store whose blob store reports `room`.
+async fn roomy(room: &Arc<Room>) -> Store {
+    let room = Arc::clone(room);
+    Store::with(move |inner| Arc::new(Roomy { inner, room })).await
+}
+
+/// Stores `size` bytes from `seed` for an entry `k` of cache `a`, then evicts it as of `ago`, so
+/// its blob is an orphan orphaned then.
+async fn orphan(s: &Store, k: &str, seed: u64, size: u64, ago: Duration) -> Digest {
+    let digest = s.put("a", k, seed, size, ago).await;
+    s.metadata
+        .evict(
+            Victims {
+                entries: vec![key("a", k)],
+                blobs: Vec::new(),
+            },
+            SystemTime::now() - ago,
+        )
+        .await
+        .unwrap();
+    digest
+}
+
+async fn stored(s: &Store, digest: Digest) -> bool {
+    s.blob.head(digest).await.unwrap().is_some()
+}
+
+/// `cachedaddy.orphans.grace`, in seconds.
+fn grace_in_effect(metrics: &crate::Metrics) -> f64 {
+    metrics
+        .render()
+        .unwrap()
+        .lines()
+        .find(|line| line.starts_with("cachedaddy_orphans_grace_seconds"))
+        .and_then(|line| line.rsplit(' ').next()?.parse().ok())
+        .expect("the grace in effect is recorded")
+}
+
+#[tokio::test]
+async fn short_of_room_the_oldest_orphans_go_early_until_the_shortfall_is_freed() {
+    // 50 bytes left of 1000: 50 short of the 10% mark.
+    let room = Room::new(1000, 50);
+    let s = roomy(&room).await;
+    let past = orphan(&s, "past", 1, 10, mins(20)).await;
+    let oldest = orphan(&s, "oldest", 2, 30, mins(9)).await;
+    let older = orphan(&s, "older", 3, 30, mins(8)).await;
+    let old = orphan(&s, "old", 4, 30, mins(7)).await;
+    let young = orphan(&s, "young", 5, 30, Duration::from_secs(10)).await;
+    let live = s.put("a", "live", 6, 30, mins(0)).await;
+
+    let none = limits(Vec::new(), None, 95);
+    let evictor = evictor_with(&s.fetcher, &s.metrics, &none, short_of_room()).await;
+    assert_eq!(evictor.pass().await.unwrap().deleted, 3);
+    // Past its grace, then the oldest within it until 50 bytes are freed (10 + 30 + 30).
+    assert!(!stored(&s, past).await);
+    assert!(!stored(&s, oldest).await, "the oldest went early");
+    assert!(!stored(&s, older).await, "the next oldest went early");
+    assert!(stored(&s, old).await, "the shortfall was freed before it");
+    assert!(stored(&s, young).await);
+    assert!(stored(&s, live).await, "a live blob is not an orphan");
+    assert_eq!(s.metadata.orphaned_size().await.unwrap(), 60);
+
+    assert_eq!(
+        metric(
+            &s.metrics,
+            "cachedaddy_orphans_early_sweeps_total",
+            &[("trigger", "free-space")]
+        ),
+        1
+    );
+    assert_eq!(
+        metric(
+            &s.metrics,
+            "cachedaddy_orphans_deleted_early_bytes_total",
+            &[]
+        ),
+        60
+    );
+    assert_eq!(
+        metric(&s.metrics, "cachedaddy_orphans_deleted_total", &[]),
+        3
+    );
+    let grace = grace_in_effect(&s.metrics);
+    assert!(
+        (480.0..490.0).contains(&grace),
+        "the youngest deleted was 8 minutes old: {grace}"
+    );
+    assert_eq!(
+        metric(&s.metrics, "cachedaddy_orphans_pending_bytes", &[]),
+        60
+    );
+}
+
+#[tokio::test]
+async fn the_grace_never_shortens_below_the_minimum() {
+    // No room at all: as short as can be.
+    let room = Room::new(1000, 0);
+    let s = roomy(&room).await;
+    let past_min = orphan(&s, "past-min", 1, 30, mins(2)).await;
+    let within_min = orphan(&s, "within-min", 2, 30, Duration::from_secs(30)).await;
+
+    let none = limits(Vec::new(), None, 95);
+    let evictor = evictor_with(&s.fetcher, &s.metrics, &none, short_of_room()).await;
+    assert_eq!(evictor.pass().await.unwrap().deleted, 1);
+    assert!(!stored(&s, past_min).await);
+    assert!(
+        stored(&s, within_min).await,
+        "younger than orphan_grace_min"
+    );
+    assert!(grace_in_effect(&s.metrics) >= 60.0);
+
+    // Nothing else may go yet: the grace in effect is the minimum.
+    assert_eq!(evictor.pass().await.unwrap().deleted, 0);
+    assert!(stored(&s, within_min).await);
+    assert!((grace_in_effect(&s.metrics) - 60.0).abs() < f64::EPSILON);
+
+    // A full disk shortens it no further.
+    s.fetcher.eviction_parts().pins.disk_full();
+    assert_eq!(evictor.pass().await.unwrap().deleted, 0);
+    assert!(stored(&s, within_min).await, "not even for a full disk");
+}
+
+#[tokio::test]
+async fn with_room_no_orphan_goes_early() {
+    // 100 bytes left of 1000: at the 10% mark, which is not below it.
+    let room = Room::new(1000, 100);
+    let s = roomy(&room).await;
+    let old = orphan(&s, "old", 1, 30, mins(9)).await;
+
+    let none = limits(Vec::new(), None, 95);
+    let evictor = evictor_with(&s.fetcher, &s.metrics, &none, short_of_room()).await;
+    assert_eq!(evictor.pass().await.unwrap().deleted, 0);
+    assert!(stored(&s, old).await, "within its grace, with room");
+    assert!((grace_in_effect(&s.metrics) - 600.0).abs() < f64::EPSILON);
+    assert_eq!(
+        metric(&s.metrics, "cachedaddy_orphans_early_sweeps_total", &[]),
+        0
+    );
+
+    // One byte under the mark: now it goes.
+    room.available.store(99, Ordering::SeqCst);
+    assert_eq!(evictor.pass().await.unwrap().deleted, 1);
+    assert!(!stored(&s, old).await);
+}
+
+#[tokio::test]
+async fn capacity_stands_in_for_a_store_that_cannot_tell_its_room() {
+    // The plain filesystem store reports the test machine's disk; a mark of 0 bytes there would
+    // never be short, so the capacity decides: 100 bytes, 90 stored, 10 left of a 20-byte mark.
+    let s = Store::new().await;
+    let old = orphan(&s, "old", 1, 30, mins(9)).await;
+    let _live = s.put("a", "live", 2, 60, mins(0)).await;
+    let settings = settings::Eviction {
+        free_space_low: SpaceMark::Bytes(ByteSize(20)),
+        capacity: Some(ByteSize(100)),
+        ..short_of_room()
+    };
+    let none = limits(Vec::new(), None, 95);
+    let evictor = evictor_with(&s.fetcher, &s.metrics, &none, settings).await;
+    assert_eq!(evictor.pass().await.unwrap().deleted, 1);
+    assert!(!stored(&s, old).await);
+}
+
+#[tokio::test]
+async fn another_replicas_sweep_lease_keeps_this_one_from_sweeping_early() {
+    let room = Room::new(1000, 0);
+    let s = roomy(&room).await;
+    let old = orphan(&s, "old", 1, 30, mins(9)).await;
+    let coordinator = s.fetcher.eviction_parts().coordinator;
+    let Acquired::Granted(sweeping) = coordinator.acquire(LeaseKey::Sweep).await.unwrap() else {
+        panic!("the sweep's lease is free");
+    };
+
+    let none = limits(Vec::new(), None, 95);
+    let evictor = evictor_with(&s.fetcher, &s.metrics, &none, short_of_room()).await;
+    assert_eq!(evictor.pass().await.unwrap().deleted, 0);
+    assert!(stored(&s, old).await, "another replica is sweeping");
+    s.fetcher.eviction_parts().pins.disk_full();
+    assert_eq!(evictor.pass().await.unwrap().deleted, 0);
+    assert!(stored(&s, old).await, "even for a full disk");
+    assert_eq!(
+        metric(&s.metrics, "cachedaddy_orphans_early_sweeps_total", &[]),
+        0
+    );
+
+    coordinator.release(sweeping).await.unwrap();
+    assert_eq!(evictor.pass().await.unwrap().deleted, 1);
+    assert!(!stored(&s, old).await);
+}
+
+#[tokio::test]
+async fn a_full_disk_counts_the_orphans_it_deletes_toward_its_emergency() {
+    // Three live blobs of 100 bytes and the emergency's mark at 50%: 150 bytes to free. An
+    // orphan of 100 within its grace goes first, so one live blob goes, not two.
+    let s = Store::new().await;
+    let orphaned = orphan(&s, "orphaned", 1, 100, mins(5)).await;
+    for (n, k) in ["one", "two", "three"].into_iter().enumerate() {
+        let n = n as u64;
+        s.put("a", k, 10 + n, 100, mins(30 - n)).await;
+    }
+    let settings = settings::Eviction {
+        low_water: 50,
+        free_space_low: SpaceMark::Percent(0),
+        ..short_of_room()
+    };
+    let none = limits(Vec::new(), None, 50);
+    let evictor = evictor_with(&s.fetcher, &s.metrics, &none, settings).await;
+    s.fetcher.eviction_parts().pins.disk_full();
+    assert_eq!(
+        evictor.pass().await.unwrap(),
+        Pass {
+            evicted: 1,
+            deleted: 1
+        }
+    );
+    assert!(!stored(&s, orphaned).await);
+    assert_eq!(
+        s.keys("a").await,
+        ["two", "three"],
+        "the least recently used went"
+    );
+    assert_eq!(
+        metric(
+            &s.metrics,
+            "cachedaddy_orphans_early_sweeps_total",
+            &[("trigger", "disk-full")]
+        ),
+        1
+    );
+
+    // Orphans enough for the whole emergency: no entry goes.
+    let s = Store::new().await;
+    for (n, k) in ["x", "y"].into_iter().enumerate() {
+        orphan(&s, k, 20 + n as u64, 100, mins(5)).await;
+    }
+    for (n, k) in ["one", "two", "three"].into_iter().enumerate() {
+        s.put("a", k, 10 + n as u64, 100, mins(30)).await;
+    }
+    let evictor = evictor_with(&s.fetcher, &s.metrics, &none, settings).await;
+    s.fetcher.eviction_parts().pins.disk_full();
+    assert_eq!(
+        evictor.pass().await.unwrap(),
+        Pass {
+            evicted: 0,
+            deleted: 2
+        }
+    );
+    assert_eq!(s.keys("a").await.len(), 3);
+}
+
+// ---------------------------------------------------------------------------------------------
+// The orphan race, swept early: the same two races as at the full grace (`super`), with the
+// grace far off and the blob store out of room, so only the early sweep can reach the blob.
+
+/// A gated harness out of room with `/i/hello` committed and then evicted, so its blob is an
+/// orphan well within its 10-minute grace; and an evictor that sweeps it early.
+async fn orphaned_hello_short_of_room() -> (Harness, Arc<Gate>, Arc<super::Evictor>, Digest) {
+    let gate = Arc::new(Gate::new());
+    let shared = Arc::clone(&gate);
+    let room = Room::new(1000, 0);
+    let setup = Setup {
+        wrap: Some(Box::new(move |blob, metadata| {
+            let blob: Arc<dyn BlobStore> = Arc::new(Roomy { inner: blob, room });
+            let gated: Arc<dyn MetadataStore> = Arc::new(Gated {
+                inner: metadata,
+                gate: shared,
+            });
+            (blob, gated)
+        })),
+        ..Setup::default()
+    };
+    let h = Harness::with(setup).await;
+    assert_eq!(h.get("/i/hello").await.text(), "hello world");
+    let digest = sha256(b"hello world");
+    let idle = limits(test_cache(None, Some(Duration::ZERO)), None, 95);
+    let settings = settings::Eviction {
+        orphan_grace_min: HumanDuration(Duration::from_millis(1)),
+        ..short_of_room()
+    };
+    let evictor = Arc::new(evictor_with(&h.fetcher, &h.metrics, &idle, settings).await);
+    assert_eq!(
+        evictor.pass().await.unwrap(),
+        Pass {
+            evicted: 1,
+            deleted: 0
+        }
+    );
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    (h, gate, evictor, digest)
+}
+
+#[tokio::test]
+async fn a_commit_between_an_early_listing_and_forget_keeps_the_blob() {
+    let (h, gate, evictor, digest) = orphaned_hello_short_of_room().await;
+    gate.at_listing.store(true, Ordering::SeqCst);
+    let sweeping = tokio::spawn({
+        let evictor = Arc::clone(&evictor);
+        async move { evictor.pass().await.unwrap() }
+    });
+    gate.arrived.notified().await;
+    // Listed for an early sweep; now fetched again and committed in full before forget_orphan.
+    assert_eq!(h.get("/i/hello").await.text(), "hello world");
+    assert_eq!(gate.put_entries.load(Ordering::SeqCst), 2);
+    gate.release.add_permits(1);
+    assert_eq!(sweeping.await.unwrap().deleted, 0);
+    assert_eq!(h.blob.head(digest).await.unwrap(), Some(11));
+    assert_eq!(h.get("/i/hello").await.text(), "hello world");
+    assert_eq!(h.upstream.count("/hello"), 2, "a hit, from the bytes kept");
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn a_commit_during_an_early_delete_writes_the_bytes_again() {
+    let (h, gate, evictor, digest) = orphaned_hello_short_of_room().await;
+    let pins = h.fetcher.eviction_parts().pins;
+    gate.at_forget.store(true, Ordering::SeqCst);
+    let sweeping = tokio::spawn({
+        let evictor = Arc::clone(&evictor);
+        async move { evictor.pass().await.unwrap() }
+    });
+    // The early sweep has forgotten the blob and is about to delete it; the same bytes are
+    // fetched again, and the commit comes to the blob store now.
+    gate.arrived.notified().await;
+    let reply = Reply::read(h.send("GET", "/i/hello", &[]).await).await;
+    assert_eq!(reply.text(), "hello world");
+    eventually(async || pins.waiting() > 0 || gate.put_entries.load(Ordering::SeqCst) == 2).await;
+    gate.release.add_permits(1);
+    assert_eq!(sweeping.await.unwrap().deleted, 1, "it was deleted early");
+    h.fetcher.idle().await;
+    let entry = h
+        .metadata
+        .get_entry(Harness::key("/i/hello"))
+        .await
+        .unwrap();
+    assert_eq!(entry.map(|e| e.digest), Some(digest));
+    assert_eq!(
+        h.blob.head(digest).await.unwrap(),
+        Some(11),
+        "the entry's bytes are there"
+    );
+    assert_eq!(h.get("/i/hello").await.text(), "hello world");
+    assert_eq!(h.upstream.count("/hello"), 2, "a hit");
+    h.stop().await;
+}
