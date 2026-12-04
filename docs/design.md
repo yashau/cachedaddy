@@ -1086,8 +1086,7 @@ spool is also what waiting clients read). Then:
 ### S3
 
 A thin adapter from the trait to the `object_store` crate's S3 client (`AmazonS3`), which does
-the S3 work: the AWS credential chain, SigV4 signing of multipart uploads, path-style or virtual-hosted requests, TLS
-(reqwest with rustls on `aws-lc-rs`, the system's roots plus `ca_file`), retries with backoff (its
+the S3 work: the AWS credential chain, SigV4 signing of multipart uploads, path-style or virtual-hosted requests, retries with backoff (its
 defaults: up to 10 retries within 3 minutes, of 5xx, 429 and 408 answers and of connection
 errors; each part of a multipart upload is retried on its own), multipart uploads and their
 abort, ranged reads and listing pagination. The crate adds only what the trait's contract
@@ -1109,6 +1108,24 @@ needs:
   the empty body's, a small in-memory body's hash, or `UNSIGNED-PAYLOAD` over TLS; it refuses a
   streamed body over plain HTTP. Multipart uploads stay with `object_store`'s signer, a request
   per part.
+- **Connections.** The signer sends the requests to the bucket's host on the store's own pool
+  of HTTP/1.1 connections (hyper's client connection, rustls on `aws-lc-rs` with the system's
+  roots plus `ca_file`, each handshake counted), not through `object_store`'s reqwest client.
+  reqwest runs every connection as a task of its own, so each read of a body woke two tasks,
+  often on two threads, and handed the chunk across a channel. Here the request's own task polls
+  its connection: while it waits for the head, then before each poll of the body, so a chunk is
+  read and handed over in one poll, and no task runs beside a request. A body read to its end
+  returns its connection; one dropped part way closes it, since the rest is still on it. It
+  keeps the client's settings: `connect_timeout` for the TCP and TLS handshakes, `read_timeout`
+  until the head and between reads of the body, idle connections closed after 15 s, new
+  connections spread over the host's addresses in turn. A connection the service closed while
+  idle is noticed before it is used (a poll that does not wait); a request on one closed as the
+  request arrives is sent once more on a new connection (before any answer, as reqwest's pool
+  does). With a proxy in the environment (`HTTPS_PROXY` and the like), and for any other host
+  (credential endpoints), reqwest still carries the request. Against an RGW (`s3.sh` small hits
+  at 32 clients, four each), the CPU per small hit fell from 0.20 to 0.17 ms and futex calls
+  from 6 to 10% of the profile to 5 to 7%; the hits per second stay the RGW's (12k to 16k), and
+  large hits and fills are unchanged.
 - **Puts.** The core calls `put` once the body is in the spool and verified, with a stream that
   reads it back. An object already there with the same size makes a put a no-op (another size
   is refused). A body up to `part_size` is read into memory, checked against its size, and sent
@@ -1343,7 +1360,7 @@ on the filesystem, and 1.2 (direct) to 1.7 (proxy) s per GB against 0.07. A smal
 until the store's own signer kept the key for the day: signing fell to 2% of a small hit, and a
 small hit at 32 clients from 0.25 to 0.20 ms of CPU, 12.0k to 13.7k hits/s, four runs each),
 malloc and its arena lock (about 30%, under `MALLOC_ARENA_MAX=2`) and waking the client's
-connection task; a large hit's to decrypting TLS (ChaCha20 through the proxy, which prefers it;
+connection task (until the store drove its own connections, see *Connections*); a large hit's to decrypting TLS (ChaCha20 through the proxy, which prefers it;
 AES-GCM direct), the socket reads and a user-space copy to the client (no `sendfile`). A cold
 fill streams in as fast as from the filesystem store; its write reaches the RGW at 134 to 164
 MB/s direct and 115 to 130 MB/s through the proxy, against 233 to 260 MB/s for one
@@ -1612,7 +1629,11 @@ after the generic tests 01 and 02 had run on it (some 60 entries, parts fetches 
 103.6 and 106.2 MiB, and 30 s later, idle with 6 threads left of 57, 108.7 MiB resident (85 MB
 anonymous). With `MALLOC_ARENA_MAX=2`: 79.6 MiB fresh, then 83.4, 83.4, 83.4 and 83.9 MiB across
 four repeats after the same tests (level: no leak), 61 MB anonymous when idle. Throughput was
-unchanged (over HTTPS, each run's last download ended at 32.8 to 34.3 s either way). So the shipped
+unchanged (over HTTPS, each run's last download ended at 32.8 to 34.3 s either way). Warm hits from
+S3 on 4 CPUs agree ([tests/load/s3.sh](../tests/load/README.md), `LOAD_S3_MALLOC_ARENA_MAX`): two
+arenas against glibc's default added about 2 points of arena lock waits to a small hit's profile
+(3.2 to 3.8% against 1.5%) and no measurable CPU or throughput (0.15 to 0.17 ms per small hit at
+32 clients either way, large hits and fills alike). So the shipped
 deployments set it: the container image (`ENV`), the Helm chart (`mallocArenaMax`, default 2) and
 the systemd units in this document (`Environment=MALLOC_ARENA_MAX=2`). No other allocator is linked in:
 glibc's, bounded so, is enough, and another would be a dependency with C code of its own (see
@@ -6353,7 +6374,7 @@ How each client is given the configuration (and where a crate offers no hook):
 | DNS providers (Cloudflare, acme-dns, Route 53) | hyper-rustls | `with_tls_config` | `Observed` |
 | OTLP, Loki, Sentry exporters | the core's hyper client | `with_tls_config` (the exporters only encode; the core sends) | `Observed` |
 | Replica streaming | hyper-rustls | `with_tls_config`, always `pq-only` | `Observed` |
-| S3 (object_store) | reqwest (`rustls-no-provider`) | none in `ClientOptions`; reqwest takes the process-default `CryptoProvider`, which the S3 store installs with the `[outbound]` groups (`with_http_connector` would mean rebuilding every client option object_store sets, address shuffling included) | by the groups themselves (`observed_provider`: each counts the key exchange it completes), as `s3` with the endpoint's host; a `pq-only` refusal shows only as the store's error |
+| S3 | the store's own connections (tokio-rustls); object_store's reqwest (`rustls-no-provider`) with a proxy set, and for credential endpoints | `system_roots_config` for its own connections (the `[outbound]` groups, the system's roots and `ca_file`); none in `ClientOptions`, so reqwest takes the process-default `CryptoProvider`, which the S3 store installs with the same groups | by the groups themselves (`observed_provider`: each counts the key exchange it completes), as `s3` with the endpoint's host; a `pq-only` refusal shows only as the store's error |
 | JWT and job-token key fetches | reqwest | `tls_backend_preconfigured` with a configuration of ours (the system's roots, as reqwest verifies them) | `observed_provider`, as `jwt` with the issuer's host |
 | PostgreSQL (sqlx) | sqlx `tls-rustls-aws-lc-rs` | **none**: sqlx builds its `ClientConfig` from `aws_lc_rs::default_provider()` itself. With rustls's `prefer-post-quantum` feature (on) that offers X25519MLKEM768 first, so it is `pq-first`; `pq-only` cannot be enforced and fallbacks are not counted | not counted |
 

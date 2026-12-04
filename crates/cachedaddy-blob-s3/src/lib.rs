@@ -30,6 +30,7 @@
 //!   with 416, and a ranged body that ends short, which `object_store` passes as complete.
 
 mod config;
+mod conn;
 mod direct;
 mod sign;
 mod uploads;
@@ -52,6 +53,8 @@ use object_store::{
     Certificate, ClientOptions, GetOptions, GetRange, ObjectStore, ObjectStoreExt as _, PutPayload,
     WriteMultipart,
 };
+use rustls::pki_types::CertificateDer;
+use rustls::pki_types::pem::PemObject as _;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 
 pub use config::{
@@ -133,21 +136,11 @@ impl S3BlobStore {
             );
         let provider = cachedaddy_tls::observed_provider(cachedaddy_tls::outbound(), "s3", &host);
         let _ = provider.install_default();
-        let mut options = ClientOptions::new()
-            .with_connect_timeout(config.connect_timeout.0)
-            // No bound on a whole request: object_store's (30 s by default) cut every body that
-            // took longer, a large object's warm read among them, and resumed it with a ranged
-            // `GetObject` on a new connection. A stall is caught instead: no byte for this long,
-            // from a request's start until its answer begins (a put's upload included), then
-            // between reads of its body.
-            .with_timeout_disabled()
-            .with_read_timeout(config.read_timeout.0)
-            // Closed before the store closes it, as the fetcher's upstream pool is.
-            .with_pool_idle_timeout(Duration::from_secs(15))
-            .with_http1_only();
-        if let Some(path) = &config.ca_file {
-            options = trusting(options, path)?;
-        }
+        let extra = match &config.ca_file {
+            Some(path) => ca_certificates(path)?,
+            None => Vec::new(),
+        };
+        let mut options = client_options(config, &extra)?;
         let mut builder = AmazonS3Builder::from_env()
             .with_bucket_name(&config.bucket)
             .with_virtual_hosted_style_request(config.url_style == UrlStyle::VirtualHosted)
@@ -183,7 +176,8 @@ impl S3BlobStore {
             .get_config_value(&AmazonS3ConfigKey::Region)
             .unwrap_or_else(|| "us-east-1".to_owned());
         let keys = Arc::new(sign::Keys::new(&bucket_url, &region));
-        let signer = HttpClient::new(sign::Signer::new(client, Arc::clone(&keys)));
+        let pool = own_connections(config, &bucket_url, keys.host(), &host, extra);
+        let signer = HttpClient::new(sign::Signer::new(client, Arc::clone(&keys), pool.clone()));
         let uploads = uploads::Uploads {
             client: signer.clone(),
             bucket_url: bucket_url.clone(),
@@ -204,7 +198,7 @@ impl S3BlobStore {
         let reads = builder
             .with_skip_signature(true)
             .with_credentials(Arc::clone(s3.credentials()))
-            .with_http_connector(sign::Connector(Arc::clone(&keys)))
+            .with_http_connector(sign::Connector(Arc::clone(&keys), pool))
             .with_client_options(options)
             .build()
             .map_err(backend)?;
@@ -462,19 +456,66 @@ impl BlobStore for S3BlobStore {
     }
 }
 
-/// `options` trusting the CA certificates of the PEM file at `path` too.
-fn trusting(mut options: ClientOptions, path: &std::path::Path) -> Result<ClientOptions> {
-    let unreadable =
-        |error: &dyn fmt::Display| Error::Invalid(format!("ca_file {}: {error}", path.display()));
-    let pem = std::fs::read(path).map_err(|e| unreadable(&e))?;
-    let certificates = Certificate::from_pem_bundle(&pem).map_err(|e| unreadable(&e))?;
-    if certificates.is_empty() {
-        return Err(unreadable(&"no PEM certificate in it"));
-    }
-    for certificate in certificates {
+/// `object_store`'s client: its timeouts, HTTP/1.1, and trusting `extra` besides the system's
+/// roots.
+fn client_options(config: &Config, extra: &[CertificateDer<'static>]) -> Result<ClientOptions> {
+    let mut options = ClientOptions::new()
+        .with_connect_timeout(config.connect_timeout.0)
+        // No bound on a whole request: object_store's (30 s by default) cut every body that took
+        // longer, a large object's warm read among them, and resumed it with a ranged
+        // `GetObject` on a new connection. A stall is caught instead: no byte for this long, from
+        // a request's start until its answer begins (a put's upload included), then between
+        // reads of its body.
+        .with_timeout_disabled()
+        .with_read_timeout(config.read_timeout.0)
+        // Closed before the store closes it, as the fetcher's upstream pool is.
+        .with_pool_idle_timeout(Duration::from_secs(15))
+        .with_http1_only();
+    for der in extra {
+        let certificate = Certificate::from_der(der).map_err(backend)?;
         options = options.with_root_certificate(certificate);
     }
     Ok(options)
+}
+
+/// The CA certificates of the PEM file at `path`.
+fn ca_certificates(path: &std::path::Path) -> Result<Vec<CertificateDer<'static>>> {
+    let unreadable =
+        |error: &dyn fmt::Display| Error::Invalid(format!("ca_file {}: {error}", path.display()));
+    let pem = std::fs::read(path).map_err(|e| unreadable(&e))?;
+    let certificates = CertificateDer::pem_slice_iter(&pem)
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(|e| unreadable(&e))?;
+    if certificates.is_empty() {
+        return Err(unreadable(&"no PEM certificate in it"));
+    }
+    Ok(certificates)
+}
+
+/// The store's own connections to the bucket's host ([`conn`]), with TLS for an `https`
+/// endpoint as `object_store`'s client has it (the provider counting handshakes as `endpoint`'s,
+/// the system's roots and `extra`); none if a proxy is set, or the TLS configuration cannot be
+/// made (then `object_store`'s client carries every request).
+fn own_connections(
+    config: &Config,
+    bucket_url: &str,
+    host: &str,
+    endpoint: &str,
+    extra: Vec<CertificateDer<'static>>,
+) -> Option<Arc<conn::Pool>> {
+    let tls = if bucket_url.starts_with("https://") {
+        match cachedaddy_tls::system_roots_config(cachedaddy_tls::outbound(), "s3", endpoint, extra)
+        {
+            Ok(tls) => Some(Arc::new(tls)),
+            Err(error) => {
+                tracing::warn!(%error, "the S3 store's own connections have no TLS configuration: reqwest carries its requests");
+                return None;
+            }
+        }
+    } else {
+        None
+    };
+    conn::Pool::new(host, tls, config.connect_timeout.0, config.read_timeout.0).map(Arc::new)
 }
 
 /// The bucket's URL, as `object_store` builds it from the same settings: the endpoint (the

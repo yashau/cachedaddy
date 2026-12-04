@@ -26,6 +26,8 @@ use std::sync::{Arc, OnceLock, PoisonError, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use aws_lc_rs::{digest, hmac};
+
+use crate::conn::Pool;
 use http::HeaderValue;
 use http::header::{AUTHORIZATION, HOST};
 use object_store::ClientOptions;
@@ -91,6 +93,11 @@ impl Keys {
             derived: RwLock::new(None),
             derivations: AtomicU64::new(0),
         }
+    }
+
+    /// The bucket's host as requests name it: `host[:port]`, the default port left out.
+    pub(crate) fn host(&self) -> &str {
+        &self.host
     }
 
     /// The provider whose credentials sign requests.
@@ -447,16 +454,19 @@ impl std::fmt::Display for Unsigned {
 
 impl std::error::Error for Unsigned {}
 
-/// An HTTP client that signs the store's requests (see the module's documentation).
+/// An HTTP client that signs the store's requests (see the module's documentation) and sends
+/// them on the store's own connections ([`Pool`]), or through `object_store`'s reqwest client
+/// when there is no pool (a proxy is set) and for every other host.
 #[derive(Debug)]
 pub(crate) struct Signer {
     inner: HttpClient,
     keys: Arc<Keys>,
+    pool: Option<Arc<Pool>>,
 }
 
 impl Signer {
-    pub(crate) fn new(inner: HttpClient, keys: Arc<Keys>) -> Self {
-        Self { inner, keys }
+    pub(crate) fn new(inner: HttpClient, keys: Arc<Keys>, pool: Option<Arc<Pool>>) -> Self {
+        Self { inner, keys, pool }
     }
 }
 
@@ -472,6 +482,9 @@ impl HttpService for Signer {
         Box::pin(async move {
             if self.keys.ours(&request) {
                 self.keys.sign(&mut request).await?;
+                if let Some(pool) = &self.pool {
+                    return pool.send(request).await;
+                }
             }
             self.inner.execute(request).await
         })
@@ -480,12 +493,16 @@ impl HttpService for Signer {
 
 /// Builds `object_store`'s clients as [`Signer`]s around its reqwest client.
 #[derive(Debug)]
-pub(crate) struct Connector(pub(crate) Arc<Keys>);
+pub(crate) struct Connector(pub(crate) Arc<Keys>, pub(crate) Option<Arc<Pool>>);
 
 impl HttpConnector for Connector {
     fn connect(&self, options: &ClientOptions) -> object_store::Result<HttpClient> {
         let inner = ReqwestConnector::default().connect(options)?;
-        Ok(HttpClient::new(Signer::new(inner, Arc::clone(&self.0))))
+        Ok(HttpClient::new(Signer::new(
+            inner,
+            Arc::clone(&self.0),
+            self.1.clone(),
+        )))
     }
 }
 

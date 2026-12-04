@@ -563,10 +563,14 @@ name = "cachedaddy-blob-s3"
 version = "0.0.0"
 dependencies = [
  "aws-lc-rs",
+ "bytes",
  "cachedaddy-api",
  "cachedaddy-conformance",
  "cachedaddy-tls",
  "http",
+ "http-body",
+ "hyper",
+ "hyper-util",
  "object_store",
  "quick-xml",
  "rcgen",
@@ -575,6 +579,7 @@ dependencies = [
  "serde",
  "tempfile",
  "tokio",
+ "tokio-rustls",
  "toml",
  "tracing",
 ]
