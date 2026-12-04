@@ -67,7 +67,8 @@
 # LOAD_PROFILE_SECONDS (each profile's longest, 20); `fills`: LOAD_S3_FILLS (2000),
 # LOAD_S3_FILL_KIB (10), LOAD_S3_FILL_CLIENTS (32), and LOAD_S3_TARGETS chooses the stores;
 # LOAD_S3_BLOB_EXTRA: lines added to every S3 unit's `[blob]` table (`upload_memory = "256MiB"`,
-# say), as a `setup` or `restart` starts it.
+# say), as a `setup` or `restart` starts it; LOAD_S3_MALLOC_ARENA_MAX: every unit's
+# MALLOC_ARENA_MAX (2, as the shipped units set it; empty for glibc's default, eight per core).
 # results.jsonl: {"step":"hit","target","scheme","file","streams","requests","seconds","req_s",
 # "mb_s","ttfb_p50_ms","ttfb_p99_ms","total_p50_ms","total_p99_ms","cpu_s","cpu_ms_per_req",
 # "cpu_s_per_gb","not_200","peers","http","s3_handshakes"}; {"step":"fill","target","file","bytes",
@@ -107,6 +108,8 @@ FILLS=${LOAD_S3_FILLS:-2000}
 FILL_KIB=${LOAD_S3_FILL_KIB:-10}
 FILL_CLIENTS=${LOAD_S3_FILL_CLIENTS:-32}
 BLOB_EXTRA=${LOAD_S3_BLOB_EXTRA:-}
+ARENA_MAX=${LOAD_S3_MALLOC_ARENA_MAX-2}
+case $ARENA_MAX in "" | [1-9] | [1-9][0-9]) ;; *) echo "LOAD_S3_MALLOC_ARENA_MAX must be empty or 1 to 99" >&2; exit 2 ;; esac
 NAME=s3.load.example.test
 case $PREFIX in */) ;; *) PREFIX=$PREFIX/ ;; esac
 case $PREFIX in /* | *..* | "") echo "LOAD_S3_PREFIX must be a relative key prefix" >&2; exit 2 ;; esac
@@ -338,10 +341,10 @@ start_unit() { # <store> <fresh>
   local store=$1 env=-
   [ "$store" = fs ] || env=$(env_of "$store")
   on_server "$UNIT-$store" "$DIR" "$BINARY" "$store" "$(port_of "$store")" "$(admin_of "$store")" \
-    "$PORT" "$SERVER_CPUS" "$NAME" "$env" "$PREFIX$store/" "$2" "$BLOB_EXTRA" <<'EOF'
+    "$PORT" "$SERVER_CPUS" "$NAME" "$env" "$PREFIX$store/" "$2" "$BLOB_EXTRA" "$ARENA_MAX" <<'EOF'
 set -eu
 unit=$1 dir=$HOME/$2 binary=$HOME/$3 store=$4 port=$5 admin=$6 origin=$7 cpus=$8 name=$9 env=${10} prefix=${11}
-fresh=${12} extra=${13}
+fresh=${12} extra=${13} arena=${14}
 sudo systemctl stop "$unit" 2>/dev/null || true; sudo systemctl reset-failed "$unit" 2>/dev/null || true
 data=$dir/data/$store
 if [ "$fresh" = 1 ] && [ -d "$data" ]; then rm -r --one-file-system -- "$data"; fi
@@ -394,8 +397,9 @@ path = "$data/metadata.redb"
 TOML
 "$binary" check-config --config "$dir/config-$store.toml" >/dev/null
 envfile=(); [ "$env" = - ] || envfile=(-p EnvironmentFile="$env")
+arenas=(); [ -z "$arena" ] || arenas=(-p Environment=MALLOC_ARENA_MAX="$arena")
 sudo systemd-run --quiet --unit="$unit" -p User="$(id -un)" -p LimitNOFILE=65536 -p CPUAffinity="$cpus" \
-  -p Environment=MALLOC_ARENA_MAX=2 "${envfile[@]}" "$binary" serve --config "$dir/config-$store.toml"
+  "${arenas[@]}" "${envfile[@]}" "$binary" serve --config "$dir/config-$store.toml"
 for _ in $(seq 1 100); do curl -fsS "http://$admin/readyz" >/dev/null 2>&1 && break; sleep 0.1; done
 curl -fsS "http://$admin/readyz" >/dev/null
 echo "$unit ready on 127.0.0.1:$port (plain) and :$((port + 1)) (TLS)"
