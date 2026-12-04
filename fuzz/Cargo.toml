@@ -40,6 +40,7 @@ cachedaddy-proto-npm.workspace = true
 cachedaddy-proto-oci.workspace = true
 cachedaddy-proto-pypi.workspace = true
 cachedaddy-proto-rubygems.workspace = true
+cachedaddy-proto-swift.workspace = true
 cachedaddy-proto-terraform.workspace = true
 cachedaddy-proto-tuf.workspace = true
 http.workspace = true
@@ -144,6 +145,13 @@ bench = false
 [[bin]]
 name = "proto_helm"
 path = "fuzz_targets/proto_helm.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "proto_swift"
+path = "fuzz_targets/proto_swift.rs"
 test = false
 doc = false
 bench = false
