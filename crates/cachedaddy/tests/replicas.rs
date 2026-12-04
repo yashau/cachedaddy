@@ -422,6 +422,41 @@ async fn eventually(mut done: impl AsyncFnMut() -> bool) {
     panic!("not within ten seconds");
 }
 
+/// A's passes while B reads `digest`, past the read's mark: A evicts the entry and leaves the
+/// bytes. Each step is checked on its own, so a failure says which side let the bytes go: gone
+/// before A's sweep, B's mark gone, or the sweep deleting what a read holds.
+async fn a_sweeps_while_b_reads(a: &Replica, b: &Replica, digest: Digest) {
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    let big_len = Some(BIG as u64);
+    assert_eq!(
+        a.instances.blob.head(digest).await.unwrap(),
+        big_len,
+        "the bytes, before A's passes"
+    );
+    assert!(
+        b.reading(digest).await,
+        "B's read still marked, before A's passes"
+    );
+    let pass = a.evictor.pass().await.unwrap();
+    assert_eq!(pass.evicted, 1, "A evicts the entry B is reading");
+    assert_eq!(pass.deleted, 0, "A's first pass deletes nothing B reads");
+    assert!(
+        b.reading(digest).await,
+        "B's read still marked, after A's first pass"
+    );
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    assert_eq!(
+        a.evictor.pass().await.unwrap().deleted,
+        0,
+        "nor deletes its bytes"
+    );
+    assert_eq!(
+        a.instances.blob.head(digest).await.unwrap(),
+        big_len,
+        "the bytes, after A's passes"
+    );
+}
+
 /// A bucket prefix of the test's own.
 fn prefix() -> String {
     let base = std::env::var("CACHEDADDY_TEST_S3_PREFIX")
@@ -483,16 +518,7 @@ async fn one_replicas_sweep_leaves_what_another_reads_and_renews() {
             .map_or(0, |d| d.len());
     }
     eventually(async || b.reading(digest).await).await;
-    tokio::time::sleep(Duration::from_millis(1100)).await;
-    let pass = a.evictor.pass().await.unwrap();
-    assert_eq!(pass.evicted, 1, "A evicts the entry B is reading");
-    tokio::time::sleep(Duration::from_millis(10)).await;
-    assert_eq!(
-        a.evictor.pass().await.unwrap().deleted,
-        0,
-        "nor deletes its bytes"
-    );
-    assert_eq!(blob.head(digest).await.unwrap(), Some(BIG as u64));
+    a_sweeps_while_b_reads(&a, &b, digest).await;
     let mut rest = Vec::new();
     while let Some(frame) = body.frame().await {
         if let Ok(data) = frame.unwrap().into_data() {
