@@ -27,6 +27,7 @@
 
 mod config;
 mod direct;
+mod sign;
 mod uploads;
 
 use std::fmt;
@@ -41,7 +42,7 @@ use cachedaddy_api::{
     Result, Stream,
 };
 use object_store::aws::{AmazonS3, AmazonS3Builder, AmazonS3ConfigKey};
-use object_store::client::{HttpConnector as _, ReqwestConnector};
+use object_store::client::{HttpClient, HttpConnector as _, ReqwestConnector};
 use object_store::path::Path;
 use object_store::{
     Certificate, ClientOptions, GetOptions, GetRange, ObjectStore, ObjectStoreExt as _, PutPayload,
@@ -73,7 +74,11 @@ impl api::Factory for Factory {
 
 /// A blob store in an S3 bucket.
 pub struct S3BlobStore {
+    /// Multipart uploads, signed by `object_store`.
     s3: AmazonS3,
+    /// Everything else (reads, heads, deletes, listings), sent unsigned through the store's own
+    /// signer ([`sign`]), which derives its key once a day.
+    reads: AmazonS3,
     /// Where requests go, for messages: the endpoint and bucket.
     location: String,
     /// The key prefix: empty, or ending in `/`.
@@ -135,17 +140,7 @@ impl S3BlobStore {
             .with_pool_idle_timeout(Duration::from_secs(15))
             .with_http1_only();
         if let Some(path) = &config.ca_file {
-            let unreadable = |error: &dyn fmt::Display| {
-                Error::Invalid(format!("ca_file {}: {error}", path.display()))
-            };
-            let pem = std::fs::read(path).map_err(|e| unreadable(&e))?;
-            let certificates = Certificate::from_pem_bundle(&pem).map_err(|e| unreadable(&e))?;
-            if certificates.is_empty() {
-                return Err(unreadable(&"no PEM certificate in it"));
-            }
-            for certificate in certificates {
-                options = options.with_root_certificate(certificate);
-            }
+            options = trusting(options, path)?;
         }
         let mut builder = AmazonS3Builder::from_env()
             .with_bucket_name(&config.bucket)
@@ -181,10 +176,11 @@ impl S3BlobStore {
         let region = builder
             .get_config_value(&AmazonS3ConfigKey::Region)
             .unwrap_or_else(|| "us-east-1".to_owned());
+        let keys = Arc::new(sign::Keys::new(&bucket_url, &region));
+        let signer = HttpClient::new(sign::Signer::new(client, Arc::clone(&keys)));
         let uploads = uploads::Uploads {
-            client: client.clone(),
+            client: signer.clone(),
             bucket_url: bucket_url.clone(),
-            region: region.clone(),
             prefix: format!("{}sha256/", config.prefix),
             older_than: config.abort_uploads_after.0,
         };
@@ -193,20 +189,29 @@ impl S3BlobStore {
         // time; over plain HTTP the signed hash is what keeps the bytes from being changed on the
         // way, so it stays.
         let s3 = builder
+            .clone()
             .with_unsigned_payload(unsigned_payload(&bucket_url))
+            .with_client_options(options.clone())
+            .build()
+            .map_err(backend)?;
+        keys.set_credentials(Arc::clone(s3.credentials()));
+        let reads = builder
+            .with_skip_signature(true)
+            .with_credentials(Arc::clone(s3.credentials()))
+            .with_http_connector(sign::Connector(Arc::clone(&keys)))
             .with_client_options(options)
             .build()
             .map_err(backend)?;
         let direct = direct::Direct {
-            client,
+            client: signer,
             bucket_url,
-            region,
         };
         let units = usize::try_from(config.upload_memory.0 / MEMORY_UNIT)
             .unwrap_or(usize::MAX)
             .min(Semaphore::MAX_PERMITS);
         Ok(Self {
             s3,
+            reads,
             location: format!(
                 "{} bucket {}",
                 config.endpoint.as_deref().unwrap_or("AWS S3"),
@@ -240,7 +245,7 @@ impl S3BlobStore {
     }
 
     async fn size_of(&self, path: &Path) -> Result<Option<u64>> {
-        match self.s3.head(path).await {
+        match self.reads.head(path).await {
             Ok(meta) => Ok(Some(meta.size)),
             Err(object_store::Error::NotFound { .. }) => Ok(None),
             Err(error) => Err(backend(error)),
@@ -268,12 +273,7 @@ impl S3BlobStore {
             check.finish()?;
             return self
                 .direct
-                .put(
-                    &self.s3,
-                    &self.key(digest),
-                    digest,
-                    PutPayload::from_iter(chunks),
-                )
+                .put(&self.key(digest), digest, PutPayload::from_iter(chunks))
                 .await;
         }
 
@@ -340,7 +340,7 @@ impl S3BlobStore {
             range: wanted.clone(),
             ..GetOptions::default()
         };
-        match self.s3.get_opts(&path, options).await {
+        match self.reads.get_opts(&path, options).await {
             Ok(result) => {
                 let left = result.range.end - result.range.start;
                 Ok(ByteStream::new(Body {
@@ -362,7 +362,7 @@ impl S3BlobStore {
     }
 
     async fn delete_inner(&self, digest: Digest) -> Result<()> {
-        match self.s3.delete(&self.path(digest)).await {
+        match self.reads.delete(&self.path(digest)).await {
             Ok(()) | Err(object_store::Error::NotFound { .. }) => Ok(()),
             Err(error) => Err(backend(error)),
         }
@@ -372,7 +372,7 @@ impl S3BlobStore {
     /// accepted (a `HeadObject` would answer 404 for a missing bucket as for a missing key).
     async fn probe_inner(&self) -> Result<()> {
         let prefix = (!self.prefix.is_empty()).then(|| Path::from(self.prefix.as_str()));
-        self.s3
+        self.reads
             .list_with_delimiter(prefix.as_ref())
             .await
             .map(|_| ())
@@ -399,7 +399,7 @@ impl BlobStore for S3BlobStore {
 
     fn list(&self, prefix: String) -> BoxStream<'_, Result<Digest>> {
         let (sender, receiver) = mpsc::channel(256);
-        let s3 = self.s3.clone();
+        let s3 = self.reads.clone();
         let root = self.prefix.clone();
         tokio::spawn(async move {
             if let Err(error) = walk(&s3, &root, &prefix, &sender).await {
@@ -421,6 +421,21 @@ impl BlobStore for S3BlobStore {
     fn clean(&self) -> BoxFuture<'_, Result<u64>> {
         Box::pin(self.uploads.clean(&self.s3))
     }
+}
+
+/// `options` trusting the CA certificates of the PEM file at `path` too.
+fn trusting(mut options: ClientOptions, path: &std::path::Path) -> Result<ClientOptions> {
+    let unreadable =
+        |error: &dyn fmt::Display| Error::Invalid(format!("ca_file {}: {error}", path.display()));
+    let pem = std::fs::read(path).map_err(|e| unreadable(&e))?;
+    let certificates = Certificate::from_pem_bundle(&pem).map_err(|e| unreadable(&e))?;
+    if certificates.is_empty() {
+        return Err(unreadable(&"no PEM certificate in it"));
+    }
+    for certificate in certificates {
+        options = options.with_root_certificate(certificate);
+    }
+    Ok(options)
 }
 
 /// The bucket's URL, as `object_store` builds it from the same settings: the endpoint (the

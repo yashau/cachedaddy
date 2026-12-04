@@ -562,6 +562,7 @@ dependencies = [
 name = "cachedaddy-blob-s3"
 version = "0.0.0"
 dependencies = [
+ "aws-lc-rs",
  "cachedaddy-api",
  "cachedaddy-conformance",
  "cachedaddy-tls",

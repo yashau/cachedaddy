@@ -3,14 +3,14 @@
 //! A put that is dropped aborts its upload; a process that dies cannot, and S3 keeps the upload
 //! and its parts (billed as storage on AWS) until it is completed or aborted. The store lists the
 //! uploads under its own key prefix (`ListMultipartUploads`, which `object_store` lacks, so the
-//! request is signed here with its signer) and aborts each one started longer ago than
+//! request is sent through the store's signing client, [`crate::sign`]) and aborts each one started longer ago than
 //! `abort_uploads_after`, far longer than any running put takes.
 
 use std::fmt::Write as _;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use cachedaddy_api::{Error, Result};
-use object_store::aws::{AmazonS3, AwsAuthorizer};
+use object_store::aws::AmazonS3;
 use object_store::client::{HttpClient, HttpRequestBody};
 use object_store::multipart::MultipartStore as _;
 use object_store::path::Path;
@@ -19,10 +19,10 @@ use serde::Deserialize;
 /// How to list and abort the store's own uploads.
 #[derive(Debug)]
 pub(crate) struct Uploads {
+    /// The store's signing client.
     pub(crate) client: HttpClient,
     /// The bucket's URL: `https://host/bucket` (path style) or `https://bucket.host`.
     pub(crate) bucket_url: String,
-    pub(crate) region: String,
     /// The key prefix of every object: the store's prefix and `sha256/`.
     pub(crate) prefix: String,
     pub(crate) older_than: Duration,
@@ -58,7 +58,7 @@ impl Uploads {
         let mut stale = Vec::new();
         let mut markers: Option<(String, String)> = None;
         loop {
-            let page = self.page(s3, markers.as_ref()).await?;
+            let page = self.page(markers.as_ref()).await?;
             for upload in page.uploads {
                 let initiated = parse_time(&upload.initiated).ok_or_else(|| {
                     Error::Other(
@@ -95,7 +95,7 @@ impl Uploads {
         Ok(aborted)
     }
 
-    async fn page(&self, s3: &AmazonS3, markers: Option<&(String, String)>) -> Result<Page> {
+    async fn page(&self, markers: Option<&(String, String)>) -> Result<Page> {
         let mut url = format!(
             "{}/?prefix={}&uploads=",
             self.bucket_url,
@@ -109,17 +109,9 @@ impl Uploads {
                 encode(id)
             );
         }
-        let credential = s3
-            .credentials()
-            .get_credential()
-            .await
-            .map_err(super::backend)?;
-        let mut request = http::Request::get(url)
+        let request = http::Request::get(url)
             .body(HttpRequestBody::empty())
             .map_err(|e| Error::Other(Box::new(e)))?;
-        AwsAuthorizer::new(&credential, "s3", &self.region)
-            .try_authorize(&mut request, None)
-            .map_err(super::backend)?;
         let response = self
             .client
             .execute(request)
