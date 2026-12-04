@@ -4,7 +4,9 @@ Scripts that run cachedaddy for real, as a systemd service with generic HTTP cac
 real upstreams (GitHub releases, codeload, mise's version lists, Playwright's browser builds,
 HashiCorp releases), and test it with real clients. They are not part of the gate and never run
 in CI: they need two hosts, root on them, and the internet. Never run them on a development
-machine; use two disposable test hosts.
+machine; use two disposable test hosts. [tests/lab](../lab/README.md) sets such hosts up with
+every tool these scripts need, and `tests/lab/lab.sh env` prints the variables below for them;
+[tests/README.md](../README.md) is the index of every level of testing.
 
 ## Shape
 
@@ -274,6 +276,41 @@ hundred MB from the internet:
   without it.
 - `stop` disables the unit and deletes its data.
 
+## The pub cache
+
+[pub.sh](pub.sh) runs on its own unit (`cachedaddy-pub`, plain HTTP on port 18200, admin on
+`127.0.0.1:28200`, data in `/var/lib/cachedaddy-pub`): pub.dev at `/pub`. It needs `E2E_SERVER`,
+`E2E_CLIENT` and the binary; the client gets the Dart SDK from its official archive (version
+`E2E_PUB_DART`, checked against the archive's published SHA-256; about 270 MB). `E2E_PUB_*` at its
+top change the port, the SDK, the project's dependencies, the parallel run and the package the
+extras check. Each run of the project fetches about 8 MB of archives:
+
+```sh
+./pub.sh setup client direct fresh install parallel revalidate extras stop
+```
+
+- `direct` runs `dart pub get` for a project of `args`, `http`, `shelf`, `intl`, `yaml` and more,
+  with `build_runner`, `json_serializable` and `test` as development dependencies (71 packages),
+  straight from pub.dev into an empty pub cache.
+- `install` runs `dart pub get` through the cache (`PUB_HOSTED_URL`), each into an empty pub
+  cache, and compares the SHA-256 the client computed of every archive (its `hosted-hashes`) and
+  the `pubspec.lock` with the direct run's, each package's `url` aside:
+  - cold, resolving with no lockfile;
+  - warm, `--enforce-lockfile` on the direct run's lockfile, which must make no upstream request.
+- `parallel` runs 16 cold `dart pub get --enforce-lockfile` at once under the client's lock, each
+  with its own pub cache, compares each run's archives with the direct run's, and counts the
+  upstream answers with a body against the objects.
+- `revalidate` upgrades twice with one pub cache: the second asks each listing with the `ETag` of
+  the client's own copy, and the cache answers 304.
+- `extras` checks:
+  - the latest `path` archive by the URL the cache's listing gives, equal to pub.dev's and to the
+    listing's `archive_sha256`;
+  - the same archive under a digest it does not have, cut short;
+  - the advisories and the deprecated version document;
+  - a missing package's remembered 404;
+  - publishing refused (405, the spec's error object) without asking upstream.
+- `stop` disables the unit, deletes its data and removes the client's directory.
+
 ## The Composer cache
 
 [composer.sh](composer.sh) runs on its own unit (`cachedaddy-composer`, plain HTTP on port
@@ -520,6 +557,37 @@ warm run must make no upstream request. `parallel` runs 16 helm homes at once on
 and expects each index and chart fetched upstream once; `dependency` runs `helm dependency
 update` for a chart whose dependency names the cache as its repository.
 
+## The Hugging Face Hub cache
+
+[huggingface.sh](huggingface.sh) runs on its own unit (`cachedaddy-huggingface`, plain HTTP on
+port 18155, admin on `127.0.0.1:28155`, data in `/var/lib/cachedaddy-huggingface`): one
+`huggingface` cache at `/hf`, its metadata fresh for 10 minutes so the warm run follows the cold
+one without a revalidation. `client` installs `huggingface_hub` (2.5.0 by default, with
+`hf_xet`, its default dependency) in a virtualenv on the client. The variables `E2E_HF_*` at its
+top change the port, the version, the models (each with the `hf download --include` patterns
+that leave out its other frameworks' weights) and the parallel run. About 1 GB from the internet:
+two models of about 90 and 270 MB, each downloaded directly and through the cache, and the small
+one again for the parallel run:
+
+```sh
+./huggingface.sh setup client direct fresh cold warm branch errors parallel latency stop
+```
+
+Every run has its own `HF_HOME`, and through the cache `HTTPS_PROXY` points at a closed port, so
+the client reaches nothing but the cache: not the Hub, not its CDN, not Xet storage. `direct`
+runs `hf download` of each model straight from the Hub; `cold` and `warm` run it through the
+cache and compare every file's path, SHA-256, the commit huggingface_hub files it under and the
+blob name it keeps it by (the file's ETag) with the direct download; the warm run must make no
+upstream request. `branch` asks `hf_hub_download` for files at `main`, which must be the
+commit's copies with no file fetched again; `errors` checks a missing file, revision and
+repository raise the same exceptions through the cache as from the Hub. `parallel` runs 16
+homes at once on an empty store and expects each object fetched upstream once.
+`latency` measures small requests (the first model's JSON files, cached hits, 50 a second on new
+connections) alone, during one and two cold 3 GB fills from a static server on the server's own
+loopback (a second cache, `hflocal`, so no internet is used), and while 4 rate-limited and 8
+unlimited clients download a warm 3 GB file in a loop: p50, p99 and max of each phase. It needs
+about 3 GB free in `/var/tmp` on the server and deletes the files after.
+
 ## The conda channel cache
 
 [conda.sh](conda.sh) runs on its own unit (`cachedaddy-conda`, plain HTTP on port 18153, admin on
@@ -555,6 +623,38 @@ environment's youngest package refused through `/conda-held` and its oldest serv
 through it to fail. Anaconda's `defaults` (repo.anaconda.com) are not exercised: their terms of
 service are for an operator to settle (design.md, *Conda*).
 
+## The Hex cache
+
+[hex.sh](hex.sh) runs on its own unit (`cachedaddy-hex`, plain HTTP on port 18201, admin on
+`127.0.0.1:28201`, data in `/var/lib/cachedaddy-hex`): a `hex` cache of Hex.pm at `/hex`
+(`package_ttl` `E2E_HEX_PACKAGE_TTL`, 15 minutes, so the warm run revalidates nothing), and the
+same at `/hex-held` with a minimum release age (`E2E_HEX_MIN_AGE`, 30 days). `client` installs
+Erlang, Elixir and rebar3 with mise at `E2E_HEX_ERLANG`, `E2E_HEX_ELIXIR` and `E2E_HEX_REBAR`
+(Erlang built from source, under the client lock) and writes a Mix project (`E2E_HEX_DEPS`:
+Phoenix, LiveView, Ecto with Postgrex, Bandit, Swoosh, Req) and a rebar3 one
+(`E2E_HEX_REBAR_DEPS`). Its logs and checks go to `$TMPDIR/cachedaddy-e2e-hex` unless `E2E_OUT`
+is set. About 20 MB from the internet:
+
+```sh
+./hex.sh setup client direct fresh install rebar parallel rootkeys extras minage stop
+```
+
+Every run has its own `HEX_HOME`, `MIX_HOME` and `MIX_ARCHIVES` (mise points the last two at the
+Elixir install) or rebar3 cache, and through the cache `HTTPS_PROXY` points at a closed port, so
+the client reaches nothing but the cache. `direct` runs `mix local.hex` and `mix deps.get` straight
+from Hex.pm; `install` runs both through the cache (`HEX_MIRROR`, which `mix local.hex` also
+reads), cold resolving without a lockfile and warm from the direct run's, and compares the
+`mix.lock` and every tarball's sha256 with the direct run's; the warm run must fetch nothing
+upstream. `rebar` does the same with `rebar3 get-deps` and `HEX_CDN`. `parallel` runs 16
+`mix deps.get` at once on an empty store and expects each object fetched upstream once.
+`rootkeys` builds Hex from a commit of its main branch (`E2E_HEX_MAIN_REF`), which verifies the
+registry with Hex.pm's root keys, its key lists and the signed `x-hex-freshness` header, and
+fetches the project through the cache with it. `extras` compares registry files, key lists and a
+tarball byte for byte with Hex.pm's, checks `x-hex-freshness` and a 304, a Hex build against
+`hex.csv`, and the 404s and 405 that never reach upstream. `minage` dates each locked release
+with Hex.pm's API and expects the young ones' tarballs refused through `/hex-held`, an old one's
+served, and `mix deps.get` of the lock to fail.
+
 ## The Swift package registry cache
 
 [swift.sh](swift.sh) runs on its own unit (`cachedaddy-swift`, plain HTTP on port 18202, admin on
@@ -573,8 +673,9 @@ packages are a few MB a round:
 
 Every resolve has its own SwiftPM configuration, security and cache paths (`--config-path`,
 `--security-path`, `--cache-path`): SwiftPM keeps them below the account's home otherwise, whatever
-`HOME` says (it still makes empty `~/.swiftpm` directories, a link to `~/.cache/org.swift.swiftpm`
-and an empty `~/.cache/org.swift.foundation.URLCache` there). Each runs with `--replace-scm-with-registry`, so swift-numerics, which
+`HOME` says (it still makes empty `~/.swiftpm` directories, a link to
+`~/.cache/org.swift.swiftpm` and an empty `~/.cache/org.swift.foundation.URLCache` there). Each
+runs with `--replace-scm-with-registry`, so swift-numerics, which
 swift-algorithms names by its source URL, is looked up through `/identifiers` and comes from the
 registry too, and no run clones a repository. `direct` resolves straight from the registry; `cold`
 (no `Package.resolved`) and `warm` (the direct run's) resolve through the cache, set with

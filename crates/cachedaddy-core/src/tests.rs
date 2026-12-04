@@ -175,6 +175,7 @@ fn route(name: &str, hosts: &[&str], prefix: &str) -> Route {
         fetch: crate::settings::Fetch::default(),
         min_age: None,
         deny: None,
+        labels: crate::route::Labels::default(),
     }
 }
 

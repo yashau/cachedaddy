@@ -10,7 +10,10 @@ Read [docs/design.md](docs/design.md) before changing architecture.
   heavy build or test suite at a time.
 - **Never on a development machine:** running the server, Docker or any container, VMs, and
   integration, end-to-end, download or load tests. Those run on disposable test machines that
-  nothing else depends on.
+  nothing else depends on, set up by `tests/lab` ([tests/README.md](tests/README.md)).
+- **Every test is in the repository** and reproducible from it: each harness, rig, fake upstream
+  and load script in `tests/e2e`, `tests/load` or `tests/lab`, generic and parameterised, with
+  pinned versions and secrets made at run time. A scratch directory holds logs and results only.
 - **CI** runs on GitHub-hosted runners. Keep workflows lean (one Linux job for the gate, caching
   on, superseded runs cancelled).
 - Scratch files stay out of the repository and out of a RAM-backed `/tmp`. Never `rm -rf`;
@@ -93,7 +96,7 @@ for any change that touches the serve, fetch or store paths:
    chunk (per response only). Use zero-copy paths (`sendfile`, kernel TLS) where the platform has them.
 2. **Under CI-shaped load on 4 vCPU:** at 60 concurrent jobs the median job stays within 1.2× of its time
    alone, the process stays under 70% CPU, throughput still rises past 60, nothing fails, and p99 latency for
-   small files stays under 50 ms (`tests/e2e/load.sh`).
+   small files stays under 50 ms (`tests/load/ci-load.sh`).
 3. **Writes at line rate.** Cold fills and uploads hash once while streaming and keep up with the link.
 4. **No regressions.** The hit- and write-path instruction-count benchmarks run on every PR and fail on a
    regression; the load run passes before every release.

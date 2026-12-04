@@ -111,8 +111,12 @@ impl Registry {
         registry.protocol.add(cachedaddy_proto_go::Factory);
         #[cfg(feature = "proto-helm")]
         registry.protocol.add(cachedaddy_proto_helm::Factory);
+        #[cfg(feature = "proto-hex")]
+        registry.protocol.add(cachedaddy_proto_hex::Factory);
         #[cfg(feature = "proto-http")]
         registry.protocol.add(cachedaddy_proto_http::Factory);
+        #[cfg(feature = "proto-huggingface")]
+        registry.protocol.add(cachedaddy_proto_huggingface::Factory);
         #[cfg(feature = "proto-maven")]
         registry.protocol.add(cachedaddy_proto_maven::Factory);
         #[cfg(feature = "proto-npm")]
@@ -121,6 +125,8 @@ impl Registry {
         registry.protocol.add(cachedaddy_proto_nuget::Factory);
         #[cfg(feature = "proto-oci")]
         registry.protocol.add(cachedaddy_proto_oci::Factory);
+        #[cfg(feature = "proto-pub")]
+        registry.protocol.add(cachedaddy_proto_pub::Factory);
         #[cfg(feature = "proto-pypi")]
         registry.protocol.add(cachedaddy_proto_pypi::Factory);
         #[cfg(feature = "proto-rpm")]

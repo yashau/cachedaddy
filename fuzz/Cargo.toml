@@ -33,11 +33,14 @@ cachedaddy-proto-crates.workspace = true
 cachedaddy-proto-git.workspace = true
 cachedaddy-proto-go.workspace = true
 cachedaddy-proto-helm.workspace = true
+cachedaddy-proto-hex.workspace = true
 cachedaddy-proto-nuget.workspace = true
 cachedaddy-proto-http.workspace = true
+cachedaddy-proto-huggingface.workspace = true
 cachedaddy-proto-maven.workspace = true
 cachedaddy-proto-npm.workspace = true
 cachedaddy-proto-oci.workspace = true
+cachedaddy-proto-pub.workspace = true
 cachedaddy-proto-pypi.workspace = true
 cachedaddy-proto-rubygems.workspace = true
 cachedaddy-proto-swift.workspace = true
@@ -171,6 +174,20 @@ doc = false
 bench = false
 
 [[bin]]
+name = "proto_hex"
+path = "fuzz_targets/proto_hex.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "proto_huggingface"
+path = "fuzz_targets/proto_huggingface.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "proto_http"
 path = "fuzz_targets/proto_http.rs"
 test = false
@@ -194,6 +211,13 @@ bench = false
 [[bin]]
 name = "proto_oci"
 path = "fuzz_targets/proto_oci.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "proto_pub"
+path = "fuzz_targets/proto_pub.rs"
 test = false
 doc = false
 bench = false

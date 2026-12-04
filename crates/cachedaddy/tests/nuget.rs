@@ -19,7 +19,8 @@ use cachedaddy::config;
 use cachedaddy::registry::Registry;
 use cachedaddy_api::CacheName;
 use cachedaddy_core::{
-    Fetcher, InProcessCoordinator, Inherited, Metrics, Options, Server, connection_memory,
+    Fetcher, Handler as _, InProcessCoordinator, Inherited, Metrics, Options, Server,
+    connection_memory,
 };
 use http::{HeaderMap, StatusCode};
 use http_body_util::{BodyExt as _, Full};
@@ -318,18 +319,12 @@ impl Cache {
         count
     }
 
-    /// Waits until the number of entries stops changing, and returns it.
+    /// How many entries the cache holds once every fetch has committed. A fetch leaves the
+    /// fetcher after its commit, so this waits for the commits themselves, not for a quiet spell
+    /// a loaded runner can outlast (an answer is served before its entry is recorded).
     async fn stable(&self) -> usize {
-        let mut last = self.entries().await;
-        for _ in 0..200 {
-            tokio::time::sleep(Duration::from_millis(50)).await;
-            let now = self.entries().await;
-            if now == last && now > 0 {
-                return now;
-            }
-            last = now;
-        }
-        panic!("the cache's entries never settled");
+        self.fetcher.idle().await;
+        self.entries().await
     }
 
     /// A request as the `NuGet` client sends it, with the credentials a `nuget.config`
@@ -491,8 +486,7 @@ async fn a_restore_goes_through_the_cache_and_packages_are_kept_and_verified() {
         "a mismatch is refused: {lied:?}"
     );
     assert_ne!(lied.body, b"other bytes\n");
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    assert_eq!(cache.entries().await, kept, "the mismatch is not stored");
+    assert_eq!(cache.stable().await, kept, "the mismatch is not stored");
 
     // The gzip-coded registration index: decoded, its links pointed at the cache, and served
     // coded or not as the client accepts.

@@ -44,12 +44,15 @@ cachedaddy-proto-conda = { path = "crates/cachedaddy-proto-conda" }
 cachedaddy-proto-crates = { path = "crates/cachedaddy-proto-crates" }
 cachedaddy-proto-git = { path = "crates/cachedaddy-proto-git" }
 cachedaddy-proto-go = { path = "crates/cachedaddy-proto-go" }
+cachedaddy-proto-hex = { path = "crates/cachedaddy-proto-hex" }
 cachedaddy-proto-helm = { path = "crates/cachedaddy-proto-helm" }
 cachedaddy-proto-http = { path = "crates/cachedaddy-proto-http" }
+cachedaddy-proto-huggingface = { path = "crates/cachedaddy-proto-huggingface" }
 cachedaddy-proto-maven = { path = "crates/cachedaddy-proto-maven" }
 cachedaddy-proto-npm = { path = "crates/cachedaddy-proto-npm" }
 cachedaddy-proto-nuget = { path = "crates/cachedaddy-proto-nuget" }
 cachedaddy-proto-oci = { path = "crates/cachedaddy-proto-oci" }
+cachedaddy-proto-pub = { path = "crates/cachedaddy-proto-pub" }
 cachedaddy-proto-pypi = { path = "crates/cachedaddy-proto-pypi" }
 cachedaddy-proto-rpm = { path = "crates/cachedaddy-proto-rpm" }
 cachedaddy-proto-rubygems = { path = "crates/cachedaddy-proto-rubygems" }
@@ -154,6 +157,13 @@ missing_debug_implementations = "warn"
 [workspace.lints.clippy]
 all = { level = "warn", priority = -1 }
 pedantic = { level = "warn", priority = -1 }
+
+# The release build with line tables, for profiles (tests/load/profile.sh): `cargo build --profile
+# profiling` with RUSTFLAGS="-C force-frame-pointers=yes" gives perf whole stacks and source lines.
+# The code is the release build's; only the debug information differs.
+[profile.profiling]
+inherits = "release"
+debug = "line-tables-only"
 
 # SHA-256 runs over every stored byte, and unoptimised it is slow enough to stretch the tests'
 # large streamed puts from milliseconds into seconds.

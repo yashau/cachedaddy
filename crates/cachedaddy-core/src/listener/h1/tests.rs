@@ -11,7 +11,7 @@ use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::TcpStream;
 
 use super::super::{Certificates, Conn, Running, Service, Settings};
-use super::{Parsed, parse};
+use super::{Parsed, parse, read_after};
 use crate::body::{Body, RequestBody};
 use crate::handler::Response;
 use crate::settings;
@@ -111,6 +111,11 @@ fn contents() -> Vec<u8> {
 }
 
 fn start() -> (Running, Seen) {
+    start_timed(Duration::from_millis(500), None)
+}
+
+/// [`start`], with this header timeout and, if given, idle timeout.
+fn start_timed(header: Duration, idle: Option<Duration>) -> (Running, Seen) {
     let mut file = tempfile::tempfile().unwrap();
     file.write_all(&contents()).unwrap();
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -118,7 +123,10 @@ fn start() -> (Running, Seen) {
     let address = listener.local_addr().unwrap();
     let mut config = settings::Listener::new(address);
     config.max_header_size = cachedaddy_api::ByteSize(8 * 1024);
-    config.header_timeout = cachedaddy_api::HumanDuration(Duration::from_millis(500));
+    config.header_timeout = cachedaddy_api::HumanDuration(header);
+    if let Some(idle) = idle {
+        config.idle_timeout = cachedaddy_api::HumanDuration(idle);
+    }
     let settings = Settings::client(&config, &Certificates::new()).unwrap();
     let seen = Seen::default();
     let running = Running::start(
@@ -409,4 +417,75 @@ fn only_bodiless_get_and_head_are_taken() {
     };
     assert_eq!(len, 38);
     assert!(!head.keep_alive, "close is a token, any case");
+}
+
+/// Sends a request every `gap`, `count` times, on one connection, each answered before the next;
+/// the connection, still open.
+async fn steady(server: &Running, count: usize, gap: Duration) -> TcpStream {
+    let mut stream = TcpStream::connect(server.local).await.unwrap();
+    let mut got = Vec::new();
+    let mut chunk = vec![0; 1 << 16];
+    for n in 1..=count {
+        stream
+            .write_all(b"GET /other HTTP/1.1\r\n\r\n")
+            .await
+            .unwrap();
+        while got.windows(9).filter(|w| *w == b"HTTP/1.1 ").count() < n {
+            let read = tokio::time::timeout(Duration::from_secs(5), stream.read(&mut chunk))
+                .await
+                .expect("an answer")
+                .unwrap();
+            assert!(read > 0, "closed before request {n}");
+            got.extend_from_slice(&chunk[..read]);
+        }
+        tokio::time::sleep(gap).await;
+    }
+    stream
+}
+
+/// Whether the server closes `stream` within `within`.
+async fn closes_within(stream: &mut TcpStream, within: Duration) -> bool {
+    let mut chunk = [0; 1024];
+    matches!(
+        tokio::time::timeout(within, stream.read(&mut chunk)).await,
+        Ok(Ok(0) | Err(_))
+    )
+}
+
+#[tokio::test]
+async fn requests_that_keep_coming_keep_the_connection_past_a_header_timeout() {
+    let (server, _) = start_timed(Duration::from_millis(300), None);
+    // Eight requests over 1.2 s: four header timeouts, each request well within its own.
+    let mut stream = steady(&server, 8, Duration::from_millis(150)).await;
+    assert!(closes_within(&mut stream, Duration::from_secs(3)).await);
+}
+
+#[tokio::test]
+async fn bytes_that_keep_moving_keep_the_connection_past_an_idle_timeout() {
+    let (server, _) = start_timed(Duration::from_secs(10), Some(Duration::from_millis(300)));
+    let mut stream = steady(&server, 8, Duration::from_millis(150)).await;
+    // Then idle: closed once the idle timeout passes, well before the header timeout.
+    assert!(closes_within(&mut stream, Duration::from_secs(3)).await);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_small_span_the_page_cache_holds_is_read_onto_the_head() {
+    let mut file = tempfile::tempfile().unwrap();
+    file.write_all(&contents()[..100]).unwrap();
+    let mut head = b"head".to_vec();
+    // tmpfs, for one, cannot read without waiting: nothing is taken there, and the file is sent
+    // as before.
+    let nowait = crate::file::cached(&file, &mut [0], 0).is_some();
+    assert_eq!(read_after(&mut head, &file, 10, 20), nowait);
+    if nowait {
+        assert_eq!(&head[..4], b"head");
+        assert_eq!(&head[4..], &contents()[10..30]);
+    } else {
+        assert_eq!(head, b"head");
+    }
+    // Past the end: a short read, so nothing is taken and the head is as it was.
+    let mut head = b"head".to_vec();
+    assert!(!read_after(&mut head, &file, 90, 20));
+    assert_eq!(head, b"head");
 }

@@ -388,11 +388,14 @@ dependencies = [
  "cachedaddy-proto-git",
  "cachedaddy-proto-go",
  "cachedaddy-proto-helm",
+ "cachedaddy-proto-hex",
  "cachedaddy-proto-http",
+ "cachedaddy-proto-huggingface",
  "cachedaddy-proto-maven",
  "cachedaddy-proto-npm",
  "cachedaddy-proto-nuget",
  "cachedaddy-proto-oci",
+ "cachedaddy-proto-pub",
  "cachedaddy-proto-pypi",
  "cachedaddy-proto-rpm",
  "cachedaddy-proto-rubygems",
@@ -757,11 +760,14 @@ dependencies = [
  "cachedaddy-proto-git",
  "cachedaddy-proto-go",
  "cachedaddy-proto-helm",
+ "cachedaddy-proto-hex",
  "cachedaddy-proto-http",
+ "cachedaddy-proto-huggingface",
  "cachedaddy-proto-maven",
  "cachedaddy-proto-npm",
  "cachedaddy-proto-nuget",
  "cachedaddy-proto-oci",
+ "cachedaddy-proto-pub",
  "cachedaddy-proto-pypi",
  "cachedaddy-proto-rubygems",
  "cachedaddy-proto-swift",
@@ -936,11 +942,34 @@ dependencies = [
 ]
 
 [[package]]
+name = "cachedaddy-proto-hex"
+version = "0.0.0"
+dependencies = [
+ "bytes",
+ "cachedaddy-api",
+ "flate2",
+ "http",
+ "serde",
+ "sha2",
+ "toml",
+]
+
+[[package]]
 name = "cachedaddy-proto-http"
 version = "0.0.0"
 dependencies = [
  "cachedaddy-api",
  "http",
+ "serde",
+ "serde_json",
+ "toml",
+]
+
+[[package]]
+name = "cachedaddy-proto-huggingface"
+version = "0.0.0"
+dependencies = [
+ "cachedaddy-api",
  "serde",
  "serde_json",
  "toml",
@@ -982,6 +1011,17 @@ name = "cachedaddy-proto-oci"
 version = "0.0.0"
 dependencies = [
  "cachedaddy-api",
+ "serde",
+ "serde_json",
+ "toml",
+]
+
+[[package]]
+name = "cachedaddy-proto-pub"
+version = "0.0.0"
+dependencies = [
+ "cachedaddy-api",
+ "http",
  "serde",
  "serde_json",
  "toml",
