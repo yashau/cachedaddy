@@ -162,7 +162,7 @@ EOF
     ;;
   stop)
     ssh_to "$LOAD_SERVER" "sudo systemctl stop '$LOAD_UNIT' 2>/dev/null; sudo systemctl reset-failed '$LOAD_UNIT' 2>/dev/null; \
-      rm -r '/etc/$LOAD_UNIT' '/var/lib/$LOAD_UNIT'" || true
+      sudo rm -r '/etc/$LOAD_UNIT' '/var/lib/$LOAD_UNIT'" || true
     ssh_to "$LOAD_CLIENT" "rm -r '$LOAD_UNIT'" || true
     ;;
   *)
