@@ -1,14 +1,15 @@
 name: CI
 
 # The gate as parallel jobs, each running a group of the tasks `mise run ci` runs locally
-# (mise.toml: ci:lint, audit, ci:clippy, test), plus the suites against real servers and the
-# instruction counts. The job named `ci` at the end is the required check: it waits for every
-# other gate job and passes only when each passed or was skipped on purpose.
+# (mise.toml: ci:lint, audit, ci:clippy, test), plus the suites against real servers (ci:servers)
+# and the instruction counts. The job named `ci` at the end is the required check: it waits for
+# every other gate job and passes only when each passed or was skipped on purpose.
 #
 #   scope ─┬─ lint     fmt, workflow/manifest/Dockerfile/OpenAPI/lock/file-size linters (no build)
 #          ├─ audit    cargo audit over Cargo.lock
 #          ├─ clippy   lint + lint:features (its own check-build cache)
-#          └─ test     cargo test, then test:s3 and test:pg on its build; test:acme beside it
+#          ├─ test     cargo test (its build cache, named `test`, saved on main)
+#          └─ servers  test:s3, test:pg, test:acme against their own servers (test's cache)
 #   insn               instruction counts, PR against its base (no scope: it decides for itself)
 #   ci                 needs all of the above; the required check
 #   housekeeping       push to main only: overdue schedules, superseded caches (not in the gate)
@@ -187,19 +188,51 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: mise run ci:clippy
 
-  # The workspace's tests, and beside them the suites against real servers (`mise run ci:test`):
-  # the S3 blob store against one RustFS (test:s3), the PostgreSQL metadata store and coordinator
-  # and the two-replica tests against PostgreSQL 18 and RustFS (test:pg), and ACME against Pebble
-  # (test:acme), all pinned in mise.toml. test:s3 and test:pg wait for the test task (`wait_for`),
-  # so they reuse its build and do not slow its timing-sensitive tests; test:acme, which mostly
-  # waits out a 40-second certificate, starts with it. One job rather than one per suite: a job of
-  # its own would build the workspace's tests again for seconds of testing (test:s3 took 6 s and
-  # test:pg 28 s on 2026-12-04), and test:acme's wait overlaps the other tests. For README.md and
-  # docs/design.md with other documentation alone, only the test that reads them (test:docs).
+  # The workspace's tests (`mise run test`, the gate's), or for README.md and docs/design.md with
+  # other documentation alone, only the test that reads them (test:docs). The critical path: on
+  # 2026-12-04, warm, about a minute and a half of building and as long again of testing.
   test:
     name: test
     needs: scope
     if: needs.scope.outputs.scope == 'full' || needs.scope.outputs.scope == 'docs'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: jdx/mise-action@d5574b52816a478f9d4e6529a3f6ff17a8a36785 # v5.2.8
+        with:
+          version: ${{ env.PINNED_MISE_VERSION }}
+          install_args: rust
+          cache_key: "{{cache_key_prefix}}-{{platform}}{{#if version}}-{{version}}{{/if}}{{#if install_args_hash}}-{{install_args_hash}}{{/if}}{{#if cache_period}}-p{{cache_period}}{{/if}}-${{ hashFiles('mise.lock') }}"
+          cache_save: ${{ github.ref == 'refs/heads/main' }}
+          log_level: debug
+      - run: echo "MISE_LOG_LEVEL=info" >> "$GITHUB_ENV"
+      - run: scripts/ci-rust-toolchains.sh
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          # Named, so the servers job reads the same entry: both build the workspace's tests
+          # with the same features and profile. Only this job saves it.
+          shared-key: test
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - if: needs.scope.outputs.scope == 'full'
+        run: mise run test
+      - if: needs.scope.outputs.scope == 'docs'
+        run: mise run test:docs
+
+  # The suites against real servers (`mise run ci:servers`), each server pinned in mise.toml and
+  # started by its task on loopback with throwaway credentials: the S3 blob store against one
+  # RustFS (test:s3), the PostgreSQL metadata store and coordinator and the two-replica tests
+  # against PostgreSQL 18 and a RustFS of their own (test:pg, after test:s3: both use port 9000),
+  # and ACME against Pebble (test:acme), which mostly waits out a 40-second certificate, beside
+  # them. Apart from the test job, so they no longer wait for its tests to finish: their build
+  # (the same as the test job's, from its cache) and their minute or so of testing run beside it,
+  # which took about 40 seconds off the critical path.
+  servers:
+    name: servers
+    needs: scope
+    if: needs.scope.outputs.scope == 'full'
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     steps:
@@ -219,11 +252,10 @@ jobs:
       - run: scripts/ci-rust-toolchains.sh
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-      - if: needs.scope.outputs.scope == 'full'
-        run: mise run ci:test
-      - if: needs.scope.outputs.scope == 'docs'
-        run: mise run test:docs
+          # The test job's entry, read only.
+          shared-key: test
+          save-if: false
+      - run: mise run ci:servers
 
   # The instruction counts of the hit and write paths (AGENTS.md, Performance, target 4;
   # scripts/insn-bench.sh): a warm small and large hit and a cold 1 MiB fill under Cachegrind,
@@ -318,7 +350,7 @@ jobs:
   # was cancelled: a required check that is skipped would count as passed.
   ci:
     name: ci
-    needs: [scope, lint, audit, clippy, test, insn]
+    needs: [scope, lint, audit, clippy, test, servers, insn]
     if: always()
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -332,10 +364,10 @@ jobs:
           # The jobs each scope runs (their `if:` above); any other may be skipped. With no scope
           # (the scope job failed), every job is needed, so the check fails.
           case "$scope" in
-            full) runs="lint audit clippy test insn" ;;
+            full) runs="lint audit clippy test servers insn" ;;
             docs) runs="test insn" ;;
             none) runs="insn" ;;
-            *) runs="lint audit clippy test insn" ;;
+            *) runs="lint audit clippy test servers insn" ;;
           esac
           failed=0
           for job in $(jq -r 'keys[]' <<< "$NEEDS"); do

@@ -8589,8 +8589,7 @@ behind features; conformance suites are one crate every plugin's tests use.
 - **Conformance suites** against every plugin on every PR: every protocol plugin in process;
   blob stores filesystem and S3; metadata stores redb and PostgreSQL; the in-process and
   PostgreSQL coordinators. CI starts RustFS (local S3-compatible server), pinned through mise's
-  `github:` backend with a locked checksum (`mise run test:s3`, in CI's test job once the workspace's
-  tests are done: one process and one bucket, gone with the job), and PostgreSQL 18 the same way (`mise run test:pg`: theseus-rs's
+  `github:` backend with a locked checksum (`mise run test:s3`, in CI's servers job: one process and one bucket, gone with the job), and PostgreSQL 18 the same way (`mise run test:pg`: theseus-rs's
   prebuilt PostgreSQL binaries, `initdb` on a scratch directory with a throwaway password, loopback
   only, without fsync; each test makes and drops a schema of its own). A pinned service container
   (an image by digest) was the alternative; mise keeps one way of pinning every tool, needs no
@@ -8689,9 +8688,10 @@ behind features; conformance suites are one crate every plugin's tests use.
   server-backed suites on every pull request and every push to main, as parallel jobs that each
   run a group of the gate's tasks (the groups `mise run ci` is composed of): `lint` (`ci:lint`:
   rustfmt and the linters that build nothing), `audit`, `clippy` (`ci:clippy`: `lint` and
-  `lint:features`) and `test` (`ci:test`: `cargo test`, then `test:s3` and `test:pg` on its build,
-  with `test:acme` beside it), plus `insn`. Clippy and the tests each keep a build cache of their
-  own, which only main saves. A final job named `ci`, the required check, waits for all of them
+  `lint:features`) and `test` (`cargo test`), plus `servers` (`ci:servers`: `test:s3`, then
+  `test:pg`, with `test:acme` beside them, each starting its own servers) and `insn`. Clippy and
+  the tests each keep a build cache of their own, which only main saves; `servers` reads the
+  tests' cache. A final job named `ci`, the required check, waits for all of them
   and passes only when each passed or was skipped because the change does not need it. A change
   to documentation alone (`scripts/ci-scope.sh`: Markdown at the top level, in `docs/` or
   `tests/e2e/`, and `docs/assets/`) runs none of them but `insn` (which finds nothing to

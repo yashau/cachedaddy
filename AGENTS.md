@@ -31,9 +31,9 @@ commit SHA, with mise's own version pinned. Never use a tool that isn't in `mise
 The gate is `mise run ci`; every commit passes it and CI runs it. It is composed of groups, which
 CI's jobs (`.github/workflows/ci.yml`) run in parallel: `ci:lint` (the `lint` job: rustfmt and
 every linter that builds no Rust), `audit` (the `audit` job), `ci:clippy` (the `clippy` job:
-`lint` and `lint:features`) and `test` (the `test` job, which runs `ci:test`: `test`, then the
-CI-only suites against real servers, `test:s3`, `test:pg` and `test:acme`); the `insn` job runs
-beside them. A new gate task goes into one of the groups, so local and CI stay the same. The job
+`lint` and `lint:features`) and `test` (the `test` job); beside them the `servers` job runs
+`ci:servers`, the CI-only suites against real servers (`test:s3`, `test:pg`, `test:acme`), and
+the `insn` job the instruction counts. A new gate task goes into one of the groups, so local and CI stay the same. The job
 named `ci` needs every gate job and passes only when each passed or was skipped because the
 change's scope (`scripts/ci-scope.sh`: documentation alone) does not need it; the ruleset
 requires `ci` alone, so a new gate job is added to its `needs` and to its table of scopes. It

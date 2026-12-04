@@ -275,10 +275,10 @@ run = 'scripts/insn-bench.sh run {{ usage.base }}'
 
 [tasks."test:s3"]
 description = "The S3 blob store's tests against a local RustFS (CI only: it starts a server)"
-# Not part of the gate: it starts a server, which never runs on the development machine. CI's test
-# job runs it (`mise run ci:test`) once the gate's test task is done (`wait_for`), so it reuses
-# that build and does not slow those tests; elsewhere the
-# S3 tests skip unless pointed at a server (see crates/cachedaddy-blob-s3/tests/common/mod.rs).
+# Not part of the gate: it starts a server, which never runs on the development machine. CI's
+# servers job runs it (`mise run ci:servers`), on a runner of its own; where it runs with the
+# gate's test task, it waits for it (`wait_for`), reusing its build and not slowing its
+# timing-sensitive tests. Elsewhere the S3 tests skip unless pointed at a server (see crates/cachedaddy-blob-s3/tests/common/mod.rs).
 # One RustFS process on a scratch directory with throwaway keys, one bucket, both gone with the
 # job.
 wait_for = ["test"]
@@ -323,9 +323,9 @@ echo "test:s3 took $(( $(date +%s) - started ))s"
 
 [tasks."test:pg"]
 description = "The PostgreSQL metadata store's and coordinator's tests against a local PostgreSQL, and the two-replica tests against it and RustFS (CI only: it starts servers)"
-# Not part of the gate: it starts servers, which never run on the development machine. CI's test
-# job runs it as it does test:s3, once the gate's test task and test:s3 are done (`wait_for`:
-# both start RustFS on port 9000); elsewhere the PostgreSQL tests skip unless pointed at a server
+# Not part of the gate: it starts servers, which never run on the development machine. CI's
+# servers job runs it as it does test:s3, once test:s3 is done (`wait_for`: both start RustFS on
+# port 9000), and after the gate's test task where that runs too; elsewhere the PostgreSQL tests skip unless pointed at a server
 # (see crates/cachedaddy-meta-pg/src/testing.rs). One PostgreSQL 18 (pinned in [tools]) on a
 # scratch directory, a throwaway password, loopback only, without fsync (nothing here needs to
 # survive a crash), gone with the job. Each test makes and drops a schema of its own. The
@@ -383,7 +383,7 @@ echo "test:pg took $(( $(date +%s) - started ))s"
 [tasks."test:acme"]
 description = "ACME against Pebble, Let's Encrypt's test CA, with RFC 2136 updates signed by TSIG (CI only: it starts servers)"
 # Not part of the gate: each test starts a Pebble (pinned in [tools]) on loopback, which never runs
-# on the development machine. CI's test job runs it beside `test` from the start: its cargo waits
+# on the development machine. CI's servers job runs it beside test:s3 and test:pg: its cargo waits
 # for the build like any other, and its minute is mostly the renewal test waiting out a 40-second
 # certificate, with the tests one at a time (see ONE_AT_A_TIME), so it takes little from the gate.
 # Elsewhere the Pebble tests pass without doing anything (see crates/cachedaddy-acme/tests/pebble.rs).
@@ -543,11 +543,12 @@ depends = ["fmt:check", "lint:actions", "lint:zizmor", "lint:pinact", "lint:lock
 description = "Clippy over the workspace and over each feature set (CI's clippy job)"
 depends = ["lint", "lint:features"]
 
-[tasks."ci:test"]
-description = "The workspace's tests, then the suites against real servers (CI's test job; CI only: it starts servers)"
-# `test` is the gate's; test:s3 and test:pg wait for it (`wait_for`) and reuse its build, and
-# test:acme, which mostly waits out a 40-second certificate, runs beside it from the start.
-depends = ["test", "test:s3", "test:pg", "test:acme"]
+[tasks."ci:servers"]
+description = "The suites against real servers: S3, PostgreSQL, ACME (CI's servers job; CI only: it starts servers)"
+# Not in `ci`: they start servers, which never run on the development machine. test:acme, which
+# mostly waits out a 40-second certificate, runs beside test:s3 and then test:pg (one at a time:
+# both start RustFS on port 9000), each server its own and gone with its task.
+depends = ["test:s3", "test:pg", "test:acme"]
 
 [tasks."ci"]
 description = "The gate: everything CI runs, but the suites that start servers"
