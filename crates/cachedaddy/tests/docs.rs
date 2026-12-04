@@ -18,6 +18,7 @@
     feature = "proto-http",
     feature = "proto-maven",
     feature = "proto-npm",
+    feature = "proto-nuget",
     feature = "proto-oci",
     feature = "proto-pypi",
     feature = "proto-rpm",
@@ -79,6 +80,12 @@ name = "github"
 type = "git"
 hosts = ["cache.example.org"]
 path_prefix = "/github"
+
+[[cache]]
+name = "nuget"
+type = "nuget"
+hosts = ["cache.example.org"]
+path_prefix = "/nuget"
 
 [[cache]]
 name = "jetstack"
@@ -192,7 +199,7 @@ const HOSTS: [&str; 9] = [
 ];
 
 /// Every protocol in the box, each of which the sample holds a cache of.
-const PROTOCOLS: [&str; 17] = [
+const PROTOCOLS: [&str; 18] = [
     "actions",
     "apk",
     "apt",
@@ -204,6 +211,7 @@ const PROTOCOLS: [&str; 17] = [
     "http",
     "maven",
     "npm",
+    "nuget",
     "oci",
     "pypi",
     "rpm",

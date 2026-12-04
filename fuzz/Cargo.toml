@@ -32,6 +32,7 @@ cachedaddy-proto-crates.workspace = true
 cachedaddy-proto-git.workspace = true
 cachedaddy-proto-go.workspace = true
 cachedaddy-proto-helm.workspace = true
+cachedaddy-proto-nuget.workspace = true
 cachedaddy-proto-http.workspace = true
 cachedaddy-proto-maven.workspace = true
 cachedaddy-proto-npm.workspace = true
@@ -135,6 +136,13 @@ bench = false
 [[bin]]
 name = "proto_terraform"
 path = "fuzz_targets/proto_terraform.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "proto_nuget"
+path = "fuzz_targets/proto_nuget.rs"
 test = false
 doc = false
 bench = false

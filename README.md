@@ -17,7 +17,7 @@
 </p>
 
 <p align="center">
-  📦 <b>17 ecosystems</b> &nbsp;·&nbsp; 🔐 <b>verified before stored</b><br>
+  📦 <b>18 ecosystems</b> &nbsp;·&nbsp; 🔐 <b>verified before stored</b><br>
   🔁 <b>one upstream fetch per object</b> &nbsp;·&nbsp; 🎬 <b>self-hosted Actions cache</b><br>
   🌍 <b>replicas that stream to each other</b> &nbsp;·&nbsp; 🦀 <b>one binary, one TOML file</b>
 </p>
@@ -61,7 +61,9 @@ small Rust binary and one TOML file, on one VM or on a cluster of replicas.
 built on `@actions/cache`, and BuildKit's `type=gha`. Entries are scoped to repository and branch
 by GitHub's rules, and every job token is verified against GitHub's published keys (or a pinned
 key set for sites without internet access), never trusted unverified: a forged or expired token
-is refused.
+is refused. A patched runner sends the artifact actions' calls through the cache too (it has one
+results URL), so while the cache is down `upload-artifact` and `download-artifact` fail: run it
+where that is acceptable, or as replicas ([design](docs/design.md#github-actions-cache)).
 
 ### 🌍 Replicas that stream to each other
 
@@ -210,12 +212,12 @@ repository for that, and let cachedaddy sit in front of the public upstreams.
 ## 📦 Supported ecosystems
 
 Every ecosystem is a protocol plugin, and a deployment runs any number of caches of each type
-(two npm registries, five PyPI indexes, a dozen HTTP upstreams). 17 of them are built, in four
+(two npm registries, five PyPI indexes, a dozen HTTP upstreams). 18 of them are built, in four
 groups:
 
 | Group | Ecosystems |
 |---|---|
-| 🧑‍💻 Language registries | 🟥 npm · 🐍 PyPI · ☕ Maven · 🐹 Go · 🦀 crates · 🎼 Composer · 💎 RubyGems |
+| 🧑‍💻 Language registries | 🟥 npm · 🐍 PyPI · ☕ Maven · 🐹 Go · 🦀 crates · 🎼 Composer · 💎 RubyGems · 🔷 NuGet |
 | 🐧 OS packages | 🍥 apt · 🎩 RPM · 🏔️ apk |
 | 🏗️ Containers and infra | 🐳 OCI · ⎈ Helm · 🌍 Terraform/OpenTofu |
 | 🧰 CI and tooling | 🎬 GitHub Actions cache · 🌿 git and Git LFS · ✍️ Sigstore TUF · 🌐 Generic HTTP |
@@ -223,7 +225,7 @@ groups:
 Expand a group for what is cached and the one client setting that points at it.
 
 <details>
-<summary><b>🧑‍💻 Language registries</b> (7 ecosystems)</summary>
+<summary><b>🧑‍💻 Language registries</b> (8 ecosystems)</summary>
 
 | Ecosystem | What's cached | Point the client at it |
 |---|---|---|
@@ -234,6 +236,7 @@ Expand a group for what is cached and the one client setting that points at it.
 | 🦀 **crates** | crate files (kept, `cksum`-verified), sparse index (1 min), `config.json` synthesised | `[source.crates-io] replace-with = "cache"` with `registry = "sparse+https://crates.cache.example.org/index/"` |
 | 🎼 **Composer** | dists (GitHub archives by commit from codeload; no API token), `packages.json` and `/p2/` (10 min) | `composer config -g repos.packagist composer https://composer.cache.example.org` |
 | 💎 **RubyGems** | gems (kept, sha256-verified against `/info`), gemspecs (kept), `/info/<gem>` (1 min), `/versions` and the Marshal indexes (5 min), served by range for Bundler's appends | `bundle config set --global mirror.https://rubygems.org https://cache.example.org/rubygems/` |
+| 🔷 **NuGet** | packages (kept, SHA-512-verified on nuget.org), version lists and registrations (10 min), the service index (1 h) pointing every resource at the cache; search passed through | `<add key="cache" value="https://cache.example.org/nuget/v3/index.json" />` after `<clear />` in `nuget.config`, or `dotnet nuget add source` |
 
 </details>
 
@@ -277,11 +280,11 @@ Not built yet, so not in the count above. The same plugin shape applies to each:
 feature and one registry line.
 
 <details>
-<summary><b>🔮 16 more ecosystems on the roadmap</b></summary>
+<summary><b>🔮 15 more ecosystems on the roadmap</b></summary>
 
 | Group | Planned |
 |---|---|
-| 🧑‍💻 Language registries | 🟢 Conda · 🔷 NuGet · 🎯 pub.dev · 💧 Hex · 🕊️ Swift · 📐 CRAN · 🔴 Julia · 🐪 CPAN · 🧱 Conan |
+| 🧑‍💻 Language registries | 🟢 Conda · 🎯 pub.dev · 💧 Hex · 🕊️ Swift · 📐 CRAN · 🔴 Julia · 🐪 CPAN · 🧱 Conan |
 | 🐧 OS packages | 🏹 pacman · 😈 FreeBSD pkg · 🍺 Homebrew |
 | 🏗️ Containers and infra | 🅰️ Ansible Galaxy · 🔪 Chef Supermarket |
 | 🧰 CI and tooling | 🛡️ Go vulnerability database · 🤗 Hugging Face Hub |

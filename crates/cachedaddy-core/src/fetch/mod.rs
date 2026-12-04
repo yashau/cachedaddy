@@ -1191,6 +1191,21 @@ impl Inner {
                 forwarded.as_ref(),
             )
             .await;
+        if forwarded.is_some() {
+            let (result, status) = match &answer {
+                Ok(answer) => ("answered", Some(answer.status.as_u16())),
+                Err(Failure::Held { .. }) => ("failed_fast", None),
+                Err(_) => ("unreachable", None),
+            };
+            let mut labels = vec![
+                KeyValue::new("cache", route.name.as_str().to_owned()),
+                KeyValue::new("result", result),
+            ];
+            if let Some(status) = status {
+                labels.push(KeyValue::new("status", i64::from(status)));
+            }
+            self.metrics.upstream.forwarded.add(1, &labels);
+        }
         let answer = match answer {
             Ok(answer) => answer,
             Err(Failure::Held { message, until }) => {
@@ -1223,7 +1238,13 @@ impl Inner {
             &answer.headers,
             route.protocol.stored_fields(),
         ));
-        for name in [header::CONTENT_LENGTH, header::ETAG, header::LAST_MODIFIED] {
+        // `Retry-After` too: a 429 or a 503 passed back tells its client when to come again.
+        for name in [
+            header::CONTENT_LENGTH,
+            header::ETAG,
+            header::LAST_MODIFIED,
+            header::RETRY_AFTER,
+        ] {
             if let Some(value) = answer.headers.get(&name) {
                 headers.insert(name, value.clone());
             }
