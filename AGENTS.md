@@ -83,6 +83,24 @@ throwaway `<branch>-failfirst` branch, watch it fail, delete the branch).
 
 Line endings are LF everywhere, enforced by `.gitattributes`.
 
+## Performance (hard targets)
+
+cachedaddy must be fast: a cache that slows its clients is a bug. These are requirements, not aspirations,
+for any change that touches the serve, fetch or store paths:
+
+1. **Hits at a plain web server's pace.** A warm hit is served at ≥80% of nginx's per-core throughput for
+   the same file on the same machine, over plain HTTP and TLS, one stream and 32 in parallel. Verify once at
+   write; on the hit path nothing re-hashes or re-verifies, and nothing allocates, locks, counts or logs per
+   chunk (per response only). Use zero-copy paths (`sendfile`, kernel TLS) where the platform has them.
+2. **Under CI-shaped load on 4 vCPU:** at 60 concurrent jobs the median job stays within 1.2× of its time
+   alone, the process stays under 70% CPU, throughput still rises past 60, nothing fails, and p99 latency for
+   small files stays under 50 ms (`tests/e2e/load.sh`).
+3. **Writes at line rate.** Cold fills and uploads hash once while streaming and keep up with the link.
+4. **No regressions.** The hit- and write-path instruction-count benchmarks run on every PR and fail on a
+   regression; the load run passes before every release.
+5. **Numbers, not adjectives.** A performance-relevant PR states before/after throughput per core and shows
+   the profile it was based on.
+
 ## Changes
 
 - Branch from the latest `origin/main`, open a PR, merge with a merge commit only when CI is
