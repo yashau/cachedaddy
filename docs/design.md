@@ -4752,6 +4752,19 @@ command's `set`, `--global`, `--scope`, `--allow-insecure-http`; `registries.jso
 for registries); and a public registry's answers on 2026-12-04 (`tuist.dev/api/registry/swift`:
 links relative to its origin, archives by `303` to its object storage, no `publishedAt`).
 
+**On the test VMs** (`tests/e2e/swift.sh`, 2026-12-04, SwiftPM 6.4.3, Tuist's public registry; a
+project naming swift-argument-parser, swift-log, swift-collections and swift-algorithms by
+identifier, which brings swift-numerics by its source URL): a resolve straight from the registry
+took 14.1 s; through an empty cache 11.6 s (21 requests, 26 upstream: each object once and each
+archive's redirect, 7 MB), warm 2.8 s with nothing fetched upstream. Both wrote the direct run's
+`Package.resolved` (every pin a registry release, no repository cloned) and recorded the same
+checksum for every archive and manifest; the project built and ran. A package named only by its
+source URL resolved through the cache's `/identifiers` as a registry release. 16 resolves at once
+on an empty store took 12.0 s: 336 requests, 21 objects fetched once each (26 upstream requests),
+269 joined a fetch under way, and each run's pins and checksums equal the direct run's. A
+release's checksum through the cache equalled the registry's and its archive's SHA-256 both ways;
+an alternate manifest's `Link` named the cache and the manifest it names equalled the registry's.
+
 ## GitHub Actions cache
 
 `cachedaddy-proto-actions`, `type = "actions"` (R11): the cache service v2 that `actions/cache`,
