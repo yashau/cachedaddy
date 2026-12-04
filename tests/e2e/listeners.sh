@@ -32,6 +32,8 @@ HOST=${E2E_LISTENERS_HOST:-$E2E_SERVER_ADDR}
 NPM_HOST=${E2E_LISTENERS_NPM_HOST:-npm.listeners.example.test}
 SUITE=${E2E_LISTENERS_SUITE:-resolute}
 PACKAGE=${E2E_LISTENERS_PACKAGE:-is-number}
+# A package the client has not installed, so its candidate is the one the suite lists.
+DEB=${E2E_LISTENERS_DEB:-hello}
 DIR=${E2E_LISTENERS_CLIENT_DIR:-e2e-listeners} # on the client, under its home
 MARK="# $E2E_UNIT"
 
@@ -191,18 +193,21 @@ EOF
     ;;
 
   apt)
-    on_client "$DIR" "http://$HOST:$PORT/ubuntu" "$SUITE" <<'EOF'
+    on_client "$DIR" "http://$HOST:$PORT/ubuntu" "$SUITE" "$DEB" <<'EOF'
 set -euo pipefail
-base=$HOME/$1 url=$2 suite=$3
+base=$HOME/$1 url=$2 suite=$3 deb=$4
 mkdir -p "$base/lists/partial" "$base/debs"
 printf 'deb [signed-by=/usr/share/keyrings/ubuntu-archive-keyring.gpg] %s %s main\n' "$url" "$suite" \
   >"$base/sources.list"
 options=(-o "Dir::Etc::SourceList=$base/sources.list" -o "Dir::Etc::SourceParts=/nonexistent"
   -o "Dir::State::Lists=$base/lists")
-sudo apt-get update "${options[@]}" 2>&1 | grep -E '^(Get|Hit|Err|E|W):' | sed 's/^/  /'
+# The lists are under a home directory apt's sandbox user cannot enter: its warning is expected.
+sudo apt-get update "${options[@]}" >"$base/update.log" 2>&1
+grep -E '^(Get|Hit|Err|E|W):' "$base/update.log" | grep -v 'unsandboxed as root' | sed 's/^/  /'
+! grep -qE '^(Err|E):' "$base/update.log"
 cd "$base/debs"
-apt-get download "${options[@]}" jq 2>&1 | tail -1 | sed 's/^/  /'
-ls -- "$base/debs"/jq_*.deb
+apt-get download "${options[@]}" "$deb" 2>&1 | tail -1 | sed 's/^/  /'
+ls -- "$base/debs"/"$deb"_*.deb
 EOF
     check $? "listeners: apt-get update and download over plain HTTP"
     ;;
