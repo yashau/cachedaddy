@@ -91,7 +91,7 @@ run = """
 set -eu
 clippy() { cargo clippy -p cachedaddy --all-targets --locked "$@" -- -D warnings; }
 clippy --no-default-features
-for feature in auth-github auth-jwt auth-static blob-fs blob-s3 coord-pg dns-acmedns dns-cloudflare dns-rfc2136 dns-route53 export-loki export-otlp export-sentry meta-pg meta-redb proto-actions proto-apk proto-apt proto-composer proto-conda proto-crates proto-git proto-go proto-helm proto-http proto-maven proto-npm proto-oci proto-pypi proto-rpm proto-tuf; do
+for feature in auth-github auth-jwt auth-static blob-fs blob-s3 coord-pg dns-acmedns dns-cloudflare dns-rfc2136 dns-route53 export-loki export-otlp export-sentry meta-pg meta-redb proto-actions proto-apk proto-apt proto-composer proto-conda proto-crates proto-git proto-go proto-helm proto-http proto-maven proto-npm proto-nuget proto-oci proto-pypi proto-rpm proto-rubygems proto-terraform proto-tuf; do
   clippy --no-default-features --features "$feature"
 done
 clippy
@@ -135,11 +135,11 @@ started=$(date +%s)
 cargo miri test --locked --lib -p cachedaddy-api \\
   -p cachedaddy-mirror -p cachedaddy-proto-actions -p cachedaddy-proto-apk -p cachedaddy-proto-apt -p cachedaddy-proto-git -p cachedaddy-proto-http -p cachedaddy-proto-maven \\
   -p cachedaddy-proto-npm -p cachedaddy-proto-oci -p cachedaddy-proto-pypi -p cachedaddy-proto-rpm \\
-  -p cachedaddy-proto-go -p cachedaddy-proto-crates -p cachedaddy-proto-composer -p cachedaddy-proto-tuf -p cachedaddy-proto-helm \\
+  -p cachedaddy-proto-go -p cachedaddy-proto-crates -p cachedaddy-proto-composer -p cachedaddy-proto-tuf -p cachedaddy-proto-helm -p cachedaddy-proto-rubygems -p cachedaddy-proto-nuget -p cachedaddy-proto-terraform \\
   -p cachedaddy-proto-conda
 echo "test:miri: api and protocol crates done at $(( $(date +%s) - started ))s"
 cargo miri test --locked --lib -p cachedaddy-core -- \\
-  forwarded:: docs:: evict::policy:: fetch::range:: fetch::coding:: fetch::hygiene:: fetch::memory:: fetch::hold::tests:: \\
+  forwarded:: docs::html::tests:: docs::schema::tests:: evict::policy:: fetch::range:: fetch::coding:: fetch::hygiene:: fetch::memory:: fetch::hold::tests:: \\
   fetch::upstream::tests:: route:: router:: pins:: net:: linger:: stats:: auth::tests:: replica::tests:: min_age::tests:: deny::tests::
 echo "test:miri: core done at $(( $(date +%s) - started ))s"
 cargo miri test --locked --lib -p cachedaddy -- config_tests:: overrides::

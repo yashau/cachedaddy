@@ -491,6 +491,16 @@ pub trait Protocol: Send + Sync + Debug {
         404
     }
 
+    /// The `ETag` (quoted, as served) of a document [`Protocol::withhold`] wrote for `plan`,
+    /// given its bytes as stored, for clients that check a document against its `ETag`: Bundler
+    /// 2.4 and older take the `ETag` of a compact index file for the MD5 of the whole file, and
+    /// refuse one whose MD5 differs. The default, `None`, has the core make one of the bytes'
+    /// SHA-256 (`"sha256-<hex>"`).
+    fn written_etag(&self, plan: &Plan, body: &[u8]) -> Option<String> {
+        let _ = (plan, body);
+        None
+    }
+
     /// A package name from the policy's configuration (an exemption pattern or a per-package
     /// age) in the form [`Listing::package`](crate::Listing::package) and
     /// [`Artefact::package`](crate::Artefact::package) use: a Python project's normal form, a crate
@@ -651,7 +661,10 @@ pub struct Plan {
     /// The object's digest when the request already names it (an OCI digest, a `#sha256=`
     /// fragment, a checksum file). The core refuses to store or serve a mismatch (R21).
     pub expected_digest: Option<Digest>,
-    /// Whether the fetched body is a document to pass through [`Protocol::rewrite`].
+    /// Whether the fetched body is a document to pass through [`Protocol::rewrite`]. An upstream
+    /// `204 No Content` is then a document with an empty body (a module registry's download
+    /// step answers in its `X-Terraform-Get` field), served as the `200` the rewrite makes it;
+    /// for any other plan a `204` is an unexpected answer (502).
     pub rewrite: bool,
     /// The stats group the request counts under (a package, image, module or crate), if any.
     pub group: Option<String>,

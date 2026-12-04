@@ -23,16 +23,38 @@ max_request_body = "16MiB"
 # signing_key_file = "/run/credentials/cachedaddy.service/actions-signing-key"
 signing_key = "replace-me-with-48-random-bytes-in-base64-from-openssl"
 
-# GitHub's defaults, spelled out: 7 days unused, 10 GiB per repository, outside the global
-# budget (the data cannot be refetched), entries up to 10 GiB.
+# Sized for a busy CI (design.md, "Sizing"): about 40 repositories saving 20 to 250 GB a day.
+# GitHub's defaults are 7 days unused and 10 GiB a repository; the busiest repositories here
+# restore about 25 GB a week (BuildKit layers, toolchains), so 10 GiB would evict entries before
+# their jobs restore them. The limit per repository is that working set and half again.
 idle = "7d"
-max_size_per_repository = "10GiB"
-in_global_budget = false
+max_size_per_repository = "40GiB"
 max_entry_size = "10GiB"
+# Outside the global budget ([limits] max_size), since the data cannot be refetched: the cache's
+# own max_size is its budget, the sum of the repositories' shares and a tenth more. Without it
+# only the limit per repository, times the repositories, would bound the cache.
+in_global_budget = false
+max_size = "550GiB"
+
+# The artifact actions' calls are forwarded to GitHub through this cache (a patched runner has
+# one results URL): while the cache is down, upload-artifact and download-artifact fail. GitHub
+# answers quickly or not at all, so a short connect timeout fails them fast; after one failed
+# connection the next calls are answered 503 at once for this long.
+[cache.fetch]
+connect_timeout = "5s"
+response_timeout = "30s"
 
 # Every job's runtime token is verified against GitHub's published keys.
 [cache.job_token]
 type = "github"
+# GitHub signs runtime tokens for every repository on github.com: name the owners (users or
+# organisations, by numeric id: `gh api users/<owner> --jq .id`) whose jobs may use the cache.
+# Required, since this listener allows any address; a cache reachable only from private ranges
+# (its or its listeners' `allow`, RFC 1918, carrier NAT, loopback, link-local, ULA) may leave it
+# out (design.md, "Job tokens").
+repository_owner_ids = [1234567]
+# And, to narrow it further, the repositories (`gh api repos/<owner>/<name> --jq .id`):
+# repository_ids = [123456789]
 # For a site without internet access, a pinned copy of
 # https://token.actions.githubusercontent.com/.well-known/jwks (valid until GitHub rotates):
 # jwks_file = "/etc/cachedaddy/github-actions-jwks.json"

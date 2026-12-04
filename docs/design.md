@@ -52,7 +52,7 @@ registry line. Nothing in the core changes.
 
 | Trait | Plugins | The core guarantees | A plugin must |
 |---|---|---|---|
-| Protocol | oci, apt, rpm, apk, npm, pypi, maven, go, crates, composer, conda, http, git, actions, tuf, helm | routing, access, storage, coalescing, freshness bookkeeping, revalidation, stale-on-failure, ranges, eviction, stats, metrics; every response streamed | map a request to a cache key, a class (immutable, mutable with TTL, synthesised, pass-through, write) and an upstream request; give expected digests where known; rewrite or synthesise documents (pure, bounded by the memory cap); plan a request from another cached document (`Class::Dependent`: `dependency`, `resolve`, and `unresolved` for a plan without it); parse a client write and word what came of it (`Class::Write`: `write_call`, `write_answer`, `streams_body`); name its stats group; optionally set its negative TTL, name an upstream's redirect hosts (`redirect_hosts`), keep a POST through a 301 or 302 (`redirect_keeps_post`), answer an upstream's token challenge (`token_request`, `token`, `token_scope`), revalidate by `HEAD` (`head_validator`), record an object under its digest too (`digest_key`), answer an upstream's final 401 or 403 (`upstream_refused`), keep upstream fields of its own with an entry (`stored_fields`), keep the cache's upstream fields from an upstream they do not belong to (`upstream_credentials`), name the digests (SHA-256, SHA-1, SHA-512) a request, an answer or another document of the cache gives (`request_checksums`, `answer_checksums`, `checksum_documents`, `document_checksums`), word the core's errors (`error_document`), the `Cache-Control` clients get (`cache_control`), which documents may travel coded (`compressible`) and which upstream fields mark an older answer (`kept_headers`, `older`); for a minimum release age, say what a request is (`aged`), read release times (`release_times`), write a listing without held versions (`withhold`), the status a held version is refused with (`withheld_status`) and package names' normal form (`package_name`); describe how clients use it, for the documents a deployment serves about itself (`describe`, see *Self-description*); never touch storage or the network directly |
+| Protocol | oci, apt, rpm, apk, npm, pypi, maven, go, crates, composer, conda, rubygems, http, git, actions, tuf, helm, nuget, terraform | routing, access, storage, coalescing, freshness bookkeeping, revalidation, stale-on-failure, ranges, eviction, stats, metrics; every response streamed | map a request to a cache key, a class (immutable, mutable with TTL, synthesised, pass-through, write) and an upstream request; give expected digests where known; rewrite or synthesise documents (pure, bounded by the memory cap); plan a request from another cached document (`Class::Dependent`: `dependency`, `resolve`, and `unresolved` for a plan without it); parse a client write and word what came of it (`Class::Write`: `write_call`, `write_answer`, `streams_body`); name its stats group; optionally set its negative TTL, name an upstream's redirect hosts (`redirect_hosts`), keep a POST through a 301 or 302 (`redirect_keeps_post`), answer an upstream's token challenge (`token_request`, `token`, `token_scope`), revalidate by `HEAD` (`head_validator`), record an object under its digest too (`digest_key`), answer an upstream's final 401 or 403 (`upstream_refused`), keep upstream fields of its own with an entry (`stored_fields`), keep the cache's upstream fields from an upstream they do not belong to (`upstream_credentials`), name the digests (SHA-256, SHA-1, SHA-512) a request, an answer or another document of the cache gives (`request_checksums`, `answer_checksums`, `checksum_documents`, `document_checksums`), word the core's errors (`error_document`), the `Cache-Control` clients get (`cache_control`), which documents may travel coded (`compressible`) and which upstream fields mark an older answer (`kept_headers`, `older`); for a minimum release age, say what a request is (`aged`), read release times (`release_times`), write a listing without held versions (`withhold`), the status a held version is refused with (`withheld_status`), the `ETag` of a listing it wrote, for clients that check one (`written_etag`) and package names' normal form (`package_name`); describe how clients use it, for the documents a deployment serves about itself (`describe`, see *Self-description*); never touch storage or the network directly |
 | Blob store | fs, s3 | calls `put` only with a verified hash and the exact bytes; never reads an object it has not committed | the five operations in *Blob store*; idempotent `put`; check each body against its digest and size; never show a partial object; ranged reads; durable once `put` returns |
 | Metadata store | redb, postgres | reference-changing writes go through one call each; touches arrive in batches | atomic transactions over entries, blobs and counts; the eviction queries and `evict` returning what it dropped; reconciliation's `known_blobs` and `adopt_orphans`; per cache its entries and per stats group its bytes and entries, kept with the entries (stats, Actions, ACME and export queries join with those features); safe for concurrent callers; report the memory it keeps (`memory`), counted in the cap |
 | Coordination | in-process, postgres | asks for a lease before an upstream fetch, renews it while fetching and releases the latest renewal when the fetch ends (also when it is stopped at shutdown) | grant at most one live lease per key; expire leases of a dead owner, by one clock for every replica; give every grant a fencing token larger than any before it for the key, and renew or release only by key and token; report the owner's address |
@@ -384,7 +384,10 @@ client reached it, so the entry's key is the plan's key plus `#base=` and the re
 `base_url`: each alias (and each non-default port) has its own entry, while spellings of one
 name (case, a trailing dot, the default port) share one, since the authority is normalised (see
 *A request, end to end*). Before that, five spellings of one Host gave five upstream fetches
-and five entries for one npm document (the Envoy run).
+and five entries for one npm document (the Envoy run). An upstream `204 No Content` to a plan that
+rewrites is a document with an empty body, served as the `200` the rewrite makes it: a module
+registry's download step answers so, its location in a field (see *Terraform and OpenTofu*). To
+any other plan a 204 is an unexpected answer (502).
 
 **Compression.** Metadata documents are most of what a cold install moves: on the test VMs a
 cold npm install of about 350 packages took 430 MB from the registry, of which 52 MB were
@@ -610,6 +613,12 @@ not kept waiting longer than a minute, and is answered at once if the hold still
 dependent request whose document is held. The answer that started the hold is dropped unread.
 A hold is logged once, at WARN, with the origin, status and `Retry-After`; counted in
 `cachedaddy.upstream.holds` (`cache`, `origin`, `status`); every 503 it causes in `cachedaddy.held`.
+A request forwarded with the client's own credential (the Actions cache's artifact calls) is the
+exception: its 429 or 503 speaks for that client's credential alone, so it is passed back as it
+is, `Retry-After` included, and starts no hold; nor do holds others started stop it. Instead an
+origin such a request could not reach (no connection, no answer within the timeouts) fails the
+forwarded requests after it at once for the cache's `connect_timeout`: 503 with a `Retry-After`
+of the seconds left, rather than each waiting out the same timeouts. In this process only.
 
 *Across replicas* holds go through the metadata store, not the coordinator: a hold is the state
 document `hold/<origin>` (its end, in nanoseconds since the epoch), written when it starts, and a
@@ -714,6 +723,7 @@ Content-addressed: every object is stored once under its SHA-256, whichever cach
 | `list(prefix)` | Digests starting with a prefix of lowercase hex; for startup reconciliation only. |
 | `probe()` | A cheap request that changes nothing and needs the store reachable and its credentials accepted, for `/readyz` (default: answers at once). |
 | `memory()` | The bytes the store keeps for itself (upload buffers), set aside from the memory cap (default none). |
+| `space()` | Its room: the size of what holds it and what it can still write, for the sweep short of room (*Eviction*). Default: unknown (S3; `[eviction] capacity` stands in). |
 
 A store checks every body against its digest and size, and an object appears whole or not at all:
 never during a put, nor after one fails or is cancelled.
@@ -730,7 +740,9 @@ spool is also what waiting clients read). Then:
   holds, so a crash leaves nothing for long, while a running process's puts (the old process
   during a binary upgrade) are left alone. Reads seek to the range's start and stream 64 KiB
   chunks.
-  Its probe checks that the objects directory is there.
+  Its probe checks that the objects directory is there; its room is the filesystem's
+  (`statvfs`: its size, and what an unprivileged process can still write), so the spool and the
+  metadata store on the same disk count too.
 - **S3-compatible** (`cachedaddy-blob-s3`, `type = "s3"`): below.
 
 ### S3
@@ -1314,7 +1326,8 @@ policies see current last-used times; run the policies in order (every idle age,
 size, then every size per repository, then the budget), each one's victims applied with one `MetadataStore::evict` before the
 next reads the view, and each called again until it chooses nothing (at most `Victims::MAX`,
 4096, a call, so one eviction is one bounded transaction); drop every entry `evict` returns from
-the hot index; after a full disk, one emergency round; then the orphan sweep; then the gauges.
+the hot index; then the orphan sweep; after a full disk, one emergency round, less what the sweep
+freed; then the gauges.
 
 **Hysteresis.** A size limit starts draining when usage passes it and drains, across calls and
 passes, until usage is at the low-water mark, `[eviction] low_water` per cent of the limit
@@ -1323,7 +1336,9 @@ within it.
 
 **The budget counts what entries refer to** (`total_size - orphaned_size`): orphans waiting out
 their grace go anyway, and counting them would evict live blobs for space the sweep frees
-regardless. The disk can hold more than the budget by what was orphaned within the last grace.
+regardless. The disk can hold more than the budget by what was orphaned within the last grace
+(*Sizing the disk*, below), and when it runs short of room the sweep shortens the grace (*Short
+of room*).
 
 **What is in use is kept** (`crates/cachedaddy-core/src/pins.rs`). The fetcher pins:
 
@@ -1340,7 +1355,7 @@ eviction is not put back in the hot index (a block raises an epoch the lookup ch
 
 **The orphan sweep.** Dropping an entry decrements its blob's count; a blob at zero is marked
 orphaned. The sweep, on the replica holding the sweep's lease, lists
-`orphans(now - orphan_grace)` (default `10m`) and for each blob not pinned: blocks it, takes the
+`orphans(now - orphan_grace)` (default `10m`), oldest first, and for each blob not pinned: blocks it, takes the
 blob's lease (skipping it if held), skips it if a long read anywhere holds a read lease of it,
 asks `forget_orphan`, and only on `true` deletes the bytes, then lifts the block and releases the
 lease (*Across replicas*, below). The race with a commit that refers to the blob again cannot
@@ -1355,6 +1370,63 @@ lose bytes:
 A delete that fails records the blob as an orphan again (`adopt_orphans`) for the next sweep.
 Within one process pins cover readers; across replicas the read leases and the hot index's
 bound do (below).
+
+**Short of room.** The grace keeps an orphan's bytes while a read elsewhere may still want them,
+and costs disk: under steady churn, about `orphan_grace` × the write rate is orphans waiting.
+When the blob store runs short of room, the sweep spends that first:
+
+- *When.* Each pass, the replica holding the sweep's lease asks the blob store for its room
+  (`BlobStore::space`: on a filesystem, the filesystem's size and what can still be written).
+  Below `[eviction] free_space_low` (default `10%` of the store's size, or a size such as
+  `"20GiB"`), it is short by the difference. A store that cannot tell (S3) has no room to run
+  out of unless `[eviction] capacity` is set (a bucket's quota, say): its room is then the
+  capacity less every stored blob's bytes, orphans included (`total_size`); on a filesystem,
+  with a capacity too, the lesser room counts. A write that found the disk full (below) makes
+  the shortfall unbounded.
+- *What.* The sweep then lists `orphans(now - orphan_grace_min)` (default `1m`) instead, oldest
+  first, and deletes, blob by blob exactly as above, those past their full grace and then the
+  oldest of the rest, until what it freed covers the shortfall; the youngest it keeps are the
+  ones that went last into the grace. No orphan younger than `orphan_grace_min` goes, whatever
+  the shortfall, a full disk included. The next pass (a commit wakes the evictor, at most once a
+  second) measures again.
+- *How it shows.* `cachedaddy.orphans.early_sweeps` counts sweeps that deleted anything early,
+  by `trigger` (`free-space` or `disk-full`), `cachedaddy.orphans.deleted_early` their bytes,
+  and `cachedaddy.orphans.grace` is the grace in effect at the last sweep (the configured one;
+  after an early sweep, the age of the youngest orphan it deleted; short with nothing left to
+  delete, `orphan_grace_min`). A sweep that could not free the shortfall (what entries refer to
+  fills the disk, or the orphans left are in use or younger than the minimum) warns, at most once
+  an interval: the size limits leave too little headroom.
+- *Why it is safe.* What keeps a commit's bytes from a sweep is the pin, the block, the blob's
+  lease and `forget_orphan` (above, and 1 and 5 below), and none of them depends on the grace: an
+  early sweep goes through the same steps, so a commit racing it either keeps the blob or puts
+  the bytes again (tested by the same two deterministic races, swept early). What does depend on
+  the grace is a read on another replica that has not yet taken its read lease (3 and 4 below):
+  those bounds derive from the shortest grace a sweep may use, `orphan_grace_min` (or
+  `orphan_grace` if shorter), so a read is leased after half the minimum and the hot index reads
+  the store again after a quarter of it. With the default minute: a read is leased after 30 s,
+  and a hot key costs one metadata read per 15 s. Within one process pins cover every read, and
+  on a filesystem an open file outlives its unlink. Every replica must share `[eviction]`, as
+  it must the grace.
+- *Off.* `free_space_low = "0%"` stops sweeping early for want of room (a full disk still does);
+  `orphan_grace_min` equal to `orphan_grace` stops shortening the grace at all.
+
+**Sizing the disk.** A filesystem store's disk must hold, besides the metadata store if it is
+there:
+
+    disk ≥ live data + orphan_grace × write rate + spool + free_space_low
+
+where live data is what the size limits allow (`[limits] max_size`, plus each cache kept
+outside the budget, such as the Actions cache's per-repository sizes), the write rate is the
+bytes committed per second at the busiest (each commit later orphans what it replaced or what
+eviction drops), and the spool holds the fetches in flight. For example: a 50 GiB budget and
+10 GiB of Actions cache kept outside it, 100 MB/s of churn at the busiest and the default
+10-minute grace (60 GB of orphans, about 56 GiB), 3 GiB of spool and the default 10% mark need
+60 + 56 + 3 = 119 GiB plus a tenth of the disk: about 132 GiB. On a 100 GiB disk the grace is
+what gives: short of 10 GiB of room the sweep shortens it, and holds the orphans to the 27 GiB
+left between live data, spool and the mark, about four and a half minutes of churn at that
+rate. A disk too small even at `orphan_grace_min` (live data and a minute of churn)
+reaches the full-disk path below. Raising the grace to cover slower replicas' reads costs disk
+by the same rule.
 
 **On the filesystem store** a client already reading a blob is safe even without its pin: the
 read holds the file open, and on Linux an open file outlives its unlink (tested in
@@ -1398,8 +1470,9 @@ without its fix:
    blob any replica has a live read lease of (`Coordinator::reading`). Short reads, nearly all of
    them, cost nothing.
 4. *A read that starts late.* The read lease is taken half a grace in, so it must be in place
-   before any sweep may delete: an orphan is deleted no sooner than `orphan_grace` after it was
-   orphaned, so a read must not start long after the eviction. Replica B's hot index could serve
+   before any sweep may delete: an orphan is deleted no sooner than the shortest grace after it
+   was orphaned (`orphan_grace_min` short of room, above; "the grace" in this item), so a read
+   must not start long after the eviction. Replica B's hot index could serve
    an entry A evicted for as long as B kept it. **Fix:** the hot index serves an entry for at most
    a quarter of the orphan grace (at most a minute) after it last read it from (or wrote it to)
    the metadata store, then reads the store again. So a read on any replica starts within a
@@ -1453,7 +1526,8 @@ the cache, prefix, principal, client and counts. The answer is JSON: `{"cache", 
 
 *Across replicas* the metadata is shared, so every replica's next lookup of a purged key misses;
 what each other replica still holds in memory goes within the hot index's bound (a quarter of the
-orphan grace, at most a minute, see 4 above), and the 404s it remembers within the negative TTL.
+shortest orphan grace, at most a minute, see 4 above), and the 404s it remembers within the
+negative TTL.
 A fetch already in flight when the purge runs commits its fresh copy afterwards, which is what a
 purge followed by a refetch wants.
 
@@ -1475,9 +1549,13 @@ after each, and holds at most one prefix's listing (about 1/256 of the store) in
 **A full disk.** A spool or blob store write that fails with `ENOSPC` or `EDQUOT` fails that
 fetch's commit: for a streamed body its clients already have the verified bytes, unless the
 spool itself was full, when every waiter's body is aborted; a rewritten document answers 503. It
-is logged, counted in `cachedaddy.disk_full` (`stage` `spool` or `blob`), and wakes the evictor,
-which, at most once an interval, also evicts the least recently used blobs down to a low-water
-share of what entries refer to (reason `disk-full`), whatever the limits say. Nothing else
+is logged, counted in `cachedaddy.disk_full` (`stage` `spool` or `blob`), and wakes the evictor.
+Its sweep (on the replica holding the sweep's lease) first deletes every orphan past
+`orphan_grace_min`, oldest first (*Short of room*); then, at most once an interval, it evicts the
+least recently used blobs down to a low-water share of what entries refer to (reason
+`disk-full`), whatever the limits say, less what the sweep freed: orphans waiting out their
+grace count toward it, so a disk filled by them loses no entry. The blobs it evicts are orphans
+in turn, deleted once `orphan_grace_min` old while the store is still short of room. Nothing else
 stops.
 
 The Actions cache follows its own age and size limits (R11), from its protocol's retention
@@ -1518,7 +1596,7 @@ every client and tool behind it at once.
 | `packages` | `{}` | an age of its own per package, which wins over `exempt` and `age`; `0ms` exempts one |
 
 `[min_age]` takes `age` and `mode`, and applies to every cache whose protocol supports a minimum
-release age (npm, PyPI, crates, Go, Composer and conda); a protocol without release times (OCI, apt,
+release age (npm, PyPI, crates, Go, Composer, RubyGems and conda); a protocol without release times (OCI, apt,
 TUF, git, the generic cache) ignores it. Names are matched in the protocol's own normal form
 (`Protocol::package_name`: a Python project's PEP 503 form, a crate's lowercase), the
 configuration's names put in it too. It reloads with SIGHUP, like the rest of a cache.
@@ -1563,8 +1641,10 @@ digest of the document it came from, that document's fetch time and when its fir
 matures (`cachedaddy-*` fields, never served). A request is served from it with two index lookups
 while the document is fresh, still the one it was made from, and nothing held has matured; past
 that the document is read again (revalidated if stale), and an unchanged one renews the filtered
-entry, while a changed one, or a maturity passed, makes it again. Its `ETag` is its digest, so a
-client's `If-None-Match` gets 304 until its bytes change; its `Last-Modified` is when its bytes
+entry, while a changed one, or a maturity passed, makes it again. Its `ETag` is its digest, or
+the protocol's own for clients that check the bytes against it (`Protocol::written_etag`: a
+RubyGems info file's MD5, as Bundler 2.4 checks it), so a client's `If-None-Match` gets 304 until
+its bytes change; its `Last-Modified` is when its bytes
 last changed (kept across remakes that come out the same), so a client asking with
 `If-Modified-Since` (Composer) also sees a version that matured while the document stayed the
 same. It is fresh (`Cache-Control: max-age`) no longer than the document, nor past the first
@@ -1598,6 +1678,7 @@ back), and `result` `filtered` or `withheld`.
 | crates | index files (`pubtime` per line) | crate files, by the index file | lines dropped byte for byte; yanked lines judged like the rest; a line without `pubtime` is held |
 | Go | `@v/list` (each version's `.info`, from the newest down to the newest release old enough), `@latest` (its own `Time`; when held, retargeted to the newest version left from the list), a query's `.info` | a canonical version's `.info`, `.mod` and `.zip`, by its `.info`; a pseudo-version by the time in its name | 403 for anything held; a pseudo-version is held like a release (a commit made an hour ago is as new as a tag); `Time` is the commit's; versions below the newest old release are listed undated and judged only when asked for |
 | Composer | `/p2/<vendor>/<name>.json` (each version's `time`) | dist mirror requests, by the metadata file | expanded, filtered and minified again (composer/metadata-minifier's format); dev versions (`~dev.json`, branches) not judged (the owner's decision, 2026-11-30): a branch is not a release, and its `time` is only its last commit's; Composer fetches a refused archive from `dist.url` itself, so the listing filter is what holds it back |
+| RubyGems | `/info/<gem>` (each line's `created_at`, the compact index's version 2 format) | gems and gemspecs, by the info file | judged per line, so each platform of a version on its own; lines dropped byte for byte; the written file's `ETag` is its MD5 and its `Repr-Digest` its SHA-256, which Bundler checks; `/versions` is served as upstream wrote it (filtering it would need every gem's info file, and would break its appends), so its MD5 for a gem with a held version differs from the info file served and Bundler asks for that file again on each run (304); a line without `created_at` (a server of the version 1 format) is held, where Bundler's own cooldown lets it through |
 | conda | none: repodata lists a whole subdir (conda-forge's `linux-64/repodata.json` was 477 MB on 2026-12-04), and shards are named by their own SHA-256, so neither is filtered | packages (`.conda`, `.tar.bz2`), each file by its record's `timestamp` in its package's shard, found through the subdir's shard index | judged per file, like PyPI; refused with 404; a record without a `timestamp` (about 4 % of conda-forge's, all old builds) is held; a channel without sharded repodata cannot date anything, so every package of it is held; a resolver still picks a held build and the download fails, so pin an older one or use a client's own setting (pixi's `exclude-newer`) |
 
 **On the test VMs** (`tests/e2e/min-age.sh`, 2026-11-30, a 3-day age, the AWS SDKs): through the
@@ -1613,7 +1694,7 @@ itself too: without the cache's policy it resolved 3.1179.0, not the newest, unt
 
 **Limits.** Times come from the registry and are unsigned; a registry that lies about them
 defeats the policy, and one that gives none (an HTML-only Python index, a cargo registry without
-`pubtime`) cannot be judged and holds everything. Go's time is a commit's, not the tag's push. A
+`pubtime`, a gem server without `created_at`) cannot be judged and holds everything. Go's time is a commit's, not the tag's push. A
 client that fetches an archive from its origin itself (Composer falls back to a package's
 `dist.url` when the mirror refuses it) is out of the cache's reach; the listing filter keeps a
 resolution from choosing it.
@@ -1703,10 +1784,13 @@ grouping for stats (package, image, module...). Defaults below are configurable 
 | go | canonical `.info/.mod/.zip`, sumdb tiles and lookups | lists, `@latest`, queries, sumdb `latest` (10 min); 404s (1 min) | `/sumdb/<name>/supported` (see *Go modules*) |
 | crates | crate files, verified by the `cksum` in their path | `config.json`, index files (1 min) | `config.json` rewritten (`dl`, `api`; see *crates*) |
 | composer | dists (GitHub archives by commit, from codeload; others verified by their `shasum`), asked of the cache as the preferred dist mirror and planned from `/p2/` | `packages.json`, `/p2/`, filter lists (10 min); 404s (1 min) | `packages.json`, with the cache as dist mirror (see *Composer*) |
+| rubygems | gems (verified by their info file's `checksum`), gemspecs | `/info/<gem>` (1 min); `/versions`, `/names`, the Marshal indexes (5 min); all served by range, never coded | none (see *RubyGems*) |
 | apk | packages | `APKINDEX.tar.gz` (2 min), ordered upstream failover | none |
 | git | none: a pack for wants and no haves is keyed by its request, mutable (1 h, see *git*) | `info/refs`, v2 `ls-refs` (1 min); clone-shaped packs (1 h); other `upload-pack` requests forwarded | none |
 | actions | committed entries (written by CI, never refetched; see *GitHub Actions cache*) | none | twirp answers and signed URLs; job tokens verified |
 | tuf | metadata by version (`<N>.root.json`, a consistent snapshot's `<N>.<role>.json`), hashed targets (verified by the digest in their name) | `timestamp.json`, files by a plain name, never older than the timestamp (1 min); 404s (1 min) | none (see *TUF repositories*) |
+| nuget | `.nupkg` (verified by the SHA-512 nuget.org's storage names), `.nuspec`, READMEs | the service index (1 h); version lists, registration documents, vulnerability data (10 min); search passed through; 404s (1 min) | the service index, registration documents and the vulnerability index, their links pointed at the cache (see *NuGet*) |
+| terraform | provider packages (verified by their download document's `shasum`), module archives | version listings (10 min), a version's download documents, `<version>.json` and module locations (24 h); 404s (1 min) | `index.json` and `<version>.json` written from the registry protocol, module locations pointed at the cache (see *Terraform and OpenTofu*) |
 | http | per pattern; by preset (see *Generic HTTP*); a tagged GitHub release asset verified by its release's JSON | per pattern (10 min); the GitHub API's release listings (5 min, ETag) and a release's JSON (1 h) | a listing's `Link` pointed at the cache (`github-api`) |
 
 Codeload tarballs, mise's version lists, GitHub release downloads and the GitHub API's release
@@ -3520,6 +3604,143 @@ format, digests as bytes, `Cache-Control: immutable` for shards), CEP 15 (`base_
 2026-12-04 (the files, sizes and response fields above; packages answered directly, no redirect);
 the clients through the cache (`tests/e2e/conda.sh`).
 
+## RubyGems
+
+`cachedaddy-proto-rubygems`, `type = "rubygems"`: a read-only pull-through cache of a gem server
+as Bundler and RubyGems read it, RubyGems.org by default. The compact index (the RubyGems guides,
+*Compact Index API*) is what both clients resolve with; gems are fetched by file name. The plugin
+is pure classification; the core does ranges, revalidation, stale on failure, coalescing,
+negative caching and verification. [examples/rubygems.toml](examples/rubygems.toml) is a
+complete configuration, checked by `check-config` in the tests.
+
+| Key | Default | Meaning |
+|---|---|---|
+| `upstream` | `https://rubygems.org` | the gem server, as a Gemfile's `source` names it (`http` or `https`, a host, an optional path; no query, fragment or credentials) |
+| `index_ttl` | `1m` | how long a gem's `/info/<gem>` is fresh before it is revalidated (RubyGems.org's own `max-age=60`) |
+| `full_index_ttl` | `5m` | how long `/versions`, `/names` and the Marshal indexes are fresh before they are revalidated |
+| `negative_ttl` | `1m` | how long an upstream 404 or 410 is remembered; the core's `fetch.negative_ttl` overrides it |
+
+A private server's credentials go in the core's `fetch.headers` (`authorization = "Basic
+<base64 of user:key>"`), sent to the upstream's origin only; anyone the cache admits reads what
+they can, so such a cache needs an `allow` list or auth.
+
+**Clients.** Each client's own setting, unchanged:
+- Bundler, every Gemfile at once: `bundle config set --global mirror.https://rubygems.org
+  https://<cache>/rubygems/` (Bundler's *bundle config*, mirrors of gem sources). The Gemfile and
+  `Gemfile.lock` keep naming RubyGems.org, so a lockfile is the same with and without the cache.
+- Bundler, one Gemfile: `source "https://<cache>/rubygems/"` (the lockfile then names the cache).
+- RubyGems: `gem sources --add https://<cache>/rubygems/ --remove https://rubygems.org/`, which
+  loads the source's list of released gems before adding it (`Gem::Source#load_specs`).
+- With client auth: `bundle config set --global <cache host> ci:$TOKEN` (Bundler's credentials for
+  gem sources, also used for a mirror), and `https://ci:$TOKEN@<cache>/rubygems/` for RubyGems.
+
+**Requests.** A gem's name, and a file's name, may hold what RubyGems allows in a name
+(`[A-Za-z0-9._-]`); never `.` or `..`. The query is dropped. Any other path is 404 and anything
+but `GET` and `HEAD` 405 (`gem push`, `gem yank`, owner changes: R43), never asked upstream.
+
+| Request | Class | Upstream |
+|---|---|---|
+| `/versions` | mutable (`full_index_ttl`), uncoded | `<upstream>/versions` |
+| `/info/<gem>` | mutable (`index_ttl`), uncoded; stats group the gem | `<upstream>/info/<gem>` |
+| `/names`, `/specs.4.8.gz`, `/latest_specs.4.8.gz`, `/prerelease_specs.4.8.gz` | mutable (`full_index_ttl`) | the same path |
+| `/gems/<name>-<version>[-<platform>].gem` | immutable, verified against the info file's `checksum` | the same path |
+| `/quick/Marshal.4.8/<name>-<version>[-<platform>].gemspec.rz` | immutable | the same path |
+
+**Ranges, validators and digests.** `/versions` lists every gem's versions with the MD5 of its
+info file; RubyGems.org's is 24 MB, appended to as gems are released and rewritten each month.
+`/info/<gem>` is appended to as versions are released and rewritten on a yank. A client keeps
+both and asks for what was added with `Range: bytes=<its size - 1>-` and `If-None-Match` (the
+guide, *Fetching and Caching*; Bundler's compact index updater):
+- The cache serves each from its own copy, `206` for the range, `304` when the `ETag` matches,
+  `416` for a copy longer than its own (Bundler then asks for the whole file). Never coded: a
+  range of one coding is not a range of another, so a coded document is served whole, which
+  would cost Bundler the whole file on every update.
+- The `ETag` is upstream's, the MD5 of the file. Bundler 2.4 (Ubuntu 24.04's) takes it for that:
+  after an update it compares the file's MD5 with it, and refuses the file when they differ
+  twice.
+- `Repr-Digest` (RFC 9530, the whole file's SHA-256, on a `206` too) and RubyGems.org's older
+  `Digest` are kept with the entry (`Protocol::stored_fields`) and served. Bundler 2.5 and later
+  check the appended file against it, and without it throw the append away and fetch the whole
+  file again: 24 MB for every update of `/versions`.
+
+The cache fetches each whole: a revalidation that finds `/versions` changed costs 24 MB, which
+`full_index_ttl` bounds (five minutes: at most a dozen an hour, however many clients). A newly
+released version shows through `/versions` at most that late; a client that asks for its gem's
+info file sees it within `index_ttl`. The two need not agree: Bundler reads `/versions` for the
+MD5 of each info file, fetches the info files whose MD5 differs from its own copy's, and checks
+each against its own `ETag` and digest, never against `/versions`.
+
+**Gem files.** A file is `<name>-<version>[-<suffix>].gem`, the suffix a platform
+(`x86_64-linux-gnu`, `java`) or a content address (8 to 64 hex digits of the gem's SHA-256).
+The info file's lines name `<version>[-<suffix>]` and split it at the first `-`, so a version has
+none; a name may hold `-` and digits. The file name is split at each `-` before a digit whose
+rest is a version (digits, then dot-separated letters and digits) followed by nothing, a content
+address or a platform; the likeliest first: a suffix that is surely a platform (its first segment
+a CPU or OS RubyGems knows: `x86_64`, `arm64`, `java`, `universal`...) or none, then the shortest
+name. So `bootstrap-4-rails-4.0.0` is gem `bootstrap-4-rails` and `ffi-1.17.0-arm64-darwin-23` gem
+`ffi`. The likeliest split names the stats group and, under a minimum release age, the info file
+that dates it.
+
+**Integrity.** A gem is verified against the `checksum` (SHA-256 of the `.gem`) its version's
+line gives in its gem's info file, which the core reads beside the fetch
+(`Protocol::checksum_documents`): the likeliest split's info file, fetched through the cache when
+it is not cached (Bundler reads it before any gem, so it usually is), then the other splits'
+only when cached. A gem that does not match is never stored, and its client's body is cut
+short. A gemspec has no published digest; the client reads it as Marshal data and the gem
+itself is verified.
+
+**Minimum release age.** See *Minimum release age*: each info file line is dated by its
+`created_at` (the compact index's version 2 format, which RubyGems.org serves for every
+version), and an info file is served without the held lines, every other byte kept, with its own
+MD5 as `ETag` (`Protocol::written_etag`) and its own `Repr-Digest`, so both Bundler 2.4 and later
+versions accept it. A held version's gem and gemspec are 404. `/versions` and the Marshal
+indexes are served as upstream wrote them.
+
+**On the test VMs** (`tests/e2e/rubygems.sh`, 2026-12-04; Ubuntu 26.04's Ruby 3.3.8, Bundler
+2.6.7, RubyGems 3.6.7; a Gemfile of Rails 8.1, Puma, sqlite3, Sidekiq and rspec-rails: 75 gems,
+16 MB):
+- Direct from RubyGems.org, `bundle install` took 35.6 s. Through the cache as Bundler's mirror,
+  cold 44.0 s with 379 upstream requests (41 MB: `/versions`, 303 info files, 75 gems), warm 0
+  upstream requests; the `Gemfile.lock` and every `.gem`'s sha256 equal to the direct run's, and
+  the same with the cache as the Gemfile's `source`. The install's time is Bundler building
+  native extensions on the client, not the cache.
+- Sixteen cold runs at once, each with its own Bundler home and path, resolving and downloading
+  as `bundle install` does (`bundle cache --no-install`; sixteen extension builds at once do not
+  fit the 2-vCPU, 4 GB client, nor do sixteen Bundlers, at about 265 MB each holding the parsed
+  `/versions`: its OOM killer took three of them after their downloads): 46.4 s, 6,064
+  requests, 4,051 coalesced, 379 upstream fetches for 379 distinct objects, every run's gems
+  equal to the direct run's.
+- One Bundler home installing twice: the second asked `/versions` with its `ETag` (304) and took
+  2.3 s. `/versions` by range from its last byte: 206 with the whole file's `Repr-Digest`; its
+  `ETag` the file's MD5.
+- `gem sources --add` and `gem install rack` through the cache, the gem equal to RubyGems.org's;
+  `gem push` refused with the cache's message, push and yank 405, a missing gem 404.
+- A 3-day `[min_age]`: aws-sdk-core 3.273.0 (released within the three days) left out of its
+  info file, whose `ETag` is still its MD5; `bundle lock` resolved 3.272.0, a pin of 3.273.0
+  failed ("Could not find gem"), and its `.gem` was 404.
+
+**Checked** (2026-12-04):
+- The RubyGems guides, *Compact Index API* (https://guides.rubygems.org/rubygems-org-compact-index-api/):
+  the three endpoints and their formats, `ETag` and `If-None-Match`, `Range`, `Repr-Digest` of the
+  whole file on a partial answer, `Digest` deprecated, `/versions` append-only within a month,
+  info files rewritten on a yank, `checksum` the SHA-256 of the `.gem`, `created_at` in format
+  version 2, the first `-` of `VERSION[-SUFFIX]` splitting the suffix off.
+- The guides' glossary (content-addressable gem: `name-version-<SHA-256 prefix>.gem`) and
+  *How to delay new gem versions with cooldown* (versions without `created_at`).
+- Bundler and RubyGems sources (rubygems/rubygems): the compact index client's updater (the
+  range from the copy's size minus one, `If-None-Match`, a `206` appended and checked against
+  `Repr-Digest` or `Digest`, else the whole file asked for; in Bundler 2.4, against the `ETag` as
+  MD5, retried once and then refused), its cache (an info file fetched when its MD5 in
+  `/versions` differs from the copy's), Bundler's downloader (a `416` retried without `Range`, a
+  404 a fallback error), Bundler's `Source::Rubygems::Remote` (a mirror gets the credentials
+  configured for its own host), its *bundle config* manual (*Mirrors of gem sources*,
+  *Credentials for gem sources*), and RubyGems' `Gem::Source` (`/versions` then `info/`, the
+  Marshal indexes without a compact index).
+- RubyGems.org's answers: `/versions` (24 MB, `text/plain`, `ETag` the MD5, `Repr-Digest` and
+  `Digest`, `Accept-Ranges`, `206` with `Content-Range`, never gzip even when asked), `/info/rack`
+  and `/info/nokogiri` (every line with `created_at`, platforms as suffixes), `/names`,
+  `/specs.4.8.gz` (6.4 MB), `/gems/rack-3.1.8.gem` (served directly, `max-age=31536000`).
+
 ## git
 
 `cachedaddy-proto-git`, `type = "git"`: clone and fetch through the cache over git's smart HTTP,
@@ -3971,6 +4192,332 @@ prometheus-community.github.io/helm-charts and grafana.github.io/helm-charts (Gi
 assets, redirected to `release-assets.githubusercontent.com`) on 2026-11-30; Helm 3 and 4 through
 the cache (`tests/e2e/helm.sh`): the digest `helm pull` saves is the index's.
 
+## NuGet
+
+`cachedaddy-proto-nuget`, `type = "nuget"`: a read-only pull-through cache of one NuGet v3 feed
+(Microsoft's "NuGet Server API"), nuget.org's by default. One cache per feed. A feed is a
+*service index*, a JSON document listing the feed's *resources*, each an absolute URL (`@id`) of a
+versioned `@type`, which may be on other hosts than the index. Clients find everything else
+through it, so the cache rewrites it. [examples/nuget.toml](examples/nuget.toml) is a complete
+configuration, checked by `check-config` in the tests.
+
+| Key | Default | Meaning |
+|---|---|---|
+| `upstream` | `https://api.nuget.org/v3/index.json` | the feed's service index URL, as a `nuget.config` source names it (credentials go in `fetch.headers`, sent only to its origin) |
+| `resource_hosts` | `["*.nuget.org"]` for nuget.org, else none | hosts besides the service index's own whose resources the cache serves: exact names, or `*.<domain>` for any name below it. nuget.org's search is on `azuresearch-usnc.nuget.org` and `azuresearch-ussc.nuget.org` |
+| `index_ttl` | `1h` | how long the service index is fresh |
+| `metadata_ttl` | `10m` | how long version lists, registration documents and vulnerability data are fresh: a published version is seen at most this late |
+| `negative_ttl` | `1m` | how long an upstream 404 or 410 is remembered; the core's `fetch.negative_ttl` overrides it |
+| `verify_blob_sha512` | `true` | verify a `.nupkg` against the SHA-512 its answer names in `x-ms-meta-sha512` (see *Packages* below) |
+
+| Request | Class | Upstream |
+|---|---|---|
+| `GET`/`HEAD /v3/index.json` | mutable (`index_ttl`), rewritten, compressible | `<upstream>` |
+| `.../flat/<scheme>/<authority><base>/<id>/index.json` | mutable (`metadata_ttl`), compressible; stats group `<id>` | `<scheme>://<authority><base>/<id>/index.json` |
+| `.../flat/<scheme>/<authority><base>/<id>/<version>/<id>.<version>.nupkg` | immutable, verified (below) | as above |
+| `.../flat/.../<id>/<version>/<id>.nuspec`, `.../<id>/<version>/readme` | immutable | as above |
+| `.../registration/<scheme>/<authority><path>.json` | mutable (`metadata_ttl`), rewritten, compressible | `<scheme>://<authority><path>.json` |
+| `.../search/<scheme>/<authority><path>[?<query>]` | passed through, never stored | `<scheme>://<authority><path>[?<query>]` |
+| `.../vulnerabilities/<scheme>/<authority><path>.json` | mutable (`metadata_ttl`), rewritten, compressible | as above |
+| `.../data/<scheme>/<authority><path>.json` | mutable (`metadata_ttl`), compressible | as above |
+| any method to `/publish` or below it | 405 | |
+| any other method | 405 | |
+| anything else (a host neither the index's nor in `resource_hosts`, a query outside search, `..`) | 404 | |
+
+Each link carries the upstream URL it stands for, as the Helm cache's chart links do, so the
+protocol maps a request back to it with no lookup: no I/O, no state, and the same key whichever
+document named it. A resource's base URL may change "based on implementation or infrastructure
+changes" (Microsoft's docs); the cache follows the service index.
+
+**The service index.** Each resource's `@id` is rewritten by its `@type`'s name (the part before
+`/`), whatever its version:
+
+| `@type` | Link |
+|---|---|
+| `PackageBaseAddress` (the flat container), `ReadmeUriTemplate` (below it, a URI template whose `{lower_id}` and `{lower_version}` the client fills in) | `flat` |
+| `RegistrationsBaseUrl` (every hive: plain, `/3.4.0` gzip, `/3.6.0` gzip with SemVer 2.0.0, `/Versioned`) | `registration` |
+| `SearchQueryService`, `SearchAutocompleteService` | `search` |
+| `VulnerabilityInfo` | `vulnerabilities` |
+| `RepositorySignatures` | `data` |
+| `PackagePublish`, `SymbolPackagePublish` | `<cache>/publish`, refused |
+| anything else: `Catalog`, the web pages' templates (`PackageDetailsUriTemplate`, `ReportAbuseUriTemplate`, `OwnerDetailsUriTemplate`), nuget.org's undocumented ones (`LegacyGallery`, `SearchGalleryQueryService`, `PackageStaging`, the display metadata templates) | left as the feed wrote it |
+
+A URL on a host that is neither the index's nor in `resource_hosts`, or one the cache would not
+fetch, is also left as it is: the client then goes there directly, which Microsoft's docs warn
+breaks where nuget.org is blocked, so `resource_hosts` must cover a feed's resource hosts for an
+isolated network. The rewrite replaces only the spans of those strings (a scan that keeps every
+other byte, as the npm cache's does) after parsing the document once for the types.
+
+**Registrations.** The registration index of a package (`<hive>/<id>/index.json`) holds pages,
+inlined (nuget.org inlines fewer than 128 versions) or linked by `@id` to be fetched, and each page
+holds leaves, each a version with its `catalogEntry` and its `packageContent`, the `.nupkg` URL.
+The cache rewrites, in an index, a page and a leaf document, the URLs that name registration
+documents (each document's `@id`, `parent` and `registration`; the pages' and leaves' `@id`,
+`parent` and `registration`) to `registration` links, keeping an inlined page's `#page/...`
+fragment, and `packageContent` (a leaf's, and its catalog entry's legacy copy) to `flat` links:
+the same link, and so the same entry, as the flat container's own. The catalog entry's `@id` and
+its dependencies' URLs are the catalog's and are left alone. nuget.org's `/3.4.0` and `/3.6.0`
+hives answer `Content-Encoding: gzip` whatever a request accepts (seen 2026-12-04); a registration
+document is compressible, so the core decodes it before the rewrite, stores it plain and derives
+its codings. `dotnet restore` reads the flat container; the registrations serve the other commands
+and Visual Studio's package details.
+
+**Packages.** The flat container lists a package's versions (`<id>/index.json`, listed and
+unlisted alike, mutable) and serves `<id>/<version>/<id>.<version>.nupkg` and
+`<id>/<version>/<id>.nuspec`, both lowercased by the client (`ToLowerInvariant`) and immutable: a
+package ID and version name one content (nuget.org's deletion policy; a deleted-and-republished
+version is "very rare" and breaks the client's own assumption too). The catalog's `packageHash`
+(SHA-512, base64) is the feed's documented digest of a `.nupkg`, but reaching it takes two lookups
+whose URLs are not predictable (the registration leaf, then its `catalogEntry`), and the core's
+`checksum_documents` reads one document at a path made from the request; so the catalog is not
+used. nuget.org's package storage names the same digest in every `.nupkg` answer's
+`x-ms-meta-sha512` field (Azure Blob Storage user metadata, which the NuGet API docs do not
+mention, so the check relies on an undocumented field; seen equal to the catalog's `packageHash`
+and to the package's own SHA-512 for all 33 packages `tests/e2e/nuget.sh` restores):
+`answer_checksums` reads it, and the core fails closed on a mismatch, storing nothing and serving
+no whole body. An answer without the field
+(another feed) is stored unverified; `verify_blob_sha512 = false` turns it off. Clients verify
+anyway: nuget.org repository-signs every package, which a restore verifies on Windows and, from
+the .NET 8 SDK, on Linux (`DOTNET_NUGET_SIGNATURE_VERIFICATION`; Microsoft's "NuGet signed-package
+verification"), and `packages.lock.json` records each package's SHA-512 (`contentHash`), which a locked restore
+checks.
+
+**Search.** Search and autocomplete are passed through, never stored: their answers depend on a
+query and change constantly. Their results name registration URLs (`registration`, each version's
+`@id`), which are not rewritten, so Visual Studio's package details after a search read the feed
+directly; `dotnet restore` never searches.
+
+**Vulnerabilities.** NuGet 6.7 and later (the .NET 8 SDK) audit a restore against the feed's
+`VulnerabilityInfo`: an index (a JSON array of `{"@name", "@id", "@updated"}`, its `@id`s
+absolute) of vulnerability files. The index is rewritten, its `@id`s to `data` links; the files
+are served as the feed sends them. nuget.org serves both gzip-coded whatever is asked, like the
+hives.
+
+**Publishing.** The cache is read-only: `PackagePublish` and `SymbolPackagePublish` point at
+`<cache>/publish`, where `dotnet nuget push` (a `PUT`), delete (`DELETE <id>/<version>`) and relist
+(`POST`) get 405, as does any method but `GET` and `HEAD` anywhere else.
+
+**Credentials.** Client credentials never go upstream (R22): a `<packageSourceCredentials>` entry
+sends basic credentials to the cache, which checks them if it authenticates clients (R42) and
+drops them. A private feed is reached with the cache's own `fetch.headers`, sent to the service
+index's origin only (`upstream_credentials`), never to a resource host or a redirect elsewhere.
+A feed whose packages redirect to storage on another host (Azure Artifacts, GitHub Packages)
+needs that host in `fetch.redirect_hosts`.
+
+**Clients.** The cache's service index replaces the feed in `nuget.config`, which `dotnet`,
+`nuget.exe`, MSBuild and Visual Studio read:
+
+```xml
+<packageSources>
+  <clear />
+  <add key="cache" value="https://cache.example.org/nuget/v3/index.json" />
+</packageSources>
+```
+
+or, adding it beside the sources already configured:
+
+```sh
+dotnet nuget add source https://cache.example.org/nuget/v3/index.json --name cache
+```
+
+With client authentication (the .NET SDK on Linux and macOS stores no encrypted passwords):
+
+```sh
+dotnet nuget update source cache --username ci --password $TOKEN --store-password-in-clear-text
+```
+
+Then `dotnet restore`, `dotnet add package`, `dotnet list package --outdated` and `dotnet package
+search` as usual. NuGet in the .NET 9 SDK and later refuses a plain-HTTP source (NU1302): reach the
+cache over HTTPS, or, on a network you trust, add `allowInsecureConnections="true"` to the `<add>`
+element (`--allow-insecure-connections` for `dotnet nuget add source`).
+
+On the test VMs (`tests/e2e/nuget.sh`, .NET SDK 10.0.404, plain HTTP, 2026-12-04), a console
+project with Newtonsoft.Json, Serilog, Serilog.Sinks.Console, Polly and
+Microsoft.Extensions.Hosting (33 packages) restored, built and ran with nuget.org blocked: cold in
+5.8 s with 71 upstream requests (the service index, the vulnerability index and its two files, the
+repository signatures, 33 version lists, 33 packages; 12.3 MB), warm in 3.6 s with none; the lock
+file and every package's SHA-512 equal a restore straight from nuget.org, and no NU1900 (the audit
+went through the cache). Sixteen parallel cold restores, each with its own packages folder and
+HTTP cache, wrote the same lock file in 24.5 s and fetched each of the 71 objects upstream once
+(138 requests joined a fetch under way). `dotnet list package --outdated`, `dotnet package search`
+and `dotnet nuget add source` worked through the cache; `dotnet nuget push` got 405.
+
+**Checked against:** Microsoft's NuGet Server API reference (learn.microsoft.com/nuget/api): the
+overview (resources and which are required, redirects, the methods), the service index
+(`@id` absolute, `http` or `https`; several resources may share a `@type`; resources on other
+hosts break isolated networks), the package base address (version list, `.nupkg` and `.nuspec`
+URLs, lowercase IDs and normalized versions, 404 for none), the registration base URL (the
+`@type`s and which hives are gzip-coded or carry SemVer 2.0.0; index, page and leaf shapes; page
+inlining; page and leaf URLs not predictable; `published` of 1900 for unlisted), search (query
+parameters, `registration` and `@id` in results), vulnerability info (the index's absolute `@id`s,
+1 to 16 pages), the catalog (`packageHash`, base64, `packageHashAlgorithm` `SHA512` on nuget.org;
+not used by the official client) and push and delete (`PUT`, `DELETE`, `POST` on the publish
+resource); nuget.org's service index, registration documents, vulnerability index and `.nupkg`
+answers' fields on 2026-12-04.
+
+## Terraform and OpenTofu
+
+`cachedaddy-proto-terraform`, `type = "terraform"`: a read-only pull-through cache of providers
+and modules from `registry.terraform.io`, `registry.opentofu.org` and any registry configured,
+told apart by the registry's host in the path. Providers are served by the provider network
+mirror protocol, written from the provider registry protocol; modules by the module registry
+protocol itself, their locations pointed at the cache. One type for both: they share the
+registries, their hosts and their credentials, and a client sets both up in one CLI
+configuration file. [examples/terraform.toml](examples/terraform.toml) is a complete
+configuration, checked by `check-config` in the tests.
+
+| Key | Default | Meaning |
+|---|---|---|
+| `registry` | `registry.opentofu.org` and `registry.terraform.io` | the registries served, each a `[[cache.registry]]` table; one with the host of a default replaces it |
+| `registry.host` | required | the registry's host as provider and module addresses write it (lowercase, an optional port): the path segment after `/providers/` and `/modules/` |
+| `registry.providers` | `https://<host>/v1/providers/` | its provider registry API (service `providers.v1`; both public registries' `/.well-known/terraform.json` name `/v1/providers/`) |
+| `registry.modules` | `https://<host>/v1/modules/` | its module registry API (service `modules.v1`) |
+| `registry.download_hosts` | `["releases.hashicorp.com", "github.com"]` for registry.terraform.io, `["github.com"]` for registry.opentofu.org, else none | hosts besides the API's that packages, checksum files and module archives are fetched from: exact names, or `*.<domain>` for any name below it |
+| `registry.credentials` | `false` | whether the cache's `fetch.headers` go to this registry's API: one cache serves several registries, and a token for one must not reach the others; they never go to a download host |
+| `git` | none | git caches that module sources on a git host point at, by host: a URL, or a path on the cache's own origin (`{ "github.com" = "/github" }`) |
+| `index_ttl` | `10m` | how long a version listing is fresh (a provider's `index.json`, a module's `versions`): a release is seen at most this late |
+| `version_ttl` | `24h` | how long a document about one version is fresh: its download documents, its `<version>.json`, a module version's location |
+| `negative_ttl` | `1m` | how long an upstream 404 or 410 is remembered; the core's `fetch.negative_ttl` overrides it |
+
+| Request | Class | Key | Upstream |
+|---|---|---|---|
+| `GET`/`HEAD /providers/<host>/<ns>/<type>/index.json` | mutable (`index_ttl`), rewritten, compressible | the path | `<providers>/<ns>/<type>/versions` |
+| `GET`/`HEAD /providers/<host>/<ns>/<type>/<version>.json` | planned from the `linux_amd64` download document (`Class::Dependent`): mutable (`version_ttl`), rewritten, compressible | the path | the checksum file (`shasums_url`) |
+| the same, when that document cannot be had | mutable (`index_ttl`), rewritten | the path and `?platforms` | `<providers>/<ns>/<type>/versions` |
+| `GET`/`HEAD /providers/<host>/<ns>/<type>/<version>/download/<os>/<arch>` | mutable (`version_ttl`), compressible | the path | `<providers>/<ns>/<type>/<version>/download/<os>/<arch>` |
+| `GET`/`HEAD /providers/<host>/<ns>/<type>/<version>/terraform-provider-<type>_<version>_<os>_<arch>.zip` | planned from that platform's download document: immutable, verified against its `shasum` | the path | its `download_url` |
+| `GET`/`HEAD /modules/<host>/<ns>/<name>/<system>/versions` | mutable (`index_ttl`), compressible | the path | `<modules>/<ns>/<name>/<system>/versions` |
+| `GET`/`HEAD /modules/<host>/<ns>/<name>/<system>/<version>/download` | mutable (`version_ttl`), rewritten | the path | `<modules>/<ns>/<name>/<system>/<version>/download` |
+| `GET`/`HEAD /modules/<host>/<ns>/<name>/<system>/<version>/archive/<hash>/<file>` | planned from the download step's answer: immutable, verified when its location has `checksum=sha256:` | the path (no query) | the archive the location names |
+| any other method | 405 | | |
+| anything else (a host no registry has) | 404 | | |
+
+**The mirror's documents.** A network mirror answers `<host>/<ns>/<type>/index.json` (a
+`versions` object whose keys are the versions) and `<host>/<ns>/<type>/<version>.json` (an
+`archives` object keyed `<os>_<arch>`, each with a `url` resolved against the document and
+optional `hashes`), both as `application/json`, which both CLIs require. `index.json` is the
+registry's version listing rewritten. `<version>.json` comes from the version's checksum file,
+the `sha256sum`-format `*_SHA256SUMS` the registry signs: every `<anything>_<version>_<os>_<arch>.zip`
+it lists is a package, linked to the cache as `<version>/terraform-provider-<type>_<version>_<os>_<arch>.zip`
+(relative, so it follows the alias the client used), with `zh:<sha256>`, the hash scheme for the
+SHA-256 of a registry's `.zip`. The file's URL is in a version's download document; the cache
+reads the `linux_amd64` one (every provider in both public registries publishes it), the same
+entry the `linux_amd64` package is planned from. A provider without it (its download document 404)
+gets the version's platforms from the version listing instead, without hashes: the protocol makes
+`hashes` optional, and the cache still verifies each package itself.
+
+**`h1:` hashes.** The other hash scheme, `h1:`, is computed over a package's unpacked files, so it
+cannot be had without fetching and unpacking every platform's package, and no registry document
+carries it. The cache serves `zh:` only and verifies the `.zip`'s SHA-256. A client installing
+from a mirror computes `h1:` itself from what it unpacked and records it in
+`.terraform.lock.hcl`, the same value a direct install records for that platform. terraform
+records a mirror's `zh:` hashes only from a signed source, so a lock file it writes through the
+cache holds the installed platform's `h1:`; tofu also records the installed platform's `zh:` from
+the mirror (seen in `tests/e2e/terraform.sh`). Either way every hash is one a direct install
+records too (a direct install records every platform's `zh:`, and tofu's every platform's `h1:`
+too, from its registry's `packages`), and a lock file from a direct install is kept as it is.
+`terraform providers lock` adds the other platforms'.
+
+**Packages.** A package is planned from its own platform's download document (cached, so a second
+platform costs one small document), fetched from its `download_url` (a relative one resolved
+against the document's URL, as the protocol says), and verified against its `shasum`, which the
+registry protocol defines as the package's entry in the checksum file; the client verifies the
+same bytes against the `zh:` from the checksum file. Only the registry's API host and its
+`download_hosts` are fetched from: a document naming any other is a 502. GitHub release downloads
+redirect to `release-assets.githubusercontent.com`, a redirect host for anything fetched from
+`github.com`. The checksum file's signature is not checked: the download document's keys come
+from the same registry over the same TLS, so it would add nothing without keys pinned in the
+configuration (a mirror install does no signature check either).
+
+**Modules.** The module registry protocol's version listing has no URLs and is served as the
+registry answers it. Its download step names the module's location: registry.terraform.io
+answers `204 No Content` with an `X-Terraform-Get` field, registry.opentofu.org a `200` with a
+JSON `location`. The core takes a 204 to a plan that rewrites as a document with no body (see
+`Plan::rewrite`), and the cache answers both kinds with a `200` carrying the location in both
+places: terraform reads the field after a 200 or 204, tofu the body's `location` first. A
+location takes a module `source`'s syntax (a forced getter such as `git::`, a URL, a
+`//subdirectory`, a query), and one of two kinds is pointed at the cache:
+- **An archive over HTTP**: an `http` or `https` URL on the registry's API host or its
+  `download_hosts`, or a location starting with `/`, `./` or `../`, which both clients resolve
+  against the download step's URL. Its link is `<version>/archive/<hash>/<file>` with the
+  location's `//subdirectory` and query after it: `<file>` is the URL's last segment, since the
+  client tells an archive's format by its extension or `archive=`, and `<hash>` is the first 16
+  hex digits of the location's SHA-256, so a location the registry changes is a new link. The
+  archive is planned from the download step's cached answer, which keeps the registry's own
+  location in `X-Cachedaddy-Upstream-Get`; a link whose hash or file is not that location's is a
+  404. It is fetched without the subdirectory and the client's own `archive` and `checksum`
+  arguments, verified when `checksum=sha256:<hex>` names its digest, and kept.
+- **A git repository over HTTP** (`git::https://<host>/<path>`, or GitHub's shorthand
+  `github.com/<owner>/<repo>`) on a host `git` names: `git::<git cache><path>`, the rest kept, so
+  the clone goes through cachedaddy's git cache (see *git*). Both public registries name their
+  modules as `git::https://github.com/...?ref=<commit or tag>`.
+
+Anything else is left as the registry named it, and the client fetches it there: a git host with
+no cache in `git`, `git::ssh://` and `git@` sources, `s3::`, `gcs::`, `hg::`, an archive on another
+host. Without `git`, a public registry's module is cloned from GitHub directly; the module's
+version listing and location still come through the cache.
+
+**Credentials.** Client credentials never go upstream (R22). The cache's `fetch.headers` go to
+the APIs of registries with `credentials = true` only (`Protocol::upstream_credentials`), never
+to another registry or a download host; a module archive below a credited registry's own API is
+that registry's and gets them.
+
+**Clients.** HTTPS is mandatory for a network mirror: both CLIs refuse a mirror URL of any other
+scheme. In `~/.terraformrc` (terraform) or `~/.tofurc` (tofu):
+
+```hcl
+provider_installation {
+  network_mirror {
+    url = "https://cache.example.org/terraform/providers/"
+  }
+}
+```
+
+For modules, a `host` block replaces the registry's service discovery with the cache's modules
+base for that host. Both CLIs read `host` blocks from their configuration (it is in their CLI
+configuration loaders, not in their published documentation). The block replaces the whole
+discovery document, so it names the registry's own `providers.v1` too, for a provider the mirror
+does not cover:
+
+```hcl
+host "registry.terraform.io" {
+  services = {
+    "modules.v1"   = "https://cache.example.org/terraform/modules/registry.terraform.io/"
+    "providers.v1" = "https://registry.terraform.io/v1/providers/"
+  }
+}
+```
+
+```hcl
+host "registry.opentofu.org" {
+  services = {
+    "modules.v1"   = "https://cache.example.org/terraform/modules/registry.opentofu.org/"
+    "providers.v1" = "https://registry.opentofu.org/v1/providers/"
+  }
+}
+```
+
+Checked with terraform 1.17.3 and OpenTofu 1.13.11 (`tests/e2e/terraform.sh`): `init` of
+hashicorp/aws 6.75.0, random 3.9.1 and null 3.3.2 and the registry module cloudposse/label/null
+0.25.0 (a `git::` source on GitHub, cloned through the git cache), cold and warm, its lock file
+agreeing with a direct `init`'s and a direct lock file left unchanged; 16 parallel cold inits
+fetching each object upstream once.
+
+**Checked against:** HashiCorp's and OpenTofu's provider network mirror protocol (the two paths,
+`application/json`, `versions`, `archives` keyed `<os>_<arch>`, `url` relative to the document,
+`hashes` optional, HTTPS only), provider registry protocol (`providers.v1`, `versions` with
+`platforms`, the download document's `download_url` (relative to the document), `shasums_url`,
+`shasums_signature_url`, `shasum` and `signing_keys`, the `sha256sum` format) and module registry
+protocol (`modules.v1`, the version listing, the download step's 204 and `X-Terraform-Get`, and in
+OpenTofu's the 200 with a JSON `location`, read first; a location starting with `/`, `./` or `../`
+resolved against the download URL); Terraform's dependency lock file documentation (`zh:` is the
+`.zip`'s SHA-256, `h1:` is over the package's contents, a mirror install records the installed
+platform's checksum only); both CLIs' sources for the mirror's `application/json` check, the
+HTTPS-only mirror, the `host` block and the lock file's hashes (`zh:` recorded only from a signed
+source); registry.terraform.io's and registry.opentofu.org's discovery documents, version
+listings, download documents (releases.hashicorp.com, GitHub releases) and module download steps
+on 2026-12-04.
+
 ## GitHub Actions cache
 
 `cachedaddy-proto-actions`, `type = "actions"` (R11): the cache service v2 that `actions/cache`,
@@ -3992,7 +4539,7 @@ hostname (`path_prefix = "/"`, the default).
 | `POST /twirp/github.actions.results.api.v1.CacheService/CreateCacheEntry` | reserve a key and version in the token's writable scope | `{"ok":true,"signed_upload_url":...}`; twirp `already_exists` (409) if reserved or committed, as GitHub answers (BuildKit tolerates only that); `permission_denied` (403) `cache write denied: ...` for a read-only token (a low-trust trigger's) |
 | `POST .../FinalizeCacheEntryUpload` | commit the upload, `size_bytes` checked | `{"ok":true,"entry_id":"<n>"}`; `not_found` with no upload, `invalid_argument` on a size mismatch, `already_exists` |
 | `POST .../GetCacheEntryDownloadURL` | match the key and restore keys | `{"ok":true,"signed_download_url":...,"matched_key":...}`, or `{"ok":false,...}` for a miss; `permission_denied` `cache read denied: ...` for a write-only token |
-| `POST /twirp/<any other service>/...` | the artifact service and anything else on the results URL | forwarded to `results_upstream` with the job's token (R22's one exception), streamed back |
+| `POST /twirp/<any other service>/...` | the artifact service and anything else on the results URL | forwarded to `results_upstream` with the job's token (R22's one exception), streamed back; a twirp `unavailable` (502) when GitHub does not answer, and 503 at once for `connect_timeout` after that (see *The artifact calls* below) |
 | `PUT /upload/<payload>?sig=...` | Azure `Put Blob` (no `comp`), `Put Block` (`comp=block&blockid=`), `Put Block List` (`comp=blocklist`, XML) | `201 Created` with `ETag`, `Last-Modified`, `x-ms-request-id`, `x-ms-version`; Azure's XML errors (`InvalidBlockList` for a block never uploaded, `BlobNotFound` for an expired or committed upload, `RequestBodyTooLarge` past `max_entry_size`, `AuthenticationFailed` for a bad or expired URL) |
 | `GET`/`HEAD /download/<payload>?sig=...` | the committed entry's bytes | `200`, or `206` for `x-ms-range` (preferred, as Azure does: BuildKit resumes with it alone) or `Range` |
 
@@ -4029,25 +4576,97 @@ working). The URLs name the cache by the alias the client used.
 | `in_global_budget` | `false` | whether `[limits] max_size` may evict the cache too; by default only its own limits do, since the data cannot be refetched |
 | `results_upstream` | `https://results-receiver.actions.githubusercontent.com` | where the other twirp calls go: `https` on `*.actions.githubusercontent.com` only, the one host the token may reach |
 
-**Job tokens** (`[cache.job_token] type = "github"`). What a runtime token is, decoded from a
-real run on 2026-11-29: `RS256` with a `kid`; `iss` exactly `https://token.actions.githubusercontent.com`
-(also for enterprises with a custom OIDC issuer), whose discovery document names the key set
-that verifies it; one token for the whole job, never refreshed per step, valid from 5 minutes
-before it is issued until the job's `timeout-minutes` plus 10 minutes after; `aud` a per-run
-`vso:<guid>`, so not checked; `repository_id`; and `ac`, a JSON string of
+**Job tokens** (`[cache.job_token] type = "github"`). GitHub documents the OIDC ID token a job
+may request (`id-token: write`, [OpenID Connect reference](https://docs.github.com/en/actions/reference/security/oidc):
+issuer `https://token.actions.githubusercontent.com`, discovery at
+`<issuer>/.well-known/openid-configuration`, audience by default the repository owner's URL or
+whatever the job asks for) but not the runtime token (`ACTIONS_RUNTIME_TOKEN`) that the
+toolkit sends to the results service. What a runtime token is, decoded from real runs on
+2026-11-29 (a hosted runner) and 2026-12-04 (a self-hosted one): `RS256` with a `kid`; `iss`
+exactly `https://token.actions.githubusercontent.com` (also for enterprises with a custom OIDC
+issuer), the ID token's issuer, and signed by the same key set (`<issuer>/.well-known/jwks`,
+four keys on 2026-12-04; both tokens of one job verified against it); one token for the whole
+job, never refreshed per step, valid from 5 minutes before it is issued until the job's
+`timeout-minutes` plus 10 minutes after; `aud` `vso:6ffd4cd6-bd3a-44a6-86cc-bded83adaed8` in
+every run seen (jobs, runs and runner kinds apart; GitHub does not say it is fixed); `scp`, a
+space-separated list holding `Actions.Results:<plan>:<job>` (and `Actions.Runner`,
+`Actions.UploadArtifacts`, `generate_id_token`, `Actions.GenericRead`); `repository_id` and
+`repository_owner_id`; and `ac`, a JSON string of
 `[{"Scope":"refs/heads/main","Permission":3}]`, bit 1 read, bit 2 write, in the issuer's order
 (the job's own ref, then its base and default branches; a pull request's own ref is
 `refs/pull/<n>/merge`; a low-trust trigger, `pull_request_target`, `issue_comment` or a fork's
 `workflow_run`, gets the default branch read-only unless the job declares `cache-mode: write`).
-The validator checks the signature against the key the `kid` names (a token without one is
-refused when the set has several keys; a key published for another `alg` or `use` is not used),
-`iss` exactly, `exp` and `nbf` with `leeway`, and requires `ac` scopes and `repository_id`.
+An ID token carries `repository_id`, `repository_owner_id` and any audience its job names
+(`vso:...` included), but never `scp` or `ac`, so the signature and issuer alone do not tell
+the two apart. The validator checks the signature against the key the `kid` names (a token
+without one is refused when the set has several keys; a key published for another `alg` or
+`use` is not used; only `RS256`, `RS384` and `RS512`, never `none`, HMAC or EC), `iss` exactly,
+`exp` and `nbf` with `leeway`, `aud` (a `vso:` audience, or exactly `audience` when set), a
+`scp` holding `Actions.Results:`, then requires `ac` scopes and `repository_id`. GitHub's issuer
+signs runtime tokens for every repository on github.com, so a valid token proves a job of *some*
+repository: a cache names the owners whose jobs may use it, `repository_owner_ids` (numeric:
+`gh api users/<owner> --jq .id`), or the repositories, `repository_ids`; without them any
+repository's job could store up to `max_size_per_repository`. **One of them is required** (a
+configuration error on `cache.<name>.job_token.repository_owner_ids` otherwise) unless the cache
+is reachable only from private addresses: its own `allow`, or the `allow` of every listener it
+answers on, lists only prefixes inside `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16` (RFC
+1918), `100.64.0.0/10` (RFC 6598, carrier NAT), `127.0.0.0/8`, `169.254.0.0/16`, `fc00::/7`
+(RFC 4193), `::1` or `fe80::/10` (an IPv4-mapped `::ffff:` prefix as its IPv4 one). Nothing else
+counts, an empty `allow` (everyone) included. `anonymous_from` does not enter into it: a cache
+with job tokens has no `auth`, and `anonymous_from` needs `auth`. Behind a proxy, `allow` judges
+the client address the trusted proxy forwards. Refusals are `401 unauthenticated` with the reason (`the token is for
+another audience: not an Actions runtime token`, `the token's repository owner is not one this
+cache serves`), never a claim's value.
 Keys come from OIDC discovery (whose `jwks_uri` must be on the issuer's origin), `jwks_url`, or
 a pinned `jwks_file` for a site without internet access, valid until GitHub rotates its keys.
 Fetched keys are refreshed every `refresh`, and fetched again for a token naming a key not seen
 yet, once for any number of such requests and at most once a `cooldown`; meanwhile, and while
 the issuer is unreachable with no keys yet, the answer is `unavailable` (503, which the toolkit
 retries), never acceptance.
+
+**The artifact calls make the cache a hard dependency of `upload-artifact`.** The patched runner
+has one results URL for everything at `ACTIONS_RESULTS_URL`: `@actions/cache` (v2) and
+`@actions/artifact` both read it, and no other variable splits them. So the artifact actions'
+twirp calls (`CreateArtifact`, `FinalizeArtifact`, `ListArtifacts`, `GetSignedArtifactURL`,
+`DeleteArtifact`) reach GitHub only through the cache: **while the cache is down, every
+`upload-artifact` and `download-artifact` of the patched runners fails**, where a cache miss
+alone would only slow a job. `@actions/artifact` gives up at once on a refused or reset
+connection (`ECONNREFUSED`, `ECONNRESET`, `ETIMEDOUT`, `ENOTFOUND`, `EHOSTUNREACH`; no retry),
+and retries 500, 502, 503, 504 and 429 five times, 8 s apart and growing by half each time
+(a 429's `Retry-After` in whole seconds instead). The artifact bytes themselves never pass
+through the cache: `CreateArtifact` and `GetSignedArtifactURL` answer signed Azure Blob URLs
+that the toolkit uploads to and downloads from directly. What the cache does to keep its share
+small:
+- **Forwarded as they come.** Each call is a small JSON request, read whole within
+  `max_request_body`, sent to `results_upstream` with the job's token on GitHub's own origin
+  only, and the answer streamed back without being stored. GitHub's answer, error or not, is
+  the client's as it is, `Retry-After` included; it starts no hold for other jobs (above,
+  *Holds*).
+- **Timeouts** are the cache's `fetch` table's: `connect_timeout`, `response_timeout` and
+  `read_timeout` (10 s, 30 s, 60 s by default; the example sets 5 s to connect, since GitHub
+  either answers quickly or not at all).
+- **Fail fast.** Once GitHub cannot be reached, the forwarded calls after it are answered 503 at
+  once, with a `Retry-After`, for `connect_timeout`, instead of each waiting it out again.
+- **Clear errors.** A call GitHub did not answer gets a twirp error the toolkit reads and shows:
+  `{"code":"unavailable","msg":"bad gateway: ... cannot be reached ..."}` (502), or the fail-fast
+  503 naming the origin and why; both are retried by the toolkit. Checked on 2026-12-04 with a
+  real runner and GitHub's address dropped for the cache's user: `upload-artifact` logged
+  "Attempt 1 of 5 failed with error: Failed request: (502) Bad Gateway: bad gateway: POST
+  https://results-receiver.actions.githubusercontent.com/...CreateArtifact: connect failed: ...
+  no connection within 10000ms", then attempt 2 was answered 503 "could not be reached a moment
+  ago" in 0.1 ms, while `actions/cache/save` in the same job saved as usual.
+- **Metrics.** `cachedaddy.forwarded` counts the calls by `cache` and `result`: `answered` (with
+  GitHub's `status`), `unreachable` and `failed_fast`; the forwarded requests are also in
+  `http.server.request.duration` and `http.client.request.duration` with `result` `pass`.
+  Alert on `unreachable` and `failed_fast`, and on the cache's own availability.
+
+**The forwarder cannot be turned off for some calls and not others.** Answering artifact calls
+with a redirect to GitHub does not work: the toolkit's HTTP client drops `Authorization` on a
+redirect to another host. A cache that refused them would only fail them faster. The choice is
+per runner: patched, its caches and artifacts both go through the cache (availability of the
+cache is availability of artifacts); unpatched, both go to GitHub (no self-hosted cache). Run the
+cache as replicas behind a load balancer where artifacts matter, and keep a runner group
+unpatched as the fallback for jobs that must not depend on it.
 
 **Matching** follows GitHub's: for each readable scope in the token's order, each key in order
 (the primary key, then the restore keys), the exact key, then the newest entry the key prefixes,
@@ -4061,6 +4680,72 @@ outside the global budget unless `in_global_budget` (see *Eviction*). On a singl
 lives on its disk: losing it is an accepted loss (R46), only cache misses for the next jobs, with
 no repair. Replicated, it lives in the shared blob store and PostgreSQL.
 
+**Uploads across replicas need no affinity.** The toolkit's save is several requests (reserve,
+up to eight `Put Block`s at once, `Put Block List`, finalize), and a load balancer may send each
+to a different replica. Nothing of an upload stays on the replica that took a request: a block's
+body is spooled to that replica's local spool only while it arrives and is hashed, then stored as
+a blob in the shared store and recorded in PostgreSQL (`p/<repository>/<upload>/block/<id>`)
+before the `201` goes out; the reservation, the joined upload (`.../whole`) and the committed
+entry are entries in PostgreSQL too, and every step reads them from there, not from a replica's
+hot index. So a `Put Block List` on one replica joins blocks stored by others, and a finalize on
+a third commits it. What replicas must share: the blob store (S3; a filesystem store per replica
+would lose each other's blocks), the PostgreSQL metadata store, and the same `signing_key`, which
+every replica checks the upload and download URLs with. Each replica needs spool room for the
+uploads in flight through it (64 MiB a block, 128 MiB a whole `Put Blob`, at most
+`max_entry_size`). The load balancer must pass the `Host` the runner sent, port included
+(nginx: `proxy_set_header Host $http_host`, not `$host`), or `X-Forwarded-*` from an address in
+`trusted_proxies`: the upload and download URLs are built from it, and the first real-runner run
+behind nginx with `$host` had every upload sent to port 80 (`connect ECONNREFUSED ...:80`).
+Checked in process (`an_upload_spread_over_replicas_is_joined_and_committed_on_any_of_them`)
+and with a real runner behind a round-robin load balancer (`tests/e2e/actions.sh replicas`).
+
+**Sizing.** GitHub's 10 GB a repository is a hosted service's ration, not a recommendation: a
+repository whose working set is larger evicts entries before the jobs that would restore them
+run, and every job then saves again (writes go up as hits go down). On a self-hosted cache the
+limits are the operator's, and four of them act on the Actions cache, in this order each
+eviction pass (*Eviction*):
+
+| Limit | Key | What it bounds | Past it |
+|---|---|---|---|
+| idle | `idle` (or the cache's `max_idle`), default `7d` | how long an unused entry stays | it goes, whatever the sizes |
+| one cache | the cache's own `max_size`, default none | all repositories together: the Actions cache's budget | the least recently used entries of the whole cache go, down to `low_water` |
+| per repository | `max_size_per_repository`, default `10GiB` | one repository, so a busy one cannot push the others out | that repository's least recently used entries go, down to `low_water` |
+| global | `[limits] max_size` | every other cache; the Actions cache only with `in_global_budget = true` | the least recently used blobs go |
+
+With the default `in_global_budget = false` nothing but these limits (and a full disk's
+emergency round) removes Actions entries, so set the cache's own `max_size`: without it the
+Actions cache is bounded only by `max_size_per_repository` times the number of repositories that
+write to it. With `in_global_budget = true` it competes with the refetchable caches for the
+global budget instead, which is rarely what is wanted for data that cannot be fetched again.
+
+How much each repository holds, with `W` the bytes it saves a day, `D` the idle time in days and
+`L` the limit per repository: `min(L, W × D)`, since what is not restored within `D` goes and the
+rest stays up to `L`. Choose `L` from the working set, not the write rate: the entries the
+repository's jobs restore in a week (each pipeline's keys times their size, for the default
+branch and each branch or pull request active at once), plus half again for keys whose version
+changes (lockfile updates, toolchain bumps). BuildKit's `type=gha` with `mode=max` is usually
+the largest part, 5 to 30 GB for one image's layers. The cache's `max_size` is then the sum of
+those shares, with headroom; the disk (or the bucket's quota) needs, beyond `max_size`:
+
+- the uploads in flight, spooled locally before they are stored: concurrent saves times their
+  size, up to `max_entry_size` each;
+- the blocks of uploads joined within the last `[eviction] orphan_grace` (`10m` by default: an
+  upload in blocks takes twice its size until the sweep frees its blocks);
+- the other caches' `[limits] max_size`.
+
+| | Formula | Example: a CI saving 20 to 250 GB a day across 40 repositories |
+|---|---|---|
+| per-repository limit `L` | working set × 1.5 | the busiest repositories restore about 25 GB a week (BuildKit layers, toolchains): `L = 40GiB` |
+| busy repository's share | `min(L, W × D)` | 60 GB a day × 7 days, capped: 40 GiB, for each of the 6 busiest: 240 GiB |
+| quiet repository's share | `min(L, W × D)` | 0.5 to 5 GB a day × 7: 3.5 to 35 GiB; 34 of them, about 250 GiB together |
+| the cache's `max_size` | sum of shares + 10% | `max_size = "550GiB"`; it drains to 95%, about 520 GiB, when passed |
+| disk for it | `max_size` + spool + orphaned blocks | 550 GiB + 16 saves at once × 2 GiB + ten minutes of joined blocks (a few GiB) ≈ 600 GiB |
+
+A cache that keeps hitting its `max_size` (`cachedaddy.evictions` with `reason="max-size"` on
+it every pass) evicts entries younger than `idle`: raise it, or lower `idle` so dead entries go
+sooner; one repository's `reason="repository-size"` evictions mean its `L` is below its working
+set. [examples/actions.toml](examples/actions.toml) carries this example's settings.
+
 **Pointing runners at the cache.** The stock runner writes `ACTIONS_RESULTS_URL` from the job's
 system connection into each action's environment after the step's own (`NodeScriptActionHandler`
 and `ContainerActionHandler` in actions/runner), so neither a workflow's `env:`, `$GITHUB_ENV`,
@@ -4072,9 +4757,54 @@ unused name and the variable comes from the runner's own environment, set in its
 `ACTIONS_RESULTS_URL=https://actions-cache.example.org/`. Checked against actions/runner
 v2.338.2 (2026-10-26). Register the runner with `./config.sh --disableupdate`, since a
 self-update would bring back the stock binary (and send caches to GitHub again); patch each new
-release. Container actions (`runs: using: docker`) get only the variables the runner passes, so
-they lose the cache (falcondev's issue #126 reports it; not checked here); JavaScript and composite actions, and BuildKit through
-`docker/setup-buildx-action`, keep it. The runner sets `ACTIONS_CACHE_SERVICE_V2` from the job
+release.
+
+**How long a runner may go without updating.** GitHub states two windows, and the shorter is the
+one to plan for:
+- The changelog of 2026-06-12, *[Minimum version enforcement timeline for self-hosted
+  runners](https://github.blog/changelog/2026-06-12-github-actions-minimum-version-enforcement-timeline-for-self-hosted-runners/)*,
+  for github.com (Enterprise Cloud, and Enterprise Cloud with data residency; not Enterprise
+  Server): runners must keep "installing each new runner release within 30 days of its
+  publication"; one that is not updated within 30 days of an update becoming available, "the
+  GitHub Actions service will stop queuing jobs to it". Full enforcement began on
+  2026-07-31 (data residency) and 2026-09-25 (Enterprise Cloud), after brownouts that first
+  blocked registration, then jobs. Registering at all needs v2.329.0 or later. Runners that
+  update themselves meet it "as long as they can reach the update service"; with
+  `--disableupdate`, upgrading is the operator's job.
+- The reference, *[Self-hosted runners: runner software updates on self-hosted
+  runners](https://docs.github.com/en/actions/reference/runners/self-hosted-runners)*, still says
+  "you must update your runner version within 63 days of a newer version being made
+  available", after which "the GitHub Actions service will not assign jobs to it".
+- Both say a critical security update stops jobs at once: "the service will not assign jobs
+  until the runner is updated".
+
+At the deadline nothing fails loudly on the runner: it stays registered and online, and GitHub
+stops giving it jobs, which wait in the queue for another runner with the labels, or until they
+time out. So a patched fleet needs a routine within the 30 days: when actions/runner publishes a
+release, install it, run `scripts/patch-actions-runner.sh` (it refuses a release whose
+`Runner.Worker.dll` no longer holds the one string, and then the patch must be checked again),
+and restart the runner. Releases have come every two to six weeks (v2.336.0 2026-07-20, v2.337.0
+2026-08-26, v2.338.0 2026-10-06, v2.338.1 2026-10-22, v2.338.2 2026-10-26).
+
+**Container jobs and container actions.** The patch moves `ACTIONS_RESULTS_URL` from the job's
+variables to the runner's own environment, and a container gets only the job's: in a job with
+`container:` the runner runs every step, JavaScript actions included, with `docker exec -e` of
+the job's variables, and a container action (`runs: using: docker`, `uses: docker://...`) with
+`docker run -e` of them. Checked on 2026-12-04 with runner v2.338.2 and Docker 29.1.3: with the
+patch alone, both see `ACTIONS_RESULTS_URL` unset (and GitHub's URL as `ACTIONS_RESULTS_ORL`), and
+`actions/cache` in a container job fails to save and to restore ("An internal error has occurred
+in cache backend"; the job goes on, uncached). The patch script therefore also installs a job
+started hook (`ACTIONS_RUNNER_HOOK_JOB_STARTED=<runner>/cachedaddy-job-started.sh` in the
+`.env`), which writes `ACTIONS_RESULTS_URL` to `$GITHUB_ENV`: the hook runs on the host before the
+first step, and from then on the variable is one of the job's, which the runner passes into
+containers. With it, the same container job saved and restored through the cache
+(`cache-hit=true`) and the container action saw the cache's URL. Its marks: each job's log says
+"A job started hook has been configured by the self-hosted runner administrator", and each step's
+`env:` listing shows `ACTIONS_RESULTS_URL` (not a secret). A runner that already has a job started
+hook keeps it, and the script says which line to add to it. A container reaches the cache through
+Docker's network: by an address or a name in DNS, not a name only in the runner host's
+`/etc/hosts`. JavaScript and composite actions on the host, and BuildKit through
+`docker/setup-buildx-action` (which passes the runner's variables to BuildKit), need no hook. The runner sets `ACTIONS_CACHE_SERVICE_V2` from the job
 (github.com set it in the runs checked on 2026-11-29); without it the toolkit falls back to v1,
 which the cache does not serve.
 
@@ -4082,7 +4812,8 @@ which the cache does not serve.
 |---|---|
 | `actions/cache`, `actions/cache/restore`, `actions/cache/save`, `setup-node`, `setup-python`, `setup-go`, `setup-java` and every `@actions/cache` user | the patched runner with `ACTIONS_RESULTS_URL` in its `.env`; nothing in workflows |
 | BuildKit `type=gha` (`docker/build-push-action` with `cache-from`/`cache-to: type=gha`) | the same; `docker/setup-buildx-action` passes the runner's variables to BuildKit |
-| `upload-artifact`, `download-artifact` | the same; their calls are forwarded to GitHub (`results_upstream`) |
+| a job with `container:`, and container actions (`runs: using: docker`, `uses: docker://...`) | the same, with the job started hook the patch script installs: without it they lose the cache (checked 2026-12-04, above) |
+| `upload-artifact`, `download-artifact` | the same; their calls are forwarded to GitHub (`results_upstream`), so they fail while the cache is down (*The artifact calls* above) |
 
 ## TLS and access
 
@@ -4360,7 +5091,7 @@ sections like exporters; a cache names the ones whose principals may use it. Two
 
 ```toml
 [[auth]]
-name = "staff"                 # default: the type
+name = "local"                 # default: the type
 type = "static"
 
 [[auth.principals]]
@@ -4377,7 +5108,7 @@ password_hash = "$argon2id$v=19$m=19456,t=2,p=1$..."   # `cachedaddy hash-passwo
 name = "npm"
 type = "npm"
 hosts = ["npm.cache.example.org"]
-auth = ["staff"]               # any listed scheme allowing is enough
+auth = ["local"]               # any listed scheme allowing is enough
 
 [[listener]]
 address = "[::]:443"
@@ -4386,7 +5117,7 @@ auth_failures = { max = 10, per = "1m" }   # the default
 
 - **Principals.** A name (1 to 64 of ASCII letters, digits, `.`, `_`, `-`, `@`) and a token, a
   password hash, or both. Every secret key is a secret (`<key>_file`, `CACHEDADDY_*`:
-  `CACHEDADDY_AUTH__STAFF__PRINCIPALS__CI__TOKEN`), printed redacted by `check-config`. Errors
+  `CACHEDADDY_AUTH__LOCAL__PRINCIPALS__CI__TOKEN`), printed redacted by `check-config`. Errors
   are reported when the configuration loads, keyed by scheme and principal.
 - **Tokens** are machine secrets of at least 16 characters, kept as their SHA-256: with that much
   entropy a fast hash cannot be reversed, and the check costs one SHA-256 per request. Two
@@ -4403,7 +5134,7 @@ auth_failures = { max = 10, per = "1m" }   # the default
   connections it accepts after a reload; the refusal counts themselves survive reloads.
 
 **Anonymous networks.** A cache's `anonymous_from` lists address prefixes whose requests need
-no credential, while everyone else authenticates: the office or the CI network reads freely,
+no credential, while everyone else authenticates: the internal or the CI network reads freely,
 the internet signs in.
 
 ```toml
@@ -4411,7 +5142,7 @@ the internet signs in.
 name = "npm"
 type = "npm"
 hosts = ["npm.cache.example.org"]
-auth = ["staff"]
+auth = ["local"]
 anonymous_from = ["10.20.0.0/16", "2001:db8:20::/48"]
 ```
 
@@ -4479,7 +5210,7 @@ repository_owner = "example-org"
 name = "npm"
 type = "npm"
 hosts = ["npm.cache.example.org"]
-auth = ["staff", "sso", "actions"]
+auth = ["local", "sso", "actions"]
 ```
 
 - **Verification.** A token is a compact JWS whose `alg` is one of `algorithms`: `RS256`,
@@ -4669,6 +5400,8 @@ Composer's `auth.json` and apt's `auth.conf`; curl, pip and uv match the host na
 | go | go | `~/.netrc` (go's default `GOAUTH=netrc`): `machine cache.example.org login ci password $TOKEN`, the port included when there is one; go sends credentials only over HTTPS |
 | crates | cargo | the cache's `auth_required = true`; `.cargo/config.toml`: `[registries.cache] index = "sparse+https://cache.example.org/crates/"`, `[source.crates-io] replace-with = "cache"`, `[registry] global-credential-providers = ["cargo:token"]`; and `CARGO_REGISTRIES_CACHE_TOKEN=$TOKEN` (or `cargo login --registry cache`). cargo asks for `config.json` without the token, takes the 401, and sends the token from then on |
 | composer | Composer | `auth.json` (or `COMPOSER_AUTH`): `{"bearer": {"cache.example.org": "$TOKEN"}}`, or `{"http-basic": {"cache.example.org": {"username": "ci", "password": "$TOKEN"}}}` |
+| rubygems | Bundler | `bundle config set --global cache.example.org ci:$TOKEN` (or `BUNDLE_CACHE__EXAMPLE__ORG=ci:$TOKEN`), which Bundler sends to that host as a source or as a mirror (`Basic`) |
+| rubygems | RubyGems | the user and token in the source's URL: `gem sources --add https://ci:$TOKEN@cache.example.org/rubygems/` |
 | git | git | the user and token in the URL (`https://ci:$TOKEN@cache.example.org/git/...`, or an `insteadOf` base), or a credential helper (`git credential approve`); git answers the challenge |
 | tuf | cosign | `cosign initialize --mirror https://ci:$TOKEN@cache.example.org/tuf` |
 
@@ -4723,9 +5456,13 @@ the client's request is answered from it alone. The evictor's:
 `cachedaddy.evictions` (entries, with `cache`, `ecosystem` and `reason`: `idle-age`,
 `max-size`, `budget`, `disk-full`, `missing-blob`), the gauges `cachedaddy.storage.used` (in
 `By`, per `cache`, and without `cache` the total, orphans included) and
-`cachedaddy.orphans.pending` (`By` of orphans waiting out the grace), and the counters
-`cachedaddy.orphans.deleted` and `cachedaddy.reconciled` (with `result`: `stray-blob` or
-`missing-blob`); the gauges are recorded at the end of every pass.
+`cachedaddy.orphans.pending` (`By` of orphans waiting out the grace) and
+`cachedaddy.orphans.grace` (`s`, the grace in effect at the last sweep: shorter after an early
+sweep), and the counters `cachedaddy.orphans.deleted`, `cachedaddy.orphans.early_sweeps` (sweeps
+that deleted orphans before their grace was out, with `trigger`: `free-space` or `disk-full`),
+`cachedaddy.orphans.deleted_early` (their `By`) and `cachedaddy.reconciled` (with `result`:
+`stray-blob` or `missing-blob`); the gauges are recorded at the end of every pass (the grace by
+the replica that swept).
 `http.client.request.duration` is recorded per upstream hop, to the response head, or for a
 fetched 200 (or a part's 206) to the end of its body, with `server.port`, `cache` and
 `ecosystem` besides the conventions' attributes, and `error.type` `connect`, `request`,
@@ -5191,9 +5928,9 @@ secrets as `"<redacted>"` (or `"<redacted, read from /path>"`, see *Secrets from
 | `[touches]` | `interval`: how often last-used times are written (default `60s`) |
 | `[stats]` | `interval`: how often counts are flushed to the metadata store (default `60s`, at least `1s`); `hourly_retention` (default `7d`), `daily_retention` (default `90d`); `max_groups`: groups counted on their own per cache and bucket (default `1000`, the rest `~other`); `clients`: named address prefixes, `{ ci = ["10.1.0.0/16"] }`; `bucket`: an hour's length (default `1h`; shorter only for tests). See *Stats history* |
 | `[min_age]` | `age` (none) and `mode` (`enforce` or `report`): the minimum release age of every cache whose protocol supports one and that sets none of its own (see *Minimum release age*) |
-| `[eviction]` | `interval`: how often the evictor runs (default `5m`, at least `1s`); `low_water`: the percentage of a size limit usage is brought down to once past it (default `95`, 1 to 100); `orphan_grace`: how long an unreferenced blob is kept before it is deleted (default `10m`); with replicas it also sets when a read is leased (after half of it) and how long the hot index serves an entry before reading the store again (a quarter, at most a minute), so keep it well above a coordinator round trip and the replicas' clock skew. The limits are `[limits] max_size` and each cache's `max_size` and `max_idle` |
+| `[eviction]` | `interval`: how often the evictor runs (default `5m`, at least `1s`); `low_water`: the percentage of a size limit usage is brought down to once past it (default `95`, 1 to 100); `orphan_grace`: how long an unreferenced blob is kept before it is deleted while the blob store has room (default `10m`); `orphan_grace_min`: the shortest it gets short of room (default `1m`, at least `1s`; an `orphan_grace` shorter than it is the floor instead); with replicas the floor also sets when a read is leased (after half of it) and how long the hot index serves an entry before reading the store again (a quarter, at most a minute), so keep it well above a coordinator round trip and the replicas' clock skew; `free_space_low`: below this much room in the blob store, orphans go early, oldest first, down to `orphan_grace_min` (default `"10%"` of the store's size, 0 to 50, or a size such as `"20GiB"`; `"0%"` turns it off, a full disk still sweeps early); `capacity`: how much the blob store may hold, orphans included, for a store that cannot report its room (S3) or to keep a filesystem store off part of its disk (default none; more than 0, and more than a `free_space_low` given as a size). See *Eviction*, *Short of room* and *Sizing the disk*. The limits are `[limits] max_size` and each cache's `max_size` and `max_idle` |
 | `[[cache]]` | `name`; `type`: the protocol plugin; `hosts`: at least one, the rest aliases; `path_prefix` (default `/`); `listeners`: the `[[listener]]` names it answers on (default every listener; see *Caches per listener*); `allow`; `max_size`; `max_idle`; `max_request_body` (default `1MiB`); `fetch`, a table: `connect_timeout` (`10s`), `response_timeout` (`30s`), `read_timeout` (`60s`), `max_redirects` (`5`, at most 20), `redirect_hosts` (none), `redirect_private` (none: address prefixes a redirect or token realm on another host may reach although not public, see *The fetcher*), `negative_ttl` (the protocol's), `stale_if_error` (`1d`), `revalidate_timeout` (none: wait for every revalidation), `rate_limit_hold` (`1m`: a 429 without `Retry-After`), `max_hold` (`1h`; `0ms` turns holds on upstreams off), `headers` (upstream credentials, secrets), `trace_context` (`false`: send `traceparent` to the upstream's own origin, see *Exporters*), `parts` (`4`, from 1 to 16: connections per object fetched in parts), `part_size` (`16MiB`, at least `1MiB`), `parts_above` (`64MiB`; see *The fetcher*, *Parts*), `upstreams` (none: timeouts per upstream URL prefix, each of the three keys, the rest the table's; see *The fetcher*, *Upstream client*); `job_token`, a table: the cache's job-token validator, `type` and its keys (see below); `auth`: the `[[auth]]` schemes whose principals may use it (none: anonymous); `anonymous_from`: address prefixes admitted without a credential on a cache with `auth` (none; see *Client authentication*); `min_age`, a table: `age`, `mode`, `exempt`, `packages`, each falling back to `[min_age]` (see *Minimum release age*); `deny`: versions never served, `<package>@<version>` or `<package>@*`, and `deny_file`: a file of more, one a line, read again on every reload (see *Version denylist*). Every other key is the plugin's |
-| `[cache.job_token]`, `type = "github"` | the Actions cache's job-token validator (`cachedaddy-auth-github`): `issuer` (`https://token.actions.githubusercontent.com`, which a runtime token's `iss` must equal exactly); `jwks_url` (none: the issuer's discovery document names it); `jwks_file` (none: a pinned key set for a site without internet access, never fetched, valid until the issuer rotates its keys); `leeway` (`60s`, the clock skew allowed on `exp` and `nbf`); `refresh` (`1h`); `cooldown` (`30s`, the least time between fetches for tokens naming unknown keys); `timeout` (`10s`) |
+| `[cache.job_token]`, `type = "github"` | the Actions cache's job-token validator (`cachedaddy-auth-github`): `issuer` (`https://token.actions.githubusercontent.com`, which a runtime token's `iss` must equal exactly); `jwks_url` (none: the issuer's discovery document names it); `jwks_file` (none: a pinned key set for a site without internet access, never fetched, valid until the issuer rotates its keys); `leeway` (`60s`, the clock skew allowed on `exp` and `nbf`); `refresh` (`1h`); `cooldown` (`30s`, the least time between fetches for tokens naming unknown keys); `timeout` (`10s`); `audience` (none: `aud` must be a results-service `vso:` audience; set, exactly this); `repository_owner_ids` and `repository_ids` (numeric ids, as numbers or strings; one of them required unless the cache is reachable only from private prefixes, see *Job tokens*) |
 | `[blob]`, `[metadata]` | `type`, then the plugin's keys. Both required. `type = "fs"`: `path`. `type = "s3"`: see *Blob store*, *S3*. `type = "redb"`: `path`; `cache_size` (default `64MiB`). `type = "postgres"`: `url` (a secret) or `host`, `hostaddr`, `port`, `user`, `password` (a secret), `database`, each else from libpq's `PG*` variables; `schema` (default `cachedaddy`); `tls` (`verify-full`, `verify-ca`, `require`, `disable`; default `verify-full`); `ca_file`; `pool` (`max_connections` 16, `min_connections` 0, `acquire_timeout` `10s`, `idle_timeout` `10m`, `max_lifetime` `30m`, `statement_timeout` `30s`): see *Metadata store* |
 | `[coordination]` | `type`: `in-process` (the default when the section is left out; no keys) or `postgres`: `lease` (default `30s`, at least `1s`), `owner` (what other replicas are told holds a lease; default the host name and process id; with `[internal]`, set from it and refused here), and the connection keys of `[metadata] type = "postgres"`: see *Coalescing* |
 | `[[exporter]]` | `name` (default: the `type`); `type`; `queue_size` (default 2048, per signal), `batch_size` (512), `batch_interval` (`5s`), `timeout` (`10s`, per push), `ca_file` (PEM certificates trusted besides the Mozilla roots); then the plugin's keys (see *Exporters*) |
@@ -6146,7 +6883,7 @@ removed with a `RequestHeaderModifier` filter (`remove: ["X-Forwarded-Host"]`).
 | `cachedaddy-conformance` | the shared test suite for each trait |
 | `cachedaddy-core` | listeners, router, request pipeline, admin endpoints, metrics, the fetcher (coalescer, upstream client, spool, freshness, hot index, memory budget, touches), the pins, the evictor with the built-in policies, the orphan sweep and startup reconciliation, the in-process coordinator, the stats history, and the `Certificates` resolvers listeners take |
 | `cachedaddy-acme` | ACME: the manager (one task per certificate), orders, the DNS lookups around a challenge, its state in the metadata store; in every build, beside the core |
-| `cachedaddy-proto-{http,oci,apt,rpm,apk,npm,pypi,maven,go,crates,composer,git,actions,tuf}` | protocol plugins, one per ecosystem |
+| `cachedaddy-proto-{http,oci,apt,rpm,apk,npm,pypi,maven,go,crates,composer,rubygems,git,actions,tuf,helm,nuget,terraform}` | protocol plugins, one per ecosystem |
 | `cachedaddy-mirror` | what the mirror-by-path protocols (apt, rpm, apk) share: repository paths, upstream lists, path allowlists, request paths, proxy-mode matching |
 | `cachedaddy-blob-{fs,s3}` | blob stores |
 | `cachedaddy-meta-{redb,pg}` | metadata stores |
@@ -6291,6 +7028,7 @@ docs.rs page or repository. Only what is listed here was verified.
 | opendal | 0.59.5 (2026-10-18) | fs and s3 services, `read_with().range()`, chunked concurrent writers; docs.rs build of 0.59.5 failed | alternative |
 | sha2 | 0.11.2 (2026-11-25) | RustCrypto, maintained; `Sha256`, `Sha512` | SHA-256, and SHA-512 for an expected digest in it; built with `opt-level = 3` in test builds too, where unoptimised hashing is slow |
 | sha1 | 0.11.0 (2026-03-27), already in the build through sqlx | RustCrypto, the same `Digest` trait as sha2 | SHA-1, only for an expected digest in it (Maven's `x-checksum-sha1`, npm's older `integrity`) |
+| md-5 | 0.11.0 (2026-03-27), MIT or Apache-2.0, already in the build through sqlx and object_store | RustCrypto, the same `Digest` trait as sha2 | MD5, only for the `ETag` of a RubyGems info file written without its held versions, which Bundler 2.4 checks as the file's MD5; never for integrity |
 | tokio-util | 0.7.20 (2026-10-09) | `io::ReaderStream::with_capacity` turns an `AsyncRead` into a stream of `Bytes`; `io::StreamReader` the reverse | ranged reads of the filesystem store; the coders of compressible documents |
 | serde_json | 1.0.154 (2026-10-11) | serde's JSON, one value per call (`to_writer`, `from_str`) | the metadata dump |
 | tempfile | 3.27.0 (2026-03-11) | `tempdir()` under `TMPDIR`, removed on drop; `tempfile_in(dir)`, a file unlinked at once (`O_TMPFILE` on Linux) | test directories; spool files |

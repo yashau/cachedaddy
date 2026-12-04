@@ -78,7 +78,7 @@ fn flush(hour: u64) -> StatsFlush {
             StatsRow {
                 start: at(hour),
                 cache: npm,
-                dimension: Dimension::Client("office".to_owned()),
+                dimension: Dimension::Client("apps".to_owned()),
                 counts: counts(2),
             },
         ],
@@ -396,7 +396,10 @@ async fn an_orphan_without_its_mark_is_orphaned_by_the_import() {
     let orphans = collect(store.orphans(std::time::SystemTime::now() + Duration::from_secs(1)))
         .await
         .unwrap();
-    assert_eq!(orphans, [digest]);
+    assert_eq!(
+        orphans.iter().map(|o| o.digest).collect::<Vec<_>>(),
+        [digest]
+    );
     assert_eq!(store.orphaned_size().await.unwrap(), 5);
     assert!(store.forget_orphan(digest).await.unwrap());
     assert_eq!(store.orphaned_size().await.unwrap(), 0);

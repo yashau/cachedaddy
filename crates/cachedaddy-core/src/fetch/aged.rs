@@ -789,7 +789,9 @@ impl Inner {
             size: document.body.len() as u64,
             headers,
             validators: Validators {
-                etag: None,
+                // The protocol's, for clients that check the bytes against it; else the core's,
+                // made of the digest when served.
+                etag: route.protocol.written_etag(base_plan, &document.body),
                 last_modified,
             },
             fetched_at: now,

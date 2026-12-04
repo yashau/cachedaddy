@@ -199,3 +199,24 @@ async fn the_probe_needs_the_objects_directory() {
     fs::write(dir.path().join("sha256"), b"not a directory").unwrap();
     assert!(store.probe().await.is_err(), "the objects path is a file");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn its_room_is_the_filesystems() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = FsBlobStore::open(dir.path().to_owned()).await.unwrap();
+    let space = store
+        .space()
+        .await
+        .unwrap()
+        .expect("a filesystem store knows its room");
+    assert!(space.total > 0, "{space:?}");
+    assert!(
+        space.available > 0 && space.available <= space.total,
+        "{space:?}"
+    );
+    fs::rename(dir.path().join("sha256"), dir.path().join("moved")).unwrap();
+    assert!(
+        store.space().await.is_err(),
+        "the objects directory is gone"
+    );
+}
