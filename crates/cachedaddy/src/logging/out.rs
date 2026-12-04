@@ -87,8 +87,15 @@ impl Out {
         direct: Box<dyn Write + Send>,
         limits: Limits,
     ) -> io::Result<(Self, Flush)> {
+        // Both buffers hold a batch from the start, so a line is copied into room that is
+        // already there: grown as lines arrive, the buffer was reallocated (and copied) a number
+        // of times that depended on how many lines a gather happened to take, which the clock
+        // decides.
         let shared = Arc::new(Shared {
-            state: Mutex::default(),
+            state: Mutex::new(State {
+                lines: Vec::with_capacity(limits.batch),
+                stopped: false,
+            }),
             ready: Condvar::new(),
             room: Condvar::new(),
             limits,
@@ -121,7 +128,7 @@ impl Shared {
     /// The writer: takes what gathered and writes it, until stopped and empty.
     fn write(&self, sink: &mut dyn Write) {
         let Limits { batch, gather, .. } = self.limits;
-        let mut taken = Vec::new();
+        let mut taken = Vec::with_capacity(batch);
         loop {
             let mut state = lock(&self.state);
             while state.lines.is_empty() && !state.stopped {

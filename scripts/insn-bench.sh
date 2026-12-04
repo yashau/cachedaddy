@@ -24,14 +24,15 @@ set -euo pipefail
 OUT=${INSN_OUT:-target/insn}
 THRESHOLD=${INSN_THRESHOLD:-2}
 RUNS=${INSN_RUNS:-1}
-# <scenario> <iterations of the short run> <of the long run>: the runs differ by 2e7 to 1.2e9
-# instructions, against setups that vary by a few thousand, so what varies per iteration is what
-# the iterations do (ten runs of each on a shared build VM: at most 0.75% apart; docs/design.md,
-# Testing). The short run's iterations also warm what the first ones fill (the hot index, the
-# pools).
+# <scenario> <iterations of the short run> <of the long run>: the runs differ by 4e7 to 6e8
+# instructions. A setup's count still varies a little with the kernel's timing (how many
+# readiness events a fill of the entry takes), tens of thousands of instructions in the large
+# hit's, so its long run is a thousand iterations longer too: a hit is cheap beside its setup
+# (ten runs of each on a shared build VM: docs/design.md, Testing). The short run's iterations
+# also warm what the first ones fill (the hot index, the pools).
 PLAN="hit-small 20 1020
 hit-fields 20 1020
-hit-large 10 260
+hit-large 10 1010
 fill 2 12"
 
 die() { echo "insn-bench: $*" >&2; exit 2; }
@@ -54,7 +55,14 @@ count() { # <binary> <scenario> <iterations>
   # The stores' scratch directory, on the disk OUT is on (the bench refuses a tmpfs); a run
   # exits without its teardown, so this deletes what it left.
   mkdir -p "$scratch"
-  if ! INSN_SCRATCH=$scratch valgrind --tool=cachegrind --cache-sim=no --cachegrind-out-file="$out" \
+  # The C library's allocator, with a thread cache that keeps up to 65,535 freed blocks of each
+  # small size (the default keeps 7) for the thread that freed them. Past seven, a block went
+  # back to the arena and the next allocation of its size searched the arena's bins, whose
+  # contents depend on how the process's threads (the log writer, the redb writer, the blocking
+  # pool) happened to interleave their allocations and frees: tens of thousands of instructions
+  # more or less in a run, for the same code. Kept in the cache, an allocation is the cache's few
+  # instructions whatever the threads did. (A tunable since glibc 2.26, its bound since 2.30.)
+  if ! GLIBC_TUNABLES=glibc.malloc.tcache_count=65535 INSN_SCRATCH=$scratch valgrind --tool=cachegrind --cache-sim=no --cachegrind-out-file="$out" \
       --log-file="$log" "$1" "$2" "$3" > /dev/null; then
     cat -- "$log" >&2
     die "$2 x $3 failed under Cachegrind"

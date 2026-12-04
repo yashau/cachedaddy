@@ -7132,8 +7132,11 @@ written without the formatting machinery. The line is then copied into a shared 
 rather than through the logging layer's own string (which the layer then writes empty, as
 nothing), that a thread of its own (`log-writer`) writes: the first line into an empty buffer
 wakes it, and it lets more join for up to 10 ms or until 64 KiB wait, then writes them in one
-`write`. Busy, one system call carries hundreds of lines, and a request's thread makes none. A
-line reaches stdout at most 10 ms after it is logged. The buffer holds at most 1 MiB: when the
+`write`. Busy, one system call carries hundreds of lines, and a request's thread makes none.
+The buffer and the one the writer swaps it with each hold 64 KiB from the start, so a line is
+copied into room already there rather than into a buffer reallocated as a gather grows (how
+many times depended on how many lines the clock let a gather take). A line reaches stdout at most
+10 ms after it is logged. The buffer holds at most 1 MiB: when the
 reader of stdout falls that far behind, logging waits for it, as a direct write would. At exit
 the buffer is written out before the process ends; anything logged after that is written directly.
 Pretty lines are written directly.
@@ -8687,11 +8690,27 @@ behind features; conformance suites are one crate every plugin's tests use.
   CPU, which has no SHA extensions, SHA-256 runs in software and is most of a fill's count, so the
   fill is also counted beside SHA-256. A scratch directory on tmpfs is refused: it cannot read
   without waiting, so a hit there is read and written instead of sent with `sendfile`.
-  Ten runs of each on a 32-CPU build VM shared with other builds: per small hit 76,179 to 76,500
-  instructions, per large hit 74,966 to 75,516, per fill 116,610,602 to 116,639,915 (beside
-  SHA-256, 4,289,011 to 4,309,440); at most 0.75% apart (what is left varies with the time a run
-  takes: the `date` field formatted once a second, the runtime's timer wheel). The 2% threshold is
-  nearly three times that. The counts differ between CPUs (the C library picks its copy and
+  The difference takes setup out only while the two runs' setups are the same work, and three
+  things made them differ with how the process's threads happened to interleave (each found by
+  comparing the per-function counts of two runs of one binary that counted differently): the
+  blocking pool started a thread whenever a task found none idle, a few hundred thousand
+  instructions each; the C library's allocator kept seven freed blocks of a size in a thread's
+  cache and sent the rest back to an arena, whose bins the next allocations searched at a cost
+  that depended on what the other threads had freed there; and the log writer's buffer grew as a
+  gather took lines, reallocated as many times as the clock let it take. One more thread, a
+  different heap or one more growth in one of the two runs moved a count per iteration by up to
+  2%, on unchanged code. So the bench's blocking pool has one thread, the script raises the
+  allocator's cache to 65,535 blocks a size (`GLIBC_TUNABLES`), and the log buffers hold a batch
+  from the start (*The JSON lines*). Ten runs of each on a 32-CPU build VM shared with other
+  builds, before and after: per small hit 41,652 to 42,014 (0.87% apart), then 41,648 to 41,655
+  (0.02%); with request and answer fields 48,331 to 48,503 (0.36%), then 47,883 to 47,890
+  (0.02%); per large hit 52,523 to 53,632 (2.1%), then 52,402 to 52,500 (0.19%); per fill
+  60,471,166 to 60,495,153, then 60,452,800 to 60,459,583 (beside SHA-256, 4,303,119 to 4,327,097,
+  then 4,284,753 to 4,291,527). What is left is the kernel's timing: how many readiness events
+  moving an entry over loopback takes, and the runtime's timer wheel and the `date` field, which
+  follow the clock. The large hit's long run is a thousand iterations longer than its short one,
+  like the small hits', so its setup's share of that (a fill of 4 MiB) weighs a quarter of what
+  it did. The 2% threshold is ten times the widest spread left. The counts differ between CPUs (the C library picks its copy and
   string routines by what the CPU offers), which is why the base is counted in the same job as
   the head, never against numbers from another machine. Valgrind counts a `rep movsb` or
   `rep stosb` once per byte it moves, where the CPU retires it as one instruction, and the C
