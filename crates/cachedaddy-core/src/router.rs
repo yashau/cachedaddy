@@ -2,6 +2,8 @@
 //! classification, then the [`Handler`]; and one access log line and one metric point per
 //! request, when its response body ends.
 
+mod addr;
+
 use std::net::IpAddr;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
@@ -915,9 +917,9 @@ impl Tap for Record {
         let entered = span.enter();
         info!(
             target: "cachedaddy::access",
-            method = %self.method,
+            method = self.method.as_str(),
             host = self.host.as_deref().unwrap_or(""),
-            path = %self.path,
+            path = self.path.as_str(),
             status = self.status,
             bytes = self.bytes,
             complete,
@@ -931,8 +933,8 @@ impl Tap for Record {
             min_age = self.min_age.map(|note| note.decision),
             min_age_held = self.min_age.map(|note| note.held),
             principal = self.principal.as_deref(),
-            client = %self.client,
-            trace_id = %self.trace_id,
+            client = addr::AddrText::new(self.client).as_str(),
+            trace_id = self.trace_id.as_str(),
             "request"
         );
         drop(entered);

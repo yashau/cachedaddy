@@ -2,28 +2,36 @@
 //! `tracing_subscriber`'s JSON format (`timestamp`, `level`, `fields`, `target`), without its
 //! generic serializer, which cost a third of a small cached answer's CPU in the access line alone.
 //! An event inside a span this layer sees goes to that format instead, which also writes the spans.
+//!
+//! A line is written to stdout's writer here, not through the `Writer` the layer hands over: that
+//! one is the layer's own `String`, which it would then copy to the writer, after this checked the
+//! line is UTF-8 to put it there. The layer then writes its buffer, empty, which is nothing.
 
 use std::cell::RefCell;
 use std::fmt::{self, Write as _};
+use std::io::Write as _;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use tracing::field::{Field, Visit};
-use tracing::{Event, Level, Subscriber};
+use tracing::{Event, Level, Metadata, Subscriber};
 use tracing_subscriber::fmt::format::{Format, Json, Writer};
-use tracing_subscriber::fmt::{FmtContext, FormatEvent, FormatFields};
+use tracing_subscriber::fmt::{FmtContext, FormatEvent, FormatFields, MakeWriter};
 use tracing_subscriber::registry::LookupSpan;
 
-/// The event format of stdout's JSON layer.
+/// The event format of stdout's JSON layer, which writes its lines to `out`: the layer's own
+/// writer.
 #[derive(Debug)]
-pub(crate) struct Lines {
+pub(crate) struct Lines<W> {
     /// For events in a span, and for a clock before 1970.
     spans: Format<Json>,
+    out: W,
 }
 
-impl Lines {
-    pub(crate) fn new() -> Self {
+impl<W> Lines<W> {
+    pub(crate) fn new(out: W) -> Self {
         Self {
             spans: Format::default().json(),
+            out,
         }
     }
 }
@@ -35,21 +43,71 @@ struct Scratch {
     /// A `Debug` value's text, before it is escaped into the line.
     text: String,
     stamp: Stamp,
+    /// The keys and target of the callsites this thread wrote lines for, made once each.
+    callsites: Vec<Rendered>,
+}
+
+/// The most callsites a thread keeps the keys of; a line from any other escapes them itself.
+const CALLSITES: usize = 64;
+
+/// A callsite's keys as a line writes them, each `"name":`, by field index, and its target as a
+/// JSON string: the same in every line from it.
+struct Rendered {
+    callsite: &'static Metadata<'static>,
+    keys: Box<[Box<[u8]>]>,
+    target: Box<[u8]>,
+}
+
+impl Rendered {
+    /// The rendering of `callsite`, made on its first line here; `None` when none is kept.
+    fn of<'a>(
+        callsites: &'a mut Vec<Self>,
+        callsite: &'static Metadata<'static>,
+    ) -> Option<&'a Self> {
+        if let Some(at) = callsites
+            .iter()
+            .position(|rendered| std::ptr::eq(rendered.callsite, callsite))
+        {
+            return callsites.get(at);
+        }
+        if callsites.len() >= CALLSITES {
+            return None;
+        }
+        let rendered = |text: &str, colon: bool| {
+            let mut bytes = Vec::with_capacity(text.len() + 3);
+            string(&mut bytes, text);
+            if colon {
+                bytes.push(b':');
+            }
+            bytes.into_boxed_slice()
+        };
+        callsites.push(Self {
+            callsite,
+            keys: callsite
+                .fields()
+                .iter()
+                .map(|field| rendered(field.name(), true))
+                .collect(),
+            target: rendered(callsite.target(), false),
+        });
+        callsites.last()
+    }
 }
 
 thread_local! {
     static SCRATCH: RefCell<Scratch> = RefCell::default();
 }
 
-impl<S, N> FormatEvent<S, N> for Lines
+impl<S, N, W> FormatEvent<S, N> for Lines<W>
 where
     S: Subscriber + for<'a> LookupSpan<'a>,
     N: for<'w> FormatFields<'w> + 'static,
+    W: for<'w> MakeWriter<'w> + 'static,
 {
     fn format_event(
         &self,
         ctx: &FmtContext<'_, S, N>,
-        mut writer: Writer<'_>,
+        writer: Writer<'_>,
         event: &Event<'_>,
     ) -> fmt::Result {
         let since = SystemTime::now().duration_since(UNIX_EPOCH);
@@ -61,7 +119,13 @@ where
             let Ok(mut scratch) = scratch.try_borrow_mut() else {
                 return self.spans.format_event(ctx, writer, event);
             };
-            let Scratch { line, text, stamp } = &mut *scratch;
+            let Scratch {
+                line,
+                text,
+                stamp,
+                callsites,
+            } = &mut *scratch;
+            let rendered = Rendered::of(callsites, event.metadata());
             line.clear();
             line.extend_from_slice(b"{\"timestamp\":\"");
             stamp.write(since, line);
@@ -72,11 +136,17 @@ where
                 line,
                 text,
                 first: true,
+                keys: rendered.map(|rendered| &*rendered.keys),
             });
             line.extend_from_slice(b"},\"target\":");
-            string(line, event.metadata().target());
+            match rendered {
+                Some(rendered) => line.extend_from_slice(&rendered.target),
+                None => string(line, event.metadata().target()),
+            }
             line.extend_from_slice(b"}\n");
-            writer.write_str(std::str::from_utf8(line).map_err(|_| fmt::Error)?)
+            // As the layer writes its lines: a failed write is not the format's error.
+            let _ = self.out.make_writer().write_all(line);
+            Ok(())
         })
     }
 }
@@ -91,9 +161,82 @@ fn level(level: Level) -> &'static str {
     }
 }
 
-/// `value` as a JSON string, escaped as `serde_json` escapes it.
+/// `value` as a JSON string, escaped as `serde_json` escapes it: `"`, `\\` and the control
+/// characters below U+0020, nothing else. Nearly every string in a line (the keys, a method, a
+/// path, a cache's name) needs no escape: checked eight bytes at a time (see [`dirty`]), it is
+/// copied whole. `serde_json`'s table, a byte at a time, was a third of an access line.
 fn string(line: &mut Vec<u8>, value: &str) {
-    json(line, value);
+    let bytes = value.as_bytes();
+    line.reserve(bytes.len() + 2);
+    line.push(b'"');
+    if dirty(bytes) {
+        let mut start = 0;
+        for (at, &byte) in bytes.iter().enumerate() {
+            if ESCAPED[usize::from(byte)] {
+                line.extend_from_slice(&bytes[start..at]);
+                escape(line, byte);
+                start = at + 1;
+            }
+        }
+        line.extend_from_slice(&bytes[start..]);
+    } else {
+        line.extend_from_slice(bytes);
+    }
+    line.push(b'"');
+}
+
+/// The bytes a JSON string escapes.
+static ESCAPED: [bool; 256] = {
+    let mut escaped = [false; 256];
+    let mut byte = 0;
+    while byte < 0x20 {
+        escaped[byte] = true;
+        byte += 1;
+    }
+    escaped[b'"' as usize] = true;
+    escaped[b'\\' as usize] = true;
+    escaped
+};
+
+/// Whether any byte of `bytes` needs an escape: eight at a time as one word, then the rest.
+fn dirty(bytes: &[u8]) -> bool {
+    const ONES: u64 = u64::from_le_bytes([1; 8]);
+    const HIGH: u64 = u64::from_le_bytes([0x80; 8]);
+    // Sets a byte's high bit where it is zero (presence is exact; which byte, not always).
+    let zero = |word: u64| word.wrapping_sub(ONES) & !word & HIGH;
+    let (words, rest) = bytes.as_chunks::<8>();
+    for &word in words {
+        let word = u64::from_le_bytes(word);
+        // Below 0x20, `"` or `\\` (a byte of 0x80 or more is none of them).
+        let below = word.wrapping_sub(ONES * 0x20) & !word & HIGH;
+        let quote = zero(word ^ (ONES * u64::from(b'"')));
+        let backslash = zero(word ^ (ONES * u64::from(b'\\')));
+        if below | quote | backslash != 0 {
+            return true;
+        }
+    }
+    rest.iter().any(|&byte| ESCAPED[usize::from(byte)])
+}
+
+/// The escape `serde_json` writes for `byte`, one that needs it.
+fn escape(line: &mut Vec<u8>, byte: u8) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let short = match byte {
+        b'"' => b'"',
+        b'\\' => b'\\',
+        0x08 => b'b',
+        0x0c => b'f',
+        b'\n' => b'n',
+        b'\r' => b'r',
+        b'\t' => b't',
+        _ => {
+            line.extend_from_slice(b"\\u00");
+            line.push(HEX[usize::from(byte >> 4)]);
+            line.push(HEX[usize::from(byte & 0xf)]);
+            return;
+        }
+    };
+    line.extend_from_slice(&[b'\\', short]);
 }
 
 /// `value` in JSON. Writing to a `Vec` cannot fail, and every value here serializes.
@@ -109,6 +252,8 @@ struct Fields<'a> {
     line: &'a mut Vec<u8>,
     text: &'a mut String,
     first: bool,
+    /// The callsite's keys, rendered (see [`Rendered`]).
+    keys: Option<&'a [Box<[u8]>]>,
 }
 
 impl Fields<'_> {
@@ -116,8 +261,12 @@ impl Fields<'_> {
         if !std::mem::replace(&mut self.first, false) {
             self.line.push(b',');
         }
-        string(self.line, field.name());
-        self.line.push(b':');
+        if let Some(key) = self.keys.and_then(|keys| keys.get(field.index())) {
+            self.line.extend_from_slice(key);
+        } else {
+            string(self.line, field.name());
+            self.line.push(b':');
+        }
     }
 }
 
