@@ -354,7 +354,9 @@ rounds:
 | nginx | 53,600-56,100 | 9,200-10,400 + 36,400-41,800 | 13,600 + 36,200 |
 | cachedaddy at 4964d4b | 23,500 (44%) | 80,000 + 48,000 | 97,800 + 39,900 |
 | cachedaddy at 0baf138 | 30,800 (57%) | 63,100 + 36,500 | 63,300 + 21,400 |
-| cachedaddy now | 31,400 (56%) | 61,700 + 36,800 | 57,000 + 21,300 |
+| cachedaddy at 01b96ac | 31,400 (56%) | 61,700 + 36,800 | 57,000 + 21,300 |
+| cachedaddy at 18b2e99 | 33,400-35,000 | 42,700-53,700 + 32,800-39,500 | 51,700 + 22,400 |
+| cachedaddy now | 32,300-36,100 | 39,900-53,800 + 35,200-45,600 | 43,800 + 22,700 |
 
 What changed: the access line's JSON is written by a formatter of the core's own into a
 thread-local buffer, byte for byte `tracing-subscriber`'s format, and reaches stdout through a
@@ -367,12 +369,21 @@ attributes share interned strings rather than reference counts every core writes
 matched against patterns without a vector, the `Cache-Control`, `ETag` and base URL are written
 without `format!`, and the lookup shares its entry and skips the reordering of a hot one (above,
 *Hot index*); a tenth fewer instructions per request, within the rounds' spread in requests per
-CPU-second. The kernel's
+CPU-second. Since 18b2e99 (per-thread metric counts, *Metrics on the hot path*, came before it),
+a hit's response fields are made once per entry rather than per request (*Hot index*), the
+plain HTTP/1 path writes its `date` field last from a string made once a second per thread
+and keeps a handler's own `Content-Length` rather than inserting another, and a request head is
+copied once, its target and field values views of that copy rather than an allocation each:
+15% fewer instructions per request. On that build VM the cycles per request and nginx's own
+requests per CPU-second (34,500 to 52,700 within an hour) varied too much from round to round
+to show the change; by instructions per request (user + kernel), nginx's 51,000 are now 77% of
+cachedaddy's 66,500, against 68% before. The kernel's
 share is now below nginx's (one `recvfrom`, one `preadv2` and one `sendto` per hit, where nginx
 also opens and `sendfile`s); the gap is user space, about 60,000 cycles to nginx's 9,000: the hit
-path's lookups, pins and read marks (about a fifth of it), the router and the response's
-`HeaderMap`, the OpenTelemetry measurements (a hash, a map lookup and a lock per instrument per
-request), allocation and the runtime's scheduling. A small
+path's lookups, pins and read marks (about a fifth of it), the access line (about a quarter of
+the user-space instructions: its fields gathered through `tracing`, then the JSON), the router,
+the clone of the entry's response fields and the request's `HeaderMap`, allocation and the
+runtime's scheduling. A small
 request's latency while 32 large downloads ran on the same server was as nginx's (TLS p99 3.9 to
 7.6 ms against 5.2 to 6.9; plain 7.9 to 8.3 against 7.5 to 8.0, both at the link's limit).
 
@@ -696,7 +707,7 @@ after the connection), which is one reason the core dials itself (see *Upstream 
 **Hygiene (R22).** From a protocol's fields, whatever it copied, the core strips `authorization`,
 `proxy-authorization`, `cookie`, `forwarded`, `via`, `x-forwarded-*`, `x-real-ip`,
 `true-client-ip`, `x-client-ip`, `cf-connecting-ip`, hop-by-hop and framing fields, and the
-fields it sets itself: `user-agent` (`cachedaddy/<version>`), `accept-encoding` (`identity`, so
+fields it sets itself: `user-agent` (`cachedaddy/<version>`, then `fetch.user_agent_suffix`), `accept-encoding` (`identity`, so
 the stored bytes are upstream's bytes; `zstd, br, gzip` for a compressible document, see *Compression*), `range` (a client's never sent: only the core's own, for a part, with `If-Range`; R20) and the conditionals. The
 cache's `fetch.headers` (secrets, printed redacted) and the validators go only to the origin
 (scheme, host, port) of the plan's upstream URL, never to a redirect's other origin; and
@@ -770,12 +781,17 @@ lags behind the one asked before, is dropped unread, and the entry is served as 
 the two, and is not renewed, so the next request asks again. A lagging CDN so cannot roll the
 cache back. PyPI compares pypi.org's `X-PyPI-Last-Serial` (see *PyPI*).
 
-**Upstreams that ask the cache to slow down** (`crates/cachedaddy-core/src/fetch/hold.rs`). An
-upstream that answers 429 Too Many Requests, or 503 Service Unavailable with a `Retry-After` (RFC
-9110 15.5.20, 15.6.4, 10.2.3: delay-seconds or an HTTP-date), puts its origin (scheme, host and
-port) on hold: for the `Retry-After`, or for a 429 without one `fetch.rate_limit_hold` (default
-`1m`), at most `fetch.max_hold` (default `1h`; `0ms` turns holds off, and a 429 is then an
-ordinary 502). A 503 without `Retry-After` is an ordinary failure. While an origin is held nothing
+**Upstreams that ask the cache to slow down** (`crates/cachedaddy-core/src/fetch/hold.rs`,
+`upstream/ratelimit.rs`). An upstream that answers 429 Too Many Requests, or 503 Service Unavailable with a
+`Retry-After` (RFC 9110 15.5.20, 15.6.4, 10.2.3: delay-seconds or an HTTP-date), puts its origin
+(scheme, host and port) on hold: for the `Retry-After`, or for a 429 without one the reset its
+rate-limit fields give (below), else `fetch.rate_limit_hold` (default `1m`), at most
+`fetch.max_hold` (default `1h`; `0ms` turns holds off, and a 429 is then an ordinary 502). A 503
+without `Retry-After` is an ordinary failure. A 403 Forbidden is a rate limit, and holds the same
+way, when it carries a `Retry-After` or fields that say no request is left (GitHub's API answers
+an anonymous client over its limit with 403 and `x-ratelimit-remaining: 0`); it is then never
+remembered as a 404 or refusal, as the protocol's `upstream_refused` would have it. Any other 403
+is the protocol's to answer. While an origin is held nothing
 is sent to it, from any cache: the plan's next upstream is tried, a stale copy is served (within
 `stale_if_error`, marked as above), and otherwise the client gets 503 with a `Retry-After` of the
 whole seconds left, at most 60 (worded by the protocol's `error_document`): the hold itself runs
@@ -783,7 +799,9 @@ its whole length, but a client that honours `Retry-After` (pip sleeps it before 
 not kept waiting longer than a minute, and is answered at once if the hold still lasts; a pass-through request too, and a
 dependent request whose document is held. The answer that started the hold is dropped unread.
 A hold is logged once, at WARN, with the origin, status and `Retry-After`; counted in
-`cachedaddy.upstream.holds` (`cache`, `origin`, `status`); every 503 it causes in `cachedaddy.held`.
+`cachedaddy.upstream.holds` (`cache`, `origin`, `status`, and `cause`: `status` for a 429, 503 or
+403 that held, `headers` for an answer held for its fields alone); every 503 it causes in
+`cachedaddy.held`.
 A request forwarded with the client's own credential (the Actions cache's artifact calls) is the
 exception: its 429 or 503 speaks for that client's credential alone, so it is passed back as it
 is, `Retry-After` included, and starts no hold; nor do holds others started stop it. Instead an
@@ -802,6 +820,92 @@ origin every 5 s on a replica that is fetching from it, none on hits. The end is
 replica's clock; skew between replicas moves it by the skew, small beside any `Retry-After`. A
 store that cannot be read or written leaves the hold in the process alone. A hold is per origin,
 not per credential: two caches reaching one registry with different accounts share it.
+
+*Rate-limit fields* (`fetch/upstream/ratelimit.rs`). Every answer from a plan's upstream's own origin
+(not a redirect's CDN) is read for what it says of the origin's limit: three families, all
+optional.
+- `X-RateLimit-Remaining`, `-Reset`, `-Limit`: GitHub's REST API and Hex, the reset a time in
+  seconds since the epoch
+  ([GitHub](https://docs.github.com/en/rest/using-the-rest-api/rate-limits-for-the-rest-api)).
+- `RateLimit-Remaining`, `-Reset`, `-Limit`: GitLab
+  ([rate limits](https://docs.gitlab.com/user/gitlab_com/rate_limits/)) and early drafts of the
+  IETF fields, the reset a delay; and Docker Hub's `ratelimit-remaining: 76;w=21600`, which names
+  its window and no reset ([usage](https://docs.docker.com/docker-hub/usage/pulls/)).
+- The IETF draft's structured `RateLimit` and `RateLimit-Policy`
+  ([draft-ietf-httpapi-ratelimit-headers](https://datatracker.ietf.org/doc/draft-ietf-httpapi-ratelimit-headers/)):
+  `"resolvers";r=0;t=120` (`r` left, `t` seconds to the reset) and
+  `"fixed window";"resolvers";q=3000;w=300`, as the Hugging Face Hub sends them
+  ([rate limits](https://huggingface.co/docs/hub/rate-limits)), or the older
+  `remaining=0, reset=120`.
+
+A reset of at least 10^9 is a time since the epoch, a smaller one a delay (no window lasts 31
+years); where several limits are given, the one with the fewest requests left speaks. The parser
+is pure and bounded (values over 1 KiB and list members past 16 are ignored, numbers saturate),
+runs under Miri and has a fuzz target. The requests left go to the gauge
+`cachedaddy.upstream.rate_limit.remaining` (`cache`, `origin`, `source="headers"`). An answer
+that says none are left is served as usual, and holds its origin pre-emptively, so the next
+request is not the one the upstream refuses: until the reset, at most `max_hold`, shared with
+replicas as any hold, logged once at WARN ("the upstream says its rate limit is spent"),
+counted with `cause="headers"`. Docker Hub gives no reset: its window is rolling (a pull counts
+for six hours, so the first slot comes back when the oldest pull ages out, which the cache cannot
+know), so a spent Docker Hub limit holds for `rate_limit_hold` (`1m`), and the first manifest
+request after it asks again (a 429, which holds again, or room). Holding the window (six hours,
+capped at `max_hold`) would keep the origin closed long after slots came back. Requests forwarded
+with a client's own credential (the Actions cache) are not read: their limit is that client's.
+
+*Request budgets* (`fetch/upstream/budget.rs`). Some upstreams publish a per-IP limit they enforce before
+saying anything in fields, or say nothing at all, and a cache is one IP for all of its clients. A
+budget paces the requests the cache sends to them: `requests` in any `window` (a sliding window,
+counted in 32 slots of the window: never more than `requests` in any span of the window, a slot
+coming back at most a 32nd of the window late), and at most `concurrent` at once (a request holds
+its slot until its body is read or dropped). Only requests sent upstream spend it (304s
+included), never hits: the hit path takes no lock and counts nothing more. A request that would
+wait for room waits at most `fetch.budget_wait` (default `2s`: a once-a-second budget's slot comes
+back within it), then is answered as if the origin were held: the next upstream, a stale copy,
+or 503 with a `Retry-After` of the wait left (at most 60). Nothing queues unboundedly. Counted in
+`cachedaddy.upstream.budget_spent` (`cache`, `origin`), logged at WARN at most once a minute per cache and
+origin, and the requests left go to the same gauge with `source="budget"`. A budget is not a
+hold: it is not written to the metadata store.
+
+A budget comes from the protocol, where the upstream publishes an anonymous per-IP number that
+binds a cache (`Protocol::upstream_budget`), or from configuration:
+`fetch.upstreams.<prefix>.budget = { requests = 100, window = "6h", concurrent = 4 }`, which
+replaces the protocol's for the upstream URLs under the prefix (an empty table turns it off). The
+protocol's applies only while the cache sends no credentials of its own to the upstream (no
+`fetch.headers`, or `Protocol::upstream_credentials` says they do not go there; OCI: no
+registry credentials): an authenticated cache has the account's limit, which the fields above
+report, and a deployment that wants to pace that too configures it.
+
+| Protocol | Upstream | Budget, anonymous | Source |
+|---|---|---|---|
+| OCI | Docker Hub (`registry-1.docker.io`), manifest `GET`s (a pull; a `HEAD` is free) | 100 per 6 h | [Docker Hub usage and limits](https://docs.docker.com/docker-hub/usage/), [pulls](https://docs.docker.com/docker-hub/usage/pulls/) |
+| OCI | `public.ecr.aws`, manifest `GET`s | 1 per 1 s | [Amazon ECR Public quotas](https://docs.aws.amazon.com/AmazonECR/latest/public/public-service-quotas.html) |
+| Generic HTTP | `api.github.com` | 60 per hour | [GitHub REST API rate limits](https://docs.github.com/en/rest/using-the-rest-api/rate-limits-for-the-rest-api) |
+| Hugging Face | `huggingface.co`, `/resolve/` (file downloads) | 3000 per 5 min | [Hub rate limits](https://huggingface.co/docs/hub/rate-limits) |
+| Hugging Face | `huggingface.co`, `/api/` | 500 per 5 min | [Hub rate limits](https://huggingface.co/docs/hub/rate-limits) |
+| Composer | `repo.packagist.org` and `packagist.org`, together | 10 at once | [Packagist API](https://packagist.org/apidoc) |
+| Swift | `tuist.dev` | 1000 per minute | [Tuist registry](https://tuist.dev/en/docs/guides/features/registry) |
+
+No default where no official number binds: quay.io publishes "a few requests per second" without
+a figure ([429](https://docs.quay.io/issues/429.html)); RubyGems' 10 per second is the API and
+site's, not the CDN-served paths the cache fetches
+([rate limits](https://guides.rubygems.org/rubygems-org-rate-limits/)); GitLab's are reported in
+its fields; crates.io's once a second is its API's, and the cache reads the sparse index and
+static.crates.io ([RFC 3463](https://rust-lang.github.io/rfcs/3463-crates-io-policy-update.html)). Most other
+registries publish none.
+
+Budgets are counted in each replica, not shared: a shared count would cost a metadata write per
+upstream request (state documents are replaced whole, so concurrent replicas would need a
+compare-and-swap loop on every miss), and a once-a-second budget cannot be shared through the 5 s
+recheck holds use. So with N replicas sharing one egress address, set each budget to 1/N of the
+upstream's figure (the protocol defaults assume one). What the upstream itself says is shared:
+its fields and 429s start holds, which go through the metadata store as above, so an over-budget
+fleet is stopped by the first refusal any replica sees.
+
+*An identifying `User-Agent`.* Packagist asks for one with contact details
+([API](https://packagist.org/apidoc)). `fetch.user_agent_suffix` (default
+empty, at most 256 characters) is appended to `cachedaddy/<version>` after a space, for example
+`(+https://example.org/cache; mailto=ops@example.org)`.
 
 What clients do with the 503 (from their source): npm (make-fetch-happen) retries 408, 420, 429
 and every 5xx, twice by default, waiting 10 s then 60 s (`fetch-retries`, `fetch-retry-mintimeout`,
@@ -1121,6 +1225,31 @@ bucket's owner can set a lifecycle configuration: RGW accepted, returned and del
 not watched: a day is the smallest age, and RGW runs lifecycle in a daily window
 (`rgw_lifecycle_work_time`, by default 00:00 to 06:00).
 
+**Speed against RGW** ([tests/load/s3.sh](../tests/load/README.md), 2026-12-04: a 4-vCPU
+server with SHA and carry-less multiply instructions on a host with a 100 Gb/s link, an RGW of
+four gateways behind one name, reached two ways: direct to the RGW over HTTP/1.1, and through an HTTP proxy of two layers that
+offers HTTP/2). A warm hit from S3 costs what the RGW costs and little more: its time to first
+byte is the RGW's own within 0 to 1 ms, and its throughput the RGW's (one 1 GiB download at 394
+MB/s direct and 217 MB/s through the proxy, against 403 and 218 MB/s from curl straight to the
+RGW; 32 at once about 350 MB/s, the RGW's aggregate). It is the RGW's pace, not the filesystem's:
+3.2 GB/s for the same download from the filesystem store, and 10.8k (direct) and 8.3k (proxy)
+small hits/s at 32 clients against 28.9k. The CPU is higher: 0.27 ms per small hit against 0.05
+on the filesystem, and 1.2 (direct) to 1.7 (proxy) s per GB against 0.07. A small hit's goes to
+`object_store`'s request (SigV4 signing alone 13%: the signing key derived again per request),
+malloc and its arena lock (about 30%, under `MALLOC_ARENA_MAX=2`) and waking the client's
+connection task; a large hit's to decrypting TLS (ChaCha20 through the proxy, which prefers it;
+AES-GCM direct), the socket reads and a user-space copy to the client (no `sendfile`). A cold
+fill streams in as fast as from the filesystem store; its write reaches the RGW at 134 to 164
+MB/s direct and 115 to 130 MB/s through the proxy, against 233 to 260 MB/s for one
+`PutObject` by curl over HTTP/1.1: SHA-256 runs three times over the body (the fetch's check,
+the store's check, SigV4's payload hash; a third of the fill's cycles) and two parts are in
+flight. HTTP/2 through that proxy uploaded at 61 MB/s (it buffers the whole body), which the
+store's HTTP/1.1-only client avoids. A proxy of one layer, or the RGW itself, costs less than
+the two-layer one measured here. A short CI-shaped load on S3 through the proxy (ci-load.sh, 4 and
+8 jobs, the apt, download and npm jobs) slowed its jobs as much as on the filesystem store
+(x1.1 at 4), at 2.5 to 3 times the server's CPU (12% of four against 4%) and a small-response
+p99 of 51 ms against 31.
+
 Other backends (Azure Blob, GCS, WebDAV) fit the same trait later.
 
 ## Metadata store
@@ -1348,7 +1477,14 @@ touching the store. The store mostly sees misses and periodic flushes. It is an 
 by the memory cap (see *The fetcher*); an entry evicted from it is still in the store. The order is
 approximate: a use of an entry already among the newest quarter of the order leaves it in place,
 so a hot entry costs no reordering, and it can then go before at most that quarter of the index,
-never before the older rest. A hit shares the index's copy of an entry rather than copying it.
+never before the older rest. A hit shares the index's copy of an entry rather than copying it,
+and the response fields its hits send: made on the entry's first hit (the stored fields parsed,
+the core's own taken out, then `ETag`, `Last-Modified`, `Accept-Ranges` and `Content-Length`,
+in the order they always went out), kept with the entry (one copy for a plan that rewrites it,
+whose `ETag` is the digest's, one for a plan that does not), and copied by each hit, which sets
+only what changes with time or with the request: `Cache-Control` (the protocol's, for what is
+left of the entry's freshness), a stale answer's `Warning`, a range's length. The memory cap
+counts an entry's stored fields twice for it.
 
 **Touches.** Last-used times are collected in memory and flushed in one batch every 60 s
 (`[touches] interval`), and at shutdown. A crash loses at most one interval of touches, which
@@ -1833,8 +1969,8 @@ every client and tool behind it at once.
 | `packages` | `{}` | an age of its own per package, which wins over `exempt` and `age`; `0ms` exempts one |
 
 `[min_age]` takes `age` and `mode`, and applies to every cache whose protocol supports a minimum
-release age (npm, PyPI, crates, Go, Composer, RubyGems, conda and Hex); a protocol without release times (OCI, apt,
-TUF, git, pub, the generic cache) ignores it. Names are matched in the protocol's own normal form
+release age (npm, PyPI, crates, Go, Composer, RubyGems, conda, Hex and pub); a protocol without release times (OCI, apt,
+TUF, git, the generic cache) ignores it. Names are matched in the protocol's own normal form
 (`Protocol::package_name`: a Python project's PEP 503 form, a crate's lowercase), the
 configuration's names put in it too. It reloads with SIGHUP, like the rest of a cache.
 
@@ -1917,6 +2053,7 @@ back), and `result` `filtered` or `withheld`.
 | Composer | `/p2/<vendor>/<name>.json` (each version's `time`) | dist mirror requests, by the metadata file | expanded, filtered and minified again (composer/metadata-minifier's format); dev versions (`~dev.json`, branches) not judged (the owner's decision, 2026-11-30): a branch is not a release, and its `time` is only its last commit's; Composer fetches a refused archive from `dist.url` itself, so the listing filter is what holds it back |
 | RubyGems | `/info/<gem>` (each line's `created_at`, the compact index's version 2 format) | gems and gemspecs, by the info file | judged per line, so each platform of a version on its own; lines dropped byte for byte; the written file's `ETag` is its MD5 and its `Repr-Digest` its SHA-256, which Bundler checks; `/versions` is served as upstream wrote it (filtering it would need every gem's info file, and would break its appends), so its MD5 for a gem with a held version differs from the info file served and Bundler asks for that file again on each run (304); a line without `created_at` (a server of the version 1 format) is held, where Bundler's own cooldown lets it through |
 | conda | none: repodata lists a whole subdir (conda-forge's `linux-64/repodata.json` was 477 MB on 2026-12-04), and shards are named by their own SHA-256, so neither is filtered | packages (`.conda`, `.tar.bz2`), each file by its record's `timestamp` in its package's shard, found through the subdir's shard index | judged per file, like PyPI; refused with 404; a record without a `timestamp` (about 4 % of conda-forge's, all old builds) is held; a channel without sharded repodata cannot date anything, so every package of it is held; a resolver still picks a held build and the download fails, so pin an older one or use a client's own setting (pixi's `exclude-newer`) |
+| pub | `/api/packages/<package>` and a version's own document (`/api/packages/<package>/versions/<version>`), each version's `published` | archives, by the listing | `published` is pub.dev's own (the repository spec does not name it), so a version without it is let through, never held, and a repository that sends none dates nothing; one whose `published` is not an RFC 3339 time is held; held versions are dropped from `versions`, every byte of the others kept; a held `latest` becomes the newest version left (one not retracted before one that is, a release before a pre-release); a listing left with no version, and a held version's document, are 404 in the spec's error object |
 
 **On the test VMs** (`tests/e2e/min-age.sh`, 2026-11-30, a 3-day age, the AWS SDKs): through the
 cache with the policy npm and pnpm resolved `@aws-sdk/client-s3` 3.1178.0 (released 2026-11-25)
@@ -1967,7 +2104,7 @@ deny_file = "/etc/cachedaddy/npm-deny.txt"
 ```
 
 It goes through the protocol hooks the minimum release age uses (`Protocol::aged`, `withhold`),
-so where a protocol rewrites listings for `min_age` (npm, PyPI, crates, Go, Composer):
+so where a protocol rewrites listings for `min_age` (npm, PyPI, crates, Go, Composer, pub):
 - *Listings* are served without the denied versions, so a range resolves to another one, and a
   pointer to a denied version (npm's `latest`) moves to the newest one left. The filtered listing
   is an entry of its own, keyed by the list's digest (`#deny=<12 hex>`) besides the age, so a
@@ -2149,8 +2286,10 @@ tagged asset, `/<owner>/<repo>/releases/download/<tag>/<asset>`, against it:
   with nothing cached, or does not have the tag), the asset is served unverified
   (`Protocol::unresolved`), as it was before the JSON, since its download host is another
   service. A 401 or 403 from the API is remembered for the negative TTL (`upstream_refused`), so a
-  hot asset does not ask the API on every request while it is refused. A stale JSON is served
-  when the API fails (5xx, unreachable), as any mutable document is.
+  hot asset does not ask the API on every request while it is refused; a 403 that is its rate limit
+  (`x-ratelimit-remaining: 0`, or a `Retry-After`) holds the API's origin until the reset instead
+  (see *Upstreams that ask the cache to slow down*), which downloads, on another host, ignore. A
+  stale JSON is served when the API fails (5xx, unreachable), as any mutable document is.
 - *The token.* GitHub allows 60 API requests an hour per address anonymously and 5000 with a
   token, and a 304 is free only with an `Authorization` header. The cache's `fetch.headers`
   (`authorization_file` naming a file that holds `Bearer <token>`; a fine-grained token with no
@@ -3061,6 +3200,13 @@ mirror's tree directly (mirrors.opensuse.org lists them), or a list of mirrors f
 tried in order on a connect error, a timeout or a 5xx. A cache pointed at download.opensuse.org
 works until MirrorCache redirects a file, then answers 502 for it, and warns of the refused host
 (see *The fetcher*, redirects).
+
+**Fedora's mirrors.** dl.fedoraproject.org is Fedora's master for mirrors to sync from, not for
+clients ([Infrastructure/Mirroring](https://fedoraproject.org/wiki/Infrastructure/Mirroring)),
+and download.fedoraproject.org is MirrorManager's redirector: it answers every file with a 302 to
+a mirror near the asking address, any of hundreds of hosts. So, as for openSUSE, a Fedora or EPEL
+tree's `upstream` is one or more public mirrors' trees (mirrors.fedoraproject.org lists them;
+EPEL is usually beside Fedora, as `/epel` or `/fedora-epel`).
 
 ## OCI registries
 
@@ -4003,9 +4149,18 @@ retries a download that fails, and also checks the archive against the listing's
 `archive_sha256` itself.
 
 **Denylist and minimum release age.** An archive is one version of its package for a cache's
-`deny` (`Protocol::artefact_version`). pub.dev's listings date each version (`published`), but
-the spec does not, and the plugin does not read release times: a minimum release age does not
-apply to a pub cache yet.
+`deny` (`Protocol::artefact_version`), and the listing and a version's document list versions, so
+both are filtered as *Version denylist* and *Minimum release age* say. pub.dev dates every version
+of a listing and its version document with `published` (RFC 3339, microseconds); the repository
+spec v2 does not name the field, so a minimum release age works with pub.dev and any repository
+that sends it, and a version without `published` is let through (a repository that sends none
+is served as without a policy). A version whose `published` cannot be read is held. The listing
+is written again without the held versions, each version left byte for byte; when `latest` is
+held it becomes the newest version left: one not retracted before one that is, then a release
+before a pre-release, then by semantic version. `dart pub get` resolves from `versions`, so a
+range picks the newest version old enough. A held version's archive and version document are
+refused with 404 and the spec's error object (`NotFound`, "withheld by min_age: ..."), which
+`dart pub` prints; a listing whose every version is held is refused the same way.
 
 **On the test VMs** (`tests/e2e/pub.sh`, 2026-12-04; Dart SDK 3.14.2 on Ubuntu 26.04; a project of
 `args`, `collection`, `http`, `intl`, `json_annotation`, `path`, `shelf`, `shelf_router` and
@@ -4024,6 +4179,12 @@ packages, 8 MB of archives):
   same archive under a made-up digest cut short; advisories and the deprecated version
   document served; a missing package 404 three times; publishing refused (405, the spec's
   error object).
+- A 30-day `min_age` (`/pub-held`, the `min-age` step): `grpc` 5.2.1, published 66 hours
+  before, left out of its listing (57 of 58 versions, `latest` 5.2.0); `dart pub get` with
+  `grpc: any` resolved 5.2.0 through the cache and 5.2.1 from pub.dev; a pin of 5.2.1 failed
+  ("depends on grpc 5.2.1 which doesn't match any versions"), and its archive was refused with
+  404, `{"code":"NotFound","message":"withheld by min_age: grpc 5.2.1 was released 66 hours ago,
+  less than 30d"}`.
 
 **Checked** (2026-12-04):
 - The hosted pub repository spec v2 (https://github.com/dart-lang/pub/blob/master/doc/repository-spec-v2.md,
@@ -7106,7 +7267,7 @@ secrets as `"<redacted>"` (or `"<redacted, read from /path>"`, see *Secrets from
 | `[stats]` | `interval`: how often counts are flushed to the metadata store (default `60s`, at least `1s`); `hourly_retention` (default `7d`), `daily_retention` (default `90d`); `max_groups`: groups counted on their own per cache and bucket (default `1000`, the rest `~other`); `clients`: named address prefixes, `{ ci = ["10.1.0.0/16"] }`; `bucket`: an hour's length (default `1h`; shorter only for tests). See *Stats history* |
 | `[min_age]` | `age` (none) and `mode` (`enforce` or `report`): the minimum release age of every cache whose protocol supports one and that sets none of its own (see *Minimum release age*) |
 | `[eviction]` | `interval`: how often the evictor runs (default `5m`, at least `1s`); `low_water`: the percentage of a size limit usage is brought down to once past it (default `95`, 1 to 100); `orphan_grace`: how long an unreferenced blob is kept before it is deleted while the blob store has room (default `10m`); `orphan_grace_min`: the shortest it gets short of room (default `1m`, at least `1s`; an `orphan_grace` shorter than it is the floor instead; a single node, redb on a filesystem, has no floor and deletes orphans of any age short of room); with replicas the floor also sets when a read is leased (after half of it) and how long the hot index serves an entry before reading the store again (a quarter, at most a minute), so keep it well above a coordinator round trip and the replicas' clock skew; `free_space_low`: below this much room in the blob store, orphans go early, oldest first, down to `orphan_grace_min` (default `"10%"` of the store's size, 0 to 50, or a size such as `"20GiB"`; `"0%"` turns it off, a full disk still sweeps early); `capacity`: how much the blob store may hold, orphans included, for a store that cannot report its room (S3) or to keep a filesystem store off part of its disk (default none; more than 0, and more than a `free_space_low` given as a size). See *Eviction*, *Short of room* and *Sizing the disk*. The limits are `[limits] max_size` and each cache's `max_size` and `max_idle` |
-| `[[cache]]` | `name`; `type`: the protocol plugin; `hosts`: at least one, the rest aliases; `path_prefix` (default `/`); `listeners`: the `[[listener]]` names it answers on (default every listener; see *Caches per listener*); `allow`; `max_size`; `max_idle`; `max_request_body` (default `1MiB`); `fetch`, a table: `connect_timeout` (`10s`), `response_timeout` (`30s`), `read_timeout` (`60s`), `max_redirects` (`5`, at most 20), `redirect_hosts` (none), `redirect_private` (none: address prefixes a redirect or token realm on another host may reach although not public, see *The fetcher*), `nat64_prefixes` (none: the network's NAT64 prefixes besides `64:ff9b::/96`, see *IPv6*), `negative_ttl` (the protocol's), `stale_if_error` (`1d`), `revalidate_timeout` (none: wait for every revalidation), `rate_limit_hold` (`1m`: a 429 without `Retry-After`), `max_hold` (`1h`; `0ms` turns holds on upstreams off), `headers` (upstream credentials, secrets), `trace_context` (`false`: send `traceparent` to the upstream's own origin, see *Exporters*), `parts` (`4`, from 1 to 16: connections per object fetched in parts), `part_size` (`16MiB`, at least `1MiB`), `parts_above` (`64MiB`; see *The fetcher*, *Parts*), `upstreams` (none: timeouts and key exchange per upstream URL prefix, each of `connect_timeout`, `response_timeout`, `read_timeout`, the rest the table's, and `key_exchange`, else `[outbound]`'s; see *The fetcher*, *Upstream client*, *Post-quantum key exchange*); `job_token`, a table: the cache's job-token validator, `type` and its keys (see below); `auth`: the `[[auth]]` schemes whose principals may use it (none: anonymous); `anonymous_from`: address prefixes admitted without a credential on a cache with `auth` (none; see *Client authentication*); `min_age`, a table: `age`, `mode`, `exempt`, `packages`, each falling back to `[min_age]` (see *Minimum release age*); `deny`: versions never served, `<package>@<version>` or `<package>@*`, and `deny_file`: a file of more, one a line, read again on every reload (see *Version denylist*). Every other key is the plugin's |
+| `[[cache]]` | `name`; `type`: the protocol plugin; `hosts`: at least one, the rest aliases; `path_prefix` (default `/`); `listeners`: the `[[listener]]` names it answers on (default every listener; see *Caches per listener*); `allow`; `max_size`; `max_idle`; `max_request_body` (default `1MiB`); `fetch`, a table: `connect_timeout` (`10s`), `response_timeout` (`30s`), `read_timeout` (`60s`), `max_redirects` (`5`, at most 20), `redirect_hosts` (none), `redirect_private` (none: address prefixes a redirect or token realm on another host may reach although not public, see *The fetcher*), `nat64_prefixes` (none: the network's NAT64 prefixes besides `64:ff9b::/96`, see *IPv6*), `negative_ttl` (the protocol's), `stale_if_error` (`1d`), `revalidate_timeout` (none: wait for every revalidation), `rate_limit_hold` (`1m`: a 429 without `Retry-After` or reset), `max_hold` (`1h`; `0ms` turns holds on upstreams off), `budget_wait` (`2s`: the longest a request waits for room in its upstream's request budget), `user_agent_suffix` (none: appended to the `User-Agent`, see *Hygiene*), `headers` (upstream credentials, secrets), `trace_context` (`false`: send `traceparent` to the upstream's own origin, see *Exporters*), `parts` (`4`, from 1 to 16: connections per object fetched in parts), `part_size` (`16MiB`, at least `1MiB`), `parts_above` (`64MiB`; see *The fetcher*, *Parts*), `upstreams` (none: timeouts, key exchange and a request budget per upstream URL prefix, each of `connect_timeout`, `response_timeout`, `read_timeout`, the rest the table's, `key_exchange`, else `[outbound]`'s, and `budget`, a table of `requests` with `window` (1 s to 7 d) and `concurrent`, replacing the protocol's, see *Upstreams that ask the cache to slow down*; see *The fetcher*, *Upstream client*, *Post-quantum key exchange*); `job_token`, a table: the cache's job-token validator, `type` and its keys (see below); `auth`: the `[[auth]]` schemes whose principals may use it (none: anonymous); `anonymous_from`: address prefixes admitted without a credential on a cache with `auth` (none; see *Client authentication*); `min_age`, a table: `age`, `mode`, `exempt`, `packages`, each falling back to `[min_age]` (see *Minimum release age*); `deny`: versions never served, `<package>@<version>` or `<package>@*`, and `deny_file`: a file of more, one a line, read again on every reload (see *Version denylist*). Every other key is the plugin's |
 | `[cache.job_token]`, `type = "github"` | the Actions cache's job-token validator (`cachedaddy-auth-github`): `issuer` (`https://token.actions.githubusercontent.com`, which a runtime token's `iss` must equal exactly); `jwks_url` (none: the issuer's discovery document names it); `jwks_file` (none: a pinned key set for a site without internet access, never fetched, valid until the issuer rotates its keys); `leeway` (`60s`, the clock skew allowed on `exp` and `nbf`); `refresh` (`1h`); `cooldown` (`30s`, the least time between fetches for tokens naming unknown keys); `timeout` (`10s`); `audience` (none: `aud` must be a results-service `vso:` audience; set, exactly this); `repository_owner_ids` and `repository_ids` (numeric ids, as numbers or strings; one of them required unless the cache is reachable only from private prefixes, see *Job tokens*) |
 | `[blob]`, `[metadata]` | `type`, then the plugin's keys. Both required. `type = "fs"`: `path`. `type = "s3"`: see *Blob store*, *S3*. `type = "redb"`: `path`; `cache_size` (default `64MiB`). `type = "postgres"`: `url` (a secret) or `host`, `hostaddr`, `port`, `user`, `password` (a secret), `database`, each else from libpq's `PG*` variables; `schema` (default `cachedaddy`); `tls` (`verify-full`, `verify-ca`, `require`, `disable`; default `verify-full`); `ca_file`; `pool` (`max_connections` 16, `min_connections` 0, `acquire_timeout` `10s`, `idle_timeout` `10m`, `max_lifetime` `30m`, `statement_timeout` `30s`): see *Metadata store* |
 | `[coordination]` | `type`: `in-process` (the default when the section is left out; no keys) or `postgres`: `lease` (default `30s`, at least `1s`), `owner` (what other replicas are told holds a lease; default the host name and process id; with `[internal]`, set from it and refused here), and the connection keys of `[metadata] type = "postgres"`: see *Coalescing* |
@@ -8160,7 +8321,8 @@ behind features; conformance suites are one crate every plugin's tests use.
   times fall on both sides of; a withheld listing reads again and lists no held version),
   synthesise, write calls, dependencies and their resolution, token answers and checksums. Its
   input is text-framed, so seeds are real-shaped requests and documents. The core's header parsers
-  (`Range`, `Authorization`, the authority, `Forwarded` and `X-Forwarded-*`), JWTs and key sets,
+  (`Range`, `Authorization`, the authority, `Forwarded` and `X-Forwarded-*`, an upstream's
+  rate-limit fields), JWTs and key sets,
   the metadata dump reader and the configuration with its environment overrides have targets of
   their own; those with typed inputs use `arbitrary`. Each target checks invariants as well as
   "no panic": a plan's upstream URLs name only hosts the configuration names; `classify` is pure;
@@ -8170,7 +8332,9 @@ behind features; conformance suites are one crate every plugin's tests use.
   written; an authority a route can name prints and parses back to itself; an untrusted peer's
   forwarding headers change nothing; a raw token never verifies and a signed one verifies exactly
   when its claims pass the rules; a dump read without error writes and reads back unchanged;
-  `check-config`'s output is a fixed point. Allocations over 512 MiB at once, or 2 GiB resident,
+  `check-config`'s output is a fixed point; the requests left read from rate-limit fields are
+  never more than a plain `*-remaining` field sent, a hold lasts at most `max_hold` and is never
+  zero, and an answer whose fields leave requests is held only for its status. Allocations over 512 MiB at once, or 2 GiB resident,
   and inputs slower than 10 s are crashes. Seeds (`fuzz/seeds/`) are written for the purpose, in
   the shape of real documents, so no third-party data is committed. `fuzz.yml` runs every target
   for 60 s once a week on main, two at a time, from the committed corpus (`fuzz/corpus.tar.zst`,
@@ -8205,7 +8369,9 @@ behind features; conformance suites are one crate every plugin's tests use.
   instructions, per large hit 74,966 to 75,516, per fill 116,610,602 to 116,639,915 (beside
   SHA-256, 4,289,011 to 4,309,440); at most 0.75% apart (what is left varies with the time a run
   takes: the `date` field formatted once a second, the runtime's timer wheel). The 2% threshold is
-  nearly three times that. A large hit costs what a small one does, as `sendfile` should make it;
+  nearly three times that. The counts differ between CPUs (the C library picks its copy and
+  string routines by what the CPU offers), which is why the base is counted in the same job as
+  the head, never against numbers from another machine. A large hit costs what a small one does, as `sendfile` should make it;
   a fill is 116.6 million, 112.3 million of it SHA-256, since the filesystem store hashes each blob
   again as it writes it, to check its digest.
   CI's `insn` job runs it on every pull request that touches a crate the bench links (by `cargo

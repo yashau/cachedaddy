@@ -80,6 +80,13 @@ rules = [
 ]
 # Extra upstream fields (credentials) go in the core's fetch table, sent only to the upstream.
 # fetch = { headers = { authorization = "Bearer ..." } }
+# An upstream that publishes a request limit per address can be paced: at most `requests` sent
+# in any `window`, `concurrent` at once; a request that would wait more than fetch.budget_wait
+# (2 s) is answered as if the upstream were held (a stale copy, else 503 with Retry-After).
+# Counted in each replica: with N replicas behind one address, give each 1/N.
+# fetch = { upstreams = { "https://releases.hashicorp.com" = { budget = { requests = 1000, window = "1h", concurrent = 8 } } } }
+# An identifying User-Agent, for upstreams that ask for contact details:
+# fetch = { user_agent_suffix = "(+https://example.org/cache; mailto=ops@example.org)" }
 
 [blob]
 type = "fs"

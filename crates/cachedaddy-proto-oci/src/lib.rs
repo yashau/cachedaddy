@@ -32,8 +32,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use cachedaddy_api::{
-    BoxFuture, Bytes, CacheKey, Challenge, Class, Digest, Document, Error, Headers, Method, Plan,
-    Refusal, Request, Result, Token, TokenRequest, UpstreamRequest,
+    BoxFuture, Budget, Bytes, CacheKey, Challenge, Class, Digest, Document, Error, Headers, Method,
+    Plan, Refusal, Request, Result, Token, TokenRequest, UpstreamRequest,
 };
 
 pub use config::{OciConfig, Registry};
@@ -506,6 +506,33 @@ impl cachedaddy_api::Protocol for Oci {
                  or is private to an account this cache does not pull as"
             ),
         })
+    }
+
+    /// The pull limits two registries publish for anonymous clients, per source address, on
+    /// what they count as a pull, a manifest `GET` (never a `HEAD`, nor a blob): Docker Hub's 100
+    /// in 6 hours (<https://docs.docker.com/docker-hub/usage/>,
+    /// <https://docs.docker.com/docker-hub/usage/pulls/>), and Amazon ECR Public's one a second
+    /// (<https://docs.aws.amazon.com/AmazonECR/latest/public/public-service-quotas.html>). None
+    /// for a registry the cache pulls from with an account.
+    fn upstream_budget(&self, upstream: &UpstreamRequest) -> Option<Budget> {
+        if upstream.method != Method::Get || !upstream.url.contains("/manifests/") {
+            return None;
+        }
+        let (_, registry, _) = self.upstream_repository(&upstream.url)?;
+        if registry.authenticated() {
+            return None;
+        }
+        if Budget::path_on(&upstream.url, config::DOCKER_HUB_UPSTREAM).is_some() {
+            Some(Budget::per(
+                "docker-hub-pulls",
+                100,
+                Duration::from_hours(6),
+            ))
+        } else if Budget::path_on(&upstream.url, config::PUBLIC_ECR_UPSTREAM).is_some() {
+            Some(Budget::per("public-ecr-pulls", 1, Duration::from_secs(1)))
+        } else {
+            None
+        }
     }
 
     fn head_validator(&self, plan: &Plan) -> Option<&'static str> {

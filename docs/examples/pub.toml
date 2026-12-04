@@ -14,12 +14,15 @@ tls = { cert = "/etc/cachedaddy/cert.pem", key = "/etc/cachedaddy/key.pem" }
 address = "[::]:8080"
 
 # pub.dev, every default: each package's listing and advisories fresh for 10 minutes, archives
-# kept and verified against the listing's sha256.
+# kept and verified against the listing's sha256. Versions published less than three days ago
+# (pub.dev's `published`) are held back: left out of listings, `latest` moved to the newest
+# version left, their archives refused; a version without `published` is let through.
 [[cache]]
 name = "pub"
 type = "pub"
 hosts = ["cache.example.org"]
 path_prefix = "/pub"
+min_age = { age = "3d" }
 
 # A private repository with the cache's own token; set it from the environment as
 # CACHEDADDY_CACHE__PUB_PRIVATE__FETCH__HEADERS__AUTHORIZATION (`Bearer <token>`). Client

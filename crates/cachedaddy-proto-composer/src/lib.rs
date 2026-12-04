@@ -33,8 +33,8 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use cachedaddy_api::{
-    Aged, Artefact, BoxFuture, Bytes, CacheKey, Checksum, Class, Document, Error, Headers, Listing,
-    Method, Plan, Releases, Request, Result, Source, Sourced, UpstreamRequest,
+    Aged, Artefact, BoxFuture, Budget, Bytes, CacheKey, Checksum, Class, Document, Error, Headers,
+    Listing, Method, Plan, Releases, Request, Result, Source, Sourced, UpstreamRequest,
 };
 use serde_json::{Map, Value, json};
 
@@ -369,6 +369,16 @@ impl cachedaddy_api::Protocol for Composer {
 
     fn negative_ttl(&self) -> Duration {
         self.config.negative_ttl.0
+    }
+
+    /// Packagist asks for at most 10 requests at once (20 for a client that fetches nothing but
+    /// its static files, which the online endpoints are not) from one client
+    /// (<https://packagist.org/apidoc>): repo.packagist.org and packagist.org share them.
+    fn upstream_budget(&self, upstream: &UpstreamRequest) -> Option<Budget> {
+        [config::DEFAULT_UPSTREAM, config::DEFAULT_API]
+            .iter()
+            .any(|origin| Budget::path_on(&upstream.url, origin).is_some())
+            .then(|| Budget::at_once("packagist", 10))
     }
 
     /// A package's metadata file is a listing of its tagged versions, each dated by its `time`;
