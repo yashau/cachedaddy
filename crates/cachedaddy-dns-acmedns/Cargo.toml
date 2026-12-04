@@ -11,12 +11,13 @@ publish.workspace = true
 [dependencies]
 bytes.workspace = true
 cachedaddy-api.workspace = true
+cachedaddy-tls.workspace = true
 http.workspace = true
 http-body-util.workspace = true
-# HTTPS to the API: hyper over rustls on `ring` (no aws-lc-rs), Mozilla's roots.
-hyper-rustls = { workspace = true, features = ["http1", "http2", "ring", "tls12"] }
+# HTTPS to the API: hyper over cachedaddy-tls (post-quantum key exchange), Mozilla's roots.
+hyper-rustls = { workspace = true, features = ["http1", "http2", "aws-lc-rs", "tls12"] }
 hyper-util = { workspace = true, features = ["client-legacy", "http1", "http2", "tokio"] }
-rustls = { workspace = true, features = ["ring", "std", "tls12"] }
+rustls = { workspace = true, features = ["aws_lc_rs", "std", "tls12"] }
 serde.workspace = true
 serde_json.workspace = true
 tokio = { workspace = true, features = ["time"] }

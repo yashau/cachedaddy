@@ -49,7 +49,7 @@ pub use futures_core::Stream;
 pub use auth::{
     AuthDecision, AuthScheme, Credential, JobScope, JobTokenValidator, Principal, RefScope,
 };
-pub use blob::{BlobStore, ByteRange, Space};
+pub use blob::{BlobStore, ByteRange, LocalBlob, Space};
 pub use config::{ByteSize, HumanDuration, Secret};
 pub use coordination::{Acquired, Coordinator, Lease, LeaseKey};
 pub use describe::{ApiPath, ClientBase, ClientSetting, Description};
@@ -76,7 +76,7 @@ pub use protocol::{
 pub use request::{Headers, Method, Request};
 pub use stats::{Dimension, DimensionKind, Period, StatsCounts, StatsFlush, StatsQuery, StatsRow};
 pub use stream::ByteStream;
-pub use write::{JobToken, Record, Upload, WriteAnswer, WriteCall, WriteOutcome};
+pub use write::{Gone, JobToken, Record, Upload, WriteAnswer, WriteCall, WriteOutcome};
 
 /// A boxed, sendable future: what every async trait method returns, so the traits stay
 /// object-safe.

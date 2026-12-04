@@ -1,0 +1,22 @@
+[package]
+name = "cachedaddy-proto-swift"
+description = "The Swift package registry (SE-0292) pull-through protocol of cachedaddy"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+base64.workspace = true
+cachedaddy-api.workspace = true
+http.workspace = true
+serde.workspace = true
+serde_json = { workspace = true, features = ["raw_value"] }
+
+[dev-dependencies]
+toml.workspace = true
+
+[lints]
+workspace = true

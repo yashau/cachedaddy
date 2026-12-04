@@ -50,6 +50,16 @@ hosts = ["mise-versions.cache.example.org"]
 preset = "mise-versions"
 negative_ttl = "5m"
 
+# Homebrew's JSON API, fresh for 5 minutes, signed files served untouched:
+# HOMEBREW_API_DOMAIN=https://homebrew.cache.example.org/api. Its bottles need an `oci` cache
+# beside it: homebrew.toml has both.
+[[cache]]
+name = "homebrew-api"
+type = "http"
+hosts = ["homebrew.cache.example.org"]
+path_prefix = "/api"
+preset = "homebrew-api"
+
 # A cache written out in full: HashiCorp's releases, under a path prefix of a shared name.
 [[cache]]
 name = "hashicorp"

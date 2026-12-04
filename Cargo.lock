@@ -214,6 +214,30 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f2032f911046de80f0a198e0901378627c33f59ea0ac00e363d481118bd70a53"
 
 [[package]]
+name = "aws-lc-rs"
+version = "1.19.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "048006790404103c488e6c5616b3e7e702a71292aadda08e8f7698a9e0d2eb53"
+dependencies = [
+ "aws-lc-sys",
+ "untrusted 0.7.1",
+ "zeroize",
+]
+
+[[package]]
+name = "aws-lc-sys"
+version = "0.47.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8bfbe32ac36b3c428696ce315464181bc4029d689fd58e3f2a4e58c252242f52"
+dependencies = [
+ "cc",
+ "cmake",
+ "dunce",
+ "fs_extra",
+ "pkg-config",
+]
+
+[[package]]
 name = "base64"
 version = "0.22.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -333,6 +357,7 @@ checksum = "776dfebd015e2d8732c684a2c71003674ccb49457b539b9e82151ba38e96dd7c"
 name = "cachedaddy"
 version = "0.0.0"
 dependencies = [
+ "aws-lc-rs",
  "base64 0.23.1",
  "bytes",
  "cachedaddy-acme",
@@ -358,20 +383,26 @@ dependencies = [
  "cachedaddy-proto-apk",
  "cachedaddy-proto-apt",
  "cachedaddy-proto-composer",
+ "cachedaddy-proto-conda",
  "cachedaddy-proto-crates",
  "cachedaddy-proto-git",
  "cachedaddy-proto-go",
  "cachedaddy-proto-helm",
+ "cachedaddy-proto-hex",
  "cachedaddy-proto-http",
+ "cachedaddy-proto-huggingface",
  "cachedaddy-proto-maven",
  "cachedaddy-proto-npm",
  "cachedaddy-proto-nuget",
  "cachedaddy-proto-oci",
+ "cachedaddy-proto-pub",
  "cachedaddy-proto-pypi",
  "cachedaddy-proto-rpm",
  "cachedaddy-proto-rubygems",
+ "cachedaddy-proto-swift",
  "cachedaddy-proto-terraform",
  "cachedaddy-proto-tuf",
+ "cachedaddy-tls",
  "clap",
  "flate2",
  "futures-core",
@@ -381,7 +412,6 @@ dependencies = [
  "hyper",
  "hyper-util",
  "md-5",
- "ring",
  "rustix 1.1.6",
  "serde",
  "serde_json",
@@ -407,6 +437,7 @@ dependencies = [
  "cachedaddy-dns-rfc2136",
  "cachedaddy-dns-route53",
  "cachedaddy-meta-redb",
+ "cachedaddy-tls",
  "hickory-proto",
  "http",
  "hyper-rustls",
@@ -445,13 +476,13 @@ dependencies = [
 name = "cachedaddy-auth-github"
 version = "0.0.0"
 dependencies = [
+ "aws-lc-rs",
  "base64 0.23.1",
  "cachedaddy-api",
  "cachedaddy-jwt",
  "http-body-util",
  "hyper",
  "hyper-util",
- "ring",
  "serde",
  "serde_json",
  "tempfile",
@@ -508,6 +539,7 @@ version = "0.0.0"
 dependencies = [
  "cachedaddy-api",
  "cachedaddy-conformance",
+ "cachedaddy-tls",
  "http",
  "object_store",
  "quick-xml",
@@ -550,15 +582,18 @@ name = "cachedaddy-core"
 version = "0.0.0"
 dependencies = [
  "async-compression",
+ "aws-lc-rs",
  "bytes",
  "cachedaddy-api",
  "cachedaddy-blob-fs",
  "cachedaddy-conformance",
  "cachedaddy-meta-redb",
+ "cachedaddy-tls",
  "futures-core",
  "http",
  "http-body",
  "http-body-util",
+ "httparse",
  "httpdate",
  "hyper",
  "hyper-rustls",
@@ -569,12 +604,13 @@ dependencies = [
  "opentelemetry_sdk",
  "prometheus",
  "rcgen",
- "ring",
+ "rustix 1.1.6",
  "rustls",
  "serde",
  "serde_json",
  "sha1",
  "sha2",
+ "socket2",
  "tempfile",
  "thiserror",
  "tokio",
@@ -593,6 +629,7 @@ dependencies = [
  "bytes",
  "cachedaddy-api",
  "cachedaddy-conformance",
+ "cachedaddy-tls",
  "hickory-proto",
  "http",
  "http-body-util",
@@ -615,6 +652,7 @@ dependencies = [
  "bytes",
  "cachedaddy-api",
  "cachedaddy-conformance",
+ "cachedaddy-tls",
  "http",
  "http-body-util",
  "hyper",
@@ -647,15 +685,16 @@ dependencies = [
 name = "cachedaddy-dns-route53"
 version = "0.0.0"
 dependencies = [
+ "aws-lc-rs",
  "bytes",
  "cachedaddy-api",
  "cachedaddy-conformance",
+ "cachedaddy-tls",
  "http",
  "http-body-util",
  "hyper",
  "hyper-rustls",
  "hyper-util",
- "ring",
  "rustls",
  "serde",
  "tempfile",
@@ -706,6 +745,7 @@ name = "cachedaddy-fuzz"
 version = "0.0.0"
 dependencies = [
  "arbitrary",
+ "aws-lc-rs",
  "base64 0.23.1",
  "bytes",
  "cachedaddy",
@@ -715,22 +755,26 @@ dependencies = [
  "cachedaddy-proto-actions",
  "cachedaddy-proto-apt",
  "cachedaddy-proto-composer",
+ "cachedaddy-proto-conda",
  "cachedaddy-proto-crates",
  "cachedaddy-proto-git",
  "cachedaddy-proto-go",
  "cachedaddy-proto-helm",
+ "cachedaddy-proto-hex",
  "cachedaddy-proto-http",
+ "cachedaddy-proto-huggingface",
  "cachedaddy-proto-maven",
  "cachedaddy-proto-npm",
  "cachedaddy-proto-nuget",
  "cachedaddy-proto-oci",
+ "cachedaddy-proto-pub",
  "cachedaddy-proto-pypi",
  "cachedaddy-proto-rubygems",
+ "cachedaddy-proto-swift",
  "cachedaddy-proto-terraform",
  "cachedaddy-proto-tuf",
  "http",
  "libfuzzer-sys",
- "ring",
  "serde_json",
  "toml",
 ]
@@ -739,12 +783,13 @@ dependencies = [
 name = "cachedaddy-jwt"
 version = "0.0.0"
 dependencies = [
+ "aws-lc-rs",
  "base64 0.23.1",
+ "cachedaddy-tls",
  "http-body-util",
  "hyper",
  "hyper-util",
  "reqwest",
- "ring",
  "rustls",
  "serde",
  "serde_json",
@@ -780,6 +825,7 @@ dependencies = [
  "serde",
  "tempfile",
  "tokio",
+ "tracing",
 ]
 
 [[package]]
@@ -838,6 +884,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "cachedaddy-proto-conda"
+version = "0.0.0"
+dependencies = [
+ "bytes",
+ "cachedaddy-api",
+ "ruzstd",
+ "serde",
+ "toml",
+]
+
+[[package]]
 name = "cachedaddy-proto-crates"
 version = "0.0.0"
 dependencies = [
@@ -885,11 +942,34 @@ dependencies = [
 ]
 
 [[package]]
+name = "cachedaddy-proto-hex"
+version = "0.0.0"
+dependencies = [
+ "bytes",
+ "cachedaddy-api",
+ "flate2",
+ "http",
+ "serde",
+ "sha2",
+ "toml",
+]
+
+[[package]]
 name = "cachedaddy-proto-http"
 version = "0.0.0"
 dependencies = [
  "cachedaddy-api",
  "http",
+ "serde",
+ "serde_json",
+ "toml",
+]
+
+[[package]]
+name = "cachedaddy-proto-huggingface"
+version = "0.0.0"
+dependencies = [
+ "cachedaddy-api",
  "serde",
  "serde_json",
  "toml",
@@ -937,6 +1017,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "cachedaddy-proto-pub"
+version = "0.0.0"
+dependencies = [
+ "cachedaddy-api",
+ "http",
+ "serde",
+ "serde_json",
+ "toml",
+]
+
+[[package]]
 name = "cachedaddy-proto-pypi"
 version = "0.0.0"
 dependencies = [
@@ -972,6 +1063,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "cachedaddy-proto-swift"
+version = "0.0.0"
+dependencies = [
+ "base64 0.23.1",
+ "cachedaddy-api",
+ "http",
+ "serde",
+ "serde_json",
+ "toml",
+]
+
+[[package]]
 name = "cachedaddy-proto-terraform"
 version = "0.0.0"
 dependencies = [
@@ -991,6 +1094,23 @@ dependencies = [
  "httpdate",
  "serde",
  "toml",
+]
+
+[[package]]
+name = "cachedaddy-tls"
+version = "0.0.0"
+dependencies = [
+ "http",
+ "hyper-rustls",
+ "hyper-util",
+ "rcgen",
+ "rustls",
+ "rustls-platform-verifier",
+ "serde",
+ "tokio",
+ "tokio-rustls",
+ "tower-service",
+ "tracing",
 ]
 
 [[package]]
@@ -1083,6 +1203,15 @@ name = "clap_lex"
 version = "1.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e0921b3876b3a1df8a1c9f912e7f94342458022c2e84288015893d83c4d62a79"
+
+[[package]]
+name = "cmake"
+version = "0.1.58"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c0f78a02292a74a88ac736019ab962ece0bc380e3f977bf72e376c5d78ff0678"
+dependencies = [
+ "cc",
+]
 
 [[package]]
 name = "cmov"
@@ -1319,6 +1448,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1aaf95b3e5c8f23aa320147307562d361db0ae0d51242340f558153b4eb2439b"
 
 [[package]]
+name = "dunce"
+version = "1.0.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "92773504d58c093f6de2459af4af33faa518c13451eb8f2b5698ed3d36e7c813"
+
+[[package]]
 name = "either"
 version = "1.19.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1417,6 +1552,12 @@ checksum = "afa489199eaffb1211795df1c6236ce1ad0d41a6fa45250add73e3b02420f06e"
 dependencies = [
  "percent-encoding",
 ]
+
+[[package]]
+name = "fs_extra"
+version = "1.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "42703706b716c37f96a77aea830392ad231f44c9e9a67872fa5548707e11b11c"
 
 [[package]]
 name = "futures-channel"
@@ -1609,6 +1750,7 @@ version = "0.26.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "927c672dc4fd1e4b7cfcb7b751fe1d5766638080b8d243b78165ef660c2061e7"
 dependencies = [
+ "aws-lc-rs",
  "bitflags",
  "data-encoding",
  "idna",
@@ -1920,6 +2062,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9f05ad37c421b962354c358d347d4a6130151df9407978372d3ad7f0c8f71a64"
 dependencies = [
  "async-trait",
+ "aws-lc-rs",
  "base64 0.22.1",
  "bytes",
  "http",
@@ -1928,7 +2071,6 @@ dependencies = [
  "httpdate",
  "hyper-rustls",
  "rcgen",
- "ring",
  "rustls-pki-types",
  "serde",
  "serde_json",
@@ -2250,6 +2392,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f1796bc93603f78c5760a69f2d58badc9618d22adade0a95385bb2adbae4eb94"
 dependencies = [
  "async-trait",
+ "aws-lc-rs",
  "base64 0.23.1",
  "bytes",
  "chrono",
@@ -2269,7 +2412,6 @@ dependencies = [
  "quick-xml",
  "rand 0.10.4",
  "reqwest",
- "ring",
  "rustls-pki-types",
  "serde",
  "serde_json",
@@ -2627,8 +2769,8 @@ version = "0.14.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8774e05a7d0de114588e6a28fe7e71694b82614ed569d86d8b389dfbc98b8ad8"
 dependencies = [
+ "aws-lc-rs",
  "pem",
- "ring",
  "rustls-pki-types",
  "time",
  "x509-parser",
@@ -2718,7 +2860,7 @@ dependencies = [
  "cfg-if",
  "getrandom 0.2.17",
  "libc",
- "untrusted",
+ "untrusted 0.9.0",
  "windows-sys 0.52.0",
 ]
 
@@ -2772,8 +2914,8 @@ version = "0.23.46"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "48e13bd8c0e9365c43cfa5c9e8f9ad49d3c8444926c9aac819e0e4dc503c8fdf"
 dependencies = [
+ "aws-lc-rs",
  "once_cell",
- "ring",
  "rustls-pki-types",
  "rustls-webpki",
  "subtle",
@@ -2834,9 +2976,10 @@ version = "0.103.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e3a0760a887c14823fca5a1c970b01d47c328c696c0c64829d1df50e8f853fd5"
 dependencies = [
+ "aws-lc-rs",
  "ring",
  "rustls-pki-types",
- "untrusted",
+ "untrusted 0.9.0",
 ]
 
 [[package]]
@@ -2844,6 +2987,12 @@ name = "rustversion"
 version = "1.0.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f"
+
+[[package]]
+name = "ruzstd"
+version = "0.9.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "69e4ce4a039f42bf25920b95667e4d789e98749ab11bbb8d2c2936f788421bb5"
 
 [[package]]
 name = "ryu"
@@ -3688,6 +3837,12 @@ checksum = "993ad287eb20e8ba755312801cfe1413e0f25d604075863acaddca10b04c1833"
 
 [[package]]
 name = "untrusted"
+version = "0.7.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a156c684c91ea7d62626509bce3cb4e1d9ed5c4d978f7b4352658f96a4c26b4a"
+
+[[package]]
+name = "untrusted"
 version = "0.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8ecb6da28b8a351d773b68d5825ac39017e680750f980f3a1a85cd8dd28a47c1"
@@ -4111,12 +4266,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d43b0f71ce057da06bc0851b23ee24f3f86190b07203dd8f567d0b706a185202"
 dependencies = [
  "asn1-rs",
+ "aws-lc-rs",
  "data-encoding",
  "der-parser",
  "lazy_static",
  "nom",
  "oid-registry",
- "ring",
  "rusticata-macros",
  "thiserror",
  "time",

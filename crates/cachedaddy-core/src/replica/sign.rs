@@ -9,10 +9,10 @@ use std::collections::{HashSet, VecDeque};
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use aws_lc_rs::hmac;
+use aws_lc_rs::rand::{SecureRandom as _, SystemRandom};
 use cachedaddy_api::Secret;
 use http::HeaderMap;
-use ring::hmac;
-use ring::rand::{SecureRandom as _, SystemRandom};
 
 /// The request's time, in seconds since the Unix epoch.
 pub(crate) const TIME: &str = "x-cachedaddy-time";

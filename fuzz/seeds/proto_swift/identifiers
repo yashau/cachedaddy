@@ -1,0 +1,8 @@
+GET /identifiers?url=https%3A%2F%2Fexample.org%2Fmona%2FLinkedList
+accept: application/vnd.swift.registry.v1+json
+--
+
+--
+content-type: application/json
+
+{"identifiers":["mona.LinkedList"]}
