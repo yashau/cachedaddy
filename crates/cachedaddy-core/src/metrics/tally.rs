@@ -7,7 +7,6 @@
 //! counters exported: the same names, units, descriptions and attributes (`cache` and
 //! `ecosystem`), a series appearing once something was added to it.
 
-use std::cell::Cell;
 use std::fmt;
 use std::sync::atomic::{AtomicU16, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
@@ -16,6 +15,7 @@ use opentelemetry::KeyValue;
 use opentelemetry::metrics::Meter;
 
 use crate::route::Route;
+use crate::stripes::{STRIPES, stripe};
 
 /// What a request is counted as.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -111,9 +111,6 @@ impl Count {
     }
 }
 
-/// Stripes per series: threads beyond share one, which is still correct, only less private.
-const STRIPES: usize = 16;
-
 /// One thread's counts of one series, on cache lines of its own.
 #[repr(align(128))]
 #[derive(Default)]
@@ -133,22 +130,6 @@ impl fmt::Debug for Series {
             .field("labels", &self.labels)
             .finish_non_exhaustive()
     }
-}
-
-/// The calling thread's stripe, given out in turn as threads first count.
-fn stripe() -> usize {
-    static NEXT: AtomicUsize = AtomicUsize::new(0);
-    thread_local! {
-        static STRIPE: Cell<usize> = const { Cell::new(usize::MAX) };
-    }
-    STRIPE.with(|stripe| {
-        let mut at = stripe.get();
-        if at == usize::MAX {
-            at = NEXT.fetch_add(1, Ordering::Relaxed) % STRIPES;
-            stripe.set(at);
-        }
-        at
-    })
 }
 
 impl Series {

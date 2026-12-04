@@ -159,13 +159,16 @@ fn reader() -> u64 {
 
 /// Long reads of blobs, marked where every replica's sweep sees them: once a read has lasted
 /// `after`, a [`LeaseKey::Read`] lease of its blob is taken and renewed until its [`ReadMark`] is
-/// dropped (the read ended, or its client left), then released. One watcher task, running while
-/// any read is registered, takes the leases as reads come due; a read costs two short critical
-/// sections of a mutex and nothing more unless it lasts. (A task and a timer per read were a
-/// twentieth of a small hit's CPU.)
+/// dropped (the read ended, or its client left), then released. One watcher task takes the
+/// leases as reads come due; a read costs two short critical sections of a mutex and nothing more
+/// unless it lasts. (A task and a timer per read were a twentieth of a small hit's CPU.) The
+/// watcher runs while reads come: it ends only after a whole read's delay with none registered
+/// and none started, so short reads one after another (hits) do not start it again each time.
+/// The reads are striped by thread ([`crate::stripes`]), each stripe with its own lock and
+/// watcher, so hits on different threads never share a lock.
 #[derive(Debug)]
 pub(crate) struct ReadMarks {
-    shared: Arc<Marks>,
+    stripes: Box<[Arc<Marks>]>,
 }
 
 #[derive(Debug)]
@@ -174,6 +177,9 @@ struct Marks {
     reads: Mutex<Reads>,
     /// A read comes due sooner than the watcher wakes.
     sooner: tokio::sync::Notify,
+    /// Watchers started, for tests.
+    #[cfg(test)]
+    watchers: AtomicU64,
 }
 
 /// The registered reads, in slots reused as reads end.
@@ -183,8 +189,12 @@ struct Reads {
     free: Vec<usize>,
     /// The watcher is running.
     watching: bool,
-    /// When the watcher wakes next, if a read is still to come due.
+    /// When the watcher wakes next, if a read is still to come due or it is idle.
     wakes: Option<Instant>,
+    /// A read was registered since the watcher last looked.
+    started: bool,
+    /// The latest read's delay: how long an idle watcher waits before it ends.
+    linger: Duration,
 }
 
 #[derive(Debug, Default)]
@@ -204,20 +214,32 @@ struct Read {
 }
 
 impl ReadMarks {
-    pub(crate) fn new(coordinator: Arc<dyn Coordinator>) -> Self {
+    pub(crate) fn new(coordinator: &Arc<dyn Coordinator>) -> Self {
         Self {
-            shared: Arc::new(Marks {
-                coordinator,
-                reads: Mutex::default(),
-                sooner: tokio::sync::Notify::new(),
-            }),
+            stripes: (0..crate::stripes::STRIPES)
+                .map(|_| {
+                    Arc::new(Marks {
+                        coordinator: Arc::clone(coordinator),
+                        reads: Mutex::default(),
+                        sooner: tokio::sync::Notify::new(),
+                        #[cfg(test)]
+                        watchers: AtomicU64::new(0),
+                    })
+                })
+                .collect(),
         }
+    }
+
+    /// The calling thread's stripe.
+    fn shared(&self) -> &Arc<Marks> {
+        &self.stripes[crate::stripes::stripe()]
     }
 
     /// Registers a read of `digest`, to be marked once it has lasted `after`.
     pub(crate) fn start(&self, digest: Digest, after: Duration) -> ReadMark {
         let due = Instant::now() + after;
-        let mut reads = self.shared.lock();
+        let shared = self.shared();
+        let mut reads = shared.lock();
         let slot = if let Some(slot) = reads.free.pop() {
             slot
         } else {
@@ -231,6 +253,8 @@ impl ReadMarks {
             held: None,
         });
         let generation = reads.slots[slot].generation;
+        reads.started = true;
+        reads.linger = after;
         let start = !std::mem::replace(&mut reads.watching, true);
         let sooner = !start && reads.wakes.is_none_or(|wakes| due < wakes);
         if sooner {
@@ -238,12 +262,14 @@ impl ReadMarks {
         }
         drop(reads);
         if start {
-            tokio::spawn(Arc::clone(&self.shared).watch());
+            #[cfg(test)]
+            shared.watchers.fetch_add(1, Ordering::SeqCst);
+            tokio::spawn(Arc::clone(shared).watch());
         } else if sooner {
-            self.shared.sooner.notify_one();
+            shared.sooner.notify_one();
         }
         ReadMark {
-            shared: Arc::clone(&self.shared),
+            shared: Arc::clone(shared),
             slot,
             generation,
         }
@@ -255,7 +281,8 @@ impl Marks {
         self.reads.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// The watcher: marks each read as it comes due, until no read is registered.
+    /// The watcher: marks each read as it comes due, until a read's delay passes with none
+    /// registered and none started.
     async fn watch(self: Arc<Self>) {
         loop {
             let now = Instant::now();
@@ -263,10 +290,16 @@ impl Marks {
             let mut wakes: Option<Instant> = None;
             {
                 let mut reads = self.lock();
+                let started = std::mem::take(&mut reads.started);
                 if reads.free.len() == reads.slots.len() {
-                    reads.watching = false;
-                    reads.wakes = None;
-                    return;
+                    // Idle: a new read's due time is past this wake, so it does not wake the
+                    // watcher early.
+                    if !started && reads.wakes.is_some_and(|wakes| wakes <= now) {
+                        reads.watching = false;
+                        reads.wakes = None;
+                        return;
+                    }
+                    wakes = Some(now + reads.linger);
                 }
                 for (slot, entry) in reads.slots.iter_mut().enumerate() {
                     let Some(read) = entry.read.as_mut().filter(|read| !read.marking) else {

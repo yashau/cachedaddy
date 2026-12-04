@@ -315,7 +315,7 @@ impl Fetcher {
         let inner = Arc::new(Inner {
             blob,
             metadata,
-            reads: ReadMarks::new(Arc::clone(&coordinator)),
+            reads: ReadMarks::new(&coordinator),
             coordinator,
             client,
             memory,
