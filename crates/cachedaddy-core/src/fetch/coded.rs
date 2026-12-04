@@ -28,6 +28,7 @@ use tracing::{debug, warn};
 use super::coding::{self, Coding, Form, MIN_DERIVE, UPSTREAM_ACCEPT};
 use super::flight::{Flight, Streaming};
 use super::heavy::{BIG, discard};
+use super::hot::Hot;
 use super::memory::{Cached, Reservation};
 use super::spool::Spool;
 use super::stream::next;
@@ -190,7 +191,7 @@ impl Inner {
             Ok(Some(Cached::Entry(entry)))
                 if entry.headers.get(VARIANT_OF) == Some(of.as_str()) =>
             {
-                Some((Arc::unwrap_or_clone(entry), key))
+                Some((Hot::into_entry(entry), key))
             }
             _ => None,
         }

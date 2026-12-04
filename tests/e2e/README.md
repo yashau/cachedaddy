@@ -281,14 +281,15 @@ hundred MB from the internet:
 ## The pub cache
 
 [pub.sh](pub.sh) runs on its own unit (`cachedaddy-pub`, plain HTTP on port 18200, admin on
-`127.0.0.1:28200`, data in `/var/lib/cachedaddy-pub`): pub.dev at `/pub`. It needs `E2E_SERVER`,
+`127.0.0.1:28200`, data in `/var/lib/cachedaddy-pub`): pub.dev at `/pub`, and at `/pub-held` with
+a minimum release age (`E2E_PUB_MIN_AGE`, 30 days by default). It needs `E2E_SERVER`,
 `E2E_CLIENT` and the binary; the client gets the Dart SDK from its official archive (version
 `E2E_PUB_DART`, checked against the archive's published SHA-256; about 270 MB). `E2E_PUB_*` at its
 top change the port, the SDK, the project's dependencies, the parallel run and the package the
 extras check. Each run of the project fetches about 8 MB of archives:
 
 ```sh
-./pub.sh setup client direct fresh install parallel revalidate extras stop
+./pub.sh setup client direct fresh install parallel revalidate extras min-age stop
 ```
 
 - `direct` runs `dart pub get` for a project of `args`, `http`, `shelf`, `intl`, `yaml` and more,
@@ -311,6 +312,12 @@ extras check. Each run of the project fetches about 8 MB of archives:
   - the advisories and the deprecated version document;
   - a missing package's remembered 404;
   - publishing refused (405, the spec's error object) without asking upstream.
+- `min-age` picks the first of `E2E_PUB_MIN_AGE_CANDIDATES` (Dart packages that publish often)
+  whose newest version on pub.dev is younger than the age, and checks through `/pub-held` that its
+  listing leaves out every version that young (by pub.dev's `published`) with `latest` moved to the
+  newest one left, that `dart pub get` with `<package>: any` resolves that version where pub.dev
+  resolves the newest, that a pin of the newest fails to resolve, and that the newest archive is
+  refused with 404 and the spec's error object.
 - `stop` disables the unit, deletes its data and removes the client's directory.
 
 ## The Composer cache
@@ -986,6 +993,26 @@ copies with each origin asked once, and new packages get 503 with `Retry-After` 
 reaction is printed: exit status, time, requests); once the hold ends, they install. `slow` makes
 the proxies wait before answering: past the TTLs, the warm installs must be answered within
 `revalidate_timeout` from stale copies, counted in `cachedaddy_revalidate_timeouts_total`.
+
+## Upstream rate-limit fields, request budgets and the User-Agent suffix
+
+[ratelimit.sh](ratelimit.sh) runs on its own unit (`cachedaddy-ratelimit`, plain HTTP on
+`127.0.0.1:18210`, admin on `127.0.0.1:28210`, data in `/var/lib/cachedaddy-ratelimit`), all on the
+server: a `fake` cache in front of [ratelimit-upstream.py](ratelimit-upstream.py) on the server's
+loopback (port 18211), which answers with the rate-limit fields of GitHub, GitLab, the IETF draft
+or Docker Hub saying how many requests are left, and an anonymous `github-api` cache. It needs
+`E2E_SERVER` and the binary, plus python3, curl and jq on the server; `E2E_RATELIMIT_*` at its top
+change the ports, the budget and the repository read. One or two requests to api.github.com:
+
+```sh
+./ratelimit.sh setup budget spent forbidden github stop
+```
+
+`budget` spends a budget of three requests an hour and sees the fourth miss answered 503 with
+`Retry-After` without asking the upstream, and the configured `User-Agent` suffix arrive. `spent`
+shows each family's "nothing left" holding the origin until its reset (5 s), warned of once.
+`forbidden` shows a 403 with `x-ratelimit-remaining: 0` held rather than remembered. `github` reads
+api.github.com's `x-ratelimit-remaining` into `cachedaddy_upstream_rate_limit_remaining`.
 
 ## Purges
 

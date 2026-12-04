@@ -18,6 +18,7 @@
 //!   disk full fails that fetch's commit, is counted, and wakes the evictor.
 
 mod aged;
+mod cache_control;
 mod checksums;
 mod coded;
 mod coding;
@@ -25,6 +26,7 @@ mod dependent;
 mod flight;
 mod heavy;
 mod hold;
+mod hot;
 pub(crate) mod hygiene;
 pub(crate) mod memory;
 mod parts;
@@ -49,8 +51,8 @@ use std::time::{Duration, SystemTime};
 use bytes::{Bytes, BytesMut};
 use cachedaddy_api::{
     Acquired, Algorithm, BlobStore, BoxFuture, ByteRange, ByteStream, CacheKey, CacheName,
-    Checksum, Class, Coordinator, Digest, Entry, EntryKey, Error, Freshness, Headers, Lease,
-    LeaseKey, MetadataStore, Method, Plan, Request, Result, Secret, UpstreamRequest, Validators,
+    Checksum, Class, Coordinator, Digest, Entry, EntryKey, Error, Headers, Lease, LeaseKey,
+    MetadataStore, Method, Plan, Request, Result, Secret, UpstreamRequest, Validators,
 };
 use http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header};
 use opentelemetry::KeyValue;
@@ -61,7 +63,9 @@ use tokio::time::Instant;
 use tracing::field::Empty;
 use tracing::{Instrument as _, debug, error, info, info_span, warn};
 
+use self::cache_control::set_cache_control;
 use self::flight::{End, Flight, Guard, Head, Settled, State, Streaming};
+use self::hot::{Hot, ServedHead, hit_headers};
 use self::memory::{Cached, Memory, Missing};
 use self::range::Wanted;
 pub use self::remote::Endpoint;
@@ -812,46 +816,6 @@ fn served_etag(entry: &Entry, rewritten: bool) -> String {
     }
 }
 
-/// Replaces the upstream's `Cache-Control` in `headers` with the protocol's for an object of
-/// `plan` fetched or revalidated at `fetched_at`: a mutable one is fresh for what is left of its
-/// TTL (none when stale), an immutable one for good.
-fn set_cache_control(headers: &mut HeaderMap, route: &Route, plan: &Plan, fetched_at: SystemTime) {
-    // Usually one value or none: joined only when there are more.
-    let mut values = headers
-        .get_all(header::CACHE_CONTROL)
-        .iter()
-        .filter_map(|value| value.to_str().ok());
-    let upstream = match (values.next(), values.next()) {
-        (None, _) => None,
-        (Some(one), None) => Some(std::borrow::Cow::Borrowed(one)),
-        (Some(first), Some(second)) => {
-            let mut joined = format!("{first}, {second}");
-            for value in values {
-                joined.push_str(", ");
-                joined.push_str(value);
-            }
-            Some(std::borrow::Cow::Owned(joined))
-        }
-    };
-    let freshness = match plan.class {
-        Class::Mutable { ttl } => Freshness::Remaining(
-            fetched_at
-                .checked_add(ttl)
-                .and_then(|until| until.duration_since(SystemTime::now()).ok())
-                .unwrap_or_default(),
-        ),
-        _ => Freshness::Immutable,
-    };
-    let value = route
-        .protocol
-        .cache_control(plan, freshness, upstream.as_deref())
-        .and_then(|value| HeaderValue::from_str(&value).ok());
-    headers.remove(header::CACHE_CONTROL);
-    if let Some(value) = value {
-        headers.insert(header::CACHE_CONTROL, value);
-    }
-}
-
 /// The fields of upstream's answer another replica streaming its body is sent: what an entry
 /// stores (`content-encoding` too: the other replica drops it as this one does) and the
 /// validators. Never upstream's other fields, such as a cookie.
@@ -1294,7 +1258,7 @@ impl Inner {
         let epoch = self.pins.epoch();
         let entry = self.metadata.get_entry(key.clone()).await?;
         Ok(entry.map(|entry| {
-            let cached = Cached::Entry(Arc::new(entry));
+            let cached = Cached::Entry(Hot::new(entry));
             self.pins.unchanged(epoch, || {
                 self.memory.insert(key.clone(), cached.clone());
             });
@@ -1463,7 +1427,15 @@ impl Inner {
                             continue;
                         }
                         if let Some(response) = self
-                            .serve_entry(&route, &request, &plan, &key, &entry, None, pin)
+                            .serve_entry(
+                                &route,
+                                &request,
+                                &plan,
+                                &key,
+                                (&entry, Some(&entry)),
+                                None,
+                                pin,
+                            )
                             .await?
                         {
                             self.count(&route, lookup, Counted::Hit);
@@ -1474,7 +1446,7 @@ impl Inner {
                         self.memory.remove(&key);
                     } else {
                         current = Some(entry.digest);
-                        stale = Some(Arc::unwrap_or_clone(entry));
+                        stale = Some(Hot::into_entry(entry));
                     }
                 }
                 // An entry of another digest than the plan expects: replaced by the fetch.
@@ -1593,7 +1565,7 @@ impl Inner {
                 request,
                 plan,
                 key,
-                entry,
+                (entry, None),
                 Some("110 cachedaddy \"Response is Stale\""),
                 pin,
             )
@@ -1670,7 +1642,7 @@ impl Inner {
             State::Settled(Settled::Entry { entry, result: own }) => {
                 let (pin, _) = self.pins.pin(Some(key), Some(entry.digest)).await;
                 match self
-                    .serve_entry(route, request, plan, key, &entry, None, pin)
+                    .serve_entry(route, request, plan, key, (&entry, None), None, pin)
                     .await?
                 {
                     Some(response) => {
@@ -1692,7 +1664,7 @@ impl Inner {
                         request,
                         plan,
                         key,
-                        &entry,
+                        (&entry, None),
                         Some("110 cachedaddy \"Response is Stale\", 111 cachedaddy \"Revalidation Failed\""),
                         pin,
                     )
@@ -1802,7 +1774,7 @@ impl Inner {
         request: &Request,
         plan: &Plan,
         key: &EntryKey,
-        entry: &Entry,
+        (entry, hot): (&Entry, Option<&Hot>),
         warning: Option<&'static str>,
         pin: Pin,
     ) -> Result<Option<Response>> {
@@ -1811,28 +1783,20 @@ impl Inner {
                 .serve_coded(route, request, plan, key, entry, warning, pin)
                 .await;
         }
-        let etag = served_etag(entry, plan.rewrite);
-        let mut headers = served_headers(entry);
-        set_cache_control(&mut headers, route, plan, entry.fetched_at);
-        if let Ok(value) = HeaderValue::from_str(&etag) {
-            headers.insert(header::ETAG, value);
-        }
-        if let Some(value) = entry
-            .validators
-            .last_modified
-            .as_deref()
-            .and_then(|v| HeaderValue::from_str(v).ok())
-        {
-            headers.insert(header::LAST_MODIFIED, value);
-        }
-        headers.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
-        if let Some(warning) = warning {
-            headers.insert(header::WARNING, HeaderValue::from_static(warning));
-        }
+        // The entry's head, made on its first hit; this hit sets its `Cache-Control`.
+        let made;
+        let head = if let Some(hot) = hot {
+            hot.head(plan.rewrite)
+        } else {
+            made = ServedHead::new(entry, plan.rewrite);
+            &made
+        };
+        let etag = head.etag.as_str();
+        let mut headers = hit_headers(route, plan, entry, head, warning);
         self.memory.touch(key, SystemTime::now());
 
         let not_modified = match request.headers.get("if-none-match") {
-            Some(value) => none_match(value, &etag),
+            Some(value) => none_match(value, etag),
             // Only without `If-None-Match`, which takes precedence (RFC 9110 13.2.2).
             None => {
                 matches!(request.method, Method::Get | Method::Head)
@@ -1847,6 +1811,7 @@ impl Inner {
         if not_modified {
             let mut response = Response::new(Body::empty());
             *response.status_mut() = StatusCode::NOT_MODIFIED;
+            headers.remove(header::CONTENT_LENGTH);
             headers.remove(header::ACCEPT_RANGES);
             *response.headers_mut() = headers;
             return Ok(Some(response));
@@ -1861,10 +1826,8 @@ impl Inner {
             _ => Wanted::Full,
         };
         let (status, byte_range) = match wanted {
-            Wanted::Full => {
-                headers.insert(header::CONTENT_LENGTH, length(size));
-                (StatusCode::OK, ByteRange::FULL)
-            }
+            // The head has the full length.
+            Wanted::Full => (StatusCode::OK, ByteRange::FULL),
             Wanted::Part { start, end } => {
                 headers.insert(header::CONTENT_LENGTH, length(end - start + 1));
                 if let Ok(value) = HeaderValue::from_str(&format!("bytes {start}-{end}/{size}")) {
@@ -2418,7 +2381,7 @@ impl Inner {
             }
         }
         self.memory
-            .insert(job.key.clone(), Cached::Entry(Arc::new(entry.clone())));
+            .insert(job.key.clone(), Cached::Entry(Hot::new(entry.clone())));
         flight.settle(Settled::Entry {
             entry,
             result: "revalidated",
@@ -2904,14 +2867,14 @@ impl Inner {
             match self.metadata.put_entry(key.clone(), entry.clone()).await {
                 Ok(()) => self
                     .memory
-                    .insert(key, Cached::Entry(Arc::new(entry.clone()))),
+                    .insert(key, Cached::Entry(Hot::new(entry.clone()))),
                 Err(error) => {
                     error!(cache = %route.name, key = %key.key, %error, "cannot record the entry under its digest");
                 }
             }
         }
         self.memory
-            .insert(at.clone(), Cached::Entry(Arc::new(entry)));
+            .insert(at.clone(), Cached::Entry(Hot::new(entry)));
         self.pins.committed();
         true
     }

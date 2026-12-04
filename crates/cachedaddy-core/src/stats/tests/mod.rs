@@ -1,284 +1,18 @@
 //! The stats history in process: an injected clock moves across bucket ends (nothing sleeps),
 //! and a redb store in a scratch directory keeps the rows.
 
-use std::net::IpAddr;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+mod harness;
+
+use std::sync::atomic::Ordering;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use cachedaddy_api::{
-    BlobSummary, BoxFuture, BoxStream, ByteSize, CacheKey, CacheName, Digest, Dimension, Entry,
-    EntryKey, EntrySummary, Error, EvictionView, MetadataStore, Orphan, Period, Result,
-    StatsCounts, StatsFlush, StatsQuery, StatsRow, Touch, Victims,
-};
-use cachedaddy_meta_redb::RedbMetadataStore;
+use cachedaddy_api::{Dimension, Error, Period, StatsCounts, StatsRow};
 use serde_json::Value;
 
-use super::{
-    Clock, Finished, MAX_GROUP_NAME, OTHER_GROUP, Params, Stats, memory_bound, parse_time, rfc3339,
-};
-use crate::Metrics;
-use crate::net::AddrPrefix;
+use super::{MAX_GROUP_NAME, OTHER_GROUP, Params, memory_bound, parse_time, rfc3339};
 use crate::settings;
 
-/// A clock the test sets.
-#[derive(Debug)]
-struct Manual(Mutex<SystemTime>);
-
-impl Manual {
-    fn at(time: SystemTime) -> Arc<Self> {
-        Arc::new(Self(Mutex::new(time)))
-    }
-
-    fn set(&self, time: SystemTime) {
-        *self.0.lock().unwrap() = time;
-    }
-}
-
-impl Clock for Manual {
-    fn now(&self) -> SystemTime {
-        *self.0.lock().unwrap()
-    }
-}
-
-/// 2026-11-29T00:00:00Z.
-const MIDNIGHT: u64 = 1_795_910_400;
-
-/// `h` hours, `m` minutes and `s` seconds after [`MIDNIGHT`].
-fn t(h: u64, m: u64, s: u64) -> SystemTime {
-    UNIX_EPOCH + Duration::from_secs(MIDNIGHT + h * 3600 + m * 60 + s)
-}
-
-/// A redb store whose `add_stats` can be made to fail.
-#[derive(Debug)]
-struct Store {
-    inner: RedbMetadataStore,
-    fail: AtomicBool,
-}
-
-impl EvictionView for Store {
-    fn cache_size(&self, cache: CacheName) -> BoxFuture<'_, Result<u64>> {
-        self.inner.cache_size(cache)
-    }
-    fn total_size(&self) -> BoxFuture<'_, Result<u64>> {
-        self.inner.total_size()
-    }
-    fn orphaned_size(&self) -> BoxFuture<'_, Result<u64>> {
-        self.inner.orphaned_size()
-    }
-    fn entries_by_last_used(&self, cache: CacheName) -> BoxStream<'_, Result<EntrySummary>> {
-        self.inner.entries_by_last_used(cache)
-    }
-    fn blobs_by_last_used(&self) -> BoxStream<'_, Result<BlobSummary>> {
-        self.inner.blobs_by_last_used()
-    }
-    fn blob_caches(&self, blob: Digest) -> BoxFuture<'_, Result<Vec<CacheName>>> {
-        self.inner.blob_caches(blob)
-    }
-}
-
-impl MetadataStore for Store {
-    fn cache_objects(&self, cache: CacheName) -> BoxFuture<'_, Result<u64>> {
-        self.inner.cache_objects(cache)
-    }
-    fn top_groups(
-        &self,
-        cache: Option<CacheName>,
-        order: cachedaddy_api::UsageOrder,
-        limit: usize,
-    ) -> BoxFuture<'_, Result<Vec<cachedaddy_api::GroupUsage>>> {
-        self.inner.top_groups(cache, order, limit)
-    }
-    fn group_usage(
-        &self,
-        groups: Vec<(CacheName, String)>,
-    ) -> BoxFuture<'_, Result<Vec<cachedaddy_api::GroupUsage>>> {
-        self.inner.group_usage(groups)
-    }
-    fn get_entry(&self, key: EntryKey) -> BoxFuture<'_, Result<Option<Entry>>> {
-        self.inner.get_entry(key)
-    }
-    fn put_entry(&self, key: EntryKey, entry: Entry) -> BoxFuture<'_, Result<()>> {
-        self.inner.put_entry(key, entry)
-    }
-    fn insert_entry(&self, key: EntryKey, entry: Entry) -> BoxFuture<'_, Result<bool>> {
-        self.inner.insert_entry(key, entry)
-    }
-    fn entries_with_prefix(
-        &self,
-        cache: CacheName,
-        prefix: String,
-    ) -> BoxStream<'_, Result<(CacheKey, Entry)>> {
-        self.inner.entries_with_prefix(cache, prefix)
-    }
-    fn touch(&self, touches: Vec<Touch>) -> BoxFuture<'_, Result<()>> {
-        self.inner.touch(touches)
-    }
-    fn evict(&self, victims: Victims, now: SystemTime) -> BoxFuture<'_, Result<Vec<EntryKey>>> {
-        self.inner.evict(victims, now)
-    }
-    fn orphans(&self, before: SystemTime) -> BoxStream<'_, Result<Orphan>> {
-        self.inner.orphans(before)
-    }
-    fn forget_orphan(&self, digest: Digest) -> BoxFuture<'_, Result<bool>> {
-        self.inner.forget_orphan(digest)
-    }
-    fn known_blobs(&self, digests: Vec<Digest>) -> BoxFuture<'_, Result<Vec<bool>>> {
-        self.inner.known_blobs(digests)
-    }
-    fn adopt_orphans(
-        &self,
-        blobs: Vec<(Digest, u64)>,
-        now: SystemTime,
-    ) -> BoxFuture<'_, Result<u64>> {
-        self.inner.adopt_orphans(blobs, now)
-    }
-    fn state(&self, key: String) -> BoxFuture<'_, Result<Option<cachedaddy_api::Bytes>>> {
-        self.inner.state(key)
-    }
-    fn put_state(&self, key: String, value: cachedaddy_api::Bytes) -> BoxFuture<'_, Result<()>> {
-        self.inner.put_state(key, value)
-    }
-    fn add_stats(&self, flush: StatsFlush) -> BoxFuture<'_, Result<()>> {
-        if self.fail.load(Ordering::SeqCst) {
-            return Box::pin(async { Err(Error::Unavailable("the database is down".to_owned())) });
-        }
-        self.inner.add_stats(flush)
-    }
-    fn stats(&self, query: StatsQuery) -> BoxFuture<'_, Result<Vec<StatsRow>>> {
-        self.inner.stats(query)
-    }
-    fn prune_stats(
-        &self,
-        hours_before: SystemTime,
-        days_before: SystemTime,
-    ) -> BoxFuture<'_, Result<u64>> {
-        self.inner.prune_stats(hours_before, days_before)
-    }
-}
-
-struct Harness {
-    _dir: tempfile::TempDir,
-    store: Arc<Store>,
-    metrics: Metrics,
-    clock: Arc<Manual>,
-    stats: Arc<Stats>,
-}
-
-fn prefix(text: &str) -> AddrPrefix {
-    AddrPrefix::try_from(text.to_owned()).unwrap()
-}
-
-fn name(cache: &str) -> CacheName {
-    CacheName::new(cache).unwrap()
-}
-
-async fn harness(settings: settings::Stats, start: SystemTime) -> Harness {
-    let dir = tempfile::tempdir().unwrap();
-    let store = Arc::new(Store {
-        inner: RedbMetadataStore::open(dir.path().join("meta.redb"), ByteSize(1 << 20))
-            .await
-            .unwrap(),
-        fail: AtomicBool::new(false),
-    });
-    let metrics = Metrics::new().unwrap();
-    let clock = Manual::at(start);
-    let stats = Stats::new(
-        &metrics,
-        Arc::clone(&store) as Arc<dyn MetadataStore>,
-        settings,
-        vec![
-            (name("npm"), "npm".to_owned()),
-            (name("pypi"), "pypi".to_owned()),
-        ],
-        Arc::clone(&clock) as Arc<dyn Clock>,
-    );
-    Harness {
-        _dir: dir,
-        store,
-        metrics,
-        clock,
-        stats,
-    }
-}
-
-fn apps() -> settings::Stats {
-    let mut settings = settings::Stats::default();
-    settings
-        .clients
-        .insert("apps".to_owned(), vec![prefix("10.0.0.0/8")]);
-    settings
-        .clients
-        .insert("ci".to_owned(), vec![prefix("10.1.0.0/16")]);
-    settings
-}
-
-impl Harness {
-    fn request(&self, cache: &str, group: Option<&str>, client: &str, result: &str, bytes: u64) {
-        self.request_status(cache, group, client, result, Some(200), bytes);
-    }
-
-    fn request_status(
-        &self,
-        cache: &str,
-        group: Option<&str>,
-        client: &str,
-        result: &str,
-        status: Option<u16>,
-        bytes: u64,
-    ) {
-        self.metrics.stats.request(&Finished {
-            cache,
-            group,
-            client: client.parse::<IpAddr>().unwrap(),
-            result,
-            status,
-            bytes,
-        });
-    }
-
-    async fn rows(&self, period: Period) -> Vec<StatsRow> {
-        self.store
-            .stats(StatsQuery {
-                period,
-                from: UNIX_EPOCH,
-                to: t(24 * 400, 0, 0),
-                cache: None,
-                kind: None,
-                name: None,
-            })
-            .await
-            .unwrap()
-    }
-
-    /// The stored counts of one row in one bucket.
-    async fn row(
-        &self,
-        period: Period,
-        start: SystemTime,
-        cache: &str,
-        dim: &Dimension,
-    ) -> StatsCounts {
-        self.rows(period)
-            .await
-            .into_iter()
-            .find(|row| row.start == start && row.cache.as_str() == cache && row.dimension == *dim)
-            .map_or_else(StatsCounts::default, |row| row.counts)
-    }
-
-    async fn at_flush(&self, time: SystemTime) {
-        self.clock.set(time);
-        self.stats.flush().await.unwrap();
-    }
-}
-
-fn group(name: &str) -> Dimension {
-    Dimension::Group(name.to_owned())
-}
-
-fn client(name: &str) -> Dimension {
-    Dimension::Client(name.to_owned())
-}
+use harness::{apps, client, get, group, harness, harness_add, params, schema, store_entry, t};
 
 #[tokio::test]
 #[cfg_attr(miri, ignore = "a redb store in a scratch directory")]
@@ -521,23 +255,6 @@ async fn the_next_flush_is_due_at_the_interval_or_the_bucket_end() {
     assert_eq!(h.stats.until_next(), Duration::from_millis(29_750));
 }
 
-/// Checks an answer against the admin API's schema of it, strictly: what the code answers and
-/// what `/openapi.json` says it answers cannot drift apart.
-#[track_caller]
-fn schema(value: &Value, name: &str) {
-    if let Err(mismatch) = crate::docs::schema::check_named(value, name) {
-        panic!("the answer does not match the schema {name}: {mismatch}\n{value:#}");
-    }
-}
-
-fn get<'a>(value: &'a Value, path: &str) -> &'a Value {
-    path.split('.')
-        .fold(value, |value, key| match key.parse::<usize>() {
-            Ok(i) => &value[i],
-            Err(_) => &value[key],
-        })
-}
-
 #[tokio::test]
 #[cfg_attr(miri, ignore = "a redb store in a scratch directory")]
 async fn the_summary_counts_windows_and_what_is_not_flushed_yet() {
@@ -586,30 +303,6 @@ async fn the_summary_counts_windows_and_what_is_not_flushed_yet() {
     assert_eq!(get(&summary, "caches.1.24h.requests"), 0);
     assert_eq!(get(&summary, "caches.1.7d.requests"), 0);
     assert_eq!(get(&summary, "caches.1.30d.requests"), 1);
-}
-
-/// One request to `cache` flushed at the clock's time.
-async fn harness_add(h: &Harness, cache: &str) {
-    h.store
-        .add_stats(StatsFlush {
-            hour: h.clock.now(),
-            day: h.clock.now(),
-            rows: vec![StatsRow {
-                start: UNIX_EPOCH,
-                cache: name(cache),
-                dimension: Dimension::Cache,
-                counts: StatsCounts {
-                    requests: 1,
-                    ..StatsCounts::default()
-                },
-            }],
-        })
-        .await
-        .unwrap();
-}
-
-fn params(query: &str) -> Params {
-    Params::parse(Some(query)).unwrap()
 }
 
 #[tokio::test]
@@ -853,28 +546,6 @@ fn the_accumulator_s_memory_bound_grows_with_groups_clients_and_caches() {
     assert_eq!(memory_bound(&defaults, 20), 20 * 1001 * 2048);
     assert_eq!(memory_bound(&apps(), 2), 2 * 1003 * 2048);
     assert_eq!(memory_bound(&defaults, 0), 0);
-}
-
-/// An entry of `cache` at `key` in blob `n` of `size` bytes, in `group`.
-async fn store_entry(h: &Harness, cache: &str, key: &str, n: u8, size: u64, group: Option<&str>) {
-    h.store
-        .put_entry(
-            EntryKey {
-                cache: name(cache),
-                key: CacheKey::new(key),
-            },
-            Entry {
-                digest: Digest::from_bytes([n; 32]),
-                size,
-                headers: cachedaddy_api::Headers::new(),
-                validators: cachedaddy_api::Validators::default(),
-                fetched_at: t(9, 0, 0),
-                last_used: t(9, 0, 0),
-                group: group.map(str::to_owned),
-            },
-        )
-        .await
-        .unwrap();
 }
 
 #[tokio::test]

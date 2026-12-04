@@ -536,7 +536,7 @@ fn fetch_settings_are_checked() {
             "cache.npm.fetch.headers.x-forwarded-for: the core sets or strips this field itself",
             "cache.npm.fetch.headers.x-api-key: not a valid header value",
             "cache.npm.fetch.upstreams.\"ftp://mirror.example.org\": not an http:// or https:// URL prefix with a host (and no query)",
-            "cache.npm.fetch.upstreams.\"https://empty.example.org\": sets nothing: give connect_timeout, response_timeout, read_timeout or key_exchange",
+            "cache.npm.fetch.upstreams.\"https://empty.example.org\": sets nothing: give connect_timeout, response_timeout, read_timeout, key_exchange or budget",
             "cache.npm.fetch.upstreams.\"https://mirror.example.org\".connect_timeout: must be longer than 0ms",
         ]
     );

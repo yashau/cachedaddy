@@ -544,3 +544,28 @@ fn the_negative_ttl_is_configurable() {
         Duration::from_secs(5)
     );
 }
+
+#[test]
+fn packagist_is_asked_at_most_ten_at_once() {
+    let budget = |url: &str| {
+        composer("").upstream_budget(&cachedaddy_api::UpstreamRequest {
+            method: Method::Get,
+            url: url.to_owned(),
+            headers: Headers::new(),
+        })
+    };
+    for url in [
+        "https://repo.packagist.org/p2/monolog/monolog.json",
+        "https://packagist.org/search.json?q=monolog",
+    ] {
+        let budget = budget(url).unwrap();
+        assert_eq!(budget.scope, "packagist", "{url}");
+        assert_eq!((budget.requests, budget.concurrent), (None, Some(10)));
+    }
+    // A dist archive on GitHub, or another Composer repository, is not Packagist's.
+    assert_eq!(
+        budget(&format!("https://codeload.github.com/x/y/legacy.zip/{SHA}")),
+        None
+    );
+    assert_eq!(budget("https://repo.example.org/p2/a/b.json"), None);
+}

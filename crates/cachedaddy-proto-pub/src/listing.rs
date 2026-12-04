@@ -21,7 +21,7 @@ use serde_json::value::RawValue;
 use crate::path;
 
 /// An object's members in order, each value as its JSON text.
-struct Members<'a>(Vec<(String, &'a RawValue)>);
+pub(crate) struct Members<'a>(pub(crate) Vec<(String, &'a RawValue)>);
 
 impl<'de: 'a, 'a> Deserialize<'de> for Members<'a> {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
@@ -48,20 +48,20 @@ impl<'de: 'a, 'a> Deserialize<'de> for Members<'a> {
 
 impl Members<'_> {
     /// The value of `key` when it is a JSON string.
-    fn string(&self, key: &str) -> Option<String> {
+    pub(crate) fn string(&self, key: &str) -> Option<String> {
         let (_, raw) = self.0.iter().find(|(name, _)| name == key)?;
         serde_json::from_str::<String>(raw.get()).ok()
     }
 }
 
-fn invalid(error: impl fmt::Display) -> Error {
+pub(crate) fn invalid(error: impl fmt::Display) -> Error {
     Error::Invalid(format!(
         "the repository's package listing cannot be read: {error}"
     ))
 }
 
 /// Writes `{"key":value,...}`, each value's text as given.
-fn object<'a>(out: &mut Vec<u8>, members: impl IntoIterator<Item = (&'a str, &'a str)>) {
+pub(crate) fn object<'a>(out: &mut Vec<u8>, members: impl IntoIterator<Item = (&'a str, &'a str)>) {
     out.push(b'{');
     for (index, (key, value)) in members.into_iter().enumerate() {
         if index > 0 {

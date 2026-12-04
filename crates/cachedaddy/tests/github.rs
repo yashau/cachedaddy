@@ -1,7 +1,9 @@
 //! GitHub's releases end to end, in process, through the binary's own path: a `github-releases`
 //! cache verifying tagged assets against their release's JSON, and a `github-api` cache of the
 //! REST API's listings, against a fake GitHub (its web host under `/web`, its API under `/api`,
-//! its asset storage under `/assets`) on 127.0.0.1 inside the test. No other network.
+//! its asset storage under `/assets`) on 127.0.0.1 inside the test. No other network. The web
+//! host is reached as `localhost` and the API as `127.0.0.1`: two origins, as github.com and
+//! api.github.com are, so a hold on the API does not stop downloads.
 #![cfg(all(feature = "proto-http", feature = "blob-fs", feature = "meta-redb"))]
 
 use std::collections::HashMap;
@@ -252,6 +254,7 @@ async fn start_github() -> (SocketAddr, Arc<GitHub>) {
 /// The two caches in front of the fake GitHub at `github`, the JSON fresh for `json_ttl` (and the
 /// listings too), their storage below `scratch`.
 fn configuration(github: SocketAddr, json_ttl: Duration, scratch: &std::path::Path) -> String {
+    let port = github.port();
     format!(
         r#"
             [admin]
@@ -273,7 +276,7 @@ fn configuration(github: SocketAddr, json_ttl: Duration, scratch: &std::path::Pa
             type = "http"
             hosts = ["releases.test"]
             preset = "github-releases"
-            upstream = "http://{github}/web"
+            upstream = "http://localhost:{port}/web"
             github_api = "http://{github}/api"
             github_api_ttl = "{ttl}ms"
             # The storage host is on loopback, which a redirect reaches only when allowed.
@@ -532,7 +535,7 @@ async fn an_asset_whose_json_is_out_of_reach_is_served_unverified() {
         let down = cache.asset("/o/r/releases/download/v8/tool.tar.gz").await;
         assert_eq!((down.status, down.text().as_str()), (200, "api down"));
     }
-    // The refusal is remembered, so the hit after it does not ask the API again.
+    // The rate-limited API is held, so the hit after it does not ask the API again.
     assert_eq!(cache.github.count("/api/repos/o/r/releases/tags/v9"), 1);
     assert_eq!(cache.github.count("/assets/v9/tool.tar.gz?sig=1"), 1);
     assert_eq!(cache.github.count("/assets/v8/tool.tar.gz?sig=1"), 1);

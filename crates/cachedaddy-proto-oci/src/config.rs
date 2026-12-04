@@ -13,6 +13,9 @@ pub const DOCKER_HUB: &str = "docker.io";
 /// Where Docker Hub's registry API answers: `docker.io` itself redirects elsewhere.
 pub const DOCKER_HUB_UPSTREAM: &str = "https://registry-1.docker.io";
 
+/// Amazon ECR Public's registry API.
+pub const PUBLIC_ECR_UPSTREAM: &str = "https://public.ecr.aws";
+
 /// The registries a cache fronts when it names none: the public ones most images come from.
 pub const WELL_KNOWN: [&str; 5] = [
     DOCKER_HUB,

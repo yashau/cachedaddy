@@ -132,4 +132,52 @@ pub mod fuzzing {
             Parsed::HandOff => H1::HandOff,
         }
     }
+
+    /// What an upstream answer's rate-limit fields say.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct RateLimit {
+        /// Requests left.
+        pub remaining: u64,
+        /// The window's quota, if said.
+        pub limit: Option<u64>,
+        /// How long until the reset, if said.
+        pub reset: Option<std::time::Duration>,
+        /// The window's length, if said.
+        pub window: Option<std::time::Duration>,
+    }
+
+    /// What `headers` say of the upstream's rate limit at `now`.
+    #[must_use]
+    pub fn rate_limit(headers: &http::HeaderMap, now: std::time::SystemTime) -> Option<RateLimit> {
+        crate::fetch::upstream::ratelimit::read(headers, now).map(|signal| RateLimit {
+            remaining: signal.remaining,
+            limit: signal.limit,
+            reset: signal.reset,
+            window: signal.window,
+        })
+    }
+
+    /// How long an answer of `status` with `headers` holds its origin under the default
+    /// settings (`max_hold` 1 h), and whether because of its status (`true`) or because its
+    /// fields said nothing was left (`false`).
+    #[must_use]
+    pub fn rate_hold(
+        status: http::StatusCode,
+        headers: &http::HeaderMap,
+        now: std::time::SystemTime,
+    ) -> Option<(std::time::Duration, bool)> {
+        use crate::fetch::upstream::ratelimit::{Cause, hold, read};
+        let retry_after = headers
+            .get(http::header::RETRY_AFTER)
+            .and_then(|v| v.to_str().ok());
+        let signal = read(headers, now);
+        hold(
+            status,
+            retry_after,
+            signal.as_ref(),
+            now,
+            &crate::settings::Fetch::default(),
+        )
+        .map(|(hold, cause)| (hold, cause == Cause::Status))
+    }
 }
