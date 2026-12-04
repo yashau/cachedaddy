@@ -16,6 +16,7 @@
     feature = "proto-git",
     feature = "proto-go",
     feature = "proto-helm",
+    feature = "proto-hex",
     feature = "proto-http",
     feature = "proto-maven",
     feature = "proto-npm",
@@ -115,6 +116,12 @@ type = "conda"
 hosts = ["cache.example.org"]
 path_prefix = "/anaconda"
 upstream = "https://repo.anaconda.com"
+
+[[cache]]
+name = "hex"
+type = "hex"
+hosts = ["cache.example.org"]
+path_prefix = "/hex"
 
 [[cache]]
 name = "terraform"
@@ -235,7 +242,7 @@ const HOSTS: [&str; 10] = [
 ];
 
 /// Every protocol in the box, each of which the sample holds a cache of.
-const PROTOCOLS: [&str; 20] = [
+const PROTOCOLS: [&str; 21] = [
     "actions",
     "apk",
     "apt",
@@ -245,6 +252,7 @@ const PROTOCOLS: [&str; 20] = [
     "git",
     "go",
     "helm",
+    "hex",
     "http",
     "maven",
     "npm",

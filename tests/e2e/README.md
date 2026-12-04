@@ -623,6 +623,38 @@ environment's youngest package refused through `/conda-held` and its oldest serv
 through it to fail. Anaconda's `defaults` (repo.anaconda.com) are not exercised: their terms of
 service are for an operator to settle (design.md, *Conda*).
 
+## The Hex cache
+
+[hex.sh](hex.sh) runs on its own unit (`cachedaddy-hex`, plain HTTP on port 18201, admin on
+`127.0.0.1:28201`, data in `/var/lib/cachedaddy-hex`): a `hex` cache of Hex.pm at `/hex`
+(`package_ttl` `E2E_HEX_PACKAGE_TTL`, 15 minutes, so the warm run revalidates nothing), and the
+same at `/hex-held` with a minimum release age (`E2E_HEX_MIN_AGE`, 30 days). `client` installs
+Erlang, Elixir and rebar3 with mise at `E2E_HEX_ERLANG`, `E2E_HEX_ELIXIR` and `E2E_HEX_REBAR`
+(Erlang built from source, under the client lock) and writes a Mix project (`E2E_HEX_DEPS`:
+Phoenix, LiveView, Ecto with Postgrex, Bandit, Swoosh, Req) and a rebar3 one
+(`E2E_HEX_REBAR_DEPS`). Its logs and checks go to `$TMPDIR/cachedaddy-e2e-hex` unless `E2E_OUT`
+is set. About 20 MB from the internet:
+
+```sh
+./hex.sh setup client direct fresh install rebar parallel rootkeys extras minage stop
+```
+
+Every run has its own `HEX_HOME`, `MIX_HOME` and `MIX_ARCHIVES` (mise points the last two at the
+Elixir install) or rebar3 cache, and through the cache `HTTPS_PROXY` points at a closed port, so
+the client reaches nothing but the cache. `direct` runs `mix local.hex` and `mix deps.get` straight
+from Hex.pm; `install` runs both through the cache (`HEX_MIRROR`, which `mix local.hex` also
+reads), cold resolving without a lockfile and warm from the direct run's, and compares the
+`mix.lock` and every tarball's sha256 with the direct run's; the warm run must fetch nothing
+upstream. `rebar` does the same with `rebar3 get-deps` and `HEX_CDN`. `parallel` runs 16
+`mix deps.get` at once on an empty store and expects each object fetched upstream once.
+`rootkeys` builds Hex from a commit of its main branch (`E2E_HEX_MAIN_REF`), which verifies the
+registry with Hex.pm's root keys, its key lists and the signed `x-hex-freshness` header, and
+fetches the project through the cache with it. `extras` compares registry files, key lists and a
+tarball byte for byte with Hex.pm's, checks `x-hex-freshness` and a 304, a Hex build against
+`hex.csv`, and the 404s and 405 that never reach upstream. `minage` dates each locked release
+with Hex.pm's API and expects the young ones' tarballs refused through `/hex-held`, an old one's
+served, and `mix deps.get` of the lock to fail.
+
 ## The Homebrew caches
 
 [homebrew.sh](homebrew.sh) runs on its own unit (`cachedaddy-homebrew`, plain HTTP on port

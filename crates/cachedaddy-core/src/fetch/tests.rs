@@ -40,6 +40,7 @@ mod dependent;
 mod hold;
 mod min_age;
 mod parts;
+mod renew;
 mod replicas;
 mod telemetry;
 mod timeouts;
@@ -306,6 +307,16 @@ async fn upstream_answer(
                 reply(304, &[("etag", "\"v1\"")], Body::empty())
             } else {
                 text(200, &[("etag", "\"v1\"")], "the same every time")
+            }
+        }
+        // A stored field signed again on each answer, the 304s too.
+        ["refreshed"] => {
+            let n = state.calls.fetch_add(1, Ordering::SeqCst) + 1;
+            let field = [("etag", "\"r1\""), ("x-sum-sha1", &format!("signed {n}"))];
+            if headers.get("if-none-match").is_some_and(|v| v == "\"r1\"") {
+                reply(304, &field, Body::empty())
+            } else {
+                text(200, &field, "the same every time")
             }
         }
         ["changing"] => {

@@ -1,6 +1,6 @@
 # cachedaddy at cache.example.org
 
-> A read-through caching proxy for CI/CD: 14 caches of packages, images and downloads on this host, each fetched once from its upstream and then served from the cache's own storage. Point each client's standard setting at a cache's URL below; nothing else changes.
+> A read-through caching proxy for CI/CD: 15 caches of packages, images and downloads on this host, each fetched once from its upstream and then served from the cache's own storage. Point each client's standard setting at a cache's URL below; nothing else changes.
 
 Artefacts are verified against the digests their ecosystem publishes and never altered, so clients still verify end to end; indexes are fresh for a short time, then revalidated. Every cache is read-only but a GitHub Actions cache, which CI writes to. Credentials go to this cache only, never upstream.
 
@@ -76,6 +76,14 @@ Artefacts are verified against the digests their ecosystem publishes and never a
 - **jetstack**: Helm chart repository, at `https://cache.example.org/helm/jetstack/`
   - Credentials: none needed.
   - helm: `helm repo add jetstack https://cache.example.org/helm/jetstack`
+
+- **hex**: Hex repository (Elixir and Erlang packages), at `https://cache.example.org/hex/`
+  - Credentials: none needed.
+  - Mix: `export HEX_MIRROR=https://cache.example.org/hex`
+  - Mix: `mix hex.config mirror_url https://cache.example.org/hex`
+  - rebar3: `export HEX_CDN=https://cache.example.org/hex`
+  - rebar3, in `~/.config/rebar3/rebar.config`: `{rebar_packages_cdn, "https://cache.example.org/hex"}.`
+  - mix local.hex, mix local.rebar: `export HEX_BUILDS_URL=https://cache.example.org/hex`
 
 - **maven**: Maven repository, at `https://cache.example.org/maven2/`
   - Credentials: none needed.
@@ -176,6 +184,7 @@ Artefacts are verified against the digests their ecosystem publishes and never a
 - [GitHub release downloads](https://github.com/yashau/cachedaddy/blob/main/docs/design.md#generic-http): its layout, freshness and every client's settings
 - [Go module proxy](https://github.com/yashau/cachedaddy/blob/main/docs/design.md#go-modules): its layout, freshness and every client's settings
 - [Helm chart repository](https://github.com/yashau/cachedaddy/blob/main/docs/design.md#helm-chart-repositories): its layout, freshness and every client's settings
+- [Hex repository (Elixir and Erlang packages)](https://github.com/yashau/cachedaddy/blob/main/docs/design.md#hex): its layout, freshness and every client's settings
 - [Maven repository](https://github.com/yashau/cachedaddy/blob/main/docs/design.md#maven): its layout, freshness and every client's settings
 - [NuGet v3 feed](https://github.com/yashau/cachedaddy/blob/main/docs/design.md#nuget): its layout, freshness and every client's settings
 - [Dart and Flutter package repository (pub)](https://github.com/yashau/cachedaddy/blob/main/docs/design.md#pub): its layout, freshness and every client's settings
