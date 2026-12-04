@@ -11,7 +11,7 @@ use crate::settings::{Admin, Listener};
 use crate::{Inherited, Metrics, RouteTable, Server, Spec, StartError};
 
 /// A server whose one cache (`name`) answers `cache.example.org`, on `listener` and `admin`.
-async fn start(
+fn start(
     name: &str,
     listener: SocketAddr,
     admin: SocketAddr,
@@ -32,7 +32,6 @@ async fn start(
         Arc::new(Metrics::new().unwrap()),
         inherited,
     )
-    .await
 }
 
 /// Which server's cache answered a request to `address`.
@@ -59,12 +58,10 @@ async fn a_server_sharing_its_ports_lets_another_bind_them_and_take_over() {
         any_port(),
         Inherited::default().sharing_ports(),
     )
-    .await
     .unwrap();
     let address = old.addresses().await[0];
     let admin = old.admin_address();
     let new = start("new", address, admin, Inherited::default().sharing_ports())
-        .await
         .expect("the new server binds the old one's addresses");
     assert_eq!(new.addresses().await, [address]);
     assert_eq!(new.admin_address(), admin);
@@ -86,17 +83,14 @@ async fn a_server_sharing_its_ports_lets_another_bind_them_and_take_over() {
 
 #[tokio::test]
 async fn a_server_not_sharing_its_ports_keeps_them_to_itself() {
-    let old = start("old", any_port(), any_port(), Inherited::default())
-        .await
-        .unwrap();
+    let old = start("old", any_port(), any_port(), Inherited::default()).unwrap();
     let address = old.addresses().await[0];
     let refused = start(
         "new",
         address,
         any_port(),
         Inherited::default().sharing_ports(),
-    )
-    .await;
+    );
     assert!(
         matches!(&refused, Err(StartError::Bind { address: a, .. }) if *a == address),
         "{refused:?}"

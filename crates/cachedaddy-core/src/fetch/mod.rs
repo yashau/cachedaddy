@@ -69,7 +69,7 @@ use self::stream::{next, unfold};
 use self::upstream::{Answer, Client, Failure};
 use crate::body::Body;
 use crate::handler::{Handler, Outcome, Response, Served, Verbatim};
-use crate::leases::{Holding, ReadMark};
+use crate::leases::{Holding, ReadMark, ReadMarks};
 use crate::metrics::{CacheMetrics, Metrics};
 use crate::pins::{Pin, Pins};
 use crate::route::Route;
@@ -257,6 +257,8 @@ struct Inner {
     /// Told each time a fetch leaves `flights`.
     left: watch::Sender<()>,
     pins: Arc<Pins>,
+    /// The reads of blobs going on, marked on the coordinator once they last.
+    reads: ReadMarks,
     spool: PathBuf,
     metrics: CacheMetrics,
     /// Upstream hosts' failures warned of, per cache.
@@ -308,6 +310,7 @@ impl Fetcher {
         let inner = Arc::new(Inner {
             blob,
             metadata,
+            reads: ReadMarks::new(Arc::clone(&coordinator)),
             coordinator,
             client,
             memory,
@@ -528,6 +531,9 @@ fn missing(status: StatusCode, answer: &Missing) -> Response {
             .headers_mut()
             .insert(header::CONTENT_TYPE, content_type.clone());
     }
+    for (name, value) in &answer.fields {
+        response.headers_mut().append(name.clone(), value.clone());
+    }
     response.extensions_mut().insert(Verbatim);
     response
 }
@@ -595,10 +601,7 @@ fn length(value: u64) -> HeaderValue {
 }
 
 fn attributes(route: &Route) -> [KeyValue; 2] {
-    [
-        KeyValue::new("cache", route.name.as_str().to_owned()),
-        KeyValue::new("ecosystem", route.ecosystem.clone()),
-    ]
+    route.labels().clone()
 }
 
 /// The upstream fields an entry keeps.
@@ -614,6 +617,31 @@ fn stored_headers(headers: &HeaderMap, extra: &[&str]) -> Headers {
         }
     }
     stored
+}
+
+/// An entry's fields once an answer (a `304`, or a `HEAD` that matched) renewed it: each of the
+/// protocol's own fields (`extra`) the answer carries replaces the stored one, as a `304`
+/// updates a stored response (RFC 9111 4.3.4). A Hex repository signs its `x-hex-freshness`
+/// again on every answer, and clients refuse a registry file whose signature has expired. Not
+/// for a rewritten document, whose fields are the rewrite's.
+fn renewed_headers(stored: &Headers, answer: &HeaderMap, extra: &[&str]) -> Headers {
+    let fresh: Vec<&str> = extra
+        .iter()
+        .copied()
+        .filter(|name| answer.contains_key(*name))
+        .collect();
+    let mut headers = Headers::new();
+    for (name, value) in stored.iter() {
+        if !fresh.contains(&name) {
+            headers.append(name, value);
+        }
+    }
+    for (name, value) in stored_headers(answer, &fresh).iter() {
+        if fresh.contains(&name) {
+            headers.append(name, value);
+        }
+    }
+    headers
 }
 
 /// The upstream fields an entry of a plan keeps: [`stored_headers`], without `content-encoding`
@@ -1113,11 +1141,7 @@ impl Inner {
     /// A read of `digest` from the blob store, to be marked where every replica's sweep sees it
     /// once it has lasted half the shortest orphan grace ([`ReadMark`]).
     fn read_mark(&self, digest: Digest) -> ReadMark {
-        ReadMark::start(
-            Arc::clone(&self.coordinator),
-            digest,
-            self.pins.orphan_grace() / 2,
-        )
+        self.reads.start(digest, self.pins.orphan_grace() / 2)
     }
 
     async fn serve(
@@ -2223,7 +2247,9 @@ impl Inner {
             }
             Ok(answer) if matches!(answer.status, StatusCode::NOT_FOUND | StatusCode::GONE) => {
                 let status = answer.status;
-                let kept = self.missing_answer(answer).await;
+                let kept = self
+                    .missing_answer(answer, job.route.protocol.stored_fields())
+                    .await;
                 self.remember_missing(flight, job, status, None, kept);
             }
             // Still refused once the token flow ran.
@@ -2356,7 +2382,15 @@ impl Inner {
     ) -> Renewal {
         let fresh = validators(headers);
         let now = SystemTime::now();
+        // A rewritten document's fields came out of `Protocol::rewrite` with its body (an API
+        // listing's `Link` pointed at the cache), so they stay as stored.
+        let renewed: &[&str] = if job.plan.rewrite {
+            &[]
+        } else {
+            job.route.protocol.stored_fields()
+        };
         let entry = Entry {
+            headers: renewed_headers(&old.headers, headers, renewed),
             validators: Validators {
                 etag: fresh.etag.or_else(|| old.validators.etag.clone()),
                 last_modified: fresh
@@ -2428,9 +2462,23 @@ impl Inner {
     /// [`MAX_MISSING`] once decoded, coded or not) and says something; else `None`, and the core
     /// words the answer. It costs no more than the round trip already made, and it is what the
     /// ecosystem's clients show: Go prints a `text/plain` answer's first lines (`unknown
-    /// revision`), npm and cargo a JSON error's message, OCI clients `{"errors":[...]}`.
-    async fn missing_answer(&self, answer: Answer) -> Option<Arc<Missing>> {
+    /// revision`), npm and cargo a JSON error's message, OCI clients `{"errors":[...]}`. The
+    /// protocol's stored fields (`extra`) it carries are kept with it, for clients that read the
+    /// reason from them (the Hugging Face Hub's `X-Error-Code`), also when its body is empty.
+    async fn missing_answer(&self, answer: Answer, extra: &[&str]) -> Option<Arc<Missing>> {
         let content_type = answer.headers.get(header::CONTENT_TYPE).cloned();
+        let fields: Vec<(HeaderName, HeaderValue)> = extra
+            .iter()
+            .filter_map(|name| HeaderName::from_bytes(name.as_bytes()).ok())
+            .flat_map(|name| {
+                answer
+                    .headers
+                    .get_all(&name)
+                    .iter()
+                    .map(|value| (name.clone(), value.clone()))
+                    .collect::<Vec<_>>()
+            })
+            .collect();
         let value = answer
             .headers
             .get(header::CONTENT_ENCODING)
@@ -2457,10 +2505,14 @@ impl Inner {
                 all.freeze()
             }
         };
-        if body.iter().all(u8::is_ascii_whitespace) {
+        if body.iter().all(u8::is_ascii_whitespace) && fields.is_empty() {
             return None;
         }
-        Some(Arc::new(Missing { content_type, body }))
+        Some(Arc::new(Missing {
+            content_type,
+            body,
+            fields,
+        }))
     }
 
     /// A 404 or 410 (with upstream's own `answer` if it was kept), or a protocol's answer to a

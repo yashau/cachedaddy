@@ -1,0 +1,36 @@
+# An IPv6-only cluster: single-stack IPv6 Services, replicas streaming between each other by
+# their (IPv6) pod IPs, monitored by a ServiceMonitor, upstreams reached through the network's
+# NAT64 prefix.
+replicaCount: 2
+persistence:
+  enabled: false
+service:
+  ipFamilyPolicy: SingleStack
+  ipFamilies: [IPv6]
+serviceMonitor:
+  enabled: true
+config:
+  listener:
+    - address: "[::]:8080"
+      trusted_proxies: ["fd00:10:42::/56"]
+  cache:
+    - name: pypi
+      type: pypi
+      hosts: ["pypi.cache.example.org"]
+      upstream: "https://pypi.org/simple/"
+      fetch:
+        nat64_prefixes: ["2001:db8:64::/96"]
+  blob:
+    type: s3
+    endpoint: "http://[2001:db8:5::10]:9000"
+    bucket: cachedaddy
+  metadata:
+    type: postgres
+    host: "2001:db8:5::20"
+  coordination:
+    type: postgres
+    host: "2001:db8:5::20"
+internal:
+  enabled: true
+  secret:
+    name: cachedaddy-internal

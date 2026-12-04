@@ -67,7 +67,12 @@ pub(crate) struct Block {
 }
 
 fn add<T: Hash + Eq + Clone>(counts: &mut HashMap<T, usize>, item: &T) {
-    *counts.entry(item.clone()).or_insert(0) += 1;
+    // Cloned only when it is new: an entry would clone it every time.
+    if let Some(count) = counts.get_mut(item) {
+        *count += 1;
+    } else {
+        counts.insert(item.clone(), 1);
+    }
 }
 
 fn remove<T: Hash + Eq>(counts: &mut HashMap<T, usize>, item: &T) {
@@ -99,7 +104,6 @@ impl Pins {
         let mut waited = false;
         loop {
             let mut unblocked = pin!(self.unblocked.notified());
-            unblocked.as_mut().enable();
             {
                 let mut state = self.lock();
                 let blocked = key.is_some_and(|key| state.blocked_keys.contains(key))
@@ -118,6 +122,9 @@ impl Pins {
                     };
                     return (pin, waited);
                 }
+                // Registered while the state is locked, so a block lifted once it is unlocked
+                // wakes it; only a blocked pin pays for the registration.
+                unblocked.as_mut().enable();
             }
             waited = true;
             #[cfg(test)]
