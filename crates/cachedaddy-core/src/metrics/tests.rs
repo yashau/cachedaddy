@@ -17,6 +17,7 @@ struct Reference {
     _provider: SdkMeterProvider,
     counters: Vec<(Count, Counter<u64>)>,
     durations: Histogram<f64>,
+    uploads_gone: Counter<u64>,
 }
 
 impl Reference {
@@ -50,6 +51,10 @@ impl Reference {
             (count, builder.build())
         })
         .collect();
+        let uploads_gone = meter
+            .u64_counter("cachedaddy.actions.uploads_gone")
+            .with_description("Requests to an Actions cache upload that was not there, by reason.")
+            .build();
         let durations = meter
             .f64_histogram("http.server.request.duration")
             .with_unit("s")
@@ -61,6 +66,7 @@ impl Reference {
             _provider: provider,
             counters,
             durations,
+            uploads_gone,
         }
     }
 
@@ -110,7 +116,8 @@ fn render(registry: &prometheus::Registry) -> String {
 
 /// The lines of the families both export, sorted.
 fn families(text: &str) -> Vec<String> {
-    const NAMES: [&str; 10] = [
+    const NAMES: [&str; 11] = [
+        "cachedaddy_actions_uploads_gone_total",
         "http_server_request_duration_seconds",
         "cachedaddy_hits_total",
         "cachedaddy_misses_total",
@@ -195,12 +202,28 @@ fn counts_and_durations_export_as_the_synchronous_instruments_did() {
     for thread in threads {
         thread.join().unwrap();
     }
+    // A rare path's counter (an upload gone, counted beside its WARN line) stays synchronous:
+    // it is exported beside the observable ones as it was.
+    for (reason, n) in [("committed", 2), ("expired", 1), ("incomplete", 3)] {
+        let attributes = [
+            KeyValue::new("cache", "actions".to_owned()),
+            KeyValue::new("reason", reason),
+        ];
+        metrics.cache.actions.uploads_gone.add(n, &attributes);
+        reference.uploads_gone.add(n, &attributes);
+    }
     let ours = families(&metrics.render().unwrap());
     let theirs = families(&reference.render());
     assert!(
         theirs
             .iter()
             .any(|line| line.starts_with("cachedaddy_stale_total{")),
+        "{theirs:#?}"
+    );
+    assert!(
+        theirs
+            .iter()
+            .any(|line| line.starts_with("cachedaddy_actions_uploads_gone_total{")),
         "{theirs:#?}"
     );
     assert!(
