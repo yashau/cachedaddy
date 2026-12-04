@@ -64,24 +64,26 @@ pub async fn shared_budgets_keep_their_limit<H: MetadataHarness>() {
     let other = grant(&*store, take("hourly-other", 10, hour, 4)).await;
     assert_eq!((other.granted, other.left), (4, 6));
 
-    // Two replicas, 64 takes at once against a budget of 50: exactly 50 between them.
+    // Two replicas, 64 takes at once against each of 16 budgets of 50: exactly 50 between them.
     let replica = open(&harness).await;
     let mut takes = Vec::new();
-    for i in 0..64_u32 {
+    for i in 0..1024_u32 {
         let store = Arc::clone(if i % 2 == 0 { &store } else { &replica });
+        let key = format!("raced-{}", i % 16);
         takes.push(tokio::spawn(async move {
-            grant(&*store, take("raced", 50, hour, 1 + i % 3)).await
+            (i % 16, grant(&*store, take(&key, 50, hour, 1 + i % 3)).await)
         }));
     }
-    let mut granted = 0;
+    let mut granted = [0; 16];
     for taken in takes {
-        granted += taken.await.unwrap().granted;
+        let (budget, grant) = taken.await.unwrap();
+        granted[budget as usize] += grant.granted;
     }
     assert_eq!(
-        granted, 50,
+        granted, [50; 16],
         "two replicas were granted more or less than the limit"
     );
-    let after = grant(&*replica, take("raced", 50, hour, 1)).await;
+    let after = grant(&*replica, take("raced-0", 50, hour, 1)).await;
     assert_eq!((after.granted, after.left), (0, 0));
 
     // A short window: spent, then back once it has passed.
