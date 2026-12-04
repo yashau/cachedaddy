@@ -1,0 +1,7 @@
+GET /v3/index.json
+--
+
+--
+content-type: application/json
+
+{"version":"3.0.0","resources":[{"@id":"https://search.example.org/query","@type":"SearchQueryService/3.5.0"},{"@id":"https://api.example.org/v3/registration-gz/","@type":"RegistrationsBaseUrl/3.6.0"},{"@id":"https://api.example.org/v3-flatcontainer/","@type":"PackageBaseAddress/3.0.0"},{"@id":"https://api.example.org/api/v2/package","@type":"PackagePublish/2.0.0"},{"@id":"https://api.example.org/v3/vulnerabilities/index.json","@type":"VulnerabilityInfo/6.7.0"},{"@id":"https://api.example.org/v3-flatcontainer/{lower_id}/{lower_version}/readme","@type":"ReadmeUriTemplate/6.13.0"},{"@id":"https://api.example.org/v3/catalog0/index.json","@type":"Catalog/3.0.0"}]}

@@ -78,7 +78,7 @@ fn flush(hour: u64) -> StatsFlush {
             StatsRow {
                 start: at(hour),
                 cache: npm,
-                dimension: Dimension::Client("office".to_owned()),
+                dimension: Dimension::Client("apps".to_owned()),
                 counts: counts(2),
             },
         ],
