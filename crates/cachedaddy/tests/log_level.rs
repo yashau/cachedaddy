@@ -1,5 +1,5 @@
-//! The log level through the binary: a mode hides what is below it (the access lines below
-//! `warning`); SIGHUP applies a changed `[log] level`; `POST /log-level` changes it for a while,
+//! The log level through the binary: a mode hides what is below it (an access line counts at
+//! its status's level: a 200's at `info`, a 404's at `warning`, a 502's at `error`); SIGHUP applies a changed `[log] level`; `POST /log-level` changes it for a while,
 //! with `[admin] auth`, and it comes back; `serve --log-level` wins over the configuration, on a
 //! reload too. No network beyond 127.0.0.1.
 #![cfg(all(
@@ -27,15 +27,44 @@ struct Served {
     log: PathBuf,
     admin: u16,
     listener: u16,
+    origin: u16,
     scratch: tempfile::TempDir,
+}
+
+/// A request answered 200 (through `files.test`, from the origin), refused (404: a host no cache
+/// serves), or failed (502: `broken.test`, whose upstream refuses connections).
+#[derive(Debug, Clone, Copy)]
+enum Kind {
+    Answered,
+    Refused,
+    Failed,
+}
+
+/// An origin answering every request 200, on a thread of its own; returns its port.
+fn origin() -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            let mut head = Vec::new();
+            let mut byte = [0];
+            while !head.ends_with(b"\r\n\r\n") && stream.read(&mut byte).unwrap_or(0) == 1 {
+                head.push(byte[0]);
+            }
+            let _ = stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok");
+        }
+    });
+    port
 }
 
 impl Served {
     fn start(level: &str, args: &[&str]) -> Self {
         let scratch = tempfile::tempdir().unwrap();
-        let (admin, listener) = (free_port(), free_port());
+        let (admin, listener, origin) = (free_port(), free_port(), origin());
         let config = scratch.path().join("config.toml");
-        std::fs::write(&config, config_text(scratch.path(), admin, listener, level)).unwrap();
+        let text = config_text(scratch.path(), admin, listener, origin, level);
+        std::fs::write(&config, text).unwrap();
         let log = scratch.path().join("log");
         let child = Command::new(env!("CARGO_BIN_EXE_cachedaddy"))
             .args(["serve", "--config"])
@@ -52,6 +81,7 @@ impl Served {
             log,
             admin,
             listener,
+            origin,
             scratch,
         };
         let deadline = Instant::now() + Duration::from_secs(60);
@@ -66,7 +96,13 @@ impl Served {
     fn reload(&self, level: &str) {
         std::fs::write(
             &self.config,
-            config_text(self.scratch.path(), self.admin, self.listener, level),
+            config_text(
+                self.scratch.path(),
+                self.admin,
+                self.listener,
+                self.origin,
+                level,
+            ),
         )
         .unwrap();
         let status = Command::new("kill")
@@ -100,11 +136,22 @@ impl Served {
             .count()
     }
 
-    /// A client request, then whether its access line was written (a hit's line follows its
+    /// A client request of `kind`, then whether its access line was written (a line follows its
     /// response quickly; a missing one is given a moment).
-    fn logs_a_request(&self) -> bool {
+    fn logs(&self, kind: Kind) -> bool {
         let before = self.access_lines();
-        request(self.listener, "GET", "/", "");
+        let host = match kind {
+            Kind::Answered => "files.test",
+            Kind::Refused => "nothing.test",
+            Kind::Failed => "broken.test",
+        };
+        let answer = request_to(self.listener, host, "GET", "/", "");
+        let status = match kind {
+            Kind::Answered => "HTTP/1.1 200",
+            Kind::Refused => "HTTP/1.1 404",
+            Kind::Failed => "HTTP/1.1 502",
+        };
+        assert!(answer.starts_with(status), "{kind:?}: {answer}");
         let deadline = Instant::now() + Duration::from_millis(500);
         while Instant::now() < deadline {
             if self.access_lines() > before {
@@ -124,12 +171,16 @@ impl Drop for Served {
 }
 
 fn request(port: u16, method: &str, path: &str, headers: &str) -> String {
+    request_to(port, "files.test", method, path, headers)
+}
+
+fn request_to(port: u16, host: &str, method: &str, path: &str, headers: &str) -> String {
     let Ok(mut stream) = TcpStream::connect(("127.0.0.1", port)) else {
         return String::new();
     };
     let _ = write!(
         stream,
-        "{method} {path} HTTP/1.1\r\nHost: files.test\r\n{headers}Content-Length: 0\r\nConnection: close\r\n\r\n"
+        "{method} {path} HTTP/1.1\r\nHost: {host}\r\n{headers}Content-Length: 0\r\nConnection: close\r\n\r\n"
     );
     let mut response = String::new();
     let _ = stream.read_to_string(&mut response);
@@ -144,7 +195,7 @@ fn free_port() -> u16 {
         .port()
 }
 
-fn config_text(scratch: &Path, admin: u16, listener: u16, level: &str) -> String {
+fn config_text(scratch: &Path, admin: u16, listener: u16, origin: u16, level: &str) -> String {
     format!(
         r#"
         [log]
@@ -166,6 +217,13 @@ fn config_text(scratch: &Path, admin: u16, listener: u16, level: &str) -> String
         name = "files"
         type = "http"
         hosts = ["files.test"]
+        upstream = "http://127.0.0.1:{origin}"
+        paths = ["/**"]
+
+        [[cache]]
+        name = "broken"
+        type = "http"
+        hosts = ["broken.test"]
         upstream = "http://127.0.0.1:9"
         paths = ["/**"]
 
@@ -189,12 +247,16 @@ fn config_text(scratch: &Path, admin: u16, listener: u16, level: &str) -> String
 #[test]
 fn a_reload_and_the_admin_endpoint_change_the_level_while_it_runs() {
     let served = Served::start("warning", &[]);
-    // At `warning`: no info lines, so no access lines.
-    assert!(!served.logs_a_request());
+    // At `warning`: no info lines but the refused and failed requests' access lines.
+    assert!(!served.logs(Kind::Answered));
+    assert!(served.logs(Kind::Refused));
+    assert!(served.logs(Kind::Failed));
+    let log = served.log();
     assert!(
-        !served.log().contains(r#""level":"INFO""#),
-        "{}",
-        served.log()
+        log.lines()
+            .filter(|line| line.contains(r#""level":"INFO""#))
+            .all(|line| line.contains(r#""target":"cachedaddy::access""#)),
+        "{log}"
     );
 
     // SIGHUP with `info`: the access lines come back, without a restart.
@@ -204,10 +266,10 @@ fn a_reload_and_the_admin_endpoint_change_the_level_while_it_runs() {
         !log.contains("apply only after a restart"),
         "the level needs no restart:\n{log}"
     );
-    assert!(served.logs_a_request());
+    assert!(served.logs(Kind::Answered));
 
-    // `POST /log-level`: credentials first; then `error` for a second, and back to `info`.
-    let set = "/log-level?level=error&for=1s";
+    // `POST /log-level`: credentials first; then `error` for a few seconds, and back to `info`.
+    let set = "/log-level?level=error&for=3s";
     let refused = request(served.admin, "POST", set, "");
     assert!(refused.starts_with("HTTP/1.1 401"), "{refused}");
     let bearer = format!("Authorization: Bearer {TOKEN}\r\n");
@@ -223,15 +285,18 @@ fn a_reload_and_the_admin_endpoint_change_the_level_while_it_runs() {
         changed.contains(r#""level":"WARN""#) && changed.contains(r#""principal":"ops""#),
         "{changed}"
     );
-    assert!(!served.logs_a_request());
+    // At `error`: the failed requests' access lines only.
+    assert!(served.logs(Kind::Failed));
+    assert!(!served.logs(Kind::Refused));
+    assert!(!served.logs(Kind::Answered));
     served.wait_for("log level back to the configured one");
-    assert!(served.logs_a_request());
+    assert!(served.logs(Kind::Answered));
 }
 
 #[test]
 fn serve_log_level_wins_over_the_configuration_on_a_reload_too() {
     let served = Served::start("debug", &["--log-level", "error"]);
-    assert!(!served.logs_a_request());
+    assert!(!served.logs(Kind::Answered));
     assert!(
         !served.log().contains(r#""level":"DEBUG""#),
         "{}",
@@ -241,7 +306,7 @@ fn serve_log_level_wins_over_the_configuration_on_a_reload_too() {
     // reload logs at info and warn, which `error` hides; the admin endpoint shows the level.
     served.reload("info");
     thread::sleep(Duration::from_secs(1));
-    assert!(!served.logs_a_request());
+    assert!(!served.logs(Kind::Answered));
     let bearer = format!("Authorization: Bearer {TOKEN}\r\n");
     let answer = request(
         served.admin,
