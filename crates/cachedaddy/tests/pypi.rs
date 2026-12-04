@@ -247,6 +247,11 @@ impl Cache {
 
     /// A cache whose TTLs are `ttl`, for a test that waits for an entry to expire.
     async fn start_with_ttl(ttl: Duration) -> Self {
+        Self::start_with(ttl, "").await
+    }
+
+    /// A cache whose TTLs are `ttl`, with `settings` added to the cache's table.
+    async fn start_with(ttl: Duration, settings: &str) -> Self {
         let (upstream_address, upstream) = start_upstream().await;
         let scratch = tempfile::tempdir().unwrap();
         let text = format!(
@@ -270,6 +275,7 @@ impl Cache {
             ttl = "{ttl}ms"
             negative_ttl = "{ttl}ms"
             fetch = {{ connect_timeout = "2s", response_timeout = "5s" }}
+            {settings}
 
             [blob]
             type = "fs"
@@ -714,6 +720,93 @@ async fn sixteen_cold_installers_make_one_fetch_per_object() {
     Arc::into_inner(cache).unwrap().stop().await;
 }
 
+#[tokio::test]
+async fn every_index_path_serves_one_entry_from_one_fetch() {
+    let cache = Cache::start_with(HOUR, r#"index_paths = ["/simple", "/index"]"#).await;
+    let (html, json) = (
+        cache.get("/pypi/index/six/", HTML).await,
+        cache.get("/pypi/index/Six", PIP).await,
+    );
+    assert_eq!((html.status, json.status), (200, 200));
+    assert_eq!(html.header("content-type"), "text/html");
+    assert_eq!(
+        json.header("content-type"),
+        "application/vnd.pypi.simple.v1+json"
+    );
+    // Every fetch has committed once the fetcher is idle.
+    cache.fetcher.idle().await;
+    // The other path, and the first again, are the same pages from the same entries.
+    let mut pages = Vec::new();
+    for target in ["/pypi/simple/six/", "/pypi/simple/SIX", "/pypi/index/six/"] {
+        pages.push((
+            target,
+            cache.get(target, HTML).await,
+            cache.get(target, PIP).await,
+        ));
+    }
+    assert_eq!(
+        cache.upstream.count("/simple/six/"),
+        2,
+        "one fetch per serialisation, whichever path asked"
+    );
+    for (target, other_html, other_json) in pages {
+        assert_eq!(other_html.body, html.body, "{target}");
+        assert_eq!(other_json.body, json.body, "{target}");
+    }
+    cache
+        .committed("/simple/six/#html#base=http://pypi.test/pypi")
+        .await;
+    cache
+        .committed("/simple/six/#json#base=http://pypi.test/pypi")
+        .await;
+    // The file links of a page asked for under `/index/` work for that client.
+    let link = format!(
+        "{}/{}/{}/packages/ab/six-1.0-py3-none-any.whl",
+        cache.files(),
+        sha256(WHEEL),
+        sha256(METADATA)
+    );
+    assert!(
+        html.text().contains(&format!("\"{link}#sha256=")),
+        "{}",
+        html.text()
+    );
+    let file = cache.get(path_of(&link), "*/*").await;
+    assert_eq!((file.status, file.body.as_slice()), (200, WHEEL));
+    cache.stop().await;
+}
+
+#[tokio::test]
+async fn the_project_list_links_below_the_path_the_client_used() {
+    let cache = Cache::start_with(HOUR, r#"index_paths = ["/simple", "/index"]"#).await;
+    for path in ["/simple", "/index"] {
+        let list = cache.get(&format!("/pypi{path}/"), HTML).await;
+        assert_eq!(
+            list.text(),
+            format!(
+                "<html><body><a href=\"http://pypi.test/pypi{path}/six/\">six</a><a href=\"http://pypi.test/pypi{path}/bad/\">bad</a></body></html>"
+            )
+        );
+        let project = cache
+            .get(path_of(&format!("http://pypi.test/pypi{path}/six/")), HTML)
+            .await;
+        assert_eq!(project.status, 200, "{path}");
+    }
+    assert_eq!(cache.upstream.count("/simple/six/"), 1);
+    cache.stop().await;
+}
+
+#[tokio::test]
+async fn by_default_only_simple_is_served() {
+    let cache = Cache::start().await;
+    for target in ["/pypi/index/six/", "/pypi/index/"] {
+        assert_eq!(cache.get(target, HTML).await.status, 404, "{target}");
+    }
+    assert_eq!(cache.upstream.total(), 0, "a refused path went upstream");
+    assert_eq!(cache.get("/pypi/simple/six/", HTML).await.status, 200);
+    cache.stop().await;
+}
+
 /// The shipped example configuration is valid, and check-config prints each cache resolved.
 #[test]
 fn check_config_accepts_the_example() {
@@ -732,7 +825,10 @@ fn check_config_accepts_the_example() {
     for resolved in [
         r#"upstream = "https://pypi.org/simple""#,
         r#"file_hosts = ["files.pythonhosted.org"]"#,
+        r#"index_paths = ["/simple", "/index"]"#,
+        r#"index_paths = ["/simple"]"#,
         r#"upstream = "https://download.pytorch.org/whl/cpu""#,
+        r#"upstream = "https://download.pytorch.org/whl/cu128""#,
         r#"file_hosts = ["download-r2.pytorch.org"]"#,
         r#"upstream = "https://pypi.nvidia.com""#,
         r#"project_list_ttl = "1d""#,

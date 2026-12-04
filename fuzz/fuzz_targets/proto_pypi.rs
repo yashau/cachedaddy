@@ -11,7 +11,7 @@ use cachedaddy_fuzz::protocol::Target;
 static TARGET: LazyLock<Target> = LazyLock::new(|| {
     Target::new(
         &cachedaddy_proto_pypi::Factory,
-        "",
+        "index_paths = ['/simple', '/index']",
         &["pypi.org", "files.pythonhosted.org"],
     )
 });

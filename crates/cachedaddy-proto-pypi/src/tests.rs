@@ -505,3 +505,92 @@ fn the_negative_ttl_is_configurable() {
         Duration::from_secs(5)
     );
 }
+
+#[test]
+fn every_index_path_names_the_same_project_page() {
+    let pypi = cache("index_paths = ['/simple', '/index/']");
+    for accept in [None, Some(PIP_ACCEPT)] {
+        let simple = plan(&pypi, "/simple/six/", accept).unwrap();
+        for target in ["/index/six/", "/index/Six", "/index/six"] {
+            let other = plan(&pypi, target, accept).unwrap();
+            assert_eq!(other.key, simple.key, "{target}");
+            assert_eq!(other.upstreams[0].url, simple.upstreams[0].url, "{target}");
+        }
+    }
+    for target in ["/indexes/six/", "/index/-six/", "/other/six/"] {
+        assert!(
+            matches!(plan(&pypi, target, None), Err(Error::NotFound)),
+            "{target}"
+        );
+    }
+}
+
+#[test]
+fn the_default_serves_only_simple() {
+    let pypi = cache("");
+    assert_eq!(
+        plan(&pypi, "/simple/six/", None).unwrap().key.as_str(),
+        "/simple/six/#html"
+    );
+    assert_eq!(
+        plan(&pypi, "/simple/", None).unwrap().key.as_str(),
+        "/simple/#html"
+    );
+    for target in ["/index/six/", "/index/"] {
+        assert!(
+            matches!(plan(&pypi, target, None), Err(Error::NotFound)),
+            "{target}"
+        );
+    }
+}
+
+#[test]
+fn the_project_list_is_one_entry_per_index_path_and_links_below_it() {
+    let pypi = cache("index_paths = ['/simple', '/index']");
+    let simple = plan(&pypi, "/simple/", None).unwrap();
+    let index = plan(&pypi, "/index", None).unwrap();
+    assert_eq!(simple.key.as_str(), "/simple/#html");
+    assert_eq!(index.key.as_str(), "/simple/#html#path=/index");
+    assert_eq!(index.upstreams[0].url, simple.upstreams[0].url);
+    let list = "<a href=\"/simple/six/\">six</a>";
+    let (out, _) = rewrite(&pypi, "/index/", "text/html", list);
+    assert_eq!(out, format!("<a href=\"{BASE}/index/six/\">six</a>"));
+    let (out, _) = rewrite(&pypi, "/simple/", "text/html", list);
+    assert_eq!(out, format!("<a href=\"{BASE}/simple/six/\">six</a>"));
+    // A list at a path that looks like a project page is not that page's entry.
+    let pypi = cache("index_paths = ['/simple/six']");
+    assert_eq!(
+        plan(&pypi, "/simple/six/", None).unwrap().key.as_str(),
+        "/simple/#html#path=/simple/six"
+    );
+}
+
+#[test]
+fn a_project_page_links_the_same_files_under_every_index_path() {
+    let pypi = cache("index_paths = ['/simple', '/index']");
+    let (simple, _) = rewrite(&pypi, "/simple/six/", "text/html", &pypi_html());
+    let (index, _) = rewrite(&pypi, "/index/six/", "text/html", &pypi_html());
+    assert_eq!(index, simple);
+    assert!(index.contains(&format!("\"{BASE}/files/")), "{index}");
+}
+
+#[test]
+fn release_times_are_read_through_the_first_index_path() {
+    let pypi = cache("index_paths = ['/index']");
+    let file = format!("/files/https/files.pythonhosted.org/{A}/{B}/packages/ab/cd/six-1.0.tar.gz");
+    let request = request(Method::Get, &file, None);
+    let plan = pypi.classify(&request).unwrap();
+    let Some(cachedaddy_api::Aged::Artefact(artefact)) = pypi.aged(&request, &plan) else {
+        panic!("a file is an artefact");
+    };
+    assert_eq!(artefact.listing.path, "/index/six/");
+    // The JSON page it names is served there, as the same entry.
+    let listing = pypi
+        .classify(&Request {
+            path: artefact.listing.path.clone(),
+            headers: artefact.listing.headers.clone(),
+            ..request
+        })
+        .unwrap();
+    assert_eq!(listing.key.as_str(), "/simple/six/#json");
+}

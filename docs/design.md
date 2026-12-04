@@ -2020,7 +2020,34 @@ the test VMs (`tests/e2e/npm.sh`).
 speaks the simple repository API, pypi.org by default (R4). Another index (the PyTorch or NVIDIA
 index, devpi, a private one) is another cache; any number run side by side.
 
-**Layout.** Below the cache's prefix, a client's index URL is `<cache>/simple`:
+**One cache per index.** A host that serves several indexes is several caches, one per index,
+each under its own prefix: download.pytorch.org serves one simple index per variant below
+`/whl/<variant>/` (`cpu`, `cu128`, ...), each with its own page for the same project name
+(`torch` lists different wheels in each), so one cache spanning them could not tell which index
+a client means by `/simple/torch/`. Two of them on one host:
+
+```toml
+[[cache]]
+name = "pytorch-cpu"
+type = "pypi"
+hosts = ["cache.example.org"]
+path_prefix = "/pytorch/cpu"
+upstream = "https://download.pytorch.org/whl/cpu/"
+file_hosts = ["download-r2.pytorch.org"]
+
+[[cache]]
+name = "pytorch-cu128"
+type = "pypi"
+hosts = ["cache.example.org"]
+path_prefix = "/pytorch/cu128"
+upstream = "https://download.pytorch.org/whl/cu128/"
+file_hosts = ["download-r2.pytorch.org"]
+```
+
+A client then names `https://cache.example.org/pytorch/cu128/simple` as its index.
+
+**Layout.** Below the cache's prefix, a client's index URL is `<cache>/simple`, or
+`<cache><path>` for each of `index_paths`:
 
 | Path | What | Class |
 |---|---|---|
@@ -2032,6 +2059,19 @@ index, devpi, a private one) is another cache; any number run side by side.
 
 Anything else is 404, a method other than GET or HEAD 405 (twine reports it as an HTTP error, as it does pypi.org's own 405 for a wrong upload URL). A digest the page did not publish
 (no `#sha256=`, `data-core-metadata="true"`) is `-`, and that object is stored unverified.
+
+**Index paths.** `/simple` is the default of `index_paths`. A cache that replaces a proxy which
+served its index elsewhere (some serve it at `/index/<project>/`) lists both,
+`index_paths = ["/simple", "/index"]`: clients set by an environment variable move to the new
+URL, but uv.lock, pip.conf and requirements files with `--index-url` recorded the old one. Each
+path serves the whole API the same way: the project list, project pages in HTML and JSON, and
+negotiation. A project page's key names no path (`/simple/<name>/#html`, whichever path asked),
+so the paths share one entry and one upstream fetch per project and serialisation; its links name
+only `/files/`, the same under every path. The project list's links name the path the client
+used (`<base><path>/<project>/`), so it is one entry per path (`/simple/#html#path=/index`; the
+default path's key has no suffix). A release-time lookup asks for a JSON page through the first
+path. Each path is absolute, of plain segments (letters, digits, `-._~+`), kept without a trailing
+`/`; one repeated, inside another, or inside `/files` is refused, naming `index_paths`.
 
 **Project pages.** The name is put in normal form (PEP 503: lowercase, runs of `-`, `_` and `.`
 one `-`; an invalid name is 404), so `/simple/Foo_Bar` and `/simple/foo-bar/` are one object,
@@ -2055,7 +2095,8 @@ client used), carrying the file's sha256 (the fragment's, or JSON `hashes.sha256
 metadata's (`data-core-metadata`, else `data-dist-info-metadata`; JSON `core-metadata`, else
 `dist-info-metadata` or pypi.org's `data-dist-info-metadata`); the fragment is kept. A link to any
 other host, or one the cache would refuse to fetch, is left pointing at upstream, made absolute.
-On the project list, links below the index root become `<base>/simple/...`. The HTML side is a
+On the project list, links below the index root become `<base><path>/...`, `<path>` the index
+path the client asked under (`/simple` by default). The HTML side is a
 small tokenizer (comments and `<script>` skipped, HTML's quoting and character references), the
 JSON side a scanner that parses only each file's few values: both linear, neither builds a tree.
 
@@ -2072,12 +2113,14 @@ filename.
 |---|---|---|
 | `upstream` | `https://pypi.org/simple` | the index root (`http` or `https`; credentials go in `fetch.headers`, sent only to its origin) |
 | `file_hosts` | `["files.pythonhosted.org"]` for pypi.org, else `[]` | hosts files are fetched from besides the index's own origin, HTTPS, exact names with an optional port |
+| `index_paths` | `["/simple"]` | the paths below the prefix that each serve the simple API (see *Index paths*) |
 | `ttl` | `10m` | project pages |
 | `project_list` | `cache` | `cache` or `refuse` |
 | `project_list_ttl` | `1d` | the project list |
 | `negative_ttl` | `1m` | an upstream 404 (a project one index lacks is asked of every index a client names) |
 
-[examples/pypi.toml](examples/pypi.toml) runs pypi.org, the PyTorch CPU index and NVIDIA's.
+[examples/pypi.toml](examples/pypi.toml) runs pypi.org (also at `/index`), the PyTorch CPU and
+CUDA 12.8 indexes, and NVIDIA's.
 
 **Clients**, with only the index URL set (`https://cache.example.org/pypi/simple`):
 
