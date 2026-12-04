@@ -14,6 +14,9 @@ pub const DEFAULT_UPSTREAM: &str = "https://pypi.org/simple";
 /// Where pypi.org's project pages link their files.
 pub const PYPI_FILE_HOST: &str = "files.pythonhosted.org";
 
+/// Where the cache serves the simple API when the settings name nowhere else.
+pub const DEFAULT_INDEX_PATH: &str = "/simple";
+
 /// How long a project page is fresh (design.md, *Protocol modules*).
 pub const DEFAULT_TTL: Duration = Duration::from_mins(10);
 
@@ -41,6 +44,7 @@ pub enum ProjectList {
 struct Written {
     upstream: Option<String>,
     file_hosts: Option<Vec<String>>,
+    index_paths: Option<Vec<String>>,
     ttl: Option<HumanDuration>,
     project_list: Option<ProjectList>,
     project_list_ttl: Option<HumanDuration>,
@@ -59,6 +63,11 @@ pub struct PypiConfig {
     /// `files.pythonhosted.org` for pypi.org, none for any other index. A link to any other host
     /// is left pointing at that host.
     pub file_hosts: Vec<String>,
+    /// The paths, below the cache's prefix, that each serve the whole simple API: the project
+    /// list at `<path>/`, project pages at `<path>/<name>/` (default `["/simple"]`). Each is
+    /// absolute, kept without a trailing `/`, and outside `/files`. A project page is one entry
+    /// whichever path asked for it; the project list, whose links name the path, is one per path.
+    pub index_paths: Vec<String>,
     /// How long a project page is fresh before it is revalidated (default `10m`).
     pub ttl: HumanDuration,
     /// Whether the project list is cached or refused (default `cache`).
@@ -122,6 +131,55 @@ fn file_host(text: &str) -> Result<String, String> {
     }
 }
 
+/// Checks the index paths: at least one, each absolute and of plain segments, kept without a
+/// trailing `/`; none repeated, inside another, or covering the files' `/files`.
+fn index_paths(paths: &[String]) -> Result<Vec<String>, String> {
+    if paths.is_empty() {
+        return Err("index_paths: must name at least one path, such as \"/simple\"".to_owned());
+    }
+    // Whether `inner` is `outer` or below it, by whole segments.
+    let inside = |outer: &str, inner: &str| {
+        inner
+            .strip_prefix(outer)
+            .is_some_and(|tail| tail.is_empty() || tail.starts_with('/'))
+    };
+    let segment_ok = |segment: &str| {
+        !segment.is_empty()
+            && segment != "."
+            && segment != ".."
+            && segment
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"-._~+".contains(&b))
+    };
+    let mut checked: Vec<String> = Vec::with_capacity(paths.len());
+    for text in paths {
+        let fail = |why: &str| Err(format!("index_paths: {text:?} {why}"));
+        let Some(rest) = text.strip_prefix('/') else {
+            return fail("must start with /");
+        };
+        let rest = rest.strip_suffix('/').unwrap_or(rest);
+        if !rest.split('/').all(segment_ok) {
+            return fail("must be a path of plain segments (letters, digits, -._~+), not / alone");
+        }
+        let path = format!("/{rest}");
+        if inside("/files", &path) {
+            return fail("collides with the cache's /files");
+        }
+        if let Some(other) = checked
+            .iter()
+            .find(|other| inside(other, &path) || inside(&path, other))
+        {
+            return if *other == path {
+                fail("is listed twice")
+            } else {
+                fail(&format!("overlaps {other:?}"))
+            };
+        }
+        checked.push(path);
+    }
+    Ok(checked)
+}
+
 impl TryFrom<Written> for PypiConfig {
     type Error = String;
 
@@ -137,9 +195,14 @@ impl TryFrom<Written> for PypiConfig {
             }
             None => Vec::new(),
         };
+        let index_paths = match written.index_paths {
+            Some(paths) => index_paths(&paths)?,
+            None => vec![DEFAULT_INDEX_PATH.to_owned()],
+        };
         Ok(Self {
             upstream,
             file_hosts,
+            index_paths,
             ttl: written.ttl.unwrap_or(HumanDuration(DEFAULT_TTL)),
             project_list: written.project_list.unwrap_or_default(),
             project_list_ttl: written
@@ -176,7 +239,48 @@ mod tests {
             HumanDuration(Duration::from_hours(24))
         );
         assert_eq!(config.negative_ttl, HumanDuration(Duration::from_mins(1)));
+        assert_eq!(config.index_paths, ["/simple"]);
         assert_eq!(config, PypiConfig::default());
+    }
+
+    #[test]
+    fn index_paths_are_kept_without_a_trailing_slash() {
+        let config = parse("index_paths = ['/simple/', '/index', '/root/pypi/+simple']").unwrap();
+        assert_eq!(
+            config.index_paths,
+            ["/simple", "/index", "/root/pypi/+simple"]
+        );
+    }
+
+    #[test]
+    fn bad_index_paths_are_refused_by_name() {
+        for (text, why) in [
+            ("index_paths = []", "at least one"),
+            ("index_paths = ['simple']", "must start with /"),
+            ("index_paths = ['/']", "plain segments"),
+            ("index_paths = ['//simple']", "plain segments"),
+            ("index_paths = ['/a/../simple']", "plain segments"),
+            ("index_paths = ['/simple?x']", "plain segments"),
+            ("index_paths = ['/simple', '/simple/']", "listed twice"),
+            (
+                "index_paths = ['/simple', '/simple/x']",
+                "overlaps \"/simple\"",
+            ),
+            ("index_paths = ['/a/b', '/a']", "overlaps \"/a/b\""),
+            ("index_paths = ['/files']", "/files"),
+            ("index_paths = ['/files/simple']", "/files"),
+        ] {
+            let error = parse(text).expect_err(text);
+            assert!(
+                error.contains("index_paths") && error.contains(why),
+                "{text}: {error}"
+            );
+        }
+        // A name that only starts like `/files` is a path of its own.
+        assert_eq!(
+            parse("index_paths = ['/filesx']").unwrap().index_paths,
+            ["/filesx"]
+        );
     }
 
     #[test]
@@ -221,7 +325,7 @@ mod tests {
     #[test]
     fn the_printed_form_reads_back_the_same() {
         let config = parse(
-            "upstream = 'https://pypi.nvidia.com'\nfile_hosts = ['a.example.org']\nttl = '5m'\nproject_list = 'refuse'\nproject_list_ttl = '2h'\nnegative_ttl = '30s'",
+            "upstream = 'https://pypi.nvidia.com'\nfile_hosts = ['a.example.org']\nindex_paths = ['/simple', '/index']\nttl = '5m'\nproject_list = 'refuse'\nproject_list_ttl = '2h'\nnegative_ttl = '30s'",
         )
         .unwrap();
         let printed = toml::to_string(&config).unwrap();

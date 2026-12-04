@@ -11,25 +11,41 @@
 address = "[::]:443"
 tls = { cert = "/etc/cachedaddy/cert.pem", key = "/etc/cachedaddy/key.pem" }
 
-# pypi.org, with every default: project pages fresh for 10 minutes, files from
-# files.pythonhosted.org, the project list fresh for a day.
+# pypi.org: project pages fresh for 10 minutes, files from files.pythonhosted.org, the project
+# list fresh for a day. Besides `/simple`, it serves the same index at `/index`, the path a proxy
+# it replaces used, so the URLs that uv.lock, pip.conf and requirements files recorded still
+# work; a project page is one entry and one fetch whichever path asks.
 [[cache]]
 name = "pypi"
 type = "pypi"
 hosts = ["cache.example.org"]
 path_prefix = "/pypi"
+index_paths = ["/simple", "/index"]
 max_size = "200GiB"
 
-# The PyTorch CPU index. Its pages link files on download-r2.pytorch.org, which must be named
-# to be fetched; a link to any other host stays pointing at that host.
+# The PyTorch indexes. download.pytorch.org serves one simple index per variant below
+# `/whl/<variant>/` (cpu, cu128, ...), each with its own pages for the same project names, so
+# each variant is a cache of its own, under its own prefix of the same host: one cache serves
+# one index. Their pages link files on download-r2.pytorch.org, which must be named to be
+# fetched; a link to any other host stays pointing at that host.
+#   pip: PIP_INDEX_URL=https://cache.example.org/pytorch/cu128/simple
 [[cache]]
 name = "pytorch-cpu"
 type = "pypi"
 hosts = ["cache.example.org"]
-path_prefix = "/pytorch-cpu"
+path_prefix = "/pytorch/cpu"
 upstream = "https://download.pytorch.org/whl/cpu/"
 file_hosts = ["download-r2.pytorch.org"]
 max_size = "100GiB"
+
+[[cache]]
+name = "pytorch-cu128"
+type = "pypi"
+hosts = ["cache.example.org"]
+path_prefix = "/pytorch/cu128"
+upstream = "https://download.pytorch.org/whl/cu128/"
+file_hosts = ["download-r2.pytorch.org"]
+max_size = "200GiB"
 
 # NVIDIA's index, which links its files beside each page. Its project list is not needed.
 [[cache]]

@@ -12,6 +12,9 @@
 //! | `/files/<scheme>/<host>/<sha256>/<metadata sha256>/<path>` | a file a page links | immutable, verified |
 //! | the same with `.metadata` appended | its core metadata (PEP 658, 714) | immutable, verified |
 //!
+//! `/simple` is the default of `index_paths`: each path listed there serves the same pages, and a
+//! project page is one entry whichever path asked for it.
+//!
 //! Everything else is 404. A client's index URL is `<cache>/simple`. Project names are
 //! normalised (PEP 503), so `/simple/Foo_Bar` and `/simple/foo-bar/` are one object, fetched as
 //! `<upstream>/foo-bar/`. Each page's links are rewritten to `/files/...` URLs naming the cache
@@ -67,9 +70,9 @@ pub struct Pypi {
 /// A request for a page of the index.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Page {
-    /// `/simple/`.
-    List,
-    /// `/simple/<normalised name>/`.
+    /// `<index path>/`, with the index path it was asked under: its links name it.
+    List(String),
+    /// `<index path>/<normalised name>/`, under any of the index paths.
     Project(String),
 }
 
@@ -81,26 +84,37 @@ impl Pypi {
         Self { config, index }
     }
 
-    /// The page a path names, if it names one: `/simple`, `/simple/`, `/simple/<name>` or
-    /// `/simple/<name>/`, the name valid.
-    fn page(path: &str) -> Result<Option<Page>> {
-        let Some(rest) = path.strip_prefix("/simple") else {
+    /// The page a path names, if it names one: for any of `index_paths`, `<path>`, `<path>/`,
+    /// `<path>/<name>` or `<path>/<name>/`, the name valid.
+    fn page(&self, path: &str) -> Result<Option<Page>> {
+        let Some((index_path, rest)) = self.config.index_paths.iter().find_map(|index_path| {
+            let rest = path.strip_prefix(index_path.as_str())?;
+            (rest.is_empty() || rest.starts_with('/')).then_some((index_path, rest))
+        }) else {
             return Ok(None);
         };
-        let rest = match rest {
-            "" | "/" => return Ok(Some(Page::List)),
-            rest => rest.strip_prefix('/').ok_or(Error::NotFound)?,
+        let name = match rest {
+            "" | "/" => return Ok(Some(Page::List(index_path.clone()))),
+            rest => &rest[1..],
         };
-        let name = rest.strip_suffix('/').unwrap_or(rest);
+        let name = name.strip_suffix('/').unwrap_or(name);
         name::normalise(name)
             .map(|name| Some(Page::Project(name)))
             .ok_or(Error::NotFound)
     }
 
+    /// The path a page is read through when the cache asks itself for it: the first index path.
+    fn first_index_path(&self) -> &str {
+        self.config
+            .index_paths
+            .first()
+            .map_or(config::DEFAULT_INDEX_PATH, String::as_str)
+    }
+
     /// The upstream URL of a page.
     fn page_url(&self, page: &Page) -> Url {
         match page {
-            Page::List => self.index.clone(),
+            Page::List(_) => self.index.clone(),
             Page::Project(name) => Url {
                 path: format!("{}{name}/", self.index.path),
                 ..self.index.clone()
@@ -115,17 +129,26 @@ impl Pypi {
             || (scheme == "https" && self.config.file_hosts.iter().any(|host| host == authority))
     }
 
+    /// A page's plan. A project page's key is `/simple/<name>/#<format>` whichever index path
+    /// asked for it (its links name only `/files/`), so every path shares one entry and one
+    /// fetch. The project list's links name the path, so it is one entry per path:
+    /// `/simple/#<format>`, with `#path=<index path>` after it for any path but `/simple`.
     fn page_plan(&self, request: &Request, page: &Page) -> Result<Plan> {
         let format = accept::choose(request.headers.get("accept"), request.query.as_deref());
-        let (path, ttl, group) = match page {
-            Page::List => {
+        let (key, ttl, group) = match page {
+            Page::List(index_path) => {
                 if self.config.project_list == ProjectList::Refuse {
                     return Err(Error::NotFound);
                 }
-                ("/simple/".to_owned(), self.config.project_list_ttl.0, None)
+                let mut key = format!("/simple/#{}", format.key());
+                if index_path != config::DEFAULT_INDEX_PATH {
+                    key.push_str("#path=");
+                    key.push_str(index_path);
+                }
+                (key, self.config.project_list_ttl.0, None)
             }
             Page::Project(name) => (
-                format!("/simple/{name}/"),
+                format!("/simple/{name}/#{}", format.key()),
                 self.config.ttl.0,
                 Some(name.clone()),
             ),
@@ -133,7 +156,7 @@ impl Pypi {
         let mut headers = Headers::new();
         headers.append("accept", format.upstream_accept());
         Ok(Plan {
-            key: CacheKey::new(format!("{path}#{}", format.key())),
+            key: CacheKey::new(key),
             class: Class::Mutable { ttl },
             upstreams: vec![UpstreamRequest {
                 method: Method::Get,
@@ -193,14 +216,14 @@ impl Pypi {
             (text != reference).then_some(text)
         };
         match page {
-            Page::List => {
+            Page::List(index_path) => {
                 let below = url
                     .path
                     .strip_prefix(&self.index.path)
                     .filter(|_| url.origin() == self.index.origin());
                 match below {
                     Some(rest) => {
-                        let mut text = format!("{base}/simple/{rest}");
+                        let mut text = format!("{base}{index_path}/{rest}");
                         if let Some(query) = &url.query {
                             text.push('?');
                             text.push_str(query);
@@ -229,12 +252,13 @@ impl Pypi {
     }
 }
 
-/// A project's JSON page, which dates its files (PEP 700's `upload-time`).
-fn json_page(project: &str) -> Source {
+/// A project's JSON page, which dates its files (PEP 700's `upload-time`), asked for under
+/// `index_path`.
+fn json_page(index_path: &str, project: &str) -> Source {
     let mut headers = Headers::new();
     headers.append("accept", aged::JSON_ACCEPT);
     Source {
-        path: format!("/simple/{project}/"),
+        path: format!("{index_path}/{project}/"),
         headers,
     }
 }
@@ -272,7 +296,7 @@ impl cachedaddy_api::Protocol for Pypi {
                 "a pypi cache serves GET and HEAD only: uploads go to the index itself".to_owned(),
             ));
         }
-        if let Some(page) = Self::page(&request.path)? {
+        if let Some(page) = self.page(&request.path)? {
             return self.page_plan(request, &page);
         }
         if request.path.starts_with(files::PREFIX) {
@@ -282,13 +306,13 @@ impl cachedaddy_api::Protocol for Pypi {
     }
 
     fn rewrite(&self, request: &Request, document: Document) -> Result<Document> {
-        let page = Self::page(&request.path)?.ok_or(Error::NotFound)?;
+        let page = self.page(&request.path)?.ok_or(Error::NotFound)?;
         let page_url = self.page_url(&page);
         let base = request.base_url.as_str();
         let body = if is_json(&document) {
             match page {
                 // The JSON project list holds names, no URLs.
-                Page::List => document.body.to_vec(),
+                Page::List(_) => document.body.to_vec(),
                 Page::Project(_) => json::rewrite(&document.body, |file| {
                     self.link(
                         base,
@@ -359,7 +383,7 @@ impl cachedaddy_api::Protocol for Pypi {
         if !matches!(request.method, Method::Get | Method::Head) {
             return None;
         }
-        if let Ok(Some(page)) = Self::page(&request.path) {
+        if let Ok(Some(page)) = self.page(&request.path) {
             return match page {
                 Page::Project(name) if plan.rewrite => Some(Aged::Listing(Listing {
                     package: name,
@@ -378,7 +402,7 @@ impl cachedaddy_api::Protocol for Pypi {
             .to_owned();
         let project = files::project_of(&filename)?;
         Some(Aged::Artefact(Artefact {
-            listing: json_page(&project),
+            listing: json_page(self.first_index_path(), &project),
             package: project,
             version: filename,
             released: None,
@@ -399,13 +423,13 @@ impl cachedaddy_api::Protocol for Pypi {
                 more: Vec::new(),
             });
         }
-        let Some(Page::Project(name)) = Self::page(&request.path)? else {
+        let Some(Page::Project(name)) = self.page(&request.path)? else {
             return Err(Error::Invalid("not a project page".to_owned()));
         };
         match sources.first() {
             None => Ok(Releases {
                 versions: Vec::new(),
-                more: vec![json_page(&name)],
+                more: vec![json_page(self.first_index_path(), &name)],
             }),
             Some(Sourced {
                 document: Some(page),
