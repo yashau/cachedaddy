@@ -204,7 +204,7 @@ async fn serve(
         );
     }
     let Some(method) = method(&parts.method) else {
-        return refuse_method(routes, &parts, record);
+        return refuse_method(routes, settings.address, &parts, record);
     };
     let (Some(authority), Some(host)) = (authority, record.host.clone()) else {
         return plain(
@@ -214,12 +214,20 @@ async fn serve(
         );
     };
     let path = parts.uri.path();
-    // The documents about this host, where no cache answers the path itself.
+    let listener = settings.address;
+    // The documents about this host, where no cache answers the path itself. Only the caches on
+    // this listener are in them.
     if let Some(doc) = crate::docs::Doc::at(path)
         && doc.on(routes.docs())
         && matches!(method, Method::Get | Method::Head)
-        && !routes.on_host(&host).is_empty()
-        && !crate::docs::owned(routes, &host, path, &format!("{scheme}://{authority}"))
+        && !routes.on_listener(listener, &host).is_empty()
+        && !crate::docs::owned(
+            routes,
+            listener,
+            &host,
+            path,
+            &format!("{scheme}://{authority}"),
+        )
     {
         let authorization = parts
             .headers
@@ -228,6 +236,7 @@ async fn serve(
         return crate::docs::serve(crate::docs::Asked {
             doc,
             routes,
+            listener,
             scheme,
             authority,
             client: record.client,
@@ -236,7 +245,9 @@ async fn serve(
         })
         .await;
     }
-    let Some((route, rest)) = routes.route(&host, path) else {
+    // A cache not on this listener is not there: the same 404 as an unknown host or path, so
+    // nothing tells a client it exists elsewhere.
+    let Some((route, rest)) = routes.route(listener, &host, path) else {
         return plain(
             StatusCode::NOT_FOUND,
             "no_route",
@@ -532,7 +543,12 @@ fn method(method: &http::Method) -> Option<Method> {
 }
 
 /// The 405 for a method no cache serves, worded by the cache at the path, if any.
-fn refuse_method(routes: &RouteTable, parts: &http::request::Parts, record: &Record) -> Response {
+fn refuse_method(
+    routes: &RouteTable,
+    listener: std::net::SocketAddr,
+    parts: &http::request::Parts,
+    record: &Record,
+) -> Response {
     let mut response = plain(
         StatusCode::METHOD_NOT_ALLOWED,
         "rejected",
@@ -547,7 +563,7 @@ fn refuse_method(routes: &RouteTable, parts: &http::request::Parts, record: &Rec
     );
     // Refused whatever the path; a cache that answers there words the refusal.
     if let Some(host) = &record.host
-        && let Some((route, rest)) = routes.route(host, parts.uri.path())
+        && let Some((route, rest)) = routes.route(listener, host, parts.uri.path())
     {
         return dress(route, rest, response);
     }

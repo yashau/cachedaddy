@@ -1271,9 +1271,21 @@ fn a_cache_names_its_job_token_validator() {
         &instances.auth,
     )
     .unwrap();
-    let (route, _) = table.route("actions.cache.example.org", "/twirp").unwrap();
+    let (route, _) = table
+        .route(
+            loaded.config.listener[0].address,
+            "actions.cache.example.org",
+            "/twirp",
+        )
+        .unwrap();
     assert!(route.validator.is_some(), "the route verifies with it");
-    let (route, _) = table.route("npm.cache.example.org", "/").unwrap();
+    let (route, _) = table
+        .route(
+            loaded.config.listener[0].address,
+            "npm.cache.example.org",
+            "/",
+        )
+        .unwrap();
     assert!(route.validator.is_none());
     assert_eq!(instances.validators.len(), 1);
 
@@ -1375,9 +1387,13 @@ fn caches_name_their_auth_schemes() {
         &instances.auth,
     )
     .unwrap();
-    let (npm, _) = table.route("npm.example.org", "/").unwrap();
+    let (npm, _) = table
+        .route(config.listener[0].address, "npm.example.org", "/")
+        .unwrap();
     assert_eq!(npm.auth.len(), 2, "the route checks with both");
-    let (open, _) = table.route("open.example.org", "/").unwrap();
+    let (open, _) = table
+        .route(config.listener[0].address, "open.example.org", "/")
+        .unwrap();
     assert_eq!(open.auth.len(), 0);
     assert_eq!(npm.anonymous_from, []);
 }
@@ -1405,7 +1421,9 @@ fn anonymous_prefixes_go_with_auth() {
         &instances.auth,
     )
     .unwrap();
-    let (npm, _) = table.route("npm.example.org", "/").unwrap();
+    let (npm, _) = table
+        .route(loaded.config.listener[0].address, "npm.example.org", "/")
+        .unwrap();
     let inside: std::net::IpAddr = "10.1.2.3".parse().unwrap();
     assert!(npm.anonymous_from.iter().any(|p| p.contains(inside)));
     assert_eq!(npm.anonymous_from.len(), 2);
@@ -1847,3 +1865,5 @@ fn deny_entries_are_package_at_version() {
         ]
     );
 }
+
+mod listeners;

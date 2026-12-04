@@ -4111,6 +4111,8 @@ which the cache does not serve.
 - **Access**: anonymous by default; allowlists of address prefixes per listener and per cache
   (an IPv4 client seen through a dual-stack socket matches its IPv4 prefix); optional per-cache
   client authentication, below, with prefixes that may skip it (`anonymous_from`). A request must pass the allowlists *and* the cache's auth.
+  A cache may also be kept to some listeners (`listeners`; see *Configuration*, *Caches per
+  listener*), so a plain-HTTP listener for apt does not expose the rest in plain text.
 - **Actions cache**: every request's job token (a JWT) is verified against GitHub's published
   keys (fetched and cached), and its claims scope the request to repository and branch.
 
@@ -4872,7 +4874,8 @@ a `<placeholder>` is in neither file, or if a protocol describes no client, no p
 that does not exist.
 
 **Where, and who sees what.** On a client listener, the documents answer a `GET` or `HEAD` of
-their path on any host a cache names, unless a cache on that host answers the path itself: the
+their path on any host a cache on that listener names, and describe only that listener's caches
+(*Caches per listener*), unless a cache on that host answers the path itself: the
 core asks the cache's protocol to classify a plain `GET` of it, and a cache that would serve it
 keeps it: an npm cache at a host's root (`openapi` and `llms.txt` are package names), a TUF
 cache at a host's root for `/openapi.json` (a role's metadata by its plain name), and a generic
@@ -4953,13 +4956,13 @@ secrets as `"<redacted>"` (or `"<redacted, read from /path>"`, see *Secrets from
 | `[internal]` | Streaming between replicas, off when left out; needs `[coordination] type = "postgres"`, whose `owner` it sets. `address`; `advertise` (`host:port`; default `address` unless a wildcard or port 0); `secret` (a secret, at least 32 bytes); `rotating_secret` (a secret, accepted, never signed with); `window` (default `30s`, `1s` to `10m`); `allow`; `tls = { cert, key, ca_file, server_name }`. See *Coalescing*, *Streaming between replicas* |
 | `[shutdown]` | `grace`: how long in-flight requests may run after SIGTERM (default `30s`) |
 | `[handover]` | Off when left out; Linux only. `socket`: the control socket, an absolute path of at most 96 bytes; `timeout`: how long each step of a handover may take (default `30s`). Every listener binds with `SO_REUSEPORT`; `serve --handover` takes over from the process serving there. See *Shutdown, restart and health* |
-| `[[listener]]` | `address`; `allow` and `trusted_proxies`: address prefixes; `forwarded_headers`: the family the trusted proxies set, `x-forwarded` (default) or `forwarded`, the other ignored; `tls = { cert, key }`: PEM files, or `tls = { certificate = "<name>" }`: a `[[certificate]]` ACME keeps; plain HTTP without. `max_connections` (default 1024), `max_header_size` (default `64KiB`, 1 KiB to 1 MiB), `header_timeout` (default `30s`), `body_timeout` (default `60s`), `idle_timeout` (default `2m`); `auth_failures = { max, per }`: refused client credentials per address (default 10 per `1m`, see *Client authentication*) |
+| `[[listener]]` | `name`: what caches' `listeners` call it, unique (default: its `address` as written back, `0.0.0.0:80`, `[::]:443`); `address`; `allow` and `trusted_proxies`: address prefixes; `forwarded_headers`: the family the trusted proxies set, `x-forwarded` (default) or `forwarded`, the other ignored; `tls = { cert, key }`: PEM files, or `tls = { certificate = "<name>" }`: a `[[certificate]]` ACME keeps; plain HTTP without. `max_connections` (default 1024), `max_header_size` (default `64KiB`, 1 KiB to 1 MiB), `header_timeout` (default `30s`), `body_timeout` (default `60s`), `idle_timeout` (default `2m`); `auth_failures = { max, per }`: refused client credentials per address (default 10 per `1m`, see *Client authentication*) |
 | `[spool]` | `path`: a directory on local disk for bodies in flight (default `/var/lib/cachedaddy/spool`) |
 | `[touches]` | `interval`: how often last-used times are written (default `60s`) |
 | `[stats]` | `interval`: how often counts are flushed to the metadata store (default `60s`, at least `1s`); `hourly_retention` (default `7d`), `daily_retention` (default `90d`); `max_groups`: groups counted on their own per cache and bucket (default `1000`, the rest `~other`); `clients`: named address prefixes, `{ ci = ["10.1.0.0/16"] }`; `bucket`: an hour's length (default `1h`; shorter only for tests). See *Stats history* |
 | `[min_age]` | `age` (none) and `mode` (`enforce` or `report`): the minimum release age of every cache whose protocol supports one and that sets none of its own (see *Minimum release age*) |
 | `[eviction]` | `interval`: how often the evictor runs (default `5m`, at least `1s`); `low_water`: the percentage of a size limit usage is brought down to once past it (default `95`, 1 to 100); `orphan_grace`: how long an unreferenced blob is kept before it is deleted (default `10m`); with replicas it also sets when a read is leased (after half of it) and how long the hot index serves an entry before reading the store again (a quarter, at most a minute), so keep it well above a coordinator round trip and the replicas' clock skew. The limits are `[limits] max_size` and each cache's `max_size` and `max_idle` |
-| `[[cache]]` | `name`; `type`: the protocol plugin; `hosts`: at least one, the rest aliases; `path_prefix` (default `/`); `allow`; `max_size`; `max_idle`; `max_request_body` (default `1MiB`); `fetch`, a table: `connect_timeout` (`10s`), `response_timeout` (`30s`), `read_timeout` (`60s`), `max_redirects` (`5`, at most 20), `redirect_hosts` (none), `redirect_private` (none: address prefixes a redirect or token realm on another host may reach although not public, see *The fetcher*), `negative_ttl` (the protocol's), `stale_if_error` (`1d`), `revalidate_timeout` (none: wait for every revalidation), `rate_limit_hold` (`1m`: a 429 without `Retry-After`), `max_hold` (`1h`; `0ms` turns holds on upstreams off), `headers` (upstream credentials, secrets), `trace_context` (`false`: send `traceparent` to the upstream's own origin, see *Exporters*), `parts` (`4`, from 1 to 16: connections per object fetched in parts), `part_size` (`16MiB`, at least `1MiB`), `parts_above` (`64MiB`; see *The fetcher*, *Parts*), `upstreams` (none: timeouts per upstream URL prefix, each of the three keys, the rest the table's; see *The fetcher*, *Upstream client*); `job_token`, a table: the cache's job-token validator, `type` and its keys (see below); `auth`: the `[[auth]]` schemes whose principals may use it (none: anonymous); `anonymous_from`: address prefixes admitted without a credential on a cache with `auth` (none; see *Client authentication*); `min_age`, a table: `age`, `mode`, `exempt`, `packages`, each falling back to `[min_age]` (see *Minimum release age*); `deny`: versions never served, `<package>@<version>` or `<package>@*`, and `deny_file`: a file of more, one a line, read again on every reload (see *Version denylist*). Every other key is the plugin's |
+| `[[cache]]` | `name`; `type`: the protocol plugin; `hosts`: at least one, the rest aliases; `path_prefix` (default `/`); `listeners`: the `[[listener]]` names it answers on (default every listener; see *Caches per listener*); `allow`; `max_size`; `max_idle`; `max_request_body` (default `1MiB`); `fetch`, a table: `connect_timeout` (`10s`), `response_timeout` (`30s`), `read_timeout` (`60s`), `max_redirects` (`5`, at most 20), `redirect_hosts` (none), `redirect_private` (none: address prefixes a redirect or token realm on another host may reach although not public, see *The fetcher*), `negative_ttl` (the protocol's), `stale_if_error` (`1d`), `revalidate_timeout` (none: wait for every revalidation), `rate_limit_hold` (`1m`: a 429 without `Retry-After`), `max_hold` (`1h`; `0ms` turns holds on upstreams off), `headers` (upstream credentials, secrets), `trace_context` (`false`: send `traceparent` to the upstream's own origin, see *Exporters*), `parts` (`4`, from 1 to 16: connections per object fetched in parts), `part_size` (`16MiB`, at least `1MiB`), `parts_above` (`64MiB`; see *The fetcher*, *Parts*), `upstreams` (none: timeouts per upstream URL prefix, each of the three keys, the rest the table's; see *The fetcher*, *Upstream client*); `job_token`, a table: the cache's job-token validator, `type` and its keys (see below); `auth`: the `[[auth]]` schemes whose principals may use it (none: anonymous); `anonymous_from`: address prefixes admitted without a credential on a cache with `auth` (none; see *Client authentication*); `min_age`, a table: `age`, `mode`, `exempt`, `packages`, each falling back to `[min_age]` (see *Minimum release age*); `deny`: versions never served, `<package>@<version>` or `<package>@*`, and `deny_file`: a file of more, one a line, read again on every reload (see *Version denylist*). Every other key is the plugin's |
 | `[cache.job_token]`, `type = "github"` | the Actions cache's job-token validator (`cachedaddy-auth-github`): `issuer` (`https://token.actions.githubusercontent.com`, which a runtime token's `iss` must equal exactly); `jwks_url` (none: the issuer's discovery document names it); `jwks_file` (none: a pinned key set for a site without internet access, never fetched, valid until the issuer rotates its keys); `leeway` (`60s`, the clock skew allowed on `exp` and `nbf`); `refresh` (`1h`); `cooldown` (`30s`, the least time between fetches for tokens naming unknown keys); `timeout` (`10s`) |
 | `[blob]`, `[metadata]` | `type`, then the plugin's keys. Both required. `type = "fs"`: `path`. `type = "s3"`: see *Blob store*, *S3*. `type = "redb"`: `path`; `cache_size` (default `64MiB`). `type = "postgres"`: `url` (a secret) or `host`, `hostaddr`, `port`, `user`, `password` (a secret), `database`, each else from libpq's `PG*` variables; `schema` (default `cachedaddy`); `tls` (`verify-full`, `verify-ca`, `require`, `disable`; default `verify-full`); `ca_file`; `pool` (`max_connections` 16, `min_connections` 0, `acquire_timeout` `10s`, `idle_timeout` `10m`, `max_lifetime` `30m`, `statement_timeout` `30s`): see *Metadata store* |
 | `[coordination]` | `type`: `in-process` (the default when the section is left out; no keys) or `postgres`: `lease` (default `30s`, at least `1s`), `owner` (what other replicas are told holds a lease; default the host name and process id; with `[internal]`, set from it and refused here), and the connection keys of `[metadata] type = "postgres"`: see *Coalescing* |
@@ -5015,15 +5018,19 @@ with dots, as OCI's are, is a key the override's `__` segments cannot spell
 in `password_file`, in the configuration file, and the token in the file it names.
 
 **Validated in full before use:** every section is checked and every problem reported, named by
-its key (`cache.npm.max_size`, `listener[0].tls`, `cache.npm.type` for a type this build lacks,
-with the types it has) or by the variable that caused it.
+its key (`cache.npm.max_size`, `listener[0].tls`, `listener.https.tls` for a named one,
+`cache.npm.type` for a type this build lacks, with the types it has) or by the variable that
+caused it. What is allowed but probably unwise is a warning, named the same way: `check-config`
+prints warnings to standard error (the configuration stays on standard output), and `serve`
+logs them at startup and on every reload.
 
 **Reload on SIGHUP**, without restarting the process; a bad reload is rejected and the old
 configuration keeps running. Loading has no side effects, so a reload is a second load beside the
 running configuration. A valid one is then prepared in full (the caches' protocol instances
 built, certificates read, new listener addresses bound); if any step fails nothing changes.
 Then it is applied at once: the route table is swapped whole, so each request is routed by the
-old table or the new one, never a mix; a listener whose `address` is unchanged keeps its socket
+old table or the new one, never a mix (the caches' `listeners` with it, on open connections
+too); a listener whose `address` is unchanged keeps its socket
 and open connections and applies its new settings (allowlists, trusted proxies, TLS files,
 header size, timeouts) to connections it accepts from then on; new addresses start serving;
 removed ones stop accepting and drain within the grace period in the background; the new
@@ -5069,6 +5076,70 @@ path = "/var/lib/cachedaddy/blobs"
 type = "redb"
 path = "/var/lib/cachedaddy/metadata.redb"
 ```
+
+### Caches per listener
+
+A cache answers on every `[[listener]]` unless its `listeners` names some. On any other listener
+it does not exist: a request there is routed as if the cache were not configured, so it gets the
+same 404 as an unknown host (`not found: no cache answers at <host><path>`), never a 403 that
+would say the cache is there, and a shorter `path_prefix` on the same host may answer instead.
+Hosts and prefixes are matched per listener in that sense; two caches still may not claim one host
+and prefix, whatever their listeners. The admin and internal listeners are not `[[listener]]`s
+and are unaffected.
+
+A listener is named by its `name`, or else by its address as written back (`0.0.0.0:80`,
+`[::]:443`; check-config prints each cache's list, a left-out one filled in with every name).
+Internally a cache's list resolves to the listeners' addresses, which is also what keeps a
+listener across a reload, so renaming a listener changes nothing for the connections it has open.
+
+Loading refuses a name no listener has (`cache.npm.listeners[1]: no [[listener]] is named
+"htps"; there are http, https`), an empty list (no client could reach the cache), and two
+listeners with one name. It **warns** when a cache that takes credentials (any `auth`, or the
+Actions cache's job tokens) is reachable on a plain-HTTP listener: the credentials would cross the
+network unencrypted. A warning rather than an error, because a plain listener is also how
+cachedaddy runs behind a TLS-terminating proxy (*Behind a reverse proxy*) and may be what a
+trusted network or loopback wants; a plain listener with `trusted_proxies` is taken to be behind
+such a proxy and is not warned about.
+
+The shape is a list of names on the cache, as a router names its entry points, rather than a flag
+such as `tls_only`: a flag says only "HTTPS", and cannot keep a cache to an internal listener, or
+to one plain listener among several; and behind a TLS-terminating proxy every listener is plain,
+so the flag would misjudge them. Plain HTTP for apt (apt verifies the archive's signatures
+itself, and many apt sources and minimal images are `http://` only) beside HTTPS for everything
+else:
+
+```toml
+[[listener]]
+name = "http"
+address = "[::]:80"
+
+[[listener]]
+name = "https"
+address = "[::]:443"
+tls = { cert = "/etc/cachedaddy/cert.pem", key = "/etc/cachedaddy/key.pem" }
+
+[[cache]]
+name = "apt"
+type = "apt"
+hosts = ["apt.cache.example.org"]          # on both: left out is every listener
+
+[[cache]]
+name = "npm"
+type = "npm"
+hosts = ["npm.cache.example.org"]
+listeners = ["https"]                       # http://npm.cache.example.org/ is a 404
+upstream = "https://registry.npmjs.org/"
+
+[[cache]]
+name = "actions"
+type = "actions"
+hosts = ["actions-cache.example.org"]
+listeners = ["https"]                       # job tokens never cross port 80
+```
+
+`/llms.txt` and the OpenAPI documents (*Self-description*) follow the same rule: a listener's
+documents describe only its caches, so a client reading them on port 80 sees only apt, and a host
+whose caches are all on other listeners has no documents there (the same 404).
 
 ### Secrets managers
 

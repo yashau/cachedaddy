@@ -298,6 +298,7 @@ impl Write {
             ecosystem: "write".to_owned(),
             hosts: vec![Host::try_from("cache.test".to_owned()).unwrap()],
             path_prefix: PathPrefix::default(),
+            listeners: None,
             allow: Vec::new(),
             // Smaller than any upload here: uploads are streamed, never read whole.
             max_request_body: 1024,

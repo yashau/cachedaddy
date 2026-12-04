@@ -37,6 +37,7 @@ fn route() -> Route {
         ecosystem: "test".to_owned(),
         hosts: Vec::new(),
         path_prefix: PathPrefix::default(),
+        listeners: None,
         allow: Vec::new(),
         max_request_body: 0,
         protocol: Arc::new(Nothing),

@@ -420,3 +420,53 @@ async fn the_admin_document_follows_the_admin_routes() {
     assert_eq!(reply.status, 404, "{reply:?}");
     assert!(!reply.body.contains("/openapi"), "{reply:?}");
 }
+
+#[tokio::test]
+async fn a_listener_describes_only_its_own_caches() {
+    let other = std::net::SocketAddr::from(([127, 0, 0, 2], 0));
+    // `open` on the second listener only; `locked`, the one cache of its host, too.
+    let routes = caches()
+        .into_iter()
+        .map(|mut route| {
+            if matches!(route.name.as_str(), "open" | "locked") {
+                route.listeners = Some(vec![other]);
+            }
+            route
+        })
+        .collect();
+    let server = Server::start(
+        Spec {
+            listeners: vec![Listener::new(local()), Listener::new(other)],
+            admin: admin(),
+            admin_auth: Vec::new(),
+            routes: RouteTable::new(routes).unwrap(),
+            certificates: crate::Certificates::new(),
+        },
+        Arc::new(PlanStub),
+        Arc::new(Metrics::new().unwrap()),
+        Inherited::default(),
+    )
+    .await
+    .unwrap();
+    let bound = server.addresses().await;
+    let (first, second) = (bound[0], bound[1]);
+    let get = |host: &str, path: &str| from(OUTSIDE, host, path, GOOD);
+    let shown = send(second, &get("docs.example.org", "/llms.txt")).await;
+    assert!(shown.body.contains("- **open**: "), "{shown:?}");
+    let hidden = send(first, &get("docs.example.org", "/llms.txt")).await;
+    assert_eq!(hidden.status, 200, "{hidden:?}");
+    assert!(!hidden.body.contains("**open**"), "{hidden:?}");
+    assert!(hidden.body.contains("- **private**: "), "{hidden:?}");
+    let openapi = send(first, &get("docs.example.org", "/openapi.json")).await;
+    assert_eq!(openapi.status, 200, "{openapi:?}");
+    assert!(!openapi.body.contains("/open/"), "{openapi:?}");
+    // A host whose caches are all elsewhere has no documents here: the 404 of an unknown host.
+    let reply = send(first, &get("locked.example.org", "/llms.txt")).await;
+    assert_eq!(reply.status, 404, "{reply:?}");
+    assert_eq!(
+        reply.body,
+        "not found: no cache answers at locked.example.org/llms.txt\n"
+    );
+    let reply = send(second, &get("locked.example.org", "/llms.txt")).await;
+    assert_eq!(reply.status, 200, "{reply:?}");
+}
