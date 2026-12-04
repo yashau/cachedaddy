@@ -17,7 +17,7 @@
 </p>
 
 <p align="center">
-  📦 <b>33 ecosystems</b> &nbsp;·&nbsp; 🔐 <b>verified before stored</b><br>
+  📦 <b>15 ecosystems</b> &nbsp;·&nbsp; 🔐 <b>verified before stored</b><br>
   🔁 <b>one upstream fetch per object</b> &nbsp;·&nbsp; 🎬 <b>self-hosted Actions cache</b><br>
   🌍 <b>replicas that stream to each other</b> &nbsp;·&nbsp; 🦀 <b>one binary, one TOML file</b>
 </p>
@@ -192,79 +192,84 @@ repository for that, and let cachedaddy sit in front of the public upstreams.
 ## 📦 Supported ecosystems
 
 Every ecosystem is a protocol plugin, and a deployment runs any number of caches of each type
-(two npm registries, five PyPI indexes, a dozen HTTP upstreams). 33 of them, in four groups:
+(two npm registries, five PyPI indexes, a dozen HTTP upstreams). 15 of them are built, in four
+groups:
 
 | Group | Ecosystems |
 |---|---|
-| 🧑‍💻 Language registries | 🟥 npm · 🐍 PyPI · 🟢 Conda · ☕ Maven · 🐹 Go · 🦀 crates · 🎼 Composer · 💎 RubyGems · 🔷 NuGet · 🎯 pub.dev · 💧 Hex · 🕊️ Swift · 📐 CRAN · 🔴 Julia · 🐪 CPAN · 🧱 Conan |
-| 🐧 OS packages | 🍥 apt · 🎩 RPM · 🏔️ apk · 🏹 pacman · 😈 FreeBSD pkg · 🍺 Homebrew |
-| 🏗️ Containers and infra | 🐳 OCI · ⎈ Helm · 🌍 Terraform/OpenTofu · 🅰️ Ansible Galaxy · 🔪 Chef Supermarket |
-| 🧰 CI and tooling | 🎬 GitHub Actions cache · 🌿 git and Git LFS · ✍️ Sigstore TUF · 🛡️ Go vulnerability database · 🤗 Hugging Face Hub · 🌐 Generic HTTP |
+| 🧑‍💻 Language registries | 🟥 npm · 🐍 PyPI · ☕ Maven · 🐹 Go · 🦀 crates · 🎼 Composer |
+| 🐧 OS packages | 🍥 apt · 🎩 RPM · 🏔️ apk |
+| 🏗️ Containers and infra | 🐳 OCI · ⎈ Helm |
+| 🧰 CI and tooling | 🎬 GitHub Actions cache · 🌿 git and Git LFS · ✍️ Sigstore TUF · 🌐 Generic HTTP |
 
 Expand a group for what is cached and the one client setting that points at it.
 
 <details>
-<summary><b>🧑‍💻 Language registries</b> (16 ecosystems)</summary>
+<summary><b>🧑‍💻 Language registries</b> (6 ecosystems)</summary>
 
 | Ecosystem | What's cached | Point the client at it |
 |---|---|---|
 | 🟥 **npm** | tarballs (kept), packuments (30 min, ETag), tarball URLs rewritten | `npm config set registry https://npm.cache.example.org/` |
 | 🐍 **PyPI** | files and their metadata (kept, sha256-verified), project pages (10 min), extra indexes such as PyTorch's | `PIP_INDEX_URL=https://cache.example.org/pypi/simple` or `UV_DEFAULT_INDEX=...` |
-| 🟢 **Conda** | `.conda` and `.tar.bz2` packages and repodata shards (kept), `repodata.json` and the sharded index | `channels` or `channel_alias` in `.condarc` set to `https://cache.example.org/conda` |
 | ☕ **Maven** | release artefacts and checksums (kept, verified), `maven-metadata.xml` and SNAPSHOTs (10 min) | a `<mirror>` in `settings.xml` with `<url>https://cache.example.org/maven2</url>` |
 | 🐹 **Go modules** | `.info`, `.mod`, `.zip` and sumdb tiles (kept), lists and `@latest` (10 min); the checksum database proxied | `GOPROXY=https://cache.example.org/go` (no `,direct` needed) |
 | 🦀 **crates** | crate files (kept, `cksum`-verified), sparse index (1 min), `config.json` synthesised | `[source.crates-io] replace-with = "cache"` with `registry = "sparse+https://crates.cache.example.org/index/"` |
 | 🎼 **Composer** | dists (GitHub archives by commit from codeload; no API token), `packages.json` and `/p2/` (10 min) | `composer config -g repos.packagist composer https://composer.cache.example.org` |
-| 💎 **RubyGems** | gems and gemspecs (kept), Bundler's compact index (`/versions`, `/info/<gem>`) | `bundle config mirror.https://rubygems.org https://cache.example.org/gem` |
-| 🔷 **NuGet v3** | `.nupkg` and `.nuspec` (kept), the service index and registration pages | `dotnet nuget add source https://cache.example.org/nuget/v3/index.json` |
-| 🎯 **pub.dev** (Dart, Flutter) | package archives (kept, sha256-verified), package listings | `PUB_HOSTED_URL=https://cache.example.org/pub` |
-| 💧 **Hex** (Elixir, Erlang) | tarballs (kept, checksum-verified), signed registry files | `HEX_MIRROR=https://cache.example.org/hex` |
-| 🕊️ **Swift Package Registry** | source archives (kept, checksum-verified), release listings and metadata | `swift package-registry set https://cache.example.org/swift` |
-| 📐 **CRAN** (R) | source and binary packages (kept), `PACKAGES` indexes | `options(repos = c(CRAN = "https://cache.example.org/cran"))` |
-| 🔴 **Julia Pkg server** | registries, packages and artifacts by tree hash (kept), `/registries` | `JULIA_PKG_SERVER=https://cache.example.org/julia` |
-| 🐪 **CPAN** | `authors/id/` tarballs (kept), `02packages.details.txt.gz` and the other indexes | `cpanm --from https://cache.example.org/cpan` |
-| 🧱 **Conan 2** | recipe and package files by revision (kept), latest pointers and lists | `conan remote add cache https://cache.example.org/conan` |
 
 </details>
 
 <details>
-<summary><b>🐧 OS packages</b> (6 ecosystems)</summary>
+<summary><b>🐧 OS packages</b> (3 ecosystems)</summary>
 
 | Ecosystem | What's cached | Point the client at it |
 |---|---|---|
 | 🍥 **apt** | `pool/` files and `by-hash` indexes (kept), `InRelease` and indexes (2 min), ordered upstream failover | `deb http://apt.cache.example.org/ubuntu noble main` |
 | 🎩 **RPM** (dnf, yum, zypper) | packages and metadata named by checksum (kept, metadata verified against `repomd.xml`), `repomd.xml` and its signature (2 min), ordered upstream failover | `baseurl=http://rpm.cache.example.org/fedora/updates/$releasever/Everything/$basearch/` in place of `metalink=` |
 | 🏔️ **Alpine apk** | packages (kept), `APKINDEX.tar.gz` (2 min), ordered upstream failover | `http://apk.cache.example.org/alpine/v3.22/main` in `/etc/apk/repositories` |
-| 🏹 **Arch Linux pacman** | packages and their signatures (kept, sha256-verified), repository databases | `Server = https://cache.example.org/arch/archlinux/$repo/os/$arch` in the mirrorlist |
-| 😈 **FreeBSD pkg** | `Hashed/` packages (kept), `meta.conf` and the signed catalogues | `url` in a `pkg.conf` repository with `mirror_type: "none"` |
-| 🍺 **Homebrew** | bottles (kept), the signed formula and cask API | `HOMEBREW_API_DOMAIN=https://cache.example.org/homebrew` and `HOMEBREW_ARTIFACT_DOMAIN=https://cache.example.org` |
 
 </details>
 
 <details>
-<summary><b>🏗️ Containers and infra</b> (5 ecosystems)</summary>
+<summary><b>🏗️ Containers and infra</b> (2 ecosystems)</summary>
 
 | Ecosystem | What's cached | Point the client at it |
 |---|---|---|
 | 🐳 **OCI registries** | blobs and manifests by digest (kept), tags and tag lists (10 min), digests preserved | dockerd `"registry-mirrors"` (Docker Hub), containerd `hosts.toml`, or `registry.cache.example.org/docker.io/library/alpine:3.20` |
 | ⎈ **Helm chart repositories** | charts and `.prov` files (kept, verified against the index's digest), `index.yaml` (10 min), one cache per repository | `helm repo add jetstack https://cache.example.org/helm/jetstack` |
-| 🌍 **Terraform/OpenTofu** | provider zips (kept, `shasum`-verified) behind the network mirror protocol; modules | `provider_installation { network_mirror { url = "https://cache.example.org/terraform/providers/" } }` (HTTPS only) |
-| 🅰️ **Ansible Galaxy** | collection tarballs (kept, sha256-verified), collection listings | `ansible-galaxy collection install ... -s https://cache.example.org/ansible/` |
-| 🔪 **Chef Supermarket** | cookbook tarballs (kept), `/universe` and cookbook documents | `source "https://cache.example.org/chef"` in a Berksfile, or `default_source` in a Policyfile |
 
 </details>
 
 <details>
-<summary><b>🧰 CI and tooling</b> (6 ecosystems)</summary>
+<summary><b>🧰 CI and tooling</b> (4 ecosystems)</summary>
 
 | Ecosystem | What's cached | Point the client at it |
 |---|---|---|
 | 🎬 **GitHub Actions cache** | cache service v2 entries, scoped to repository and branch by GitHub's rules | `ACTIONS_RESULTS_URL=https://actions-cache.example.org/` on a [patched runner](docs/design.md#github-actions-cache) |
 | 🌿 **git** | `info/refs` (1 min), clone-shaped packs (1 h), Git LFS objects (kept, sha256-verified) and batch answers (10 min); read-only | `git config --global url."https://cache.example.org/github/".insteadOf "https://github.com/"` |
 | ✍️ **Sigstore TUF** | versioned metadata and hashed targets (kept), `timestamp.json` (1 min) | `cosign initialize --mirror https://cache.example.org/tuf` |
-| 🛡️ **Go vulnerability database** | the database's JSON index and entries | `govulncheck -db https://cache.example.org/go/vulndb` |
-| 🤗 **Hugging Face Hub** | model and dataset files (kept), repository listings | `HF_ENDPOINT=https://cache.example.org/hf` |
-| 🌐 **Generic HTTP** | any upstream, a path allowlist, freshness per pattern; presets for GitHub releases (assets verified by their release's digest), the GitHub API's release and tag listings, codeload and mise's version lists | `MISE_URL_REPLACEMENTS`, `PLAYWRIGHT_DOWNLOAD_HOST`, `UV_PYTHON_INSTALL_MIRROR`, ... |
+| 🌐 **Generic HTTP** | any upstream, a path allowlist, freshness per pattern; presets for GitHub releases (assets verified by their release's digest), the GitHub API's release and tag listings, codeload and mise's version lists | `MISE_URL_REPLACEMENTS`, `PLAYWRIGHT_DOWNLOAD_HOST`, ... |
+
+</details>
+
+### 🗺️ Planned
+
+Not built yet, so not in the count above. The same plugin shape applies to each: a new crate, one
+feature and one registry line.
+
+<details>
+<summary><b>🔮 18 more ecosystems on the roadmap</b></summary>
+
+| Group | Planned |
+|---|---|
+| 🧑‍💻 Language registries | 🟢 Conda · 💎 RubyGems · 🔷 NuGet · 🎯 pub.dev · 💧 Hex · 🕊️ Swift · 📐 CRAN · 🔴 Julia · 🐪 CPAN · 🧱 Conan |
+| 🐧 OS packages | 🏹 pacman · 😈 FreeBSD pkg · 🍺 Homebrew |
+| 🏗️ Containers and infra | 🌍 Terraform/OpenTofu · 🅰️ Ansible Galaxy · 🔪 Chef Supermarket |
+| 🧰 CI and tooling | 🛡️ Go vulnerability database · 🤗 Hugging Face Hub |
+
+> [!NOTE]
+> Hugging Face repositories that are cloned over git and Git LFS already work through the
+> git cache; the Hub's own file API is the planned part. Anything else with a plain HTTP
+> upstream can be cached today with Generic HTTP.
 
 </details>
 
