@@ -77,6 +77,11 @@ pub fn routes(
                 .map(Arc::new)
             },
             deny: deny_list(common, protocol_names.as_ref())?,
+            uploads_cap: uploads_cap(
+                common.max_size.map(|size| size.0),
+                config.limits.max_size.map(|size| size.0),
+                protocol_names.retention(),
+            ),
             labels: cachedaddy_core::Labels::default(),
         });
     }
@@ -163,6 +168,24 @@ pub fn resolve(
                 .ok_or_else(|| format!("auth scheme {name} was not built"))
         })
         .collect()
+}
+
+/// A writing cache's cap on the bytes its uploads in progress hold: its retention's
+/// `uploads_share` (per cent) of its `max_size` (or, in the global budget without one, of
+/// `[limits] max_size`) and of its size per repository. `None` for a cache that is not writing.
+fn uploads_cap(
+    max_size: Option<u64>,
+    global: Option<u64>,
+    retention: Option<cachedaddy_api::Retention>,
+) -> Option<cachedaddy_core::UploadsCap> {
+    let retention = retention?;
+    let share = u64::from(retention.uploads_share?);
+    let part = |size: u64| size / 100 * share + size % 100 * share / 100;
+    let size = max_size.or(global.filter(|_| retention.in_global_budget));
+    Some(cachedaddy_core::UploadsCap {
+        cache: size.map(part),
+        repository: retention.max_size_per_repository.map(part),
+    })
 }
 
 /// The limits the evictor's built-in policies enforce for `config`: each cache's `max_size` and
@@ -529,6 +552,7 @@ mod tests {
                 max_idle: Some(std::time::Duration::from_hours(168)),
                 max_size_per_repository: Some(10 << 30),
                 in_global_budget: self.0,
+                uploads_share: None,
             })
         }
     }
@@ -715,5 +739,35 @@ mod tests {
         fetcher.shutdown().await;
         drop(fetcher);
         drop(instances);
+    }
+
+    #[test]
+    fn a_writing_caches_uploads_are_capped_at_its_share_of_its_sizes() {
+        use cachedaddy_core::UploadsCap;
+        let retention = |share: u8, in_global_budget: bool| {
+            Some(cachedaddy_api::Retention {
+                max_idle: None,
+                max_size_per_repository: Some(10 << 30),
+                in_global_budget,
+                uploads_share: Some(share),
+            })
+        };
+        assert_eq!(
+            super::uploads_cap(Some(12 << 30), Some(1 << 40), retention(50, false)),
+            Some(UploadsCap {
+                cache: Some(6 << 30),
+                repository: Some(5 << 30),
+            })
+        );
+        // Without its own size, the global one only when the global budget may evict it.
+        let global = |in_budget| {
+            super::uploads_cap(None, Some(1000), retention(25, in_budget)).map(|cap| cap.cache)
+        };
+        assert_eq!((global(false), global(true)), (Some(None), Some(Some(250))));
+        assert_eq!(
+            super::uploads_cap(Some(199), None, retention(50, false)).map(|cap| cap.cache),
+            Some(Some(99))
+        );
+        assert_eq!(super::uploads_cap(Some(1 << 30), None, None), None);
     }
 }

@@ -180,6 +180,12 @@ pub(crate) fn created(url: &str) -> String {
     json!({"ok": true, "signed_upload_url": url, "message": ""}).to_string()
 }
 
+/// `CreateCacheEntryResponse` refusing the upload, saying why: the toolkit warns `Cache
+/// reservation failed: <message>`, retries nothing, and the job goes on without saving.
+pub(crate) fn refused(message: &str) -> String {
+    json!({"ok": false, "signed_upload_url": "", "message": message}).to_string()
+}
+
 /// `FinalizeCacheEntryUploadResponse` for a committed entry.
 pub(crate) fn finalized(id: i64) -> String {
     json!({"ok": true, "entry_id": id.to_string(), "message": ""}).to_string()
