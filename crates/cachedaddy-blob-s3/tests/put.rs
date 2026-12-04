@@ -4,10 +4,12 @@
 //! checks the body against that hash as S3 does. A multipart upload over plain HTTP signs each
 //! part by its own hash, which is what keeps it from being changed on the way. A single put is
 //! conditional (`If-None-Match: *`) and asks nothing first; a service that does not take the
-//! condition gets `HeadObject` then an unconditional `PutObject`.
+//! condition gets `HeadObject` then an unconditional `PutObject`. A multipart put sends up to
+//! `upload_parts` parts at once while `upload_memory` has room for them.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use cachedaddy_api::{BlobStore as _, ByteSize, Error, Secret};
 use cachedaddy_blob_s3::{Config, MIN_PART_SIZE, S3BlobStore};
@@ -36,6 +38,11 @@ struct State {
     /// Whether `PutObject` takes `If-None-Match` (else it answers 501, as a service without
     /// conditional writes does).
     conditional: bool,
+    /// How long an `UploadPart` takes to answer once its body is in.
+    part_delay: Duration,
+    /// `UploadPart`s being answered now, and the most at once.
+    parts_in_flight: usize,
+    most_parts_in_flight: usize,
 }
 
 /// A fake S3 endpoint: `HeadObject` answers with the size of an object a `PutObject` created,
@@ -55,12 +62,26 @@ impl FakeS3 {
     }
 
     async fn with_conditional(conditional: bool) -> Self {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let endpoint = format!("http://{}", listener.local_addr().unwrap());
-        let state = Arc::new(Mutex::new(State {
+        Self::with_state(State {
             conditional,
             ..State::default()
-        }));
+        })
+        .await
+    }
+
+    async fn with_part_delay(part_delay: Duration) -> Self {
+        Self::with_state(State {
+            conditional: true,
+            part_delay,
+            ..State::default()
+        })
+        .await
+    }
+
+    async fn with_state(state: State) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let state = Arc::new(Mutex::new(state));
         tokio::spawn({
             let state = Arc::clone(&state);
             async move {
@@ -88,13 +109,24 @@ impl FakeS3 {
             .collect()
     }
 
+    /// The most `UploadPart`s answered at once since the last call.
+    fn most_parts_in_flight(&self) -> usize {
+        std::mem::take(&mut self.state.lock().unwrap().most_parts_in_flight)
+    }
+
     fn store(&self) -> S3BlobStore {
+        self.store_with(|_| {})
+    }
+
+    /// A store with parts of 5 MiB, and what `change` makes of the rest of its configuration.
+    fn store_with(&self, change: impl FnOnce(&mut Config)) -> S3BlobStore {
         let mut config = Config::new("cache");
         config.endpoint = Some(self.endpoint.clone());
         config.region = Some("us-east-1".to_owned());
         config.access_key_id = Some(Secret::new("AKIDEXAMPLE"));
         config.secret_access_key = Some(Secret::new("secret"));
         config.part_size = ByteSize(MIN_PART_SIZE);
+        change(&mut config);
         S3BlobStore::open(&config).unwrap()
     }
 }
@@ -132,6 +164,16 @@ async fn serve(mut stream: TcpStream, state: Arc<Mutex<State>>) {
         .unwrap_or_default();
     let body_hash = sha256(&body).to_string();
     let if_none_match = headers.get("if-none-match").cloned();
+    let delay = state.lock().unwrap().part_delay;
+    if method == "PUT" && target.contains("partNumber=") && !delay.is_zero() {
+        {
+            let mut state = state.lock().unwrap();
+            state.parts_in_flight += 1;
+            state.most_parts_in_flight = state.most_parts_in_flight.max(state.parts_in_flight);
+        }
+        tokio::time::sleep(delay).await;
+        state.lock().unwrap().parts_in_flight -= 1;
+    }
     let response = answer(
         &mut state.lock().unwrap(),
         Seen {
@@ -334,4 +376,37 @@ async fn a_service_without_conditional_puts_gets_head_then_put() {
         .await
         .unwrap();
     assert_eq!(server.take(), ["HEAD"]);
+}
+
+/// A multipart put sends up to `upload_parts` parts at once (4 by default) while `upload_memory`
+/// has room for them, and one at a time when it has room for two parts only. (Whole parts here:
+/// an object's last, shorter part goes as the upload finishes, in the memory of the part that was
+/// filling, one more in flight.)
+#[tokio::test]
+async fn a_multipart_put_sends_parts_at_once_while_the_memory_has_room() {
+    let server = FakeS3::with_part_delay(Duration::from_millis(300)).await;
+    let part = usize::try_from(MIN_PART_SIZE).unwrap();
+    let object = data(6 * part, 6);
+    server
+        .store()
+        .put(
+            sha256(&object),
+            object.len() as u64,
+            body_of(&object, 64 * 1024),
+        )
+        .await
+        .unwrap();
+    assert_eq!(server.most_parts_in_flight(), 4);
+
+    let other = data(3 * part, 7);
+    server
+        .store_with(|config| config.upload_memory = ByteSize(2 * MIN_PART_SIZE))
+        .put(
+            sha256(&other),
+            other.len() as u64,
+            body_of(&other, 64 * 1024),
+        )
+        .await
+        .unwrap();
+    assert_eq!(server.most_parts_in_flight(), 1);
 }

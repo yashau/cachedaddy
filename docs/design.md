@@ -1129,7 +1129,8 @@ needs:
   is retried as `object_store` retries a put. A larger one asks `HeadObject` first
   (`object_store` completes an upload unconditionally, and the question costs nothing beside
   the body), and is a multipart upload
-  (`WriteMultipart`) in parts of `part_size`, one part sending while the next fills; it is
+  (`WriteMultipart`) in parts of `part_size`, up to `upload_parts` sending while the next fills
+  (see *Memory*); it is
   completed only once the whole body has the right size, and aborted otherwise. A part needs its
   own payload hash to be signed, which no hash of the whole blob gives: over TLS the parts go as
   `UNSIGNED-PAYLOAD` (S3 allows it; TLS keeps them from being changed on the way, and the core
@@ -1143,8 +1144,16 @@ needs:
   its own, once the parts in flight have stopped. A process that dies leaves the upload and the
   parts it sent; the store aborts them later (*Interrupted uploads*, below).
 - **Memory.** Every put's buffers come out of one budget, `upload_memory`: a single put holds
-  its object, a multipart put two parts. A put waits for its share, so commits queue rather
-  than grow memory. `BlobStore::memory` reports the budget, and the core sets it aside from
+  its object, a multipart put two parts (one filling, one sending), waited for, and one more
+  for each further part sent at once, up to `upload_parts` (default 4), taken only if the
+  budget has it free as the put starts: a lone large put sends three parts at once under the
+  defaults (64 MiB, parts of 16 MiB), and puts at once share the budget instead of waiting for
+  each other's. The last, shorter part goes as the upload finishes, in the memory of the part
+  that was filling. A put waits for its share, so commits queue rather than grow memory.
+  Against an RGW (tests/load/s3.sh `fill`, two runs each), three parts at once took a 1 GiB
+  write from 219-233 MB/s to 529-639 MB/s and a 100 MiB one from 137-175 to 244-251 MB/s, past
+  the 263 MB/s of one `PutObject` by curl; eight parts in 256 MiB went no faster (484 MB/s),
+  the RGW's limit for that host. `BlobStore::memory` reports the budget, and the core sets it aside from
   `[limits] memory`.
 - **Reads** are one `GetObject`, with a `Range` for a byte range. `object_store` resumes a body
   that fails part way with a ranged `GetObject` of the rest, only while the `ETag` is unchanged.
@@ -1225,6 +1234,7 @@ is fetched again.
 | `ca_file` | none | a PEM file of CA certificates trusted besides the system's, for a private endpoint |
 | `part_size` | `16MiB` | the single-put limit and the multipart part size, 5 MiB to 5 GiB |
 | `upload_memory` | `64MiB`, at least twice `part_size` | the memory every put's buffers share, counted in `[limits] memory` |
+| `upload_parts` | `4`, 1 to 16 | the most parts of one multipart put sent at once, while `upload_memory` has room for them |
 | `abort_uploads_after` | `1d`, at least `1m` | incomplete multipart uploads under the prefix older than this are aborted (*Interrupted uploads*); keep it far above the longest put |
 | `connect_timeout` | `10s`, at least `1s` | how long opening a connection, TCP and TLS, may take |
 | `read_timeout` | `30s`, at least `1s` | how long a request may go without receiving a byte: until its answer begins (a put's whole body or part goes up in that time), then between reads of its body; a stalled read resumes where it stopped (*Timeouts*, above) |
@@ -1339,7 +1349,8 @@ fill streams in as fast as from the filesystem store; its write reaches the RGW 
 MB/s direct and 115 to 130 MB/s through the proxy, against 233 to 260 MB/s for one
 `PutObject` by curl over HTTP/1.1: SHA-256 runs three times over the body (the fetch's check,
 the store's check, SigV4's payload hash; a third of the fill's cycles) and two parts are in
-flight. HTTP/2 through that proxy uploaded at 61 MB/s (it buffers the whole body), which the
+flight (one sending: now up to `upload_parts`, which took a 1 GiB write to 529-639 MB/s, see
+*Memory*). HTTP/2 through that proxy uploaded at 61 MB/s (it buffers the whole body), which the
 store's HTTP/1.1-only client avoids. A proxy of one layer, or the RGW itself, costs less than
 the two-layer one measured here. A short CI-shaped load on S3 through the proxy (ci-load.sh, 4 and
 8 jobs, the apt, download and npm jobs) slowed its jobs as much as on the filesystem store
