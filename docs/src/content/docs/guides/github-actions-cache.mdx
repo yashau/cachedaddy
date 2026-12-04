@@ -71,7 +71,7 @@ You need:
 4. **Check and restart** (or reload, if the listener already exists):
 
    ```sh
-   cachedaddy check-config --config /etc/cachedaddy/config.toml > /dev/null
+   sudo -u cachedaddy cachedaddy check-config --config /etc/cachedaddy/config.toml > /dev/null
    systemctl reload cachedaddy
    ```
 
@@ -130,13 +130,29 @@ Run a workflow with a cache step twice:
 ```
 
 The first run's post step logs `Cache saved with key: npm-...`, and the second run's cache step
-logs `Cache restored from key: npm-...`. In a job, `echo "$ACTIONS_RESULTS_URL"` prints your
-cache's URL. On the cache, the access lines for `actions-cache.example.org` show the
-`CreateCacheEntry`, upload, `FinalizeCacheEntryUpload` and download requests:
+logs the entry's size (such as `Cache Size: ~3 MB (3001512 B)`), `Cache restored successfully`
+and `Cache restored from key: npm-...`. In a job, `echo "$ACTIONS_RESULTS_URL"` prints your cache's URL, with a trailing `/`. On the cache,
+the access lines for `actions-cache.example.org` show each request:
 
 ```sh
 journalctl -u cachedaddy | grep actions-cache.example.org
 ```
+
+Counted by method, status, `result` and call, a run that saved four entries and restored them
+looks like this:
+
+```text
+     22 POST 200 write CacheService/GetCacheEntryDownloadURL
+     19 GET 200 hit /download/*
+      7 PUT 201 write /upload/*
+      4 POST 200 write CacheService/FinalizeCacheEntryUpload
+      4 POST 200 write CacheService/CreateCacheEntry
+      3 POST 401 write CacheService/GetCacheEntryDownloadURL
+```
+
+A save is a `CreateCacheEntry`, one or more `PUT`s of the upload (a large one in blocks) and a
+`FinalizeCacheEntryUpload`; a restore is a `GetCacheEntryDownloadURL` and a `GET` of the
+download. The 401s here were tokens the test forged on purpose.
 
 If the save logs "An internal error has occurred in cache backend" in a job with `container:`,
 the job started hook is missing: run the patch script again with the cache URL.

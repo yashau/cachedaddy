@@ -39,13 +39,16 @@ ecosystem is added the same way.
    proxy.golang.org with the checksum database sum.golang.org proxied below the cache. Set
    `upstream` to cache another index or proxy.
 
-2. Check the file. It prints the configuration resolved, or every problem at its key.
+2. Check the file, as the service's user, who can read it. It prints the configuration
+   resolved, or every problem at its key.
 
    ```sh
-   cachedaddy check-config --config /etc/cachedaddy/config.toml > /dev/null
+   sudo -u cachedaddy cachedaddy check-config --config /etc/cachedaddy/config.toml > /dev/null
    ```
 
-   No output and exit status 0 means it is valid. Warnings, if any, go to standard error.
+   No output and exit status 0 means it is valid. Warnings, if any, go to standard error. Under
+   the [systemd guide](/guides/systemd)'s setup only that user's group may read the file, so as
+   yourself `check-config` answers `Permission denied`.
 
 3. Reload. Under systemd:
 
@@ -92,10 +95,15 @@ full rules are in [Configuration file](/configuration/file).
 
 ## Check it works
 
-The server logs the reload with the number of caches and the ones added:
+The server logs the reload with the number of caches it now serves, and the listeners added,
+removed and kept:
 
 ```sh
 journalctl -u cachedaddy --since "5 minutes ago" | grep 'SIGHUP: configuration applied'
+```
+
+```text
+Dec 04 19:07:26 cache cachedaddy[82423]: {"timestamp":"2026-12-04T19:07:26.097464Z","level":"INFO","fields":{"message":"SIGHUP: configuration applied","caches":3,"added":"[]","removed":"[]","kept":"[[::]:8080]"},"target":"cachedaddy::reload"}
 ```
 
 Under systemd, the unit's status line says so too:
@@ -108,6 +116,8 @@ systemctl status cachedaddy
      Status: "serving 3 caches; configuration reloaded"
 ```
 
+That is the quick start's npm cache and the two new ones.
+
 A rejected reload says `reload rejected (see the log); the running configuration stays`
 instead, and the log line `SIGHUP: reload rejected; the running configuration stays` gives the
 reason.
@@ -119,7 +129,25 @@ pip download --no-cache-dir --dest ./wheels requests
 go mod download -json golang.org/x/text@latest
 ```
 
-The access lines for these requests carry `"cache":"pypi"` and `"cache":"go"`. The server's
+pip ends with `Successfully downloaded requests charset_normalizer idna urllib3 certifi`, and go
+prints the module it fetched, with its checksum checked against sum.golang.org:
+
+```json
+{
+	"Path": "golang.org/x/text",
+	"Version": "v0.44.0",
+	"Query": "latest",
+	"Info": "/home/you/go/pkg/mod/cache/download/golang.org/x/text/@v/v0.44.0.info",
+	"GoMod": "/home/you/go/pkg/mod/cache/download/golang.org/x/text/@v/v0.44.0.mod",
+	"Zip": "/home/you/go/pkg/mod/cache/download/golang.org/x/text/@v/v0.44.0.zip",
+	"Dir": "/home/you/go/pkg/mod/golang.org/x/text@v0.44.0",
+	"Sum": "h1:YItdp/mQNGnsmrgpcdA5yQ3bnRxCfo/Tj/iByGW9GGo=",
+	"GoModSum": "h1:S4FR1waQ9LbjQTls97SyRjDaUUVkaM+cXwwuG/G+MwY="
+}
+```
+
+The access lines for these requests carry `"cache":"pypi"` and `"cache":"go"`; go's include the
+checksum database's, such as `"path":"/go/sumdb/sum.golang.org/lookup/golang.org/x/text@v0.44.0"`. The server's
 `/llms.txt` now lists the new caches with each client's setting:
 
 ```sh

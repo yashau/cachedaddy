@@ -45,6 +45,16 @@ A minimum release age needs the registry to say when each version was published.
    curl -s http://127.0.0.1:9464/metrics | grep cachedaddy_min_age_withheld_total
    ```
 
+   ```text
+   cachedaddy_min_age_withheld_total{cache="npm",ecosystem="npm",mode="report",what="version",otel_scope_name="cachedaddy"} 1
+   ```
+
+   The log line names the package and the versions:
+
+   ```text
+   {"timestamp":"2026-12-04T19:17:38.596287Z","level":"INFO","fields":{"message":"min_age report: versions enforcing would leave out of a listing","cache":"npm","package":"@aws-sdk/client-s3","held":1,"versions":"3.1184.0"},"target":"cachedaddy_core::fetch::aged::listing"}
+   ```
+
 3. **Exempt what you trust.** Your own organisation's packages, for instance, should install the
    moment you publish them. A cache's own `min_age` table overrides the top-level one key by key:
 
@@ -133,12 +143,38 @@ npm view @aws-sdk/client-s3 version --registry https://npm.cache.example.org/
 npm view @aws-sdk/client-s3 version --registry https://registry.npmjs.org/
 ```
 
-The access line for a filtered listing has `"min_age":"filtered"` and `min_age_held`, the number
-of versions held back; a refused download has `"result":"withheld"`. The counter shows the rest:
+```text
+3.1183.0
+3.1184.0
+```
+
+Installing the held version by its exact number fails with npm's `ETARGET`
+(`No matching version found for @aws-sdk/client-s3@3.1184.0`), and its tarball is refused with a
+reason:
+
+```text
+withheld by min_age: @aws-sdk/client-s3 3.1184.0 was released 50 hours ago, less than 3d
+```
+
+A denied version's download gets 403 and
+`forbidden: event-stream 3.3.6 is on this cache's denylist`.
+
+The access line for a filtered listing has `"result":"filtered"`, `"min_age":"filtered"` and
+`min_age_held`, the number of versions held back; a download refused for its age has
+`"result":"withheld"`, and one on the denylist `"result":"denied"`. The counters show the rest:
 
 ```sh
 curl -s http://127.0.0.1:9464/metrics | grep -E 'cachedaddy_(min_age_withheld|denied)_total'
 ```
+
+```text
+cachedaddy_denied_total{cache="npm",ecosystem="npm",what="artefact",otel_scope_name="cachedaddy"} 3
+cachedaddy_min_age_withheld_total{cache="npm",ecosystem="npm",mode="enforce",what="artefact",otel_scope_name="cachedaddy"} 1
+cachedaddy_min_age_withheld_total{cache="npm",ecosystem="npm",mode="enforce",what="version",otel_scope_name="cachedaddy"} 1
+```
+
+`what` is `version` for a version left out of a listing and `artefact` for a refused download;
+`mode` says whether it was enforced or only reported.
 
 ## Next
 

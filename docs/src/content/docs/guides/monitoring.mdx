@@ -24,7 +24,20 @@ need no exporter: the admin listener serves them.
    curl -s http://127.0.0.1:9464/metrics | grep '^cachedaddy_'
    ```
 
-   A series appears once something was recorded in it, so a fresh server shows few.
+   A series appears once something was recorded in it, so a fresh server shows few. After a
+   few npm installs and a purge, for example:
+
+   ```text
+   cachedaddy_bytes_served_bytes_total{cache="npm",ecosystem="npm",otel_scope_name="cachedaddy"} 996020
+   cachedaddy_evictions_total{cache="npm",ecosystem="npm",reason="purge",otel_scope_name="cachedaddy"} 1
+   cachedaddy_hits_total{cache="npm",ecosystem="npm",otel_scope_name="cachedaddy"} 2
+   cachedaddy_misses_total{cache="npm",ecosystem="npm",otel_scope_name="cachedaddy"} 3
+   cachedaddy_orphans_grace_seconds{otel_scope_name="cachedaddy"} 600
+   cachedaddy_orphans_pending_bytes{otel_scope_name="cachedaddy"} 0
+   cachedaddy_storage_used_bytes{otel_scope_name="cachedaddy"} 93227630
+   cachedaddy_storage_used_bytes{cache="npm",ecosystem="npm",otel_scope_name="cachedaddy"} 4302200
+   cachedaddy_upstream_bytes_bytes_total{cache="npm",ecosystem="npm",otel_scope_name="cachedaddy"} 691533
+   ```
 
 2. Make a token for Prometheus. The first line is the token, for Prometheus; the second is its
    SHA-256, for cachedaddy.
@@ -78,13 +91,15 @@ need no exporter: the admin listener serves them.
    On Kubernetes, the Helm chart can create a ServiceMonitor instead
    ([Helm chart](/deployment/helm)).
 
-6. Reload Prometheus and open its targets page: the `cachedaddy` target should be `UP`.
+6. Reload Prometheus and open its targets page: the `cachedaddy` target should be `UP`. A
+   scrape without the token is answered 401, and the target shows that error instead.
 
 ## What to graph and alert on
 
 Names in `/metrics` are the OpenTelemetry names translated: dots become underscores, a unit
-becomes a suffix, and counters end in `_total`. Every cache-specific series has `cache` and
-`ecosystem` labels. The full list is in [Metrics and access lines](/reference/metrics).
+becomes a suffix, and counters end in `_total` (so `cachedaddy.upstream_bytes`, in bytes, is
+`cachedaddy_upstream_bytes_bytes_total`). Every cache-specific series has `cache` and
+`ecosystem` labels, and every series `otel_scope_name="cachedaddy"`. The full list is in [Metrics and access lines](/reference/metrics).
 
 **Hit ratio, per cache.** Hits are requests served from storage while fresh; misses went upstream
 with nothing usable stored.
@@ -177,8 +192,16 @@ curl -s -H "Authorization: Bearer $(cat /etc/prometheus/cachedaddy-token)" \
   http://cache.example.org:9464/metrics | grep -c '^cachedaddy_'
 ```
 
-It prints a count above zero once the cache has served something. Without the token the same
-request gets 401. In Prometheus, the query `up{job="cachedaddy"}` returns 1.
+It prints a count above zero once the cache has served something (32 lines on a server that had
+served npm, PyPI, OCI and Go clients). Without the token the same request gets 401. In
+Prometheus, the query `up{job="cachedaddy"}` returns 1:
+
+```json
+{"status":"success","data":{"resultType":"vector","result":[{"metric":{"__name__":"up","instance":"cache.example.org:9464","job":"cachedaddy"},"value":[1796411392.099,"1"]}]}}
+```
+
+That is the answer of Prometheus's query API:
+`curl -s http://localhost:9090/api/v1/query --data-urlencode 'query=up{job="cachedaddy"}'`.
 
 ## Next
 

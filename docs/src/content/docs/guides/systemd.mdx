@@ -114,16 +114,22 @@ use.
 
 ## Check it works
 
-The service is active, and its status line says how many caches it serves:
+The service is active, and its status line says how many caches it serves (two, with the quick
+start's npm and PyPI caches):
 
 ```sh
 systemctl status cachedaddy
 ```
 
 ```text
-     Active: active (running)
-     Status: "serving 1 cache"
+● cachedaddy.service - cachedaddy download cache
+     Loaded: loaded (/etc/systemd/system/cachedaddy.service; enabled; preset: enabled)
+     Active: active (running) since Fri 2026-12-04 19:07:06 UTC; 6ms ago
+   Main PID: 82423 (cachedaddy)
+     Status: "serving 2 caches"
 ```
+
+`StateDirectory=` has made `/var/lib/cachedaddy`, mode `0750`, owned by the service user.
 
 The startup lines are in the journal. Follow it to see one access line per request:
 
@@ -137,12 +143,18 @@ The readiness probe on the admin listener answers `ok`:
 curl -s http://127.0.0.1:9464/readyz
 ```
 
+```text
+ok
+```
+
 ## Day to day
 
 - **Change the configuration:** edit `/etc/cachedaddy/config.toml`, run the `check-config` from
   step 5, then `sudo systemctl reload cachedaddy`. A bad file is rejected and the running
   configuration stays; the status line then says
-  `reload rejected (see the log); the running configuration stays`. Some sections need a
+  `reload rejected (see the log); the running configuration stays`, and the journal has the
+  reason. `systemctl reload` exits 0 either way, so read the status line rather than the exit
+  status. After a good reload it says `serving 2 caches; configuration reloaded`. Some sections need a
   restart; [Add a cache](/guides/add-a-cache#what-a-reload-applies-and-what-needs-a-restart)
   lists them.
 - **Restart or upgrade:** `sudo systemctl restart cachedaddy`. It drains in-flight requests for up

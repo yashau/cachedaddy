@@ -52,13 +52,15 @@ and keeps indexes fresh on the ecosystem's schedule, so you rarely need this. Pu
    ```
 
    ```text
-   "key":"/lodash"
-   "key":"/lodash#install-v1"
-   "key":"/lodash/-/lodash-4.17.21.tgz"
+   "key":"/lodash#base=http://cache.example.org:8080/npm"
+   "key":"/lodash/-/lodash-4.18.1.tgz"
    ```
 
-   Two requests for one path can be two entries: here npm's full and abbreviated package
-   documents. Each ecosystem's keys are on its page under [Ecosystems](/ecosystems/overview).
+   Keys are relative to the cache, without its `path_prefix`. One path can be several entries:
+   npm's package document is kept once per URL clients reach the cache by (the `#base=` part),
+   since the tarball links inside it are rewritten to that URL, and npm's abbreviated document
+   gets `#install-v1` as well. Each ecosystem's keys are on its page under
+   [Ecosystems](/ecosystems/overview).
 
 2. Purge it. `cache` is the cache's `name`; `prefix` drops every entry of that cache whose key
    starts with it. Send both URL-encoded, since keys can hold `#`, `@` and `%`:
@@ -66,14 +68,19 @@ and keeps indexes fresh on the ecosystem's schedule, so you rarely need this. Pu
    ```sh
    curl -s -X POST -G -H "Authorization: Bearer $TOKEN" \
      --data-urlencode 'cache=npm' \
-     --data-urlencode 'prefix=/lodash/-/lodash-4.17.21.tgz' \
+     --data-urlencode 'prefix=/lodash/-/lodash-4.18.1.tgz' \
      http://127.0.0.1:9464/purge
    ```
 
    The answer says how many entries went, and how many were kept because they were in use:
 
    ```json
-   {"cache": "npm", "prefix": "/lodash/-/lodash-4.17.21.tgz", "purged": 1, "in_use": 0}
+   {
+     "cache": "npm",
+     "in_use": 0,
+     "prefix": "/lodash/-/lodash-4.18.1.tgz",
+     "purged": 1
+   }
    ```
 
 3. If `in_use` is above zero, purge again. An entry being streamed to a client, or whose fetch
@@ -109,6 +116,7 @@ The answer's status says so:
 | Status | Meaning | What to do |
 |---|---|---|
 | 400 | a missing, bad or unknown parameter | `cache` and `prefix` are both required |
+| 401 | no credential, or a wrong one | send the admin token |
 | 403 | `[admin] auth` is not set | add it, as above |
 | 404 | no cache with that name | check the `name` in the configuration |
 | 500 | the metadata store failed | purge again |
@@ -124,14 +132,25 @@ the job.
 Request the object again through the cache:
 
 ```sh
-curl -s -o /dev/null -w '%{http_code}\n' http://cache.example.org:8080/npm/lodash/-/lodash-4.17.21.tgz
+curl -s -o /dev/null -w '%{http_code}\n' http://cache.example.org:8080/npm/lodash/-/lodash-4.18.1.tgz
 ```
 
-Its access line now has `"result":"miss"`, an `upstream_ms` and a new `fetched_at_ms`: it was
-fetched afresh. The request after that is a `hit` again.
+Its access line now has `"result":"miss"` and an `upstream_ms`: it was fetched afresh. The
+request after that is a `hit` again, with the new `fetched_at_ms`.
 
 ```sh
-journalctl -u cachedaddy --output cat | grep 'lodash-4.17.21.tgz' | tail -n 2
+journalctl -u cachedaddy --output cat | grep 'lodash-4.18.1.tgz' | tail -n 2
+```
+
+```text
+{"timestamp":"2026-12-04T19:08:17.302922Z","level":"INFO","fields":{"message":"request","method":"GET","host":"cache.example.org","path":"/npm/lodash/-/lodash-4.18.1.tgz","status":200,"bytes":315640,"complete":true,"duration_ms":31.106912,"cache":"npm","result":"miss","upstream_ms":20.707555999999997,"key":"/lodash/-/lodash-4.18.1.tgz","client":"127.0.0.1","trace_id":"fd5d5bf08dcf4b8f8919206420da3a44"},"target":"cachedaddy::access"}
+{"timestamp":"2026-12-04T19:08:17.309819Z","level":"INFO","fields":{"message":"request","method":"GET","host":"cache.example.org","path":"/npm/lodash/-/lodash-4.18.1.tgz","status":200,"bytes":315640,"complete":true,"duration_ms":0.205206,"cache":"npm","result":"hit","key":"/lodash/-/lodash-4.18.1.tgz","fetched_at_ms":1796411297302,"client":"127.0.0.1","trace_id":"344bab662e7914ecd0d3d35933380e81"},"target":"cachedaddy::access"}
+```
+
+The purge itself is in the log too:
+
+```text
+{"timestamp":"2026-12-04T19:08:17.255761Z","level":"WARN","fields":{"message":"entries purged on request","cache":"npm","prefix":"/lodash/-/lodash-4.18.1.tgz","principal":"operator","client":"127.0.0.1","purged":1,"in_use":0},"target":"cachedaddy_core::admin"}
 ```
 
 ## Next

@@ -30,12 +30,15 @@ use the image.
    cd cachedaddy
    ```
 
-2. Install the pinned toolchain. Every tool is pinned in `mise.toml`, the Rust toolchain
-   included, so this gives you the exact compiler the project is tested with.
+2. Install the pinned Rust toolchain. Every tool is pinned in `mise.toml`, so this gives you
+   the exact compiler the project is tested with.
 
    ```sh
-   mise install
+   mise install rust
    ```
+
+   A bare `mise install` works too, but it also installs every tool the project's developers
+   use (linters, the test databases, Valgrind), which building does not need.
 
    **Tip:** if your shell does not activate mise, prefix the next command with `mise exec --`.
    With rustup instead of mise, `rust-toolchain.toml` pins the same Rust version and rustup
@@ -103,10 +106,11 @@ Print the version:
 cachedaddy version
 ```
 
-It prints the name and the version:
+It prints the name and the version of your checkout. Built from the repository before the first
+release, that is:
 
 ```text
-cachedaddy <version>
+cachedaddy 0.0.0
 ```
 
 From the image, run the same subcommand in place of the default one:

@@ -130,12 +130,17 @@ Filesystem blobs and redb are single-node stores: two processes must never share
 
    Use each machine's own address: `192.0.2.21`, `192.0.2.22`, and so on.
 
-6. **Start every replica:**
+6. **Start every replica.** Check the file first as the service's user, with the replica's
+   `advertise` from step 5: without it `check-config` stops at `internal.advertise: missing`,
+   since the drop-in applies only to the service.
 
    ```sh
-   cachedaddy check-config --config /etc/cachedaddy/config.toml > /dev/null
+   sudo -u cachedaddy env CACHEDADDY_INTERNAL__ADVERTISE=192.0.2.21:9465 \
+     cachedaddy check-config --config /etc/cachedaddy/config.toml > /dev/null
    systemctl restart cachedaddy
    ```
+
+   On its first start a replica creates the schema; the others find it there.
 
 7. **Put the load balancer in front.** Send client traffic to port 8080 on each replica, and
    health-check `GET /readyz` on the admin port, 9464: it answers 503 while a replica drains or
@@ -161,8 +166,16 @@ The first replica's access line has `"result":"miss"` and the second's `"result"
 from the shared stores:
 
 ```sh
-journalctl -u cachedaddy -n 20 | grep left-pad
+journalctl -u cachedaddy -n 20 --output cat | grep left-pad
 ```
+
+```text
+{"timestamp":"2026-12-04T19:18:29.739460Z","level":"INFO","fields":{"message":"request","method":"GET","host":"npm.cache.example.org","path":"/left-pad","status":200,"bytes":22603,"complete":true,"duration_ms":328.346457,"cache":"npm","result":"miss","upstream_ms":277.20867599999997,"key":"/left-pad#base=http://npm.cache.example.org","fetched_at_ms":1796411909692,"client":"127.0.0.1","trace_id":"a4a9fdd8c89eb048d7fe6b1d682ff428"},"target":"cachedaddy::access"}
+{"timestamp":"2026-12-04T19:18:29.748038Z","level":"INFO","fields":{"message":"request","method":"GET","host":"npm.cache.example.org","path":"/left-pad","status":200,"bytes":22603,"complete":true,"duration_ms":1.46221,"cache":"npm","result":"hit","key":"/left-pad#base=http://npm.cache.example.org","fetched_at_ms":1796411909692,"client":"127.0.0.1","trace_id":"a6a815932e065ba19c2fe89f58eaefd6"},"target":"cachedaddy::access"}
+```
+
+The first is replica one's, the second replica two's: the same `fetched_at_ms`, so the same
+stored entry.
 
 Each replica's `/readyz` answers 200:
 

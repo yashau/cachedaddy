@@ -62,11 +62,16 @@ If you already have a certificate and key from elsewhere, skip ACME entirely: se
    handy for a first try, since staging has looser rate limits. Switching `directory` later makes
    cachedaddy order a new certificate at once.
 
-3. **Check the configuration:**
+3. **Check the configuration**, as the cache's user, so it reads the secret files as the server
+   will:
 
    ```sh
-   cachedaddy check-config --config /etc/cachedaddy/config.toml > /dev/null
+   sudo -u cachedaddy cachedaddy check-config --config /etc/cachedaddy/config.toml > /dev/null
    ```
+
+   A secret file others may read is refused here, naming the fix:
+   `dns.zone: tsig_secret_file: /etc/cachedaddy/tsig-secret is readable by other users (mode
+   0444); make it readable by the server's user or group alone, such as 0400 or 0440`.
 
    It prints every problem at its key and exits 1 if there is one.
 
@@ -77,8 +82,9 @@ If you already have a certificate and key from elsewhere, skip ACME entirely: se
    systemctl restart cachedaddy
    ```
 
-   On start, cachedaddy orders the certificate. Until it is issued, the listener refuses TLS
-   handshakes. cachedaddy waits for the TXT record to reach
+   On start, cachedaddy orders the certificate and logs each stage: `ordering the certificate`,
+   `ACME account created`, `challenge record created` for each name, and
+   `certificate issued and serving`. Until it is issued, the listener refuses TLS handshakes. cachedaddy waits for the TXT record to reach
    every nameserver of the zone (up to `propagation_timeout`, 120 s by default) before it asks the
    CA to validate.
 
@@ -150,24 +156,39 @@ See [TLS and listeners](/network/tls) and the [listener keys](/reference/configu
 Ask for any path over HTTPS and look at the certificate curl reports:
 
 ```sh
-curl -sv -o /dev/null https://cache.example.org/ 2>&1 | grep -E 'subject:|issuer:|expire date:'
+curl -sv -o /dev/null https://cache.example.org/ 2>&1 | grep -E 'SSL connection|subjectAltName|issuer:|expire date:'
 ```
 
-You should see your name and the CA, something like:
+You should see the post-quantum key exchange, your name matched and the CA's intermediate. From
+a run against a test CA (Pebble, whose certificates last five minutes):
 
 ```text
-*  subject: CN=cache.example.org
-*  expire date: Mar  4 09:12:44 2027 GMT
-*  issuer: C=US; O=Let's Encrypt; CN=E7
+* SSL connection using TLSv1.3 / TLS_AES_256_GCM_SHA384 / X25519MLKEM768 / id-ecPublicKey
+*   expire date: Dec  4 19:31:24 2026 GMT
+*   issuer: CN=Pebble Intermediate CA 21ab01
+*   subjectAltName: "cache.example.org" matches cert's "cache.example.org"
 ```
 
-Then check the metrics:
+A name under the wildcard, such as `files.cache.example.org`, matches `*.cache.example.org`.
+
+With Let's Encrypt, `issuer` names one of its intermediates and the certificate lasts 90 days or
+less. The certificate's subject may be empty: the names are in its subject alternative names.
+
+Then check the metrics (with the admin token, if `[admin] auth` is set):
 
 ```sh
-curl -s http://127.0.0.1:9464/metrics | grep -E 'cachedaddy_(acme|certificate)_'
+curl -s http://127.0.0.1:9464/metrics | grep -E '^cachedaddy_(acme|certificate)_'
 ```
 
-`cachedaddy_acme_orders_total{certificate="main",result="issued"}` counts the order that worked.
+```text
+cachedaddy_acme_failures{certificate="main",otel_scope_name="cachedaddy"} 0
+cachedaddy_acme_orders_total{certificate="main",result="issued",otel_scope_name="cachedaddy"} 1
+cachedaddy_certificate_not_after_seconds{certificate="main",otel_scope_name="cachedaddy"} 1796411756
+```
+
+`cachedaddy_acme_orders_total{certificate="main",result="issued"}` counts the orders that worked
+since the process started; a renewal adds one, and logs `ordering the certificate` with the
+reason `the CA's renewal window has begun`.
 
 ## Next
 
