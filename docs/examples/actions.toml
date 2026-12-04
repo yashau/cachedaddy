@@ -33,6 +33,11 @@ max_entry_size = "10GiB"
 # Every job's runtime token is verified against GitHub's published keys.
 [cache.job_token]
 type = "github"
+# GitHub signs runtime tokens for every repository on github.com: name the owners (users or
+# organisations, by numeric id: `gh api users/<owner> --jq .id`) whose jobs may use the cache.
+repository_owner_ids = [1234567]
+# And, to narrow it further, the repositories (`gh api repos/<owner>/<name> --jq .id`):
+# repository_ids = [123456789]
 # For a site without internet access, a pinned copy of
 # https://token.actions.githubusercontent.com/.well-known/jwks (valid until GitHub rotates):
 # jwks_file = "/etc/cachedaddy/github-actions-jwks.json"

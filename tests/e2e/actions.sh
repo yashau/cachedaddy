@@ -4,7 +4,8 @@
 # cache through ACTIONS_RESULTS_URL with real runtime tokens, verified against GitHub's keys.
 #   setup     installs the binary as unit E2E_ACTIONS_UNIT with its own user, configuration (one
 #             `actions` cache at the root of E2E_ACTIONS_HOST, a fresh signing key in a file, the
-#             `github` job-token validator) and data directory; plain HTTP on E2E_ACTIONS_PORT.
+#             `github` job-token validator, allowing only E2E_ACTIONS_REPO's owner) and data
+#             directory; plain HTTP on E2E_ACTIONS_PORT.
 #   runner    on the client, as its own user in its own directory: downloads the runner release
 #             (checked against its SHA-256), patches it (scripts/patch-actions-runner.sh) with
 #             the cache's URL, registers it to E2E_ACTIONS_REPO with the label E2E_ACTIONS_LABEL
@@ -89,9 +90,10 @@ for step in "$@"; do
   echo "== $step"
   case $step in
   setup)
-    on_server "$E2E_BINARY" "$E2E_UNIT" "$PORT" "$E2E_ADMIN" "$HOST" <<'EOF'
+    owner=${E2E_ACTIONS_OWNER_ID:-$(gh api "repos/$REPO" --jq .owner.id)}
+    on_server "$E2E_BINARY" "$E2E_UNIT" "$PORT" "$E2E_ADMIN" "$HOST" "$owner" <<'EOF'
 set -eu
-binary=$HOME/$1 unit=$2 port=$3 admin=$4 host=$5
+binary=$HOME/$1 unit=$2 port=$3 admin=$4 host=$5 owner=$6
 user=$unit
 id "$user" >/dev/null 2>&1 ||
   sudo useradd --system --home-dir "/var/lib/$unit" --no-create-home --shell /usr/sbin/nologin "$user"
@@ -131,6 +133,7 @@ signing_key_file = "/etc/$unit/signing-key"
 
 [cache.job_token]
 type = "github"
+repository_owner_ids = [$owner]
 
 [blob]
 type = "fs"
@@ -215,11 +218,11 @@ echo "the runner is not listening" >&2; exit 1
     gh run view -R "$REPO" "$run_a" --log >"$E2E_OUT/actions-run-a.log" 2>&1
     conclusion=$(gh run view -R "$REPO" "$run_a" --json conclusion --jq .conclusion)
     check "$([ "$conclusion" = success ] && echo 0 || echo 1)" "actions: run $run_a on $BRANCH-a: $conclusion"
-    for name in restore-exact-and-prefix parallel-restores forged-token-refused artifact-forwarding; do
+    for name in restore-exact-and-prefix parallel-restores forged-token-refused id-token-refused artifact-forwarding; do
       grep -q "E2E-CHECK $name PASS" "$E2E_OUT/actions-run-a.log"
       check $? "actions: $name"
     done
-    grep -E "16 parallel restores|Cache Size|Cache saved|Cache restored|restore-key|forged token:" "$E2E_OUT/actions-run-a.log" | sed 's/^/    /' | cut -c1-220
+    grep -E "16 parallel restores|Cache Size|Cache saved|Cache restored|restore-key|forged token:|ID token \(" "$E2E_OUT/actions-run-a.log" | sed 's/^/    /' | cut -c1-220
     push_branch "$BRANCH-b"
     run_b=$(wait_run "$BRANCH-b")
     gh run view -R "$REPO" "$run_b" --log >"$E2E_OUT/actions-run-b.log" 2>&1

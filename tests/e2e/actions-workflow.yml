@@ -2,7 +2,8 @@
 # runner (label __LABEL__) on a throwaway branch: never on a GitHub-hosted runner. The harness
 # copies it to .github/workflows/ of that branch and deletes the branch afterwards.
 #   a branch ending in -a: save (whole and in blocks), restore by key and by restore key, 16
-#     parallel restores through the toolkit's own API, a forged token refused, an artifact
+#     parallel restores through the toolkit's own API, a forged token and the job's own ID tokens
+#     (same issuer and keys, another audience) refused, an artifact
 #     uploaded and downloaded through the cache's forwarding, and a short-lived token kept for
 #     the harness's expiry check.
 #   a branch ending in -b: a sibling branch: none of the -a branch's caches may be found.
@@ -54,6 +55,10 @@ jobs:
     needs: save
     runs-on: [self-hosted, __LABEL__]
     timeout-minutes: 15
+    # The ID tokens the job asks for, to show the cache refuses them.
+    permissions:
+      contents: read
+      id-token: write
     steps:
       - run: rm -rf small big
       - id: exact
@@ -124,6 +129,17 @@ jobs:
             console.log(`forged token: ${refused.status} ${text}`);
             if (refused.status !== 401) { core.setFailed('a forged token was not refused'); return; }
             console.log('E2E-CHECK forged-token-refused PASS');
+            // Genuine tokens of the same issuer and keys that are not runtime tokens: this job's
+            // ID tokens, with their default audience and with the runtime token's own.
+            const runtimeAud = JSON.parse(Buffer.from(parts[1], 'base64url')).aud;
+            for (const [name, aud] of [['default', undefined], ['runtime', runtimeAud]]) {
+              const id = await core.getIDToken(aud);
+              const reply = await call('GetCacheEntryDownloadURL', { key: 'x', restore_keys: [], version }, id);
+              const said = await reply.text();
+              console.log(`ID token (${name} audience): ${reply.status} ${said}`);
+              if (reply.status !== 401) { core.setFailed(`an ID token (${name} audience) was not refused`); return; }
+            }
+            console.log('E2E-CHECK id-token-refused PASS');
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: e2e-artifact

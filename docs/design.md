@@ -3884,19 +3884,40 @@ working). The URLs name the cache by the alias the client used.
 | `in_global_budget` | `false` | whether `[limits] max_size` may evict the cache too; by default only its own limits do, since the data cannot be refetched |
 | `results_upstream` | `https://results-receiver.actions.githubusercontent.com` | where the other twirp calls go: `https` on `*.actions.githubusercontent.com` only, the one host the token may reach |
 
-**Job tokens** (`[cache.job_token] type = "github"`). What a runtime token is, decoded from a
-real run on 2026-11-29: `RS256` with a `kid`; `iss` exactly `https://token.actions.githubusercontent.com`
-(also for enterprises with a custom OIDC issuer), whose discovery document names the key set
-that verifies it; one token for the whole job, never refreshed per step, valid from 5 minutes
-before it is issued until the job's `timeout-minutes` plus 10 minutes after; `aud` a per-run
-`vso:<guid>`, so not checked; `repository_id`; and `ac`, a JSON string of
+**Job tokens** (`[cache.job_token] type = "github"`). GitHub documents the OIDC ID token a job
+may request (`id-token: write`, [OpenID Connect reference](https://docs.github.com/en/actions/reference/security/oidc):
+issuer `https://token.actions.githubusercontent.com`, discovery at
+`<issuer>/.well-known/openid-configuration`, audience by default the repository owner's URL or
+whatever the job asks for) but not the runtime token (`ACTIONS_RUNTIME_TOKEN`) that the
+toolkit sends to the results service. What a runtime token is, decoded from real runs on
+2026-11-29 (a hosted runner) and 2026-12-04 (a self-hosted one): `RS256` with a `kid`; `iss`
+exactly `https://token.actions.githubusercontent.com` (also for enterprises with a custom OIDC
+issuer), the ID token's issuer, and signed by the same key set (`<issuer>/.well-known/jwks`,
+four keys on 2026-12-04; both tokens of one job verified against it); one token for the whole
+job, never refreshed per step, valid from 5 minutes before it is issued until the job's
+`timeout-minutes` plus 10 minutes after; `aud` `vso:6ffd4cd6-bd3a-44a6-86cc-bded83adaed8` in
+every run seen (jobs, runs and runner kinds apart; GitHub does not say it is fixed); `scp`, a
+space-separated list holding `Actions.Results:<plan>:<job>` (and `Actions.Runner`,
+`Actions.UploadArtifacts`, `generate_id_token`, `Actions.GenericRead`); `repository_id` and
+`repository_owner_id`; and `ac`, a JSON string of
 `[{"Scope":"refs/heads/main","Permission":3}]`, bit 1 read, bit 2 write, in the issuer's order
 (the job's own ref, then its base and default branches; a pull request's own ref is
 `refs/pull/<n>/merge`; a low-trust trigger, `pull_request_target`, `issue_comment` or a fork's
 `workflow_run`, gets the default branch read-only unless the job declares `cache-mode: write`).
-The validator checks the signature against the key the `kid` names (a token without one is
-refused when the set has several keys; a key published for another `alg` or `use` is not used),
-`iss` exactly, `exp` and `nbf` with `leeway`, and requires `ac` scopes and `repository_id`.
+An ID token carries `repository_id`, `repository_owner_id` and any audience its job names
+(`vso:...` included), but never `scp` or `ac`, so the signature and issuer alone do not tell
+the two apart. The validator checks the signature against the key the `kid` names (a token
+without one is refused when the set has several keys; a key published for another `alg` or
+`use` is not used; only `RS256`, `RS384` and `RS512`, never `none`, HMAC or EC), `iss` exactly,
+`exp` and `nbf` with `leeway`, `aud` (a `vso:` audience, or exactly `audience` when set), a
+`scp` holding `Actions.Results:`, then requires `ac` scopes and `repository_id`. GitHub's issuer
+signs runtime tokens for every repository on github.com, so a valid token proves a job of *some*
+repository: a cache reachable from the internet names the owners whose jobs may use it,
+`repository_owner_ids` (numeric: `gh api users/<owner> --jq .id`), and may narrow that to
+`repository_ids`; without them any repository's job could store up to
+`max_size_per_repository`. Refusals are `401 unauthenticated` with the reason (`the token is for
+another audience: not an Actions runtime token`, `the token's repository owner is not one this
+cache serves`), never a claim's value.
 Keys come from OIDC discovery (whose `jwks_uri` must be on the issuer's origin), `jwks_url`, or
 a pinned `jwks_file` for a site without internet access, valid until GitHub rotates its keys.
 Fetched keys are refreshed every `refresh`, and fetched again for a token naming a key not seen
@@ -5048,7 +5069,7 @@ secrets as `"<redacted>"` (or `"<redacted, read from /path>"`, see *Secrets from
 | `[min_age]` | `age` (none) and `mode` (`enforce` or `report`): the minimum release age of every cache whose protocol supports one and that sets none of its own (see *Minimum release age*) |
 | `[eviction]` | `interval`: how often the evictor runs (default `5m`, at least `1s`); `low_water`: the percentage of a size limit usage is brought down to once past it (default `95`, 1 to 100); `orphan_grace`: how long an unreferenced blob is kept before it is deleted (default `10m`); with replicas it also sets when a read is leased (after half of it) and how long the hot index serves an entry before reading the store again (a quarter, at most a minute), so keep it well above a coordinator round trip and the replicas' clock skew. The limits are `[limits] max_size` and each cache's `max_size` and `max_idle` |
 | `[[cache]]` | `name`; `type`: the protocol plugin; `hosts`: at least one, the rest aliases; `path_prefix` (default `/`); `listeners`: the `[[listener]]` names it answers on (default every listener; see *Caches per listener*); `allow`; `max_size`; `max_idle`; `max_request_body` (default `1MiB`); `fetch`, a table: `connect_timeout` (`10s`), `response_timeout` (`30s`), `read_timeout` (`60s`), `max_redirects` (`5`, at most 20), `redirect_hosts` (none), `redirect_private` (none: address prefixes a redirect or token realm on another host may reach although not public, see *The fetcher*), `negative_ttl` (the protocol's), `stale_if_error` (`1d`), `revalidate_timeout` (none: wait for every revalidation), `rate_limit_hold` (`1m`: a 429 without `Retry-After`), `max_hold` (`1h`; `0ms` turns holds on upstreams off), `headers` (upstream credentials, secrets), `trace_context` (`false`: send `traceparent` to the upstream's own origin, see *Exporters*), `parts` (`4`, from 1 to 16: connections per object fetched in parts), `part_size` (`16MiB`, at least `1MiB`), `parts_above` (`64MiB`; see *The fetcher*, *Parts*), `upstreams` (none: timeouts per upstream URL prefix, each of the three keys, the rest the table's; see *The fetcher*, *Upstream client*); `job_token`, a table: the cache's job-token validator, `type` and its keys (see below); `auth`: the `[[auth]]` schemes whose principals may use it (none: anonymous); `anonymous_from`: address prefixes admitted without a credential on a cache with `auth` (none; see *Client authentication*); `min_age`, a table: `age`, `mode`, `exempt`, `packages`, each falling back to `[min_age]` (see *Minimum release age*); `deny`: versions never served, `<package>@<version>` or `<package>@*`, and `deny_file`: a file of more, one a line, read again on every reload (see *Version denylist*). Every other key is the plugin's |
-| `[cache.job_token]`, `type = "github"` | the Actions cache's job-token validator (`cachedaddy-auth-github`): `issuer` (`https://token.actions.githubusercontent.com`, which a runtime token's `iss` must equal exactly); `jwks_url` (none: the issuer's discovery document names it); `jwks_file` (none: a pinned key set for a site without internet access, never fetched, valid until the issuer rotates its keys); `leeway` (`60s`, the clock skew allowed on `exp` and `nbf`); `refresh` (`1h`); `cooldown` (`30s`, the least time between fetches for tokens naming unknown keys); `timeout` (`10s`) |
+| `[cache.job_token]`, `type = "github"` | the Actions cache's job-token validator (`cachedaddy-auth-github`): `issuer` (`https://token.actions.githubusercontent.com`, which a runtime token's `iss` must equal exactly); `jwks_url` (none: the issuer's discovery document names it); `jwks_file` (none: a pinned key set for a site without internet access, never fetched, valid until the issuer rotates its keys); `leeway` (`60s`, the clock skew allowed on `exp` and `nbf`); `refresh` (`1h`); `cooldown` (`30s`, the least time between fetches for tokens naming unknown keys); `timeout` (`10s`); `audience` (none: `aud` must be a results-service `vso:` audience; set, exactly this); `repository_owner_ids` (none: any owner; numeric owner ids, as numbers or strings); `repository_ids` (none: any of those owners' repositories) |
 | `[blob]`, `[metadata]` | `type`, then the plugin's keys. Both required. `type = "fs"`: `path`. `type = "s3"`: see *Blob store*, *S3*. `type = "redb"`: `path`; `cache_size` (default `64MiB`). `type = "postgres"`: `url` (a secret) or `host`, `hostaddr`, `port`, `user`, `password` (a secret), `database`, each else from libpq's `PG*` variables; `schema` (default `cachedaddy`); `tls` (`verify-full`, `verify-ca`, `require`, `disable`; default `verify-full`); `ca_file`; `pool` (`max_connections` 16, `min_connections` 0, `acquire_timeout` `10s`, `idle_timeout` `10m`, `max_lifetime` `30m`, `statement_timeout` `30s`): see *Metadata store* |
 | `[coordination]` | `type`: `in-process` (the default when the section is left out; no keys) or `postgres`: `lease` (default `30s`, at least `1s`), `owner` (what other replicas are told holds a lease; default the host name and process id; with `[internal]`, set from it and refused here), and the connection keys of `[metadata] type = "postgres"`: see *Coalescing* |
 | `[[exporter]]` | `name` (default: the `type`); `type`; `queue_size` (default 2048, per signal), `batch_size` (512), `batch_interval` (`5s`), `timeout` (`10s`, per push), `ca_file` (PEM certificates trusted besides the Mozilla roots); then the plugin's keys (see *Exporters*) |

@@ -67,7 +67,9 @@ fn token_with(pair: &RsaKeyPair, repository: &str, scopes: &[(&str, u8)], exp: u
         "nbf": iat - 300,
         "iss": "https://token.actions.githubusercontent.com",
         "repository_id": repository,
+        "repository_owner_id": "2152657",
         "runner_type": "self-hosted",
+        "scp": "Actions.Results:a:b Actions.Runner:a:b",
     });
     let signed = format!(
         "{}.{}",
