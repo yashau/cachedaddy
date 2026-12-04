@@ -61,26 +61,29 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          # The whole history, so that the tagged commit's ancestry in main can be told.
+          fetch-depth: 0
+      # Only a tag publishes. Anything else (a dispatch) is a dry run: its version is checked as
+      # a tag not yet pushed.
       - id: version
         env:
-          EVENT: ${{ github.event_name }}
+          REF_TYPE: ${{ github.ref_type }}
           REF_NAME: ${{ github.ref_name }}
           DRY_RUN: ${{ inputs.dry_run }}
           INPUT_VERSION: ${{ inputs.version }}
         run: |
           set -euo pipefail
-          if [ "$EVENT" = push ]; then
+          if [ "$REF_TYPE" = tag ]; then
             tag=$REF_NAME
             version=$(scripts/release-version.sh check "$tag")
             # The tagged commit must be on main, whose every commit passed review and CI.
-            git fetch -q --no-tags origin main
-            if ! git merge-base --is-ancestor HEAD FETCH_HEAD; then
+            if ! git merge-base --is-ancestor HEAD origin/main; then
               echo "::error::$tag points at $(git rev-parse HEAD), which is not on main."
               exit 1
             fi
             dry_run=false
           else
-            if [ "$DRY_RUN" != true ]; then
+            if [ "$DRY_RUN" = false ]; then
               echo "::error::A dispatch is always a dry run: a release is published only by pushing its tag (RELEASING.md)."
               exit 1
             fi
