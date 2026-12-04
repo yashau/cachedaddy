@@ -517,6 +517,34 @@ warm run must make no upstream request. `parallel` runs 16 helm homes at once on
 and expects each index and chart fetched upstream once; `dependency` runs `helm dependency
 update` for a chart whose dependency names the cache as its repository.
 
+## The NuGet feed cache
+
+[nuget.sh](nuget.sh) runs on its own unit (`cachedaddy-nuget`, plain HTTP on port 18152, admin on
+`127.0.0.1:28152`, data in `/var/lib/cachedaddy-nuget`): one `nuget` cache of nuget.org at
+`/nuget`, every default. Its `client` step installs the .NET SDK (`E2E_NUGET_SDK`, 10.0.404 by
+default) on the client from Microsoft's release archive, its SHA-512 checked against Microsoft's
+release metadata, and writes a console project referencing Newtonsoft.Json, Serilog,
+Serilog.Sinks.Console, Polly and Microsoft.Extensions.Hosting with a lock file. The variables
+`E2E_NUGET_*` at its top change the port, the SDK, the packages and the parallel run. About
+200 MB from the internet, the SDK included:
+
+```sh
+./nuget.sh setup client direct fresh cold warm tools parallel stop
+```
+
+Every run has its own packages folder (`NUGET_PACKAGES`), HTTP cache and `DOTNET_CLI_HOME`, and a
+`nuget.config` with `<clear />` and one source, marked `allowInsecureConnections="true"` since the
+cache is reached over plain HTTP (the .NET 9 SDK and later refuse such a source otherwise, NU1302). `direct` restores, builds and runs the project
+straight from nuget.org and checks that each package's `x-ms-meta-sha512` there is the SHA-512 the
+SDK computed of it; `cold` and `warm` do the same through the cache with `HTTPS_PROXY` pointing at
+a closed port, so the SDK reaches nothing but the cache (the vulnerability audit included: no
+NU1900), and compare the lock file and every package's SHA-512 with the direct restore; the warm
+run must make no upstream request. `tools` makes a `nuget.config` with `dotnet new nugetconfig`,
+`dotnet nuget add source` and `remove source`, then runs `dotnet list package --outdated`
+(registrations), `dotnet package search` (search, passed through) and `dotnet nuget push`, which
+the cache refuses with 405. `parallel` runs 16 restores at once on an empty store and expects
+each object fetched upstream once.
+
 ## The TUF repository cache
 
 [tuf.sh](tuf.sh) runs on its own unit (`cachedaddy-tuf`, plain HTTP on port 18110, admin on
@@ -623,14 +651,16 @@ fits in (well under GitHub's 60 requests an hour). Its other variables are at it
 [actions.sh](actions.sh) runs on its own unit (`cachedaddy-actions`, plain HTTP on port 18111,
 admin on `127.0.0.1:28111`, data in `/var/lib/cachedaddy-actions`): one `actions` cache at the
 root of `E2E_ACTIONS_HOST` with a fresh signing key and the `github` job-token validator, which
-fetches GitHub's real keys. The client runs a real self-hosted runner, patched with
+fetches GitHub's real keys and allows only the repository's owner (`E2E_ACTIONS_OWNER_ID`, by
+default looked up with `gh`). The client runs a real self-hosted runner, patched with
 [scripts/patch-actions-runner.sh](../../scripts/patch-actions-runner.sh), as its own user
 (`E2E_ACTIONS_RUNNER_USER`) in its own directory, registered to `E2E_ACTIONS_REPO` with a
 unique label and `--disableupdate`; GitHub runs [actions-workflow.yml](actions-workflow.yml) on
 it from throwaway branches, so every token is a real runtime token. It needs `E2E_SERVER`,
 `E2E_CLIENT`, the binary, `gh` authenticated as an admin of the repository (to mint the runner's
 registration and removal tokens, push the branches and read the runs) and a clone of it on the
-orchestrating machine (`E2E_ACTIONS_REPO_DIR`, by default the one the script is in). About 300 MB
+orchestrating machine (`E2E_ACTIONS_REPO_DIR`, by default the one the script is in), and Docker on
+the client, which the runner's user may use (the container jobs). About 300 MB
 of cache traffic on the local network and the runner release (about 200 MB) from GitHub:
 
 ```sh
@@ -640,13 +670,29 @@ E2E_ACTIONS_REPO=owner/name ./actions.sh setup runner run expired cleanup stop
 `run` pushes `<branch>-a`: it saves a 3 MB and a 150 MB cache (past 128 MiB the toolkit uploads
 in 64 MiB blocks, so `Put Block` and `Put Block List` are exercised), restores them by key and
 by restore key and checks their hashes, makes 16 lookups and downloads at once through the
-cache service's own calls and compares them, has a token with a forged signature refused, and
-uploads and downloads an artifact through the cache's forwarding to GitHub; then `<branch>-b`, a
+cache service's own calls and compares them, has a token with a forged signature refused and the
+job's own OIDC ID tokens (GitHub's same issuer and keys; the default audience and the runtime
+token's) refused, uploads and downloads an artifact through the cache's forwarding to GitHub,
+saves and restores in a job with `container:` and looks up from a container action (both through
+the patch script's job started hook); then `<branch>-b`, a
 sibling branch, which must find none of `-a`'s caches. A short job of `-a` keeps its token on
 the runner's disk (never in a log); `expired` waits until it is past its `exp` and the 60 s
 leeway (the job's one-minute timeout plus ten minutes after it was issued) and has it refused.
 `cleanup` deletes the branches and their runs (their artifact with them), unregisters the runner
 and deletes its user and directory; `stop` disables the unit and deletes its data.
+
+With replicas: `replicas` stops the unit and starts two replicas in its place (`<unit>-r1` and
+`-r2` on the next two ports, as the SSH user) on one S3 key prefix and PostgreSQL schema, signing
+with the unit's key, behind nginx on the unit's port sending each request to the next replica
+(no affinity, no retries, bodies streamed), so the runner's URL does not change. The store and
+database come from `E2E_ACTIONS_ENV` on the server (as `E2E_REP_ENV` for replicas.sh), TLS to
+PostgreSQL checked against `E2E_ACTIONS_TLS_NAME`; the server needs nginx. A `run` then spreads
+each upload over both replicas, and `replicas-check` shows which replica took each block, block
+list and finalize, and that none answered 5xx:
+
+```sh
+E2E_ACTIONS_TLS_NAME=<name> ./actions.sh setup runner replicas run replicas-check replicas-stop cleanup stop
+```
 
 ## The stats history
 

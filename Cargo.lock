@@ -365,6 +365,7 @@ dependencies = [
  "cachedaddy-proto-http",
  "cachedaddy-proto-maven",
  "cachedaddy-proto-npm",
+ "cachedaddy-proto-nuget",
  "cachedaddy-proto-oci",
  "cachedaddy-proto-pypi",
  "cachedaddy-proto-rpm",
@@ -719,6 +720,7 @@ dependencies = [
  "cachedaddy-proto-http",
  "cachedaddy-proto-maven",
  "cachedaddy-proto-npm",
+ "cachedaddy-proto-nuget",
  "cachedaddy-proto-oci",
  "cachedaddy-proto-pypi",
  "cachedaddy-proto-rubygems",
@@ -906,6 +908,16 @@ version = "0.0.0"
 dependencies = [
  "cachedaddy-api",
  "http",
+ "serde",
+ "serde_json",
+ "toml",
+]
+
+[[package]]
+name = "cachedaddy-proto-nuget"
+version = "0.0.0"
+dependencies = [
+ "cachedaddy-api",
  "serde",
  "serde_json",
  "toml",

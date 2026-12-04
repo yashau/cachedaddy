@@ -1288,6 +1288,334 @@
         ]
       }
     },
+    "/nuget/data/{feed}": {
+      "get": {
+        "operationId": "nuget-5-get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "feed",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "the object, from the cache or fetched upstream now"
+          },
+          "404": {
+            "description": "not here, or a path the cache does not serve"
+          },
+          "default": {
+            "description": "an error, worded as the ecosystem's clients read errors"
+          }
+        },
+        "summary": "A vulnerability file or the repository signatures (several segments)",
+        "tags": [
+          "nuget"
+        ]
+      },
+      "head": {
+        "operationId": "nuget-5-head",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "feed",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "the object, from the cache or fetched upstream now"
+          },
+          "404": {
+            "description": "not here, or a path the cache does not serve"
+          },
+          "default": {
+            "description": "an error, worded as the ecosystem's clients read errors"
+          }
+        },
+        "summary": "A vulnerability file or the repository signatures (several segments)",
+        "tags": [
+          "nuget"
+        ]
+      }
+    },
+    "/nuget/flat/{feed}": {
+      "get": {
+        "operationId": "nuget-1-get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "feed",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "the object, from the cache or fetched upstream now"
+          },
+          "404": {
+            "description": "not here, or a path the cache does not serve"
+          },
+          "default": {
+            "description": "an error, worded as the ecosystem's clients read errors"
+          }
+        },
+        "summary": "The flat container as the service index links it (several segments): version lists, and packages kept once fetched",
+        "tags": [
+          "nuget"
+        ]
+      },
+      "head": {
+        "operationId": "nuget-1-head",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "feed",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "the object, from the cache or fetched upstream now"
+          },
+          "404": {
+            "description": "not here, or a path the cache does not serve"
+          },
+          "default": {
+            "description": "an error, worded as the ecosystem's clients read errors"
+          }
+        },
+        "summary": "The flat container as the service index links it (several segments): version lists, and packages kept once fetched",
+        "tags": [
+          "nuget"
+        ]
+      }
+    },
+    "/nuget/registration/{feed}": {
+      "get": {
+        "operationId": "nuget-2-get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "feed",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "the object, from the cache or fetched upstream now"
+          },
+          "404": {
+            "description": "not here, or a path the cache does not serve"
+          },
+          "default": {
+            "description": "an error, worded as the ecosystem's clients read errors"
+          }
+        },
+        "summary": "Registration indexes, pages and leaves (several segments), their links pointing at the cache",
+        "tags": [
+          "nuget"
+        ]
+      },
+      "head": {
+        "operationId": "nuget-2-head",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "feed",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "the object, from the cache or fetched upstream now"
+          },
+          "404": {
+            "description": "not here, or a path the cache does not serve"
+          },
+          "default": {
+            "description": "an error, worded as the ecosystem's clients read errors"
+          }
+        },
+        "summary": "Registration indexes, pages and leaves (several segments), their links pointing at the cache",
+        "tags": [
+          "nuget"
+        ]
+      }
+    },
+    "/nuget/search/{feed}": {
+      "get": {
+        "operationId": "nuget-3-get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "feed",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "the object, from the cache or fetched upstream now"
+          },
+          "404": {
+            "description": "not here, or a path the cache does not serve"
+          },
+          "default": {
+            "description": "an error, worded as the ecosystem's clients read errors"
+          }
+        },
+        "summary": "Search and autocomplete (several segments), passed through to the feed",
+        "tags": [
+          "nuget"
+        ]
+      },
+      "head": {
+        "operationId": "nuget-3-head",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "feed",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "the object, from the cache or fetched upstream now"
+          },
+          "404": {
+            "description": "not here, or a path the cache does not serve"
+          },
+          "default": {
+            "description": "an error, worded as the ecosystem's clients read errors"
+          }
+        },
+        "summary": "Search and autocomplete (several segments), passed through to the feed",
+        "tags": [
+          "nuget"
+        ]
+      }
+    },
+    "/nuget/v3/index.json": {
+      "get": {
+        "operationId": "nuget-0-get",
+        "responses": {
+          "200": {
+            "description": "the object, from the cache or fetched upstream now"
+          },
+          "404": {
+            "description": "not here, or a path the cache does not serve"
+          },
+          "default": {
+            "description": "an error, worded as the ecosystem's clients read errors"
+          }
+        },
+        "summary": "The feed's service index, its resources pointing at the cache",
+        "tags": [
+          "nuget"
+        ]
+      },
+      "head": {
+        "operationId": "nuget-0-head",
+        "responses": {
+          "200": {
+            "description": "the object, from the cache or fetched upstream now"
+          },
+          "404": {
+            "description": "not here, or a path the cache does not serve"
+          },
+          "default": {
+            "description": "an error, worded as the ecosystem's clients read errors"
+          }
+        },
+        "summary": "The feed's service index, its resources pointing at the cache",
+        "tags": [
+          "nuget"
+        ]
+      }
+    },
+    "/nuget/vulnerabilities/{feed}": {
+      "get": {
+        "operationId": "nuget-4-get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "feed",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "the object, from the cache or fetched upstream now"
+          },
+          "404": {
+            "description": "not here, or a path the cache does not serve"
+          },
+          "default": {
+            "description": "an error, worded as the ecosystem's clients read errors"
+          }
+        },
+        "summary": "The vulnerability index (several segments), its files pointing at the cache",
+        "tags": [
+          "nuget"
+        ]
+      },
+      "head": {
+        "operationId": "nuget-4-head",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "feed",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "the object, from the cache or fetched upstream now"
+          },
+          "404": {
+            "description": "not here, or a path the cache does not serve"
+          },
+          "default": {
+            "description": "an error, worded as the ecosystem's clients read errors"
+          }
+        },
+        "summary": "The vulnerability index (several segments), its files pointing at the cache",
+        "tags": [
+          "nuget"
+        ]
+      }
+    },
     "/openapi": {
       "get": {
         "operationId": "document-openapi",
@@ -2340,6 +2668,14 @@
         "url": "https://github.com/yashau/cachedaddy/blob/main/docs/design.md#maven"
       },
       "name": "maven"
+    },
+    {
+      "description": "The NuGet v3 feed cache at `https://cache.example.org/nuget/`. No credentials needed.",
+      "externalDocs": {
+        "description": "NuGet v3 feed: layout, freshness and every client's settings",
+        "url": "https://github.com/yashau/cachedaddy/blob/main/docs/design.md#nuget"
+      },
+      "name": "nuget"
     },
     {
       "description": "The PyPI index cache at `https://cache.example.org/pypi/`. No credentials needed.",

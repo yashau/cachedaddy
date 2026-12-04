@@ -18,6 +18,7 @@
     feature = "proto-http",
     feature = "proto-maven",
     feature = "proto-npm",
+    feature = "proto-nuget",
     feature = "proto-oci",
     feature = "proto-pypi",
     feature = "proto-rpm",
@@ -78,6 +79,12 @@ name = "github"
 type = "git"
 hosts = ["cache.example.org"]
 path_prefix = "/github"
+
+[[cache]]
+name = "nuget"
+type = "nuget"
+hosts = ["cache.example.org"]
+path_prefix = "/nuget"
 
 [[cache]]
 name = "jetstack"
@@ -385,7 +392,7 @@ async fn every_setting_reads_as_the_readme_and_the_design_word_it() {
         seen,
         [
             "actions", "apk", "apt", "composer", "crates", "git", "go", "helm", "http", "maven",
-            "npm", "oci", "pypi", "rpm", "rubygems", "tuf"
+            "npm", "nuget", "oci", "pypi", "rpm", "rubygems", "tuf"
         ],
         "every protocol in the box describes itself here"
     );

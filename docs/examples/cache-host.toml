@@ -211,6 +211,8 @@ idle = "30d"
 max_size_per_repository = "100GiB"
 [cache.job_token]
 type = "github"
+# No repository_owner_ids needed: the cache answers only on the https listener, whose `allow`
+# lists private ranges alone. Opened to the internet, it would have to name them.
 
 # Release downloads that tools fetch by URL: mise's MISE_URL_REPLACEMENTS points
 # https://github.com/<owner>/<repo>/releases/download/ at https://github.cache.example.org/.
