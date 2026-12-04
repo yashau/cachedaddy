@@ -16,6 +16,7 @@ use cachedaddy::registry::Registry;
 use cachedaddy::{banner, logging, serve};
 use cachedaddy_api::{CacheName, MetadataStore, Protocol};
 use cachedaddy_core::evict::{Limits, built_in};
+use cachedaddy_core::log_level::LogLevel;
 use cachedaddy_core::{
     Evictor, Fetcher, Inherited, Metrics, Options, Server, Stats, SystemClock, Telemetry,
     connection_memory,
@@ -41,6 +42,10 @@ enum Command {
         /// The log format, overriding `log.format`.
         #[arg(long, value_enum)]
         log_format: Option<LogFormat>,
+        /// The log level, overriding `log.level` (also on a reload): `debug`, `info`, `warning`
+        /// (or `warn`), `error`, `trace`, or `tracing` filter directives.
+        #[arg(long, value_parser = log_level_arg)]
+        log_level: Option<String>,
         /// Take over from the process serving with this configuration's `[handover] socket`:
         /// it drains once this one is ready (Linux).
         #[arg(long)]
@@ -98,8 +103,9 @@ fn main() -> ExitCode {
         Command::Serve {
             config,
             log_format,
+            log_level,
             handover,
-        } => serve(&config, log_format, handover),
+        } => serve(&config, log_format, log_level, handover),
         Command::CheckConfig { config } => check_config(&config),
         Command::Meta { command } => meta_command(command),
         Command::Version => {
@@ -220,7 +226,31 @@ fn check_config(path: &Path) -> ExitCode {
     }
 }
 
-fn serve(path: &Path, log_format: Option<LogFormat>, take_over: bool) -> ExitCode {
+/// `serve --log-level`: a level, checked as `[log] level` is.
+fn log_level_arg(level: &str) -> Result<String, String> {
+    cachedaddy_core::log_level::filter(level).map(|_| level.to_owned())
+}
+
+/// The log level the process runs at, and `serve --log-level`, which wins over `[log] level`
+/// whenever it is read.
+struct Logs {
+    level: Arc<LogLevel>,
+    cli: Option<String>,
+}
+
+impl Logs {
+    /// The level to log at when the configuration says `configured`.
+    fn wanted<'a>(&'a self, configured: &'a str) -> &'a str {
+        self.cli.as_deref().unwrap_or(configured)
+    }
+}
+
+fn serve(
+    path: &Path,
+    log_format: Option<LogFormat>,
+    log_level: Option<String>,
+    take_over: bool,
+) -> ExitCode {
     // Socket activation changes the environment, so it is read before any thread starts; an
     // error is reported once logging is up.
     let inherited = Inherited::from_env();
@@ -259,19 +289,23 @@ fn serve(path: &Path, log_format: Option<LogFormat>, take_over: bool) -> ExitCod
         let log = &loaded.config.log;
         let telemetry = Telemetry::new();
         let exporters = !loaded.config.exporter.is_empty();
-        // Held to the end: dropping it writes the lines still buffered.
-        let _flush = match logging::init(
+        // `_flush` is held to the end: dropping it writes the lines still buffered.
+        let (level, _flush) = match logging::init(
             log_format.unwrap_or(log.format),
-            &log.level,
+            log_level.as_deref().unwrap_or(&log.level),
             log.access,
             &telemetry,
             exporters,
         ) {
-            Ok(flush) => flush,
+            Ok(level) => level,
             Err(error) => {
                 eprintln!("cannot start logging: {error}");
                 return ExitCode::FAILURE;
             }
+        };
+        let logs = Logs {
+            level,
+            cli: log_level,
         };
         let inherited = match inherited {
             Ok(inherited) => inherited,
@@ -285,7 +319,7 @@ fn serve(path: &Path, log_format: Option<LogFormat>, take_over: bool) -> ExitCod
             Notifier::default()
         });
         run(
-            path, &registry, loaded, inherited, signals, notifier, telemetry, take_over,
+            path, &registry, loaded, inherited, signals, notifier, telemetry, &logs, take_over,
         )
         .await
     })
@@ -432,6 +466,7 @@ async fn run(
     mut signals: Signals,
     notifier: Notifier,
     telemetry: Telemetry,
+    logs: &Logs,
     take_over: bool,
 ) -> ExitCode {
     let Loaded {
@@ -440,6 +475,18 @@ async fn run(
         warnings,
     } = loaded;
     info!(version = env!("CARGO_PKG_VERSION"), config = %path.display(), "starting");
+    // Before any client is built: each takes it then.
+    cachedaddy_tls::set_outbound(config.outbound.key_exchange);
+    info!(
+        key_exchange = %config.outbound.key_exchange,
+        "outbound TLS: {}",
+        match config.outbound.key_exchange {
+            cachedaddy_tls::KeyExchange::PqOnly =>
+                "X25519MLKEM768 only; a server without it is refused",
+            cachedaddy_tls::KeyExchange::PqFirst =>
+                "X25519MLKEM768 first; a server without it gets a classical group, counted and warned of",
+        }
+    );
     for warning in warnings {
         warn!(key = warning.key, "{}", warning.message);
     }
@@ -513,6 +560,7 @@ async fn run(
         stats,
         store,
     } = started;
+    server.set_log_level(Arc::clone(&logs.level));
     // Taking over: the old process drains now; if it gave up instead, this one stops.
     let mut stop = None;
     if let Some(handover) = &mut handover
@@ -572,6 +620,7 @@ async fn run(
         stats: &stats,
         started: &config,
         notifier: &notifier,
+        logs,
     };
     let signal = match stop {
         Some(reason) => reason,
@@ -692,9 +741,7 @@ async fn start(
         Arc::clone(&fetcher) as _,
         Arc::clone(&metrics),
         inherited,
-    )
-    .await
-    {
+    ) {
         Ok(server) => server,
         Err(error) => {
             error!(%error, "cannot start");
@@ -702,7 +749,7 @@ async fn start(
         }
     };
     if let Some(settings) = &config.internal {
-        internal(settings, &fetcher, &server).await?;
+        internal(settings, &fetcher, &server)?;
     }
     server.health().probe_blob(Arc::clone(&instances.blob));
     server.set_purger(evictor.purger());
@@ -776,12 +823,9 @@ async fn build(
 /// Streams between replicas: the fetcher streams other replicas' fetches, and the internal
 /// listener serves this one's; `None` (logged) if it cannot start. Called once the client
 /// listeners run, before startup is reported to systemd.
-async fn internal(settings: &config::Internal, fetcher: &Fetcher, server: &Server) -> Option<()> {
+fn internal(settings: &config::Internal, fetcher: &Fetcher, server: &Server) -> Option<()> {
     let started = match fetcher.stream_between_replicas(settings) {
-        Ok(endpoint) => server
-            .start_internal(endpoint)
-            .await
-            .map_err(|e| e.to_string()),
+        Ok(endpoint) => server.start_internal(endpoint).map_err(|e| e.to_string()),
         Err(error) => Err(error),
     };
     match started {
@@ -901,6 +945,8 @@ struct Running<'a> {
     /// The configuration started with, whose restart-only sections stay in force.
     started: &'a config::Config,
     notifier: &'a Notifier,
+    /// The log level, which a reload's `[log] level` changes.
+    logs: &'a Logs,
 }
 
 /// The status line while serving.
@@ -913,7 +959,8 @@ fn serving(caches: usize) -> String {
 
 /// Applies a reloaded configuration: the caches' protocols are built anew and the route table
 /// swapped; listeners follow (see [`Server::reload`]); the shutdown grace period is taken; the
-/// caches' own eviction limits (`max_size`, `max_idle`) apply. The rest (logging, `[limits]`,
+/// caches' own eviction limits (`max_size`, `max_idle`) apply, and `[log] level` (unless
+/// `serve --log-level` set it). The rest (the log format, `[limits]`,
 /// `[eviction]`, storage, exporters, `[admin]`) needs a restart.
 /// Returns the number of caches if it was applied, `None` (logged) if it was rejected.
 async fn reload(running: &Running<'_>, loaded: Loaded, grace: &mut Duration) -> Option<usize> {
@@ -981,6 +1028,12 @@ async fn reload(running: &Running<'_>, loaded: Loaded, grace: &mut Duration) -> 
                 }
             }
             running.stats.reconfigure(serve::eviction_caches(&config));
+            let logs = running.logs;
+            let level = logs.wanted(&config.log.level);
+            let announce = |was: &str| warn!(level, was, "SIGHUP: log level changed");
+            if let Err(error) = logs.level.configure(level, announce) {
+                error!(%error, "SIGHUP: the log level stays as it was");
+            }
             info!(
                 caches,
                 added = ?reloaded.added,
@@ -1004,5 +1057,48 @@ async fn reload(running: &Running<'_>, loaded: Loaded, grace: &mut Duration) -> 
             error!(%error, "SIGHUP: reload rejected; the running configuration stays");
             None
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::Parser as _;
+
+    use super::{Cli, Command, Logs};
+
+    #[test]
+    fn serve_log_level_overrides_the_configured_one_and_is_checked() {
+        let parsed = Cli::try_parse_from([
+            "cachedaddy",
+            "serve",
+            "--config",
+            "c.toml",
+            "--log-level",
+            "warning",
+        ])
+        .unwrap();
+        let Command::Serve { log_level, .. } = parsed.command else {
+            panic!("not serve");
+        };
+        assert_eq!(log_level.as_deref(), Some("warning"));
+        let logs = Logs {
+            level: cachedaddy_core::log_level::LogLevel::new("warning", Box::new(|_| Ok(()))),
+            cli: log_level,
+        };
+        // On every reload too.
+        assert_eq!(logs.wanted("debug"), "warning");
+        let unset = Logs { cli: None, ..logs };
+        assert_eq!(unset.wanted("debug"), "debug");
+        let error = Cli::try_parse_from([
+            "cachedaddy",
+            "serve",
+            "--config",
+            "c.toml",
+            "--log-level",
+            "loud",
+        ])
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("not a level"), "{error}");
     }
 }

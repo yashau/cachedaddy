@@ -14,28 +14,29 @@ use cachedaddy_api::{
     HumanDuration, InstanceName, JobTokenValidator, MetadataStore, Protocol, Secret,
 };
 pub use cachedaddy_core::min_age::{Defaults as MinAgeDefaults, Settings as MinAgeSettings};
+use cachedaddy_core::net::sockets_clash;
 pub use cachedaddy_core::net::{AddrPrefix, Host, PathPrefix};
 pub use cachedaddy_core::settings::{
-    Admin, Docs, Eviction, Export, Fetch, Internal, Listener, Shutdown, Spool, Stats, Tls,
-    TlsSource, Touches,
+    Admin, Docs, Eviction, Export, Fetch, Internal, Listener, Outbound, Shutdown, Spool, Stats,
+    Tls, TlsSource, Touches,
 };
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use toml::{Table, Value};
-use tracing_subscriber::EnvFilter;
 
 use crate::overrides;
 use crate::registry::{Builder, PrepareError, Registry, Slot};
 use crate::secrets::Files;
 
 /// The top-level sections.
-const SECTIONS: [&str; 22] = [
+const SECTIONS: [&str; 23] = [
     "log",
     "limits",
     "admin",
     "docs",
     "internal",
     "shutdown",
+    "outbound",
     "handover",
     "spool",
     "touches",
@@ -110,6 +111,8 @@ pub struct Config {
     pub internal: Option<Internal>,
     /// `[shutdown]`.
     pub shutdown: Shutdown,
+    /// `[outbound]`: the key exchange the connections cachedaddy makes offer.
+    pub outbound: Outbound,
     /// `[handover]`: lets a new process take over from this one; off if absent.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub handover: Option<Handover>,
@@ -158,11 +161,13 @@ pub struct Config {
 /// The suffix of the [`Config::plugin_sections`] entry holding what a section's secret files held.
 const FILES: &str = "#files";
 
-/// The sections a reload does not apply, as [`restart_only_changes`] names them.
-pub const RESTART_ONLY: [&str; 15] = [
+/// The sections a reload does not apply, as [`restart_only_changes`] names them. Of `[log]`,
+/// only `level` applies on a reload.
+pub const RESTART_ONLY: [&str; 16] = [
     "log",
     "limits",
     "internal",
+    "outbound",
     "handover",
     "spool",
     "touches",
@@ -203,9 +208,10 @@ pub fn restart_only_changes(running: &Config, reloaded: &Config) -> Vec<&'static
             a.name == b.name && a.type_name == b.type_name && a.settings == b.settings
         });
     let changed = [
-        running.log != reloaded.log,
+        running.log.format != reloaded.log.format || running.log.access != reloaded.log.access,
         running.limits != reloaded.limits,
         running.internal != reloaded.internal,
+        running.outbound != reloaded.outbound,
         running.handover != reloaded.handover,
         running.spool != reloaded.spool,
         running.touches != reloaded.touches,
@@ -280,8 +286,9 @@ const MAX_SOCKET_PATH: usize = 96;
 pub struct Log {
     /// `json` (the default) or `pretty`.
     pub format: LogFormat,
-    /// Which events to log: a level (`info`, the default) or `tracing` filter directives
-    /// (`info,cachedaddy=debug`).
+    /// Which events to log: a mode, `debug`, `info` (the default), `warning` (or `warn`),
+    /// `error`, or `trace` for developers; or, an advanced use, `tracing` filter directives
+    /// (`info,cachedaddy::fetch=debug`). `serve --log-level` overrides it; a reload applies it.
     pub level: String,
     /// Whether stdout gets the access lines (target `cachedaddy::access`, one per request).
     /// Exporters choose theirs with their own `access`.
@@ -788,6 +795,7 @@ fn sections(mut table: Table, registry: &Registry, p: &mut Problems) -> Option<L
     let mut admin = Admin::default();
     let mut docs = Docs::default();
     let mut shutdown = Shutdown::default();
+    let mut outbound = Outbound::default();
     let mut handover = None;
     let mut spool = Spool::default();
     let mut touches = Touches::default();
@@ -824,6 +832,7 @@ fn sections(mut table: Table, registry: &Registry, p: &mut Problems) -> Option<L
             "admin" => admin = p.parse(value, "admin").unwrap_or_default(),
             "docs" => docs = p.parse(value, "docs").unwrap_or_default(),
             "shutdown" => shutdown = p.parse(value, "shutdown").unwrap_or_default(),
+            "outbound" => outbound = p.parse(value, "outbound").unwrap_or_default(),
             "handover" => handover = p.parse::<Handover>(value, "handover"),
             "spool" => spool = p.parse(value, "spool").unwrap_or_default(),
             "touches" => touches = p.parse(value, "touches").unwrap_or_default(),
@@ -983,6 +992,7 @@ fn sections(mut table: Table, registry: &Registry, p: &mut Problems) -> Option<L
             docs,
             internal,
             shutdown,
+            outbound,
             handover,
             spool,
             touches,
@@ -1193,9 +1203,11 @@ fn check_internal(
             "streaming between replicas needs replicas: `[coordination] type = \"postgres\"`",
         );
     }
-    if internal.address.port() != 0
-        && (internal.address == admin.address
-            || listeners.iter().any(|(_, l)| l.address == internal.address))
+    let internal_socket = (internal.address, false);
+    if sockets_clash(internal_socket, (admin.address, false))
+        || listeners
+            .iter()
+            .any(|(_, l)| sockets_clash(internal_socket, (l.address, l.ipv6_only)))
     {
         p.push(
             "internal.address",
@@ -1354,6 +1366,47 @@ fn check_auth(
     }
 }
 
+/// Checks the listeners' sockets: none takes another's connections (see
+/// [`sockets_clash`]), and `ipv6_only` is only on IPv6 addresses.
+fn check_sockets(admin: &Admin, listeners: &[Labelled<Listener>], p: &mut Problems) {
+    for (i, (label, listener)) in listeners.iter().enumerate() {
+        let socket = (listener.address, listener.ipv6_only);
+        if let Some((_, earlier)) = listeners[..i]
+            .iter()
+            .find(|(_, l)| sockets_clash(socket, (l.address, l.ipv6_only)))
+        {
+            let message = if earlier.address == listener.address {
+                format!("{} is used by an earlier listener", listener.address)
+            } else {
+                // A wildcard takes the other's connections; `[::]` takes IPv4 too.
+                let families = if listener.address.is_ipv4() == earlier.address.is_ipv4() {
+                    ""
+                } else {
+                    ", which takes IPv4 as well as IPv6: set ipv6_only = true on the IPv6 one"
+                };
+                format!(
+                    "{} overlaps an earlier listener's {}{families}",
+                    listener.address, earlier.address
+                )
+            };
+            p.push(&format!("{label}.address"), message);
+        }
+        // Port 0 is a fresh port for each, so it never clashes.
+        if sockets_clash(socket, (admin.address, false)) {
+            p.push(
+                &format!("{label}.address"),
+                format!("{} is the admin listener's", listener.address),
+            );
+        }
+        if listener.ipv6_only && listener.address.is_ipv4() {
+            p.push(
+                &format!("{label}.ipv6_only"),
+                format!("{} is an IPv4 address", listener.address),
+            );
+        }
+    }
+}
+
 /// Checks across sections, once each has parsed.
 fn check(
     log: &Log,
@@ -1363,26 +1416,11 @@ fn check(
     exporters: &[Labelled<(Named, Builder<dyn Exporter>)>],
     p: &mut Problems,
 ) {
-    if let Err(error) = EnvFilter::try_new(&log.level) {
-        p.push("log.level", format!("not a level or filter: {error}"));
+    if let Err(error) = cachedaddy_core::log_level::filter(&log.level) {
+        p.push("log.level", error);
     }
-    for (i, (label, listener)) in listeners.iter().enumerate() {
-        if listeners[..i]
-            .iter()
-            .any(|(_, l)| l.address == listener.address)
-        {
-            p.push(
-                &format!("{label}.address"),
-                format!("{} is used by an earlier listener", listener.address),
-            );
-        }
-        // Port 0 is a fresh port for each, so it never clashes.
-        if listener.address == admin.address && admin.address.port() != 0 {
-            p.push(
-                &format!("{label}.address"),
-                format!("{} is the admin listener's", listener.address),
-            );
-        }
+    check_sockets(admin, listeners, p);
+    for (label, listener) in listeners {
         if listener.max_connections == 0 {
             p.push(&format!("{label}.max_connections"), "must be at least 1");
         }

@@ -689,7 +689,6 @@ mod tests {
             metrics,
             Inherited::default(),
         )
-        .await
         .unwrap();
         let mut stream = tokio::net::TcpStream::connect(server.addresses().await[0])
             .await

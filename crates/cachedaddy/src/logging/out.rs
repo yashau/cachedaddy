@@ -164,6 +164,47 @@ impl Drop for Flush {
     }
 }
 
+/// stdout as the log layer writes to it: through the writer thread (JSON lines), or directly.
+#[derive(Debug)]
+pub(crate) enum Stdout {
+    Gathered(Out),
+    Direct,
+}
+
+/// A line's writer for [`Stdout`].
+#[derive(Debug)]
+pub(crate) enum StdoutLine<'a> {
+    Gathered(Line<'a>),
+    Direct(io::Stdout),
+}
+
+impl<'a> MakeWriter<'a> for Stdout {
+    type Writer = StdoutLine<'a>;
+
+    fn make_writer(&'a self) -> StdoutLine<'a> {
+        match self {
+            Self::Gathered(out) => StdoutLine::Gathered(out.make_writer()),
+            Self::Direct => StdoutLine::Direct(io::stdout()),
+        }
+    }
+}
+
+impl Write for StdoutLine<'_> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        match self {
+            Self::Gathered(line) => line.write(bytes),
+            Self::Direct(stdout) => stdout.write(bytes),
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        match self {
+            Self::Gathered(line) => line.flush(),
+            Self::Direct(stdout) => stdout.flush(),
+        }
+    }
+}
+
 /// One line's writer.
 #[derive(Debug)]
 pub(crate) struct Line<'a> {

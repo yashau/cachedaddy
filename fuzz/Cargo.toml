@@ -28,6 +28,7 @@ cachedaddy-jwt.workspace = true
 cachedaddy-proto-actions.workspace = true
 cachedaddy-proto-apt.workspace = true
 cachedaddy-proto-composer.workspace = true
+cachedaddy-proto-conda.workspace = true
 cachedaddy-proto-crates.workspace = true
 cachedaddy-proto-git.workspace = true
 cachedaddy-proto-go.workspace = true
@@ -43,7 +44,7 @@ cachedaddy-proto-terraform.workspace = true
 cachedaddy-proto-tuf.workspace = true
 http.workspace = true
 libfuzzer-sys.workspace = true
-ring.workspace = true
+aws-lc-rs.workspace = true
 serde_json.workspace = true
 toml.workspace = true
 
@@ -108,6 +109,13 @@ bench = false
 [[bin]]
 name = "proto_composer"
 path = "fuzz_targets/proto_composer.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "proto_conda"
+path = "fuzz_targets/proto_conda.rs"
 test = false
 doc = false
 bench = false

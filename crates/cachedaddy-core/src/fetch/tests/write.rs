@@ -351,7 +351,6 @@ impl Write {
             metrics,
             crate::Inherited::default(),
         )
-        .await
         .unwrap();
         let address = server.addresses().await[0];
         Self {
