@@ -297,7 +297,10 @@ pub trait Protocol: Send + Sync + Debug {
     /// an optional checksum file), failed, or too large for the memory cap. When none is, or
     /// the one read names nothing, the object is not verified by them. Each is classified as a
     /// `GET` of its path with its fields and the request's `base_url`, and must be
-    /// [`Class::Immutable`] or [`Class::Mutable`]. The default names none.
+    /// [`Class::Immutable`] or [`Class::Mutable`], or [`Class::Dependent`] when its own path is
+    /// in another document (a conda package's shard, by the hash its subdir's shard index
+    /// gives): that dependency is fetched as any request's is, and a document it cannot plan is
+    /// not at hand. The default names none.
     fn checksum_documents(&self, request: &Request, plan: &Plan) -> Vec<ChecksumDocument> {
         let _ = (request, plan);
         Vec::new()

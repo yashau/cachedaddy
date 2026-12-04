@@ -15,6 +15,7 @@ use cachedaddy_api::{
     Challenge, Document, Headers, HumanDuration, Method, Protocol, Secret, Stream, Token,
     UpstreamRequest, Validators,
 };
+use cachedaddy_tls::Observed;
 use http::{HeaderMap, HeaderName, HeaderValue, StatusCode, Uri, header};
 use http_body::Body as _;
 use http_body_util::Full;
@@ -28,14 +29,13 @@ use tokio::time::{Instant, Sleep};
 use tracing::Instrument as _;
 use tracing::field::Empty;
 
-use self::dial::Dialer;
+use self::dial::{Dialer, Guard};
 use super::hold::{self, Holds};
 use super::hygiene::{USER_AGENT, stripped};
 use super::{Warned, attributes};
 use crate::metrics::CacheMetrics;
-use crate::net::AddrPrefix;
 use crate::route::Route;
-use crate::settings::{Timeouts, host_matches};
+use crate::settings::{KeyExchange, Timeouts, host_matches};
 use crate::telemetry::{self, SPANS};
 
 /// The most of a token endpoint's answer the core reads.
@@ -50,7 +50,7 @@ const MAX_DOWN: usize = 1024;
 /// upstream is closing. The race left is covered by [`Client::exchange`]'s one resend.
 const POOL_IDLE: Duration = Duration::from_secs(15);
 
-type Connector = Stamping<HttpsConnector<Dialer>>;
+type Connector = Stamping<Observed<HttpsConnector<Dialer>>>;
 
 /// When a pooled connection was made: kept in its [`Connected`] extras, so a failed request
 /// can tell a connection reused from the pool from one made for it.
@@ -249,11 +249,13 @@ pub(crate) struct Call<'a> {
     pub(crate) group: Option<&'a str>,
 }
 
-/// The shared client: one connection pool per distinct connect timeout, tokens by challenge.
+/// The shared client: one connection pool per distinct connect timeout and key exchange, tokens
+/// by challenge.
 pub(crate) struct Client {
-    tls: rustls::ClientConfig,
-    /// Per connect timeout and redirect guard: the pool, and a client that keeps no
-    /// connection, for a resend that must go on a new one.
+    /// The roots upstreams' certificates are verified against.
+    roots: Arc<rustls::RootCertStore>,
+    /// Per connect timeout, redirect guard and key exchange: the pool, and a client that keeps
+    /// no connection, for a resend that must go on a new one.
     pools: Mutex<HashMap<PoolKey, Pools>>,
     tokens: Mutex<HashMap<String, (Secret, Instant)>>,
     metrics: CacheMetrics,
@@ -267,9 +269,9 @@ pub(crate) struct Client {
     down: Mutex<HashMap<String, (SystemTime, String)>>,
 }
 
-/// What a pool's connections are made with: the connect timeout, and for redirects to other
-/// hosts the non-public address prefixes they may reach (`None`: any address).
-type PoolKey = (Duration, Option<Vec<AddrPrefix>>);
+/// What a pool's connections are made with: the connect timeout, for redirects to other hosts
+/// what they may reach (`None`: any address), and the key exchange.
+type PoolKey = (Duration, Option<Guard>, KeyExchange);
 
 #[derive(Clone)]
 struct Pools {
@@ -291,6 +293,14 @@ struct Origin {
     port: u16,
 }
 
+/// A URI's host without the brackets of an IPv6 literal: what `server.address` and the
+/// origin hold.
+fn unbracketed(host: &str) -> &str {
+    host.strip_prefix('[')
+        .and_then(|rest| rest.strip_suffix(']'))
+        .unwrap_or(host)
+}
+
 fn origin(uri: &Uri) -> Option<Origin> {
     let scheme = uri.scheme_str()?.to_ascii_lowercase();
     let default = match scheme.as_str() {
@@ -298,9 +308,13 @@ fn origin(uri: &Uri) -> Option<Origin> {
         "https" => 443,
         _ => return None,
     };
-    let host = uri.host()?.trim_start_matches('[').trim_end_matches(']');
+    let host = unbracketed(uri.host()?);
+    // An IP address in its canonical form, so two spellings of one address are one origin.
+    let host = host
+        .parse::<std::net::IpAddr>()
+        .map_or_else(|_| host.to_ascii_lowercase(), |address| address.to_string());
     Some(Origin {
-        host: host.to_ascii_lowercase(),
+        host,
         port: uri.port_u16().unwrap_or(default),
         scheme,
     })
@@ -548,15 +562,8 @@ impl Client {
         let roots = roots.unwrap_or_else(|| {
             rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned())
         });
-        let tls = rustls::ClientConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
-        ))
-        .with_safe_default_protocol_versions()
-        .expect("ring supports the default protocol versions")
-        .with_root_certificates(roots)
-        .with_no_client_auth();
         Self {
-            tls,
+            roots: Arc::new(roots),
             pools: Mutex::new(HashMap::new()),
             tokens: Mutex::new(HashMap::new()),
             metrics,
@@ -572,19 +579,24 @@ impl Client {
         Self { holds, ..self }
     }
 
-    fn pools(&self, connect_timeout: Duration, guard: Option<&[AddrPrefix]>) -> Pools {
+    fn pools(&self, connect_timeout: Duration, guard: Option<Guard>, kx: KeyExchange) -> Pools {
         let mut pools = self.pools.lock().unwrap_or_else(PoisonError::into_inner);
         pools
-            .entry((connect_timeout, guard.map(<[AddrPrefix]>::to_vec)))
+            .entry((connect_timeout, guard.clone(), kx))
             .or_insert_with(|| {
-                let http = Dialer::new(connect_timeout, guard.map(Arc::from));
-                let https = Stamping(
+                let http = Dialer::new(connect_timeout, guard.map(Arc::new));
+                let tls = cachedaddy_tls::client_builder_with(cachedaddy_tls::provider(kx), kx)
+                    .with_root_certificates(Arc::clone(&self.roots))
+                    .with_no_client_auth();
+                let https = Stamping(Observed::new(
                     hyper_rustls::HttpsConnectorBuilder::new()
-                        .with_tls_config(self.tls.clone())
+                        .with_tls_config(tls)
                         .https_or_http()
                         .enable_all_versions()
                         .wrap_connector(http),
-                );
+                    "upstream",
+                    kx,
+                ));
                 let build = |max_idle| {
                     Pooled::builder(TokioExecutor::new())
                         .pool_idle_timeout(POOL_IDLE)
@@ -969,7 +981,7 @@ impl Client {
             otel.status_message = Empty,
             http.request.method = verb.as_str(),
             url.full = url,
-            server.address = uri.host(),
+            server.address = uri.host().map(unbracketed),
             server.port = uri.port_u16(),
             http.response.status_code = Empty,
             error.type = Empty,
@@ -988,10 +1000,12 @@ impl Client {
         *outgoing.method_mut() = verb.clone();
         *outgoing.uri_mut() = uri.clone();
         *outgoing.headers_mut() = headers;
-        // The upstream's own timeouts (`fetch.upstreams`), also for its redirects.
+        // The upstream's own timeouts and key exchange (`fetch.upstreams`), also for its
+        // redirects.
         let timeouts = route.fetch.timeouts(&request.url);
+        let kx = route.fetch.key_exchange(&request.url);
         let answer = self
-            .exchange(route, outgoing, guarded, extra.group, timeouts)
+            .exchange(route, outgoing, guarded, extra.group, (timeouts, kx))
             .instrument(span.clone())
             .await;
         match &answer {
@@ -1023,7 +1037,7 @@ impl Client {
         outgoing: http::Request<Full<Bytes>>,
         guarded: bool,
         group: Option<&str>,
-        timeouts: Timeouts,
+        (timeouts, kx): (Timeouts, KeyExchange),
     ) -> Result<Answer, Failure> {
         let duration = &self.metrics.upstream.client_duration;
         let verb = outgoing.method().clone();
@@ -1039,7 +1053,10 @@ impl Client {
         let mut attributes = vec![
             KeyValue::new("http.request.method", verb.as_str().to_owned()),
             KeyValue::new("url.scheme", uri.scheme_str().unwrap_or("").to_owned()),
-            KeyValue::new("server.address", uri.host().unwrap_or("").to_owned()),
+            KeyValue::new(
+                "server.address",
+                uri.host().map_or("", unbracketed).to_owned(),
+            ),
             KeyValue::new("cache", route.name.as_str().to_owned()),
             KeyValue::new("ecosystem", route.ecosystem.clone()),
         ];
@@ -1049,8 +1066,11 @@ impl Client {
         let fetch = &route.fetch;
         let started = Instant::now();
         let deadline = started + timeouts.response;
-        let guard = guarded.then_some(fetch.redirect_private.as_slice());
-        let pools = self.pools(timeouts.connect, guard);
+        let guard = guarded.then(|| Guard {
+            allowed: fetch.redirect_private.clone(),
+            nat64: fetch.nat64_prefixes.clone(),
+        });
+        let pools = self.pools(timeouts.connect, guard, kx);
         let mut sent = tokio::time::timeout_at(deadline, pools.pooled.request(outgoing)).await;
         if let (Ok(Err(error)), Some(again)) = (&sent, resend)
             && !error.is_connect()
@@ -1415,6 +1435,8 @@ impl Stream for Upstream {
 mod dial;
 
 #[cfg(test)]
+mod kx_tests;
+#[cfg(test)]
 mod reuse_tests;
 
 #[cfg(test)]
@@ -1473,6 +1495,25 @@ mod tests {
             .is_ok(),
             "an upgrade"
         );
+    }
+
+    #[test]
+    fn an_ipv6_upstream_is_one_origin_however_its_address_is_spelled() {
+        let base: Uri = "http://[2001:DB8:0::1]:8080/a".parse().unwrap();
+        let home = origin(&base).unwrap();
+        assert_eq!(home.host, "2001:db8::1");
+        let fetch = Fetch {
+            redirect_hosts: vec!["2001:db8::2".to_owned()],
+            ..Fetch::default()
+        };
+        let check = |location: &str| follow(&base, &home, &home, location, &fetch, &[]).is_ok();
+        assert!(check("http://[2001:db8::1]:8080/b"), "the same host");
+        assert!(check("/b"), "a path on the same host");
+        assert!(
+            check("http://[2001:db8:0:0::2]/b"),
+            "a redirect_hosts address"
+        );
+        assert!(!check("http://[2001:db8::3]/b"), "another address");
     }
 
     #[test]

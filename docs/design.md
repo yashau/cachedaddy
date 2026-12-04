@@ -52,7 +52,7 @@ registry line. Nothing in the core changes.
 
 | Trait | Plugins | The core guarantees | A plugin must |
 |---|---|---|---|
-| Protocol | oci, apt, rpm, apk, npm, pypi, maven, go, crates, composer, rubygems, http, git, actions, tuf, helm, nuget, terraform, huggingface | routing, access, storage, coalescing, freshness bookkeeping, revalidation, stale-on-failure, ranges, eviction, stats, metrics; every response streamed | map a request to a cache key, a class (immutable, mutable with TTL, synthesised, pass-through, write) and an upstream request; give expected digests where known; rewrite or synthesise documents (pure, bounded by the memory cap); plan a request from another cached document (`Class::Dependent`: `dependency`, `resolve`, and `unresolved` for a plan without it); parse a client write and word what came of it (`Class::Write`: `write_call`, `write_answer`, `streams_body`); name its stats group; optionally set its negative TTL, name an upstream's redirect hosts (`redirect_hosts`), carry fields of its redirect to another host onto that host's answer (`redirect_fields`), keep a POST through a 301 or 302 (`redirect_keeps_post`), answer an upstream's token challenge (`token_request`, `token`, `token_scope`), revalidate by `HEAD` (`head_validator`), record an object under its digest too (`digest_key`), answer an upstream's final 401 or 403 (`upstream_refused`), keep upstream fields of its own with an entry (`stored_fields`), keep the cache's upstream fields from an upstream they do not belong to (`upstream_credentials`), name the digests (SHA-256, SHA-1, SHA-512) a request, an answer or another document of the cache gives (`request_checksums`, `answer_checksums`, `checksum_documents`, `document_checksums`), word the core's errors (`error_document`), the `Cache-Control` clients get (`cache_control`), which documents may travel coded (`compressible`) and which upstream fields mark an older answer (`kept_headers`, `older`); for a minimum release age, say what a request is (`aged`), read release times (`release_times`), write a listing without held versions (`withhold`), the status a held version is refused with (`withheld_status`), the `ETag` of a listing it wrote, for clients that check one (`written_etag`) and package names' normal form (`package_name`); describe how clients use it, for the documents a deployment serves about itself (`describe`, see *Self-description*); never touch storage or the network directly |
+| Protocol | oci, apt, rpm, apk, npm, pypi, maven, go, crates, composer, conda, rubygems, http, git, actions, tuf, helm, nuget, terraform, huggingface | routing, access, storage, coalescing, freshness bookkeeping, revalidation, stale-on-failure, ranges, eviction, stats, metrics; every response streamed | map a request to a cache key, a class (immutable, mutable with TTL, synthesised, pass-through, write) and an upstream request; give expected digests where known; rewrite or synthesise documents (pure, bounded by the memory cap); plan a request from another cached document (`Class::Dependent`: `dependency`, `resolve`, and `unresolved` for a plan without it); parse a client write and word what came of it (`Class::Write`: `write_call`, `write_answer`, `streams_body`); name its stats group; optionally set its negative TTL, name an upstream's redirect hosts (`redirect_hosts`), carry fields of its redirect to another host onto that host's answer (`redirect_fields`), keep a POST through a 301 or 302 (`redirect_keeps_post`), answer an upstream's token challenge (`token_request`, `token`, `token_scope`), revalidate by `HEAD` (`head_validator`), record an object under its digest too (`digest_key`), answer an upstream's final 401 or 403 (`upstream_refused`), keep upstream fields of its own with an entry (`stored_fields`), keep the cache's upstream fields from an upstream they do not belong to (`upstream_credentials`), name the digests (SHA-256, SHA-1, SHA-512) a request, an answer or another document of the cache gives (`request_checksums`, `answer_checksums`, `checksum_documents`, `document_checksums`), word the core's errors (`error_document`), the `Cache-Control` clients get (`cache_control`), which documents may travel coded (`compressible`) and which upstream fields mark an older answer (`kept_headers`, `older`); for a minimum release age, say what a request is (`aged`), read release times (`release_times`), write a listing without held versions (`withhold`), the status a held version is refused with (`withheld_status`), the `ETag` of a listing it wrote, for clients that check one (`written_etag`) and package names' normal form (`package_name`); describe how clients use it, for the documents a deployment serves about itself (`describe`, see *Self-description*); never touch storage or the network directly |
 | Blob store | fs, s3 | calls `put` only with a verified hash and the exact bytes; never reads an object it has not committed | the five operations in *Blob store*; idempotent `put`; check each body against its digest and size; never show a partial object; ranged reads; durable once `put` returns |
 | Metadata store | redb, postgres | reference-changing writes go through one call each; touches arrive in batches | atomic transactions over entries, blobs and counts; the eviction queries and `evict` returning what it dropped; reconciliation's `known_blobs` and `adopt_orphans`; per cache its entries and per stats group its bytes and entries, kept with the entries (stats, Actions, ACME and export queries join with those features); safe for concurrent callers; report the memory it keeps (`memory`), counted in the cap |
 | Coordination | in-process, postgres | asks for a lease before an upstream fetch, renews it while fetching and releases the latest renewal when the fetch ends (also when it is stopped at shutdown) | grant at most one live lease per key; expire leases of a dead owner, by one clock for every replica; give every grant a fencing token larger than any before it for the key, and renew or release only by key and token; report the owner's address |
@@ -282,7 +282,9 @@ kernel's copies (a TLS record must be encrypted in memory). With ChaCha20, *ring
 about half as fast as OpenSSL's AVX-512 code on this CPU, and that is the whole gap: the cost per
 byte outside the cipher is nginx's. On a CPU without carry-less multiply (QEMU's plain x86-64-v3
 model hides it), AES-GCM falls back to portable code in *ring* (143 MB per CPU-second) and OpenSSL
-(333); there ChaCha20-Poly1305 served 880 MB per CPU-second, against nginx's 772. Small files are
+(333); there ChaCha20-Poly1305 served 880 MB per CPU-second, against nginx's 772. These figures
+were taken with *ring*; the provider is now aws-lc-rs (see *Post-quantum key exchange*), whose
+AES-256-GCM sealed 490 MB per CPU-second on such a CPU against *ring*'s 174. Small files are
 the open gap: the request's own work (routing, the lookup, the access line's JSON, the metric
 point) costs about as much again as the kernel's, the access line alone a fifth of it. A small
 request's latency while 32 large downloads ran on the same server was as nginx's (TLS p99 3.9 to
@@ -495,7 +497,8 @@ for clients without gzip, clearing `Content-Length` and `Accept-Ranges` and weak
 design stores each coding once, like `gzip_static`, decodes like `gunzip`, and keeps one entry
 per key with its variants beside it rather than one object per `Accept-Encoding` value.
 
-**Upstream client.** hyper-util's pooled client over hyper-rustls (`ring`, Mozilla's roots built
+**Upstream client.** hyper-util's pooled client over hyper-rustls (`aws-lc-rs`, X25519MLKEM768
+first, see *Post-quantum key exchange*; Mozilla's roots built
 in through webpki-roots, so a minimal image needs no CA bundle), HTTP/1.1 and HTTP/2 by ALPN; a
 pool per distinct connect timeout; idle connections closed after 15 s, sooner than upstreams close
 theirs (nginx 75 s, load balancers often 60 s, some fronts less). The race left, a connection the
@@ -568,7 +571,8 @@ carrier NAT and some clouds' metadata), link-local (`169.254.0.0/16`, most cloud
 `192.0.0.0/24`, benchmarking (`198.18.0.0/15`), multicast, reserved and broadcast (`240.0.0.0/4`);
 in IPv6 unspecified, loopback, unique local (`fc00::/7`, AWS's `fd00:ec2::254`), link-local,
 site-local and multicast, and an IPv4 address mapped (`::ffff:0:0/96`) or translated
-(`64:ff9b::/96`) as that address. Of a name's addresses only the allowed are tried; when none is,
+(`64:ff9b::/96`, or a prefix in `fetch.nat64_prefixes`) as that address; the local-use NAT64
+prefix `64:ff9b:1::/48` is refused unless the prefix used inside it is listed. Of a name's addresses only the allowed are tried; when none is,
 the fetch fails as refused (502, not failed over to the next upstream, not served stale), the
 error naming each address and why. The plan's own upstreams are not checked, since the
 configuration names them (an internal registry on `10.0.0.5` is fine), and neither are
@@ -811,7 +815,7 @@ spool is also what waiting clients read). Then:
 
 A thin adapter from the trait to the `object_store` crate's S3 client (`AmazonS3`), which does
 the S3 work: SigV4 signing, the AWS credential chain, path-style or virtual-hosted requests, TLS
-(reqwest with rustls on `ring`, the system's roots plus `ca_file`), retries with backoff (its
+(reqwest with rustls on `aws-lc-rs`, the system's roots plus `ca_file`), retries with backoff (its
 defaults: up to 10 retries within 3 minutes, of 5xx, 429 and 408 answers and of connection
 errors; each part of a multipart upload is retried on its own), multipart uploads and their
 abort, ranged reads and listing pagination. The crate adds only what the trait's contract
@@ -1041,7 +1045,9 @@ commit together, in one transaction and one fsync: a durable commit costs about 
 ordinary disk, so a transaction per call would cap a node at about 200 metadata writes a second
 however many requests miss at once (700 concurrent puts take 0.28 s instead of 3.5 s). Each call
 keeps its own result: when one call in a group fails, the group's transaction is abandoned and
-each call runs again alone. Readers run beside the writer on their own snapshots. redb's page
+each call runs again alone. A commit the disk refuses takes the store out of service until it
+has opened the file again (*A full disk under the redb metadata store*). Readers run beside the
+writer on their own snapshots. redb's page
 cache is set by `cache_size` (default 64 MiB), since redb's own default is 1 GiB, the whole
 memory cap.
 
@@ -1126,7 +1132,8 @@ keys `host`, `hostaddr` (connect to this address, check the certificate for `hos
 (`PGHOST`, `PGHOSTADDR`, `PGPORT`, `PGUSER`, `PGPASSWORD`, `PGDATABASE`, `PGAPPNAME`), then
 `~/.pgpass`, then libpq's defaults, so a password can live in the service's environment file.
 `tls`: `verify-full` (default: the certificate checked against the trusted roots and its name
-against `host`), `verify-ca`, `require` (encrypted, not checked) or `disable`; rustls on `ring`,
+against `host`), `verify-ca`, `require` (encrypted, not checked) or `disable`; rustls on `aws-lc-rs`
+(X25519MLKEM768 first, see *Post-quantum key exchange*),
 Mozilla's roots built in, and `ca_file` (PEM) trusted besides them. `pool`: `max_connections`
 (16), `min_connections` (0), `acquire_timeout` (`10s`), `idle_timeout` (`10m`), `max_lifetime`
 (`30m`), `statement_timeout` (`30s`, sent as the session's `statement_timeout`). The store counts
@@ -1620,6 +1627,25 @@ grace count toward it, so a disk filled by them loses no entry. The blobs it evi
 in turn, deleted once `orphan_grace_min` old while the store is still short of room. Nothing else
 stops.
 
+**A full disk under the redb metadata store.** A commit the file refuses fails redb for good:
+every later transaction on that database fails with "Previous I/O error occurred" until it is
+closed and opened again. The store does that by itself (`crates/cachedaddy-meta-redb/src/handle.rs`):
+
+- *Out of service.* The writer thread, which meets the failure first, takes the database out of
+  service and logs it at WARN (at most once a minute: a disk still full fails the first commit
+  after each reopen again). The calls of the refused commit fail, and none of them took effect.
+  Every later call is answered unavailable (503 for a request) until the store is back.
+- *Opened again.* The writer waits for the reads already begun to end, closes the database, and
+  opens the file again, which repairs it to its last commit. It tries before the next write, at
+  most once a second. A read that finds the store out of service wakes the writer too, so the
+  store comes back even with no writes. Until the disk has room for the repair, each attempt fails
+  and the store stays out of service, with a WARN at most once a minute. The evictor's emergency
+  round and the orphan sweep free blob space meanwhile, when the blobs share the disk.
+- *Back.* Once an attempt succeeds, it is logged at INFO and the store serves again, with no
+  restart. A commit is atomic, so nothing is half-written: the store holds every call that
+  succeeded and none of the refused ones. A commit whose final sync failed may have reached the
+  file anyway; its caller saw a failure, and for a cache that is only an entry kept after all.
+
 The Actions cache follows its own age and size limits (R11), from its protocol's retention
 defaults (`Protocol::retention`), GitHub's by default: entries unused for 7 days go (the cache's
 `max_idle` overrides it), and a repository past 10 GB loses its least recently used entries.
@@ -1658,7 +1684,7 @@ every client and tool behind it at once.
 | `packages` | `{}` | an age of its own per package, which wins over `exempt` and `age`; `0ms` exempts one |
 
 `[min_age]` takes `age` and `mode`, and applies to every cache whose protocol supports a minimum
-release age (npm, PyPI, crates, Go, Composer and RubyGems); a protocol without release times (OCI, apt,
+release age (npm, PyPI, crates, Go, Composer, RubyGems and conda); a protocol without release times (OCI, apt,
 TUF, git, the generic cache) ignores it. Names are matched in the protocol's own normal form
 (`Protocol::package_name`: a Python project's PEP 503 form, a crate's lowercase), the
 configuration's names put in it too. It reloads with SIGHUP, like the rest of a cache.
@@ -1741,6 +1767,7 @@ back), and `result` `filtered` or `withheld`.
 | Go | `@v/list` (each version's `.info`, from the newest down to the newest release old enough), `@latest` (its own `Time`; when held, retargeted to the newest version left from the list), a query's `.info` | a canonical version's `.info`, `.mod` and `.zip`, by its `.info`; a pseudo-version by the time in its name | 403 for anything held; a pseudo-version is held like a release (a commit made an hour ago is as new as a tag); `Time` is the commit's; versions below the newest old release are listed undated and judged only when asked for |
 | Composer | `/p2/<vendor>/<name>.json` (each version's `time`) | dist mirror requests, by the metadata file | expanded, filtered and minified again (composer/metadata-minifier's format); dev versions (`~dev.json`, branches) not judged (the owner's decision, 2026-11-30): a branch is not a release, and its `time` is only its last commit's; Composer fetches a refused archive from `dist.url` itself, so the listing filter is what holds it back |
 | RubyGems | `/info/<gem>` (each line's `created_at`, the compact index's version 2 format) | gems and gemspecs, by the info file | judged per line, so each platform of a version on its own; lines dropped byte for byte; the written file's `ETag` is its MD5 and its `Repr-Digest` its SHA-256, which Bundler checks; `/versions` is served as upstream wrote it (filtering it would need every gem's info file, and would break its appends), so its MD5 for a gem with a held version differs from the info file served and Bundler asks for that file again on each run (304); a line without `created_at` (a server of the version 1 format) is held, where Bundler's own cooldown lets it through |
+| conda | none: repodata lists a whole subdir (conda-forge's `linux-64/repodata.json` was 477 MB on 2026-12-04), and shards are named by their own SHA-256, so neither is filtered | packages (`.conda`, `.tar.bz2`), each file by its record's `timestamp` in its package's shard, found through the subdir's shard index | judged per file, like PyPI; refused with 404; a record without a `timestamp` (about 4 % of conda-forge's, all old builds) is held; a channel without sharded repodata cannot date anything, so every package of it is held; a resolver still picks a held build and the download fails, so pin an older one or use a client's own setting (pixi's `exclude-newer`) |
 
 **On the test VMs** (`tests/e2e/min-age.sh`, 2026-11-30, a 3-day age, the AWS SDKs): through the
 cache with the policy npm and pnpm resolved `@aws-sdk/client-s3` 3.1178.0 (released 2026-11-25)
@@ -3602,6 +3629,150 @@ reaches GitHub's API.
   `codeload.github.com/<owner>/<repo>/legacy.zip/<commit>`, which serves the archive for any
   case of the names.
 
+## Conda
+
+`cachedaddy-proto-conda`, `type = "conda"`: a read-only pull-through cache of the conda channels
+below one upstream: `https://conda.anaconda.org` for conda-forge, bioconda and the other community
+channels, `https://repo.anaconda.com` for Anaconda's `defaults` (`pkgs/main`, `pkgs/r`,
+`pkgs/msys2`), or any host that lays channels out the same way. One cache per upstream.
+[examples/conda.toml](examples/conda.toml) is a complete configuration, checked by
+`check-config` in the tests.
+
+| Key | Default | Meaning |
+|---|---|---|
+| `upstream` | required | the URL channels are below: `<channel>/<subdir>/<file>` is fetched from `<upstream>/<channel>/<subdir>/<file>` (credentials go in `fetch.headers`) |
+| `channels` | `[]`: every channel | the channels served, each as its path below the upstream (`conda-forge`, `pkgs/main`); a listed channel's labels (`conda-forge/label/broken`) with it; any other is 404 |
+| `repodata_ttl` | `10m` | how long repodata in every form and `channeldata.json` are fresh |
+| `shard_index_ttl` | `1m` | how long a subdir's shard index is fresh |
+| `negative_ttl` | `1m` | how long an upstream 404 or 410 is remembered; the core's `fetch.negative_ttl` overrides it |
+
+A channel is one path segment or several (`conda-forge`, `pkgs/main`, `conda-forge/label/rc`); a
+subdir is `noarch` or `<platform>-<arch>` (`linux-64`, `osx-arm64`, `win-64`, `linux-aarch64`,
+`emscripten-wasm32`).
+
+| Request (`GET`, `HEAD`) | Class | Upstream |
+|---|---|---|
+| `/<channel>/<subdir>/repodata.json`, `current_repodata.json`, `run_exports.json` | mutable (`repodata_ttl`), compressible | the same path |
+| the same with `.zst` or `.bz2`; `/<channel>/<subdir>/repodata.jlap` | mutable (`repodata_ttl`) | the same path |
+| `HEAD` of any of those repodata paths | passed through (a `HEAD` upstream, nothing stored) | the same path |
+| `/<channel>/channeldata.json` | mutable (`repodata_ttl`), compressible | the same path |
+| `/<channel>/<subdir>/repodata_shards.msgpack.zst` | mutable (`shard_index_ttl`) | the same path |
+| `/<channel>/<subdir>/<sha256>.msgpack.zst`, or `/<channel>/<subdir>/shards/<sha256>.msgpack.zst` | immutable, verified against `<sha256>` | the same path |
+| `/<channel>/<subdir>/<name>-<version>-<build>.conda` or `.tar.bz2` | immutable, verified against its shard's `sha256` | the same path |
+| `/<channel>/<subdir>/_shard/<name>` (the cache's own) | planned from the shard index (`Class::Dependent`): the shard of `<name>` | the shard's path |
+| any other method | 405 | |
+| anything else (a query, another file, a channel not in `channels`) | 404 | |
+
+The key is the path. Repodata names each package by its file name, relative to its subdir, so no
+document is rewritten; a channel whose repodata sets an absolute `base_url` (CEP 15) would send
+clients past the cache, and none of anaconda.org's does.
+
+**Repodata.** `repodata.json` lists every package of a subdir with its `sha256`, `md5`, `size`,
+`depends` and, for most, `timestamp` (milliseconds since 1970). It is large: on 2026-12-04
+conda-forge's `linux-64/repodata.json` was 477 MB plain and 61 MB as `repodata.json.zst`
+(64 MB as `.bz2`), its `noarch` 199 MB plain, and `pkgs/main`'s `linux-64` 139 MB. anaconda.org
+serves it gzip-coded with a weak `ETag`, the `.zst` and `.bz2` files plain with a strong one,
+all with `Cache-Control: max-age=1200`; repo.anaconda.com with `max-age=30`. conda, mamba and
+micromamba ask for `repodata.json.zst` first and fall back to `repodata.json`; `current_repodata.json`
+is a smaller copy with only each package's newest builds. The plain JSON forms are compressible
+(the core stores the coding upstream sent and derives the others, see *The fetcher*); the `.zst`
+and `.bz2` files are compressed already and travel as they are. Each is fresh for `repodata_ttl`,
+then revalidated with its validators, so a subdir that has not changed costs a 304. Repodata is
+never read or parsed by the cache: whole, conda-forge's would not fit any sensible memory cap.
+micromamba sends a `HEAD` for `repodata.json.zst` in each subdir before it decides whether to use
+shards or which form to fetch; cached like a `GET`, that probe filled 91 MB of linux-64's and
+noarch's `.zst` on the test VMs that no client then asked for (and would again whenever a
+revalidation found them changed). So a `HEAD` of a repodata path is passed through: one small
+upstream request, nothing stored.
+
+**JLAP.** conda can fetch `repodata.jlap`, a log of JSON patches to `repodata.json`, with `Range`
+requests for its tail (an experimental option of conda's, not its default). Neither anaconda.org
+nor repo.anaconda.com publishes one (404 on 2026-12-04 for conda-forge's and `pkgs/main`'s). The path is served as a mutable document when a channel
+has one (the core answers ranges from the stored entry), else 404 is remembered and conda falls
+back to the whole file.
+
+**Sharded repodata** (CEP 16). A subdir's `repodata_shards.msgpack.zst` (zstd-compressed
+MessagePack) maps each package name to the SHA-256 of its shard, `<shards_base_url><sha256>.msgpack.zst`
+(relative to the index), which holds that package's records as `repodata.json` has them
+(`packages`, `packages.conda`, `removed`), digests as bytes. On 2026-12-04 conda.anaconda.org
+served them for conda-forge and bioconda (conda-forge's `linux-64` index: 584 KB, 14,393 packages;
+numpy's shard 65 KB), with `shards_base_url` empty, so shards sit beside the index; repo.anaconda.com
+served none (404). conda (with the libmamba and rattler solvers), mamba 2.6 and later, and pixi use
+shards by default where a channel has them, and fetch only the shards of the packages a solve
+needs instead of the whole repodata. A shard is immutable, and its name is its digest: the core
+verifies it as it is fetched. The index is fresh for `shard_index_ttl` (CEP 16 suggests a
+`max-age` of a minute to an hour). conda does not check a shard against its name; the cache does.
+
+**Packages.** A package file never changes (a rebuild gets a new build string or number), so it
+is immutable. Its `sha256` is in its record, which the request alone cannot name, and reading the
+repodata for it is out of the question (above). So each package's plan names, as the document its
+digest is in (`Protocol::checksum_documents`), the cache's own path `/<channel>/<subdir>/_shard/<name>`
+(`<name>` read from the file name: its stem split at the last two `-`, which a version or a build
+never holds). That path is `Class::Dependent`: planned from the subdir's shard index, which names
+the shard's digest, so it resolves to the shard's own plan. The core fetches it beside the
+package, through the cache like any client's request for them (one index per `shard_index_ttl` and
+one shard per package name, coalesced and kept), reads the file's record (`packages.conda` for a
+`.conda`, `packages` for a `.tar.bz2`), and refuses to store or serve a package whose bytes are not
+its `sha256`. This needed one core change: a checksum document may be `Class::Dependent`, its
+dependency fetched as any request's is (and the same for the listing a minimum release age dates
+an artefact by, below). A package the index or its shard does not name, a channel without shards
+(`pkgs/main`), or an index or shard out of reach leaves the package unverified by the cache;
+every client checks a package's `sha256` (or `md5`) from the repodata it read itself. A hit reads
+neither.
+
+**Minimum release age.** A package is judged per file by its record's `timestamp` in its shard
+(milliseconds; a value below 10^11 is read as seconds); see *Minimum release age* for the table.
+Listings are not filtered: repodata is too large to rewrite whole, and a filtered shard would no
+longer match its name, which the index gives and a client may check. So a held build is still in
+the metadata a resolver reads, and an install that picks it fails at the download (404, "withheld
+by min_age"); the policy keeps it out of every environment, and a client's own setting (pixi's
+`exclude-newer`) steers its resolver. A record without a `timestamp` cannot be judged and is held,
+and so is every package of a channel without shards.
+
+**Clients.**
+- conda, mamba and micromamba, in `.condarc`: `channel_alias: https://cache.example.org/conda`
+  makes every channel named by its name (`-c conda-forge`, `channels: [conda-forge]`) resolve
+  below the cache; `custom_channels` does it for some channels alone. Anaconda's `defaults` come
+  from a second cache whose upstream is `https://repo.anaconda.com`:
+  `default_channels:\n  - https://cache.example.org/anaconda/pkgs/main\n  - https://cache.example.org/anaconda/pkgs/r`.
+  A channel can also be named by its full URL: `-c https://cache.example.org/conda/conda-forge`.
+- pixi, in `~/.pixi/config.toml` (or a workspace's `.pixi/config.toml`): `[mirrors]\n"https://conda.anaconda.org" = ["https://cache.example.org/conda"]`,
+  so the lock file keeps naming conda.anaconda.org while every fetch goes through the cache;
+  `defaults` the same way, `"https://repo.anaconda.com" = ["https://cache.example.org/anaconda"]`.
+- The URLs in an explicit spec (`conda list --explicit`) and a lock file name where a package was
+  fetched from; through the cache they name the cache, with the same `sha256` as a direct install.
+
+**On the test VMs** (`tests/e2e/conda.sh`, 2026-12-04, micromamba 2.10.0 and pixi 0.84.2,
+`python=3.13 numpy pandas` from conda-forge, 34 packages): micromamba read sharded repodata,
+the two subdirs' shard indexes and 1,698 shards. A create straight from conda.anaconda.org took
+14.0 s; through an empty cache 15.0 s (104.6 MB from upstream: 1,734 requests, each object once),
+warm 6.6 to 7.7 s with nothing fetched upstream. Every package had the same file name and SHA-256
+as the direct create, its record's, at the cache's URL. pixi installed the direct `pixi.lock`
+through a `[mirrors]` entry and left it unchanged. 16 creates at once on an empty store, each
+with its own package and shard cache, took 61.8 s for the same environment: 27,808 client
+requests, 1,734 upstream, each object once (19,356 shard requests and 10 package requests
+joined a fetch under way). `repodata.json.zst` through the cache matched the upstream's (61.5 MB
+linux-64 in 1.3 s cold, 0.5 s warm); `repodata.json` came from upstream gzip-coded (76.0 MB) and
+its zstd and brotli variants (78.0 MB and 84.4 MB) were derived in the background once it was
+stored (not yet ten seconds later: clients asking only zstd got it decoded meanwhile).
+With a 30-day `min_age`, a 14-hour-old `libzlib` build was refused, an old `_openmp_mutex` served,
+and a create failed at its downloads with micromamba's "status 404".
+
+**Anaconda's terms.** Anaconda's terms of service govern who may use the `defaults` channels
+(repo.anaconda.com) and on what terms; caching them does not change that, and whether a
+deployment may is for its operator to settle. conda-forge, bioconda and the other community
+channels on anaconda.org are not under those terms.
+
+**Checked against:** conda's documentation (channels, `channel_alias`, `default_channels`,
+`custom_channels`, mirroring; sharded repodata: the index at `<subdir>/repodata_shards.msgpack.zst`,
+shards at `<shards_base_url><sha256>.msgpack.zst`, the fallback to `repodata.json` without one,
+shards not checked against their names, `repodata_use_shards`), CEP 16 (the index's and shards'
+format, digests as bytes, `Cache-Control: immutable` for shards), CEP 15 (`base_url`), mamba
+2.6.0's release notes (`use_sharded_repodata`, on by default), pixi's configuration reference
+(`[mirrors]`, `[repodata-config] disable-sharded`); conda.anaconda.org and repo.anaconda.com on
+2026-12-04 (the files, sizes and response fields above; packages answered directly, no redirect);
+the clients through the cache (`tests/e2e/conda.sh`).
+
 ## RubyGems
 
 `cachedaddy-proto-rubygems`, `type = "rubygems"`: a read-only pull-through cache of a gem server
@@ -4927,8 +5098,8 @@ which the cache does not serve.
   (`cachedaddy-dns-cloudflare`) with an API token. Amazon Route 53
   (`cachedaddy-dns-route53`), signed with Signature Version 4.
   A renewed certificate is swapped in without a restart.
-  TLS uses rustls's `ring` provider (no C toolchain or CMake to build), with ALPN offering `h2`
-  and `http/1.1`.
+  TLS uses rustls's `aws-lc-rs` provider, with ALPN offering `h2` and `http/1.1`, and
+  post-quantum key exchange everywhere (X25519MLKEM768; see *Post-quantum key exchange*).
 - **Listeners** serve HTTP/1.1 and HTTP/2 on every listener: by ALPN over TLS, by HTTP/2's
   connection preface on plain TCP (prior knowledge). A plain HTTP/1 connection is served by the
   core's own HTTP/1 path (`listener/h1.rs`) for as long as its requests are `GET` or `HEAD`
@@ -5073,10 +5244,10 @@ which the cache does not serve.
     `GetChange` is polled every 2 s until `INSYNC`, which means every Route 53 nameserver has
     it: the provider declares `reports_propagation` and the core skips its own check. Removing
     it `UPSERT`s the rest, or `DELETE`s the set with its last value. Changes to a set are made
-    one at a time. Requests are signed with Signature Version 4 by a small signer on ring,
+    one at a time. Requests are signed with Signature Version 4 by a small signer on aws-lc-rs,
     tested against AWS's published suite, rather than the AWS SDK: `aws-config` with
-    `aws-sdk-route53` resolve to 200 crates including `aws-lc-sys` (a C and CMake build),
-    where the provider needs 53, all already in the build. Credentials: the settings, else
+    `aws-sdk-route53` resolve to 200 crates, where the provider needs 53, all already in the
+    build. Credentials: the settings, else
     the environment, else the shared credentials file. IAM: `route53:ChangeResourceRecordSets`
     and `route53:ListResourceRecordSets` on the hosted zone, `route53:GetChange`, and
     `route53:ListHostedZonesByName` without `hosted_zone_id`.
@@ -5185,12 +5356,159 @@ which the cache does not serve.
     process, and with Pebble on the test VMs, for a wildcard and its apex two levels below the
     zone.
 - **Access**: anonymous by default; allowlists of address prefixes per listener and per cache
-  (an IPv4 client seen through a dual-stack socket matches its IPv4 prefix); optional per-cache
+  (an IPv4 client seen through a dual-stack socket matches its IPv4 prefix; see *IPv6*); optional per-cache
   client authentication, below, with prefixes that may skip it (`anonymous_from`). A request must pass the allowlists *and* the cache's auth.
   A cache may also be kept to some listeners (`listeners`; see *Configuration*, *Caches per
   listener*), so a plain-HTTP listener for apt does not expose the rest in plain text.
 - **Actions cache**: every request's job token (a JWT) is verified against GitHub's published
   keys (fetched and cached), and its claims scope the request to repository and branch.
+
+### Post-quantum key exchange
+
+Every TLS connection cachedaddy accepts or makes agrees its keys with **X25519MLKEM768**, the
+hybrid of X25519 and ML-KEM-768 (draft-ietf-tls-ecdhe-mlkem, group `0x11ec`; what OpenSSL 3.5,
+Go, Chrome, Firefox and Cloudflare offer first). What is post-quantum is the **key exchange**: it
+protects recorded traffic from being decrypted later by a quantum computer ("harvest now, decrypt
+later"). **Certificates stay classical** (ECDSA or RSA; public CAs issue no post-quantum ones):
+forging a signature would need a quantum computer during the handshake, not years after it, so
+the signature can wait for post-quantum certificates without exposing today's traffic. Being a
+hybrid, the group is at least as strong as X25519 alone.
+
+The TLS provider is rustls's `aws-lc-rs` (AWS-LC), since `ring` has no ML-KEM; `cachedaddy-tls`
+builds every configuration, so the groups are chosen in one place. Building it needs a C compiler
+only: `aws-lc-sys` compiles AWS-LC with the `cc` crate, without CMake, Go or NASM on Linux, from
+pregenerated bindings for x86_64 and aarch64 (no bindgen), so development machines, CI and the image's
+build stage (`gcc` natively, `gcc-aarch64-linux-gnu` for arm64) need nothing new. Checked: a
+release build on a test VM with no CMake installed. ring is gone from the build: nothing depends
+on it (`cargo tree -i ring` finds no path; `Cargo.lock` names it only as an optional dependency of
+crates whose `ring` features are off). The HMACs, digests and signature checks that used ring
+(replica signatures, SigV4, TSIG, JWT and job-token signatures) use aws-lc-rs's ring-compatible
+modules.
+
+**Listeners** accept, per listener, `tls.key_exchange`:
+
+- `pq-only` (the default): X25519MLKEM768 alone, over TLS 1.3 (the group exists only there). A
+  client that offers no X25519MLKEM768, or TLS 1.2 alone, fails the handshake
+  (`handshake_failure` or `protocol_version`) and is counted.
+- `pq-first`: X25519MLKEM768 for clients that offer it, else X25519, P-256 or P-384, and TLS 1.2
+  too: the escape hatch for clients whose TLS library has no ML-KEM yet (see the table below).
+  The client's preference decides among groups both offer, as TLS 1.3 says.
+
+```toml
+[[listener]]
+address = "[::]:443"
+tls = { certificate = "main" }                 # pq-only
+
+[[listener]]
+name = "legacy"
+address = "[::]:8443"
+tls = { certificate = "main", key_exchange = "pq-first" }
+```
+
+Each listener logs the mode in effect when it starts and on every reload
+(`TLS key exchange: X25519MLKEM768 only, over TLS 1.3; a client without it is refused`), and
+counts its handshakes: `cachedaddy.tls.handshakes` (by `listener` and `group`, one of
+`X25519MLKEM768`, `X25519`, `secp256r1`, `secp384r1`, `other`) and `cachedaddy.tls.refused` (by
+`listener`: handshakes failed for want of a shared group or of TLS 1.3). A refusal is also logged
+at `DEBUG`. Counting is two atomic additions per handshake, nothing per request.
+
+**The internal listener and its client** (`[internal.tls]`, *Streaming between replicas*) are
+`pq-only`, with no setting: both ends are cachedaddy.
+
+**Outbound clients** offer `[outbound] key_exchange`: `pq-first` by default (X25519MLKEM768 first,
+the classical groups after it for a server without it), or `pq-only`, which refuses such a
+server. A cache's `fetch.upstreams` may set `key_exchange` per upstream URL prefix, for that
+upstream's requests, redirects and parts:
+
+```toml
+[outbound]
+key_exchange = "pq-first"        # the default; "pq-only" for every client
+
+[[cache]]
+name = "pypi"
+type = "pypi"
+hosts = ["pypi.cache.example.org"]
+fetch.upstreams."https://files.pythonhosted.org" = { key_exchange = "pq-only" }
+```
+
+A pq-first client sends key shares for X25519MLKEM768 and for X25519 (the hybrid's own X25519
+half, so no second key is made), so a classical server answers without a retry. Each outbound
+handshake is counted in `cachedaddy.tls.client.handshakes` by `client` (`upstream`, `s3`,
+`acme`, `dns-cloudflare`, `dns-acmedns`, `dns-route53`, `exporter`, `replica`, `jwt`), `host` and
+`group`: a classical `group` is a fallback, and the first per client and host is warned of
+(`TLS fell back to classical key exchange: the server offers no X25519MLKEM768`). Under
+`pq-only` a refusal (the server's `handshake_failure`) is counted in
+`cachedaddy.tls.client.refused` (by `client`, `host`) and warned of once per host. Hosts are those
+the configuration names, and redirects only reach the ones `redirect_hosts` allows, so `host`
+mints no series per request.
+
+How each client is given the configuration (and where a crate offers no hook):
+
+| Client | Crate | Hook | Counted |
+|---|---|---|---|
+| Upstream fetches | hyper-rustls | `with_tls_config`: a pool per connect timeout and key exchange | by `Observed`, which reads each new connection's group (`MaybeHttpsStream` → `negotiated_key_exchange_group`) with the URI's host |
+| ACME | instant-acme | its `HttpClient` trait: our hyper-rustls client replaces its `DefaultClient`, which takes no configuration | `Observed` |
+| DNS providers (Cloudflare, acme-dns, Route 53) | hyper-rustls | `with_tls_config` | `Observed` |
+| OTLP, Loki, Sentry exporters | the core's hyper client | `with_tls_config` (the exporters only encode; the core sends) | `Observed` |
+| Replica streaming | hyper-rustls | `with_tls_config`, always `pq-only` | `Observed` |
+| S3 (object_store) | reqwest (`rustls-no-provider`) | none in `ClientOptions`; reqwest takes the process-default `CryptoProvider`, which the S3 store installs with the `[outbound]` groups (`with_http_connector` would mean rebuilding every client option object_store sets, address shuffling included) | by the groups themselves (`observed_provider`: each counts the key exchange it completes), as `s3` with the endpoint's host; a `pq-only` refusal shows only as the store's error |
+| JWT and job-token key fetches | reqwest | `tls_backend_preconfigured` with a configuration of ours (the system's roots, as reqwest verifies them) | `observed_provider`, as `jwt` with the issuer's host |
+| PostgreSQL (sqlx) | sqlx `tls-rustls-aws-lc-rs` | **none**: sqlx builds its `ClientConfig` from `aws_lc_rs::default_provider()` itself. With rustls's `prefer-post-quantum` feature (on) that offers X25519MLKEM768 first, so it is `pq-first`; `pq-only` cannot be enforced and fallbacks are not counted | not counted |
+
+The smallest route for sqlx is upstream: a feature (or `PgConnectOptions` setting) that takes the
+process-default provider, as reqwest's `rustls-no-provider` does, or an `Arc<ClientConfig>`.
+Until then a `pq-only` `[outbound]` does not reach PostgreSQL; run it over a private network or
+TLS that the database's side requires.
+
+**Clients, as they come.** Every common client on Ubuntu 26.04 reached a `pq-only` listener
+through the cache and agreed X25519MLKEM768 (counted by the listener), but podman: its Go build
+keeps ML-KEM off. Checked on the test VMs (2026-12-04), fetching through the cache:
+
+| Client | Version | TLS | Against `pq-only` | Escape hatch |
+|---|---|---|---|---|
+| openssl s_client | 3.5.5 | OpenSSL 3.5.5 (X25519MLKEM768 first in its default groups) | X25519MLKEM768 | |
+| curl | 8.18.0 | OpenSSL 3.5.5 | X25519MLKEM768 | |
+| pip | 25.1.1 (Python 3.14) | `ssl`, OpenSSL 3.5.5 | works | |
+| uv | 0.13.12 | rustls, or `--native-tls` | works, both | |
+| npm | 9.2.0 (Node 22.22.1) | OpenSSL 3.5.5 | works | |
+| cargo | 1.100.0 | libcurl, OpenSSL 3.5.5 | works | |
+| go (`go mod download`) | 1.27.4 | crypto/tls (ML-KEM on by default since 1.24) | works | |
+| Java `HttpClient`, Maven | JDK 25.0.5.1, Maven 3.9.12 | JSSE | works | |
+| apt | 3.2.1 | OpenSSL 3.5.5 | works | |
+| podman | 5.7.0 (built with Go 1.25.0) | crypto/tls, ML-KEM off (`tlsmlkem=0`: Go keeps a module's defaults for the Go version its `go.mod` names) | **refused** (`remote error: tls: handshake failure`) | `GODEBUG=tlsmlkem=1` on the client (checked: pulls), or `key_exchange = "pq-first"` on the listener (checked: pulls with X25519) |
+| older clients: `openssl -groups X25519`, `curl --curves X25519`, TLS 1.2 only | | | **refused** (`handshake_failure`, `protocol_version`), counted | `pq-first` (checked: X25519 and TLS 1.2 accepted) |
+
+`tests/e2e/pq-tls.sh` runs these checks (and the upstream ones below) against a unit of its own.
+Not installed on the test VMs, so not checked: containerd (Go, like podman: ML-KEM on only when
+built with a `go.mod` of Go 1.24 or later, else `GODEBUG=tlsmlkem=1`), and .NET (`SslStream` uses
+the system's OpenSSL on Linux, 3.5 on Ubuntu 26.04, which offers it; older systems' OpenSSL 3.0 to
+3.4 do not, so `pq-first` for those). A client on an OpenSSL before 3.5, GnuTLS, Go before 1.24,
+or an older JDK has no X25519MLKEM768: give it a `pq-first` listener of its own, as above.
+
+Upstreams, checked from the test VMs the same day: files.pythonhosted.org, pypi.org,
+index.crates.io, static.crates.io, repo.maven.apache.org, proxy.golang.org, deb.debian.org and
+objects.githubusercontent.com agree X25519MLKEM768; registry.npmjs.org, registry-1.docker.io,
+github.com, ftp.gnu.org and archive.apache.org do not, so their fetches are counted fallbacks
+under `pq-first` and refused under `pq-only`.
+
+**Cost.** Measured on a test VM (QEMU vCPU with AES-NI and AVX2 but no PCLMULQDQ), one core, full
+TLS 1.3 handshakes in memory with a P-256 certificate, no resumption (the median of three runs of
+`crates/cachedaddy-tls/examples/handshakes.rs`; the ring row with ring's provider put in its
+place):
+
+| Provider and group | Server µs per handshake | Server handshakes/s per core | Client µs | Bytes exchanged |
+|---|---|---|---|---|
+| ring, X25519 (before) | 127 | 7,900 | 219 | 1,150 |
+| aws-lc-rs, X25519 | 109 | 9,170 | 205 | 1,158 |
+| aws-lc-rs, X25519MLKEM768 | 131 | 7,600 | 247 | 3,430 |
+
+The hybrid costs the server about 20 µs per full handshake over X25519 on the same provider (a
+sixth fewer handshakes per core) and about 2.3 KB more on the wire (ML-KEM's 1,184-byte key share
+and 1,088-byte ciphertext), which leaves it within 4% of what ring's X25519 cost before. A
+handshake happens once per connection, and clients keep connections alive. Sealing records, the
+part of a TLS hit that grows with the body, got faster with the provider: AES-256-GCM in 16 KiB
+writes, 174 MB/s per core on ring and 490 MB/s on aws-lc-rs on the same VM (ring has no fast
+GHASH without PCLMULQDQ). The release binary grows by 1.7 MB (37.3 MB to 39.0 MB stripped).
 
 ### Client authentication
 
@@ -5449,7 +5767,7 @@ principal, or `anonymous`): those series are bounded. A name a client sent is ne
 attribute, and neither is one a token names (a JWT's claim), which only the access line carries.
 
 **Admin (R43).** The admin listener (`/livez`, `/readyz`, `/startupz`, `/metrics`, `/stats`,
-`/stats/top`, `POST /purge`, see *Eviction*, and its own `OpenAPI` document, `/openapi.json` and
+`/stats/top`, `POST /purge`, see *Eviction*, `POST /log-level`, see *Log levels*, and its own `OpenAPI` document, `/openapi.json` and
 `/openapi`, see *Self-description*) is local by default and has its own `allow`. `[admin] auth` names `[[auth]]`
 schemes, as a cache does; with it, `/metrics` and the stats API need a credential one of them
 allows, read and checked as above (the same three forms, a `Basic` challenge with realm
@@ -5530,6 +5848,110 @@ Maven's `<server>`, in `settings.xml`'s `<servers>`, its `<id>` the mirror's:
 </server>
 ```
 
+## IPv6
+
+cachedaddy serves, fetches and stores over IPv6 as over IPv4, and on hosts and clusters with
+either family alone.
+
+**Listeners.** An address is a socket address, an IPv6 one in brackets: `[::]:443`,
+`[2001:db8::10]:443`. A listener on `[::]` takes both families on one socket: `IPV6_V6ONLY` is
+turned off explicitly, whatever the system's `net.ipv6.bindv6only`, and an IPv4 client arrives as
+`::ffff:a.b.c.d`, which is logged, counted and matched as the IPv4 address. This is the default,
+and the examples' and the chart's. `ipv6_only = true` makes a listener on an IPv6 address take
+IPv6 alone, so a second listener on `0.0.0.0` and the same port can take IPv4 (with its own
+allowlist or certificate):
+
+```toml
+[[listener]]                 # both families (the default)
+address = "[::]:443"
+
+# or one listener per family:
+[[listener]]
+address = "[::]:443"
+ipv6_only = true
+[[listener]]
+address = "0.0.0.0:443"
+```
+
+Listeners that would take each other's connections are refused at load: the same port and
+address, or a wildcard and an address it covers (`[::]` covers IPv4 too, unless `ipv6_only`), so
+`[::]:443` beside `0.0.0.0:443` names the fix. The admin and internal listeners are dual-stack on
+`[::]` the same way. On a host whose kernel has IPv6 turned off (`ipv6.disable=1`), a listener on
+`[::]` that is not `ipv6_only` listens on `0.0.0.0` instead and says so, so one configuration
+serves hosts with and without IPv6. A socket systemd passes (`LISTEN_FDS`, `ListenStream=[::]:443`)
+keeps the `IPV6_V6ONLY` it was bound with, which systemd sets from the unit's `BindIPv6Only=`
+(`default` follows the sysctl): on `[::]`, one that disagrees with the listener's `ipv6_only` is
+refused at start, naming `BindIPv6Only=both` or `ipv6-only` (on a particular IPv6 address the
+kernel makes every socket IPv6-only, so there is nothing to agree on). The handover binds `[::]` with the same
+setting in the new process, so the two share the port. Link-local listener addresses
+(`[fe80::1%eth0]`) cannot be written: a socket address in the configuration has no zone.
+
+**Client addresses.** The access log's `client`, the request span's `client.address`, the
+refused-credential limit (per IPv6 `/64`), the stats history's `[stats] clients` and every
+allowlist see an IPv6 address in its canonical form and an IPv4 address seen through `[::]` as
+IPv4. Prefixes are written `2001:db8::/32`; an IPv4-mapped prefix (`::ffff:10.0.0.0/104`) is
+taken as the IPv4 prefix it maps (`10.0.0.0/8`). `allow`, `anonymous_from`, `trusted_proxies`
+and `fetch.redirect_private` take IPv6 prefixes alike. Behind a proxy, `Forwarded` gives an IPv6
+node quoted and bracketed, with or without a port (`for="[2001:db8::7]:4711"`, RFC 7239), and
+`X-Forwarded-For` bare (`2001:db8::7`) or bracketed with a port; a forwarded host may be an IPv6
+literal (`host="[2001:db8::1]:8443"`).
+
+**Hosts and URLs.** A request's authority may be an IPv6 literal (`Host: [2001:db8::1]:8080`):
+it is normalised to its canonical form, routes to a cache whose `hosts` lists that address
+(written without brackets, `hosts = ["2001:db8::1"]`, any spelling), and makes a `base_url` with
+the brackets (`http://[2001:db8::1]:8080`), so every rewritten document (npm, PyPI, Composer,
+Helm and the rest) links to a valid URL. A literal with a zone, or without brackets, is no
+authority (400). Clients differ: curl, pip and apt take a bracketed literal; npm (9 and 11)
+does not (it looks the bracketed text up as a name), so give an npm registry a name with an AAAA
+record.
+
+**Upstreams.** An upstream URL may name an IPv6 literal (`http://[2001:db8::5]:8080/`), and
+`fetch.upstreams` keys match it, with or without a port. The dialer resolves a name's A and AAAA
+records in the system's order (RFC 6724), leaves out every address of a family this host has no
+route to (so an IPv4-only host never waits on an AAAA record, nor an IPv6-only one on an A), and
+races the families as *The fetcher* describes. A redirect between two spellings of one IPv6
+address stays on the upstream's host; `fetch.redirect_hosts` may list an IPv6 address
+(canonical, without brackets). The redirect guard refuses IPv6 loopback, unspecified, unique
+local, link-local, site-local and multicast addresses, the local-use NAT64 prefix
+`64:ff9b:1::/48` (whose layout only the network knows), and judges an IPv4 address inside IPv6
+(mapped, or translated under `64:ff9b::/96`) as that address: through NAT64 a public IPv4
+upstream is reached and a private one refused. A network's own NAT64 prefix goes in
+`fetch.nat64_prefixes` (RFC 6052's lengths: /32, /40, /48, /56, /64, /96), and addresses under it
+are judged the same way; an IPv4 prefix in `fetch.redirect_private` also allows its addresses
+behind NAT64. Upstream fetches never go through an HTTP proxy.
+
+**Stores and services.** PostgreSQL takes an IPv6 address as `host` (bare) or in a `url`
+(bracketed); S3 an endpoint with an IPv6 literal (`http://[2001:db8::10]:9000`) in path style,
+the default (virtual-hosted style is refused for an IP endpoint, since no bucket name can go in
+front of an address); exporters' endpoints, the Sentry DSN, the ACME directory, the DNS
+providers' APIs and an RFC 2136 `server` (`[2001:db8::53]:53`) likewise. ACME's propagation
+check asks each authoritative nameserver at the addresses this host has a route to, so an
+IPv6-only host waits on the nameservers' AAAA addresses and an IPv4-only one on their A
+addresses. Replicas advertise `[address]:port` (`[internal] advertise`; a bare address takes the
+listener's port), sign that authority, and stream over IPv6 as over IPv4.
+
+**Tests.** In process, on `[::1]` (a test without IPv6 loopback passes, printing `SKIPPED`):
+dual-stack and IPv6-only listeners, sockets passed with either `IPV6_V6ONLY`, IPv6 hosts and
+`base_url`, forwarded IPv6 clients and hosts with v6 allowlists and `anonymous_from`, the
+NAT64 guard, and the configuration checks. Checked on the test VMs, over unique local addresses
+on one network segment (`tests/e2e/ipv6.sh`):
+- Two replicas on `[::]` with PostgreSQL (`hostaddr`, TLS) and S3 (`http://[...]:9000`) reached
+  over IPv6 alone, an upstream bound to an IPv6 address alone: curl (by literal, a second
+  spelling, and IPv4 through the same socket, logged as IPv4), pip and apt by literal, npm by a
+  name with only an AAAA record; an allowlist by IPv6 address admitting and refusing; nginx over
+  IPv6 setting `Forwarded: for="[...]"`, the forwarded client judged by its prefix; a second
+  replica streaming an object in flight from the first over `[...]:9465`, the bytes equal.
+- systemd-socket-activate on `[::]`, served over both families; the same socket with
+  `ipv6_only = true` refused; a handover on `[::]` with 400 requests over both families during
+  it, none failed.
+- k3s 1.34 single-stack IPv6 (pods and Services IPv6 alone, `ipFamilyPolicy: SingleStack`): two
+  pods ready through their probes, the client and admin Services answering an in-cluster client
+  by name, a NodePort from another host, and one pod streaming from the other by its advertised
+  `http://[<pod IP>]:9465`.
+- NAT64 (tayga, a network-specific `/96`): an IPv4-only upstream reached through it; with the
+  prefix in `fetch.nat64_prefixes`, a redirect to a private IPv4 address behind it refused and
+  one to a public address followed; without it, both refused as unique local.
+
 ## Observability
 
 | Signal | Default | When configured |
@@ -5558,7 +5980,7 @@ their host; the host is in the warning, not an attribute, since upstream chooses
 `result` and, when allowed, `principal`; see *Client authentication*), `cachedaddy.replica.streams`
 (with `result`) and `cachedaddy.replica.fallbacks` (with `reason`), and without `cache`
 `cachedaddy.replica.refusals` (with `reason`; see *Streaming between replicas*), `cachedaddy.min_age.withheld` (with `what`
-and `mode`; see *Minimum release age*). The request counters (`hits`, `misses`,
+and `mode`; see *Minimum release age*), and the TLS handshakes: `cachedaddy.tls.handshakes` (by `listener`, `group`), `cachedaddy.tls.refused` (by `listener`), `cachedaddy.tls.client.handshakes` (by `client`, `host`, `group`) and `cachedaddy.tls.client.refused` (by `client`, `host`; see *Post-quantum key exchange*). The request counters (`hits`, `misses`,
 `revalidations`, `not_modified`, `stale`, `revalidate_timeouts`, `coalesced`, `negative_hits`)
 count clients' requests only, so a hit ratio from them is the clients': a document the cache
 reads for another request is counted in `cachedaddy.lookups` instead, by `kind` (`dependency`:
@@ -5624,6 +6046,40 @@ minimum release age did: `filtered` or `withheld`, and how many versions it held
 *Minimum release age*), `principal`
 (who a cache's auth schemes allowed, absent otherwise), `client` (the resolved address) and `trace_id`: the incoming W3C `traceparent`'s trace id when valid, else a
 fresh one.
+
+### Log levels
+
+`[log] level` is one of four modes, each emitting its level and the more severe:
+
+| Mode | What it emits |
+|---|---|
+| `error` | failures that lose work or refuse a request: a request that failed, a store or upstream that cannot be used, a panic |
+| `warning` (or `warn`) | also what an operator should look at though serving goes on: a refused reload, a failed export, a full disk, a changed log level |
+| `info` (default) | also the access line of every request (target `cachedaddy::access`) and the process's life: starting, listening, reloads, draining |
+| `debug` | also detail for finding a problem: connections closed early or refused by an allowlist, fetches streamed between replicas, an admin request allowed |
+
+`trace` adds the libraries' own detail, for developers. `tracing` filter directives are the
+advanced form (`warn,cachedaddy::access=info` keeps the access lines at `warning`); a bare word
+that is not a mode is refused, since it is more often a misspelt mode than a target.
+
+The access lines are `info`, so `warning` and `error` leave them off stdout; `[log] access = false`
+leaves them off at every level. Exporters see what the process's level passes, then filter by
+their own `level` and `access` (see *Exporters*): at `warning`, no access line reaches them.
+
+**Changing it while running.** `serve --log-level` overrides the configuration, on every reload
+too. A reload (SIGHUP) applies a changed `[log] level`. `POST /log-level?level=debug&for=10m` on the
+admin listener sets a level for a while (`for` at most `24h`, so nobody leaves `debug` on by
+accident) and answers the level in force, the configured one and when it comes back
+(`LogLevel` in the admin API's document); like `/purge` it needs `[admin] auth`, and is refused
+without it. Each change is logged at warn with who asked (the principal and the client) before it
+applies, so a change to `error` is still seen; the return to the configured level is logged once
+it applies. A reload that changes `[log] level` ends a temporary level; one that does not leaves it
+running.
+
+**Cost.** Both filters (stdout's and the exporters') sit behind `tracing-subscriber`'s reload
+layer, and a change rebuilds the call sites' interest, so a level left out still costs nothing at
+its call site (the static max-level check: 0 ns measured per disabled `debug!`). A line that is
+written pays the reload layer's read lock, about 20 to 40 ns on a 1.2 µs JSON access line.
 
 ### Exporters
 
@@ -6059,20 +6515,21 @@ secrets as `"<redacted>"` (or `"<redacted, read from /path>"`, see *Secrets from
 
 | Section | Keys |
 |---|---|
-| `[log]` | `format`: `json` (default) or `pretty`, overridden by `serve --log-format`; `level`: `info` (default) or `tracing` filter directives; `access` (default `true`): whether stdout gets the access lines (exporters choose theirs with their own `access`) |
+| `[log]` | `format`: `json` (default) or `pretty`, overridden by `serve --log-format`; `level`: a mode, `debug`, `info` (default), `warning` (or `warn`) or `error` (`trace` too, for developers), or as an advanced use `tracing` filter directives (`info,cachedaddy::fetch=debug`); overridden by `serve --log-level`, applied by a reload, and changed for a while by `POST /log-level` (see *Log levels*); `access` (default `true`): whether stdout gets the access lines when the level shows them (exporters choose theirs with their own `access`) |
 | `[limits]` | `memory`: the memory cap (default `1GiB`); `max_size`: the global storage budget (optional) |
-| `[admin]` | `address` (default `127.0.0.1:9464`, local only); `allow`; `auth` (`[[auth]]` names: credentials for all but the probes) and `auth_failures` (as a listener's). Serves `/livez`, `/readyz`, `/startupz`, `/metrics`, `/stats`, `/stats/top`, `/openapi.json`, `/openapi`, and with `auth` `POST /purge`; never a client listener's address |
+| `[admin]` | `address` (default `127.0.0.1:9464`, local only); `allow`; `auth` (`[[auth]]` names: credentials for all but the probes) and `auth_failures` (as a listener's). Serves `/livez`, `/readyz`, `/startupz`, `/metrics`, `/stats`, `/stats/top`, `/openapi.json`, `/openapi`, and with `auth` `POST /purge` and `POST /log-level`; never a client listener's address |
 | `[docs]` | `llms_txt` (default `true`): `/llms.txt` on the client listeners; `openapi` (default `true`): `/openapi.json` and `/openapi` on the client listeners and the admin listener. See *Self-description* |
-| `[internal]` | Streaming between replicas, off when left out; needs `[coordination] type = "postgres"`, whose `owner` it sets. `address`; `advertise` (`host:port`; default `address` unless a wildcard or port 0); `secret` (a secret, at least 32 bytes); `rotating_secret` (a secret, accepted, never signed with); `window` (default `30s`, `1s` to `10m`); `allow`; `tls = { cert, key, ca_file, server_name }`. See *Coalescing*, *Streaming between replicas* |
+| `[internal]` | Streaming between replicas, off when left out; needs `[coordination] type = "postgres"`, whose `owner` it sets. `address`; `advertise` (`host:port`, an IPv6 address bracketed, or a bare IP address taking `address`'s port; default `address` unless a wildcard or port 0); `secret` (a secret, at least 32 bytes); `rotating_secret` (a secret, accepted, never signed with); `window` (default `30s`, `1s` to `10m`); `allow`; `tls = { cert, key, ca_file, server_name }`, post-quantum only both ways (no setting: both ends are cachedaddy). See *Coalescing*, *Streaming between replicas* |
 | `[shutdown]` | `grace`: how long in-flight requests may run after SIGTERM (default `30s`) |
+| `[outbound]` | `key_exchange`: what every connection cachedaddy makes offers, `pq-first` (default: X25519MLKEM768, then classical groups, each fallback counted) or `pq-only`; a cache's `fetch.upstreams` may override it per upstream. Restart-only. See *Post-quantum key exchange* |
 | `[handover]` | Off when left out; Linux only. `socket`: the control socket, an absolute path of at most 96 bytes; `timeout`: how long each step of a handover may take (default `30s`). Every listener binds with `SO_REUSEPORT`; `serve --handover` takes over from the process serving there. See *Shutdown, restart and health* |
-| `[[listener]]` | `name`: what caches' `listeners` call it, unique (default: its `address` as written back, `0.0.0.0:80`, `[::]:443`); `address`; `allow` and `trusted_proxies`: address prefixes; `forwarded_headers`: the family the trusted proxies set, `x-forwarded` (default) or `forwarded`, the other ignored; `tls = { cert, key }`: PEM files, or `tls = { certificate = "<name>" }`: a `[[certificate]]` ACME keeps; plain HTTP without. `max_connections` (default 1024), `max_header_size` (default `64KiB`, 1 KiB to 1 MiB), `header_timeout` (default `30s`), `body_timeout` (default `60s`), `idle_timeout` (default `2m`); `auth_failures = { max, per }`: refused client credentials per address (default 10 per `1m`, see *Client authentication*) |
+| `[[listener]]` | `name`: what caches' `listeners` call it, unique (default: its `address` as written back, `0.0.0.0:80`, `[::]:443`); `address` (`[::]` takes both families); `ipv6_only` (default `false`: IPv6 alone on an IPv6 address, see *IPv6*); `allow` and `trusted_proxies`: address prefixes; `forwarded_headers`: the family the trusted proxies set, `x-forwarded` (default) or `forwarded`, the other ignored; `tls = { cert, key }`: PEM files, or `tls = { certificate = "<name>" }`: a `[[certificate]]` ACME keeps; plain HTTP without; `tls.key_exchange`: `pq-only` (default: clients must offer X25519MLKEM768, over TLS 1.3) or `pq-first` (classical groups and TLS 1.2 accepted too, see *Post-quantum key exchange*). `max_connections` (default 1024), `max_header_size` (default `64KiB`, 1 KiB to 1 MiB), `header_timeout` (default `30s`), `body_timeout` (default `60s`), `idle_timeout` (default `2m`); `auth_failures = { max, per }`: refused client credentials per address (default 10 per `1m`, see *Client authentication*) |
 | `[spool]` | `path`: a directory on local disk for bodies in flight (default `/var/lib/cachedaddy/spool`) |
 | `[touches]` | `interval`: how often last-used times are written (default `60s`) |
 | `[stats]` | `interval`: how often counts are flushed to the metadata store (default `60s`, at least `1s`); `hourly_retention` (default `7d`), `daily_retention` (default `90d`); `max_groups`: groups counted on their own per cache and bucket (default `1000`, the rest `~other`); `clients`: named address prefixes, `{ ci = ["10.1.0.0/16"] }`; `bucket`: an hour's length (default `1h`; shorter only for tests). See *Stats history* |
 | `[min_age]` | `age` (none) and `mode` (`enforce` or `report`): the minimum release age of every cache whose protocol supports one and that sets none of its own (see *Minimum release age*) |
 | `[eviction]` | `interval`: how often the evictor runs (default `5m`, at least `1s`); `low_water`: the percentage of a size limit usage is brought down to once past it (default `95`, 1 to 100); `orphan_grace`: how long an unreferenced blob is kept before it is deleted while the blob store has room (default `10m`); `orphan_grace_min`: the shortest it gets short of room (default `1m`, at least `1s`; an `orphan_grace` shorter than it is the floor instead); with replicas the floor also sets when a read is leased (after half of it) and how long the hot index serves an entry before reading the store again (a quarter, at most a minute), so keep it well above a coordinator round trip and the replicas' clock skew; `free_space_low`: below this much room in the blob store, orphans go early, oldest first, down to `orphan_grace_min` (default `"10%"` of the store's size, 0 to 50, or a size such as `"20GiB"`; `"0%"` turns it off, a full disk still sweeps early); `capacity`: how much the blob store may hold, orphans included, for a store that cannot report its room (S3) or to keep a filesystem store off part of its disk (default none; more than 0, and more than a `free_space_low` given as a size). See *Eviction*, *Short of room* and *Sizing the disk*. The limits are `[limits] max_size` and each cache's `max_size` and `max_idle` |
-| `[[cache]]` | `name`; `type`: the protocol plugin; `hosts`: at least one, the rest aliases; `path_prefix` (default `/`); `listeners`: the `[[listener]]` names it answers on (default every listener; see *Caches per listener*); `allow`; `max_size`; `max_idle`; `max_request_body` (default `1MiB`); `fetch`, a table: `connect_timeout` (`10s`), `response_timeout` (`30s`), `read_timeout` (`60s`), `max_redirects` (`5`, at most 20), `redirect_hosts` (none), `redirect_private` (none: address prefixes a redirect or token realm on another host may reach although not public, see *The fetcher*), `negative_ttl` (the protocol's), `stale_if_error` (`1d`), `revalidate_timeout` (none: wait for every revalidation), `rate_limit_hold` (`1m`: a 429 without `Retry-After`), `max_hold` (`1h`; `0ms` turns holds on upstreams off), `headers` (upstream credentials, secrets), `trace_context` (`false`: send `traceparent` to the upstream's own origin, see *Exporters*), `parts` (`4`, from 1 to 16: connections per object fetched in parts), `part_size` (`16MiB`, at least `1MiB`), `parts_above` (`64MiB`; see *The fetcher*, *Parts*), `upstreams` (none: timeouts per upstream URL prefix, each of the three keys, the rest the table's; see *The fetcher*, *Upstream client*); `job_token`, a table: the cache's job-token validator, `type` and its keys (see below); `auth`: the `[[auth]]` schemes whose principals may use it (none: anonymous); `anonymous_from`: address prefixes admitted without a credential on a cache with `auth` (none; see *Client authentication*); `min_age`, a table: `age`, `mode`, `exempt`, `packages`, each falling back to `[min_age]` (see *Minimum release age*); `deny`: versions never served, `<package>@<version>` or `<package>@*`, and `deny_file`: a file of more, one a line, read again on every reload (see *Version denylist*). Every other key is the plugin's |
+| `[[cache]]` | `name`; `type`: the protocol plugin; `hosts`: at least one, the rest aliases; `path_prefix` (default `/`); `listeners`: the `[[listener]]` names it answers on (default every listener; see *Caches per listener*); `allow`; `max_size`; `max_idle`; `max_request_body` (default `1MiB`); `fetch`, a table: `connect_timeout` (`10s`), `response_timeout` (`30s`), `read_timeout` (`60s`), `max_redirects` (`5`, at most 20), `redirect_hosts` (none), `redirect_private` (none: address prefixes a redirect or token realm on another host may reach although not public, see *The fetcher*), `nat64_prefixes` (none: the network's NAT64 prefixes besides `64:ff9b::/96`, see *IPv6*), `negative_ttl` (the protocol's), `stale_if_error` (`1d`), `revalidate_timeout` (none: wait for every revalidation), `rate_limit_hold` (`1m`: a 429 without `Retry-After`), `max_hold` (`1h`; `0ms` turns holds on upstreams off), `headers` (upstream credentials, secrets), `trace_context` (`false`: send `traceparent` to the upstream's own origin, see *Exporters*), `parts` (`4`, from 1 to 16: connections per object fetched in parts), `part_size` (`16MiB`, at least `1MiB`), `parts_above` (`64MiB`; see *The fetcher*, *Parts*), `upstreams` (none: timeouts and key exchange per upstream URL prefix, each of `connect_timeout`, `response_timeout`, `read_timeout`, the rest the table's, and `key_exchange`, else `[outbound]`'s; see *The fetcher*, *Upstream client*, *Post-quantum key exchange*); `job_token`, a table: the cache's job-token validator, `type` and its keys (see below); `auth`: the `[[auth]]` schemes whose principals may use it (none: anonymous); `anonymous_from`: address prefixes admitted without a credential on a cache with `auth` (none; see *Client authentication*); `min_age`, a table: `age`, `mode`, `exempt`, `packages`, each falling back to `[min_age]` (see *Minimum release age*); `deny`: versions never served, `<package>@<version>` or `<package>@*`, and `deny_file`: a file of more, one a line, read again on every reload (see *Version denylist*). Every other key is the plugin's |
 | `[cache.job_token]`, `type = "github"` | the Actions cache's job-token validator (`cachedaddy-auth-github`): `issuer` (`https://token.actions.githubusercontent.com`, which a runtime token's `iss` must equal exactly); `jwks_url` (none: the issuer's discovery document names it); `jwks_file` (none: a pinned key set for a site without internet access, never fetched, valid until the issuer rotates its keys); `leeway` (`60s`, the clock skew allowed on `exp` and `nbf`); `refresh` (`1h`); `cooldown` (`30s`, the least time between fetches for tokens naming unknown keys); `timeout` (`10s`); `audience` (none: `aud` must be a results-service `vso:` audience; set, exactly this); `repository_owner_ids` and `repository_ids` (numeric ids, as numbers or strings; one of them required unless the cache is reachable only from private prefixes, see *Job tokens*) |
 | `[blob]`, `[metadata]` | `type`, then the plugin's keys. Both required. `type = "fs"`: `path`. `type = "s3"`: see *Blob store*, *S3*. `type = "redb"`: `path`; `cache_size` (default `64MiB`). `type = "postgres"`: `url` (a secret) or `host`, `hostaddr`, `port`, `user`, `password` (a secret), `database`, each else from libpq's `PG*` variables; `schema` (default `cachedaddy`); `tls` (`verify-full`, `verify-ca`, `require`, `disable`; default `verify-full`); `ca_file`; `pool` (`max_connections` 16, `min_connections` 0, `acquire_timeout` `10s`, `idle_timeout` `10m`, `max_lifetime` `30m`, `statement_timeout` `30s`): see *Metadata store* |
 | `[coordination]` | `type`: `in-process` (the default when the section is left out; no keys) or `postgres`: `lease` (default `30s`, at least `1s`), `owner` (what other replicas are told holds a lease; default the host name and process id; with `[internal]`, set from it and refused here), and the connection keys of `[metadata] type = "postgres"`: see *Coalescing* |
@@ -6145,8 +6602,10 @@ and open connections and applies its new settings (allowlists, trusted proxies, 
 header size, timeouts) to connections it accepts from then on; new addresses start serving;
 removed ones stop accepting and drain within the grace period in the background; the new
 `shutdown.grace` applies; the caches' `max_size` and `max_idle` apply to the evictor's next pass
-(a size limit's hysteresis starts afresh). A reload cannot change, and logs as needing a
-restart: a kept listener's `max_connections`, `[admin]`, `[internal]`, `[log]`, `[limits]`, `[spool]`,
+(a size limit's hysteresis starts afresh); a changed `[log] level` applies at once (unless
+`serve --log-level` set it), ending a temporary level `POST /log-level` set, and is logged at warn.
+A reload cannot change, and logs as needing a
+restart: a kept listener's `max_connections`, `[admin]`, `[internal]`, `[log]`'s `format` and `access`, `[limits]`, `[spool]`,
 `[touches]`, `[eviction]`, `[stats]`, `[blob]`, `[metadata]`, `[coordination]` and the exporters. It warns only of those that
 differ from the configuration the process started with (the plugin sections compared as written
 too, since their printed form hides secrets), naming each.
@@ -6736,8 +7195,8 @@ attestations, on a `v*` tag or by hand, never on a pull request, and signs it wi
 attestations.
 
 - **Base: distroless `cc` (Debian 13), the binary linked dynamically against glibc.** The binary
-  needs only glibc, libm and libgcc_s: TLS is rustls with `ring` (no OpenSSL), and the only C it
-  carries is ring's and zstd's, compiled in. `cc` adds those to distroless's `base` (CA
+  needs only glibc, libm and libgcc_s: TLS is rustls with `aws-lc-rs` (no OpenSSL), and the only
+  C it carries is AWS-LC's and zstd's, compiled in. `cc` adds those to distroless's `base` (CA
   certificates, tzdata, `/etc/passwd` with `nonroot`, 65532), with no shell or package manager.
   The CA bundle matters: the S3 client verifies with the platform's roots
   (`rustls-platform-verifier`), the fetcher and PostgreSQL with the roots built in.
@@ -6856,9 +7315,11 @@ are in S3 and metadata and leases in PostgreSQL, refuses an admin listener the p
 reach, and derives the termination grace period from `shutdown.grace` plus the preStop sleep.
 With `internal.enabled` each pod runs the internal listener (`internal.port`, never on the client
 Service) and names its own address in its leases through `CACHEDADDY_INTERNAL__ADVERTISE`: its
-pod IP from the downward API (`internal.advertise: podIP`, the default; IPv4), or its name under
-the headless Service `<release>-internal`, which publishes pods before they are ready
-(`advertise: dns`, with the pod's `subdomain`; for IPv6 or for certificates issued for names).
+pod IP from the downward API (`internal.advertise: podIP`, the default; IPv4 or IPv6, passed
+bare so cachedaddy adds the port and an IPv6 address's brackets), or its name under the headless
+Service `<release>-internal`, which publishes pods before they are ready (`advertise: dns`, with
+the pod's `subdomain`; for certificates issued for names). `service.ipFamilyPolicy` and
+`service.ipFamilies` set the families of all three Services (see *IPv6-only Kubernetes*).
 The shared secret comes from an existing Secret (`internal.secret.name`, `key`, and `rotatingKey`
 while rotating), mounted `0440`; TLS from a cert-manager-shaped Secret (`internal.tls`); an
 optional NetworkPolicy lets only the release's pods reach the internal port. The chart refuses
@@ -6874,6 +7335,44 @@ and delivered a download in flight whole; the replicated shape (two pods, RustFS
 answered 20 concurrent requests for one new file, spread over both pods, with one upstream fetch.
 A Secret mounted with `defaultMode: 0400` was readable too: the kubelet adds the group's read
 bit for the pod's `fsGroup`, so the files are `0440`, owned by root and that group.
+
+#### IPv6-only Kubernetes
+
+A cluster whose pods and Services have IPv6 addresses alone (single-stack IPv6) needs these
+values and nothing else; the defaults of every other key hold:
+
+```yaml
+service:
+  ipFamilyPolicy: SingleStack     # PreferDualStack with [IPv6, IPv4] on a dual-stack cluster
+  ipFamilies: [IPv6]
+internal:
+  enabled: true                   # pods stream to each other by their IPv6 pod IPs
+  advertise: podIP
+  secret: {name: cachedaddy-internal}
+config:
+  listener:
+    - address: "[::]:8080"
+      trusted_proxies: ["fd00:10:42::/56"]   # the ingress controller's pod network
+  cache:
+    - name: pypi
+      type: pypi
+      hosts: ["pypi.cache.example.org"]
+      upstream: "https://pypi.org/simple/"
+      fetch:
+        nat64_prefixes: ["2001:db8:64::/96"]   # only for a network-specific NAT64 prefix
+```
+
+The admin, client and internal listeners are on `[::]`, so the kubelet's probes, the
+ServiceMonitor's scrapes (through the admin Service) and the pods' streams reach each pod at its
+IPv6 address; the leases name `http://[<pod IP>]:9465`, and the replicas sign that authority.
+Upstreams with IPv4 addresses alone are reached through the cluster's DNS64 and NAT64: the dialer
+takes the AAAA records DNS64 synthesises, and the redirect guard judges an address under
+`64:ff9b::/96`, or under a prefix in `fetch.nat64_prefixes`, as the IPv4 address it translates
+to (see *IPv6*). The cache does not send upstream fetches through an HTTP proxy (`HTTPS_PROXY` is
+not read for them), so a cluster whose only egress is a proxy cannot reach IPv4-only upstreams.
+PostgreSQL and S3 given by IPv6 literal (`host = "2001:db8:5::20"`,
+`endpoint = "http://[2001:db8:5::10]:9000"`, path style) or by a name with AAAA records alone
+work as on IPv4.
 
 ### Behind a reverse proxy
 
@@ -7149,30 +7648,33 @@ docs.rs page or repository. Only what is listed here was verified.
 | clap | 4.6.10 (2026-11-24) | `derive`; subcommands, value enums | command line |
 | hyper | 1.13.0 (2026-11-23) | features `server`, `client`, `http1`, `http2`; HTTP/1 `header_read_timeout` restarts for every request head, keep-alive included; `max_header_size` answers 431; both connection types have `graceful_shutdown` | HTTP servers; the upstream client's connections |
 | hyper-util | 0.1.21 (2026-09-24) | `tokio` feature: `TokioIo`, `TokioTimer`, `TokioExecutor`. Its auto builder reads the HTTP/2 preface with no timeout and does not expose HTTP/1's `max_header_size`, so the listener chooses the protocol itself; its `server-graceful` is not needed, since hyper's own `graceful_shutdown` is used. `client-legacy`: the pooled `Client` (`pool_idle_timeout` with a `pool_timer`) over the core's own TCP dialer, since `HttpConnector` reports only one address's error (see *The fetcher*, *Upstream client*) | tokio glue; the upstream connection pool |
-| hyper-rustls | 0.27.10 (2026-09-20) | `HttpsConnectorBuilder::with_tls_config`, `https_or_http`, `enable_all_versions` (ALPN `h2`, `http/1.1`); features `ring`, `http1`, `http2`, `tls12`, default features (aws-lc-rs) off | upstream TLS |
+| hyper-rustls | 0.27.10 (2026-09-20) | `HttpsConnectorBuilder::with_tls_config`, `https_or_http`, `enable_all_versions` (ALPN `h2`, `http/1.1`); features `aws-lc-rs`, `http1`, `http2`, `tls12`; `MaybeHttpsStream` gives the connection, whose key exchange group is counted | upstream TLS |
 | webpki-roots | 1.0.12 (2026-11-10) | Mozilla's root certificates as `TLS_SERVER_ROOTS` | upstream trust, built in |
 | http, http-body, http-body-util | 1.5.0 (2026-07-29), 1.1.0 (2026-07-13), 0.1.5 (2026-08-12) | `Limited` (a body size cap with `LengthLimitError`), `collect` | request and response types, the bounded request body |
 | httpdate | 1.0.3 (2023-08-13), already in the build through hyper | `parse_http_date` reads all three HTTP-date forms (IMF-fixdate, RFC 850, asctime) to a `SystemTime` | `If-Modified-Since` against an entry's `Last-Modified` |
 | async-compression | 0.4.54 (2026-11-24), MIT or Apache-2.0, Nullus157 | features `tokio`, `gzip`, `zstd`, `brotli` (default features off): `tokio::bufread` encoders (`with_quality`, `Level::Precise`) and decoders over an `AsyncBufRead`; `GzipDecoder::multiple_members`; `ZstdDecoder::new_for_http` (the window bounded as RFC 8878 asks of HTTP). Its codecs are `compression-codecs` 0.4.49 over flate2 1.1.11 (miniz_oxide 0.9.1, pure Rust), zstd 0.14.5 (zstd-sys 2.2.0, libzstd 1.6.0, built with `cc`; BSD-3-Clause) and brotli 9.1.3 with brotli-decompressor 6.4.0 (Dropbox, pure Rust; BSD-3-Clause and MIT) | compressible documents: decoding as they stream, deriving variants (see *The fetcher*, *Compression*) |
+| ruzstd | 0.9.1 (2026-10-11), MIT | a zstd decoder in pure Rust (`decoding::StreamingDecoder`, an `io::Read`), so Miri runs it, unlike zstd's C library; feature `std`, default features off; checked on 2026-12-04 | conda's shard index and shards, decoded within the protocol, at most 64 MiB each |
 | listenfd | 1.0.2 (2025-01-19) | reads `LISTEN_FDS` (and `LISTEN_PID`), validates each descriptor as a TCP socket, marks it close-on-exec; the `unsafe` stays in that crate (cachedaddy forbids its own) | systemd socket activation |
 | rustix | 1.1.6, already in the build through tempfile | feature `time`: `clock_gettime(ClockId::Monotonic)`, safe, on Linux through raw system calls (no libc) | `MONOTONIC_USEC` for sd_notify; the datagram itself is std's `UnixDatagram` (`SocketAddrExt::from_abstract_name` for `@` names) |
 | sd-notify | 0.5.0, MIT or Apache-2.0 | pure Rust over libc; opens a socket per message; its variants that unset `NOTIFY_SOCKET` are `unsafe` (`remove_var`) | not used: the protocol is a few lines, and only the clock needs `unsafe`, which rustix keeps |
 | tower, tower-http | 0.5.3 (2026-01-12), 0.7.1 (2026-08-31) | `timeout`, `limit`, `trace`, `sensitive-headers` features | not used: the few layers needed are written directly |
 | utoipa | 5.5.0, MIT or Apache-2.0 | `derive(ToSchema)`, `#[utoipa::path]`, `derive(OpenApi)`; with utoipa-gen, two crates beyond syn, indexmap and serde already in the build; `cargo audit` clean (2026-12-01) | not used: the client document is built from the configuration at run time and the stats answers are JSON values, so it would describe only part of the admin API (see *Self-description*) |
 | axum | 0.8.9 (2026-04-14) | maintained (tokio-rs); `json`, `query` features | not used for the admin endpoints (four fixed paths); maybe for the stats API |
-| rustls, tokio-rustls | 0.23.46 (2026-10-14), 0.26.6 (2026-09-28) | `aws-lc-rs` and `ring` providers, `tls12`; `pki_types::pem::PemObject` reads PEM certificates and keys | TLS, `ring` provider |
-| rcgen | 0.14.10 (2026-08-28) | `generate_simple_self_signed`, `ring` feature | test certificates; through instant-acme's `rcgen` feature, each ACME certificate's key and CSR |
-| instant-acme | 0.8.5 (2026-02-24) | async RFC 8555 client on tokio; challenge types Http01, Dns01, TlsAlpn01; ARI renewal info (`renewal_info`, `replaces`), profiles; a pluggable `HttpClient` (ours: hyper-rustls on `ring`, so no aws-lc-rs) | ACME |
+| rustls, tokio-rustls | 0.23.46 (2026-10-14), 0.26.6 (2026-09-28) | `aws-lc-rs` and `ring` providers, `tls12`; `pki_types::pem::PemObject` reads PEM certificates and keys; `crypto::aws_lc_rs::kx_group::X25519MLKEM768` (and `prefer-post-quantum`, which puts it first in the provider's defaults); `CryptoProvider::kx_groups` chooses the groups, `negotiated_key_exchange_group` reads the one agreed | TLS, `aws-lc-rs` provider |
+| aws-lc-rs | 1.19.0 (aws-lc-sys 0.47.0) | rustls's provider with ML-KEM; ring-compatible `hmac`, `digest`, `rand`, `signature` (`RsaPublicKeyComponents::verify`, ECDSA, Ed25519). `aws-lc-sys` builds AWS-LC with the `cc` crate: a C compiler, no CMake, Go or NASM on Linux (CMake only with `AWS_LC_SYS_CMAKE_BUILDER=1`); bindings pregenerated for x86_64 and aarch64 Linux, so no bindgen or libclang | TLS; HMAC for replicas and SigV4; job-token and JWT signatures (RS*, ES*, EdDSA); TSIG |
+| rustls-platform-verifier | 0.7.1 (already in through reqwest) | `Verifier::new_with_extra_roots`: the system's roots, as reqwest verifies them | the job-token and JWT key fetches' own TLS configuration |
+| rcgen | 0.14.10 (2026-08-28) | `generate_simple_self_signed`, `aws_lc_rs` feature | test certificates; through instant-acme's `rcgen` feature, each ACME certificate's key and CSR |
+| instant-acme | 0.8.5 (2026-02-24) | async RFC 8555 client on tokio; challenge types Http01, Dns01, TlsAlpn01; ARI renewal info (`renewal_info`, `replaces`), profiles; a pluggable `HttpClient` (ours: hyper-rustls with cachedaddy-tls's configuration, so the key exchange is `[outbound]`'s and counted; instant-acme's own `DefaultClient` takes no configuration) | ACME |
 | rustls-acme | 0.15.4 (2026-08-11) | TLS-ALPN-01 or HTTP-01 only, no DNS-01 | rejected: no wildcards |
-| hickory-proto | 0.26.4 (2026-11-24) | `op::update_message`: create, append, delete; `rr::TSigner` (RFC 8945) with `sign_message`, behind `dnssec-ring` or `dnssec-aws-lc-rs`; HMAC-SHA256, -384, -512 usable; `TSigner::finalize` returns the verifier for a signed answer | RFC 2136 with TSIG; ACME's queries (CNAME, SOA, NS, TXT) |
+| hickory-proto | 0.26.4 (2026-11-24) | `op::update_message`: create, append, delete; `rr::TSigner` (RFC 8945) with `sign_message`, behind `dnssec-ring` or `dnssec-aws-lc-rs` (ours); HMAC-SHA256, -384, -512 usable; `TSigner::finalize` returns the verifier for a signed answer | RFC 2136 with TSIG; ACME's queries (CNAME, SOA, NS, TXT) |
 | x509-parser | 0.18.1 | the version instant-acme uses for ARI | a stored certificate's validity and serial |
 | data-encoding | 2.11.1 | already in the build through hickory | TSIG secrets, base64 |
 | redb | 5.0.0 (2026-11-18) | pure Rust, ACID, MVCC readers beside a writer, crash-safe; no file-format stability promise; one write transaction at a time; tuple, array and `Option` keys and values; `Durability::None` commits made durable by the next `Immediate` one; the default `ExclusiveWriter` mode locks the file against every other process (`DatabaseAlreadyOpen`); page cache 1 GiB unless `set_cache_size` | single-node metadata; major pinned (`5.0.0`, so below 6) |
-| sqlx | 0.9.1 (2026-11-18), still the latest on 2026-11-29 | features `postgres`, `runtime-tokio`, `tls-rustls-ring-webpki` (rustls on ring with webpki's roots; `ssl_root_cert` adds a CA beside them), `migrate`, `macros` (for `migrate!`, which embeds the migrations); default features off (no `any`, `json`, other databases). `PgConnectOptions::new` reads libpq's `PG*` variables and `~/.pgpass`; `hostaddr` connects to an address while the certificate is checked for `host`; `options` sends session settings at startup. Dynamic SQL must be wrapped in `AssertSqlSafe`. `Migrator::run` holds an advisory lock while it migrates. | the PostgreSQL metadata store and coordinator |
+| sqlx | 0.9.1 (2026-11-18), still the latest on 2026-11-29 | features `postgres`, `runtime-tokio`, `tls-rustls-aws-lc-rs` (rustls on aws-lc-rs's default provider with webpki's roots; `ssl_root_cert` adds a CA beside them; no hook for a configuration of ours, see *Post-quantum key exchange*), `migrate`, `macros` (for `migrate!`, which embeds the migrations); default features off (no `any`, `json`, other databases). `PgConnectOptions::new` reads libpq's `PG*` variables and `~/.pgpass`; `hostaddr` connects to an address while the certificate is checked for `host`; `options` sends session settings at startup. Dynamic SQL must be wrapped in `AssertSqlSafe`. `Migrator::run` holds an advisory lock while it migrates. | the PostgreSQL metadata store and coordinator |
 | tokio-postgres | 0.7.18 (2026-06-12) | maintained; lower level | alternative to sqlx |
-| object_store | 0.14.2 (2026-09-15), still the latest on 2026-11-29 | features `aws-base`, `reqwest`, `ring`, `tokio` (no aws-lc-rs); `AmazonS3Builder::from_env` (the credential chain), `with_endpoint`, `with_virtual_hosted_style_request`, `with_disable_bulk_delete`; `ClientOptions` timeouts, `with_root_certificate`, `with_allow_http`; `WriteMultipart` (`wait_for_capacity`; `abort` stops the parts, then aborts); ranged `get_opts`, a failed body resumed only while the `ETag` is unchanged; `list` pages itself. Its issues: a ranged body that ends short comes back complete (#902), a 200 to a ranged GET is an error (#806, #846), every list error is `Generic` (#851), `delete` sends a bulk `DeleteObjects` unless that is turned off (#731) | S3 blob backend |
-| reqwest | 0.13.5 (2026-09-08) | object_store's HTTP client; with `rustls-no-provider` it uses the process's default crypto provider, which the S3 store installs (`ring`) | S3 blob backend; the job-token validator's key fetches |
-| ring | 0.17.14 (2025-03-11) | already in the binary as rustls's crypto provider; `RsaPublicKeyComponents::verify` with PKCS#1 v1.5 SHA-256/384/512 | job-token signatures (RS256, RS384, RS512) |
+| object_store | 0.14.2 (2026-09-15), still the latest on 2026-11-29 | features `aws-base`, `reqwest`, `aws-lc-rs`, `tokio`; `AmazonS3Builder::from_env` (the credential chain), `with_endpoint`, `with_virtual_hosted_style_request`, `with_disable_bulk_delete`; `ClientOptions` timeouts, `with_root_certificate`, `with_allow_http`; `WriteMultipart` (`wait_for_capacity`; `abort` stops the parts, then aborts); ranged `get_opts`, a failed body resumed only while the `ETag` is unchanged; `list` pages itself. Its issues: a ranged body that ends short comes back complete (#902), a 200 to a ranged GET is an error (#806, #846), every list error is `Generic` (#851), `delete` sends a bulk `DeleteObjects` unless that is turned off (#731) | S3 blob backend |
+| reqwest | 0.13.5 (2026-09-08) | object_store's HTTP client; with `rustls-no-provider` it uses the process's default crypto provider, which the S3 store installs (aws-lc-rs, the `[outbound]` groups, counting); `tls_backend_preconfigured` takes a whole `ClientConfig` (the key fetches') | S3 blob backend; the job-token validator's key fetches |
+| ring | 0.17.14 (2025-03-11) | no longer used (#6 chose it to avoid CMake; it has no ML-KEM); still in `Cargo.lock` only as an optional dependency of crates whose `ring` features are off (`cargo tree -i ring` finds no path) | none |
 | base64 | 0.23.1 (2026-08-04) | already in the dependency tree; URL-safe without padding | JWS parts and JWK values |
 | opendal | 0.59.5 (2026-10-18) | fs and s3 services, `read_with().range()`, chunked concurrent writers; docs.rs build of 0.59.5 failed | alternative |
 | sha2 | 0.11.2 (2026-11-25) | RustCrypto, maintained; `Sha256`, `Sha512` | SHA-256, and SHA-512 for an expected digest in it; built with `opt-level = 3` in test builds too, where unoptimised hashing is slow |

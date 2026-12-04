@@ -11,6 +11,9 @@ metadata:
     app.kubernetes.io/component: internal
 spec:
   clusterIP: None
+  {{- with include "cachedaddy.ipFamilies" . }}
+  {{- . | nindent 2 }}
+  {{- end }}
   publishNotReadyAddresses: true
   selector:
     {{- include "cachedaddy.selectorLabels" . | nindent 4 }}

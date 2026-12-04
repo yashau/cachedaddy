@@ -11,6 +11,8 @@ use cachedaddy_api::{Error, Result, Stream};
 use redb::Database;
 use tokio::task::JoinHandle;
 
+use crate::handle::Handle;
+
 /// Rows per page.
 pub(crate) const PAGE: usize = 256;
 
@@ -23,7 +25,7 @@ pub(crate) type ReadPage<T, C> = dyn Fn(&Database, Option<C>) -> Result<Page<T, 
 /// A listing in pages. Pages are separate snapshots: a write between two pages may show in the
 /// later one. Eviction tolerates that, since it re-checks everything it drops.
 pub(crate) struct Paged<T, C> {
-    db: Arc<Database>,
+    handle: Arc<Handle>,
     read: Arc<ReadPage<T, C>>,
     cursor: Option<C>,
     buffer: VecDeque<T>,
@@ -32,9 +34,9 @@ pub(crate) struct Paged<T, C> {
 }
 
 impl<T, C> Paged<T, C> {
-    pub(crate) fn new(db: Arc<Database>, read: Arc<ReadPage<T, C>>) -> Self {
+    pub(crate) fn new(handle: Arc<Handle>, read: Arc<ReadPage<T, C>>) -> Self {
         Self {
-            db,
+            handle,
             read,
             cursor: None,
             buffer: VecDeque::new(),
@@ -56,15 +58,21 @@ impl<T: Send + Unpin + 'static, C: Clone + Send + Unpin + 'static> Stream for Pa
             if this.done {
                 return Poll::Ready(None);
             }
-            let pending = this.pending.get_or_insert_with(|| {
-                let (db, read, cursor) = (
-                    Arc::clone(&this.db),
-                    Arc::clone(&this.read),
-                    this.cursor.clone(),
-                );
-                tokio::task::spawn_blocking(move || read(&db, cursor))
-            });
-            let page = ready!(Pin::new(pending).poll(cx));
+            if this.pending.is_none() {
+                // Each page on the database in service then: one opened again after a failed
+                // write serves the rest.
+                let db = match this.handle.get() {
+                    Ok(db) => db,
+                    Err(error) => {
+                        this.done = true;
+                        return Poll::Ready(Some(Err(error)));
+                    }
+                };
+                let (read, cursor) = (Arc::clone(&this.read), this.cursor.clone());
+                this.pending = Some(tokio::task::spawn_blocking(move || read(&db, cursor)));
+            }
+            let pending = this.pending.as_mut().expect("a page is being read");
+            let page = ready!(Pin::new(pending).poll(cx)).map(|page| this.handle.checked(page));
             this.pending = None;
             match page {
                 Ok(Ok((items, next))) => {

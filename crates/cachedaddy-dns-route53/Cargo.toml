@@ -15,17 +15,18 @@ testing = ["dep:cachedaddy-conformance", "dep:hyper", "tokio/net", "tokio/rt"]
 [dependencies]
 bytes.workspace = true
 cachedaddy-api.workspace = true
+cachedaddy-tls.workspace = true
 # The fake's port and tasks, for `testing`.
 cachedaddy-conformance = { workspace = true, optional = true }
 http.workspace = true
 http-body-util.workspace = true
 # The fake's server, for `testing`.
 hyper = { workspace = true, features = ["http1", "server"], optional = true }
-hyper-rustls = { workspace = true, features = ["http1", "ring", "tls12"] }
+hyper-rustls = { workspace = true, features = ["http1", "aws-lc-rs", "tls12"] }
 hyper-util = { workspace = true, features = ["client-legacy", "http1", "tokio"] }
 # SigV4's HMAC-SHA256 and SHA-256; already in the build through rustls.
-ring.workspace = true
-rustls = { workspace = true, features = ["ring", "std", "tls12"] }
+aws-lc-rs.workspace = true
+rustls = { workspace = true, features = ["aws_lc_rs", "std", "tls12"] }
 serde.workspace = true
 tokio = { workspace = true, features = ["sync", "time"] }
 tracing.workspace = true

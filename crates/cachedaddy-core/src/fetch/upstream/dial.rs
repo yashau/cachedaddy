@@ -21,7 +21,7 @@ use http::Uri;
 use hyper_util::rt::TokioIo;
 use tokio::net::{TcpSocket, TcpStream};
 
-use crate::net::{AddrPrefix, not_public};
+use crate::net::{AddrPrefix, embedded_ipv4, not_public_via};
 
 /// How long the first family has before the other is tried too (RFC 8305's recommended
 /// 250 ms rounded as hyper-util does).
@@ -58,6 +58,35 @@ fn system_route() -> Route {
     })
 }
 
+/// What a guarded dialer (for a redirect or token realm on another host) may connect to.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
+pub(crate) struct Guard {
+    /// The non-public addresses it may still reach (`fetch.redirect_private`).
+    pub(crate) allowed: Vec<AddrPrefix>,
+    /// The site's NAT64 prefixes (`fetch.nat64_prefixes`): an address in one is judged as the
+    /// IPv4 address it translates to.
+    pub(crate) nat64: Vec<AddrPrefix>,
+}
+
+impl Guard {
+    /// Why it refuses `address`, or `None` if it may be connected to.
+    fn refuses(&self, address: IpAddr) -> Option<&'static str> {
+        let kind = not_public_via(address, &self.nat64)?;
+        // An allowed IPv4 prefix also allows that address behind a NAT64 prefix.
+        let behind = match address {
+            IpAddr::V6(v6) => crate::net::NAT64_WELL_KNOWN
+                .iter()
+                .chain(&self.nat64)
+                .find_map(|prefix| embedded_ipv4(prefix, v6)),
+            IpAddr::V4(_) => None,
+        };
+        let allowed = self.allowed.iter().any(|prefix| {
+            prefix.contains(address) || behind.is_some_and(|v4| prefix.contains(IpAddr::V4(v4)))
+        });
+        (!allowed).then_some(kind)
+    }
+}
+
 /// A connector for the upstream pools: plain TCP, the TLS layer on top.
 #[derive(Clone)]
 pub(crate) struct Dialer {
@@ -65,9 +94,9 @@ pub(crate) struct Dialer {
     happy_eyeballs: Duration,
     resolve: Resolve,
     route: Route,
-    /// For a redirect to another host: the non-public addresses it may still reach. `None`
-    /// reaches any address, as the configured upstreams do.
-    guard: Option<Arc<[AddrPrefix]>>,
+    /// For a redirect to another host: what it may still reach. `None` reaches any address,
+    /// as the configured upstreams do.
+    guard: Option<Arc<Guard>>,
 }
 
 impl std::fmt::Debug for Dialer {
@@ -129,8 +158,9 @@ pub(crate) fn refused(error: &(dyn std::error::Error + 'static)) -> bool {
 
 impl Dialer {
     /// A dialer giving each family `connect_timeout`, shared among its addresses; with a
-    /// `guard`, one that connects to no address [`not_public`] names unless the guard lists it.
-    pub(crate) fn new(connect_timeout: Duration, guard: Option<Arc<[AddrPrefix]>>) -> Self {
+    /// `guard`, one that connects to no address [`crate::net::not_public`] names unless the guard
+    /// allows it.
+    pub(crate) fn new(connect_timeout: Duration, guard: Option<Arc<Guard>>) -> Self {
         Self {
             connect_timeout,
             happy_eyeballs: HAPPY_EYEBALLS,
@@ -155,7 +185,20 @@ impl Dialer {
     /// The same, guarded (for tests).
     #[cfg(test)]
     pub(crate) fn guarded(mut self, allowed: &[AddrPrefix]) -> Self {
-        self.guard = Some(allowed.into());
+        self.guard = Some(Arc::new(Guard {
+            allowed: allowed.to_vec(),
+            nat64: Vec::new(),
+        }));
+        self
+    }
+
+    /// The same, guarded with NAT64 prefixes (for tests).
+    #[cfg(test)]
+    pub(crate) fn guarded_via(mut self, allowed: &[AddrPrefix], nat64: &[AddrPrefix]) -> Self {
+        self.guard = Some(Arc::new(Guard {
+            allowed: allowed.to_vec(),
+            nat64: nat64.to_vec(),
+        }));
         self
     }
 
@@ -201,9 +244,8 @@ impl Dialer {
         for address in resolved {
             // Checked on the addresses connected to, after resolution, so a name that resolves
             // to a private address (or is rebound to one) is refused all the same.
-            if let Some(allowed) = &self.guard
-                && let Some(kind) = not_public(address.ip())
-                && !allowed.iter().any(|prefix| prefix.contains(address.ip()))
+            if let Some(guard) = &self.guard
+                && let Some(kind) = guard.refuses(address.ip())
             {
                 guarded += 1;
                 note(

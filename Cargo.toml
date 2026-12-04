@@ -40,6 +40,7 @@ cachedaddy-proto-actions = { path = "crates/cachedaddy-proto-actions" }
 cachedaddy-proto-apk = { path = "crates/cachedaddy-proto-apk" }
 cachedaddy-proto-apt = { path = "crates/cachedaddy-proto-apt" }
 cachedaddy-proto-composer = { path = "crates/cachedaddy-proto-composer" }
+cachedaddy-proto-conda = { path = "crates/cachedaddy-proto-conda" }
 cachedaddy-proto-crates = { path = "crates/cachedaddy-proto-crates" }
 cachedaddy-proto-git = { path = "crates/cachedaddy-proto-git" }
 cachedaddy-proto-go = { path = "crates/cachedaddy-proto-go" }
@@ -55,9 +56,14 @@ cachedaddy-proto-rpm = { path = "crates/cachedaddy-proto-rpm" }
 cachedaddy-proto-rubygems = { path = "crates/cachedaddy-proto-rubygems" }
 cachedaddy-proto-terraform = { path = "crates/cachedaddy-proto-terraform" }
 cachedaddy-proto-tuf = { path = "crates/cachedaddy-proto-tuf" }
+cachedaddy-tls = { path = "crates/cachedaddy-tls" }
 # Structure-aware fuzz inputs: the fuzz targets build typed inputs from libFuzzer's bytes.
 arbitrary = { version = "1.5.0", features = ["derive"] }
 async-compression = { version = "0.4.54", default-features = false }
+# Crypto beside TLS (HMAC, digests, signature checks, randomness) on the AWS-LC that rustls's
+# provider already carries (it has ML-KEM, which ring lacks); its APIs follow ring's. Its
+# `aws-lc-sys` builds AWS-LC with a C compiler alone on Linux: no CMake, Go or NASM.
+aws-lc-rs = { version = "1.19.0", default-features = false, features = ["aws-lc-sys"] }
 base64 = "0.23.1"
 # Client passwords: Argon2id PHC strings, and bcrypt for hashes from `htpasswd -B`.
 argon2 = "0.6.0"
@@ -104,11 +110,15 @@ rcgen = { version = "0.14.10", default-features = false }
 # offline export, upgrade, import (design.md, "Format upgrades").
 redb = "5.0.0"
 reqwest = { version = "0.13.5", default-features = false }
-ring = "0.17.14"
 # CLOCK_MONOTONIC for sd_notify's MONOTONIC_USEC, and statvfs for the filesystem blob store's free
 # space, without unsafe code of our own; already in the build through tempfile.
 rustix = { version = "1.1.6", default-features = false }
+# zstd decoding in pure Rust (no C library, so Miri runs it): conda's shard index and shards.
+ruzstd = { version = "0.9.1", default-features = false, features = ["std"] }
 rustls = { version = "0.23.46", default-features = false }
+# The system's trusted roots for reqwest clients given a TLS configuration of our own (the S3
+# store, issuers' keys); already in the build through reqwest.
+rustls-platform-verifier = "0.7.1"
 # YAML events with their spans: a Helm repository's index is rewritten in place.
 saphyr-parser = "0.3.4"
 serde = { version = "1.0.229", features = ["derive"] }
@@ -116,6 +126,9 @@ serde_json = "1.0.154"
 serde_path_to_error = "0.1.20"
 sha1 = "0.11.0"
 sha2 = "0.11.3"
+# Listening sockets with IPV6_V6ONLY set explicitly (tokio's TcpSocket has no setter); already in
+# the build through tokio.
+socket2 = { version = "0.6.5", features = ["all"] }
 # PostgreSQL for the shared metadata store and the lease table; features are chosen per crate.
 sqlx = { version = "0.9.1", default-features = false }
 subtle = "2.6.1"
