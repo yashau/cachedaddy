@@ -17,15 +17,15 @@
 </p>
 
 <p align="center">
-  📦 <b>24 ecosystems</b> &nbsp;·&nbsp; 🔐 <b>verified before stored</b><br>
-  🔁 <b>one upstream fetch per object</b> &nbsp;·&nbsp; 🎬 <b>self-hosted Actions cache</b><br>
-  🌍 <b>replicas that stream to each other</b> &nbsp;·&nbsp; 🦀 <b>one binary, one TOML file</b>
+  🎬 <b>self-hosted Actions cache</b> &nbsp;·&nbsp; 🔀 <b>streams another replica's fetch while it's still arriving</b><br>
+  🔐 <b>verified before stored</b> &nbsp;·&nbsp; 🔁 <b>one upstream fetch per object</b><br>
+  ⚡ <b>measured against nginx</b> &nbsp;·&nbsp; 🦀 <b>one binary, one TOML file</b>
 </p>
 
 <p align="center">
   <a href="#-quick-start">Quick start</a> ·
   <a href="#-supported-ecosystems">Ecosystems</a> ·
-  <a href="#-built-for-ops-observability-out-of-the-box">Observability</a> ·
+  <a href="#-built-for-ops">Observability</a> ·
   <a href="#-features">Features</a> ·
   <a href="#-deployment">Deployment</a> ·
   <a href="#-documentation">Docs</a>
@@ -47,95 +47,79 @@ upstream and credential is configuration.
 
 ## 🎯 Built for one job
 
-There are good tools for hosting and proxying packages, some covering many ecosystems in one
-server, and plenty of excellent single-ecosystem proxies. cachedaddy doesn't try to replace
-them. It is built for one job: making a CI fleet's downloads fast, correct and boring, from one
-small Rust binary and one TOML file, on one VM or on a cluster of replicas.
+cachedaddy is built for one job: making a CI fleet's downloads fast, correct and boring, from
+one small Rust binary and one TOML file, on one VM or on a cluster of replicas.
 
 ## ✨ What makes it different
 
 ### 🎬 A self-hosted GitHub Actions cache
 
-`type = "actions"` is a cache service v2 server for self-hosted runners: `actions/cache`, the
-`setup-*` actions' caches (`setup-node`, `setup-python`, `setup-go`, `setup-java`), every tool
-built on `@actions/cache`, and BuildKit's `type=gha`. Entries are scoped to repository and branch
-by GitHub's rules, and every job token is verified against GitHub's published keys (or a pinned
-key set for sites without internet access), never trusted unverified: a forged or expired token
-is refused. A patched runner sends the artifact actions' calls through the cache too (it has one
-results URL), so while the cache is down `upload-artifact` and `download-artifact` fail: run it
-where that is acceptable, or as replicas ([design](docs/design.md#github-actions-cache)).
+`actions/cache`, the `setup-*` caches and BuildKit's `type=gha` keep their caches on your own
+storage, scoped and token-checked the way GitHub does it. We've measured GitHub Actions' cache at
+about 40% of all cache traffic by bytes, from under 1% of requests
+([design](docs/design.md#github-actions-cache)).
 
-### 🌍 Replicas that stream to each other
+### 🔀 Streams from another replica's fetch in flight
 
-Run any number of stateless replicas on any S3-compatible store and PostgreSQL. N concurrent
-misses on N replicas are one upstream fetch, held by a PostgreSQL lease with a fencing token. A
-replica that finds another one already fetching streams the object from it, serving bytes as they
-arrive from the other replica's in-flight fetch instead of waiting for the whole object, and
-without asking upstream a second time. Read and commit leases keep one replica's eviction sweep
-off blobs another is reading or committing.
+When several replicas miss the same object, one fetches it and the others stream that fetch as it
+arrives: upstream is asked once and no client waits for the fill. Say 40 runners on three
+replicas pull the same new 2 GB image: upstream sees one download
+([design](docs/design.md#coalescing)).
 
 ### ✅ Correct before fast
 
 - 🔐 **Verified before it is stored.** Every object is checked against the digest its ecosystem
-  publishes (an OCI digest, a PyPI `#sha256=`, a crate's `cksum`, an apt `by-hash` name, a Maven
-  checksum, npm's `integrity`, a Helm index digest, an RPM checksum, a GitHub release's asset
-  digest) before it is stored, and its bytes are never changed, so your clients still verify end
-  to end.
-- 🔁 **Coalescing, across replicas.** Concurrent misses for one object make one upstream fetch,
-  and every waiter streams the bytes as they arrive, so a cold fleet asks upstream once per object
-  and a slow first byte never trips a client's timeout.
-- 🧩 **Huge objects in parts.** A large immutable object is fetched over several connections at
-  once, each part asked by `Range`, and the whole is still verified against its digest before
-  it is stored.
-- 🕰️ **Honest freshness.** Freshness comes from the protocol, not from upstream cache headers:
-  immutable artefacts are kept, indexes are fresh for a per-ecosystem time and then revalidated.
-  When upstream is down, the last good index is served and the response says so.
+  publishes, and its bytes are never changed, so your clients still verify end to end.
+- 🔁 **One fetch per object.** Concurrent misses share one upstream fetch, and every waiter
+  streams the bytes as they arrive.
+- 🧩 **Huge objects in parts,** fetched over several connections at once, then verified whole.
+- 🕰️ **Honest freshness.** Artefacts are kept, indexes revalidated on the ecosystem's schedule;
+  when upstream is down, the last good index is served and the response says so.
 
 ### 🏭 Made for CI fleets
 
-- 🛡️ **Supply-chain guards:** `min_age` holds back versions published less than a set time ago,
-  and denylists drop bad versions from listings and refuse their downloads.
-- 🤝 **Polite to upstreams:** an upstream that answers 429, or 503 with `Retry-After`, is left
-  alone until then by every replica, while stale copies keep serving.
-- 🧰 **The odd downloads too:** git clones and Git LFS, Sigstore TUF metadata, GitHub release
-  assets and the GitHub API's release listings, browser builds and tool version lists.
-- 🔄 **Zero-downtime restarts:** `serve --handover` starts a new binary beside the old one, which
-  drains once the new one is ready, with no connection refused; SIGHUP reloads the configuration.
-- 📊 **TLS and telemetry built in:** ACME by DNS-01 with pluggable DNS providers (RFC 2136,
-  Cloudflare, Route 53, acme-dns), Prometheus metrics, OTLP, Loki and Sentry exporters, and a
-  stats API.
+- 🛡️ **Supply-chain guards:** `min_age` holds back versions younger than a set age, and
+  denylists drop bad versions, for every client behind the cache at once.
+- 🤝 **Polite to upstreams:** a 429, or a 503 with `Retry-After`, holds that upstream off for
+  every replica, while stale copies keep serving.
 
-### ⚡ Fast where it counts
+### ⚡ Fast, and verified
 
-Once warm, a CI job's packages, layers and modules come from the cache's own storage, and indexes
-go upstream only when their freshness runs out. Bodies stream to the client and to storage at
-once, so nothing waits for a whole object to be buffered. The full walk of a request, from
-listener and router through access, protocol plugin, hot index, coalescer and fetcher to the blob
-and metadata stores, is in [A request, end to end](docs/design.md#a-request-end-to-end).
+Warm hits come from the cache's own storage (`sendfile` on plain HTTP), and bodies stream to the
+client and to storage at once. Every pull request that touches the code counts the instructions
+of a warm hit and a cold fill under Cachegrind and fails on a rise over 2%, and the
+[load tests](tests/load/README.md) measure throughput per CPU-second against nginx on the same
+machine.
 
-## 📈 Built for ops: observability out of the box
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/perf-dark.svg">
+  <img src="docs/assets/perf-light.svg" alt="Warm hits over plain HTTP, throughput per CPU-second, nginx at 100% and cachedaddy as a share of it: 1000 MB file 82% with 1 stream and 92% with 32; a CI-shaped mix of sizes 85%; 10 KiB files 71% with 1 client and 69% with 32; the target is 80%" width="580">
+</picture>
 
-Every signal an operator needs ships in the binary, and nothing leaves the machine unless you
-configure it.
+Large files and the CI-shaped mix meet the 80% target; small files don't yet.¹ Method and raw
+numbers: [Serving a hit](docs/design.md#a-request-end-to-end).
 
-| Signal | What you get |
-|---|---|
-| 📊 **Prometheus `/metrics`** | hits, misses, coalesced, stale, upstream bytes and errors, holds, refused redirects, `min_age` and denylist counts, dependency lookups, exporter drops; a ServiceMonitor in the Helm chart |
-| 🔭 **OTLP** | traces, metrics and logs over HTTP or gRPC; request, fetch and upstream spans; W3C trace context |
-| 📜 **Loki** | log push with low-cardinality labels and trace ids in structured metadata |
-| 🚨 **Sentry** | errors and panics, with trace context |
-| 🧾 **Access logs** | structured JSON, one line per request, naming the cache entry served and when it was fetched |
-| 🗓️ **Stats API** | JSON history, hourly and daily, per cache and per package group |
-| 💓 **Health** | `/livez`, `/readyz`, `/startupz`; systemd readiness via `sd_notify` (`Type=notify-reload`) |
+<sub>¹ nginx sends a static file. On every hit cachedaddy also routes the request to its cache
+and protocol, looks the entry up and checks its freshness, pins it and records the read for
+eviction, and writes a metric point and a JSON access line.</sub>
 
-> [!NOTE]
-> Exporters never block a request: each sits behind a bounded queue, and what it drops is
-> counted. The admin listener (`/metrics`, `/stats`, the probes) is local by default and can
-> require credentials with `[admin] auth`.
+## 📈 Built for ops
+
+- 🔍 Debug logging for half an hour without a restart: `POST /log-level?level=debug&for=30m`, then it reverts by itself.
+- 🧾 One JSON access line per request, naming the cache entry served and when it was fetched.
+- 🗑️ A bad object, or everything under a prefix, purged at once, safely beside readers and replicas.
+- 🔄 Configuration reloaded on SIGHUP; the binary swapped with `serve --handover`, no connection refused.
+- 📊 Prometheus `/metrics`, OTLP, Loki and Sentry built in, on queues that never block a request.
+- 🗓️ `/stats` history, hourly and daily, per cache, package and client prefix.
 
 <details>
 <summary><b>🔍 Observability details</b>: metric names, spans, access line fields, stats rows</summary>
 
+- **Exporters** each sit behind a bounded queue, and what they drop is counted; nothing leaves
+  the machine unless you configure it. OTLP carries traces, metrics and logs over HTTP or gRPC;
+  Sentry gets errors and panics with trace context; the Helm chart has a ServiceMonitor.
+- **The admin listener** (`/metrics`, `/stats`, the probes `/livez`, `/readyz`, `/startupz`) is
+  local by default; `[admin] auth` requires credentials, and `/purge` and `/log-level` need it.
 - **Metric names** follow the OpenTelemetry semantic conventions where they exist
   (`http.server.request.duration`, `http.client.request.duration`); everything cache-specific is
   `cachedaddy.*`, with `cache` and `ecosystem` attributes. `/metrics` uses the standard
@@ -152,8 +136,8 @@ configure it.
   module, crate or repository) and per named client prefix, with storage per group; replicas
   sharing a store see one history.
 
-Every name and field: [Observability](docs/design.md#observability) and
-[Stats history](docs/design.md#stats-history).
+Every name and field: [Observability](docs/design.md#observability),
+[Log levels](docs/design.md#log-levels) and [Stats history](docs/design.md#stats-history).
 
 </details>
 
@@ -217,10 +201,10 @@ groups:
 
 | Group | Ecosystems |
 |---|---|
-| 🧑‍💻 Language registries | 🟥 npm · 🐍 PyPI · ☕ Maven · 🐹 Go · 🦀 crates · 🎼 Composer · 💎 RubyGems · 💧 Hex · 🔷 NuGet · 🟢 Conda · 🎯 pub · 🕊️ Swift |
-| 🐧 OS packages | 🍥 apt · 🎩 RPM · 🏔️ apk · 🍺 Homebrew |
-| 🏗️ Containers and infra | 🐳 OCI · ⎈ Helm · 🌍 Terraform/OpenTofu |
-| 🧰 CI and tooling | 🎬 GitHub Actions cache · 🌿 git and Git LFS · 🤗 Hugging Face Hub · ✍️ Sigstore TUF · 🌐 Generic HTTP |
+| 🧑‍💻 Language registries | npm · PyPI · Maven · Go · crates · Composer · RubyGems · Hex · NuGet · Conda · pub · Swift |
+| 🐧 OS packages | apt · RPM · apk · Homebrew |
+| 🏗️ Containers and infra | OCI · Helm · Terraform/OpenTofu |
+| 🧰 CI and tooling | GitHub Actions cache · git and Git LFS · Hugging Face Hub · Sigstore TUF · Generic HTTP |
 
 Expand a group for what is cached and the one client setting that points at it.
 
@@ -229,18 +213,18 @@ Expand a group for what is cached and the one client setting that points at it.
 
 | Ecosystem | What's cached | Point the client at it |
 |---|---|---|
-| 🟥 **npm** | tarballs (kept), packuments (30 min, ETag), tarball URLs rewritten | `npm config set registry https://npm.cache.example.org/` |
-| 🐍 **PyPI** | files and their metadata (kept, sha256-verified), project pages (10 min), extra indexes such as PyTorch's | `PIP_INDEX_URL=https://cache.example.org/pypi/simple` or `UV_DEFAULT_INDEX=...` |
-| ☕ **Maven** | release artefacts and checksums (kept, verified), `maven-metadata.xml` and SNAPSHOTs (10 min) | a `<mirror>` in `settings.xml` with `<url>https://cache.example.org/maven2</url>` |
-| 🐹 **Go modules** | `.info`, `.mod`, `.zip` and sumdb tiles (kept), lists and `@latest` (10 min); the checksum database proxied | `GOPROXY=https://cache.example.org/go` (no `,direct` needed) |
-| 🦀 **crates** | crate files (kept, `cksum`-verified), sparse index (1 min), `config.json` synthesised | `[source.crates-io] replace-with = "cache"` with `registry = "sparse+https://crates.cache.example.org/index/"` |
-| 🎼 **Composer** | dists (GitHub archives by commit from codeload; no API token), `packages.json` and `/p2/` (10 min) | `composer config -g repos.packagist composer https://composer.cache.example.org` |
-| 💎 **RubyGems** | gems (kept, sha256-verified against `/info`), gemspecs (kept), `/info/<gem>` (1 min), `/versions` and the Marshal indexes (5 min), served by range for Bundler's appends | `bundle config set --global mirror.https://rubygems.org https://cache.example.org/rubygems/` |
-| 💧 **Hex** | tarballs (kept, sha256-verified against the signed registry file), registry files and key lists byte for byte with their signed freshness (1 min / 5 min), Hex and rebar3 builds for `mix local.hex` | `HEX_MIRROR=https://cache.example.org/hex` for Mix, `HEX_CDN=...` for rebar3 |
-| 🔷 **NuGet** | packages (kept, SHA-512-verified on nuget.org), version lists and registrations (10 min), the service index (1 h) pointing every resource at the cache; search passed through | `<add key="cache" value="https://cache.example.org/nuget/v3/index.json" />` after `<clear />` in `nuget.config`, or `dotnet nuget add source` |
-| 🟢 **Conda** | packages (kept, verified against their shard's sha256), shards (kept), repodata in every form (10 min), shard indexes (1 min); conda-forge, bioconda, `defaults` | `channel_alias: https://cache.example.org/conda` in `.condarc` (conda, mamba, micromamba); a `[mirrors]` entry for pixi |
-| 🎯 **pub** (Dart, Flutter) | archives (kept, sha256-verified against the listing), package listings with every `archive_url` pointing at the cache, and advisories (10 min); pub.dev | `export PUB_HOSTED_URL=https://cache.example.org/pub` |
-| 🕊️ **Swift packages** | source archives (kept, sha256-verified against their release metadata) and manifests (kept), release lists and `/identifiers` (10 min), release metadata (1 h); any SE-0292 registry, links pointed at the cache | `swift package-registry set --global https://cache.example.org/swift` |
+| **npm** | tarballs (kept), packuments (30 min, ETag), tarball URLs rewritten | `npm config set registry https://npm.cache.example.org/` |
+| **PyPI** | files and their metadata (kept, sha256-verified), project pages (10 min), extra indexes such as PyTorch's | `PIP_INDEX_URL=https://cache.example.org/pypi/simple` or `UV_DEFAULT_INDEX=...` |
+| **Maven** | release artefacts and checksums (kept, verified), `maven-metadata.xml` and SNAPSHOTs (10 min) | a `<mirror>` in `settings.xml` with `<url>https://cache.example.org/maven2</url>` |
+| **Go modules** | `.info`, `.mod`, `.zip` and sumdb tiles (kept), lists and `@latest` (10 min); the checksum database proxied | `GOPROXY=https://cache.example.org/go` (no `,direct` needed) |
+| **crates** | crate files (kept, `cksum`-verified), sparse index (1 min), `config.json` synthesised | `[source.crates-io] replace-with = "cache"` with `registry = "sparse+https://crates.cache.example.org/index/"` |
+| **Composer** | dists (GitHub archives by commit from codeload; no API token), `packages.json` and `/p2/` (10 min) | `composer config -g repos.packagist composer https://composer.cache.example.org` |
+| **RubyGems** | gems (kept, sha256-verified against `/info`), gemspecs (kept), `/info/<gem>` (1 min), `/versions` and the Marshal indexes (5 min), served by range for Bundler's appends | `bundle config set --global mirror.https://rubygems.org https://cache.example.org/rubygems/` |
+| **Hex** | tarballs (kept, sha256-verified against the signed registry file), registry files and key lists byte for byte with their signed freshness (1 min / 5 min), Hex and rebar3 builds for `mix local.hex` | `HEX_MIRROR=https://cache.example.org/hex` for Mix, `HEX_CDN=...` for rebar3 |
+| **NuGet** | packages (kept, SHA-512-verified on nuget.org), version lists and registrations (10 min), the service index (1 h) pointing every resource at the cache; search passed through | `<add key="cache" value="https://cache.example.org/nuget/v3/index.json" />` after `<clear />` in `nuget.config`, or `dotnet nuget add source` |
+| **Conda** | packages (kept, verified against their shard's sha256), shards (kept), repodata in every form (10 min), shard indexes (1 min); conda-forge, bioconda, `defaults` | `channel_alias: https://cache.example.org/conda` in `.condarc` (conda, mamba, micromamba); a `[mirrors]` entry for pixi |
+| **pub** (Dart, Flutter) | archives (kept, sha256-verified against the listing), package listings with every `archive_url` pointing at the cache, and advisories (10 min); pub.dev | `export PUB_HOSTED_URL=https://cache.example.org/pub` |
+| **Swift packages** | source archives (kept, sha256-verified against their release metadata) and manifests (kept), release lists and `/identifiers` (10 min), release metadata (1 h); any SE-0292 registry, links pointed at the cache | `swift package-registry set --global https://cache.example.org/swift` |
 
 </details>
 
@@ -249,10 +233,10 @@ Expand a group for what is cached and the one client setting that points at it.
 
 | Ecosystem | What's cached | Point the client at it |
 |---|---|---|
-| 🍥 **apt** | `pool/` files and `by-hash` indexes (kept), `InRelease` and indexes (2 min), ordered upstream failover | `deb http://apt.cache.example.org/ubuntu noble main` |
-| 🎩 **RPM** (dnf, yum, zypper) | packages and metadata named by checksum (kept, metadata verified against `repomd.xml`), `repomd.xml` and its signature (2 min), ordered upstream failover | `baseurl=http://rpm.cache.example.org/fedora/updates/$releasever/Everything/$basearch/` in place of `metalink=` |
-| 🏔️ **Alpine apk** | packages (kept), `APKINDEX.tar.gz` (2 min), ordered upstream failover | `http://apk.cache.example.org/alpine/v3.22/main` in `/etc/apk/repositories` |
-| 🍺 **Homebrew** | bottles and their manifests from ghcr.io (kept, verified by digest), the signed JSON API (5 min, served untouched); an `oci` cache and the `homebrew-api` preset under one name | `HOMEBREW_ARTIFACT_DOMAIN=https://homebrew.cache.example.org` and `HOMEBREW_API_DOMAIN=https://homebrew.cache.example.org/api` |
+| **apt** | `pool/` files and `by-hash` indexes (kept), `InRelease` and indexes (2 min), ordered upstream failover | `deb http://apt.cache.example.org/ubuntu noble main` |
+| **RPM** (dnf, yum, zypper) | packages and metadata named by checksum (kept, metadata verified against `repomd.xml`), `repomd.xml` and its signature (2 min), ordered upstream failover | `baseurl=http://rpm.cache.example.org/fedora/updates/$releasever/Everything/$basearch/` in place of `metalink=` |
+| **Alpine apk** | packages (kept), `APKINDEX.tar.gz` (2 min), ordered upstream failover | `http://apk.cache.example.org/alpine/v3.22/main` in `/etc/apk/repositories` |
+| **Homebrew** | bottles and their manifests from ghcr.io (kept, verified by digest), the signed JSON API (5 min, served untouched); an `oci` cache and the `homebrew-api` preset under one name | `HOMEBREW_ARTIFACT_DOMAIN=https://homebrew.cache.example.org` and `HOMEBREW_API_DOMAIN=https://homebrew.cache.example.org/api` |
 
 </details>
 
@@ -261,9 +245,9 @@ Expand a group for what is cached and the one client setting that points at it.
 
 | Ecosystem | What's cached | Point the client at it |
 |---|---|---|
-| 🐳 **OCI registries** | blobs and manifests by digest (kept), tags and tag lists (10 min), digests preserved | dockerd `"registry-mirrors"` (Docker Hub), containerd `hosts.toml`, or `registry.cache.example.org/docker.io/library/alpine:3.20` |
-| ⎈ **Helm chart repositories** | charts and `.prov` files (kept, verified against the index's digest), `index.yaml` (10 min), one cache per repository | `helm repo add jetstack https://cache.example.org/helm/jetstack` |
-| 🌍 **Terraform/OpenTofu** | provider packages (kept, sha256-verified) through the provider network mirror protocol, module archives (kept); version listings (10 min), a version's documents and module locations (24 h); registry.terraform.io, registry.opentofu.org and any registry configured; HTTPS only | `network_mirror { url = "https://cache.example.org/terraform/providers/" }` in `provider_installation` (`~/.terraformrc`, `~/.tofurc`); a `host` block's `modules.v1` for modules |
+| **OCI registries** | blobs and manifests by digest (kept), tags and tag lists (10 min), digests preserved | dockerd `"registry-mirrors"` (Docker Hub), containerd `hosts.toml`, or `registry.cache.example.org/docker.io/library/alpine:3.20` |
+| **Helm chart repositories** | charts and `.prov` files (kept, verified against the index's digest), `index.yaml` (10 min), one cache per repository | `helm repo add jetstack https://cache.example.org/helm/jetstack` |
+| **Terraform/OpenTofu** | provider packages (kept, sha256-verified) through the provider network mirror protocol, module archives (kept); version listings (10 min), a version's documents and module locations (24 h); registry.terraform.io, registry.opentofu.org and any registry configured; HTTPS only | `network_mirror { url = "https://cache.example.org/terraform/providers/" }` in `provider_installation` (`~/.terraformrc`, `~/.tofurc`); a `host` block's `modules.v1` for modules |
 
 </details>
 
@@ -272,11 +256,11 @@ Expand a group for what is cached and the one client setting that points at it.
 
 | Ecosystem | What's cached | Point the client at it |
 |---|---|---|
-| 🎬 **GitHub Actions cache** | cache service v2 entries, scoped to repository and branch by GitHub's rules | `ACTIONS_RESULTS_URL=https://actions-cache.example.org/` on a [patched runner](docs/design.md#github-actions-cache) |
-| 🌿 **git** | `info/refs` (1 min), clone-shaped packs (1 h), Git LFS objects (kept, sha256-verified) and batch answers (10 min); read-only | `git config --global url."https://cache.example.org/github/".insteadOf "https://github.com/"` |
-| 🤗 **Hugging Face Hub** | model, dataset and space files by commit (kept, verified by their LFS sha256), repository metadata and file listings (1 min); the Xet path turned off so downloads stay on the cache | `HF_ENDPOINT=https://cache.example.org/hf` |
-| ✍️ **Sigstore TUF** | versioned metadata and hashed targets (kept), `timestamp.json` (1 min) | `cosign initialize --mirror https://cache.example.org/tuf` |
-| 🌐 **Generic HTTP** | any upstream, a path allowlist, freshness per pattern; presets for GitHub releases (assets verified by their release's digest), the GitHub API's release and tag listings, codeload, mise's version lists and Homebrew's JSON API | `MISE_URL_REPLACEMENTS`, `PLAYWRIGHT_DOWNLOAD_HOST`, ... |
+| **GitHub Actions cache** | cache service v2 entries, scoped to repository and branch by GitHub's rules | `ACTIONS_RESULTS_URL=https://actions-cache.example.org/` on a [patched runner](docs/design.md#github-actions-cache) |
+| **git** | `info/refs` (1 min), clone-shaped packs (1 h), Git LFS objects (kept, sha256-verified) and batch answers (10 min); read-only | `git config --global url."https://cache.example.org/github/".insteadOf "https://github.com/"` |
+| **Hugging Face Hub** | model, dataset and space files by commit (kept, verified by their LFS sha256), repository metadata and file listings (1 min); the Xet path turned off so downloads stay on the cache | `HF_ENDPOINT=https://cache.example.org/hf` |
+| **Sigstore TUF** | versioned metadata and hashed targets (kept), `timestamp.json` (1 min) | `cosign initialize --mirror https://cache.example.org/tuf` |
+| **Generic HTTP** | any upstream, a path allowlist, freshness per pattern; presets for GitHub releases (assets verified by their release's digest), the GitHub API's release and tag listings, codeload, mise's version lists and Homebrew's JSON API | `MISE_URL_REPLACEMENTS`, `PLAYWRIGHT_DOWNLOAD_HOST`, ... |
 
 > [!NOTE]
 > Hugging Face repositories cloned over git and Git LFS go through the git cache; the Hub's
@@ -294,10 +278,10 @@ feature and one registry line.
 
 | Group | Planned |
 |---|---|
-| 🧑‍💻 Language registries | 📐 CRAN · 🔴 Julia · 🐪 CPAN · 🧱 Conan |
-| 🐧 OS packages | 🏹 pacman · 😈 FreeBSD pkg |
-| 🏗️ Containers and infra | 🅰️ Ansible Galaxy · 🔪 Chef Supermarket |
-| 🧰 CI and tooling | 🛡️ Go vulnerability database |
+| 🧑‍💻 Language registries | CRAN · Julia · CPAN · Conan |
+| 🐧 OS packages | pacman · FreeBSD pkg |
+| 🏗️ Containers and infra | Ansible Galaxy · Chef Supermarket |
+| 🧰 CI and tooling | Go vulnerability database |
 
 > [!NOTE]
 > Anything else with a plain HTTP upstream can be cached today with Generic HTTP.
@@ -391,28 +375,28 @@ tested with real clients; each example is a complete, `check-config`-tested conf
 
 | Ecosystem | Reference | Example |
 |---|---|---|
-| 🐳 OCI registries | [design: OCI registries](docs/design.md#oci-registries) | [oci.toml](docs/examples/oci.toml) |
-| 🍥 apt | [design: apt](docs/design.md#apt) | [apt.toml](docs/examples/apt.toml) |
-| 🎩 dnf, yum, zypper | [design: RPM](docs/design.md#rpm) | [rpm.toml](docs/examples/rpm.toml) |
-| 🏔️ apk | [design: apk](docs/design.md#apk) | [apk.toml](docs/examples/apk.toml) |
-| 🟥 npm, pnpm, Yarn, bun | [design: npm](docs/design.md#npm) | [npm.toml](docs/examples/npm.toml) |
-| 🐍 pip, uv, Poetry | [design: PyPI](docs/design.md#pypi) | [pypi.toml](docs/examples/pypi.toml) |
-| ☕ Maven, Gradle, sbt | [design: Maven](docs/design.md#maven) | [maven.toml](docs/examples/maven.toml) |
-| 🐹 Go | [design: Go modules](docs/design.md#go-modules) | [go.toml](docs/examples/go.toml) |
-| 🦀 cargo | [design: crates](docs/design.md#crates) | [crates.toml](docs/examples/crates.toml) |
-| 🎼 Composer | [design: Composer](docs/design.md#composer) | [composer.toml](docs/examples/composer.toml) |
-| 🟢 conda, mamba, micromamba, pixi | [design: Conda](docs/design.md#conda) | [conda.toml](docs/examples/conda.toml) |
-| 🎯 dart pub, flutter pub | [design: pub](docs/design.md#pub) | [pub.toml](docs/examples/pub.toml) |
-| 💎 Bundler, RubyGems | [design: RubyGems](docs/design.md#rubygems) | [rubygems.toml](docs/examples/rubygems.toml) |
-| 💧 Mix, rebar3 | [design: Hex](docs/design.md#hex) | [hex.toml](docs/examples/hex.toml) |
-| 🕊️ SwiftPM | [design: Swift package registry](docs/design.md#swift-package-registry) | [swift.toml](docs/examples/swift.toml) |
-| 🌿 git, Git LFS | [design: git](docs/design.md#git) | [git.toml](docs/examples/git.toml) |
-| 🎬 GitHub Actions | [design: GitHub Actions cache](docs/design.md#github-actions-cache) | [actions.toml](docs/examples/actions.toml) |
-| ⎈ helm (HTTP repositories) | [design: Helm chart repositories](docs/design.md#helm-chart-repositories) | [helm.toml](docs/examples/helm.toml) |
-| 🌍 terraform, tofu | [design: Terraform and OpenTofu](docs/design.md#terraform-and-opentofu) | [terraform.toml](docs/examples/terraform.toml) |
-| 🤗 huggingface_hub, hf, transformers | [design: Hugging Face Hub](docs/design.md#hugging-face-hub) | [huggingface.toml](docs/examples/huggingface.toml) |
-| ✍️ cosign, sigstore | [design: TUF repositories](docs/design.md#tuf-repositories) | [tuf.toml](docs/examples/tuf.toml) |
-| 🌐 curl, mise, Playwright, GitHub releases and API | [design: Generic HTTP](docs/design.md#generic-http) | [http.toml](docs/examples/http.toml) |
+| OCI registries | [design: OCI registries](docs/design.md#oci-registries) | [oci.toml](docs/examples/oci.toml) |
+| apt | [design: apt](docs/design.md#apt) | [apt.toml](docs/examples/apt.toml) |
+| dnf, yum, zypper | [design: RPM](docs/design.md#rpm) | [rpm.toml](docs/examples/rpm.toml) |
+| apk | [design: apk](docs/design.md#apk) | [apk.toml](docs/examples/apk.toml) |
+| npm, pnpm, Yarn, bun | [design: npm](docs/design.md#npm) | [npm.toml](docs/examples/npm.toml) |
+| pip, uv, Poetry | [design: PyPI](docs/design.md#pypi) | [pypi.toml](docs/examples/pypi.toml) |
+| Maven, Gradle, sbt | [design: Maven](docs/design.md#maven) | [maven.toml](docs/examples/maven.toml) |
+| Go | [design: Go modules](docs/design.md#go-modules) | [go.toml](docs/examples/go.toml) |
+| cargo | [design: crates](docs/design.md#crates) | [crates.toml](docs/examples/crates.toml) |
+| Composer | [design: Composer](docs/design.md#composer) | [composer.toml](docs/examples/composer.toml) |
+| conda, mamba, micromamba, pixi | [design: Conda](docs/design.md#conda) | [conda.toml](docs/examples/conda.toml) |
+| dart pub, flutter pub | [design: pub](docs/design.md#pub) | [pub.toml](docs/examples/pub.toml) |
+| Bundler, RubyGems | [design: RubyGems](docs/design.md#rubygems) | [rubygems.toml](docs/examples/rubygems.toml) |
+| Mix, rebar3 | [design: Hex](docs/design.md#hex) | [hex.toml](docs/examples/hex.toml) |
+| SwiftPM | [design: Swift package registry](docs/design.md#swift-package-registry) | [swift.toml](docs/examples/swift.toml) |
+| git, Git LFS | [design: git](docs/design.md#git) | [git.toml](docs/examples/git.toml) |
+| GitHub Actions | [design: GitHub Actions cache](docs/design.md#github-actions-cache) | [actions.toml](docs/examples/actions.toml) |
+| helm (HTTP repositories) | [design: Helm chart repositories](docs/design.md#helm-chart-repositories) | [helm.toml](docs/examples/helm.toml) |
+| terraform, tofu | [design: Terraform and OpenTofu](docs/design.md#terraform-and-opentofu) | [terraform.toml](docs/examples/terraform.toml) |
+| huggingface_hub, hf, transformers | [design: Hugging Face Hub](docs/design.md#hugging-face-hub) | [huggingface.toml](docs/examples/huggingface.toml) |
+| cosign, sigstore | [design: TUF repositories](docs/design.md#tuf-repositories) | [tuf.toml](docs/examples/tuf.toml) |
+| curl, mise, Playwright, GitHub releases and API | [design: Generic HTTP](docs/design.md#generic-http) | [http.toml](docs/examples/http.toml) |
 
 With client authentication on, each client's credential setting is in
 [Client authentication](docs/design.md#client-authentication).
@@ -474,7 +458,7 @@ The full list, by area. Click to expand.
 </details>
 
 <details>
-<summary><b>🌍 Replicas</b>: stateless, leases with fencing tokens, streaming between replicas</summary>
+<summary><b>🖥️ Replicas</b>: stateless, on shared S3 and PostgreSQL, leases with fencing tokens</summary>
 
 - 🧱 **Stateless replicas** behind any load balancer, sharing an S3 bucket and PostgreSQL; add,
   kill or reschedule one at any time.
@@ -621,18 +605,10 @@ plugin passes its trait's shared conformance suite. Writing a DNS provider has
 
 ## 🤝 Contributing
 
-Every tool is pinned by [mise](https://mise.jdx.dev) (`mise.toml`, resolved in `mise.lock`),
-the Rust toolchain included. Install mise, then:
-
-```sh
-mise install
-mise run ci       # the gate: rustfmt, clippy (each feature set), tests, cargo audit,
-                  # and the workflow, Helm and Dockerfile linters
-```
-
-> [!NOTE]
-> Every commit passes the gate and CI runs it. Read [AGENTS.md](AGENTS.md) and the
-> [design](docs/design.md) before changing the architecture. Line endings are LF.
+Every tool, the Rust toolchain included, is pinned by [mise](https://mise.jdx.dev): `mise install`,
+then `mise run ci` runs the gate every commit passes. [CONTRIBUTING.md](CONTRIBUTING.md) covers the
+rest: tests, where the heavier ones run, the performance rules and pull requests. Read the
+[design](docs/design.md) before changing the architecture.
 
 ## 📄 Licence
 
