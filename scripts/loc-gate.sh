@@ -18,12 +18,40 @@
 # the gain.
 #
 # The allowlist holds one `<lines> <path>` per line; `#` starts a comment.
+#
+#   scripts/loc-gate.sh --reseed [<allowlist>]
+#
+# rewrites the allowlist from the tree as it is: each entry gets its file's current count, and
+# entries for files now within the limit (or gone) are dropped. It never adds a file, so a new
+# file over the limit still fails. For the lead, when a merge that grew a listed file was accepted.
 set -euo pipefail
 
 LIMIT=1000
+reseed=
+if [ "${1:-}" = --reseed ]; then reseed=1; shift; fi
 cd "$(git rev-parse --show-toplevel)"
 allowlist=${1:-.loc-allowlist}
 [ -f "$allowlist" ] || { echo "lint:loc: $allowlist is missing" >&2; exit 1; }
+
+if [ -n "$reseed" ]; then
+  new="$allowlist.new"
+  while IFS= read -r line; do
+    case "$line" in
+      '' | '#'*) printf '%s\n' "$line"; continue ;;
+    esac
+    path=${line#* }
+    [ -f "$path" ] || { echo "lint:loc: dropped $path: gone" >&2; continue; }
+    lines=$(wc -l < "$path")
+    if [ "$lines" -le "$LIMIT" ]; then
+      echo "lint:loc: dropped $path: $lines lines, within the limit" >&2
+      continue
+    fi
+    [ "$line" = "$lines $path" ] || echo "lint:loc: $path: ${line%% *} -> $lines" >&2
+    printf '%s %s\n' "$lines" "$path"
+  done < "$allowlist" > "$new"
+  mv "$new" "$allowlist"
+  exec scripts/loc-gate.sh "$allowlist"
+fi
 
 git ls-files -z --cached --others --exclude-standard -- '*.rs' \
   | xargs -0 -r wc -l \

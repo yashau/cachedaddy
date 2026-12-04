@@ -6,16 +6,16 @@
 #
 # <lines> <path>
 1622 crates/cachedaddy-conformance/src/metadata.rs
-1523 crates/cachedaddy-core/src/evict/tests.rs
+1573 crates/cachedaddy-core/src/evict/tests.rs
 1193 crates/cachedaddy-core/src/fetch/aged.rs
-2998 crates/cachedaddy-core/src/fetch/mod.rs
-3906 crates/cachedaddy-core/src/fetch/tests.rs
-1433 crates/cachedaddy-core/src/fetch/upstream.rs
+3019 crates/cachedaddy-core/src/fetch/mod.rs
+3989 crates/cachedaddy-core/src/fetch/tests.rs
+1484 crates/cachedaddy-core/src/fetch/upstream.rs
 1019 crates/cachedaddy-core/src/settings.rs
 1167 crates/cachedaddy-core/src/stats.rs
 1022 crates/cachedaddy-core/src/stats/tests.rs
 1514 crates/cachedaddy-core/src/tests.rs
 1795 crates/cachedaddy-meta-pg/src/store.rs
-1614 crates/cachedaddy/src/config.rs
+1665 crates/cachedaddy/src/config.rs
 1869 crates/cachedaddy/src/config_tests.rs
 1003 crates/cachedaddy/src/main.rs
