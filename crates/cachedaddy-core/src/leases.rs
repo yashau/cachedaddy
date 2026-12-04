@@ -164,9 +164,11 @@ fn reader() -> u64 {
 /// unless it lasts. (A task and a timer per read were a twentieth of a small hit's CPU.) The
 /// watcher runs while reads come: it ends only after a whole read's delay with none registered
 /// and none started, so short reads one after another (hits) do not start it again each time.
+/// The reads are striped by thread ([`crate::stripes`]), each stripe with its own lock and
+/// watcher, so hits on different threads never share a lock.
 #[derive(Debug)]
 pub(crate) struct ReadMarks {
-    shared: Arc<Marks>,
+    stripes: Box<[Arc<Marks>]>,
 }
 
 #[derive(Debug)]
@@ -212,22 +214,32 @@ struct Read {
 }
 
 impl ReadMarks {
-    pub(crate) fn new(coordinator: Arc<dyn Coordinator>) -> Self {
+    pub(crate) fn new(coordinator: &Arc<dyn Coordinator>) -> Self {
         Self {
-            shared: Arc::new(Marks {
-                coordinator,
-                reads: Mutex::default(),
-                sooner: tokio::sync::Notify::new(),
-                #[cfg(test)]
-                watchers: AtomicU64::new(0),
-            }),
+            stripes: (0..crate::stripes::STRIPES)
+                .map(|_| {
+                    Arc::new(Marks {
+                        coordinator: Arc::clone(coordinator),
+                        reads: Mutex::default(),
+                        sooner: tokio::sync::Notify::new(),
+                        #[cfg(test)]
+                        watchers: AtomicU64::new(0),
+                    })
+                })
+                .collect(),
         }
+    }
+
+    /// The calling thread's stripe.
+    fn shared(&self) -> &Arc<Marks> {
+        &self.stripes[crate::stripes::stripe()]
     }
 
     /// Registers a read of `digest`, to be marked once it has lasted `after`.
     pub(crate) fn start(&self, digest: Digest, after: Duration) -> ReadMark {
         let due = Instant::now() + after;
-        let mut reads = self.shared.lock();
+        let shared = self.shared();
+        let mut reads = shared.lock();
         let slot = if let Some(slot) = reads.free.pop() {
             slot
         } else {
@@ -251,13 +263,13 @@ impl ReadMarks {
         drop(reads);
         if start {
             #[cfg(test)]
-            self.shared.watchers.fetch_add(1, Ordering::SeqCst);
-            tokio::spawn(Arc::clone(&self.shared).watch());
+            shared.watchers.fetch_add(1, Ordering::SeqCst);
+            tokio::spawn(Arc::clone(shared).watch());
         } else if sooner {
-            self.shared.sooner.notify_one();
+            shared.sooner.notify_one();
         }
         ReadMark {
-            shared: Arc::clone(&self.shared),
+            shared: Arc::clone(shared),
             slot,
             generation,
         }
