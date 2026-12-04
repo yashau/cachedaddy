@@ -214,7 +214,8 @@ mod tests {
 
     #[test]
     fn hex_is_appended_as_displayed() {
-        let digest = Digest::from_bytes(std::array::from_fn(|n| u8::try_from(n * 9 % 256).unwrap()));
+        let digest =
+            Digest::from_bytes(std::array::from_fn(|n| u8::try_from(n * 9 % 256).unwrap()));
         let mut text = String::from("x");
         digest.push_hex(&mut text);
         assert_eq!(text, format!("x{digest}"));

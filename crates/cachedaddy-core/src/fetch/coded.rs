@@ -180,7 +180,7 @@ impl Inner {
             Ok(Some(Cached::Entry(entry)))
                 if entry.headers.get(VARIANT_OF) == Some(of.as_str()) =>
             {
-                Some((entry, key))
+                Some((Arc::unwrap_or_clone(entry), key))
             }
             _ => None,
         }

@@ -1287,7 +1287,7 @@ impl Inner {
         let epoch = self.pins.epoch();
         let entry = self.metadata.get_entry(key.clone()).await?;
         Ok(entry.map(|entry| {
-            let cached = Cached::Entry(entry);
+            let cached = Cached::Entry(Arc::new(entry));
             self.pins.unchanged(epoch, || {
                 self.memory.insert(key.clone(), cached.clone());
             });
@@ -1468,7 +1468,7 @@ impl Inner {
                         self.memory.remove(&key);
                     } else {
                         current = Some(entry.digest);
-                        stale = Some(entry);
+                        stale = Some(Arc::unwrap_or_clone(entry));
                     }
                 }
                 // An entry of another digest than the plan expects: replaced by the fetch.
@@ -2400,7 +2400,7 @@ impl Inner {
             }
         }
         self.memory
-            .insert(job.key.clone(), Cached::Entry(entry.clone()));
+            .insert(job.key.clone(), Cached::Entry(Arc::new(entry.clone())));
         flight.settle(Settled::Entry {
             entry,
             result: "revalidated",
@@ -2883,13 +2883,16 @@ impl Inner {
                 key,
             };
             match self.metadata.put_entry(key.clone(), entry.clone()).await {
-                Ok(()) => self.memory.insert(key, Cached::Entry(entry.clone())),
+                Ok(()) => self
+                    .memory
+                    .insert(key, Cached::Entry(Arc::new(entry.clone()))),
                 Err(error) => {
                     error!(cache = %route.name, key = %key.key, %error, "cannot record the entry under its digest");
                 }
             }
         }
-        self.memory.insert(at.clone(), Cached::Entry(entry));
+        self.memory
+            .insert(at.clone(), Cached::Entry(Arc::new(entry)));
         self.pins.committed();
         true
     }
