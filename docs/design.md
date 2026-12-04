@@ -4318,6 +4318,7 @@ keeps ML-KEM off. Checked on the test VMs (2026-12-04), fetching through the cac
 | podman | 5.7.0 (built with Go 1.25.0) | crypto/tls, ML-KEM off (`tlsmlkem=0`: Go keeps a module's defaults for the Go version its `go.mod` names) | **refused** (`remote error: tls: handshake failure`) | `GODEBUG=tlsmlkem=1` on the client (checked: pulls), or `key_exchange = "pq-first"` on the listener (checked: pulls with X25519) |
 | older clients: `openssl -groups X25519`, `curl --curves X25519`, TLS 1.2 only | | | **refused** (`handshake_failure`, `protocol_version`), counted | `pq-first` (checked: X25519 and TLS 1.2 accepted) |
 
+`tests/e2e/pq-tls.sh` runs these checks (and the upstream ones below) against a unit of its own.
 Not installed on the test VMs, so not checked: containerd (Go, like podman: ML-KEM on only when
 built with a `go.mod` of Go 1.24 or later, else `GODEBUG=tlsmlkem=1`), and .NET (`SslStream` uses
 the system's OpenSSL on Linux, 3.5 on Ubuntu 26.04, which offers it; older systems' OpenSSL 3.0 to
@@ -4331,7 +4332,9 @@ github.com, ftp.gnu.org and archive.apache.org do not, so their fetches are coun
 under `pq-first` and refused under `pq-only`.
 
 **Cost.** Measured on a test VM (QEMU vCPU with AES-NI and AVX2 but no PCLMULQDQ), one core, full
-TLS 1.3 handshakes in memory with a P-256 certificate, no resumption (the median of three runs):
+TLS 1.3 handshakes in memory with a P-256 certificate, no resumption (the median of three runs of
+`crates/cachedaddy-tls/examples/handshakes.rs`; the ring row with ring's provider put in its
+place):
 
 | Provider and group | Server µs per handshake | Server handshakes/s per core | Client µs | Bytes exchanged |
 |---|---|---|---|---|
