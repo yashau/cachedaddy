@@ -64,6 +64,12 @@ rust = [
 # The OpenAPI linter (lint:openapi): validates the generated documents' golden files against the
 # OpenAPI 3.1 schema and its rules (MIT).
 "aqua:daveshanley/vacuum" = "0.41.0"
+# Valgrind, for the instruction-count benchmarks (bench:insn): Cachegrind counts every instruction
+# the process executes, on a simulated CPU, so the counts do not move with the host's load or its
+# performance counters (which GitHub's hosted runners do not expose). Not in the aqua registry and
+# built from source upstream; conda-forge's build, through mise's conda backend with the checksums
+# locked.
+"conda:valgrind" = { version = "3.28.0", os = ["linux"] }
 # Lossless PNG optimiser for the images under docs/assets, run by hand when one is added or
 # changed (`oxipng -o max --strip safe --alpha docs/assets/logo.png`).
 "aqua:oxipng/oxipng" = "10.2.1"
@@ -256,6 +262,16 @@ if [ -n "$failed" ]; then
   exit 1
 fi
 """
+
+[tasks."bench:insn"]
+description = "Instructions per hit and per cold fill under Cachegrind; with a base commit, compared with it (a rise over 2% fails)"
+# The benches are crates/cachedaddy/benches/insn.rs; scripts/insn-bench.sh builds them (release),
+# counts each scenario and compares (AGENTS.md, Performance, target 4). CI's insn job runs this
+# with the pull request's base. Not part of the gate: a release build, and Valgrind (Linux only).
+# The base is checked out in a worktree under target/insn, so it needs the repository's history:
+# where there is none (a copy of the tree), count each tree with no base and compare the tables.
+usage = 'arg "[base]" help="A commit to compare with, e.g. origin/main"'
+run = 'scripts/insn-bench.sh run {{ usage.base }}'
 
 [tasks."test:s3"]
 description = "The S3 blob store's tests against a local RustFS (CI only: it starts a server)"
