@@ -52,7 +52,7 @@ registry line. Nothing in the core changes.
 
 | Trait | Plugins | The core guarantees | A plugin must |
 |---|---|---|---|
-| Protocol | oci, apt, rpm, apk, npm, pypi, maven, go, crates, composer, rubygems, http, git, actions, tuf, helm | routing, access, storage, coalescing, freshness bookkeeping, revalidation, stale-on-failure, ranges, eviction, stats, metrics; every response streamed | map a request to a cache key, a class (immutable, mutable with TTL, synthesised, pass-through, write) and an upstream request; give expected digests where known; rewrite or synthesise documents (pure, bounded by the memory cap); plan a request from another cached document (`Class::Dependent`: `dependency`, `resolve`, and `unresolved` for a plan without it); parse a client write and word what came of it (`Class::Write`: `write_call`, `write_answer`, `streams_body`); name its stats group; optionally set its negative TTL, name an upstream's redirect hosts (`redirect_hosts`), keep a POST through a 301 or 302 (`redirect_keeps_post`), answer an upstream's token challenge (`token_request`, `token`, `token_scope`), revalidate by `HEAD` (`head_validator`), record an object under its digest too (`digest_key`), answer an upstream's final 401 or 403 (`upstream_refused`), keep upstream fields of its own with an entry (`stored_fields`), keep the cache's upstream fields from an upstream they do not belong to (`upstream_credentials`), name the digests (SHA-256, SHA-1, SHA-512) a request, an answer or another document of the cache gives (`request_checksums`, `answer_checksums`, `checksum_documents`, `document_checksums`), word the core's errors (`error_document`), the `Cache-Control` clients get (`cache_control`), which documents may travel coded (`compressible`) and which upstream fields mark an older answer (`kept_headers`, `older`); for a minimum release age, say what a request is (`aged`), read release times (`release_times`), write a listing without held versions (`withhold`), the status a held version is refused with (`withheld_status`), the `ETag` of a listing it wrote, for clients that check one (`written_etag`) and package names' normal form (`package_name`); describe how clients use it, for the documents a deployment serves about itself (`describe`, see *Self-description*); never touch storage or the network directly |
+| Protocol | oci, apt, rpm, apk, npm, pypi, maven, go, crates, composer, rubygems, http, git, actions, tuf, helm, nuget | routing, access, storage, coalescing, freshness bookkeeping, revalidation, stale-on-failure, ranges, eviction, stats, metrics; every response streamed | map a request to a cache key, a class (immutable, mutable with TTL, synthesised, pass-through, write) and an upstream request; give expected digests where known; rewrite or synthesise documents (pure, bounded by the memory cap); plan a request from another cached document (`Class::Dependent`: `dependency`, `resolve`, and `unresolved` for a plan without it); parse a client write and word what came of it (`Class::Write`: `write_call`, `write_answer`, `streams_body`); name its stats group; optionally set its negative TTL, name an upstream's redirect hosts (`redirect_hosts`), keep a POST through a 301 or 302 (`redirect_keeps_post`), answer an upstream's token challenge (`token_request`, `token`, `token_scope`), revalidate by `HEAD` (`head_validator`), record an object under its digest too (`digest_key`), answer an upstream's final 401 or 403 (`upstream_refused`), keep upstream fields of its own with an entry (`stored_fields`), keep the cache's upstream fields from an upstream they do not belong to (`upstream_credentials`), name the digests (SHA-256, SHA-1, SHA-512) a request, an answer or another document of the cache gives (`request_checksums`, `answer_checksums`, `checksum_documents`, `document_checksums`), word the core's errors (`error_document`), the `Cache-Control` clients get (`cache_control`), which documents may travel coded (`compressible`) and which upstream fields mark an older answer (`kept_headers`, `older`); for a minimum release age, say what a request is (`aged`), read release times (`release_times`), write a listing without held versions (`withhold`), the status a held version is refused with (`withheld_status`), the `ETag` of a listing it wrote, for clients that check one (`written_etag`) and package names' normal form (`package_name`); describe how clients use it, for the documents a deployment serves about itself (`describe`, see *Self-description*); never touch storage or the network directly |
 | Blob store | fs, s3 | calls `put` only with a verified hash and the exact bytes; never reads an object it has not committed | the five operations in *Blob store*; idempotent `put`; check each body against its digest and size; never show a partial object; ranged reads; durable once `put` returns |
 | Metadata store | redb, postgres | reference-changing writes go through one call each; touches arrive in batches | atomic transactions over entries, blobs and counts; the eviction queries and `evict` returning what it dropped; reconciliation's `known_blobs` and `adopt_orphans`; per cache its entries and per stats group its bytes and entries, kept with the entries (stats, Actions, ACME and export queries join with those features); safe for concurrent callers; report the memory it keeps (`memory`), counted in the cap |
 | Coordination | in-process, postgres | asks for a lease before an upstream fetch, renews it while fetching and releases the latest renewal when the fetch ends (also when it is stopped at shutdown) | grant at most one live lease per key; expire leases of a dead owner, by one clock for every replica; give every grant a fencing token larger than any before it for the key, and renew or release only by key and token; report the owner's address |
@@ -1716,6 +1716,7 @@ grouping for stats (package, image, module...). Defaults below are configurable 
 | git | none: a pack for wants and no haves is keyed by its request, mutable (1 h, see *git*) | `info/refs`, v2 `ls-refs` (1 min); clone-shaped packs (1 h); other `upload-pack` requests forwarded | none |
 | actions | committed entries (written by CI, never refetched; see *GitHub Actions cache*) | none | twirp answers and signed URLs; job tokens verified |
 | tuf | metadata by version (`<N>.root.json`, a consistent snapshot's `<N>.<role>.json`), hashed targets (verified by the digest in their name) | `timestamp.json`, files by a plain name, never older than the timestamp (1 min); 404s (1 min) | none (see *TUF repositories*) |
+| nuget | `.nupkg` (verified by the SHA-512 nuget.org's storage names), `.nuspec`, READMEs | the service index (1 h); version lists, registration documents, vulnerability data (10 min); search passed through; 404s (1 min) | the service index, registration documents and the vulnerability index, their links pointed at the cache (see *NuGet*) |
 | http | per pattern; by preset (see *Generic HTTP*); a tagged GitHub release asset verified by its release's JSON | per pattern (10 min); the GitHub API's release listings (5 min, ETag) and a release's JSON (1 h) | a listing's `Link` pointed at the cache (`github-api`) |
 
 Codeload tarballs, mise's version lists, GitHub release downloads and the GitHub API's release
@@ -3972,6 +3973,169 @@ indexes of charts.jetstack.io (relative `urls`), kubernetes.github.io/ingress-ng
 prometheus-community.github.io/helm-charts and grafana.github.io/helm-charts (GitHub release
 assets, redirected to `release-assets.githubusercontent.com`) on 2026-11-30; Helm 3 and 4 through
 the cache (`tests/e2e/helm.sh`): the digest `helm pull` saves is the index's.
+
+## NuGet
+
+`cachedaddy-proto-nuget`, `type = "nuget"`: a read-only pull-through cache of one NuGet v3 feed
+(Microsoft's "NuGet Server API"), nuget.org's by default. One cache per feed. A feed is a
+*service index*, a JSON document listing the feed's *resources*, each an absolute URL (`@id`) of a
+versioned `@type`, which may be on other hosts than the index. Clients find everything else
+through it, so the cache rewrites it. [examples/nuget.toml](examples/nuget.toml) is a complete
+configuration, checked by `check-config` in the tests.
+
+| Key | Default | Meaning |
+|---|---|---|
+| `upstream` | `https://api.nuget.org/v3/index.json` | the feed's service index URL, as a `nuget.config` source names it (credentials go in `fetch.headers`, sent only to its origin) |
+| `resource_hosts` | `["*.nuget.org"]` for nuget.org, else none | hosts besides the service index's own whose resources the cache serves: exact names, or `*.<domain>` for any name below it. nuget.org's search is on `azuresearch-usnc.nuget.org` and `azuresearch-ussc.nuget.org` |
+| `index_ttl` | `1h` | how long the service index is fresh |
+| `metadata_ttl` | `10m` | how long version lists, registration documents and vulnerability data are fresh: a published version is seen at most this late |
+| `negative_ttl` | `1m` | how long an upstream 404 or 410 is remembered; the core's `fetch.negative_ttl` overrides it |
+| `verify_blob_sha512` | `true` | verify a `.nupkg` against the SHA-512 its answer names in `x-ms-meta-sha512` (see *Packages* below) |
+
+| Request | Class | Upstream |
+|---|---|---|
+| `GET`/`HEAD /v3/index.json` | mutable (`index_ttl`), rewritten, compressible | `<upstream>` |
+| `.../flat/<scheme>/<authority><base>/<id>/index.json` | mutable (`metadata_ttl`), compressible; stats group `<id>` | `<scheme>://<authority><base>/<id>/index.json` |
+| `.../flat/<scheme>/<authority><base>/<id>/<version>/<id>.<version>.nupkg` | immutable, verified (below) | as above |
+| `.../flat/.../<id>/<version>/<id>.nuspec`, `.../<id>/<version>/readme` | immutable | as above |
+| `.../registration/<scheme>/<authority><path>.json` | mutable (`metadata_ttl`), rewritten, compressible | `<scheme>://<authority><path>.json` |
+| `.../search/<scheme>/<authority><path>[?<query>]` | passed through, never stored | `<scheme>://<authority><path>[?<query>]` |
+| `.../vulnerabilities/<scheme>/<authority><path>.json` | mutable (`metadata_ttl`), rewritten, compressible | as above |
+| `.../data/<scheme>/<authority><path>.json` | mutable (`metadata_ttl`), compressible | as above |
+| any method to `/publish` or below it | 405 | |
+| any other method | 405 | |
+| anything else (a host neither the index's nor in `resource_hosts`, a query outside search, `..`) | 404 | |
+
+Each link carries the upstream URL it stands for, as the Helm cache's chart links do, so the
+protocol maps a request back to it with no lookup: no I/O, no state, and the same key whichever
+document named it. A resource's base URL may change "based on implementation or infrastructure
+changes" (Microsoft's docs); the cache follows the service index.
+
+**The service index.** Each resource's `@id` is rewritten by its `@type`'s name (the part before
+`/`), whatever its version:
+
+| `@type` | Link |
+|---|---|
+| `PackageBaseAddress` (the flat container), `ReadmeUriTemplate` (below it, a URI template whose `{lower_id}` and `{lower_version}` the client fills in) | `flat` |
+| `RegistrationsBaseUrl` (every hive: plain, `/3.4.0` gzip, `/3.6.0` gzip with SemVer 2.0.0, `/Versioned`) | `registration` |
+| `SearchQueryService`, `SearchAutocompleteService` | `search` |
+| `VulnerabilityInfo` | `vulnerabilities` |
+| `RepositorySignatures` | `data` |
+| `PackagePublish`, `SymbolPackagePublish` | `<cache>/publish`, refused |
+| anything else: `Catalog`, the web pages' templates (`PackageDetailsUriTemplate`, `ReportAbuseUriTemplate`, `OwnerDetailsUriTemplate`), nuget.org's undocumented ones (`LegacyGallery`, `SearchGalleryQueryService`, `PackageStaging`, the display metadata templates) | left as the feed wrote it |
+
+A URL on a host that is neither the index's nor in `resource_hosts`, or one the cache would not
+fetch, is also left as it is: the client then goes there directly, which Microsoft's docs warn
+breaks where nuget.org is blocked, so `resource_hosts` must cover a feed's resource hosts for an
+isolated network. The rewrite replaces only the spans of those strings (a scan that keeps every
+other byte, as the npm cache's does) after parsing the document once for the types.
+
+**Registrations.** The registration index of a package (`<hive>/<id>/index.json`) holds pages,
+inlined (nuget.org inlines fewer than 128 versions) or linked by `@id` to be fetched, and each page
+holds leaves, each a version with its `catalogEntry` and its `packageContent`, the `.nupkg` URL.
+The cache rewrites, in an index, a page and a leaf document, the URLs that name registration
+documents (each document's `@id`, `parent` and `registration`; the pages' and leaves' `@id`,
+`parent` and `registration`) to `registration` links, keeping an inlined page's `#page/...`
+fragment, and `packageContent` (a leaf's, and its catalog entry's legacy copy) to `flat` links:
+the same link, and so the same entry, as the flat container's own. The catalog entry's `@id` and
+its dependencies' URLs are the catalog's and are left alone. nuget.org's `/3.4.0` and `/3.6.0`
+hives answer `Content-Encoding: gzip` whatever a request accepts (seen 2026-12-04); a registration
+document is compressible, so the core decodes it before the rewrite, stores it plain and derives
+its codings. `dotnet restore` reads the flat container; the registrations serve the other commands
+and Visual Studio's package details.
+
+**Packages.** The flat container lists a package's versions (`<id>/index.json`, listed and
+unlisted alike, mutable) and serves `<id>/<version>/<id>.<version>.nupkg` and
+`<id>/<version>/<id>.nuspec`, both lowercased by the client (`ToLowerInvariant`) and immutable: a
+package ID and version name one content (nuget.org's deletion policy; a deleted-and-republished
+version is "very rare" and breaks the client's own assumption too). The catalog's `packageHash`
+(SHA-512, base64) is the feed's documented digest of a `.nupkg`, but reaching it takes two lookups
+whose URLs are not predictable (the registration leaf, then its `catalogEntry`), and the core's
+`checksum_documents` reads one document at a path made from the request; so the catalog is not
+used. nuget.org's package storage names the same digest in every `.nupkg` answer's
+`x-ms-meta-sha512` field (Azure Blob Storage user metadata, which the NuGet API docs do not
+mention, so the check relies on an undocumented field; seen equal to the catalog's `packageHash`
+and to the package's own SHA-512 for all 33 packages `tests/e2e/nuget.sh` restores):
+`answer_checksums` reads it, and the core fails closed on a mismatch, storing nothing and serving
+no whole body. An answer without the field
+(another feed) is stored unverified; `verify_blob_sha512 = false` turns it off. Clients verify
+anyway: nuget.org repository-signs every package, which a restore verifies on Windows and, from
+the .NET 8 SDK, on Linux (`DOTNET_NUGET_SIGNATURE_VERIFICATION`; Microsoft's "NuGet signed-package
+verification"), and `packages.lock.json` records each package's SHA-512 (`contentHash`), which a locked restore
+checks.
+
+**Search.** Search and autocomplete are passed through, never stored: their answers depend on a
+query and change constantly. Their results name registration URLs (`registration`, each version's
+`@id`), which are not rewritten, so Visual Studio's package details after a search read the feed
+directly; `dotnet restore` never searches.
+
+**Vulnerabilities.** NuGet 6.7 and later (the .NET 8 SDK) audit a restore against the feed's
+`VulnerabilityInfo`: an index (a JSON array of `{"@name", "@id", "@updated"}`, its `@id`s
+absolute) of vulnerability files. The index is rewritten, its `@id`s to `data` links; the files
+are served as the feed sends them. nuget.org serves both gzip-coded whatever is asked, like the
+hives.
+
+**Publishing.** The cache is read-only: `PackagePublish` and `SymbolPackagePublish` point at
+`<cache>/publish`, where `dotnet nuget push` (a `PUT`), delete (`DELETE <id>/<version>`) and relist
+(`POST`) get 405, as does any method but `GET` and `HEAD` anywhere else.
+
+**Credentials.** Client credentials never go upstream (R22): a `<packageSourceCredentials>` entry
+sends basic credentials to the cache, which checks them if it authenticates clients (R42) and
+drops them. A private feed is reached with the cache's own `fetch.headers`, sent to the service
+index's origin only (`upstream_credentials`), never to a resource host or a redirect elsewhere.
+A feed whose packages redirect to storage on another host (Azure Artifacts, GitHub Packages)
+needs that host in `fetch.redirect_hosts`.
+
+**Clients.** The cache's service index replaces the feed in `nuget.config`, which `dotnet`,
+`nuget.exe`, MSBuild and Visual Studio read:
+
+```xml
+<packageSources>
+  <clear />
+  <add key="cache" value="https://cache.example.org/nuget/v3/index.json" />
+</packageSources>
+```
+
+or, adding it beside the sources already configured:
+
+```sh
+dotnet nuget add source https://cache.example.org/nuget/v3/index.json --name cache
+```
+
+With client authentication (the .NET SDK on Linux and macOS stores no encrypted passwords):
+
+```sh
+dotnet nuget update source cache --username ci --password $TOKEN --store-password-in-clear-text
+```
+
+Then `dotnet restore`, `dotnet add package`, `dotnet list package --outdated` and `dotnet package
+search` as usual. NuGet in the .NET 9 SDK and later refuses a plain-HTTP source (NU1302): reach the
+cache over HTTPS, or, on a network you trust, add `allowInsecureConnections="true"` to the `<add>`
+element (`--allow-insecure-connections` for `dotnet nuget add source`).
+
+On the test VMs (`tests/e2e/nuget.sh`, .NET SDK 10.0.404, plain HTTP, 2026-12-04), a console
+project with Newtonsoft.Json, Serilog, Serilog.Sinks.Console, Polly and
+Microsoft.Extensions.Hosting (33 packages) restored, built and ran with nuget.org blocked: cold in
+5.8 s with 71 upstream requests (the service index, the vulnerability index and its two files, the
+repository signatures, 33 version lists, 33 packages; 12.3 MB), warm in 3.6 s with none; the lock
+file and every package's SHA-512 equal a restore straight from nuget.org, and no NU1900 (the audit
+went through the cache). Sixteen parallel cold restores, each with its own packages folder and
+HTTP cache, wrote the same lock file in 24.5 s and fetched each of the 71 objects upstream once
+(138 requests joined a fetch under way). `dotnet list package --outdated`, `dotnet package search`
+and `dotnet nuget add source` worked through the cache; `dotnet nuget push` got 405.
+
+**Checked against:** Microsoft's NuGet Server API reference (learn.microsoft.com/nuget/api): the
+overview (resources and which are required, redirects, the methods), the service index
+(`@id` absolute, `http` or `https`; several resources may share a `@type`; resources on other
+hosts break isolated networks), the package base address (version list, `.nupkg` and `.nuspec`
+URLs, lowercase IDs and normalized versions, 404 for none), the registration base URL (the
+`@type`s and which hives are gzip-coded or carry SemVer 2.0.0; index, page and leaf shapes; page
+inlining; page and leaf URLs not predictable; `published` of 1900 for unlisted), search (query
+parameters, `registration` and `@id` in results), vulnerability info (the index's absolute `@id`s,
+1 to 16 pages), the catalog (`packageHash`, base64, `packageHashAlgorithm` `SHA512` on nuget.org;
+not used by the official client) and push and delete (`PUT`, `DELETE`, `POST` on the publish
+resource); nuget.org's service index, registration documents, vulnerability index and `.nupkg`
+answers' fields on 2026-12-04.
 
 ## GitHub Actions cache
 
@@ -6334,7 +6498,7 @@ removed with a `RequestHeaderModifier` filter (`remove: ["X-Forwarded-Host"]`).
 | `cachedaddy-conformance` | the shared test suite for each trait |
 | `cachedaddy-core` | listeners, router, request pipeline, admin endpoints, metrics, the fetcher (coalescer, upstream client, spool, freshness, hot index, memory budget, touches), the pins, the evictor with the built-in policies, the orphan sweep and startup reconciliation, the in-process coordinator, the stats history, and the `Certificates` resolvers listeners take |
 | `cachedaddy-acme` | ACME: the manager (one task per certificate), orders, the DNS lookups around a challenge, its state in the metadata store; in every build, beside the core |
-| `cachedaddy-proto-{http,oci,apt,rpm,apk,npm,pypi,maven,go,crates,composer,rubygems,git,actions,tuf}` | protocol plugins, one per ecosystem |
+| `cachedaddy-proto-{http,oci,apt,rpm,apk,npm,pypi,maven,go,crates,composer,rubygems,git,actions,tuf,helm,nuget}` | protocol plugins, one per ecosystem |
 | `cachedaddy-mirror` | what the mirror-by-path protocols (apt, rpm, apk) share: repository paths, upstream lists, path allowlists, request paths, proxy-mode matching |
 | `cachedaddy-blob-{fs,s3}` | blob stores |
 | `cachedaddy-meta-{redb,pg}` | metadata stores |
