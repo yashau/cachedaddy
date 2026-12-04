@@ -610,6 +610,12 @@ not kept waiting longer than a minute, and is answered at once if the hold still
 dependent request whose document is held. The answer that started the hold is dropped unread.
 A hold is logged once, at WARN, with the origin, status and `Retry-After`; counted in
 `cachedaddy.upstream.holds` (`cache`, `origin`, `status`); every 503 it causes in `cachedaddy.held`.
+A request forwarded with the client's own credential (the Actions cache's artifact calls) is the
+exception: its 429 or 503 speaks for that client's credential alone, so it is passed back as it
+is, `Retry-After` included, and starts no hold; nor do holds others started stop it. Instead an
+origin such a request could not reach (no connection, no answer within the timeouts) fails the
+forwarded requests after it at once for the cache's `connect_timeout`: 503 with a `Retry-After`
+of the seconds left, rather than each waiting out the same timeouts. In this process only.
 
 *Across replicas* holds go through the metadata store, not the coordinator: a hold is the state
 document `hold/<origin>` (its end, in nanoseconds since the epoch), written when it starts, and a
@@ -3847,7 +3853,7 @@ hostname (`path_prefix = "/"`, the default).
 | `POST /twirp/github.actions.results.api.v1.CacheService/CreateCacheEntry` | reserve a key and version in the token's writable scope | `{"ok":true,"signed_upload_url":...}`; twirp `already_exists` (409) if reserved or committed, as GitHub answers (BuildKit tolerates only that); `permission_denied` (403) `cache write denied: ...` for a read-only token (a low-trust trigger's) |
 | `POST .../FinalizeCacheEntryUpload` | commit the upload, `size_bytes` checked | `{"ok":true,"entry_id":"<n>"}`; `not_found` with no upload, `invalid_argument` on a size mismatch, `already_exists` |
 | `POST .../GetCacheEntryDownloadURL` | match the key and restore keys | `{"ok":true,"signed_download_url":...,"matched_key":...}`, or `{"ok":false,...}` for a miss; `permission_denied` `cache read denied: ...` for a write-only token |
-| `POST /twirp/<any other service>/...` | the artifact service and anything else on the results URL | forwarded to `results_upstream` with the job's token (R22's one exception), streamed back |
+| `POST /twirp/<any other service>/...` | the artifact service and anything else on the results URL | forwarded to `results_upstream` with the job's token (R22's one exception), streamed back; a twirp `unavailable` (502) when GitHub does not answer, and 503 at once for `connect_timeout` after that (see *The artifact calls* below) |
 | `PUT /upload/<payload>?sig=...` | Azure `Put Blob` (no `comp`), `Put Block` (`comp=block&blockid=`), `Put Block List` (`comp=blocklist`, XML) | `201 Created` with `ETag`, `Last-Modified`, `x-ms-request-id`, `x-ms-version`; Azure's XML errors (`InvalidBlockList` for a block never uploaded, `BlobNotFound` for an expired or committed upload, `RequestBodyTooLarge` past `max_entry_size`, `AuthenticationFailed` for a bad or expired URL) |
 | `GET`/`HEAD /download/<payload>?sig=...` | the committed entry's bytes | `200`, or `206` for `x-ms-range` (preferred, as Azure does: BuildKit resumes with it alone) or `Range` |
 
@@ -3925,6 +3931,50 @@ yet, once for any number of such requests and at most once a `cooldown`; meanwhi
 the issuer is unreachable with no keys yet, the answer is `unavailable` (503, which the toolkit
 retries), never acceptance.
 
+**The artifact calls make the cache a hard dependency of `upload-artifact`.** The patched runner
+has one results URL for everything at `ACTIONS_RESULTS_URL`: `@actions/cache` (v2) and
+`@actions/artifact` both read it, and no other variable splits them. So the artifact actions'
+twirp calls (`CreateArtifact`, `FinalizeArtifact`, `ListArtifacts`, `GetSignedArtifactURL`,
+`DeleteArtifact`) reach GitHub only through the cache: **while the cache is down, every
+`upload-artifact` and `download-artifact` of the patched runners fails**, where a cache miss
+alone would only slow a job. `@actions/artifact` gives up at once on a refused or reset
+connection (`ECONNREFUSED`, `ECONNRESET`, `ETIMEDOUT`, `ENOTFOUND`, `EHOSTUNREACH`; no retry),
+and retries 500, 502, 503, 504 and 429 five times, 8 s apart and growing by half each time
+(a 429's `Retry-After` in whole seconds instead). The artifact bytes themselves never pass
+through the cache: `CreateArtifact` and `GetSignedArtifactURL` answer signed Azure Blob URLs
+that the toolkit uploads to and downloads from directly. What the cache does to keep its share
+small:
+- **Forwarded as they come.** Each call is a small JSON request, read whole within
+  `max_request_body`, sent to `results_upstream` with the job's token on GitHub's own origin
+  only, and the answer streamed back without being stored. GitHub's answer, error or not, is
+  the client's as it is, `Retry-After` included; it starts no hold for other jobs (above,
+  *Holds*).
+- **Timeouts** are the cache's `fetch` table's: `connect_timeout`, `response_timeout` and
+  `read_timeout` (10 s, 30 s, 60 s by default; the example sets 5 s to connect, since GitHub
+  either answers quickly or not at all).
+- **Fail fast.** Once GitHub cannot be reached, the forwarded calls after it are answered 503 at
+  once, with a `Retry-After`, for `connect_timeout`, instead of each waiting it out again.
+- **Clear errors.** A call GitHub did not answer gets a twirp error the toolkit reads and shows:
+  `{"code":"unavailable","msg":"bad gateway: ... cannot be reached ..."}` (502), or the fail-fast
+  503 naming the origin and why; both are retried by the toolkit. Checked on 2026-12-04 with a
+  real runner and GitHub's address dropped for the cache's user: `upload-artifact` logged
+  "Attempt 1 of 5 failed with error: Failed request: (502) Bad Gateway: bad gateway: POST
+  https://results-receiver.actions.githubusercontent.com/...CreateArtifact: connect failed: ...
+  no connection within 10000ms", then attempt 2 was answered 503 "could not be reached a moment
+  ago" in 0.1 ms, while `actions/cache/save` in the same job saved as usual.
+- **Metrics.** `cachedaddy.forwarded` counts the calls by `cache` and `result`: `answered` (with
+  GitHub's `status`), `unreachable` and `failed_fast`; the forwarded requests are also in
+  `http.server.request.duration` and `http.client.request.duration` with `result` `pass`.
+  Alert on `unreachable` and `failed_fast`, and on the cache's own availability.
+
+**The forwarder cannot be turned off for some calls and not others.** Answering artifact calls
+with a redirect to GitHub does not work: the toolkit's HTTP client drops `Authorization` on a
+redirect to another host. A cache that refused them would only fail them faster. The choice is
+per runner: patched, its caches and artifacts both go through the cache (availability of the
+cache is availability of artifacts); unpatched, both go to GitHub (no self-hosted cache). Run the
+cache as replicas behind a load balancer where artifacts matter, and keep a runner group
+unpatched as the fallback for jobs that must not depend on it.
+
 **Matching** follows GitHub's: for each readable scope in the token's order, each key in order
 (the primary key, then the restore keys), the exact key, then the newest entry the key prefixes,
 the version always exact and the repository the token's. A pull request finds its own caches,
@@ -3958,7 +4008,7 @@ which the cache does not serve.
 |---|---|
 | `actions/cache`, `actions/cache/restore`, `actions/cache/save`, `setup-node`, `setup-python`, `setup-go`, `setup-java` and every `@actions/cache` user | the patched runner with `ACTIONS_RESULTS_URL` in its `.env`; nothing in workflows |
 | BuildKit `type=gha` (`docker/build-push-action` with `cache-from`/`cache-to: type=gha`) | the same; `docker/setup-buildx-action` passes the runner's variables to BuildKit |
-| `upload-artifact`, `download-artifact` | the same; their calls are forwarded to GitHub (`results_upstream`) |
+| `upload-artifact`, `download-artifact` | the same; their calls are forwarded to GitHub (`results_upstream`), so they fail while the cache is down (*The artifact calls* above) |
 
 ## TLS and access
 

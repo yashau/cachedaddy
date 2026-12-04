@@ -61,7 +61,9 @@ small Rust binary and one TOML file, on one VM or on a cluster of replicas.
 built on `@actions/cache`, and BuildKit's `type=gha`. Entries are scoped to repository and branch
 by GitHub's rules, and every job token is verified against GitHub's published keys (or a pinned
 key set for sites without internet access), never trusted unverified: a forged or expired token
-is refused.
+is refused. A patched runner sends the artifact actions' calls through the cache too (it has one
+results URL), so while the cache is down `upload-artifact` and `download-artifact` fail: run it
+where that is acceptable, or as replicas ([design](docs/design.md#github-actions-cache)).
 
 ### 🌍 Replicas that stream to each other
 

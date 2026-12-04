@@ -108,6 +108,11 @@ pub(crate) struct UpstreamMetrics {
     /// is not one the cache may reach (`fetch.redirect_hosts`); the host is in the warning, not
     /// an attribute, since upstream chooses it.
     pub(crate) redirects_refused: Counter<u64>,
+    /// `cachedaddy.forwarded`: requests sent upstream with the client's own credential (the
+    /// Actions cache's artifact calls), by `cache` and `result`: `answered` (with the upstream's
+    /// `status`), `unreachable` (answered 502) or `failed_fast` (answered 503 at once, the
+    /// upstream having been unreachable a moment before).
+    pub(crate) forwarded: Counter<u64>,
 }
 
 /// What the fetcher writes: full disks, coded variants.
@@ -328,6 +333,11 @@ impl UpstreamMetrics {
                 meter,
                 "cachedaddy.upstream.redirects_refused",
                 "Upstream redirects refused for a host not in fetch.redirect_hosts.",
+            ),
+            forwarded: counter(
+                meter,
+                "cachedaddy.forwarded",
+                "Requests forwarded upstream with the client's own credential, by result.",
             ),
         }
     }
