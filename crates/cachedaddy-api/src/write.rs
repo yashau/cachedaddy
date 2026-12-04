@@ -122,6 +122,10 @@ pub enum WriteOutcome {
     Reserved(Upload),
     /// The record is already reserved or committed: entries are immutable.
     Exists,
+    /// Not reserved: what uploads in progress hold is at its cap, for the reason given. The core
+    /// has logged it and counted it; the client is told why and saves nothing (the toolkit warns
+    /// with the reason and does not retry; the job goes on).
+    Refused(String),
     /// Committed, with an id for the client.
     Committed {
         /// The entry's id (positive).

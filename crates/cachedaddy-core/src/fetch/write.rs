@@ -19,12 +19,21 @@
 //! part was (`evict::policy`). Past that, the upload has expired: its requests are refused even
 //! while its entries are still there, so an upload a policy saw expired never comes back. A
 //! request to an upload that is not there is answered [`WriteOutcome::Gone`] with the reason,
-//! logged at WARN and counted (`cachedaddy.actions.uploads_gone`): never a silent 404.
+//! logged at WARN and counted (`cachedaddy.actions.uploads_gone`): never a silent 404. Its
+//! body is read (and dropped) first, up to the call's limit, so a client still sending a block
+//! gets the 404 rather than a reset connection.
+//!
+//! **What uploads in progress hold is capped** ([`Route::uploads_cap`]), since eviction cannot
+//! touch them: a reservation is refused ([`WriteOutcome::Refused`], logged at WARN and counted
+//! in `cachedaddy.actions.reservations_refused`) while the parts of live uploads already hold
+//! the repository's cap or the cache's. Uploads reserved before the cap was reached still
+//! finish, so the store can go past it by what they send after; the cap bounds what new
+//! uploads may start, not bytes in flight.
 //!
 //! Scopes come only from the job token the route's validator verified: a call without a valid
 //! one is refused, and a cache without a validator refuses every token.
 
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::fmt::Write as _;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
@@ -166,6 +175,18 @@ fn new_entry(digest: Digest, size: u64, headers: Headers, now: SystemTime) -> En
         fetched_at: now,
         last_used: now,
         group: None,
+    }
+}
+
+/// Reads `body` to its end and drops it, or stops past `limit` bytes or at an error (the
+/// connection is then closed rather than read on).
+async fn drain(mut body: ByteStream, limit: u64) {
+    let mut read = 0u64;
+    while let Some(Ok(chunk)) = next(&mut body).await {
+        read = read.saturating_add(chunk.len() as u64);
+        if read > limit {
+            break;
+        }
     }
 }
 
@@ -366,6 +387,9 @@ impl Inner {
         {
             return Ok(WriteOutcome::Exists);
         }
+        if let Some(refused) = self.over_cap(route, &record).await? {
+            return Ok(refused);
+        }
         let reserved = Self::key(route, reserved_key(&record));
         // Twice at most: once more after taking over an expired reservation.
         for _ in 0..2 {
@@ -390,6 +414,98 @@ impl Inner {
             .await?;
         }
         Ok(WriteOutcome::Exists)
+    }
+
+    /// The refusal of a reservation of `record` while uploads in progress hold the
+    /// repository's cap or the cache's, if they do.
+    async fn over_cap(&self, route: &Route, record: &Record) -> Result<Option<WriteOutcome>> {
+        let Some(cap) = route.uploads_cap else {
+            return Ok(None);
+        };
+        let caps = [
+            (
+                "repository",
+                cap.repository,
+                format!("p/{}/", field(&record.repository)),
+            ),
+            ("cache", cap.cache, "p/".to_owned()),
+        ];
+        for (over, limit, prefix) in caps {
+            let Some(limit) = limit else {
+                continue;
+            };
+            let held = self.uploads_held(route, prefix).await?;
+            if held >= limit {
+                return Ok(Some(
+                    self.reservation_refused(route, record, over, held, limit),
+                ));
+            }
+        }
+        Ok(None)
+    }
+
+    /// The bytes the parts of live uploads hold, of those whose keys start with `prefix`.
+    async fn uploads_held(&self, route: &Route, prefix: String) -> Result<u64> {
+        let now = SystemTime::now();
+        let mut listing = self
+            .metadata
+            .entries_with_prefix(route.name.clone(), prefix);
+        // By upload: its newest part's last use (as eviction judges it) and its bytes.
+        let mut uploads: HashMap<String, (SystemTime, u64)> = HashMap::new();
+        while let Some(item) = next(&mut listing).await {
+            let (key, entry) = item?;
+            let Some(UploadKey::Part(upload)) = upload_of(key.as_str()) else {
+                continue;
+            };
+            let held = uploads
+                .entry(upload.to_owned())
+                .or_insert((entry.last_used, 0));
+            held.0 = held.0.max(entry.last_used);
+            held.1 = held.1.saturating_add(entry.size);
+        }
+        Ok(uploads
+            .values()
+            .filter(|(used, _)| live(*used, now))
+            .fold(0, |sum, (_, size)| sum.saturating_add(*size)))
+    }
+
+    /// A reservation refused at the uploads' cap (`over` is `repository` or `cache`): logged at
+    /// WARN and counted, then answered.
+    fn reservation_refused(
+        &self,
+        route: &Route,
+        record: &Record,
+        over: &'static str,
+        held: u64,
+        limit: u64,
+    ) -> WriteOutcome {
+        warn!(
+            cache = %route.name,
+            repository = %record.repository,
+            scope = %record.scope,
+            version = %record.version,
+            key = %record.key,
+            over,
+            held,
+            limit,
+            "an Actions cache reservation is refused: uploads in progress hold their cap"
+        );
+        self.metrics.actions.reservations_refused.add(
+            1,
+            &[
+                KeyValue::new("cache", route.name.as_str().to_owned()),
+                KeyValue::new("reason", over),
+            ],
+        );
+        let whose = if over == "repository" {
+            "this repository's"
+        } else {
+            "this cache's"
+        };
+        WriteOutcome::Refused(format!(
+            "{whose} uploads in progress hold {held} bytes, at their cap of {limit}: \
+             this save is skipped; a later one goes ahead once they finish"
+        ))
     }
 
     /// Spools `body`, hashing it, then stores it as a blob and records it under `at`. `None`
@@ -438,6 +554,9 @@ impl Inner {
     ) -> Result<WriteOutcome> {
         let call = if block.is_some() { "block" } else { "blob" };
         if let Err(gone) = self.upload_live(route, upload).await? {
+            // Read first: answered while the client still sends, it sees a reset connection
+            // (EPIPE) instead of the reason.
+            drain(body, limit).await;
             return Ok(self.gone(route, &upload.record, Some(&upload.id), call, gone));
         }
         let at = Self::key(

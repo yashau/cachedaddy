@@ -241,7 +241,27 @@ upload id, call (`block`, `blob`, `block list`, `finalize`) and reason, and coun
 The Actions protocol answers each as its clients understand a missing upload: Azure's
 `BlobNotFound` (404) for an upload request and twirp `not_found` (404) for a finalize, the
 message saying why. Neither client retries a 404: the toolkit's save logs `Failed to save:` with
-the message as a warning and the job goes on without the cache, as with any failed save.
+the message as a warning and the job goes on without the cache, as with any failed save. An
+upload request's body is read (and dropped) before the 404, up to the call's limit: answered
+while the client still sends a 64 MiB block, the client would see its connection reset (`EPIPE`)
+instead of the reason.
+
+**What uploads in progress hold is capped**, since no eviction policy may touch them: without a
+cap a burst of large saves can pin more than the cache's size and evict every committed entry to
+make room, and then each other's reservations as the hour passes. A reservation
+(`CreateCacheEntry`) is refused while the parts of live uploads already hold `uploads_share`
+(default 50%) of the repository's `max_size_per_repository`, or of the cache's `max_size` (or,
+with `in_global_budget`, of `[limits] max_size`). The refusal is twirp `ok: false` with the
+reason as its `message`, never a 429: the toolkit warns `Cache reservation failed:` with it,
+saves nothing and does not retry, and the job goes on, as with a key another job is saving. A
+429 would be retried with backoff and hold the job. Each refusal is logged at WARN (cache,
+repository, scope, version, key, which cap, bytes held, the cap) and counted in
+`cachedaddy.actions.reservations_refused` by `reason` (`repository` or `cache`). The cap is on
+what new uploads may start: uploads reserved before it was reached still finish, so the bytes
+held can pass it by what they send afterwards (at most their remaining sizes, each up to
+`max_entry_size`). An upload counts while it is live: a finished one's parts are gone, and a
+cancelled job's count until its hour unused passes. Keep the share well under 100% so committed
+entries keep the rest.
 
 *Dependent* is a request whose upstream is named by another document of the same cache: a
 Composer dist mirror request carries only a package, version, reference and type, and the
@@ -1027,6 +1047,20 @@ needs:
   The trait's edges that S3 lacks are settled with a `HeadObject`: an empty range, and a start at
   or past the end (S3 answers 416, the empty object's included). A ranged body that ends cleanly
   but short is an error, not a short object (`object_store` passes it on as complete).
+- **Timeouts.** No bound on a whole request: `object_store`'s default (30 s) cut every body that
+  took longer (a large object read by many clients at once) and resumed it with a ranged
+  `GetObject` on a new connection, one more request and TLS handshake every 30 s, and a body
+  slower than about 30 s times its retries failed outright. Instead a request may go
+  `read_timeout` (default `30s`) without receiving a byte: from its start until its answer
+  begins, then between reads of its body. A body that keeps arriving streams on its one request however long it takes; a
+  stalled one is resumed as above. Opening a connection, TCP and TLS, has `connect_timeout`
+  (default `10s`). The other requests (`HeadObject`, listing, `DeleteObject`, the multipart
+  calls) are bounded the same way, and a timeout is retried as `object_store` retries one: an
+  idempotent request (each the store sends but `DeleteObject`, which the next sweep sends again)
+  up to 10 times within 3 minutes. For a `PutObject` or a part, the answer begins only once
+  its body is sent, so the whole part must go up within `read_timeout`: 16 MiB in 30 s is
+  0.56 MB/s per part in flight, ample on a LAN; raise it (or lower `part_size`) for a slow link to
+  the store.
 - **Deletes** are single `DeleteObject`s: `object_store`'s bulk `DeleteObjects` is turned off,
   since the core deletes one blob at a time and not every S3-compatible store has the bulk call.
 - **Listing** is `ListObjectsV2` under the whole key segments the hex prefix allows
@@ -1088,6 +1122,8 @@ is fetched again.
 | `part_size` | `16MiB` | the single-put limit and the multipart part size, 5 MiB to 5 GiB |
 | `upload_memory` | `64MiB`, at least twice `part_size` | the memory every put's buffers share, counted in `[limits] memory` |
 | `abort_uploads_after` | `1d`, at least `1m` | incomplete multipart uploads under the prefix older than this are aborted (*Interrupted uploads*); keep it far above the longest put |
+| `connect_timeout` | `10s`, at least `1s` | how long opening a connection, TCP and TLS, may take |
+| `read_timeout` | `30s`, at least `1s` | how long a request may go without receiving a byte: until its answer begins (a put's whole body or part goes up in that time), then between reads of its body; a stalled read resumes where it stopped (*Timeouts*, above) |
 
 With no keys, `object_store`'s chain reads `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` and
 `AWS_SESSION_TOKEN`, then web identity (`AWS_WEB_IDENTITY_TOKEN_FILE` with `AWS_ROLE_ARN`), the
@@ -5447,6 +5483,7 @@ working). The URLs name the cache by the alias the client used.
 | `max_entry_size` | `10GiB` | the largest entry |
 | `idle` | `7d` | entries unused for longer go (GitHub's), unless the cache's `max_idle` is set |
 | `max_size_per_repository` | `10GiB` | past it, a repository's least recently used entries go (GitHub's) |
+| `uploads_share` | `50` | the per cent of the cache's size (its `max_size`, or `[limits] max_size` with `in_global_budget`) and of `max_size_per_repository` that uploads in progress may hold; past it a save is refused (*Client writes*) |
 | `in_global_budget` | `false` | whether `[limits] max_size` may evict the cache too; by default only its own limits do, since the data cannot be refetched |
 | `results_upstream` | `https://results-receiver.actions.githubusercontent.com` | where the other twirp calls go: `https` on `*.actions.githubusercontent.com` only, the one host the token may reach |
 
@@ -6580,8 +6617,8 @@ when full.
 `kind` and `result`, below) and
 `cachedaddy.verification_failures`, `cachedaddy.upstream.redirects_refused` (redirects refused for
 their host; the host is in the warning, not an attribute, since upstream chooses it),
-`cachedaddy.disk_full` (with `stage`), `cachedaddy.actions.uploads_gone` (with `reason`; see
-*Client writes*), `cachedaddy.auth` (with
+`cachedaddy.disk_full` (with `stage`), `cachedaddy.actions.uploads_gone` and
+`cachedaddy.actions.reservations_refused` (each with `reason`; see *Client writes*), `cachedaddy.auth` (with
 `result` and, when allowed, `principal`; see *Client authentication*), `cachedaddy.replica.streams`
 (with `result`) and `cachedaddy.replica.fallbacks` (with `reason`), and without `cache`
 `cachedaddy.replica.refusals` (with `reason`; see *Streaming between replicas*), `cachedaddy.min_age.withheld` (with `what`

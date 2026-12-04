@@ -145,6 +145,10 @@ pub(crate) struct ActionsMetrics {
     /// save took its record), `expired` (unused past its time to live, removed, or never
     /// reserved) or `incomplete` (finalized with nothing uploaded). Each is also logged at WARN.
     pub(crate) uploads_gone: Counter<u64>,
+    /// `cachedaddy.actions.reservations_refused`: reservations refused while uploads in
+    /// progress held their cap, by `cache` and `reason`: `repository` (the repository's) or
+    /// `cache` (the cache's). Each is also logged at WARN.
+    pub(crate) reservations_refused: Counter<u64>,
 }
 
 impl ActionsMetrics {
@@ -154,6 +158,11 @@ impl ActionsMetrics {
                 meter,
                 "cachedaddy.actions.uploads_gone",
                 "Requests to an Actions cache upload that was not there, by reason.",
+            ),
+            reservations_refused: counter(
+                meter,
+                "cachedaddy.actions.reservations_refused",
+                "Actions cache reservations refused while uploads in progress held their cap.",
             ),
         }
     }
