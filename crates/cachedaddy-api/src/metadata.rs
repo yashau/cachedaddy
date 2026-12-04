@@ -1,7 +1,7 @@
 //! The metadata store trait: entries, blob reference counts and the queries over them.
 
 use std::fmt::Debug;
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use crate::{
     BoxFuture, BoxStream, Bytes, CacheKey, CacheName, Digest, Headers, Result, StatsFlush,
@@ -194,6 +194,25 @@ pub trait MetadataStore: EvictionView {
         groups: Vec<(CacheName, String)>,
     ) -> BoxFuture<'_, Result<Vec<GroupUsage>>>;
 
+    /// Takes up to [`BudgetTake::want`] requests from a request budget the replicas sharing the
+    /// store count together (design.md, *Request budgets*): at most [`BudgetTake::limit`] in any
+    /// span of [`BudgetTake::window`], counted as the core counts its own (the window in
+    /// [`BUDGET_SLOTS`] slots plus the current one, a slot leaving the count once it is wholly
+    /// older than the window), by the store's one clock. What is granted is counted in the
+    /// current slot, so the caller sends it before [`BudgetGrant::slot_left`] has passed.
+    ///
+    /// `None` says the store is not shared: the core counts its budgets in its own process, as
+    /// it does on a single node. That is the default.
+    ///
+    /// # Errors
+    ///
+    /// The backend's error; then nothing was taken, and the core counts in its own process until
+    /// the store answers again.
+    fn take_budget(&self, take: BudgetTake) -> BoxFuture<'_, Result<Option<BudgetGrant>>> {
+        let _ = take;
+        Box::pin(async { Ok(None) })
+    }
+
     /// The memory the store keeps for itself (a page cache), in bytes, which the core counts
     /// against the memory cap (R28). The default is none.
     fn memory(&self) -> u64 {
@@ -375,4 +394,34 @@ pub struct BlobSummary {
     pub size: u64,
     /// The latest last-used time of any entry referring to it.
     pub last_used: SystemTime,
+}
+
+/// How many slots a shared request budget's window is counted in ([`MetadataStore::take_budget`]).
+pub const BUDGET_SLOTS: u64 = 32;
+
+/// Requests asked of a request budget the replicas share ([`MetadataStore::take_budget`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BudgetTake {
+    /// The budget: its scope and figures. Budgets of different keys are counted apart.
+    pub key: String,
+    /// At most this many requests (at least 1) in any span of `window`.
+    pub limit: u32,
+    /// The window (at least 1 ms); a slot is a [`BUDGET_SLOTS`]th of it.
+    pub window: Duration,
+    /// How many requests to take at once (at least 1).
+    pub want: u32,
+}
+
+/// What a request budget the replicas share granted ([`MetadataStore::take_budget`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BudgetGrant {
+    /// The requests granted, from 0 to [`BudgetTake::want`]; counted in the current slot.
+    pub granted: u32,
+    /// The requests left in the window once these are counted.
+    pub left: u32,
+    /// How long the current slot lasts from when the store counted them: what is granted is sent
+    /// within it.
+    pub slot_left: Duration,
+    /// When nothing is granted, how long until the budget has room again; zero otherwise.
+    pub retry: Duration,
 }
