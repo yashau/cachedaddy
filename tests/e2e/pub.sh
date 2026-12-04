@@ -22,6 +22,12 @@
 #   extras    an archive equal to pub.dev's, a forged digest refused, advisories and the
 #             deprecated version document, a missing package's 404 in the spec's JSON, and
 #             publishing refused without asking upstream.
+#   min-age   a second cache, /pub-held, with a minimum release age of E2E_PUB_MIN_AGE (pub.dev's
+#             `published`): for the first of E2E_PUB_MIN_AGE_CANDIDATES whose newest version is
+#             younger than the age, its listing through the cache leaves out every version that
+#             young (`latest` the newest one left), `dart pub get` with `<package>: any` resolves
+#             the newest version old enough where pub.dev resolves the newest, a pin of the newest
+#             fails to resolve, and its archive is refused with 404 in the spec's error object.
 #   stop      stops the unit and uninstalls it: data, configuration, binary, user; and removes
 #             the client's directory.
 # Needs sudo on the server, curl, unzip and jq on the client. Usage: pub.sh <step>...
@@ -63,6 +69,10 @@ PARALLEL=${E2E_PUB_PARALLEL:-16}
 # A package for the extras' single-archive checks.
 PACKAGE=${E2E_PUB_PACKAGE:-path}
 DATA=/var/lib/$E2E_UNIT
+# The minimum release age of /pub-held, and the packages the min-age step picks one from: Dart
+# packages (no Flutter) that publish often, so one likely has a version younger than the age.
+MIN_AGE=${E2E_PUB_MIN_AGE:-30d}
+MIN_AGE_CANDIDATES=${E2E_PUB_MIN_AGE_CANDIDATES:-"grpc googleapis riverpod analyzer test build_runner dart_style protobuf"}
 
 upstream_fetches() { # upstream requests so far
   metrics | metric_sum http_client_request_duration_seconds_count 'cache="pub"'
@@ -76,9 +86,9 @@ upstream_bytes() { # upstream bytes so far
 
 # Writes the unit's configuration and (re)starts it on its store.
 configure() {
-  on_server "$E2E_UNIT" "$PORT" "$E2E_ADMIN" "$HOST" <<'EOF'
+  on_server "$E2E_UNIT" "$PORT" "$E2E_ADMIN" "$HOST" "$MIN_AGE" <<'EOF'
 set -eu
-unit=$1 port=$2 admin=$3 host=$4
+unit=$1 port=$2 admin=$3 host=$4 min_age=$5
 user=$unit
 config=$(mktemp -p "$HOME")
 cat >"$config" <<TOML
@@ -106,6 +116,13 @@ name = "pub"
 type = "pub"
 hosts = ["$host"]
 path_prefix = "/pub"
+
+[[cache]]
+name = "pub-held"
+type = "pub"
+hosts = ["$host"]
+path_prefix = "/pub-held"
+min_age = { age = "$min_age" }
 
 [blob]
 type = "fs"
@@ -423,6 +440,76 @@ EOF
     check $? "pub: an archive equal to pub.dev's, a forged digest refused, advisories, a missing package, publishing refused"
     after=$(upstream_fetches)
     echo "  upstream requests: $((after - before))"
+    ;;
+
+  min-age)
+    on_client "$DIR" "$BASE-held" "$MIN_AGE" "$MIN_AGE_CANDIDATES" <<'EOF'
+set -euo pipefail
+base=$HOME/$1 held=$2 age=$3 candidates=$4
+export PATH=$base/dart-sdk/bin:$PATH
+cd "$base"
+fail=0
+accept='Accept: application/vnd.pub.v2+json'
+case $age in
+  *d) seconds=$(( ${age%d} * 86400 )) ;; *h) seconds=$(( ${age%h} * 3600 )) ;;
+  *) echo "  E2E_PUB_MIN_AGE must be days or hours: $age"; exit 1 ;;
+esac
+cutoff=$(( $(date +%s) - seconds ))
+young() { # the versions of a listing (on stdin) published after the cutoff
+  jq -r --argjson cutoff "$cutoff" \
+    '.versions[] | select((.published // "1970-01-01T00:00:00Z") | sub("\\.[0-9]+Z$"; "Z") | fromdateiso8601 > $cutoff) | .version'
+}
+package=
+for candidate in $candidates; do
+  curl -fsS -H "$accept" "https://pub.dev/api/packages/$candidate" >direct-listing.json
+  newest=$(jq -r .latest.version direct-listing.json)
+  if young <direct-listing.json | grep -qxF -- "$newest"; then package=$candidate; break; fi
+done
+if [ -z "$package" ]; then echo "  none of $candidates has a version younger than $age"; exit 1; fi
+held_versions=$(young <direct-listing.json | tr '\n' ' ')
+echo "  $package: newest $newest; younger than $age on pub.dev: $held_versions"
+# The listing through the cache: none of the young versions, `latest` the newest left.
+curl -fsS -H "$accept" "$held/api/packages/$package" >held-listing.json
+left=$(jq -r '.versions[].version' held-listing.json)
+latest=$(jq -r .latest.version held-listing.json)
+echo "  through the cache: $(wc -l <<<"$left") of $(jq '.versions | length' direct-listing.json) versions, latest $latest"
+for version in $held_versions; do
+  if grep -qxF -- "$version" <<<"$left"; then echo "  $version is still listed"; fail=1; fi
+done
+[ "$latest" != "$newest" ] || { echo "  latest is still $newest"; fail=1; }
+# dart pub get with `any`: the newest version old enough through the cache, the newest directly.
+resolve() { # <name> <constraint> [hosted url]: prints the version resolved, or the error
+  local work=$base/work-min-age-$1
+  if [ -d "$work" ]; then rm -r -- "$work"; fi
+  mkdir -p "$work"
+  printf 'name: e2e_min_age\npublish_to: none\nenvironment:\n  sdk: ^3.6.0\ndependencies:\n  %s: %s\n' \
+    "$package" "$2" >"$work/pubspec.yaml"
+  if (cd "$work" && PUB_CACHE=$work/pub-cache PUB_HOSTED_URL=${3:-https://pub.dev} \
+    dart --disable-analytics pub get >"$work/get.log" 2>&1); then
+    sed -n "/^  $package:/,/^  [a-z_]*:/p" "$work/pubspec.lock" | awk '/version:/ {gsub(/"/, "", $2); print $2; exit}'
+  else
+    echo "failed: $(grep -m1 -iE 'because|doesn.t match|not found|error' "$work/get.log")"
+  fi
+  rm -r -- "$work"
+}
+direct=$(resolve direct any)
+cached=$(resolve cached any "$held")
+echo "  dart pub get $package: any: $direct from pub.dev, $cached through the cache"
+[ "$direct" = "$newest" ] || fail=1
+[ "$cached" = "$latest" ] || fail=1
+pinned=$(resolve pinned "$newest" "$held")
+echo "  dart pub get $package: $newest through the cache: $pinned"
+case $pinned in failed:*) ;; *) fail=1 ;; esac
+# The newest version's archive, by the URL pub.dev's listing gives the cache: refused, 404.
+sha=$(jq -r .latest.archive_sha256 direct-listing.json)
+code=$(curl -sS -o held-archive.json -w '%{http_code}' \
+  "$held/packages/$package/versions/${newest//+/%2B}.tar.gz?sha256=$sha")
+echo "  $package $newest archive: $code, $(jq -c .error held-archive.json)"
+[ "$code" = 404 ] && jq -e '.error.message | test("min_age")' held-archive.json >/dev/null || fail=1
+rm -f direct-listing.json held-listing.json held-archive.json
+exit "$fail"
+EOF
+    check $? "pub: min_age $MIN_AGE holds the young versions out of the listing and refuses their archives"
     ;;
 
   stop)

@@ -1797,8 +1797,8 @@ every client and tool behind it at once.
 | `packages` | `{}` | an age of its own per package, which wins over `exempt` and `age`; `0ms` exempts one |
 
 `[min_age]` takes `age` and `mode`, and applies to every cache whose protocol supports a minimum
-release age (npm, PyPI, crates, Go, Composer, RubyGems, conda and Hex); a protocol without release times (OCI, apt,
-TUF, git, pub, the generic cache) ignores it. Names are matched in the protocol's own normal form
+release age (npm, PyPI, crates, Go, Composer, RubyGems, conda, Hex and pub); a protocol without release times (OCI, apt,
+TUF, git, the generic cache) ignores it. Names are matched in the protocol's own normal form
 (`Protocol::package_name`: a Python project's PEP 503 form, a crate's lowercase), the
 configuration's names put in it too. It reloads with SIGHUP, like the rest of a cache.
 
@@ -1881,6 +1881,7 @@ back), and `result` `filtered` or `withheld`.
 | Composer | `/p2/<vendor>/<name>.json` (each version's `time`) | dist mirror requests, by the metadata file | expanded, filtered and minified again (composer/metadata-minifier's format); dev versions (`~dev.json`, branches) not judged (the owner's decision, 2026-11-30): a branch is not a release, and its `time` is only its last commit's; Composer fetches a refused archive from `dist.url` itself, so the listing filter is what holds it back |
 | RubyGems | `/info/<gem>` (each line's `created_at`, the compact index's version 2 format) | gems and gemspecs, by the info file | judged per line, so each platform of a version on its own; lines dropped byte for byte; the written file's `ETag` is its MD5 and its `Repr-Digest` its SHA-256, which Bundler checks; `/versions` is served as upstream wrote it (filtering it would need every gem's info file, and would break its appends), so its MD5 for a gem with a held version differs from the info file served and Bundler asks for that file again on each run (304); a line without `created_at` (a server of the version 1 format) is held, where Bundler's own cooldown lets it through |
 | conda | none: repodata lists a whole subdir (conda-forge's `linux-64/repodata.json` was 477 MB on 2026-12-04), and shards are named by their own SHA-256, so neither is filtered | packages (`.conda`, `.tar.bz2`), each file by its record's `timestamp` in its package's shard, found through the subdir's shard index | judged per file, like PyPI; refused with 404; a record without a `timestamp` (about 4 % of conda-forge's, all old builds) is held; a channel without sharded repodata cannot date anything, so every package of it is held; a resolver still picks a held build and the download fails, so pin an older one or use a client's own setting (pixi's `exclude-newer`) |
+| pub | `/api/packages/<package>` and a version's own document (`/api/packages/<package>/versions/<version>`), each version's `published` | archives, by the listing | `published` is pub.dev's own (the repository spec does not name it), so a version without it is let through, never held, and a repository that sends none dates nothing; one whose `published` is not an RFC 3339 time is held; held versions are dropped from `versions`, every byte of the others kept; a held `latest` becomes the newest version left (one not retracted before one that is, a release before a pre-release); a listing left with no version, and a held version's document, are 404 in the spec's error object |
 
 **On the test VMs** (`tests/e2e/min-age.sh`, 2026-11-30, a 3-day age, the AWS SDKs): through the
 cache with the policy npm and pnpm resolved `@aws-sdk/client-s3` 3.1178.0 (released 2026-11-25)
@@ -1931,7 +1932,7 @@ deny_file = "/etc/cachedaddy/npm-deny.txt"
 ```
 
 It goes through the protocol hooks the minimum release age uses (`Protocol::aged`, `withhold`),
-so where a protocol rewrites listings for `min_age` (npm, PyPI, crates, Go, Composer):
+so where a protocol rewrites listings for `min_age` (npm, PyPI, crates, Go, Composer, pub):
 - *Listings* are served without the denied versions, so a range resolves to another one, and a
   pointer to a denied version (npm's `latest`) moves to the newest one left. The filtered listing
   is an entry of its own, keyed by the list's digest (`#deny=<12 hex>`) besides the age, so a
@@ -3967,9 +3968,18 @@ retries a download that fails, and also checks the archive against the listing's
 `archive_sha256` itself.
 
 **Denylist and minimum release age.** An archive is one version of its package for a cache's
-`deny` (`Protocol::artefact_version`). pub.dev's listings date each version (`published`), but
-the spec does not, and the plugin does not read release times: a minimum release age does not
-apply to a pub cache yet.
+`deny` (`Protocol::artefact_version`), and the listing and a version's document list versions, so
+both are filtered as *Version denylist* and *Minimum release age* say. pub.dev dates every version
+of a listing and its version document with `published` (RFC 3339, microseconds); the repository
+spec v2 does not name the field, so a minimum release age works with pub.dev and any repository
+that sends it, and a version without `published` is let through (a repository that sends none
+is served as without a policy). A version whose `published` cannot be read is held. The listing
+is written again without the held versions, each version left byte for byte; when `latest` is
+held it becomes the newest version left: one not retracted before one that is, then a release
+before a pre-release, then by semantic version. `dart pub get` resolves from `versions`, so a
+range picks the newest version old enough. A held version's archive and version document are
+refused with 404 and the spec's error object (`NotFound`, "withheld by min_age: ..."), which
+`dart pub` prints; a listing whose every version is held is refused the same way.
 
 **On the test VMs** (`tests/e2e/pub.sh`, 2026-12-04; Dart SDK 3.14.2 on Ubuntu 26.04; a project of
 `args`, `collection`, `http`, `intl`, `json_annotation`, `path`, `shelf`, `shelf_router` and
@@ -3988,6 +3998,12 @@ packages, 8 MB of archives):
   same archive under a made-up digest cut short; advisories and the deprecated version
   document served; a missing package 404 three times; publishing refused (405, the spec's
   error object).
+- A 30-day `min_age` (`/pub-held`, the `min-age` step): `grpc` 5.2.1, published 66 hours
+  before, left out of its listing (57 of 58 versions, `latest` 5.2.0); `dart pub get` with
+  `grpc: any` resolved 5.2.0 through the cache and 5.2.1 from pub.dev; a pin of 5.2.1 failed
+  ("depends on grpc 5.2.1 which doesn't match any versions"), and its archive was refused with
+  404, `{"code":"NotFound","message":"withheld by min_age: grpc 5.2.1 was released 66 hours ago,
+  less than 30d"}`.
 
 **Checked** (2026-12-04):
 - The hosted pub repository spec v2 (https://github.com/dart-lang/pub/blob/master/doc/repository-spec-v2.md,
