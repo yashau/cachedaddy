@@ -657,7 +657,9 @@ pub struct Eviction {
     /// reads, as the shortest grace any sweep may use: a read from the blob store that lasts
     /// half of it is leased where every replica's sweep sees it, and the hot index serves an
     /// entry for at most a quarter of it (and a minute) before reading the metadata store again.
-    /// At least 1s; an `orphan_grace` shorter than it is the floor instead.
+    /// At least 1s; an `orphan_grace` shorter than it is the floor instead. A single node (a
+    /// metadata store one process holds, over a filesystem) has no floor: short of room, any
+    /// orphan nothing in the process uses may go.
     pub orphan_grace_min: HumanDuration,
     /// Below this much room in the blob store, orphans are deleted before their grace is out
     /// (down to `orphan_grace_min`), oldest first, until the room is back: a percentage of the

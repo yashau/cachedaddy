@@ -22,7 +22,8 @@
 //! until it has freed the shortfall, the same way, blob by blob: what keeps a commit's bytes is
 //! the pin, the block, the blob's lease and `forget_orphan`, none of which depends on the grace.
 //! What does is a read on another replica, whose bounds derive from the shortest grace a sweep
-//! may use ([`settings::Eviction::grace_floor`]).
+//! may use ([`settings::Eviction::grace_floor`]). A single process on a filesystem has no such
+//! read, so there the oldest orphans go whatever their age (`Inner::floor`).
 
 mod policy;
 mod reconcile;
@@ -140,6 +141,9 @@ struct Inner {
     memory: Arc<Memory>,
     metrics: EvictionMetrics,
     settings: settings::Eviction,
+    /// The shortest age at which an orphan may go short of room: `orphan_grace_min`, unless
+    /// nothing outside this process can be reading one (see [`Inner::floor`]).
+    floor: Duration,
     config: Mutex<Arc<Config>>,
     /// One pass at a time.
     passing: tokio::sync::Mutex<()>,
@@ -172,6 +176,7 @@ impl Evictor {
         // The fetcher's bounds for reads other replicas' sweeps must not cut derive from the
         // shortest grace a sweep may use, short of room.
         pins.set_orphan_grace(settings.grace_floor());
+        let floor = Inner::floor(&settings, &*metadata, &*blob);
         Self {
             inner: Arc::new(Inner {
                 blob,
@@ -181,6 +186,7 @@ impl Evictor {
                 memory,
                 metrics: metrics.eviction.clone(),
                 settings,
+                floor,
                 config: Mutex::new(Arc::new(Config {
                     policies,
                     caches: caches.into_iter().collect(),
@@ -577,6 +583,26 @@ impl Inner {
     /// `orphan_grace_min` too, until the shortfall is freed. Then, at most hourly, has the blob
     /// store clean what crashed puts left. Only while this replica holds the sweep's lease:
     /// another replica sweeping now skips it.
+    /// The shortest age at which an orphan may go short of room. The grace keeps an orphan's
+    /// bytes for reads this process cannot see: another replica's, or the old process's during
+    /// a handover. Within the process pins cover every read. So with a metadata store one
+    /// process holds at a time, and a blob store whose open reads keep their bytes after a
+    /// delete (a filesystem), there is none to keep them for, and short of room any orphan
+    /// nothing here uses may go: what orphans hold on the disk is then bounded by what is
+    /// orphaned between two passes, not by `orphan_grace_min` of churn. Otherwise it is
+    /// `orphan_grace_min` (the configured grace if shorter).
+    fn floor(
+        settings: &settings::Eviction,
+        metadata: &dyn MetadataStore,
+        blob: &dyn BlobStore,
+    ) -> Duration {
+        if metadata.exclusive() && blob.open_reads_outlive_delete() {
+            Duration::ZERO
+        } else {
+            settings.grace_floor()
+        }
+    }
+
     async fn sweep(&self, now: SystemTime, disk_full: bool) -> Result<Swept> {
         let Some(sweeping) = Holding::try_acquire(&self.coordinator, LeaseKey::Sweep).await? else {
             debug!("another replica is sweeping orphans; this pass leaves them to it");
@@ -640,7 +666,7 @@ impl Inner {
         short: Option<Short>,
     ) -> Result<Swept> {
         let grace = self.settings.orphan_grace.0;
-        let floor = self.settings.grace_floor();
+        let floor = self.floor;
         // Orphans before `due` are past their full grace; short of room, those before `before`
         // may go too, oldest first, until `need` bytes are freed.
         let due = now.checked_sub(grace).unwrap_or(UNIX_EPOCH);
@@ -720,7 +746,7 @@ impl Inner {
     /// room with nothing it could delete early, the shortest. Warns if it is still short.
     fn record_sweep(&self, now: SystemTime, short: Option<Short>, swept: &Swept) {
         let grace = self.settings.orphan_grace.0;
-        let floor = self.settings.grace_floor();
+        let floor = self.floor;
         if swept.deleted > 0 {
             self.metrics.orphans_deleted.add(swept.deleted, &[]);
         }
