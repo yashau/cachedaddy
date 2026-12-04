@@ -1092,14 +1092,25 @@ needs:
   streamed body over plain HTTP. Multipart uploads stay with `object_store`'s signer, a request
   per part.
 - **Puts.** The core calls `put` once the body is in the spool and verified, with a stream that
-  reads it back. A put asks `HeadObject` first: an object already there with the same size is a
-  no-op, which makes puts idempotent without conditional writes (another size is refused). A
-  body up to `part_size` is read into memory, checked against its size, and sent in one
-  `PutObject` signed with the blob's digest as its payload hash (`x-amz-content-sha256`), built
+  reads it back. An object already there with the same size makes a put a no-op (another size
+  is refused). A body up to `part_size` is read into memory, checked against its size, and sent
+  in one `PutObject` with `If-None-Match: *`, so it asks nothing first: S3 creates the object
+  only if the key is free and answers 412 otherwise (AWS since 2024; RGW 20 and RustFS answer
+  so too, checked), and only then does the store ask the size of what is there with `HeadObject`. S3
+  answers 409 to a conditional write racing another to the same key, which is retried. A
+  service that does not take the condition (501, or `NotImplemented`) gets the put again after
+  a `HeadObject`, and from then on every put asks first (one warning in the log); one that
+  ignores it overwrites the object with the same bytes, which is harmless. Against an RGW
+  ([tests/load/s3.sh](../tests/load/README.md) `fills`, 2000 cold fills of 10 KiB from 32
+  clients, four runs each), the dropped `HeadObject` took the CPU per fill from 0.84 to 0.68 ms
+  and the fills per second from 2.1k to 2.3k. The `PutObject` is
+  signed with the blob's digest as its payload hash (`x-amz-content-sha256`), built
   by the store and signed by its signer, since `object_store` hashes every body it signs and
   takes no digest: nothing hashes it here, and S3 refuses a body that does not hash to
   it (`XAmzContentSHA256Mismatch`, which RustFS and RGW enforce too), over plain HTTP as well. It
-  is retried as `object_store` retries a put. A larger one is a multipart upload
+  is retried as `object_store` retries a put. A larger one asks `HeadObject` first
+  (`object_store` completes an upload unconditionally, and the question costs nothing beside
+  the body), and is a multipart upload
   (`WriteMultipart`) in parts of `part_size`, one part sending while the next fills; it is
   completed only once the whole body has the right size, and aborted otherwise. A part needs its
   own payload hash to be signed, which no hash of the whole blob gives: over TLS the parts go as
@@ -1172,7 +1183,7 @@ collection, by default no sooner than two hours after), while a fresh or ranged 
 the delete answered 404 on both; AWS documents nothing. So nothing like the filesystem's open-file
 grace is relied on. On a single node the pins cover it: a client streaming from the blob store
 pins the entry and its blob until its body ends or it leaves, the sweep leaves pinned blobs alone,
-and a commit pins its digest from before its `HeadObject` until the entry is in the index, so a put
+and a commit pins its digest from before its put until the entry is in the index, so a put
 that found the object (a no-op) cannot lose it to the sweep before `put_entry` (see *Eviction*).
 Tested on the test VMs: a client reading one blob at 20 MB/s while a commit pushed the store past
 its budget got the whole object, the budget evicted the next least recently used blob instead,
