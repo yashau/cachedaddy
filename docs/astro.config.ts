@@ -67,7 +67,16 @@ const nimbusConfig = defineNimbusConfig({
           "concepts/crates-considered",
         ],
       },
-      group("Reference", "reference"),
+      {
+        label: "Reference",
+        collapsed: true,
+        items: [
+          "reference/overview",
+          group("Configuration", "reference/configuration"),
+          "reference/cli",
+          "reference/metrics",
+        ],
+      },
       group("Development", "development"),
     ],
   },
