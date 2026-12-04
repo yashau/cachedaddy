@@ -1,0 +1,8 @@
+GET /mona/LinkedList/1.1.1.zip
+accept: application/vnd.swift.registry.v1+zip
+--
+
+--
+content-type: application/json
+
+{"id":"mona.LinkedList","version":"1.1.1","resources":[{"name":"source-archive","type":"application/zip","checksum":"a2ac54cf25fbc1ad0028f03f0aa4b96833b83bb05a14e510892bb27dea4dc812"}]}

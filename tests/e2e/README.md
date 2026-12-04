@@ -103,6 +103,7 @@ upstreams low (the 64-client tests hit the cache, which makes one upstream fetch
 | `envoy.sh` | cachedaddy behind Envoy terminating TLS ([envoy.yaml](envoy.yaml), the official release binary `E2E_ENVOY_VERSION` with its sha256 checked), on its own units (`cachedaddy-envoy`, plain HTTP on `127.0.0.1:18145` with `trusted_proxies = ["127.0.0.1/32"]`, admin `127.0.0.1:28145`, data in `/var/lib/cachedaddy-envoy`; `cachedaddy-envoy-proxy`, HTTPS on 18445, admin `127.0.0.1:19145`): one name (`E2E_ENVOY_NAME`, default `envoy.<E2E_DOMAIN>`) with OCI at the root and npm, PyPI, crates, Composer, Go, apt, git and GitHub releases below their paths, a test CA it makes in the client's system store and the name in its `/etc/hosts`. npm, pip, uv, cargo, Composer, Go, crane, apt, a git clone and a 102 MiB file through Envoy, cold then warm into empty client caches (the warm run makes no upstream request), with the URLs they record and the rewritten documents naming `https://<name>:18445`, never the internal address; with Envoy forwarding over HTTP/1.1 (`proxy-h1`) and h2c (`proxy-h2`); throttled downloads that complete with the tuned timeouts and are reset by Envoy's default 15 s route timeout (`proxy-defaults`); forwarding fields a client sends through Envoy and straight to cachedaddy's port (ignored), and what a client's `Forwarded` does when Envoy passes it on (`proxy-noscrub`); `trusted_proxies` unset (`untrusted`). About 0.5 GB from the internet. `envoy.sh setup client proxy-h1 fresh urls npm pip uv cargo composer go oci apt git large timeout spoof proxy-h2 fresh ... proxy-defaults timeout proxy-noscrub spoof proxy-h1 untrusted cleanup` |
 | `pq-tls.sh` | post-quantum key exchange (design.md, *Post-quantum key exchange*), on its own unit (`cachedaddy-pq`, TLS on 18170 with the default `pq-only`, admin `127.0.0.1:28170`): a test CA (P-256) for `*.E2E_PQ_DOMAIN` (default `pq.example.test`, names in the client's `/etc/hosts` on marked lines); the startup log names the mode; openssl and curl agree X25519MLKEM768 and are refused when forced to X25519 or TLS 1.2; pip, uv, npm, node, cargo, go, Java's HttpClient, Maven, apt and podman each fetch through the cache (go and uv installed into the client's directory, pinned, when missing); an upstream with X25519MLKEM768 (`E2E_PQ_UPSTREAM_PQ`, default files.pythonhosted.org), a classical one (`E2E_PQ_UPSTREAM_CLASSICAL`, default ftp.gnu.org) counted as a fallback, and refused when held to `pq-only`; the `pq-first` escape hatch by reload. The TLS metrics after each step. A few MB from the internet. `pq-tls.sh setup clients upstreams hatch stop` |
 | `listeners.sh` | caches per listener (design.md, *Caches per listener*), on its own unit (`cachedaddy-listeners`, plain HTTP on 18140 as listener `http`, TLS on 18440 as `https`, admin `127.0.0.1:28140`, data in `/var/lib/cachedaddy-listeners`): apt at the server's address on every listener, npm at `E2E_LISTENERS_NPM_HOST` (default `npm.listeners.example.test`, put in the client's `/etc/hosts` on one marked line) with `listeners = ["https"]` and a test CA. check-config shows both lists; `apt-get update` and `apt-get download` through the plain listener into a lists directory of its own; `npm view` and `npm install` refused over plain HTTP with the 404 of an unknown host, working over HTTPS; a reload putting npm on both listeners and back. A few MB from the internet. `listeners.sh setup apt npm reload stop` |
+| `../load/npm-bigdocs.sh` | whether a few huge npm packuments (20 to 40 MB, synthetic, from a made-up registry it starts on the client) slow every other request: small packument requests at an open-loop rate beside clients looping over the big ones, cold, warm and while the big ones change upstream; the small requests' p99 must stay under 50 ms on the client and, inside the server (its access log), within 1.2× of the warm reference; on its own unit (`cachedaddy-npmbig`, plain HTTP on 18195, four CPUs). The steps and variables are in its header. `../load/npm-bigdocs.sh origin server prime baseline cold warm churn judge clean` |
 
 ## The npm cache
 
@@ -654,6 +655,41 @@ tarball byte for byte with Hex.pm's, checks `x-hex-freshness` and a 304, a Hex b
 `hex.csv`, and the 404s and 405 that never reach upstream. `minage` dates each locked release
 with Hex.pm's API and expects the young ones' tarballs refused through `/hex-held`, an old one's
 served, and `mix deps.get` of the lock to fail.
+
+## The Swift package registry cache
+
+[swift.sh](swift.sh) runs on its own unit (`cachedaddy-swift`, plain HTTP on port 18202, admin on
+`127.0.0.1:28202`, data in `/var/lib/cachedaddy-swift`): a `swift` cache of a public registry that
+needs no account (`E2E_SWIFT_UPSTREAM`, Tuist's) at `/swift`, following its archives' redirects to
+its storage (`E2E_SWIFT_STORAGE`). `client` installs the Swift toolchain (`E2E_SWIFT_VERSION`,
+6.4.3) from swift.org, its signature checked with swift.org's keys, and writes a project naming
+swift-argument-parser, swift-log, swift-collections and swift-algorithms by registry identifier.
+The variables `E2E_SWIFT_*` at its top change the port, the packages, the releases `extras`
+checks and the parallel run. About 1.1 GB from the internet, nearly all of it the toolchain; the
+packages are a few MB a round:
+
+```sh
+./swift.sh setup client direct fresh cold warm build scm parallel extras stop
+```
+
+Every resolve has its own SwiftPM configuration, security and cache paths (`--config-path`,
+`--security-path`, `--cache-path`): SwiftPM keeps them below the account's home otherwise, whatever
+`HOME` says (it still makes empty `~/.swiftpm` directories, a link to
+`~/.cache/org.swift.swiftpm` and an empty `~/.cache/org.swift.foundation.URLCache` there). Each
+runs with `--replace-scm-with-registry`, so swift-numerics, which
+swift-algorithms names by its source URL, is looked up through `/identifiers` and comes from the
+registry too, and no run clones a repository. `direct` resolves straight from the registry; `cold`
+(no `Package.resolved`) and `warm` (the direct run's) resolve through the cache, set with
+`swift package-registry set --global --allow-insecure-http`, and compare `Package.resolved` and the
+checksums SwiftPM records for each archive and manifest (its fingerprints) with the direct run's;
+the warm run must make no upstream request. `build` builds and runs the warm resolve's project.
+`scm` resolves a package named only by its source URL. `parallel` runs 16 cold resolves at once on
+an empty store and expects each object fetched upstream once (an archive is two requests: the
+registry's redirect, and its storage). `extras` checks the API version, the release URLs and an
+alternate manifest's `Link` naming the cache, a release's checksum against its archive both ways,
+a `swift-version` manifest the registry redirects, another API version (400), a write and a login
+(405), `/availability` and a missing package's remembered 404. `build` and `parallel` hold the
+client lock `E2E_SWIFT_CLIENT_LOCK` (`/tmp/cachedaddy-client.lock`).
 
 ## The Homebrew caches
 

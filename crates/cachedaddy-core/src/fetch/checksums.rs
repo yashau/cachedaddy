@@ -45,10 +45,13 @@ impl Inner {
             let path = source.path.clone();
             let protocol = Arc::clone(protocol);
             let request = job.request.clone();
-            let read = tokio::task::spawn_blocking(move || {
-                protocol.document_checksums(&request, &source, document)
-            })
-            .await;
+            let size = document.body.len() as u64;
+            let read = self
+                .heavy
+                .run(size, move || {
+                    protocol.document_checksums(&request, &source, document)
+                })
+                .await;
             drop(held);
             return match read {
                 Ok(checksums) => {

@@ -23,12 +23,14 @@ mod coded;
 mod coding;
 mod dependent;
 mod flight;
+mod heavy;
 mod hold;
 pub(crate) mod hygiene;
 pub(crate) mod memory;
 mod parts;
 pub(crate) mod range;
 mod remote;
+mod rewritten;
 mod spool;
 pub(crate) mod stream;
 pub(crate) mod upstream;
@@ -46,9 +48,8 @@ use std::time::{Duration, SystemTime};
 use bytes::{Bytes, BytesMut};
 use cachedaddy_api::{
     Acquired, Algorithm, BlobStore, BoxFuture, ByteRange, ByteStream, CacheKey, CacheName,
-    Checksum, Class, Coordinator, Digest, Document, Entry, EntryKey, Error, Freshness, Headers,
-    Lease, LeaseKey, MetadataStore, Method, Plan, Request, Result, Secret, UpstreamRequest,
-    Validators,
+    Checksum, Class, Coordinator, Digest, Entry, EntryKey, Error, Freshness, Headers, Lease,
+    LeaseKey, MetadataStore, Method, Plan, Request, Result, Secret, UpstreamRequest, Validators,
 };
 use http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header};
 use opentelemetry::KeyValue;
@@ -265,8 +266,11 @@ struct Inner {
     stop: tokio::sync::Notify,
     /// How many leases of stopped fetches are being released on tasks of their own.
     releasing: watch::Sender<usize>,
-    /// Derivations of coded variants that may run at once: half the CPUs, at least one.
+    /// Derivations of coded variants of small documents that may run at once: half the CPUs,
+    /// at least one. A big document's take a [`heavy`] slot instead.
     derivations: tokio::sync::Semaphore,
+    /// Slots for CPU-heavy work on big documents.
+    heavy: heavy::Heavy,
     /// What the minimum release age policy keeps across requests.
     aged: aged::AgedState,
     /// Streams fetches other replicas lead, when this one runs an internal listener.
@@ -321,6 +325,7 @@ impl Fetcher {
             derivations: tokio::sync::Semaphore::new(
                 std::thread::available_parallelism().map_or(1, |n| (n.get() / 2).max(1)),
             ),
+            heavy: heavy::Heavy::new(),
             aged: aged::AgedState::default(),
             peer: OnceLock::new(),
             #[cfg(test)]
@@ -447,7 +452,9 @@ impl Handler for Fetcher {
         plan: Plan,
     ) -> BoxFuture<'static, Result<Response>> {
         let inner = Arc::clone(&self.inner);
-        Box::pin(async move { inner.serve(route, request, plan).await })
+        Box::pin(heavy::timed(&self.inner, async move {
+            inner.serve(route, request, plan).await
+        }))
     }
 
     /// Every fetch in flight finished: committed, refused or failed. A fetch runs on after its
@@ -1002,18 +1009,19 @@ fn upstream_body(request: &Request) -> Bytes {
     }
 }
 
-/// A body of one chunk.
+/// A body of `bytes`, in chunks a store hashes one poll each ([`heavy::chunked`]).
 fn once(bytes: Bytes) -> ByteStream {
-    unfold(Some(bytes), |chunk: Option<Bytes>| async move {
-        chunk.map(|bytes| (Ok(bytes), None))
-    })
+    heavy::chunked(bytes)
 }
 
-/// The whole spool, `size` bytes, as a body.
+/// The whole spool, `size` bytes, as a body; each chunk after the first a poll of its own, as
+/// [`heavy::chunked`]'s.
 fn spool_body(spool: Spool, size: u64) -> ByteStream {
     unfold((spool, 0u64), move |(spool, offset)| async move {
         if offset >= size {
             return None;
+        } else if offset > 0 {
+            tokio::task::yield_now().await;
         }
         let read = spool.read_at(offset, size - offset).await;
         let offset = offset + read.as_ref().map_or(size, |chunk| chunk.len() as u64);
@@ -1641,7 +1649,8 @@ impl Inner {
             cachedaddy.key = job.key.key.as_str(),
             cachedaddy.revalidation = job.stale.is_some(),
         );
-        tokio::spawn(self.run(flight, job).instrument(span))
+        let run = Arc::clone(&self).run(flight, job);
+        tokio::spawn(heavy::timed(&self, run).instrument(span))
     }
 
     /// Serves a request from the fetch it started or joined; a revalidation of `stale` slower
@@ -2940,164 +2949,6 @@ impl Inner {
             .disk_full
             .add(1, &[cache, ecosystem, KeyValue::new("stage", stage)]);
         self.pins.disk_full();
-    }
-
-    /// Downloads a document, rewrites it on the blocking pool within the memory cap, commits the
-    /// result and settles the waiters on it.
-    #[expect(
-        clippy::too_many_lines,
-        reason = "download, decode, rewrite, commit and derive, each with its failure"
-    )]
-    async fn rewrite(&self, flight: &Arc<Flight>, job: &Job, answer: Answer) {
-        let Some((spool, _, size, upstream_headers)) =
-            self.download(flight, job, answer, false).await
-        else {
-            return;
-        };
-        let coded = Self::coded(&job.route, &job.plan);
-        // A compressible document is rewritten decoded; the result is stored plain, and its
-        // codings derived from it.
-        let coding = if coded {
-            let value = upstream_headers
-                .get(header::CONTENT_ENCODING)
-                .and_then(|v| v.to_str().ok());
-            match coding::Form::of(value) {
-                coding::Form::Identity => None,
-                coding::Form::Coded(coding) => Some(coding),
-                coding::Form::Other => {
-                    flight.settle(Settled::Status(
-                        StatusCode::BAD_GATEWAY,
-                        format!(
-                            "bad gateway: the upstream document is in a coding the cache does not decode ({})",
-                            value.unwrap_or_default()
-                        )
-                        .into(),
-                    ));
-                    return;
-                }
-            }
-        } else {
-            None
-        };
-        let mut body = spool_body(spool, size);
-        if let Some(coding) = coding {
-            body = coding::decode(coding, body);
-        }
-        // Reserved as the document grows: three times its decoded size.
-        let mut held = Vec::new();
-        let mut reserved = 0u64;
-        let mut whole = BytesMut::with_capacity(usize::try_from(size).unwrap_or(0));
-        while let Some(chunk) = next(&mut body).await {
-            let chunk = match chunk {
-                Ok(chunk) => chunk,
-                Err(error) => {
-                    let (status, what) = if coding.is_some() {
-                        (
-                            StatusCode::BAD_GATEWAY,
-                            "bad gateway: decoding the upstream document",
-                        )
-                    } else {
-                        (
-                            StatusCode::INTERNAL_SERVER_ERROR,
-                            "internal server error: reading the spool",
-                        )
-                    };
-                    flight.settle(Settled::Status(status, format!("{what}: {error}").into()));
-                    return;
-                }
-            };
-            let needed = ((whole.len() + chunk.len()) as u64).saturating_mul(REWRITE_FACTOR);
-            if needed > reserved {
-                let more = (needed - reserved).max(size.saturating_mul(REWRITE_FACTOR));
-                let Some(reservation) = self.memory.try_reserve(more) else {
-                    flight.settle(Settled::Status(
-                        StatusCode::SERVICE_UNAVAILABLE,
-                        format!(
-                            "service unavailable: a document of more than {} bytes is too large to rewrite within the memory cap",
-                            whole.len()
-                        )
-                        .into(),
-                    ));
-                    return;
-                };
-                held.push(reservation);
-                reserved += more;
-            }
-            whole.extend_from_slice(&chunk);
-        }
-        // The protocol's own fields go to the rewrite too, which keeps what still holds of
-        // them (a `Link` it points at the cache) in what it returns.
-        let document = Document {
-            headers: entry_headers(&upstream_headers, job.route.protocol.stored_fields(), false),
-            body: whole.freeze(),
-        };
-        let protocol = Arc::clone(&job.route.protocol);
-        let request = job.request.clone();
-        let rewritten =
-            tokio::task::spawn_blocking(move || protocol.rewrite(&request, document)).await;
-        let document = match rewritten {
-            Ok(Ok(document)) => document,
-            Ok(Err(error)) => {
-                flight.settle(Settled::Status(
-                    StatusCode::BAD_GATEWAY,
-                    format!("bad gateway: the upstream document cannot be rewritten: {error}")
-                        .into(),
-                ));
-                return;
-            }
-            Err(error) => {
-                flight.settle(Settled::Status(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    format!("internal server error: the rewrite failed: {error}").into(),
-                ));
-                return;
-            }
-        };
-        let now = SystemTime::now();
-        let entry = Entry {
-            digest: Digest::from_bytes(Sha256::digest(&document.body).into()),
-            size: document.body.len() as u64,
-            headers: with_kept(
-                document.headers,
-                &kept_headers(&job.route, &job.plan, &upstream_headers),
-            ),
-            validators: validators(&upstream_headers),
-            fetched_at: now,
-            last_used: now,
-            group: job.plan.group.clone(),
-        };
-        if self
-            .commit(
-                &job.route,
-                &job.key,
-                entry.clone(),
-                once(document.body.clone()),
-                None,
-            )
-            .await
-        {
-            drop(held);
-            // Derived before the waiters are served, so a cold client gets a coding it accepts
-            // too; a document's codings take milliseconds (design.md, *Compression*).
-            if coded {
-                self.derive(
-                    &job.route,
-                    &job.key,
-                    &entry,
-                    coded::Source::Bytes(document.body),
-                )
-                .await;
-            }
-            flight.settle(Settled::Entry {
-                entry,
-                result: "miss",
-            });
-        } else {
-            flight.settle(Settled::Status(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "service unavailable: the rewritten document could not be stored".into(),
-            ));
-        }
     }
 
     /// Writes pending touches to the metadata store.

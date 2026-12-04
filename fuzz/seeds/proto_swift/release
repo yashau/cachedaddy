@@ -1,0 +1,10 @@
+GET /mona/LinkedList/1.1.1
+accept: application/vnd.swift.registry.v1+json
+--
+
+--
+content-type: application/json
+content-version: 1
+link: <https://registry.example.org/api/registry/swift/mona/LinkedList/1.0.0>; rel="predecessor-version"
+
+{"id":"mona.LinkedList","version":"1.1.1","resources":[{"name":"source-archive","type":"application/zip","checksum":"a2ac54cf25fbc1ad0028f03f0aa4b96833b83bb05a14e510892bb27dea4dc812","signing":{"signatureBase64Encoded":"bm90IGEgc2lnbmF0dXJl","signatureFormat":"cms-1.0.0"}}],"metadata":{},"publishedAt":"2023-02-16T04:00:00.000Z"}

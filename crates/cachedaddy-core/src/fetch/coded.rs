@@ -27,6 +27,7 @@ use tracing::{debug, warn};
 
 use super::coding::{self, Coding, Form, MIN_DERIVE, UPSTREAM_ACCEPT};
 use super::flight::{Flight, Streaming};
+use super::heavy::{BIG, discard};
 use super::memory::{Cached, Reservation};
 use super::spool::Spool;
 use super::stream::next;
@@ -90,6 +91,15 @@ impl Source {
         match self {
             Self::Spool(spool, size) => spool_body(spool.clone(), *size),
             Self::Bytes(bytes) => once(bytes.clone()),
+        }
+    }
+}
+
+impl Drop for Source {
+    /// A document made in memory is freed off the runtime ([`discard`]).
+    fn drop(&mut self) {
+        if let Self::Bytes(bytes) = self {
+            discard(std::mem::take(bytes));
         }
     }
 }
@@ -468,8 +478,9 @@ impl Inner {
     /// Derives and stores the variants of a compressible document just committed as `primary`
     /// under `key`, from `source`: each coding the stored bytes are not in, if smaller than the
     /// document. Skipped below [`MIN_DERIVE`] bytes, for a coding the cache does not decode,
-    /// and when the memory cap has no room; at most [`Inner::derivations`] at once, each on the
-    /// blocking pool. A failure stores nothing and is logged: clients are served by decoding.
+    /// and when the memory cap has no room; on the blocking pool, at most [`Inner::derivations`]
+    /// small documents' at once and a big one's in a heavy slot. A failure stores nothing and is
+    /// logged: clients are served by decoding.
     pub(super) async fn derive(
         &self,
         route: &Route,
@@ -485,8 +496,15 @@ impl Inner {
             Form::Coded(coding) => Some(coding),
             Form::Other => return,
         };
-        let Ok(_slot) = self.derivations.acquire().await else {
-            return;
+        // A big document's codings wait for a heavy slot; a small one's never queue behind them.
+        let _big = self.heavy.slot(primary.size).await;
+        let _small = if primary.size < BIG {
+            let Ok(slot) = self.derivations.acquire().await else {
+                return;
+            };
+            Some(slot)
+        } else {
+            None
         };
         let Some(_memory) = self.memory.try_reserve(DERIVE_MEMORY) else {
             debug!(cache = %route.name, key = %key.key, "no room in the memory cap to derive variants");
