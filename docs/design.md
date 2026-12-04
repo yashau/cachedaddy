@@ -3471,6 +3471,29 @@ MD5 as `ETag` (`Protocol::written_etag`) and its own `Repr-Digest`, so both Bund
 versions accept it. A held version's gem and gemspec are 404. `/versions` and the Marshal
 indexes are served as upstream wrote them.
 
+**On the test VMs** (`tests/e2e/rubygems.sh`, 2026-12-04; Ubuntu 26.04's Ruby 3.3.8, Bundler
+2.6.7, RubyGems 3.6.7; a Gemfile of Rails 8.1, Puma, sqlite3, Sidekiq and rspec-rails: 75 gems,
+16 MB):
+- Direct from RubyGems.org, `bundle install` took 35.6 s. Through the cache as Bundler's mirror,
+  cold 44.0 s with 379 upstream requests (41 MB: `/versions`, 303 info files, 75 gems), warm 0
+  upstream requests; the `Gemfile.lock` and every `.gem`'s sha256 equal to the direct run's, and
+  the same with the cache as the Gemfile's `source`. The install's time is Bundler building
+  native extensions on the client, not the cache.
+- Sixteen cold runs at once, each with its own Bundler home and path, resolving and downloading
+  as `bundle install` does (`bundle cache --no-install`; sixteen extension builds at once do not
+  fit the 2-vCPU, 4 GB client, nor do sixteen Bundlers, at about 265 MB each holding the parsed
+  `/versions`: its OOM killer took three of them after their downloads): 46.4 s, 6,064
+  requests, 4,051 coalesced, 379 upstream fetches for 379 distinct objects, every run's gems
+  equal to the direct run's.
+- One Bundler home installing twice: the second asked `/versions` with its `ETag` (304) and took
+  2.3 s. `/versions` by range from its last byte: 206 with the whole file's `Repr-Digest`; its
+  `ETag` the file's MD5.
+- `gem sources --add` and `gem install rack` through the cache, the gem equal to RubyGems.org's;
+  `gem push` refused with the cache's message, push and yank 405, a missing gem 404.
+- A 3-day `[min_age]`: aws-sdk-core 3.273.0 (released within the three days) left out of its
+  info file, whose `ETag` is still its MD5; `bundle lock` resolved 3.272.0, a pin of 3.273.0
+  failed ("Could not find gem"), and its `.gem` was 404.
+
 **Checked** (2026-12-04):
 - The RubyGems guides, *Compact Index API* (https://guides.rubygems.org/rubygems-org-compact-index-api/):
   the three endpoints and their formats, `ETag` and `If-None-Match`, `Range`, `Repr-Digest` of the

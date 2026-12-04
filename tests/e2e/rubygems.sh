@@ -15,7 +15,8 @@
 #             must equal the direct run's), then warm (frozen to the direct run's lock, nothing
 #             fetched upstream inside the index TTLs).
 #   source    a warm `bundle install` with the cache as the Gemfile's `source`.
-#   parallel  on an empty store, E2E_RUBYGEMS_PARALLEL frozen `bundle install`s at once, each with
+#   parallel  on an empty store, E2E_RUBYGEMS_PARALLEL frozen `bundle cache --no-install` at once (every
+#             gem resolved and downloaded as `bundle install` does, no extension built), each with
 #             its own Bundler home and path: upstream fetches counted against the objects fetched.
 #   revalidate one Bundler home installing twice: the second asks /versions from its copy's size
 #             with its ETag (a range or 304), and its info files only where their MD5 changed.
@@ -59,6 +60,12 @@ DATA=/var/lib/$E2E_UNIT
 
 upstream_fetches() { # upstream requests so far
   metrics | metric_sum http_client_request_duration_seconds_count 'cache="rubygems"'
+}
+upstream_bodies() { # upstream answers with a body (200) so far
+  metrics | metric_sum http_client_request_duration_seconds_count 'cache="rubygems".*http_response_status_code="200"'
+}
+upstream_not_modified() { # upstream 304s so far
+  metrics | metric_sum http_client_request_duration_seconds_count 'cache="rubygems".*http_response_status_code="304"'
 }
 upstream_bytes() { # upstream bytes so far
   metrics | metric_sum cachedaddy_upstream_bytes_bytes_total 'cache="rubygems"'
@@ -287,9 +294,13 @@ EOF
     ;;
 
   parallel)
+    # Each run resolves and downloads every gem as `bundle install` does, without building
+    # native extensions: sixteen builds at once do not fit a small client (they were killed for
+    # memory on a 2-vCPU, 4 GB one), and the build is the client's, not the cache's.
     fresh_store
     since=$(server_now)
-    before=$(upstream_fetches)
+    before=$(upstream_bodies)
+    revalidated=$(upstream_not_modified)
     bytes=$(upstream_bytes)
     on_client "$DIR" "$PARALLEL" "$BASE" "$JOBS" <<'EOF'
 set -euo pipefail
@@ -309,30 +320,43 @@ start=$(date +%s.%N)
 pids=()
 for i in $(seq 1 "$n"); do
   work=$base/work-par-$i
-  (cd "$work" && export BUNDLE_USER_HOME=$work/bundle-home BUNDLE_APP_CONFIG=$work/.bundle \
-      BUNDLE_PATH=$work/vendor && bundle install --jobs "$jobs") >"par-$i.log" 2>&1 &
+  # Each Bundler holds the parsed /versions (about 265 MB resident): fewer malloc arenas and
+  # one download thread keep sixteen of them nearer a small client's memory.
+  (cd "$work" && export MALLOC_ARENA_MAX=2 BUNDLE_JOBS=1 BUNDLE_USER_HOME=$work/bundle-home \
+      BUNDLE_APP_CONFIG=$work/.bundle BUNDLE_PATH=$work/vendor && bundle cache --no-install) \
+    >"par-$i.log" 2>&1 &
   pids+=($!)
 done
-fail=0
-for pid in "${pids[@]}"; do wait "$pid" || fail=1; done
+fail=0 killed=0 i=0
+for pid in "${pids[@]}"; do
+  i=$((i + 1))
+  wait "$pid" && continue
+  # 137: the client's OOM killer (dmesg), not an answer of the cache; judged by its gems below.
+  if [ $? = 137 ]; then killed=$((killed + 1)); echo "  run $i killed (SIGKILL)"; else fail=1; fi
+done
 end=$(date +%s.%N)
-printf '  %s parallel cold bundle installs: %.1f s\n' "$n" "$(echo "$end - $start" | bc)"
+printf '  %s parallel cold bundle runs (bundle cache --no-install, frozen): %.1f s, %s killed by the client\n' \
+  "$n" "$(echo "$end - $start" | bc)" "$killed"
 for i in $(seq 1 "$n"); do
   work=$base/work-par-$i
-  (cd "$work/vendor/ruby"/*/cache 2>/dev/null && sha256sum -- *.gem | sort -k2) >"par-$i.sha256" || true
-  cmp -s direct.sha256 "par-$i.sha256" || { echo "  run $i: gems differ"; tail -5 "par-$i.log"; fail=1; }
+  (cd "$work/vendor/cache" 2>/dev/null && sha256sum -- *.gem | sort -k2) >"par-$i.sha256" || true
+  if cmp -s direct.sha256 "par-$i.sha256"; then echo "  run $i: every gem equals the direct run's"; else
+    echo "  run $i: gems differ"; tail -5 "par-$i.log"; fail=1
+  fi
   rm -f -- "par-$i.log" "par-$i.sha256"; rm -r -- "$work"
 done
 exit "$fail"
 EOF
-    check $? "rubygems: $PARALLEL parallel cold bundle installs succeeded, each equal to the direct run"
-    after=$(upstream_fetches)
+    check $? "rubygems: $PARALLEL parallel cold bundle runs succeeded, each with gems equal to the direct run's"
+    after=$(upstream_bodies)
+    # A run outlasting index_ttl revalidates info files (304s): no body is fetched again.
+    echo "  upstream revalidations (304): $(($(upstream_not_modified) - revalidated))"
     lines=$(access_since "$since" | jq -c 'select(.cache == "rubygems")')
     echo "  access lines by result:"; by_result <<<"$lines" | sed 's/^/    /'
     distinct=$(jq -r 'select(.result == "miss") | .path' <<<"$lines" | sort -u | wc -l)
     misses=$(jq -r 'select(.result == "miss") | .path' <<<"$lines" | wc -l)
     notfound=$(jq -r 'select(.status == 404) | .path' <<<"$lines" | sort -u | wc -l)
-    echo "  requests $(wc -l <<<"$lines"), upstream $((after - before)) ($(( ($(upstream_bytes) - bytes) / 1048576 )) MB), distinct objects fetched $distinct, misses $misses, distinct 404s $notfound"
+    echo "  requests $(wc -l <<<"$lines"), upstream bodies $((after - before)) ($(( ($(upstream_bytes) - bytes) / 1048576 )) MB), distinct objects fetched $distinct, misses $misses, distinct 404s $notfound"
     [ "$misses" -gt 0 ] && [ "$misses" = "$distinct" ] && [ "$((after - before))" -le "$((distinct + notfound))" ]
     check $? "rubygems: one upstream fetch per object under $PARALLEL parallel installs"
     ;;
@@ -424,9 +448,12 @@ for _ in 1 2 3; do
 done
 echo "  a missing gem: 404 three times"
 # Writes refused: gem push with a key, a yank, without asking upstream.
-printf 'fake' >fake-0.0.1.gem
-GEM_HOST_API_KEY=not-a-key gem push --host "$cache" fake-0.0.1.gem 2>&1 | tail -2 | sed 's/^/  gem push: /' || true
-rm -f fake-0.0.1.gem
+printf 'Gem::Specification.new do |s|\n  s.name = "cachedaddy-e2e-push"\n  s.version = "0.0.1"\n  s.summary = "e2e"\n  s.authors = ["e2e"]\n  s.files = []\nend\n' >push.gemspec
+gem build push.gemspec >/dev/null 2>&1
+pushed=$(GEM_HOST_API_KEY=not-a-key gem push --host "$cache" cachedaddy-e2e-push-0.0.1.gem 2>&1 || true)
+sed 's/^/  gem push: /' <<<"$pushed"
+grep -q 'read-only cache' <<<"$pushed" || fail=1
+rm -f push.gemspec cachedaddy-e2e-push-0.0.1.gem
 for request in "POST /api/v1/gems" "DELETE /api/v1/gems/yank"; do
   code=$(curl -sS -o /dev/null -w '%{http_code}' -X "${request% *}" "$cache${request#* }")
   echo "  $request: $code"; [ "$code" = 405 ] || fail=1

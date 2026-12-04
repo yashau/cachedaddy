@@ -250,8 +250,12 @@ hundred MB from the internet:
   - cold, resolving with no lockfile;
   - warm, frozen to the direct run's lockfile, which must make no upstream request.
 - `source` installs with the cache as the Gemfile's `source`.
-- `parallel` runs 16 cold frozen installs at once, each with its own Bundler home and path, and
-  counts the upstream fetches against the objects.
+- `parallel` runs 16 cold frozen `bundle cache --no-install` at once (resolving and downloading
+  every gem as `bundle install` does, without building extensions), each with its own Bundler
+  home and path, compares each run's gems with the direct run's, and counts the upstream
+  fetches (answers with a body; a run past `index_ttl` may also revalidate, 304) against the
+  objects. Each Bundler holds about 265 MB: on a 4 GB client the OOM killer may take a few once
+  their gems are down, which the step reports apart.
 - `revalidate` installs twice with one Bundler home: the second asks `/versions` by range from
   its copy's size, with its `ETag`, and the cache answers 206 or 304.
 - `gem` adds the cache with `gem sources --add` and installs a gem with `gem install`.
