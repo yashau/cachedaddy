@@ -492,6 +492,38 @@ async fn the_two_packument_forms_are_two_entries_each_rewritten_for_the_alias_us
 }
 
 #[tokio::test]
+async fn a_doubled_slash_is_one_entry_with_the_single_slash_path() {
+    // A registry URL with a trailing slash makes clients (corepack) ask for `//react`.
+    let cache = Cache::start().await;
+    let doubled = cache.get("npm.test", "//react", None).await;
+    assert_eq!(doubled.status, 200, "{doubled:?}");
+    assert_eq!(doubled.json()["readme"], "full");
+    cache.committed("/react#base=http://npm.test").await;
+    let single = cache.get("npm.test", "/react", None).await;
+    assert_eq!(single.status, 200);
+    assert_eq!(single.body, doubled.body);
+    let scoped = cache.get("npm.test", "//@types%2fnode", None).await;
+    assert_eq!(scoped.status, 200, "{scoped:?}");
+    let file = cache
+        .get("npm.test", "//react//-//react-1.0.0.tgz", None)
+        .await;
+    assert_eq!(file.status, 200, "{file:?}");
+    assert_eq!(file.body, b"react tarball");
+    // Upstream saw one fetch of the packument and never a doubled slash.
+    assert_eq!(cache.registry.requests("/react").len(), 1);
+    assert!(
+        cache
+            .registry
+            .seen
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|seen| !seen.target.contains("//"))
+    );
+    cache.stop().await;
+}
+
+#[tokio::test]
 async fn tarballs_come_through_the_rewritten_url_and_are_kept() {
     let cache = Cache::start_with_ttl(TTL).await;
     let packument = cache.get("npm.test", "/@types%2Fnode", Some(CORGI)).await;

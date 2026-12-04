@@ -519,3 +519,31 @@ fn the_negative_ttl_is_the_configured_one() {
         Duration::from_secs(5)
     );
 }
+
+#[test]
+fn doubled_slashes_classify_like_single_ones() {
+    let npm = npm("");
+    for (doubled, single) in [
+        ("//pnpm", "/pnpm"),
+        ("//@types%2fnode", "/@types%2fnode"),
+        ("//@types//node", "/@types/node"),
+        ("/react//1.0.0", "/react/1.0.0"),
+        ("//react//-//react-1.0.0.tgz", "/react/-/react-1.0.0.tgz"),
+        (
+            "//-//package//react//dist-tags",
+            "/-/package/react/dist-tags",
+        ),
+        (
+            "//-//npm//v1//attestations//@sigstore/cli@0.8.0",
+            "/-/npm/v1/attestations/@sigstore/cli@0.8.0",
+        ),
+    ] {
+        let (a, b) = (get(&npm, doubled).unwrap(), get(&npm, single).unwrap());
+        assert_eq!(a.key, b.key, "{doubled}");
+        assert_eq!(url(&a), url(&b), "{doubled}");
+        assert_eq!(a.class, b.class, "{doubled}");
+        assert!(!url(&a).replacen("://", "", 1).contains("//"), "{doubled}");
+    }
+    // Only runs are collapsed: a trailing slash is still no package path.
+    assert!(matches!(get(&npm, "//react/"), Err(Error::NotFound)));
+}
