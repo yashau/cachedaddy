@@ -20,10 +20,13 @@
 //!
 //! Setup is the same whatever the count, and a counted run exits without its teardown, so the
 //! script runs each scenario twice, with two counts, and takes the difference: the instructions of
-//! the extra iterations alone, divided by their number. Everything runs on one current-thread
-//! runtime (the binary's runtime has a thread per core), so each run takes the same steps in the
-//! same order; the threads beside it (the blocking pool, the redb writer, the log writer) do the
-//! same work each time.
+//! the extra iterations alone, divided by their number. That holds only while the two runs'
+//! setups are the same work, so everything runs on one current-thread runtime (the binary's
+//! runtime has a thread per core) and its blocking pool has one thread (`main` says why): each
+//! run takes the same steps in the same order, and the threads beside it (the blocking pool, the
+//! redb writer, the log writer) are the same threads doing the same work each time. The script
+//! runs it with a C library allocator whose counts do not depend on how those threads interleave
+//! (`scripts/insn-bench.sh`, `count`).
 //!
 //! With no scenario (`cargo bench`), every scenario runs a few times natively, as a smoke test.
 
@@ -75,10 +78,18 @@ fn main() {
         .skip(1)
         .filter(|arg| !arg.starts_with("--"))
         .collect();
-    // Blocking-pool threads idle for longer than a run, so none exits in one run and not the
-    // other (the default is ten seconds, which a run under Cachegrind can outlast).
+    // One blocking-pool thread, started by the first blocking task and kept for the process's
+    // life: the pool starts a thread whenever a task finds none idle, which depends on how the
+    // threads happen to interleave, and each start (a stack, its TLS, the thread's own setup) is
+    // hundreds of thousands of instructions. In a run's setup it is not taken out by the
+    // difference of the two runs, so one more thread in one of them moved a scenario's count per
+    // iteration by up to 2%. The blocking tasks are leaf file work and never wait on each other,
+    // so one thread runs them all, in turn. Idle for longer than a run, so it never exits in one
+    // run and not the other (the default is ten seconds, which a run under Cachegrind can
+    // outlast).
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
+        .max_blocking_threads(1)
         .thread_keep_alive(std::time::Duration::from_secs(3600))
         .build()
         .expect("a runtime");

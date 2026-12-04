@@ -65,8 +65,10 @@ written without the formatting machinery. The line is then copied into a shared 
 rather than through the logging layer's own string (which the layer then writes empty, as
 nothing), that a thread of its own (`log-writer`) writes: the first line into an empty buffer
 wakes it, and it lets more join for up to 10 ms or until 64 KiB wait, then writes them in one
-`write`. Busy, one system call carries hundreds of lines, and a request's thread makes none. A
-line reaches stdout at most 10 ms after it is logged. The buffer holds at most 1 MiB: when the
-reader of stdout falls that far behind, logging waits for it, as a direct write would. At exit
-the buffer is written out before the process ends; anything logged after that is written directly.
-Pretty lines are written directly.
+`write`. Busy, one system call carries hundreds of lines, and a request's thread makes none. The
+buffer and the one the writer swaps it with each hold 64 KiB from the start, so a line is copied
+into room already there rather than into a buffer reallocated as a gather grows (how many times
+depended on how many lines the clock let a gather take). A line reaches stdout at most 10 ms after
+it is logged. The buffer holds at most 1 MiB: when the reader of stdout falls that far behind,
+logging waits for it, as a direct write would. At exit the buffer is written out before the process
+ends; anything logged after that is written directly. Pretty lines are written directly.
