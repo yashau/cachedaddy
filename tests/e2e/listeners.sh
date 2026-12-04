@@ -42,7 +42,7 @@ config() {
 format = "json"
 
 [limits]
-memory = "256MiB"
+memory = "1GiB"
 
 [admin]
 address = "$E2E_ADMIN"

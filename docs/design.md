@@ -4873,7 +4873,8 @@ a `<placeholder>` is in neither file, or if a protocol describes no client, no p
 that does not exist.
 
 **Where, and who sees what.** On a client listener, the documents answer a `GET` or `HEAD` of
-their path on any host a cache names, unless a cache on that host answers the path itself: the
+their path on any host a cache on that listener names, and describe only that listener's caches
+(*Caches per listener*), unless a cache on that host answers the path itself: the
 core asks the cache's protocol to classify a plain `GET` of it, and a cache that would serve it
 keeps it: an npm cache at a host's root (`openapi` and `llms.txt` are package names), a TUF
 cache at a host's root for `/openapi.json` (a role's metadata by its plain name), and a generic
@@ -5135,8 +5136,9 @@ hosts = ["actions-cache.example.org"]
 listeners = ["https"]                       # job tokens never cross port 80
 ```
 
-To do: `/llms.txt` and the OpenAPI documents (in review) will list each listener's caches, so a
-client reading them on port 80 sees only apt.
+`/llms.txt` and the OpenAPI documents (*Self-description*) follow the same rule: a listener's
+documents describe only its caches, so a client reading them on port 80 sees only apt, and a host
+whose caches are all on other listeners has no documents there (the same 404).
 
 ### Secrets managers
 
