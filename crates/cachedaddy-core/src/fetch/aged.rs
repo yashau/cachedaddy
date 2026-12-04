@@ -657,9 +657,9 @@ impl Inner {
                     protocol.release_times(&request, &doc, &known, cutoff)
                 })
                 .await
-            .map_err(|error| {
-                Error::Other(format!("reading release times failed: {error}").into())
-            })?;
+                .map_err(|error| {
+                    Error::Other(format!("reading release times failed: {error}").into())
+                })?;
             let releases = match read {
                 Ok(releases) => releases,
                 Err(error) => return Ok(Err(bad_times(&base.path, &error.to_string()))),

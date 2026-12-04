@@ -14,8 +14,8 @@ use super::flight::{Flight, Settled};
 use super::heavy::{Unread, chunked, discard, read_whole};
 use super::upstream::Answer;
 use super::{
-    Inner, Job, REWRITE_FACTOR, coded, coding, entry_headers, kept_headers, spool_body,
-    validators, with_kept,
+    Inner, Job, REWRITE_FACTOR, coded, coding, entry_headers, kept_headers, spool_body, validators,
+    with_kept,
 };
 
 impl Inner {
@@ -70,7 +70,13 @@ impl Inner {
                 let (whole, held) =
                     runtime.block_on(read_whole(&memory, body, size, REWRITE_FACTOR))?;
                 let document = protocol
-                    .rewrite(&request, Document { headers, body: whole })
+                    .rewrite(
+                        &request,
+                        Document {
+                            headers,
+                            body: whole,
+                        },
+                    )
                     .map_err(Failed::Rewrite)?;
                 let digest = Digest::from_bytes(Sha256::digest(&document.body).into());
                 Ok::<_, Failed>((document, digest, held))

@@ -16,9 +16,9 @@ use std::sync::Arc;
 #[cfg(test)]
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use super::stream::unfold;
 use bytes::{Bytes, BytesMut};
 use cachedaddy_api::{ByteStream, Digest, Error, Result};
-use super::stream::unfold;
 use sha2::{Digest as _, Sha256};
 use tokio::sync::{Semaphore, SemaphorePermit};
 use tokio::task::JoinError;
@@ -97,16 +97,19 @@ impl Heavy {
 /// again, so a consumer that hashes as it writes would otherwise hash on (up to the runtime's
 /// budget of 128 ready operations, 32 MiB) in one poll.
 pub(super) fn chunked(bytes: Bytes) -> ByteStream {
-    unfold((bytes, true), |(mut rest, first): (Bytes, bool)| async move {
-        if rest.is_empty() {
-            return None;
-        }
-        if !first {
-            tokio::task::yield_now().await;
-        }
-        let chunk = rest.split_to(rest.len().min(CHUNK));
-        Some((Ok(chunk), (rest, false)))
-    })
+    unfold(
+        (bytes, true),
+        |(mut rest, first): (Bytes, bool)| async move {
+            if rest.is_empty() {
+                return None;
+            }
+            if !first {
+                tokio::task::yield_now().await;
+            }
+            let chunk = rest.split_to(rest.len().min(CHUNK));
+            Some((Ok(chunk), (rest, false)))
+        },
+    )
 }
 
 /// Frees `bytes` on the blocking pool if it is a big document's last reference: freeing tens of

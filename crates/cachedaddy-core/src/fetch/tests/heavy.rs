@@ -54,12 +54,19 @@ async fn a_hit_on_a_big_rewritten_document_does_no_work_on_it() {
             );
             let etag = reply.header("etag").to_owned();
             let again = h
-                .get_with(&path, &[fields.as_slice(), &[("if-none-match", &etag)]].concat())
+                .get_with(
+                    &path,
+                    &[fields.as_slice(), &[("if-none-match", &etag)]].concat(),
+                )
                 .await;
             assert_eq!(again.status, 304, "{accept:?}");
         }
     }
-    assert_eq!(runs(&h), after_miss, "a hit reads, rewrites, hashes or codes nothing");
+    assert_eq!(
+        runs(&h),
+        after_miss,
+        "a hit reads, rewrites, hashes or codes nothing"
+    );
     assert_eq!(h.upstream.count(&path[2..]), 1);
     h.stop().await;
 }
@@ -92,7 +99,11 @@ async fn a_hit_on_a_filtered_listing_does_no_work_on_it() {
         let warm = h.get(&path).await;
         assert_eq!(warm.text(), cold.text());
     }
-    assert_eq!(runs(&h), after_miss, "a hit reads, judges or filters nothing");
+    assert_eq!(
+        runs(&h),
+        after_miss,
+        "a hit reads, judges or filters nothing"
+    );
     h.stop().await;
 }
 

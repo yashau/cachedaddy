@@ -48,9 +48,8 @@ use std::time::{Duration, SystemTime};
 use bytes::{Bytes, BytesMut};
 use cachedaddy_api::{
     Acquired, Algorithm, BlobStore, BoxFuture, ByteRange, ByteStream, CacheKey, CacheName,
-    Checksum, Class, Coordinator, Digest, Entry, EntryKey, Error, Freshness, Headers,
-    Lease, LeaseKey, MetadataStore, Method, Plan, Request, Result, Secret, UpstreamRequest,
-    Validators,
+    Checksum, Class, Coordinator, Digest, Entry, EntryKey, Error, Freshness, Headers, Lease,
+    LeaseKey, MetadataStore, Method, Plan, Request, Result, Secret, UpstreamRequest, Validators,
 };
 use http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header};
 use opentelemetry::KeyValue;
