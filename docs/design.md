@@ -345,6 +345,22 @@ exchange*). Small files are
 the open gap: the request's own work (routing, the lookup, the access line's JSON, the metric
 point) costs about as much again as the kernel's, the access line alone a fifth of it.
 
+The latest comparison (at 3bbb353, [tests/load/ab.sh](../tests/load/ab.sh)): cachedaddy and nginx
+each pinned to the same 4 CPUs of one host, five alternating rounds, medians; per CPU-second of
+the server, plain HTTP. The README's chart shows the last column, rounded down:
+
+| Warm hits, plain HTTP | cachedaddy | nginx | cachedaddy / nginx |
+|---|---|---|---|
+| 1000 MB file, 1 stream | 19,207 MB | 23,350 MB | 82.3% |
+| 1000 MB file, 32 streams | 17,945 MB | 19,366 MB | 92.7% |
+| a mix of sizes shaped like CI traffic (`mix-plain-N`), 32 clients | 12,552 MB | 14,666 MB | 85.6% |
+| 10 KiB file, 1 client | 25,619 requests | 36,062 requests | 71.0% |
+| 10 KiB file, 32 clients | 25,109 requests | 36,264 requests | 69.2% |
+
+Large files and the mix meet the 80% target; small files do not yet. TLS was left out of this
+comparison: on that CPU model nginx's OpenSSL takes a slow AES-GCM path, so a lead there says more
+about the CPU than about either server.
+
 [tests/load/pinned.sh](../tests/load/pinned.sh) measures small hits on one host, nginx and
 cachedaddy each a unit pinned to the same 4 CPUs and the curl clients on others, rounds
 alternating, with the instructions and cycles per request from `perf stat`. On a 32-CPU build VM
