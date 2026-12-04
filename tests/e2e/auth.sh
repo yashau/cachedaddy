@@ -237,7 +237,7 @@ auth_failures = { max = 1000, per = "1m" }
 address = "127.0.0.1:$inner"
 
 [[auth]]
-name = "staff"
+name = "local"
 type = "static"
 
 [[auth.principals]]
@@ -254,7 +254,7 @@ name = "http"
 type = "http"
 hosts = ["$host"]
 path_prefix = "/http"
-auth = ["staff"]
+auth = ["local"]
 upstream = "$upstream/http"
 paths = ["/**"]
 
@@ -263,7 +263,7 @@ name = "pypi"
 type = "pypi"
 hosts = ["$host"]
 path_prefix = "/pypi"
-auth = ["staff"]
+auth = ["local"]
 upstream = "$upstream/pypi/simple"
 
 [[cache]]
@@ -271,14 +271,14 @@ name = "npm"
 type = "npm"
 hosts = ["$host"]
 path_prefix = "/npm"
-auth = ["staff"]
+auth = ["local"]
 upstream = "$upstream/npm"
 
 [[cache]]
 name = "oci"
 type = "oci"
 hosts = ["$oci"]
-auth = ["staff"]
+auth = ["local"]
 registries = { "docker.io" = { upstream = "$upstream" } }
 
 [[cache]]
@@ -286,7 +286,7 @@ name = "apt"
 type = "apt"
 hosts = ["$host"]
 path_prefix = "/apt"
-auth = ["staff"]
+auth = ["local"]
 
 [[cache.repository]]
 path = "/ubuntu"
@@ -297,7 +297,7 @@ name = "maven"
 type = "maven"
 hosts = ["$host"]
 path_prefix = "/maven2"
-auth = ["staff"]
+auth = ["local"]
 upstream = "$upstream/maven2"
 
 [[cache]]
@@ -305,7 +305,7 @@ name = "go"
 type = "go"
 hosts = ["$host"]
 path_prefix = "/go"
-auth = ["staff"]
+auth = ["local"]
 upstream = "$upstream/go"
 sumdb = { "sum.golang.org" = "$upstream/go/sumdb/sum.golang.org" }
 
@@ -314,7 +314,7 @@ name = "crates"
 type = "crates"
 hosts = ["$host"]
 path_prefix = "/crates"
-auth = ["staff"]
+auth = ["local"]
 auth_required = true
 index = "$upstream/crates"
 download = "$upstream/crates/crates/{crate}/{version}/{sha256-checksum}/download"
@@ -325,7 +325,7 @@ name = "composer"
 type = "composer"
 hosts = ["$host"]
 path_prefix = "/composer"
-auth = ["staff"]
+auth = ["local"]
 upstream = "$upstream/composer"
 codeload = "$upstream/codeload"
 online = "refuse"
@@ -335,7 +335,7 @@ name = "git"
 type = "git"
 hosts = ["$host"]
 path_prefix = "/git"
-auth = ["staff"]
+auth = ["local"]
 upstream = "$upstream/git"
 
 [[cache]]
@@ -343,7 +343,7 @@ name = "tuf"
 type = "tuf"
 hosts = ["$host"]
 path_prefix = "/tuf"
-auth = ["staff"]
+auth = ["local"]
 upstream = "$upstream/tuf"
 
 # The anonymous caches the logger forwards to, in front of the real upstreams.
