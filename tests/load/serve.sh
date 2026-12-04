@@ -17,73 +17,44 @@
 #   stop     stop nginx, remove the unit, its data and the client's files
 # Usage: serve.sh setup matrix latency profile stop
 #
-# The server needs nginx (Ubuntu's nginx-light is enough), openssl and curl, perf for `profile`
-# and passwordless sudo; the client curl and openssl. It binds the ports below on the server and
-# writes only its unit's /etc/<unit> and /var/lib/<unit>, and a directory on the client. The CPU is the server's: read where the client is
-# stronger than the server, or the client's own TLS caps what is measured (with no carry-less
-# multiply, OpenSSL decrypts AES-GCM at about 450 MB/s per core). design.md, *Serving a hit*,
-# has the numbers this was written to produce.
-# Everything is an environment variable: LOAD_SERVER and LOAD_CLIENT (SSH targets, required),
-# LOAD_SERVER_ADDR (the address the client reaches the server at; default the host part of
-# LOAD_SERVER), LOAD_BINARY (the cachedaddy binary on the server, relative to the SSH user's home;
-# a release build, with frame pointers for whole stacks in `profile`), LOAD_OUT (results on this
-# machine, default ./load-out/serve-<time>), and the SERVE_* below. The run directory starts with
-# what was measured: the binary's version, the server's CPU model and flags, kernel and nginx.
+# The server (E2E_SERVER) needs nginx (Ubuntu's nginx-light is enough; tests/lab's server role
+# installs it), openssl and curl, perf for `profile` and passwordless sudo; the client
+# (E2E_CLIENT) curl and openssl. It binds the ports below on the server and writes only its unit's
+# /etc/<unit> and /var/lib/<unit>, and a directory on the client. The CPU is the server's: read
+# where the client is stronger than the server, or the client's own TLS caps what is measured
+# (with no carry-less multiply, OpenSSL decrypts AES-GCM at about 450 MB/s per core). design.md,
+# *Serving a hit*, has the numbers this was written to produce.
+# Variables: lib.sh's (E2E_SERVER, E2E_CLIENT, E2E_SERVER_ADDR, the run directory) and
+# E2E_BINARY (the cachedaddy binary on the server, relative to the SSH user's home; a release
+# build, with frame pointers for whole stacks in `profile`), and the LOAD_SERVE_* below. The run
+# directory (lib.sh) gets meta.json, config.toml, checks.txt, results.txt, results.jsonl and the
+# profiles (serve-<name>.top and .svg).
+# results.jsonl: one object per `matrix` run {"phase": "matrix", "server", "label", "parallel",
+# "requests", "bytes", "seconds", "cores", "mb_per_s", "req_per_s", "mb_per_cpu_s",
+# "req_per_cpu_s", "not_200"}, per server {"phase": "suite", "server", "negotiated"}, and per
+# `latency` line {"phase": "latency", "label", "p50_ms", "p99_ms", "max_ms"}.
 # Remote snippets are single-quoted on purpose: they expand on the server or the client.
 # shellcheck disable=SC2016
 
-set -euo pipefail
+# shellcheck source=lib.sh
+. "$(dirname "$0")/lib.sh"
 
-: "${LOAD_SERVER:?set LOAD_SERVER to the SSH target of the server host}"
-: "${LOAD_CLIENT:?set LOAD_CLIENT to the SSH target of the client host}"
-SERVER_ADDR=${LOAD_SERVER_ADDR:-${LOAD_SERVER#*@}}
-BINARY=${LOAD_BINARY:-cachedaddy/target/release/cachedaddy}
-OUT=${LOAD_OUT:-./load-out/serve-$(date +%Y%m%d-%H%M%S)}
-UNIT=${SERVE_UNIT:-cachedaddy-serve}
-PORT=${SERVE_PORT:-18160}
-TLS_PORT=${SERVE_TLS_PORT:-18161}
-ADMIN=${SERVE_ADMIN:-127.0.0.1:28160}
-ORIGIN_PORT=${SERVE_ORIGIN_PORT:-18170}
-NGINX_PORT=${SERVE_NGINX_PORT:-18180}
-NGINX_TLS_PORT=${SERVE_NGINX_TLS_PORT:-18181}
-DATA=${SERVE_DATA:-/var/lib/$UNIT}
-CONF=${SERVE_CONF:-/etc/$UNIT}
-NAME=${SERVE_NAME:-serve.load.test}
-BIG_MB=${SERVE_BIG_MB:-1000}
-N=${SERVE_CLIENTS:-32}
-SMALL_REQUESTS=${SERVE_SMALL_REQUESTS:-1000}
-CLIENT_DIR=${SERVE_CLIENT_DIR:-load-serve}
-mkdir -p "$OUT"
-out=$OUT/serve.txt
-log() { echo "$*" | tee -a "$out"; }
-
-# Runs the script on standard input on the server or the client, with the arguments given, each
-# quoted for the remote shell.
-remote() {
-  local target=$1
-  shift
-  ssh -o BatchMode=yes "$target" "bash -s --$(printf ' %q' "$@")"
-}
-on_server() { remote "$LOAD_SERVER" "$@"; }
-on_client() { remote "$LOAD_CLIENT" "$@"; }
-
-# Prints PASS or FAIL with a message and records it.
-check() {
-  local ok=$1
-  shift
-  if [ "$ok" = 0 ]; then echo "PASS $*"; else echo "FAIL $*"; fi | tee -a "$OUT/checks.txt"
-}
-
-# What this run measured, at the top of its directory.
-describe() {
-  on_server "$BINARY" <<'EOF' | tee "$OUT/run.txt"
-echo "cachedaddy: $("$HOME/$1" version 2>&1 | head -1)"
-echo "cpu: $(grep -m1 'model name' /proc/cpuinfo | cut -d: -f2- | sed 's/^ //'), $(nproc) CPUs"
-echo "flags: $(grep -m1 '^flags' /proc/cpuinfo | tr ' ' '\n' | grep -xE 'aes|pclmulqdq|vaes|vpclmulqdq|avx2|avx512f|sha_ni' | tr '\n' ' ')"
-echo "kernel: $(uname -r)"
-echo "nginx: $(nginx -v 2>&1)"
-EOF
-}
+SERVER_ADDR=$E2E_SERVER_ADDR
+BINARY=${E2E_BINARY:-cachedaddy/target/release/cachedaddy}
+UNIT=${LOAD_SERVE_UNIT:-cachedaddy-serve}
+PORT=${LOAD_SERVE_PORT:-18160}
+TLS_PORT=${LOAD_SERVE_TLS_PORT:-18161}
+ADMIN=${LOAD_SERVE_ADMIN:-127.0.0.1:28160}
+ORIGIN_PORT=${LOAD_SERVE_ORIGIN_PORT:-18170}
+NGINX_PORT=${LOAD_SERVE_NGINX_PORT:-18180}
+NGINX_TLS_PORT=${LOAD_SERVE_NGINX_TLS_PORT:-18181}
+DATA=${LOAD_SERVE_DATA:-/var/lib/$UNIT}
+CONF=${LOAD_SERVE_CONF:-/etc/$UNIT}
+NAME=${LOAD_SERVE_NAME:-serve.load.test}
+BIG_MB=${LOAD_SERVE_BIG_MB:-1000}
+N=${LOAD_SERVE_CLIENTS:-32}
+SMALL_REQUESTS=${LOAD_SERVE_SMALL_REQUESTS:-1000}
+CLIENT_DIR=${LOAD_SERVE_CLIENT_DIR:-load-serve}
 
 setup() {
   on_server "$UNIT" "$DATA" "$CONF" "$BINARY" "$NAME" "$BIG_MB" "$PORT" "$TLS_PORT" "$ADMIN" \
@@ -176,6 +147,7 @@ sudo systemd-run --quiet --unit="$unit" -p User="$(id -un)" -p LimitNOFILE=65536
 for _ in $(seq 1 100); do curl -fsS "http://$admin/readyz" >/dev/null 2>&1 && break; sleep 0.1; done
 curl -fsS "http://$admin/readyz" >/dev/null
 EOF
+  on_server "$CONF" <<<'cat "$1/config.toml"' >"$LOAD_RUN/config.toml"
   local ca
   ca=$(on_server "$CONF" <<<'cat "$1/ca.pem"')
   on_client "$CLIENT_DIR" "$ca" <<<'mkdir -p "$HOME/$1"; printf "%s\n" "$2" > "$HOME/$1/ca.pem"'
@@ -235,6 +207,10 @@ EOF
   )
   after=$(ticks "$server")
   read -r bytes n secs bad <<<"$result"
+  result "$(awk -v srv="$server" -v l="$label" -v b="$bytes" -v n="$n" -v s="$secs" -v t=$((after - before)) -v bad="$bad" -v p="$par" 'BEGIN {
+    c = t / 100; if (c <= 0) c = 0.01
+    printf "{\"phase\":\"matrix\",\"server\":\"%s\",\"label\":\"%s\",\"parallel\":%d,\"requests\":%d,\"bytes\":%d,\"seconds\":%s,\"cores\":%.2f,", srv, l, p, n, b, s, c / s
+    printf "\"mb_per_s\":%.0f,\"req_per_s\":%.0f,\"mb_per_cpu_s\":%.0f,\"req_per_cpu_s\":%.0f,\"not_200\":%d}", b / s / 1e6, n / s, b / 1e6 / c, n / c, bad }')"
   log "$(awk -v l="$server $label" -v b="$bytes" -v n="$n" -v s="$secs" -v t=$((after - before)) -v bad="$bad" -v p="$par" 'BEGIN {
     c = t / 100; if (c <= 0) c = 0.01
     printf "%-34s x%-3d %6.0f MB/s %7.0f req/s  %4.2f cores  %6.0f MB/cpu-s %7.0f req/cpu-s%s", l, p, b / s / 1e6, n / s, c / s, b / 1e6 / c, n / c, (bad ? "  " bad " not 200" : "") }')"
@@ -262,13 +238,17 @@ matrix() {
     run "tls default h2 ${N}x" "$server" "$bigs" "$N" 1 --http2
     run "plain 10KiB ${N}x" "$server" "http://$NAME:$plain/files/small.bin" "$N" "$SMALL_REQUESTS"
     run "tls 10KiB ${N}x" "$server" "https://$NAME:$tls/files/small.bin" "$N" "$SMALL_REQUESTS" --http1.1
-    log "$server negotiates by default: $(on_client "$SERVER_ADDR:$tls" "$NAME" <<<'echo | openssl s_client -connect "$1" -servername "$2" 2>/dev/null | grep -o "Cipher is .*"')"
+    local suite
+    suite=$(on_client "$SERVER_ADDR:$tls" "$NAME" <<<'echo | openssl s_client -connect "$1" -servername "$2" 2>/dev/null | grep -o "Cipher is .*"')
+    result "$(jq -nc --arg s "$server" --arg n "$suite" '{phase: "suite", server: $s, negotiated: $n}')"
+    log "$server negotiates by default: $suite"
   done
 }
 
 # p50, p99 and max of 4 x 500 small requests, alone or while `streams` large downloads run.
 latency_of() { # <label> <small url> <big url> <streams> [curl options]
-  log "$(on_client "$1" "$2" "$3" "$4" "${5:-}" "$NAME" "$SERVER_ADDR" "$CLIENT_DIR" \
+  local line
+  line=$(on_client "$1" "$2" "$3" "$4" "${5:-}" "$NAME" "$SERVER_ADDR" "$CLIENT_DIR" \
     "$PORT $TLS_PORT $NGINX_PORT $NGINX_TLS_PORT" <<'EOF'
 cd "$HOME/$8"
 resolve=""; for p in $9; do resolve="$resolve --resolve $6:$p:$7"; done
@@ -290,7 +270,9 @@ exec 2>/dev/null
 for pid in "${big[@]}"; do pkill -P "$pid" curl; kill "$pid"; done
 wait || true
 EOF
-  )"
+  )
+  log "$line"
+  result "$(awk -v l="$1" '{ printf "{\"phase\":\"latency\",\"label\":\"%s\",\"p50_ms\":%s,\"p99_ms\":%s,\"max_ms\":%s}", l, $(NF - 7), $(NF - 4), $(NF - 1) }' <<<"$line")"
 }
 
 latency() {
@@ -323,7 +305,7 @@ for _ in $(seq "$2"); do (while [ "$(date +%s)" -lt "$end" ]; do curl -s $resolv
 wait
 EOF
   wait "$recording"
-  on_server "$name" <<'EOF' >"$OUT/serve-$name.top"
+  on_server "$name" <<'EOF' >"$LOAD_RUN/serve-$name.top"
 cd "$HOME"
 sudo perf report -i "e2e-serve-$1.perf" --no-children --sort symbol --stdio 2>/dev/null | grep -E '^ +[0-9]' | head -30
 if command -v inferno-flamegraph >/dev/null && command -v inferno-collapse-perf >/dev/null; then
@@ -331,8 +313,8 @@ if command -v inferno-flamegraph >/dev/null && command -v inferno-collapse-perf 
 fi
 sudo rm -f "e2e-serve-$1.perf"
 EOF
-  scp -q "$LOAD_SERVER:e2e-serve-$name.svg" "$OUT/" 2>/dev/null && on_server "$name" <<<'rm -f "$HOME/e2e-serve-$1.svg"' || true
-  log "profile $name: $OUT/serve-$name.top$([ -f "$OUT/serve-$name.svg" ] && echo " and .svg")"
+  scp -q "$E2E_SERVER:e2e-serve-$name.svg" "$LOAD_RUN/serve-$name.svg" 2>/dev/null && on_server "$name" <<<'rm -f "$HOME/e2e-serve-$1.svg"' || true
+  log "profile $name: $LOAD_RUN/serve-$name.top$([ -f "$LOAD_RUN/serve-$name.svg" ] && echo " and .svg")"
 }
 
 profile() {
@@ -360,14 +342,10 @@ EOF
   on_client "$CLIENT_DIR" <<<'rm -f "$HOME/$1"/ca.pem "$HOME/$1"/urls.cfg "$HOME/$1"/small.cfg "$HOME/$1"/prof.cfg "$HOME/$1"/out.* "$HOME/$1"/lat.*; rmdir "$HOME/$1" 2>/dev/null || true'
 }
 
+[ -f "$LOAD_RUN/meta.json" ] || record_run "$@"
 for step in "$@"; do
   case $step in
-    setup)
-      log "== serve setup"
-      describe
-      setup
-      ;;
-    matrix | latency | profile | stop)
+    setup | matrix | latency | profile | stop)
       log "== serve $step"
       "$step"
       ;;

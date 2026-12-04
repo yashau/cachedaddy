@@ -24,6 +24,9 @@ if [ -z "${LOAD_RUN:-}" ]; then
 fi
 export E2E_OUT=$LOAD_RUN
 mkdir -p "$LOAD_RUN"
+# A lock file on the client that a script's heavy client steps hold (`flock`), for a client other
+# runs share; none by default. Each script's header says which steps take it.
+LOAD_CLIENT_LOCK=${LOAD_CLIENT_LOCK:-}
 # shellcheck source=../e2e/lib.sh
 . "$LOAD_DIR/../e2e/lib.sh"
 

@@ -13,9 +13,10 @@ hosts up with [tests/lab](../lab/README.md) first.
 | [big.sh](big.sh) | multi-gigabyte files filled cold and served warm, one and many at once, with a probe of small requests beside them; MB/s, MB per server CPU-second, the probe's p50/p99/max, the origin-to-server ceiling | 1, 3 | about 10 min with 4 x 4 GiB |
 | [profile.sh](profile.sh) | a CPU profile of any running unit under its load: the hottest functions and a flame graph; with `LOAD_PROFILE_EXPECT="h1::serve sendfile"` (a plain-HTTP warm hit) it fails when those frames are missing, so a profile of an older binary or another path is not taken for the hit path | 5 | the profile's length (15 s) plus a minute |
 | [pinned.sh](pinned.sh) | warm 10 KiB hits against nginx on one host, both pinned to the same CPUs and the clients on others, rounds alternating: requests per CPU-second, and per request the user and kernel instructions and cycles (`perf stat`); the medians and cachedaddy's share of nginx | 1 | about 2 min for three rounds |
-| [serve.sh](serve.sh) (its own `LOAD_SERVER`, `LOAD_CLIENT` and `LOAD_OUT` for now; moves to `lib.sh` in a follow-up) | warm hits against nginx on the same host, file and certificate: plain HTTP, TLS with AES-256-GCM and with ChaCha20-Poly1305, HTTP/2; one stream and 32; a 10 KiB file's requests/s; MB and requests per CPU-second; the suite each negotiates | 1 | about 15 min |
+| [serve.sh](serve.sh) | warm hits against nginx on the same host, file and certificate: plain HTTP, TLS with AES-256-GCM and with ChaCha20-Poly1305, HTTP/2; one stream and 32; a 10 KiB file's requests/s; MB and requests per CPU-second; the suite each negotiates; small requests' latency beside big downloads; profiles | 1 | about 15 min |
+| [npm-bigdocs.sh](npm-bigdocs.sh) | 20 to 40 MB npm documents (a made-up registry on the client, [npm-bigdocs/](npm-bigdocs)) fetched, rewritten and served beside 300 small requests a second: the small ones' p99 against their baseline, cold, warm and with the big documents changing upstream | 1, 2 | about 10 min |
+| [actions-uploads.sh](actions-uploads.sh) | about thirty concurrent Actions cache saves of 200 MiB and 1.5 GiB ([actions-uploads/](actions-uploads): a test issuer's tokens, the client and the driver), each restored at once, against a per-repository size small enough that eviction runs throughout: no upload lost to eviction, every save restored whole | 3 | about 15 min |
 | [s3.sh](s3.sh) | the S3 blob store against the filesystem store and nginx on one host: warm 10 KiB, 100 MiB and 1 GiB hits, one client and 32, plain and TLS (requests/s, MB/s, time to first byte and total p50/p99, CPU per request and per GB, the store's TLS handshakes and the addresses its connections went to); cold fills and the time each object takes to reach the store; the same objects fetched straight from the S3 service, so cachedaddy's share is told from the service's; profiles of the S3 hit and fill paths | 1, 3 | about 35 min with two S3 routes |
-| `npm-bigdocs.sh` (lands with #155) | 20 to 40 MB npm documents fetched, rewritten and served beside 300 small requests a second: the small ones' p99 against their baseline, cold, warm and with the big documents changing upstream | 1, 2 | about 10 min |
 
 ## Running
 
@@ -32,10 +33,25 @@ E2E_BINARY=cachedaddy/target/profiling/cachedaddy ./big.sh setup ceiling fill hi
 LOAD_PROFILE_EXPECT="h1::serve sendfile" E2E_UNIT=cachedaddy-big ./profile.sh big-hit-16x \
   'for i in $(seq 16); do curl -s -o /dev/null -H "Host: big.load.example.test" http://server.lab.example:18221/files/big-1.bin & done; wait'
 ./big.sh clean
+
+# Warm hits against nginx; big npm documents; Actions uploads under eviction.
+./serve.sh setup matrix latency profile stop
+LOAD_NPMBIG_CPUS=0-3 ./npm-bigdocs.sh origin server prime baseline cold warm churn judge clean
+./actions-uploads.sh setup run check stop
+
+# The S3 store against its service, the filesystem store and nginx (routes: below).
+E2E_BINARY=cachedaddy/target/profiling/cachedaddy LOAD_S3_ROUTES="direct=/etc/s3-bench/direct.env" \
+  ./s3.sh setup fill hit profile clean
 ```
 
-Each script lists its steps and variables at its top. Each run writes to a directory of its own,
-`tests/load/runs/<UTC time>-<script>-<commit>/` (ignored by git; `LOAD_RUN` names another):
+Every script follows one convention ([lib.sh](lib.sh)): the hosts, the binary and the unit are
+the end-to-end tests' `E2E_*` variables, a script's own settings are `LOAD_<SCRIPT>_*`, secrets
+(test issuers' keys and tokens) go in `LOAD_STATE` outside the run directory, and
+`LOAD_CLIENT_LOCK` names a lock file on the client that the heavy client steps hold (`flock`),
+for a client other runs share. Each script lists its steps and variables at its top. Each run
+writes to a directory of its own, `tests/load/runs/<UTC time>-<script>-<commit>/` (ignored by
+git; `LOAD_RUN` names another, outside the checkout, or the same one again to add steps to a
+run):
 
 | File | Holds |
 |---|---|

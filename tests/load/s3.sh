@@ -48,6 +48,8 @@
 # Everything runs on E2E_SERVER, the clients too (E2E_CLIENT defaults to it): the S3 service is
 # the only thing over the network, so a route's numbers are the store's and the link's. The host
 # needs curl, perf, python3, openssl, systemd and passwordless sudo, and apt-get and dpkg for nginx.
+# No step runs on a shared client, so none takes LOAD_CLIENT_LOCK (lib.sh); the run directory,
+# meta.json and checks are lib.sh's, as for every script here.
 # Variables: E2E_BINARY (the cachedaddy binary on the host, relative to the SSH user's home; the
 # profiling build for `profile`), LOAD_S3_SERVER_CPUS (default 0-3), LOAD_S3_CLIENT_CPUS (4-7),
 # LOAD_S3_STREAMS ("1 32"); `hit`'s rows: LOAD_S3_FILES ("small.bin mid.bin big.bin"),
