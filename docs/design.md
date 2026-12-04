@@ -388,7 +388,12 @@ callsite's keys and target are written once per thread and copied after, the lin
 into the writer's buffer, and its method, path, trace id and client are recorded as text rather
 than formatted (*The JSON lines*). 7% fewer user-space instructions per request on the build VM
 (rounds at about 3 CPUs; cycles within the same spread), and by instructions per request nginx's
-49,900 are 80% of cachedaddy's 62,500. The kernel's
+49,900 are 80% of cachedaddy's 62,500. The pins and read marks then lost their per-hit work: a
+pin's count stays in its map at zero when its last pin goes (swept once such counts outnumber
+the pinned ones and a floor), so a hot entry's pin looks its key up once and shares the map's
+copy rather than copying and freeing it; and the read-mark watcher lingers rather than starting
+anew for each hit. 4,500 fewer instructions per warm 10 KiB hit under Cachegrind (65,700 to
+61,200). The kernel's
 share is now below nginx's (one `recvfrom`, one `preadv2` and one `sendto` per hit, where nginx
 also opens and `sendfile`s); the gap is user space, about 60,000 cycles to nginx's 9,000: the hit
 path's lookups, pins and read marks (about a fifth of it), the access line (about a tenth of the
@@ -1932,8 +1937,9 @@ without its fix:
    releases it when it ends or its client leaves; the sweep, holding the blob's lease, skips a
    blob any replica has a live read lease of (`Coordinator::reading`). Short reads, nearly all of
    them, cost nothing: a read registers in a slot of a process-wide table (a lock, no task, no
-   allocation once the table has grown), and one watcher task, running only while reads are
-   registered, sleeps until the earliest is due and leases the reads that come due.
+   allocation once the table has grown), and one watcher task sleeps until the earliest is due
+   and leases the reads that come due. It runs while reads come, ending only after a read's
+   delay with none registered or started, so hits one after another do not start it anew.
 4. *A read that starts late.* The read lease is taken half a grace in, so it must be in place
    before any sweep may delete: an orphan is deleted no sooner than the shortest grace after it
    was orphaned (`orphan_grace_min` short of room, above; "the grace" in this item), so a read
