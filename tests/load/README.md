@@ -16,6 +16,7 @@ hosts up with [tests/lab](../lab/README.md) first.
 | [serve.sh](serve.sh) | warm hits against nginx on the same host, file and certificate: plain HTTP, TLS with AES-256-GCM and with ChaCha20-Poly1305, HTTP/2; one stream and 32; a 10 KiB file's requests/s; MB and requests per CPU-second; the suite each negotiates; small requests' latency beside big downloads; profiles | 1 | about 15 min |
 | [npm-bigdocs.sh](npm-bigdocs.sh) | 20 to 40 MB npm documents (a made-up registry on the client, [npm-bigdocs/](npm-bigdocs)) fetched, rewritten and served beside 300 small requests a second: the small ones' p99 against their baseline, cold, warm and with the big documents changing upstream | 1, 2 | about 10 min |
 | [actions-uploads.sh](actions-uploads.sh) | about thirty concurrent Actions cache saves of 200 MiB and 1.5 GiB ([actions-uploads/](actions-uploads): a test issuer's tokens, the client and the driver), each restored at once, against a per-repository size small enough that eviction runs throughout: no upload lost to eviction, every save restored whole | 3 | about 15 min |
+| [s3.sh](s3.sh) | the S3 blob store against the filesystem store and nginx on one host: warm 10 KiB, 100 MiB and 1 GiB hits, one client and 32, plain and TLS (requests/s, MB/s, time to first byte and total p50/p99, CPU per request and per GB, the store's TLS handshakes and the addresses its connections went to); cold fills and the time each object takes to reach the store; the same objects fetched straight from the S3 service, so cachedaddy's share is told from the service's; profiles of the S3 hit and fill paths | 1, 3 | about 35 min with two S3 routes |
 
 ## Running
 
@@ -37,6 +38,10 @@ LOAD_PROFILE_EXPECT="h1::serve sendfile" E2E_UNIT=cachedaddy-big ./profile.sh bi
 ./serve.sh setup matrix latency profile stop
 LOAD_NPMBIG_CPUS=0-3 ./npm-bigdocs.sh origin server prime baseline cold warm churn judge clean
 ./actions-uploads.sh setup run check stop
+
+# The S3 store against its service, the filesystem store and nginx (routes: below).
+E2E_BINARY=cachedaddy/target/profiling/cachedaddy LOAD_S3_ROUTES="direct=/etc/s3-bench/direct.env" \
+  ./s3.sh setup fill hit profile clean
 ```
 
 Every script follows one convention ([lib.sh](lib.sh)): the hosts, the binary and the unit are
@@ -105,6 +110,46 @@ the medians, and the instructions for a change's effect.
 E2E_SERVER=admin@build.example.test E2E_BINARY=cachedaddy/target/profiling/cachedaddy \
   LOAD_PINNED_SERVER_CPUS=28-31 LOAD_PINNED_CLIENT_CPUS=16-27 ./pinned.sh setup compare stop
 ```
+
+### s3.sh
+
+The S3 store measured beside the filesystem store and nginx, on one host (`E2E_SERVER`; the
+clients run there too, pinned to other CPUs, as in pinned.sh), so the S3 service is the only thing
+over the network. Each S3 service is a route: an environment file on the host with the endpoint,
+bucket, region and keys, and `S3_CA_FILE` for an endpoint with a private CA (trusted for that
+store only, through its `ca_file`). Several routes to one service compare its paths, for
+example straight to a Ceph RGW and through an HTTP proxy in front of it. Everything is written
+under `LOAD_S3_PREFIX` (default `bench/<UTC date>/`), which `clean` lists and deletes, and nothing
+else in the bucket is touched.
+
+```sh
+# On the host, mode 0600: S3_ENDPOINT, S3_BUCKET, AWS_REGION, AWS_ACCESS_KEY_ID,
+# AWS_SECRET_ACCESS_KEY (and S3_CA_FILE); one file per route.
+E2E_SERVER=admin@server.lab.example E2E_BINARY=cachedaddy/target/profiling/cachedaddy \
+  LOAD_S3_ROUTES="proxy=/etc/s3-bench/proxy.env direct=/etc/s3-bench/direct.env" \
+  ./s3.sh setup fill hit profile clean
+```
+
+What to read in it:
+
+- **The raw rows** (`raw-<route>`): curl fetching the very objects cachedaddy stored, signed, over
+  HTTP/1.1 like the store's client. A route's S3 row against its raw row is cachedaddy's cost; the
+  raw row against the filesystem row is the store's. `fill`'s raw PUT and GET of the big file also
+  run with the HTTP version curl negotiates (h2 where a proxy offers it), and say which it was.
+- **CPU per request and per GB** is the unit's cgroup's: everything cachedaddy did for the
+  requests, the TLS to the S3 service included.
+- **`s3_handshakes`** counts the store's TLS handshakes during a run
+  (`cachedaddy.tls.client.handshakes`, client `s3`): one per pooled connection when connections
+  are reused. **`peers`** are the S3 service's addresses the store's connections went to: a name
+  over several gateways shows whether they are all used.
+- **The fill's `store_s`** is the time from the client's last byte to the object in the store: the
+  put, which starts once the spool is verified. The profile's `sha256_pct` shows how much of a
+  fill is hashing.
+
+The CI-shaped load runs on the S3 store too: give ci-load.sh a file holding the store's `[blob]`
+table (`LOAD_BLOB`, its own prefix) and the route's environment file on the server
+(`LOAD_UNIT_ENV_FILE`), then delete the prefix afterwards (`s3.sh clean` does, if it is under
+`LOAD_S3_PREFIX`).
 
 ## CPU features
 

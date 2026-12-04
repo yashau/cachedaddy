@@ -281,14 +281,15 @@ hundred MB from the internet:
 ## The pub cache
 
 [pub.sh](pub.sh) runs on its own unit (`cachedaddy-pub`, plain HTTP on port 18200, admin on
-`127.0.0.1:28200`, data in `/var/lib/cachedaddy-pub`): pub.dev at `/pub`. It needs `E2E_SERVER`,
+`127.0.0.1:28200`, data in `/var/lib/cachedaddy-pub`): pub.dev at `/pub`, and at `/pub-held` with
+a minimum release age (`E2E_PUB_MIN_AGE`, 30 days by default). It needs `E2E_SERVER`,
 `E2E_CLIENT` and the binary; the client gets the Dart SDK from its official archive (version
 `E2E_PUB_DART`, checked against the archive's published SHA-256; about 270 MB). `E2E_PUB_*` at its
 top change the port, the SDK, the project's dependencies, the parallel run and the package the
 extras check. Each run of the project fetches about 8 MB of archives:
 
 ```sh
-./pub.sh setup client direct fresh install parallel revalidate extras stop
+./pub.sh setup client direct fresh install parallel revalidate extras min-age stop
 ```
 
 - `direct` runs `dart pub get` for a project of `args`, `http`, `shelf`, `intl`, `yaml` and more,
@@ -311,6 +312,12 @@ extras check. Each run of the project fetches about 8 MB of archives:
   - the advisories and the deprecated version document;
   - a missing package's remembered 404;
   - publishing refused (405, the spec's error object) without asking upstream.
+- `min-age` picks the first of `E2E_PUB_MIN_AGE_CANDIDATES` (Dart packages that publish often)
+  whose newest version on pub.dev is younger than the age, and checks through `/pub-held` that its
+  listing leaves out every version that young (by pub.dev's `published`) with `latest` moved to the
+  newest one left, that `dart pub get` with `<package>: any` resolves that version where pub.dev
+  resolves the newest, that a pin of the newest fails to resolve, and that the newest archive is
+  refused with 404 and the spec's error object.
 - `stop` disables the unit, deletes its data and removes the client's directory.
 
 ## The Composer cache

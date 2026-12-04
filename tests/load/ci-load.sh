@@ -26,6 +26,10 @@
 # Usage: ci-load.sh setup cold steps collect analyse clean   (a short run: LOAD_STEPS="1 4 8"
 #        LOAD_STEP_SECONDS=60 LOAD_TARGET_STEP=4)
 #
+# Another blob store: LOAD_BLOB names a file on this machine holding a [blob] table (e.g. an S3
+# store under a prefix of its own), used in place of the filesystem one, and LOAD_UNIT_ENV_FILE
+# a file on the server given to the unit as its EnvironmentFile (the store's keys: never in the
+# table). `clean` leaves the objects: delete the prefix afterwards (s3.sh's `clean` does).
 # More client hosts: LOAD_CLIENTS="admin@client1.lab.example admin@client2.lab.example" (default
 # E2E_CLIENT alone). The targets are set for a 4-CPU server: LOAD_CPUS pins the unit to those CPUs
 # of a bigger host. The clients must not be the bottleneck: the table shows their CPU.
@@ -85,12 +89,20 @@ setup() {
     -e "s|@ADMIN@|$LOAD_ADMIN|g" -e "s|@DATA@|/var/lib/$E2E_UNIT|g" -e "s|@CONF@|/etc/$E2E_UNIT|g" \
     -e "s|@MEMORY@|$MEMORY|g" -e "s|@MAX_SIZE@|$MAX_SIZE|g" -e "s|@ACTIONS_MAX_SIZE@|$ACTIONS_MAX_SIZE|g" \
     -e "s|@ISSUER@|$ISSUER|g" -e "s|@OWNER@|$OWNER|g" "$LOAD_DIR/ci-load/config.toml" >"$LOAD_RUN/config.toml"
+  if [ -n "${LOAD_BLOB:-}" ]; then
+    # Another blob store: the file's [blob] table in place of the filesystem one.
+    awk -v blob="$LOAD_BLOB" '
+      /^\[blob\]$/ { while ((getline line < blob) > 0) print line; skip = 1; next }
+      skip && /^\[/ { skip = 0; print ""; }
+      !skip' "$LOAD_RUN/config.toml" >"$LOAD_RUN/config.toml.new"
+    mv "$LOAD_RUN/config.toml.new" "$LOAD_RUN/config.toml"
+  fi
   ssh -o BatchMode=yes "$E2E_SERVER" "mkdir -p ci-load-setup ci-load-samples"
   scp -q -o BatchMode=yes "$LOAD_RUN/config.toml" "$STATE/jwks.json" "$E2E_SERVER:ci-load-setup/"
   scp -q -o BatchMode=yes "$LOAD_DIR/ci-load/sample.sh" "$E2E_SERVER:ci-load-samples/"
-  on_server "$E2E_UNIT" "$BINARY" "$DOMAIN" "$CPUS" "$LOAD_ADMIN" <<'EOF'
+  on_server "$E2E_UNIT" "$BINARY" "$DOMAIN" "$CPUS" "$LOAD_ADMIN" "${LOAD_UNIT_ENV_FILE:--}" <<'EOF'
 set -eu
-unit=$1 binary=$HOME/$2 domain=$3 cpus=$4 admin=$5 conf=/etc/$1 data=/var/lib/$1
+unit=$1 binary=$HOME/$2 domain=$3 cpus=$4 admin=$5 env=$6 conf=/etc/$1 data=/var/lib/$1
 sudo systemctl stop "$unit" 2>/dev/null || true
 sudo systemctl reset-failed "$unit" 2>/dev/null || true
 if sudo test -d "$data"; then sudo rm -r --one-file-system -- "$data"; fi
@@ -113,8 +125,9 @@ install -m 0644 ~/ci-load-setup/jwks.json jwks.json
 install -m 0640 ~/ci-load-setup/config.toml config.toml
 rm -f ~/ci-load-setup/jwks.json ~/ci-load-setup/config.toml; rmdir ~/ci-load-setup
 "$binary" check-config --config config.toml >/dev/null
+envfile=(); [ "$env" = - ] || envfile=(-p EnvironmentFile="$env")
 sudo systemd-run --quiet --unit="$unit" -p User="$(id -un)" -p AllowedCPUs="$cpus" -p LimitNOFILE=1048576 \
-  "$binary" serve --config "$conf/config.toml"
+  "${envfile[@]}" "$binary" serve --config "$conf/config.toml"
 for _ in $(seq 1 100); do curl -fsS "http://$admin/readyz" >/dev/null 2>&1 && break; sleep 0.1; done
 curl -fsS "http://$admin/readyz" >/dev/null
 echo "server: $unit ready, CPUs $cpus"
