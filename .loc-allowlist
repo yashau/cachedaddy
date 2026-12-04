@@ -5,4 +5,3 @@
 # the lead raise the count, with the reason in the commit message.
 #
 # <lines> <path>
-2978 crates/cachedaddy-core/src/fetch/mod.rs
