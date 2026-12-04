@@ -6656,7 +6656,7 @@ on one network segment (`tests/e2e/ipv6.sh`):
 
 | Signal | Default | When configured |
 |---|---|---|
-| Logs | JSON (or pretty) to stdout, one access line per request with trace id (`[log] access = false` leaves them out) | OTLP logs; Loki: the server's own lines at the exporter's level, and only failed requests' access lines unless its `access` says more (see *Exporters*) |
+| Logs | JSON (or pretty) to stdout, one access line per request with trace id at `info`, fewer below it (see *Log levels*; `[log] access = false` leaves them out) | OTLP logs; Loki: the server's own lines at the exporter's level, and only failed requests' access lines unless its `access` says more (see *Exporters*) |
 | Metrics | Prometheus `/metrics`; JSON stats API | OTLP metrics |
 | Traces | off | OTLP, sampling configurable; W3C context sent upstream |
 | Errors | logged | Sentry, with module, upstream and trace id; panics caught |
@@ -6778,8 +6778,8 @@ fresh one.
 
 | Mode | What it emits |
 |---|---|
-| `error` | failures that lose work or refuse a request: a request that failed, a store or upstream that cannot be used, a panic |
-| `warning` (or `warn`) | also what an operator should look at though serving goes on: a refused reload, a failed export, a full disk, a changed log level |
+| `error` | failures that lose work or refuse a request: a request that failed (its access line too), a store or upstream that cannot be used, a panic |
+| `warning` (or `warn`) | also what an operator should look at though serving goes on: a refused request's access line (a 4xx), a refused reload, a failed export, a full disk, a changed log level |
 | `info` (default) | also the access line of every request (target `cachedaddy::access`) and the process's life: starting, listening, reloads, draining |
 | `debug` | also detail for finding a problem: connections closed early or refused by an allowlist, fetches streamed between replicas, an admin request allowed |
 
@@ -6787,9 +6787,24 @@ fresh one.
 advanced form (`warn,cachedaddy::access=info` keeps the access lines at `warning`); a bare word
 that is not a mode is refused, since it is more often a misspelt mode than a target.
 
-The access lines are `info`, so `warning` and `error` leave them off stdout; `[log] access = false`
-leaves them off at every level. Exporters see what the process's level passes, then filter by
-their own `level` and `access` (see *Exporters*): at `warning`, no access line reaches them.
+**Access lines follow the level.** They are `info` lines, but against a level below `info` each
+counts at the level its status gives:
+
+| Request | Counts at | Its line at `error` | `warning` | `info`, `debug` |
+|---|---|---|---|---|
+| failed: a 5xx, a client that left before the response head (`client_gone`), a body that did not go out whole (`complete` false), or `result` `error` | `error` | yes | yes | yes |
+| refused: any other 4xx (a 404, a 401 challenge, a 403, a 429) | `warning` | no | yes | yes |
+| anything else (a 2xx, a 304, a 3xx) | `info` | no | no | yes |
+
+"Failed" is defined once, in the core, and is the same test an exporter's `access = "errors"`
+ships by. `[log] access = false` leaves every access line off stdout at every level. Filter
+directives (the advanced form) decide for themselves: `warn,cachedaddy::access=info` keeps every
+access line, `info,cachedaddy::access=warn` none. Exporters see what the process's level passes,
+then weigh each access line the same way against their own `level`, then by their `access` (see
+*Exporters*): an exporter at `warning` with the default `access = "errors"` ships the failed
+requests' lines. The level filter cannot see a status, so below `info` it passes the access lines'
+call site and one filter shared by stdout and the exporters weighs each line by its fields; at
+`info` and `debug` that costs one comparison per line, with nothing allocated.
 
 **Changing it while running.** `serve --log-level` overrides the configuration, on every reload
 too. A reload (SIGHUP) applies a changed `[log] level`. `POST /log-level?level=debug&for=10m` on the
@@ -6826,8 +6841,8 @@ so every exporter runs on one bounded path (R37):
 
 - **Collection.** A `tracing` layer beside the stdout one turns events into log records and the
   core's own spans (target `cachedaddy::span`) into span records; it sees what `[log] level`
-  passes (the access lines too, whatever `[log] access` says: each exporter's own `access`
-  chooses them, below). Spans are never created unless an exporter is configured, and never reach
+  passes (the access lines too, whatever `[log] access` says: each exporter's own `level` and
+  `access` choose them, below). Spans are never created unless an exporter is configured, and never reach
   stdout, whose lines stay as they are. Metrics come from an OpenTelemetry periodic reader per
   exporter that takes them, on the same instruments as `/metrics`, cumulative, at the exporter's
   interval. The layer and the readers only `try_send` into the exporter's queue for that signal;
@@ -6848,8 +6863,10 @@ so every exporter runs on one bounded path (R37):
   id, before it formats a field or allocates a record: a line no exporter ships costs a few
   comparisons. Each line an exporter's `access` leaves out is counted in
   `cachedaddy.exporter.access_filtered` (by `exporter`), so its operators see what they are not
-  shipping. Every other line follows the exporter's level alone; stdout keeps every access line
-  unless `[log] access = false`.
+  shipping. Before its `access`, an exporter's `level` weighs an access line as the process's
+  does (*Log levels*): at `warning` it takes the failed and refused requests' lines, at `error`
+  the failed ones'; a line its level leaves out is not counted. Every other line follows the
+  exporter's level alone.
 - **Sending.** One task per exporter and signal takes up to `batch_size` records, or what has
   arrived after `batch_interval`, has the plugin encode them, and posts each push with the core's
   own HTTP client (rustls, the Mozilla roots plus `ca_file`; HTTP/2 by prior knowledge or ALPN
@@ -7253,7 +7270,7 @@ secrets as `"<redacted>"` (or `"<redacted, read from /path>"`, see *Secrets from
 
 | Section | Keys |
 |---|---|
-| `[log]` | `format`: `json` (default) or `pretty`, overridden by `serve --log-format`; `level`: a mode, `debug`, `info` (default), `warning` (or `warn`) or `error` (`trace` too, for developers), or as an advanced use `tracing` filter directives (`info,cachedaddy::fetch=debug`); overridden by `serve --log-level`, applied by a reload, and changed for a while by `POST /log-level` (see *Log levels*); `access` (default `true`): whether stdout gets the access lines when the level shows them (exporters choose theirs with their own `access`) |
+| `[log]` | `format`: `json` (default) or `pretty`, overridden by `serve --log-format`; `level`: a mode, `debug`, `info` (default), `warning` (or `warn`) or `error` (`trace` too, for developers), or as an advanced use `tracing` filter directives (`info,cachedaddy::fetch=debug`); overridden by `serve --log-level`, applied by a reload, and changed for a while by `POST /log-level` (see *Log levels*); `access` (default `true`): whether stdout gets the access lines the level shows: every one at `info` and `debug`, the failed and refused (4xx) requests' at `warning`, the failed ones' at `error` (see *Log levels*; exporters choose theirs with their own `level` and `access`) |
 | `[limits]` | `memory`: the memory cap (default `1GiB`); `max_size`: the global storage budget (optional) |
 | `[admin]` | `address` (default `127.0.0.1:9464`, local only); `allow`; `auth` (`[[auth]]` names: credentials for all but the probes) and `auth_failures` (as a listener's). Serves `/livez`, `/readyz`, `/startupz`, `/metrics`, `/stats`, `/stats/top`, `/openapi.json`, `/openapi`, and with `auth` `POST /purge` and `POST /log-level`; never a client listener's address |
 | `[docs]` | `llms_txt` (default `true`): `/llms.txt` on the client listeners; `openapi` (default `true`): `/openapi.json` and `/openapi` on the client listeners and the admin listener. See *Self-description* |
