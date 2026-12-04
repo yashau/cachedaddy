@@ -49,7 +49,7 @@ pub use futures_core::Stream;
 pub use auth::{
     AuthDecision, AuthScheme, Credential, JobScope, JobTokenValidator, Principal, RefScope,
 };
-pub use blob::{BlobStore, ByteRange, LocalBlob};
+pub use blob::{BlobStore, ByteRange, LocalBlob, Space};
 pub use config::{ByteSize, HumanDuration, Secret};
 pub use coordination::{Acquired, Coordinator, Lease, LeaseKey};
 pub use describe::{ApiPath, ClientBase, ClientSetting, Description};
@@ -64,8 +64,8 @@ pub use export::{
 };
 pub use factory::Factory;
 pub use metadata::{
-    BlobSummary, Entry, EntryKey, EntrySummary, EvictionView, GroupUsage, MetadataStore, Touch,
-    UsageOrder, Validators, rank_groups,
+    BlobSummary, Entry, EntryKey, EntrySummary, EvictionView, GroupUsage, MetadataStore, Orphan,
+    Touch, UsageOrder, Validators, rank_groups,
 };
 pub use min_age::{Aged, Artefact, Listing, Released, Releases, SemVer, Source, Sourced, rfc3339};
 pub use names::{CacheKey, CacheName, InstanceName, InvalidName};

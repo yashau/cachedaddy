@@ -327,13 +327,14 @@ async fn serve(
 /// An error the core answered for `route`, its body in the protocol's own format when it has
 /// one ([`cachedaddy_api::Protocol::error_document`]); the status and the other fields stay. An
 /// upstream's answer passed through or kept (a 404's own body), and any streamed body, is left
-/// alone.
+/// alone; the core's own answer to a pass-through whose upstream did not answer (a 502, or a 503
+/// for a held upstream) is dressed, so a client that reads the protocol's errors reads why.
 fn dress(route: &Route, path: &str, response: Response) -> Response {
     let status = response.status();
     let passed = response
         .extensions()
         .get::<Outcome>()
-        .is_some_and(|outcome| outcome.result == "pass")
+        .is_some_and(|outcome| outcome.result == "pass" && outcome.upstream.is_some())
         || response.extensions().get::<Verbatim>().is_some();
     if !(status.is_client_error() || status.is_server_error()) || passed {
         return response;

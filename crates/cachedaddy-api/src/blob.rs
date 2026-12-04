@@ -101,6 +101,26 @@ pub trait BlobStore: Send + Sync + Debug {
     fn clean(&self) -> BoxFuture<'_, Result<u64>> {
         Box::pin(std::future::ready(Ok(0)))
     }
+
+    /// How much room the store has, for the evictor: below `[eviction] free_space_low` it
+    /// deletes orphaned blobs before their grace is out. `None` for a store that cannot tell (an
+    /// S3 bucket, the default); `[eviction] capacity` stands in for it there.
+    ///
+    /// # Errors
+    ///
+    /// The backend's error; the evictor then sweeps as if there were room.
+    fn space(&self) -> BoxFuture<'_, Result<Option<Space>>> {
+        Box::pin(std::future::ready(Ok(None)))
+    }
+}
+
+/// A blob store's room ([`BlobStore::space`]): for a filesystem, the filesystem holding it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Space {
+    /// Its whole size, in bytes.
+    pub total: u64,
+    /// What the store can still write, in bytes.
+    pub available: u64,
 }
 
 /// An object as an open local file ([`BlobStore::open_local`]).

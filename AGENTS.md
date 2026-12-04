@@ -1,6 +1,6 @@
 # Working on cachedaddy
 
-A personal open-source project (private until it is nearly done). Rust, one binary.
+An open-source caching proxy. Rust, one binary.
 Read [docs/design.md](docs/design.md) before changing architecture.
 
 ## Where things run
@@ -52,8 +52,7 @@ added there), plus an allow-list of pure modules of `cachedaddy-core` and of the
 configuration tests; Miri cannot run sockets, files, C libraries or the clock. A test that
 cannot run under Miri in a covered module gets `#[cfg_attr(miri, ignore = "why")]`; a new pure
 module of core is added to the filter list in the task. A test too slow under Miri builds its
-fixtures once or shrinks its input under `cfg!(miri)`. Run it, one run at a time, under the
-shared lock like the gate.
+fixtures once or shrinks its input under `cfg!(miri)`. Run it one run at a time, like the gate.
 **Fuzzing** (cargo fuzz, libFuzzer; design.md, *Testing*). The targets are in `fuzz/` (a
 workspace member, so the gate's clippy checks them on stable; only building them for fuzzing
 needs the nightly): `mise run fuzz:build` builds them all, `mise run fuzz:run <target>
@@ -66,13 +65,13 @@ both tasks unpack it into `fuzz/corpus/<target>/` when that is missing, and runs
 the same bytes for the same corpus. CI's weekly run uploads its repacked corpus as the
 `fuzz-corpus` artifact when it differs, with the command that takes it in the run's summary. A
 maintainer commits a new archive only now and then, not weekly: when coverage has grown a lot (a
-long run on the test VMs, a new target) or a run found a crash. Each refresh adds about 1.5 MB to
+long run on a test machine, a new target) or a run found a crash. Each refresh adds about 1.5 MB to
 the history. **A crash** is written to `fuzz/artifacts/<target>/`, and libFuzzer
 prints the panic. Replay it with `target/x86_64-unknown-linux-gnu/release/<target> <file>`, fix
 it, and add the input as a unit test in the crate it broke, seen to fail first. On the
 development machine run a target for a few seconds at most, to see that it works. The build is
 large (several GB in `target/x86_64-unknown-linux-gnu`), so `cargo clean` afterwards. Longer
-runs (10 to 30 minutes per target) go on the test VMs. `.github/workflows/fuzz.yml` runs every
+runs (10 to 30 minutes per target) go on a test machine. `.github/workflows/fuzz.yml` runs every
 target for 60 s weekly on main, and by hand with `gh workflow run fuzz.yml --ref <branch> -f
 seconds=<n>`. A crash there fails the run, uploads the inputs as the `fuzz-artifacts` artifact,
 and opens "Fuzzing failed on main". A protocol plugin gets a target as `fuzz_targets/proto_<name>.rs`,
@@ -83,9 +82,30 @@ throwaway `<branch>-failfirst` branch, watch it fail, delete the branch).
 
 Line endings are LF everywhere, enforced by `.gitattributes`.
 
+## Performance (hard targets)
+
+cachedaddy must be fast: a cache that slows its clients is a bug. These are requirements, not aspirations,
+for any change that touches the serve, fetch or store paths:
+
+1. **Hits at a plain web server's pace.** A warm hit is served at ≥80% of nginx's per-core throughput for
+   the same file on the same machine, over plain HTTP and TLS, one stream and 32 in parallel. Verify once at
+   write; on the hit path nothing re-hashes or re-verifies, and nothing allocates, locks, counts or logs per
+   chunk (per response only). Use zero-copy paths (`sendfile`, kernel TLS) where the platform has them.
+2. **Under CI-shaped load on 4 vCPU:** at 60 concurrent jobs the median job stays within 1.2× of its time
+   alone, the process stays under 70% CPU, throughput still rises past 60, nothing fails, and p99 latency for
+   small files stays under 50 ms (`tests/e2e/load.sh`).
+3. **Writes at line rate.** Cold fills and uploads hash once while streaming and keep up with the link.
+4. **No regressions.** The hit- and write-path instruction-count benchmarks run on every PR and fail on a
+   regression; the load run passes before every release.
+5. **Numbers, not adjectives.** A performance-relevant PR states before/after throughput per core and shows
+   the profile it was based on.
+
 ## Changes
 
 - Branch from the latest `origin/main`, open a PR, merge with a merge commit only when CI is
   green. Never push to `main`; never `--no-verify`.
 - Greenfield: no compatibility shims or deprecation windows until the first release.
 - No model identifiers in commits, PRs or code.
+- Docs and examples describe the general case. Never use a particular deployment's names, hosts, numbers or
+  history ("the platform's …", "an earlier cache's name") in code, defaults, docs, examples, tests or commits; use
+  `example.org`-style names and general guidance. Deployment specifics live in that deployment's own repository.

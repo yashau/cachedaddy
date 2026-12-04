@@ -230,3 +230,24 @@ async fn a_hot_object_is_opened_once_and_forgotten_when_deleted() {
     let renewed = store.open_local(digest).await.unwrap().unwrap();
     assert!(!std::sync::Arc::ptr_eq(&first.file, &renewed.file));
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn its_room_is_the_filesystems() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = FsBlobStore::open(dir.path().to_owned()).await.unwrap();
+    let space = store
+        .space()
+        .await
+        .unwrap()
+        .expect("a filesystem store knows its room");
+    assert!(space.total > 0, "{space:?}");
+    assert!(
+        space.available > 0 && space.available <= space.total,
+        "{space:?}"
+    );
+    fs::rename(dir.path().join("sha256"), dir.path().join("moved")).unwrap();
+    assert!(
+        store.space().await.is_err(),
+        "the objects directory is gone"
+    );
+}

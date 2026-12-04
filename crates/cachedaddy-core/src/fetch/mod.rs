@@ -1095,7 +1095,7 @@ struct Job {
 
 impl Inner {
     /// How long the hot index serves an entry before reading the metadata store again: a
-    /// quarter of the orphan grace, at most a minute. Another replica's eviction reaches this
+    /// quarter of the shortest orphan grace, at most a minute. Another replica's eviction reaches this
     /// one's index within it, so no read here starts on a blob orphaned longer ago than this
     /// (design.md, *Eviction*, *Across replicas*).
     fn recheck(&self) -> Duration {
@@ -1103,7 +1103,7 @@ impl Inner {
     }
 
     /// A read of `digest` from the blob store, to be marked where every replica's sweep sees it
-    /// once it has lasted half the orphan grace ([`ReadMark`]).
+    /// once it has lasted half the shortest orphan grace ([`ReadMark`]).
     fn read_mark(&self, digest: Digest) -> ReadMark {
         ReadMark::start(
             Arc::clone(&self.coordinator),
@@ -1191,6 +1191,21 @@ impl Inner {
                 forwarded.as_ref(),
             )
             .await;
+        if forwarded.is_some() {
+            let (result, status) = match &answer {
+                Ok(answer) => ("answered", Some(answer.status.as_u16())),
+                Err(Failure::Held { .. }) => ("failed_fast", None),
+                Err(_) => ("unreachable", None),
+            };
+            let mut labels = vec![
+                KeyValue::new("cache", route.name.as_str().to_owned()),
+                KeyValue::new("result", result),
+            ];
+            if let Some(status) = status {
+                labels.push(KeyValue::new("status", i64::from(status)));
+            }
+            self.metrics.upstream.forwarded.add(1, &labels);
+        }
         let answer = match answer {
             Ok(answer) => answer,
             Err(Failure::Held { message, until }) => {
@@ -1223,7 +1238,13 @@ impl Inner {
             &answer.headers,
             route.protocol.stored_fields(),
         ));
-        for name in [header::CONTENT_LENGTH, header::ETAG, header::LAST_MODIFIED] {
+        // `Retry-After` too: a 429 or a 503 passed back tells its client when to come again.
+        for name in [
+            header::CONTENT_LENGTH,
+            header::ETAG,
+            header::LAST_MODIFIED,
+            header::RETRY_AFTER,
+        ] {
             if let Some(value) = answer.headers.get(&name) {
                 headers.insert(name, value.clone());
             }
@@ -2158,7 +2179,12 @@ impl Inner {
             let _ = flight.upstream.set(answer.elapsed);
         }
         match answer {
-            Ok(answer) if answer.status == StatusCode::OK => {
+            // A 204 to a plan that rewrites is a document with no body: the rewrite makes it what
+            // clients are served (a module registry's download step names its answer in a field).
+            Ok(answer)
+                if answer.status == StatusCode::OK
+                    || (answer.status == StatusCode::NO_CONTENT && job.plan.rewrite) =>
+            {
                 if let Some(old) = stale
                     && route.protocol.older(
                         &job.plan,

@@ -62,7 +62,9 @@ impl Code {
             401 => Self::Unauthenticated,
             403 => Self::PermissionDenied,
             404 | 405 => Self::BadRoute,
-            503 => Self::Unavailable,
+            // As twirp's clients read a status without a twirp body: the upstream or the service
+            // is down for now, and the call may be retried.
+            502..=504 => Self::Unavailable,
             _ => Self::Internal,
         }
     }

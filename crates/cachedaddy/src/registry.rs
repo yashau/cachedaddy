@@ -115,12 +115,18 @@ impl Registry {
         registry.protocol.add(cachedaddy_proto_maven::Factory);
         #[cfg(feature = "proto-npm")]
         registry.protocol.add(cachedaddy_proto_npm::Factory);
+        #[cfg(feature = "proto-nuget")]
+        registry.protocol.add(cachedaddy_proto_nuget::Factory);
         #[cfg(feature = "proto-oci")]
         registry.protocol.add(cachedaddy_proto_oci::Factory);
         #[cfg(feature = "proto-pypi")]
         registry.protocol.add(cachedaddy_proto_pypi::Factory);
         #[cfg(feature = "proto-rpm")]
         registry.protocol.add(cachedaddy_proto_rpm::Factory);
+        #[cfg(feature = "proto-rubygems")]
+        registry.protocol.add(cachedaddy_proto_rubygems::Factory);
+        #[cfg(feature = "proto-terraform")]
+        registry.protocol.add(cachedaddy_proto_terraform::Factory);
         #[cfg(feature = "proto-tuf")]
         registry.protocol.add(cachedaddy_proto_tuf::Factory);
         registry

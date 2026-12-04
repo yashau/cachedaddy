@@ -1,0 +1,49 @@
+# NuGet v3 feed caches on one node: filesystem blobs, redb metadata. One cache per feed.
+# `cachedaddy check-config --config docs/examples/nuget.toml` prints it resolved, defaults filled
+# in. The reference is design.md, "NuGet".
+#
+# Clients name the cache's service index as their only package source, in nuget.config:
+#   <packageSources>
+#     <clear />
+#     <add key="cache" value="https://cache.example.org/nuget/v3/index.json" />
+#   </packageSources>
+# or `dotnet nuget add source https://cache.example.org/nuget/v3/index.json --name cache`; then
+# `dotnet restore`, `dotnet add package` and `dotnet package search` as usual.
+
+[[listener]]
+address = "[::]:443"
+tls = { cert = "/etc/cachedaddy/cert.pem", key = "/etc/cachedaddy/key.pem" }
+
+# nuget.org, every default: its search hosts below nuget.org are served too, the service index
+# fresh for an hour, version lists and registrations for 10 minutes, packages kept and verified
+# by the SHA-512 nuget.org's storage names.
+[[cache]]
+name = "nuget"
+type = "nuget"
+hosts = ["cache.example.org"]
+path_prefix = "/nuget"
+
+# A private feed with the cache's own credentials, sent to the feed's origin only; set them from
+# the environment as CACHEDADDY_CACHE__NUGET_PRIVATE__FETCH__HEADERS__AUTHORIZATION (`Basic
+# <base64 of user:token>`). Client credentials are never sent upstream, so anyone the cache
+# admits reads what this account can: the cache is limited to the internal network.
+[[cache]]
+name = "nuget-private"
+type = "nuget"
+hosts = ["cache.example.org"]
+path_prefix = "/nuget-private"
+upstream = "https://feed.example.org/nuget/v3/index.json"
+metadata_ttl = "2m"
+allow = ["10.0.0.0/8"]
+fetch = { headers = { authorization = "<set from the environment>" } }
+
+[limits]
+memory = "1GiB"
+
+[blob]
+type = "fs"
+path = "/var/lib/cachedaddy/blobs"
+
+[metadata]
+type = "redb"
+path = "/var/lib/cachedaddy/metadata.redb"

@@ -1,0 +1,48 @@
+# RubyGems caches on one node: filesystem blobs, redb metadata. `cachedaddy check-config --config
+# docs/examples/rubygems.toml` prints it resolved, defaults filled in. The reference is
+# design.md, "RubyGems".
+#
+# Clients name the cache in place of RubyGems.org:
+#   bundle config set --global mirror.https://rubygems.org https://cache.example.org/rubygems/
+# (every Gemfile's `source "https://rubygems.org"` then goes through the cache, and Gemfile.lock
+# still names RubyGems.org), or a Gemfile's `source "https://cache.example.org/rubygems/"`, or
+#   gem sources --add https://cache.example.org/rubygems/ --remove https://rubygems.org/
+
+[[listener]]
+address = "[::]:443"
+tls = { cert = "/etc/cachedaddy/cert.pem", key = "/etc/cachedaddy/key.pem" }
+
+[[listener]]
+address = "[::]:8080"
+
+# RubyGems.org, every default: each gem's /info fresh for a minute, /versions (24 MB), /names
+# and the Marshal indexes for five.
+[[cache]]
+name = "rubygems"
+type = "rubygems"
+hosts = ["cache.example.org"]
+path_prefix = "/rubygems"
+
+# A private gem server with the cache's own credentials; set them from the environment as
+# CACHEDADDY_CACHE__GEMS_PRIVATE__FETCH__HEADERS__AUTHORIZATION (`Basic <base64 of user:key>`).
+# Client credentials are never sent upstream, so anyone the cache admits reads what this account
+# can: the cache is limited to the internal network.
+[[cache]]
+name = "gems-private"
+type = "rubygems"
+hosts = ["cache.example.org"]
+path_prefix = "/gems-private"
+upstream = "https://gems.internal.example.org/private"
+allow = ["10.0.0.0/8"]
+fetch = { headers = { authorization = "<set from the environment>" } }
+
+[limits]
+memory = "1GiB"
+
+[blob]
+type = "fs"
+path = "/var/lib/cachedaddy/blobs"
+
+[metadata]
+type = "redb"
+path = "/var/lib/cachedaddy/metadata.redb"

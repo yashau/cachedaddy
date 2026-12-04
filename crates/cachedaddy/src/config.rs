@@ -931,6 +931,7 @@ fn sections(mut table: Table, registry: &Registry, p: &mut Problems) -> Option<L
     }
     check_tls(acme.as_ref(), &certificates, &providers, &listeners, p);
     check_auth(&admin, &listeners, &caches, &schemes, &declared, p);
+    check_job_token_reach(&listeners, &caches, p);
     let coordination = coordination.unwrap_or_else(|| {
         let mut table = Table::new();
         table.insert("type".to_owned(), Value::String(IN_PROCESS.to_owned()));
@@ -1092,6 +1093,56 @@ fn check_listeners(
         }
     }
     warnings
+}
+
+/// A cache whose `github` job tokens any repository could present must name whose it takes.
+/// GitHub signs runtime tokens for every repository on github.com, so a cache reachable from
+/// anywhere sets `repository_owner_ids` or `repository_ids` in `[cache.job_token]`, unless it is
+/// reachable only from private addresses ([`AddrPrefix::is_private`]): its own `allow`, or the
+/// `allow` of every listener it answers on, lists private prefixes only.
+fn check_job_token_reach(
+    listeners: &[Labelled<Listener>],
+    caches: &[Labelled<(Cache, Builder<dyn Protocol>)>],
+    p: &mut Problems,
+) {
+    let private =
+        |allow: &[AddrPrefix]| !allow.is_empty() && allow.iter().all(AddrPrefix::is_private);
+    for (label, (cache, _)) in caches {
+        let Some(token) = &cache.job_token else {
+            continue;
+        };
+        if token.type_name != "github" {
+            continue;
+        }
+        let listed = ["repository_owner_ids", "repository_ids"]
+            .iter()
+            .any(|key| {
+                token
+                    .settings
+                    .get(*key)
+                    .and_then(Value::as_array)
+                    .is_some_and(|ids| !ids.is_empty())
+            });
+        let chosen = cache.common.listeners.as_deref().unwrap_or_default();
+        let on: Vec<&Listener> = listeners
+            .iter()
+            .map(|(_, listener)| listener)
+            .filter(|listener| chosen.contains(&listener.name()))
+            .collect();
+        let reachable_privately = private(&cache.common.allow)
+            || (!on.is_empty() && on.iter().all(|listener| private(&listener.allow)));
+        if !listed && !reachable_privately {
+            p.push(
+                &format!("{label}.job_token.repository_owner_ids"),
+                "GitHub signs job tokens for every repository on github.com, and this cache is \
+                 reachable from public addresses: set `repository_owner_ids` (or \
+                 `repository_ids`) to the owners whose jobs may use it, or restrict the cache's \
+                 or its listeners' `allow` to private ranges only (10.0.0.0/8, 172.16.0.0/12, \
+                 192.168.0.0/16, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, fc00::/7, ::1, \
+                 fe80::/10)",
+            );
+        }
+    }
 }
 
 /// A parsed section with the label its problems are reported under.
