@@ -28,7 +28,9 @@ use crate::evict::{CacheLimits, Evictor, Limits, built_in};
 use crate::fetch::{Fetcher, Options};
 use crate::net::{Host, PathPrefix};
 use crate::settings::{Admin, Fetch, Listener};
-use crate::{InProcessCoordinator, Metrics, Route, RouteTable, Server, Spec};
+use crate::{InProcessCoordinator, Metrics, Route, RouteTable, Server, Spec, UploadsCap};
+
+mod cap;
 
 /// The most an upload may hold in these tests.
 const LIMIT: u64 = 4 << 20;
@@ -272,6 +274,10 @@ impl Write {
     }
 
     async fn with_validator(validator: bool) -> Self {
+        Self::built(validator, None).await
+    }
+
+    async fn built(validator: bool, uploads_cap: Option<UploadsCap>) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let blob: Arc<dyn BlobStore> =
             Arc::new(FsBlobStore::open(dir.path().join("blobs")).await.unwrap());
@@ -281,7 +287,7 @@ impl Write {
                 .unwrap(),
         );
         let coordinator = Arc::new(InProcessCoordinator::new());
-        Self::on(dir, blob, metadata, coordinator, validator).await
+        Self::on(dir, blob, metadata, coordinator, validator, uploads_cap).await
     }
 
     /// Another replica of this cache: its own server, fetcher, hot index and spool directory, on
@@ -293,6 +299,7 @@ impl Write {
             Arc::clone(&self.metadata),
             Arc::clone(&self.coordinator),
             true,
+            None,
         )
         .await
     }
@@ -303,6 +310,7 @@ impl Write {
         metadata: Arc<dyn MetadataStore>,
         coordinator: Arc<InProcessCoordinator>,
         validator: bool,
+        uploads_cap: Option<UploadsCap>,
     ) -> Self {
         let metrics = Arc::new(Metrics::new().unwrap());
         let fetcher = Arc::new(
@@ -337,6 +345,7 @@ impl Write {
             fetch: Fetch::default(),
             min_age: None,
             deny: None,
+            uploads_cap,
             labels: crate::route::Labels::default(),
         };
         let server = Server::start(
