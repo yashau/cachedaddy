@@ -14,17 +14,20 @@ use crate::{BoxFuture, BoxStream, ByteStream, Digest, Result};
 /// it calls [`BlobStore::list`] only for startup reconciliation.
 ///
 /// **A plugin must:** make `put` idempotent (same digest, same bytes, so concurrent puts are safe
-/// without conditional writes); check the body against its digest and size; never make a partial
-/// object visible, during a put or after one fails or is cancelled; serve byte ranges; be durable
-/// once `put` returns; be safe for concurrent callers. `cachedaddy-conformance` checks each.
+/// without conditional writes); check the body against its size; never make a partial object
+/// visible, during a put or after one fails or is cancelled; serve byte ranges; be durable once
+/// `put` returns; be safe for concurrent callers. `cachedaddy-conformance` checks each. It need
+/// not hash the body, and should not: the digest is verified once, by the core, as the bytes
+/// arrive (a backend that checks it for free, as S3 does a payload hash it is signed with, may
+/// refuse a mismatch with [`crate::Error::Invalid`]).
 pub trait BlobStore: Send + Sync + Debug {
     /// Stores `size` bytes from `body` under `digest`. A no-op success if the object already
     /// exists. The object appears whole, once its bytes are verified, or not at all.
     ///
     /// # Errors
     ///
-    /// [`crate::Error::Invalid`] if the body is not `size` bytes or does not hash to `digest`;
-    /// the body's error if it fails; otherwise the backend's error. After an error, or if the
+    /// [`crate::Error::Invalid`] if the body is not `size` bytes (or, where the backend checks
+    /// it, does not hash to `digest`); the body's error if it fails; otherwise the backend's error. After an error, or if the
     /// future is dropped before it completes, nothing is stored under `digest`.
     fn put(&self, digest: Digest, size: u64, body: ByteStream) -> BoxFuture<'_, Result<()>>;
 
