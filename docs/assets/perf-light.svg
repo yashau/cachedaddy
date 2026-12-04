@@ -1,32 +1,41 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 580 352" width="580" height="352" role="img" aria-labelledby="t d" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 580 426" width="580" height="426" role="img" aria-labelledby="t d" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif">
 <title id="t">Warm hits over plain HTTP: cachedaddy as % of nginx per CPU-second</title>
-<desc id="d">Both servers pinned to the same 4 CPUs, medians of 5 alternating rounds. Target 80%. 1000 MB file, 1 stream: 82%; 1000 MB file, 32 streams: 92%; CI-shaped mix of sizes, 32 clients: 85%; 10 KiB files, 1 client: 71%; 10 KiB files, 32 clients: 69%.</desc>
+<desc id="d">Two bars per case: nginx at 100% and cachedaddy at its share of nginx's throughput per CPU-second. Both servers pinned to the same 4 CPUs, medians of 5 alternating rounds. Target 80%. 1000 MB file, 1 stream: cachedaddy 82% of nginx; 1000 MB file, 32 streams: cachedaddy 92% of nginx; CI-shaped mix of sizes, 32 clients: cachedaddy 85% of nginx; 10 KiB files, 1 client: cachedaddy 71% of nginx; 10 KiB files, 32 clients: cachedaddy 69% of nginx.</desc>
 <text x="12" y="22" font-size="16" font-weight="600" fill="#1f2328">Warm hits, plain HTTP: cachedaddy as % of nginx per CPU-second</text>
 <text x="12" y="42" font-size="13" fill="#59636e">Same machine, both pinned to the same 4 CPUs; medians of 5 alternating rounds</text>
-<text x="12" y="328" font-size="12" fill="#59636e" text-anchor="middle">0%</text>
-<path d="M132 70V312" stroke="#d1d9e0" stroke-width="1"/>
-<text x="132" y="328" font-size="12" fill="#59636e" text-anchor="middle">25%</text>
-<path d="M252 70V312" stroke="#d1d9e0" stroke-width="1"/>
-<text x="252" y="328" font-size="12" fill="#59636e" text-anchor="middle">50%</text>
-<path d="M372 70V312" stroke="#d1d9e0" stroke-width="1"/>
-<text x="372" y="328" font-size="12" fill="#59636e" text-anchor="middle">75%</text>
-<path d="M492 70V312" stroke="#d1d9e0" stroke-width="1"/>
-<text x="492" y="328" font-size="12" fill="#59636e" text-anchor="middle">100%</text>
-<text x="12" y="82" font-size="14" fill="#1f2328">1000 MB file, 1 stream</text>
-<path d="M12 88H401.6a4 4 0 0 1 4 4v12a4 4 0 0 1 -4 4H12Z" fill="#2f72c4"/>
-<text x="411.6" y="103" font-size="14" font-weight="600" fill="#1f2328">82%</text>
-<text x="12" y="132" font-size="14" fill="#1f2328">1000 MB file, 32 streams</text>
-<path d="M12 138H449.6a4 4 0 0 1 4 4v12a4 4 0 0 1 -4 4H12Z" fill="#2f72c4"/>
-<text x="459.6" y="153" font-size="14" font-weight="600" fill="#1f2328">92%</text>
-<text x="12" y="182" font-size="14" fill="#1f2328">CI-shaped mix of sizes, 32 clients</text>
-<path d="M12 188H416a4 4 0 0 1 4 4v12a4 4 0 0 1 -4 4H12Z" fill="#2f72c4"/>
-<text x="426" y="203" font-size="14" font-weight="600" fill="#1f2328">85%</text>
-<text x="12" y="232" font-size="14" fill="#1f2328">10 KiB files, 1 client<tspan fill="#59636e"> · below target</tspan></text>
-<path d="M12 238H348.8a4 4 0 0 1 4 4v12a4 4 0 0 1 -4 4H12Z" fill="#d2691e"/>
-<text x="358.8" y="253" font-size="14" font-weight="600" fill="#1f2328">71%</text>
-<text x="12" y="282" font-size="14" fill="#1f2328">10 KiB files, 32 clients<tspan fill="#59636e"> · below target</tspan></text>
-<path d="M12 288H339.2a4 4 0 0 1 4 4v12a4 4 0 0 1 -4 4H12Z" fill="#d2691e"/>
-<text x="349.2" y="303" font-size="14" font-weight="600" fill="#1f2328">69%</text>
-<path d="M396 66V312" stroke="#1f2328" stroke-width="2"/>
-<text x="401" y="64" font-size="12" font-weight="600" fill="#1f2328">80% target</text>
+<rect x="12" y="56" width="12" height="12" rx="2" fill="#dd5801"/>
+<text x="30" y="66.5" font-size="13" fill="#1f2328">cachedaddy</text>
+<rect x="120" y="56" width="12" height="12" rx="2" fill="#8c959f"/>
+<text x="138" y="66.5" font-size="13" fill="#1f2328">nginx</text>
+<path d="M132 98V400" stroke="#d1d9e0" stroke-width="1"/>
+<path d="M252 98V400" stroke="#d1d9e0" stroke-width="1"/>
+<path d="M372 98V400" stroke="#d1d9e0" stroke-width="1"/>
+<path d="M492 98V400" stroke="#d1d9e0" stroke-width="1"/>
+<text x="12" y="416" font-size="12" fill="#59636e" text-anchor="middle">0%</text>
+<text x="132" y="416" font-size="12" fill="#59636e" text-anchor="middle">25%</text>
+<text x="252" y="416" font-size="12" fill="#59636e" text-anchor="middle">50%</text>
+<text x="372" y="416" font-size="12" fill="#59636e" text-anchor="middle">75%</text>
+<text x="492" y="416" font-size="12" fill="#59636e" text-anchor="middle">100%</text>
+<text x="12" y="110" font-size="14" fill="#1f2328">1000 MB file, 1 stream</text>
+<path d="M12 116H488a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4H12Z" fill="#8c959f"/>
+<path d="M12 132H401.6a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4H12Z" fill="#dd5801"/>
+<text x="411.6" y="143.5" font-size="13" font-weight="600" fill="#1f2328">82%</text>
+<text x="12" y="172" font-size="14" fill="#1f2328">1000 MB file, 32 streams</text>
+<path d="M12 178H488a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4H12Z" fill="#8c959f"/>
+<path d="M12 194H449.6a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4H12Z" fill="#dd5801"/>
+<text x="459.6" y="205.5" font-size="13" font-weight="600" fill="#1f2328">92%</text>
+<text x="12" y="234" font-size="14" fill="#1f2328">CI-shaped mix of sizes, 32 clients</text>
+<path d="M12 240H488a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4H12Z" fill="#8c959f"/>
+<path d="M12 256H416a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4H12Z" fill="#dd5801"/>
+<text x="426" y="267.5" font-size="13" font-weight="600" fill="#1f2328">85%</text>
+<text x="12" y="296" font-size="14" fill="#1f2328">10 KiB files, 1 client</text>
+<path d="M12 302H488a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4H12Z" fill="#8c959f"/>
+<path d="M12 318H348.8a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4H12Z" fill="#dd5801"/>
+<text x="358.8" y="329.5" font-size="13" font-weight="600" fill="#1f2328">71%</text>
+<text x="12" y="358" font-size="14" fill="#1f2328">10 KiB files, 32 clients</text>
+<path d="M12 364H488a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4H12Z" fill="#8c959f"/>
+<path d="M12 380H339.2a4 4 0 0 1 4 4v6a4 4 0 0 1 -4 4H12Z" fill="#dd5801"/>
+<text x="349.2" y="391.5" font-size="13" font-weight="600" fill="#1f2328">69%</text>
+<path d="M396 94V400" stroke="#1f2328" stroke-width="2"/>
+<text x="401" y="92" font-size="12" font-weight="600" fill="#1f2328">80% target</text>
 </svg>
