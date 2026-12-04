@@ -107,3 +107,6 @@ for any change that touches the serve, fetch or store paths:
   green. Never push to `main`; never `--no-verify`.
 - Greenfield: no compatibility shims or deprecation windows until the first release.
 - No model identifiers in commits, PRs or code.
+- Docs and examples describe the general case. Never use a particular deployment's names, hosts, numbers or
+  history ("the platform's …", "an earlier cache's name") in code, defaults, docs, examples, tests or commits; use
+  `example.org`-style names and general guidance. Deployment specifics live in that deployment's own repository.
