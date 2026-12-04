@@ -1629,7 +1629,11 @@ after the generic tests 01 and 02 had run on it (some 60 entries, parts fetches 
 103.6 and 106.2 MiB, and 30 s later, idle with 6 threads left of 57, 108.7 MiB resident (85 MB
 anonymous). With `MALLOC_ARENA_MAX=2`: 79.6 MiB fresh, then 83.4, 83.4, 83.4 and 83.9 MiB across
 four repeats after the same tests (level: no leak), 61 MB anonymous when idle. Throughput was
-unchanged (over HTTPS, each run's last download ended at 32.8 to 34.3 s either way). So the shipped
+unchanged (over HTTPS, each run's last download ended at 32.8 to 34.3 s either way). Warm hits from
+S3 on 4 CPUs agree ([tests/load/s3.sh](../tests/load/README.md), `LOAD_S3_MALLOC_ARENA_MAX`): two
+arenas against glibc's default added about 2 points of arena lock waits to a small hit's profile
+(3.2 to 3.8% against 1.5%) and no measurable CPU or throughput (0.15 to 0.17 ms per small hit at
+32 clients either way, large hits and fills alike). So the shipped
 deployments set it: the container image (`ENV`), the Helm chart (`mallocArenaMax`, default 2) and
 the systemd units in this document (`Environment=MALLOC_ARENA_MAX=2`). No other allocator is linked in:
 glibc's, bounded so, is enough, and another would be a dependency with C code of its own (see
