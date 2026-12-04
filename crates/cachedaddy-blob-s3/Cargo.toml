@@ -10,9 +10,13 @@ publish.workspace = true
 
 [dependencies]
 aws-lc-rs.workspace = true
+bytes.workspace = true
 cachedaddy-api.workspace = true
 cachedaddy-tls.workspace = true
 http.workspace = true
+http-body.workspace = true
+hyper = { workspace = true, features = ["client", "http1"] }
+hyper-util = { workspace = true, features = ["tokio"] }
 # S3 only, signing with AWS-LC like the rest of the binary. reqwest is named only to give
 # object_store's client rustls without a provider: it takes the process default, installed here.
 object_store = { workspace = true, features = ["aws-base", "reqwest", "aws-lc-rs", "tokio"] }
@@ -20,7 +24,8 @@ quick-xml = { workspace = true, features = ["serialize"] }
 reqwest = { workspace = true, features = ["rustls-no-provider"] }
 rustls = { workspace = true, features = ["aws_lc_rs", "std", "tls12"] }
 serde.workspace = true
-tokio = { workspace = true, features = ["rt", "sync"] }
+tokio = { workspace = true, features = ["net", "rt", "sync", "time"] }
+tokio-rustls = { workspace = true, features = ["aws_lc_rs", "tls12"] }
 tracing.workspace = true
 
 [dev-dependencies]
