@@ -339,6 +339,46 @@ fn a_package_is_fetched_from_its_download_url_and_verified() {
     assert!(!tf.upstream_credentials(&planned.upstreams[0]));
 }
 
+/// A fuzz finding (`proto_terraform`): a download document's URL holding a byte no URI may hold
+/// (here a backtick) was planned as it was, an upstream request no HTTP client can send. It is
+/// sent percent-encoded, as a Terraform client's URL library sends it; a `%` that starts no
+/// escape is refused, as that library refuses it.
+#[test]
+fn a_download_url_is_sent_percent_encoded() {
+    let tf = plain();
+    let tofu = request(
+        Method::Get,
+        "/providers/registry.opentofu.org/hashicorp/null/3.2.4/terraform-provider-null_3.2.4_linux_amd64.zip",
+    );
+    let github = "https://github.com/opentofu/terraform-provider-null/releases/download/v3.2.4";
+    let resolve = |url: &str| {
+        tf.resolve(
+            &tofu,
+            download_document("linux", "amd64", url, "../../../files/SHA256SUMS"),
+        )
+    };
+    for (url, sent) in [
+        (
+            "/terraform-provider-null_3.2.4_linux_`md64.zip",
+            "/terraform-provider-null_3.2.4_linux_%60md64.zip",
+        ),
+        (
+            "/null%20{3}.zip?a=<b>|c^",
+            "/null%20%7B3%7D.zip?a=%3Cb%3E%7Cc%5E",
+        ),
+        ("/null.zip?a=b/c?d:e@f", "/null.zip?a=b/c?d:e@f"),
+    ] {
+        let planned = resolve(&format!("{github}{url}")).unwrap();
+        assert_eq!(upstream(&planned), format!("{github}{sent}"), "{url}");
+    }
+    for url in ["/null%zz.zip", "/null%4", "/null.zip?a=%"] {
+        assert!(
+            matches!(resolve(&format!("{github}{url}")), Err(Error::Invalid(_))),
+            "{url}"
+        );
+    }
+}
+
 #[test]
 fn a_download_document_naming_another_host_or_platform_is_refused() {
     let tf = plain();

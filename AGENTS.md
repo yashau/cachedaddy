@@ -14,8 +14,10 @@ Read [docs/design.md](docs/design.md) before changing architecture.
 - **Every test is in the repository** and reproducible from it: each harness, rig, fake upstream
   and load script in `tests/e2e`, `tests/load` or `tests/lab`, generic and parameterised, with
   pinned versions and secrets made at run time. A scratch directory holds logs and results only.
-- **CI** runs on GitHub-hosted runners. Keep workflows lean (one Linux job for the gate, caching
-  on, superseded runs cancelled).
+- **CI** runs on GitHub-hosted runners, free now the repository is public. The gate runs as
+  parallel jobs, each calling a group of the gate's mise tasks (never re-implementing one inline),
+  with build caching on (main saves, pull requests read), superseded runs on a pull request
+  cancelled, and one aggregate job named `ci` as the required check (below).
 - Scratch files stay out of the repository and out of a RAM-backed `/tmp`. Never `rm -rf`;
   delete by exact path.
 
@@ -26,7 +28,16 @@ Every tool is pinned by mise: exact versions in `mise.toml`, resolved in the com
 `rust-toolchain.toml`; they move together. CI installs tools with `jdx/mise-action` pinned to a
 commit SHA, with mise's own version pinned. Never use a tool that isn't in `mise.toml`.
 
-The gate is `mise run ci`; every commit passes it and CI runs it. It covers `fmt:check`
+The gate is `mise run ci`; every commit passes it and CI runs it. It is composed of groups, which
+CI's jobs (`.github/workflows/ci.yml`) run in parallel: `ci:lint` (the `lint` job: rustfmt and
+every linter that builds no Rust), `audit` (the `audit` job), `ci:clippy` (the `clippy` job:
+`lint` and `lint:features`) and `test` (the `test` job); beside them the `servers` job runs
+`ci:servers`, the CI-only suites against real servers (`test:s3`, `test:pg`, `test:acme`), and
+the `insn` job the instruction counts. A new gate task goes into one of the groups, so local and CI stay the same. The job
+named `ci` needs every gate job and passes only when each passed or was skipped because the
+change's scope (`scripts/ci-scope.sh`: documentation alone) does not need it; the ruleset
+requires `ci` alone, so a new gate job is added to its `needs` and to its table of scopes. It
+covers `fmt:check`
 (rustfmt), `lint` (clippy, workspace lints in `Cargo.toml`), `lint:features` (clippy for no features,
 each plugin feature alone and the default set), `test` (cargo test), the
 workflow linters `lint:actions` (actionlint, with shellcheck), `lint:zizmor` and `lint:pinact`
@@ -55,8 +66,8 @@ Miri on a date-pinned nightly (`mise.toml`, carrying `miri` and `rust-src`; stab
 default for everything else), and `.github/workflows/miri.yml` runs it once a day on main
 (skipped when main has not moved since a run on main tested it) and by hand, never on
 pull requests or pushes (warm, it still takes minutes of interpretation that no cache shortens).
-GitHub may drop a schedule, so the gate job, on a push to main, dispatches each scheduled workflow
-whose last run on main is overdue (ci.yml's first step; a new scheduled workflow is added to its
+GitHub may drop a schedule, so ci.yml's `housekeeping` job, on a push to main, dispatches each
+scheduled workflow whose last run on main is overdue (a new scheduled workflow is added to its
 list). **Where scheduled failures surface:** a failed run of a scheduled workflow on main opens
 an issue titled "<Workflow> failed on main" (label `ci-failure`, assigned to the workflow's
 `FAILURE_ISSUE_ASSIGNEE`), comments on it while it stays open, and the next passing run on main

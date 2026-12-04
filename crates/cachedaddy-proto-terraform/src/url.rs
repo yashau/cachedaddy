@@ -2,6 +2,8 @@
 //! reference resolved against one (RFC 3986 section 5), as the clients resolve a registry's
 //! relative `download_url` and a module location starting with `/`, `./` or `../`.
 
+use std::fmt::Write as _;
+
 /// An absolute `http` or `https` URL, its fragment dropped.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Url {
@@ -19,6 +21,32 @@ pub(crate) struct Url {
 /// `#`.
 pub(crate) fn visible(text: &str) -> bool {
     text.bytes().all(|b| b.is_ascii_graphic() && b != b'#')
+}
+
+/// `text`, a path or (with `query`) a query, with every byte RFC 3986 does not allow there
+/// percent-encoded, as a client's URL library sends it: a document may name a URL with a
+/// backtick or a `|`, which no request target may hold. `None` for a `%` that starts no
+/// escape, which that library refuses.
+pub(crate) fn escaped(text: &str, query: bool) -> Option<String> {
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    for (at, &byte) in bytes.iter().enumerate() {
+        if byte == b'%' {
+            let escape = bytes.get(at + 1..at + 3)?;
+            if !escape.iter().all(u8::is_ascii_hexdigit) {
+                return None;
+            }
+            out.push('%');
+        } else if byte.is_ascii_alphanumeric()
+            || b"-._~!$&'()*+,;=:@/".contains(&byte)
+            || (query && byte == b'?')
+        {
+            out.push(char::from(byte));
+        } else {
+            let _ = write!(out, "%{byte:02X}");
+        }
+    }
+    Some(out)
 }
 
 /// Whether a path is one the cache will fetch: visible, from `/`, no `.` or `..` segment, no
@@ -79,7 +107,8 @@ fn remove_dots(path: &str) -> Option<String> {
 }
 
 impl Url {
-    /// Parses an absolute `http` or `https` URL; `None` for anything the cache would not fetch.
+    /// Parses an absolute `http` or `https` URL, its path and query percent-encoded where a
+    /// request target needs it ([`escaped`]); `None` for anything the cache would not fetch.
     pub(crate) fn parse(text: &str) -> Option<Self> {
         let text = text.split_once('#').map_or(text, |(url, _)| url);
         let (scheme, rest) = text.split_once("://")?;
@@ -93,11 +122,17 @@ impl Url {
             None => (rest, None),
         };
         let path = if path.is_empty() { "/" } else { path };
-        (authority_ok(authority) && path_ok(path) && query.is_none_or(visible)).then(|| Self {
+        if !(authority_ok(authority) && path_ok(path) && query.is_none_or(visible)) {
+            return None;
+        }
+        Some(Self {
             scheme: scheme.to_owned(),
             authority: authority.to_owned(),
-            path: path.to_owned(),
-            query: query.map(str::to_owned),
+            path: escaped(path, false)?,
+            query: match query {
+                Some(query) => Some(escaped(query, true)?),
+                None => None,
+            },
         })
     }
 
