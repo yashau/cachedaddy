@@ -125,12 +125,15 @@ listeners = ["https"]
 max_size = "100GiB"
 max_idle = "30d"
 
-# PyPI: PIP_INDEX_URL and UV_DEFAULT_INDEX at https://pypi.cache.example.org/simple/.
+# PyPI: PIP_INDEX_URL and UV_DEFAULT_INDEX at https://pypi.cache.example.org/simple/ (or /index/, below).
 [[cache]]
 name = "pypi"
 type = "pypi"
 hosts = ["pypi.cache.example.org"]
 listeners = ["https"]
+# /simple is the standard path; /index is where some PyPI proxies (proxpi among them) serve the
+# same API, kept so lock files and pip or uv settings that recorded /index/ URLs work unchanged.
+index_paths = ["/simple", "/index"]
 max_size = "60GiB"
 max_idle = "30d"
 
