@@ -159,7 +159,15 @@ pub async fn order(
     let challenges = pending_challenges(&mut order).await?;
     let mut waits = Vec::new();
     for (identifier, domain, value) in &challenges {
-        let (record, servers) = publish(context, provider, domain, value, published).await?;
+        let (record, servers) = publish(
+            &context.acme,
+            &context.resolvers,
+            provider,
+            domain,
+            value,
+            published,
+        )
+        .await?;
         info!(certificate = %certificate.name, %identifier, record = %record.name, zone = %record.zone, "challenge record created");
         waits.push((record, servers));
     }
@@ -279,19 +287,30 @@ async fn failed_challenges(order: &mut instant_acme::Order) -> String {
     }
 }
 
-/// Finds where the record for `domain` goes and creates it, recording it in `published`;
-/// returns it with the servers that must serve it.
-async fn publish(
-    context: &Context,
+/// Finds where the record for `domain`'s challenge goes and creates it with `value`, recording
+/// it in `published` ([`clean_up`] deletes it); returns it with the servers that must serve it
+/// before the CA is asked to validate.
+///
+/// `_acme-challenge.<domain>` is followed through its CNAMEs (with `follow_cname`) by
+/// `resolvers`; the record goes where they end, in the zone holding that name (its SOA), and the
+/// servers are that zone's nameservers (its NS records, or `nameservers`), none when the
+/// provider reports propagation itself. So when the challenge name is a CNAME into a challenge
+/// zone, the record, the zone the provider is told and the servers waited on are all the
+/// challenge zone's, never the certificate names' zone.
+///
+/// # Errors
+///
+/// A lookup that failed or the provider's error, worded for a log line.
+pub async fn publish(
+    acme: &Acme,
+    resolvers: &[SocketAddr],
     provider: &dyn Dns01Provider,
     domain: &str,
     value: &str,
     published: &Published,
 ) -> Result<(TxtRecord, Vec<SocketAddr>), String> {
-    let acme = &context.acme;
     let challenge = Name::from_ascii(format!("_acme-challenge.{domain}."))
         .map_err(|error| format!("_acme-challenge.{domain} is not a DNS name: {error}"))?;
-    let resolvers = &context.resolvers;
     let name = if acme.follow_cname {
         dns::follow_cnames(resolvers, &challenge)
             .await
