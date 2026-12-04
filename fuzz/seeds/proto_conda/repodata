@@ -1,0 +1,7 @@
+GET /conda-forge/label/broken/noarch/repodata.json
+--
+
+--
+content-type: application/json
+
+{"info":{"subdir":"noarch"},"packages":{},"packages.conda":{}}
