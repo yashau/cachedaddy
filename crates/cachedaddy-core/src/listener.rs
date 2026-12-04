@@ -21,7 +21,6 @@ use std::time::Duration;
 use cachedaddy_api::BoxFuture;
 use hyper::body::Incoming;
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
-use rustls::ServerConfig;
 use rustls::pki_types::pem::PemObject as _;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::server::ResolvesServerCert;
@@ -31,13 +30,43 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Notify, Semaphore, watch};
 use tokio::time::{Instant, Sleep};
 use tokio_rustls::TlsAcceptor;
-use tracing::{debug, warn};
+use tracing::{debug, info, warn};
 
 use crate::body::RequestBody;
 use crate::handler::Response;
 use crate::linger::Linger;
 use crate::net::{AddrPrefix, allowed};
-use crate::settings::{self, TlsSource};
+use crate::settings::{self, KeyExchange, TlsSource};
+
+/// A listener's TLS: the acceptor, and its handshakes' counters.
+#[derive(Clone)]
+pub(crate) struct Tls {
+    acceptor: TlsAcceptor,
+    handshakes: Arc<cachedaddy_tls::ServerHandshakes>,
+}
+
+impl Tls {
+    /// TLS answering with `resolver`'s certificate and accepting `kx`'s groups, its handshakes
+    /// counted as `listener`'s. The mode in effect is logged.
+    fn new(resolver: Arc<dyn ResolvesServerCert>, kx: KeyExchange, listener: &str) -> Self {
+        match kx {
+            KeyExchange::PqOnly => info!(
+                listener,
+                key_exchange = %kx,
+                "TLS key exchange: X25519MLKEM768 only, over TLS 1.3; a client without it is refused"
+            ),
+            KeyExchange::PqFirst => info!(
+                listener,
+                key_exchange = %kx,
+                "TLS key exchange: X25519MLKEM768 for clients that offer it, classical groups for the rest"
+            ),
+        }
+        Self {
+            acceptor: acceptor(resolver, kx),
+            handshakes: cachedaddy_tls::ServerHandshakes::for_listener(listener),
+        }
+    }
+}
 
 pub(crate) mod h1;
 
@@ -50,7 +79,7 @@ pub(crate) struct Settings {
     pub(crate) allow: Vec<AddrPrefix>,
     pub(crate) trusted_proxies: Vec<AddrPrefix>,
     pub(crate) forwarded_headers: settings::ForwardedHeaders,
-    pub(crate) tls: Option<TlsAcceptor>,
+    pub(crate) tls: Option<Tls>,
     pub(crate) max_header_size: usize,
     pub(crate) header_timeout: Duration,
     pub(crate) body_timeout: Duration,
@@ -96,21 +125,23 @@ impl Settings {
                         })?)
                     }
                 };
-                Some(acceptor(resolver).map_err(failed)?)
+                Some(Tls::new(resolver, tls.key_exchange, &listener.name()))
             }
             None => None,
         };
         Ok(Self::with_tls(listener, tls))
     }
 
-    /// The internal listener's settings: TLS from its files, if it has them; default limits.
+    /// The internal listener's settings: TLS from its files, if it has them, post-quantum only
+    /// (both ends are cachedaddy); default limits.
     pub(crate) fn internal(internal: &settings::Internal) -> Result<Self, String> {
         let mut listener = settings::Listener::new(internal.address);
         listener.allow.clone_from(&internal.allow);
         let tls = match &internal.tls {
             Some(tls) => {
                 let failed = |error: String| format!("[internal] TLS: {error}");
-                Some(acceptor(files(&tls.cert, &tls.key).map_err(failed)?).map_err(failed)?)
+                let resolver = files(&tls.cert, &tls.key).map_err(failed)?;
+                Some(Tls::new(resolver, KeyExchange::PqOnly, "internal"))
             }
             None => None,
         };
@@ -124,7 +155,7 @@ impl Settings {
         Self::with_tls(&listener, None)
     }
 
-    fn with_tls(listener: &settings::Listener, tls: Option<TlsAcceptor>) -> Self {
+    fn with_tls(listener: &settings::Listener, tls: Option<Tls>) -> Self {
         Self {
             address: listener.address,
             allow: listener.allow.clone(),
@@ -155,25 +186,21 @@ fn files(cert: &Path, key: &Path) -> Result<Arc<dyn ResolvesServerCert>, String>
     }
     let key = PrivateKeyDer::from_pem_file(key)
         .map_err(|error| format!("cannot read the key {}: {error}", key.display()))?;
-    let certified = CertifiedKey::from_der(certs, key, &provider())
+    // Only the key's loading is the provider's; its groups do not matter here.
+    let provider = cachedaddy_tls::provider(KeyExchange::PqFirst);
+    let certified = CertifiedKey::from_der(certs, key, &provider)
         .map_err(|error| format!("the certificate and key do not fit: {error}"))?;
     Ok(Arc::new(SingleCertAndKey::from(certified)))
 }
 
-fn provider() -> rustls::crypto::CryptoProvider {
-    rustls::crypto::ring::default_provider()
-}
-
-/// Builds a TLS acceptor answering with `resolver`'s certificate, offering HTTP/2 and HTTP/1.1
-/// by ALPN.
-fn acceptor(resolver: Arc<dyn ResolvesServerCert>) -> Result<TlsAcceptor, String> {
-    let mut config = ServerConfig::builder_with_provider(Arc::new(provider()))
-        .with_safe_default_protocol_versions()
-        .map_err(|error| error.to_string())?
+/// Builds a TLS acceptor answering with `resolver`'s certificate, accepting `kx`'s key exchange
+/// groups, offering HTTP/2 and HTTP/1.1 by ALPN.
+fn acceptor(resolver: Arc<dyn ResolvesServerCert>, kx: KeyExchange) -> TlsAcceptor {
+    let mut config = cachedaddy_tls::server_builder(kx)
         .with_no_client_auth()
         .with_cert_resolver(resolver);
     config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
-    Ok(TlsAcceptor::from(Arc::new(config)))
+    TlsAcceptor::from(Arc::new(config))
 }
 
 /// One accepted connection, as services see it.
@@ -555,8 +582,21 @@ async fn setup(
     settings: &Settings,
 ) -> io::Result<(Prefixed<Box<dyn Io>>, bool, bool)> {
     let (mut io, tls, alpn): (Box<dyn Io>, bool, Option<bool>) = match &settings.tls {
-        Some(acceptor) => {
-            let stream = acceptor.accept(stream).await?;
+        Some(tls) => {
+            let stream = match tls.acceptor.accept(stream).await {
+                Ok(stream) => stream,
+                Err(error) => {
+                    if tls.handshakes.failed(&error) {
+                        debug!(
+                            listener = %settings.address,
+                            "TLS handshake refused: the client offers no key exchange group this \
+                             listener accepts (under pq-only, no X25519MLKEM768)"
+                        );
+                    }
+                    return Err(error);
+                }
+            };
+            tls.handshakes.completed(stream.get_ref().1);
             let alpn = stream.get_ref().1.alpn_protocol().map(|p| p == b"h2");
             (Box::new(stream), true, alpn)
         }
@@ -841,3 +881,5 @@ impl<T: AsyncWrite + Unpin> AsyncWrite for Prefixed<T> {
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tls_tests;

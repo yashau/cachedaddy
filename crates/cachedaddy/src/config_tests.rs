@@ -536,7 +536,7 @@ fn fetch_settings_are_checked() {
             "cache.npm.fetch.headers.x-forwarded-for: the core sets or strips this field itself",
             "cache.npm.fetch.headers.x-api-key: not a valid header value",
             "cache.npm.fetch.upstreams.\"ftp://mirror.example.org\": not an http:// or https:// URL prefix with a host (and no query)",
-            "cache.npm.fetch.upstreams.\"https://empty.example.org\": sets no timeout: give connect_timeout, response_timeout or read_timeout",
+            "cache.npm.fetch.upstreams.\"https://empty.example.org\": sets nothing: give connect_timeout, response_timeout, read_timeout or key_exchange",
             "cache.npm.fetch.upstreams.\"https://mirror.example.org\".connect_timeout: must be longer than 0ms",
         ]
     );
@@ -712,7 +712,7 @@ fn errors_name_the_key_including_inside_plugin_settings() {
         "cache[3]: missing field `name`",
         "cache.prefix.path_prefix: invalid path prefix \"/x/\"",
         "limits.memory: invalid size \"lots\"",
-        "logs: unknown section; the sections are log, limits, admin, docs, internal, shutdown, handover, spool, touches, eviction, stats, min_age, listener, cache, blob, metadata, coordination, exporter, acme, certificate, dns",
+        "logs: unknown section; the sections are log, limits, admin, docs, internal, shutdown, outbound, handover, spool, touches, eviction, stats, min_age, listener, cache, blob, metadata, coordination, exporter, acme, certificate, dns",
         "listener[0].tls: `cert` needs `key`",
     ];
     assert_eq!(found.len(), expected.len(), "{found:#?}");
@@ -2098,4 +2098,5 @@ fn deny_entries_are_package_at_version() {
     );
 }
 
+mod key_exchange;
 mod listeners;

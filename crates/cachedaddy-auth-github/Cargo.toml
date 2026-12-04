@@ -21,7 +21,7 @@ cachedaddy-jwt = { workspace = true, features = ["test-issuer"] }
 http-body-util.workspace = true
 hyper = { workspace = true, features = ["http1", "server"] }
 hyper-util = { workspace = true, features = ["tokio"] }
-ring.workspace = true
+aws-lc-rs.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["macros", "net", "rt-multi-thread"] }
 toml.workspace = true

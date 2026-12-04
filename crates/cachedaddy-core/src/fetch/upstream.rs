@@ -15,6 +15,7 @@ use cachedaddy_api::{
     Challenge, Document, Headers, HumanDuration, Method, Protocol, Secret, Stream, Token,
     UpstreamRequest, Validators,
 };
+use cachedaddy_tls::Observed;
 use http::{HeaderMap, HeaderName, HeaderValue, StatusCode, Uri, header};
 use http_body::Body as _;
 use http_body_util::Full;
@@ -34,7 +35,7 @@ use super::hygiene::{USER_AGENT, stripped};
 use super::{Warned, attributes};
 use crate::metrics::CacheMetrics;
 use crate::route::Route;
-use crate::settings::{Timeouts, host_matches};
+use crate::settings::{KeyExchange, Timeouts, host_matches};
 use crate::telemetry::{self, SPANS};
 
 /// The most of a token endpoint's answer the core reads.
@@ -49,7 +50,7 @@ const MAX_DOWN: usize = 1024;
 /// upstream is closing. The race left is covered by [`Client::exchange`]'s one resend.
 const POOL_IDLE: Duration = Duration::from_secs(15);
 
-type Connector = Stamping<HttpsConnector<Dialer>>;
+type Connector = Stamping<Observed<HttpsConnector<Dialer>>>;
 
 /// When a pooled connection was made: kept in its [`Connected`] extras, so a failed request
 /// can tell a connection reused from the pool from one made for it.
@@ -248,11 +249,13 @@ pub(crate) struct Call<'a> {
     pub(crate) group: Option<&'a str>,
 }
 
-/// The shared client: one connection pool per distinct connect timeout, tokens by challenge.
+/// The shared client: one connection pool per distinct connect timeout and key exchange, tokens
+/// by challenge.
 pub(crate) struct Client {
-    tls: rustls::ClientConfig,
-    /// Per connect timeout and redirect guard: the pool, and a client that keeps no
-    /// connection, for a resend that must go on a new one.
+    /// The roots upstreams' certificates are verified against.
+    roots: Arc<rustls::RootCertStore>,
+    /// Per connect timeout, redirect guard and key exchange: the pool, and a client that keeps
+    /// no connection, for a resend that must go on a new one.
     pools: Mutex<HashMap<PoolKey, Pools>>,
     tokens: Mutex<HashMap<String, (Secret, Instant)>>,
     metrics: CacheMetrics,
@@ -266,9 +269,9 @@ pub(crate) struct Client {
     down: Mutex<HashMap<String, (SystemTime, String)>>,
 }
 
-/// What a pool's connections are made with: the connect timeout, and for redirects to other
-/// hosts what they may reach (`None`: any address).
-type PoolKey = (Duration, Option<Guard>);
+/// What a pool's connections are made with: the connect timeout, for redirects to other hosts
+/// what they may reach (`None`: any address), and the key exchange.
+type PoolKey = (Duration, Option<Guard>, KeyExchange);
 
 #[derive(Clone)]
 struct Pools {
@@ -559,15 +562,8 @@ impl Client {
         let roots = roots.unwrap_or_else(|| {
             rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned())
         });
-        let tls = rustls::ClientConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
-        ))
-        .with_safe_default_protocol_versions()
-        .expect("ring supports the default protocol versions")
-        .with_root_certificates(roots)
-        .with_no_client_auth();
         Self {
-            tls,
+            roots: Arc::new(roots),
             pools: Mutex::new(HashMap::new()),
             tokens: Mutex::new(HashMap::new()),
             metrics,
@@ -583,19 +579,24 @@ impl Client {
         Self { holds, ..self }
     }
 
-    fn pools(&self, connect_timeout: Duration, guard: Option<Guard>) -> Pools {
+    fn pools(&self, connect_timeout: Duration, guard: Option<Guard>, kx: KeyExchange) -> Pools {
         let mut pools = self.pools.lock().unwrap_or_else(PoisonError::into_inner);
         pools
-            .entry((connect_timeout, guard.clone()))
+            .entry((connect_timeout, guard.clone(), kx))
             .or_insert_with(|| {
                 let http = Dialer::new(connect_timeout, guard.map(Arc::new));
-                let https = Stamping(
+                let tls = cachedaddy_tls::client_builder_with(cachedaddy_tls::provider(kx), kx)
+                    .with_root_certificates(Arc::clone(&self.roots))
+                    .with_no_client_auth();
+                let https = Stamping(Observed::new(
                     hyper_rustls::HttpsConnectorBuilder::new()
-                        .with_tls_config(self.tls.clone())
+                        .with_tls_config(tls)
                         .https_or_http()
                         .enable_all_versions()
                         .wrap_connector(http),
-                );
+                    "upstream",
+                    kx,
+                ));
                 let build = |max_idle| {
                     Pooled::builder(TokioExecutor::new())
                         .pool_idle_timeout(POOL_IDLE)
@@ -978,10 +979,12 @@ impl Client {
         *outgoing.method_mut() = verb.clone();
         *outgoing.uri_mut() = uri.clone();
         *outgoing.headers_mut() = headers;
-        // The upstream's own timeouts (`fetch.upstreams`), also for its redirects.
+        // The upstream's own timeouts and key exchange (`fetch.upstreams`), also for its
+        // redirects.
         let timeouts = route.fetch.timeouts(&request.url);
+        let kx = route.fetch.key_exchange(&request.url);
         let answer = self
-            .exchange(route, outgoing, guarded, extra.group, timeouts)
+            .exchange(route, outgoing, guarded, extra.group, (timeouts, kx))
             .instrument(span.clone())
             .await;
         match &answer {
@@ -1013,7 +1016,7 @@ impl Client {
         outgoing: http::Request<Full<Bytes>>,
         guarded: bool,
         group: Option<&str>,
-        timeouts: Timeouts,
+        (timeouts, kx): (Timeouts, KeyExchange),
     ) -> Result<Answer, Failure> {
         let duration = &self.metrics.upstream.client_duration;
         let verb = outgoing.method().clone();
@@ -1046,7 +1049,7 @@ impl Client {
             allowed: fetch.redirect_private.clone(),
             nat64: fetch.nat64_prefixes.clone(),
         });
-        let pools = self.pools(timeouts.connect, guard);
+        let pools = self.pools(timeouts.connect, guard, kx);
         let mut sent = tokio::time::timeout_at(deadline, pools.pooled.request(outgoing)).await;
         if let (Ok(Err(error)), Some(again)) = (&sent, resend)
             && !error.is_connect()
@@ -1410,6 +1413,8 @@ impl Stream for Upstream {
 
 mod dial;
 
+#[cfg(test)]
+mod kx_tests;
 #[cfg(test)]
 mod reuse_tests;
 
