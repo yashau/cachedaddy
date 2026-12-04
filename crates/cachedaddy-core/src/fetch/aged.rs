@@ -31,7 +31,7 @@ use opentelemetry::KeyValue;
 use tracing::{info, warn};
 
 use super::memory::{Cached, Reservation};
-use super::{Inner, Lookup, attributes, coded, once, plain, with_outcome, with_served};
+use super::{Hot, Inner, Lookup, attributes, coded, once, plain, with_outcome, with_served};
 use crate::deny::DenyList;
 use crate::handler::{MinAgeNote, Response, Served};
 use crate::min_age::{self, Mode, Policy};
@@ -388,7 +388,7 @@ impl Inner {
         let Some(Cached::Entry(base_entry)) = self.lookup(base_key).await? else {
             return Ok(None);
         };
-        let base_entry = Arc::unwrap_or_clone(base_entry);
+        let base_entry = Hot::into_entry(base_entry);
         if base_left(base_plan, base_entry.fetched_at, now).is_zero()
             && matches!(base_plan.class, Class::Mutable { .. })
         {
@@ -397,7 +397,7 @@ impl Inner {
         let Some(Cached::Entry(entry)) = self.lookup(key).await? else {
             return Ok(None);
         };
-        let entry = Arc::unwrap_or_clone(entry);
+        let entry = Hot::into_entry(entry);
         let made_from = entry.headers.get(FILTERED_AT).and_then(from_ms);
         let good = entry
             .headers
@@ -493,7 +493,7 @@ impl Inner {
                 .is_none_or(|until| now < until)
         {
             let entry = self
-                .renew_filtered(route, key, Arc::unwrap_or_clone(entry), fetched_at)
+                .renew_filtered(route, key, Hot::into_entry(entry), fetched_at)
                 .await;
             if let Some(response) = self
                 .serve_filtered(
@@ -766,7 +766,7 @@ impl Inner {
         // `If-Modified-Since` (Composer) gets 304; new ones are modified now, whatever the
         // document's own date, since a version maturing changes them while it stays the same.
         let previous = match self.lookup(key).await {
-            Ok(Some(Cached::Entry(entry))) => Some(Arc::unwrap_or_clone(entry)),
+            Ok(Some(Cached::Entry(entry))) => Some(Hot::into_entry(entry)),
             _ => None,
         };
         let last_modified = match previous {
@@ -847,7 +847,7 @@ impl Inner {
         match self.metadata.put_entry(key.clone(), renewed.clone()).await {
             Ok(()) => {
                 self.memory
-                    .insert(key.clone(), Cached::Entry(Arc::new(renewed.clone())));
+                    .insert(key.clone(), Cached::Entry(Hot::new(renewed.clone())));
                 renewed
             }
             Err(error) => {
@@ -873,7 +873,7 @@ impl Inner {
     ) -> Result<Option<Response>> {
         let (pin, _) = self.pins.pin(Some(key), Some(entry.digest)).await;
         let Some(mut response) = self
-            .serve_entry(route, request, base_plan, key, entry, None, pin)
+            .serve_entry(route, request, base_plan, key, (entry, None), None, pin)
             .await?
         else {
             self.memory.remove(key);
