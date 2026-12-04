@@ -1,6 +1,6 @@
 # Swift package registry caches on one node: filesystem blobs, redb metadata. `cachedaddy
 # check-config --config docs/examples/swift.toml` prints it resolved, defaults filled in. The
-# reference is design.md, "Swift package registry".
+# reference is the docs, "Swift package registry".
 #
 # SwiftPM names the cache as its registry:
 #   swift package-registry set --global https://cache.example.org/swift

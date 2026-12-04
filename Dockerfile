@@ -6,7 +6,7 @@
 #
 # The binary is dynamically linked against glibc (it carries AWS-LC's and zstd's C code, and needs
 # no other C library: no OpenSSL), so the base is distroless `cc` (glibc, libgcc, CA
-# certificates, a `nonroot` user, 65532) rather than `static`; docs/design.md, "Container image",
+# certificates, a `nonroot` user, 65532) rather than `static`; the docs, "Container image",
 # has why it is not a static musl build. The build stage runs on the builder's own platform and
 # cross-compiles for each target, so an arm64 image needs no emulation.
 #
@@ -92,7 +92,7 @@ COPY --from=build /out/cachedaddy /usr/local/bin/cachedaddy
 # takes the image directory's owner) is writable without a chown.
 COPY --from=build --chown=65532:65532 /out/var/lib/cachedaddy /var/lib/cachedaddy
 USER 65532:65532
-# glibc's malloc keeps freed memory in per-thread arenas; two bound that growth (design.md,
+# glibc's malloc keeps freed memory in per-thread arenas; two bound that growth (the docs,
 # *Memory cap*). Override with `-e MALLOC_ARENA_MAX=...`.
 ENV MALLOC_ARENA_MAX=2
 # The client listener and the admin listener (/livez, /readyz, /startupz, /metrics) that the

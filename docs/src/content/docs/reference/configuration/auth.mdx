@@ -1,0 +1,87 @@
+---
+title: Client authentication keys
+description: The keys of the [[auth]] schemes, static and jwt, and of the github job-token validator.
+sidebar:
+  order: 8
+---
+
+An `[[auth]]` is a scheme that checks client credentials. Caches name the schemes whose principals may use them in their `auth` key, and `[admin] auth` names those that may read `/metrics` and the stats API. A reload applies `[[auth]]`. See [client authentication](/security/client-authentication) and [JWT](/security/jwt).
+
+Every scheme takes `name` (unique among schemes; its `type` when left out) and `type`. The limit on refused credentials per client address is a listener's `auth_failures` (see [listener keys](/reference/configuration/listeners)).
+
+## static
+
+`type = "static"`: a fixed list of principals, each with a token, a password, or both.
+
+| Key | Type | Default | Meaning |
+|---|---|---|---|
+| `principals` | array of tables | required | At least one. |
+| `principals[].name` | string | required | What logs and metrics call it, and its user name for `Basic`: 1 to 64 of ASCII letters, digits, `.`, `_`, `-` and `@`. Unique; `anonymous` is reserved. |
+| `principals[].token` | secret | none | Its bearer token: at least 16 characters, no spaces, unique among principals. |
+| `principals[].token_sha256` | secret | none | Its token's SHA-256, 64 hex digits, instead of `token`. |
+| `principals[].password_hash` | secret | none | Its password's hash as a PHC string: Argon2 (`$argon2id$...`, at most a limited memory cost) or bcrypt (`$2a$`, `$2b$`, `$2y$`, cost 4 to 14). |
+
+Each principal needs a `token`, a `token_sha256` or a `password_hash`; `token` and `token_sha256` exclude each other. `cachedaddy new-token` prints a token and its SHA-256; `cachedaddy hash-password` prints an Argon2id hash (see the [CLI](/reference/cli)).
+
+## jwt
+
+`type = "jwt"`: tokens signed by an OpenID Connect issuer, checked against its published keys.
+
+| Key | Type | Default | Meaning |
+|---|---|---|---|
+| `issuer` | string | required | The issuer a token's `iss` must equal (a trailing `/` is ignored here). Unless `jwks_url` or `jwks_file` is given, its discovery document is at `<issuer>/.well-known/openid-configuration`. |
+| `audience` | string | required | The audience a token's `aud` must be or hold. |
+| `jwks_url` | string | from discovery | The key set's URL. |
+| `jwks_file` | path | none | A key set file instead of fetching one; it verifies tokens only until the issuer rotates its keys. |
+| `algorithms` | array of strings | `["RS256"]` | The algorithms tokens may use: `RS256`, `RS384`, `RS512`, `PS256`, `PS384`, `PS512`, `ES256`, `ES384`, `EdDSA`. |
+| `principal_claim` | string | `"sub"` | The claim that names the principal in logs; a string. A dotted name that is no claim of its own is a path into nested objects (`realm_access.name`). |
+| `require` | table | `{}` | Claims a token must carry, each with the value it must have: a string, number or boolean the claim equals or (for an array claim) holds, or a list of such values any one of which will do. Every listed claim must match. |
+| `leeway` | duration | `"60s"` | The clock skew allowed on `exp` and `nbf`. |
+| `refresh` | duration | `"1h"` | How often fetched keys are fetched again. |
+| `cooldown` | duration | `"10s"` | The least time between two fetches for tokens naming unknown keys. |
+| `timeout` | duration | `"10s"` | How long a fetch of the discovery document or the key set may take. |
+
+## Job token validators
+
+A cache that takes writes may check job tokens with `[cache.job_token]`, a table with a `type`. The one validator type is `github`: GitHub Actions runtime tokens. It suits `actions` caches.
+
+| Key | Type | Default | Meaning |
+|---|---|---|---|
+| `type` | string | required | `github`. |
+| `issuer` | string | `https://token.actions.githubusercontent.com` | The issuer a token's `iss` must equal. |
+| `jwks_url` | string | from discovery | The key set's URL. |
+| `jwks_file` | path | none | A key set file instead of fetching one: for a site without internet access. |
+| `leeway` | duration | `"60s"` | The clock skew allowed on `exp` and `nbf`. |
+| `refresh` | duration | `"1h"` | How often fetched keys are fetched again. |
+| `cooldown` | duration | `"30s"` | The least time between two fetches for tokens naming unknown keys. |
+| `timeout` | duration | `"10s"` | How long a fetch of the discovery document or the key set may take. |
+| `audience` | string | a results-service audience (`vso:<guid>`) | The audience a token's `aud` must be. |
+| `repository_owner_ids` | array of numeric ids | `[]` (any) | The repository owners (GitHub's numeric user or organisation id) whose jobs may use the cache. |
+| `repository_ids` | array of numeric ids | `[]` (any of the owners') | The repositories (numeric id) whose jobs may use the cache. |
+
+GitHub signs runtime tokens for every repository on github.com. So a cache with a `github` job token must set `repository_owner_ids` or `repository_ids`, unless its own `allow`, or the `allow` of every listener it answers on, lists private ranges only.
+
+## Example
+
+```toml
+[[auth]]
+name = "ci"
+type = "static"
+
+[[auth.principals]]
+name = "ci-runner"
+token_sha256_file = "/run/secrets/ci-token-sha256"
+
+[[auth]]
+name = "sso"
+type = "jwt"
+issuer = "https://sso.example.org/realms/corp"
+audience = "cachedaddy"
+require = { groups = ["developers", "ci"] }
+
+[[cache]]
+name = "pypi"
+type = "pypi"
+hosts = ["pypi.example.org"]
+auth = ["ci", "sso"]
+```

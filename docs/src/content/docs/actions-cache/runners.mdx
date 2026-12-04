@@ -1,0 +1,141 @@
+---
+title: "Replicas, sizing and runners"
+description: "Uploads across replicas, sizing the cache, and pointing self-hosted runners and container jobs at it."
+sidebar:
+  order: 1
+---
+
+**Uploads across replicas need no affinity.** The toolkit's save is several requests (reserve,
+up to eight `Put Block`s at once, `Put Block List`, finalize), and a load balancer may send each
+to a different replica. Nothing of an upload stays on the replica that took a request: a block's
+body is spooled to that replica's local spool only while it arrives and is hashed, then stored as
+a blob in the shared store and recorded in PostgreSQL (`p/<repository>/<upload>/block/<id>`)
+before the `201` goes out; the reservation, the joined upload (`.../whole`) and the committed
+entry are entries in PostgreSQL too, and every step reads them from there, not from a replica's
+hot index. So a `Put Block List` on one replica joins blocks stored by others, and a finalize on
+a third commits it. What replicas must share: the blob store (S3; a filesystem store per replica
+would lose each other's blocks), the PostgreSQL metadata store, and the same `signing_key`, which
+every replica checks the upload and download URLs with. Each replica needs spool room for the
+uploads in flight through it (64 MiB a block, 128 MiB a whole `Put Blob`, at most
+`max_entry_size`). The load balancer must pass the `Host` the runner sent, port included
+(nginx: `proxy_set_header Host $http_host`, not `$host`), or `X-Forwarded-*` from an address in
+`trusted_proxies`: the upload and download URLs are built from it, and the first real-runner run
+behind nginx with `$host` had every upload sent to port 80 (`connect ECONNREFUSED ...:80`).
+Checked in process (`an_upload_spread_over_replicas_is_joined_and_committed_on_any_of_them`)
+and with a real runner behind a round-robin load balancer (`tests/e2e/actions.sh replicas`).
+
+**Sizing.** GitHub's 10 GB a repository is a hosted service's ration, not a recommendation: a
+repository whose working set is larger evicts entries before the jobs that would restore them
+run, and every job then saves again (writes go up as hits go down). On a self-hosted cache the
+limits are the operator's, and four of them act on the Actions cache, in this order each
+eviction pass ([*Eviction*](/concepts/eviction/overview)):
+
+| Limit | Key | What it bounds | Past it |
+|---|---|---|---|
+| idle | `idle` (or the cache's `max_idle`), default `7d` | how long an unused entry stays | it goes, whatever the sizes |
+| one cache | the cache's own `max_size`, default none | all repositories together: the Actions cache's budget | the least recently used entries of the whole cache go, down to `low_water` |
+| per repository | `max_size_per_repository`, default `10GiB` | one repository, so a busy one cannot push the others out | that repository's least recently used entries go, down to `low_water` |
+| global | `[limits] max_size` | every other cache; the Actions cache only with `in_global_budget = true` | the least recently used blobs go |
+
+With the default `in_global_budget = false` nothing but these limits (and a full disk's
+emergency round) removes Actions entries, so set the cache's own `max_size`: without it the
+Actions cache is bounded only by `max_size_per_repository` times the number of repositories that
+write to it. With `in_global_budget = true` it competes with the refetchable caches for the
+global budget instead, which is rarely what is wanted for data that cannot be fetched again.
+
+How much each repository holds, with `W` the bytes it saves a day, `D` the idle time in days and
+`L` the limit per repository: `min(L, W × D)`, since what is not restored within `D` goes and the
+rest stays up to `L`. Choose `L` from the working set, not the write rate: the entries the
+repository's jobs restore in a week (each pipeline's keys times their size, for the default
+branch and each branch or pull request active at once), plus half again for keys whose version
+changes (lockfile updates, toolchain bumps). BuildKit's `type=gha` with `mode=max` is usually
+the largest part, 5 to 30 GB for one image's layers. The cache's `max_size` is then the sum of
+those shares, with headroom; the disk (or the bucket's quota) needs, beyond `max_size`:
+
+- the uploads in flight, spooled locally before they are stored: concurrent saves times their
+  size, up to `max_entry_size` each;
+- the blocks of uploads joined within the last `[eviction] orphan_grace` (`10m` by default: an
+  upload in blocks takes twice its size until the sweep frees its blocks);
+- the other caches' `[limits] max_size`.
+
+| | Formula | Example: a CI saving 20 to 250 GB a day across 40 repositories |
+|---|---|---|
+| per-repository limit `L` | working set × 1.5 | the busiest repositories restore about 25 GB a week (BuildKit layers, toolchains): `L = 40GiB` |
+| busy repository's share | `min(L, W × D)` | 60 GB a day × 7 days, capped: 40 GiB, for each of the 6 busiest: 240 GiB |
+| quiet repository's share | `min(L, W × D)` | 0.5 to 5 GB a day × 7: 3.5 to 35 GiB; 34 of them, about 250 GiB together |
+| the cache's `max_size` | sum of shares + 10% | `max_size = "550GiB"`; it drains to 95%, about 520 GiB, when passed |
+| disk for it | `max_size` + spool + orphaned blocks | 550 GiB + 16 saves at once × 2 GiB + ten minutes of joined blocks (a few GiB) ≈ 600 GiB |
+
+A cache that keeps hitting its `max_size` (`cachedaddy.evictions` with `reason="max-size"` on
+it every pass) evicts entries younger than `idle`: raise it, or lower `idle` so dead entries go
+sooner; one repository's `reason="repository-size"` evictions mean its `L` is below its working
+set. [examples/actions.toml](https://github.com/yashau/cachedaddy/blob/main/docs/examples/actions.toml) carries this example's settings.
+
+**Pointing runners at the cache.** The stock runner writes `ACTIONS_RESULTS_URL` from the job's
+system connection into each action's environment after the step's own (`NodeScriptActionHandler`
+and `ContainerActionHandler` in actions/runner), so neither a workflow's `env:`, `$GITHUB_ENV`,
+the runner's `.env` nor a hook can change it. A self-hosted runner is patched instead:
+[scripts/patch-actions-runner.sh](https://github.com/yashau/cachedaddy/blob/main/scripts/patch-actions-runner.sh) renames that one string in
+`bin/Runner.Worker.dll` (UTF-16, `ACTIONS_RESULTS_URL` to `ACTIONS_RESULTS_ORL`, the change
+falcondev's github-actions-cache-server documents), so the runner writes GitHub's URL to an
+unused name and the variable comes from the runner's own environment, set in its `.env`:
+`ACTIONS_RESULTS_URL=https://actions-cache.example.org/`. Checked against actions/runner
+v2.338.2 (2026-10-26). Register the runner with `./config.sh --disableupdate`, since a
+self-update would bring back the stock binary (and send caches to GitHub again); patch each new
+release.
+
+**How long a runner may go without updating.** GitHub states two windows, and the shorter is the
+one to plan for:
+- The changelog of 2026-06-12, *[Minimum version enforcement timeline for self-hosted
+  runners](https://github.blog/changelog/2026-06-12-github-actions-minimum-version-enforcement-timeline-for-self-hosted-runners/)*,
+  for github.com (Enterprise Cloud, and Enterprise Cloud with data residency; not Enterprise
+  Server): runners must keep "installing each new runner release within 30 days of its
+  publication"; one that is not updated within 30 days of an update becoming available, "the
+  GitHub Actions service will stop queuing jobs to it". Full enforcement began on
+  2026-07-31 (data residency) and 2026-09-25 (Enterprise Cloud), after brownouts that first
+  blocked registration, then jobs. Registering at all needs v2.329.0 or later. Runners that
+  update themselves meet it "as long as they can reach the update service"; with
+  `--disableupdate`, upgrading is the operator's job.
+- The reference, *[Self-hosted runners: runner software updates on self-hosted
+  runners](https://docs.github.com/en/actions/reference/runners/self-hosted-runners)*, still says
+  "you must update your runner version within 63 days of a newer version being made
+  available", after which "the GitHub Actions service will not assign jobs to it".
+- Both say a critical security update stops jobs at once: "the service will not assign jobs
+  until the runner is updated".
+
+At the deadline nothing fails loudly on the runner: it stays registered and online, and GitHub
+stops giving it jobs, which wait in the queue for another runner with the labels, or until they
+time out. So a patched fleet needs a routine within the 30 days: when actions/runner publishes a
+release, install it, run `scripts/patch-actions-runner.sh` (it refuses a release whose
+`Runner.Worker.dll` no longer holds the one string, and then the patch must be checked again),
+and restart the runner. Releases have come every two to six weeks (v2.336.0 2026-07-20, v2.337.0
+2026-08-26, v2.338.0 2026-10-06, v2.338.1 2026-10-22, v2.338.2 2026-10-26).
+
+**Container jobs and container actions.** The patch moves `ACTIONS_RESULTS_URL` from the job's
+variables to the runner's own environment, and a container gets only the job's: in a job with
+`container:` the runner runs every step, JavaScript actions included, with `docker exec -e` of
+the job's variables, and a container action (`runs: using: docker`, `uses: docker://...`) with
+`docker run -e` of them. Checked on 2026-12-04 with runner v2.338.2 and Docker 29.1.3: with the
+patch alone, both see `ACTIONS_RESULTS_URL` unset (and GitHub's URL as `ACTIONS_RESULTS_ORL`), and
+`actions/cache` in a container job fails to save and to restore ("An internal error has occurred
+in cache backend"; the job goes on, uncached). The patch script therefore also installs a job
+started hook (`ACTIONS_RUNNER_HOOK_JOB_STARTED=<runner>/cachedaddy-job-started.sh` in the
+`.env`), which writes `ACTIONS_RESULTS_URL` to `$GITHUB_ENV`: the hook runs on the host before the
+first step, and from then on the variable is one of the job's, which the runner passes into
+containers. With it, the same container job saved and restored through the cache
+(`cache-hit=true`) and the container action saw the cache's URL. Its marks: each job's log says
+"A job started hook has been configured by the self-hosted runner administrator", and each step's
+`env:` listing shows `ACTIONS_RESULTS_URL` (not a secret). A runner that already has a job started
+hook keeps it, and the script says which line to add to it. A container reaches the cache through
+Docker's network: by an address or a name in DNS, not a name only in the runner host's
+`/etc/hosts`. JavaScript and composite actions on the host, and BuildKit through
+`docker/setup-buildx-action` (which passes the runner's variables to BuildKit), need no hook. The runner sets `ACTIONS_CACHE_SERVICE_V2` from the job
+(github.com set it in the runs checked on 2026-11-29); without it the toolkit falls back to v1,
+which the cache does not serve.
+
+| Client | Setting |
+|---|---|
+| `actions/cache`, `actions/cache/restore`, `actions/cache/save`, `setup-node`, `setup-python`, `setup-go`, `setup-java` and every `@actions/cache` user | the patched runner with `ACTIONS_RESULTS_URL` in its `.env`; nothing in workflows |
+| BuildKit `type=gha` (`docker/build-push-action` with `cache-from`/`cache-to: type=gha`) | the same; `docker/setup-buildx-action` passes the runner's variables to BuildKit |
+| a job with `container:`, and container actions (`runs: using: docker`, `uses: docker://...`) | the same, with the job started hook the patch script installs: without it they lose the cache (checked 2026-12-04, above) |
+| `upload-artifact`, `download-artifact` | the same; their calls are forwarded to GitHub (`results_upstream`), so they fail while the cache is down ([*The artifact calls*](/actions-cache/overview)) |

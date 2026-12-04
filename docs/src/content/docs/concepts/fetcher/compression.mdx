@@ -1,0 +1,63 @@
+---
+title: "Compression"
+description: "How metadata documents are compressed, stored and served in the coding a client asks for."
+sidebar:
+  order: 3
+---
+
+**Compression.** Metadata documents are most of what a cold install moves: on the test VMs a
+cold npm install of about 350 packages took 430 MB from the registry, of which 52 MB were
+tarballs, and typescript's abbreviated packument is 8.8 MB plain, 1.7 MB gzipped. So a protocol
+marks the documents that may travel coded (`Protocol::compressible`, default none: npm's JSON
+documents, PyPI's pages, the generic cache's mutable JSON and text by extension), and for those:
+
+- *Upstream.* Asked with `Accept-Encoding: zstd, br, gzip`; what upstream sends is stored as it
+  came (its digest is of those bytes, as for every entry), and served at once from the spool:
+  as sent to a client that accepts that coding, decoded as it streams to one that does not.
+  Every other object is asked with `identity`, and an upstream `Content-Encoding` on it is
+  neither stored nor served: the bytes are the object (a static server labelling `.tar.gz` as
+  gzip-coded made proxpi serve sdists that uv and Poetry unpacked into hash mismatches). A plan
+  with an expected digest is never coded, since the digest pins the bytes.
+- *Variants.* Once committed, a document of at least 1 KiB (below it the coded answer saves no
+  round trip) has the other two codings derived, on the blocking pool, at most half the CPUs at
+  once (a document of at least 1 MiB in a heavy slot instead, so small ones never queue behind
+  it), each within 32 MiB of the memory cap (skipped when there is no room), streamed through
+  a spool. Each is an entry of its own under `<key>#coding=<token>`, content-addressed by its
+  own digest, naming the digest of the entry it came from (`cachedaddy-variant-of`, never
+  served); one naming another digest is stale and ignored, and the next fetch replaces it. A
+  variant no smaller than the plain document is not kept. A rewritten document is stored plain
+  (its digest names what the rewrite made) and all three codings are derived before its waiters
+  are served, so a cold client gets a coding too. So metadata stores, eviction and export need
+  nothing new; an evicted variant is served by decoding until the next fetch derives it again.
+- *Clients.* Each gets the best coding its `Accept-Encoding` accepts, by quality and on a tie
+  zstd, then brotli, then gzip (`*` stands for those it does not name; `q=0` refuses), with
+  `Content-Encoding`, `Content-Length` and `Vary: Accept-Encoding`; a client that accepts none,
+  or sends no `Accept-Encoding` (apt), gets the document decoded as it streams, from the gzip
+  variant when there is one (32 KiB of window, against zstd's 8 MiB and brotli's 16 MiB, each
+  reserved from the memory cap while it decodes), without a length. A decoded body ends only when
+  its source does, so a body that fails verification still reaches the client as an aborted
+  stream. Each representation has its own `ETag`: a variant's is the entry's with `-<coding>`
+  inside its quotes, a decoded one's the stored one made weak (as nginx's coding filters do), and
+  `If-None-Match` is checked against the one served.
+- *Ranges.* A compressible document is always served whole, with no `Accept-Ranges`: a range of
+  one coding is not a range of another (RFC 9110 14.2 lets a server ignore `Range`), and the
+  clients do not ask documents by range (apt resumes a partial index with `Range` and `If-Range`
+  and takes a whole answer instead).
+- *Levels*, from measurements of real documents on the test server (typescript's 8.8 MB
+  abbreviated packument; boto3's 2.3 MB PyPI JSON page; requests' 83 KB HTML page): gzip 6 (1.71
+  MB, 175 ms; level 9 saves 0.1 % for 57 % more time), zstd 3 (1.66 MB, 18 ms; 19 saves 3 % for
+  1.3 s), brotli 4 (1.65 MB, 75 ms; 11 saves 4 % for 6.5 s, and on boto3 levels 5 to 9 came out
+  larger than 4). Documents change with every publish, and each version is coded once.
+
+What the clients send, from their source: npm (minipass-fetch) `gzip,deflate` and decodes `br`
+only when it asked for it; pnpm 12 (reqwest with its gzip and zstd features) gzip and zstd, and uv
+(gzip, deflate and zstd) those three; pip (requests over its vendored urllib3 2.8) `gzip, deflate`, plus `zstd` on Python
+3.14; apt none (and it decodes nothing); containerd `zstd;q=1.0, gzip;q=0.8, deflate;q=0.5` for
+layers, which are never coded here. pip asks files with `identity` and reads them undecoded; uv
+and Poetry decode whatever `Content-Encoding` says, hence the rule above. Verdaccio compresses
+every JSON answer on the fly per request (and had to stop re-gzipping tarballs, which mime-db
+called compressible); nginx's `gzip_static` serves a stored `.gz` and its `gunzip` filter decodes
+for clients without gzip, clearing `Content-Length` and `Accept-Ranges` and weakening the
+`ETag`; squid keeps one object per `Vary` value; Zot never codes blobs or manifests. This
+design stores each coding once, like `gzip_static`, decodes like `gunzip`, and keeps one entry
+per key with its variants beside it rather than one object per `Accept-Encoding` value.

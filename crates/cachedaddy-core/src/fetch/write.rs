@@ -54,7 +54,7 @@ use super::spool::Spool;
 use super::stream::{next, unfold};
 use super::{Inner, spool_body, with_outcome};
 use crate::body::Body;
-use crate::handler::{Response, Verbatim};
+use crate::handler::Response;
 use crate::route::Route;
 
 /// How long an upload lives unused: each of its requests renews it, so it bounds the time
@@ -275,7 +275,7 @@ impl Inner {
             }
         }
         // Worded by the protocol already: the router's error wording leaves it alone.
-        response.extensions_mut().insert(Verbatim);
+        response.body_mut().note_mut().verbatim = true;
         Ok(with_outcome(response, "write", None))
     }
 

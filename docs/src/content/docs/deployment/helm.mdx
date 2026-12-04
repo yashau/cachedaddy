@@ -1,0 +1,75 @@
+---
+title: "Helm chart"
+description: "The Helm chart, and running on IPv6-only Kubernetes."
+sidebar:
+  order: 1
+---
+
+`deploy/helm/cachedaddy` (its README and `values.yaml` are the reference): a Deployment, a
+Service, optionally an Ingress, an admin Service and a ServiceMonitor; the configuration as YAML
+rendered to TOML in a ConfigMap; secrets from existing Secrets as `secretKeyRef` variables or
+files mounted for `<key>_file`; a PersistentVolumeClaim at `/var/lib/cachedaddy` for the
+single-node stores. One workload kind for both shapes: a Deployment with `Recreate` for one pod
+on its own volume, a rolling update for replicas. It refuses more than one replica unless blobs
+are in S3 and metadata and leases in PostgreSQL, refuses an admin listener the probes cannot
+reach, and derives the termination grace period from `shutdown.grace` plus the preStop sleep.
+With `internal.enabled` each pod runs the internal listener (`internal.port`, never on the client
+Service) and names its own address in its leases through `CACHEDADDY_INTERNAL__ADVERTISE`: its
+pod IP from the downward API (`internal.advertise: podIP`, the default; IPv4 or IPv6, passed
+bare so cachedaddy adds the port and an IPv6 address's brackets), or its name under the headless
+Service `<release>-internal`, which publishes pods before they are ready (`advertise: dns`, with
+the pod's `subdomain`; for certificates issued for names). `service.ipFamilyPolicy` and
+`service.ipFamilies` set the families of all three Services (see *IPv6-only Kubernetes*).
+The shared secret comes from an existing Secret (`internal.secret.name`, `key`, and `rotatingKey`
+while rotating), mounted `0440`; TLS from a cert-manager-shaped Secret (`internal.tls`); an
+optional NetworkPolicy lets only the release's pods reach the internal port. The chart refuses
+`internal.enabled` without PostgreSQL leases or without the Secret.
+`mise run lint:k8s` lints it, renders it with each values file in its `ci/` directory, checks the
+renderings against the Kubernetes 1.30 and 1.34 schemas, and checks that each file in
+`ci/fail/` is refused with the expected reason.
+
+Run on k3s 1.34 on a test VM: the single-node shape (local-path volume, a NodePort, a header
+from a Secret file and an override from `secretKeyRef`) served misses and hits to another VM,
+ran as 65532 with a read-only root, no capabilities and seccomp, and on deletion slept, drained
+and delivered a download in flight whole; the replicated shape (two pods, RustFS and PostgreSQL)
+answered 20 concurrent requests for one new file, spread over both pods, with one upstream fetch.
+A Secret mounted with `defaultMode: 0400` was readable too: the kubelet adds the group's read
+bit for the pod's `fsGroup`, so the files are `0440`, owned by root and that group.
+
+## IPv6-only Kubernetes
+
+A cluster whose pods and Services have IPv6 addresses alone (single-stack IPv6) needs these
+values and nothing else; the defaults of every other key hold:
+
+```yaml
+service:
+  ipFamilyPolicy: SingleStack     # PreferDualStack with [IPv6, IPv4] on a dual-stack cluster
+  ipFamilies: [IPv6]
+internal:
+  enabled: true                   # pods stream to each other by their IPv6 pod IPs
+  advertise: podIP
+  secret: {name: cachedaddy-internal}
+config:
+  listener:
+    - address: "[::]:8080"
+      trusted_proxies: ["fd00:10:42::/56"]   # the ingress controller's pod network
+  cache:
+    - name: pypi
+      type: pypi
+      hosts: ["pypi.cache.example.org"]
+      upstream: "https://pypi.org/simple/"
+      fetch:
+        nat64_prefixes: ["2001:db8:64::/96"]   # only for a network-specific NAT64 prefix
+```
+
+The admin, client and internal listeners are on `[::]`, so the kubelet's probes, the
+ServiceMonitor's scrapes (through the admin Service) and the pods' streams reach each pod at its
+IPv6 address; the leases name `http://[<pod IP>]:9465`, and the replicas sign that authority.
+Upstreams with IPv4 addresses alone are reached through the cluster's DNS64 and NAT64: the dialer
+takes the AAAA records DNS64 synthesises, and the redirect guard judges an address under
+`64:ff9b::/96`, or under a prefix in `fetch.nat64_prefixes`, as the IPv4 address it translates
+to (see [*IPv6*](/network/ipv6)). The cache does not send upstream fetches through an HTTP proxy (`HTTPS_PROXY` is
+not read for them), so a cluster whose only egress is a proxy cannot reach IPv4-only upstreams.
+PostgreSQL and S3 given by IPv6 literal (`host = "2001:db8:5::20"`,
+`endpoint = "http://[2001:db8:5::10]:9000"`, path style) or by a name with AAAA records alone
+work as on IPv4.

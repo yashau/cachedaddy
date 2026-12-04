@@ -1,4 +1,4 @@
-//! How clients use an apt cache (design.md, *apt*).
+//! How clients use an apt cache (the docs, *apt*).
 
 use cachedaddy_api::{ApiPath, ClientBase, ClientSetting, Description};
 
@@ -33,7 +33,7 @@ pub(crate) fn describe(config: &AptConfig, base: &ClientBase) -> Description {
     }
     Description {
         title: "apt repository mirror".to_owned(),
-        reference: "apt",
+        reference: "ecosystems/apt",
         clients,
         credentials: vec![ClientSetting::in_file(
             "apt (mode 0600)",

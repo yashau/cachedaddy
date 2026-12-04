@@ -1,0 +1,151 @@
+---
+title: "Minimum release age"
+description: "Holding back versions published less than a set time ago, per ecosystem, as a supply-chain defence."
+sidebar:
+  order: 9
+---
+
+A supply-chain defence: a version published less than a cache's `min_age` ago is held back.
+Malicious versions of popular packages are often found and removed soon after they are
+published; holding new versions back for a few days means a fleet installs only versions that
+have been public that long. Each client has a setting of its own for this, in its own unit (npm's
+`min-release-age`, pnpm's `minimumReleaseAge`, uv's `exclude-newer`); a cache-side policy covers
+every client and tool behind it at once.
+
+**What is held.** Two things, so that both ways of installing are covered:
+- *Listings* (a packument, a project page, an index file, a module's version list, a package's
+  metadata) are served without the held versions. A resolver given a range then picks the
+  newest version old enough, as if the new one did not exist yet; a pointer to a held version
+  (npm's `latest`, Go's `@latest`) moves to the newest version left.
+- *Artefacts* of a held version (a tarball, a wheel, a crate, a module zip, a dist archive) are
+  refused, since an install from a lockfile reads no listing. The status is the protocol's
+  (`Protocol::withheld_status`): 404, which clients read as "no such version", except Go's 403,
+  since after a 404 or 410 the go command goes on to the next `GOPROXY` entry, and its default
+  `,direct` would fetch the version from its origin. The message says what is held and why.
+
+**Configuration.** A cache's `min_age` table, each key falling back to the top-level `[min_age]`:
+
+| Key | Default | Meaning |
+|---|---|---|
+| `age` | none (`[min_age]`'s) | how long after its release a version is held; `0ms` holds nothing |
+| `mode` | `enforce` | `enforce`, or `report`: judge, log and count exactly as enforcing would, but serve everything (for trying a policy out) |
+| `exempt` | `[]` | packages never held, as patterns of the protocol's package names: `*` any run of characters but `/`, `**` any run (`@myorg/*`, `github.com/myorg/**`) |
+| `packages` | `{}` | an age of its own per package, which wins over `exempt` and `age`; `0ms` exempts one |
+
+`[min_age]` takes `age` and `mode`, and applies to every cache whose protocol supports a minimum
+release age (npm, PyPI, crates, Go, Composer, RubyGems, conda, Hex and pub); a protocol without release times (OCI, apt,
+TUF, git, the generic cache) ignores it. Names are matched in the protocol's own normal form
+(`Protocol::package_name`: a Python project's PEP 503 form, a crate's lowercase), the
+configuration's names put in it too. It reloads with SIGHUP, like the rest of a cache.
+
+```toml
+[min_age]
+age = "3d"
+
+[[cache]]
+name = "npm"
+type = "npm"
+hosts = ["npm.cache.example.org"]
+min_age = { exempt = ["@myorg/*"], packages = { "left-pad" = "7d" } }
+```
+
+**How it is judged** (`crates/cachedaddy-core/src/min_age.rs`, pure, run under Miri;
+`crates/cachedaddy-core/src/fetch/aged.rs`). A cache with a policy asks its protocol what each
+request is (`Protocol::aged`, pure like `classify`): a `Listing` of a package (or of several
+packages' versions, its `package` empty: a conda subdir's repodata, whose times are read as far
+back as the longest age that applies, each version then judged by its own package's age, named by
+`Protocol::version_package`), read from the plan's own document or from another of the cache (`source`: npm's full packument, the only one
+with release times, for a request for the abbreviated one), in a `view` (the shape served, part of
+the filtered entry's key); or an `Artefact` of a package's version, with the document that dates
+it (`listing`). The core then:
+
+1. *Reads the document* as it reads a dependency (see [*The fetcher*](/concepts/fetcher/overview)): served to itself as to a
+   client (cached, coalesced, revalidated past its TTL, stale on upstream failure), read whole
+   within the memory cap.
+2. *Reads the times* (`Protocol::release_times`, on the blocking pool). A protocol may ask for
+   further documents first (`Releases::more`), which the core fetches the same way, eight at a
+   time, at most 512 for one listing, and hands back: Go dates a version list by each version's
+   `.info`. A version the protocol names with no readable time is held. A document whose times
+   cannot be read is answered 502: a listing is never served unfiltered, an artefact never
+   unjudged.
+3. *Judges* each version: held while `now < released + age`.
+4. *Filters* (`Protocol::withhold`, on the blocking pool), also when nothing is held, so a view
+   other than its source is still written; `Error::NotFound` (what the request names is itself
+   held, as a Go query or an npm version document) is answered with the withheld status.
+
+**The filtered entry.** The result is stored as an entry of its own, `<document's key>#min_age= <age in ms>ms[#view=<view>]`, with its codings derived like a rewrite's, so each age and view
+has its own and the document itself stays the entry clients without a policy read. It records the
+digest of the document it came from, that document's fetch time and when its first held version
+matures (`cachedaddy-*` fields, never served). A request is served from it with two index lookups
+while the document is fresh, still the one it was made from, and nothing held has matured; past
+that the document is read again (revalidated if stale), and an unchanged one renews the filtered
+entry, while a changed one, or a maturity passed, makes it again. Its `ETag` is its digest, or
+the protocol's own for clients that check the bytes against it (`Protocol::written_etag`: a
+RubyGems info file's MD5, as Bundler 2.4 checks it), so a client's `If-None-Match` gets 304 until
+its bytes change; its `Last-Modified` is when its bytes
+last changed (kept across remakes that come out the same), so a client asking with
+`If-Modified-Since` (Composer) also sees a version that matured while the document stayed the
+same. It is fresh (`Cache-Control: max-age`) no longer than the document, nor past the first
+maturity. One request at a time makes a given filtered entry; the others wait and serve it.
+
+**Artefacts** are judged before their fetch: by the time the request carries (a Go
+pseudo-version names its commit time), else by the time recorded with the artefact's entry when
+it was committed (`cachedaddy-released`, never served), so a hit costs no listing, else by the
+listing. A version the listing does not name is of unknown time: held, unless the protocol says
+its registry leaves files undated by design (`Protocol::undated`: conda lets them through). An
+artefact cached before
+the policy (or a stricter one) was set is judged like any other; nothing already stored is
+served unjudged.
+
+**Report mode** judges listings once per change of their document or maturity (remembered in
+memory) and artefacts on every request, logs what enforcing would hold
+(`min_age report: ...`), counts it with `mode="report"`, and serves everything as without a
+policy.
+
+**Observability.** `cachedaddy.min_age.withheld` counts, with `cache`, `ecosystem`, `mode` and
+`what`: `version` (left out of a listing, counted when its filtered entry is made), `artefact`
+(a download refused) and `listing` (a document naming only a held version refused). Each
+filtered listing and each refusal is logged at INFO with the package and versions. The access
+line has `min_age` (`filtered` or `withheld`) and `min_age_held` (how many versions it held
+back), and `result` `filtered` or `withheld`.
+
+**Per ecosystem.**
+
+| Ecosystem | Listings (times from) | Artefacts (dated by) | Choices |
+|---|---|---|---|
+| npm | `/<name>` both forms, `/<name>/<version or tag>`, `/-/package/<name>/dist-tags`, all served from the full packument (`time.<version>`; the abbreviated one has none) | tarballs (version from `<name>-<version>.tgz`) and attestations (`<name>@<version>`), by the full packument | the abbreviated packument is built from the full one: per version the fields the registry's docs list for the abbreviated format, empty dependency maps left out and `hasInstallScript` from `scripts`, as registry.npmjs.org writes it (compared field by field on 8 real packuments); `latest` moves to the newest version left that is no newer than it and not a pre-release (else a pre-release, else it goes), so a tag never moves to a version its maintainers did not tag; another tag naming a held version goes (`npm install x@next` then fails as for an unknown tag); a version document for a held version is 404; pre-releases are held like any version |
+| PyPI | project pages, HTML and JSON (each file's `upload-time`, PEP 700, from the JSON page; an HTML page is dated by the JSON page of its project, fetched through the cache) | `/files/...` and its `.metadata` and `.asc`, by the JSON page | judged per file, not per release: a new wheel added to an old release is held alone, as uv's `exclude-newer` judges files; `versions` (PEP 700) is left as listed; an index without a JSON form, or without `upload-time`, cannot be judged: 502 |
+| crates | index files (`pubtime` per line) | crate files, by the index file | lines dropped byte for byte; yanked lines judged like the rest; a line without `pubtime` is held |
+| Go | `@v/list` (each version's `.info`, from the newest down to the newest release old enough), `@latest` (its own `Time`; when held, retargeted to the newest version left from the list), a query's `.info` | a canonical version's `.info`, `.mod` and `.zip`, by its `.info`; a pseudo-version by the time in its name | 403 for anything held; a pseudo-version is held like a release (a commit made an hour ago is as new as a tag); `Time` is the commit's; versions below the newest old release are listed undated and judged only when asked for |
+| Composer | `/p2/<vendor>/<name>.json` (each version's `time`) | dist mirror requests, by the metadata file | expanded, filtered and minified again (composer/metadata-minifier's format); dev versions (`~dev.json`, branches) not judged (the owner's decision, 2026-11-30): a branch is not a release, and its `time` is only its last commit's; Composer fetches a refused archive from `dist.url` itself, so the listing filter is what holds it back |
+| RubyGems | `/info/<gem>` (each line's `created_at`, the compact index's version 2 format) | gems and gemspecs, by the info file | judged per line, so each platform of a version on its own; lines dropped byte for byte; the written file's `ETag` is its MD5 and its `Repr-Digest` its SHA-256, which Bundler checks; `/versions` is served as upstream wrote it (filtering it would need every gem's info file, and would break its appends), so its MD5 for a gem with a held version differs from the info file served and Bundler asks for that file again on each run (304); a line without `created_at` (a server of the version 1 format) is held, where Bundler's own cooldown lets it through |
+| conda | a subdir's `repodata.json` and `current_repodata.json`, plain, `.zst` and `.bz2` (each record's `timestamp`), a listing of every package's files, each judged by its own package's age; the shard index and `repodata.jlap` are withheld (404), so clients read repodata | packages (`.conda`, `.tar.bz2`), each file by its record's `timestamp` in its package's shard, found through the subdir's shard index | judged per file, like PyPI; refused with 404; held files' members dropped from `packages` and `packages.conda` as the document streams, every other byte kept, and the document written again in the form it came in (zstd at level 3, bzip2 at its default); a record without a `timestamp` (about 4 % of conda-forge's, all old builds) is let through, never held, and so is a package its shard does not name or of a channel without shards; a filtered shard would no longer match the SHA-256 that names it, which clients check, and the index has no times to tell which shards to rewrite, so sharded repodata is withheld instead |
+| pub | `/api/packages/<package>` and a version's own document (`/api/packages/<package>/versions/<version>`), each version's `published` | archives, by the listing | `published` is pub.dev's own (the repository spec does not name it), so a version without it is let through, never held, and a repository that sends none dates nothing; one whose `published` is not an RFC 3339 time is held; held versions are dropped from `versions`, every byte of the others kept; a held `latest` becomes the newest version left (one not retracted before one that is, a release before a pre-release); a listing left with no version, and a held version's document, are 404 in the spec's error object |
+
+**On the test VMs** (`tests/e2e/min-age.sh`, 2026-11-30, a 3-day age, the AWS SDKs): through the
+cache with the policy npm and pnpm resolved `@aws-sdk/client-s3` 3.1178.0 (released 2026-11-25)
+and without it 3.1181.0 (that morning); pip and uv `boto3` 1.44.12 against 1.44.15; cargo
+`aws-sdk-s3` 1.162.0 against 1.163.0; go `github.com/aws/aws-sdk-go-v2/service/s3@latest`
+v1.116.1 against v1.117.0; Composer `aws/aws-sdk-php` 3.408.0 against 3.409.1. An exact pin of
+the newest failed in each (npm `ETARGET`, pnpm `ERR_PNPM_NO_MATCHING_VERSION`, pip "No matching
+distribution", uv "no version of boto3==1.44.15", cargo "failed to select a version", go `403
+Forbidden` on the `.info`, Composer "could not be resolved"). pnpm 12 holds versions back by
+itself too: without the cache's policy it resolved 3.1179.0, not the newest, until its own
+`minimum-release-age` was set to 0.
+
+**Limits.** Times come from the registry and are unsigned; a registry that lies about them
+defeats the policy, and one that gives none (an HTML-only Python index, a cargo registry without
+`pubtime`, a gem server without `created_at`) cannot be judged and holds everything. Go's time is a commit's, not the tag's push. A
+client that fetches an archive from its origin itself (Composer falls back to a package's
+`dist.url` when the mirror refuses it) is out of the cache's reach; the listing filter keeps a
+resolution from choosing it.
+
+**No bypass header** (the owner's decision, 2026-11-30): a header that lets a request past the
+policy could be sent by any client, which would undo it for everyone who learns of it. An urgent
+fix that must be installed before it matures gets a `packages` entry (`"<name>" = "0ms"`, or a
+shorter age) and a reload (SIGHUP).
+
+**Replicas.** Each replica judges a request before it starts or joins a fetch, its own or one
+another replica leads ([*Streaming between replicas*](/concepts/replicas)), so a held artefact is never streamed from
+another replica either, whatever that replica's own policy; and an artefact another replica
+stored is judged by its recorded release time, or its listing, like any other.

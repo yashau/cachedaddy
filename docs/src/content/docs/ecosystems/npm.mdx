@@ -1,0 +1,145 @@
+---
+title: "npm"
+description: "A read-only pull-through cache of an npm registry for npm, pnpm, Yarn and Bun."
+sidebar:
+  order: 2
+---
+
+`cachedaddy-proto-npm`, `type = "npm"`: a read-only pull-through cache of an npm registry
+(registry.npmjs.org by default, or any registry with its API), R3. Pure configuration and
+classification; the core does revalidation, stale on failure, coalescing and negative caching.
+[examples/npm.toml](https://github.com/yashau/cachedaddy/blob/main/docs/examples/npm.toml) is a complete configuration, checked by `check-config` in
+the tests.
+
+| Key | Default | Meaning |
+|---|---|---|
+| `upstream` | `https://registry.npmjs.org` | the registry's base URL (`http` or `https`, a host, an optional path; no query, fragment or credentials) |
+| `metadata_ttl` | `30m` | how long packuments, version documents, dist-tags, the signing keys and attestations are fresh before they are revalidated |
+| `negative_ttl` | `1m` | how long an upstream 404 or 410 is remembered; the core's `fetch.negative_ttl` overrides it |
+| `online` | `pass-through` | audit, search and ping: `pass-through` forwards them uncached, `refuse` answers 404 without asking upstream |
+
+A private registry's token goes in the core's `fetch.headers` (`authorization = "Bearer ..."`,
+or `Basic` for registries that take it), a `Secret` sent only to the upstream's own origin; the
+core strips `authorization` from a protocol's own fields, so a plugin key could not send it.
+Anyone the cache admits reads what the token can: such a cache wants an `allow` list or auth.
+
+A run of slashes in a request path counts as one (`//pnpm` is `/pnpm`, as a registry URL with a
+trailing slash makes clients send): the key and the upstream URL use the single-slash path.
+
+**Requests.** Names are what validate-npm-package-name accepts (legacy capitals and `~'!()*`
+included), at most 214 characters, never starting with `.` or `_` (CouchDB's own paths). A
+scoped name's `/` may be plain or encoded (`/@types/node`, `/@types%2fnode`, `%2F`): npm writes
+`%2f` (npm-package-arg's `escapedName`), pnpm and Verdaccio `%2F`, Yarn 2+ `%2f`; all are one
+entry. The same holds below `/-/package/` and in an attestations path, where npm sends
+`@scope%2fname@1.0.0` and pnpm 12 `@scope/name@1.0.0` (seen on the test VMs). An encoded `/` anywhere else, `%00`, `\` or a bad escape is 400; anything else that is
+not a package path is 404.
+
+| Request | Class | Key | Upstream |
+|---|---|---|---|
+| `GET /<name>`, `Accept` naming `application/vnd.npm.install-v1+json` (q > 0) | mutable, rewritten | `/<name>#install-v1` | `/<escaped name>`, npm's own `Accept` (`…install-v1+json; q=1.0, application/json; q=0.8, */*`) |
+| `GET /<name>`, any other `Accept` (Yarn 2+ sends none) | mutable, rewritten | `/<name>` | `/<escaped name>`, `Accept: application/json` |
+| `HEAD /<name>` | as GET, but any `Accept` that allows the abbreviated form (none, `*/*`, `application/*`) gets it | | |
+| `GET /<name>/<version or tag>` | mutable, rewritten | `/<name>/<version>` | `/<escaped name>/<version>` |
+| `GET /<name>/-/<file>` (more segments allowed, as some registries put the scope there) | immutable | `/<name>/-/<file>` | the same path, the scope's `/` plain, as `dist.tarball` writes it |
+| `GET /-/package/<name>/dist-tags` | mutable | `/-/package/<name>/dist-tags` | `/-/package/<escaped name>/dist-tags` |
+| `GET /-/npm/v1/keys`, `GET /-/npm/v1/attestations/<name>@<version>` | mutable | the path, scope decoded | the path, scope `%2f` |
+| `POST /-/npm/v1/security/advisories/bulk`, `…/audits/quick`, `…/audits`; `GET /-/v1/search`, `GET /-/ping` | pass-through (or 404 with `online = "refuse"`) | | the path and query, with the client's `Accept`, `Content-Type` and `Content-Encoding` (npm gzips audit bodies) |
+| `PUT`/`POST` anything else (publish, login, `dist-tag add`, deprecate, unpublish's `PUT`) | 405 with `Allow: GET, HEAD` and `{"error": "unsupported: this npm cache is read-only: ..."}`, never asked upstream (R43) | | |
+| any other `/-/` path (whoami, tokens, orgs, teams, hooks, `/-/all`) | 404, never asked upstream | | |
+
+Writes are 405 rather than 400 for npm's own sake. npm-registry-fetch prints a failed request as
+`<status> <reason> - <METHOD> <url>`, then ` - <error>` when the body is JSON with an `error` (or
+`message`), and nothing of a plain-text body, so a refused `npm publish` reads `405 Method Not Allowed - PUT https://npm.cache.example.org/<name> - unsupported: this npm cache is read-only: ...`.
+A 400 misled: npm-profile's legacy login turns an `E400` from `PUT /-/user/org.couchdb.user:<name>`
+into `There is no user with the username "<name>"`; its web login takes any 4xx as "not
+supported" and falls back to that `PUT`. Only the 405 is worded as JSON; other errors keep the
+core's text.
+
+The two packument forms are two entries because they are two documents at one URL; each is
+served with `Vary: Accept` (as the registry does), so a client's HTTP cache (npm's
+make-fetch-happen) keeps them apart and `npm view` after an install still sees the full
+document. Which form a client asks for: pnpm, Yarn and bun the abbreviated one; npm 11 the full
+one as it resolves (Arborist's `#fetchManifest` passes `fullMetadata: true` to pacote, so
+typescript costs it 16 MB plain, 2 MB gzipped, against 8.8 MB and 1.7 MB) and the abbreviated
+one only to fill in a lockfile entry that lacks metadata. A cache that npm 11 filled so holds
+no abbreviated packument: the first request for one is a first fetch, not a refetch. That was
+the "fresh packument fetched again" seen on the test VMs (2026-11-29): a `curl` asking for
+typescript's abbreviated form after npm had cached only the full one. Each access line names
+the entry it is about (`key`) and when it was fetched (`fetched_at_ms`), and a miss that
+replaced a stale entry when that one was (`stale_fetched_at_ms`; absent for a first fetch), so
+the two cases read apart. Package paths take no query. The stats group is the package name.
+
+**Rewrite.** Packuments' `versions.*.dist.tarball` and a version document's `dist.tarball` are
+the only strings changed; every other byte (layout, key order, `integrity`, `shasum`,
+`signatures`) stays as upstream sent it. A URL is rewritten to `base_url` plus its path below the
+upstream when it is on the upstream (same host without case, the scheme's default port written
+or not, `http` or `https`, under the upstream's path), has no query or fragment, and its path
+below is a tarball path (`/<name>/-/...`). Anything else (a tarball on another host or in
+another layout) is left alone and the client fetches it from where it points. The registry's
+signatures sign `<name>@<version>:<integrity>`, not the URL, so `npm audit signatures` still
+verifies; attestations are fetched by npm from the configured registry, so their URLs need no
+rewrite. A document that is not JSON (or nests deeper than 128) is answered 502.
+
+**Integrity.** npm publishes SHA-512 (`dist.integrity`) and SHA-1 (`dist.shasum`), never SHA-256,
+and a tarball request names neither unless the client is pacote: npm 7 and later send the
+integrity they have from the packument or the lockfile as `pacote-integrity` (an SRI, pacote's
+`remote.js`), and the cache verifies the tarball against it (`request_checksums`) before storing
+it. npm 6 (pacote 9) sends none, nor do Yarn 1, Yarn 2+, pnpm and bun (none of their sources
+names it). For those, a tarball miss reads its package's packument from the cache
+(`checksum_documents`, read when stored: the abbreviated one, else the full one, through the
+alias the request came by, fresh or stale, or being fetched for a client already) and verifies
+the tarball against
+`versions.<version>.dist.integrity`, or `dist.shasum` for a version older than integrity; the
+version is the file name's (`<name>-<version>.tgz`), and only when that version's `dist.tarball`
+is the file asked for. The packument is scanned once without being built (every other member
+skipped as it is read), within its size of the memory cap: typescript's 8.8 MB abbreviated one
+costs one pass, on a miss only. It is never fetched for this (the owner's decision, 2026-11-30): an install without a lockfile has
+the packument cached by then, while one from a lockfile asks for none first (Yarn 1 and bun ask
+for none at all; pnpm 12's frozen install sends its `HEAD /<name>` per package seconds after the
+tarballs), and fetching one per tarball would cost the registry more than the tarball (on the
+test VMs packuments were most of a cold install's bytes). Such a tarball is checked by length,
+as before, and every client verifies the `integrity` itself. On the test VMs (the e2e project,
+an empty cache each run): pnpm, Yarn 1 and bun without a lockfile had every tarball verified
+from its packument (290, 341 and 290), with the same server CPU as without the check (16.5 s
+against 16.1 s for pnpm); npm sent `pacote-integrity` for all 289; from a lockfile, Yarn 1 and
+bun had none verified and pnpm 58 of 294. A published version's integrity never changes (the registry never lets a
+name and version be published twice), so a stale packument names it as well as a fresh one.
+
+**Compression.** Packuments, version documents, dist-tags, the signing keys and attestations
+are compressible (`compressible`: every mutable plan); tarballs never are. The registry answers
+in the coding it picks from `zstd, br, gzip`; npm, which accepts only `gzip,deflate`, gets gzip,
+stored or derived, and pnpm 12, which accepts zstd, gets zstd (see [*The fetcher*](/concepts/fetcher/overview), *Compression*). What it costs npm, measured on the test VMs (a 40 Gbit/s link between them; 10 warm runs each,
+interleaved with the same build serving packuments plain): a warm `npm install` without a
+lockfile (365 packages, an empty client cache) took a median of 10.6 s (9.8 to 11.7) against
+9.4 s (8.5 to 10.5), because npm spent 1.9 s more CPU inflating 435 MB of gzip (11.2 s against
+9.4 s of user time); the server spent less (0.41 s against 0.68 s of CPU, and no decoding in its
+profile: it serves the stored gzip variant as it is). The coded answers moved 111 MB instead of
+435 MB, so below about 1.4 Gbit/s between client and cache they are the faster ones as well, and
+`npm ci` from a lockfile, which asks for no packument, took 3.4 s either way.
+
+**Clients**, with only the registry URL set:
+
+| Client | Setting |
+|---|---|
+| npm | `npm config set registry https://npm.cache.example.org/`, or `registry=` in `.npmrc`, or `npm_config_registry`. Lockfiles made against registry.npmjs.org install unchanged: npm's `replace-registry-host` (default `npmjs`) points their `resolved` URLs at the configured registry |
+| pnpm | `registry=` in `.npmrc` (pnpm's settings docs: only auth, registry, TLS and proxy settings are read from `.npmrc`); its lockfile records no URL for registry packages |
+| Yarn 1 | `yarn config set registry https://npm.cache.example.org/`, or `registry "..."` in `.yarnrc` |
+| Yarn 2+ | `npmRegistryServer: "https://npm.cache.example.org"` in `.yarnrc.yml` (or `YARN_NPM_REGISTRY_SERVER`); a plain `http` cache also needs its host in `unsafeHttpWhitelist` |
+| bun | `[install] registry = "https://npm.cache.example.org/"` in `bunfig.toml`; its lockfile then records each tarball's URL, where it writes `""` for the default registry |
+| corepack | `COREPACK_NPM_REGISTRY` (not tested) |
+
+**Checked** on 2026-11-29: the registry API docs (`GET /{package}`, `/{package}/{version}`,
+`/-/v1/search`; tarballs at `<name>/-/<name>-<version>.tgz`); the package metadata docs (the
+abbreviated form by `Accept: application/vnd.npm.install-v1+json`, full without; `dist.integrity`
+SRI, `dist.shasum` SHA-1); npm's audit docs (`POST /-/npm/v1/security/advisories/bulk`,
+`/-/npm/v1/keys`) and config docs (`registry`, `replace-registry-host`); npm-package-arg
+(`escapedName` replaces the scope's `/` with `%2f`); pacote (`corgiDoc` and `fullDoc` Accept
+values, `pacote-integrity` on tarballs, attestations fetched from the configured registry's host);
+npm's own source for dist-tags (`/-/package/<escaped>/dist-tags`), ping, search and whoami;
+npm-registry-fetch (`content-encoding: gzip` bodies, its headers); pnpm 12 (the corgi `Accept`,
+`%2F`), Yarn 2+ (no `Accept`, `If-None-Match` and `If-Modified-Since` from its metadata cache,
+tarballs at `/@scope%2fname/-/...` with a plain-`/` retry) and Verdaccio (two-minute default
+`maxage`; issues 438, 2905, 3366, 6115); registry.npmjs.org answers packuments with
+`Vary: accept-encoding, accept`, an ETag and `Cache-Control: public, max-age=300`. pnpm 12's
+`HEAD /<name>` with `Accept: */*` and its attestation reads on every frozen install were seen on
+the test VMs (`tests/e2e/npm.sh`).

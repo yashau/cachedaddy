@@ -1,7 +1,7 @@
 # A Terraform and OpenTofu registry cache on one node: filesystem blobs, redb metadata, with a
 # git cache for the modules the registries keep on GitHub. `cachedaddy check-config --config
 # docs/examples/terraform.toml` prints it resolved, defaults filled in. The reference is
-# design.md, "Terraform and OpenTofu".
+# the docs, "Terraform and OpenTofu".
 #
 # The provider mirror protocol is HTTPS only: both CLIs refuse a mirror URL of any other scheme.
 # Clients set, in ~/.terraformrc (terraform) or ~/.tofurc (tofu):

@@ -1,0 +1,216 @@
+---
+title: "ACME"
+description: "Certificates ordered and renewed by ACME over DNS-01."
+sidebar:
+  order: 1
+---
+
+- **ACME**: `[acme]` names the CA and account, each `[[certificate]]` a set of names, and a
+  listener takes one with `tls.certificate = "<name>"`. Every replica runs one task per
+  certificate:
+  - *Storage.* The account (its URL and key, keyed by the SHA-256 of the directory URL), each
+    certificate (what was ordered: directory, names, profile; the chain and its PKCS#8 key, PEM)
+    and each certificate's failed orders in a row are JSON documents in the metadata store's
+    state (`state`/`put_state`: keys `acme/account/<sha256>`, `acme/certificate/<name>`,
+    `acme/failures/<name>`; redb's `state` table, PostgreSQL's `state` table from migration
+    0002). So a single node keeps them in its data directory, replicas on PostgreSQL share them,
+    and a restart serves the stored certificate before anything touches the network. Keys are
+    as safe as the metadata store's file or database.
+  - *When to order.* At once when nothing is stored, or the stored certificate's names,
+    directory or profile differ from the configuration, or it has expired. Otherwise at a time
+    chosen uniformly in the CA's renewal window (ARI, RFC 9773), asked again as its
+    `Retry-After` says (1 minute to 12 hours), but never later than a sixth of the lifetime before
+    expiry (15 days of 90), so failed orders are retried in time; without ARI, when a third of the
+    lifetime is left (half, under ten days). A renewal names the certificate it `replaces`, retried without it if
+    the CA refuses. A task looks at its certificate at least every 12 hours.
+  - *One replica orders.* A task whose certificate is due asks the coordinator for the lease
+    `acme`/`certificate/<name>` (part `i64::MAX`, the largest PostgreSQL's lease table stores,
+    which no fetch reaches), renews it halfway to each
+    expiry while it orders, and abandons the order if the lease is lost. A replica finding the
+    lease held looks again 15 s later and picks the new certificate up from the store. Every task
+    also re-reads the store at least once a minute (`PICK_UP`) between its own looks, so a
+    certificate another replica renewed is served everywhere within about a minute: behind a
+    load balancer, replicas do not serve different certificates for hours.
+  - *An order.* For each authorisation: the challenge name `_acme-challenge.<name>` is followed
+    through its CNAMEs (`follow_cname`, on by default) through the `resolvers` (else
+    `/etc/resolv.conf`), the zone found from the SOA, the record created by the certificate's
+    provider beside any at that name (a name and its wildcard share one), and every
+    authoritative nameserver of the zone (its NS records, or `nameservers`) asked without
+    recursion until it serves the value, for `propagation_timeout`, unless the provider declares
+    that it reports propagation itself (`Dns01Needs::reports_propagation`, as Route 53's `INSYNC`). Only then is the CA asked to
+    validate. instant-acme makes the key and CSR with rcgen (ECDSA P-256), and every record
+    created is deleted afterwards, whether the order passed, failed or was abandoned at shutdown (for up to
+    10 s).
+  - *Swapping.* Each certificate is a rustls resolver (`Certificates` in core) whose
+    `CertifiedKey` is replaced atomically; listeners hold the resolver, so the next handshake
+    gets the new certificate while open connections keep theirs, and a reload's new listeners
+    take the same resolvers. A listener naming a certificate not issued yet refuses handshakes
+    until it is.
+  - *Failures.* A failed order keeps the certificate served and stored, records the error, and
+    is retried after 1 minute, 10, 100, then every 6 hours (Let's Encrypt allows five failed
+    authorisations per name per hour). Metrics: `cachedaddy.acme.orders` (by certificate and
+    `result`), `cachedaddy.acme.failures` (in a row) and `cachedaddy.certificate.not_after`.
+  - `[acme]`, `[[certificate]]` and `[[dns]]` are restart-only.
+  - *Providers* are plugins on `Dns01Provider` (`cachedaddy-api`): only the API calls, typed
+    errors, and what they declare (`needs`). One crate and one cargo feature each, registered by
+    one line; each passes the `dns01` conformance suite against a fake of its service.
+    [Writing a DNS provider](/development/dns-providers) is the guide to writing one.
+  - *Cloudflare* (`type = "cloudflare"`): TXT records through its API v4 with an API token;
+    the zone by `zone_id` or looked up by name (the zone the core found, then each other name
+    the record is under, the first the token sees); an identical record counts as presented, a
+    missing one as deleted; 401, 403 and its authentication codes are `Unauthenticated`. Its
+    tokens cannot be narrower than a zone, so a token can change every record there:
+
+    ```toml
+    [[dns]]
+    name = "cloudflare"
+    type = "cloudflare"
+    api_token_file = "/run/credentials/cachedaddy.service/cloudflare"
+    ```
+  - *acme-dns* (`type = "acme-dns"`, joohoi/acme-dns): a small authoritative server for
+    challenge records with an HTTP API, the ready-made form of a delegated challenge zone.
+    Once per name, by hand: `curl -X POST https://acme-dns.example.org/register` answers an
+    account (`username`, `password`, `subdomain`, `fulldomain`), and the name's
+    `_acme-challenge` gets a CNAME to that `fulldomain`:
+
+    ```text
+    _acme-challenge.cache.example.org. CNAME d420c923-bbd7-4056-ab64-c3ca54c9b3cf.acme-dns.example.org.
+    ```
+
+    The core follows the CNAME; the provider picks the account whose `fulldomain` the record
+    is at and posts the value (`POST /update`, `X-Api-User`, `X-Api-Key`). acme-dns keeps the
+    last two values of an account and has no delete, so the provider declares
+    `Dns01Needs::rolling(2)` and its `delete` does nothing: one account serves a name and its
+    wildcard; each further name of a certificate needs its own account in `accounts`.
+
+    ```toml
+    [[dns]]
+    name = "acme-dns"
+    type = "acme-dns"
+    server = "https://acme-dns.example.org"
+
+    [[dns.accounts]]
+    fulldomain = "d420c923-bbd7-4056-ab64-c3ca54c9b3cf.acme-dns.example.org"
+    subdomain = "d420c923-bbd7-4056-ab64-c3ca54c9b3cf"
+    username = "eabcdb41-d89f-4580-826f-3e62e9755ef2"
+    password_file = "/run/credentials/cachedaddy.service/acme-dns-cache"
+    ```
+
+    Checked against acme-dns 1.0 on the test VMs: an account registered, a name's and its
+    wildcard's values posted, both served by its DNS.
+  - *Route 53* (`type = "route53"`): a value joins the TXT record set at its name by
+    `ChangeResourceRecordSets` `UPSERT` (the set read first, so records beside it stay), and
+    `GetChange` is polled every 2 s until `INSYNC`, which means every Route 53 nameserver has
+    it: the provider declares `reports_propagation` and the core skips its own check. Removing
+    it `UPSERT`s the rest, or `DELETE`s the set with its last value. Changes to a set are made
+    one at a time. Requests are signed with Signature Version 4 by a small signer on aws-lc-rs,
+    tested against AWS's published suite, rather than the AWS SDK: `aws-config` with
+    `aws-sdk-route53` resolve to 200 crates, where the provider needs 53, all already in the
+    build. Credentials: the settings, else
+    the environment, else the shared credentials file. IAM: `route53:ChangeResourceRecordSets`
+    and `route53:ListResourceRecordSets` on the hosted zone, `route53:GetChange`, and
+    `route53:ListHostedZonesByName` without `hosted_zone_id`.
+
+    ```toml
+    [[dns]]
+    name = "route53"
+    type = "route53"
+    hosted_zone_id = "Z0123456789ABCDEFGHIJ"
+    profile = "acme"
+    ```
+
+    Todo: instance roles (IMDSv2: a `PUT` for a token, then the role's credentials as JSON)
+    and IRSA (STS `AssumeRoleWithWebIdentity` with the projected token file). Each is about a
+    hundred lines, but both hand out credentials that expire within hours, so the provider
+    would have to hold refreshable credentials rather than a fixed key; left for when a
+    deployment needs it.
+  - *Delegating `_acme-challenge`.* A cache need not hold a credential for its whole zone. Delegate
+    a small zone for challenges to an authoritative server the cache may update (BIND or Knot by
+    RFC 2136 with a key scoped to that zone, or acme-dns), and point the challenge name at it with
+    a CNAME. For `cache.example.org` and `*.cache.example.org`, in the parent zone:
+
+    ```text
+    acme.cache.example.org.            NS     ns-acme.example.org.
+    ns-acme.example.org.               A      203.0.113.53
+    _acme-challenge.cache.example.org. CNAME  cache.acme.cache.example.org.
+    ```
+
+    and in the delegated zone `acme.cache.example.org` (on 203.0.113.53) the key may change TXT
+    records only:
+
+    ```text
+    zone "acme.cache.example.org" {
+      type primary; file "acme.cache.example.org.zone";
+      update-policy { grant cachedaddy-acme zonesub TXT; };
+    };
+    ```
+
+    ```toml
+    [[certificate]]
+    name = "main"
+    names = ["cache.example.org", "*.cache.example.org"]
+    dns = "challenges"
+
+    [[dns]]
+    name = "challenges"
+    type = "rfc2136"
+    server = "203.0.113.53:53"
+    tsig_key = "cachedaddy-acme"
+    tsig_secret_file = "/run/credentials/cachedaddy.service/tsig"
+    ```
+
+    The name and its wildcard share the one challenge name, so one CNAME serves both. The core
+    follows the CNAME (`follow_cname`, on by default), finds `acme.cache.example.org` from its
+    SOA, has the provider write `cache.acme.cache.example.org`, and waits for that zone's own
+    nameservers (its NS records), not the parent's. Notes:
+    - The NS delegation wins over a `*.cache.example.org` wildcard in the parent: a wildcard never
+      matches below a delegation point, and the explicit CNAME wins over it for the challenge name.
+    - The delegated server must answer on port 53, UDP and TCP, from the internet: the CA
+      validates from several public vantage points through recursive resolvers. The cache itself
+      can stay internal; it needs to reach only the server it updates, its resolvers and the CA.
+    - Cloudflare API tokens cannot be narrower than a zone, so a token there can change every
+      record of `example.org`; delegating keeps such a credential off the cache.
+    - Checked on the test VMs: BIND serving `example.test` with the CNAME and NS above and the
+      delegated zone, unbound as the CA's recursive resolver, Pebble validating through it; the
+      record went to the delegated zone and the wait asked its nameservers.
+
+    **A challenge zone at a DNS provider.** The zone need not be a subzone or self-hosted: any
+    zone the cache's provider serves will do, kept for challenge records alone, such as
+    `challenges.example.net` at Cloudflare or Route 53. Point each challenge name at a name in it:
+
+    ```text
+    _acme-challenge.cache.example.org.  CNAME  cache.challenges.example.net.
+    ```
+
+    ```toml
+    [[certificate]]
+    name = "main"
+    names = ["cache.example.org", "*.cache.example.org"]
+    dns = "challenges"
+
+    [[dns]]
+    name = "challenges"
+    type = "cloudflare"
+    api_token_file = "/run/credentials/cachedaddy.service/cloudflare"
+    zone_id = "<the challenge zone's id>"   # else the token also needs Zone:Zone:Read
+    ```
+
+    The core follows the CNAME as above, finds `challenges.example.net` from its SOA, and the
+    provider writes the TXT record at `cache.challenges.example.net` and deletes it after. The
+    credential is scoped to that zone alone:
+    - Cloudflare: `Zone:DNS:Edit` on `challenges.example.net`, plus `Zone:Zone:Read` without
+      `zone_id`.
+    - Route 53: `route53:ChangeResourceRecordSets` and `route53:ListResourceRecordSets` on the
+      challenge zone's ARN, and `route53:GetChange`, with `hosted_zone_id` set. The provider
+      reads the record set before each change and polls `GetChange` until `INSYNC`. Without
+      `hosted_zone_id` it also needs `route53:ListHostedZonesByName`, which IAM cannot limit to
+      one zone (it reveals every hosted zone's name and ID). Set `hosted_zone_id` too where a
+      private and a public zone share a name, since the lookup takes the first.
+
+    Of everything the zone serves, a leaked credential can change only challenge records, so at
+    most it can have a certificate issued for the names delegated to it, never move their traffic
+    or change any of `example.org`'s records. A name and its wildcard share one challenge name;
+    any other name on a certificate has its own, which needs its own CNAME. The CNAME is followed
+    again at every order, so moving the challenge zone needs only new CNAMEs. Tested (#124): in
+    process, and with Pebble on the test VMs, for a wildcard and its apex two levels below the
+    zone.

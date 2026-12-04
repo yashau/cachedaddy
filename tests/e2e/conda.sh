@@ -258,7 +258,7 @@ EOF
     summarise <<<"$lines"
     check "$ok" "conda: $step create through the cache equals the direct create"
     if [ "$step" = warm ]; then
-      # micromamba's HEAD probes of repodata.json.zst are passed through by design (design.md, *Conda*).
+      # micromamba's HEAD probes of repodata.json.zst are passed through by design (the docs, *Conda*).
       probes=$(jq -r 'select(.method == "HEAD" and .result == "pass") | .path' <<<"$lines" | wc -l)
       # A shard index past its TTL is revalidated: a 304, no bytes.
       misses=$(jq -r 'select(.result != "hit" and .result != "negative" and .result != "revalidated" and (.method != "HEAD" or .result != "pass")) | .result' <<<"$lines" | wc -l)

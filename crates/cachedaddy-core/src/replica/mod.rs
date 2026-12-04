@@ -1,4 +1,4 @@
-//! Streaming between replicas (design.md, *Coalescing*, *Streaming between replicas*): a replica
+//! Streaming between replicas (the docs, *Coalescing*, *Streaming between replicas*): a replica
 //! whose fetch finds another replica holding the key's lease asks that replica's internal
 //! listener for the fetch in flight, and streams its spool as it lands, instead of waiting for
 //! the commit.

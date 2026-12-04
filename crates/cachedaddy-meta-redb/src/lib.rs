@@ -1,6 +1,6 @@
 //! The redb metadata store, for a single node: `type = "redb"`.
 //!
-//! One redb file holds the tables (laid out in `src/tables.rs` and docs/design.md): entries,
+//! One redb file holds the tables (laid out in `src/tables.rs` and the docs): entries,
 //! blob records with their reference counts, the last-used indexes the eviction views read, the
 //! per-cache counts behind `cache_size`, and orphans by the time they were orphaned. Each
 //! [`MetadataStore`] call is one redb transaction, so every count and index changes with the rows

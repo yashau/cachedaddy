@@ -1,0 +1,27 @@
+---
+title: RubyGems cache keys
+description: The configuration keys of a cache with type "rubygems", their defaults and the values they accept.
+---
+
+These are the keys of a `[[cache]]` with `type = "rubygems"`, besides the [common keys](/reference/configuration/caches) every cache has. Every key is optional: an empty section caches RubyGems.org. How to point Bundler and gem at the cache is in [RubyGems](/ecosystems/rubygems).
+
+Durations are a whole number with a unit: `ms`, `s`, `m`, `h` or `d` (`"30s"`, `"10m"`).
+
+## Keys
+
+| Key | Type | Default | Meaning |
+| --- | --- | --- | --- |
+| `upstream` | string | `"https://rubygems.org"` | The gem server's URL, as a Gemfile's `source` names it. Its compact index is `<upstream>/versions` and its gems are `<upstream>/gems/<file>`. An `http://` or `https://` URL with a host and an optional path; no query, fragment or credentials (put credentials in `fetch.headers`). A trailing `/` is dropped. |
+| `index_ttl` | duration | `"1m"` | How long a gem's `/info/<gem>` is fresh before it is revalidated. |
+| `full_index_ttl` | duration | `"5m"` | How long `/versions`, `/names` and the Marshal indexes (`specs.4.8.gz` and the others) are fresh before they are revalidated. Each revalidation that finds `/versions` changed fetches it whole, so this bounds that traffic. |
+| `negative_ttl` | duration | `"1m"` | How long an upstream 404 or 410 is remembered. The cache's `fetch.negative_ttl` overrides it. |
+
+## Example
+
+```toml
+[[cache]]
+name = "rubygems"
+type = "rubygems"
+hosts = ["rubygems.example.org"]
+full_index_ttl = "10m"
+```

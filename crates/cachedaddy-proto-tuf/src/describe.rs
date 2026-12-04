@@ -1,4 +1,4 @@
-//! How clients use a TUF repository cache (design.md, *TUF repositories*).
+//! How clients use a TUF repository cache (the docs, *TUF repositories*).
 
 use cachedaddy_api::{ApiPath, ClientBase, ClientSetting, Description};
 
@@ -6,7 +6,7 @@ pub(crate) fn describe(base: &ClientBase) -> Description {
     let url = base.url();
     Description {
         title: "TUF repository (Sigstore)".to_owned(),
-        reference: "tuf-repositories",
+        reference: "ecosystems/tuf",
         clients: vec![
             ClientSetting::new("cosign 3", format!("cosign initialize --mirror {url}")),
             ClientSetting::new(

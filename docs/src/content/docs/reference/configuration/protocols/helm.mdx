@@ -1,0 +1,25 @@
+---
+title: Helm cache keys
+description: The configuration keys of a cache with type "helm", which serves a Helm chart repository.
+---
+
+These are the keys of a `[[cache]]` with `type = "helm"`, besides the [common keys](/reference/configuration/caches). How to point `helm` at it is in [Helm](/ecosystems/helm).
+
+## Keys
+
+| Key | Type | Default | Meaning |
+| --- | --- | --- | --- |
+| `upstream` | string | required | The chart repository's URL, as `helm repo add` takes it. Its index is `<upstream>/index.yaml`. Must be `http://` or `https://` with a host; no query, fragment or credentials (put credentials in `fetch.headers`). A trailing `/` is dropped. |
+| `chart_hosts` | array of strings | `["github.com"]` when `upstream` is on `*.github.io`, else `[]` | Hosts, besides the repository's own, whose charts the cache fetches when the index links them. Each is an exact host name or `*.<domain>` for any name below it: lowercase letters, digits and `-`, no port, scheme or path. A chart linked anywhere else is left pointing there. The GitHub Pages default covers chart-releaser, which links each chart as a GitHub release asset. |
+| `index_ttl` | duration | `"10m"` | How long `index.yaml` is fresh before it is revalidated. A chart released upstream shows at most this late. |
+| `negative_ttl` | duration | `"1m"` | How long an upstream 404 or 410 is remembered. The cache's `fetch.negative_ttl` overrides it. |
+
+## Example
+
+```toml
+[[cache]]
+name = "helm"
+type = "helm"
+hosts = ["helm.example.org"]
+upstream = "https://charts.example.org"
+```

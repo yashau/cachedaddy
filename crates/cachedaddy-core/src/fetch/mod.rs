@@ -1,5 +1,5 @@
 //! The fetcher: the core's [`Handler`]. Given a request and its plan it serves from storage,
-//! revalidates, or fetches upstream, coalescing concurrent misses into one fetch (design.md, *A
+//! revalidates, or fetches upstream, coalescing concurrent misses into one fetch (the docs, *A
 //! request, end to end*, steps 5 to 9).
 //!
 //! - **Look up.** The hot index, then the metadata store. A fresh entry is served from the blob
@@ -73,7 +73,7 @@ use self::spool::Spool;
 use self::stream::{next, unfold};
 use self::upstream::{Answer, Client, Failure};
 use crate::body::Body;
-use crate::handler::{Handler, Outcome, Response, Served, Verbatim};
+use crate::handler::{Handler, Outcome, Response, Served};
 use crate::leases::{Holding, ReadMark, ReadMarks};
 use crate::metrics::{CacheMetrics, Count, Metrics};
 use crate::pins::{Pin, Pins};
@@ -526,7 +526,7 @@ fn remembered(negative: &Cached) -> Response {
     }
 }
 
-/// Upstream's own answer for a missing object, as it came: marked [`Verbatim`], so the
+/// Upstream's own answer for a missing object, as it came: noted verbatim ([`crate::handler::Note`]), so the
 /// protocol's error wording leaves it alone.
 fn missing(status: StatusCode, answer: &Missing) -> Response {
     let mut response = Response::new(Body::full(answer.body.clone()));
@@ -539,7 +539,7 @@ fn missing(status: StatusCode, answer: &Missing) -> Response {
     for (name, value) in &answer.fields {
         response.headers_mut().append(name.clone(), value.clone());
     }
-    response.extensions_mut().insert(Verbatim);
+    response.body_mut().note_mut().verbatim = true;
     response
 }
 
@@ -550,7 +550,7 @@ fn with_served(
     fetched_at: Option<SystemTime>,
     stale_fetched_at: Option<SystemTime>,
 ) -> Response {
-    response.extensions_mut().insert(Served {
+    response.body_mut().note_mut().served = Some(Served {
         key: key.key.as_str().to_owned(),
         fetched_at,
         stale_fetched_at,
@@ -563,9 +563,7 @@ fn with_outcome(
     result: &'static str,
     upstream: Option<Duration>,
 ) -> Response {
-    response
-        .extensions_mut()
-        .insert(Outcome { result, upstream });
+    response.body_mut().note_mut().outcome = Some(Outcome { result, upstream });
     response
 }
 
@@ -1088,7 +1086,7 @@ impl Inner {
     /// How long the hot index serves an entry before reading the metadata store again: a
     /// quarter of the shortest orphan grace, at most a minute. Another replica's eviction reaches this
     /// one's index within it, so no read here starts on a blob orphaned longer ago than this
-    /// (design.md, *Eviction*, *Across replicas*).
+    /// (the docs, *Eviction*, *Across replicas*).
     fn recheck(&self) -> Duration {
         (self.pins.orphan_grace() / 4).min(RECHECK_MAX)
     }
@@ -1120,7 +1118,7 @@ impl Inner {
             match Box::pin(self.aged(&route, &request, &plan, policy.as_deref(), deny.as_deref()))
                 .await?
             {
-                aged::Judged::Answer(response) => return Ok(response),
+                aged::Judged::Answer(response) => return Ok(*response),
                 aged::Judged::Serve(at) => released = at,
             }
         }

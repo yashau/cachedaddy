@@ -1,0 +1,31 @@
+---
+title: apk cache keys
+description: The configuration keys of a cache with type "apk", which serves Alpine package repositories.
+---
+
+These are the keys of a `[[cache]]` with `type = "apk"`, besides the [common keys](/reference/configuration/caches). One cache serves one or more upstream trees of repositories, each under its own path, written as `[[cache.repository]]` tables after the `[[cache]]` they belong to. How to point `apk` at it is in [apk](/ecosystems/apk).
+
+## Keys
+
+| Key | Type | Default | Meaning |
+| --- | --- | --- | --- |
+| `index_ttl` | duration | `"2m"` | How long indexes (`APKINDEX.tar.gz`, `Packages.adb`), and anything else the allowlist admits but packages, are fresh before they are revalidated. A repository's own `index_ttl` overrides it. |
+| `negative_ttl` | duration | `"1m"` | How long an upstream 404 or 410 is remembered. The cache's `fetch.negative_ttl` overrides it. |
+| `repository` | array of tables | required | The trees. At least one; no two with the same `path`. |
+| `repository[].path` | string | required | Where the tree is served below the cache: `/alpine`, or `/` for a cache that is one tree. Starts with `/`; segments of letters, digits and `-._~+`, none `.` or `..`. A trailing `/` is dropped. A request is matched to the repository with the longest matching path. |
+| `repository[].upstream` | string or array of strings | required | The tree's root upstream (a repository's directory, the one holding an architecture's `APKINDEX.tar.gz`, or any directory above it), or a list of mirrors of it tried in order on a connect error, a timeout or a 5xx. Each URL is `http://` or `https://` with a host and an optional path; no query, fragment or credentials (put credentials in `fetch.headers`). A list names at least one URL. A request that names an upstream's host (a proxy request, or that name pointed at the cache) is matched against those upstreams' paths. |
+| `repository[].paths` | array of strings | `["/**/APKINDEX.tar.gz", "/**/Packages.adb", "/**/*.apk"]` | The paths below the tree it serves; anything else is 404 without asking upstream. The default serves every index and package at any depth. Each pattern starts with `/` and has no empty, `.` or `..` segment. In a segment `*` matches any run of characters and `?` one; `**` as a whole segment matches any number of segments. Matching is case-sensitive. |
+| `repository[].index_ttl` | duration | the cache's `index_ttl` | This tree's `index_ttl`. |
+
+## Example
+
+```toml
+[[cache]]
+name = "apk"
+type = "apk"
+hosts = ["apk.example.org"]
+
+[[cache.repository]]
+path = "/alpine"
+upstream = "https://dl-cdn.alpinelinux.org/alpine"
+```

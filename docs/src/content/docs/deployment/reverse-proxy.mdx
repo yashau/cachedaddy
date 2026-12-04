@@ -1,0 +1,145 @@
+---
+title: "Behind a reverse proxy"
+description: "What a proxy terminating TLS in front of cachedaddy needs, with Envoy, nginx, Caddy and ingress examples."
+sidebar:
+  order: 2
+---
+
+A proxy terminating TLS in front of a plain listener (see [*TLS and access*](/network/tls)) needs five things
+from its configuration, whatever the proxy:
+
+- **Forwarded headers.** The listener names the proxy in `trusted_proxies`, and in
+  `forwarded_headers` the family it sets: `x-forwarded`, the default, or `forwarded`. The
+  proxy appends the peer's address to `X-Forwarded-For` (or overwrites it), sets
+  `X-Forwarded-Proto` to the scheme the client used, and passes `Host` (HTTP/2's `:authority`)
+  on as the client sent it, port included, since that is what `base_url` and every rewritten
+  URL (npm tarballs, PyPI files, crates' `dl`, Composer's mirror) are built from (normalised:
+  case, a trailing dot and the default port do not matter, another port does); a proxy that
+  changes the Host sets `X-Forwarded-Host` to the client's instead. Without `trusted_proxies`
+  the documents name the socket's scheme: behind a TLS proxy, `http://<public name>:<TLS port>`, which clients cannot use. What each proxy sets by default (checked 2026-11-29 in
+  their docs): Envoy appends to `X-Forwarded-For` only with `use_remote_address: true` (left
+  untouched otherwise), always overwrites `X-Forwarded-Proto` from an untrusted downstream, and
+  adds `X-Forwarded-Host` only with `append_x_forwarded_host` on a host rewrite; nginx sets
+  none (its defaults are `Host $proxy_host` and `Connection close`; `$proxy_add_x_forwarded_for`
+  appends); Caddy's `reverse_proxy` sets `X-Forwarded-For` (appending), `-Proto` and `-Host`,
+  ignoring a client's unless Caddy's own `trusted_proxies` names it; Traefik adds
+  `X-Forwarded-For` (appending), `-Proto`, `-Host`, `-Port`, `-Server` and `X-Real-Ip`;
+  ingress-nginx sets `X-Forwarded-For` (replacing a client's unless `use-forwarded-headers` and
+  `compute-full-forwarded-for`), `-Host`, `-Port`, `-Proto`, `-Scheme` and `X-Real-IP`, a
+  client's `X-Forwarded-*` replaced unless `use-forwarded-headers`. None of them sets
+  `Forwarded`, and Envoy, nginx and Traefik pass a client's on untouched (Traefik's docs say
+  so), which is why `x-forwarded` is the default and `Forwarded` is then ignored. Choose
+  `forwarded` only for a proxy configured to set it (HAProxy's `option forwarded`, an nginx
+  `proxy_set_header Forwarded ...`); `X-Forwarded-*` is then ignored.
+- **Client-sent fields of the chosen family the proxy does not set, removed.** The address list
+  is safe whether the proxy appends or overwrites (it is walked from the right). But
+  `X-Forwarded-Proto` and `X-Forwarded-Host` are read as their last value, so a proxy that
+  passes on a client's without setting its own (Envoy does, for `X-Forwarded-Host`) lets the
+  client choose the scheme or host of `base_url` (never another cache's entries: the host still
+  has to be one a cache answers to, and the entry is keyed by the `base_url` it names). The
+  proxy removes those fields unless it sets them itself. A client's `Forwarded` under
+  `x-forwarded` (or `X-Forwarded-*` under `forwarded`) does nothing, removed or not.
+- **No response deadline.** A layer or a large file streams for as long as it takes; only a
+  stream on which nothing moves for a while should be stopped. An overall deadline (Envoy's route
+  timeout, 15 s by default) resets every response that lasts longer, after its status has gone
+  out, so the client sees a truncated body.
+- **No buffering** of responses or requests: bodies stream both ways (cachedaddy never collects a
+  response; git's negotiation and uploads are read as they arrive).
+- **Request bodies** up to the largest `max_request_body` of a cache behind it (git's
+  negotiation; Actions cache uploads stream past it and need the proxy's limit off or above the
+  largest upload).
+
+The listener takes HTTP/1.1 and HTTP/2 with prior knowledge (h2c) from the proxy alike.
+
+**Envoy, tested.** [tests/e2e/envoy.yaml](https://github.com/yashau/cachedaddy/blob/main/tests/e2e/envoy.yaml) is the configuration
+`envoy.sh` runs (Envoy 1.40.2, the official release binary); the parts that matter:
+
+```yaml
+- name: envoy.filters.network.http_connection_manager
+  typed_config:
+    "@type": type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager
+    codec_type: AUTO
+    use_remote_address: true      # append the peer to XFF, overwrite the client's X-Forwarded-Proto
+    stream_idle_timeout: 300s     # stop only a stream on which nothing moves
+    route_config:
+      virtual_hosts:
+        - name: cachedaddy
+          domains: ["*"]
+          request_headers_to_remove: ["x-forwarded-host"]   # Envoy does not set it
+          routes:
+            - match: { prefix: "/" }
+              route: { cluster: cachedaddy, timeout: 0s }   # no overall deadline
+    http_filters:                 # no buffer filter
+      - name: envoy.filters.http.router
+        typed_config:
+          "@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router
+# the cluster, to the listener's address; h2c, or http_protocol_options: {} for HTTP/1.1
+typed_extension_protocol_options:
+  envoy.extensions.upstreams.http.v3.HttpProtocolOptions:
+    "@type": type.googleapis.com/envoy.extensions.upstreams.http.v3.HttpProtocolOptions
+    explicit_http_config: { http2_protocol_options: {} }
+```
+
+with `trusted_proxies = ["127.0.0.1/32"]` on cachedaddy's loopback listener. Envoy keeps the
+client's `:authority` and has no request body limit without a buffer filter (its
+`per_connection_buffer_limit_bytes`, 1 MiB by default, is a flow-control watermark, not a cap).
+
+Run on two test VMs (Envoy and cachedaddy on one, the clients on the other, the test CA in the
+client's system store), with HTTP/1.1 and with h2c between Envoy and cachedaddy: npm, pip, uv,
+cargo (sparse), Composer, Go (`GOPROXY` alone, sum.golang.org through the cache), crane pulling
+python:3.13-slim, apt (`apt-get update` and `download` over HTTPS), a git clone (protocol v2, its
+second POST gzipped, 7 KiB) and a 102 MiB GitHub release file, each cold and then warm into empty
+client caches: every run succeeded, every warm run made no upstream request (Composer's install
+notification is passed through each time), and every URL the clients recorded (npm's lockfile,
+pip's report, uv's downloads, crates' `config.json`, Composer's lock mirrors) and every rewritten
+document named `https://<name>:<port>`, never cachedaddy's own address. Envoy took HTTP/2 from
+uv, cargo, Composer, Go, crane, git and curl and HTTP/1.1 from npm, pip and apt. Through
+Envoy's defaults, a 102 MiB file and a 28 MiB layer read at 1 MiB/s were reset at 15.0 s (curl:
+`HTTP/2 stream 1 was not closed cleanly: INTERNAL_ERROR`, Envoy's `UT` response flag and
+`upstream_rq_timeout` counter); with `timeout: 0s` both completed. A client's `Forwarded`,
+`X-Forwarded-Host`, `X-Forwarded-Proto: http` and `X-Forwarded-For: 127.0.0.1` sent through
+Envoy changed nothing (the access log named the client's own address); without
+`request_headers_to_remove`, its `Forwarded: for=192.0.2.66;proto=http;host=...` set both the
+logged client address and `base_url`, which is why `forwarded_headers` exists: under its
+default, a client's `Forwarded` is ignored whatever the proxy passes on. Five spellings of one
+Host (case, port, trailing dot) gave five upstream fetches and five entries for one npm
+document, which is why the authority is normalised. `X-Forwarded-Host` sent straight to cachedaddy's port from
+an address outside `trusted_proxies` was ignored, and from the proxy's address believed. Without
+`trusted_proxies`, the documents named `http://<name>:<port>` and `npm install` failed
+(`ECONNRESET`: plain HTTP to the TLS port).
+
+**nginx, not run.** `$host` drops the port, so the Host is `$http_host`; nginx passes the
+client's other fields on, so `X-Forwarded-Host`, which this configuration does not set, is
+blanked (a client's `Forwarded` is ignored under the default `forwarded_headers`):
+
+```nginx
+location / {
+    proxy_pass http://127.0.0.1:8080;
+    proxy_http_version 1.1;
+    proxy_set_header Connection "";
+    proxy_set_header Host $http_host;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    proxy_set_header X-Forwarded-Proto $scheme;
+    proxy_set_header X-Forwarded-Host "";
+    proxy_buffering off;
+    proxy_request_buffering off;
+    proxy_read_timeout 300s;    # between two reads, not the whole response
+    proxy_send_timeout 300s;
+    client_max_body_size 0;     # or at least the largest max_request_body
+}
+```
+
+**Caddy, not run.** `reverse_proxy 127.0.0.1:8080` passes the Host on and sets
+`X-Forwarded-For`, `-Proto` and `-Host`, replacing a client's unless Caddy's own
+`trusted_proxies` names it; it has no response deadline or body limit by default. Add
+`flush_interval -1` (write each chunk as it arrives). It passes a client's `Forwarded` on,
+which the default `forwarded_headers` ignores.
+
+**A Kubernetes ingress, not run.** With ingress-nginx, the annotations
+`nginx.ingress.kubernetes.io/proxy-body-size: "0"`, `proxy-buffering: "off"`,
+`proxy-request-buffering: "off"`, `proxy-read-timeout: "300"` and `proxy-send-timeout: "300"`,
+and `trusted_proxies` naming the controller pods' range; the controller sets every
+`X-Forwarded-*` field itself (leave `use-forwarded-headers` off unless another trusted proxy is
+in front). With the Gateway API (Envoy Gateway and others), an HTTPRoute rule's
+`timeouts.request: 0s` disables the overall deadline, and a client's `X-Forwarded-Host` is
+removed with a `RequestHeaderModifier` filter (`remove: ["X-Forwarded-Host"]`).

@@ -10,7 +10,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use crate::pattern::Pattern;
 use crate::preset::Preset;
 
-/// The TTL of a mutable path when nothing else says (design.md, *Protocol modules*).
+/// The TTL of a mutable path when nothing else says (the docs, *Protocol modules*).
 pub const DEFAULT_TTL: Duration = Duration::from_mins(10);
 
 /// How long an upstream 404 or 410 is remembered when nothing else says: the protocol trait's
@@ -176,7 +176,7 @@ impl<'de> Deserialize<'de> for GithubApi {
 }
 
 /// How long the release JSON a tagged asset is verified against is fresh when nothing else
-/// says: a replaced asset is noticed within this long (design.md, *Generic HTTP*).
+/// says: a replaced asset is noticed within this long (the docs, *Generic HTTP*).
 pub const DEFAULT_GITHUB_API_TTL: Duration = Duration::from_hours(1);
 
 /// How a path is cached.

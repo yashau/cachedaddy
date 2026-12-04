@@ -1,6 +1,6 @@
 # Composer repository caches on one node: filesystem blobs, redb metadata.
 # `cachedaddy check-config --config docs/examples/composer.toml` prints it resolved, defaults filled in.
-# The reference is design.md, "Composer".
+# The reference is the docs, "Composer".
 
 [[listener]]
 address = "[::]:443"

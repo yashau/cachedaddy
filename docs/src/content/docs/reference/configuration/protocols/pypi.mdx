@@ -1,0 +1,32 @@
+---
+title: PyPI cache keys
+description: The configuration keys of a cache with type "pypi", their defaults and the values they accept.
+---
+
+These are the keys of a `[[cache]]` with `type = "pypi"`, besides the [common keys](/reference/configuration/caches) every cache has. Every key is optional: an empty section caches pypi.org. How to point pip, uv, Poetry and other installers at the cache is in [PyPI](/ecosystems/pypi).
+
+Durations are a whole number with a unit: `ms`, `s`, `m`, `h` or `d` (`"30s"`, `"10m"`).
+
+## Keys
+
+| Key | Type | Default | Meaning |
+| --- | --- | --- | --- |
+| `upstream` | string | `"https://pypi.org/simple"` | The index root: the URL a client would give as its index URL. A project's page is `<upstream>/<name>/`. An `http://` or `https://` URL with a host and a path; no query, fragment or credentials (put credentials in `fetch.headers`). A trailing `/` is dropped. |
+| `file_hosts` | array of strings | `["files.pythonhosted.org"]` when the upstream's host is `pypi.org`, else `[]` | Hosts, besides the index's own origin, whose files the cache fetches over HTTPS when a page links them. Exact names, lowercase, with an optional `:port`; no scheme or path. A link to any other host is left pointing at that host. |
+| `index_paths` | array of strings | `["/simple"]` | The paths, below the cache's prefix, that each serve the whole simple API: the project list at `<path>/` and project pages at `<path>/<name>/`. At least one. Each starts with `/` and is made of plain segments (letters, digits, `-._~+`); `/` alone is refused. A trailing `/` is dropped. None may be listed twice, lie inside another, or overlap `/files`. |
+| `ttl` | duration | `"10m"` | How long a project page is fresh before it is revalidated. |
+| `project_list` | string | `"cache"` | What the cache does with the project list: `cache` (cached for `project_list_ttl`, its links rewritten to the cache) or `refuse` (answered 404 without asking upstream). |
+| `project_list_ttl` | duration | `"1d"` | How long the project list is fresh. It is tens of megabytes and installers do not read it. |
+| `negative_ttl` | duration | `"1m"` | How long an upstream 404 or 410 is remembered. The cache's `fetch.negative_ttl` overrides it. |
+
+A project page is one entry whichever index path asked for it. The project list names the path in its links, so it is one entry per path.
+
+## Example
+
+```toml
+[[cache]]
+name = "pypi"
+type = "pypi"
+hosts = ["pypi.example.org"]
+index_paths = ["/simple", "/index"]
+```

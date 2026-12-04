@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Two replicas sharing an S3 bucket (a key prefix), PostgreSQL metadata and the PostgreSQL
 # coordinator (a schema), each a unit of its own on the server, in front of an origin on the
-# client (design.md, *Eviction*, *Across replicas*).
+# client (the docs, *Eviction*, *Across replicas*).
 #   origin   start an HTTP origin on the client serving made-up files (no internet); paths under
 #            /slow/ trickle at E2E_REP_SLOW_RATE bytes a second
 #   start    (re)start both replicas on fresh data directories, an empty schema and prefix

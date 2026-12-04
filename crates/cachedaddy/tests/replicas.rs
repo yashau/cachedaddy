@@ -2,11 +2,11 @@
 //! the test's own), PostgreSQL metadata and the PostgreSQL coordinator (a schema of the test's
 //! own), each replica with its own fetcher, server and evictor, built through the binary's
 //! configuration path. One replica's eviction and sweep must not delete bytes the other is
-//! reading or renewing (design.md, *Eviction*, *Across replicas*); the core's own tests hold each
+//! reading or renewing (the docs, *Eviction*, *Across replicas*); the core's own tests hold each
 //! race open with gates, and these show the leases work on the real lease table and bucket.
 //!
 //! With internal listeners, a replica streams the other's fetch in flight from it, its leases
-//! naming its endpoint in the real lease table (design.md, *Coalescing*, *Streaming between
+//! naming its endpoint in the real lease table (the docs, *Coalescing*, *Streaming between
 //! replicas*).
 //!
 //! They need both servers, so they run only where `CACHEDADDY_TEST_PG=1` and
@@ -22,6 +22,7 @@
 use std::convert::Infallible;
 use std::ffi::OsString;
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -459,13 +460,31 @@ async fn a_sweeps_while_b_reads(a: &Replica, b: &Replica, digest: Digest) {
 
 /// A bucket prefix of the test's own.
 fn prefix() -> String {
-    let base = std::env::var("CACHEDADDY_TEST_S3_PREFIX")
-        .unwrap_or_else(|_| "cachedaddy-test/".to_owned());
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_nanos();
-    format!("{base}replicas-{}-{nanos}/", std::process::id())
+    prefix_at(nanos)
+}
+
+/// A bucket prefix of the test's own, for a test starting at `nanos`: with a count, as the tests
+/// here run at once in one process and one bucket, and two may start in the same instant.
+fn prefix_at(nanos: u128) -> String {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let base = std::env::var("CACHEDADDY_TEST_S3_PREFIX")
+        .unwrap_or_else(|_| "cachedaddy-test/".to_owned());
+    format!(
+        "{base}replicas-{}-{nanos}-{}/",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    )
+}
+
+/// Two tests starting in the same instant still get prefixes of their own: one sharing another's
+/// would find its bytes deleted by the other's sweep or clean-up.
+#[test]
+fn two_tests_starting_at_once_get_prefixes_of_their_own() {
+    assert_ne!(prefix_at(1), prefix_at(1));
 }
 
 /// Replica B streams a large object slowly; replica A evicts it and sweeps. B's read lease, in

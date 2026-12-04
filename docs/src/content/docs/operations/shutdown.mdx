@@ -1,0 +1,88 @@
+---
+title: "Shutdown, restart and health"
+description: "Graceful shutdown, restarts, and the health endpoints."
+sidebar:
+  order: 5
+---
+
+- SIGTERM or SIGINT: readiness goes false, client listeners close their sockets, every open
+  connection is asked to finish (hyper's graceful shutdown: HTTP/1 closes after the response in
+  flight, HTTP/2 sends GOAWAY). A connection ends only once its client has every byte: hyper shuts
+  the write side down as soon as the last bytes are in the socket, and the process could then exit
+  with them still in the kernel's send queue, which is lost if the network goes with the process
+  (a container's namespace, see [*Container image*](/deployment/overview#container-image)). So while draining, a connection's close sends
+  the FIN, then waits until the kernel holds nothing unacknowledged for it (the client has it all,
+  or has gone), or until the queue has not shrunk for the listener's `idle_timeout`; a connection
+  with nothing in flight (an idle keep-alive one) closes at once. The count is the socket's
+  `tx_queue` in `/proc/net/tcp`, the same number as `SIOCOUTQ` (an `ioctl`, which the workspace's
+  ban on unsafe code rules out), read once for all connections waiting at a time; elsewhere than
+  Linux, nothing is waited for (the loss is a Linux network namespace's). Reading until the client
+  closes, the portable alternative, cannot tell delivered bytes from bytes in flight, so it would
+  hold every idle keep-alive connection whose client does not react to the FIN; `SO_LINGER` blocks
+  a runtime thread in `close` for a fixed time per socket rather than what is left of the grace,
+  and is skipped for sockets the process's exit closes. Then, once no connection is left to start
+  one, every fetch still in flight runs to its commit: those whose clients have left, and those
+  whose clients have every byte while the blob is put and the entry recorded (`Handler::idle`).
+  All of it shares one `shutdown.grace`. Past it, connections still open are cut and fetches still
+  running are stopped (`Handler::abort`, logged with their count): each stores nothing, since its
+  spool file is already unlinked and closes with it, and a blob put in progress removes its
+  temporary file. The admin listener stops last (so probes see the whole drain, `/readyz` 503
+  throughout), the evictor stops, touches and stats are flushed after the last commit, then the
+  stores close and the process exits (R39).
+- Signals during startup. SIGTERM, SIGINT and SIGHUP are caught from the moment the async
+  runtime exists, before the configuration is read and long before a store opens; only the
+  first instant of the process (before the runtime has started, well under a millisecond) is left
+  to a signal's default action, which ends it. Under systemd that instant is longer with the
+  default `Type=simple`, which counts the service as started once forked, before it executes, and
+  with `Type=exec`, which counts it started once executing: a reload sent then ends the process,
+  and systemd takes an end by SIGHUP for a clean exit, so `Restart=on-failure` does not start it
+  again. `Type=notify-reload` closes it (see *systemd readiness* below). SIGTERM or SIGINT during
+  startup stops the startup
+  where it is: what it has opened closes (a store being opened on the blocking pool finishes
+  opening and is closed, as the runtime waits for blocking work when it stops), nothing listens
+  yet, and the process exits with the normal shutdown code, 0. A SIGHUP during startup is kept
+  and applied once started (logged when it arrives), rather than ignored: what it asks to read
+  again (`_file` secrets, the configuration) may have changed after the startup read it, as when
+  a secrets manager renders a file and reloads the service while it starts.
+- systemd readiness (`sd_notify(3)`, written directly: a datagram to `$NOTIFY_SOCKET`, a path or
+  `@` and an abstract name; no libsystemd). Without `NOTIFY_SOCKET` nothing is sent; an address
+  that is neither (`vsock:`) is logged as a warning and nothing is sent. The variables are left
+  set, since cachedaddy starts no child processes.
+  - `READY=1` once every listener is bound and serving (when `/startupz` turns 200), with
+    `STATUS=serving N caches`. Under `Type=notify` or `Type=notify-reload` systemd counts the
+    service started only then: `systemctl start` returns once it serves, units ordered `After=`
+    it start once it serves. systemd merges a reload asked for while the service is starting
+    into the start, so no SIGHUP is sent then: nothing reaches cachedaddy in the instant before
+    it catches signals. The flip side: a file that changes after the startup read it, while the
+    start is still running, is picked up by the next reload, not this one.
+  - On SIGHUP, `RELOADING=1` with `MONOTONIC_USEC` (`CLOCK_MONOTONIC`, read after the signal
+    arrived, so after systemd sent it), then `READY=1` once the reload is applied or rejected.
+    This is `Type=notify-reload` (systemd 253 or later), where systemd sends the SIGHUP itself
+    and `systemctl reload` returns once cachedaddy says `READY=1`. A rejected reload still ends
+    with `READY=1`, as the old configuration keeps serving, so `systemctl reload` succeeds; the
+    status says `reload rejected (see the log); the running configuration stays` until the next
+    one. Before systemd 253 (Debian 12 and RHEL 9 have 252), `Type=notify` with
+    `ExecReload=/bin/kill -HUP $MAINPID` gives the same readiness at start; its `systemctl
+    reload` returns once the signal is sent, not once it is applied.
+  - `STOPPING=1` when the drain starts (or a startup is stopped), with the signal and grace.
+  - `WATCHDOG=1` every half of `WATCHDOG_USEC` when the unit sets `WatchdogSec=` (and
+    `WATCHDOG_PID`, if set, is this process), from a task on the runtime: a runtime too wedged to
+    run a timer gets the service killed and, with `Restart=on-failure`, started again. Off unless
+    the unit asks for it; no example does.
+  - Only the main process may notify by default (`NotifyAccess=main`). A supervisor that runs
+    cachedaddy as its child is the main process instead; letting the child notify takes
+    `NotifyAccess=all`, and is wrong for a supervisor that restarts it, since the child's
+    `STOPPING=1` then stops the whole unit. OpenBao Agent's exec mode is such a supervisor and
+    keeps `Type=exec` (see [*Secrets managers*](/configuration/secrets-managers)).
+- Binary upgrade: under systemd, sockets come from socket activation (`LISTEN_FDS`, with
+  `LISTEN_PID` checked): each passed TCP socket is matched to the listener (or `[admin]`) whose
+  configured address it is bound to; a listener with no passed socket binds its own, and a
+  passed socket no listener claims is closed with a warning. The new process takes over the
+  listening sockets and the old one stops accepting and drains within the grace period, so no
+  connection is refused. **But a new connection waits:** `systemctl restart` is stop, then start,
+  so while the old process drains nothing accepts, and connections queue in the socket's
+  backlog until the new process starts: up to the whole grace period (seen on the test VMs: one
+  request waited 30.0 s behind a slow download, with `grace = 30s`). For an upgrade with no wait,
+  either keep `shutdown.grace` short (a few seconds: a cut download is retried by the client and
+  its fetch, if it finished, is a hit), or use the [handover](/operations/handover), where the new process accepts
+  while the old one drains. On Kubernetes, rolling updates gated by readiness.

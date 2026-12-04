@@ -1,0 +1,66 @@
+---
+title: "Responses and memory"
+description: "Slow revalidations, the response fields stored and replayed, Cache-Control, the memory cap and touches."
+sidebar:
+  order: 6
+---
+
+**Slow revalidations.** With `fetch.revalidate_timeout` set, a request whose stale entry is
+being revalidated (it led the revalidation or joined it) waits at most that long for the
+revalidation's response head; then it is served the stale copy, with `Warning: 110 cachedaddy
+"Response is Stale"`, counted in `cachedaddy.stale` and `cachedaddy.revalidate_timeouts`, while the
+revalidation goes on in the background and renews or replaces the entry for later requests. Only
+within `stale_if_error`: a copy too old to serve on a failure is not served for slowness either.
+Unset (the default), requests wait for their revalidation; `5s` is a good value where an upstream
+is sometimes slow, well above a healthy revalidation and below the clients' own timeouts.
+
+**Responses.** Stored with an entry and replayed: `cache-control` (reworded, below), `content-type`, `content-encoding`,
+`content-language`, `content-disposition`, `docker-content-digest`,
+`docker-distribution-api-version`, and the fields the protocol names (`Protocol::stored_fields`:
+a Maven repository's `x-checksum-*`); a rewritten document is handed them and keeps those its rewrite returns (the `github-api` preset's `Link`, pointed at the cache). Served: `Content-Length`, `ETag` (upstream's for bytes stored
+unchanged; `"sha256-<hex>"` when upstream gave none or the document was rewritten),
+`Last-Modified`, `Accept-Ranges: bytes` (also on a cold answer streamed without upstream's
+length, since a range of it is served too, once the body is whole). A client's `If-None-Match` matching the ETag gets 304. Without `If-None-Match` (which takes precedence, RFC 9110 13.2.2), a GET or HEAD whose `If-Modified-Since` is at or after the entry's `Last-Modified` gets 304 too (13.1.3): apt sends only that, so a warm `apt-get update` downloads no unchanged `InRelease`. A rewritten document keeps the `Last-Modified` of the upstream document it came from. A date that is not an HTTP-date (IMF-fixdate, or the obsolete RFC 850 and asctime forms), or is later than now, is ignored, as is an entry with no `Last-Modified`.
+One `bytes=` range gets 206 with `Content-Range`, or 416 with `bytes */<size>` (a compressible
+document excepted: always whole, see [*Compression*](/concepts/fetcher/compression)); several ranges,
+another unit, bad syntax or an `If-Range` that does not match get the whole object (RFC 9110
+allows it). **A range of an object still arriving:** with upstream's length known, it is served
+from the spool as the bytes land (its last byte after verification); without one, it waits for
+the whole body. HEAD answers the same head without a body; a HEAD that misses starts (or joins)
+the full fetch and answers at its head, so it fills the cache.
+
+**Cache-Control.** A cached object is served with a `Cache-Control` that is the cache's own view
+of its freshness (R18), worded by `Protocol::cache_control` from the class, the time left and
+the upstream's stored `Cache-Control`. The default keeps the upstream's `public`, `private` and
+`no-transform` (who may keep it, whether it may be transformed) and drops its freshness
+directives (`max-age`, `s-maxage`, `no-cache`, `must-revalidate`, `stale-while-revalidate`...),
+then adds `max-age=<seconds left of the TTL>` for a mutable object (`0` once it is past its TTL or
+served stale) or `max-age=31536000, immutable` for an immutable one. A client's own HTTP cache so
+never keeps an object longer than this cache would, and needs no heuristic from `Last-Modified`.
+`public` is never added, so a shared cache in front still stores nothing asked with
+`Authorization` (RFC 9111 3.5). A pass-through answer keeps the upstream's `Cache-Control` as
+sent; a synthesised or negative answer has none. What the clients do with it: npm's
+make-fetch-happen serves a packument from its own cache while `max-age` lasts (the registry sends
+`public, max-age=300`; the cache's `metadata_ttl` is 30 minutes, so npm may keep one up to what
+is left of that, never longer than the cache itself would) and keeps immutable tarballs by
+integrity anyway; uv honours `max-age` and `immutable` (RFC 8246) in its HTTP cache; pip sends
+`Cache-Control: max-age=0` for index pages, so it revalidates every time, with the ETag; apt,
+Maven and the OCI clients keep no HTTP cache of these responses.
+
+**Memory cap.** Set aside first: the metadata store's own cache (`MetadataStore::memory`, redb's
+`cache_size`), per listener, `max_connections` times (`max_header_size` + 128 KiB) for
+connection buffers, and the stats accumulator's bound (`caches × (1 + max_groups + clients) ×
+2 KiB`, see *Stats history*); the server refuses to start if that is not below `[limits]
+memory`. A fetch
+reserves 512 KiB while its body arrives (waiting while none is free, so the cap is
+backpressure, never an allocation past it); a rewrite reserves three times its document; pending
+touches count too. The hot index (entries and remembered 404s, about 200 bytes plus key and
+fields each) gets the rest, least recently used out first, and is evicted whenever a
+reservation or a touch needs the room.
+
+**Touches.** Kept in memory, the latest per entry; written with `MetadataStore::touch` every
+`[touches] interval` (default `60s`), early when they pass an eighth of the budget, and once more
+at shutdown after the drain.
+
+A fetch in flight on another replica is streamed from it ([*Streaming between replicas*](/concepts/replicas)), and W3C
+trace context goes upstream (`fetch.trace_context`, #52).

@@ -57,14 +57,14 @@ one small Rust binary and one TOML file, on one VM or on a cluster of replicas.
 `actions/cache`, the `setup-*` caches and BuildKit's `type=gha` keep their caches on your own
 storage, scoped and token-checked the way GitHub does it. We've measured GitHub Actions' cache at
 about 40% of all cache traffic by bytes, from under 1% of requests
-([design](docs/design.md#github-actions-cache)).
+([docs](docs/src/content/docs/actions-cache/overview.mdx)).
 
 ### 🔀 Streams from another replica's fetch in flight
 
 When several replicas miss the same object, one fetches it and the others stream that fetch as it
 arrives: upstream is asked once and no client waits for the fill. Say 40 runners on three
 replicas pull the same new 2 GB image: upstream sees one download
-([design](docs/design.md#coalescing)).
+([docs](docs/src/content/docs/concepts/replicas.mdx)).
 
 ### ✅ Correct before fast
 
@@ -97,7 +97,7 @@ machine.
 </picture>
 
 Large files and the CI-shaped mix meet the 80% target; small files don't yet.¹ Method and raw
-numbers: [Serving a hit](docs/design.md#a-request-end-to-end).
+numbers: [Serving a hit](docs/src/content/docs/concepts/request-path.mdx).
 
 <sub>¹ nginx sends a static file. On every hit cachedaddy also routes the request to its cache
 and protocol, looks the entry up and checks its freshness, pins it and records the read for
@@ -136,8 +136,8 @@ eviction, and writes a metric point and a JSON access line.</sub>
   module, crate or repository) and per named client prefix, with storage per group; replicas
   sharing a store see one history.
 
-Every name and field: [Observability](docs/design.md#observability),
-[Log levels](docs/design.md#log-levels) and [Stats history](docs/design.md#stats-history).
+Every name and field: [Observability](docs/src/content/docs/operations/observability.mdx),
+[Log levels](docs/src/content/docs/operations/log-levels.mdx) and [Stats history](docs/src/content/docs/operations/stats-history.mdx).
 
 </details>
 
@@ -168,7 +168,7 @@ llms_txt = true    # /llms.txt on the client listeners
 openapi = true     # /openapi.json and /openapi, client and admin listeners
 ```
 
-How each is built and kept in step with the code: [Self-description](docs/design.md#self-description).
+How each is built and kept in step with the code: [Self-description](docs/src/content/docs/operations/self-description.mdx).
 
 ## 🚫 What cachedaddy is not
 
@@ -256,7 +256,7 @@ Expand a group for what is cached and the one client setting that points at it.
 
 | Ecosystem | What's cached | Point the client at it |
 |---|---|---|
-| **GitHub Actions cache** | cache service v2 entries, scoped to repository and branch by GitHub's rules | `ACTIONS_RESULTS_URL=https://actions-cache.example.org/` on a [patched runner](docs/design.md#github-actions-cache) |
+| **GitHub Actions cache** | cache service v2 entries, scoped to repository and branch by GitHub's rules | `ACTIONS_RESULTS_URL=https://actions-cache.example.org/` on a [patched runner](docs/src/content/docs/actions-cache/overview.mdx) |
 | **git** | `info/refs` (1 min), clone-shaped packs (1 h), Git LFS objects (kept, sha256-verified) and batch answers (10 min); read-only | `git config --global url."https://cache.example.org/github/".insteadOf "https://github.com/"` |
 | **Hugging Face Hub** | model, dataset and space files by commit (kept, verified by their LFS sha256), repository metadata and file listings (1 min); the Xet path turned off so downloads stay on the cache | `HF_ENDPOINT=https://cache.example.org/hf` |
 | **Sigstore TUF** | versioned metadata and hashed targets (kept), `timestamp.json` (1 min) | `cosign initialize --mirror https://cache.example.org/tuf` |
@@ -367,7 +367,7 @@ npm install && pip install -r requirements.txt   # cold: fetched once; every run
 
 ## 🧭 Pointing your clients at it
 
-Each ecosystem's section in the design covers its layout, defaults, client settings and what was
+Each ecosystem's page in the docs covers its layout, defaults, client settings and what was
 tested with real clients; each example is a complete, `check-config`-tested configuration.
 
 <details>
@@ -375,31 +375,31 @@ tested with real clients; each example is a complete, `check-config`-tested conf
 
 | Ecosystem | Reference | Example |
 |---|---|---|
-| OCI registries | [design: OCI registries](docs/design.md#oci-registries) | [oci.toml](docs/examples/oci.toml) |
-| apt | [design: apt](docs/design.md#apt) | [apt.toml](docs/examples/apt.toml) |
-| dnf, yum, zypper | [design: RPM](docs/design.md#rpm) | [rpm.toml](docs/examples/rpm.toml) |
-| apk | [design: apk](docs/design.md#apk) | [apk.toml](docs/examples/apk.toml) |
-| npm, pnpm, Yarn, bun | [design: npm](docs/design.md#npm) | [npm.toml](docs/examples/npm.toml) |
-| pip, uv, Poetry | [design: PyPI](docs/design.md#pypi) | [pypi.toml](docs/examples/pypi.toml) |
-| Maven, Gradle, sbt | [design: Maven](docs/design.md#maven) | [maven.toml](docs/examples/maven.toml) |
-| Go | [design: Go modules](docs/design.md#go-modules) | [go.toml](docs/examples/go.toml) |
-| cargo | [design: crates](docs/design.md#crates) | [crates.toml](docs/examples/crates.toml) |
-| Composer | [design: Composer](docs/design.md#composer) | [composer.toml](docs/examples/composer.toml) |
-| conda, mamba, micromamba, pixi | [design: Conda](docs/design.md#conda) | [conda.toml](docs/examples/conda.toml) |
-| dart pub, flutter pub | [design: pub](docs/design.md#pub) | [pub.toml](docs/examples/pub.toml) |
-| Bundler, RubyGems | [design: RubyGems](docs/design.md#rubygems) | [rubygems.toml](docs/examples/rubygems.toml) |
-| Mix, rebar3 | [design: Hex](docs/design.md#hex) | [hex.toml](docs/examples/hex.toml) |
-| SwiftPM | [design: Swift package registry](docs/design.md#swift-package-registry) | [swift.toml](docs/examples/swift.toml) |
-| git, Git LFS | [design: git](docs/design.md#git) | [git.toml](docs/examples/git.toml) |
-| GitHub Actions | [design: GitHub Actions cache](docs/design.md#github-actions-cache) | [actions.toml](docs/examples/actions.toml) |
-| helm (HTTP repositories) | [design: Helm chart repositories](docs/design.md#helm-chart-repositories) | [helm.toml](docs/examples/helm.toml) |
-| terraform, tofu | [design: Terraform and OpenTofu](docs/design.md#terraform-and-opentofu) | [terraform.toml](docs/examples/terraform.toml) |
-| huggingface_hub, hf, transformers | [design: Hugging Face Hub](docs/design.md#hugging-face-hub) | [huggingface.toml](docs/examples/huggingface.toml) |
-| cosign, sigstore | [design: TUF repositories](docs/design.md#tuf-repositories) | [tuf.toml](docs/examples/tuf.toml) |
-| curl, mise, Playwright, GitHub releases and API | [design: Generic HTTP](docs/design.md#generic-http) | [http.toml](docs/examples/http.toml) |
+| OCI registries | [docs: OCI registries](docs/src/content/docs/ecosystems/oci.mdx) | [oci.toml](docs/examples/oci.toml) |
+| apt | [docs: apt](docs/src/content/docs/ecosystems/apt.mdx) | [apt.toml](docs/examples/apt.toml) |
+| dnf, yum, zypper | [docs: RPM](docs/src/content/docs/ecosystems/rpm.mdx) | [rpm.toml](docs/examples/rpm.toml) |
+| apk | [docs: apk](docs/src/content/docs/ecosystems/apk.mdx) | [apk.toml](docs/examples/apk.toml) |
+| npm, pnpm, Yarn, bun | [docs: npm](docs/src/content/docs/ecosystems/npm.mdx) | [npm.toml](docs/examples/npm.toml) |
+| pip, uv, Poetry | [docs: PyPI](docs/src/content/docs/ecosystems/pypi.mdx) | [pypi.toml](docs/examples/pypi.toml) |
+| Maven, Gradle, sbt | [docs: Maven](docs/src/content/docs/ecosystems/maven.mdx) | [maven.toml](docs/examples/maven.toml) |
+| Go | [docs: Go modules](docs/src/content/docs/ecosystems/go.mdx) | [go.toml](docs/examples/go.toml) |
+| cargo | [docs: crates](docs/src/content/docs/ecosystems/crates.mdx) | [crates.toml](docs/examples/crates.toml) |
+| Composer | [docs: Composer](docs/src/content/docs/ecosystems/composer.mdx) | [composer.toml](docs/examples/composer.toml) |
+| conda, mamba, micromamba, pixi | [docs: Conda](docs/src/content/docs/ecosystems/conda.mdx) | [conda.toml](docs/examples/conda.toml) |
+| dart pub, flutter pub | [docs: pub](docs/src/content/docs/ecosystems/pub.mdx) | [pub.toml](docs/examples/pub.toml) |
+| Bundler, RubyGems | [docs: RubyGems](docs/src/content/docs/ecosystems/rubygems.mdx) | [rubygems.toml](docs/examples/rubygems.toml) |
+| Mix, rebar3 | [docs: Hex](docs/src/content/docs/ecosystems/hex.mdx) | [hex.toml](docs/examples/hex.toml) |
+| SwiftPM | [docs: Swift package registry](docs/src/content/docs/ecosystems/swift.mdx) | [swift.toml](docs/examples/swift.toml) |
+| git, Git LFS | [docs: git](docs/src/content/docs/ecosystems/git.mdx) | [git.toml](docs/examples/git.toml) |
+| GitHub Actions | [docs: GitHub Actions cache](docs/src/content/docs/actions-cache/overview.mdx) | [actions.toml](docs/examples/actions.toml) |
+| helm (HTTP repositories) | [docs: Helm chart repositories](docs/src/content/docs/ecosystems/helm.mdx) | [helm.toml](docs/examples/helm.toml) |
+| terraform, tofu | [docs: Terraform and OpenTofu](docs/src/content/docs/ecosystems/terraform.mdx) | [terraform.toml](docs/examples/terraform.toml) |
+| huggingface_hub, hf, transformers | [docs: Hugging Face Hub](docs/src/content/docs/ecosystems/huggingface.mdx) | [huggingface.toml](docs/examples/huggingface.toml) |
+| cosign, sigstore | [docs: TUF repositories](docs/src/content/docs/ecosystems/tuf.mdx) | [tuf.toml](docs/examples/tuf.toml) |
+| curl, mise, Playwright, GitHub releases and API | [docs: Generic HTTP](docs/src/content/docs/ecosystems/http.mdx) | [http.toml](docs/examples/http.toml) |
 
 With client authentication on, each client's credential setting is in
-[Client authentication](docs/design.md#client-authentication).
+[Client authentication](docs/src/content/docs/security/client-authentication.mdx).
 
 </details>
 
@@ -552,7 +552,7 @@ default build has them all), and configuration builds any number of instances of
 
 A new ecosystem is a new crate, one feature and one registry line, with no core change, and every
 plugin passes its trait's shared conformance suite. Writing a DNS provider has
-[its own guide](docs/dns-providers.md).
+[its own guide](docs/src/content/docs/development/dns-providers.mdx).
 
 </details>
 
@@ -577,7 +577,7 @@ plugin passes its trait's shared conformance suite. Writing a DNS provider has
 - 🐳 **Container.** `ghcr.io/yashau/cachedaddy`: distroless, uid 65532, read-only root, ports 8080
   (client) and 9464 (admin) by convention; move `[admin] address` off loopback for probes.
   Verify it with `gh attestation verify oci://ghcr.io/yashau/cachedaddy:<tag> --owner yashau`.
-  See [Container image](docs/design.md#container-image).
+  See [Container image](docs/src/content/docs/deployment/overview.mdx).
 - ☸️ **Kubernetes.** [deploy/helm/cachedaddy](deploy/helm/cachedaddy/README.md): one pod on a
   volume, or replicas with S3, PostgreSQL metadata and PostgreSQL leases. The chart refuses
   combinations that would not work. A plain manifest:
@@ -586,19 +586,26 @@ plugin passes its trait's shared conformance suite. Writing a DNS provider has
   pick the header family it sets with `forwarded_headers` (`x-forwarded` by default). Turn off
   response buffering and any overall response deadline (see the warning above). Tested Envoy
   configuration and nginx, Caddy and ingress notes:
-  [Behind a reverse proxy](docs/design.md#behind-a-reverse-proxy).
+  [Behind a reverse proxy](docs/src/content/docs/deployment/reverse-proxy.mdx).
 - 🤫 **Secrets managers.** Tested recipes for prick, Infisical, OpenBao Agent, systemd credentials
-  and Kubernetes: [Secrets managers](docs/design.md#secrets-managers).
+  and Kubernetes: [Secrets managers](docs/src/content/docs/configuration/secrets-managers.mdx).
 
 </details>
 
 ## 📖 Documentation
 
-- 📋 [Requirements](docs/requirements.md): what it must do, numbered (`R1` to `R50`).
-- 🏗️ [Design](docs/design.md): how it does it; every configuration key and default.
-- ⚖️ [Decisions](docs/decisions.md): the owner's decisions, dated, and why.
-- ❓ [Open questions](docs/open-questions.md): what is still to be measured.
-- 🔌 [Writing a DNS provider](docs/dns-providers.md).
+The documentation is a site in [docs/](docs/) (`mise run docs:dev` serves it locally); its pages
+are in [docs/src/content/docs/](docs/src/content/docs/):
+
+- 🧭 [Ecosystems](docs/src/content/docs/ecosystems/overview.mdx): each client's settings, layout and freshness.
+- ⚙️ [Configuration reference](docs/src/content/docs/reference/configuration/overview.mdx): every key and default;
+  the [CLI](docs/src/content/docs/reference/cli.mdx), [metrics](docs/src/content/docs/reference/metrics.mdx) and the admin API.
+- 🚢 [Deployment](docs/src/content/docs/deployment/overview.mdx) and [operations](docs/src/content/docs/operations/observability.mdx).
+- 🏗️ [Concepts and design](docs/src/content/docs/concepts/overview.mdx): how it does it.
+- 📋 [Requirements](docs/src/content/docs/concepts/requirements.mdx): what it must do, numbered (`R1` to `R50`).
+- ⚖️ [Decisions](docs/src/content/docs/concepts/decisions.mdx): the owner's decisions, dated, and why.
+- ❓ [Open questions](docs/src/content/docs/concepts/open-questions.mdx): what is still to be measured.
+- 🔌 [Writing a DNS provider](docs/src/content/docs/development/dns-providers.mdx).
 - 🧪 [Configuration examples](docs/examples/) and the [Helm chart](deploy/helm/cachedaddy/README.md).
 - 🎯 [Tests](tests/README.md): how it is tested, from unit tests to real clients, load and
   performance runs on a lab anyone can set up.
@@ -608,7 +615,7 @@ plugin passes its trait's shared conformance suite. Writing a DNS provider has
 Every tool, the Rust toolchain included, is pinned by [mise](https://mise.jdx.dev): `mise install`,
 then `mise run ci` runs the gate every commit passes. [CONTRIBUTING.md](CONTRIBUTING.md) covers the
 rest: tests, where the heavier ones run, the performance rules and pull requests. Read the
-[design](docs/design.md) before changing the architecture.
+[concepts and design](docs/src/content/docs/concepts/overview.mdx) before changing the architecture.
 
 ## 📄 Licence
 

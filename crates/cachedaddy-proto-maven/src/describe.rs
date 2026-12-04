@@ -1,4 +1,4 @@
-//! How clients use a Maven cache (design.md, *Maven*).
+//! How clients use a Maven cache (the docs, *Maven*).
 
 use cachedaddy_api::{ApiPath, ClientBase, ClientSetting, Description};
 
@@ -6,7 +6,7 @@ pub(crate) fn describe(base: &ClientBase) -> Description {
     let url = base.url();
     Description {
         title: "Maven repository".to_owned(),
-        reference: "maven",
+        reference: "ecosystems/maven",
         clients: vec![
             ClientSetting::in_file(
                 "Maven, in <mirrors>",
