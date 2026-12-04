@@ -54,51 +54,34 @@ one small Rust binary and one TOML file, on one VM or on a cluster of replicas.
 
 ### 🎬 A self-hosted GitHub Actions cache
 
-`type = "actions"` serves GitHub's cache service v2 to self-hosted runners, so `actions/cache`,
-the `setup-*` actions' caches, everything built on `@actions/cache` and BuildKit's `type=gha`
-keep their caches on your storage, beside the packages and images they pull. We've measured
-GitHub Actions' cache at about 40% of all cache traffic by bytes, from under 1% of requests.
-Entries are scoped to repository and branch by GitHub's rules, and every job token is verified
-against GitHub's keys: a forged or expired one is refused. It needs a patched runner, whose
-artifact calls pass through the cache too, so run it where that is acceptable, or as replicas
+`actions/cache`, the `setup-*` caches and BuildKit's `type=gha` keep their caches on your own
+storage, scoped and token-checked the way GitHub does it. We've measured GitHub Actions' cache at
+about 40% of all cache traffic by bytes, from under 1% of requests
 ([design](docs/design.md#github-actions-cache)).
 
 ### 🔀 Streams from another replica's fetch in flight
 
-When clients on several replicas miss the same object, one replica fetches it and the others
-stream from that fetch as it arrives, so upstream is asked once fleet-wide and no client waits
-for the fill to finish. Each replica checks the bytes against the same digests, and the fetch's
-lease names who is fetching, so there is no peer list to keep ([design](docs/design.md#coalescing)).
-
-Say a release branch merges and 40 runners, spread over three replicas, pull the same new 2 GB
-image at once. One replica fetches it from upstream; the other two each open one stream from it
-and pass the bytes on to their runners as they arrive, instead of waiting for the fetch to
-finish. Upstream sees one download, not 40 or three.
+When several replicas miss the same object, one fetches it and the others stream that fetch as it
+arrives: upstream is asked once and no client waits for the fill. Say 40 runners on three
+replicas pull the same new 2 GB image: upstream sees one download
+([design](docs/design.md#coalescing)).
 
 ### ✅ Correct before fast
 
 - 🔐 **Verified before it is stored.** Every object is checked against the digest its ecosystem
-  publishes (an OCI digest, a PyPI `#sha256=`, a crate's `cksum`, an apt `by-hash` name, a Maven
-  checksum, npm's `integrity`, a Helm index digest, an RPM checksum, a GitHub release's asset
-  digest) before it is stored, and its bytes are never changed, so your clients still verify end
-  to end.
-- 🔁 **Coalescing, across replicas.** Concurrent misses for one object make one upstream fetch,
-  and every waiter streams the bytes as they arrive, so a cold fleet asks upstream once per object
-  and a slow first byte never trips a client's timeout.
-- 🧩 **Huge objects in parts.** A large immutable object is fetched over several connections at
-  once, each part asked by `Range`, and the whole is still verified against its digest before
-  it is stored.
-- 🕰️ **Honest freshness.** Freshness comes from the protocol, not from upstream cache headers:
-  immutable artefacts are kept, indexes are fresh for a per-ecosystem time and then revalidated.
-  When upstream is down, the last good index is served and the response says so.
+  publishes, and its bytes are never changed, so your clients still verify end to end.
+- 🔁 **One fetch per object.** Concurrent misses share one upstream fetch, and every waiter
+  streams the bytes as they arrive.
+- 🧩 **Huge objects in parts,** fetched over several connections at once, then verified whole.
+- 🕰️ **Honest freshness.** Artefacts are kept, indexes revalidated on the ecosystem's schedule;
+  when upstream is down, the last good index is served and the response says so.
 
 ### 🏭 Made for CI fleets
 
-- 🛡️ **Supply-chain guards:** `min_age` holds back versions published less than a set time ago
-  (try it with `mode = "report"` first), and denylists drop bad versions from listings and refuse
-  their downloads, for every client behind the cache at once.
-- 🤝 **Polite to upstreams:** an upstream that answers 429, or 503 with `Retry-After`, is left
-  alone until then by every replica, while stale copies keep serving.
+- 🛡️ **Supply-chain guards:** `min_age` holds back versions younger than a set age, and
+  denylists drop bad versions, for every client behind the cache at once.
+- 🤝 **Polite to upstreams:** a 429, or a 503 with `Retry-After`, holds that upstream off for
+  every replica, while stale copies keep serving.
 
 ### ⚡ Fast, and verified
 
