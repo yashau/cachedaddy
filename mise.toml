@@ -123,30 +123,32 @@ run = "cargo test --workspace --locked --test docs"
 
 # The documentation site in docs/: Nimbus (Astro) pages in docs/src/content/docs, dependencies
 # pinned in docs/package.json and docs/pnpm-lock.yaml, installed by pnpm. Vite+ (`vp`) runs the
-# package's scripts and checks the site's own code; `nimbus-docs` checks the pages.
+# package's scripts and checks the site's own code; `nimbus-docs` checks the pages. Node and pnpm
+# are installed here (as mise.lock has them) and the commands go through `mise exec`, so the tasks
+# work in a CI job whose mise-action installs only some tools (ci:lint's, test:docs's).
 [tasks."docs:install"]
 description = "Install the docs site's dependencies, exactly as docs/pnpm-lock.yaml has them"
 dir = "docs"
-run = "pnpm install --frozen-lockfile"
+run = ["mise install --locked node pnpm", "mise exec node pnpm -- pnpm install --frozen-lockfile"]
 
 [tasks."docs:dev"]
 description = "Serve the docs site locally with live reload (http://localhost:4321)"
 depends = ["docs:install"]
 dir = "docs"
-run = "pnpm exec vp run dev"
+run = "mise exec node pnpm -- pnpm exec vp run dev"
 
 [tasks."docs:build"]
 description = "Build the docs site as static files into docs/dist"
 depends = ["docs:install"]
 dir = "docs"
-run = "pnpm exec vp run build"
+run = "mise exec node pnpm -- pnpm exec vp run build"
 
 [tasks."docs:lint"]
 description = "Check the docs site: its pages and their links (nimbus-docs lint), and its own code (vp check)"
 # The link check reads the routes the build wrote (docs/.nimbus/routes.json), so this builds first.
 depends = ["docs:build"]
 dir = "docs"
-run = ["pnpm exec nimbus-docs lint", "pnpm exec vp check"]
+run = ["mise exec node pnpm -- pnpm exec nimbus-docs lint", "mise exec node pnpm -- pnpm exec vp check"]
 
 [tasks."miri:setup"]
 description = "Build the standard library Miri runs against (once; test:miri would do it on first use)"
