@@ -496,11 +496,14 @@ Every `init` has its own data directory (`TF_DATA_DIR`) and CLI configuration
 (`TF_CLI_CONFIG_FILE`): `provider_installation { network_mirror { ... } }` and a `host` block for the
 registry's `modules.v1`, and through the cache `HTTPS_PROXY` points at a closed port, so the CLI and
 git reach nothing but the cache. `direct` inits straight from each CLI's registry and keeps the lock
-file; `cold` and `warm` init through the cache with no lock file and check the lock file's hashes are
-the direct one's `h1:` (a mirror install records the installed platform's `h1:` only, see design.md,
-*Terraform and OpenTofu*), then init again through the cache from the direct lock file and check it
-is left unchanged; each runs `validate`, which starts every provider. The warm run must make no
-upstream request. `parallel` runs 16 cold inits at once on an empty store and expects each object
+file; `cold` and `warm` init through the cache with no lock file and check its lock file holds one
+`h1:` per provider and only hashes the direct one has (a mirror install records the installed
+platform's hashes only, see design.md, *Terraform and OpenTofu*), then init again through the cache
+from the direct lock file and check it is left unchanged; each runs `validate`, which starts every
+provider. The warm run must make no request of the registries (the git cache revalidates a
+repository's refs after its own one-minute `refs_ttl`). `parallel` runs 16 cold inits at once, from
+one SSH session, on an empty store, without `validate` (16 aws providers at once do not fit a small
+client's memory), expects the same lock file from each and each object of the terraform cache
 fetched upstream once.
 
 ## The TUF repository cache

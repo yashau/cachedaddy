@@ -9,15 +9,15 @@
 #             mirror protocol is HTTPS only), which the client trusts through SSL_CERT_FILE;
 #             starts it on an empty store.
 #   direct    for each CLI of E2E_TF_CLIS, `init` straight from its registry: the lock file
-#             (`h1:` of this platform, `zh:` of every platform) every cached init must agree with.
+#             every cached init must agree with.
 #   fresh     restarts the unit on an empty store.
 #   cold      for each CLI, `init` through the cache with a new data directory and no lock file,
 #   warm      then `validate`; HTTPS_PROXY points at a closed port, so the CLI reaches nothing but
-#             the cache. Its lock file's hashes must be the direct lock file's `h1:`; an `init`
-#             through the cache with the direct lock file must leave it unchanged. warm asks
-#             nothing upstream.
+#             the cache. Its lock file must hold one `h1:` per provider and only hashes the
+#             direct lock file has; an `init` through the cache with the direct lock file must
+#             leave it unchanged. warm asks the registries nothing.
 #   parallel  on an empty store, E2E_TF_PARALLEL cold inits at once with the first CLI, each with
-#             its own data directory: each object fetched upstream once.
+#             its own data directory: the same lock file, each object fetched upstream once.
 #   stop      stops the unit and uninstalls it: data, configuration, binary, user.
 # Needs sudo and openssl on the server; mise on the client. Usage: terraform.sh <step>...
 # Remote snippets are single-quoted on purpose: they expand on the server or the client.
@@ -76,10 +76,12 @@ summarise() {
 
 # One `init` on the client. Arguments: the client directory, the run's name, the mise tool, the
 # cache's URL ("" for direct), the lock file to start from ("" for none), the providers, the
-# module. Prints the lock file's hashes, one `<provider> <hash>` per line, sorted.
+# module, and optionally `novalidate` (the parallel run: 16 aws providers started at once do not
+# fit a small client's memory). Prints the lock file's hashes, one `<provider> <hash>` per
+# line, sorted.
 INIT='
 set -uo pipefail
-base=$HOME/$1 run=$2 tool=$3 cache=$4 lock=$5 providers=$6 module=$7
+base=$HOME/$1 run=$2 tool=$3 cache=$4 lock=$5 providers=$6 module=$7 validate=${8:-validate}
 work=$base/$run
 if [ -d "$work" ]; then rm -r -- "$work"; fi
 mkdir -p "$work/config"
@@ -101,7 +103,9 @@ case $cli in tofu) registry=registry.opentofu.org ;; *) registry=registry.terraf
   echo "resource \"random_pet\" \"demo\" {}"
   echo "resource \"null_resource\" \"demo\" {}"
 } >"$work/config/main.tf"
-export TF_DATA_DIR=$work/data TF_IN_AUTOMATION=1 CHECKPOINT_DISABLE=1
+# Its own temporary directory: the CLI downloads each package there first.
+mkdir -p "$work/tmp"
+export TF_DATA_DIR=$work/data TF_IN_AUTOMATION=1 CHECKPOINT_DISABLE=1 TMPDIR=$work/tmp
 if [ -n "$cache" ]; then
   cat >"$work/cli.tfrc" <<RC
 provider_installation {
@@ -128,12 +132,14 @@ cd "$work/config"
 if ! mise exec "$tool" -- "$cli" init -input=false -no-color >"$work/init.log" 2>&1; then
   echo "init FAILED: $(tail -20 "$work/init.log" | tr "\n" " ")" >&2; exit 1
 fi
-if ! mise exec "$tool" -- "$cli" validate -no-color >"$work/validate.log" 2>&1; then
+if [ "$validate" = validate ] && ! mise exec "$tool" -- "$cli" validate -no-color >"$work/validate.log" 2>&1; then
   echo "validate FAILED: $(tr "\n" " " <"$work/validate.log")" >&2; exit 1
 fi
 cp -- .terraform.lock.hcl "$base/$run.lock.hcl"
 awk "/^provider / { gsub(/\"/, \"\", \$2); p = \$2 } /\"(h1|zh):/ { gsub(/[\",]/, \"\"); print p, \$1 }" \
   .terraform.lock.hcl | sort
+# The providers unpacked are most of a gigabyte (aws): only the lock file is kept.
+cd "$base" && rm -r -- "$work"
 '
 
 # The `h1:` lines of a hash listing.
@@ -242,7 +248,7 @@ sudo systemctl enable -q "$unit"
 EOF
     ok=$?
     # The client trusts the test CA beside the system's roots, and has the CLIs.
-    ssh -o BatchMode=yes "$E2E_SERVER" cat "/etc/$E2E_UNIT/ca.pem" >"$E2E_OUT/terraform-ca.pem" || ok=1
+    ssh -o BatchMode=yes "$E2E_SERVER" sudo cat "/etc/$E2E_UNIT/ca.pem" >"$E2E_OUT/terraform-ca.pem" || ok=1
     on_client "$DIR" "$(cat "$E2E_OUT/terraform-ca.pem")" "$CLIS" <<'EOF' || ok=1
 set -eu
 base=$HOME/$1 ca=$2 clis=$3
@@ -289,19 +295,26 @@ EOF
         "$tool" "$(echo "$end - $start" | bc)" "$((after - before))" \
         "$(( ($(upstream_bytes) - bytes) / 1000000 ))"
       summarise <<<"$lines"
-      # A lock file written through the mirror holds this platform's h1: only, the direct one's.
-      if diff <(h1 "$E2E_OUT/terraform-direct-$cli.txt") "$E2E_OUT/terraform-$run.txt" >/dev/null; then
-        echo "  lock file: $(wc -l <"$E2E_OUT/terraform-$run.txt") h1: hashes, the direct init's"
+      # A lock file written through the mirror holds this platform's hashes only: its h1: (terraform),
+      # or its h1: and the mirror's zh: (tofu), one h1: per provider, each one the direct init
+      # recorded too (the direct init records every platform's zh:, and tofu's every platform's h1:).
+      mine=$E2E_OUT/terraform-$run.txt direct=$E2E_OUT/terraform-direct-$cli.txt
+      extra=$(comm -23 "$mine" "$direct")
+      providers=$(wc -w <<<"$PROVIDERS")
+      if [ -z "$extra" ] && [ "$(h1 "$mine" | wc -l)" = "$providers" ]; then
+        echo "  lock file: $(wc -l <"$mine") hashes, one h1: per provider, each in the direct init's lock file"
       else
-        echo "  lock file differs from the direct init's h1: hashes:"
-        diff <(h1 "$E2E_OUT/terraform-direct-$cli.txt") "$E2E_OUT/terraform-$run.txt" | sed 's/^/    /'
+        echo "  lock file hashes not in the direct init's, or not one h1: per provider:"
+        sed 's/^/    /' "$mine"
         ok=1
       fi
-      check "$ok" "terraform: $run init through the cache, lock file hashes equal the direct init's"
+      check "$ok" "terraform: $run init through the cache, lock file hashes agree with the direct init's"
       if [ "$step" = warm ]; then
-        misses=$(jq -r 'select(.result != "hit" and .result != "negative") | .result' <<<"$lines" | wc -l)
-        [ "$misses" = 0 ] && [ "$((after - before))" = 0 ]
-        check $? "terraform: $run asked nothing upstream (upstream requests $((after - before)))"
+        # The git cache revalidates a repository's refs after its own refs_ttl (1 minute), so
+        # only the terraform cache's requests count here.
+        misses=$(jq -r 'select(.cache == "terraform" and .result != "hit" and .result != "negative") | .result' <<<"$lines" | wc -l)
+        [ "$misses" = 0 ]
+        check $? "terraform: $run asked the registries nothing (terraform cache misses $misses; upstream requests $((after - before)), the git cache's refs included)"
       fi
       # With the direct init's lock file, the cached init keeps it as it is.
       printf '%s' "$INIT" | on_client "$DIR" "$run-locked" "$tool" "$BASE" "direct-$cli.lock.hcl" "$PROVIDERS" "$MODULE" >"$E2E_OUT/terraform-$run-locked.txt"
@@ -319,15 +332,30 @@ EOF
     since=$(server_now)
     before=$(upstream_fetches) bytes=$(upstream_bytes)
     tool=${CLIS%% *}
+    # The inits start on the client together, from one SSH session (sshd refuses a burst of them).
+    printf '%s' "$INIT" | ssh -o BatchMode=yes "$E2E_CLIENT" "cat >$DIR/init.sh"
     start=$(date +%s.%N)
-    pids=()
-    for i in $(seq 1 "$PARALLEL"); do
-      printf '%s' "$INIT" | on_client "$DIR" "parallel-$i" "$tool" "$BASE" "" "$PROVIDERS" "$MODULE" >"$E2E_OUT/terraform-parallel-$i.txt" &
-      pids+=($!)
-    done
-    ok=0
-    for pid in "${pids[@]}"; do wait "$pid" || ok=1; done
+    on_client "$DIR" "$PARALLEL" "$tool" "$BASE" "$PROVIDERS" "$MODULE" <<'EOF' >"$E2E_OUT/terraform-parallel.log" 2>&1
+base=$1 n=$2 tool=$3 cache=$4 providers=$5 module=$6
+pids=()
+for i in $(seq 1 "$n"); do
+  bash "$HOME/$base/init.sh" "$base" "parallel-$i" "$tool" "$cache" "" "$providers" "$module" novalidate \
+    >"$HOME/$base/parallel-$i.txt" 2>"$HOME/$base/parallel-$i.err" &
+  pids+=($!)
+done
+fail=0
+for pid in "${pids[@]}"; do wait "$pid" || fail=1; done
+for i in $(seq 1 "$n"); do
+  [ -s "$HOME/$base/parallel-$i.err" ] && { echo "init $i: $(cut -c1-300 "$HOME/$base/parallel-$i.err")"; fail=1; }
+done
+exit "$fail"
+EOF
+    ok=$?
     end=$(date +%s.%N)
+    sed 's/^/  /' "$E2E_OUT/terraform-parallel.log"
+    for i in $(seq 1 "$PARALLEL"); do
+      ssh -o BatchMode=yes "$E2E_CLIENT" cat "$DIR/parallel-$i.txt" >"$E2E_OUT/terraform-parallel-$i.txt" || ok=1
+    done
     sets=$(cat "$E2E_OUT"/terraform-parallel-*.txt | sha256sum | cut -c1-16)
     for i in $(seq 1 "$PARALLEL"); do
       cmp -s "$E2E_OUT/terraform-parallel-1.txt" "$E2E_OUT/terraform-parallel-$i.txt" || ok=1
@@ -337,7 +365,9 @@ EOF
     after=$(upstream_fetches)
     lines=$(access_since "$since")
     echo "  requests by cache, kind and result:"; summarise <<<"$lines"
-    misses=$(jq -r 'select(.result == "miss") | .path' <<<"$lines" | sort | uniq -d | wc -l)
+    # The terraform cache's objects; the git cache keys refs by protocol version too, so one of
+    # its paths may be two objects.
+    misses=$(jq -r 'select(.cache == "terraform" and .result == "miss") | .path' <<<"$lines" | sort | uniq -d | wc -l)
     fetched=$(jq -r 'select(.result == "miss") | .path' <<<"$lines" | wc -l)
     echo "  objects fetched upstream $fetched, upstream requests $((after - before)), $(( ($(upstream_bytes) - bytes) / 1000000 )) MB"
     [ "$misses" = 0 ]
@@ -345,6 +375,7 @@ EOF
     on_client "$DIR" "$PARALLEL" <<'EOF'
 for i in $(seq 1 "$2"); do
   if [ -d "$HOME/$1/parallel-$i" ]; then rm -r -- "$HOME/$1/parallel-$i"; fi
+  rm -f -- "$HOME/$1/parallel-$i.txt" "$HOME/$1/parallel-$i.err" "$HOME/$1/parallel-$i.lock.hcl"
 done
 EOF
     ;;

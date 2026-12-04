@@ -3885,10 +3885,13 @@ gets the version's platforms from the version listing instead, without hashes: t
 cannot be had without fetching and unpacking every platform's package, and no registry document
 carries it. The cache serves `zh:` only and verifies the `.zip`'s SHA-256. A client installing
 from a mirror computes `h1:` itself from what it unpacked and records it in
-`.terraform.lock.hcl`, the same value a direct install records for that platform; it records the
-mirror's `zh:` hashes only from a signed source, so a lock file written through the cache holds
-the installed platform's `h1:` (and any hashes the lock file had already: a lock file from a
-direct install is kept as it is). `terraform providers lock` adds the other platforms'.
+`.terraform.lock.hcl`, the same value a direct install records for that platform. terraform
+records a mirror's `zh:` hashes only from a signed source, so a lock file it writes through the
+cache holds the installed platform's `h1:`; tofu also records the installed platform's `zh:` from
+the mirror (seen in `tests/e2e/terraform.sh`). Either way every hash is one a direct install
+records too (a direct install records every platform's `zh:`, and tofu's every platform's `h1:`
+too, from its registry's `packages`), and a lock file from a direct install is kept as it is.
+`terraform providers lock` adds the other platforms'.
 
 **Packages.** A package is planned from its own platform's download document (cached, so a second
 platform costs one small document), fetched from its `download_url` (a relative one resolved
@@ -3968,6 +3971,12 @@ host "registry.opentofu.org" {
   }
 }
 ```
+
+Checked with terraform 1.17.3 and OpenTofu 1.13.11 (`tests/e2e/terraform.sh`): `init` of
+hashicorp/aws 6.75.0, random 3.9.1 and null 3.3.2 and the registry module cloudposse/label/null
+0.25.0 (a `git::` source on GitHub, cloned through the git cache), cold and warm, its lock file
+agreeing with a direct `init`'s and a direct lock file left unchanged; 16 parallel cold inits
+fetching each object upstream once.
 
 **Checked against:** HashiCorp's and OpenTofu's provider network mirror protocol (the two paths,
 `application/json`, `versions`, `archives` keyed `<os>_<arch>`, `url` relative to the document,
