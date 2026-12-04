@@ -484,7 +484,7 @@ The full list, by area. Click to expand.
   bcrypt, `htpasswd -B` files carry over), in whatever form each client sends: Basic, Bearer, or
   cargo's bare token. Refused credentials are rate limited per address.
 - 🎫 **JWT/OIDC:** a scheme that admits clients by tokens from an OIDC issuer.
-- 🏢 **`anonymous_from`:** per-cache address prefixes that may skip credentials, so the office
+- 🏠 **`anonymous_from`:** per-cache address prefixes that may skip credentials, so your own
   network stays frictionless while everyone else logs in.
 - 🎬 **Actions job tokens** verified against GitHub's published keys on every call (or a pinned
   key set for sites without internet access), never trusted unverified.

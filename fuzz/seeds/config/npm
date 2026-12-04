@@ -21,7 +21,7 @@ max_size = "200GiB"
 # A private registry under a path, with a token: `fetch.headers` goes to that registry's own
 # origin only, never to a redirect's other host; set it from the environment as
 # CACHEDADDY_CACHE__NPM_PRIVATE__FETCH__HEADERS__AUTHORIZATION. Anyone the cache admits can read
-# what the token can, so the cache is limited to the office network. Audit, search and ping are
+# what the token can, so the cache is limited to the internal network. Audit, search and ping are
 # refused rather than sent to it.
 [[cache]]
 name = "npm-private"

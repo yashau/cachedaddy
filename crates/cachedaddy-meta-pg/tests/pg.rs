@@ -260,7 +260,7 @@ fn flush(hour: u64) -> StatsFlush {
         rows: vec![
             cache,
             row(Dimension::Group("left-pad".to_owned()), 3),
-            row(Dimension::Client("office".to_owned()), 2),
+            row(Dimension::Client("apps".to_owned()), 2),
         ],
     }
 }

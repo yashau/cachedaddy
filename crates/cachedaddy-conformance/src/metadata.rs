@@ -1407,7 +1407,7 @@ pub async fn stats_queries_filter_and_order<H: MetadataHarness>() {
                 ),
                 stats_row(
                     "npm",
-                    Dimension::Client("office".to_owned()),
+                    Dimension::Client("apps".to_owned()),
                     counts(n, n, None),
                 ),
                 stats_row("npm", Dimension::Cache, counts(n, n, Some(n))),
@@ -1449,7 +1449,7 @@ pub async fn stats_queries_filter_and_order<H: MetadataHarness>() {
         read(query(2, 3)).await,
         vec![
             (2, s("npm"), "cache", s(""), 2),
-            (2, s("npm"), "client", s("office"), 2),
+            (2, s("npm"), "client", s("apps"), 2),
             (2, s("npm"), "group", s("lodash"), 2),
             (2, s("npm"), "group", s("react"), 2),
             (2, s("pypi"), "group", s("numpy"), 2),
