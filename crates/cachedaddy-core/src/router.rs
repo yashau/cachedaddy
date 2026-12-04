@@ -163,6 +163,18 @@ struct Arrival {
     failures: Arc<Failures>,
 }
 
+/// The URL a client reached a cache at: `<scheme>://<authority><prefix>`, without the prefix
+/// when it is `/`.
+fn base_url(scheme: &str, authority: &Authority, prefix: &str) -> String {
+    let prefix = if prefix == "/" { "" } else { prefix };
+    let mut url = String::with_capacity(scheme.len() + 3 + 64 + prefix.len());
+    url.push_str(scheme);
+    url.push_str("://");
+    authority.push_to(&mut url);
+    url.push_str(prefix);
+    url
+}
+
 /// A plain-text response the router gives itself, with `result` for its access line.
 fn plain(status: StatusCode, result: &'static str, message: impl Into<String>) -> Response {
     let mut message = message.into();
@@ -277,10 +289,7 @@ async fn serve(
             path: rest.to_owned(),
             query: parts.uri.query().map(str::to_owned),
             headers: headers(&parts.headers),
-            base_url: format!(
-                "{scheme}://{authority}{}",
-                if prefix == "/" { "" } else { prefix }
-            ),
+            base_url: base_url(scheme, &authority, prefix),
             body: Bytes::new(),
         };
         let limit = (settings.auth_failures, failures.as_ref());
