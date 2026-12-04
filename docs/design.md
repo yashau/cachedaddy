@@ -954,6 +954,20 @@ needs:
   The trait's edges that S3 lacks are settled with a `HeadObject`: an empty range, and a start at
   or past the end (S3 answers 416, the empty object's included). A ranged body that ends cleanly
   but short is an error, not a short object (`object_store` passes it on as complete).
+- **Timeouts.** No bound on a whole request: `object_store`'s default (30 s) cut every body that
+  took longer (a large object read by many clients at once) and resumed it with a ranged
+  `GetObject` on a new connection, one more request and TLS handshake every 30 s, and a body
+  slower than about 30 s times its retries failed outright. Instead a request may go
+  `read_timeout` (default `30s`) without receiving a byte: from its start until its answer
+  begins, then between reads of its body. A body that keeps arriving streams on its one request however long it takes; a
+  stalled one is resumed as above. Opening a connection, TCP and TLS, has `connect_timeout`
+  (default `10s`). The other requests (`HeadObject`, listing, `DeleteObject`, the multipart
+  calls) are bounded the same way, and a timeout is retried as `object_store` retries one: an
+  idempotent request (each the store sends but `DeleteObject`, which the next sweep sends again)
+  up to 10 times within 3 minutes. For a `PutObject` or a part, the answer begins only once
+  its body is sent, so the whole part must go up within `read_timeout`: 16 MiB in 30 s is
+  0.56 MB/s per part in flight, ample on a LAN; raise it (or lower `part_size`) for a slow link to
+  the store.
 - **Deletes** are single `DeleteObject`s: `object_store`'s bulk `DeleteObjects` is turned off,
   since the core deletes one blob at a time and not every S3-compatible store has the bulk call.
 - **Listing** is `ListObjectsV2` under the whole key segments the hex prefix allows
@@ -1015,6 +1029,8 @@ is fetched again.
 | `part_size` | `16MiB` | the single-put limit and the multipart part size, 5 MiB to 5 GiB |
 | `upload_memory` | `64MiB`, at least twice `part_size` | the memory every put's buffers share, counted in `[limits] memory` |
 | `abort_uploads_after` | `1d`, at least `1m` | incomplete multipart uploads under the prefix older than this are aborted (*Interrupted uploads*); keep it far above the longest put |
+| `connect_timeout` | `10s`, at least `1s` | how long opening a connection, TCP and TLS, may take |
+| `read_timeout` | `30s`, at least `1s` | how long a request may go without receiving a byte: until its answer begins (a put's whole body or part goes up in that time), then between reads of its body; a stalled read resumes where it stopped (*Timeouts*, above) |
 
 With no keys, `object_store`'s chain reads `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` and
 `AWS_SESSION_TOKEN`, then web identity (`AWS_WEB_IDENTITY_TOKEN_FILE` with `AWS_ROLE_ARN`), the
@@ -6550,6 +6566,30 @@ transfer, with `http.request.method` (`_OTHER` for unknown methods), `http.respo
 code, when the client left before the response head) and, for a
 routed request only, `server.address` (the cache host), `cache` and `ecosystem`, so a client
 cannot mint series with made-up hosts.
+
+**Metrics on the hot path.** Every request records a duration and one or two counts, so these
+must cost little next to serving a small hit. A synchronous OpenTelemetry instrument builds its
+attribute list, hashes it, takes the instrument's shared read lock and finds the series, on every
+call; for a 10 KiB hit that was about a tenth of the user-space instructions. So:
+- *The request counts* (`cachedaddy.hits`, `misses`, `revalidations`, `not_modified`, `stale`,
+  `revalidate_timeouts`, `coalesced`, `negative_hits` and `bytes_served`) are observable counters.
+  A request adds a relaxed atomic to its thread's stripe of its cache's counts (16 stripes on cache
+  lines of their own, a thread taking one in turn), found once per route and kept for the process,
+  so a reload counts on; the counters' callbacks sum the stripes at collection. A series is
+  exported once something was added to it, as before.
+- *`http.server.request.duration`* cannot be read that way: OpenTelemetry has no observable
+  histogram. It is recorded through handles bound to each attribute set (opentelemetry's
+  `experimental_metrics_bound_instruments`), which each thread keeps, up to 1,024, by a key of
+  values the request already has (the interned cache and ecosystem, the host's place among the
+  cache's hosts, method, scheme, version and status), so the attributes are built and hashed once
+  per set rather than per request. The feature is experimental: its API may change between
+  releases, so `opentelemetry` and `opentelemetry_sdk` are pinned to exact versions, and its use is
+  confined to one module of the core (`metrics/bound.rs`), whose fallback, a plain `record` with
+  the attribute list kept per set the same way, changes nothing else. Measured with
+  [tests/load/pinned.sh](../tests/load/pinned.sh) (10 KiB hits): bound handles 51,700 user
+  instructions per request, the fallback 54,700, before either 57,000.
+- A test records the same requests from several threads both ways, through these and through the
+  synchronous instruments as they were, and compares every line of the families in `/metrics`.
 
 The access line (target `cachedaddy::access`) has `method`, `host`, `path` (without the query,
 which may hold tokens), `status`, `bytes` sent, `complete` (false when the body failed or the
