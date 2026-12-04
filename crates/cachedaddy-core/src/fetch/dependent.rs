@@ -93,8 +93,11 @@ impl Inner {
         };
         let protocol = Arc::clone(protocol);
         let original = request.clone();
-        let resolved =
-            tokio::task::spawn_blocking(move || protocol.resolve(&original, document)).await;
+        let size = document.body.len() as u64;
+        let resolved = self
+            .heavy
+            .run(size, move || protocol.resolve(&original, document))
+            .await;
         drop(held);
         match resolved {
             Ok(Ok(plan)) if plan.class == Class::Dependent => Err(broken(format!(
