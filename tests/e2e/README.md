@@ -141,7 +141,11 @@ requirement set and the large wheel (CPU torch, about 185 MB). About 1.5 GB from
 PyTorch index; `pip` and `uv` install them with `--require-hashes`, cold then warm (the warm run
 must make no upstream request); `parallel` runs 16 cold `uv pip install`s at once and counts the
 upstream fetches against the objects; `clients` checks `[[tool.uv.index]]`, poetry, pipx and
-`--extra-index-url` across two caches; `stop` disables the unit and deletes its data.
+`--extra-index-url` across two caches; `stop` disables the unit and deletes its data. The `pypi`
+cache serves its index at `/index` too (`index_paths`): `index-paths` checks a page is the same
+under both, installs `E2E_PYPI_PATHS_SET` (requests, about 1 MB) with pip through `/index/`, then
+with uv through `/simple/`, which must fetch nothing upstream. It pins its own tools, so
+`./pypi.sh setup index-paths stop` runs alone.
 
 ## The Maven caches
 

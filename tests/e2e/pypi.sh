@@ -21,6 +21,10 @@
 #   clients   uv with [[tool.uv.index]] (lock and sync; the lock names the cache), poetry with a
 #             primary source, pipx through PIP_INDEX_URL, pip with two caches as index and extra
 #             index.
+#   index-paths  on an empty store, the pypi cache's second index path: a project page under
+#             /index/ equal to /simple/'s; `pip install --index-url <cache>/pypi/index/` of
+#             E2E_PYPI_PATHS_SET, then `uv pip install` of it through /simple/, which must fetch
+#             nothing upstream. Pins its own python and uv, so it needs no `client`.
 #   stop      stops the unit and uninstalls it: data, configuration, binary, user.
 # Needs sudo on the server, mise and pipx on the client. Usage: pypi.sh <step>...
 # Remote snippets are single-quoted on purpose: they expand on the server or the client.
@@ -48,6 +52,8 @@ pydantic
 fastapi'}
 TORCH=${E2E_PYPI_TORCH:-torch==2.9.1+cpu}
 PARALLEL=${E2E_PYPI_PARALLEL:-16}
+# What `index-paths` installs through both index paths (small wheels, about 1 MB).
+PATHS_SET=${E2E_PYPI_PATHS_SET:-requests==2.32.5}
 DATA=/var/lib/$E2E_UNIT
 
 upstream_fetches() { # <cache>: upstream requests so far
@@ -106,6 +112,7 @@ name = "pypi"
 type = "pypi"
 hosts = ["$host"]
 path_prefix = "/pypi"
+index_paths = ["/simple", "/index"]
 
 [[cache]]
 name = "pypi-b"
@@ -414,6 +421,62 @@ EOF
         "$(( $(metric_sum http_client_request_duration_seconds_count "cache=\"$cache\"" <<<"$after") - \
              $(metric_sum http_client_request_duration_seconds_count "cache=\"$cache\"" <<<"$before") ))"
     done
+    ;;
+
+  index-paths)
+    fresh_store
+    first=$(upstream_fetches pypi)
+    on_client "$DIR-paths" "$BASE" "$HOST" "$PYTHON" "$UV" "$PATHS_SET" <<'EOF'
+set -euo pipefail
+base=$HOME/$1 cache=$2 host=$3 python=$4 uv=$5 set=$6
+mkdir -p "$base"
+cd "$base"
+printf '[tools]\npython = "%s"\nuv = "%s"\n' "$python" "$uv" >mise.toml
+mise trust -q mise.toml
+mise install -q >/dev/null
+# One project page, under both paths: the same bytes.
+project=$(head -n 1 <<<"$set" | sed -E 's/[=<>!~;[ ].*//')
+fail=0
+for accept in text/html application/vnd.pypi.simple.v1+json; do
+  curl -fsS -H "Accept: $accept" "$cache/pypi/simple/$project/" -o simple.page
+  curl -fsS -H "Accept: $accept" "$cache/pypi/index/$project/" -o index.page
+  if cmp -s simple.page index.page; then echo "  $project $accept: /index/ and /simple/ equal"
+  else echo "  $project $accept: /index/ and /simple/ differ"; fail=1; fi
+  rm -- simple.page index.page
+done
+printf '%s\n' "$set" >paths.in
+venv=$base/venv-pip
+if [ -d "$venv" ]; then rm -r -- "$venv"; fi
+mise exec -- python -m venv "$venv"
+"$venv/bin/pip" install -q --no-cache-dir --disable-pip-version-check --only-binary :all: \
+  --trusted-host "$host" --index-url "$cache/pypi/index/" -r paths.in
+echo "  pip through /index/: $("$venv/bin/pip" list --disable-pip-version-check 2>/dev/null | tail -n +3 | wc -l) packages"
+rm -r -- "$venv"
+exit "$fail"
+EOF
+    check $? "pypi: pip install --index-url <cache>/pypi/index/, its page equal to /simple/'s"
+    second=$(upstream_fetches pypi)
+    echo "  upstream requests for pip through /index/: $((second - first))"
+    since=$(server_now)
+    on_client "$DIR-paths" "$BASE" "$PATHS_SET" <<'EOF'
+set -euo pipefail
+base=$HOME/$1 cache=$2 set=$3
+cd "$base"
+venv=$base/venv-uv
+if [ -d "$venv" ]; then rm -r -- "$venv"; fi
+mise exec -- uv venv -q "$venv" --python "$(mise which python)"
+UV_NO_CACHE=1 UV_DEFAULT_INDEX=$cache/pypi/simple/ mise exec -- uv pip install -q \
+  --python "$venv/bin/python" --only-binary :all: -r paths.in
+echo "  uv through /simple/: $(mise exec -- uv pip list -q --python "$venv/bin/python" | tail -n +3 | wc -l) packages"
+rm -r -- "$venv"
+EOF
+    ok=$?
+    third=$(upstream_fetches pypi)
+    echo "  upstream requests for uv through /simple/: $((third - second))"
+    access_since "$since" | jq -r 'select(.cache == "pypi" and .result != "hit") | "    \(.result) \(.path)"'
+    check "$ok" "pypi: uv pip install through /simple/ after pip through /index/"
+    [ "$((second - first))" -gt 0 ] && [ "$((third - second))" = 0 ]
+    check $? "pypi: the second path's install fetched nothing upstream ($((third - second)))"
     ;;
 
   stop)
