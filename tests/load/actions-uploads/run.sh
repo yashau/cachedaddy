@@ -110,7 +110,8 @@ EOF
   check)
     scp -q -o BatchMode=yes "$LOAD_CLIENT:$LOAD_UNIT/jobs-$LOAD_LABEL.csv" "$LOAD_OUT/"
     ssh_to "$LOAD_SERVER" "curl -fsS 'http://$LOAD_ADMIN/metrics'" >"$LOAD_OUT/metrics.txt"
-    ssh_to "$LOAD_SERVER" "sudo journalctl -u '$LOAD_UNIT' --no-pager -o cat" >"$LOAD_OUT/journal.jsonl"
+    # This run's lines only: a unit of the same name run before keeps its journal.
+    ssh_to "$LOAD_SERVER" "sudo journalctl _SYSTEMD_INVOCATION_ID=\$(systemctl show -p InvocationID --value '$LOAD_UNIT') --no-pager -o cat" >"$LOAD_OUT/journal.jsonl"
     python3 - "$LOAD_OUT" "$LOAD_LABEL" <<'EOF'
 import collections, csv, json, sys
 out, label = sys.argv[1], sys.argv[2]
