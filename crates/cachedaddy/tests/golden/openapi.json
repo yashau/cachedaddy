@@ -1288,6 +1288,334 @@
         ]
       }
     },
+    "/nuget/data/{feed}": {
+      "get": {
+        "operationId": "nuget-5-get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "feed",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "the object, from the cache or fetched upstream now"
+          },
+          "404": {
+            "description": "not here, or a path the cache does not serve"
+          },
+          "default": {
+            "description": "an error, worded as the ecosystem's clients read errors"
+          }
+        },
+        "summary": "A vulnerability file or the repository signatures (several segments)",
+        "tags": [
+          "nuget"
+        ]
+      },
+      "head": {
+        "operationId": "nuget-5-head",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "feed",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "the object, from the cache or fetched upstream now"
+          },
+          "404": {
+            "description": "not here, or a path the cache does not serve"
+          },
+          "default": {
+            "description": "an error, worded as the ecosystem's clients read errors"
+          }
+        },
+        "summary": "A vulnerability file or the repository signatures (several segments)",
+        "tags": [
+          "nuget"
+        ]
+      }
+    },
+    "/nuget/flat/{feed}": {
+      "get": {
+        "operationId": "nuget-1-get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "feed",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "the object, from the cache or fetched upstream now"
+          },
+          "404": {
+            "description": "not here, or a path the cache does not serve"
+          },
+          "default": {
+            "description": "an error, worded as the ecosystem's clients read errors"
+          }
+        },
+        "summary": "The flat container as the service index links it (several segments): version lists, and packages kept once fetched",
+        "tags": [
+          "nuget"
+        ]
+      },
+      "head": {
+        "operationId": "nuget-1-head",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "feed",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "the object, from the cache or fetched upstream now"
+          },
+          "404": {
+            "description": "not here, or a path the cache does not serve"
+          },
+          "default": {
+            "description": "an error, worded as the ecosystem's clients read errors"
+          }
+        },
+        "summary": "The flat container as the service index links it (several segments): version lists, and packages kept once fetched",
+        "tags": [
+          "nuget"
+        ]
+      }
+    },
+    "/nuget/registration/{feed}": {
+      "get": {
+        "operationId": "nuget-2-get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "feed",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "the object, from the cache or fetched upstream now"
+          },
+          "404": {
+            "description": "not here, or a path the cache does not serve"
+          },
+          "default": {
+            "description": "an error, worded as the ecosystem's clients read errors"
+          }
+        },
+        "summary": "Registration indexes, pages and leaves (several segments), their links pointing at the cache",
+        "tags": [
+          "nuget"
+        ]
+      },
+      "head": {
+        "operationId": "nuget-2-head",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "feed",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "the object, from the cache or fetched upstream now"
+          },
+          "404": {
+            "description": "not here, or a path the cache does not serve"
+          },
+          "default": {
+            "description": "an error, worded as the ecosystem's clients read errors"
+          }
+        },
+        "summary": "Registration indexes, pages and leaves (several segments), their links pointing at the cache",
+        "tags": [
+          "nuget"
+        ]
+      }
+    },
+    "/nuget/search/{feed}": {
+      "get": {
+        "operationId": "nuget-3-get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "feed",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "the object, from the cache or fetched upstream now"
+          },
+          "404": {
+            "description": "not here, or a path the cache does not serve"
+          },
+          "default": {
+            "description": "an error, worded as the ecosystem's clients read errors"
+          }
+        },
+        "summary": "Search and autocomplete (several segments), passed through to the feed",
+        "tags": [
+          "nuget"
+        ]
+      },
+      "head": {
+        "operationId": "nuget-3-head",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "feed",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "the object, from the cache or fetched upstream now"
+          },
+          "404": {
+            "description": "not here, or a path the cache does not serve"
+          },
+          "default": {
+            "description": "an error, worded as the ecosystem's clients read errors"
+          }
+        },
+        "summary": "Search and autocomplete (several segments), passed through to the feed",
+        "tags": [
+          "nuget"
+        ]
+      }
+    },
+    "/nuget/v3/index.json": {
+      "get": {
+        "operationId": "nuget-0-get",
+        "responses": {
+          "200": {
+            "description": "the object, from the cache or fetched upstream now"
+          },
+          "404": {
+            "description": "not here, or a path the cache does not serve"
+          },
+          "default": {
+            "description": "an error, worded as the ecosystem's clients read errors"
+          }
+        },
+        "summary": "The feed's service index, its resources pointing at the cache",
+        "tags": [
+          "nuget"
+        ]
+      },
+      "head": {
+        "operationId": "nuget-0-head",
+        "responses": {
+          "200": {
+            "description": "the object, from the cache or fetched upstream now"
+          },
+          "404": {
+            "description": "not here, or a path the cache does not serve"
+          },
+          "default": {
+            "description": "an error, worded as the ecosystem's clients read errors"
+          }
+        },
+        "summary": "The feed's service index, its resources pointing at the cache",
+        "tags": [
+          "nuget"
+        ]
+      }
+    },
+    "/nuget/vulnerabilities/{feed}": {
+      "get": {
+        "operationId": "nuget-4-get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "feed",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "the object, from the cache or fetched upstream now"
+          },
+          "404": {
+            "description": "not here, or a path the cache does not serve"
+          },
+          "default": {
+            "description": "an error, worded as the ecosystem's clients read errors"
+          }
+        },
+        "summary": "The vulnerability index (several segments), its files pointing at the cache",
+        "tags": [
+          "nuget"
+        ]
+      },
+      "head": {
+        "operationId": "nuget-4-head",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "feed",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "the object, from the cache or fetched upstream now"
+          },
+          "404": {
+            "description": "not here, or a path the cache does not serve"
+          },
+          "default": {
+            "description": "an error, worded as the ecosystem's clients read errors"
+          }
+        },
+        "summary": "The vulnerability index (several segments), its files pointing at the cache",
+        "tags": [
+          "nuget"
+        ]
+      }
+    },
     "/openapi": {
       "get": {
         "operationId": "document-openapi",
@@ -1852,6 +2180,706 @@
         ]
       }
     },
+    "/terraform/modules/{host}/{namespace}/{name}/{system}/versions": {
+      "get": {
+        "operationId": "terraform-3-get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "host",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "namespace",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "system",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "the object, from the cache or fetched upstream now"
+          },
+          "404": {
+            "description": "not here, or a path the cache does not serve"
+          },
+          "default": {
+            "description": "an error, worded as the ecosystem's clients read errors"
+          }
+        },
+        "summary": "A module's versions (module registry protocol)",
+        "tags": [
+          "terraform"
+        ]
+      },
+      "head": {
+        "operationId": "terraform-3-head",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "host",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "namespace",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "system",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "the object, from the cache or fetched upstream now"
+          },
+          "404": {
+            "description": "not here, or a path the cache does not serve"
+          },
+          "default": {
+            "description": "an error, worded as the ecosystem's clients read errors"
+          }
+        },
+        "summary": "A module's versions (module registry protocol)",
+        "tags": [
+          "terraform"
+        ]
+      }
+    },
+    "/terraform/modules/{host}/{namespace}/{name}/{system}/{version}/archive/{hash}/{file}": {
+      "get": {
+        "operationId": "terraform-5-get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "host",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "namespace",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "system",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "version",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "hash",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "file",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "the object, from the cache or fetched upstream now"
+          },
+          "404": {
+            "description": "not here, or a path the cache does not serve"
+          },
+          "default": {
+            "description": "an error, worded as the ecosystem's clients read errors"
+          }
+        },
+        "summary": "A module archive the location names",
+        "tags": [
+          "terraform"
+        ]
+      },
+      "head": {
+        "operationId": "terraform-5-head",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "host",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "namespace",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "system",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "version",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "hash",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "file",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "the object, from the cache or fetched upstream now"
+          },
+          "404": {
+            "description": "not here, or a path the cache does not serve"
+          },
+          "default": {
+            "description": "an error, worded as the ecosystem's clients read errors"
+          }
+        },
+        "summary": "A module archive the location names",
+        "tags": [
+          "terraform"
+        ]
+      }
+    },
+    "/terraform/modules/{host}/{namespace}/{name}/{system}/{version}/download": {
+      "get": {
+        "operationId": "terraform-4-get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "host",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "namespace",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "system",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "version",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "the object, from the cache or fetched upstream now"
+          },
+          "404": {
+            "description": "not here, or a path the cache does not serve"
+          },
+          "default": {
+            "description": "an error, worded as the ecosystem's clients read errors"
+          }
+        },
+        "summary": "A module version's location, pointed at the cache where it can serve it",
+        "tags": [
+          "terraform"
+        ]
+      },
+      "head": {
+        "operationId": "terraform-4-head",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "host",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "namespace",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "system",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "version",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "the object, from the cache or fetched upstream now"
+          },
+          "404": {
+            "description": "not here, or a path the cache does not serve"
+          },
+          "default": {
+            "description": "an error, worded as the ecosystem's clients read errors"
+          }
+        },
+        "summary": "A module version's location, pointed at the cache where it can serve it",
+        "tags": [
+          "terraform"
+        ]
+      }
+    },
+    "/terraform/providers/{host}/{namespace}/{type}/index.json": {
+      "get": {
+        "operationId": "terraform-0-get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "host",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "namespace",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "type",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "the object, from the cache or fetched upstream now"
+          },
+          "404": {
+            "description": "not here, or a path the cache does not serve"
+          },
+          "default": {
+            "description": "an error, worded as the ecosystem's clients read errors"
+          }
+        },
+        "summary": "A provider's versions (provider network mirror protocol)",
+        "tags": [
+          "terraform"
+        ]
+      },
+      "head": {
+        "operationId": "terraform-0-head",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "host",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "namespace",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "type",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "the object, from the cache or fetched upstream now"
+          },
+          "404": {
+            "description": "not here, or a path the cache does not serve"
+          },
+          "default": {
+            "description": "an error, worded as the ecosystem's clients read errors"
+          }
+        },
+        "summary": "A provider's versions (provider network mirror protocol)",
+        "tags": [
+          "terraform"
+        ]
+      }
+    },
+    "/terraform/providers/{host}/{namespace}/{type}/{version}.json": {
+      "get": {
+        "operationId": "terraform-1-get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "host",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "namespace",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "type",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "version",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "the object, from the cache or fetched upstream now"
+          },
+          "404": {
+            "description": "not here, or a path the cache does not serve"
+          },
+          "default": {
+            "description": "an error, worded as the ecosystem's clients read errors"
+          }
+        },
+        "summary": "A provider version's packages, linked to the cache, with their `zh:` hashes",
+        "tags": [
+          "terraform"
+        ]
+      },
+      "head": {
+        "operationId": "terraform-1-head",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "host",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "namespace",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "type",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "version",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "the object, from the cache or fetched upstream now"
+          },
+          "404": {
+            "description": "not here, or a path the cache does not serve"
+          },
+          "default": {
+            "description": "an error, worded as the ecosystem's clients read errors"
+          }
+        },
+        "summary": "A provider version's packages, linked to the cache, with their `zh:` hashes",
+        "tags": [
+          "terraform"
+        ]
+      }
+    },
+    "/terraform/providers/{host}/{namespace}/{type}/{version}/{file}": {
+      "get": {
+        "operationId": "terraform-2-get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "host",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "namespace",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "type",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "version",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "file",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "the object, from the cache or fetched upstream now"
+          },
+          "404": {
+            "description": "not here, or a path the cache does not serve"
+          },
+          "default": {
+            "description": "an error, worded as the ecosystem's clients read errors"
+          }
+        },
+        "summary": "A provider package (`.zip`), verified against the registry's SHA-256",
+        "tags": [
+          "terraform"
+        ]
+      },
+      "head": {
+        "operationId": "terraform-2-head",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "host",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "namespace",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "type",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "version",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "file",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "the object, from the cache or fetched upstream now"
+          },
+          "404": {
+            "description": "not here, or a path the cache does not serve"
+          },
+          "default": {
+            "description": "an error, worded as the ecosystem's clients read errors"
+          }
+        },
+        "summary": "A provider package (`.zip`), verified against the registry's SHA-256",
+        "tags": [
+          "terraform"
+        ]
+      }
+    },
     "/tuf/targets/{target}": {
       "get": {
         "operationId": "tuf-1-get",
@@ -2342,6 +3370,14 @@
       "name": "maven"
     },
     {
+      "description": "The NuGet v3 feed cache at `https://cache.example.org/nuget/`. No credentials needed.",
+      "externalDocs": {
+        "description": "NuGet v3 feed: layout, freshness and every client's settings",
+        "url": "https://github.com/yashau/cachedaddy/blob/main/docs/design.md#nuget"
+      },
+      "name": "nuget"
+    },
+    {
       "description": "The PyPI index cache at `https://cache.example.org/pypi/`. No credentials needed.",
       "externalDocs": {
         "description": "PyPI index: layout, freshness and every client's settings",
@@ -2356,6 +3392,14 @@
         "url": "https://github.com/yashau/cachedaddy/blob/main/docs/design.md#rubygems"
       },
       "name": "rubygems"
+    },
+    {
+      "description": "The Terraform and OpenTofu provider mirror and module registry cache at `https://cache.example.org/terraform/`. No credentials needed.",
+      "externalDocs": {
+        "description": "Terraform and OpenTofu provider mirror and module registry: layout, freshness and every client's settings",
+        "url": "https://github.com/yashau/cachedaddy/blob/main/docs/design.md#terraform-and-opentofu"
+      },
+      "name": "terraform"
     },
     {
       "description": "The TUF repository (Sigstore) cache at `https://cache.example.org/tuf/`. No credentials needed.",

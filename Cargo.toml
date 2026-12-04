@@ -47,10 +47,12 @@ cachedaddy-proto-helm = { path = "crates/cachedaddy-proto-helm" }
 cachedaddy-proto-http = { path = "crates/cachedaddy-proto-http" }
 cachedaddy-proto-maven = { path = "crates/cachedaddy-proto-maven" }
 cachedaddy-proto-npm = { path = "crates/cachedaddy-proto-npm" }
+cachedaddy-proto-nuget = { path = "crates/cachedaddy-proto-nuget" }
 cachedaddy-proto-oci = { path = "crates/cachedaddy-proto-oci" }
 cachedaddy-proto-pypi = { path = "crates/cachedaddy-proto-pypi" }
 cachedaddy-proto-rpm = { path = "crates/cachedaddy-proto-rpm" }
 cachedaddy-proto-rubygems = { path = "crates/cachedaddy-proto-rubygems" }
+cachedaddy-proto-terraform = { path = "crates/cachedaddy-proto-terraform" }
 cachedaddy-proto-tuf = { path = "crates/cachedaddy-proto-tuf" }
 # Structure-aware fuzz inputs: the fuzz targets build typed inputs from libFuzzer's bytes.
 arbitrary = { version = "1.5.0", features = ["derive"] }
@@ -101,8 +103,8 @@ rcgen = { version = "0.14.10", default-features = false }
 redb = "5.0.0"
 reqwest = { version = "0.13.5", default-features = false }
 ring = "0.17.14"
-# CLOCK_MONOTONIC for sd_notify's MONOTONIC_USEC, without unsafe code of our own; already in the
-# build through tempfile.
+# CLOCK_MONOTONIC for sd_notify's MONOTONIC_USEC, and statvfs for the filesystem blob store's free
+# space, without unsafe code of our own; already in the build through tempfile.
 rustix = { version = "1.1.6", default-features = false }
 rustls = { version = "0.23.46", default-features = false }
 # YAML events with their spans: a Helm repository's index is rewritten in place.

@@ -18,10 +18,12 @@
     feature = "proto-http",
     feature = "proto-maven",
     feature = "proto-npm",
+    feature = "proto-nuget",
     feature = "proto-oci",
     feature = "proto-pypi",
     feature = "proto-rpm",
     feature = "proto-rubygems",
+    feature = "proto-terraform",
     feature = "proto-tuf",
     feature = "auth-static",
     feature = "blob-fs",
@@ -80,11 +82,23 @@ hosts = ["cache.example.org"]
 path_prefix = "/github"
 
 [[cache]]
+name = "nuget"
+type = "nuget"
+hosts = ["cache.example.org"]
+path_prefix = "/nuget"
+
+[[cache]]
 name = "jetstack"
 type = "helm"
 hosts = ["cache.example.org"]
 path_prefix = "/helm/jetstack"
 upstream = "https://charts.jetstack.io"
+
+[[cache]]
+name = "terraform"
+type = "terraform"
+hosts = ["cache.example.org"]
+path_prefix = "/terraform"
 
 [[cache]]
 name = "tuf"
@@ -182,6 +196,28 @@ const HOSTS: [&str; 9] = [
     "apk.cache.example.org",
     "actions-cache.example.org",
     "api.github.cache.example.org",
+];
+
+/// Every protocol in the box, each of which the sample holds a cache of.
+const PROTOCOLS: [&str; 18] = [
+    "actions",
+    "apk",
+    "apt",
+    "composer",
+    "crates",
+    "git",
+    "go",
+    "helm",
+    "http",
+    "maven",
+    "npm",
+    "nuget",
+    "oci",
+    "pypi",
+    "rpm",
+    "rubygems",
+    "terraform",
+    "tuf",
 ];
 
 /// The sample's route table, as `serve` builds it.
@@ -382,11 +418,7 @@ async fn every_setting_reads_as_the_readme_and_the_design_word_it() {
     seen.sort_unstable();
     seen.dedup();
     assert_eq!(
-        seen,
-        [
-            "actions", "apk", "apt", "composer", "crates", "git", "go", "helm", "http", "maven",
-            "npm", "oci", "pypi", "rpm", "rubygems", "tuf"
-        ],
+        seen, PROTOCOLS,
         "every protocol in the box describes itself here"
     );
 }
