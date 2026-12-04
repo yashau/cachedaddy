@@ -1,0 +1,21 @@
+# Rust files allowed over the 1000-line limit of `mise run lint:loc` (scripts/loc-gate.sh), each
+# with the line count it may not grow past. The list only shrinks: split these by responsibility
+# into well-named modules, and remove an entry once its file is within the limit (the task says
+# when). A file that grows past its count fails the gate: split out what you are adding, or have
+# the lead raise the count, with the reason in the commit message.
+#
+# <lines> <path>
+1622 crates/cachedaddy-conformance/src/metadata.rs
+1523 crates/cachedaddy-core/src/evict/tests.rs
+1193 crates/cachedaddy-core/src/fetch/aged.rs
+2998 crates/cachedaddy-core/src/fetch/mod.rs
+3906 crates/cachedaddy-core/src/fetch/tests.rs
+1433 crates/cachedaddy-core/src/fetch/upstream.rs
+1019 crates/cachedaddy-core/src/settings.rs
+1167 crates/cachedaddy-core/src/stats.rs
+1022 crates/cachedaddy-core/src/stats/tests.rs
+1514 crates/cachedaddy-core/src/tests.rs
+1795 crates/cachedaddy-meta-pg/src/store.rs
+1614 crates/cachedaddy/src/config.rs
+1869 crates/cachedaddy/src/config_tests.rs
+1003 crates/cachedaddy/src/main.rs

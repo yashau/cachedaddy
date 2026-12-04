@@ -459,6 +459,11 @@ description = "vacuum over the OpenAPI documents generated from the sample confi
 # code generates: errors fail (the OpenAPI 3.1 schema among them), warnings are reported.
 run = "vacuum lint --details --no-banner --fail-severity error crates/cachedaddy/tests/golden/openapi.json crates/cachedaddy/tests/golden/admin-openapi.json"
 
+[tasks."lint:loc"]
+description = "Fail if a Rust file is over 1000 lines, or one on .loc-allowlist grows past its count"
+# Raw lines, comments and blanks included; scripts/loc-gate.sh says why and what fails.
+run = "scripts/loc-gate.sh"
+
 [tasks."audit"]
 description = "RustSec advisories against Cargo.lock (fetches the advisory database)"
 # A known vulnerability or warning (unmaintained, unsound, yanked) in any locked crate fails
@@ -499,4 +504,4 @@ run = "cargo-audit audit bin \"{{ usage.binary }}\""
 
 [tasks."ci"]
 description = "The gate: everything CI runs"
-depends = ["fmt:check", "lint", "lint:features", "lint:actions", "lint:zizmor", "lint:pinact", "lint:k8s", "lint:docker", "lint:openapi", "audit", "test"]
+depends = ["fmt:check", "lint", "lint:features", "lint:actions", "lint:zizmor", "lint:pinact", "lint:k8s", "lint:docker", "lint:openapi", "lint:loc", "audit", "test"]
