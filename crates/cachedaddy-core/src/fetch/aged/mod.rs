@@ -96,8 +96,8 @@ struct Reported {
 pub(super) enum Judged {
     /// Served as without a policy; an artefact's release time recorded with its entry.
     Serve(Option<SystemTime>),
-    /// Answered here.
-    Answer(Response),
+    /// Answered here (boxed: a response is far larger than the other variant).
+    Answer(Box<Response>),
 }
 
 /// The state the policy keeps across requests.
@@ -168,9 +168,7 @@ fn entry_key(route: &Route, plan: &Plan, base_url: &str) -> EntryKey {
 }
 
 fn with_note(mut response: Response, decision: &'static str, held: usize) -> Response {
-    response
-        .extensions_mut()
-        .insert(MinAgeNote { decision, held });
+    response.body_mut().note_mut().min_age = Some(MinAgeNote { decision, held });
     response
 }
 

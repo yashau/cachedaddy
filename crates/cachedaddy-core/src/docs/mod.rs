@@ -375,7 +375,7 @@ pub(crate) fn document(body: impl Into<Bytes>, content_type: &'static str) -> Re
             HeaderValue::from_static("default-src 'none'; style-src 'unsafe-inline'"),
         );
     }
-    response.extensions_mut().insert(Outcome {
+    response.body_mut().note_mut().outcome = Some(Outcome {
         result: "docs",
         upstream: None,
     });
@@ -396,7 +396,7 @@ fn refusal(status: StatusCode, result: &'static str, message: &'static str) -> R
         header::CONTENT_TYPE,
         HeaderValue::from_static("text/plain; charset=utf-8"),
     );
-    response.extensions_mut().insert(Outcome {
+    response.body_mut().note_mut().outcome = Some(Outcome {
         result,
         upstream: None,
     });

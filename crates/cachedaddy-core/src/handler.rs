@@ -19,8 +19,8 @@ pub type Response = http::Response<crate::body::Body>;
 /// cache allowlists and the cache's auth schemes passed; `request.body` holds the whole body,
 /// within the cache's `max_request_body`; `plan` is the protocol's [`cachedaddy_api::Protocol::classify`]
 /// of `request`. It writes the access log line and records the request metrics once the
-/// response body ends, so a handler does neither; a handler adds what it did as an [`Outcome`]
-/// in the response's extensions, which the access line reports.
+/// response body ends, so a handler does neither; a handler says what it did in the body's
+/// [`Note`] ([`crate::Body::note_mut`]), which the access line reports.
 ///
 /// **A handler must:** stream bodies ([`crate::Body::stream`]), never collect one (R24); return
 /// [`cachedaddy_api::Error`] for failures it does not answer itself, which the router maps to
@@ -67,14 +67,25 @@ pub trait Handler: Send + Sync + fmt::Debug + 'static {
     }
 }
 
-/// Marks an error response that is the upstream's own answer, or a write's answer the protocol
-/// worded itself ([`cachedaddy_api::Protocol::write_answer`]), which the protocol's error
-/// wording ([`cachedaddy_api::Protocol::error_document`]) leaves alone: a response extension.
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct Verbatim;
+/// What the router and a handler say about a response, for its access line and the router's
+/// error wording: carried in its body ([`crate::Body::note`]), not in `http`'s extensions, which
+/// allocate a map and a box for each value on every response.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Note {
+    /// What was done with the request; a response without one is logged `unknown`.
+    pub outcome: Option<Outcome>,
+    /// The entry a cached answer is about.
+    pub served: Option<Served>,
+    /// What the cache's minimum release age did, if anything.
+    pub min_age: Option<MinAgeNote>,
+    /// The response is the upstream's own answer, or a write's answer the protocol worded
+    /// itself ([`cachedaddy_api::Protocol::write_answer`]), which the protocol's error wording
+    /// ([`cachedaddy_api::Protocol::error_document`]) leaves alone.
+    pub(crate) verbatim: bool,
+}
 
 /// The entry a cached answer is about, for its access line (`key`, `fetched_at_ms`,
-/// `stale_fetched_at_ms`): a response extension. Two requests for one path can be two entries
+/// `stale_fetched_at_ms`). Two requests for one path can be two entries
 /// (an npm packument's abbreviated and full forms, each alias of a rewritten document), and a
 /// miss can be a first fetch or the refetch of a stale entry: the line says which.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -88,7 +99,7 @@ pub struct Served {
 }
 
 /// What a cache's minimum release age did with a request, for its access line (`min_age`,
-/// `min_age_held`): a response extension.
+/// `min_age_held`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MinAgeNote {
     /// `filtered` (a listing served without its held versions) or `withheld` (refused, as a
@@ -98,7 +109,7 @@ pub struct MinAgeNote {
     pub held: usize,
 }
 
-/// What a handler did with a request, for its access line: a response extension.
+/// What a handler did with a request, for its access line.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Outcome {
     /// The cache result: `hit`, `miss`, `revalidated`, `stale`, `coalesced`, `negative`,

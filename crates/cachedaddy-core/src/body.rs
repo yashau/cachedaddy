@@ -12,12 +12,14 @@ use cachedaddy_api::{ByteStream, Stream};
 use http_body::{Frame, SizeHint};
 
 use crate::file::FileStream;
+use crate::handler::Note;
 
 /// A response body. [`Body::stream`] passes chunks through as they arrive; nothing here buffers a
 /// stream.
 pub struct Body {
     kind: Kind,
     tap: Option<Box<dyn Tap>>,
+    note: Note,
 }
 
 enum Kind {
@@ -133,7 +135,22 @@ impl Body {
     }
 
     fn from_kind(kind: Kind) -> Self {
-        Self { kind, tap: None }
+        Self {
+            kind,
+            tap: None,
+            note: Note::default(),
+        }
+    }
+
+    /// What the router and the handler said about the response.
+    #[must_use]
+    pub fn note(&self) -> &Note {
+        &self.note
+    }
+
+    /// What the router and the handler say about the response, to add to.
+    pub fn note_mut(&mut self) -> &mut Note {
+        &mut self.note
     }
 
     /// Calls `tap` as the body is sent, and once when it ends or is dropped.
