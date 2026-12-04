@@ -18,8 +18,8 @@ cachedaddy-api.workspace = true
 cachedaddy-conformance = { workspace = true, optional = true }
 # The TSIG secret, base64 as in BIND's and Knot's key files; already in the build through hickory.
 data-encoding.workspace = true
-# Update messages and the TSIG signer (`dnssec-ring`: HMAC by ring, no aws-lc-rs).
-hickory-proto = { workspace = true, features = ["dnssec-ring", "std"] }
+# Update messages and the TSIG signer (HMAC by AWS-LC, which TLS already carries).
+hickory-proto = { workspace = true, features = ["dnssec-aws-lc-rs", "std"] }
 serde.workspace = true
 tokio = { workspace = true, features = ["io-util", "net", "rt", "time"] }
 tracing.workspace = true

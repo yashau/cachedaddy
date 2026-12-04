@@ -1093,7 +1093,7 @@ pub(crate) struct Setup {
     /// chosen so no other test can take the port; bound at start when none.
     pub(crate) internal_socket: Option<std::net::TcpListener>,
     /// Timeouts of the fake upstream's own (`fetch.upstreams`, keyed by its URL and port).
-    pub(crate) upstream_timeouts: Option<crate::settings::UpstreamTimeouts>,
+    pub(crate) upstream_timeouts: Option<crate::settings::UpstreamSettings>,
 }
 
 impl Default for Setup {

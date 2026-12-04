@@ -6,7 +6,7 @@ use std::time::Duration;
 use cachedaddy_api::HumanDuration;
 
 use super::{Harness, Setup};
-use crate::settings::UpstreamTimeouts;
+use crate::settings::UpstreamSettings;
 
 fn ms(n: u64) -> HumanDuration {
     HumanDuration(Duration::from_millis(n))
@@ -16,9 +16,9 @@ fn ms(n: u64) -> HumanDuration {
 async fn an_upstream_answering_later_than_its_own_response_timeout_is_a_504() {
     // `/delayed` answers after 300 ms: within the cache's 5 s, past the upstream's 100 ms.
     let h = Harness::with(Setup {
-        upstream_timeouts: Some(UpstreamTimeouts {
+        upstream_timeouts: Some(UpstreamSettings {
             response_timeout: Some(ms(100)),
-            ..UpstreamTimeouts::default()
+            ..UpstreamSettings::default()
         }),
         ..Setup::default()
     })
@@ -43,9 +43,9 @@ async fn an_upstream_failing_its_own_timeout_fails_over_to_the_next() {
     // `a`: a dead upstream, then the live one. The live one's 100 ms makes it time out, and the
     // dead one's (the cache's) is untouched: the answer is the last upstream's 504.
     let h = Harness::with(Setup {
-        upstream_timeouts: Some(UpstreamTimeouts {
+        upstream_timeouts: Some(UpstreamSettings {
             response_timeout: Some(ms(100)),
-            ..UpstreamTimeouts::default()
+            ..UpstreamSettings::default()
         }),
         ..Setup::default()
     })
@@ -64,9 +64,9 @@ async fn an_upstream_body_silent_past_its_own_read_timeout_is_cut() {
     // `/gated` stops halfway until the test lets it go, which it never does here: the
     // upstream's 200 ms cuts it, long before the cache's 60 s.
     let h = Harness::with(Setup {
-        upstream_timeouts: Some(UpstreamTimeouts {
+        upstream_timeouts: Some(UpstreamSettings {
             read_timeout: Some(ms(200)),
-            ..UpstreamTimeouts::default()
+            ..UpstreamSettings::default()
         }),
         ..Setup::default()
     })
