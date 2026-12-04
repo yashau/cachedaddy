@@ -1098,7 +1098,7 @@ struct Job {
 
 impl Inner {
     /// How long the hot index serves an entry before reading the metadata store again: a
-    /// quarter of the orphan grace, at most a minute. Another replica's eviction reaches this
+    /// quarter of the shortest orphan grace, at most a minute. Another replica's eviction reaches this
     /// one's index within it, so no read here starts on a blob orphaned longer ago than this
     /// (design.md, *Eviction*, *Across replicas*).
     fn recheck(&self) -> Duration {
@@ -1106,7 +1106,7 @@ impl Inner {
     }
 
     /// A read of `digest` from the blob store, to be marked where every replica's sweep sees it
-    /// once it has lasted half the orphan grace ([`ReadMark`]).
+    /// once it has lasted half the shortest orphan grace ([`ReadMark`]).
     fn read_mark(&self, digest: Digest) -> ReadMark {
         ReadMark::start(
             Arc::clone(&self.coordinator),

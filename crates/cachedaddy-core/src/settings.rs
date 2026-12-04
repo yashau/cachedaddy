@@ -392,9 +392,24 @@ impl Default for Shutdown {
     }
 }
 
+/// Which access lines (target `cachedaddy::access`) an exporter that takes logs ships.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AccessLines {
+    /// Only those of requests that went wrong: a 5xx, no response (`client_gone`), a body that
+    /// did not go out whole, and with `access_slow` the slow ones. A 4xx is not an error: a
+    /// cache answers 404 to probes all day.
+    #[default]
+    Errors,
+    /// Every one (thinned by `access_sample`; errors always go).
+    All,
+    /// None.
+    None,
+}
+
 /// The keys of an `[[exporter]]` the core reads: how its telemetry is queued and sent. Every
 /// other key is the exporter plugin's.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Export {
     /// Signals held per signal (logs, spans, metric collections) while they wait to be sent;
@@ -410,6 +425,17 @@ pub struct Export {
     /// private collector's CA.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ca_file: Option<PathBuf>,
+    /// Which access lines it ships, if it takes logs at `info`: decided before a line is queued,
+    /// and those left out are counted (`cachedaddy.exporter.access_filtered`). Other log lines
+    /// follow the exporter's level alone.
+    pub access: AccessLines,
+    /// With `access = "all"`, the share of requests whose line is shipped, from 0.0 to 1.0, by
+    /// trace id (as a trace sampled by the same ratio is, so a kept line's trace is kept too).
+    /// Errors always go.
+    pub access_sample: f64,
+    /// A request taking at least this long counts as an error for `access`. Off if unset.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub access_slow: Option<HumanDuration>,
 }
 
 impl Default for Export {
@@ -420,6 +446,9 @@ impl Default for Export {
             batch_interval: HumanDuration(Duration::from_secs(5)),
             timeout: HumanDuration(Duration::from_secs(10)),
             ca_file: None,
+            access: AccessLines::Errors,
+            access_sample: 1.0,
+            access_slow: None,
         }
     }
 }
@@ -449,6 +478,18 @@ impl Export {
             && !path.is_absolute()
         {
             problems.push(("ca_file".to_owned(), "must be an absolute path".to_owned()));
+        }
+        if !(0.0..=1.0).contains(&self.access_sample) {
+            problems.push((
+                "access_sample".to_owned(),
+                "must be from 0.0 to 1.0".to_owned(),
+            ));
+        }
+        if self.access_slow.is_some_and(|slow| slow.0.is_zero()) {
+            problems.push((
+                "access_slow".to_owned(),
+                "must be longer than 0ms".to_owned(),
+            ));
         }
         problems
     }
@@ -608,10 +649,28 @@ pub struct Eviction {
     /// commits do not each evict again. From 1 to 100 (100: just under the limit).
     pub low_water: u8,
     /// How long an unreferenced blob is kept before it is deleted, if nothing refers to it again
-    /// by then. With replicas it also bounds reads: a read from the blob store that lasts half
-    /// of it is leased where every replica's sweep sees it, and the hot index serves an entry for
-    /// at most a quarter of it (and a minute) before reading the metadata store again.
+    /// by then, while the blob store has room (see `free_space_low`).
     pub orphan_grace: HumanDuration,
+    /// The shortest the orphan grace gets while the blob store is short of room (below
+    /// `free_space_low`, or after a write found the disk full): then the oldest orphans go
+    /// first, as soon as this old, until there is room again. With replicas it also bounds
+    /// reads, as the shortest grace any sweep may use: a read from the blob store that lasts
+    /// half of it is leased where every replica's sweep sees it, and the hot index serves an
+    /// entry for at most a quarter of it (and a minute) before reading the metadata store again.
+    /// At least 1s; an `orphan_grace` shorter than it is the floor instead.
+    pub orphan_grace_min: HumanDuration,
+    /// Below this much room in the blob store, orphans are deleted before their grace is out
+    /// (down to `orphan_grace_min`), oldest first, until the room is back: a percentage of the
+    /// store's size (`"10%"`) or a size (`"20GiB"`). The room is what the filesystem holding the
+    /// store has left; for a store that cannot tell (S3), `capacity` less what is stored. `"0%"`
+    /// turns it off; a full disk still sweeps early.
+    pub free_space_low: SpaceMark,
+    /// How much the blob store may hold, orphans included, for a store that cannot report its
+    /// room (an S3 bucket with a quota), or to keep a filesystem store from filling its disk: its
+    /// room is then this less every stored blob's bytes (the lesser of that and the disk's own,
+    /// on a filesystem). Unset: the store's own report only.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub capacity: Option<ByteSize>,
 }
 
 impl Default for Eviction {
@@ -620,11 +679,21 @@ impl Default for Eviction {
             interval: HumanDuration(Duration::from_mins(5)),
             low_water: 95,
             orphan_grace: HumanDuration(Duration::from_mins(10)),
+            orphan_grace_min: HumanDuration(Duration::from_mins(1)),
+            free_space_low: SpaceMark::Percent(10),
+            capacity: None,
         }
     }
 }
 
 impl Eviction {
+    /// The shortest grace the sweep ever gives an orphan: `orphan_grace_min`, or `orphan_grace`
+    /// if that is shorter. The bounds on reads across replicas derive from it.
+    #[must_use]
+    pub fn grace_floor(&self) -> Duration {
+        self.orphan_grace_min.0.min(self.orphan_grace.0)
+    }
+
     /// What is wrong with these settings, as (key within the table, message) pairs.
     #[must_use]
     pub fn problems(&self) -> Vec<(String, String)> {
@@ -638,7 +707,126 @@ impl Eviction {
                 "must be a percentage from 1 to 100".to_owned(),
             ));
         }
+        if self.orphan_grace_min.0 < Duration::from_secs(1) {
+            problems.push((
+                "orphan_grace_min".to_owned(),
+                "must be at least 1s: it is what keeps a read on another replica from losing its bytes".to_owned(),
+            ));
+        }
+        match self.free_space_low {
+            SpaceMark::Percent(percent) if percent > 50 => problems.push((
+                "free_space_low".to_owned(),
+                "must be a percentage from 0 to 50, or a size".to_owned(),
+            )),
+            SpaceMark::Bytes(mark) => {
+                if let Some(capacity) = self.capacity
+                    && mark >= capacity
+                {
+                    problems.push((
+                        "free_space_low".to_owned(),
+                        format!("must be less than capacity ({capacity})"),
+                    ));
+                }
+            }
+            SpaceMark::Percent(_) => {}
+        }
+        if self.capacity == Some(ByteSize(0)) {
+            problems.push((
+                "capacity".to_owned(),
+                "must be more than 0 (leave it out for none)".to_owned(),
+            ));
+        }
         problems
+    }
+}
+
+/// How little room is too little: a percentage of the whole, or a size. Written `"10%"` (a whole
+/// number from 0 to 50) or as a size (`"20GiB"`, or bytes).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SpaceMark {
+    /// A percentage of the store's size (or `capacity`).
+    Percent(u8),
+    /// A size.
+    Bytes(ByteSize),
+}
+
+impl SpaceMark {
+    /// The mark in bytes, for a store of `total` bytes; zero when off.
+    #[must_use]
+    pub fn of(self, total: u64) -> u64 {
+        match self {
+            Self::Percent(percent) => {
+                u64::try_from(u128::from(total) * u128::from(percent) / 100).unwrap_or(total)
+            }
+            Self::Bytes(ByteSize(bytes)) => bytes,
+        }
+    }
+
+    /// Whether it is off (`"0%"` or `0`).
+    #[must_use]
+    pub fn is_off(self) -> bool {
+        matches!(self, Self::Percent(0) | Self::Bytes(ByteSize(0)))
+    }
+}
+
+impl std::str::FromStr for SpaceMark {
+    type Err = String;
+
+    fn from_str(text: &str) -> Result<Self, String> {
+        match text.strip_suffix('%') {
+            Some(number) => number
+                .parse::<u8>()
+                .ok()
+                .filter(|_| number.bytes().all(|b| b.is_ascii_digit()))
+                .map(Self::Percent)
+                .ok_or_else(|| format!("invalid percentage {text:?}: write a whole number and %")),
+            None => text.parse().map(Self::Bytes),
+        }
+    }
+}
+
+impl std::fmt::Display for SpaceMark {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Percent(percent) => write!(f, "{percent}%"),
+            Self::Bytes(size) => write!(f, "{size}"),
+        }
+    }
+}
+
+impl Serialize for SpaceMark {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(self)
+    }
+}
+
+impl<'de> Deserialize<'de> for SpaceMark {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Visitor;
+
+        impl serde::de::Visitor<'_> for Visitor {
+            type Value = SpaceMark;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a percentage such as \"10%\", or a size such as \"20GiB\"")
+            }
+
+            fn visit_u64<E: serde::de::Error>(self, bytes: u64) -> Result<SpaceMark, E> {
+                Ok(SpaceMark::Bytes(ByteSize(bytes)))
+            }
+
+            fn visit_i64<E: serde::de::Error>(self, bytes: i64) -> Result<SpaceMark, E> {
+                u64::try_from(bytes)
+                    .map(|bytes| SpaceMark::Bytes(ByteSize(bytes)))
+                    .map_err(|_| E::custom(format!("size {bytes} is negative")))
+            }
+
+            fn visit_str<E: serde::de::Error>(self, text: &str) -> Result<SpaceMark, E> {
+                text.parse().map_err(E::custom)
+            }
+        }
+
+        deserializer.deserialize_any(Visitor)
     }
 }
 

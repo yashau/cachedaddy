@@ -4,7 +4,7 @@ use std::ffi::OsString;
 use std::time::Duration;
 
 use cachedaddy_api::{ByteSize, HumanDuration};
-use cachedaddy_core::settings::ForwardedHeaders;
+use cachedaddy_core::settings::{ForwardedHeaders, SpaceMark};
 
 use crate::config::{
     Eviction, LoadError, Loaded, LogFormat, Problem, load, parse, render, restart_only_changes,
@@ -38,6 +38,9 @@ interval = "30s"
 interval = "2m"
 low_water = 90
 orphan_grace = "20m"
+orphan_grace_min = "45s"
+free_space_low = "15GiB"
+capacity = "2TB"
 
 [stats]
 interval = "30s"
@@ -201,6 +204,9 @@ fn parses_every_section() {
             interval: HumanDuration(Duration::from_mins(2)),
             low_water: 90,
             orphan_grace: HumanDuration(Duration::from_mins(20)),
+            orphan_grace_min: HumanDuration(Duration::from_secs(45)),
+            free_space_low: SpaceMark::Bytes(ByteSize(15 << 30)),
+            capacity: Some(ByteSize(2_000_000_000_000)),
         }
     );
     assert_eq!(
@@ -372,9 +378,63 @@ fn eviction_settings_are_checked() {
     assert_eq!(
         problems(&text, &[]),
         [
-            "eviction.max_size: unknown field `max_size`, expected one of `interval`, `low_water`, `orphan_grace`"
+            "eviction.max_size: unknown field `max_size`, expected one of `interval`, `low_water`, `orphan_grace`, `orphan_grace_min`, `free_space_low`, `capacity`"
         ]
     );
+}
+
+#[test]
+fn early_orphan_sweeping_is_validated() {
+    let eviction = |table: &str| format!("{MINIMAL}\n[eviction]\n{table}\n");
+    let defaults = loaded(&eviction(""), &[]).config.eviction;
+    assert_eq!(
+        defaults.orphan_grace_min,
+        HumanDuration(Duration::from_mins(1))
+    );
+    assert_eq!(defaults.free_space_low, SpaceMark::Percent(10));
+    assert_eq!(defaults.capacity, None);
+    assert_eq!(defaults.grace_floor(), Duration::from_mins(1));
+
+    let set = loaded(
+        &eviction("free_space_low = \"0%\"\norphan_grace = \"20s\""),
+        &[],
+    )
+    .config
+    .eviction;
+    assert!(set.free_space_low.is_off());
+    assert_eq!(
+        set.grace_floor(),
+        Duration::from_secs(20),
+        "a shorter grace is the floor"
+    );
+    let set = loaded(&eviction("free_space_low = 1073741824"), &[])
+        .config
+        .eviction;
+    assert_eq!(set.free_space_low, SpaceMark::Bytes(ByteSize(1 << 30)));
+
+    assert_eq!(
+        problems(
+            &eviction("orphan_grace_min = \"500ms\"\nfree_space_low = \"51%\"\ncapacity = 0"),
+            &[]
+        ),
+        [
+            "eviction.orphan_grace_min: must be at least 1s: it is what keeps a read on another replica from losing its bytes",
+            "eviction.free_space_low: must be a percentage from 0 to 50, or a size",
+            "eviction.capacity: must be more than 0 (leave it out for none)",
+        ]
+    );
+    assert_eq!(
+        problems(
+            &eviction("free_space_low = \"100GiB\"\ncapacity = \"100GiB\""),
+            &[]
+        ),
+        ["eviction.free_space_low: must be less than capacity (100GiB)"]
+    );
+    for bad in ["\"10.5%\"", "\"-1%\"", "\"300%\"", "\"ten\""] {
+        let found = problems(&eviction(&format!("free_space_low = {bad}")), &[]);
+        assert_eq!(found.len(), 1, "{bad}: {found:?}");
+        assert!(found[0].starts_with("eviction"), "{bad}: {found:?}");
+    }
 }
 
 #[test]
@@ -1653,6 +1713,58 @@ fn exporters_take_the_cores_queue_and_send_keys_beside_their_own() {
     ] {
         assert!(found.iter().any(|f| f == want), "no {want:?} in {found:#?}");
     }
+}
+
+#[test]
+fn exporters_choose_their_access_lines_and_stdout_its_own() {
+    // By default: failed requests' lines only, every one of them; stdout gets all.
+    let defaults = loaded(&format!("{MINIMAL}\n[[exporter]]\ntype = \"dummy\"\n"), &[]).config;
+    let export = &defaults.exporter[0].export;
+    assert_eq!(
+        export.access,
+        cachedaddy_core::settings::AccessLines::Errors
+    );
+    assert!((export.access_sample - 1.0).abs() < f64::EPSILON);
+    assert_eq!(export.access_slow, None);
+    assert!(defaults.log.access);
+    let rendered = render(&defaults).unwrap();
+    assert!(rendered.contains("access = \"errors\""), "{rendered}");
+
+    let text = format!(
+        "{MINIMAL}\n[log]\naccess = false\n[[exporter]]\ntype = \"dummy\"\naccess = \"all\"\naccess_sample = 0.01\naccess_slow = \"10s\"\n"
+    );
+    let config = loaded(&text, &[]).config;
+    let export = &config.exporter[0].export;
+    assert_eq!(export.access, cachedaddy_core::settings::AccessLines::All);
+    assert!((export.access_sample - 0.01).abs() < f64::EPSILON);
+    assert_eq!(
+        export.access_slow,
+        Some(HumanDuration(Duration::from_secs(10)))
+    );
+    assert!(!config.log.access);
+    // The core's keys, not the plugin's.
+    assert_eq!(config.exporter[0].settings.len(), 0);
+
+    let found = problems(
+        &format!(
+            "{MINIMAL}\n[[exporter]]\ntype = \"dummy\"\naccess_sample = 1.5\naccess_slow = \"0ms\"\n"
+        ),
+        &[],
+    );
+    for want in [
+        "exporter.dummy.access_sample: must be from 0.0 to 1.0",
+        "exporter.dummy.access_slow: must be longer than 0ms",
+    ] {
+        assert!(found.iter().any(|f| f == want), "no {want:?} in {found:#?}");
+    }
+    let found = problems(
+        &format!("{MINIMAL}\n[[exporter]]\ntype = \"dummy\"\naccess = \"some\"\n"),
+        &[],
+    );
+    assert!(
+        found.iter().any(|f| f.starts_with("exporter.dummy")),
+        "{found:#?}"
+    );
 }
 
 #[test]

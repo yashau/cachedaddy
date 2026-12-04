@@ -4,6 +4,9 @@ use cachedaddy_api::{ApiPath, ClientBase, ClientSetting, Description};
 
 use crate::config::{DOCKER_HUB, DOCKER_HUB_UPSTREAM, OciConfig};
 
+/// The container registry Homebrew's bottles are on.
+const GHCR: &str = "ghcr.io";
+
 pub(crate) fn describe(config: &OciConfig, base: &ClientBase) -> Description {
     let url = base.url();
     let reference = base.host_path();
@@ -50,7 +53,7 @@ pub(crate) fn describe(config: &OciConfig, base: &ClientBase) -> Description {
     let example = config
         .registries
         .keys()
-        .find(|name| *name == "ghcr.io")
+        .find(|name| *name == GHCR)
         .or_else(|| config.registries.keys().find(|name| *name != DOCKER_HUB))
         .or_else(|| config.registries.keys().next());
     if let Some(name) = example {
@@ -59,6 +62,7 @@ pub(crate) fn describe(config: &OciConfig, base: &ClientBase) -> Description {
             format!("docker pull {reference}/{name}/<repository>:<tag>"),
         ));
     }
+    clients.extend(homebrew(config, base));
     let registries: Vec<String> = config
         .registries
         .keys()
@@ -101,4 +105,23 @@ pub(crate) fn describe(config: &OciConfig, base: &ClientBase) -> Description {
             ApiPath::read("/v2/{name}/referrers/{digest}", "What refers to a manifest"),
         ],
     }
+}
+
+/// Homebrew's setting for its bottles, when this cache can serve them. brew swaps
+/// `https://ghcr.io` in a bottle's URL for `HOMEBREW_ARTIFACT_DOMAIN`, or only
+/// `https://ghcr.io/v2` when that value's path starts with `/v2`, so a cache serves it when
+/// ghcr.io is its default registry, or at the root of its name by ghcr.io's own name.
+fn homebrew(config: &OciConfig, base: &ClientBase) -> Option<ClientSetting> {
+    let url = base.url();
+    let value = if config.default_registry == GHCR {
+        url
+    } else if base.prefix().is_empty() && config.registries.contains_key(GHCR) {
+        format!("{url}/v2/{GHCR}")
+    } else {
+        return None;
+    };
+    Some(ClientSetting::new(
+        "Homebrew (brew), bottles",
+        format!("HOMEBREW_ARTIFACT_DOMAIN={value}"),
+    ))
 }

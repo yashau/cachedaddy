@@ -38,7 +38,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use cachedaddy_api::{
     BlobSummary, BoxFuture, BoxStream, CacheKey, CacheName, Digest, Dimension, Entry, EntryKey,
-    EntrySummary, Error, EvictionView, GroupUsage, Headers, MetadataStore, Period, Result,
+    EntrySummary, Error, EvictionView, GroupUsage, Headers, MetadataStore, Orphan, Period, Result,
     StatsCounts, StatsFlush, StatsQuery, StatsRow, Touch, UsageOrder, Validators, Victims,
 };
 use sqlx::{AssertSqlSafe, PgConnection, PgPool};
@@ -1197,7 +1197,7 @@ impl MetadataStore for PgMetadataStore {
         })
     }
 
-    fn orphans(&self, before: SystemTime) -> BoxStream<'_, Result<Digest>> {
+    fn orphans(&self, before: SystemTime) -> BoxStream<'_, Result<Orphan>> {
         let before = match nanos(before) {
             Ok(before) => before,
             // Before the epoch nothing was orphaned; past 2262 everything was.
@@ -1207,8 +1207,8 @@ impl MetadataStore for PgMetadataStore {
         self.paged(move |pool, cursor: Option<(i64, Vec<u8>)>| {
             Box::pin(async move {
                 let (at, after) = cursor.unwrap_or((i64::MIN, Vec::new()));
-                let rows: Vec<(i64, Vec<u8>)> = sqlx::query_as(
-                    "select orphaned_at, digest from blobs \
+                let rows: Vec<(i64, Vec<u8>, i64)> = sqlx::query_as(
+                    "select orphaned_at, digest, size from blobs \
                      where orphaned_at is not null and orphaned_at < $1 \
                        and (orphaned_at, digest) > ($2, $3) \
                      order by orphaned_at, digest limit $4",
@@ -1220,10 +1220,18 @@ impl MetadataStore for PgMetadataStore {
                 .fetch_all(&pool)
                 .await
                 .map_err(db)?;
-                let next = (rows.len() == PAGE).then(|| rows.last().cloned()).flatten();
+                let next = (rows.len() == PAGE)
+                    .then(|| rows.last().map(|(at, blob, _)| (*at, blob.clone())))
+                    .flatten();
                 let items = rows
-                    .iter()
-                    .map(|(_, blob)| digest(blob))
+                    .into_iter()
+                    .map(|(at, blob, stored)| {
+                        Ok(Orphan {
+                            digest: digest(&blob)?,
+                            size: size(stored)?,
+                            orphaned_at: time(at),
+                        })
+                    })
                     .collect::<Result<_>>()?;
                 Ok((items, next))
             })
