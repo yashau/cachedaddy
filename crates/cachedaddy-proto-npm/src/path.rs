@@ -36,6 +36,25 @@ impl Name {
     }
 }
 
+/// A request path with each run of `/` collapsed to one, so `//pnpm` is `/pnpm`: clients join a
+/// registry URL that ends in a slash with the package's path and send the doubled slash. Every
+/// parse, cache key and upstream URL of the npm type goes through this.
+pub(crate) fn normalised(path: &str) -> std::borrow::Cow<'_, str> {
+    if !path.contains("//") {
+        return std::borrow::Cow::Borrowed(path);
+    }
+    let mut out = String::with_capacity(path.len());
+    let mut previous = false;
+    for c in path.chars() {
+        if c == '/' && previous {
+            continue;
+        }
+        previous = c == '/';
+        out.push(c);
+    }
+    std::borrow::Cow::Owned(out)
+}
+
 /// What a request below the registry's root asks for.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Target {

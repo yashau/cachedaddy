@@ -110,7 +110,8 @@ impl Npm {
 
     /// A request under `/-/`: the registry's own endpoints.
     fn special(&self, request: &Request) -> Result<Plan> {
-        let path = request.path.as_str();
+        let path = path::normalised(&request.path);
+        let path = path.as_ref();
         let online = self.config.online == Online::PassThrough;
         let read = matches!(request.method, Method::Get | Method::Head);
         if let Some(below) = path.strip_prefix("/-/package") {
@@ -203,6 +204,8 @@ impl Npm {
         if below.contains(['?', '#']) {
             return None;
         }
+        let below = path::normalised(below);
+        let below = below.as_ref();
         matches!(path::package_target(below), Ok(Target::Tarball(..)))
             .then(|| format!("{base_url}{below}"))
     }
@@ -313,7 +316,8 @@ impl cachedaddy_api::Protocol for Npm {
     }
 
     fn classify(&self, request: &Request) -> Result<Plan> {
-        if request.path.starts_with("/-/") || request.path == "/-" {
+        let path = path::normalised(&request.path);
+        if path.starts_with("/-/") || path == "/-" {
             return self.special(request);
         }
         if !matches!(request.method, Method::Get | Method::Head) {
@@ -321,7 +325,7 @@ impl cachedaddy_api::Protocol for Npm {
         }
         // Package paths take no query: none of npm's clients send one, and it would not change
         // what the registry answers.
-        let target = path::package_target(&request.path)?;
+        let target = path::package_target(&path)?;
         let metadata = self.metadata();
         Ok(match target {
             Target::Packument(name) => {
@@ -357,13 +361,14 @@ impl cachedaddy_api::Protocol for Npm {
     }
 
     fn rewrite(&self, request: &Request, document: Document) -> Result<Document> {
-        let (steps, packument): (&[Step], bool) = match path::package_target(&request.path)? {
-            Target::Packument(_) => (&PACKUMENT_TARBALLS, true),
-            Target::Version(..) => (&VERSION_TARBALL, false),
-            Target::Tarball(..) => {
-                return Err(Error::Invalid("a tarball is never rewritten".to_owned()));
-            }
-        };
+        let (steps, packument): (&[Step], bool) =
+            match path::package_target(&path::normalised(&request.path))? {
+                Target::Packument(_) => (&PACKUMENT_TARBALLS, true),
+                Target::Version(..) => (&VERSION_TARBALL, false),
+                Target::Tarball(..) => {
+                    return Err(Error::Invalid("a tarball is never rewritten".to_owned()));
+                }
+            };
         let base = request.base_url.as_str();
         let body = json::rewrite_strings(&document.body, steps, |url| self.tarball_url(base, url))
             .map_err(|error| {
@@ -416,7 +421,8 @@ impl cachedaddy_api::Protocol for Npm {
     /// lockfile asks for no packument, and fetching one per tarball would cost the registry
     /// more than the tarballs.
     fn checksum_documents(&self, request: &Request, plan: &Plan) -> Vec<ChecksumDocument> {
-        let Ok(Target::Tarball(name, _)) = path::package_target(&request.path) else {
+        let Ok(Target::Tarball(name, _)) = path::package_target(&path::normalised(&request.path))
+        else {
             return Vec::new();
         };
         if plan.class != Class::Immutable {
@@ -448,7 +454,9 @@ impl cachedaddy_api::Protocol for Npm {
         _source: &ChecksumDocument,
         document: Document,
     ) -> Vec<Checksum> {
-        let Ok(Target::Tarball(name, file)) = path::package_target(&request.path) else {
+        let Ok(Target::Tarball(name, file)) =
+            path::package_target(&path::normalised(&request.path))
+        else {
             return Vec::new();
         };
         let Some(version) = tarball_version(&name, &file) else {
@@ -485,6 +493,7 @@ impl cachedaddy_api::Protocol for Npm {
         {
             return None;
         }
+        let path = path::normalised(&request.path);
         let listing = |name: &path::Name, source: Option<Source>, view: String| {
             Some(Aged::Listing(Listing {
                 package: name.full(),
@@ -500,7 +509,7 @@ impl cachedaddy_api::Protocol for Npm {
                 listing: full_packument(name),
             }))
         };
-        if let Some(below) = request.path.strip_prefix("/-/package") {
+        if let Some(below) = path.strip_prefix("/-/package") {
             return match path::package_target(below).ok()? {
                 Target::Version(name, tags) if tags == "dist-tags" => {
                     listing(&name, Some(full_packument(&name)), "dist-tags".to_owned())
@@ -508,14 +517,14 @@ impl cachedaddy_api::Protocol for Npm {
                 _ => None,
             };
         }
-        if let Some(spec) = request.path.strip_prefix("/-/npm/v1/attestations/") {
+        if let Some(spec) = path.strip_prefix("/-/npm/v1/attestations/") {
             let (name, version) = path::attestation_target(spec).ok()?;
             return artefact(&name, &version);
         }
-        if request.path.starts_with("/-/") {
+        if path.starts_with("/-/") {
             return None;
         }
-        match path::package_target(&request.path).ok()? {
+        match path::package_target(&path).ok()? {
             Target::Packument(name) if wants_abbreviated(request.method, &request.headers) => {
                 listing(&name, Some(full_packument(&name)), "install-v1".to_owned())
             }
@@ -553,13 +562,14 @@ impl cachedaddy_api::Protocol for Npm {
         _sources: &[Sourced],
         held: &[String],
     ) -> Result<Document> {
-        let view = if let Some(below) = request.path.strip_prefix("/-/package") {
+        let path = path::normalised(&request.path);
+        let view = if let Some(below) = path.strip_prefix("/-/package") {
             match path::package_target(below)? {
                 Target::Version(_, tags) if tags == "dist-tags" => aged::View::DistTags,
                 _ => return Err(Error::NotFound),
             }
         } else {
-            match path::package_target(&request.path)? {
+            match path::package_target(&path)? {
                 Target::Packument(_) if wants_abbreviated(request.method, &request.headers) => {
                     aged::View::Abbreviated
                 }

@@ -1900,6 +1900,9 @@ or `Basic` for registries that take it), a `Secret` sent only to the upstream's 
 core strips `authorization` from a protocol's own fields, so a plugin key could not send it.
 Anyone the cache admits reads what the token can: such a cache wants an `allow` list or auth.
 
+A run of slashes in a request path counts as one (`//pnpm` is `/pnpm`, as a registry URL with a
+trailing slash makes clients send): the key and the upstream URL use the single-slash path.
+
 **Requests.** Names are what validate-npm-package-name accepts (legacy capitals and `~'!()*`
 included), at most 214 characters, never starting with `.` or `_` (CouchDB's own paths). A
 scoped name's `/` may be plain or encoded (`/@types/node`, `/@types%2fnode`, `%2F`): npm writes
