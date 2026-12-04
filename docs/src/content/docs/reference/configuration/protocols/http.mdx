@@ -1,0 +1,64 @@
+---
+title: Generic HTTP cache keys
+description: The configuration keys of a cache with type "http", a pull-through cache of any upstream by path.
+---
+
+These are the keys of a `[[cache]]` with `type = "http"`, besides the [common keys](/reference/configuration/caches). An `http` cache needs an upstream and the paths it serves, given directly or through a `preset`. How to point clients at it is in [Generic HTTP](/ecosystems/http).
+
+## Keys
+
+| Key | Type | Default | Meaning |
+| --- | --- | --- | --- |
+| `preset` | string | none | A ready set of settings for a well-known upstream: `codeload`, `mise-versions`, `github-releases`, `github-api` or `homebrew-api`. A preset fills every key the cache leaves out. A key set beside it replaces the preset's value for that key whole; lists are not merged. `check-config` prints the expansion. |
+| `upstream` | string or array of strings | required, unless a `preset` sets it | The base URL to fetch from, or a list tried in order (on a connect error, a timeout or a 5xx). Each is `http://` or `https://` with a host and an optional path; no query, fragment or credentials (put credentials in `fetch.headers`). A trailing `/` is dropped. A list must name at least one URL. |
+| `paths` | array of strings | required, unless a `preset` sets it | The path patterns the cache serves; any other path is answered 404. Must not be empty; `["/**"]` serves every path. See *Path patterns* below. |
+| `deny_paths` | array of strings | `[]` | Path patterns answered 404 even when `paths` allows them. |
+| `class` | string | `"mutable"` | How a path no rule matches is cached: `immutable` (kept until evicted, never revalidated), `mutable` (fresh for `ttl`, then revalidated) or `pass-through` (forwarded and streamed back, never stored). |
+| `ttl` | duration | `"10m"` | How long a mutable path is fresh when its rule gives no `ttl`. |
+| `negative_ttl` | duration | `"1m"` | How long an upstream 404 or 410 is remembered. The cache's `fetch.negative_ttl` overrides it; `"0ms"` turns it off. |
+| `query` | string | `"key"` | What a request's query string does: `key` (part of the cache key and sent upstream, so `?a=1` and `?a=2` are two objects), `strip` (dropped: neither keyed nor sent upstream) or `refuse` (a request with a query is answered 400). |
+| `group` | integer | `1` | How many leading path segments name a request's stats group; `0` for none. |
+| `github_api` | string or `false` | `false` | The GitHub REST API whose release JSON names the digest of each tagged release asset (`/<owner>/<repo>/releases/download/<tag>/<asset>`): `"https://api.github.com"`, or a GitHub Enterprise Server's `"https://<host>/api/v3"`. Each asset is verified against that digest, and fetched again once a revalidated JSON names another. `true` is refused. With it set, the cache's `fetch.headers` go to this API alone, never to the download host. The `github-releases` preset sets `"https://api.github.com"`. |
+| `github_api_ttl` | duration | `"1h"` with `github_api`, else none | How long a release's JSON is fresh before it is revalidated: a replaced asset is noticed within this long. Only with `github_api`; refused without it. Must be longer than `0ms`. |
+| `rewrite_links` | boolean | `false` | Whether an answer's `Link` field (a paginated API's next and last pages) is pointed at the cache: each URL starting with an `upstream` base gets the cache's base instead. The `github-api` preset sets it. |
+| `rules` | array of tables | `[]` | Classification rules, first match wins. A path no rule matches gets `class`. |
+| `rules[].path` | string | required | The path pattern the rule applies to. |
+| `rules[].class` | string | required | Its class: `immutable`, `mutable` or `pass-through`. |
+| `rules[].ttl` | duration | the cache's `ttl` | How long a mutable rule's paths are fresh. Only a `mutable` rule may have one; on any other it is refused. |
+
+## Path patterns
+
+`paths`, `deny_paths` and `rules[].path` take patterns matched against a request's normal path, segment by segment, case-sensitively:
+
+- `*` matches any run of characters within one segment, including none; `?` matches one character.
+- `**` as a whole segment matches any number of segments, including none, so `/dl/**` matches `/dl`, `/dl/` and everything below.
+- `{sha}` matches a full commit id: 40 (SHA-1) or 64 (SHA-256) hex digits.
+- Everything else is literal. A trailing `/` matches only a path that ends in `/`.
+
+A pattern starts with `/`. It has no empty segment but a trailing one, no `.` or `..` segment, no `\`, and no `{` or `}` outside `{sha}`.
+
+## Presets
+
+| Preset | Upstream | What it serves |
+| --- | --- | --- |
+| `codeload` | `https://codeload.github.com` | GitHub source archives (`/<owner>/<repo>/<format>/<ref>`, format `tar.gz`, `zip`, `legacy.tar.gz` or `legacy.zip`): immutable when the ref is a full commit id, mutable for `10m` otherwise. Group 2. |
+| `mise-versions` | `https://mise-versions.jdx.dev` | mise's version lists, `/data/**` and `/api/github/**`: mutable for `5m`. Group 2. |
+| `github-releases` | `https://github.com` | Release downloads: `/*/*/releases/download/**` immutable and verified through `github_api = "https://api.github.com"`; `/*/*/releases/latest/download/**` mutable for `10m`. Group 2. Downloads redirect to `release-assets.githubusercontent.com`, which the cache follows only when its `fetch.redirect_hosts` names that host. |
+| `github-api` | `https://api.github.com` | Release and tag listings (`/repos/*/*/releases`, `releases/latest`, `releases/tags/*`, `tags`, and the `/repositories/*/...` pages their `Link` fields name): mutable for `5m`, `rewrite_links = true`. Group 3. |
+| `homebrew-api` | `https://formulae.brew.sh/api` | Homebrew's JSON API (`/*.jws.json`, `/formula.json`, `/cask.json`, `/internal/*.json`, `/formula/*.json`, `/cask/*.json`): mutable for `5m`, served as sent. Group 1. |
+
+## Protocol defaults
+
+Requests to `https://api.github.com` (the release JSON `github_api` reads, and the `github-api` preset) get a [request budget](/concepts/fetcher/slow-down) of 60 an hour: GitHub's limit for an address without a token. The budget is dropped when the cache's `fetch.headers` (its token) go to the API.
+
+## Example
+
+```toml
+[[cache]]
+name = "downloads"
+type = "http"
+hosts = ["http.example.org"]
+upstream = "https://downloads.example.org"
+paths = ["/**"]
+rules = [{ path = "/releases/**", class = "immutable" }]
+```

@@ -211,7 +211,7 @@ impl Npm {
     }
 }
 
-/// A plan with one upstream and no expected digest (npm publishes none in SHA-256, design.md
+/// A plan with one upstream and no expected digest (npm publishes none in SHA-256, the docs
 /// *npm*).
 fn plan(
     key: String,

@@ -17,7 +17,7 @@ pub const PYPI_FILE_HOST: &str = "files.pythonhosted.org";
 /// Where the cache serves the simple API when the settings name nowhere else.
 pub const DEFAULT_INDEX_PATH: &str = "/simple";
 
-/// How long a project page is fresh (design.md, *Protocol modules*).
+/// How long a project page is fresh (the docs, *Protocol modules*).
 pub const DEFAULT_TTL: Duration = Duration::from_mins(10);
 
 /// How long the project list is fresh: it is tens of megabytes and no installer reads it.

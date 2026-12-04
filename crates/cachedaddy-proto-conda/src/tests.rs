@@ -381,7 +381,7 @@ fn a_package_is_dated_by_its_shard_and_an_undated_one_is_let_through() {
 fn clients_are_told_their_settings() {
     let base = cachedaddy_api::ClientBase::new("https", "cache.example.org", "/conda");
     let community = conda("").describe(&base);
-    assert_eq!(community.reference, "conda");
+    assert_eq!(community.reference, "ecosystems/conda");
     assert_eq!(
         community.clients[0].setting,
         "channel_alias: https://cache.example.org/conda"

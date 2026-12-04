@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Post-quantum key exchange (design.md, "Post-quantum key exchange") with real clients and
+# Post-quantum key exchange (the docs, "Post-quantum key exchange") with real clients and
 # upstreams. Its own unit on the server, so it runs beside the others.
 #   setup      installs the binary as unit E2E_PQ_UNIT with its own user, a test CA and a
 #              certificate for *.E2E_PQ_DOMAIN, and a configuration: one TLS listener on E2E_PQ_PORT

@@ -1,6 +1,6 @@
 # git smart-HTTP caches on one node: filesystem blobs, redb metadata.
 # `cachedaddy check-config --config docs/examples/git.toml` prints it resolved, defaults filled in.
-# The reference is design.md, "git".
+# The reference is the docs, "git".
 #
 # Clients rewrite the server's URLs to the cache's, so remotes, submodules and lockfiles keep
 # naming the server:

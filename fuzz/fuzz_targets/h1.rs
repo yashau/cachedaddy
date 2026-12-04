@@ -1,5 +1,5 @@
 //! The request heads the plain HTTP/1 path parses itself, from any client, before hyper sees the
-//! connection (design.md, *A request, end to end*).
+//! connection (the docs, *A request, end to end*).
 //!
 //! Invariants, for any bytes:
 //! - it never panics;

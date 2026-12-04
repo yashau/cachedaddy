@@ -114,7 +114,7 @@ pub struct MinAgeNote {
 pub struct Outcome {
     /// The cache result: `hit`, `miss`, `revalidated`, `stale`, `coalesced`, `negative`,
     /// `pass`, `synthesised`, `filtered`, `withheld` or `error`. The router sets its own for the
-    /// requests it answers itself (see design.md, *Observability*); a response without one is
+    /// requests it answers itself (see the docs, *Observability*); a response without one is
     /// logged `unknown`.
     pub result: &'static str,
     /// How long upstream took to answer (to its response head), if it was asked.

@@ -1,0 +1,27 @@
+---
+title: npm cache keys
+description: The configuration keys of a cache with type "npm", their defaults and the values they accept.
+---
+
+These are the keys of a `[[cache]]` with `type = "npm"`, besides the [common keys](/reference/configuration/caches) every cache has. Every key is optional: an empty section caches the public npm registry. How to point npm, pnpm, Yarn and Bun at the cache is in [npm](/ecosystems/npm).
+
+Durations are a whole number with a unit: `ms`, `s`, `m`, `h` or `d` (`"30s"`, `"10m"`).
+
+## Keys
+
+| Key | Type | Default | Meaning |
+| --- | --- | --- | --- |
+| `upstream` | string | `"https://registry.npmjs.org"` | The registry. An `http://` or `https://` URL with a host and an optional path (a private registry under a path, say); no query, fragment or credentials (put credentials in `fetch.headers`). A trailing `/` is dropped. Tarball URLs on this registry are matched over `http` or `https`, by host without case and without the scheme's default port. |
+| `metadata_ttl` | duration | `"30m"` | How long a packument, a version document, the dist-tags, the registry's signing keys and a version's attestations are fresh before they are revalidated. |
+| `negative_ttl` | duration | `"1m"` | How long an upstream 404 or 410 is remembered. The cache's `fetch.negative_ttl` overrides it. |
+| `online` | string | `"pass-through"` | What the online endpoints (`npm audit`, `npm search`, `npm ping`) do. None is ever cached. `pass-through`: forwarded upstream and streamed back. `refuse`: answered 404 without asking upstream, so nothing about a client's dependency tree leaves the network. |
+
+## Example
+
+```toml
+[[cache]]
+name = "npm"
+type = "npm"
+hosts = ["npm.example.org"]
+online = "refuse"
+```

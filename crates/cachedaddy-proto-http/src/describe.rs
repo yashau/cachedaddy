@@ -1,4 +1,4 @@
-//! How clients use a generic HTTP cache (design.md, *Generic HTTP*). A client asks the cache
+//! How clients use a generic HTTP cache (the docs, *Generic HTTP*). A client asks the cache
 //! for what it would ask the upstream, so the settings name the first upstream: the URL a
 //! client replaces, which it already uses.
 
@@ -61,7 +61,7 @@ pub(crate) fn describe(config: &HttpConfig, base: &ClientBase) -> Description {
             None => "HTTP download cache",
         }
         .to_owned(),
-        reference: "generic-http",
+        reference: "ecosystems/http",
         clients,
         credentials: vec![ClientSetting::new(
             "curl",

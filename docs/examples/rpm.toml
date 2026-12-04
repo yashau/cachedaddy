@@ -1,6 +1,6 @@
 # An RPM cache (dnf, yum, zypper) on one node: filesystem blobs, redb metadata.
 # `cachedaddy check-config --config docs/examples/rpm.toml` prints it resolved, defaults filled in.
-# The reference is design.md, "RPM".
+# The reference is the docs, "RPM".
 
 # Plain HTTP is safe for packages (dnf checks every package's signature, `gpgcheck=1`) and for
 # signed metadata (`repo_gpgcheck=1`); TLS for clients that want it.
@@ -25,7 +25,7 @@ max_size = "300GiB"
 
 # Fedora and EPEL from public mirrors (placeholders here; mirrors.fedoraproject.org lists them).
 # Not dl.fedoraproject.org, which is for mirrors to sync from, and not download.fedoraproject.org,
-# which redirects each file to a mirror on any of many hosts (design.md, "Fedora's mirrors").
+# which redirects each file to a mirror on any of many hosts (the docs, "Fedora's mirrors").
 [[cache.repository]]
 path = "/fedora"
 # Mirrors are tried in order on a connect error, a timeout or a 5xx.

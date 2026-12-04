@@ -1,6 +1,6 @@
 # Maven repositories on one node, one cache per repository: filesystem blobs, redb metadata.
 # `cachedaddy check-config --config docs/examples/maven.toml` prints it resolved, defaults filled in.
-# The reference is design.md, "Maven".
+# The reference is the docs, "Maven".
 #
 # Clients name a cache by its URL, the repository's root:
 #   Maven:  a <mirror> in ~/.m2/settings.xml, <mirrorOf>central</mirrorOf> (or *),

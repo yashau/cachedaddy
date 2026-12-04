@@ -1,6 +1,6 @@
 # Helm chart repository caches on one node: filesystem blobs, redb metadata. One cache per
 # repository. `cachedaddy check-config --config docs/examples/helm.toml` prints it resolved,
-# defaults filled in. The reference is design.md, "Helm chart repositories".
+# defaults filled in. The reference is the docs, "Helm chart repositories".
 #
 # Clients add the cache in place of the repository:
 #   helm repo add jetstack https://cache.example.org/helm/jetstack

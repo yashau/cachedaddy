@@ -1,0 +1,39 @@
+---
+title: Cargo cache keys
+description: The configuration keys of a cache with type "crates", a pull-through cache of a cargo sparse registry.
+---
+
+These are the keys of a `[[cache]]` with `type = "crates"`, besides the [common keys](/reference/configuration/caches). Every key is optional: an empty section caches crates.io. Another registry needs at least `index` and `download`. How to point cargo at it is in [crates](/ecosystems/crates).
+
+## Keys
+
+| Key | Type | Default | Meaning |
+| --- | --- | --- | --- |
+| `index` | string | `"https://index.crates.io"` | The sparse index, with or without cargo's `sparse+` prefix. `http://` or `https://` with a host and an optional path; no query, fragment or credentials (put credentials in `fetch.headers`). A trailing `/` is dropped. |
+| `download` | string | `"https://static.crates.io/crates"` for crates.io's index; required for any other | The upstream's download template: the `dl` of its `config.json`. It may hold cargo's markers `{crate}`, `{version}`, `{prefix}`, `{lowerprefix}` and `{sha256-checksum}`; any other text in braces is refused. Without a marker, `/{crate}/{version}/download` is appended, as cargo does. Once the markers are filled it must be an `http://` or `https://` URL with a host; it may have a query, but no fragment or credentials. |
+| `api` | string | `"https://crates.io"` for crates.io's index; none for any other | The upstream's web API: the `api` of its `config.json`. Same rules as `index`. Only `cargo search` uses it through the cache. |
+| `index_ttl` | duration | `"1m"` | How long `config.json` and each index file are fresh before they are revalidated. Cargo revalidates every index file it reads, so this only bounds how late a newly published version shows. |
+| `negative_ttl` | duration | `"1m"` | How long an upstream 404 or 410 is remembered. The cache's `fetch.negative_ttl` overrides it; `"0ms"` turns it off. |
+| `online` | string | `"pass-through"` | What `cargo search` (`GET /api/v1/crates`) does: `pass-through` forwards it to `api` and streams the answer back, never cached; `refuse` answers 404 without asking upstream, and the cache's `config.json` names no `api`. With no `api`, search is refused either way. |
+| `auth_required` | boolean | `false` | Whether the cache's `config.json` says `auth-required`, so cargo sends its token on every request. Set it when the cache admits only authenticated clients. |
+
+## Example
+
+```toml
+[[cache]]
+name = "crates"
+type = "crates"
+hosts = ["crates.example.org"]
+index_ttl = "5m"
+```
+
+A private registry:
+
+```toml
+[[cache]]
+name = "crates-private"
+type = "crates"
+hosts = ["crates.example.org"]
+index = "sparse+https://index.registry.example.org"
+download = "https://registry.example.org/api/v1/crates"
+```

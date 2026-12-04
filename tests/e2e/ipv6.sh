@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# IPv6 end to end (design.md, *IPv6*), on three hosts that share a network segment: the server
+# IPv6 end to end (the docs, *IPv6*), on three hosts that share a network segment: the server
 # (cachedaddy), the client and the backends host (PostgreSQL and an S3 store, as replicas.sh
 # uses them). The segment needs no IPv6 routing: `addrs` gives each host a unique local address
 # (E2E_V6_*) on E2E_V6_IFACE, at run time only (`ip -6 addr add` plus a systemd-networkd drop-in

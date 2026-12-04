@@ -1,0 +1,58 @@
+---
+title: Listener keys
+description: The keys of a [[listener]], the sockets clients connect to, with their defaults and limits.
+sidebar:
+  order: 2
+---
+
+A `[[listener]]` is a socket clients connect to. Caches answer on every listener unless their `listeners` key names some (see [caches per listener](/configuration/caches-per-listener)). The admin and internal listeners are separate sections: see [Observability](/reference/configuration/observability) for `[admin]` and [TLS and networking](/reference/configuration/tls) for `[internal]`. For how listeners, TLS and forwarded headers fit together, see [TLS and listeners](/network/tls).
+
+## Keys
+
+| Key | Type | Default | Meaning |
+|---|---|---|---|
+| `name` | name | the address, as `0.0.0.0:80` or `[::]:443` | What caches' `listeners` call it. Unique among listeners. |
+| `address` | address | required | Where it listens. Unique among listeners, and not the admin or internal listener's; it is what identifies a listener across a reload. `[::]` takes IPv4 clients too (as `::ffff:a.b.c.d`, matched by their IPv4 prefixes) unless `ipv6_only`. |
+| `ipv6_only` | boolean | `false` | For an IPv6 address: take IPv6 clients alone, so a separate listener on `0.0.0.0` and the same port can take IPv4. Refused on an IPv4 address. Restart to change. |
+| `allow` | array of address prefixes | `[]` (all) | Client address prefixes allowed. |
+| `trusted_proxies` | array of address prefixes | `[]` | Proxies whose forwarded headers are trusted for the client address and scheme. |
+| `forwarded_headers` | string | `"x-forwarded"` | The header family the trusted proxies set: `x-forwarded` (`X-Forwarded-For`, `-Proto`, `-Host`) or `forwarded` (RFC 7239). The other family is ignored. |
+| `tls` | table | none (plain HTTP) | TLS from certificate files or a certificate ACME keeps; see below. |
+| `max_connections` | integer | `1024` | Open connections at most; past it the listener stops accepting until one closes. At least 1. Restart to change on a kept listener. |
+| `max_header_size` | size | `"64KiB"` | The largest request head (request line and header fields; HTTP/2's header list). Larger gets 431. From 1 KiB to 1 MiB. |
+| `header_timeout` | duration | `"30s"` | How long a client has to send a whole request head; also the keep-alive idle limit for HTTP/1 and the TLS handshake limit. Longer than 0. |
+| `body_timeout` | duration | `"60s"` | How long a request body may take to arrive; past it the client gets 408. Longer than 0. |
+| `idle_timeout` | duration | `"120s"` | A connection on which no byte moves either way for this long is closed. Longer than 0. |
+| `auth_failures.max` | integer | `10` | Refused client credentials an address may send at once. At least 1. |
+| `auth_failures.per` | duration | `"1m"` | The time in which `max` refusals refill; past the limit, requests with credentials get 429. Longer than 0. |
+
+## The tls table
+
+A listener's `tls` takes either `cert` and `key`, or `certificate`, never both.
+
+| Key | Type | Default | Meaning |
+|---|---|---|---|
+| `tls.cert` | path | none | The certificate chain, PEM. Read at startup and on every reload. Needs `key`. |
+| `tls.key` | path | none | The private key, PEM. Needs `cert`. |
+| `tls.certificate` | string | none | The name of a `[[certificate]]` ACME keeps, swapped in on every renewal without a restart. See [TLS and networking](/reference/configuration/tls). |
+| `tls.key_exchange` | string | `"pq-only"` | `pq-only`: X25519MLKEM768 over TLS 1.3 alone; a client without it fails the handshake. `pq-first`: X25519MLKEM768 for clients that offer it, else X25519, P-256 or P-384, and TLS 1.2. See [post-quantum key exchange](/network/post-quantum). |
+
+## Checks across listeners
+
+- A cache that takes credentials (its `auth`, a `job_token`, or an `actions` cache) on a listener with neither `tls` nor `trusted_proxies` gets a warning: its credentials would cross the network in the clear.
+- Two listeners whose sockets would take the same connections (the same port, and the same address or a wildcard covering it) are refused.
+
+## Example
+
+```toml
+[[listener]]
+name = "public"
+address = "[::]:443"
+tls = { certificate = "main" }
+
+[[listener]]
+name = "internal-http"
+address = "0.0.0.0:8080"
+allow = ["10.0.0.0/8"]
+max_connections = 4096
+```

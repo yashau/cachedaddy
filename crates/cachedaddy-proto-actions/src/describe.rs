@@ -1,11 +1,11 @@
-//! How clients use a GitHub Actions cache (design.md, *GitHub Actions cache*).
+//! How clients use a GitHub Actions cache (the docs, *GitHub Actions cache*).
 
 use cachedaddy_api::{ApiPath, ClientBase, ClientSetting, Description, Method};
 
 pub(crate) fn describe(base: &ClientBase) -> Description {
     Description {
         title: "GitHub Actions cache (cache service v2)".to_owned(),
-        reference: "github-actions-cache",
+        reference: "actions-cache/overview",
         clients: vec![ClientSetting::new(
             "a self-hosted runner, patched to take it",
             format!("ACTIONS_RESULTS_URL={}/", base.url()),

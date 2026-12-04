@@ -1,0 +1,138 @@
+---
+title: "RPM"
+description: "A mirror by path of RPM repository trees for dnf, yum and zypper."
+sidebar:
+  order: 7
+---
+
+`cachedaddy-proto-rpm`, `type = "rpm"`: a mirror by path of any number of RPM (`rpm-md`)
+repository trees, for dnf (Fedora, EPEL, Rocky Linux, AlmaLinux, CentOS Stream), yum and zypper
+(openSUSE), and vendors' repositories (Docker's), each under its own path below the cache, with
+its own upstream mirrors and path allowlist. A tree is any directory at or above repositories (a
+Fedora mirror's `/pub/fedora/linux` holds every release, update and architecture), so one entry
+serves them all. It shares with apt the repository paths, upstream lists, allowlist patterns, the
+path's one spelling and proxy-mode matching (crate `cachedaddy-mirror`; see *apt*). Pure
+configuration and classification; the core does revalidation, stale on failure, coalescing,
+negative caching and verification. [examples/rpm.toml](https://github.com/yashau/cachedaddy/blob/main/docs/examples/rpm.toml) is a complete
+configuration, checked by `check-config` in the tests.
+
+| Key | Default | Meaning |
+|---|---|---|
+| `metadata_ttl` | `2m` | how long `repodata/repomd.xml`, its signature and key, and metadata files by a plain name are fresh |
+| `negative_ttl` | `1m` | how long an upstream 404 or 410 is remembered; the core's `fetch.negative_ttl` overrides it |
+| `[[cache.repository]]` | at least one | a tree: |
+| &nbsp;&nbsp;`path` | required | where it is served below the cache: `/fedora`, `/rocky`, or `/`; segments of letters, digits and `-._~+` |
+| &nbsp;&nbsp;`upstream` | required | the tree's root, `http` or `https`, no query, fragment or credentials; or a list of mirrors, tried in order on a connect error, a timeout or a 5xx |
+| &nbsp;&nbsp;`paths` | `["/**/repodata/*", "/**/*.rpm", "/**/*.drpm", "/**/media.1/media", "/**/content", "/**/gpg-pubkey-*.asc"]` | patterns below the tree it serves (as apt's): metadata and packages, and the files zypper asks for beside them; anything else (ISO images, `.treeinfo`, boot images) is 404 without asking upstream. `["/10/**/repodata/*", "/10/**/*.rpm"]` serves one major release |
+| &nbsp;&nbsp;`metadata_ttl` | the cache's | this tree's |
+
+**Requests** are read as apt's (*apt*, Requests): GET and HEAD only (a write is 405), the path in
+one spelling, the longest repository `path` wins, a directory is 404, the query is dropped.
+
+| Path below the tree | Class | Verified |
+|---|---|---|
+| `…/repodata/repomd.xml` | mutable, `metadata_ttl` | |
+| `…/repodata/repomd.xml.asc` | planned from the `repomd.xml` beside it (`Class::Dependent`), keyed by that document's SHA-256; mutable, `metadata_ttl` | |
+| `…/repodata/repomd.xml.key`; anything else the allowlist admits that is neither in `repodata/` nor a package | mutable, `metadata_ttl` | |
+| `…/repodata/<hex>-<name>`, `<hex>` of 32, 40, 56, 64, 96 or 128 digits (`primary`, `filelists`, `other`, `comps`, `updateinfo`, `modules`; their `.zck` and `.sqlite` forms) | immutable | against `repomd.xml`'s `<checksum>` for its `location href` (SHA-1, SHA-256 or SHA-512) |
+| any other `…/repodata/` file (a repository made with plain names) | mutable, `metadata_ttl`, fresh only while fetched at or after its `repomd.xml` | the same |
+| `….rpm`, `….drpm` | immutable | no (see below) |
+
+The key is the tree's `path` plus the path below it (a signature's adds `@sha256:<hex>` of its
+`repomd.xml`); each upstream gets its base plus the path below, `+` and `~` encoded. The stats
+group is the tree (`fedora`), and for a package its name (`fedora/gcc-c++`). No document is
+rewritten or synthesised: a client verifies `repomd.xml` against its detached signature
+(`repo_gpgcheck`), and every package against its own signature (`gpgcheck`).
+
+**Metadata is verified against `repomd.xml`.** `repomd.xml` lists each metadata file with its
+`location href` and the checksum of the file as stored. Every `repodata/` file but the index, its
+signature and key names it as a checksum document (`Protocol::checksum_documents`, `fetch =
+true`: a client reads `repomd.xml` first, so it is nearly always cached already, and the core
+fetches it otherwise); the file's checksum there joins the fetch's expected digests, and a
+mismatch is never stored or served whole (R21). The checksum in a file's name is not trusted on
+its own: it is `createrepo_c`'s convention (`--unique-md-filenames`, its default), not a rule of
+the format. A file that `repomd.xml` does not list, or lists in another algorithm (MD5, SHA-224,
+SHA-384), is served unverified rather than refused. A checksum document was chosen over planning
+the file from `repomd.xml` (`Class::Dependent`) because only the file's digest depends on the
+document, not its plan: a client holding an older `repomd.xml` than the cache's still gets the
+files it lists, unverified, where a plan from the newer document would answer 404.
+
+**Packages are not verified by the cache.** Their checksums are in `primary.xml`, which is large
+(Fedora 43's updates: 6 MB compressed, 83 MB uncompressed, on 2026-11-30) and coded (`zstd`,
+`gzip`, `zchunk`): reading it for every package fetched would cost far more than the package,
+and it does not fit the memory cap a document is read within. dnf checks every package's OpenPGP
+signature itself (`gpgcheck=1`, set in the distributions' repository files), and the signature
+covers the package's header and payload digests, which `rpm` checks.
+
+**Consistency.** A client reads `repomd.xml`, then the files it lists. Files named by checksum
+are immutable, so any `repomd.xml` a client holds still finds its files while the repository
+keeps them (`createrepo_c --retain-old-md`). Files by a plain name are bound to their
+`repomd.xml` (`Plan::fresh_after`, as apt's indexes by name): never older than the `repomd.xml`
+the cache serves. A detached signature is only ever served beside the `repomd.xml` it was fetched
+with: it is planned from the `repomd.xml` the cache serves at that moment and keyed by that
+document's SHA-256, so a new `repomd.xml` means a new entry, and the old signature cannot be
+served with it, not even stale when upstream fails for the signature alone (the client gets a 502
+and retries). When every upstream fails, the last good `repomd.xml` and its own signature are
+served together (stale on failure), and so are the files it lists. What is left is the race every
+client has against the repository itself: a signature fetched a moment after the repository
+republished signs the newer `repomd.xml`; it is replaced when its `metadata_ttl` runs out.
+
+**Mirror lists.** dnf's `metalink=` and `mirrorlist=` name mirrors chosen per request, on many
+hosts: a client of the cache replaces them with `baseurl=` below the cache, and the cache's
+`upstream` list does the failover (dnf tries a `baseurl` list in order too). Without a metalink,
+dnf no longer checks `repomd.xml` against the metalink's hashes, so `repo_gpgcheck=1` is the way
+to verify it where the repository signs it (Rocky Linux, Docker and openSUSE do; Fedora does not,
+checked 2026-11-30).
+
+**Clients**, with only the repository's URL changed (the cache at `rpm.cache.example.org`):
+
+| Client | Setting |
+|---|---|
+| dnf, Fedora (`/etc/yum.repos.d/fedora.repo`, `fedora-updates.repo`) | comment out `metalink=`; uncomment `baseurl=` with `http://download.example/pub/fedora/linux` replaced by `http://rpm.cache.example.org/fedora`; `gpgcheck=1` and `gpgkey` unchanged |
+| dnf, EPEL | the same with `/epel` |
+| dnf, Rocky Linux (`/etc/yum.repos.d/rocky*.repo`) | comment out `mirrorlist=`; uncomment `baseurl=` with `http://dl.rockylinux.org/$contentdir` replaced by `http://rpm.cache.example.org/rocky`; add `repo_gpgcheck=1` |
+| dnf, AlmaLinux (`/etc/yum.repos.d/almalinux*.repo`) | comment out `mirrorlist=`; uncomment `baseurl=` with `https://repo.almalinux.org/almalinux` replaced by `http://rpm.cache.example.org/almalinux` |
+| dnf, RHEL | Red Hat's CDN (`cdn.redhat.com`) needs each client's entitlement certificate (`sslclientcert`), which a shared cache cannot present: not supported. The public UBI repositories are, as any tree |
+| zypper, openSUSE | `zypper addrepo --gpgcheck-strict 'http://rpm.cache.example.org/opensuse/distribution/leap/$releasever/repo/oss/$basearch' oss`, the cache's upstream one mirror's tree, not download.opensuse.org (see *openSUSE's mirrors* below). Leap 16's own repositories are kept by its `openSUSE` service, which rewrites `/etc/zypp/repos.d` on refresh: remove it first (`zypper removeservice openSUSE`). zypper checks `repomd.xml.asc` against `repomd.xml.key` by default (`zypp.conf` `gpgcheck`). It also asks for `media.1/media`, `content` and `gpg-pubkey-*.asc` (the repository's optional media description and extra keys), which the default `paths` serve, mutable like `repomd.xml` |
+| a vendor's repository | its own `baseurl=http://rpm.cache.example.org/docker/fedora/$releasever/$basearch/stable`, keeping the vendor's `gpgkey` |
+| as a proxy | `proxy=http://rpm.cache.example.org/` with `http://` `baseurl`s of the configured upstream hosts (listed in the cache's `hosts`): matched against the upstreams' own paths, as apt's proxy mode; `https://` URLs cannot go through it (`CONNECT` is 405) |
+
+**Choices.** `metadata_ttl` defaults to two minutes, as apt's `release_ttl`: dnf's own
+`metadata_expire` (48 hours by default) decides how often a client asks, and the cache asks
+upstream at most once per two minutes for all of them. The default `paths` serve metadata and
+packages at any depth, and the three small files zypper asks for (`media.1/media`, `content`,
+`gpg-pubkey-*.asc`), and nothing else (no installer images or ISOs, which are large and not what
+dnf or zypper fetch). `.rpm` and `.drpm` files are immutable: a repository never publishes two
+contents under one name, version, release and architecture. dnf's `zchunk` metadata (`.zck`, on by default)
+is cached as any file named by checksum: librepo asks for its header and chunks by single byte
+ranges, which the core serves from the whole file it fetches once (on the test VMs, 206 answers
+from a cold cache).
+
+**Checked** on 2026-11-30: dnf's configuration reference (`baseurl` a list tried in order,
+`metalink`, `mirrorlist`, `gpgcheck`, `repo_gpgcheck`, `proxy`, `metadata_expire` 48 hours,
+`zchunk` default on); `createrepo_c`'s options (`--unique-md-filenames`, "include the file's
+checksum in the metadata filename, helps HTTP caching (default)"; `--simple-md-filenames`;
+`--checksum`, default `sha256`; `--retain-old-md`); real `repomd.xml` files, read on the test
+VMs: Fedora 43 updates (SHA-256, names by checksum, `.zst`, `.zck` and `.sqlite.zst` forms, no
+`repomd.xml.asc`), Rocky Linux 10 BaseOS (SHA-256, `.gz`, `repomd.xml.asc`), Docker's Fedora
+repository (SHA-256, `.zst`, `repomd.xml.asc`), openSUSE Leap 16.0 OSS (SHA-512, `.zst`,
+`repomd.xml.asc`; download.opensuse.org answers `repomd.xml` itself and 302 to a mirror for the
+files it lists); Fedora's metalink (`repomd.xml` hashes and mirror URLs).
+
+**openSUSE's mirrors.** download.opensuse.org runs MirrorCache: it answers `repomd.xml` itself
+but redirects the files `repomd.xml` lists, and packages, to a mirror near the asking address,
+choosing per file and over time which it serves itself (the rpm PR's run on the test VMs fetched
+everything from it; e2e round 3's got a 302 to `mirror.freedif.org` for a 5.5 MB
+`…-appdata.xml.gz`). Those mirrors are many hosts, and no list of them stays right, so neither the
+protocol nor a wildcard in `fetch.redirect_hosts` names them: the tree's `upstream` is one
+mirror's tree directly (mirrors.opensuse.org lists them), or a list of mirrors for failover,
+tried in order on a connect error, a timeout or a 5xx. A cache pointed at download.opensuse.org
+works until MirrorCache redirects a file, then answers 502 for it, and warns of the refused host
+(see [*The fetcher*](/concepts/fetcher/overview), redirects).
+
+**Fedora's mirrors.** dl.fedoraproject.org is Fedora's master for mirrors to sync from, not for
+clients ([Infrastructure/Mirroring](https://fedoraproject.org/wiki/Infrastructure/Mirroring)),
+and download.fedoraproject.org is MirrorManager's redirector: it answers every file with a 302 to
+a mirror near the asking address, any of hundreds of hosts. So, as for openSUSE, a Fedora or EPEL
+tree's `upstream` is one or more public mirrors' trees (mirrors.fedoraproject.org lists them;
+EPEL is usually beside Fedora, as `/epel` or `/fedora-epel`).

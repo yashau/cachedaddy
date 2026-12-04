@@ -1,0 +1,81 @@
+---
+title: Server and limits keys
+description: The process-wide sections, [limits], [shutdown], [handover], [docs], [touches] and [min_age], with their defaults.
+sidebar:
+  order: 4
+---
+
+These sections set how the process as a whole behaves. Each one may be left out; every key has a default.
+
+## limits
+
+`[limits]`. Restart to change.
+
+| Key | Type | Default | Meaning |
+|---|---|---|---|
+| `memory` | size | `"1GiB"` | The memory cap shared by the hot index, metadata caches and buffers. |
+| `max_size` | size | none | The global storage budget: past it, the least recently used blobs of every cache inside the budget go. See [eviction](/concepts/eviction/overview). |
+
+## shutdown
+
+`[shutdown]`. A reload applies it.
+
+| Key | Type | Default | Meaning |
+|---|---|---|---|
+| `grace` | duration | `"30s"` | How long in-flight requests may run after SIGTERM before their connections are cut. Also how long a listener a reload removed drains. See [shutdown](/operations/shutdown). |
+
+## handover
+
+`[handover]`: lets a new process (`serve --handover`) take over from the one serving, which stops accepting and drains once the new one is ready. Off when the section is absent. Linux only. Restart to change.
+
+| Key | Type | Default | Meaning |
+|---|---|---|---|
+| `socket` | path | required | The control socket: the serving process listens on it, a process taking over connects to it. An absolute path of at most 96 bytes. |
+| `timeout` | duration | `"30s"` | How long each step of a handover may take before it is given up. Longer than 0. |
+
+## docs
+
+`[docs]`: the documents a deployment serves about itself (see [self-description](/operations/self-description)). A reload applies it on the client listeners; the admin listener reads it at start.
+
+| Key | Type | Default | Meaning |
+|---|---|---|---|
+| `llms_txt` | boolean | `true` | Serve `/llms.txt` on the client listeners: each cache of the host, its URL and its clients' settings. |
+| `openapi` | boolean | `true` | Serve `/openapi.json` and its page `/openapi`: on the client listeners the host's caches, on the admin listener the admin API. |
+
+## touches
+
+`[touches]`: how last-used times reach the metadata store. Restart to change.
+
+| Key | Type | Default | Meaning |
+|---|---|---|---|
+| `interval` | duration | `"60s"` | How often the touches collected in memory are written, in one batch; also at shutdown. A crash loses at most this much, which only makes eviction a little early. Longer than 0. |
+
+## min_age
+
+`[min_age]`: the minimum release age of every cache whose protocol supports one and that sets none of its own. A cache's `min_age` table overrides these key by key (see [cache keys](/reference/configuration/caches)). A reload applies it. See [minimum release age](/concepts/min-age).
+
+| Key | Type | Default | Meaning |
+|---|---|---|---|
+| `age` | duration | none | How long after its release a version is held. Unset holds nothing unless a cache sets its own. |
+| `mode` | string | `"enforce"` | `enforce`: leave held versions out of listings and refuse their downloads. `report`: serve everything, but log and count what would be held. |
+
+## Example
+
+```toml
+[limits]
+memory = "2GiB"
+max_size = "500GiB"
+
+[shutdown]
+grace = "60s"
+
+[handover]
+socket = "/run/cachedaddy/handover.sock"
+
+[docs]
+llms_txt = false
+
+[min_age]
+age = "2d"
+mode = "report"
+```

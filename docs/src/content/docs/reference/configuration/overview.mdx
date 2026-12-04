@@ -1,0 +1,91 @@
+---
+title: Configuration keys
+description: Every section of the cachedaddy configuration file, the value types it uses, and which sections a reload applies.
+sidebar:
+  order: 1
+---
+
+cachedaddy reads one TOML file, given with `--config`. This part of the reference lists every key the configuration accepts, as the code defines it. For how the file works as a whole (overrides, secrets from files, reloads), see [the configuration file](/configuration/file).
+
+Every table rejects keys it does not know. Run `cachedaddy check-config --config <file>` to validate a file and print it resolved: defaults filled in, environment overrides applied, secrets redacted (see the [CLI reference](/reference/cli)).
+
+## Sections
+
+| Section | Required | Reload | Reference |
+|---|---|---|---|
+| `[log]` | no | `level` only | [Observability](/reference/configuration/observability) |
+| `[limits]` | no | restart | [Server and limits](/reference/configuration/server) |
+| `[admin]` | no | restart (its `auth` schemes are rebuilt on a reload) | [Observability](/reference/configuration/observability) |
+| `[docs]` | no | yes, on client listeners; the admin listener on a restart | [Server and limits](/reference/configuration/server) |
+| `[internal]` | no | restart | [TLS and networking](/reference/configuration/tls) |
+| `[shutdown]` | no | yes | [Server and limits](/reference/configuration/server) |
+| `[outbound]` | no | restart | [TLS and networking](/reference/configuration/tls) |
+| `[handover]` | no | restart | [Server and limits](/reference/configuration/server) |
+| `[spool]` | no | restart | [Storage](/reference/configuration/storage) |
+| `[touches]` | no | restart | [Server and limits](/reference/configuration/server) |
+| `[eviction]` | no | restart | [Eviction](/reference/configuration/eviction) |
+| `[stats]` | no | restart | [Observability](/reference/configuration/observability) |
+| `[min_age]` | no | yes | [Server and limits](/reference/configuration/server) |
+| `[[listener]]` | no | yes, except `ipv6_only` and `max_connections` of a kept listener | [Listeners](/reference/configuration/listeners) |
+| `[[cache]]` | no | yes | [Caches](/reference/configuration/caches) and [protocol keys](/reference/configuration/protocols/overview) |
+| `[blob]` | yes | restart | [Storage](/reference/configuration/storage) |
+| `[metadata]` | yes | restart | [Storage](/reference/configuration/storage) |
+| `[coordination]` | no (`in-process`) | restart | [Storage](/reference/configuration/storage) |
+| `[[exporter]]` | no | restart | [Observability](/reference/configuration/observability) |
+| `[acme]` | with any `[[certificate]]` | restart | [TLS and networking](/reference/configuration/tls) |
+| `[[certificate]]` | no | restart | [TLS and networking](/reference/configuration/tls) |
+| `[[dns]]` | with any `[[certificate]]` | restart | [TLS and networking](/reference/configuration/tls) |
+| `[[auth]]` | no | yes | [Client authentication](/reference/configuration/auth) |
+
+A reload is SIGHUP. It loads and validates the whole file first, and keeps the running configuration if anything is wrong. Sections marked restart are compared with the running ones: a change is logged as needing a restart and does not apply until then. For `[log]`, only `level` applies on a reload; `format` and `access` need a restart.
+
+## Value types
+
+| Type | Written as | Notes |
+|---|---|---|
+| duration | `"500ms"`, `"60s"`, `"10m"`, `"2h"`, `"30d"` | A whole number and a unit: `ms`, `s`, `m`, `h`, `d`. |
+| size | `"16MiB"`, `"500MB"`, or an integer of bytes | Units `B`, `KiB`, `MiB`, `GiB`, `TiB` (powers of 1024) and `KB`, `MB`, `GB`, `TB` (powers of 1000). Case matters. |
+| secret | a string | Never printed: `check-config` shows `"<redacted>"`. Can be read from a file (below). |
+| address | `"0.0.0.0:80"`, `"[::]:443"` | A socket address: IP and port. |
+| address prefix | `"10.0.0.0/8"`, `"2001:db8::/32"`, `"192.0.2.7"` | A bare address is the prefix of that address alone. |
+| name | `"npm-public"` | 1 to 63 characters of `a-z`, `0-9` and `-`, starting with a letter. Cache, listener, exporter, DNS provider, auth scheme and certificate names follow it. |
+| host | `"npm.example.org"` | Lowercase; an IP address in its canonical form. No trailing dot, no port. |
+| path prefix | `"/"`, `"/npm"` | `/`, or `/` and segments with no trailing `/`. |
+
+## Environment overrides
+
+Any key can be set from the environment: `CACHEDADDY_` and the key path, with `__` between levels. The name is case-insensitive.
+
+```sh
+CACHEDADDY_LOG__LEVEL=debug
+CACHEDADDY_BLOB__PATH=/srv/cachedaddy/blobs
+CACHEDADDY_CACHE__PYPI_TORCH__UPSTREAM=https://pypi.example.org/simple
+```
+
+- After an array of tables (`cache`, `listener`, `exporter`, `dns`, `auth`, `certificate`), the next segment picks one element: by its zero-based index, or by its `name` (its `type` when it has none), with `_` standing for `-`. `CACHEDADDY_CACHE__PYPI_TORCH__UPSTREAM` sets `upstream` in the cache named `pypi-torch`.
+- Missing tables are created. Array elements are not: an override cannot add a cache.
+- The value is read as a TOML value (`42`, `true`, `["a", "b"]`, `"quoted"`), or as a string if it is not one. Where the file already has a string at that key, the value is always a string.
+- Variables are applied in name order, so one that sets a whole table comes before one that sets a key inside it.
+
+## Secrets from files
+
+Every key whose type is secret may instead be given as `<key>_file`: the absolute path of a file holding the value, such as a systemd credential or a Kubernetes secret.
+
+```toml
+[[cache]]
+name = "npm-private"
+type = "npm"
+hosts = ["npm-private.example.org"]
+upstream = "https://npm.example.org"
+
+[cache.fetch.headers]
+authorization_file = "/run/secrets/npm-authorization"
+```
+
+- The file is read when the configuration loads: at startup and on every reload.
+- One trailing newline is trimmed.
+- A file that other users may read or write is refused: make it `0400` or `0440`.
+- In a map of secrets (such as `fetch.headers`), any `<name>_file` key given a string is read this way.
+- Only a secret takes its value from a file. A `_file` key beside a key that is not a secret is an error.
+
+See [secrets managers](/configuration/secrets-managers) for ways to feed these files.

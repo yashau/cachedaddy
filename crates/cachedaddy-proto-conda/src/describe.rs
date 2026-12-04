@@ -1,4 +1,4 @@
-//! How clients use a conda channel cache (design.md, *Conda*).
+//! How clients use a conda channel cache (the docs, *Conda*).
 
 use cachedaddy_api::{ApiPath, ClientBase, ClientSetting, Description};
 
@@ -15,7 +15,7 @@ pub(crate) fn describe(base: &ClientBase, upstream: &str) -> Description {
     };
     Description {
         title: "conda channels".to_owned(),
-        reference: "conda",
+        reference: "ecosystems/conda",
         clients: vec![
             ClientSetting::in_file("conda, mamba, micromamba", ".condarc", condarc),
             ClientSetting::in_file(

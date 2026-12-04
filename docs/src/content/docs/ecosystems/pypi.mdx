@@ -1,0 +1,145 @@
+---
+title: "PyPI"
+description: "A pull-through cache of a Python package index that speaks the simple repository API."
+sidebar:
+  order: 3
+---
+
+`cachedaddy-proto-pypi`, `type = "pypi"`: a pull-through cache of one Python package index that
+speaks the simple repository API, pypi.org by default (R4). Another index (the PyTorch or NVIDIA
+index, devpi, a private one) is another cache; any number run side by side.
+
+**One cache per index.** A host that serves several indexes is several caches, one per index,
+each under its own prefix: download.pytorch.org serves one simple index per variant below
+`/whl/<variant>/` (`cpu`, `cu128`, ...), each with its own page for the same project name
+(`torch` lists different wheels in each), so one cache spanning them could not tell which index
+a client means by `/simple/torch/`. Two of them on one host:
+
+```toml
+[[cache]]
+name = "pytorch-cpu"
+type = "pypi"
+hosts = ["cache.example.org"]
+path_prefix = "/pytorch/cpu"
+upstream = "https://download.pytorch.org/whl/cpu/"
+file_hosts = ["download-r2.pytorch.org"]
+
+[[cache]]
+name = "pytorch-cu128"
+type = "pypi"
+hosts = ["cache.example.org"]
+path_prefix = "/pytorch/cu128"
+upstream = "https://download.pytorch.org/whl/cu128/"
+file_hosts = ["download-r2.pytorch.org"]
+```
+
+A client then names `https://cache.example.org/pytorch/cu128/simple` as its index.
+
+**Layout.** Below the cache's prefix, a client's index URL is `<cache>/simple`, or
+`<cache><path>` for each of `index_paths`:
+
+| Path | What | Class |
+|---|---|---|
+| `/simple/` | the project list | mutable, `project_list_ttl` (`1d`), rewritten; or 404 with `project_list = "refuse"` |
+| `/simple/<project>/` | a project page, HTML or JSON | mutable, `ttl` (`10m`), rewritten |
+| `/files/<scheme>/<host>/<sha256>/<metadata sha256>/<path>` | a file a page links | immutable, verified against the first digest |
+| the same with `.metadata` appended | its core metadata (PEP 658, 714) | immutable, verified against the second |
+| the same with `.asc` appended | its signature (`data-gpg-sig`) | immutable |
+
+Anything else is 404, a method other than GET or HEAD 405 (twine reports it as an HTTP error, as it does pypi.org's own 405 for a wrong upload URL). A digest the page did not publish
+(no `#sha256=`, `data-core-metadata="true"`) is `-`, and that object is stored unverified.
+
+**Index paths.** `/simple` is the default of `index_paths`. A cache that replaces a proxy which
+served its index elsewhere (some serve it at `/index/<project>/`) lists both,
+`index_paths = ["/simple", "/index"]`: clients set by an environment variable move to the new
+URL, but uv.lock, pip.conf and requirements files with `--index-url` recorded the old one. Each
+path serves the whole API the same way: the project list, project pages in HTML and JSON, and
+negotiation. A project page's key names no path (`/simple/<name>/#html`, whichever path asked),
+so the paths share one entry and one upstream fetch per project and serialisation; its links name
+only `/files/`, the same under every path. The project list's links name the path the client
+used (`<base><path>/<project>/`), so it is one entry per path (`/simple/#html#path=/index`; the
+default path's key has no suffix). A release-time lookup asks for a JSON page through the first
+path. Each path is absolute, of plain segments (letters, digits, `-._~+`), kept without a trailing
+`/`; one repeated, inside another, or inside `/files` is refused, naming `index_paths`.
+
+**Project pages.** The name is put in normal form (PEP 503: lowercase, runs of `-`, `_` and `.`
+one `-`; an invalid name is 404), so `/simple/Foo_Bar` and `/simple/foo-bar/` are one object,
+fetched as `<upstream>/foo-bar/`; no redirect. The serialisation is negotiated from `Accept`
+(PEP 691), or from a `format` query parameter, which takes precedence. JSON only when the
+client prefers it strictly; a tie, no `Accept` or nothing acceptable is HTML, as pypi.org
+answers. Each serialisation is its own entry (`/simple/<name>/#json`, `#html`), fetched with its
+own `Accept`: `text/html, application/vnd.pypi.simple.v1+html;q=0.1` (pip before 22.2 takes only
+`text/html`), and for JSON pip's header, which falls back to HTML for indexes that serve only HTML
+(the PyTorch and NVIDIA ones): the client then gets HTML with its type. The served page keeps
+upstream's `Content-Type` and gets `Vary: Accept`.
+
+**Rewrite.** Only the `href` of each `<a>` (HTML) and the `url` of each file (JSON) change; every
+other byte is upstream's, so `#sha256=` fragments, `data-requires-python`, `data-yanked`,
+`data-dist-info-metadata`, `data-core-metadata`, `data-upload-time`, their JSON equivalents,
+`upload-time`, `size`, `versions`, `project-status` and keys added later pass through. A link is
+resolved against the page's first `<base href>`, else the page's upstream URL (RFC 3986), as pip,
+uv and Poetry resolve it. On a project page, a link to the index's own origin or to a
+`file_hosts` host over HTTPS becomes a `/files/` URL at the request's `base_url` (the alias the
+client used), carrying the file's sha256 (the fragment's, or JSON `hashes.sha256`) and its
+metadata's (`data-core-metadata`, else `data-dist-info-metadata`; JSON `core-metadata`, else
+`dist-info-metadata` or pypi.org's `data-dist-info-metadata`); the fragment is kept. A link to any
+other host, or one the cache would refuse to fetch, is left pointing at upstream, made absolute.
+On the project list, links below the index root become `<base><path>/...`, `<path>` the index
+path the client asked under (`/simple` by default). The HTML side is a
+small tokenizer (comments and `<script>` skipped, HTML's quoting and character references), the
+JSON side a scanner that parses only each file's few values: both linear, neither builds a tree.
+
+**Files.** The upstream URL is read back from the path: the origin must be the index's own or a
+`file_hosts` entry over HTTPS, else 404; dot segments, encoded `/`, `\` or NUL are 400. pip
+quotes each path segment of a link before fetching it, so a port's `:` arrives as `%3A`; it is
+read as `:`, and the key is the request in one spelling (authority and digests lowercase), so
+the URL pip sends and the one uv sends are one object. Stats group: the project, from the
+filename.
+
+**Settings.**
+
+| Key | Default | Meaning |
+|---|---|---|
+| `upstream` | `https://pypi.org/simple` | the index root (`http` or `https`; credentials go in `fetch.headers`, sent only to its origin) |
+| `file_hosts` | `["files.pythonhosted.org"]` for pypi.org, else `[]` | hosts files are fetched from besides the index's own origin, HTTPS, exact names with an optional port |
+| `index_paths` | `["/simple"]` | the paths below the prefix that each serve the simple API (see *Index paths*) |
+| `ttl` | `10m` | project pages |
+| `project_list` | `cache` | `cache` or `refuse` |
+| `project_list_ttl` | `1d` | the project list |
+| `negative_ttl` | `1m` | an upstream 404 (a project one index lacks is asked of every index a client names) |
+
+[examples/pypi.toml](https://github.com/yashau/cachedaddy/blob/main/docs/examples/pypi.toml) runs pypi.org (also at `/index`), the PyTorch CPU and
+CUDA 12.8 indexes, and NVIDIA's.
+
+**Clients**, with only the index URL set (`https://cache.example.org/pypi/simple`):
+
+| Client | Setting |
+|---|---|
+| pip | `PIP_INDEX_URL=<url>` or `--index-url <url>`; over plain HTTP also `PIP_TRUSTED_HOST=<host>`. A second cache as `PIP_EXTRA_INDEX_URL` / `--extra-index-url` |
+| uv | `UV_DEFAULT_INDEX=<url>` (or the older `UV_INDEX_URL`), `--default-index`, or `[[tool.uv.index]]` with `url = "<url>"` and `default = true`; `uv.lock` then records the cache's file URLs |
+| poetry | `poetry source add --priority=primary <name> <url>` (`[[tool.poetry.source]]`, `priority = "primary"`), which leaves pypi.org out |
+| pipx | `PIP_INDEX_URL=<url>` (it runs pip), or `pipx install --index-url <url>` |
+
+**Compression.** Pages (project pages and the project list, HTML or JSON) are compressible; files
+and their `.metadata` never are, since the client checks them against the page's digest. pip
+gets gzip (or zstd on Python 3.14), uv zstd.
+
+**Choices.** The project list (about 49 MB of HTML, 47 MB of JSON on pypi.org) is cached for a day
+rather than refused or passed through: no installer reads it, but `poetry search` does, and
+passing it through would leave its links naming upstream or, with a path prefix, the wrong path.
+Rewriting it reserves three times its size from the memory cap for a few seconds (on the test
+VMs, 3.2 s cold and 60 ms warm, 79 MB rewritten). Files with no published sha256 are still
+immutable: PyPI forbids re-uploading a filename, and other indexes are trusted to the same rule.
+The JSON API (`/pypi/<project>/json`) is not served: no installer needs it with a simple index.
+A page keeps pypi.org's `X-PyPI-Last-Serial` (`kept_headers`), and a revalidation answered with a
+lower serial than the cached page's is refused (`older`): a CDN node can lag behind the one asked
+before; devpi refuses such a page the same way, as a "serial mismatch" upstream error.
+The cached page is served as a stale copy and not renewed, so the next request asks again. Only a
+page and an answer that both carry a serial are compared: devpi counts a missing serial as -1
+and so refuses an answer without one, which would freeze the cache on an index that stopped
+sending it.
+
+**Checked** on 2026-11-29 against the simple repository API specification (PEP 503, 592, 629,
+658, 691, 700, 714, 740, 792), pypi.org's answers (headers and pages), the PyTorch and NVIDIA
+indexes' pages, and the request code of pip, uv and Poetry; proxpi's, devpi's and bandersnatch's
+handling and issue trackers, and warehouse's negotiation, were read for their quirks.

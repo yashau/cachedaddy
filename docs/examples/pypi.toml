@@ -1,6 +1,6 @@
 # Python package indexes on one node, one cache per index: filesystem blobs, redb metadata.
 # `cachedaddy check-config --config docs/examples/pypi.toml` prints it resolved.
-# The reference is design.md, "PyPI".
+# The reference is the docs, "PyPI".
 #
 # Clients name a cache by its index URL, `<cache>/simple`:
 #   pip:    PIP_INDEX_URL=https://cache.example.org/pypi/simple

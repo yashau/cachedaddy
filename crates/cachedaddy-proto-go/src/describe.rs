@@ -1,11 +1,11 @@
-//! How clients use a Go modules cache (design.md, *Go modules*).
+//! How clients use a Go modules cache (the docs, *Go modules*).
 
 use cachedaddy_api::{ApiPath, ClientBase, ClientSetting, Description};
 
 pub(crate) fn describe(base: &ClientBase) -> Description {
     Description {
         title: "Go module proxy".to_owned(),
-        reference: "go-modules",
+        reference: "ecosystems/go",
         clients: vec![ClientSetting::new("go", format!("GOPROXY={}", base.url()))],
         credentials: vec![ClientSetting::in_file(
             "go",

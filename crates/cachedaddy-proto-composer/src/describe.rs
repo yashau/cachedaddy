@@ -1,11 +1,11 @@
-//! How clients use a Composer cache (design.md, *Composer*).
+//! How clients use a Composer cache (the docs, *Composer*).
 
 use cachedaddy_api::{ApiPath, ClientBase, ClientSetting, Description};
 
 pub(crate) fn describe(base: &ClientBase) -> Description {
     Description {
         title: "Composer repository".to_owned(),
-        reference: "composer",
+        reference: "ecosystems/composer",
         clients: vec![ClientSetting::new(
             "Composer",
             format!("composer config -g repos.packagist composer {}", base.url()),

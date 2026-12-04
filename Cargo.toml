@@ -12,7 +12,7 @@ repository = "https://github.com/yashau/cachedaddy"
 publish = false
 
 # Every dependency's version, once; members name them with `workspace = true`. Each is in
-# design.md's "Crates considered" table.
+# the docs' "Crates considered" table.
 [workspace.dependencies]
 cachedaddy = { path = "crates/cachedaddy" }
 cachedaddy-acme = { path = "crates/cachedaddy-acme" }
@@ -101,7 +101,7 @@ listenfd = "1.0.2"
 # Bundler 2.4 takes that ETag for the file's MD5. Already in the build through sqlx.
 md-5 = "0.11.0"
 object_store = { version = "0.14.2", default-features = false }
-# Exact: the core uses the experimental bound instruments (design.md, *Metrics on the hot path*),
+# Exact: the core uses the experimental bound instruments (the docs, *Metrics on the hot path*),
 # whose API an update may change.
 opentelemetry = { version = "=0.33.1", default-features = false }
 opentelemetry-prometheus = { version = "0.33.1", default-features = false }
@@ -115,7 +115,7 @@ prost = { version = "0.14.6", default-features = false, features = ["std"] }
 quick-xml = { version = "0.41.0", default-features = false }
 rcgen = { version = "0.14.10", default-features = false }
 # The major version is the file format: redb promises none across majors, so a new major is an
-# offline export, upgrade, import (design.md, "Format upgrades").
+# offline export, upgrade, import (the docs, "Format upgrades").
 redb = "5.0.0"
 reqwest = { version = "0.13.5", default-features = false }
 # CLOCK_MONOTONIC for sd_notify's MONOTONIC_USEC, and statvfs for the filesystem blob store's free

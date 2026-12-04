@@ -7,7 +7,7 @@
 use cachedaddy_api::Method;
 use serde_json::{Map, Value, json};
 
-use super::{Access, REPOSITORY, View, schema};
+use super::{Access, REPOSITORY, View, docs_page, schema};
 use crate::admin::{AdminMethod, Answer, GUARD_ANSWERS, ROUTES};
 
 /// The version of the documents themselves, not of the software (`OpenAPI`'s `info.version`): a
@@ -22,7 +22,7 @@ fn licence() -> Value {
     json!({ "name": "MIT", "identifier": "MIT" })
 }
 
-/// The security schemes every credential the core reads fits (design.md, *Credentials*).
+/// The security schemes every credential the core reads fits (the docs, *Credentials*).
 fn security_schemes() -> Value {
     json!({
         "basic": {
@@ -88,7 +88,7 @@ pub fn client_openapi(view: &View) -> Value {
         if !description.reference.is_empty() {
             tag["externalDocs"] = json!({
                 "description": format!("{}: layout, freshness and every client's settings", description.title),
-                "url": format!("{REPOSITORY}/blob/main/docs/design.md#{}", description.reference),
+                "url": docs_page(description.reference),
             });
         }
         tags.push(tag);
@@ -313,7 +313,7 @@ pub fn admin_openapi(auth: bool) -> Value {
         "components": components,
         "externalDocs": {
             "description": "cachedaddy",
-            "url": format!("{REPOSITORY}/blob/main/docs/design.md#observability"),
+            "url": docs_page("operations/observability"),
         },
     })
 }

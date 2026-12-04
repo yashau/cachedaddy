@@ -1,0 +1,82 @@
+---
+title: "Homebrew"
+description: "Homebrew's bottles and JSON API through an OCI cache and the generic HTTP cache."
+sidebar:
+  order: 9
+---
+
+Homebrew needs no protocol of its own. Its bottles are OCI blobs in ghcr.io's `homebrew/core`
+repositories, which an `oci` cache serves as it serves any image's, and its JSON API is plain
+files from formulae.brew.sh, which the `homebrew-api` preset of `http` serves. Both run under one
+name, the API at `/api` (a longer prefix wins): [examples/homebrew.toml](https://github.com/yashau/cachedaddy/blob/main/docs/examples/homebrew.toml).
+
+| Path (below the name) | What | Class |
+|---|---|---|
+| `/api/internal/packages.<tag>.jws.json` and the other API files | the signed package list brew 7 reads (see [*Generic HTTP*](/ecosystems/http), `homebrew-api`) | mutable, 5 minutes, revalidated with the `ETag`; served as upstream sent it |
+| `/v2/homebrew/core/<formula>/manifests/sha256:<hex>` | one bottle's manifest, by the digest the API names | immutable, verified against the digest |
+| `/v2/homebrew/core/<formula>/manifests/<version>` | a manifest by tag, which brew asks for only when neither the API nor the formula's bottle block names a digest | mutable, the `oci` cache's `ttl` (10 minutes) |
+| `/v2/homebrew/core/<formula>/blobs/sha256:<hex>` | a bottle, and Portable Ruby (`portable-ruby`) | immutable, verified against the digest |
+
+**Clients.** brew 7 (checked in its source, tag 7.0.19, and on the test VMs):
+
+| Setting | What brew does with it |
+|---|---|
+| `HOMEBREW_API_DOMAIN=https://homebrew.cache.example.org/api` | fetches `<value>/internal/packages.<bottle tag>.jws.json` there, with `--etag-compare`; if the cache fails, from formulae.brew.sh |
+| `HOMEBREW_ARTIFACT_DOMAIN=https://homebrew.cache.example.org` | puts the value in place of `https://ghcr.io` in every bottle's and manifest's URL (`<value>/v2/homebrew/core/...`), and of `https://ghcr.io/v2` when the value's path starts with `/v2` (so `https://cache.example.org/v2/ghcr.io` reaches an `oci` cache at the root of its name by ghcr.io's own name). If the cache fails, brew tries ghcr.io itself, unless `HOMEBREW_ARTIFACT_DOMAIN_NO_FALLBACK` is set. `brew vendor-install` fetches Portable Ruby the same way |
+| `HOMEBREW_BOTTLE_DOMAIN` | not for this cache, see below |
+
+The same `oci` cache is a ghcr.io mirror for container clients as well, set up as *OCI
+registries* shows: containerd's `/etc/containerd/certs.d/ghcr.io/hosts.toml` with
+`server = "https://ghcr.io"` and `[host."https://homebrew.cache.example.org"]`, podman's
+`[[registry]] prefix = "ghcr.io"`, `location = "ghcr.io"` with a `[[registry.mirror]]` at
+`location = "homebrew.cache.example.org/ghcr.io"`.
+
+A cache whose default registry is not ghcr.io, under a path prefix, cannot serve brew: brew
+writes `/v2` right after the value, so a registry's name never comes first. The `oci` cache's
+`/llms.txt` entry gives the value that works for it, or none.
+
+**What brew asks.** For each bottle, the manifest by the digest the API names (`Accept:
+application/vnd.oci.image.manifest.v1+json`), whose `sh.brew.tab` annotation it reads, then the
+bottle by its SHA-256, which the API also names and brew checks after the download. The cache
+checks the same digest before it keeps the bottle, so a bottle it serves is one brew accepts.
+
+**Credentials.** With `HOMEBREW_ARTIFACT_DOMAIN` set, brew sends no `Authorization` field with
+bottles and manifests (without it, brew sends its anonymous `Bearer QQ==` to ghcr.io), and the
+cache fetches with ghcr.io's own anonymous token flow. For a cache with `auth`,
+`HOMEBREW_DOCKER_REGISTRY_TOKEN=<token>` makes brew send `Authorization: Bearer <token>` with them
+(`HOMEBREW_DOCKER_REGISTRY_BASIC_AUTH_TOKEN`, base64 of `user:password`, a `Basic` one). brew
+also sends it to ghcr.io when it falls back, so set `HOMEBREW_ARTIFACT_DOMAIN_NO_FALLBACK=1`
+beside a token. brew sends no credential with its API requests: admit the clients' network with
+`anonymous_from` on the API cache, or leave that cache without `auth` (the files are public and
+signed).
+
+**Not through the cache.** brew 7 rewrites only ghcr.io's URLs (and those of its own
+`glibc-bootstrap` releases on GitHub) with `HOMEBREW_ARTIFACT_DOMAIN`, although its manpage says
+every download URL is prefixed: a source archive (`brew install --build-from-source`), a
+formula's Ruby file for a source build (from raw.githubusercontent.com) and a cask's download
+keep their own URLs (seen on the test VMs: the archive of `brew fetch --build-from-source jq`
+came from github.com, the cache saw only the API request). A `glibc-bootstrap` release is asked
+for at `<value>/Homebrew/glibc-bootstrap/releases/download/<tag>/<file>`, which the `oci` cache
+answers 404, and brew falls back to github.com.
+
+**Why not `HOMEBREW_BOTTLE_DOMAIN`.** brew takes a value that is not ghcr.io's as a mirror of
+bottle files by name: it asks for `<value>/<formula>-<version>.<tag>.bottle[.<rebuild>].tar.gz`
+(`jq-1.8.2.x86_64_linux.bottle.1.tar.gz`), with no digest in the path, and for the manifest at
+`<value>/<formula>/manifests/sha256:<hex>` with `Bearer QQ==`. The `oci` cache answers both 404,
+and brew prints "Bottle missing, falling back to the default domain" and downloads from ghcr.io
+itself, past the cache (seen on the test VMs). Serving bottles by file name would need the
+name-to-digest map the API holds.
+
+**Not filtered.** The API files are signed, so no minimum release age applies (a held version
+cannot be taken out of them). A version denylist entry refuses a bottle's manifest by tag or
+digest, as for any image (`ghcr.io/homebrew/core/jq@sha256:<hex>`).
+
+On the test VMs (`tests/e2e/homebrew.sh`, brew 7.0.19 on Linux, an 8-core client, `brew install
+jq wget`, 14 bottles with their dependencies): straight from upstream 30.2 s; through the cache
+cold 29.3 s (29 objects: 14 bottles, 14 manifests and the API file, and 95 upstream requests in
+all with ghcr.io's token flow and its blob redirects to pkg-containers.githubusercontent.com),
+warm 27.1 s with no upstream request, every bottle's SHA-256 equal to the direct install's and to
+the API's, every formula poured. 16 parallel cold `brew fetch --deps jq wget` (22 bottles, each
+with its own `HOMEBREW_CACHE`) took 15.6 s and fetched each of the 45 objects upstream once (86 MB
+from ghcr.io, 4.3 MB of API from formulae.brew.sh). `brew vendor-install ruby` fetched Portable
+Ruby through the cache, cold then warm.

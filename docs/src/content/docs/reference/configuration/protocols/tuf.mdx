@@ -1,0 +1,26 @@
+---
+title: TUF cache keys
+description: The configuration keys of a cache with type "tuf", which serves a TUF repository such as Sigstore's.
+---
+
+These are the keys of a `[[cache]]` with `type = "tuf"`, besides the [common keys](/reference/configuration/caches). Every key is optional: an empty section caches Sigstore's public-good repository. How to point clients at it is in [TUF](/ecosystems/tuf).
+
+## Keys
+
+| Key | Type | Default | Meaning |
+| --- | --- | --- | --- |
+| `upstream` | string or array of strings | `"https://tuf-repo-cdn.sigstore.dev"` | The repository's metadata (`timestamp.json`, `<N>.root.json` and the rest), as a base URL or a list of its mirrors. Mirrors are tried in order on a connect error, a timeout or a 5xx; a 404 from the first is the answer. Each URL is `http://` or `https://` with a host and an optional path; no query, fragment or credentials (put credentials in `fetch.headers`). A trailing `/` is dropped. A list must name at least one URL. |
+| `targets` | string or array of strings | each `upstream` with `/targets` after it | Where the repository's target files are. The cache serves them below its own `/targets/`. Same rules as `upstream`. |
+| `metadata_ttl` | duration | `"1m"` | How long `timestamp.json` is fresh before it is revalidated, and with it metadata and target files asked for by an unversioned name. |
+| `negative_ttl` | duration | `"1m"` | How long an upstream 404 or 410 is remembered. Every refresh probes for the next root (`<N+1>.root.json`), so this bounds how late a new root is seen. The cache's `fetch.negative_ttl` overrides it. |
+| `verify_target_hashes` | boolean | `true` | Whether a target file named `<hex>.<name>` (a consistent snapshot's) must hash to the digest its name gives: SHA-256 for 64 hex digits, SHA-512 for 128. Set `false` for a repository whose target names carry another algorithm's digest of those lengths (`blake2b-256`, `blake2b`). |
+
+## Example
+
+```toml
+[[cache]]
+name = "tuf"
+type = "tuf"
+hosts = ["tuf.example.org"]
+upstream = "https://tuf-repo-cdn.sigstore.dev"
+```

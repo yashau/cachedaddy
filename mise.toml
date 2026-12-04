@@ -73,6 +73,11 @@ rust = [
 # Lossless PNG optimiser for the images under docs/assets, run by hand when one is added or
 # changed (`oxipng -o max --strip safe --alpha docs/assets/logo.png`).
 "aqua:oxipng/oxipng" = "10.2.1"
+# The documentation site in docs/ (Nimbus, on Astro): Node, and pnpm, which installs its
+# dependencies from docs/pnpm-lock.yaml (docs:dev, docs:build, docs:lint). Node 26 is the LTS
+# line; Nimbus needs 22.23.4 or later. pnpm moves with `packageManager` in docs/package.json.
+node = "26.14.0"
+pnpm = "12.26.0"
 
 [tasks."fmt"]
 description = "Format all Rust code"
@@ -88,7 +93,7 @@ run = "cargo clippy --workspace --all-targets --locked -- -D warnings"
 
 [tasks."lint:features"]
 description = "Clippy for every feature combination the design promises, warnings fail"
-# Every plugin is a Cargo feature and a build may drop any of them (docs/design.md, Plugins), but
+# Every plugin is a Cargo feature and a build may drop any of them (the docs, Plugins), but
 # `lint` only builds the default set. Only the cachedaddy crate has features: none, each plugin
 # alone, and the default set (which `lint` already covers, repeated so this task stands alone).
 # Add a line when a feature is added. cargo-hack would loop over these, but it is not in the aqua
@@ -108,11 +113,42 @@ description = "Unit and in-process tests"
 run = "cargo test --workspace --locked"
 
 [tasks."test:docs"]
-description = "The tests that read README.md and docs/design.md (part of test)"
-# What CI runs instead of the gate for a change to those two files and other documentation alone
-# (scripts/ci-scope.sh): crates/cachedaddy/tests/docs.rs is the only code that reads them. Across
-# the workspace, so cargo resolves features as the gate does and reuses the cached build.
+description = "The tests that read README.md and the docs site's pages (part of test), and the site's build and lint"
+# What CI runs instead of the gate for a change to README.md or the site's pages and other
+# documentation alone (scripts/ci-scope.sh): crates/cachedaddy/tests/docs.rs is the only code
+# that reads them, and docs:lint builds the site and checks its pages and links. Across the
+# workspace, so cargo resolves features as the gate does and reuses the cached build.
+depends = ["docs:lint"]
 run = "cargo test --workspace --locked --test docs"
+
+# The documentation site in docs/: Nimbus (Astro) pages in docs/src/content/docs, dependencies
+# pinned in docs/package.json and docs/pnpm-lock.yaml, installed by pnpm. Vite+ (`vp`) runs the
+# package's scripts and checks the site's own code; `nimbus-docs` checks the pages. Node and pnpm
+# are installed here (as mise.lock has them) and the commands go through `mise exec`, so the tasks
+# work in a CI job whose mise-action installs only some tools (ci:lint's, test:docs's).
+[tasks."docs:install"]
+description = "Install the docs site's dependencies, exactly as docs/pnpm-lock.yaml has them"
+dir = "docs"
+run = ["mise install --locked node pnpm", "mise exec node pnpm -- pnpm install --frozen-lockfile"]
+
+[tasks."docs:dev"]
+description = "Serve the docs site locally with live reload (http://localhost:4321)"
+depends = ["docs:install"]
+dir = "docs"
+run = "mise exec node pnpm -- pnpm exec vp run dev"
+
+[tasks."docs:build"]
+description = "Build the docs site as static files into docs/dist"
+depends = ["docs:install"]
+dir = "docs"
+run = "mise exec node pnpm -- pnpm exec vp run build"
+
+[tasks."docs:lint"]
+description = "Check the docs site: its pages and their links (nimbus-docs lint), and its own code (vp check)"
+# The link check reads the routes the build wrote (docs/.nimbus/routes.json), so this builds first.
+depends = ["docs:build"]
+dir = "docs"
+run = ["mise exec node pnpm -- pnpm exec nimbus-docs lint", "mise exec node pnpm -- pnpm exec vp check"]
 
 [tasks."miri:setup"]
 description = "Build the standard library Miri runs against (once; test:miri would do it on first use)"
@@ -536,8 +572,8 @@ run = "cargo-audit audit bin \"{{ usage.binary }}\""
 # job runs exactly the tasks `mise run ci` runs locally and nothing is written out twice. A task
 # added to the gate goes into one of these groups (or stands beside them in `ci`), and CI runs it.
 [tasks."ci:lint"]
-description = "The gate's checks that build no Rust: formatting, workflows, the lock, manifests, the Dockerfile, OpenAPI, file size (CI's lint job)"
-depends = ["fmt:check", "lint:actions", "lint:zizmor", "lint:pinact", "lint:lock", "lint:k8s", "lint:docker", "lint:openapi", "lint:loc"]
+description = "The gate's checks that build no Rust: formatting, workflows, the lock, manifests, the Dockerfile, OpenAPI, file size, the docs site (CI's lint job)"
+depends = ["fmt:check", "lint:actions", "lint:zizmor", "lint:pinact", "lint:lock", "lint:k8s", "lint:docker", "lint:openapi", "lint:loc", "docs:lint"]
 
 [tasks."ci:clippy"]
 description = "Clippy over the workspace and over each feature set (CI's clippy job)"

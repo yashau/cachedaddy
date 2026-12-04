@@ -1,4 +1,4 @@
-//! A cache's minimum release age (`min_age`, design.md, *Minimum release age*): listings served
+//! A cache's minimum release age (`min_age`, the docs, *Minimum release age*): listings served
 //! without the versions still held, artefacts of held versions refused.
 //!
 //! - **Listings.** The document the protocol names (the request's own, or another, such as npm's

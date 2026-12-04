@@ -1,0 +1,86 @@
+---
+title: "Eviction across replicas"
+description: "How replicas sharing a blob store evict without deleting what another replica is reading or writing."
+sidebar:
+  order: 2
+---
+
+**Across replicas** (settled open question 5, 2026-11-29). Replicas share the blob store and the
+PostgreSQL metadata, but each has its own pins, hot index and evictor. The metadata cannot
+disagree (`put_entry` and `forget_orphan` serialise on the blob's row, so a record is forgotten
+only while nothing refers to it); only the bytes can go while another replica still needs them.
+Every way that happened, each shown by a two-replica test (`evict::tests::replicas`) that fails
+without its fix:
+
+1. *A commit's no-op put.* Replica B fetches bytes that replica A evicted. B's put finds the object
+   still stored (on S3 a no-op; on a filesystem a rewrite) and, before B's `put_entry`, A's sweep
+   forgets the orphaned record and deletes the object; B's entry then refers to nothing. **Fix:
+   a blob's lease** on the coordinator (`LeaseKey::Blob`, a row of the lease table): a commit
+   takes it (waiting while another holder has it) before its put and holds it until its entries
+   are recorded; the sweep takes it before `forget_orphan` and holds it until the delete, and
+   skips a blob whose lease is held (a later pass tries again). The two exclude each other, so
+   either the sweep is done first and the put finds nothing and writes the bytes, or the commit
+   is, and `forget_orphan` answers `false`. Two commits of the same bytes on two replicas take
+   turns, and the second's put is then a no-op rather than a second upload. The sweep deletes
+   only while more than 5 s are left of its lease, so a lapse between `forget_orphan` and the
+   delete (the one gap the fencing token cannot close, since S3 cannot check a token) needs a
+   stall of tens of seconds; the cost even then is one refetch.
+2. *A renewal of evicted bytes.* Replica B revalidates a stale entry that replica A evicted and
+   swept (B's hot index still held it); upstream answers 304 and B renews an entry whose bytes
+   are gone, and its clients get a 502. **Fix:** a 304 is recorded under the blob's lease, after
+   a `head` shows the bytes are there; if they are not, the object is fetched again without
+   validators, as a miss.
+3. *A long read.* A client on replica B reads an entry slowly; replica A evicts it, and once the
+   orphan grace has passed A's sweep deletes the bytes. An open S3 read survived that on RustFS
+   and RGW ([*Eviction on S3*](/concepts/storage/s3)), but a read that `object_store` resumes after a dropped connection does not,
+   and AWS promises nothing. "A grace longer than the longest read" cannot be had: nothing
+   bounds how long a client takes (`idle_timeout` only bounds a stall, so 1 byte every 119 s is a
+   live read of a gigabyte for years), and enforcing a minimum rate would cut off slow clients.
+   **Fix: a read lease** (`LeaseKey::Read`, one per read, any number per blob): a body streamed
+   from the blob store for half the orphan grace takes one, renews it while it streams and
+   releases it when it ends or its client leaves; the sweep, holding the blob's lease, skips a
+   blob any replica has a live read lease of (`Coordinator::reading`). Short reads, nearly all of
+   them, cost nothing: a read registers in a slot of a process-wide table (a lock, no task, no
+   allocation once the table has grown; one table per thread stripe, so hits on different cores
+   share no lock), and one watcher task per table sleeps until the earliest is due and leases
+   the reads that come due. It runs while reads come, ending only after a read's
+   delay with none registered or started, so hits one after another do not start it anew.
+4. *A read that starts late.* The read lease is taken half a grace in, so it must be in place
+   before any sweep may delete: an orphan is deleted no sooner than the shortest grace after it
+   was orphaned (`orphan_grace_min` short of room, in [*Eviction*](/concepts/eviction/overview); "the grace" in this item), so a read
+   must not start long after the eviction. Replica B's hot index could serve
+   an entry A evicted for as long as B kept it. **Fix:** the hot index serves an entry for at most
+   a quarter of the orphan grace (at most a minute) after it last read it from (or wrote it to)
+   the metadata store, then reads the store again. So a read on any replica starts within a
+   quarter grace after the eviction, takes its lease within half a grace of starting, and the
+   lease is there by three quarters of the grace; the quarter left covers the round trip and the
+   replicas' clock skew (the orphaned-at time is the evicting replica's clock, the cutoff the
+   sweeper's). A hot key costs one metadata read per quarter grace; an entry another replica
+   replaced is also seen within it.
+5. *A stray adopted while committing.* Replica B's startup reconciliation lists an object replica
+   A has put but not yet recorded and adopts it as an orphan. A's commit holds the blob's lease
+   (1), so however long the commit takes, no sweep deletes it before A's `put_entry` refers to it.
+6. *Two sweeps at once* are harmless (each forget is answered once) but double the work, and the
+   upload cleanup wants one runner: **the sweep's lease** (`LeaseKey::Sweep`) lets one replica at
+   a time sweep and clean; another replica's pass skips the sweep while the lease is held. A
+   sweep lease alone would not have fixed (1), which is a commit racing a sweep, not two sweeps.
+7. *A crashed replica's upload*: the S3 store's hourly cleanup, under the sweep's lease (*Blob
+   store*, [*S3*](/concepts/storage/s3), [*Interrupted uploads*](/concepts/storage/s3)).
+
+The block and pin of a single process stay as they were and still order the local cases; the
+leases add the replicas. With the in-process coordinator (one replica) they are a lock in memory.
+What is not covered, by choice: reads inside the core (a coded variant's derivation, the Actions
+cache's assembly of blocks) are not leased; they read bytes an entry referred to moments before,
+and take far less than a grace. And a replica whose coordinator cannot be reached stops committing
+(it cannot take a blob's lease; its clients still get their bytes) and stops sweeping, and its long
+reads go unmarked: logged.
+
+Tested on the test VMs (2026-11-30, `tests/e2e/replicas.sh`): two replicas sharing RustFS 1.0.6 and
+PostgreSQL 18.6, orphan grace 20 s. Six 256 MiB files read at 4 MB/s from replica 2 (about 67 s
+each) while replica 1, pushed past a 2 GiB budget, evicted four of them: five read leases appeared
+in the lease table about 10 s into the reads, the orphans waited until the reads ended (the one
+deleted earlier was a file whose read had joined replica 2's own fetch and streamed from its spool),
+and all six downloads were whole and right; then the sweep deleted the rest. A replica killed with
+SIGKILL during a 1 GiB multipart upload left the upload listed; restarted once the upload was older
+than `abort_uploads_after` (`1m` for the test), its first sweep aborted it. The S3 store's own tests,
+the cleanup's included, also passed against Ceph RGW 20.

@@ -1,6 +1,6 @@
 # Generic HTTP caches on one node: filesystem blobs, redb metadata.
 # `cachedaddy check-config --config docs/examples/http.toml` prints it resolved, presets expanded.
-# The reference is design.md, "Generic HTTP".
+# The reference is the docs, "Generic HTTP".
 
 [[listener]]
 address = "[::]:443"

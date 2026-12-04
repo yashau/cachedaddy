@@ -1,0 +1,105 @@
+---
+title: "Self-description"
+description: "The documents a deployment generates about itself: llms.txt, its OpenAPI documents and their HTML page."
+sidebar:
+  order: 4
+---
+
+A deployment says what it serves and how to use it, so a person or an AI agent pointed at
+`https://cache.example.org/` can set up its clients without the operator writing it down. Three
+documents, each generated from the live configuration on every request (a reload changes them at
+once), never written by hand:
+
+| Path | What | Where |
+|---|---|---|
+| `/llms.txt` | the host's caches in the [llmstxt.org](https://llmstxt.org/) format: an H1 title, a blockquote summary, free text without headings (each cache: its name, what it is, its URL on this host and its other names, the credentials it needs, and each client's setting with the URL filled in), then H2 sections that only list links (the `OpenAPI` documents, each ecosystem's section of this design, client authentication) | client listeners, `text/markdown` |
+| `/openapi.json` | `OpenAPI` 3.1: on a client listener the host's caches in summary (each cache a tag, with the paths its ecosystem's clients ask for below its prefix, path parameters declared, credentials as `basic` or `bearer` security where needed), and the documents themselves; on the admin listener the admin API (every endpoint, its parameters, its answers and their schemas) | both |
+| `/openapi` | the same document as one HTML page, rendered here from the document: no script, no stylesheet, font or anything else from elsewhere, so it works on an internal network; `Content-Security-Policy: default-src 'none'` says so to the browser | both |
+
+```toml
+[docs]
+llms_txt = true    # /llms.txt on the client listeners
+openapi = true     # /openapi.json and /openapi, on the client listeners and the admin listener
+```
+
+**From the protocols.** Each protocol describes itself (`Protocol::describe(base)`: a title, the
+anchor of its section here, its clients' settings, its clients' credential settings, its paths),
+and the core assembles the documents, so a new ecosystem documents itself with the rest of its
+crate. A protocol may read its configuration (the OCI cache names its registries, apt, RPM and
+apk their trees, a generic HTTP cache its preset and its paths), and names an upstream only where
+a client's setting rewrites the upstream's own URL (git's `insteadOf`, a generic HTTP cache's
+`<cache>/<path>` in place of `<upstream>/<path>`): an upstream the client already uses, never a
+credential (no upstream URL may hold one). README.md's client table and this design's settings
+sections stay the source of truth for the wording: `every_setting_reads_as_the_readme_and_the_design_word_it`
+(`crates/cachedaddy/tests/docs.rs`) builds every protocol from a sample configuration placed
+where the examples here put it, and fails if any part of a setting other than the cache's URL and
+a `<placeholder>` is in neither file, or if a protocol describes no client, no path or a section
+that does not exist.
+
+**Where, and who sees what.** On a client listener, the documents answer a `GET` or `HEAD` of
+their path on any host a cache on that listener names, and describe only that listener's caches
+([*Caches per listener*](/configuration/caches-per-listener)), unless a cache on that host answers the path itself: the
+core asks the cache's protocol to classify a plain `GET` of it, and a cache that would serve it
+keeps it: an npm cache at a host's root (`openapi` and `llms.txt` are package names), a TUF
+cache at a host's root for `/openapi.json` (a role's metadata by its plain name), and a generic
+HTTP cache whose `paths` take them; such a host has no documents at those paths
+unless the cache moves below a prefix. Every other protocol refuses the three paths wherever it sits
+(OCI's are below `/v2/`), which `a_cache_keeps_the_paths_its_protocol_serves` checks for
+every protocol at a host's root. Each document shows the caches the request may use, decided as the caches
+themselves decide ([*A request, end to end*](/concepts/request-path), step 3):
+
+- the listener's allowlist first, then each cache's: a cache the address may not use is left
+  out, and an address no cache on the host takes gets 403;
+- a cache without `auth` is shown;
+- without a credential, a cache with `auth` is shown when the address is in its
+  `anonymous_from` ("none needed from your address"); otherwise it is left out, the document
+  says that more caches need credentials, and if no cache is left, the request gets 401 with a
+  `Basic` challenge (realm `cachedaddy`), so `curl -u` and browsers answer it;
+- with a credential, each scheme of the host's caches is asked once; a cache any of its schemes
+  allows is shown, with its clients' credential settings (`ci` standing for the user, `$TOKEN`
+  for the token). A credential no scheme allows is refused with 401 and counted against the
+  address like a cache's refusal (`auth_failures`, 429 past it), even where open caches would
+  show: a credential sent is meant, as on a cache; one no scheme can judge now is 503.
+
+So a host whose caches all need credentials needs them for its documents too, and a host
+that mixes open and private caches shows each requester what it may use. A reduced document for
+everyone was the alternative; it would either name private caches to anyone (their names,
+prefixes and ecosystems) or describe nothing useful, and it would teach clients no more than the
+401 does. Nothing secret is ever written: no credential, scheme name, principal, address prefix
+(`anonymous_from` and `allow` are never named) or upstream credential, and on a client listener
+no software version (the documents' `info.version` is the document format's, `1`). Answers carry
+`Cache-Control: private, no-cache` and `Vary: Authorization`, since they depend on who asks. The
+URLs are the request's own scheme and authority (as `base_url`, behind a trusted proxy the
+forwarded ones), and a cache's other `hosts` are shown on the same port.
+
+On the admin listener, `/openapi.json` and `/openapi` sit with `/metrics` behind `[admin] allow`
+and, when set, `[admin] auth` (the probes stay open); the admin document says whether `auth`
+guards it. `[docs] openapi` applies to the client listeners on a reload and to the admin listener
+on a restart, as `[admin]` does.
+
+**Kept in step with the code.** The admin listener answers from one table of its routes
+(`admin::ROUTES`: path, method, whether `auth` guards it, its parameters and its answers with the
+schema of each), and its `OpenAPI` document is generated from that table; a path not in it is the
+listener's 404. The answers' schemas are written beside it (`docs::schema`), the counts' read off
+`StatsCounts` itself, and every answer the stats and purge tests get from the real code is checked
+against the schema its route documents, strictly (no field missing, none extra, every type):
+a field added, renamed or dropped fails a test until the schema follows.
+`the_admin_document_follows_the_admin_routes` asks the listener for every path its document
+names, by the method it names. The client documents of a sample configuration are golden files
+(`crates/cachedaddy/tests/golden/`: `llms.txt`, `openapi.json`, `admin-openapi.json`), compared
+by `the_documents_of_a_sample_configuration_match_their_golden_files` and rewritten with
+`CACHEDADDY_BLESS=1`; `mise run lint:openapi` (in the gate) validates both `OpenAPI` files with
+vacuum (pinned in `mise.toml`), errors failing, the `OpenAPI` 3.1 schema among its rules.
+
+**Why built here, not derived.** A derive-based generator (utoipa 5.5) was measured on a probe
+crate on the development machine (2026-12-01): its proc macro and runtime crates (utoipa,
+utoipa-gen; syn, indexmap and serde already in the build) took a two-job debug build from 4.8 s
+to 10.9 s and the probe's code from 0.48 MB to 1.21 MB of text (debug), and `cargo audit` passed
+on it. It would describe only the admin API: the client document is built from the configuration
+at run time, which no derive sees, and the stats answers are assembled as JSON values, so deriving
+their schemas would first mean rewriting them as types. Building the document from the route
+table and the counts' type, with the strict schema check over real answers, keeps spec and code
+in step without a dependency. Revisit if the admin API grows to many typed endpoints.
+
+**Size.** For the sample configuration (eight caches on `cache.example.org`), `llms.txt` is
+about 5 KB, the client `openapi.json` about 55 KB, the admin one about 33 KB.

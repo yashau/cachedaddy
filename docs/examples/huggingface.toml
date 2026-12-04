@@ -1,6 +1,6 @@
 # Hugging Face Hub caches on one node: filesystem blobs, redb metadata.
 # `cachedaddy check-config --config docs/examples/huggingface.toml` prints it resolved, defaults
-# filled in. The reference is design.md, "Hugging Face Hub".
+# filled in. The reference is the docs, "Hugging Face Hub".
 #
 # Clients point huggingface_hub (and so the hf CLI, transformers and sentence-transformers) at
 # the cache:

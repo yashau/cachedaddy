@@ -1,0 +1,36 @@
+---
+title: Maven cache keys
+description: The configuration keys of a cache with type "maven", their defaults and the values they accept.
+---
+
+These are the keys of a `[[cache]]` with `type = "maven"`, besides the [common keys](/reference/configuration/caches) every cache has. Every key is optional: an empty section caches Maven Central. How to point Maven, Gradle, sbt and coursier at the cache is in [Maven](/ecosystems/maven).
+
+Durations are a whole number with a unit: `ms`, `s`, `m`, `h` or `d` (`"30s"`, `"10m"`).
+
+## Keys
+
+| Key | Type | Default | Meaning |
+| --- | --- | --- | --- |
+| `upstream` | string or array of strings | `"https://repo.maven.apache.org/maven2"` | The repository's base URL, or a list of mirrors of the same repository, tried in order on a connect error, a timeout or a 5xx. Each is an `http://` or `https://` URL with a host and an optional path; no query, fragment or credentials (put credentials in `fetch.headers`). A trailing `/` is dropped. A list must name at least one URL. A different repository is a cache of its own, not a second entry here. |
+| `metadata_ttl` | duration | `"10m"` | How long `maven-metadata.xml` at any level, its checksums, `archetype-catalog.xml` and `.meta/prefixes.txt` are fresh before they are revalidated. With `layout = "permissive"`, also how long a path outside the Maven 2 layout is fresh. |
+| `snapshot_ttl` | duration | `"10m"` | How long a SNAPSHOT version's files are fresh before they are revalidated. |
+| `negative_ttl` | duration | `"2m"` | How long an upstream 404 or 410 is remembered. The cache's `fetch.negative_ttl` overrides it. |
+| `versions` | string | `"mixed"` | Which versions the cache serves: `mixed` (releases and SNAPSHOTs), `release` (releases only; SNAPSHOT files and their version-level metadata are 404 without asking upstream) or `snapshot` (SNAPSHOTs only; release files are 404). |
+| `layout` | string | `"strict"` | Which paths the cache serves: `strict` (only the Maven 2 layout; any other path is 404 without asking upstream) or `permissive` (any path; one outside the layout is fresh for `metadata_ttl`). |
+| `checksum_files` | array of strings | `["sha512"]` when every upstream is Maven Central, else `[]` | The checksum files a release artefact is verified against on its miss, tried in order; the first the repository has counts. Each of `sha512`, `sha256`, `sha1`. `[]` turns this off. Each checksum file is stored as the entry clients get for it, and a missing one is remembered for `negative_ttl`. Maven Central is `repo.maven.apache.org/maven2` or `repo1.maven.org/maven2`, over `http` or `https`. |
+
+A repository may publish checksum files that do not match its own files. Set `checksum_files` only for a repository whose checksum files you trust, since a wrong one fails every client.
+
+## Protocol defaults
+
+A `maven` cache remembers an upstream 404 or 410 for its `negative_ttl` (`2m` unless set), not the core's one minute. Build tools ask every repository they know for each artefact, so a 404 is a common answer. The cache's `fetch.negative_ttl` still overrides it.
+
+## Example
+
+```toml
+[[cache]]
+name = "maven-central"
+type = "maven"
+hosts = ["maven.example.org"]
+versions = "release"
+```

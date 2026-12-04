@@ -7,7 +7,7 @@
 
 # What to fetch: each line is `label cache path direct-url ranges`, where `ranges` is what the
 # cache must answer in Accept-Ranges: `bytes`, or `-` for a compressible document, which is
-# served whole whatever the upstream offers (design.md, *Ranges*). Which documents those are is
+# served whole whatever the upstream offers (the docs, *Ranges*). Which documents those are is
 # the cache's configuration, so the list says it. Override with E2E_CORRECTNESS_LIST (a file of
 # such lines). The defaults are public files: a ~124 MB GitHub release asset, a
 # release's `latest/download` file, a codeload tarball by full commit and by branch, mise's

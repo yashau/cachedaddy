@@ -1,4 +1,4 @@
--- Schema version 5: the request budgets the replicas count together (docs/design.md, *Request
+-- Schema version 5: the request budgets the replicas count together (the docs, *Request
 -- budgets*). A budget's requests per slot, a slot being a 32nd of its window numbered from the
 -- Unix epoch by the server's clock; the slots older than a window are deleted as it is taken.
 -- Nothing here outlives a window, so the dump leaves it out.

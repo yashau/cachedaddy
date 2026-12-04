@@ -3,7 +3,7 @@
 //! A preset fills every key the cache leaves out; a key the cache sets replaces the preset's
 //! value for that key whole (a list is not merged). `check-config` prints the expansion. Each
 //! preset's URLs and redirects were checked against the upstream's documentation and its
-//! answers on 2026-11-29 (design.md, *Generic HTTP*).
+//! answers on 2026-11-29 (the docs, *Generic HTTP*).
 
 use std::time::Duration;
 
@@ -42,7 +42,7 @@ pub enum Preset {
     /// and their tap migrations in brew 4), and the unsigned `formula.json`,
     /// `cask.json`, `formula/<name>.json` and `cask/<token>.json`: mutable for 5 minutes, served
     /// as upstream sent them (a rewrite would break their signatures). Analytics are not served.
-    /// Bottles are OCI blobs on ghcr.io, for an `oci` cache (design.md, *Homebrew*).
+    /// Bottles are OCI blobs on ghcr.io, for an `oci` cache (the docs, *Homebrew*).
     HomebrewApi,
 }
 

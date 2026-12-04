@@ -1,0 +1,125 @@
+---
+title: "Observability"
+description: "Logs, metrics and traces: the defaults, metric names and what the hot path records."
+sidebar:
+  order: 6
+---
+
+| Signal | Default | When configured |
+|---|---|---|
+| Logs | JSON (or pretty) to stdout, one access line per request with trace id at `info`, fewer below it (see [*Log levels*](/operations/log-levels); `[log] access = false` leaves them out) | OTLP logs; Loki: the server's own lines at the exporter's level, and only failed requests' access lines unless its `access` says more (see [*Exporters*](/operations/exporters)) |
+| Metrics | Prometheus `/metrics`; JSON stats API | OTLP metrics |
+| Traces | off | OTLP, sampling configurable; W3C context sent upstream |
+| Errors | logged | Sentry, with module, upstream and trace id; panics caught |
+
+Nothing leaves the machine unless configured (R37); the OTLP exporter honours the standard
+`OTEL_*` variables (see [*Exporters*](/operations/exporters)). Exporters sit behind bounded queues and drop with a counter
+when full.
+
+**Metric names.** OpenTelemetry semantic conventions where they exist:
+`http.server.request.duration` and, for upstream calls, `http.client.request.duration`
+(histograms in seconds, with `http.request.method`, `http.response.status_code`, `url.scheme`,
+`server.address`, `error.type` as the conventions require). Everything cache-specific is
+`cachedaddy.*`, with `cache` and `ecosystem` attributes: so far `cachedaddy.hits`,
+`cachedaddy.misses`, `cachedaddy.revalidations`, `cachedaddy.not_modified` (304s),
+`cachedaddy.stale` (stale copies served), `cachedaddy.coalesced`, `cachedaddy.negative_hits`,
+`cachedaddy.bytes_served` and `cachedaddy.upstream_bytes` (in `By`), `cachedaddy.lookups` (with
+`kind` and `result`, below) and
+`cachedaddy.verification_failures`, `cachedaddy.upstream.redirects_refused` (redirects refused for
+their host; the host is in the warning, not an attribute, since upstream chooses it),
+`cachedaddy.disk_full` and `cachedaddy.writes_refused` (each with `stage`; see [*Sizing the disk*](/concepts/eviction/disk)),
+`cachedaddy.actions.uploads_gone` and `cachedaddy.actions.reservations_refused` (each with
+`reason`; see [*Client writes*](/concepts/fetcher/client-writes)), `cachedaddy.auth` (with
+`result` and, when allowed, `principal`; see [*Client authentication*](/security/client-authentication)), `cachedaddy.replica.streams`
+(with `result`) and `cachedaddy.replica.fallbacks` (with `reason`), and without `cache`
+`cachedaddy.replica.refusals` (with `reason`; see [*Streaming between replicas*](/concepts/replicas)), `cachedaddy.min_age.withheld` (with `what`
+and `mode`; see [*Minimum release age*](/concepts/min-age)), and the TLS handshakes: `cachedaddy.tls.handshakes` (by `listener`, `group`), `cachedaddy.tls.refused` (by `listener`), `cachedaddy.tls.client.handshakes` (by `client`, `host`, `group`) and `cachedaddy.tls.client.refused` (by `client`, `host`; see [*Post-quantum key exchange*](/network/post-quantum)). The request counters (`hits`, `misses`,
+`revalidations`, `not_modified`, `stale`, `revalidate_timeouts`, `coalesced`, `negative_hits`)
+count clients' requests only, so a hit ratio from them is the clients': a document the cache
+reads for another request is counted in `cachedaddy.lookups` instead, by `kind` (`dependency`:
+the document a `Class::Dependent` request is planned from, such as the release JSON behind a
+GitHub asset; `release_time`: a listing dating an artefact for a minimum release age, or a further
+document of release times; `checksum`: a document naming a download's digest) and `result`
+(`hit`, `miss`, `coalesced`, `negative`, `stale`, `revalidation`, `not_modified`,
+`revalidate_timeout`). The listing a filtered one is made from is the client's own count, since
+the client's request is answered from it alone. The evictor's:
+`cachedaddy.evictions` (entries, with `cache`, `ecosystem` and `reason`: `idle-age`,
+`max-size`, `budget`, `disk-full`, `missing-blob`), the gauges `cachedaddy.storage.used` (in
+`By`, per `cache`, and without `cache` the total, orphans included) and
+`cachedaddy.orphans.pending` (`By` of orphans waiting out the grace) and
+`cachedaddy.orphans.grace` (`s`, the grace in effect at the last sweep: shorter after an early
+sweep), and the counters `cachedaddy.orphans.deleted`, `cachedaddy.orphans.early_sweeps` (sweeps
+that deleted orphans before their grace was out, with `trigger`: `free-space` or `disk-full`),
+`cachedaddy.orphans.deleted_early` (their `By`) and `cachedaddy.reconciled` (with `result`:
+`stray-blob` or `missing-blob`); the gauges are recorded at the end of every pass (the grace by
+the replica that swept).
+`http.client.request.duration` is recorded per upstream hop, to the response head, or for a
+fetched 200 (or a part's 206) to the end of its body, with `server.port`, `cache` and
+`ecosystem` besides the conventions' attributes, and `error.type` `connect`, `request`,
+`timeout`, `body`, `cancelled` (a body dropped before the fetch had what it asked of it; a part
+read to its length, and a parts fetch's first answer read to its part's end, are complete) or
+the 5xx status. `/metrics` uses the standard
+OpenTelemetry-to-Prometheus translation: dots become underscores, the unit is suffixed and
+counters end in `_total`, e.g. `http_server_request_duration_seconds`.
+
+`/metrics` is opentelemetry-prometheus reading the same OpenTelemetry instruments the OTLP
+exporter will read, into a Prometheus registry. Tested (open question 1, settled): its
+0.33.1 release names a histogram `http.server.request.duration` in `s`
+`http_server_request_duration_seconds` and a counter in `By` `…_bytes_total`; each series also
+carries `otel_scope_name="cachedaddy"`, and a `target_info` gauge holds the resource
+(`service_name="cachedaddy"`, its version). Its default histogram buckets are in milliseconds
+(0 to 10000), so `http.server.request.duration` sets OpenTelemetry's recommended boundaries in
+seconds (0.005 to 10) and adds 30, 60, 300 and 1800 for large downloads. Process metrics
+(`process_cpu_seconds_total`, `process_resident_memory_bytes`, open and max file descriptors,
+threads, start time) come from the Prometheus client's process collector in the same registry.
+
+`http.server.request.duration` is recorded when the response body ends, so it covers the whole
+transfer, with `http.request.method` (`_OTHER` for unknown methods), `http.response.status_code`,
+`url.scheme`, `network.protocol.version`, `error.type` (the status code, for 5xx; `client_gone`, with no status
+code, when the client left before the response head) and, for a
+routed request only, `server.address` (the cache host), `cache` and `ecosystem`, so a client
+cannot mint series with made-up hosts.
+
+**Metrics on the hot path.** Every request records a duration and one or two counts, so these
+must cost little next to serving a small hit. A synchronous OpenTelemetry instrument builds its
+attribute list, hashes it, takes the instrument's shared read lock and finds the series, on every
+call; for a 10 KiB hit that was about a tenth of the user-space instructions. So:
+- *The request counts* (`cachedaddy.hits`, `misses`, `revalidations`, `not_modified`, `stale`,
+  `revalidate_timeouts`, `coalesced`, `negative_hits` and `bytes_served`) are observable counters.
+  A request adds a relaxed atomic to its thread's stripe of its cache's counts (16 stripes on cache
+  lines of their own, a thread taking one in turn), found once per route and kept for the process,
+  so a reload counts on; the counters' callbacks sum the stripes at collection. A series is
+  exported once something was added to it, as before.
+- *`http.server.request.duration`* cannot be read that way: OpenTelemetry has no observable
+  histogram. It is recorded through handles bound to each attribute set (opentelemetry's
+  `experimental_metrics_bound_instruments`), which each thread keeps, up to 1,024, by a key of
+  values the request already has (the interned cache and ecosystem, the host's place among the
+  cache's hosts, method, scheme, version and status), so the attributes are built and hashed once
+  per set rather than per request. The feature is experimental: its API may change between
+  releases, so `opentelemetry` and `opentelemetry_sdk` are pinned to exact versions, and its use is
+  confined to one module of the core (`metrics/bound.rs`), whose fallback, a plain `record` with
+  the attribute list kept per set the same way, changes nothing else. Measured with
+  [tests/load/pinned.sh](https://github.com/yashau/cachedaddy/blob/main/tests/load/pinned.sh) (10 KiB hits): bound handles 51,700 user
+  instructions per request, the fallback 54,700, before either 57,000.
+- A test records the same requests from several threads both ways, through these and through the
+  synchronous instruments as they were, and compares every line of the families in `/metrics`.
+
+The access line (target `cachedaddy::access`) has `method`, `host`, `path` (without the query,
+which may hold tokens), `status`, `bytes` sent, `complete` (false when the body failed or the
+client left; a body that sent its whole `Content-Length` is complete, though hyper's HTTP/1 path
+stops polling it there), `duration_ms`, `cache`, `result` (the handler's `Outcome`: `hit`, `miss`,
+`revalidated`, `stale`, `coalesced`, `negative`, `pass`, `synthesised`, `filtered` or `withheld` (a minimum release age's), or `error`; for a request
+the router answers itself `no_route`, `not_allowed` (a path no rule of the cache allows, R13),
+`forbidden`, `unauthorized`, `limited` (refused credentials, 429), `rejected` (method, `Host`, request body), `unavailable` or `error`;
+`client_gone` when the client left before the response head, a line with no `status`; and
+`unknown` from a handler that does not say),
+`upstream_ms` (to the upstream response head, absent when upstream was not asked), for a cached
+answer `key` (the entry's key: two requests for one path can be two entries, such as an npm
+packument's two forms or a rewritten document's aliases), `fetched_at_ms` (when the entry served
+was fetched, in milliseconds since the epoch; absent for one streamed from its own fetch) and
+`stale_fetched_at_ms` (when the stale entry a fetch revalidated was fetched; absent for a first
+fetch, so a refetch and a first fetch read apart), `min_age` and `min_age_held` (what a
+minimum release age did: `filtered` or `withheld`, and how many versions it held back; see
+[*Minimum release age*](/concepts/min-age)), `principal`
+(who a cache's auth schemes allowed, absent otherwise), `client` (the resolved address) and `trace_id`: the incoming W3C `traceparent`'s trace id when valid, else a
+fresh one.

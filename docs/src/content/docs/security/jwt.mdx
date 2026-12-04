@@ -1,0 +1,112 @@
+---
+title: "JWT and OIDC"
+description: "Admitting clients by a JWT from an OIDC provider or a CI system's job tokens."
+sidebar:
+  order: 1
+---
+
+**JWT and OIDC (`jwt`).** The `jwt` scheme (`cachedaddy-auth-jwt`) admits clients that send a
+JWT from an identity provider: Keycloak, Dex, Authentik, Okta, Entra ID, Google, or a CI system's
+own ID tokens (GitHub Actions' `id-token: write`, GitLab's `id_tokens`). Access is per scheme, not
+per principal (owner, 2026-11-29): which tokens are admitted is said by the scheme's audience and
+required claims, and a cache names the schemes it takes.
+
+```toml
+[[auth]]
+name = "sso"
+type = "jwt"
+issuer = "https://sso.example.org/realms/corp"   # discovery: <issuer>/.well-known/openid-configuration
+audience = "cachedaddy"                          # `aud` must be or hold this
+# jwks_url = "https://sso.example.org/keys"      # instead of discovery
+# jwks_file = "/etc/cachedaddy/sso-jwks.json"    # pinned, never fetched (offline sites)
+algorithms = ["RS256", "ES256"]                  # default ["RS256"]; asymmetric only
+principal_claim = "preferred_username"           # default "sub"
+leeway = "60s"                                   # on exp and nbf
+# refresh = "1h", cooldown = "10s", timeout = "10s"
+
+[auth.require]                                   # every listed claim must match
+groups = "ci"                                    # equals, or an array claim holds it
+email_verified = true
+"realm_access.roles" = ["cache-reader", "cache-admin"]   # any one of these; a dotted path
+
+# CI jobs' own ID tokens: GitHub Actions, one owner's repositories only.
+[[auth]]
+name = "actions"
+type = "jwt"
+issuer = "https://token.actions.githubusercontent.com"
+audience = "https://cache.example.org"
+principal_claim = "repository"
+
+[auth.require]
+repository_owner = "example-org"
+
+[[cache]]
+name = "npm"
+type = "npm"
+hosts = ["npm.cache.example.org"]
+auth = ["local", "sso", "actions"]
+```
+
+- **Verification.** A token is a compact JWS whose `alg` is one of `algorithms`: `RS256`,
+  `RS384`, `RS512`, `PS256`, `PS384`, `PS512`, `ES256`, `ES384` or `EdDSA` (Ed25519). `none` and
+  the HMAC algorithms cannot even be configured: a verifier that held the shared secret could
+  mint tokens. Its key is the issuer's key with its `kid` (a token without one is tried only
+  when exactly one key could have signed it), of the type the algorithm takes (RSA for `RS*` and
+  `PS*`, P-256 for `ES256`, P-384 for `ES384`, Ed25519 for `EdDSA`) and published for that
+  algorithm if the key names one, with `use` `sig` and `key_ops` holding `verify` where given.
+  A key is never read as an HMAC secret, so a token cannot pick how its key is used (RFC 8725
+  2.1). A token's own `jwk`, `jku`, `x5u` and `x5c` headers are ignored, and a `crit` header is
+  refused (RFC 7515 4.1.11: no extensions are understood). Then `iss` must equal the issuer
+  exactly, `aud` must be or hold the audience, `exp` must be present and not past (with the
+  leeway), and `nbf`, if present, not ahead.
+- **Admission.** Every `require` claim must match: a string, integer or boolean the claim
+  equals or, for an array claim (`groups`, `roles`), holds; or a list of such values, any one of
+  which will do. A claim name is looked up as itself first (namespaced claims like
+  `https://example.org/roles` have dots), then as a dotted path through nested objects
+  (Keycloak's `realm_access.roles`). The principal is the `principal_claim`, which must be a
+  string of 1 to 256 characters without control characters and is never `anonymous` (reserved,
+  see [*Anonymous networks*](/security/client-authentication)); a token without one is refused.
+- **Keys** (shared with the Actions job-token validator in `cachedaddy-jwt`): from the issuer's
+  OIDC discovery document, which must name the issuer and keys on the issuer's own origin (a
+  discovery document cannot send the cache to another host for keys); or from `jwks_url`; or
+  pinned in `jwks_file`. Fetched at start, again every `refresh`, and again for a token naming
+  a key not seen yet, at most once a `cooldown` and once for any number of such tokens, so tokens
+  naming made-up keys cannot make the cache hammer the issuer: the `jwt` scheme's default
+  `cooldown` is 10 s (at most six fetches a minute per scheme and replica, however many tokens
+  name unknown keys), short so that a client holding a token from a freshly rotated key waits
+  little (the Actions validator keeps its 30 s). A failed fetch keeps the last good
+  set. Redirects are not followed. Discovery and keys go over HTTPS verified against the system's
+  roots; an `http://` issuer works (for a test bed) but is logged as a warning at start, since
+  anyone on the path could forge tokens. Verifying costs one signature check and no network,
+  unless the token names a new key.
+- **Unavailable, not refused.** A token naming a key not known yet when the keys cannot be
+  fetched (the issuer is down, or within the cooldown) is neither good nor bad: the scheme
+  answers `Unavailable` (`AuthDecision::Unavailable`). If no other scheme of the cache allows the
+  request, it gets 503 (`result="unavailable"` in the log and the metric), not 401: the client's
+  credential may be fine, and a 401 would tell it otherwise. It does not count toward
+  `auth_failures`.
+- **Refusal reasons** (wrong audience, expired, a required claim missing...) are logged by the
+  scheme at `info` with the issuer, naming claims, never their values or the token. They are
+  bounded by `auth_failures` like the refusals themselves.
+- **Logs and metrics.** A principal from a token is no name from the configuration, so there
+  can be many: the access line carries it as `principal`, and the metric counts it by `scheme`
+  (the `[[auth]]` name) without `principal`. Every allowed request's metric carries `scheme`;
+  `principal` only for configured names (the `static` scheme's) and `anonymous`.
+
+**Carrying a JWT.** Clients send it the way they send any token ([*Credentials*](/security/credentials)), each tested
+with the real client and ID tokens from a Dex 2.46.1 dev instance by `tests/e2e/jwt.sh`
+(2026-11-29, on the test VMs: pip 25.1.1, uv 0.13.9, npm 11.20, cargo 1.100, curl 8.18):
+
+| Client | How | What the cache sees |
+|---|---|---|
+| npm, pnpm | `.npmrc`: `//cache.example.org/npm/:_authToken=${CACHE_JWT}` (npm expands environment variables in `.npmrc`) | `Bearer <jwt>` |
+| pip | the index URL `https://__token__:${CACHE_JWT}@cache.example.org/pypi/simple/` (pip.conf or `PIP_INDEX_URL`), or `.netrc` with the JWT as the password; any user name | `Basic` with the JWT as the password |
+| uv | `UV_INDEX_CACHE_USERNAME=__token__` and `UV_INDEX_CACHE_PASSWORD=$CACHE_JWT` | `Basic` |
+| cargo | the crates cache's `auth_required = true`, `[registry] global-credential-providers = ["cargo:token"]`, `CARGO_REGISTRIES_CACHE_TOKEN=$CACHE_JWT` | the bare token |
+| curl | `-H "Authorization: Bearer $CACHE_JWT"`, or `-u __token__:$CACHE_JWT` | either |
+
+The other ecosystems' clients take the JWT as the password of their `Basic` settings in the
+table above. A JWT has only base64url characters and dots, so it needs no escaping in a URL's
+user information or a `.netrc`. JWTs expire (an IdP's access tokens in minutes; GitHub's and
+GitLab's ID tokens with the job), so they suit CI jobs that mint one per run; a long-lived client
+uses a `static` token.

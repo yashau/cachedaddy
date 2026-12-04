@@ -1,4 +1,4 @@
-//! How clients use a pub cache (design.md, *pub*).
+//! How clients use a pub cache (the docs, *pub*).
 
 use cachedaddy_api::{ApiPath, ClientBase, ClientSetting, Description};
 
@@ -6,7 +6,7 @@ pub(crate) fn describe(base: &ClientBase) -> Description {
     let url = base.url();
     Description {
         title: "Dart and Flutter package repository (pub)".to_owned(),
-        reference: "pub",
+        reference: "ecosystems/pub",
         clients: vec![ClientSetting::new(
             "dart pub, flutter pub",
             format!("export PUB_HOSTED_URL={url}"),

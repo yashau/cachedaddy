@@ -1,0 +1,27 @@
+---
+title: Reference
+description: "Exact facts about cachedaddy, taken from its code: configuration keys, the command line, metrics and the admin API."
+sidebar:
+  order: 1
+---
+
+These pages list what cachedaddy accepts and emits, key by key. They are for looking things up. For how the parts work and why, start at [the design overview](/concepts/overview).
+
+| Page | What it lists |
+|---|---|
+| [Configuration keys](/reference/configuration/overview) | Every section and key of the configuration file, with types, defaults, limits and whether a reload applies it. |
+| [Protocol keys](/reference/configuration/protocols/overview) | The keys specific to each cache `type`. |
+| [Command line](/reference/cli) | Every subcommand and flag of the `cachedaddy` binary. |
+| [Metrics and access lines](/reference/metrics) | Every metric, with its type, unit and attributes, and the fields of the access line. |
+| [Admin API](/reference/admin-api) | The admin listener's endpoints: health, `/metrics`, the stats API and purges. |
+
+## Configuration sections
+
+- [Listeners](/reference/configuration/listeners): `[[listener]]`.
+- [Caches](/reference/configuration/caches): the common `[[cache]]` keys and `fetch`.
+- [Server and limits](/reference/configuration/server): `[limits]`, `[shutdown]`, `[handover]`, `[docs]`, `[touches]`, `[min_age]`.
+- [Storage](/reference/configuration/storage): `[blob]`, `[metadata]`, `[coordination]`, `[spool]`.
+- [Eviction](/reference/configuration/eviction): `[eviction]`.
+- [TLS and networking](/reference/configuration/tls): `[acme]`, `[[certificate]]`, `[[dns]]`, `[outbound]`, `[internal]`.
+- [Client authentication](/reference/configuration/auth): `[[auth]]` and job-token validators.
+- [Observability](/reference/configuration/observability): `[log]`, `[admin]`, `[stats]`, `[[exporter]]`.

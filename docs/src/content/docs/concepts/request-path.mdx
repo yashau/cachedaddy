@@ -1,0 +1,72 @@
+---
+title: "A request, end to end"
+description: "Every step a request takes, from the listener accepting it to the response and its metrics."
+sidebar:
+  order: 2
+---
+
+1. **Accept.** A listener accepts TCP, with TLS if configured, up to its connection cap. A peer
+   outside the listener's allowlist that is not a trusted proxy is closed at once. The client
+   address and scheme are the socket's, or the forwarded headers' when the peer is a configured
+   trusted proxy (R44, see [*TLS and access*](/network/tls)). Plain HTTP/1 requests without a body are parsed by
+   the core itself and the rest by hyper (see [*TLS and access*](/network/tls), [*Listeners*](/network/tls)).
+2. **Route.** Methods other than GET, HEAD, POST and PUT get 405. The router picks one cache by
+   Host (HTTP/2's authority, or a trusted proxy's forwarded host) and the longest matching path
+   prefix, matched by whole segments (`/pypi` matches `/pypi/x`, not `/pypix`). Unknown names and
+   paths get 404 naming the host and path. Aliases are extra names on the same cache (R16); the
+   request's `base_url` is the scheme, the authority and the prefix, so rewritten documents
+   follow the alias the client used. The authority is normalised once, here, for both the route
+   and `base_url`, so that one name spelled several ways is one entry: the host lowercase,
+   without one trailing dot, an IPv6 address in its canonical form, and the port dropped when it
+   is the scheme's default (80 for `http`, 443 for `https`; behind a trusted proxy, the forwarded
+   scheme's). Another port stays, since it can be another public endpoint. A port that is not a
+   number up to 65535 is 400. Non-ASCII names never route: hyper refuses one in an HTTP/2
+   authority and a `Host` that is not visible ASCII counts as none (400), so an IDN is
+   configured and sent in its `xn--` form. `hosts` are stored normalised (an IP address in its
+   canonical form; a trailing dot or a port refused), and two that normalise alike are refused
+   at load, in one cache or two. Every error the core answers
+   for a request routed to a cache (a 405 for its method included) may be worded by its protocol
+   (`Protocol::error_document`, an OCI registry's `{"errors":[...]}`); the status and the other
+   fields stay, and an upstream's answer passed through is left alone.
+3. **Admit.** The listener's allowlist, then the cache's (both against the resolved client
+   address; 403), then the cache's auth schemes if it has any: any scheme allowing is enough,
+   otherwise 503 if a scheme could not judge the credential (its issuer's keys out of reach), else
+   401 with every scheme's challenge (R42); a request without a credential from one of
+   the cache's `anonymous_from` prefixes needs none. Only then is the request body read whole,
+   up to the cache's `max_request_body` (413 past it, 408 if it is slower than `body_timeout`):
+   git's `upload-pack` negotiation and the Actions cache API classify by it. An upload whose
+   protocol streams it (`Protocol::streams_body`, see [*Client writes*](/concepts/fetcher/client-writes)) is not read here: its
+   body goes to the handler as it arrives. Response bodies are never collected.
+4. **Classify.** The protocol module turns the request into a cache key and a class (or refuses
+   it: `Error::NotFound` 404, `Error::Invalid` 400, `Error::Unsupported` 405 with
+   `Allow: GET, HEAD` for a write to a read-only cache):
+   *immutable* (kept until evicted), *mutable* (fresh for a TTL, then revalidated), *synthesised*
+   (built by the module, e.g. Go's `/sumdb/<name>/supported`), *pass-through* (forwarded uncached, e.g.
+   `npm audit`, Actions artifacts), *write* (Actions cache uploads) or *dependent* (planned from
+   another document of the cache, e.g. a Composer dist mirror's archive from its package's
+   metadata; see [*The fetcher*](/concepts/fetcher/overview)). A path no rule allows is 404
+   (R13). The admitted request and its plan then go to the core's `Handler`
+   (`cachedaddy_core::Handler::serve(route, request, plan)`), which does steps 5 to 9: the
+   `Fetcher` (see [*The fetcher*](/concepts/fetcher/overview)).
+5. **Look up.** The hot index maps the key to an entry: blob hash, size, headers to replay,
+   validators (ETag, Last-Modified), fetched-at. A fresh entry is served from the blob store,
+   honouring `Range` (R20), from the object's own file where the store keeps one (see *The
+   fetcher*, [*Serving a hit*](/concepts/performance)). The entry's last-used time is marked in memory (see [*Touches*](/concepts/fetcher/responses)).
+6. **Miss or stale.** The coalescer finds or starts the one fetch for this key (R25). Every
+   waiter streams from that fetch's spool as bytes arrive.
+7. **Fetch.** The fetcher strips client credentials, cookies and forwarding headers, verifies
+   upstream TLS, applies per-upstream timeouts, follows redirects itself and keys the result by
+   the client's URL (R13, R22). A stale entry is revalidated with its validators; a 304 just
+   renews the entry. Upstream failure with a stale copy present serves the copy, marked stale
+   (R19). Huge objects are fetched in parts (default 16 MiB, four connections), within the
+   one coalesced fetch of the object (R20; see [*The fetcher*](/concepts/fetcher/overview), [*Parts*](/concepts/fetcher/fetching)).
+8. **Tee.** The body goes, chunk by chunk, to a SHA-256 hasher, a local spool file and every
+   waiter. Nothing is buffered whole (R24). Rewritten documents (npm, PyPI pages, Composer) are
+   parsed and rewritten on a blocking-task pool, never on the request's async thread (R23).
+9. **Commit.** If an expected digest is known (OCI digest, `#sha256=`, Maven checksum file), the
+   hash must match or the object is discarded and the client gets an error (R21). The blob is
+   written under its hash, a no-op if it already exists, then one metadata transaction records
+   the entry and the reference.
+10. **Record.** When the response body ends (or the client leaves), the access log line and the
+    request's metric point are written, and the stats accumulator gets its counts (atomics; see
+    [*Stats history*](/operations/stats-history)); trace spans are updated off the request path (R35-R38).

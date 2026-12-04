@@ -75,7 +75,7 @@ spec:
           {{- if or .Values.secretEnv .Values.extraEnv .Values.internal.enabled .Values.mallocArenaMax }}
           env:
             {{- with .Values.mallocArenaMax }}
-            # glibc's malloc arenas, bounded (docs/design.md, "Memory cap").
+            # glibc's malloc arenas, bounded (the docs, "Memory cap").
             - name: MALLOC_ARENA_MAX
               value: {{ . | quote }}
             {{- end }}

@@ -220,7 +220,7 @@ print("saves %d, restores %d, failed steps %d, saves refused %d (server: counted
       % (saves, restores, len(failed), refused_saves, refused, refusal_lines))
 # The store: what entries and uploads refer to is held to max_size by eviction, which runs within
 # a second of each commit; past it by at most one save per worker landing before that pass. The
-# disk also holds orphans for their grace while it has room (design.md, *Sizing the disk*), so
+# disk also holds orphans for their grace while it has room (the docs, *Sizing the disk*), so
 # its size on disk is reported, not judged; its room is judged instead: writes reserve theirs, so
 # it stays above free_space_low.
 gib = 1 << 30

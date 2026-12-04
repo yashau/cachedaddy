@@ -1,4 +1,4 @@
-//! How clients use an RPM cache (design.md, *RPM*).
+//! How clients use an RPM cache (the docs, *RPM*).
 
 use cachedaddy_api::{ApiPath, ClientBase, ClientSetting, Description};
 
@@ -37,7 +37,7 @@ pub(crate) fn describe(config: &RpmConfig, base: &ClientBase) -> Description {
     }
     Description {
         title: "RPM repository mirror".to_owned(),
-        reference: "rpm",
+        reference: "ecosystems/rpm",
         clients,
         credentials: Vec::new(),
         paths,
