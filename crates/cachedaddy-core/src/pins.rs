@@ -13,6 +13,8 @@
 //! a blob again either keeps the sweep away from it or waits for the delete and then writes the
 //! bytes anew. design.md, *Eviction*, has the argument.
 
+use std::borrow::Borrow;
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::hash::Hash;
 use std::pin::pin;
@@ -25,8 +27,8 @@ use tokio::sync::Notify;
 
 #[derive(Debug, Default)]
 struct State {
-    keys: HashMap<EntryKey, usize>,
-    digests: HashMap<Digest, usize>,
+    keys: Counts<Arc<EntryKey>>,
+    digests: Counts<Digest>,
     blocked_keys: HashSet<EntryKey>,
     blocked_digests: HashSet<Digest>,
     /// Raised by every block, so a lookup can tell whether an eviction ran while it read.
@@ -56,7 +58,7 @@ pub(crate) struct Pins {
 #[derive(Debug)]
 pub(crate) struct Pin {
     pins: Arc<Pins>,
-    key: Option<EntryKey>,
+    key: Option<Arc<EntryKey>>,
     digest: Option<Digest>,
 }
 
@@ -68,21 +70,69 @@ pub(crate) struct Block {
     digests: Vec<Digest>,
 }
 
-fn add<T: Hash + Eq + Clone>(counts: &mut HashMap<T, usize>, item: &T) {
-    // Cloned only when it is new: an entry would clone it every time.
-    if let Some(count) = counts.get_mut(item) {
-        *count += 1;
-    } else {
-        counts.insert(item.clone(), 1);
+/// The most items [`Counts`] keeps at no pin beyond twice those pinned.
+const UNPINNED: usize = 256;
+
+/// How many pins hold each item. An item stays at a count of zero when its last pin goes, so
+/// pinning it again (a hot entry, on every hit) looks it up once and neither copies it nor
+/// allocates; items at zero are swept once they pass [`UNPINNED`] and twice those pinned.
+#[derive(Debug)]
+struct Counts<T> {
+    // A `Cell`, so the count changes beside the key that a lookup returns.
+    counts: HashMap<T, Cell<usize>>,
+    /// Items with a count above zero.
+    pinned: usize,
+}
+
+impl<T> Default for Counts<T> {
+    fn default() -> Self {
+        Self {
+            counts: HashMap::new(),
+            pinned: 0,
+        }
     }
 }
 
-fn remove<T: Hash + Eq>(counts: &mut HashMap<T, usize>, item: &T) {
-    if let Some(count) = counts.get_mut(item) {
-        *count -= 1;
-        if *count == 0 {
-            counts.remove(item);
+impl<T: Hash + Eq + Clone> Counts<T> {
+    /// Counts a pin of `item`, made by `owned` if it is new; returns the copy the pin holds.
+    fn add<Q: Hash + Eq + ?Sized>(&mut self, item: &Q, owned: impl FnOnce() -> T) -> T
+    where
+        T: Borrow<Q>,
+    {
+        if let Some((held, count)) = self.counts.get_key_value(item) {
+            if count.get() == 0 {
+                self.pinned += 1;
+            }
+            count.set(count.get() + 1);
+            return held.clone();
         }
+        let held = owned();
+        self.counts.insert(held.clone(), Cell::new(1));
+        self.pinned += 1;
+        held
+    }
+
+    /// Counts a pin of `item` gone.
+    fn remove(&mut self, item: &T) {
+        let Some(count) = self.counts.get(item) else {
+            return;
+        };
+        count.set(count.get() - 1);
+        if count.get() > 0 {
+            return;
+        }
+        self.pinned -= 1;
+        if self.counts.len() > UNPINNED + 2 * self.pinned {
+            self.counts.retain(|_, count| count.get() > 0);
+        }
+    }
+
+    /// Whether `item` is pinned.
+    fn holds<Q: Hash + Eq + ?Sized>(&self, item: &Q) -> bool
+    where
+        T: Borrow<Q>,
+    {
+        self.counts.get(item).is_some_and(|count| count.get() > 0)
     }
 }
 
@@ -111,15 +161,13 @@ impl Pins {
                 let blocked = key.is_some_and(|key| state.blocked_keys.contains(key))
                     || digest.is_some_and(|digest| state.blocked_digests.contains(&digest));
                 if !blocked {
-                    if let Some(key) = key {
-                        add(&mut state.keys, key);
-                    }
+                    let key = key.map(|key| state.keys.add(key, || Arc::new(key.clone())));
                     if let Some(digest) = &digest {
-                        add(&mut state.digests, digest);
+                        state.digests.add(digest, || *digest);
                     }
                     let pin = Pin {
                         pins: Arc::clone(self),
-                        key: key.cloned(),
+                        key,
                         digest,
                     };
                     return (pin, waited);
@@ -169,13 +217,13 @@ impl Pins {
         let entries: Vec<EntryKey> = victims
             .entries
             .into_iter()
-            .filter(|key| !state.keys.contains_key(key) && !state.blocked_keys.contains(key))
+            .filter(|key| !state.keys.holds(key) && !state.blocked_keys.contains(key))
             .collect();
         let blobs: Vec<Digest> = victims
             .blobs
             .into_iter()
             .filter(|digest| {
-                !state.digests.contains_key(digest) && !state.blocked_digests.contains(digest)
+                !state.digests.holds(digest) && !state.blocked_digests.contains(digest)
             })
             .collect();
         state.blocked_keys.extend(entries.iter().cloned());
@@ -194,7 +242,7 @@ impl Pins {
     /// epoch stays: an orphan has no entry, so no lookup can be reading one of its entries.
     pub(crate) fn block_digest(self: &Arc<Self>, digest: Digest) -> Option<Block> {
         let mut state = self.lock();
-        if state.digests.contains_key(&digest) || !state.blocked_digests.insert(digest) {
+        if state.digests.holds(&digest) || !state.blocked_digests.insert(digest) {
             return None;
         }
         drop(state);
@@ -241,10 +289,10 @@ impl Drop for Pin {
     fn drop(&mut self) {
         let mut state = self.pins.lock();
         if let Some(key) = &self.key {
-            remove(&mut state.keys, key);
+            state.keys.remove(key);
         }
         if let Some(digest) = &self.digest {
-            remove(&mut state.digests, digest);
+            state.digests.remove(digest);
         }
     }
 }
@@ -319,5 +367,43 @@ mod tests {
             "an eviction's block raises it"
         );
         drop(block);
+    }
+
+    #[tokio::test]
+    async fn an_entry_pinned_before_but_not_now_can_be_evicted() {
+        let pins = Pins::new();
+        drop(pins.pin(Some(&key("a")), Some(digest(1))).await.0);
+        let (kept, _block) = pins.block(Victims {
+            entries: vec![key("a")],
+            blobs: vec![digest(1)],
+        });
+        assert_eq!(kept.entries, [key("a")]);
+        assert_eq!(kept.blobs, [digest(1)]);
+    }
+
+    #[tokio::test]
+    async fn items_no_longer_pinned_are_swept() {
+        let pins = Pins::new();
+        let (_held, _) = pins.pin(Some(&key("held")), Some(digest(0))).await;
+        for n in 0..1000_u16 {
+            let name = n.to_string();
+            drop(pins.pin(Some(&key(&name)), None).await.0);
+        }
+        for n in 1..=255 {
+            drop(pins.pin(None, Some(digest(n))).await.0);
+        }
+        let state = pins.lock();
+        assert!(
+            state.keys.counts.len() <= super::UNPINNED + 3,
+            "{}",
+            state.keys.counts.len()
+        );
+        assert!(state.keys.holds(&key("held")), "a pinned key stays");
+        assert_eq!(
+            state.digests.counts.len(),
+            256,
+            "below the bound, none is swept"
+        );
+        assert_eq!(state.digests.pinned, 1);
     }
 }
