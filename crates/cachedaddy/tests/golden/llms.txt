@@ -1,6 +1,6 @@
 # cachedaddy at cache.example.org
 
-> A read-through caching proxy for CI/CD: 11 caches of packages, images and downloads on this host, each fetched once from its upstream and then served from the cache's own storage. Point each client's standard setting at a cache's URL below; nothing else changes.
+> A read-through caching proxy for CI/CD: 13 caches of packages, images and downloads on this host, each fetched once from its upstream and then served from the cache's own storage. Point each client's standard setting at a cache's URL below; nothing else changes.
 
 Artefacts are verified against the digests their ecosystem publishes and never altered, so clients still verify end to end; indexes are fresh for a short time, then revalidated. Every cache is read-only but a GitHub Actions cache, which CI writes to. Credentials go to this cache only, never upstream.
 
@@ -27,6 +27,32 @@ Artefacts are verified against the digests their ecosystem publishes and never a
     ```
   - docker, podman, crane (any image, by reference): `docker pull cache.example.org/ghcr.io/<repository>:<tag>`
   - Homebrew (brew), bottles: `HOMEBREW_ARTIFACT_DOMAIN=https://cache.example.org/v2/ghcr.io`
+
+- **anaconda**: conda channels, at `https://cache.example.org/anaconda/`
+  - Credentials: none needed.
+  - conda, mamba, micromamba, in `.condarc`:
+
+    ```
+    default_channels:
+      - https://cache.example.org/anaconda/pkgs/main
+      - https://cache.example.org/anaconda/pkgs/r
+    ```
+  - pixi, in `~/.pixi/config.toml`:
+
+    ```
+    [mirrors]
+    "https://repo.anaconda.com" = ["https://cache.example.org/anaconda"]
+    ```
+
+- **conda**: conda channels, at `https://cache.example.org/conda/`
+  - Credentials: none needed.
+  - conda, mamba, micromamba, in `.condarc`: `channel_alias: https://cache.example.org/conda`
+  - pixi, in `~/.pixi/config.toml`:
+
+    ```
+    [mirrors]
+    "https://conda.anaconda.org" = ["https://cache.example.org/conda"]
+    ```
 
 - **github**: git server mirror (read-only, with Git LFS), at `https://cache.example.org/github/`
   - Credentials: none needed.
@@ -141,6 +167,7 @@ Artefacts are verified against the digests their ecosystem publishes and never a
 - [OpenAPI document](https://cache.example.org/openapi.json): this host's caches and the paths each answers, OpenAPI 3.1 JSON
 - [API reference](https://cache.example.org/openapi): the same document as a page
 - [OCI registry mirror](https://github.com/yashau/cachedaddy/blob/main/docs/design.md#oci-registries): its layout, freshness and every client's settings
+- [conda channels](https://github.com/yashau/cachedaddy/blob/main/docs/design.md#conda): its layout, freshness and every client's settings
 - [git server mirror (read-only, with Git LFS)](https://github.com/yashau/cachedaddy/blob/main/docs/design.md#git): its layout, freshness and every client's settings
 - [GitHub release downloads](https://github.com/yashau/cachedaddy/blob/main/docs/design.md#generic-http): its layout, freshness and every client's settings
 - [Go module proxy](https://github.com/yashau/cachedaddy/blob/main/docs/design.md#go-modules): its layout, freshness and every client's settings

@@ -52,7 +52,7 @@ registry line. Nothing in the core changes.
 
 | Trait | Plugins | The core guarantees | A plugin must |
 |---|---|---|---|
-| Protocol | oci, apt, rpm, apk, npm, pypi, maven, go, crates, composer, rubygems, http, git, actions, tuf, helm, nuget, terraform | routing, access, storage, coalescing, freshness bookkeeping, revalidation, stale-on-failure, ranges, eviction, stats, metrics; every response streamed | map a request to a cache key, a class (immutable, mutable with TTL, synthesised, pass-through, write) and an upstream request; give expected digests where known; rewrite or synthesise documents (pure, bounded by the memory cap); plan a request from another cached document (`Class::Dependent`: `dependency`, `resolve`, and `unresolved` for a plan without it); parse a client write and word what came of it (`Class::Write`: `write_call`, `write_answer`, `streams_body`); name its stats group; optionally set its negative TTL, name an upstream's redirect hosts (`redirect_hosts`), keep a POST through a 301 or 302 (`redirect_keeps_post`), answer an upstream's token challenge (`token_request`, `token`, `token_scope`), revalidate by `HEAD` (`head_validator`), record an object under its digest too (`digest_key`), answer an upstream's final 401 or 403 (`upstream_refused`), keep upstream fields of its own with an entry (`stored_fields`), keep the cache's upstream fields from an upstream they do not belong to (`upstream_credentials`), name the digests (SHA-256, SHA-1, SHA-512) a request, an answer or another document of the cache gives (`request_checksums`, `answer_checksums`, `checksum_documents`, `document_checksums`), word the core's errors (`error_document`), the `Cache-Control` clients get (`cache_control`), which documents may travel coded (`compressible`) and which upstream fields mark an older answer (`kept_headers`, `older`); for a minimum release age, say what a request is (`aged`), read release times (`release_times`), write a listing without held versions (`withhold`), the status a held version is refused with (`withheld_status`), the `ETag` of a listing it wrote, for clients that check one (`written_etag`) and package names' normal form (`package_name`); describe how clients use it, for the documents a deployment serves about itself (`describe`, see *Self-description*); never touch storage or the network directly |
+| Protocol | oci, apt, rpm, apk, npm, pypi, maven, go, crates, composer, conda, rubygems, http, git, actions, tuf, helm, nuget, terraform | routing, access, storage, coalescing, freshness bookkeeping, revalidation, stale-on-failure, ranges, eviction, stats, metrics; every response streamed | map a request to a cache key, a class (immutable, mutable with TTL, synthesised, pass-through, write) and an upstream request; give expected digests where known; rewrite or synthesise documents (pure, bounded by the memory cap); plan a request from another cached document (`Class::Dependent`: `dependency`, `resolve`, and `unresolved` for a plan without it); parse a client write and word what came of it (`Class::Write`: `write_call`, `write_answer`, `streams_body`); name its stats group; optionally set its negative TTL, name an upstream's redirect hosts (`redirect_hosts`), keep a POST through a 301 or 302 (`redirect_keeps_post`), answer an upstream's token challenge (`token_request`, `token`, `token_scope`), revalidate by `HEAD` (`head_validator`), record an object under its digest too (`digest_key`), answer an upstream's final 401 or 403 (`upstream_refused`), keep upstream fields of its own with an entry (`stored_fields`), keep the cache's upstream fields from an upstream they do not belong to (`upstream_credentials`), name the digests (SHA-256, SHA-1, SHA-512) a request, an answer or another document of the cache gives (`request_checksums`, `answer_checksums`, `checksum_documents`, `document_checksums`), word the core's errors (`error_document`), the `Cache-Control` clients get (`cache_control`), which documents may travel coded (`compressible`) and which upstream fields mark an older answer (`kept_headers`, `older`); for a minimum release age, say what a request is (`aged`), read release times (`release_times`), write a listing without held versions (`withhold`), the status a held version is refused with (`withheld_status`), the `ETag` of a listing it wrote, for clients that check one (`written_etag`) and package names' normal form (`package_name`); describe how clients use it, for the documents a deployment serves about itself (`describe`, see *Self-description*); never touch storage or the network directly |
 | Blob store | fs, s3 | calls `put` only with a verified hash and the exact bytes; never reads an object it has not committed | the five operations in *Blob store*; idempotent `put`; check each body against its digest and size; never show a partial object; ranged reads; durable once `put` returns |
 | Metadata store | redb, postgres | reference-changing writes go through one call each; touches arrive in batches | atomic transactions over entries, blobs and counts; the eviction queries and `evict` returning what it dropped; reconciliation's `known_blobs` and `adopt_orphans`; per cache its entries and per stats group its bytes and entries, kept with the entries (stats, Actions, ACME and export queries join with those features); safe for concurrent callers; report the memory it keeps (`memory`), counted in the cap |
 | Coordination | in-process, postgres | asks for a lease before an upstream fetch, renews it while fetching and releases the latest renewal when the fetch ends (also when it is stopped at shutdown) | grant at most one live lease per key; expire leases of a dead owner, by one clock for every replica; give every grant a fencing token larger than any before it for the key, and renew or release only by key and token; report the owner's address |
@@ -1650,7 +1650,7 @@ every client and tool behind it at once.
 | `packages` | `{}` | an age of its own per package, which wins over `exempt` and `age`; `0ms` exempts one |
 
 `[min_age]` takes `age` and `mode`, and applies to every cache whose protocol supports a minimum
-release age (npm, PyPI, crates, Go, Composer and RubyGems); a protocol without release times (OCI, apt,
+release age (npm, PyPI, crates, Go, Composer, RubyGems and conda); a protocol without release times (OCI, apt,
 TUF, git, the generic cache) ignores it. Names are matched in the protocol's own normal form
 (`Protocol::package_name`: a Python project's PEP 503 form, a crate's lowercase), the
 configuration's names put in it too. It reloads with SIGHUP, like the rest of a cache.
@@ -1733,6 +1733,7 @@ back), and `result` `filtered` or `withheld`.
 | Go | `@v/list` (each version's `.info`, from the newest down to the newest release old enough), `@latest` (its own `Time`; when held, retargeted to the newest version left from the list), a query's `.info` | a canonical version's `.info`, `.mod` and `.zip`, by its `.info`; a pseudo-version by the time in its name | 403 for anything held; a pseudo-version is held like a release (a commit made an hour ago is as new as a tag); `Time` is the commit's; versions below the newest old release are listed undated and judged only when asked for |
 | Composer | `/p2/<vendor>/<name>.json` (each version's `time`) | dist mirror requests, by the metadata file | expanded, filtered and minified again (composer/metadata-minifier's format); dev versions (`~dev.json`, branches) not judged (the owner's decision, 2026-11-30): a branch is not a release, and its `time` is only its last commit's; Composer fetches a refused archive from `dist.url` itself, so the listing filter is what holds it back |
 | RubyGems | `/info/<gem>` (each line's `created_at`, the compact index's version 2 format) | gems and gemspecs, by the info file | judged per line, so each platform of a version on its own; lines dropped byte for byte; the written file's `ETag` is its MD5 and its `Repr-Digest` its SHA-256, which Bundler checks; `/versions` is served as upstream wrote it (filtering it would need every gem's info file, and would break its appends), so its MD5 for a gem with a held version differs from the info file served and Bundler asks for that file again on each run (304); a line without `created_at` (a server of the version 1 format) is held, where Bundler's own cooldown lets it through |
+| conda | none: repodata lists a whole subdir (conda-forge's `linux-64/repodata.json` was 477 MB on 2026-12-04), and shards are named by their own SHA-256, so neither is filtered | packages (`.conda`, `.tar.bz2`), each file by its record's `timestamp` in its package's shard, found through the subdir's shard index | judged per file, like PyPI; refused with 404; a record without a `timestamp` (about 4 % of conda-forge's, all old builds) is held; a channel without sharded repodata cannot date anything, so every package of it is held; a resolver still picks a held build and the download fails, so pin an older one or use a client's own setting (pixi's `exclude-newer`) |
 
 **On the test VMs** (`tests/e2e/min-age.sh`, 2026-11-30, a 3-day age, the AWS SDKs): through the
 cache with the policy npm and pnpm resolved `@aws-sdk/client-s3` 3.1178.0 (released 2026-11-25)
@@ -3592,6 +3593,150 @@ reaches GitHub's API.
   `ETag`, `max-age=900`, gzip); `api.github.com/.../zipball/<commit>` answers 302 to
   `codeload.github.com/<owner>/<repo>/legacy.zip/<commit>`, which serves the archive for any
   case of the names.
+
+## Conda
+
+`cachedaddy-proto-conda`, `type = "conda"`: a read-only pull-through cache of the conda channels
+below one upstream: `https://conda.anaconda.org` for conda-forge, bioconda and the other community
+channels, `https://repo.anaconda.com` for Anaconda's `defaults` (`pkgs/main`, `pkgs/r`,
+`pkgs/msys2`), or any host that lays channels out the same way. One cache per upstream.
+[examples/conda.toml](examples/conda.toml) is a complete configuration, checked by
+`check-config` in the tests.
+
+| Key | Default | Meaning |
+|---|---|---|
+| `upstream` | required | the URL channels are below: `<channel>/<subdir>/<file>` is fetched from `<upstream>/<channel>/<subdir>/<file>` (credentials go in `fetch.headers`) |
+| `channels` | `[]`: every channel | the channels served, each as its path below the upstream (`conda-forge`, `pkgs/main`); a listed channel's labels (`conda-forge/label/broken`) with it; any other is 404 |
+| `repodata_ttl` | `10m` | how long repodata in every form and `channeldata.json` are fresh |
+| `shard_index_ttl` | `1m` | how long a subdir's shard index is fresh |
+| `negative_ttl` | `1m` | how long an upstream 404 or 410 is remembered; the core's `fetch.negative_ttl` overrides it |
+
+A channel is one path segment or several (`conda-forge`, `pkgs/main`, `conda-forge/label/rc`); a
+subdir is `noarch` or `<platform>-<arch>` (`linux-64`, `osx-arm64`, `win-64`, `linux-aarch64`,
+`emscripten-wasm32`).
+
+| Request (`GET`, `HEAD`) | Class | Upstream |
+|---|---|---|
+| `/<channel>/<subdir>/repodata.json`, `current_repodata.json`, `run_exports.json` | mutable (`repodata_ttl`), compressible | the same path |
+| the same with `.zst` or `.bz2`; `/<channel>/<subdir>/repodata.jlap` | mutable (`repodata_ttl`) | the same path |
+| `HEAD` of any of those repodata paths | passed through (a `HEAD` upstream, nothing stored) | the same path |
+| `/<channel>/channeldata.json` | mutable (`repodata_ttl`), compressible | the same path |
+| `/<channel>/<subdir>/repodata_shards.msgpack.zst` | mutable (`shard_index_ttl`) | the same path |
+| `/<channel>/<subdir>/<sha256>.msgpack.zst`, or `/<channel>/<subdir>/shards/<sha256>.msgpack.zst` | immutable, verified against `<sha256>` | the same path |
+| `/<channel>/<subdir>/<name>-<version>-<build>.conda` or `.tar.bz2` | immutable, verified against its shard's `sha256` | the same path |
+| `/<channel>/<subdir>/_shard/<name>` (the cache's own) | planned from the shard index (`Class::Dependent`): the shard of `<name>` | the shard's path |
+| any other method | 405 | |
+| anything else (a query, another file, a channel not in `channels`) | 404 | |
+
+The key is the path. Repodata names each package by its file name, relative to its subdir, so no
+document is rewritten; a channel whose repodata sets an absolute `base_url` (CEP 15) would send
+clients past the cache, and none of anaconda.org's does.
+
+**Repodata.** `repodata.json` lists every package of a subdir with its `sha256`, `md5`, `size`,
+`depends` and, for most, `timestamp` (milliseconds since 1970). It is large: on 2026-12-04
+conda-forge's `linux-64/repodata.json` was 477 MB plain and 61 MB as `repodata.json.zst`
+(64 MB as `.bz2`), its `noarch` 199 MB plain, and `pkgs/main`'s `linux-64` 139 MB. anaconda.org
+serves it gzip-coded with a weak `ETag`, the `.zst` and `.bz2` files plain with a strong one,
+all with `Cache-Control: max-age=1200`; repo.anaconda.com with `max-age=30`. conda, mamba and
+micromamba ask for `repodata.json.zst` first and fall back to `repodata.json`; `current_repodata.json`
+is a smaller copy with only each package's newest builds. The plain JSON forms are compressible
+(the core stores the coding upstream sent and derives the others, see *The fetcher*); the `.zst`
+and `.bz2` files are compressed already and travel as they are. Each is fresh for `repodata_ttl`,
+then revalidated with its validators, so a subdir that has not changed costs a 304. Repodata is
+never read or parsed by the cache: whole, conda-forge's would not fit any sensible memory cap.
+micromamba sends a `HEAD` for `repodata.json.zst` in each subdir before it decides whether to use
+shards or which form to fetch; cached like a `GET`, that probe filled 91 MB of linux-64's and
+noarch's `.zst` on the test VMs that no client then asked for (and would again whenever a
+revalidation found them changed). So a `HEAD` of a repodata path is passed through: one small
+upstream request, nothing stored.
+
+**JLAP.** conda can fetch `repodata.jlap`, a log of JSON patches to `repodata.json`, with `Range`
+requests for its tail (an experimental option of conda's, not its default). Neither anaconda.org
+nor repo.anaconda.com publishes one (404 on 2026-12-04 for conda-forge's and `pkgs/main`'s). The path is served as a mutable document when a channel
+has one (the core answers ranges from the stored entry), else 404 is remembered and conda falls
+back to the whole file.
+
+**Sharded repodata** (CEP 16). A subdir's `repodata_shards.msgpack.zst` (zstd-compressed
+MessagePack) maps each package name to the SHA-256 of its shard, `<shards_base_url><sha256>.msgpack.zst`
+(relative to the index), which holds that package's records as `repodata.json` has them
+(`packages`, `packages.conda`, `removed`), digests as bytes. On 2026-12-04 conda.anaconda.org
+served them for conda-forge and bioconda (conda-forge's `linux-64` index: 584 KB, 14,393 packages;
+numpy's shard 65 KB), with `shards_base_url` empty, so shards sit beside the index; repo.anaconda.com
+served none (404). conda (with the libmamba and rattler solvers), mamba 2.6 and later, and pixi use
+shards by default where a channel has them, and fetch only the shards of the packages a solve
+needs instead of the whole repodata. A shard is immutable, and its name is its digest: the core
+verifies it as it is fetched. The index is fresh for `shard_index_ttl` (CEP 16 suggests a
+`max-age` of a minute to an hour). conda does not check a shard against its name; the cache does.
+
+**Packages.** A package file never changes (a rebuild gets a new build string or number), so it
+is immutable. Its `sha256` is in its record, which the request alone cannot name, and reading the
+repodata for it is out of the question (above). So each package's plan names, as the document its
+digest is in (`Protocol::checksum_documents`), the cache's own path `/<channel>/<subdir>/_shard/<name>`
+(`<name>` read from the file name: its stem split at the last two `-`, which a version or a build
+never holds). That path is `Class::Dependent`: planned from the subdir's shard index, which names
+the shard's digest, so it resolves to the shard's own plan. The core fetches it beside the
+package, through the cache like any client's request for them (one index per `shard_index_ttl` and
+one shard per package name, coalesced and kept), reads the file's record (`packages.conda` for a
+`.conda`, `packages` for a `.tar.bz2`), and refuses to store or serve a package whose bytes are not
+its `sha256`. This needed one core change: a checksum document may be `Class::Dependent`, its
+dependency fetched as any request's is (and the same for the listing a minimum release age dates
+an artefact by, below). A package the index or its shard does not name, a channel without shards
+(`pkgs/main`), or an index or shard out of reach leaves the package unverified by the cache;
+every client checks a package's `sha256` (or `md5`) from the repodata it read itself. A hit reads
+neither.
+
+**Minimum release age.** A package is judged per file by its record's `timestamp` in its shard
+(milliseconds; a value below 10^11 is read as seconds); see *Minimum release age* for the table.
+Listings are not filtered: repodata is too large to rewrite whole, and a filtered shard would no
+longer match its name, which the index gives and a client may check. So a held build is still in
+the metadata a resolver reads, and an install that picks it fails at the download (404, "withheld
+by min_age"); the policy keeps it out of every environment, and a client's own setting (pixi's
+`exclude-newer`) steers its resolver. A record without a `timestamp` cannot be judged and is held,
+and so is every package of a channel without shards.
+
+**Clients.**
+- conda, mamba and micromamba, in `.condarc`: `channel_alias: https://cache.example.org/conda`
+  makes every channel named by its name (`-c conda-forge`, `channels: [conda-forge]`) resolve
+  below the cache; `custom_channels` does it for some channels alone. Anaconda's `defaults` come
+  from a second cache whose upstream is `https://repo.anaconda.com`:
+  `default_channels:\n  - https://cache.example.org/anaconda/pkgs/main\n  - https://cache.example.org/anaconda/pkgs/r`.
+  A channel can also be named by its full URL: `-c https://cache.example.org/conda/conda-forge`.
+- pixi, in `~/.pixi/config.toml` (or a workspace's `.pixi/config.toml`): `[mirrors]\n"https://conda.anaconda.org" = ["https://cache.example.org/conda"]`,
+  so the lock file keeps naming conda.anaconda.org while every fetch goes through the cache;
+  `defaults` the same way, `"https://repo.anaconda.com" = ["https://cache.example.org/anaconda"]`.
+- The URLs in an explicit spec (`conda list --explicit`) and a lock file name where a package was
+  fetched from; through the cache they name the cache, with the same `sha256` as a direct install.
+
+**On the test VMs** (`tests/e2e/conda.sh`, 2026-12-04, micromamba 2.10.0 and pixi 0.84.2,
+`python=3.13 numpy pandas` from conda-forge, 34 packages): micromamba read sharded repodata,
+the two subdirs' shard indexes and 1,698 shards. A create straight from conda.anaconda.org took
+14.0 s; through an empty cache 15.0 s (104.6 MB from upstream: 1,734 requests, each object once),
+warm 6.6 to 7.7 s with nothing fetched upstream. Every package had the same file name and SHA-256
+as the direct create, its record's, at the cache's URL. pixi installed the direct `pixi.lock`
+through a `[mirrors]` entry and left it unchanged. 16 creates at once on an empty store, each
+with its own package and shard cache, took 61.8 s for the same environment: 27,808 client
+requests, 1,734 upstream, each object once (19,356 shard requests and 10 package requests
+joined a fetch under way). `repodata.json.zst` through the cache matched the upstream's (61.5 MB
+linux-64 in 1.3 s cold, 0.5 s warm); `repodata.json` came from upstream gzip-coded (76.0 MB) and
+its zstd and brotli variants (78.0 MB and 84.4 MB) were derived in the background once it was
+stored (not yet ten seconds later: clients asking only zstd got it decoded meanwhile).
+With a 30-day `min_age`, a 14-hour-old `libzlib` build was refused, an old `_openmp_mutex` served,
+and a create failed at its downloads with micromamba's "status 404".
+
+**Anaconda's terms.** Anaconda's terms of service govern who may use the `defaults` channels
+(repo.anaconda.com) and on what terms; caching them does not change that, and whether a
+deployment may is for its operator to settle. conda-forge, bioconda and the other community
+channels on anaconda.org are not under those terms.
+
+**Checked against:** conda's documentation (channels, `channel_alias`, `default_channels`,
+`custom_channels`, mirroring; sharded repodata: the index at `<subdir>/repodata_shards.msgpack.zst`,
+shards at `<shards_base_url><sha256>.msgpack.zst`, the fallback to `repodata.json` without one,
+shards not checked against their names, `repodata_use_shards`), CEP 16 (the index's and shards'
+format, digests as bytes, `Cache-Control: immutable` for shards), CEP 15 (`base_url`), mamba
+2.6.0's release notes (`use_sharded_repodata`, on by default), pixi's configuration reference
+(`[mirrors]`, `[repodata-config] disable-sharded`); conda.anaconda.org and repo.anaconda.com on
+2026-12-04 (the files, sizes and response fields above; packages answered directly, no redirect);
+the clients through the cache (`tests/e2e/conda.sh`).
 
 ## RubyGems
 
@@ -7042,6 +7187,7 @@ docs.rs page or repository. Only what is listed here was verified.
 | http, http-body, http-body-util | 1.5.0 (2026-07-29), 1.1.0 (2026-07-13), 0.1.5 (2026-08-12) | `Limited` (a body size cap with `LengthLimitError`), `collect` | request and response types, the bounded request body |
 | httpdate | 1.0.3 (2023-08-13), already in the build through hyper | `parse_http_date` reads all three HTTP-date forms (IMF-fixdate, RFC 850, asctime) to a `SystemTime` | `If-Modified-Since` against an entry's `Last-Modified` |
 | async-compression | 0.4.54 (2026-11-24), MIT or Apache-2.0, Nullus157 | features `tokio`, `gzip`, `zstd`, `brotli` (default features off): `tokio::bufread` encoders (`with_quality`, `Level::Precise`) and decoders over an `AsyncBufRead`; `GzipDecoder::multiple_members`; `ZstdDecoder::new_for_http` (the window bounded as RFC 8878 asks of HTTP). Its codecs are `compression-codecs` 0.4.49 over flate2 1.1.11 (miniz_oxide 0.9.1, pure Rust), zstd 0.14.5 (zstd-sys 2.2.0, libzstd 1.6.0, built with `cc`; BSD-3-Clause) and brotli 9.1.3 with brotli-decompressor 6.4.0 (Dropbox, pure Rust; BSD-3-Clause and MIT) | compressible documents: decoding as they stream, deriving variants (see *The fetcher*, *Compression*) |
+| ruzstd | 0.9.1 (2026-10-11), MIT | a zstd decoder in pure Rust (`decoding::StreamingDecoder`, an `io::Read`), so Miri runs it, unlike zstd's C library; feature `std`, default features off; checked on 2026-12-04 | conda's shard index and shards, decoded within the protocol, at most 64 MiB each |
 | listenfd | 1.0.2 (2025-01-19) | reads `LISTEN_FDS` (and `LISTEN_PID`), validates each descriptor as a TCP socket, marks it close-on-exec; the `unsafe` stays in that crate (cachedaddy forbids its own) | systemd socket activation |
 | rustix | 1.1.6, already in the build through tempfile | feature `time`: `clock_gettime(ClockId::Monotonic)`, safe, on Linux through raw system calls (no libc) | `MONOTONIC_USEC` for sd_notify; the datagram itself is std's `UnixDatagram` (`SocketAddrExt::from_abstract_name` for `@` names) |
 | sd-notify | 0.5.0, MIT or Apache-2.0 | pure Rust over libc; opens a socket per message; its variants that unset `NOTIFY_SOCKET` are `unsafe` (`remove_var`) | not used: the protocol is a few lines, and only the clock needs `unsafe`, which rustix keeps |
