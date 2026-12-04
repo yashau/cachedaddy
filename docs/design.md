@@ -354,7 +354,9 @@ rounds:
 | nginx | 53,600-56,100 | 9,200-10,400 + 36,400-41,800 | 13,600 + 36,200 |
 | cachedaddy at 4964d4b | 23,500 (44%) | 80,000 + 48,000 | 97,800 + 39,900 |
 | cachedaddy at 0baf138 | 30,800 (57%) | 63,100 + 36,500 | 63,300 + 21,400 |
-| cachedaddy now | 31,400 (56%) | 61,700 + 36,800 | 57,000 + 21,300 |
+| cachedaddy at 01b96ac | 31,400 (56%) | 61,700 + 36,800 | 57,000 + 21,300 |
+| cachedaddy at 18b2e99 | 33,400-35,000 | 42,700-53,700 + 32,800-39,500 | 51,700 + 22,400 |
+| cachedaddy now | 32,300-36,100 | 39,900-53,800 + 35,200-45,600 | 43,800 + 22,700 |
 
 What changed: the access line's JSON is written by a formatter of the core's own into a
 thread-local buffer, byte for byte `tracing-subscriber`'s format, and reaches stdout through a
@@ -367,12 +369,21 @@ attributes share interned strings rather than reference counts every core writes
 matched against patterns without a vector, the `Cache-Control`, `ETag` and base URL are written
 without `format!`, and the lookup shares its entry and skips the reordering of a hot one (above,
 *Hot index*); a tenth fewer instructions per request, within the rounds' spread in requests per
-CPU-second. The kernel's
+CPU-second. Since 18b2e99 (per-thread metric counts, *Metrics on the hot path*, came before it),
+a hit's response fields are made once per entry rather than per request (*Hot index*), the
+plain HTTP/1 path writes its `date` field last from a string made once a second per thread
+and keeps a handler's own `Content-Length` rather than inserting another, and a request head is
+copied once, its target and field values views of that copy rather than an allocation each:
+15% fewer instructions per request. On that build VM the cycles per request and nginx's own
+requests per CPU-second (34,500 to 52,700 within an hour) varied too much from round to round
+to show the change; by instructions per request (user + kernel), nginx's 51,000 are now 77% of
+cachedaddy's 66,500, against 68% before. The kernel's
 share is now below nginx's (one `recvfrom`, one `preadv2` and one `sendto` per hit, where nginx
 also opens and `sendfile`s); the gap is user space, about 60,000 cycles to nginx's 9,000: the hit
-path's lookups, pins and read marks (about a fifth of it), the router and the response's
-`HeaderMap`, the OpenTelemetry measurements (a hash, a map lookup and a lock per instrument per
-request), allocation and the runtime's scheduling. A small
+path's lookups, pins and read marks (about a fifth of it), the access line (about a quarter of
+the user-space instructions: its fields gathered through `tracing`, then the JSON), the router,
+the clone of the entry's response fields and the request's `HeaderMap`, allocation and the
+runtime's scheduling. A small
 request's latency while 32 large downloads ran on the same server was as nginx's (TLS p99 3.9 to
 7.6 ms against 5.2 to 6.9; plain 7.9 to 8.3 against 7.5 to 8.0, both at the link's limit).
 
@@ -1466,7 +1477,14 @@ touching the store. The store mostly sees misses and periodic flushes. It is an 
 by the memory cap (see *The fetcher*); an entry evicted from it is still in the store. The order is
 approximate: a use of an entry already among the newest quarter of the order leaves it in place,
 so a hot entry costs no reordering, and it can then go before at most that quarter of the index,
-never before the older rest. A hit shares the index's copy of an entry rather than copying it.
+never before the older rest. A hit shares the index's copy of an entry rather than copying it,
+and the response fields its hits send: made on the entry's first hit (the stored fields parsed,
+the core's own taken out, then `ETag`, `Last-Modified`, `Accept-Ranges` and `Content-Length`,
+in the order they always went out), kept with the entry (one copy for a plan that rewrites it,
+whose `ETag` is the digest's, one for a plan that does not), and copied by each hit, which sets
+only what changes with time or with the request: `Cache-Control` (the protocol's, for what is
+left of the entry's freshness), a stale answer's `Warning`, a range's length. The memory cap
+counts an entry's stored fields twice for it.
 
 **Touches.** Last-used times are collected in memory and flushed in one batch every 60 s
 (`[touches] interval`), and at shutdown. A crash loses at most one interval of touches, which
@@ -6638,7 +6656,7 @@ on one network segment (`tests/e2e/ipv6.sh`):
 
 | Signal | Default | When configured |
 |---|---|---|
-| Logs | JSON (or pretty) to stdout, one access line per request with trace id (`[log] access = false` leaves them out) | OTLP logs; Loki: the server's own lines at the exporter's level, and only failed requests' access lines unless its `access` says more (see *Exporters*) |
+| Logs | JSON (or pretty) to stdout, one access line per request with trace id at `info`, fewer below it (see *Log levels*; `[log] access = false` leaves them out) | OTLP logs; Loki: the server's own lines at the exporter's level, and only failed requests' access lines unless its `access` says more (see *Exporters*) |
 | Metrics | Prometheus `/metrics`; JSON stats API | OTLP metrics |
 | Traces | off | OTLP, sampling configurable; W3C context sent upstream |
 | Errors | logged | Sentry, with module, upstream and trace id; panics caught |
@@ -6760,8 +6778,8 @@ fresh one.
 
 | Mode | What it emits |
 |---|---|
-| `error` | failures that lose work or refuse a request: a request that failed, a store or upstream that cannot be used, a panic |
-| `warning` (or `warn`) | also what an operator should look at though serving goes on: a refused reload, a failed export, a full disk, a changed log level |
+| `error` | failures that lose work or refuse a request: a request that failed (its access line too), a store or upstream that cannot be used, a panic |
+| `warning` (or `warn`) | also what an operator should look at though serving goes on: a refused request's access line (a 4xx), a refused reload, a failed export, a full disk, a changed log level |
 | `info` (default) | also the access line of every request (target `cachedaddy::access`) and the process's life: starting, listening, reloads, draining |
 | `debug` | also detail for finding a problem: connections closed early or refused by an allowlist, fetches streamed between replicas, an admin request allowed |
 
@@ -6769,9 +6787,24 @@ fresh one.
 advanced form (`warn,cachedaddy::access=info` keeps the access lines at `warning`); a bare word
 that is not a mode is refused, since it is more often a misspelt mode than a target.
 
-The access lines are `info`, so `warning` and `error` leave them off stdout; `[log] access = false`
-leaves them off at every level. Exporters see what the process's level passes, then filter by
-their own `level` and `access` (see *Exporters*): at `warning`, no access line reaches them.
+**Access lines follow the level.** They are `info` lines, but against a level below `info` each
+counts at the level its status gives:
+
+| Request | Counts at | Its line at `error` | `warning` | `info`, `debug` |
+|---|---|---|---|---|
+| failed: a 5xx, a client that left before the response head (`client_gone`), a body that did not go out whole (`complete` false), or `result` `error` | `error` | yes | yes | yes |
+| refused: any other 4xx (a 404, a 401 challenge, a 403, a 429) | `warning` | no | yes | yes |
+| anything else (a 2xx, a 304, a 3xx) | `info` | no | no | yes |
+
+"Failed" is defined once, in the core, and is the same test an exporter's `access = "errors"`
+ships by. `[log] access = false` leaves every access line off stdout at every level. Filter
+directives (the advanced form) decide for themselves: `warn,cachedaddy::access=info` keeps every
+access line, `info,cachedaddy::access=warn` none. Exporters see what the process's level passes,
+then weigh each access line the same way against their own `level`, then by their `access` (see
+*Exporters*): an exporter at `warning` with the default `access = "errors"` ships the failed
+requests' lines. The level filter cannot see a status, so below `info` it passes the access lines'
+call site and one filter shared by stdout and the exporters weighs each line by its fields; at
+`info` and `debug` that costs one comparison per line, with nothing allocated.
 
 **Changing it while running.** `serve --log-level` overrides the configuration, on every reload
 too. A reload (SIGHUP) applies a changed `[log] level`. `POST /log-level?level=debug&for=10m` on the
@@ -6808,8 +6841,8 @@ so every exporter runs on one bounded path (R37):
 
 - **Collection.** A `tracing` layer beside the stdout one turns events into log records and the
   core's own spans (target `cachedaddy::span`) into span records; it sees what `[log] level`
-  passes (the access lines too, whatever `[log] access` says: each exporter's own `access`
-  chooses them, below). Spans are never created unless an exporter is configured, and never reach
+  passes (the access lines too, whatever `[log] access` says: each exporter's own `level` and
+  `access` choose them, below). Spans are never created unless an exporter is configured, and never reach
   stdout, whose lines stay as they are. Metrics come from an OpenTelemetry periodic reader per
   exporter that takes them, on the same instruments as `/metrics`, cumulative, at the exporter's
   interval. The layer and the readers only `try_send` into the exporter's queue for that signal;
@@ -6830,8 +6863,10 @@ so every exporter runs on one bounded path (R37):
   id, before it formats a field or allocates a record: a line no exporter ships costs a few
   comparisons. Each line an exporter's `access` leaves out is counted in
   `cachedaddy.exporter.access_filtered` (by `exporter`), so its operators see what they are not
-  shipping. Every other line follows the exporter's level alone; stdout keeps every access line
-  unless `[log] access = false`.
+  shipping. Before its `access`, an exporter's `level` weighs an access line as the process's
+  does (*Log levels*): at `warning` it takes the failed and refused requests' lines, at `error`
+  the failed ones'; a line its level leaves out is not counted. Every other line follows the
+  exporter's level alone.
 - **Sending.** One task per exporter and signal takes up to `batch_size` records, or what has
   arrived after `batch_interval`, has the plugin encode them, and posts each push with the core's
   own HTTP client (rustls, the Mozilla roots plus `ca_file`; HTTP/2 by prior knowledge or ALPN
@@ -7235,7 +7270,7 @@ secrets as `"<redacted>"` (or `"<redacted, read from /path>"`, see *Secrets from
 
 | Section | Keys |
 |---|---|
-| `[log]` | `format`: `json` (default) or `pretty`, overridden by `serve --log-format`; `level`: a mode, `debug`, `info` (default), `warning` (or `warn`) or `error` (`trace` too, for developers), or as an advanced use `tracing` filter directives (`info,cachedaddy::fetch=debug`); overridden by `serve --log-level`, applied by a reload, and changed for a while by `POST /log-level` (see *Log levels*); `access` (default `true`): whether stdout gets the access lines when the level shows them (exporters choose theirs with their own `access`) |
+| `[log]` | `format`: `json` (default) or `pretty`, overridden by `serve --log-format`; `level`: a mode, `debug`, `info` (default), `warning` (or `warn`) or `error` (`trace` too, for developers), or as an advanced use `tracing` filter directives (`info,cachedaddy::fetch=debug`); overridden by `serve --log-level`, applied by a reload, and changed for a while by `POST /log-level` (see *Log levels*); `access` (default `true`): whether stdout gets the access lines the level shows: every one at `info` and `debug`, the failed and refused (4xx) requests' at `warning`, the failed ones' at `error` (see *Log levels*; exporters choose theirs with their own `level` and `access`) |
 | `[limits]` | `memory`: the memory cap (default `1GiB`); `max_size`: the global storage budget (optional) |
 | `[admin]` | `address` (default `127.0.0.1:9464`, local only); `allow`; `auth` (`[[auth]]` names: credentials for all but the probes) and `auth_failures` (as a listener's). Serves `/livez`, `/readyz`, `/startupz`, `/metrics`, `/stats`, `/stats/top`, `/openapi.json`, `/openapi`, and with `auth` `POST /purge` and `POST /log-level`; never a client listener's address |
 | `[docs]` | `llms_txt` (default `true`): `/llms.txt` on the client listeners; `openapi` (default `true`): `/openapi.json` and `/openapi` on the client listeners and the admin listener. See *Self-description* |
@@ -8353,7 +8388,9 @@ behind features; conformance suites are one crate every plugin's tests use.
   instructions, per large hit 74,966 to 75,516, per fill 116,610,602 to 116,639,915 (beside
   SHA-256, 4,289,011 to 4,309,440); at most 0.75% apart (what is left varies with the time a run
   takes: the `date` field formatted once a second, the runtime's timer wheel). The 2% threshold is
-  nearly three times that. A large hit costs what a small one does, as `sendfile` should make it;
+  nearly three times that. The counts differ between CPUs (the C library picks its copy and
+  string routines by what the CPU offers), which is why the base is counted in the same job as
+  the head, never against numbers from another machine. A large hit costs what a small one does, as `sendfile` should make it;
   a fill is 116.6 million, 112.3 million of it SHA-256, since the filesystem store hashes each blob
   again as it writes it, to check its digest.
   CI's `insn` job runs it on every pull request that touches a crate the bench links (by `cargo

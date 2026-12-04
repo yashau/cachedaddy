@@ -15,6 +15,7 @@
 //!   is sent, until a deadline.
 
 mod bridge;
+mod floor;
 mod layer;
 mod send;
 
@@ -39,6 +40,7 @@ use tracing_subscriber::Layer as _;
 
 use crate::settings::{AccessLines, Export};
 
+pub use floor::{AccessFloor, Floored};
 pub use layer::{ACCESS, SPANS};
 pub(crate) use layer::{end, random, traceparent};
 
@@ -282,8 +284,9 @@ impl Hub {
     }
 
     /// Queues a log line at `level` for every exporter taking it. `access` is what decides an
-    /// access line's fate, `None` for any other line. The record is made only if some exporter
-    /// takes it; an access line an exporter's `access` leaves out is counted.
+    /// access line's fate, `None` for any other line: its level is the one its status gives
+    /// ([`Access::level`]). The record is made only if some exporter takes it; an access line an
+    /// exporter's `access` leaves out is counted.
     pub(crate) fn log(
         &self,
         level: Level,
@@ -292,6 +295,7 @@ impl Hub {
     ) {
         let mut maker = Some(record);
         let mut line = None;
+        let level = access.map_or(level, Access::level);
         for sink in self.sinks() {
             if sink.takes.logs.is_none_or(|taken| level > taken) {
                 continue;

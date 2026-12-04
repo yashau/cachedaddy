@@ -237,7 +237,16 @@ pub(crate) fn parse(bytes: &[u8]) -> Parsed {
         Some(1) => Version::HTTP_11,
         _ => return Parsed::HandOff,
     };
-    let Some(Ok(uri)) = request.path.map(http::Uri::try_from) else {
+    // The head copied once: the target and each value are views of it, not copies of their own.
+    let shared = Bytes::copy_from_slice(&bytes[..len]);
+    let view = |part: &[u8]| {
+        let start = part.as_ptr().addr() - bytes.as_ptr().addr();
+        shared.slice(start..start + part.len())
+    };
+    let Some(Ok(uri)) = request
+        .path
+        .map(|path| http::Uri::from_maybe_shared(view(path.as_bytes())))
+    else {
         return Parsed::HandOff;
     };
     let mut headers = http::HeaderMap::with_capacity(request.headers.len());
@@ -246,7 +255,7 @@ pub(crate) fn parse(bytes: &[u8]) -> Parsed {
         let Ok(name) = HeaderName::from_bytes(field.name.as_bytes()) else {
             return Parsed::HandOff;
         };
-        let Ok(value) = HeaderValue::from_bytes(field.value) else {
+        let Ok(value) = HeaderValue::from_maybe_shared(view(field.value)) else {
             return Parsed::HandOff;
         };
         if name == header::CONTENT_LENGTH {
@@ -312,7 +321,7 @@ async fn respond(
     let declared = parts
         .headers
         .get(header::CONTENT_LENGTH)
-        .and_then(|value| value.to_str().ok()?.parse::<u64>().ok());
+        .and_then(declared_length);
     let no_body = *method == Method::HEAD
         || status.is_informational()
         || status == StatusCode::NO_CONTENT
@@ -335,36 +344,7 @@ async fn respond(
             .any(|value| has_token(value, "close"));
 
     let headers = &mut parts.headers;
-    headers.remove(header::TRANSFER_ENCODING);
-    match framing {
-        Framing::Length(len) => {
-            headers.insert(header::CONTENT_LENGTH, HeaderValue::from(len));
-        }
-        Framing::Chunked => {
-            headers.remove(header::CONTENT_LENGTH);
-            headers.insert(
-                header::TRANSFER_ENCODING,
-                HeaderValue::from_static("chunked"),
-            );
-        }
-        Framing::Close => {
-            headers.remove(header::CONTENT_LENGTH);
-        }
-        Framing::None => {}
-    }
-    headers.remove(header::CONNECTION);
-    match (version, keep_alive) {
-        (Version::HTTP_11, false) => {
-            headers.insert(header::CONNECTION, HeaderValue::from_static("close"));
-        }
-        (Version::HTTP_10, true) => {
-            headers.insert(header::CONNECTION, HeaderValue::from_static("keep-alive"));
-        }
-        _ => {}
-    }
-    if !headers.contains_key(header::DATE) {
-        headers.insert(header::DATE, date());
-    }
+    let dated = frame(headers, framing, declared, version, keep_alive);
     // Room for a small file's span after the head, so it needs no allocation of its own.
     let small_file = match framing {
         Framing::Length(len) if len < SMALL as u64 => body
@@ -374,7 +354,13 @@ async fn respond(
         _ => None,
     };
     let room = small_file.as_ref().map_or(0, |&(_, _, len)| len);
-    let mut head = encode_head(version, status, headers, usize::try_from(room).unwrap_or(0));
+    let mut head = encode_head(
+        version,
+        status,
+        headers,
+        !dated,
+        usize::try_from(room).unwrap_or(0),
+    );
 
     match framing {
         Framing::None => {
@@ -621,10 +607,62 @@ fn read_after(head: &mut Vec<u8>, file: &File, start: u64, len: u64) -> bool {
 }
 
 /// The response head, with room for `room` bytes more.
+/// A `Content-Length` as it may go out unchanged: digits only (`u64`'s parser takes a `+`).
+fn declared_length(value: &HeaderValue) -> Option<u64> {
+    let digits = value.as_bytes();
+    if digits.is_empty() || !digits.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    std::str::from_utf8(digits).ok()?.parse().ok()
+}
+
+/// Sets the fields that frame a response in `headers`: its length or chunking, and
+/// `Connection`. Says whether it has a `Date` already.
+fn frame(
+    headers: &mut http::HeaderMap,
+    framing: Framing,
+    declared: Option<u64>,
+    version: Version,
+    keep_alive: bool,
+) -> bool {
+    headers.remove(header::TRANSFER_ENCODING);
+    match framing {
+        // A handler's own length (a hit's) is kept as it is.
+        Framing::Length(len) if declared == Some(len) => {}
+        Framing::Length(len) => {
+            headers.insert(header::CONTENT_LENGTH, HeaderValue::from(len));
+        }
+        Framing::Chunked => {
+            headers.remove(header::CONTENT_LENGTH);
+            headers.insert(
+                header::TRANSFER_ENCODING,
+                HeaderValue::from_static("chunked"),
+            );
+        }
+        Framing::Close => {
+            headers.remove(header::CONTENT_LENGTH);
+        }
+        Framing::None => {}
+    }
+    headers.remove(header::CONNECTION);
+    match (version, keep_alive) {
+        (Version::HTTP_11, false) => {
+            headers.insert(header::CONNECTION, HeaderValue::from_static("close"));
+        }
+        (Version::HTTP_10, true) => {
+            headers.insert(header::CONNECTION, HeaderValue::from_static("keep-alive"));
+        }
+        _ => {}
+    }
+    // Written last by `encode_head` rather than inserted: the map need not grow for it.
+    headers.contains_key(header::DATE)
+}
+
 fn encode_head(
     version: Version,
     status: StatusCode,
     headers: &http::HeaderMap,
+    date: bool,
     room: usize,
 ) -> Vec<u8> {
     let mut head = Vec::with_capacity(64 + headers.len() * 48 + room);
@@ -643,15 +681,20 @@ fn encode_head(
         head.extend_from_slice(value.as_bytes());
         head.extend_from_slice(b"\r\n");
     }
+    if date {
+        head.extend_from_slice(b"date: ");
+        with_date(|now| head.extend_from_slice(now));
+        head.extend_from_slice(b"\r\n");
+    }
     head.extend_from_slice(b"\r\n");
     head
 }
 
-/// The `date` field: now, formatted once a second per thread.
-fn date() -> HeaderValue {
+/// Calls `then` with the `date` field's value: now, formatted once a second per thread.
+fn with_date(then: impl FnOnce(&[u8])) {
     use std::cell::RefCell;
     thread_local! {
-        static CACHED: RefCell<(u64, Option<HeaderValue>)> = const { RefCell::new((0, None)) };
+        static CACHED: RefCell<(u64, String)> = const { RefCell::new((0, String::new())) };
     }
     let now = SystemTime::now();
     let second = now
@@ -659,16 +702,11 @@ fn date() -> HeaderValue {
         .map_or(0, |since| since.as_secs());
     CACHED.with(|cached| {
         let mut cached = cached.borrow_mut();
-        if cached.0 != second || cached.1.is_none() {
-            let value = HeaderValue::from_str(&httpdate::fmt_http_date(now))
-                .unwrap_or_else(|_| HeaderValue::from_static(""));
-            *cached = (second, Some(value));
+        if cached.0 != second || cached.1.is_empty() {
+            *cached = (second, httpdate::fmt_http_date(now));
         }
-        cached
-            .1
-            .clone()
-            .unwrap_or_else(|| HeaderValue::from_static(""))
-    })
+        then(cached.1.as_bytes());
+    });
 }
 
 #[cfg(test)]

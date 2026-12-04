@@ -478,9 +478,9 @@ pub struct Export {
     /// private collector's CA.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ca_file: Option<PathBuf>,
-    /// Which access lines it ships, if it takes logs at `info`: decided before a line is queued,
-    /// and those left out are counted (`cachedaddy.exporter.access_filtered`). Other log lines
-    /// follow the exporter's level alone.
+    /// Which access lines its level passes it ships (each counts at its status's level): decided
+    /// before a line is queued, and those left out are counted
+    /// (`cachedaddy.exporter.access_filtered`). Other log lines follow the exporter's level alone.
     pub access: AccessLines,
     /// With `access = "all"`, the share of requests whose line is shipped, from 0.0 to 1.0, by
     /// trace id (as a trace sampled by the same ratio is, so a kept line's trace is kept too).

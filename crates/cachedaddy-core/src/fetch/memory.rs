@@ -11,7 +11,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime};
 
-use cachedaddy_api::{Entry, EntryKey, Touch};
+use cachedaddy_api::{EntryKey, Touch};
 use tokio::sync::Notify;
 use tokio::time::Instant;
 
@@ -25,7 +25,7 @@ const TOUCH_OVERHEAD: u64 = 96;
 pub(crate) enum Cached {
     /// A stored entry, as the metadata store has it; shared, so a hit takes it without copying
     /// its fields.
-    Entry(Arc<Entry>),
+    Entry(Arc<super::hot::Hot>),
     /// Upstream answered this status (404 or 410, or a final 401 or 403 its protocol answers
     /// with a 4xx); remembered until `until`.
     Negative {
@@ -111,7 +111,8 @@ impl Drop for Reservation {
 fn entry_bytes(key: &EntryKey, cached: &Cached) -> u64 {
     let fields = match cached {
         Cached::Entry(entry) => {
-            entry
+            // Twice: the head its hits share holds them again (see `hot`).
+            2 * entry
                 .headers
                 .iter()
                 .map(|(name, value)| name.len() + value.len() + 16)
@@ -356,13 +357,13 @@ impl Memory {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
     use std::time::{Duration, SystemTime};
 
     use cachedaddy_api::{CacheKey, CacheName, Digest, Entry, EntryKey, Headers, Validators};
     use tokio::time::Instant;
 
-    use super::{Cached, ENTRY_OVERHEAD, Memory};
+    use super::super::hot::Hot;
+    use super::{Cached, ENTRY_OVERHEAD, Memory, entry_bytes};
 
     fn key(n: usize) -> EntryKey {
         EntryKey {
@@ -372,7 +373,7 @@ mod tests {
     }
 
     fn entry() -> Cached {
-        Cached::Entry(Arc::new(Entry {
+        Cached::Entry(Hot::new(Entry {
             digest: Digest::from_bytes([0; 32]),
             size: 1,
             headers: Headers::new(),
@@ -385,6 +386,17 @@ mod tests {
 
     /// Bytes one test entry takes.
     const ONE: u64 = ENTRY_OVERHEAD + 8;
+
+    #[test]
+    fn an_entry_s_fields_count_twice_for_the_head_its_hits_share() {
+        let Cached::Entry(bare) = entry() else {
+            unreachable!()
+        };
+        let mut fielded = Hot::into_entry(bare);
+        fielded.headers.append("content-type", "text/plain");
+        let fields = entry_bytes(&key(0), &Cached::Entry(Hot::new(fielded)));
+        assert_eq!(fields - entry_bytes(&key(0), &entry()), 2 * (12 + 10 + 16));
+    }
 
     #[test]
     fn a_hit_among_the_newest_quarter_keeps_its_place() {
