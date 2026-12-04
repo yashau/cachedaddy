@@ -54,9 +54,9 @@ async fn a_zone_id_skips_the_lookup_and_content_is_quoted() {
     let txt = record("_acme-challenge.cache.example.test.", "example.test.");
     let id = provider.create(txt.clone()).await.unwrap();
     assert!(
-        fake.calls().iter().all(
-            |call| !call.starts_with("GET /client/v4/zones ") && call != "GET /client/v4/zones"
-        ),
+        fake.calls()
+            .iter()
+            .all(|call| !call.starts_with("GET /client/v4/zones?")),
         "{:?}",
         fake.calls()
     );
@@ -81,7 +81,8 @@ async fn a_zone_the_token_cannot_see_is_named() {
         .await
         .unwrap_err();
     assert!(
-        matches!(&error, Error::Invalid(m) if m.contains("no zone other.test")),
+        matches!(&error, Error::Invalid(m) if m.contains("no zone holding _acme-challenge.other.test")
+            && m.contains("looked for other.test, _acme-challenge.other.test")),
         "{error:?}"
     );
 }
@@ -103,5 +104,34 @@ async fn cloudflare_s_errors_are_named() {
     assert!(
         text.contains("403") && text.contains("10000 Authentication error"),
         "{text}"
+    );
+}
+
+#[tokio::test]
+async fn the_zone_is_found_by_walking_up_the_record_s_name() {
+    // The token sees only the challenge zone; the resolvers named its parent (a split view).
+    let fake = FakeCloudflare::start("challenge.example.net");
+    let provider = Cloudflare::new(config(&fake)).unwrap();
+    let txt = record("cache.challenge.example.net.", "example.net.");
+    let id = provider.create(txt.clone()).await.unwrap();
+    assert_eq!(fake.values("cache.challenge.example.net"), ["the-value"]);
+    // The core's zone first, then the record's own name down: never a name it is not under.
+    let lookups: Vec<String> = fake
+        .calls()
+        .into_iter()
+        .filter(|call| call.starts_with("GET /client/v4/zones?"))
+        .collect();
+    assert_eq!(
+        lookups,
+        [
+            "GET /client/v4/zones?name=example.net",
+            "GET /client/v4/zones?name=cache.challenge.example.net",
+            "GET /client/v4/zones?name=challenge.example.net",
+        ]
+    );
+    provider.delete(txt, id).await.unwrap();
+    assert_eq!(
+        fake.values("cache.challenge.example.net"),
+        Vec::<String>::new()
     );
 }

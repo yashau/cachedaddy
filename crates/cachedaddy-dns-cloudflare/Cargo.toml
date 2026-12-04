@@ -8,11 +8,19 @@ license.workspace = true
 repository.workspace = true
 publish.workspace = true
 
+[features]
+# A fake of Cloudflare's API (`fake`) for other crates' tests.
+testing = ["dep:cachedaddy-conformance", "dep:hyper", "tokio/net", "tokio/rt"]
+
 [dependencies]
 bytes.workspace = true
 cachedaddy-api.workspace = true
+# The fake's port and tasks, for `testing`.
+cachedaddy-conformance = { workspace = true, optional = true }
 http.workspace = true
 http-body-util.workspace = true
+# The fake's server, for `testing`.
+hyper = { workspace = true, features = ["http1", "server"], optional = true }
 # HTTPS to the API: hyper over rustls on `ring` (no aws-lc-rs), Mozilla's roots.
 hyper-rustls = { workspace = true, features = ["http1", "http2", "ring", "tls12"] }
 hyper-util = { workspace = true, features = ["client-legacy", "http1", "http2", "tokio"] }

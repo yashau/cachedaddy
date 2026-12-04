@@ -156,7 +156,42 @@ async fn route_53_s_errors_are_named() {
         .await
         .unwrap_err();
     assert!(
-        matches!(&unknown, Error::Invalid(m) if m.contains("no hosted zone other.test.")),
+        matches!(&unknown, Error::Invalid(m) if m.contains("no hosted zone holding _acme-challenge.other.test.")
+            && m.contains("looked for other.test., _acme-challenge.other.test.")),
         "{unknown:?}"
+    );
+}
+
+#[tokio::test]
+async fn the_hosted_zone_is_found_by_walking_up_the_record_s_name() {
+    // Route 53 holds only the challenge zone; the resolvers named its parent (a split view).
+    let fake = FakeRoute53::start("challenge.example.net.");
+    let provider = Route53::new(config(&fake), keys(SECRET)).unwrap();
+    let record = TxtRecord {
+        name: "cache.challenge.example.net.".to_owned(),
+        zone: "example.net.".to_owned(),
+        value: "v".to_owned(),
+    };
+    let id = provider.create(record.clone()).await.unwrap();
+    assert_eq!(fake.values("cache.challenge.example.net."), ["v"]);
+    // The core's zone first, then the record's own name down; a zone listed after the name
+    // asked for (Route 53 lists from `dnsname` on) is not taken for it.
+    let lookups: Vec<String> = fake
+        .calls()
+        .into_iter()
+        .filter(|call| call.contains("hostedzonesbyname"))
+        .collect();
+    assert_eq!(lookups.len(), 3, "{lookups:?}");
+    for (call, name) in lookups.iter().zip([
+        "example.net.",
+        "cache.challenge.example.net.",
+        "challenge.example.net.",
+    ]) {
+        assert!(call.contains(&format!("dnsname={name}&")), "{call}");
+    }
+    provider.delete(record, id).await.unwrap();
+    assert_eq!(
+        fake.values("cache.challenge.example.net."),
+        Vec::<String>::new()
     );
 }

@@ -6,7 +6,8 @@
 //! nameservers, so the provider declares [`Dns01Needs::reports_propagation`] and the core skips
 //! its own check. Removing it `UPSERT`s the set without the value, or `DELETE`s the set when the
 //! value was its last. The hosted zone is `hosted_zone_id`, or found with
-//! `ListHostedZonesByName` from the zone the core found. Requests are signed with Signature
+//! `ListHostedZonesByName`: the zone the core found, then each other name the record is under,
+//! longest first. Requests are signed with Signature
 //! Version 4 ([`sigv4`], tested against AWS's published suite) rather than through the AWS
 //! SDK, which would bring its own HTTP and TLS stacks and dozens of crates for four API calls.
 //!
@@ -457,35 +458,46 @@ impl Route53 {
         })
     }
 
-    /// The hosted zone's id: `hosted_zone_id`, or found by the zone's name.
-    async fn zone(&self, zone: &str) -> Result<String> {
+    /// The hosted zone's id: `hosted_zone_id`, or found by name (`ListHostedZonesByName`): the
+    /// zone the core found, then each other name the record is under, longest first
+    /// ([`TxtRecord::zone_candidates`]); the first Route 53 has.
+    async fn zone(&self, record: &TxtRecord) -> Result<String> {
         if let Some(id) = &self.config.hosted_zone_id {
             return Ok(id.trim_start_matches("/hostedzone/").to_owned());
         }
-        let name = zone.to_ascii_lowercase();
-        let answer = self
-            .call(
-                Method::GET,
-                "hostedzonesbyname",
-                &[
-                    ("dnsname".to_owned(), name.clone()),
-                    ("maxitems".to_owned(), "1".to_owned()),
-                ],
-                None,
-            )
-            .await
-            .map_err(|failure| failure.into_error(&format!("look up the hosted zone {name}")))?;
-        xml::elements(&answer, "HostedZone")
-            .into_iter()
-            .find(|z| xml::text(z, "Name").is_some_and(|n| n.eq_ignore_ascii_case(&name)))
-            .and_then(|z| xml::text(z, "Id"))
-            .map(|id| id.trim_start_matches("/hostedzone/").to_owned())
-            .ok_or_else(|| {
-                Error::Invalid(format!(
-                    "Route 53 has no hosted zone {name} these credentials can see; set \
-                     hosted_zone_id or allow route53:ListHostedZonesByName"
-                ))
-            })
+        let candidates = record.zone_candidates();
+        for name in &candidates {
+            let answer = self
+                .call(
+                    Method::GET,
+                    "hostedzonesbyname",
+                    &[
+                        ("dnsname".to_owned(), name.clone()),
+                        ("maxitems".to_owned(), "1".to_owned()),
+                    ],
+                    None,
+                )
+                .await
+                .map_err(|failure| {
+                    failure.into_error(&format!("look up the hosted zone {name}"))
+                })?;
+            // Route 53 lists the zones from `dnsname` on: the first is another zone when it has
+            // none of that name.
+            if let Some(id) = xml::elements(&answer, "HostedZone")
+                .into_iter()
+                .find(|z| xml::text(z, "Name").is_some_and(|n| n.eq_ignore_ascii_case(name)))
+                .and_then(|z| xml::text(z, "Id"))
+            {
+                debug!(record = %record.name, zone = %name, "found the hosted zone");
+                return Ok(id.trim_start_matches("/hostedzone/").to_owned());
+            }
+        }
+        Err(Error::Invalid(format!(
+            "Route 53 has no hosted zone holding {} that these credentials can see (looked for \
+             {}); set hosted_zone_id or allow route53:ListHostedZonesByName",
+            fqdn(&record.name),
+            candidates.join(", ")
+        )))
     }
 
     /// The TXT record set at `name`, if any.
@@ -619,7 +631,7 @@ impl Dns01Provider for Route53 {
 
     fn create(&self, record: TxtRecord) -> BoxFuture<'_, Result<RecordId>> {
         Box::pin(async move {
-            let zone = self.zone(&fqdn(&record.zone)).await?;
+            let zone = self.zone(&record).await?;
             let name = fqdn(&record.name);
             let change = {
                 let _one = self.changes.lock().await;
@@ -667,8 +679,8 @@ impl Dns01Provider for Route53 {
     }
 }
 
-#[cfg(test)]
-mod fake;
+#[cfg(any(test, feature = "testing"))]
+pub mod fake;
 
 #[cfg(test)]
 mod conformance;

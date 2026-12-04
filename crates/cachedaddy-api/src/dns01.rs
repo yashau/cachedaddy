@@ -64,6 +64,39 @@ pub struct TxtRecord {
     pub value: String,
 }
 
+impl TxtRecord {
+    /// The zones a provider that looks its zone up by name tries, in order, each fully
+    /// qualified with its trailing dot: [`TxtRecord::zone`] first (what the core found from the
+    /// SOA), then every other name `name` is under, longest first, down to two labels.
+    ///
+    /// The provider takes the first its service holds and its credentials can see. So the zone
+    /// is still found where the service's zone differs from the one the resolvers named (a view
+    /// of the zone split between inside and outside, a sub-zone kept at the provider as a zone of
+    /// its own), and only names `name` is under are asked about: when the challenge name's CNAME
+    /// leads into a zone of its own, the provider never asks for the zone the certificate's
+    /// names are in, which its credentials need not see.
+    #[must_use]
+    pub fn zone_candidates(&self) -> Vec<String> {
+        let fqdn = |name: &str| {
+            let mut name = name.trim_end_matches('.').to_ascii_lowercase();
+            name.push('.');
+            name
+        };
+        let zone = fqdn(&self.zone);
+        let name = fqdn(&self.name);
+        let mut candidates = vec![zone.clone()];
+        let mut rest = name.as_str();
+        // Down to two labels ("example.org."): a provider holds no top-level domain.
+        while rest.matches('.').count() >= 2 {
+            if rest != zone {
+                candidates.push(rest.to_owned());
+            }
+            rest = rest.split_once('.').map_or("", |(_, parent)| parent);
+        }
+        candidates
+    }
+}
+
 /// The provider's own handle on a record it created, such as Cloudflare's record id. Opaque to
 /// the core.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -105,5 +138,41 @@ impl Dns01Needs {
     pub const fn rolling(mut self, values: u8) -> Self {
         self.rolling = Some(values);
         self
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::TxtRecord;
+
+    fn record(name: &str, zone: &str) -> TxtRecord {
+        TxtRecord {
+            name: name.to_owned(),
+            zone: zone.to_owned(),
+            value: String::new(),
+        }
+    }
+
+    #[test]
+    fn zone_candidates_start_with_the_core_s_zone_then_walk_up_the_name() {
+        // A challenge name whose CNAME leads into a challenge zone: only names it is under,
+        // never the zone of the certificate's names.
+        assert_eq!(
+            record("cache.challenge.example.net.", "challenge.example.net.").zone_candidates(),
+            [
+                "challenge.example.net.",
+                "cache.challenge.example.net.",
+                "example.net."
+            ]
+        );
+        // The resolvers named the parent; the provider may hold the sub-zone.
+        assert_eq!(
+            record("_acme-challenge.cache.example.org", "Example.ORG").zone_candidates(),
+            [
+                "example.org.",
+                "_acme-challenge.cache.example.org.",
+                "cache.example.org."
+            ]
+        );
     }
 }

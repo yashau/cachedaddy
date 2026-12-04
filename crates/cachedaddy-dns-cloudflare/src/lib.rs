@@ -3,8 +3,11 @@
 //!
 //! Challenge records are TXT records made and removed through Cloudflare's API (v4) with an API
 //! token: `POST /zones/{zone}/dns_records`, `DELETE /zones/{zone}/dns_records/{id}`. The zone is
-//! `zone_id` if given, else looked up by the zone name the core found (`GET /zones?name=`). The
-//! token needs `Zone:DNS:Edit` on the zone (and `Zone:Zone:Read` without `zone_id`). Cloudflare's
+//! `zone_id` if given, else looked up by name (`GET /zones?name=`): the zone the core found, then
+//! each other name the record is under, longest first, the first the token can see. The token
+//! needs `Zone:DNS:Edit` on the zone (and `Zone:Zone:Read` without `zone_id`), and only on the
+//! zone the record goes in: when `_acme-challenge` is a CNAME into a challenge zone, a token
+//! for that zone alone. Cloudflare's
 //! tokens cannot be narrower than a zone, so a token here can change every record of it; a
 //! delegated challenge zone (design.md, *Delegating `_acme-challenge`*) keeps that credential off
 //! the cache.
@@ -305,27 +308,41 @@ impl Cloudflare {
         })
     }
 
-    /// The zone's id: `zone_id`, or looked up by the zone name the core found.
-    async fn zone(&self, zone: &str) -> Result<String> {
+    /// The zone's id: `zone_id`, or looked up by name (`GET /zones?name=`): the zone the core
+    /// found, then each other name the record is under, longest first
+    /// ([`TxtRecord::zone_candidates`]); the first the token can see. Only names the record is
+    /// under are asked about, so a token that sees nothing but a challenge zone is enough.
+    async fn zone(&self, record: &TxtRecord) -> Result<String> {
         if let Some(id) = &self.config.zone_id {
             return Ok(id.clone());
         }
-        let name = zone.trim_end_matches('.');
-        let result = self
-            .call(Method::GET, &format!("/zones?name={name}"), None)
-            .await
-            .map_err(|failure| failure.into_error(&format!("look up the zone {name}")))?;
-        result
-            .as_array()
-            .and_then(|zones| zones.first())
-            .and_then(|zone| zone["id"].as_str())
-            .map(str::to_owned)
-            .ok_or_else(|| {
-                Error::Invalid(format!(
-                    "Cloudflare has no zone {name} the token can see; set zone_id or check the \
-                     token's Zone:Zone:Read permission"
-                ))
-            })
+        let candidates = record.zone_candidates();
+        for candidate in &candidates {
+            let name = candidate.trim_end_matches('.');
+            let result = self
+                .call(Method::GET, &format!("/zones?name={name}"), None)
+                .await
+                .map_err(|failure| failure.into_error(&format!("look up the zone {name}")))?;
+            // A zone the token cannot see is not listed: Cloudflare answers an empty list.
+            if let Some(id) = result
+                .as_array()
+                .and_then(|zones| zones.first())
+                .and_then(|zone| zone["id"].as_str())
+            {
+                debug!(record = %record.name, zone = %name, "found the Cloudflare zone");
+                return Ok(id.to_owned());
+            }
+        }
+        Err(Error::Invalid(format!(
+            "Cloudflare has no zone holding {} that the token can see (looked for {}); set \
+             zone_id or check the token's Zone:Zone:Read permission",
+            record.name.trim_end_matches('.'),
+            candidates
+                .iter()
+                .map(|zone| zone.trim_end_matches('.'))
+                .collect::<Vec<_>>()
+                .join(", ")
+        )))
     }
 
     /// The id of the TXT record with `value` at `name`, if Cloudflare has one.
@@ -366,7 +383,7 @@ fn chain(error: &(dyn std::error::Error + 'static)) -> String {
 impl Dns01Provider for Cloudflare {
     fn create(&self, record: TxtRecord) -> BoxFuture<'_, Result<RecordId>> {
         Box::pin(async move {
-            let zone = self.zone(&record.zone).await?;
+            let zone = self.zone(&record).await?;
             let name = record.name.trim_end_matches('.');
             let body = json!({
                 "type": "TXT",
@@ -438,8 +455,8 @@ impl Dns01Provider for Cloudflare {
     }
 }
 
-#[cfg(test)]
-mod fake;
+#[cfg(any(test, feature = "testing"))]
+pub mod fake;
 
 #[cfg(test)]
 mod conformance;

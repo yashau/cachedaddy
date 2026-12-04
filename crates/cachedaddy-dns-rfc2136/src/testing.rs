@@ -1,11 +1,14 @@
-//! A small authoritative DNS server for tests: one zone, answering queries over UDP and TCP and
-//! taking RFC 2136 updates over TCP, checked with TSIG by hickory-proto's verifier and answered
-//! signed. It stands in for BIND or Knot in process; the real servers are tested on the test
-//! machines.
+//! A small authoritative DNS server for tests: one zone or several, answering queries over UDP
+//! and TCP and taking RFC 2136 updates over TCP, checked with TSIG by hickory-proto's verifier
+//! and answered signed. It stands in for BIND or Knot in process; the real servers are tested on
+//! the test machines.
 //!
-//! It answers what a DNS-01 order asks: the zone's SOA (in the answer for the apex, in the
-//! authority section below it), its NS (`ns.<zone>`) and that name's A record, CNAMEs it is
-//! given, and TXT records added by updates.
+//! It answers what a DNS-01 order asks: each zone's SOA (in the answer for the apex, in the
+//! authority section below it), its NS (`ns.<zone>`) and that name's A record (127.0.0.1, or
+//! what [`Zone::addresses`] says), CNAMEs it is given, and TXT records added by updates. A query
+//! for another type at a CNAME is answered as a recursive resolver would: the CNAME, then what
+//! its target holds when the target is in one of its zones. So it can also stand in for the
+//! resolver a CA validates through, for a challenge name whose CNAME leads into another zone.
 
 use std::collections::BTreeMap;
 use std::net::{Ipv4Addr, SocketAddr};
@@ -28,6 +31,9 @@ pub struct Zone {
     pub txt: BTreeMap<String, Vec<String>>,
     /// CNAMEs by owner name (lowercase, with its dot): the target.
     pub cnames: BTreeMap<String, String>,
+    /// The address of a zone's nameserver `ns.<zone>` by that name (lowercase, with its dot);
+    /// 127.0.0.1 when absent.
+    pub addresses: BTreeMap<String, Ipv4Addr>,
     /// Updates are answered REFUSED while set.
     pub refuse: bool,
     /// How many updates were applied.
@@ -41,7 +47,7 @@ pub struct Zone {
 pub struct FakeDns {
     /// Where it listens, the same port on UDP and TCP.
     pub address: SocketAddr,
-    /// Its zone, with its dot.
+    /// Its (first) zone, with its dot.
     pub zone: Name,
     /// Its state.
     pub state: Arc<Mutex<Zone>>,
@@ -85,8 +91,24 @@ impl FakeDns {
     ///
     /// If it cannot bind.
     pub async fn start(zone: &str, key: Option<Key>) -> Self {
-        let mut zone = Name::from_ascii(zone).expect("a zone name");
-        zone.set_fqdn(true);
+        Self::start_zones(&[zone], key).await
+    }
+
+    /// Starts a server for each of `zones`, as [`FakeDns::start`] does for one.
+    ///
+    /// # Panics
+    ///
+    /// If it cannot bind, or `zones` is empty.
+    pub async fn start_zones(zones: &[&str], key: Option<Key>) -> Self {
+        let zones: Vec<Name> = zones
+            .iter()
+            .map(|zone| {
+                let mut zone = Name::from_ascii(zone).expect("a zone name");
+                zone.set_fqdn(true);
+                zone
+            })
+            .collect();
+        let zone = zones.first().expect("a zone").clone();
         // The same port on TCP and UDP: a TCP port the system chose, whose UDP twin may be taken,
         // in which case another one is chosen.
         let (port, tcp, udp) = loop {
@@ -97,7 +119,7 @@ impl FakeDns {
         };
         let state = Arc::new(Mutex::new(Zone::default()));
         let server = Arc::new(Server {
-            zone: zone.clone(),
+            zones,
             key: key.map(|key| key.signer()),
             state: Arc::clone(&state),
         });
@@ -178,8 +200,11 @@ fn key(name: &str) -> String {
     name
 }
 
+/// How many CNAMEs a query is followed through.
+const MAX_CNAMES: usize = 8;
+
 struct Server {
-    zone: Name,
+    zones: Vec<Name>,
     key: Option<TSigner>,
     state: Arc<Mutex<Zone>>,
 }
@@ -225,17 +250,22 @@ impl Server {
         }
     }
 
-    fn soa(&self) -> Record {
-        let ns = Name::from_ascii("ns")
-            .unwrap()
-            .append_domain(&self.zone)
-            .unwrap();
+    /// The zone holding `name`: the longest of its zones that does.
+    fn zone_of(&self, name: &Name) -> Option<&Name> {
+        self.zones
+            .iter()
+            .filter(|zone| zone.zone_of(name))
+            .max_by_key(|zone| zone.num_labels())
+    }
+
+    fn soa(zone: &Name) -> Record {
+        let ns = Name::from_ascii("ns").unwrap().append_domain(zone).unwrap();
         let admin = Name::from_ascii("hostmaster")
             .unwrap()
-            .append_domain(&self.zone)
+            .append_domain(zone)
             .unwrap();
         Record::from_rdata(
-            self.zone.clone(),
+            zone.clone(),
             60,
             RData::SOA(SOA::new(ns, admin, 1, 3600, 600, 86_400, 60)),
         )
@@ -250,61 +280,71 @@ impl Server {
             answer.metadata.response_code = ResponseCode::FormErr;
             return answer.to_vec().unwrap();
         };
-        let name = query.name().clone();
-        if !self.zone.zone_of(&name) {
+        let mut name = query.name().clone();
+        if self.zone_of(&name).is_none() {
             answer.metadata.response_code = ResponseCode::Refused;
             return answer.to_vec().unwrap();
         }
-        let ns = Name::from_ascii("ns")
-            .unwrap()
-            .append_domain(&self.zone)
-            .unwrap();
-        let owner = key(&name.to_ascii());
         let state = self.lock();
-        let mut found = false;
-        if let Some(target) = state.cnames.get(&owner) {
-            found = true;
+        // CNAMEs first: the CNAME itself, then, for any other type, on to its target while the
+        // target is in one of the zones.
+        for _ in 0..MAX_CNAMES {
+            let Some(target) = state.cnames.get(&key(&name.to_ascii())) else {
+                break;
+            };
+            let target = Name::from_ascii(target).unwrap();
             answer.add_answer(Record::from_rdata(
                 name.clone(),
                 60,
-                RData::CNAME(CNAME(Name::from_ascii(target).unwrap())),
+                RData::CNAME(CNAME(target.clone())),
             ));
-        } else {
-            match query.query_type() {
-                RecordType::TXT => {
-                    for value in state.txt.get(&owner).into_iter().flatten() {
-                        found = true;
-                        let txt = TXT::try_new(std::iter::once(value.as_bytes().to_vec())).unwrap();
-                        answer.add_answer(Record::from_rdata(name.clone(), 60, RData::TXT(txt)));
-                    }
-                }
-                RecordType::SOA if name.eq_ignore_root(&self.zone) => {
-                    found = true;
-                    answer.add_answer(self.soa());
-                }
-                RecordType::NS if name.eq_ignore_root(&self.zone) => {
-                    found = true;
-                    answer.add_answer(Record::from_rdata(
-                        name.clone(),
-                        60,
-                        RData::NS(NS(ns.clone())),
-                    ));
-                }
-                RecordType::A if name.eq_ignore_root(&ns) => {
-                    found = true;
-                    answer.add_answer(Record::from_rdata(
-                        name.clone(),
-                        60,
-                        RData::A(A(Ipv4Addr::LOCALHOST)),
-                    ));
-                }
-                _ => {}
+            if query.query_type() == RecordType::CNAME || self.zone_of(&target).is_none() {
+                return answer.to_vec().unwrap();
             }
+            name = target;
+        }
+        let zone = self.zone_of(&name).expect("a name in a zone").clone();
+        let ns = Name::from_ascii("ns")
+            .unwrap()
+            .append_domain(&zone)
+            .unwrap();
+        let owner = key(&name.to_ascii());
+        let mut found = false;
+        match query.query_type() {
+            RecordType::TXT => {
+                for value in state.txt.get(&owner).into_iter().flatten() {
+                    found = true;
+                    let txt = TXT::try_new(std::iter::once(value.as_bytes().to_vec())).unwrap();
+                    answer.add_answer(Record::from_rdata(name.clone(), 60, RData::TXT(txt)));
+                }
+            }
+            RecordType::SOA if name.eq_ignore_root(&zone) => {
+                found = true;
+                answer.add_answer(Self::soa(&zone));
+            }
+            RecordType::NS if name.eq_ignore_root(&zone) => {
+                found = true;
+                answer.add_answer(Record::from_rdata(
+                    name.clone(),
+                    60,
+                    RData::NS(NS(ns.clone())),
+                ));
+            }
+            RecordType::A if name.eq_ignore_root(&ns) => {
+                found = true;
+                let address = state
+                    .addresses
+                    .get(&owner)
+                    .copied()
+                    .unwrap_or(Ipv4Addr::LOCALHOST);
+                answer.add_answer(Record::from_rdata(name.clone(), 60, RData::A(A(address))));
+            }
+            _ => {}
         }
         if !found {
             // The SOA tells a resolver which zone the name is in.
-            answer.add_authority(self.soa());
-            let exists = name.eq_ignore_root(&self.zone)
+            answer.add_authority(Self::soa(&zone));
+            let exists = name.eq_ignore_root(&zone)
                 || name.eq_ignore_root(&ns)
                 || state.txt.contains_key(&owner);
             if !exists {
@@ -364,15 +404,21 @@ impl Server {
             Ok(context) => context,
             Err(answer) => return answer,
         };
-        let zone_ok = request.queries.first().is_some_and(|zone| {
-            zone.name().eq_ignore_root(&self.zone) && zone.query_type() == RecordType::SOA
+        let zone = request.queries.first().and_then(|zone| {
+            (zone.query_type() == RecordType::SOA)
+                .then(|| {
+                    self.zones
+                        .iter()
+                        .find(|held| held.eq_ignore_root(zone.name()))
+                })
+                .flatten()
         });
-        if !zone_ok {
+        let Some(zone) = zone else {
             return signed(
                 Message::error_msg(id, OpCode::Update, ResponseCode::NotZone),
                 context,
             );
-        }
+        };
         let mut state = self.lock();
         if state.refuse {
             drop(state);
@@ -382,7 +428,7 @@ impl Server {
             );
         }
         for record in &request.authorities {
-            if !self.zone.zone_of(&record.name) {
+            if self.zone_of(&record.name) != Some(zone) {
                 drop(state);
                 return signed(
                     Message::error_msg(id, OpCode::Update, ResponseCode::NotZone),

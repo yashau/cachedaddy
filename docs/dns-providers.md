@@ -49,6 +49,11 @@ The contract:
   can say when every one of its nameservers has it (Route 53's `GetChange` reaching `INSYNC`),
   wait for that and declare `Dns01Needs::new().reports_propagation()`. The core then skips its
   own check.
+- **Finding the zone.** A service that keeps its zones by name tries
+  `record.zone_candidates()` in turn and takes the first its credentials can see: the zone the
+  core found, then each other name the record is under, longest first. Only those names are
+  asked about, so when `_acme-challenge` is a CNAME into a challenge zone of its own,
+  credentials for that zone alone are enough (Cloudflare and Route 53 do this).
 - **Values** are ACME's: 43 characters of base64url. The kit's are the same (`dns01::value`),
   since some services, acme-dns among them, take nothing else.
 - **Typed errors** (`cachedaddy_api::Error`), each message naming the service's own answer:

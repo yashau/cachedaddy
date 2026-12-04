@@ -2,6 +2,9 @@
 //! fake authoritative server (signed with TSIG) that Pebble validates against: a wildcard
 //! certificate issued and served, renewed and swapped in while handshakes run, a refused update
 //! keeping the certificate served, and two replicas sharing one store with only one ordering.
+//! Also a name and its wildcard issued through `_acme-challenge`'s CNAME into a challenge zone of
+//! its own, at the fakes of Cloudflare's and Route 53's APIs, whose credentials see only that
+//! zone.
 //!
 //! Each test starts a Pebble of its own, so these run only where `CACHEDADDY_TEST_PEBBLE` names
 //! the `pebble` binary (`mise run test:acme`, in CI); elsewhere they pass without doing anything.
@@ -127,7 +130,12 @@ impl Lab {
             algorithm: Algorithm::HmacSha256,
             secret: (0..32).collect(),
         };
-        let dns = FakeDns::start("example.test", Some(key.clone())).await;
+        // The certificate's zone, and a challenge zone a CNAME may lead into.
+        let dns = FakeDns::start_zones(
+            &["example.test", "challenge.example.net"],
+            Some(key.clone()),
+        )
+        .await;
         // Pebble's own HTTPS certificate, which the manager trusts through `ca_file`.
         let tls = rcgen::generate_simple_self_signed(vec![
             "localhost".to_owned(),
@@ -742,4 +750,137 @@ async fn a_provider_that_reports_propagation_is_not_second_guessed() {
             .unwrap()
     );
     manager.shutdown().await;
+}
+
+/// Where `_acme-challenge.cache.example.test`'s CNAME leads.
+const TARGET: &str = "cache.challenge.example.net.";
+
+/// A hook putting a provider's changes into the lab's DNS server, where Pebble looks.
+fn serve_in(dns: &FakeDns) -> impl Fn(&str, Vec<String>) + Send + Sync + 'static {
+    let state = Arc::clone(&dns.state);
+    move |name, values| {
+        let mut name = name.to_ascii_lowercase();
+        if !name.ends_with('.') {
+            name.push('.');
+        }
+        let mut zone = state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if values.is_empty() {
+            zone.txt.remove(&name);
+        } else {
+            zone.txt.insert(name, values);
+        }
+    }
+}
+
+/// Issues `cache.example.test` and `*.cache.example.test` with `provider`, whose service holds
+/// only the challenge zone and serves its changes in the lab's DNS, through the CNAME; checks
+/// both names are served, and that nothing is left at the target.
+async fn issue_through_the_cname(lab: &Lab, provider: Arc<dyn Dns01Provider>) {
+    lab.dns
+        .lock()
+        .cnames
+        .insert(format!("{CHALLENGE}."), TARGET.to_owned());
+    let metadata = lab.metadata().await;
+    let manager = lab
+        .manager_of(
+            &metadata,
+            &coordinator(),
+            None,
+            lab.acme(),
+            provider,
+            cachedaddy_acme::PICK_UP,
+        )
+        .await;
+    assert!(
+        wait_for(Duration::from_secs(60), || manager.all_issued()).await,
+        "no certificate in 60 s; failures: {:?}; Pebble's log:\n{}",
+        State::new(Arc::clone(&metadata))
+            .failures("main")
+            .await
+            .unwrap(),
+        lab.log()
+    );
+    let address = serve(&manager).await;
+    let root = lab.root().await;
+    let serial = handshake(address, &root, "cache.example.test")
+        .await
+        .unwrap();
+    assert_eq!(
+        handshake(address, &root, "pkg.cache.example.test").await,
+        Ok(serial)
+    );
+    manager.shutdown().await;
+    // Nothing went to the certificate's own zone, and nothing is left at the target.
+    assert_eq!(lab.dns.txt(CHALLENGE), Vec::<String>::new());
+    assert_eq!(lab.dns.txt(TARGET), Vec::<String>::new());
+    assert_eq!(lab.dns.lock().updates, 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_name_and_its_wildcard_are_issued_through_a_cname_at_cloudflare() {
+    use cachedaddy_dns_cloudflare::fake::{FakeCloudflare, TOKEN};
+    let Some(lab) = Lab::start(Duration::from_hours(24 * 90)).await else {
+        return;
+    };
+    // The token sees the challenge zone only.
+    let cloudflare = FakeCloudflare::start("challenge.example.net");
+    cloudflare.on_change(serve_in(&lab.dns));
+    let provider = cachedaddy_dns_cloudflare::Cloudflare::new(cachedaddy_dns_cloudflare::Config {
+        api_token: Secret::new(TOKEN.to_owned()),
+        zone_id: None,
+        ttl: 60,
+        timeout: HumanDuration(Duration::from_secs(5)),
+        endpoint: cloudflare.endpoint.clone(),
+    })
+    .unwrap();
+    issue_through_the_cname(&lab, Arc::new(provider)).await;
+    let calls = cloudflare.calls();
+    // Two records added at the target and both deleted; no zone but the challenge zone asked for.
+    assert_eq!(
+        calls.iter().filter(|c| c.starts_with("POST ")).count(),
+        2,
+        "{calls:?}"
+    );
+    assert_eq!(
+        calls.iter().filter(|c| c.starts_with("DELETE ")).count(),
+        2,
+        "{calls:?}"
+    );
+    assert!(
+        calls
+            .iter()
+            .filter(|c| c.starts_with("GET /client/v4/zones?"))
+            .all(|c| c == "GET /client/v4/zones?name=challenge.example.net"),
+        "{calls:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_name_and_its_wildcard_are_issued_through_a_cname_at_route_53() {
+    use cachedaddy_dns_route53::fake::{ACCESS_KEY, FakeRoute53, SECRET};
+    let Some(lab) = Lab::start(Duration::from_hours(24 * 90)).await else {
+        return;
+    };
+    let route53 = FakeRoute53::start("challenge.example.net.");
+    route53.on_change(serve_in(&lab.dns));
+    let provider = cachedaddy_dns_route53::Route53::new(
+        toml::from_str(&format!("endpoint = \"{}\"", route53.endpoint)).unwrap(),
+        cachedaddy_dns_route53::sigv4::Credentials {
+            access_key_id: ACCESS_KEY.to_owned(),
+            secret_access_key: SECRET.to_owned(),
+            session_token: None,
+        },
+    )
+    .unwrap();
+    issue_through_the_cname(&lab, Arc::new(provider)).await;
+    let calls = route53.calls();
+    assert!(
+        calls
+            .iter()
+            .filter(|c| c.contains("hostedzonesbyname"))
+            .all(|c| c.contains("dnsname=challenge.example.net.&")),
+        "{calls:?}"
+    );
 }
