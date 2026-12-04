@@ -53,8 +53,10 @@ commit message; a listed file brought under the limit has its entry removed.
 - Every harness, rig, fake upstream and load script lives in `tests/e2e`, `tests/load` or
   `tests/lab`, generic and parameterised, with pinned versions and secrets made at run time.
   Scratch files stay out of the repository and out of a RAM-backed `/tmp`.
-- **Miri** is not in the gate: `mise run test:miri` runs the pure unit tests, daily on main. A test
-  that cannot run under Miri gets `#[cfg_attr(miri, ignore = "why")]`.
+- **Miri** is not in the local gate: `mise run test:miri` runs the pure unit tests. CI runs it on
+  every pull request that touches library code, the manifests or the toolchain pins (a required
+  part of `ci`), and daily on main. A test that cannot run under Miri gets
+  `#[cfg_attr(miri, ignore = "why")]`.
 - **Fuzzing:** every parser of untrusted input has a target in `fuzz/` (a protocol plugin as
   `fuzz_targets/proto_<name>.rs`). `mise run fuzz:run <target> [seconds]` runs one; locally, run a
   few seconds at most and `cargo clean` afterwards. Seeds are written for the purpose, never

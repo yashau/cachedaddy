@@ -1,19 +1,21 @@
 name: Miri
 
-# Undefined-behaviour check of the pure unit tests (`mise run test:miri`), apart from the gate so
-# the gate stays fast. Miri interprets the tests, 10 to 100 times slower than native.
+# Undefined-behaviour check of the pure unit tests (`mise run test:miri`), apart from the local
+# gate so the gate stays fast. Miri interprets the tests, 10 to 100 times slower than native.
 #
-# Runs once a day on main, and by hand (workflow_dispatch: `gh workflow run miri.yml --ref
-# <branch>` checks a branch before it merges); never on pull requests or pushes. Warm, with every
-# compilation cached, it still took about five minutes (run 46255194656), nearly all of it Miri
-# interpreting the tests, which no cache shortens: on every pull request and every main push that
-# was most of the month's Actions minutes. The workspace forbids unsafe code, so what Miri can
-# find is UB in dependencies' unsafe code (and in how this code uses them) and in the pure logic;
-# a daily run catches it within a day of the merge. A scheduled run on a main that has not moved
-# since the last run on main that tested it stops at its first step. GitHub may drop a schedule (the
-# first one, on 2026-11-30, was never created), so ci.yml dispatches this workflow on a push to
-# main when its last run on main is over 26 hours old. Not a required check (the
-# ruleset requires `ci` alone). A failure on main opens (or comments on) the issue "Miri failed on
+# Pull requests and pushes run it in ci.yml (its `miri` job, required through `ci`) when the change
+# can move what it runs: library code, the manifests and lockfiles, the toolchain pins. Warm, with
+# every compilation cached, it takes about five minutes (run 46255194656), nearly all of it Miri
+# interpreting the tests, which no cache shortens; it runs beside the other jobs, so it adds little
+# to a pull request's wall time. This workflow runs it as well once a day on main, and by hand
+# (workflow_dispatch: `gh workflow run miri.yml --ref <branch>`): the daily run catches what no
+# change of this repository moved, such as a new nightly's Miri finding UB the old one missed in
+# the same code. The workspace forbids unsafe code, so what Miri can find is UB in dependencies'
+# unsafe code (and in how this code uses them) and in the pure logic. A scheduled run on a main
+# that has not moved since the last run on main that tested it stops at its first step. GitHub may
+# drop a schedule (the first one, on 2026-11-30, was never created), so housekeeping.yml dispatches
+# this workflow on a push to main when its last run on main is over 26 hours old. Not a required
+# check itself (the ruleset requires `ci` alone). A failure on main opens (or comments on) the issue "Miri failed on
 # main", assigned to FAILURE_ISSUE_ASSIGNEE; the next run on main that tests and passes closes it.
 on:
   # 02:37 UTC: off the hour, and outside 06:00-09:00 Pacific, when scheduled runs start late.
@@ -53,7 +55,7 @@ jobs:
       ran: ${{ steps.changed.outputs.run }}
     steps:
       # Before anything is installed: a scheduled run on a commit that a run on main already
-      # tested (scheduled, or dispatched by ci.yml's overdue check or by hand; passed or failed)
+      # tested (scheduled, or dispatched by housekeeping.yml's overdue check or by hand; passed or failed)
       # has nothing new to check. A failure stays reported in its issue until a new commit
       # passes, rather than being run again, and commented on, every day. A run by hand always
       # runs.
