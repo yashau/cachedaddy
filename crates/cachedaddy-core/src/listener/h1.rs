@@ -33,10 +33,9 @@ use http::header::{self, HeaderName, HeaderValue};
 use http::{Method, StatusCode, Version};
 use http_body::Body as _;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-use tokio::sync::watch;
 use tokio::time::{Instant, Sleep};
 
-use super::{Conn, IdleIo, Phase, Service};
+use super::{Conn, IdleIo, Phase, Service, Watch as PhaseWatch};
 use crate::body::{Body, RequestBody};
 use crate::linger::Linger;
 
@@ -72,14 +71,13 @@ pub(super) async fn serve(
     mut buffer: Vec<u8>,
     conn: &Arc<Conn>,
     service: &Arc<dyn Service>,
-    phase: &mut watch::Receiver<Phase>,
+    phase: &PhaseWatch,
 ) -> Ended {
-    // Made once for the connection, not per request: each would register with the phase's
-    // sender and the runtime's timers anew.
-    let mut stopping = std::pin::pin!(super::stopping_owned(phase.clone()));
+    // Made once for the connection, not per request: each would register with the runtime's
+    // timers anew.
     let mut timer = std::pin::pin!(tokio::time::sleep(conn.settings.header_timeout));
     loop {
-        let head = match read_head(io, &mut buffer, conn, stopping.as_mut(), timer.as_mut()).await {
+        let head = match read_head(io, &mut buffer, conn, phase, timer.as_mut()).await {
             Read::Head(head) => head,
             Read::Closed => {
                 // While draining, this waits until the client has every byte (see `linger`).
@@ -98,7 +96,7 @@ pub(super) async fn serve(
         else {
             return Ended::Closed;
         };
-        let running = *phase.borrow() == Phase::Running;
+        let running = phase.now() == Phase::Running;
         let keep_alive = head.keep_alive && running;
         let mut watch = Watch {
             buffer: &mut buffer,
@@ -154,7 +152,7 @@ async fn read_head(
     io: &mut IdleIo<Linger>,
     buffer: &mut Vec<u8>,
     conn: &Conn,
-    mut stopping: Pin<&mut impl std::future::Future<Output = ()>>,
+    phase: &PhaseWatch,
     mut timer: Pin<&mut Sleep>,
 ) -> Read {
     let settings = &conn.settings;
@@ -165,7 +163,7 @@ async fn read_head(
         // Between requests: a draining listener closes the connection now.
         tokio::select! {
             biased;
-            () = stopping.as_mut() => return Read::Closed,
+            () = phase.reached(Phase::Draining) => return Read::Closed,
             () = until(timer.as_mut(), deadline) => return Read::Closed,
             read = io.read_buf(buffer) => match read {
                 Ok(0) | Err(_) => return Read::Closed,
