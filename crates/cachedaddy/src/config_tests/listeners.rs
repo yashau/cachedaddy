@@ -33,10 +33,10 @@ name = "private"
 type = "dummy"
 hosts = ["private.example.org"]
 listeners = ["https"]
-auth = ["staff"]
+auth = ["local"]
 
 [[auth]]
-name = "staff"
+name = "local"
 type = "dummy"
 
 [blob]

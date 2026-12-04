@@ -202,11 +202,11 @@ async fn harness(settings: settings::Stats, start: SystemTime) -> Harness {
     }
 }
 
-fn office() -> settings::Stats {
+fn apps() -> settings::Stats {
     let mut settings = settings::Stats::default();
     settings
         .clients
-        .insert("office".to_owned(), vec![prefix("10.0.0.0/8")]);
+        .insert("apps".to_owned(), vec![prefix("10.0.0.0/8")]);
     settings
         .clients
         .insert("ci".to_owned(), vec![prefix("10.1.0.0/16")]);
@@ -283,7 +283,7 @@ fn client(name: &str) -> Dimension {
 #[tokio::test]
 #[cfg_attr(miri, ignore = "a redb store in a scratch directory")]
 async fn requests_count_per_cache_group_and_named_client() {
-    let h = harness(office(), t(10, 0, 5)).await;
+    let h = harness(apps(), t(10, 0, 5)).await;
     h.request("npm", Some("lodash"), "10.1.2.3", "hit", 100);
     h.request("npm", Some("lodash"), "10.9.9.9", "miss", 200);
     h.request("npm", Some("react"), "192.0.2.1", "coalesced", 300);
@@ -334,12 +334,12 @@ async fn requests_count_per_cache_group_and_named_client() {
     );
     let react = h.row(Period::Hour, hour, "npm", &group("react")).await;
     assert_eq!((react.requests, react.coalesced, react.stale), (3, 1, 1));
-    // The longest prefix names the client: 10.1/16 is ci, the rest of 10/8 office; an IPv4
+    // The longest prefix names the client: 10.1/16 is ci, the rest of 10/8 apps; an IPv4
     // client seen through a dual-stack socket is its IPv4 address.
     let ci = h.row(Period::Hour, hour, "npm", &client("ci")).await;
     assert_eq!((ci.requests, ci.hits, ci.revalidated), (4, 1, 1));
-    let office = h.row(Period::Hour, hour, "npm", &client("office")).await;
-    assert_eq!((office.requests, office.misses), (1, 1));
+    let apps = h.row(Period::Hour, hour, "npm", &client("apps")).await;
+    assert_eq!((apps.requests, apps.misses), (1, 1));
     let pypi = h.row(Period::Hour, hour, "pypi", &Dimension::Cache).await;
     assert_eq!((pypi.requests, pypi.hits, pypi.bytes_served), (1, 0, 5));
     // Every row went to the day too.
@@ -541,7 +541,7 @@ fn get<'a>(value: &'a Value, path: &str) -> &'a Value {
 #[tokio::test]
 #[cfg_attr(miri, ignore = "a redb store in a scratch directory")]
 async fn the_summary_counts_windows_and_what_is_not_flushed_yet() {
-    let h = harness(office(), t(10, 0, 0)).await;
+    let h = harness(apps(), t(10, 0, 0)).await;
     h.request("npm", Some("lodash"), "10.0.0.1", "hit", 100);
     h.at_flush(t(10, 1, 0)).await;
     // Unflushed: counted in every window as the current bucket's.
@@ -615,7 +615,7 @@ fn params(query: &str) -> Params {
 #[tokio::test]
 #[cfg_attr(miri, ignore = "a redb store in a scratch directory")]
 async fn a_series_has_a_point_per_bucket() {
-    let h = harness(office(), t(8, 30, 0)).await;
+    let h = harness(apps(), t(8, 30, 0)).await;
     h.request("npm", Some("@types/node"), "10.0.0.1", "hit", 10);
     h.at_flush(t(9, 0, 0)).await;
     h.request("npm", Some("@types/node"), "10.0.0.1", "miss", 20);
@@ -686,7 +686,7 @@ async fn a_series_has_a_point_per_bucket() {
     assert_eq!(points[29]["requests"], 4);
     let client = h
         .stats
-        .series(&params("period=day&client=office"))
+        .series(&params("period=day&client=apps"))
         .await
         .unwrap();
     schema(&client, "Series");
@@ -716,7 +716,7 @@ async fn a_series_has_a_point_per_bucket() {
 #[tokio::test]
 #[cfg_attr(miri, ignore = "a redb store in a scratch directory")]
 async fn top_lists_the_most_first() {
-    let h = harness(office(), t(10, 0, 0)).await;
+    let h = harness(apps(), t(10, 0, 0)).await;
     for (g, n, bytes) in [("a", 1, 900), ("b", 3, 30), ("c", 2, 20)] {
         for _ in 0..n {
             h.request("npm", Some(g), "10.0.0.1", "hit", bytes);
@@ -758,7 +758,7 @@ async fn top_lists_the_most_first() {
             )
         })
         .collect();
-    assert_eq!(names, [("npm", "office", 7), ("pypi", "ci", 1)]);
+    assert_eq!(names, [("npm", "apps", 7), ("pypi", "ci", 1)]);
     for (query, error) in [
         ("by=package", "by must be group or client"),
         ("window=1y", "window must be"),
@@ -851,7 +851,7 @@ fn the_accumulator_s_memory_bound_grows_with_groups_clients_and_caches() {
     // A cache's totals and 1000 groups at 2 KiB each: about 2 MiB a cache.
     assert_eq!(memory_bound(&defaults, 1), 1001 * 2048);
     assert_eq!(memory_bound(&defaults, 20), 20 * 1001 * 2048);
-    assert_eq!(memory_bound(&office(), 2), 2 * 1003 * 2048);
+    assert_eq!(memory_bound(&apps(), 2), 2 * 1003 * 2048);
     assert_eq!(memory_bound(&defaults, 0), 0);
 }
 
@@ -880,7 +880,7 @@ async fn store_entry(h: &Harness, cache: &str, key: &str, n: u8, size: u64, grou
 #[tokio::test]
 #[cfg_attr(miri, ignore = "a redb store in a scratch directory")]
 async fn top_and_the_summary_show_what_groups_and_caches_hold() {
-    let h = harness(office(), t(10, 0, 0)).await;
+    let h = harness(apps(), t(10, 0, 0)).await;
     // big: one 900-byte blob under two keys; many: three small blobs; pypi's b: one.
     store_entry(&h, "npm", "/big/1", 1, 900, Some("big")).await;
     store_entry(&h, "npm", "/big/2", 1, 900, Some("big")).await;

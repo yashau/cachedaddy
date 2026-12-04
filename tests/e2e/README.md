@@ -228,6 +228,49 @@ from the internet, most of it the toolchain (each fetch of the project is 12 MB)
   - a refused `cargo publish`.
 - `stop` disables the unit and deletes its data.
 
+## The RubyGems cache
+
+[rubygems.sh](rubygems.sh) runs on its own unit (`cachedaddy-rubygems`, plain HTTP on port
+18151, admin on `127.0.0.1:28151`, data in `/var/lib/cachedaddy-rubygems`): RubyGems.org at
+`/rubygems`. It needs `E2E_SERVER`, `E2E_CLIENT` and the binary; the client gets Ruby, Bundler
+and a compiler from its own distribution (apt). `E2E_RUBYGEMS_*` at its top change the port, the
+Gemfile's gems, the parallel run, Bundler's `--jobs` and the gem `minage` expects a young release
+of. Each run of the project fetches its gems and `/versions` (24 MB), so a whole round is a few
+hundred MB from the internet:
+
+```sh
+./rubygems.sh setup client direct fresh install source parallel revalidate gem extras minage stop
+```
+
+- `direct` runs `bundle install` for a Gemfile of Rails, Puma, sqlite3, Sidekiq and rspec-rails,
+  straight from RubyGems.org, into an empty Bundler home and path.
+- `install` runs `bundle install` through the cache as Bundler's mirror of RubyGems.org
+  (`bundle config set mirror.https://rubygems.org`), and compares every `.gem`'s sha256 and the
+  `Gemfile.lock` with the direct run's:
+  - cold, resolving with no lockfile;
+  - warm, frozen to the direct run's lockfile, which must make no upstream request.
+- `source` installs with the cache as the Gemfile's `source`.
+- `parallel` runs 16 cold frozen `bundle cache --no-install` at once (resolving and downloading
+  every gem as `bundle install` does, without building extensions), each with its own Bundler
+  home and path, compares each run's gems with the direct run's, and counts the upstream
+  fetches (answers with a body; a run past `index_ttl` may also revalidate, 304) against the
+  objects. Each Bundler holds about 265 MB: on a 4 GB client the OOM killer may take a few once
+  their gems are down, which the step reports apart.
+- `revalidate` installs twice with one Bundler home: the second asks `/versions` by range from
+  its copy's size, with its `ETag`, and the cache answers 206 or 304.
+- `gem` adds the cache with `gem sources --add` and installs a gem with `gem install`.
+- `extras` checks:
+  - `/versions` whole (its `ETag` the file's MD5, its `Repr-Digest` its SHA-256), by range (206
+    with the whole file's digest), and with its `ETag` (304);
+  - a gem against its info file's `checksum`;
+  - a missing gem's remembered 404;
+  - a refused `gem push`, push and yank (405) without asking upstream.
+- `minage` restarts the unit with a 3-day `[min_age]`: the young versions of a gem released often
+  (aws-sdk-core) are left out of its info file, whose `ETag` is still its MD5; `bundle lock`
+  resolves an older one, a pin of the newest fails, and its `.gem` is 404. The unit is restarted
+  without it.
+- `stop` disables the unit and deletes its data.
+
 ## The Composer cache
 
 [composer.sh](composer.sh) runs on its own unit (`cachedaddy-composer`, plain HTTP on port
@@ -474,6 +517,66 @@ warm run must make no upstream request. `parallel` runs 16 helm homes at once on
 and expects each index and chart fetched upstream once; `dependency` runs `helm dependency
 update` for a chart whose dependency names the cache as its repository.
 
+## The NuGet feed cache
+
+[nuget.sh](nuget.sh) runs on its own unit (`cachedaddy-nuget`, plain HTTP on port 18152, admin on
+`127.0.0.1:28152`, data in `/var/lib/cachedaddy-nuget`): one `nuget` cache of nuget.org at
+`/nuget`, every default. Its `client` step installs the .NET SDK (`E2E_NUGET_SDK`, 10.0.404 by
+default) on the client from Microsoft's release archive, its SHA-512 checked against Microsoft's
+release metadata, and writes a console project referencing Newtonsoft.Json, Serilog,
+Serilog.Sinks.Console, Polly and Microsoft.Extensions.Hosting with a lock file. The variables
+`E2E_NUGET_*` at its top change the port, the SDK, the packages and the parallel run. About
+200 MB from the internet, the SDK included:
+
+```sh
+./nuget.sh setup client direct fresh cold warm tools parallel stop
+```
+
+Every run has its own packages folder (`NUGET_PACKAGES`), HTTP cache and `DOTNET_CLI_HOME`, and a
+`nuget.config` with `<clear />` and one source, marked `allowInsecureConnections="true"` since the
+cache is reached over plain HTTP (the .NET 9 SDK and later refuse such a source otherwise, NU1302). `direct` restores, builds and runs the project
+straight from nuget.org and checks that each package's `x-ms-meta-sha512` there is the SHA-512 the
+SDK computed of it; `cold` and `warm` do the same through the cache with `HTTPS_PROXY` pointing at
+a closed port, so the SDK reaches nothing but the cache (the vulnerability audit included: no
+NU1900), and compare the lock file and every package's SHA-512 with the direct restore; the warm
+run must make no upstream request. `tools` makes a `nuget.config` with `dotnet new nugetconfig`,
+`dotnet nuget add source` and `remove source`, then runs `dotnet list package --outdated`
+(registrations), `dotnet package search` (search, passed through) and `dotnet nuget push`, which
+the cache refuses with 405. `parallel` runs 16 restores at once on an empty store and expects
+each object fetched upstream once.
+
+## The Terraform and OpenTofu registry cache
+
+[terraform.sh](terraform.sh) runs on its own unit (`cachedaddy-terraform`, HTTPS on port 18150
+with a test CA it makes, admin on `127.0.0.1:28150`, data in `/var/lib/cachedaddy-terraform`): a
+`terraform` cache at `/terraform` for registry.terraform.io and registry.opentofu.org, whose module
+sources on github.com point at a `git` cache at `/github`. The provider mirror protocol is HTTPS
+only, so the client trusts the test CA beside its system roots (`SSL_CERT_FILE`, and
+`GIT_SSL_CAINFO` for git's clone of a module). It needs mise on the client, which installs the CLIs
+(`E2E_TF_CLIS`, terraform and OpenTofu by default); `E2E_TF_HOST` is the name (or address) the
+client reaches the server at and the certificate names. The variables `E2E_TF_*` at its top change
+the port, the CLIs, the providers (aws, random and null by default), the registry module and the
+parallel run. About 1 GB from the internet, mostly the aws provider (some 150 MB per platform and
+registry):
+
+```sh
+./terraform.sh setup direct fresh cold warm parallel stop
+```
+
+Every `init` has its own data directory (`TF_DATA_DIR`) and CLI configuration
+(`TF_CLI_CONFIG_FILE`): `provider_installation { network_mirror { ... } }` and a `host` block for the
+registry's `modules.v1`, and through the cache `HTTPS_PROXY` points at a closed port, so the CLI and
+git reach nothing but the cache. `direct` inits straight from each CLI's registry and keeps the lock
+file; `cold` and `warm` init through the cache with no lock file and check its lock file holds one
+`h1:` per provider and only hashes the direct one has (a mirror install records the installed
+platform's hashes only, see design.md, *Terraform and OpenTofu*), then init again through the cache
+from the direct lock file and check it is left unchanged; each runs `validate`, which starts every
+provider. The warm run must make no request of the registries (the git cache revalidates a
+repository's refs after its own one-minute `refs_ttl`). `parallel` runs 16 cold inits at once, from
+one SSH session, on an empty store, without `validate` (16 aws providers at once do not fit a small
+client's memory), expects the same lock file from each and each object of the terraform cache
+fetched upstream once.
+
 ## The TUF repository cache
 
 [tuf.sh](tuf.sh) runs on its own unit (`cachedaddy-tuf`, plain HTTP on port 18110, admin on
@@ -580,14 +683,16 @@ fits in (well under GitHub's 60 requests an hour). Its other variables are at it
 [actions.sh](actions.sh) runs on its own unit (`cachedaddy-actions`, plain HTTP on port 18111,
 admin on `127.0.0.1:28111`, data in `/var/lib/cachedaddy-actions`): one `actions` cache at the
 root of `E2E_ACTIONS_HOST` with a fresh signing key and the `github` job-token validator, which
-fetches GitHub's real keys. The client runs a real self-hosted runner, patched with
+fetches GitHub's real keys and allows only the repository's owner (`E2E_ACTIONS_OWNER_ID`, by
+default looked up with `gh`). The client runs a real self-hosted runner, patched with
 [scripts/patch-actions-runner.sh](../../scripts/patch-actions-runner.sh), as its own user
 (`E2E_ACTIONS_RUNNER_USER`) in its own directory, registered to `E2E_ACTIONS_REPO` with a
 unique label and `--disableupdate`; GitHub runs [actions-workflow.yml](actions-workflow.yml) on
 it from throwaway branches, so every token is a real runtime token. It needs `E2E_SERVER`,
 `E2E_CLIENT`, the binary, `gh` authenticated as an admin of the repository (to mint the runner's
 registration and removal tokens, push the branches and read the runs) and a clone of it on the
-orchestrating machine (`E2E_ACTIONS_REPO_DIR`, by default the one the script is in). About 300 MB
+orchestrating machine (`E2E_ACTIONS_REPO_DIR`, by default the one the script is in), and Docker on
+the client, which the runner's user may use (the container jobs). About 300 MB
 of cache traffic on the local network and the runner release (about 200 MB) from GitHub:
 
 ```sh
@@ -597,13 +702,29 @@ E2E_ACTIONS_REPO=owner/name ./actions.sh setup runner run expired cleanup stop
 `run` pushes `<branch>-a`: it saves a 3 MB and a 150 MB cache (past 128 MiB the toolkit uploads
 in 64 MiB blocks, so `Put Block` and `Put Block List` are exercised), restores them by key and
 by restore key and checks their hashes, makes 16 lookups and downloads at once through the
-cache service's own calls and compares them, has a token with a forged signature refused, and
-uploads and downloads an artifact through the cache's forwarding to GitHub; then `<branch>-b`, a
+cache service's own calls and compares them, has a token with a forged signature refused and the
+job's own OIDC ID tokens (GitHub's same issuer and keys; the default audience and the runtime
+token's) refused, uploads and downloads an artifact through the cache's forwarding to GitHub,
+saves and restores in a job with `container:` and looks up from a container action (both through
+the patch script's job started hook); then `<branch>-b`, a
 sibling branch, which must find none of `-a`'s caches. A short job of `-a` keeps its token on
 the runner's disk (never in a log); `expired` waits until it is past its `exp` and the 60 s
 leeway (the job's one-minute timeout plus ten minutes after it was issued) and has it refused.
 `cleanup` deletes the branches and their runs (their artifact with them), unregisters the runner
 and deletes its user and directory; `stop` disables the unit and deletes its data.
+
+With replicas: `replicas` stops the unit and starts two replicas in its place (`<unit>-r1` and
+`-r2` on the next two ports, as the SSH user) on one S3 key prefix and PostgreSQL schema, signing
+with the unit's key, behind nginx on the unit's port sending each request to the next replica
+(no affinity, no retries, bodies streamed), so the runner's URL does not change. The store and
+database come from `E2E_ACTIONS_ENV` on the server (as `E2E_REP_ENV` for replicas.sh), TLS to
+PostgreSQL checked against `E2E_ACTIONS_TLS_NAME`; the server needs nginx. A `run` then spreads
+each upload over both replicas, and `replicas-check` shows which replica took each block, block
+list and finalize, and that none answered 5xx:
+
+```sh
+E2E_ACTIONS_TLS_NAME=<name> ./actions.sh setup runner replicas run replicas-check replicas-stop cleanup stop
+```
 
 ## The stats history
 

@@ -1,0 +1,7 @@
+GET /modules/registry.example.com/acme/net/aws/1.0.0/archive/0123456789abcdef/net.tar.gz?archive=tar.gz
+--
+
+--
+x-cachedaddy-upstream-get: ./net.tar.gz//modules/vpc?archive=tar.gz&checksum=sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc
+
+{"location": "https://registry.example.com/x"}
