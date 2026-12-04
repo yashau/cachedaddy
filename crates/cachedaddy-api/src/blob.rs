@@ -112,6 +112,16 @@ pub trait BlobStore: Send + Sync + Debug {
     fn space(&self) -> BoxFuture<'_, Result<Option<Space>>> {
         Box::pin(std::future::ready(Ok(None)))
     }
+
+    /// Whether a read already open keeps its bytes when the object is deleted under it, as an
+    /// open file outlives its unlink. With a metadata store one process holds at a time
+    /// ([`crate::MetadataStore::exclusive`]), nothing outside the process can then be reading
+    /// an orphan, so the evictor, short of room, deletes orphans of any age that nothing in the
+    /// process uses, instead of keeping those younger than `[eviction] orphan_grace_min`. The
+    /// default is no.
+    fn open_reads_outlive_delete(&self) -> bool {
+        false
+    }
 }
 
 /// A blob store's room ([`BlobStore::space`]): for a filesystem, the filesystem holding it.
