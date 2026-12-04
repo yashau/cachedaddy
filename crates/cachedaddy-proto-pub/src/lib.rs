@@ -15,20 +15,26 @@
 //!   against the `sha256` their URL names, which is the listing's, keyed with it, so a changed
 //!   archive is a new object; without one (older clients ask for the plain path), against the
 //!   listing's `archive_sha256`, read beside the fetch.
+//! - **A minimum release age** (`min_age`) dates each version by its `published` time, which
+//!   pub.dev sends and the spec does not name: listings are served without the held versions
+//!   (`latest` moved to the newest one left), and a held version's document and archive are
+//!   refused with 404. A version without `published` is never held.
 //! - **Writes** (publishing: anything but `GET` and `HEAD`) are 405, without asking upstream;
 //!   any other path is 404. Errors the cache answers itself are the spec's JSON error object.
 
+mod aged;
 mod config;
 mod describe;
 mod listing;
 mod path;
 
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use cachedaddy_api::{
-    BoxFuture, Bytes, CacheKey, Checksum, ChecksumDocument, Class, Digest, Document, Error,
-    Headers, Method, Plan, Request, Result, UpstreamRequest,
+    Aged, Artefact, BoxFuture, Bytes, CacheKey, Checksum, ChecksumDocument, Class, Digest,
+    Document, Error, Headers, Listing, Method, Plan, Releases, Request, Result, Source, Sourced,
+    UpstreamRequest,
 };
 
 pub use config::PubConfig;
@@ -226,6 +232,78 @@ impl cachedaddy_api::Protocol for Pub {
 
     fn compressible(&self, plan: &Plan) -> bool {
         matches!(plan.class, Class::Mutable { .. })
+    }
+
+    /// A listing and a version document list versions; an archive is one version's artefact,
+    /// dated by its package's listing.
+    fn aged(&self, request: &Request, _plan: &Plan) -> Option<Aged> {
+        if !matches!(request.method, Method::Get | Method::Head) {
+            return None;
+        }
+        let listing = |name: &str| {
+            Some(Aged::Listing(Listing {
+                package: name.to_owned(),
+                source: None,
+                view: String::new(),
+            }))
+        };
+        match path::target(&request.path, request.query.as_deref()).ok()? {
+            Target::Listing(name) => listing(name),
+            Target::Version(version) => listing(version.name),
+            Target::Archive(archive) => Some(Aged::Artefact(Artefact {
+                package: archive.name.to_owned(),
+                listing: Source::path(archive.listing()),
+                version: archive.version,
+                released: None,
+            })),
+            Target::Advisories(_) => None,
+        }
+    }
+
+    /// Each version's `published` time; one without is let through: the field is pub.dev's own.
+    fn release_times(
+        &self,
+        request: &Request,
+        document: &Document,
+        _sources: &[Sourced],
+        _cutoff: SystemTime,
+    ) -> Result<Releases> {
+        let versions = match path::target(&request.path, None)? {
+            Target::Version(_) => aged::version_times(&document.body)?,
+            _ => aged::listing_times(&document.body)?,
+        };
+        Ok(Releases {
+            versions,
+            more: Vec::new(),
+        })
+    }
+
+    /// A listing without its held versions; a held version's own document refused.
+    fn withhold(
+        &self,
+        request: &Request,
+        document: Document,
+        _sources: &[Sourced],
+        held: &[String],
+    ) -> Result<Document> {
+        if held.is_empty() {
+            return Ok(document);
+        }
+        match path::target(&request.path, None)? {
+            // The version the document names, which is what was dated, whatever its path says.
+            Target::Version(_)
+                if aged::version_times(&document.body)?
+                    .iter()
+                    .any(|(version, _)| held.contains(version)) =>
+            {
+                Err(Error::NotFound)
+            }
+            Target::Listing(_) => Ok(Document {
+                body: Bytes::from(aged::withhold_listing(&document.body, held)?),
+                headers: document.headers,
+            }),
+            _ => Ok(document),
+        }
     }
 
     /// An archive is one version of its package, for a cache's denylist.
