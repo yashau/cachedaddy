@@ -1007,6 +1007,26 @@ shows each family's "nothing left" holding the origin until its reset (5 s), war
 `forbidden` shows a 403 with `x-ratelimit-remaining: 0` held rather than remembered. `github` reads
 api.github.com's `x-ratelimit-remaining` into `cachedaddy_upstream_rate_limit_remaining`.
 
+### Budgets across replicas
+
+[shared-budgets.sh](shared-budgets.sh) starts a throwaway PostgreSQL on the server (its own data
+directory in `/var/lib/cachedaddy-sb`, loopback port 18234, a password made there), the same fake
+upstream (port 18233), and two replicas (`cachedaddy-sb1` and `cachedaddy-sb2`, ports 18231 and
+18232, admin on 28231 and 28232) sharing a schema of it, each with blobs of its own. The client
+sends the misses, alternating replicas, holding `E2E_CLIENT_LOCK`. It needs PostgreSQL's server
+binaries on the server (`E2E_SB_PGBIN`, default `/usr/lib/postgresql/18/bin`):
+
+```sh
+./shared-budgets.sh setup share lease failing stopped clean
+```
+
+`share` sends three times a budget of 20 an hour and sees exactly 20 fetched between the two
+replicas. `lease` sends 1920 against 1280 an hour: at most 1280 fetched, at most a lease's
+leftovers per replica fewer, in a small fraction as many `budget_take` calls. `failing` renames
+`budget_take` away: each replica warns once and counts alone (more than the budget, at most the
+budget per replica), and together again once it is back. `stopped` stops PostgreSQL: misses are
+answered 503 without asking the upstream.
+
 ## Purges
 
 [purge.sh](purge.sh) runs on its own unit (`cachedaddy-policy`, plain HTTP on port 18157, admin on
