@@ -4,20 +4,30 @@
 //! 127.0.0.1.
 #![cfg(all(feature = "meta-redb", feature = "blob-fs", feature = "proto-http"))]
 
+mod spawned;
+
 use std::io::{Read as _, Write as _};
-use std::net::{TcpListener, TcpStream};
+use std::net::{Ipv4Addr, SocketAddr, TcpStream};
 use std::os::unix::net::UnixDatagram;
 use std::path::Path;
-use std::process::{Child, Command, Stdio};
+use std::process::Command;
 use std::thread;
 use std::time::{Duration, Instant};
 
+use spawned::Spawned;
+
+/// The admin listener's address, with port 0.
+const ADMIN: Ipv4Addr = Ipv4Addr::LOCALHOST;
+/// The client listener's: another loopback address, so the two are told apart.
+const LISTENER: Ipv4Addr = Ipv4Addr::new(127, 0, 0, 2);
+
 /// A `cachedaddy serve` whose `NOTIFY_SOCKET` is `systemd`.
 struct Served {
-    child: Child,
+    // Dropped (stopped) before its scratch directory goes.
+    spawned: Spawned,
     systemd: UnixDatagram,
-    admin: u16,
-    listener: u16,
+    admin: SocketAddr,
+    listener: SocketAddr,
     _scratch: tempfile::TempDir,
 }
 
@@ -42,39 +52,41 @@ impl Served {
         systemd
             .set_read_timeout(Some(Duration::from_secs(60)))
             .unwrap();
-        let (admin, listener) = (free_port(), free_port());
         let config = scratch.path().join("config.toml");
-        std::fs::write(&config, config_text(scratch.path(), admin, listener)).unwrap();
-        let child = Command::new(env!("CARGO_BIN_EXE_cachedaddy"))
-            .args(["serve", "--config"])
-            .arg(&config)
-            .env_clear()
-            .env("NOTIFY_SOCKET", notify_socket)
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap();
+        std::fs::write(&config, config_text(scratch.path())).unwrap();
+        let mut spawned = Spawned::start(
+            Command::new(env!("CARGO_BIN_EXE_cachedaddy"))
+                .args(["serve", "--config"])
+                .arg(&config)
+                .env_clear()
+                .env("NOTIFY_SOCKET", notify_socket),
+            scratch.path(),
+        );
+        let [admin, listener] = spawned.ports([ADMIN, LISTENER]);
         Self {
-            child,
+            spawned,
             systemd,
-            admin,
-            listener,
+            admin: SocketAddr::from((ADMIN, admin)),
+            listener: SocketAddr::from((LISTENER, listener)),
             _scratch: scratch,
         }
     }
 
     /// The next datagram systemd would get.
-    fn receive(&self) -> String {
+    fn receive(&mut self) -> String {
         let mut buffer = [0; 4096];
-        let length = self
-            .systemd
-            .recv(&mut buffer)
-            .expect("no notification within 60 s");
+        let length = self.systemd.recv(&mut buffer).unwrap_or_else(|error| {
+            let exited = self.spawned.child.try_wait().unwrap();
+            panic!(
+                "no notification within 60 s ({error}):\n{}",
+                self.spawned.report(exited)
+            )
+        });
         String::from_utf8(buffer[..length].to_vec()).unwrap()
     }
 
     /// The next datagram that is not a bare status line.
-    fn receive_state(&self) -> String {
+    fn receive_state(&mut self) -> String {
         loop {
             let message = self.receive();
             if !message.starts_with("STATUS=") {
@@ -85,16 +97,16 @@ impl Served {
 
     fn signal(&self, name: &str) {
         let status = Command::new("kill")
-            .args(["-s", name, &self.child.id().to_string()])
+            .args(["-s", name, &self.spawned.child.id().to_string()])
             .status()
             .unwrap();
         assert!(status.success(), "kill -s {name}: {status}");
     }
 }
 
-fn get(port: u16, path: &str) -> String {
-    let mut stream = TcpStream::connect(("127.0.0.1", port))
-        .unwrap_or_else(|error| panic!("connect to {port}: {error}"));
+fn get(address: SocketAddr, path: &str) -> String {
+    let mut stream =
+        TcpStream::connect(address).unwrap_or_else(|error| panic!("connect to {address}: {error}"));
     write!(
         stream,
         "GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
@@ -105,29 +117,14 @@ fn get(port: u16, path: &str) -> String {
     response
 }
 
-impl Drop for Served {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
-
-fn free_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
-}
-
-fn config_text(scratch: &Path, admin: u16, listener: u16) -> String {
+fn config_text(scratch: &Path) -> String {
     format!(
         r#"
         [admin]
-        address = "127.0.0.1:{admin}"
+        address = "{ADMIN}:0"
 
         [[listener]]
-        address = "127.0.0.1:{listener}"
+        address = "{LISTENER}:0"
 
         [[cache]]
         name = "files"
@@ -203,7 +200,7 @@ fn ready_reload_stop(abstract_name: Option<&str>) {
     assert!(stopping.starts_with("STOPPING=1\n"), "{stopping:?}");
     let deadline = Instant::now() + Duration::from_secs(30);
     let status = loop {
-        if let Some(status) = served.child.try_wait().unwrap() {
+        if let Some(status) = served.spawned.child.try_wait().unwrap() {
             break status;
         }
         assert!(

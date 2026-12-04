@@ -462,10 +462,8 @@ async fn pinned_keys_need_no_network() {
     let file = dir.path().join("jwks.json");
     std::fs::write(&file, json!({"keys": [jwk(&current, "k1")]}).to_string()).unwrap();
     // An issuer nothing answers at: the pinned file is all there is.
-    let closed = {
-        let socket = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        format!("http://{}", socket.local_addr().unwrap())
-    };
+    let held = cachedaddy_jwt::test_issuer::ClosedUrl::new();
+    let closed = held.to_string();
     let validator = GithubValidator::start(Config {
         jwks_file: Some(file),
         ..config(&closed)

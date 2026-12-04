@@ -140,10 +140,13 @@ async fn start_repository() -> (SocketAddr, Arc<FakeRepository>) {
     (address, state)
 }
 
-/// A port nothing listens on: bound, then released.
-async fn closed_port() -> u16 {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    listener.local_addr().unwrap().port()
+/// A port nothing listens on: bound without listening, so a connection to it is refused, and
+/// held as long as the socket is, so nothing else can take it meanwhile.
+fn closed_port() -> (tokio::net::TcpSocket, u16) {
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    socket.bind(SocketAddr::from(([127, 0, 0, 1], 0))).unwrap();
+    let port = socket.local_addr().unwrap().port();
+    (socket, port)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -157,6 +160,8 @@ struct Cache {
     fetcher: Arc<Fetcher>,
     instances: Instances,
     ttl: Duration,
+    /// The dead mirror's port, held while the cache runs.
+    _closed: Option<(tokio::net::TcpSocket, u16)>,
     _scratch: tempfile::TempDir,
 }
 
@@ -170,11 +175,9 @@ impl Cache {
     async fn start_with(ttl: Duration, dead_first: bool) -> Self {
         let (upstream, repository) = start_repository().await;
         let live = format!("\"http://localhost:{}/repo\"", upstream.port());
-        let upstreams = if dead_first {
-            format!(
-                "[\"http://localhost:{}/repo\", {live}]",
-                closed_port().await
-            )
+        let closed = dead_first.then(closed_port);
+        let upstreams = if let Some((_, port)) = &closed {
+            format!("[\"http://localhost:{port}/repo\", {live}]")
         } else {
             live
         };
@@ -260,6 +263,7 @@ impl Cache {
             fetcher,
             instances,
             ttl,
+            _closed: closed,
             _scratch: scratch,
         }
     }
