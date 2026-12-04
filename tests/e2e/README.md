@@ -276,6 +276,41 @@ hundred MB from the internet:
   without it.
 - `stop` disables the unit and deletes its data.
 
+## The pub cache
+
+[pub.sh](pub.sh) runs on its own unit (`cachedaddy-pub`, plain HTTP on port 18200, admin on
+`127.0.0.1:28200`, data in `/var/lib/cachedaddy-pub`): pub.dev at `/pub`. It needs `E2E_SERVER`,
+`E2E_CLIENT` and the binary; the client gets the Dart SDK from its official archive (version
+`E2E_PUB_DART`, checked against the archive's published SHA-256; about 270 MB). `E2E_PUB_*` at its
+top change the port, the SDK, the project's dependencies, the parallel run and the package the
+extras check. Each run of the project fetches about 8 MB of archives:
+
+```sh
+./pub.sh setup client direct fresh install parallel revalidate extras stop
+```
+
+- `direct` runs `dart pub get` for a project of `args`, `http`, `shelf`, `intl`, `yaml` and more,
+  with `build_runner`, `json_serializable` and `test` as development dependencies (71 packages),
+  straight from pub.dev into an empty pub cache.
+- `install` runs `dart pub get` through the cache (`PUB_HOSTED_URL`), each into an empty pub
+  cache, and compares the SHA-256 the client computed of every archive (its `hosted-hashes`) and
+  the `pubspec.lock` with the direct run's, each package's `url` aside:
+  - cold, resolving with no lockfile;
+  - warm, `--enforce-lockfile` on the direct run's lockfile, which must make no upstream request.
+- `parallel` runs 16 cold `dart pub get --enforce-lockfile` at once under the client's lock, each
+  with its own pub cache, compares each run's archives with the direct run's, and counts the
+  upstream answers with a body against the objects.
+- `revalidate` upgrades twice with one pub cache: the second asks each listing with the `ETag` of
+  the client's own copy, and the cache answers 304.
+- `extras` checks:
+  - the latest `path` archive by the URL the cache's listing gives, equal to pub.dev's and to the
+    listing's `archive_sha256`;
+  - the same archive under a digest it does not have, cut short;
+  - the advisories and the deprecated version document;
+  - a missing package's remembered 404;
+  - publishing refused (405, the spec's error object) without asking upstream.
+- `stop` disables the unit, deletes its data and removes the client's directory.
+
 ## The Composer cache
 
 [composer.sh](composer.sh) runs on its own unit (`cachedaddy-composer`, plain HTTP on port

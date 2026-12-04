@@ -1,6 +1,6 @@
 # cachedaddy at cache.example.org
 
-> A read-through caching proxy for CI/CD: 13 caches of packages, images and downloads on this host, each fetched once from its upstream and then served from the cache's own storage. Point each client's standard setting at a cache's URL below; nothing else changes.
+> A read-through caching proxy for CI/CD: 14 caches of packages, images and downloads on this host, each fetched once from its upstream and then served from the cache's own storage. Point each client's standard setting at a cache's URL below; nothing else changes.
 
 Artefacts are verified against the digests their ecosystem publishes and never altered, so clients still verify end to end; indexes are fresh for a short time, then revalidated. Every cache is read-only but a GitHub Actions cache, which CI writes to. Credentials go to this cache only, never upstream.
 
@@ -102,6 +102,10 @@ Artefacts are verified against the digests their ecosystem publishes and never a
     ```
   - dotnet: `dotnet nuget add source https://cache.example.org/nuget/v3/index.json --name cache`
 
+- **pub**: Dart and Flutter package repository (pub), at `https://cache.example.org/pub/`
+  - Credentials: none needed.
+  - dart pub, flutter pub: `export PUB_HOSTED_URL=https://cache.example.org/pub`
+
 - **pypi**: PyPI index, at `https://cache.example.org/pypi/`
   - Credentials: none needed.
   - pip: `PIP_INDEX_URL=https://cache.example.org/pypi/simple`
@@ -174,6 +178,7 @@ Artefacts are verified against the digests their ecosystem publishes and never a
 - [Helm chart repository](https://github.com/yashau/cachedaddy/blob/main/docs/design.md#helm-chart-repositories): its layout, freshness and every client's settings
 - [Maven repository](https://github.com/yashau/cachedaddy/blob/main/docs/design.md#maven): its layout, freshness and every client's settings
 - [NuGet v3 feed](https://github.com/yashau/cachedaddy/blob/main/docs/design.md#nuget): its layout, freshness and every client's settings
+- [Dart and Flutter package repository (pub)](https://github.com/yashau/cachedaddy/blob/main/docs/design.md#pub): its layout, freshness and every client's settings
 - [PyPI index](https://github.com/yashau/cachedaddy/blob/main/docs/design.md#pypi): its layout, freshness and every client's settings
 - [RubyGems gem server (compact index)](https://github.com/yashau/cachedaddy/blob/main/docs/design.md#rubygems): its layout, freshness and every client's settings
 - [Terraform and OpenTofu provider mirror and module registry](https://github.com/yashau/cachedaddy/blob/main/docs/design.md#terraform-and-opentofu): its layout, freshness and every client's settings
