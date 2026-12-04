@@ -108,9 +108,11 @@ upstream = "http://deb.debian.org/debian-security"
 [[cache.repository]]
 path = "/pgdg"
 upstream = "https://apt.postgresql.org/pub/repos/apt"
+# One repository per distribution: `dists/` must sit directly under a repository's path, so
+# Docker's Ubuntu repository is its own (clients: deb https://apt.cache.example.org/docker/ubuntu ...).
 [[cache.repository]]
-path = "/docker"
-upstream = "https://download.docker.com/linux"
+path = "/docker/ubuntu"
+upstream = "https://download.docker.com/linux/ubuntu"
 [[cache.repository]]
 path = "/github-cli"
 upstream = "https://cli.github.com/packages"
@@ -125,16 +127,21 @@ listeners = ["https"]
 max_size = "100GiB"
 max_idle = "30d"
 
-# PyPI: PIP_INDEX_URL and UV_DEFAULT_INDEX at https://pypi.cache.example.org/simple/.
+# PyPI: PIP_INDEX_URL and UV_DEFAULT_INDEX at https://pypi.cache.example.org/simple/ (or /index/, below).
 [[cache]]
 name = "pypi"
 type = "pypi"
 hosts = ["pypi.cache.example.org"]
 listeners = ["https"]
+# /simple is the standard path; /index is where some PyPI proxies (proxpi among them) serve the
+# same API, kept so lock files and pip or uv settings that recorded /index/ URLs work unchanged.
+index_paths = ["/simple", "/index"]
 max_size = "60GiB"
 max_idle = "30d"
 
-# PyTorch's CPU wheels (its own index; a CUDA index is another cache like this one). A size of
+# PyTorch's CPU wheels (its own index; a CUDA index is another cache like this one). Clients use
+# the simple API under the prefix: pip --index-url https://pytorch.cache.example.org/whl/cpu/simple/
+# (uv: an [[tool.uv.index]] with that url); the bare /whl/cpu/ is not an index. A size of
 # its own, so its wheels, a gigabyte or more for a CUDA one, cannot push everything else out.
 [[cache]]
 name = "pytorch-cpu"
