@@ -801,7 +801,13 @@ fn validators(headers: &HeaderMap) -> Validators {
 fn served_etag(entry: &Entry, rewritten: bool) -> String {
     match &entry.validators.etag {
         Some(etag) if !rewritten => etag.clone(),
-        _ => format!("\"sha256-{}\"", entry.digest),
+        _ => {
+            let mut etag = String::with_capacity(73);
+            etag.push_str("\"sha256-");
+            entry.digest.push_hex(&mut etag);
+            etag.push('"');
+            etag
+        }
     }
 }
 
@@ -809,13 +815,23 @@ fn served_etag(entry: &Entry, rewritten: bool) -> String {
 /// `plan` fetched or revalidated at `fetched_at`: a mutable one is fresh for what is left of its
 /// TTL (none when stale), an immutable one for good.
 fn set_cache_control(headers: &mut HeaderMap, route: &Route, plan: &Plan, fetched_at: SystemTime) {
-    let upstream: Vec<&str> = headers
+    // Usually one value or none: joined only when there are more.
+    let mut values = headers
         .get_all(header::CACHE_CONTROL)
         .iter()
-        .filter_map(|value| value.to_str().ok())
-        .collect();
-    let upstream = (!upstream.is_empty()).then(|| upstream.join(", "));
-    headers.remove(header::CACHE_CONTROL);
+        .filter_map(|value| value.to_str().ok());
+    let upstream = match (values.next(), values.next()) {
+        (None, _) => None,
+        (Some(one), None) => Some(std::borrow::Cow::Borrowed(one)),
+        (Some(first), Some(second)) => {
+            let mut joined = format!("{first}, {second}");
+            for value in values {
+                joined.push_str(", ");
+                joined.push_str(value);
+            }
+            Some(std::borrow::Cow::Owned(joined))
+        }
+    };
     let freshness = match plan.class {
         Class::Mutable { ttl } => Freshness::Remaining(
             fetched_at
@@ -825,11 +841,12 @@ fn set_cache_control(headers: &mut HeaderMap, route: &Route, plan: &Plan, fetche
         ),
         _ => Freshness::Immutable,
     };
-    if let Some(value) = route
+    let value = route
         .protocol
         .cache_control(plan, freshness, upstream.as_deref())
-        .and_then(|value| HeaderValue::from_str(&value).ok())
-    {
+        .and_then(|value| HeaderValue::from_str(&value).ok());
+    headers.remove(header::CACHE_CONTROL);
+    if let Some(value) = value {
         headers.insert(header::CACHE_CONTROL, value);
     }
 }
@@ -1303,7 +1320,7 @@ impl Inner {
         let epoch = self.pins.epoch();
         let entry = self.metadata.get_entry(key.clone()).await?;
         Ok(entry.map(|entry| {
-            let cached = Cached::Entry(entry);
+            let cached = Cached::Entry(Arc::new(entry));
             self.pins.unchanged(epoch, || {
                 self.memory.insert(key.clone(), cached.clone());
             });
@@ -1484,7 +1501,7 @@ impl Inner {
                         self.memory.remove(&key);
                     } else {
                         current = Some(entry.digest);
-                        stale = Some(entry);
+                        stale = Some(Arc::unwrap_or_clone(entry));
                     }
                 }
                 // An entry of another digest than the plan expects: replaced by the fetch.
@@ -2425,7 +2442,7 @@ impl Inner {
             }
         }
         self.memory
-            .insert(job.key.clone(), Cached::Entry(entry.clone()));
+            .insert(job.key.clone(), Cached::Entry(Arc::new(entry.clone())));
         flight.settle(Settled::Entry {
             entry,
             result: "revalidated",
@@ -2908,13 +2925,16 @@ impl Inner {
                 key,
             };
             match self.metadata.put_entry(key.clone(), entry.clone()).await {
-                Ok(()) => self.memory.insert(key, Cached::Entry(entry.clone())),
+                Ok(()) => self
+                    .memory
+                    .insert(key, Cached::Entry(Arc::new(entry.clone()))),
                 Err(error) => {
                     error!(cache = %route.name, key = %key.key, %error, "cannot record the entry under its digest");
                 }
             }
         }
-        self.memory.insert(at.clone(), Cached::Entry(entry));
+        self.memory
+            .insert(at.clone(), Cached::Entry(Arc::new(entry)));
         self.pins.committed();
         true
     }
