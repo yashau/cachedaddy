@@ -3,7 +3,7 @@
 use std::time::Duration;
 
 use super::*;
-use crate::body::Body;
+use crate::body::{Body, RequestBody};
 
 /// Answers every request with one byte.
 #[derive(Debug)]
@@ -13,7 +13,7 @@ impl Service for One {
     fn call(
         &self,
         _conn: &Conn,
-        _request: http::Request<Incoming>,
+        _request: http::Request<RequestBody>,
     ) -> BoxFuture<'static, Response> {
         Box::pin(async move { http::Response::new(Body::full(b"x".to_vec())) })
     }

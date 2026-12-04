@@ -32,6 +32,7 @@ use tokio::time::{Instant, Sleep};
 use tokio_rustls::TlsAcceptor;
 use tracing::{debug, info, warn};
 
+use crate::body::RequestBody;
 use crate::handler::Response;
 use crate::linger::Linger;
 use crate::net::{AddrPrefix, allowed};
@@ -66,6 +67,8 @@ impl Tls {
         }
     }
 }
+
+pub(crate) mod h1;
 
 /// A listener's settings as connections use them. A reload swaps in new settings; connections
 /// accepted after that use them, earlier ones keep theirs.
@@ -214,7 +217,11 @@ pub(crate) struct Conn {
 /// What answers the requests on a listener: the router, or the admin endpoints.
 pub(crate) trait Service: Send + Sync + 'static {
     /// Answers one request. Every failure is a response; the connection never sees an error.
-    fn call(&self, conn: &Conn, request: http::Request<Incoming>) -> BoxFuture<'static, Response>;
+    fn call(
+        &self,
+        conn: &Conn,
+        request: http::Request<RequestBody>,
+    ) -> BoxFuture<'static, Response>;
 }
 
 /// Where a listener is in its life.
@@ -454,7 +461,53 @@ impl Connection {
         let settings = Arc::clone(&self.settings);
         // While draining, its close waits until the client has every byte (see `linger`).
         let stream = Linger::new(self.stream, settings.idle_timeout, self.phase.clone());
-        let stream = IdleIo::new(stream, settings.idle_timeout);
+        let mut stream = IdleIo::new(stream, settings.idle_timeout);
+        let conn = |tls| {
+            Arc::new(Conn {
+                peer: self.peer,
+                tls,
+                settings: Arc::clone(&settings),
+            })
+        };
+        if settings.tls.is_none() {
+            // Plain: HTTP/2 with prior knowledge goes to hyper; HTTP/1 is served by `h1` until
+            // a request needs hyper.
+            let sniff = tokio::time::timeout(settings.header_timeout, sniff(&mut stream));
+            let sniffed = tokio::select! {
+                biased;
+                () = stopping(&mut self.phase) => return,
+                sniffed = sniff => sniffed,
+            };
+            let (seen, http2) = match sniffed {
+                Ok(Ok(sniffed)) => sniffed,
+                Ok(Err(error)) => {
+                    debug!(peer = %self.peer, %error, "connection closed before its first request");
+                    return;
+                }
+                Err(_) => {
+                    debug!(peer = %self.peer, "connection closed: no request head in time");
+                    return;
+                }
+            };
+            let conn = conn(false);
+            let seen = if http2 {
+                seen
+            } else {
+                let mut phase = self.phase.clone();
+                let ended = tokio::select! {
+                    biased;
+                    () = aborted(&mut self.phase) => return,
+                    ended = h1::serve(&mut stream, seen, &conn, &self.service, &mut phase) => ended,
+                };
+                match ended {
+                    h1::Ended::Closed => return,
+                    h1::Ended::HandOff(rest) => rest,
+                }
+            };
+            let io = Prefixed::new(seen, Box::new(stream) as Box<dyn Io>);
+            hyper_serve(io, http2, conn, self.service, &mut self.phase, self.peer).await;
+            return;
+        }
         let setup = tokio::time::timeout(settings.header_timeout, setup(stream, &settings));
         let setup = tokio::select! {
             biased;
@@ -472,42 +525,52 @@ impl Connection {
                 return;
             }
         };
-        let conn = Arc::new(Conn {
-            peer: self.peer,
-            tls,
-            settings: Arc::clone(&settings),
-        });
-        let service = self.service;
-        let service = hyper::service::service_fn(move |request| {
-            let response = service.call(&conn, request);
-            async move { Ok::<_, Infallible>(response.await) }
-        });
-        let io = TokioIo::new(io);
-        if http2 {
-            let mut builder = hyper::server::conn::http2::Builder::new(TokioExecutor::new());
-            builder
-                .timer(TokioTimer::new())
-                .max_header_list_size(u32::try_from(settings.max_header_size).unwrap_or(u32::MAX));
-            drive(
-                builder.serve_connection(io, service),
-                &mut self.phase,
-                self.peer,
-            )
-            .await;
-        } else {
-            let mut builder = hyper::server::conn::http1::Builder::new();
-            builder
-                .timer(TokioTimer::new())
-                .header_read_timeout(settings.header_timeout)
-                .max_header_size(settings.max_header_size);
-            drive(
-                builder.serve_connection(io, service),
-                &mut self.phase,
-                self.peer,
-            )
-            .await;
-        }
+        hyper_serve(
+            io,
+            http2,
+            conn(tls),
+            self.service,
+            &mut self.phase,
+            self.peer,
+        )
+        .await;
     }
+}
+
+/// Serves the rest of a connection with hyper.
+async fn hyper_serve(
+    io: Prefixed<Box<dyn Io>>,
+    http2: bool,
+    conn: Arc<Conn>,
+    service: Arc<dyn Service>,
+    phase: &mut watch::Receiver<Phase>,
+    peer: SocketAddr,
+) {
+    let settings = Arc::clone(&conn.settings);
+    let service = hyper::service::service_fn(move |request: http::Request<Incoming>| {
+        let response = service.call(&conn, request.map(RequestBody::Hyper));
+        async move { Ok::<_, Infallible>(response.await) }
+    });
+    let io = TokioIo::new(io);
+    if http2 {
+        let mut builder = hyper::server::conn::http2::Builder::new(TokioExecutor::new());
+        builder
+            .timer(TokioTimer::new())
+            .max_header_list_size(u32::try_from(settings.max_header_size).unwrap_or(u32::MAX));
+        drive(builder.serve_connection(io, service), phase, peer).await;
+    } else {
+        let mut builder = hyper::server::conn::http1::Builder::new();
+        builder
+            .timer(TokioTimer::new())
+            .header_read_timeout(settings.header_timeout)
+            .max_header_size(settings.max_header_size);
+        drive(builder.serve_connection(io, service), phase, peer).await;
+    }
+}
+
+/// Waits until the listener cuts its connections.
+async fn aborted(phase: &mut watch::Receiver<Phase>) {
+    let _ = phase.wait_for(|phase| *phase == Phase::Abort).await;
 }
 
 /// The TLS handshake, if any, and the protocol: by ALPN, or by the first bytes.
@@ -539,6 +602,13 @@ async fn setup(
     if let Some(http2) = alpn {
         return Ok((Prefixed::new(Vec::new(), io), tls, http2));
     }
+    let (seen, http2) = sniff(&mut io).await?;
+    Ok((Prefixed::new(seen, io), tls, http2))
+}
+
+/// Reads the first bytes, as many as tell HTTP/2's preface from anything else: the bytes, and
+/// whether they are the preface.
+async fn sniff(io: &mut (impl AsyncRead + Unpin)) -> io::Result<(Vec<u8>, bool)> {
     let mut seen = vec![0; H2_PREFACE.len()];
     let mut filled = 0;
     while filled < seen.len() {
@@ -549,10 +619,10 @@ async fn setup(
         filled += read;
         if seen[..filled] != H2_PREFACE[..filled] {
             seen.truncate(filled);
-            return Ok((Prefixed::new(seen, io), tls, false));
+            return Ok((seen, false));
         }
     }
-    Ok((Prefixed::new(seen, io), tls, true))
+    Ok((seen, true))
 }
 
 /// A hyper connection that can be asked to finish gracefully.
@@ -645,6 +715,29 @@ impl<T> IdleIo<T> {
             io::ErrorKind::TimedOut,
             "the connection was idle too long",
         )))
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl IdleIo<Linger> {
+    /// [`Linger::poll_send_file`], within the idle timeout.
+    fn poll_send_file(
+        &mut self,
+        cx: &mut Context<'_>,
+        file: &std::fs::File,
+        offset: &mut u64,
+        count: usize,
+    ) -> Poll<io::Result<usize>> {
+        match self.inner.poll_send_file(cx, file, offset, count) {
+            Poll::Ready(Ok(sent)) => {
+                if sent > 0 {
+                    self.moved();
+                }
+                Poll::Ready(Ok(sent))
+            }
+            Poll::Ready(Err(error)) => Poll::Ready(Err(error)),
+            Poll::Pending => self.expired(cx),
+        }
     }
 }
 

@@ -1,0 +1,5 @@
+HEAD /v2/library/node/manifests/22 HTTP/1.0
+connection: keep-alive
+
+GET / HTTP/1.1
+
