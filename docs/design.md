@@ -455,11 +455,11 @@ made is handed to the blob store in chunks of 256 KiB, a poll each: a store's fi
 done by the time it is polled again, and a store that hashes as it writes would otherwise hash
 on in one poll until the runtime's budget ran out (32 MiB, about 25 ms of a worker). A big
 buffer is also freed on the blocking pool, since handing tens of megabytes back to the kernel
-takes milliseconds. Why: a single-process npm proxy that parsed a 20-40 MB packument per
-request went silent for 20-40 s under CI traffic; here, with 20 clients pulling eight such
-documents beside 300 small requests a second, the small requests' p99 inside the server stayed
-within 3 ms, cold, warm and while the big documents changed every 20 s
-(`tests/load/npm-bigdocs.sh`).
+takes milliseconds. Why: a server that parses a 20-40 MB packument per request spends a
+core-second or so on each, and under CI traffic stops answering anything for tens of seconds;
+here, with 20 clients pulling eight such documents beside 300 small requests a second on four
+CPUs, the small requests' p99 inside the server stayed within 3 ms, cold, warm and while the
+big documents changed every 20 s (`tests/load/npm-bigdocs.sh`).
 
 **Compression.** Metadata documents are most of what a cold install moves: on the test VMs a
 cold npm install of about 350 packages took 430 MB from the registry, of which 52 MB were
