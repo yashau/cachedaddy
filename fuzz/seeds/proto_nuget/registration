@@ -1,0 +1,7 @@
+GET /registration/https/api.example.org/v3/registration-gz/demo/index.json
+--
+
+--
+content-type: application/json
+
+{"@id":"https://api.example.org/v3/registration-gz/demo/index.json","count":2,"items":[{"@id":"https://api.example.org/v3/registration-gz/demo/index.json#page/1.0.0/1.0.0","count":1,"items":[{"@id":"https://api.example.org/v3/registration-gz/demo/1.0.0.json","catalogEntry":{"@id":"https://api.example.org/v3/catalog0/data/demo.1.0.0.json","packageContent":"https://cdn.example.net/demo/1.0.0/demo.1.0.0.nupkg","published":"2026-01-01T00:00:00+00:00","version":"1.0.0"},"packageContent":"https://cdn.example.net/demo/1.0.0/demo.1.0.0.nupkg","registration":"https://api.example.org/v3/registration-gz/demo/index.json"}],"parent":"https://api.example.org/v3/registration-gz/demo/index.json","lower":"1.0.0","upper":"1.0.0"},{"@id":"https://api.example.org/v3/registration-gz/demo/page/2.0.0/3.0.0.json","count":64,"lower":"2.0.0","upper":"3.0.0"}]}

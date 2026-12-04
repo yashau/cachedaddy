@@ -474,6 +474,33 @@ warm run must make no upstream request. `parallel` runs 16 helm homes at once on
 and expects each index and chart fetched upstream once; `dependency` runs `helm dependency
 update` for a chart whose dependency names the cache as its repository.
 
+## The NuGet feed cache
+
+[nuget.sh](nuget.sh) runs on its own unit (`cachedaddy-nuget`, plain HTTP on port 18152, admin on
+`127.0.0.1:28152`, data in `/var/lib/cachedaddy-nuget`): one `nuget` cache of nuget.org at
+`/nuget`, every default. Its `client` step installs the .NET SDK (`E2E_NUGET_SDK`, 10.0.404 by
+default) on the client from Microsoft's release archive, its SHA-512 checked against Microsoft's
+release metadata, and writes a console project referencing Newtonsoft.Json, Serilog,
+Serilog.Sinks.Console, Polly and Microsoft.Extensions.Hosting with a lock file. The variables
+`E2E_NUGET_*` at its top change the port, the SDK, the packages and the parallel run. About
+200 MB from the internet, the SDK included:
+
+```sh
+./nuget.sh setup client direct fresh cold warm tools parallel stop
+```
+
+Every run has its own packages folder (`NUGET_PACKAGES`), HTTP cache and `DOTNET_CLI_HOME`, and a
+`nuget.config` with `<clear />` and one source. `direct` restores, builds and runs the project
+straight from nuget.org and checks that each package's `x-ms-meta-sha512` there is the SHA-512 the
+SDK computed of it; `cold` and `warm` do the same through the cache with `HTTPS_PROXY` pointing at
+a closed port, so the SDK reaches nothing but the cache (the vulnerability audit included: no
+NU1900), and compare the lock file and every package's SHA-512 with the direct restore; the warm
+run must make no upstream request. `tools` makes a `nuget.config` with `dotnet new nugetconfig`,
+`dotnet nuget add source` and `remove source`, then runs `dotnet list package --outdated`
+(registrations), `dotnet package search` (search, passed through) and `dotnet nuget push`, which
+the cache refuses with 405. `parallel` runs 16 restores at once on an empty store and expects
+each object fetched upstream once.
+
 ## The TUF repository cache
 
 [tuf.sh](tuf.sh) runs on its own unit (`cachedaddy-tuf`, plain HTTP on port 18110, admin on
