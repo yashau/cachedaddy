@@ -33,7 +33,7 @@ use std::time::SystemTime;
 use cachedaddy_api::{
     self as api, BlobSummary, BoxFuture, BoxStream, ByteSize, CacheKey, CacheName, Digest,
     Dimension, Entry, EntryKey, EntrySummary, Error, EvictionView, GroupUsage, Headers,
-    MetadataStore, Period, Result, StatsCounts, StatsFlush, StatsQuery, StatsRow, Touch,
+    MetadataStore, Orphan, Period, Result, StatsCounts, StatsFlush, StatsQuery, StatsRow, Touch,
     UsageOrder, Validators, Victims,
 };
 use redb::{Database, DatabaseError, ReadableDatabase, ReadableTable};
@@ -517,7 +517,7 @@ impl MetadataStore for RedbMetadataStore {
         })
     }
 
-    fn orphans(&self, before: SystemTime) -> BoxStream<'_, Result<Digest>> {
+    fn orphans(&self, before: SystemTime) -> BoxStream<'_, Result<Orphan>> {
         let before = match nanos(before) {
             Ok(before) => before,
             // Before the epoch nothing was orphaned; past 2554 everything was.
@@ -528,6 +528,7 @@ impl MetadataStore for RedbMetadataStore {
             move |db: &Database, cursor: Option<(u64, [u8; 32])>| {
                 let txn = db.begin_read().map_err(backend)?;
                 let orphans = txn.open_table(ORPHANS).map_err(backend)?;
+                let blobs = txn.open_table(BLOBS).map_err(backend)?;
                 let start = cursor.map_or(Bound::Unbounded, Bound::Excluded);
                 let mut items = Vec::new();
                 let range = orphans
@@ -536,7 +537,16 @@ impl MetadataStore for RedbMetadataStore {
                 for row in range {
                     let (orphan, _) = row.map_err(backend)?;
                     let (at, digest) = orphan.value();
-                    items.push(Digest::from_bytes(digest));
+                    let blob = blobs
+                        .get(digest)
+                        .map_err(backend)?
+                        .ok_or_else(|| corrupt("the orphan index names a missing blob"))?;
+                    let (size, ..) = blob.value();
+                    items.push(Orphan {
+                        digest: Digest::from_bytes(digest),
+                        size,
+                        orphaned_at: time(at),
+                    });
                     if items.len() == PAGE {
                         return Ok((items, Some((at, digest))));
                     }

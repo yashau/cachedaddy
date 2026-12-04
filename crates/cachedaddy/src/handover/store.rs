@@ -15,8 +15,8 @@ use std::time::{Duration, SystemTime};
 
 use cachedaddy_api::{
     BlobSummary, BoxFuture, BoxStream, Bytes, CacheKey, CacheName, Digest, Entry, EntryKey,
-    EntrySummary, Error, EvictionView, GroupUsage, MetadataStore, Result, StatsFlush, StatsQuery,
-    StatsRow, Touch, UsageOrder, Victims,
+    EntrySummary, Error, EvictionView, GroupUsage, MetadataStore, Orphan, Result, StatsFlush,
+    StatsQuery, StatsRow, Touch, UsageOrder, Victims,
 };
 use futures_core::Stream;
 use tokio::sync::{mpsc, watch};
@@ -238,7 +238,7 @@ impl MetadataStore for Releasable {
         call!(self.evict(victims, now))
     }
 
-    fn orphans(&self, before: SystemTime) -> BoxStream<'_, Result<Digest>> {
+    fn orphans(&self, before: SystemTime) -> BoxStream<'_, Result<Orphan>> {
         self.forward(move |store| store.orphans(before))
     }
 

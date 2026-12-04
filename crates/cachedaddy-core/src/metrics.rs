@@ -170,6 +170,16 @@ pub(crate) struct EvictionMetrics {
     pub(crate) orphans_pending: Gauge<u64>,
     /// `cachedaddy.orphans.deleted`: blobs the sweep deleted.
     pub(crate) orphans_deleted: Counter<u64>,
+    /// `cachedaddy.orphans.early_sweeps`: sweeps that deleted orphans before their full grace,
+    /// the blob store being short of room, by `trigger`: `free-space` (below
+    /// `free_space_low`) or `disk-full` (a write found the disk full).
+    pub(crate) early_sweeps: Counter<u64>,
+    /// `cachedaddy.orphans.deleted_early`: bytes of orphans deleted before their full grace.
+    pub(crate) deleted_early: Counter<u64>,
+    /// `cachedaddy.orphans.grace`: the grace in effect at the last sweep, in seconds: the
+    /// configured one, or, after an early sweep, the age of the youngest orphan it deleted
+    /// (never under `orphan_grace_min`).
+    pub(crate) orphan_grace: Gauge<f64>,
     /// `cachedaddy.reconciled`: what startup reconciliation found, by `result`:
     /// `stray-blob` (an object no record names, adopted as an orphan) or `missing-blob` (a
     /// record whose object is gone; its entries are dropped).
@@ -199,6 +209,21 @@ impl EvictionMetrics {
             orphans_deleted: meter
                 .u64_counter("cachedaddy.orphans.deleted")
                 .with_description("Unreferenced blobs deleted after the grace period.")
+                .build(),
+            early_sweeps: counter(
+                meter,
+                "cachedaddy.orphans.early_sweeps",
+                "Sweeps that deleted unreferenced blobs early, the blob store being short of room.",
+            ),
+            deleted_early: bytes(
+                meter,
+                "cachedaddy.orphans.deleted_early",
+                "Bytes of unreferenced blobs deleted before their full grace period.",
+            ),
+            orphan_grace: meter
+                .f64_gauge("cachedaddy.orphans.grace")
+                .with_unit("s")
+                .with_description("The orphan grace period in effect at the last sweep.")
                 .build(),
             reconciled: meter
                 .u64_counter("cachedaddy.reconciled")
