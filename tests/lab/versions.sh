@@ -22,3 +22,9 @@ SCCACHE_SHA256=aa73c7270c997894038c0d8f0d297865f57569e1687883322bc431713d4bb9dd
 # inferno (flame graphs from `perf script`), built from crates.io with its own lockfile by the
 # repository's pinned Rust toolchain.
 INFERNO_VERSION=0.12.7
+
+# k3s for tests/e2e/ipv6.sh's k3s step (which reads K3S_VERSION from here): the installer script
+# of that release's tag, by SHA-256; it fetches the release's binary and checks it against the
+# release's own checksum file.
+K3S_VERSION=v1.34.13+k3s1
+K3S_INSTALL_SHA256=40b487f0d8ef4f5d1bf422e7bb6228cc7789c40ecc66c5ab067d396bbee9816e

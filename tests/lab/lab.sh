@@ -20,6 +20,16 @@
 #   env        prints the E2E_* variables the tests read, for `eval "$(lab.sh env)"`
 #   all        check base server build client secrets backends connect source cachedaddy tools
 #
+# Optional roles, for the end-to-end scripts that need them (after `all`; on the backends host):
+#   acme       ACME with DNS-01 (tests/e2e/acme.sh): BIND 9 authoritative for LAB_ACME_ZONE with a
+#              challenge zone taking TSIG-signed RFC 2136 updates, unbound resolving through it,
+#              and Pebble (acme/mise.toml) validating through unbound; the TSIG secret (made by
+#              `secrets`) and the lab CA to the server's /etc/cachedaddy-test
+#   ipv6       what tests/e2e/ipv6.sh's nat64 and k3s steps use on the backends host: tayga, the
+#              k3s installer of K3S_VERSION (versions.sh, SHA-256 checked) in ~/ipv6-e2e, the
+#              release binary there, and the image (the binary in the Dockerfile's runtime stage,
+#              built with podman on the client) as an OCI archive
+#
 # Hosts come from the environment or an inventory file (LAB_INVENTORY, default ./lab.env beside
 # this script; lab.env.example has every variable). Usage: lab.sh <step>...
 # Remote snippets are single-quoted on purpose: they expand on the hosts.
@@ -45,6 +55,10 @@ LAB_BACKENDS_NAME=${LAB_BACKENDS_NAME:-backends.lab.example}
 LAB_S3_BUCKET=${LAB_S3_BUCKET:-cachedaddy-test}
 LAB_STATE=${LAB_STATE:-${XDG_STATE_HOME:-$HOME/.local/state}/cachedaddy-lab}
 LAB_REF=${LAB_REF:-HEAD}
+# The ACME role's zone (the certificate's names are cache.<zone> and *.cache.<zone>) and how long
+# Pebble's certificates last, in seconds (short, so renewals come within a test).
+LAB_ACME_ZONE=${LAB_ACME_ZONE:-example.test}
+LAB_ACME_VALIDITY=${LAB_ACME_VALIDITY:-300}
 # Jobs for the build (default: every CPU of the build host).
 LAB_BUILD_JOBS=${LAB_BUILD_JOBS:-}
 UPLOAD=cachedaddy-lab-upload # under each SSH user's home
@@ -110,6 +124,8 @@ secrets() {
     (umask 077; printf 'LAB_PG_PASSWORD=%s\nLAB_S3_ACCESS_KEY=%s\nLAB_S3_SECRET_KEY=%s\n' \
       "$(openssl rand -hex 24)" "$(openssl rand -hex 10)" "$(openssl rand -hex 24)" >"$s")
   fi
+  # The ACME role's TSIG key (base64, as BIND and cachedaddy read it); added to an older file.
+  grep -q '^LAB_ACME_TSIG_SECRET=' "$s" || printf 'LAB_ACME_TSIG_SECRET=%s\n' "$(openssl rand -base64 32)" >>"$s"
   if [ ! -f "$LAB_STATE/ca.pem" ]; then
     (umask 077; openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 365 \
       -subj "/CN=cachedaddy lab CA" -addext "keyUsage=critical,keyCertSign,cRLSign" \
@@ -245,10 +261,80 @@ EOF
   fi
 }
 
+acme() {
+  [ -n "$LAB_BACKENDS" ] || { echo "no LAB_BACKENDS: the ACME role runs there; skipped"; return 0; }
+  if [ ! -f "$LAB_STATE/pg-cert.pem" ] || ! grep -q '^LAB_ACME_TSIG_SECRET=' "$LAB_STATE/secrets.env" 2>/dev/null; then
+    secrets
+  fi
+  local a cidrs=() t tsig
+  for t in "$LAB_SERVER" "$LAB_CLIENT"; do
+    a=$(src_addr "$t" "$LAB_BACKENDS_ADDR")
+    if [[ $a == *:* ]]; then cidrs+=("$a/128"); else cidrs+=("$a/32"); fi
+  done
+  tsig=$(sed -n 's/^LAB_ACME_TSIG_SECRET=//p' "$LAB_STATE/secrets.env")
+  # Pebble serves the backends host's lab certificate, which names its address.
+  upload "$LAB_BACKENDS" "$LAB_DIR/acme/mise.toml" "$LAB_DIR/acme/mise.lock" \
+    "$LAB_STATE/pg-cert.pem" "$LAB_STATE/pg-key.pem"
+  role "$LAB_BACKENDS" root acme.sh --var "LAB_ACME_TSIG_SECRET=$tsig" \
+    "$LAB_ACME_ZONE" "$LAB_BACKENDS_ADDR" "$LAB_SERVER_ADDR" "$LAB_ACME_VALIDITY" "${cidrs[@]}"
+  # The server: the TSIG secret for cachedaddy's rfc2136 provider (on standard input, never a
+  # command line) and the lab CA, which Pebble's TLS certificate is signed by.
+  upload "$LAB_SERVER" "$LAB_STATE/ca.pem"
+  printf '%s\n' "$tsig" | "${SSH[@]}" "$LAB_SERVER" 'set -e; u=$(id -un)
+sudo install -d -m 0750 -o "$u" -g "$u" /etc/cachedaddy-test
+(umask 077; cat > /etc/cachedaddy-test/acme-tsig.secret)
+install -m 0644 ~/'"$UPLOAD"'/ca.pem /etc/cachedaddy-test/lab-ca.pem; rm -f ~/'"$UPLOAD"'/ca.pem
+echo "server: /etc/cachedaddy-test/acme-tsig.secret and /etc/cachedaddy-test/lab-ca.pem"'
+}
+
+ipv6() {
+  [ -n "$LAB_BACKENDS" ] || { echo "no LAB_BACKENDS: ipv6.sh needs one; skipped"; return 0; }
+  # tayga (its own service off: ipv6.sh runs it with its own configuration) and the k3s installer.
+  "${SSH[@]}" "$LAB_BACKENDS" "bash -s --$(printf ' %q' "$K3S_VERSION" "$K3S_INSTALL_SHA256")" <<'EOF'
+set -euo pipefail
+sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -q --no-install-recommends tayga >/dev/null
+sudo systemctl disable --now -q tayga 2>/dev/null || true
+mkdir -p ~/ipv6-e2e
+curl -fsSL -o ~/ipv6-e2e/install-k3s.sh.new "https://raw.githubusercontent.com/k3s-io/k3s/${1//+/%2B}/install.sh"
+echo "$2  $HOME/ipv6-e2e/install-k3s.sh.new" | sha256sum -c --quiet
+mv ~/ipv6-e2e/install-k3s.sh.new ~/ipv6-e2e/install-k3s.sh
+echo "ipv6: tayga $(dpkg-query -W -f '${Version}' tayga), the k3s $1 installer in ~/ipv6-e2e"
+EOF
+  # The release binary, which the nat64 step runs there.
+  "${SSH[@]}" "$LAB_BUILD" "cat ~/cachedaddy/target/release/cachedaddy" |
+    "${SSH[@]}" "$LAB_BACKENDS" "cat > ~/ipv6-e2e/cachedaddy.new && chmod 0755 ~/ipv6-e2e/cachedaddy.new && mv ~/ipv6-e2e/cachedaddy.new ~/ipv6-e2e/cachedaddy"
+  # The image: that binary in the Dockerfile's runtime stage (its pinned base, user, data
+  # directory and entrypoint, from the commit LAB_REF), built with podman on the client and
+  # saved as an OCI archive for k3s to import. The image workflow's own build is not repeated.
+  local ctx=ipv6-e2e-image rev
+  rev=$(git -C "$REPO" rev-parse "$LAB_REF")
+  "${SSH[@]}" "$LAB_CLIENT" "mkdir -p ~/$ctx/var/lib/cachedaddy"
+  { git -C "$REPO" show "$rev:Dockerfile" | grep '^ARG RUNTIME_IMAGE='
+    git -C "$REPO" show "$rev:Dockerfile" | sed -n '/^FROM \${RUNTIME_IMAGE}/,$p' | sed 's#--from=build ##; s# /out/# ./#'
+  } | "${SSH[@]}" "$LAB_CLIENT" "cat > ~/$ctx/Containerfile"
+  "${SSH[@]}" "$LAB_BUILD" "cat ~/cachedaddy/target/release/cachedaddy" |
+    "${SSH[@]}" "$LAB_CLIENT" "cat > ~/$ctx/cachedaddy && chmod 0755 ~/$ctx/cachedaddy"
+  "${SSH[@]}" "$LAB_CLIENT" "set -e; cd ~/$ctx
+podman build -q -t localhost/cachedaddy:ipv6-e2e . >/dev/null
+podman save -q --format oci-archive -o image.tar localhost/cachedaddy:ipv6-e2e"
+  "${SSH[@]}" "$LAB_CLIENT" "cat ~/$ctx/image.tar" |
+    "${SSH[@]}" "$LAB_BACKENDS" "cat > ~/ipv6-e2e/image.tar.new && mv ~/ipv6-e2e/image.tar.new ~/ipv6-e2e/image.tar && echo \"ipv6: ~/ipv6-e2e/cachedaddy and image.tar (\$(du -h ~/ipv6-e2e/image.tar | cut -f1))\""
+  "${SSH[@]}" "$LAB_CLIENT" "podman rmi -i localhost/cachedaddy:ipv6-e2e >/dev/null
+for f in Containerfile cachedaddy image.tar; do rm -f ~/$ctx/\$f; done
+rmdir ~/$ctx/var/lib/cachedaddy ~/$ctx/var/lib ~/$ctx/var ~/$ctx"
+}
+
 env_() {
   printf 'export E2E_SERVER=%q E2E_CLIENT=%q E2E_SERVER_ADDR=%q\n' "$LAB_SERVER" "$LAB_CLIENT" "$LAB_SERVER_ADDR"
   if [ -n "$LAB_BACKENDS" ]; then
     printf 'export E2E_PG_TLS_NAME=%q E2E_REP_TLS_NAME=%q E2E_PG_CA=/etc/cachedaddy-test/pg-ca.pem\n' "$LAB_BACKENDS_NAME" "$LAB_BACKENDS_NAME"
+    # ipv6.sh: the backends host, its PostgreSQL (roles/backends.sh) and the interface the hosts
+    # share (the server's, towards the backends host).
+    printf 'export E2E_BACKENDS=%q E2E_V6_TLS_NAME=%q E2E_V6_PG_CONF=/srv/postgresql/data E2E_V6_PG_UNIT=lab-postgresql E2E_V6_IFACE=%q\n' \
+      "$LAB_BACKENDS" "$LAB_BACKENDS_NAME" \
+      "$("${SSH[@]}" "$LAB_SERVER" "ip -o route get $(printf %q "$LAB_BACKENDS_ADDR")" | sed -n 's/.* dev \([^ ]*\).*/\1/p')"
+    # acme.sh: the ACME role's host and zone.
+    printf 'export E2E_ACME_HOST=%q E2E_ACME_ADDR=%q E2E_ACME_ZONE=%q\n' "$LAB_BACKENDS" "$LAB_BACKENDS_ADDR" "$LAB_ACME_ZONE"
   fi
 }
 
@@ -258,7 +344,7 @@ for step in "$@"; do
 done
 for step in "$@"; do
   case $step in
-    check | base | server | build | client | secrets | backends | connect | cachedaddy | tools)
+    check | base | server | build | client | secrets | backends | connect | cachedaddy | tools | acme | ipv6)
       say "$step"; t0=$SECONDS; "$step"; echo "   ($step: $((SECONDS - t0)) s)" ;;
     source) say source; t0=$SECONDS; source_; echo "   (source: $((SECONDS - t0)) s)" ;;
     env) env_ ;;
