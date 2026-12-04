@@ -191,6 +191,7 @@ pub fn eviction_limits(config: &Config, protocols: &[(CacheName, Arc<dyn Protoco
                         .or_else(|| retention.and_then(|r| r.max_idle)),
                     max_size_per_repository: retention.and_then(|r| r.max_size_per_repository),
                     outside_budget: retention.is_some_and(|r| !r.in_global_budget),
+                    uploads: retention.is_some(),
                 }
             })
             .collect(),
@@ -575,6 +576,7 @@ mod tests {
                     c.max_idle,
                     c.max_size_per_repository,
                     c.outside_budget,
+                    c.uploads,
                 )
             })
             .collect();
@@ -586,13 +588,15 @@ mod tests {
                     "actions",
                     Some(std::time::Duration::from_hours(168)),
                     Some(10 << 30),
+                    true,
                     true
                 ),
                 (
                     "budgeted",
                     Some(std::time::Duration::from_hours(24)),
                     Some(10 << 30),
-                    false
+                    false,
+                    true
                 ),
             ]
         );
