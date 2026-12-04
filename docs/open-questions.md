@@ -42,3 +42,4 @@ into [design.md](design.md). Numbers stay with their question once settled.
    store itself, hourly, under the sweep's lease, rather than left to a bucket lifecycle rule.
    Each race has a two-replica test that fails without its fix; details in design.md's
    *Eviction*, *Across replicas*, and *Blob store*, *S3*.
+
