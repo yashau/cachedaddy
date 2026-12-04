@@ -8,7 +8,10 @@
 //!
 //! - **The key layout.** Objects are at `<prefix>sha256/<2 hex>/<2 hex>/<64 hex>`
 //!   ([`Digest::object_key`]).
-//! - **Idempotent puts.** A put asks `HeadObject` first: an object already there is a no-op.
+//! - **Idempotent puts.** A single `PutObject` is conditional (`If-None-Match: *`): S3 creates
+//!   the object only if the key is free, and a put that finds it taken checks its size. A
+//!   multipart put, or any put on a service that does not take the condition, asks `HeadObject`
+//!   first. An object already there with the same size is a no-op.
 //! - **Verification, once.** The core hashed the body before the put, so the store hashes
 //!   nothing: it counts every body as it is read. A body up to `part_size` goes up in one
 //!   `PutObject` signed with the digest itself as its payload hash (`direct`), so S3 checks the
@@ -205,6 +208,7 @@ impl S3BlobStore {
         let direct = direct::Direct {
             client: signer,
             bucket_url,
+            conditional: std::sync::atomic::AtomicBool::new(true),
         };
         let units = usize::try_from(config.upload_memory.0 / MEMORY_UNIT)
             .unwrap_or(usize::MAX)
@@ -254,27 +258,38 @@ impl S3BlobStore {
 
     async fn put_inner(&self, digest: Digest, size: u64, mut body: ByteStream) -> Result<()> {
         let path = self.path(digest);
-        if let Some(existing) = self.size_of(&path).await? {
-            return if existing == size {
-                Ok(())
-            } else {
-                Err(Error::Invalid(format!(
-                    "{digest:?} is stored with {existing} bytes, not {size}"
-                )))
-            };
+        let single = size <= self.part_size;
+        // A conditional `PutObject` finds a taken key itself; anything else asks first.
+        if !(single && self.direct.conditional())
+            && let Some(existing) = self.size_of(&path).await?
+        {
+            return stored_as(digest, existing, size);
         }
         let mut check = Check::new(digest, size);
-        if size <= self.part_size {
+        if single {
             let _memory = self.reserve(size).await?;
             let mut chunks = Vec::new();
             while let Some(chunk) = next(&mut body).await {
                 chunks.push(check.take(chunk?)?);
             }
             check.finish()?;
-            return self
-                .direct
-                .put(&self.key(digest), digest, PutPayload::from_iter(chunks))
-                .await;
+            let payload = PutPayload::from_iter(chunks);
+            let key = self.key(digest);
+            // Twice at most: once more if the key was taken but is free by the time it is asked
+            // about (deleted between), or if the service refused the condition.
+            for _ in 0..2 {
+                match self.direct.put(&key, digest, payload.clone()).await? {
+                    direct::Put::Stored => return Ok(()),
+                    direct::Put::Exists | direct::Put::Unconditional => {
+                        if let Some(existing) = self.size_of(&path).await? {
+                            return stored_as(digest, existing, size);
+                        }
+                    }
+                }
+            }
+            return Err(Error::Unavailable(format!(
+                "{digest:?}: the service found its key taken, then had no object there"
+            )));
         }
 
         // Parts of `part_size`, or larger for an object that would need more than S3 allows.
@@ -641,6 +656,17 @@ fn invalid_range(digest: Digest, range: ByteRange, size: u64) -> Error {
 }
 
 /// An error and its causes, on one line.
+/// A put of `size` bytes that found `digest` stored with `existing`: a no-op if they agree.
+fn stored_as(digest: Digest, existing: u64, size: u64) -> Result<()> {
+    if existing == size {
+        Ok(())
+    } else {
+        Err(Error::Invalid(format!(
+            "{digest:?} is stored with {existing} bytes, not {size}"
+        )))
+    }
+}
+
 fn chain(error: &dyn std::error::Error) -> String {
     let mut text = error.to_string();
     let mut source = error.source();

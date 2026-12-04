@@ -7,7 +7,14 @@
 //! hashes every payload it signs and takes no digest, so this one request is built here and
 //! signed by the store's signer ([`crate::sign`]) with the digest as its [`PayloadHash`], and
 //! retried as `object_store` retries its own.
+//!
+//! It is conditional, `If-None-Match: *`, so it needs no `HeadObject` before it: S3 creates the
+//! object only if the key is free and answers 412 otherwise ([`Put::Exists`]; the caller then
+//! checks the size of what is there). S3 answers 409 to a conditional write racing another; that
+//! is retried. A service that does not take the condition (501, or `NotImplemented`) turns it
+//! off for the rest of the process ([`Put::Unconditional`]), and the caller asks first again.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use cachedaddy_api::{Digest, Error, Result};
@@ -29,27 +36,63 @@ pub(crate) struct Direct {
     pub(crate) client: HttpClient,
     /// The bucket's URL: `https://host/bucket` (path style) or `https://bucket.host`.
     pub(crate) bucket_url: String,
+    /// Whether puts are sent with `If-None-Match: *`: until the service refuses the condition.
+    pub(crate) conditional: AtomicBool,
+}
+
+/// What became of a [`Direct::put`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Put {
+    /// The object was created.
+    Stored,
+    /// The key was taken: nothing was written.
+    Exists,
+    /// The service does not take `If-None-Match`; nothing was written, and puts go without it
+    /// from now on.
+    Unconditional,
 }
 
 impl Direct {
+    /// Whether a put is conditional, so needs no `HeadObject` first.
+    pub(crate) fn conditional(&self) -> bool {
+        self.conditional.load(Ordering::Relaxed)
+    }
+
     /// Puts `payload` at `key` (made of `[A-Za-z0-9._/-]` only, so it needs no encoding), signed
-    /// as hashing to `digest`.
-    pub(crate) async fn put(&self, key: &str, digest: Digest, payload: PutPayload) -> Result<()> {
+    /// as hashing to `digest`, and only if the key is free while [`Direct::conditional`].
+    pub(crate) async fn put(&self, key: &str, digest: Digest, payload: PutPayload) -> Result<Put> {
         let url = format!("{}/{key}", self.bucket_url);
         let length = payload.content_length();
         let started = Instant::now();
         let mut retries = 0;
         let mut backoff = FIRST_BACKOFF;
         loop {
+            let conditional = self.conditional();
             let mut request = http::Request::put(&url)
                 .header(http::header::CONTENT_LENGTH, length)
                 .body(HttpRequestBody::from(payload.clone()))
                 .map_err(|e| Error::Other(Box::new(e)))?;
+            if conditional {
+                request.headers_mut().insert(
+                    http::header::IF_NONE_MATCH,
+                    http::HeaderValue::from_static("*"),
+                );
+            }
             request
                 .extensions_mut()
                 .insert(PayloadHash(*digest.as_bytes()));
             let failure = match self.client.execute(request).await {
-                Ok(response) if response.status().is_success() => return Ok(()),
+                Ok(response) if response.status().is_success() => return Ok(Put::Stored),
+                // 412, or 304 as some services answer an unmet `If-None-Match`.
+                Ok(response)
+                    if conditional
+                        && matches!(
+                            response.status(),
+                            http::StatusCode::PRECONDITION_FAILED | http::StatusCode::NOT_MODIFIED
+                        ) =>
+                {
+                    return Ok(Put::Exists);
+                }
                 Ok(response) => {
                     let status = response.status();
                     let body = response.into_body().bytes().await.unwrap_or_default();
@@ -59,9 +102,23 @@ impl Direct {
                             "the store refused the body of {digest:?}: it does not hash to its digest ({status}: {text})"
                         )));
                     }
+                    if conditional
+                        && (status == http::StatusCode::NOT_IMPLEMENTED
+                            || text.contains("<Code>NotImplemented</Code>"))
+                    {
+                        if self.conditional.swap(false, Ordering::Relaxed) {
+                            tracing::warn!(
+                                %status,
+                                "the S3 service does not take conditional puts (If-None-Match): asking with HeadObject before each put from now on"
+                            );
+                        }
+                        return Ok(Put::Unconditional);
+                    }
+                    // 409: a conditional write raced another to the same key.
                     let retry = status.is_server_error()
                         || status == http::StatusCode::TOO_MANY_REQUESTS
-                        || status == http::StatusCode::REQUEST_TIMEOUT;
+                        || status == http::StatusCode::REQUEST_TIMEOUT
+                        || (conditional && status == http::StatusCode::CONFLICT);
                     (retry, format!("PutObject answered {status}: {text}"))
                 }
                 Err(error) => {
