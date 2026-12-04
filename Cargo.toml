@@ -147,6 +147,13 @@ missing_debug_implementations = "warn"
 all = { level = "warn", priority = -1 }
 pedantic = { level = "warn", priority = -1 }
 
+# The release build with line tables, for profiles (tests/load/profile.sh): `cargo build --profile
+# profiling` with RUSTFLAGS="-C force-frame-pointers=yes" gives perf whole stacks and source lines.
+# The code is the release build's; only the debug information differs.
+[profile.profiling]
+inherits = "release"
+debug = "line-tables-only"
+
 # SHA-256 runs over every stored byte, and unoptimised it is slow enough to stretch the tests'
 # large streamed puts from milliseconds into seconds.
 [profile.dev.package.sha2]

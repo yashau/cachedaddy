@@ -44,7 +44,8 @@ if ! sudo test -f /etc/cachedaddy/ca.pem; then
   # refuses a self-signed CA certificate used as the leaf, so it takes both.
   tmpd=$(mktemp -d -p "$HOME")
   openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 30 \
-    -subj "/CN=cachedaddy e2e test CA" -keyout "$tmpd/ca.key" -out "$tmpd/ca.pem" 2>/dev/null
+    -subj "/CN=cachedaddy e2e test CA" -addext "keyUsage=critical,keyCertSign,cRLSign" \
+    -keyout "$tmpd/ca.key" -out "$tmpd/ca.pem" 2>/dev/null
   openssl req -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
     -subj "/CN=$domain" -keyout "$tmpd/key.pem" -out "$tmpd/leaf.csr" 2>/dev/null
   printf 'subjectAltName=DNS:%s,DNS:*.%s\nbasicConstraints=critical,CA:FALSE\nextendedKeyUsage=serverAuth\n' \
