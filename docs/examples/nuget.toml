@@ -26,7 +26,7 @@ path_prefix = "/nuget"
 # A private feed with the cache's own credentials, sent to the feed's origin only; set them from
 # the environment as CACHEDADDY_CACHE__NUGET_PRIVATE__FETCH__HEADERS__AUTHORIZATION (`Basic
 # <base64 of user:token>`). Client credentials are never sent upstream, so anyone the cache
-# admits reads what this account can: the cache is limited to the office network.
+# admits reads what this account can: the cache is limited to the internal network.
 [[cache]]
 name = "nuget-private"
 type = "nuget"
