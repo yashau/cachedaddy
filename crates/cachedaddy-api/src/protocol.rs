@@ -488,6 +488,16 @@ pub trait Protocol: Send + Sync + Debug {
         404
     }
 
+    /// The `ETag` (quoted, as served) of a document [`Protocol::withhold`] wrote for `plan`,
+    /// given its bytes as stored, for clients that check a document against its `ETag`: Bundler
+    /// 2.4 and older take the `ETag` of a compact index file for the MD5 of the whole file, and
+    /// refuse one whose MD5 differs. The default, `None`, has the core make one of the bytes'
+    /// SHA-256 (`"sha256-<hex>"`).
+    fn written_etag(&self, plan: &Plan, body: &[u8]) -> Option<String> {
+        let _ = (plan, body);
+        None
+    }
+
     /// A package name from the policy's configuration (an exemption pattern or a per-package
     /// age) in the form [`Listing::package`](crate::Listing::package) and
     /// [`Artefact::package`](crate::Artefact::package) use: a Python project's normal form, a crate
