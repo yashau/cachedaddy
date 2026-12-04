@@ -1,3 +1,4 @@
+// CI timing probe; never merged.
 //! The pub protocol of cachedaddy (`type = "pub"`): a read-only pull-through cache of a hosted
 //! pub repository (pub.dev by default) as `dart pub` and `flutter pub` read it, the hosted pub
 //! repository spec v2 (dart-lang/pub, `doc/repository-spec-v2.md`).
