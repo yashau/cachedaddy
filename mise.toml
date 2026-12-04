@@ -532,12 +532,31 @@ description = "RustSec advisories against the dependency list embedded in a buil
 usage = 'arg "<binary>" help="Path to a binary built with cargo auditable, e.g. one copied out of the image"'
 run = "cargo-audit audit bin \"{{ usage.binary }}\""
 
+[tasks."test:release"]
+description = "Tests of the release version script: the next CalVer tag, the tag check, the stamp"
+run = "scripts/release-version.test.sh"
+
+[tasks."release:next"]
+description = "Print the next release tag for this month (CalVer vYYYY.M.N) and the commands that would push it; pushes nothing"
+# From the tags on origin (RELEASING.md). Only the owner tags; this only prints.
+run = """
+set -eu
+git fetch -q origin main
+tag=$(scripts/release-version.sh next)
+echo "Next release: $tag (origin/main is $(git rev-parse --short origin/main))"
+echo
+echo "Once origin/main's ci has passed, the owner tags it and pushes the tag:"
+echo
+echo "  git tag -s $tag -m 'cachedaddy ${tag#v}' origin/main"
+echo "  git push origin $tag"
+"""
+
 # The gate is composed of the groups CI runs as parallel jobs (.github/workflows/ci.yml), so a
 # job runs exactly the tasks `mise run ci` runs locally and nothing is written out twice. A task
 # added to the gate goes into one of these groups (or stands beside them in `ci`), and CI runs it.
 [tasks."ci:lint"]
-description = "The gate's checks that build no Rust: formatting, workflows, the lock, manifests, the Dockerfile, OpenAPI, file size (CI's lint job)"
-depends = ["fmt:check", "lint:actions", "lint:zizmor", "lint:pinact", "lint:lock", "lint:k8s", "lint:docker", "lint:openapi", "lint:loc"]
+description = "The gate's checks that build no Rust: formatting, workflows, the lock, manifests, the Dockerfile, OpenAPI, file size, the release script (CI's lint job)"
+depends = ["fmt:check", "lint:actions", "lint:zizmor", "lint:pinact", "lint:lock", "lint:k8s", "lint:docker", "lint:openapi", "lint:loc", "test:release"]
 
 [tasks."ci:clippy"]
 description = "Clippy over the workspace and over each feature set (CI's clippy job)"
