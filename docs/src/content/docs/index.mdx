@@ -3,6 +3,12 @@ title: cachedaddy
 description: An open-source caching proxy for package managers, registries and CI. One binary, one TOML file, every ecosystem.
 ---
 
+import logoLight from "../../../assets/logo.png";
+import logoDark from "../../../assets/logo-dark.png";
+
+<img src={logoLight.src} class="dark:hidden" width="420" alt="cachedaddy: a relaxed dad with glasses and a moustache, arms crossed, leaning on a big cardboard box above the Cachedaddy wordmark" />
+<img src={logoDark.src} class="hidden dark:block" width="420" alt="cachedaddy: a relaxed dad with glasses and a moustache, arms crossed, leaning on a big cardboard box above the Cachedaddy wordmark" />
+
 cachedaddy is a caching proxy for CI/CD. Point each client's standard setting at it: the first
 request fetches from upstream and stores the bytes once, and every later request is served from
 cachedaddy's own storage. You need no client plugins and no patched package managers. Every name,

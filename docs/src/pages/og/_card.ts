@@ -13,7 +13,7 @@
 import { createCardRenderer, type CardNode, type CardTypography } from "@cloudflare/nimbus-docs/og";
 import { root } from "astro:config/server";
 
-import { logo } from "@/components/logo";
+import { readFileSync } from "node:fs";
 
 // The starter's light theme (src/styles/globals.css), in hex for Satori.
 const FOREGROUND = "#171717";
@@ -63,14 +63,11 @@ const el = (
   props: { style, children },
 });
 
+// The project's logo (docs/assets/logo.png, 1024 × 683), embedded once for every card.
+const LOGO = `data:image/png;base64,${readFileSync(new URL("assets/logo.png", root)).toString("base64")}`;
 const Logo = (height: number): CardNode => ({
-  type: "svg",
-  props: {
-    width: Math.round((height * logo.width) / logo.height),
-    height,
-    viewBox: `0 0 ${logo.width} ${logo.height}`,
-    children: logo.paths.map((d) => ({ type: "path", props: { d, fill: FOREGROUND } })),
-  },
+  type: "img",
+  props: { src: LOGO, width: Math.round((height * 1024) / 683), height },
 });
 
 async function card({
@@ -90,7 +87,7 @@ async function card({
     "div",
     { width: WIDTH, height: HEIGHT, display: "flex", position: "relative", background: BACKGROUND },
     [
-      el("div", { position: "absolute", left: LEFT, top: 72, display: "flex" }, Logo(32)),
+      el("div", { position: "absolute", left: LEFT, top: 40, display: "flex" }, Logo(96)),
       el("div", {
         position: "absolute",
         left: LEFT,

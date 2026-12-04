@@ -1,8 +1,11 @@
 # This Nimbus docs site
 
-> `CLAUDE.md` delegates here. Keep project instructions canonical in this file.
+> `CLAUDE.md` delegates here. This file holds the Nimbus authoring rules for the site; the
+> repository's [AGENTS.md](../AGENTS.md) holds everything else and wins where the two differ.
 
-Astro-based docs. The `nimbus-docs` package handles content schemas, sidebar/TOC, MDX→markdown, build hooks, and the `nimbus-docs` CLI. Install dependencies first, then run it as `npx @cloudflare/nimbus-docs <command>`: npx uses the project's installed version. Before an install, npx fetches the latest release instead, which may differ from the site's version and give different results. The scoped name keeps npx from fetching the unrelated `nimbus-docs` package. Everything in `src/` is yours to edit.
+Astro-based docs. The `nimbus-docs` package handles content schemas, sidebar/TOC, MDX→markdown, build hooks, and the `nimbus-docs` CLI.
+
+**In this repository** every tool is pinned by mise, so use the tasks: `mise run docs:install`, `docs:dev`, `docs:build` and `docs:lint` (the gate's check: the build, `nimbus-docs lint`, and `vp check`). Run the CLI as the site's installed, pinned version, from `docs/`: `mise exec node pnpm -- pnpm exec nimbus-docs <command>` (written `pnpm exec nimbus-docs` below). Never `npx`, which may fetch another release. Pages describe the general case, with `example.org`-style names (AGENTS.md). Everything in `src/` is yours to edit.
 
 ## File layout
 
@@ -11,7 +14,7 @@ astro.config.ts              # imports nimbus + defineNimbusConfig
 nimbus.json                  # records the last reviewed Nimbus package version
 src/
 ├── components.ts            # MDX globals — components every .mdx can use without an import
-├── components/              # AgentDirective, Header, Logo (drawn from logo.ts), Render + ui/<slug>/
+├── components/              # AgentDirective, Header, Logo (the images in assets/), Render + ui/<slug>/
 ├── content/
 │   ├── docs/*.mdx
 │   └── partials/*.mdx       # referenced via <Render file="..." />
@@ -62,24 +65,24 @@ Rules:
 
 ## Adding things
 
-| Goal                         | Action                                                                                                                                                                                                                                                                                                                                                                                     |
-| ---------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| New doc page                 | Create `src/content/docs/<slug>.mdx`. Sidebar picks it up.                                                                                                                                                                                                                                                                                                                                 |
-| New partial                  | Create `src/content/partials/<slug>.mdx`. Use via `<Render file="<slug>" />`.                                                                                                                                                                                                                                                                                                              |
-| UI from registry             | `npx @cloudflare/nimbus-docs add <slug>`. Register in `src/components.ts` if used in MDX.                                                                                                                                                                                                                                                                                                  |
-| Feature recipe               | `npx @cloudflare/nimbus-docs add <feature-slug> --print`. Prints the recipe for you to follow; it changes no files itself.                                                                                                                                                                                                                                                                 |
-| Check it builds              | `npx @cloudflare/nimbus-docs check` — build-free preflight (env + structure + authoring + types). `--json` for an agent loop, `--fix` to repair what's safe.                                                                                                                                                                                                                               |
-| Custom page route            | Add a file under `src/pages/`.                                                                                                                                                                                                                                                                                                                                                             |
-| Custom OG style              | Edit `src/pages/og/_card.ts`. The card draws the logo from `src/components/logo.ts`, the same drawing as the header.                                                                                                                                                                                                                                                                       |
-| Check for updates            | `npx @cloudflare/nimbus-docs outdated` — starter files behind their tag + registry components behind.                                                                                                                                                                                                                                                                                      |
-| Upgrade Nimbus               | Update the package, then run `npx @cloudflare/nimbus-docs migrate --dry-run --diff`. Review every change and required manual step before applying.                                                                                                                                                                                                                                         |
-| Upgrade a starter file       | `npx @cloudflare/nimbus-docs diff <file>` to review, `diff --apply <file>` to pull a clean upstream change.                                                                                                                                                                                                                                                                                |
-| Upgrade a registry component | `npx @cloudflare/nimbus-docs add <slug> --overwrite`, then review with `git diff`. Components you edited are kept and listed. To compare one with upstream, commit, run the `--overwrite --yes` command it prints, and read `git diff`; unless the user decided to discard their edits, undo the whole run with `git checkout -- . && git clean -fd`, since it also rewrote `nimbus.json`. |
+| Goal                         | Action                                                                                                                                                                                                                                                                                                                                                                               |
+| ---------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| New doc page                 | Create `src/content/docs/<slug>.mdx`. Sidebar picks it up.                                                                                                                                                                                                                                                                                                                           |
+| New partial                  | Create `src/content/partials/<slug>.mdx`. Use via `<Render file="<slug>" />`.                                                                                                                                                                                                                                                                                                        |
+| UI from registry             | `pnpm exec nimbus-docs add <slug>`. Register in `src/components.ts` if used in MDX.                                                                                                                                                                                                                                                                                                  |
+| Feature recipe               | `pnpm exec nimbus-docs add <feature-slug> --print`. Prints the recipe for you to follow; it changes no files itself.                                                                                                                                                                                                                                                                 |
+| Check it builds              | `pnpm exec nimbus-docs check` — build-free preflight (env + structure + authoring + types). `--json` for an agent loop, `--fix` to repair what's safe.                                                                                                                                                                                                                               |
+| Custom page route            | Add a file under `src/pages/`.                                                                                                                                                                                                                                                                                                                                                       |
+| Custom OG style              | Edit `src/pages/og/_card.ts`. The card draws `assets/logo.png`, the image the header shows.                                                                                                                                                                                                                                                                                          |
+| Check for updates            | `pnpm exec nimbus-docs outdated` — starter files behind their tag + registry components behind.                                                                                                                                                                                                                                                                                      |
+| Upgrade Nimbus               | Update the package, then run `pnpm exec nimbus-docs migrate --dry-run --diff`. Review every change and required manual step before applying.                                                                                                                                                                                                                                         |
+| Upgrade a starter file       | `pnpm exec nimbus-docs diff <file>` to review, `diff --apply <file>` to pull a clean upstream change.                                                                                                                                                                                                                                                                                |
+| Upgrade a registry component | `pnpm exec nimbus-docs add <slug> --overwrite`, then review with `git diff`. Components you edited are kept and listed. To compare one with upstream, commit, run the `--overwrite --yes` command it prints, and read `git diff`; unless the user decided to discard their edits, undo the whole run with `git checkout -- . && git clean -fd`, since it also rewrote `nimbus.json`. |
 
 Sätteri is Nimbus's default Markdown and MDX processor. Extend it using `markdown.mdastPlugins` for Markdown AST transformations or `markdown.hastPlugins` for HTML AST transformations.
 If the site replaces Sätteri with another processor, set `admonitions: false` and keep that processor's existing callout implementation.
 
-List installable items: `npx @cloudflare/nimbus-docs list`.
+List installable items: `pnpm exec nimbus-docs list`.
 
 ## Sidebar
 
@@ -108,13 +111,13 @@ Read the release-matched guide at [`node_modules/@cloudflare/nimbus-docs/dist/do
 
 Keep `nimbus.json` committed. Its `lastReviewedNimbusVersion` is the baseline Nimbus uses to select the versioned reviews crossed by a package upgrade; state-detected migrations come from the current project files. It is not a package pin and should not be edited by hand.
 
-1. Update `@cloudflare/nimbus-docs` with the project's package manager.
-2. Preview the complete plan with `npx @cloudflare/nimbus-docs migrate --dry-run --diff`. If no baseline exists yet, add `--from <previous-version>`.
+1. Update `@cloudflare/nimbus-docs` with pnpm, pinned exactly in `package.json`, and commit `pnpm-lock.yaml`.
+2. Preview the complete plan with `pnpm exec nimbus-docs migrate --dry-run --diff`. If no baseline exists yet, add `--from <previous-version>`.
 3. Review every versioned entry and resolve each blocked/manual item.
-4. Apply safe edits only with explicit consent: `npx @cloudflare/nimbus-docs migrate --yes`. Review the resulting diff, then rerun the preview.
-5. When no migration remains, run `npx @cloudflare/nimbus-docs migrate --yes` again to record the completed review in `nimbus.json`.
-6. Pull in starter fixes: `npx @cloudflare/nimbus-docs outdated` lists starter files that changed upstream. For each one, review it with `npx @cloudflare/nimbus-docs diff <file>`, and take a clean update with `diff --apply <file>`. Merge files you've edited by hand. `migrate` doesn't cover these.
-7. Run the project's typecheck and production build, then run `npx @cloudflare/nimbus-docs check` again for post-build coverage.
+4. Apply safe edits only with explicit consent: `pnpm exec nimbus-docs migrate --yes`. Review the resulting diff, then rerun the preview.
+5. When no migration remains, run `pnpm exec nimbus-docs migrate --yes` again to record the completed review in `nimbus.json`.
+6. Pull in starter fixes: `pnpm exec nimbus-docs outdated` lists starter files that changed upstream. For each one, review it with `pnpm exec nimbus-docs diff <file>`, and take a clean update with `diff --apply <file>`. Merge files you've edited by hand. `migrate` doesn't cover these.
+7. Run the project's typecheck and production build, then run `pnpm exec nimbus-docs check` again for post-build coverage.
 
 Except for task-printing mode (`--print`), `migrate` exits nonzero while work or review remains; that is a pending-upgrade signal, not necessarily a command failure. Never skip versions by changing `nimbus.json` directly.
 
@@ -122,7 +125,7 @@ Except for task-printing mode (`--print`), `migrate` exits nonzero while work or
 
 First set `site` in `astro.config.ts` to the production URL; a fresh site still has the placeholder. Ask the user for the URL if you don't know it, and never make one up.
 
-Then run `npx @cloudflare/nimbus-docs check --json`. It runs the environment, structural, authoring, and type checks build-free — config validity, `site` placeholder, route collisions, MDX component resolution, the lint rules, and a `tsc` type-check — and returns three top-level signals plus per-scope detail:
+Then run `pnpm exec nimbus-docs check --json`. It runs the environment, structural, authoring, and type checks build-free — config validity, `site` placeholder, route collisions, MDX component resolution, the lint rules, and a `tsc` type-check — and returns three top-level signals plus per-scope detail:
 
 - **`status`** (`passed` | `failed` | `partial`) and **`readiness`** (`buildable` | `blocked` | `unknown`) are the primary signals. `status` is the whole-run verdict; `readiness` answers "does env + structure say it builds?". `ok` (=== zero errors) is kept for back-compat only.
 - **`findings[{scope,code,severity,file,line,message,fixable,fix}]`** are problems we evaluated. Apply each `fix` (or `check --fix`).
@@ -150,7 +153,7 @@ End with `Summary: N errors, N warnings.`
 
 ## Don't
 
-- Hand-add components under `src/components/ui/` that exists in the Nimbus registry — use `npx @cloudflare/nimbus-docs add <slug>` so deps resolve.
+- Hand-add components under `src/components/ui/` that exists in the Nimbus registry — use `pnpm exec nimbus-docs add <slug>` so deps resolve.
 - Import `.mdx` files directly — use `<Render file="..." />`.
 - Remove `<AgentDirective />` unless asked.
 

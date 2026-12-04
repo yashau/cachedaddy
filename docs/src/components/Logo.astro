@@ -1,10 +1,14 @@
 ---
-/* The site's logo, inline so it takes the text colour in light and dark. The
-   drawing lives in logo.ts, which the social cards read too. */
-import { logo } from "./logo";
+/* The site's logo: the project's own (docs/assets/logo.png, and logo-dark.png with its wordmark
+   light for dark mode), one shown per mode. The social cards (src/pages/og/_card.ts) draw the
+   light one too, and the favicon (public/favicon.svg) is the mark on its box. */
+import { Image } from "astro:assets";
+import light from "../../assets/logo.png";
+import dark from "../../assets/logo-dark.png";
 
 interface Props { class?: string }
-// Callers give it a whole-pixel box and the drawing centres inside.
-const { class: cls = "h-5 w-8" } = Astro.props;
+// Callers size it by height (`h-10 w-auto`); the image keeps its ratio.
+const { class: cls = "h-10 w-auto" } = Astro.props;
 ---
-<svg xmlns="http://www.w3.org/2000/svg" viewBox={`0 0 ${logo.width} ${logo.height}`} class={cls} aria-hidden="true">{logo.paths.map((d) => <path d={d} fill="currentColor" />)}</svg>
+<Image src={light} alt="" width={180} class:list={[cls, "dark:hidden"]} />
+<Image src={dark} alt="" width={180} class:list={[cls, "hidden dark:block"]} />

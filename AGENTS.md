@@ -4,7 +4,7 @@ An open-source caching proxy. Rust, one binary.
 Read the docs' [Concepts and design](docs/src/content/docs/concepts/overview.mdx) pages before changing architecture.
 The documentation is a Nimbus site (Astro) in `docs/`: pages in `docs/src/content/docs`, one
 subject per page, the sidebar in `docs/astro.config.ts`. `mise run docs:dev` serves it,
-`docs:build` builds it into `docs/dist`, `docs:lint` builds and lints it (part of the gate).
+`docs:build` builds it into `docs/dist`, `docs:lint` builds and lints it (part of the gate). Nimbus's authoring rules (frontmatter, components, the sidebar, upgrades) are in [docs/AGENT.md](docs/AGENT.md).
 Code comments cite the docs by section name: `(the docs, *Compression*)`.
 
 ## Where things run
