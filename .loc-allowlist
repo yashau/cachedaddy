@@ -8,5 +8,4 @@
 1205 crates/cachedaddy-core/src/fetch/aged.rs
 2978 crates/cachedaddy-core/src/fetch/mod.rs
 4146 crates/cachedaddy-core/src/fetch/tests.rs
-1201 crates/cachedaddy-core/src/fetch/tests/write.rs
 1027 crates/cachedaddy-core/src/router.rs
