@@ -1,0 +1,611 @@
+//! Plain HTTP/1 connections, served without hyper for the requests that need nothing of it.
+//!
+//! Most of what a cache serves is a `GET` without a body, answered from a file. hyper writes every
+//! response body through memory: a hit was read from the file into a buffer, then copied into the
+//! socket, which on the test VMs held a plain connection to a twelfth of what `sendfile` does
+//! (nginx). So a plain HTTP/1 connection is served here: each request head is parsed with
+//! `httparse` (hyper's own parser), and a `GET` or `HEAD` without a body goes to the service as
+//! hyper would hand it over; its response is written here, a file's span with `sendfile`, straight
+//! from the page cache to the socket. The first request that is anything else (another method, a
+//! body, `Expect`, `Upgrade`, a head this parser refuses or that is too large) hands the
+//! connection to hyper for the rest of its life, with every byte read so far replayed first, so
+//! hyper answers it exactly as it would have from the start, its errors included. TLS connections
+//! and HTTP/2 always go to hyper.
+//!
+//! What the response says follows hyper's rules: `HTTP/1.0` to an HTTP/1.0 request; the body's
+//! length as `Content-Length` when it is known, else chunked to HTTP/1.1 and delimited by the
+//! close to HTTP/1.0; no body for `HEAD`, 204 and 304; a `date` field when the response has
+//! none; keep-alive unless either side says `close`, the client is HTTP/1.0 without
+//! `keep-alive`, the length cannot be told, or the listener drains, and `connection: close` when
+//! it ends. A body that fails after its head aborts the connection without its last chunk, as
+//! hyper does, so a client never takes it for whole.
+
+use std::fs::File;
+use std::future::poll_fn;
+use std::io::{self, IoSlice};
+use std::pin::Pin;
+use std::sync::Arc;
+use std::task::Poll;
+use std::time::SystemTime;
+
+use bytes::{Buf as _, Bytes};
+use http::header::{self, HeaderName, HeaderValue};
+use http::{Method, StatusCode, Version};
+use http_body::Body as _;
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use tokio::sync::watch;
+use tokio::time::Instant;
+
+use super::{Conn, IdleIo, Phase, Service};
+use crate::body::{Body, RequestBody};
+use crate::linger::Linger;
+
+/// The most fields a request head may have; more, and hyper answers it (431).
+const MAX_HEADERS: usize = 100;
+
+/// How much of a file is sent per check that its pages are cached; see [`send_file`].
+const WINDOW: u64 = 2 * 1024 * 1024;
+
+/// A body smaller than this goes out in the same write as its head.
+const SMALL: usize = 16 * 1024;
+
+/// How a connection served here ended.
+pub(super) enum Ended {
+    /// It is closed, or to be dropped.
+    Closed,
+    /// hyper serves the rest: these bytes, read but not served, come first.
+    HandOff(Vec<u8>),
+}
+
+/// A request head as parsed, before it goes to the service.
+pub(crate) struct Head {
+    pub(crate) parts: http::request::Parts,
+    /// Whether the client wants the connection kept open after the response.
+    pub(crate) keep_alive: bool,
+}
+
+/// Serves requests on `io` until the connection closes or is handed to hyper. `buffer` holds
+/// the bytes already read from it.
+pub(super) async fn serve(
+    io: &mut IdleIo<Linger>,
+    mut buffer: Vec<u8>,
+    conn: &Arc<Conn>,
+    service: &Arc<dyn Service>,
+    phase: &mut watch::Receiver<Phase>,
+) -> Ended {
+    loop {
+        let head = match read_head(io, &mut buffer, conn, phase).await {
+            Read::Head(head) => head,
+            Read::Closed => {
+                // While draining, this waits until the client has every byte (see `linger`).
+                let _ = io.shutdown().await;
+                return Ended::Closed;
+            }
+            Read::HandOff => return Ended::HandOff(buffer),
+        };
+        let method = head.parts.method.clone();
+        let version = head.parts.version;
+        let request = http::Request::from_parts(head.parts, RequestBody::Empty);
+        let limit = conn.settings.max_header_size;
+        // A client that closes the connection while its answer is prepared has left: the
+        // answer is dropped, as hyper drops it.
+        let Some(response) = watching(io, &mut buffer, limit, service.call(conn, request)).await
+        else {
+            return Ended::Closed;
+        };
+        let running = *phase.borrow() == Phase::Running;
+        let keep_alive = head.keep_alive && running;
+        let mut watch = Watch {
+            buffer: &mut buffer,
+            limit,
+        };
+        match respond(io, &mut watch, response, &method, version, keep_alive).await {
+            Ok(true) => {}
+            Ok(false) => {
+                let _ = io.shutdown().await;
+                return Ended::Closed;
+            }
+            Err(_) => return Ended::Closed,
+        }
+    }
+}
+
+/// Awaits `future` while reading what the client sends meanwhile into `buffer` (a pipelined
+/// request), up to `limit` bytes; `None` if the client closes the connection first.
+async fn watching<F: std::future::Future>(
+    io: &mut IdleIo<Linger>,
+    buffer: &mut Vec<u8>,
+    limit: usize,
+    future: F,
+) -> Option<F::Output> {
+    let mut future = std::pin::pin!(future);
+    loop {
+        tokio::select! {
+            biased;
+            output = &mut future => return Some(output),
+            read = io.read_buf(buffer), if buffer.len() < limit => match read {
+                Ok(0) | Err(_) => return None,
+                Ok(_) => {}
+            },
+        }
+    }
+}
+
+/// Where [`watching`] keeps what it reads while a response is sent.
+struct Watch<'a> {
+    buffer: &'a mut Vec<u8>,
+    limit: usize,
+}
+
+enum Read {
+    Head(Box<Head>),
+    Closed,
+    HandOff,
+}
+
+/// Reads the next request head into `buffer` and parses it, removing its bytes; anything this
+/// path does not serve is handed off with `buffer` intact.
+async fn read_head(
+    io: &mut IdleIo<Linger>,
+    buffer: &mut Vec<u8>,
+    conn: &Conn,
+    phase: &mut watch::Receiver<Phase>,
+) -> Read {
+    let settings = &conn.settings;
+    // As hyper's `header_read_timeout`: the whole head, from the end of the last response, so
+    // this is also how long an idle keep-alive connection lives.
+    let deadline = Instant::now() + settings.header_timeout;
+    if buffer.is_empty() {
+        // Between requests: a draining listener closes the connection now.
+        tokio::select! {
+            biased;
+            () = super::stopping(phase) => return Read::Closed,
+            read = tokio::time::timeout_at(deadline, io.read_buf(buffer)) => match read {
+                Ok(Ok(0) | Err(_)) | Err(_) => return Read::Closed,
+                Ok(Ok(_)) => {}
+            },
+        }
+    }
+    loop {
+        match parse(buffer) {
+            // Larger than hyper allows: its 431.
+            Parsed::Head(_, len) if len > settings.max_header_size => return Read::HandOff,
+            Parsed::Head(head, len) => {
+                buffer.drain(..len);
+                return Read::Head(head);
+            }
+            Parsed::HandOff => return Read::HandOff,
+            Parsed::Partial => {}
+        }
+        if buffer.len() >= settings.max_header_size {
+            return Read::HandOff;
+        }
+        match tokio::time::timeout_at(deadline, io.read_buf(buffer)).await {
+            Ok(Ok(0) | Err(_)) | Err(_) => return Read::Closed,
+            Ok(Ok(_)) => {}
+        }
+    }
+}
+
+pub(crate) enum Parsed {
+    /// A request this path serves, and the length of its head.
+    Head(Box<Head>, usize),
+    Partial,
+    HandOff,
+}
+
+/// Parses the request head at the start of `bytes`.
+pub(crate) fn parse(bytes: &[u8]) -> Parsed {
+    let mut fields = [httparse::EMPTY_HEADER; MAX_HEADERS];
+    let mut request = httparse::Request::new(&mut fields);
+    let len = match request.parse(bytes) {
+        Ok(httparse::Status::Complete(len)) => len,
+        Ok(httparse::Status::Partial) => return Parsed::Partial,
+        Err(_) => return Parsed::HandOff,
+    };
+    let method = match request.method {
+        Some("GET") => Method::GET,
+        Some("HEAD") => Method::HEAD,
+        _ => return Parsed::HandOff,
+    };
+    let version = match request.version {
+        Some(0) => Version::HTTP_10,
+        Some(1) => Version::HTTP_11,
+        _ => return Parsed::HandOff,
+    };
+    let Some(Ok(uri)) = request.path.map(http::Uri::try_from) else {
+        return Parsed::HandOff;
+    };
+    let mut headers = http::HeaderMap::with_capacity(request.headers.len());
+    let (mut close, mut keep_alive) = (false, false);
+    for field in request.headers.iter() {
+        let Ok(name) = HeaderName::from_bytes(field.name.as_bytes()) else {
+            return Parsed::HandOff;
+        };
+        let Ok(value) = HeaderValue::from_bytes(field.value) else {
+            return Parsed::HandOff;
+        };
+        if name == header::CONTENT_LENGTH {
+            // A body, or a length to check: hyper's to judge.
+            if value != "0" || headers.contains_key(header::CONTENT_LENGTH) {
+                return Parsed::HandOff;
+            }
+        } else if name == header::TRANSFER_ENCODING
+            || name == header::EXPECT
+            || name == header::UPGRADE
+        {
+            return Parsed::HandOff;
+        } else if name == header::CONNECTION {
+            close |= has_token(&value, "close");
+            keep_alive |= has_token(&value, "keep-alive");
+        }
+        headers.append(name, value);
+    }
+    let keep_alive = !close && (version == Version::HTTP_11 || keep_alive);
+    let mut parts = http::Request::new(()).into_parts().0;
+    parts.method = method;
+    parts.uri = uri;
+    parts.version = version;
+    parts.headers = headers;
+    Parsed::Head(Box::new(Head { parts, keep_alive }), len)
+}
+
+fn has_token(value: &HeaderValue, token: &str) -> bool {
+    value.to_str().is_ok_and(|value| {
+        value
+            .split(',')
+            .any(|part| part.trim().eq_ignore_ascii_case(token))
+    })
+}
+
+/// How a response body is framed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Framing {
+    /// No body (`HEAD`, 204, 304).
+    None,
+    Length(u64),
+    Chunked,
+    /// Until the connection closes (HTTP/1.0 without a length).
+    Close,
+}
+
+/// Writes `response`; whether the connection may serve another request.
+///
+/// # Errors
+///
+/// A failed write, or a body that failed or did not match its length: the connection is to be
+/// dropped without another byte, so the client sees the body cut short.
+async fn respond(
+    io: &mut IdleIo<Linger>,
+    watch: &mut Watch<'_>,
+    response: crate::handler::Response,
+    method: &Method,
+    version: Version,
+    keep_alive: bool,
+) -> io::Result<bool> {
+    let (mut parts, mut body) = response.into_parts();
+    let status = parts.status;
+    let declared = parts
+        .headers
+        .get(header::CONTENT_LENGTH)
+        .and_then(|value| value.to_str().ok()?.parse::<u64>().ok());
+    let no_body = *method == Method::HEAD
+        || status.is_informational()
+        || status == StatusCode::NO_CONTENT
+        || status == StatusCode::NOT_MODIFIED;
+    let framing = if no_body {
+        Framing::None
+    } else if let Some(len) = declared.or_else(|| body.size_hint().exact()) {
+        Framing::Length(len)
+    } else if version == Version::HTTP_11 {
+        Framing::Chunked
+    } else {
+        Framing::Close
+    };
+    let keep_alive = keep_alive
+        && framing != Framing::Close
+        && !parts
+            .headers
+            .get_all(header::CONNECTION)
+            .iter()
+            .any(|value| has_token(value, "close"));
+
+    let headers = &mut parts.headers;
+    headers.remove(header::TRANSFER_ENCODING);
+    match framing {
+        Framing::Length(len) => {
+            headers.insert(header::CONTENT_LENGTH, HeaderValue::from(len));
+        }
+        Framing::Chunked => {
+            headers.remove(header::CONTENT_LENGTH);
+            headers.insert(
+                header::TRANSFER_ENCODING,
+                HeaderValue::from_static("chunked"),
+            );
+        }
+        Framing::Close => {
+            headers.remove(header::CONTENT_LENGTH);
+        }
+        Framing::None => {}
+    }
+    headers.remove(header::CONNECTION);
+    match (version, keep_alive) {
+        (Version::HTTP_11, false) => {
+            headers.insert(header::CONNECTION, HeaderValue::from_static("close"));
+        }
+        (Version::HTTP_10, true) => {
+            headers.insert(header::CONNECTION, HeaderValue::from_static("keep-alive"));
+        }
+        _ => {}
+    }
+    if !headers.contains_key(header::DATE) {
+        headers.insert(header::DATE, date());
+    }
+    let head = encode_head(version, status, headers);
+
+    match framing {
+        Framing::None => {
+            io.write_all(&head).await?;
+            // Dropped unsent, as hyper drops it: a whole body handed over counts as sent.
+            drop(body);
+        }
+        Framing::Length(len) if body.file_span().is_some_and(|(_, _, span)| span == len) => {
+            let span = body
+                .file_span()
+                .map(|(file, start, len)| (Arc::clone(file), start, len));
+            io.write_all(&head).await?;
+            let sent = match span {
+                Some((file, start, len)) => send_file(io, &file, start, len).await,
+                None => Ok(0),
+            };
+            let complete = sent.as_ref().is_ok_and(|&sent| sent == len);
+            body.sent_elsewhere(*sent.as_ref().unwrap_or(&0), complete);
+            sent?;
+        }
+        framing => send_body(io, watch, head, &mut body, framing).await?,
+    }
+    Ok(keep_alive)
+}
+
+/// Sends a file body's span with `sendfile`; the bytes sent. Each window whose first and last
+/// pages are in the page cache goes straight from it; one that is not is read on the blocking
+/// pool and written instead, so a cold file never stalls this thread on the disk (the read also
+/// brings the pages in, and the kernel reads ahead of a sequential reader).
+async fn send_file(
+    io: &mut IdleIo<Linger>,
+    file: &Arc<File>,
+    start: u64,
+    len: u64,
+) -> io::Result<u64> {
+    let end = start + len;
+    let mut offset = start;
+    while offset < end {
+        let window = (end - offset).min(WINDOW);
+        if cfg!(target_os = "linux") && cached(file, offset) && cached(file, offset + window - 1) {
+            let count = usize::try_from(window).unwrap_or(usize::MAX);
+            let sent = send_window(io, file, &mut offset, count).await?;
+            if sent == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "the file is shorter than its span",
+                ));
+            }
+        } else {
+            let step = usize::try_from(window.min(crate::file::STEP)).unwrap_or(0);
+            let chunk = crate::file::read_at(file, offset, step).await?;
+            io.write_all(&chunk).await?;
+            offset += chunk.len() as u64;
+        }
+    }
+    Ok(offset - start)
+}
+
+#[cfg(target_os = "linux")]
+async fn send_window(
+    io: &mut IdleIo<Linger>,
+    file: &File,
+    offset: &mut u64,
+    count: usize,
+) -> io::Result<usize> {
+    poll_fn(|cx| io.poll_send_file(cx, file, offset, count)).await
+}
+
+#[cfg(not(target_os = "linux"))]
+async fn send_window(_: &mut IdleIo<Linger>, _: &File, _: &mut u64, _: usize) -> io::Result<usize> {
+    Err(io::ErrorKind::Unsupported.into())
+}
+
+/// Whether the page holding `offset` is in the page cache: one byte read without waiting.
+#[cfg(target_os = "linux")]
+fn cached(file: &File, offset: u64) -> bool {
+    use rustix::io::{IoSliceMut, ReadWriteFlags, preadv2};
+    let mut byte = [0u8; 1];
+    matches!(
+        preadv2(
+            file,
+            &mut [IoSliceMut::new(&mut byte)],
+            offset,
+            ReadWriteFlags::NOWAIT
+        ),
+        Ok(1)
+    )
+}
+
+#[cfg(not(target_os = "linux"))]
+fn cached(_: &File, _: u64) -> bool {
+    false
+}
+
+/// Sends a body frame by frame, framed as `framing`, its head with the first frame when that
+/// is ready at once and small.
+async fn send_body(
+    io: &mut IdleIo<Linger>,
+    watch: &mut Watch<'_>,
+    head: Vec<u8>,
+    body: &mut Body,
+    framing: Framing,
+) -> io::Result<()> {
+    let mut head = Some(head);
+    let mut left = match framing {
+        Framing::Length(len) => len,
+        _ => u64::MAX,
+    };
+    loop {
+        let frame = match poll_fn(|cx| Poll::Ready(Pin::new(&mut *body).poll_frame(cx))).await {
+            Poll::Ready(frame) => frame,
+            Poll::Pending => {
+                // Nothing yet (a fetch on its way): the head goes out now.
+                if let Some(head) = head.take() {
+                    io.write_all(&head).await?;
+                }
+                let next = poll_fn(|cx| Pin::new(&mut *body).poll_frame(cx));
+                watching(io, watch.buffer, watch.limit, next)
+                    .await
+                    .ok_or_else(|| io::Error::from(io::ErrorKind::ConnectionAborted))?
+            }
+        };
+        let data = match frame {
+            None => break,
+            Some(Err(error)) => {
+                if let Some(head) = head.take() {
+                    io.write_all(&head).await?;
+                }
+                return Err(error);
+            }
+            Some(Ok(frame)) => match frame.into_data() {
+                Ok(data) => data,
+                Err(_) => continue,
+            },
+        };
+        if data.is_empty() {
+            continue;
+        }
+        if data.len() as u64 > left {
+            // More than the declared length: what fits goes, then the connection closes.
+            let fits = data.slice(..usize::try_from(left).unwrap_or(0));
+            write_frame(io, head.take(), fits, framing).await?;
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "the body is longer than its length",
+            ));
+        }
+        left -= data.len() as u64;
+        write_frame(io, head.take(), data, framing).await?;
+    }
+    match framing {
+        Framing::Length(_) if left > 0 => {
+            if let Some(head) = head.take() {
+                io.write_all(&head).await?;
+            }
+            Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "the body is shorter than its length",
+            ))
+        }
+        Framing::Chunked => {
+            let mut last = head.take().unwrap_or_default();
+            last.extend_from_slice(b"0\r\n\r\n");
+            io.write_all(&last).await
+        }
+        _ => match head.take() {
+            Some(head) => io.write_all(&head).await,
+            None => Ok(()),
+        },
+    }
+}
+
+/// Writes one frame of data, after `head` if it is still to go.
+async fn write_frame(
+    io: &mut IdleIo<Linger>,
+    head: Option<Vec<u8>>,
+    data: Bytes,
+    framing: Framing,
+) -> io::Result<()> {
+    let mut prefix = head.unwrap_or_default();
+    let chunked = framing == Framing::Chunked;
+    if chunked {
+        prefix.extend_from_slice(format!("{:x}\r\n", data.len()).as_bytes());
+    }
+    let suffix: &[u8] = if chunked { b"\r\n" } else { b"" };
+    if data.len() < SMALL {
+        prefix.extend_from_slice(&data);
+        prefix.extend_from_slice(suffix);
+        return io.write_all(&prefix).await;
+    }
+    write_all_vectored(io, &mut [&prefix[..], &data[..], suffix]).await
+}
+
+/// Writes every byte of `parts`, in order, with as few writes as the socket allows.
+async fn write_all_vectored(io: &mut IdleIo<Linger>, parts: &mut [&[u8]]) -> io::Result<()> {
+    let mut first = 0;
+    while first < parts.len() {
+        if parts[first].is_empty() {
+            first += 1;
+            continue;
+        }
+        let slices: Vec<IoSlice<'_>> = parts[first..].iter().map(|p| IoSlice::new(p)).collect();
+        let mut written = io.write_vectored(&slices).await?;
+        if written == 0 {
+            return Err(io::ErrorKind::WriteZero.into());
+        }
+        while written > 0 && first < parts.len() {
+            let part = &mut parts[first];
+            let n = written.min(part.len());
+            part.advance(n);
+            written -= n;
+            if part.is_empty() {
+                first += 1;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The status line and fields.
+fn encode_head(version: Version, status: StatusCode, headers: &http::HeaderMap) -> Vec<u8> {
+    let mut head = Vec::with_capacity(64 + headers.len() * 48);
+    head.extend_from_slice(if version == Version::HTTP_10 {
+        b"HTTP/1.0 "
+    } else {
+        b"HTTP/1.1 "
+    });
+    head.extend_from_slice(status.as_str().as_bytes());
+    head.push(b' ');
+    head.extend_from_slice(status.canonical_reason().unwrap_or("<none>").as_bytes());
+    head.extend_from_slice(b"\r\n");
+    for (name, value) in headers {
+        head.extend_from_slice(name.as_str().as_bytes());
+        head.extend_from_slice(b": ");
+        head.extend_from_slice(value.as_bytes());
+        head.extend_from_slice(b"\r\n");
+    }
+    head.extend_from_slice(b"\r\n");
+    head
+}
+
+/// The `date` field: now, formatted once a second per thread.
+fn date() -> HeaderValue {
+    use std::cell::RefCell;
+    thread_local! {
+        static CACHED: RefCell<(u64, Option<HeaderValue>)> = const { RefCell::new((0, None)) };
+    }
+    let now = SystemTime::now();
+    let second = now
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map_or(0, |since| since.as_secs());
+    CACHED.with(|cached| {
+        let mut cached = cached.borrow_mut();
+        if cached.0 != second || cached.1.is_none() {
+            let value = HeaderValue::from_str(&httpdate::fmt_http_date(now))
+                .unwrap_or_else(|_| HeaderValue::from_static(""));
+            *cached = (second, Some(value));
+        }
+        cached
+            .1
+            .clone()
+            .unwrap_or_else(|| HeaderValue::from_static(""))
+    })
+}
+
+#[cfg(test)]
+mod tests;

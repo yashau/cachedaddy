@@ -121,6 +121,51 @@ pub async fn put_get_head_delete<H: BlobHarness>() {
     assert_eq!(listed(&*store, "").await, BTreeSet::from([empty]));
 }
 
+/// [`BlobStore::open_local`], for a store that keeps local files: the file is the whole
+/// object with its size, read again from the same store; an object never stored, or deleted
+/// (even one opened just before), is `NotFound`, never a file. A store without local files
+/// answers `None` throughout.
+pub async fn local_files<H: BlobHarness>() {
+    use std::os::unix::fs::FileExt as _;
+    let harness = H::new().await;
+    let store = harness.store();
+    let object = data(300_000, 3);
+    let digest = put(&*store, &object).await;
+    let Some(first) = store.open_local(digest).await.unwrap() else {
+        assert!(
+            matches!(store.open_local(sha256(b"never stored")).await, Ok(None)),
+            "a store without local files has none for any object"
+        );
+        return;
+    };
+    assert_eq!(first.size, len(&object));
+    let mut read = vec![0; object.len()];
+    first.file.read_exact_at(&mut read, 0).unwrap();
+    assert_eq!(read, object, "the file is the object");
+    let again = store
+        .open_local(digest)
+        .await
+        .unwrap()
+        .expect("still stored");
+    let mut read = vec![0; 1000];
+    again.file.read_exact_at(&mut read, 5000).unwrap();
+    assert_eq!(read, object[5000..6000]);
+
+    assert!(matches!(
+        store.open_local(sha256(b"never stored")).await,
+        Err(Error::NotFound)
+    ));
+    store.delete(digest).await.unwrap();
+    assert!(
+        matches!(store.open_local(digest).await, Err(Error::NotFound)),
+        "a deleted object has no file, even one opened before"
+    );
+    // A file opened before the delete still reads the object: it is never truncated.
+    let mut read = vec![0; object.len()];
+    first.file.read_exact_at(&mut read, 0).unwrap();
+    assert_eq!(read, object);
+}
+
 /// An object never stored: `head` is `None`, `get` is `NotFound`, `delete` succeeds, `list` is
 /// empty.
 pub async fn absent_objects<H: BlobHarness>() {
