@@ -10,6 +10,7 @@ use hyper_util::rt::TokioIo;
 use super::{data_of, eventually, harness_evictor, limits, mins, test_cache};
 use crate::evict::Pass;
 use crate::fetch::tests::{Harness, read_some};
+use crate::hashing::HashedKey;
 
 #[tokio::test]
 async fn an_evicted_entry_leaves_the_hot_index() {
@@ -17,12 +18,12 @@ async fn an_evicted_entry_leaves_the_hot_index() {
     assert_eq!(h.get("/i/hello").await.text(), "hello world");
     assert_eq!(h.get("/i/hello").await.text(), "hello world");
     let k = Harness::key("/i/hello");
-    assert!(h.fetcher.indexed(&k));
+    assert!(h.fetcher.indexed(&HashedKey::new(k.clone())));
     let evictor =
         harness_evictor(&h, &limits(test_cache(None, None), Some(1), 100), mins(10)).await;
     assert_eq!(evictor.pass().await.unwrap().evicted, 1);
     assert!(
-        !h.fetcher.indexed(&k),
+        !h.fetcher.indexed(&HashedKey::new(k.clone())),
         "no index entry outlives its eviction"
     );
     assert_eq!(h.get("/i/hello").await.text(), "hello world");

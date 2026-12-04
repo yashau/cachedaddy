@@ -20,25 +20,30 @@
 
 use std::borrow::Borrow;
 use std::cell::Cell;
-use std::collections::{HashMap, HashSet};
-use std::hash::Hash;
+use std::collections::HashMap;
+use std::hash::{BuildHasher, Hash};
 use std::pin::pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use cachedaddy_api::{Digest, EntryKey, Victims};
+use cachedaddy_api::{ByDigest, Digest, DigestSet, Victims};
 use tokio::sync::Notify;
 
+use crate::hashing::{HashedKey, PassThrough, PrehashedSet};
 use crate::stripes::{STRIPES, stripe};
 
 /// One stripe: the pins taken on its threads, and every block.
 #[derive(Debug, Default)]
 struct State {
-    keys: Counts<Arc<EntryKey>>,
-    digests: Counts<Digest>,
-    blocked_keys: HashSet<EntryKey>,
-    blocked_digests: HashSet<Digest>,
+    /// Grown by clients' keys: hashed once per key ([`HashedKey`]).
+    keys: Counts<Arc<HashedKey>, PassThrough<Arc<HashedKey>>>,
+    /// Digests: 8 of their bytes.
+    digests: Counts<Digest, ByDigest>,
+    /// Grown by clients' keys: hashed once per key ([`HashedKey`]).
+    blocked_keys: PrehashedSet<HashedKey>,
+    /// Digests: 8 of their bytes.
+    blocked_digests: DigestSet,
 }
 
 /// A stripe's lock, on cache lines of its own.
@@ -74,7 +79,7 @@ pub(crate) struct Pin {
     pins: Arc<Pins>,
     /// The stripe it counts in.
     stripe: usize,
-    key: Option<Arc<EntryKey>>,
+    key: Option<Arc<HashedKey>>,
     digest: Option<Digest>,
 }
 
@@ -82,7 +87,7 @@ pub(crate) struct Pin {
 #[derive(Debug)]
 pub(crate) struct Block {
     pins: Arc<Pins>,
-    keys: Vec<EntryKey>,
+    keys: Vec<HashedKey>,
     digests: Vec<Digest>,
 }
 
@@ -93,23 +98,23 @@ const UNPINNED: usize = 256;
 /// pinning it again (a hot entry, on every hit) looks it up once and neither copies it nor
 /// allocates; items at zero are swept once they pass [`UNPINNED`] and twice those pinned.
 #[derive(Debug)]
-struct Counts<T> {
+struct Counts<T, S> {
     // A `Cell`, so the count changes beside the key that a lookup returns.
-    counts: HashMap<T, Cell<usize>>,
+    counts: HashMap<T, Cell<usize>, S>,
     /// Items with a count above zero.
     pinned: usize,
 }
 
-impl<T> Default for Counts<T> {
+impl<T, S: Default> Default for Counts<T, S> {
     fn default() -> Self {
         Self {
-            counts: HashMap::new(),
+            counts: HashMap::default(),
             pinned: 0,
         }
     }
 }
 
-impl<T: Hash + Eq + Clone> Counts<T> {
+impl<T: Hash + Eq + Clone, S: BuildHasher> Counts<T, S> {
     /// Counts a pin of `item`, made by `owned` if it is new; returns the copy the pin holds.
     fn add<Q: Hash + Eq + ?Sized>(&mut self, item: &Q, owned: impl FnOnce() -> T) -> T
     where
@@ -174,7 +179,7 @@ impl Pins {
     /// looked up before may be gone.
     pub(crate) async fn pin(
         self: &Arc<Self>,
-        key: Option<&EntryKey>,
+        key: Option<&HashedKey>,
         digest: Option<Digest>,
     ) -> (Pin, bool) {
         let mut waited = false;
@@ -241,9 +246,10 @@ impl Pins {
     /// returned [`Block`] is dropped.
     pub(crate) fn block(self: &Arc<Self>, victims: Victims) -> (Victims, Block) {
         let mut stripes = self.lock_all();
-        let entries: Vec<EntryKey> = victims
+        let entries: Vec<HashedKey> = victims
             .entries
             .into_iter()
+            .map(HashedKey::new)
             .filter(|key| {
                 !stripes[0].blocked_keys.contains(key)
                     && !stripes.iter().any(|state| state.keys.holds(key))
@@ -268,6 +274,7 @@ impl Pins {
             keys: entries.clone(),
             digests: blobs.clone(),
         };
+        let entries = entries.into_iter().map(HashedKey::into_key).collect();
         (Victims { entries, blobs }, block)
     }
 
@@ -358,12 +365,17 @@ mod tests {
     use cachedaddy_api::{CacheKey, CacheName, Digest, EntryKey, Victims};
 
     use super::Pins;
+    use crate::hashing::HashedKey;
 
     fn key(name: &str) -> EntryKey {
         EntryKey {
             cache: CacheName::new("c").unwrap(),
             key: CacheKey::new(name),
         }
+    }
+
+    fn hashed(name: &str) -> HashedKey {
+        HashedKey::new(key(name))
     }
 
     fn digest(n: u8) -> Digest {
@@ -373,7 +385,7 @@ mod tests {
     #[tokio::test]
     async fn pinned_victims_are_left_out_and_blocked_ones_wait() {
         let pins = Pins::new();
-        let (held, waited) = pins.pin(Some(&key("a")), Some(digest(1))).await;
+        let (held, waited) = pins.pin(Some(&hashed("a")), Some(digest(1))).await;
         assert!(!waited);
         let (kept, block) = pins.block(Victims {
             entries: vec![key("a"), key("b")],
@@ -421,7 +433,7 @@ mod tests {
                     .build()
                     .unwrap();
                 let held = runtime
-                    .block_on(pins.pin(Some(&key("a")), Some(digest(1))))
+                    .block_on(pins.pin(Some(&hashed("a")), Some(digest(1))))
                     .0;
                 (crate::stripes::stripe(), held)
             })
@@ -445,7 +457,7 @@ mod tests {
     #[tokio::test]
     async fn an_entry_pinned_before_but_not_now_can_be_evicted() {
         let pins = Pins::new();
-        drop(pins.pin(Some(&key("a")), Some(digest(1))).await.0);
+        drop(pins.pin(Some(&hashed("a")), Some(digest(1))).await.0);
         let (kept, _block) = pins.block(Victims {
             entries: vec![key("a")],
             blobs: vec![digest(1)],
@@ -457,10 +469,10 @@ mod tests {
     #[tokio::test]
     async fn items_no_longer_pinned_are_swept() {
         let pins = Pins::new();
-        let (_held, _) = pins.pin(Some(&key("held")), Some(digest(0))).await;
+        let (_held, _) = pins.pin(Some(&hashed("held")), Some(digest(0))).await;
         for n in 0..1000_u16 {
             let name = n.to_string();
-            drop(pins.pin(Some(&key(&name)), None).await.0);
+            drop(pins.pin(Some(&hashed(&name)), None).await.0);
         }
         for n in 1..=255 {
             drop(pins.pin(None, Some(digest(n))).await.0);
@@ -471,7 +483,7 @@ mod tests {
             "{}",
             state.keys.counts.len()
         );
-        assert!(state.keys.holds(&key("held")), "a pinned key stays");
+        assert!(state.keys.holds(&hashed("held")), "a pinned key stays");
         assert_eq!(
             state.digests.counts.len(),
             256,

@@ -13,6 +13,7 @@ use super::{Judged, RELEASED, Read, cacheable, entry_key, from_ms, source_reques
 use crate::fetch::memory::Cached;
 use crate::fetch::{Inner, Lookup, attributes, plain, with_outcome};
 use crate::handler::Response;
+use crate::hashing::HashedKey;
 use crate::min_age::{self, Mode, Policy};
 use crate::route::Route;
 
@@ -32,7 +33,7 @@ impl Inner {
             Some(at) => Some(Released::At(at)),
             None if plan.class == Class::Dependent => None,
             None => match self
-                .lookup(&entry_key(route, plan, &request.base_url))
+                .lookup(&HashedKey::new(entry_key(route, plan, &request.base_url)))
                 .await?
             {
                 Some(Cached::Entry(entry)) => entry
