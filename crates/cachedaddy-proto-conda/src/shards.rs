@@ -110,28 +110,35 @@ pub(crate) struct Record {
     pub(crate) timestamp: Option<SystemTime>,
 }
 
+/// A record's `timestamp` (msgpack), read as [`time`] and [`float_time`] say.
+fn timestamp(head: Head<'_>) -> Option<SystemTime> {
+    match head {
+        Head::Uint(value) => time(value),
+        Head::Int(value) => time(u64::try_from(value).ok()?),
+        Head::Float(value) => float_time(value),
+        _ => None,
+    }
+}
+
+/// A `timestamp` written as a float: whole milliseconds (or seconds) as [`time`] reads them.
+pub(crate) fn float_time(value: f64) -> Option<SystemTime> {
+    // Whole milliseconds are enough; anything this large or negative is not a time.
+    if !value.is_finite() || !(0.0..1e15).contains(&value) {
+        return None;
+    }
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "finite, non-negative and below 1e15: it fits"
+    )]
+    let whole = value as u64;
+    time(whole)
+}
+
 /// A record's `timestamp`: milliseconds since 1970 as conda-build and rattler-build write it; a
 /// value too small to be milliseconds of any date after 1973 is read as seconds, as older
 /// channels wrote it.
-fn timestamp(head: Head<'_>) -> Option<SystemTime> {
-    let value = match head {
-        Head::Uint(value) => value,
-        Head::Int(value) => u64::try_from(value).ok()?,
-        Head::Float(value) if value.is_finite() && value >= 0.0 => {
-            // Whole milliseconds are enough; anything this large is not a time.
-            if value >= 1e15 {
-                return None;
-            }
-            #[expect(
-                clippy::cast_possible_truncation,
-                clippy::cast_sign_loss,
-                reason = "finite, non-negative and below 1e15: it fits"
-            )]
-            let whole = value as u64;
-            whole
-        }
-        _ => return None,
-    };
+pub(crate) fn time(value: u64) -> Option<SystemTime> {
     let duration = if value < 100_000_000_000 {
         Duration::from_secs(value)
     } else {

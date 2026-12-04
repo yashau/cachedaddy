@@ -145,6 +145,11 @@ fn source_request(request: &Request, source: &Source) -> Request {
     }
 }
 
+/// Names the package of a version of a listing of several packages.
+fn package_of(route: &Route) -> impl Fn(&str) -> Option<String> + '_ {
+    |version| route.protocol.version_package(version)
+}
+
 /// The key a plan's object is stored under: a rewritten document's has the base URL.
 fn entry_key(route: &Route, plan: &Plan, base_url: &str) -> EntryKey {
     EntryKey {
@@ -162,11 +167,6 @@ fn with_note(mut response: Response, decision: &'static str, held: usize) -> Res
         .extensions_mut()
         .insert(MinAgeNote { decision, held });
     response
-}
-
-/// How long ago `at` was, in whole hours, for a message.
-fn hours_ago(at: SystemTime, now: SystemTime) -> u64 {
-    now.duration_since(at).map_or(0, |ago| ago.as_secs() / 3600)
 }
 
 /// A document read whole, with the room it holds.
@@ -190,7 +190,7 @@ impl Inner {
         match route.protocol.aged(request, plan) {
             None => Ok(Judged::Serve(None)),
             Some(Aged::Listing(listing)) => {
-                let age = policy.and_then(|policy| policy.age_for(&listing.package));
+                let age = policy.and_then(|policy| policy.listing_age(&listing.package));
                 let deny = deny.filter(|deny| deny.covers(&listing.package));
                 if age.is_none() && deny.is_none() {
                     return Ok(Judged::Serve(None));
@@ -315,7 +315,7 @@ impl Inner {
                     reported.as_millis()
                 )),
             };
-            self.report_listing(route, &base, &base_plan, &base_key, &key, listing, reported)
+            self.report_listing(route, &base, &base_plan, &base_key, &key, listing, policy)
                 .await?;
             // Reported only; the denylist is always enforced.
             if deny.is_none() {
@@ -356,7 +356,7 @@ impl Inner {
                 &base_plan,
                 &key,
                 listing,
-                (age, deny),
+                (age, deny, policy),
             )
             .await;
         drop(guard);
@@ -426,7 +426,7 @@ impl Inner {
         base_plan: &Plan,
         key: &EntryKey,
         listing: &Listing,
-        (age, deny): (Option<Duration>, Option<&DenyList>),
+        (age, deny, policy): (Option<Duration>, Option<&DenyList>, Option<&Policy>),
     ) -> Result<Response> {
         let base_key = entry_key(route, base_plan, &base.base_url);
         let now = SystemTime::now();
@@ -524,9 +524,11 @@ impl Inner {
             Ok(found) => found,
             Err(answer) => return Ok(answer),
         };
-        let mut judgement = age.map_or_else(min_age::Judgement::default, |age| {
-            min_age::judge(&releases, age, now)
-        });
+        let mut judgement = age
+            .and(policy)
+            .map_or_else(min_age::Judgement::default, |policy| {
+                policy.judge(&releases, &listing.package, package_of(route), now)
+            });
         let aged_out = judgement.held.len();
         let denied = deny.map_or_else(Vec::new, |deny| {
             deny.denied(
@@ -584,7 +586,7 @@ impl Inner {
                         "withheld by min_age or the denylist: what {} names was released less \
                          than {} ago, or is denied",
                         request.path,
-                        HumanAge(age.unwrap_or_default())
+                        min_age::HumanAge(age.unwrap_or_default())
                     ),
                     held.len(),
                 ));
@@ -600,11 +602,11 @@ impl Inner {
         };
         if aged_out > 0 {
             self.count_withheld(route, "version", Mode::Enforce, aged_out as u64);
-            info!(cache = %route.name, package = %listing.package, held = aged_out, versions = %held[..aged_out].join(" "), "min_age: versions left out of a listing");
+            info!(cache = %route.name, package = %listing.package, held = aged_out, versions = %min_age::some_of(&held[..aged_out]), "min_age: versions left out of a listing");
         }
         if !denied.is_empty() {
             self.count_denied(route, "version", denied.len() as u64);
-            info!(cache = %route.name, package = %listing.package, denied = denied.len(), versions = %denied.join(" "), "deny: versions left out of a listing");
+            info!(cache = %route.name, package = %listing.package, denied = denied.len(), versions = %min_age::some_of(&denied), "deny: versions left out of a listing");
         }
         let entry = self
             .store_filtered(
@@ -924,7 +926,7 @@ impl Inner {
         base_key: &EntryKey,
         key: &EntryKey,
         listing: &Listing,
-        age: Duration,
+        policy: &Policy,
     ) -> Result<()> {
         let now = SystemTime::now();
         let known = self
@@ -984,6 +986,7 @@ impl Inner {
             remember(known.until);
             return Ok(());
         }
+        let age = policy.listing_age(&listing.package).unwrap_or_default();
         let cutoff = now.checked_sub(age).unwrap_or(SystemTime::UNIX_EPOCH);
         let releases = match self
             .release_times(route, base, read.document, cutoff)
@@ -995,10 +998,10 @@ impl Inner {
                 return Ok(());
             }
         };
-        let judgement = min_age::judge(&releases, age, now);
+        let judgement = policy.judge(&releases, &listing.package, package_of(route), now);
         if !judgement.held.is_empty() {
             self.count_withheld(route, "version", Mode::Report, judgement.held.len() as u64);
-            info!(cache = %route.name, package = %listing.package, held = judgement.held.len(), versions = %judgement.held.join(" "), "min_age report: versions enforcing would leave out of a listing");
+            info!(cache = %route.name, package = %listing.package, held = judgement.held.len(), versions = %min_age::some_of(&judgement.held), "min_age report: versions enforcing would leave out of a listing");
         }
         remember(judgement.until);
         Ok(())
@@ -1049,8 +1052,8 @@ impl Inner {
         let when = match released {
             Released::At(at) => format!(
                 "was released {} hours ago, less than {}",
-                hours_ago(at, now),
-                HumanAge(age)
+                min_age::hours_ago(at, now),
+                min_age::HumanAge(age)
             ),
             Released::Unknown => "has no release time the cache can read".to_owned(),
         };
@@ -1091,7 +1094,7 @@ impl Inner {
                 Ok(Ok(plan)) => plan,
                 Ok(Err(answer)) => return Ok(Err(answer)),
                 // No listing: no such package, so no such artefact either.
-                Err(Error::NotFound) => return Ok(Ok(Released::Unknown)),
+                Err(Error::NotFound) => return Ok(Ok(route.protocol.undated())),
                 Err(error) => return Err(error),
             }
         } else {
@@ -1110,7 +1113,7 @@ impl Inner {
             Ok(Ok((document, held))) => Read { document, held },
             Ok(Err(answer)) => return Ok(Err(answer)),
             // No listing: no such package, so no such artefact either.
-            Err(Error::NotFound) => return Ok(Ok(Released::Unknown)),
+            Err(Error::NotFound) => return Ok(Ok(route.protocol.undated())),
             Err(error) => return Err(error),
         };
         let cutoff = now.checked_sub(age).unwrap_or(SystemTime::UNIX_EPOCH);
@@ -1125,7 +1128,10 @@ impl Inner {
         Ok(Ok(releases
             .into_iter()
             .find(|(version, _)| *version == artefact.version)
-            .map_or(Released::Unknown, |(_, released)| released)))
+            .map_or_else(
+                || route.protocol.undated(),
+                |(_, released)| released,
+            )))
     }
 
     /// The refusal of something held, with the protocol's status.
@@ -1196,20 +1202,4 @@ fn bad_times(path: &str, why: &str) -> Response {
         "error",
         None,
     )
-}
-
-/// An age for a message: whole days, else hours, else minutes.
-struct HumanAge(Duration);
-
-impl std::fmt::Display for HumanAge {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let seconds = self.0.as_secs();
-        if seconds >= 86_400 && seconds.is_multiple_of(86_400) {
-            write!(f, "{}d", seconds / 86_400)
-        } else if seconds >= 3600 && seconds.is_multiple_of(3600) {
-            write!(f, "{}h", seconds / 3600)
-        } else {
-            write!(f, "{}m", seconds / 60)
-        }
-    }
 }

@@ -146,6 +146,57 @@ impl Policy {
         };
         (!age.is_zero()).then_some(age)
     }
+
+    /// The longest age any package is held for: the cache's or a package's own. A listing of
+    /// several packages' versions (a conda subdir's repodata) reads its times as far back as that
+    /// (each version is then judged by its own package's age). `None` holds nothing.
+    #[must_use]
+    pub fn max_age(&self) -> Option<Duration> {
+        let age = self
+            .packages
+            .values()
+            .copied()
+            .fold(self.age, Duration::max);
+        (!age.is_zero()).then_some(age)
+    }
+
+    /// How long the versions of a listing of `package` are held: its age, or for a listing of
+    /// several packages' versions (`package` empty) the longest. `None` holds nothing.
+    #[must_use]
+    pub fn listing_age(&self, package: &str) -> Option<Duration> {
+        if package.is_empty() {
+            self.max_age()
+        } else {
+            self.age_for(package)
+        }
+    }
+
+    /// Judges the versions of a listing of `package`: each by its age, or for a listing of
+    /// several packages' versions (`package` empty) each by its own package's, as `package_of`
+    /// names it (a version it cannot place by the longest age).
+    #[must_use]
+    pub fn judge(
+        &self,
+        versions: &[(String, Released)],
+        package: &str,
+        package_of: impl Fn(&str) -> Option<String>,
+        now: SystemTime,
+    ) -> Judgement {
+        let Some(age) = self.listing_age(package) else {
+            return Judgement::default();
+        };
+        if !package.is_empty() {
+            return judge(versions, age, now);
+        }
+        let age_of = |version: &str| package_of(version).map_or(Some(age), |p| self.age_for(&p));
+        judge_by(versions, age_of, now)
+    }
+}
+
+/// How long ago `at` was, in whole hours, for a message.
+#[must_use]
+pub fn hours_ago(at: SystemTime, now: SystemTime) -> u64 {
+    now.duration_since(at).map_or(0, |ago| ago.as_secs() / 3600)
 }
 
 /// Whether `name` matches `pattern`: `**` any run of characters, `*` any run without `/`,
@@ -188,8 +239,22 @@ pub struct Judgement {
 /// Judges each version: held when released less than `age` before `now`, or at an unknown time.
 #[must_use]
 pub fn judge(versions: &[(String, Released)], age: Duration, now: SystemTime) -> Judgement {
+    judge_by(versions, |_| Some(age), now)
+}
+
+/// Judges each version by the age `age_of` gives it (`None`: never held): held when released
+/// less than that before `now`, or at an unknown time.
+#[must_use]
+pub fn judge_by(
+    versions: &[(String, Released)],
+    age_of: impl Fn(&str) -> Option<Duration>,
+    now: SystemTime,
+) -> Judgement {
     let mut judgement = Judgement::default();
     for (version, released) in versions {
+        let Some(age) = age_of(version) else {
+            continue;
+        };
         match released {
             Released::At(at) => {
                 let matures = at.checked_add(age).unwrap_or(SystemTime::UNIX_EPOCH);
@@ -202,6 +267,41 @@ pub fn judge(versions: &[(String, Released)], age: Duration, now: SystemTime) ->
         }
     }
     judgement
+}
+
+/// An age for a message: whole days, else hours, else minutes.
+#[derive(Debug, Clone, Copy)]
+pub struct HumanAge(pub Duration);
+
+impl std::fmt::Display for HumanAge {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let seconds = self.0.as_secs();
+        if seconds >= 86_400 && seconds.is_multiple_of(86_400) {
+            write!(f, "{}d", seconds / 86_400)
+        } else if seconds >= 3600 && seconds.is_multiple_of(3600) {
+            write!(f, "{}h", seconds / 3600)
+        } else {
+            write!(f, "{}m", seconds / 60)
+        }
+    }
+}
+
+/// `versions` for a log line: the first 32, then how many more.
+#[must_use]
+pub fn some_of(versions: &[String]) -> String {
+    let mut text = versions
+        .iter()
+        .take(32)
+        .cloned()
+        .collect::<Vec<_>>()
+        .join(" ");
+    if versions.len() > 32 {
+        let _ = std::fmt::Write::write_fmt(
+            &mut text,
+            format_args!(" and {} more", versions.len() - 32),
+        );
+    }
+    text
 }
 
 /// Whether a version released at `released` is held at `now`.
@@ -220,7 +320,9 @@ mod tests {
 
     use cachedaddy_api::{HumanDuration, Released};
 
-    use super::{Defaults, Judgement, Mode, Policy, Settings, judge, matches};
+    use super::{
+        Defaults, HumanAge, Judgement, Mode, Policy, Settings, hours_ago, judge, matches, some_of,
+    };
 
     const DAY: Duration = Duration::from_hours(24);
 
@@ -332,6 +434,51 @@ mod tests {
         assert!(super::held(Released::At(now - DAY), DAY * 3, now));
         assert!(!super::held(Released::At(now - DAY * 4), DAY * 3, now));
         assert!(super::held(Released::Unknown, DAY * 3, now));
+    }
+
+    #[test]
+    fn a_listing_of_several_packages_judges_each_version_by_its_own_package() {
+        let mut packages = BTreeMap::new();
+        packages.insert("slow".to_owned(), days(7));
+        packages.insert("fast".to_owned(), HumanDuration(Duration::ZERO));
+        let settings = Settings {
+            age: Some(days(3)),
+            packages,
+            ..Settings::default()
+        };
+        let policy = Policy::new(Some(&settings), &Defaults::default(), str::to_owned).unwrap();
+        // Read as far back as the longest age; one package's listing at its own.
+        assert_eq!(policy.max_age(), Some(DAY * 7));
+        assert_eq!(policy.listing_age(""), Some(DAY * 7));
+        assert_eq!(policy.listing_age("other"), Some(DAY * 3));
+        assert_eq!(policy.listing_age("fast"), None);
+        let now = SystemTime::UNIX_EPOCH + DAY * 100;
+        let five_days = Released::At(now - DAY * 5);
+        let versions = vec![
+            ("slow-1-0".to_owned(), five_days),
+            ("other-1-0".to_owned(), five_days),
+            ("fast-1-0".to_owned(), Released::Unknown),
+            ("unplaced".to_owned(), five_days),
+        ];
+        let package_of = |version: &str| {
+            version
+                .rsplit_once("-1-")
+                .map(|(package, _)| package.to_owned())
+        };
+        let judgement = policy.judge(&versions, "", package_of, now);
+        // slow's 7 days hold it; other's 3 have passed; fast is never held; a version whose
+        // package is unknown is held for the longest age.
+        assert_eq!(judgement.held, ["slow-1-0", "unplaced"]);
+        assert_eq!(judgement.until, Some(now + DAY * 2));
+        // One package's listing: every version at that package's age.
+        let judgement = policy.judge(&versions, "other", package_of, now);
+        assert_eq!(judgement.held, ["fast-1-0"]);
+        assert_eq!(hours_ago(now - DAY, now), 24);
+        assert_eq!(hours_ago(now + DAY, now), 0);
+        assert_eq!(some_of(&["a".to_owned(), "b".to_owned()]), "a b");
+        let many: Vec<String> = (0..40).map(|i| i.to_string()).collect();
+        assert!(some_of(&many).ends_with("31 and 8 more"));
+        assert_eq!(HumanAge(DAY * 3).to_string(), "3d");
     }
 
     #[test]

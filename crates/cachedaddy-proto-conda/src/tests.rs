@@ -310,7 +310,7 @@ fn a_package_is_verified_against_its_shards_sha256() {
 }
 
 #[test]
-fn a_package_is_dated_by_its_shard_and_repodata_is_not_filtered() {
+fn a_package_is_dated_by_its_shard_and_an_undated_one_is_let_through() {
     let conda = conda("");
     let request = get(&format!("/conda-forge/linux-64/{FILE}"));
     let plan = conda.classify(&request).unwrap();
@@ -324,8 +324,7 @@ fn a_package_is_dated_by_its_shard_and_repodata_is_not_filtered() {
         }))
     );
     for path in [
-        "/conda-forge/linux-64/repodata.json",
-        "/conda-forge/linux-64/repodata_shards.msgpack.zst",
+        "/conda-forge/linux-64/run_exports.json",
         "/conda-forge/channeldata.json",
     ] {
         let request = get(path);
@@ -354,7 +353,10 @@ fn a_package_is_dated_by_its_shard_and_repodata_is_not_filtered() {
     assert_eq!(
         versions,
         [
-            ("numpy-1.10.4-py27_0.tar.bz2".to_owned(), Released::Unknown),
+            (
+                "numpy-1.10.4-py27_0.tar.bz2".to_owned(),
+                Released::At(SystemTime::UNIX_EPOCH)
+            ),
             (
                 FILE.to_owned(),
                 Released::At(SystemTime::UNIX_EPOCH + Duration::from_millis(at))
@@ -394,4 +396,150 @@ fn clients_are_told_their_settings() {
         Conda::new(defaults).describe(&base).clients[0].setting,
         "default_channels:\n  - https://cache.example.org/anaconda/pkgs/main\n  - https://cache.example.org/anaconda/pkgs/r"
     );
+}
+
+/// A subdir's repodata: one undated file, one old, two new (one of another package).
+const REPODATA: &str = r#"{"info":{"subdir":"linux-64"},"packages":{"numpy-1.10.4-py27_0.tar.bz2":{"name":"numpy"}},"packages.conda":{"numpy-2.2.0-py312h_0.conda":{"timestamp":1600000000000},"numpy-2.3.0-py312h_0.conda":{"timestamp":1700000100000},"SciPy-1.0-0.conda":{"timestamp":1700000200000}},"repodata_version":1}"#;
+
+/// The repodata `form` is written in, and read back as JSON.
+fn repodata_round_trip(form: crate::codec::Form) {
+    use std::io::{Read as _, Write as _};
+    let conda = conda("");
+    let file = match form {
+        crate::codec::Form::Plain => "repodata.json",
+        crate::codec::Form::Zstd => "repodata.json.zst",
+        crate::codec::Form::Bzip2 => "current_repodata.json.bz2",
+    };
+    let request = get(&format!("/conda-forge/linux-64/{file}"));
+    let mut writer = form.writer(1 << 20).unwrap();
+    writer.write_all(REPODATA.as_bytes()).unwrap();
+    let body = writer.finish().unwrap();
+    let cutoff = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    let releases = conda
+        .release_times(&request, &document(body.clone()), &[], cutoff)
+        .unwrap();
+    let new = |file: &str, ms| {
+        (
+            file.to_owned(),
+            Released::At(SystemTime::UNIX_EPOCH + Duration::from_millis(ms)),
+        )
+    };
+    // Only what is newer than the cutoff: the old and the undated cannot be held.
+    assert_eq!(
+        releases.versions,
+        [
+            new("numpy-2.3.0-py312h_0.conda", 1_700_000_100_000),
+            new("SciPy-1.0-0.conda", 1_700_000_200_000),
+        ]
+    );
+    // Nothing held: served as upstream sent it.
+    let same = conda
+        .withhold(&request, document(body.clone()), &[], &[])
+        .unwrap();
+    assert_eq!(same.body, body);
+    let held = ["numpy-2.3.0-py312h_0.conda".to_owned()];
+    let written = conda
+        .withhold(&request, document(body), &[], &held)
+        .unwrap();
+    let mut text = String::new();
+    form.reader(&written.body)
+        .unwrap()
+        .read_to_string(&mut text)
+        .unwrap();
+    let left: serde_json::Value = serde_json::from_str(&text).unwrap();
+    let mut expected: serde_json::Value = serde_json::from_str(REPODATA).unwrap();
+    expected["packages.conda"]
+        .as_object_mut()
+        .unwrap()
+        .remove("numpy-2.3.0-py312h_0.conda");
+    assert_eq!(left, expected, "{file}");
+}
+
+#[test]
+fn repodata_is_a_listing_of_every_packages_files_and_held_ones_are_left_out() {
+    let conda = conda("");
+    for file in [
+        "repodata.json",
+        "repodata.json.zst",
+        "repodata.json.bz2",
+        "current_repodata.json",
+        "current_repodata.json.zst",
+        "current_repodata.json.bz2",
+        "repodata.jlap",
+        "repodata_shards.msgpack.zst",
+    ] {
+        let request = get(&format!("/conda-forge/linux-64/{file}"));
+        let plan = conda.classify(&request).unwrap();
+        assert_eq!(
+            conda.aged(&request, &plan),
+            Some(Aged::Listing(cachedaddy_api::Listing {
+                package: String::new(),
+                source: None,
+                view: String::new(),
+            })),
+            "{file}"
+        );
+    }
+    // A probe of a form is passed through: nothing to filter.
+    let mut probe = get("/conda-forge/linux-64/repodata.json.zst");
+    probe.method = Method::Head;
+    let plan = conda.classify(&probe).unwrap();
+    assert_eq!(conda.aged(&probe, &plan), None);
+    // Each file is judged by its own package's age.
+    assert_eq!(
+        conda.version_package("SciPy-1.0-0.conda"),
+        Some("scipy".to_owned())
+    );
+    assert_eq!(conda.version_package("not a file"), None);
+    assert_eq!(conda.undated(), Released::At(SystemTime::UNIX_EPOCH));
+    repodata_round_trip(crate::codec::Form::Plain);
+    repodata_round_trip(crate::codec::Form::Bzip2);
+    // Broken repodata cannot be read: 502, never served unfiltered.
+    let request = get("/conda-forge/linux-64/repodata.json");
+    assert!(matches!(
+        conda.release_times(
+            &request,
+            &document(b"{\"packages\":".to_vec()),
+            &[],
+            SystemTime::UNIX_EPOCH
+        ),
+        Err(Error::Invalid(_))
+    ));
+    assert!(matches!(
+        conda.withhold(
+            &request,
+            document(b"[]".to_vec()),
+            &[],
+            &["a-1-0.conda".to_owned()]
+        ),
+        Err(Error::Invalid(_))
+    ));
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "zstd is a C library")]
+fn zstd_repodata_is_written_again_as_zstd() {
+    repodata_round_trip(crate::codec::Form::Zstd);
+}
+
+#[test]
+fn the_shard_index_and_the_patch_log_are_withheld() {
+    let conda = conda("");
+    for file in ["repodata_shards.msgpack.zst", "repodata.jlap"] {
+        let request = get(&format!("/conda-forge/linux-64/{file}"));
+        let releases = conda
+            .release_times(
+                &request,
+                &document(b"x".to_vec()),
+                &[],
+                SystemTime::UNIX_EPOCH,
+            )
+            .unwrap();
+        assert_eq!(releases.versions, []);
+        // Refused even with nothing held: a client falls back to repodata, which is filtered.
+        assert!(matches!(
+            conda.withhold(&request, document(b"x".to_vec()), &[], &[]),
+            Err(Error::NotFound)
+        ));
+    }
 }

@@ -22,9 +22,11 @@
 #             own package cache: the same environment, each object fetched upstream once.
 #   repodata  linux-64's and noarch's repodata.json.zst through the cache, cold then warm, equal
 #             to the upstream's; linux-64's repodata.json coded as zstd and gzip, and plain.
-#   minage    through /conda-held: the youngest package of the direct environment is refused
-#             (404, withheld by min_age) and the oldest served; a create that needs the young
-#             one fails at its download.
+#   minage    through /conda-held: the shard indexes and the patch log are 404; repodata in
+#             each form lacks exactly the files built within the age, every undated one kept;
+#             micromamba (after direct) and pixi (after pixi, else against direct) create the
+#             environment with no build younger than the age, older builds in place of the
+#             direct one's young ones; an undated build with no dependencies installs.
 #   extras    a label channel's repodata, another channel's shard index, a shard by its digest
 #             (verified), and 404 for anything else.
 #   stop      stops the unit and uninstalls it: data, configuration, binary, user.
@@ -51,7 +53,7 @@ MICROMAMBA=${E2E_CONDA_MICROMAMBA:-2.10.0-0}
 PIXI=${E2E_CONDA_PIXI:-0.84.2}
 PARALLEL=${E2E_CONDA_PARALLEL:-16}
 MIN_AGE=${E2E_CONDA_MIN_AGE:-30d}
-# A lock on the client that memory-heavy steps (pixi, parallel) hold, when it is shared.
+# A lock on the client that memory-heavy steps (pixi, parallel, minage) hold, when it is shared.
 CLIENT_LOCK=${E2E_CONDA_CLIENT_LOCK:-/tmp/cachedaddy-client.lock}
 DATA=/var/lib/$E2E_UNIT
 
@@ -149,8 +151,9 @@ cat >"$config" <<TOML
 [log]
 format = "json"
 
+# A filtered repodata is held whole at three times its size: noarch's plain repodata.json too.
 [limits]
-memory = "1GiB"
+memory = "2GiB"
 
 [admin]
 address = "$admin"
@@ -395,41 +398,153 @@ EOF
     ;;
 
   minage)
-    on_client "$BASE/conda-held/$CHANNEL" "$DIR" "$MICROMAMBA" "$BASE/conda-held" "$CHANNEL" "$MIN_AGE" "$SPECS" <<'EOF'
+    on_client "$BASE/conda-held" "$BASE/conda" "$DIR" "$MICROMAMBA" "$PIXI" "$UPSTREAM" "$CHANNEL" "$MIN_AGE" "$SPECS" "$CLIENT_LOCK" <<'EOF'
 set -uo pipefail
-held=$1 base=$HOME/$2 version=$3 alias=$4 channel=$5 age=$6 specs=$7
+held=$1 open=$2 base=$HOME/$3 version=$4 pixi_version=$5 upstream=$6 channel=$7 age=$8 specs=$9 lock=${10}
+exec 9>"$lock"; flock 9
 fail=0
-# The direct environment's packages by build time, oldest first.
-mapfile -t files < <(for meta in "$base"/direct/env/conda-meta/*.json; do
-  jq -r '"\(.timestamp // 0) \(.subdir)/\(.fn)"' "$meta"; done | sort -n | awk '$1 > 0 { print $2 }')
-young=${files[-1]} old=${files[0]}
-for file in "$young" "$old"; do
-  read -r code < <(curl -sS -o "$base/held.body" -w '%{http_code}\n' "$held/$file")
-  if [ "$code" = 200 ]; then
-    body="($(stat -c %s "$base/held.body") bytes)"
-  else
-    body=$(head -c 160 "$base/held.body" | tr '\n' ' ')
-  fi
-  echo "  $file through the $age policy: $code $body"
-done
-[ "$(curl -sS -o /dev/null -w '%{http_code}' "$held/$young")" = 404 ] || fail=1
-[ "$(curl -sS -o /dev/null -w '%{http_code}' "$held/$old")" = 200 ] || fail=1
 mm=$(mise where "micromamba@$version")/bin/micromamba
+pixi=$(mise where "pixi@$pixi_version")/pixi
 work=$base/minage
 if [ -d "$work" ]; then rm -r -- "$work"; fi
 mkdir -p "$work"
-printf "channel_alias: %s\n" "$alias" >"$work/condarc"
+# The age in seconds, from the policy's own spelling (`30d`, `12h`).
+case $age in
+  *d) seconds=$(( ${age%d} * 86400 )) ;;
+  *h) seconds=$(( ${age%h} * 3600 )) ;;
+  *m) seconds=$(( ${age%m} * 60 )) ;;
+  *) echo "  E2E_CONDA_MIN_AGE must end in d, h or m"; exit 1 ;;
+esac
+cutoff=$(( $(date +%s) - seconds ))
+
+# What clients fall back from: the shard index and the patch log are withheld under the policy.
+for path in linux-64/repodata_shards.msgpack.zst noarch/repodata_shards.msgpack.zst linux-64/repodata.jlap; do
+  code=$(curl -sS -o /dev/null -w '%{http_code}' "$held/$channel/$path")
+  echo "  $code $held/$channel/$path"
+  [ "$code" = 404 ] || fail=1
+done
+
+# Repodata through the policy against the same through the cache without one: only the files built
+# within the age are missing; every undated one is there. Each form of one subdir.
+for form in linux-64/repodata.json.zst noarch/repodata.json.zst noarch/repodata.json.bz2 noarch/current_repodata.json.zst noarch/repodata.json; do
+  read -r code size took < <(curl -sS -o "$work/held.$$" -w '%{http_code} %{size_download} %{time_total}\n' "$held/$channel/$form")
+  curl -fsS -o "$work/open.$$" "$open/$channel/$form" || code=fetch-failed
+  echo "  $form through the policy: $code, $size bytes in $took s"
+  if [ "$code" != 200 ]; then fail=1; continue; fi
+  python3 -I - "$work/held.$$" "$work/open.$$" "$form" "$cutoff" "$work/undated.txt" <<'PY' || fail=1
+import bz2, json, sys
+from compression import zstd
+held_path, open_path, form, cutoff, undated_out = sys.argv[1:6]
+cutoff = int(cutoff)
+def load(path):
+    data = open(path, "rb").read()
+    if form.endswith(".zst"):
+        data = zstd.decompress(data)
+    elif form.endswith(".bz2"):
+        data = bz2.decompress(data)
+    return json.loads(data)
+def records(doc):
+    return {f: r for key in ("packages", "packages.conda") for f, r in doc.get(key, {}).items()}
+def at(record):
+    t = record.get("timestamp")
+    if not isinstance(t, (int, float)):
+        return None
+    return t / 1000 if t >= 1e11 else t
+held, opened = load(held_path), load(open_path)
+h, o = records(held), records(opened)
+missing = set(o) - set(h)
+extra = set(h) - set(o)
+young = {f for f, r in o.items() if at(r) is not None and at(r) > cutoff}
+undated = sorted(f for f, r in o.items() if at(r) is None)
+# A file that matured between the two fetches may be in one and not the other: a minute's slack.
+edge = {f for f in young ^ missing if abs(at(o[f]) - cutoff) < 60}
+ok = not extra and (missing ^ young) <= edge and all(f in h for f in undated)
+others = {k: v for k, v in held.items() if k not in ("packages", "packages.conda")}
+ok = ok and others == {k: v for k, v in opened.items() if k not in ("packages", "packages.conda")}
+newest = max((at(r) for r in h.values() if at(r) is not None), default=0)
+print(f"    {len(o)} files, {len(missing)} left out (built within the age: {len(young)}), "
+      f"{len(undated)} undated all kept: {all(f in h for f in undated)}; newest kept built "
+      f"{(cutoff - newest) / 86400:+.1f} days past the cutoff; other members equal: {others == {k: v for k, v in opened.items() if k not in ('packages', 'packages.conda')}}")
+if form == "noarch/repodata.json":
+    # Undated files with no dependencies, for the create below.
+    bare = [f for f in undated if not o[f].get("depends")]
+    open(undated_out, "w").write("\n".join(f"{o[f]['name']}=={o[f]['version']}={o[f]['build']} {f}" for f in bare[:20]))
+sys.exit(0 if ok else 1)
+PY
+  rm -f -- "$work/held.$$" "$work/open.$$"
+done
+
+# A create through the policy solves around the held builds: it succeeds, nothing in it is younger
+# than the age, and where the direct create took a young build this one took an older one.
+printf "channel_alias: %s\n" "$held" >"$work/condarc"
 # shellcheck disable=SC2086
-if XDG_CACHE_HOME=$work/xdg CONDA_PKGS_DIRS=$work/pkgs HTTPS_PROXY=http://127.0.0.1:9 "$mm" create -y --rc-file "$work/condarc" \
-    -r "$work/root" -p "$work/env" -c "$channel" --override-channels $specs >"$work/create.log" 2>&1; then
-  echo "  a create through the policy succeeded"; fail=1
+if XDG_CACHE_HOME=$work/xdg CONDA_PKGS_DIRS=$work/pkgs HTTPS_PROXY=http://127.0.0.1:9 https_proxy=http://127.0.0.1:9 \
+    "$mm" create -y --rc-file "$work/condarc" -r "$work/root" -p "$work/env" -c "$channel" --override-channels $specs >"$work/create.log" 2>&1; then
+  echo "  micromamba create of $specs through the policy: done"
 else
-  echo "  a create through the policy fails:"; grep -m3 -E "^(error|critical)" "$work/create.log" | cut -c1-200 | sed "s/^/    /"
+  echo "  micromamba create through the policy FAILED:"; tail -5 "$work/create.log" | sed 's/^/    /'; fail=1
+fi
+check_env() { # label env-dir direct-env-dir
+  python3 -I - "$1" "$2" "$3" "$cutoff" <<'PY'
+import json, pathlib, sys, time
+label, env, direct, cutoff = sys.argv[1], pathlib.Path(sys.argv[2]), pathlib.Path(sys.argv[3]), int(sys.argv[4])
+def files(root):
+    out = {}
+    for meta in (root / "conda-meta").glob("*.json"):
+        r = json.loads(meta.read_text())
+        t = r.get("timestamp") or 0
+        out[r["name"]] = (r["fn"], t / 1000 if t >= 1e11 else t)
+    return out
+mine, theirs = files(env), files(direct)
+young = {n: v for n, v in mine.items() if v[1] > cutoff}
+skipped = 0
+for name in sorted(theirs):
+    if name in mine and mine[name][0] != theirs[name][0]:
+        d, m = theirs[name], mine[name]
+        days = lambda t: f"{(time.time() - t) / 86400:.1f} days old" if t else "undated"
+        print(f"    {name}: direct {d[0]} ({days(d[1])}), through the policy {m[0]} ({days(m[1])})")
+        skipped += theirs[name][1] > cutoff
+print(f"  {label}: {len(mine)} packages, {len(young)} built within the age, {skipped} young builds of the direct environment skipped")
+sys.exit(0 if not young and skipped else 1)
+PY
+}
+check_env "micromamba through the policy" "$work/env" "$base/direct/env" || fail=1
+
+# An undated build installs through the policy: picked by its exact build.
+installed=0
+while read -r spec file; do
+  [ -n "$spec" ] || continue
+  if XDG_CACHE_HOME=$work/xdg CONDA_PKGS_DIRS=$work/pkgs HTTPS_PROXY=http://127.0.0.1:9 https_proxy=http://127.0.0.1:9 \
+      "$mm" create -y --rc-file "$work/condarc" -r "$work/root" -p "$work/undated" -c "$channel" --override-channels "$spec" >"$work/undated.log" 2>&1; then
+    stem=${file%.conda}; stem=${stem%.tar.bz2}
+    if [ -f "$work/undated/conda-meta/$stem.json" ]; then
+      echo "  the undated build $file (no timestamp in its record) installed through the policy"
+      installed=1; break
+    fi
+  fi
+  if [ -d "$work/undated" ]; then rm -r -- "$work/undated"; fi
+done <"$work/undated.txt"
+[ "$installed" = 1 ] || { echo "  no undated build installed:"; tail -3 "$work/undated.log" | sed 's/^/    /'; fail=1; }
+
+# pixi (rattler) through the policy, a workspace of the same specs and no lock file: solved around
+# the held builds like micromamba; compared with the direct pixi environment when there is one.
+project=$work/pixi/project
+mkdir -p "$project/.pixi"
+deps=$(for spec in $specs; do name=${spec%%[=<>]*}; v=${spec#"$name"}; v=${v#=}; printf '%s = "%s"\n' "$name" "${v:-*}"; done)
+printf '[workspace]\nname = "demo"\nchannels = ["%s"]\nplatforms = ["linux-64"]\n\n[dependencies]\n%s\n' "$channel" "$deps" >"$project/pixi.toml"
+printf '[mirrors]\n"%s" = ["%s"]\n' "$upstream" "$held" >"$project/.pixi/config.toml"
+if (cd "$project" && HTTPS_PROXY=http://127.0.0.1:9 https_proxy=http://127.0.0.1:9 PIXI_CACHE_DIR=$work/pixi/cache RATTLER_CACHE_DIR=$work/pixi/cache \
+    "$pixi" install >"$work/pixi.log" 2>&1); then
+  direct=$base/pixi-direct/project/.pixi/envs/default
+  [ -d "$direct" ] || direct=$base/direct/env
+  check_env "pixi through the policy" "$project/.pixi/envs/default" "$direct" || fail=1
+else
+  echo "  pixi install through the policy FAILED:"; tail -5 "$work/pixi.log" | sed 's/^/    /'; fail=1
 fi
 rm -r -- "$work"
 exit "$fail"
 EOF
-    check $? "conda: min_age refuses a young package and serves an old one"
+    check $? "conda: min_age leaves young builds out of repodata, withholds shards; micromamba and pixi solve around them; an undated build installs"
     ;;
 
   extras)

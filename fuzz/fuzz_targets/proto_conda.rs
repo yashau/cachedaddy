@@ -1,5 +1,7 @@
 //! Conda channels: the channel layout, a package's shard found through the shard index, a
-//! package's digest and release time read from its shard (zstd-compressed msgpack).
+//! package's digest and release time read from its shard (zstd-compressed msgpack), and a
+//! subdir's repodata (plain, zstd or bzip2) read for its files' times and written again without
+//! the held ones.
 //!
 //! Input: a request and a document, framed as `cachedaddy_fuzz::protocol` describes.
 
