@@ -1,11 +1,12 @@
 //! The route table: which cache answers a Host and path (R16).
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::fmt;
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use cachedaddy_api::{AuthScheme, CacheName, JobTokenValidator, Protocol};
+use opentelemetry::KeyValue;
 
 use crate::net::{AddrPrefix, Host, PathPrefix};
 use crate::settings::{Docs, Fetch};
@@ -48,6 +49,8 @@ pub struct Route {
     pub deny: Option<Arc<crate::deny::DenyList>>,
     /// The most bytes its uploads in progress may hold (a writing cache's); `None` for no cap.
     pub uploads_cap: Option<UploadsCap>,
+    /// Its metrics' attributes, made on first use: `Labels::default()`.
+    pub labels: Labels,
 }
 
 /// The most bytes a writing cache's uploads in progress may hold before it refuses a new
@@ -61,7 +64,36 @@ pub struct UploadsCap {
     pub repository: Option<u64>,
 }
 
+/// A route's `cache` and `ecosystem` metric attributes, made once. Their strings are
+/// [`interned`], so the clones a request's counters and histograms take are copies of a pointer:
+/// a shared reference count would be one cache line every core's requests write to.
+#[derive(Debug, Default)]
+pub struct Labels(OnceLock<[KeyValue; 2]>);
+
+/// `name`, kept for the life of the process: each distinct name is leaked once, the first time
+/// it is seen, so configurations reloaded again and again leak no more than their names.
+pub(crate) fn interned(name: &str) -> &'static str {
+    static NAMES: Mutex<BTreeSet<&'static str>> = Mutex::new(BTreeSet::new());
+    let mut names = NAMES.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(&kept) = names.get(name) {
+        return kept;
+    }
+    let kept: &'static str = Box::leak(name.into());
+    names.insert(kept);
+    kept
+}
+
 impl Route {
+    /// Its `cache` and `ecosystem` metric attributes.
+    pub(crate) fn labels(&self) -> &[KeyValue; 2] {
+        self.labels.0.get_or_init(|| {
+            [
+                KeyValue::new("cache", interned(self.name.as_str())),
+                KeyValue::new("ecosystem", interned(self.ecosystem.as_str())),
+            ]
+        })
+    }
+
     /// Whether it answers on the listener configured at `listener`.
     #[must_use]
     pub fn on(&self, listener: SocketAddr) -> bool {
@@ -285,7 +317,16 @@ impl fmt::Display for Authority {
 
 #[cfg(test)]
 mod tests {
-    use super::Authority;
+    use super::{Authority, interned};
+
+    #[test]
+    fn a_name_is_kept_once() {
+        let first = interned("npm-interned");
+        let again = interned(&String::from("npm-interned"));
+        assert_eq!(first, "npm-interned");
+        assert!(std::ptr::eq(first, again));
+        assert!(!std::ptr::eq(first, interned("pypi-interned")));
+    }
 
     fn normal(text: &str, scheme: &str) -> Option<String> {
         Authority::parse(text, scheme).map(|a| a.to_string())

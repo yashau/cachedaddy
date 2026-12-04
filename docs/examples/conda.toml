@@ -1,0 +1,64 @@
+# Conda channel caches on one node: filesystem blobs, redb metadata. One cache per channel host.
+# `cachedaddy check-config --config docs/examples/conda.toml` prints it resolved, defaults filled
+# in. The reference is design.md, "Conda".
+#
+# conda, mamba and micromamba find community channels below the cache with `.condarc`:
+#   channel_alias: https://cache.example.org/conda
+# and Anaconda's `defaults` with:
+#   default_channels:
+#     - https://cache.example.org/anaconda/pkgs/main
+#     - https://cache.example.org/anaconda/pkgs/r
+# pixi, in ~/.pixi/config.toml:
+#   [mirrors]
+#   "https://conda.anaconda.org" = ["https://cache.example.org/conda"]
+# A channel can also be named by its URL: `-c https://cache.example.org/conda/conda-forge`.
+
+[[listener]]
+address = "[::]:443"
+tls = { cert = "/etc/cachedaddy/cert.pem", key = "/etc/cachedaddy/key.pem" }
+
+[[listener]]
+address = "[::]:8080"
+
+# Every community channel on anaconda.org (conda-forge, bioconda, ...), every default: repodata
+# fresh for 10 minutes, shard indexes for 1 minute, packages kept and verified against their
+# shard's sha256. conda-forge's `linux-64/repodata.json` is about 480 MB plain (61 MB as `.zst`),
+# so give the store room for a few subdirs' repodata in each form clients ask for.
+[[cache]]
+name = "conda"
+type = "conda"
+hosts = ["cache.example.org"]
+path_prefix = "/conda"
+upstream = "https://conda.anaconda.org"
+
+# Anaconda's `defaults` (pkgs/main, pkgs/r, pkgs/msys2). Anaconda's terms of service govern who
+# may use them, and caching them does not change that: whether this deployment may is for its
+# operator to settle.
+[[cache]]
+name = "anaconda"
+type = "conda"
+hosts = ["cache.example.org"]
+path_prefix = "/anaconda"
+upstream = "https://repo.anaconda.com"
+
+# Only the channels a team uses, with a policy: a package built less than three days ago is
+# refused (dated by its shard's timestamp; see design.md, "Conda", for what that holds).
+[[cache]]
+name = "conda-held"
+type = "conda"
+hosts = ["cache.example.org"]
+path_prefix = "/conda-held"
+upstream = "https://conda.anaconda.org"
+channels = ["conda-forge", "bioconda"]
+min_age = { age = "3d" }
+
+[limits]
+memory = "1GiB"
+
+[blob]
+type = "fs"
+path = "/var/lib/cachedaddy/blobs"
+
+[metadata]
+type = "redb"
+path = "/var/lib/cachedaddy/metadata.redb"

@@ -9,6 +9,8 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use aws_lc_rs::rand::SystemRandom;
+use aws_lc_rs::signature::{KeyPair as _, RSA_PKCS1_SHA256, RsaKeyPair};
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use cachedaddy_api::{Error, HumanDuration, JobScope, JobTokenValidator, RefScope};
@@ -16,8 +18,6 @@ use http_body_util::Full;
 use hyper::body::{Bytes, Incoming};
 use hyper::service::service_fn;
 use hyper_util::rt::TokioIo;
-use ring::rand::SystemRandom;
-use ring::signature::{RSA_PKCS1_SHA256, RsaKeyPair};
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
 
@@ -34,7 +34,7 @@ fn key_pair(pem: &str) -> RsaKeyPair {
 }
 
 fn jwk(pair: &RsaKeyPair, kid: &str) -> Value {
-    let public: ring::rsa::PublicKeyComponents<Vec<u8>> = pair.public().into();
+    let public: aws_lc_rs::rsa::PublicKeyComponents<Vec<u8>> = pair.public_key().into();
     json!({
         "kty": "RSA",
         "kid": kid,
@@ -59,7 +59,7 @@ fn sign(pair: &RsaKeyPair, header: &Value, claims: &Value) -> String {
         URL_SAFE_NO_PAD.encode(header.to_string()),
         URL_SAFE_NO_PAD.encode(claims.to_string())
     );
-    let mut signature = vec![0; pair.public().modulus_len()];
+    let mut signature = vec![0; pair.public_modulus_len()];
     pair.sign(
         &RSA_PKCS1_SHA256,
         &SystemRandom::new(),
@@ -512,13 +512,13 @@ async fn algorithm_confusion_is_refused() {
         URL_SAFE_NO_PAD.encode(claims(&issuer.url()).to_string())
     );
     // HMAC keyed with the public key's bytes, as published: the modulus, and the whole JWK.
-    let public: ring::rsa::PublicKeyComponents<Vec<u8>> = current.public().into();
+    let public: aws_lc_rs::rsa::PublicKeyComponents<Vec<u8>> = current.public_key().into();
     for secret in [
         public.n.clone(),
         jwk(&current, "k1").to_string().into_bytes(),
     ] {
-        let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, &secret);
-        let tag = ring::hmac::sign(&key, signed.as_bytes());
+        let key = aws_lc_rs::hmac::Key::new(aws_lc_rs::hmac::HMAC_SHA256, &secret);
+        let tag = aws_lc_rs::hmac::sign(&key, signed.as_bytes());
         let token = format!("{signed}.{}", URL_SAFE_NO_PAD.encode(tag.as_ref()));
         assert!(refused(&validator, token).await.contains("RS256"));
     }

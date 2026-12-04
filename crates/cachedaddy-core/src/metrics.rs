@@ -509,6 +509,7 @@ impl Metrics {
             .with_boundaries(DURATION_BUCKETS.to_vec())
             .build();
         telemetry.instrument(&meter);
+        tls(&meter);
         let stats = Arc::new(Accumulator::default());
         let cache = CacheMetrics::new(&meter, Arc::clone(&stats));
         let eviction = EvictionMetrics::new(&meter, Arc::clone(&stats));
@@ -559,6 +560,72 @@ impl Metrics {
             .map_err(|error| error.to_string())?;
         String::from_utf8(text).map_err(|error| error.to_string())
     }
+}
+
+/// The TLS handshakes cachedaddy-tls counts, read when the metrics are collected: by listener
+/// and group, those listeners refused, and the outbound ones by client, host and group (a
+/// classical group being a fallback) and those refused under `pq-only`.
+fn tls(meter: &Meter) {
+    meter
+        .u64_observable_counter("cachedaddy.tls.handshakes")
+        .with_description("TLS handshakes a listener completed, by key exchange group.")
+        .with_callback(|observer| {
+            for (listener, group, n) in cachedaddy_tls::counts().server {
+                observer.observe(
+                    n,
+                    &[
+                        KeyValue::new("listener", listener),
+                        KeyValue::new("group", group),
+                    ],
+                );
+            }
+        })
+        .build();
+    meter
+        .u64_observable_counter("cachedaddy.tls.refused")
+        .with_description(
+            "TLS handshakes a listener refused for want of a shared key exchange group: under \
+             pq-only, clients without X25519MLKEM768.",
+        )
+        .with_callback(|observer| {
+            for (listener, n) in cachedaddy_tls::counts().server_refused {
+                observer.observe(n, &[KeyValue::new("listener", listener)]);
+            }
+        })
+        .build();
+    meter
+        .u64_observable_counter("cachedaddy.tls.client.handshakes")
+        .with_description(
+            "Outbound TLS handshakes, by client, host and key exchange group; a classical group \
+             is a fallback from X25519MLKEM768.",
+        )
+        .with_callback(|observer| {
+            for (client, host, group, n) in cachedaddy_tls::counts().client {
+                observer.observe(
+                    n,
+                    &[
+                        KeyValue::new("client", client),
+                        KeyValue::new("host", host),
+                        KeyValue::new("group", group),
+                    ],
+                );
+            }
+        })
+        .build();
+    meter
+        .u64_observable_counter("cachedaddy.tls.client.refused")
+        .with_description(
+            "Outbound TLS handshakes refused under pq-only: the server offers no X25519MLKEM768.",
+        )
+        .with_callback(|observer| {
+            for (client, host, n) in cachedaddy_tls::counts().client_refused {
+                observer.observe(
+                    n,
+                    &[KeyValue::new("client", client), KeyValue::new("host", host)],
+                );
+            }
+        })
+        .build();
 }
 
 impl Drop for Metrics {

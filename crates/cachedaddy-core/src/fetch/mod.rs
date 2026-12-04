@@ -23,12 +23,14 @@ mod coded;
 mod coding;
 mod dependent;
 mod flight;
+mod heavy;
 mod hold;
 pub(crate) mod hygiene;
 pub(crate) mod memory;
 mod parts;
 pub(crate) mod range;
 mod remote;
+mod rewritten;
 mod spool;
 pub(crate) mod stream;
 pub(crate) mod upstream;
@@ -46,9 +48,8 @@ use std::time::{Duration, SystemTime};
 use bytes::{Bytes, BytesMut};
 use cachedaddy_api::{
     Acquired, Algorithm, BlobStore, BoxFuture, ByteRange, ByteStream, CacheKey, CacheName,
-    Checksum, Class, Coordinator, Digest, Document, Entry, EntryKey, Error, Freshness, Headers,
-    Lease, LeaseKey, MetadataStore, Method, Plan, Request, Result, Secret, UpstreamRequest,
-    Validators,
+    Checksum, Class, Coordinator, Digest, Entry, EntryKey, Error, Freshness, Headers, Lease,
+    LeaseKey, MetadataStore, Method, Plan, Request, Result, Secret, UpstreamRequest, Validators,
 };
 use http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header};
 use opentelemetry::KeyValue;
@@ -68,7 +69,7 @@ use self::stream::{next, unfold};
 use self::upstream::{Answer, Client, Failure};
 use crate::body::Body;
 use crate::handler::{Handler, Outcome, Response, Served, Verbatim};
-use crate::leases::{Holding, ReadMark};
+use crate::leases::{Holding, ReadMark, ReadMarks};
 use crate::metrics::{CacheMetrics, Metrics};
 use crate::pins::{Pin, Pins};
 use crate::route::Route;
@@ -256,6 +257,8 @@ struct Inner {
     /// Told each time a fetch leaves `flights`.
     left: watch::Sender<()>,
     pins: Arc<Pins>,
+    /// The reads of blobs going on, marked on the coordinator once they last.
+    reads: ReadMarks,
     spool: PathBuf,
     metrics: CacheMetrics,
     /// Upstream hosts' failures warned of, per cache.
@@ -263,8 +266,11 @@ struct Inner {
     stop: tokio::sync::Notify,
     /// How many leases of stopped fetches are being released on tasks of their own.
     releasing: watch::Sender<usize>,
-    /// Derivations of coded variants that may run at once: half the CPUs, at least one.
+    /// Derivations of coded variants of small documents that may run at once: half the CPUs,
+    /// at least one. A big document's take a [`heavy`] slot instead.
     derivations: tokio::sync::Semaphore,
+    /// Slots for CPU-heavy work on big documents.
+    heavy: heavy::Heavy,
     /// What the minimum release age policy keeps across requests.
     aged: aged::AgedState,
     /// Streams fetches other replicas lead, when this one runs an internal listener.
@@ -304,6 +310,7 @@ impl Fetcher {
         let inner = Arc::new(Inner {
             blob,
             metadata,
+            reads: ReadMarks::new(Arc::clone(&coordinator)),
             coordinator,
             client,
             memory,
@@ -318,6 +325,7 @@ impl Fetcher {
             derivations: tokio::sync::Semaphore::new(
                 std::thread::available_parallelism().map_or(1, |n| (n.get() / 2).max(1)),
             ),
+            heavy: heavy::Heavy::new(),
             aged: aged::AgedState::default(),
             peer: OnceLock::new(),
             #[cfg(test)]
@@ -444,7 +452,9 @@ impl Handler for Fetcher {
         plan: Plan,
     ) -> BoxFuture<'static, Result<Response>> {
         let inner = Arc::clone(&self.inner);
-        Box::pin(async move { inner.serve(route, request, plan).await })
+        Box::pin(heavy::timed(&self.inner, async move {
+            inner.serve(route, request, plan).await
+        }))
     }
 
     /// Every fetch in flight finished: committed, refused or failed. A fetch runs on after its
@@ -521,6 +531,9 @@ fn missing(status: StatusCode, answer: &Missing) -> Response {
             .headers_mut()
             .insert(header::CONTENT_TYPE, content_type.clone());
     }
+    for (name, value) in &answer.fields {
+        response.headers_mut().append(name.clone(), value.clone());
+    }
     response.extensions_mut().insert(Verbatim);
     response
 }
@@ -588,10 +601,7 @@ fn length(value: u64) -> HeaderValue {
 }
 
 fn attributes(route: &Route) -> [KeyValue; 2] {
-    [
-        KeyValue::new("cache", route.name.as_str().to_owned()),
-        KeyValue::new("ecosystem", route.ecosystem.clone()),
-    ]
+    route.labels().clone()
 }
 
 /// The upstream fields an entry keeps.
@@ -607,6 +617,31 @@ fn stored_headers(headers: &HeaderMap, extra: &[&str]) -> Headers {
         }
     }
     stored
+}
+
+/// An entry's fields once an answer (a `304`, or a `HEAD` that matched) renewed it: each of the
+/// protocol's own fields (`extra`) the answer carries replaces the stored one, as a `304`
+/// updates a stored response (RFC 9111 4.3.4). A Hex repository signs its `x-hex-freshness`
+/// again on every answer, and clients refuse a registry file whose signature has expired. Not
+/// for a rewritten document, whose fields are the rewrite's.
+fn renewed_headers(stored: &Headers, answer: &HeaderMap, extra: &[&str]) -> Headers {
+    let fresh: Vec<&str> = extra
+        .iter()
+        .copied()
+        .filter(|name| answer.contains_key(*name))
+        .collect();
+    let mut headers = Headers::new();
+    for (name, value) in stored.iter() {
+        if !fresh.contains(&name) {
+            headers.append(name, value);
+        }
+    }
+    for (name, value) in stored_headers(answer, &fresh).iter() {
+        if fresh.contains(&name) {
+            headers.append(name, value);
+        }
+    }
+    headers
 }
 
 /// The upstream fields an entry of a plan keeps: [`stored_headers`], without `content-encoding`
@@ -957,18 +992,19 @@ fn upstream_body(request: &Request) -> Bytes {
     }
 }
 
-/// A body of one chunk.
+/// A body of `bytes`, in chunks a store hashes one poll each ([`heavy::chunked`]).
 fn once(bytes: Bytes) -> ByteStream {
-    unfold(Some(bytes), |chunk: Option<Bytes>| async move {
-        chunk.map(|bytes| (Ok(bytes), None))
-    })
+    heavy::chunked(bytes)
 }
 
-/// The whole spool, `size` bytes, as a body.
+/// The whole spool, `size` bytes, as a body; each chunk after the first a poll of its own, as
+/// [`heavy::chunked`]'s.
 fn spool_body(spool: Spool, size: u64) -> ByteStream {
     unfold((spool, 0u64), move |(spool, offset)| async move {
         if offset >= size {
             return None;
+        } else if offset > 0 {
+            tokio::task::yield_now().await;
         }
         let read = spool.read_at(offset, size - offset).await;
         let offset = offset + read.as_ref().map_or(size, |chunk| chunk.len() as u64);
@@ -1105,11 +1141,7 @@ impl Inner {
     /// A read of `digest` from the blob store, to be marked where every replica's sweep sees it
     /// once it has lasted half the shortest orphan grace ([`ReadMark`]).
     fn read_mark(&self, digest: Digest) -> ReadMark {
-        ReadMark::start(
-            Arc::clone(&self.coordinator),
-            digest,
-            self.pins.orphan_grace() / 2,
-        )
+        self.reads.start(digest, self.pins.orphan_grace() / 2)
     }
 
     async fn serve(
@@ -1600,7 +1632,8 @@ impl Inner {
             cachedaddy.key = job.key.key.as_str(),
             cachedaddy.revalidation = job.stale.is_some(),
         );
-        tokio::spawn(self.run(flight, job).instrument(span))
+        let run = Arc::clone(&self).run(flight, job);
+        tokio::spawn(heavy::timed(&self, run).instrument(span))
     }
 
     /// Serves a request from the fetch it started or joined; a revalidation of `stale` slower
@@ -2214,7 +2247,9 @@ impl Inner {
             }
             Ok(answer) if matches!(answer.status, StatusCode::NOT_FOUND | StatusCode::GONE) => {
                 let status = answer.status;
-                let kept = self.missing_answer(answer).await;
+                let kept = self
+                    .missing_answer(answer, job.route.protocol.stored_fields())
+                    .await;
                 self.remember_missing(flight, job, status, None, kept);
             }
             // Still refused once the token flow ran.
@@ -2347,7 +2382,15 @@ impl Inner {
     ) -> Renewal {
         let fresh = validators(headers);
         let now = SystemTime::now();
+        // A rewritten document's fields came out of `Protocol::rewrite` with its body (an API
+        // listing's `Link` pointed at the cache), so they stay as stored.
+        let renewed: &[&str] = if job.plan.rewrite {
+            &[]
+        } else {
+            job.route.protocol.stored_fields()
+        };
         let entry = Entry {
+            headers: renewed_headers(&old.headers, headers, renewed),
             validators: Validators {
                 etag: fresh.etag.or_else(|| old.validators.etag.clone()),
                 last_modified: fresh
@@ -2419,9 +2462,23 @@ impl Inner {
     /// [`MAX_MISSING`] once decoded, coded or not) and says something; else `None`, and the core
     /// words the answer. It costs no more than the round trip already made, and it is what the
     /// ecosystem's clients show: Go prints a `text/plain` answer's first lines (`unknown
-    /// revision`), npm and cargo a JSON error's message, OCI clients `{"errors":[...]}`.
-    async fn missing_answer(&self, answer: Answer) -> Option<Arc<Missing>> {
+    /// revision`), npm and cargo a JSON error's message, OCI clients `{"errors":[...]}`. The
+    /// protocol's stored fields (`extra`) it carries are kept with it, for clients that read the
+    /// reason from them (the Hugging Face Hub's `X-Error-Code`), also when its body is empty.
+    async fn missing_answer(&self, answer: Answer, extra: &[&str]) -> Option<Arc<Missing>> {
         let content_type = answer.headers.get(header::CONTENT_TYPE).cloned();
+        let fields: Vec<(HeaderName, HeaderValue)> = extra
+            .iter()
+            .filter_map(|name| HeaderName::from_bytes(name.as_bytes()).ok())
+            .flat_map(|name| {
+                answer
+                    .headers
+                    .get_all(&name)
+                    .iter()
+                    .map(|value| (name.clone(), value.clone()))
+                    .collect::<Vec<_>>()
+            })
+            .collect();
         let value = answer
             .headers
             .get(header::CONTENT_ENCODING)
@@ -2448,10 +2505,14 @@ impl Inner {
                 all.freeze()
             }
         };
-        if body.iter().all(u8::is_ascii_whitespace) {
+        if body.iter().all(u8::is_ascii_whitespace) && fields.is_empty() {
             return None;
         }
-        Some(Arc::new(Missing { content_type, body }))
+        Some(Arc::new(Missing {
+            content_type,
+            body,
+            fields,
+        }))
     }
 
     /// A 404 or 410 (with upstream's own `answer` if it was kept), or a protocol's answer to a
@@ -2868,164 +2929,6 @@ impl Inner {
             .disk_full
             .add(1, &[cache, ecosystem, KeyValue::new("stage", stage)]);
         self.pins.disk_full();
-    }
-
-    /// Downloads a document, rewrites it on the blocking pool within the memory cap, commits the
-    /// result and settles the waiters on it.
-    #[expect(
-        clippy::too_many_lines,
-        reason = "download, decode, rewrite, commit and derive, each with its failure"
-    )]
-    async fn rewrite(&self, flight: &Arc<Flight>, job: &Job, answer: Answer) {
-        let Some((spool, _, size, upstream_headers)) =
-            self.download(flight, job, answer, false).await
-        else {
-            return;
-        };
-        let coded = Self::coded(&job.route, &job.plan);
-        // A compressible document is rewritten decoded; the result is stored plain, and its
-        // codings derived from it.
-        let coding = if coded {
-            let value = upstream_headers
-                .get(header::CONTENT_ENCODING)
-                .and_then(|v| v.to_str().ok());
-            match coding::Form::of(value) {
-                coding::Form::Identity => None,
-                coding::Form::Coded(coding) => Some(coding),
-                coding::Form::Other => {
-                    flight.settle(Settled::Status(
-                        StatusCode::BAD_GATEWAY,
-                        format!(
-                            "bad gateway: the upstream document is in a coding the cache does not decode ({})",
-                            value.unwrap_or_default()
-                        )
-                        .into(),
-                    ));
-                    return;
-                }
-            }
-        } else {
-            None
-        };
-        let mut body = spool_body(spool, size);
-        if let Some(coding) = coding {
-            body = coding::decode(coding, body);
-        }
-        // Reserved as the document grows: three times its decoded size.
-        let mut held = Vec::new();
-        let mut reserved = 0u64;
-        let mut whole = BytesMut::with_capacity(usize::try_from(size).unwrap_or(0));
-        while let Some(chunk) = next(&mut body).await {
-            let chunk = match chunk {
-                Ok(chunk) => chunk,
-                Err(error) => {
-                    let (status, what) = if coding.is_some() {
-                        (
-                            StatusCode::BAD_GATEWAY,
-                            "bad gateway: decoding the upstream document",
-                        )
-                    } else {
-                        (
-                            StatusCode::INTERNAL_SERVER_ERROR,
-                            "internal server error: reading the spool",
-                        )
-                    };
-                    flight.settle(Settled::Status(status, format!("{what}: {error}").into()));
-                    return;
-                }
-            };
-            let needed = ((whole.len() + chunk.len()) as u64).saturating_mul(REWRITE_FACTOR);
-            if needed > reserved {
-                let more = (needed - reserved).max(size.saturating_mul(REWRITE_FACTOR));
-                let Some(reservation) = self.memory.try_reserve(more) else {
-                    flight.settle(Settled::Status(
-                        StatusCode::SERVICE_UNAVAILABLE,
-                        format!(
-                            "service unavailable: a document of more than {} bytes is too large to rewrite within the memory cap",
-                            whole.len()
-                        )
-                        .into(),
-                    ));
-                    return;
-                };
-                held.push(reservation);
-                reserved += more;
-            }
-            whole.extend_from_slice(&chunk);
-        }
-        // The protocol's own fields go to the rewrite too, which keeps what still holds of
-        // them (a `Link` it points at the cache) in what it returns.
-        let document = Document {
-            headers: entry_headers(&upstream_headers, job.route.protocol.stored_fields(), false),
-            body: whole.freeze(),
-        };
-        let protocol = Arc::clone(&job.route.protocol);
-        let request = job.request.clone();
-        let rewritten =
-            tokio::task::spawn_blocking(move || protocol.rewrite(&request, document)).await;
-        let document = match rewritten {
-            Ok(Ok(document)) => document,
-            Ok(Err(error)) => {
-                flight.settle(Settled::Status(
-                    StatusCode::BAD_GATEWAY,
-                    format!("bad gateway: the upstream document cannot be rewritten: {error}")
-                        .into(),
-                ));
-                return;
-            }
-            Err(error) => {
-                flight.settle(Settled::Status(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    format!("internal server error: the rewrite failed: {error}").into(),
-                ));
-                return;
-            }
-        };
-        let now = SystemTime::now();
-        let entry = Entry {
-            digest: Digest::from_bytes(Sha256::digest(&document.body).into()),
-            size: document.body.len() as u64,
-            headers: with_kept(
-                document.headers,
-                &kept_headers(&job.route, &job.plan, &upstream_headers),
-            ),
-            validators: validators(&upstream_headers),
-            fetched_at: now,
-            last_used: now,
-            group: job.plan.group.clone(),
-        };
-        if self
-            .commit(
-                &job.route,
-                &job.key,
-                entry.clone(),
-                once(document.body.clone()),
-                None,
-            )
-            .await
-        {
-            drop(held);
-            // Derived before the waiters are served, so a cold client gets a coding it accepts
-            // too; a document's codings take milliseconds (design.md, *Compression*).
-            if coded {
-                self.derive(
-                    &job.route,
-                    &job.key,
-                    &entry,
-                    coded::Source::Bytes(document.body),
-                )
-                .await;
-            }
-            flight.settle(Settled::Entry {
-                entry,
-                result: "miss",
-            });
-        } else {
-            flight.settle(Settled::Status(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "service unavailable: the rewritten document could not be stored".into(),
-            ));
-        }
     }
 
     /// Writes pending touches to the metadata store.

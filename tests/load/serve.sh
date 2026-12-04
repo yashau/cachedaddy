@@ -77,7 +77,7 @@ check() {
 # What this run measured, at the top of its directory.
 describe() {
   on_server "$BINARY" <<'EOF' | tee "$OUT/run.txt"
-echo "cachedaddy: $("$HOME/$1" --version 2>&1 | head -1)"
+echo "cachedaddy: $("$HOME/$1" version 2>&1 | head -1)"
 echo "cpu: $(grep -m1 'model name' /proc/cpuinfo | cut -d: -f2- | sed 's/^ //'), $(nproc) CPUs"
 echo "flags: $(grep -m1 '^flags' /proc/cpuinfo | tr ' ' '\n' | grep -xE 'aes|pclmulqdq|vaes|vpclmulqdq|avx2|avx512f|sha_ni' | tr '\n' ' ')"
 echo "kernel: $(uname -r)"

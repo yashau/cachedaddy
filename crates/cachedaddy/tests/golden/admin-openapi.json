@@ -132,6 +132,34 @@
         ],
         "type": "object"
       },
+      "LogLevel": {
+        "additionalProperties": false,
+        "description": "`POST /log-level`: the level now and when the configured one returns.",
+        "properties": {
+          "configured": {
+            "description": "the configured level, which comes back when the time is up",
+            "type": "string"
+          },
+          "level": {
+            "description": "the level in force",
+            "type": "string"
+          },
+          "until": {
+            "description": "when the configured level comes back; null if in force",
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "level",
+          "configured",
+          "until"
+        ],
+        "type": "object"
+      },
       "Point": {
         "additionalProperties": false,
         "description": "One bucket of a series.",
@@ -582,6 +610,105 @@
         "summary": "Liveness: the process answers",
         "tags": [
           "probes"
+        ]
+      }
+    },
+    "/log-level": {
+      "post": {
+        "operationId": "log-level",
+        "parameters": [
+          {
+            "description": "the level: `debug`, `info`, `warning` (or `warn`), `error`, `trace`, or `tracing` filter directives such as `info,cachedaddy::fetch=debug`",
+            "in": "query",
+            "name": "level",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "how long, such as `10m` (at most `24h`); then the configured level again",
+            "in": "query",
+            "name": "for",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LogLevel"
+                }
+              }
+            },
+            "description": "the level in force, the configured one, and when it goes back"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "a missing, bad or unknown parameter"
+          },
+          "401": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "no credentials, or refused ones (with a `Basic` challenge)"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "`[admin] auth` is not set, so nobody may change it"
+          },
+          "429": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "too many refused credentials from this address"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "the log level cannot be changed in this process"
+          }
+        },
+        "security": [
+          {
+            "basic": []
+          },
+          {
+            "bearer": []
+          }
+        ],
+        "summary": "Logs at another level for a while, then at the configured one again; needs `[admin] auth`, and is logged",
+        "tags": [
+          "admin"
         ]
       }
     },

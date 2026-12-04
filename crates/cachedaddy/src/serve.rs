@@ -82,6 +82,7 @@ pub fn routes(
                 config.limits.max_size.map(|size| size.0),
                 protocol_names.retention(),
             ),
+            labels: cachedaddy_core::Labels::default(),
         });
     }
     Ok(RouteTable::new(routes)?.with_docs(config.docs))
@@ -716,7 +717,6 @@ mod tests {
             metrics,
             Inherited::default(),
         )
-        .await
         .unwrap();
         let mut stream = tokio::net::TcpStream::connect(server.addresses().await[0])
             .await

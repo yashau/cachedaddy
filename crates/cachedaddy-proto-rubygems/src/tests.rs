@@ -368,8 +368,11 @@ fn each_line_is_dated_by_its_created_at_or_unknown() {
     let at = |text| Released::At(cachedaddy_api::rfc3339(text).unwrap());
     let gems = gems("");
     let request = request(Method::Get, "/info/nokogiri");
+    // The cutoff comes from the caller (and the plugin does not use it); a fixed one keeps the
+    // test off the clock, which Miri's isolation refuses.
+    let cutoff: SystemTime = cachedaddy_api::rfc3339("2026-12-01T00:00:00Z").unwrap();
     let releases = gems
-        .release_times(&request, &info_document(INFO), &[], SystemTime::now())
+        .release_times(&request, &info_document(INFO), &[], cutoff)
         .unwrap();
     assert_eq!(
         releases.versions,
@@ -390,7 +393,7 @@ fn each_line_is_dated_by_its_created_at_or_unknown() {
         };
         assert!(
             matches!(
-                gems.release_times(&request, &document, &[], SystemTime::now()),
+                gems.release_times(&request, &document, &[], cutoff),
                 Err(Error::Invalid(_))
             ),
             "{body:?}"

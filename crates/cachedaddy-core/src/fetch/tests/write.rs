@@ -349,6 +349,7 @@ impl Write {
             min_age: None,
             deny: None,
             uploads_cap,
+            labels: crate::route::Labels::default(),
         };
         let server = Server::start(
             Spec {
@@ -365,7 +366,6 @@ impl Write {
             Arc::clone(&metrics),
             crate::Inherited::default(),
         )
-        .await
         .unwrap();
         let address = server.addresses().await[0];
         Self {

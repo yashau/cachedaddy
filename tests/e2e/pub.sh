@@ -1,0 +1,447 @@
+#!/usr/bin/env bash
+# The pub cache with real clients: `dart pub get` fetching a Dart project's packages from pub.dev
+# through its own unit on the server, so it can run beside the other e2e caches.
+#   setup     installs the binary as unit E2E_PUB_UNIT with its own user, configuration (one
+#             cache, pub.dev at /pub) and data directory; plain HTTP on E2E_PUB_PORT; starts it
+#             on an empty store.
+#   client    installs the Dart SDK (E2E_PUB_DART, the official archive, checked against its
+#             published SHA-256) and writes the project's pubspec.yaml.
+#   direct    `dart pub get` straight from pub.dev into an empty pub cache: the pubspec.lock it
+#             writes and the SHA-256 of every archive it downloaded (the client's hosted-hashes)
+#             are what the cached runs must equal.
+#   fresh     restarts the unit on an empty store.
+#   install   `dart pub get` through the cache (PUB_HOSTED_URL), each into an empty pub cache:
+#             cold (resolving without a lockfile: its pubspec.lock must equal the direct run's but
+#             for each package's url, the cache's with a trailing `/`, as the client writes it), then warm (`--enforce-lockfile` on the direct run's lock,
+#             nothing fetched upstream inside the TTL).
+#   parallel  on an empty store, E2E_PUB_PARALLEL `dart pub get --enforce-lockfile` at once, each
+#             with its own pub cache, under the client's lock: upstream fetches counted against
+#             the objects fetched.
+#   revalidate one pub cache upgrading twice: the second asks every listing with the ETag of its
+#             own copy and gets 304.
+#   extras    an archive equal to pub.dev's, a forged digest refused, advisories and the
+#             deprecated version document, a missing package's 404 in the spec's JSON, and
+#             publishing refused without asking upstream.
+#   stop      stops the unit and uninstalls it: data, configuration, binary, user; and removes
+#             the client's directory.
+# Needs sudo on the server, curl, unzip and jq on the client. Usage: pub.sh <step>...
+# Remote snippets are single-quoted on purpose: they expand on the server or the client.
+# shellcheck disable=SC2016
+E2E_UNIT=${E2E_PUB_UNIT:-cachedaddy-pub}
+E2E_ADMIN=${E2E_PUB_ADMIN:-127.0.0.1:28200}
+# shellcheck source=lib.sh
+. "$(dirname "$0")/lib.sh"
+# A failed step is recorded as a FAIL by `check`, and the run goes on.
+set +e
+
+E2E_BINARY=${E2E_BINARY:-cachedaddy/target/release/cachedaddy} # on the server, from its home
+PORT=${E2E_PUB_PORT:-18200}
+HOST=${E2E_PUB_HOST:-$E2E_SERVER_ADDR}
+BASE="http://$HOST:$PORT/pub"
+DIR=${E2E_PUB_CLIENT_DIR:-e2e-pub} # on the client, under its home
+# The Dart SDK: a stable release and the SHA-256 its archive's .sha256sum publishes.
+DART=${E2E_PUB_DART:-3.14.2}
+DART_SHA256=${E2E_PUB_DART_SHA256:-0cd47a07ebb8dc45d97ad8451448c08db545441005b4592773441e58640acd61}
+# The project's dependencies, pubspec.yaml lines: a server, a client and code generation, whose
+# development dependencies pull in the analyzer and the test runner.
+DEPENDENCIES=${E2E_PUB_DEPENDENCIES:-'dependencies:
+  args: any
+  collection: any
+  http: any
+  intl: any
+  json_annotation: any
+  path: any
+  shelf: any
+  shelf_router: any
+  yaml: any
+dev_dependencies:
+  build_runner: any
+  json_serializable: any
+  lints: any
+  test: any'}
+PARALLEL=${E2E_PUB_PARALLEL:-16}
+# A package for the extras' single-archive checks.
+PACKAGE=${E2E_PUB_PACKAGE:-path}
+DATA=/var/lib/$E2E_UNIT
+
+upstream_fetches() { # upstream requests so far
+  metrics | metric_sum http_client_request_duration_seconds_count 'cache="pub"'
+}
+upstream_bodies() { # upstream answers with a body (200) so far
+  metrics | metric_sum http_client_request_duration_seconds_count 'cache="pub".*http_response_status_code="200"'
+}
+upstream_bytes() { # upstream bytes so far
+  metrics | metric_sum cachedaddy_upstream_bytes_bytes_total 'cache="pub"'
+}
+
+# Writes the unit's configuration and (re)starts it on its store.
+configure() {
+  on_server "$E2E_UNIT" "$PORT" "$E2E_ADMIN" "$HOST" <<'EOF'
+set -eu
+unit=$1 port=$2 admin=$3 host=$4
+user=$unit
+config=$(mktemp -p "$HOME")
+cat >"$config" <<TOML
+[log]
+format = "json"
+
+[limits]
+memory = "512MiB"
+
+[admin]
+address = "$admin"
+
+[shutdown]
+grace = "10s"
+
+[spool]
+path = "/var/lib/$unit/spool"
+
+[[listener]]
+address = "0.0.0.0:$port"
+max_connections = 1024
+
+[[cache]]
+name = "pub"
+type = "pub"
+hosts = ["$host"]
+path_prefix = "/pub"
+
+[blob]
+type = "fs"
+path = "/var/lib/$unit/blobs"
+
+[metadata]
+type = "redb"
+path = "/var/lib/$unit/metadata.redb"
+TOML
+sudo install -m 0640 -o root -g "$user" "$config" "/etc/$unit/config.toml"
+rm -- "$config"
+sudo -u "$user" "/usr/local/lib/$unit/cachedaddy" check-config --config "/etc/$unit/config.toml" >/dev/null
+sudo systemctl restart "$unit"
+EOF
+  wait_ready
+}
+
+fresh_store() {
+  on_server "$E2E_UNIT" "$DATA" <<'EOF'
+set -eu
+unit=$1 data=$2
+sudo systemctl stop "$unit"
+for path in "$data/blobs" "$data/spool" "$data/metadata.redb"; do
+  if sudo test -e "$path"; then sudo rm -r -- "$path"; fi
+done
+sudo systemctl start "$unit"
+EOF
+  wait_ready
+}
+
+# Runs `dart pub get` in a copy of the project with an empty pub cache of its own and prints its
+# time; checks the archives' SHA-256 and its pubspec.lock against the direct run's. Arguments:
+# the run's name, `direct` or `cache`, and `resolve` (no lockfile) or `frozen` (the direct run's
+# lock, enforced).
+pub_get() {
+  on_client "$DIR" "$1" "$2" "$3" "$BASE" <<'EOF'
+set -euo pipefail
+base=$HOME/$1 run=$2 form=$3 mode=$4 cache=$5
+export PATH=$base/dart-sdk/bin:$PATH
+cd "$base"
+work=$base/work-$run
+if [ -d "$work" ]; then rm -r -- "$work"; fi
+mkdir -p "$work"
+cp pubspec.yaml "$work/"
+export PUB_CACHE=$work/pub-cache
+if [ "$form" = cache ]; then export PUB_HOSTED_URL=$cache; else unset PUB_HOSTED_URL; fi
+flags=()
+if [ "$mode" = frozen ]; then
+  sed "s|url: \"https://pub.dev\"|url: \"$cache/\"|" direct.lock >"$work/pubspec.lock"
+  flags=(--enforce-lockfile)
+fi
+cd "$work"
+start=$(date +%s.%N)
+dart --disable-analytics pub get "${flags[@]}" >"$base/$run.log" 2>&1 || { tail -30 "$base/$run.log"; exit 1; }
+end=$(date +%s.%N)
+# Every archive the client downloaded, by the SHA-256 it computed of the bytes.
+(cd "$PUB_CACHE/hosted-hashes"/*/ && grep -H . -- *.sha256 | sort) >"$base/$run.sha256"
+sed "s|url: \"$cache/\"|url: \"https://pub.dev\"|" pubspec.lock >"$base/$run.lock"
+printf '  %s: %.1f s, %s archives, %s MB of packages\n' "$run" "$(echo "$end - $start" | bc)" \
+  "$(wc -l <"$base/$run.sha256")" "$(du -sm "$PUB_CACHE/hosted" | cut -f1)"
+cd "$base"
+if [ "$form" = cache ]; then
+  grep -q "url: \"$cache/\"" "$work/pubspec.lock" || { echo "  pubspec.lock does not name the cache"; exit 1; }
+  if cmp -s direct.sha256 "$run.sha256"; then
+    echo "  every archive's sha256 equals the direct run's"
+  else
+    echo "  archives differ from the direct run's:"; diff direct.sha256 "$run.sha256" | head; exit 1
+  fi
+  if cmp -s direct.lock "$run.lock"; then
+    echo "  pubspec.lock equals the direct run's (each url aside)"
+  else
+    echo "  pubspec.lock differs from the direct run's:"; diff direct.lock "$run.lock" | head -20; exit 1
+  fi
+fi
+rm -r -- "$work"
+EOF
+}
+
+# The upstream requests and access lines of one client run (the commands after `--`).
+measured() { # <label> -- <command>...
+  local label=$1 before bytes since after lines ok
+  shift 2
+  before=$(upstream_fetches)
+  bytes=$(upstream_bytes)
+  since=$(server_now)
+  "$@"
+  ok=$?
+  after=$(upstream_fetches)
+  lines=$(access_since "$since" | jq -c 'select(.cache == "pub")')
+  FETCHED=$((after - before))
+  echo "  $label: requests $(grep -c . <<<"$lines"), upstream $FETCHED ($(( ($(upstream_bytes) - bytes) / 1048576 )) MB); by kind, result and status:"
+  jq -r '(.path | sub("^/pub"; "") | if startswith("/packages/") then "archive" elif endswith("/advisories") then "advisories" elif startswith("/api/packages/") then "listing" else . end) + " " + .result + " " + (.status | tostring)' \
+    <<<"$lines" | sort | uniq -c | sed 's/^ */    /'
+  return "$ok"
+}
+
+for step in "$@"; do
+  echo "== $step"
+  case $step in
+  setup)
+    on_server "$E2E_BINARY" "$E2E_UNIT" <<'EOF'
+set -eu
+binary=$HOME/$1 unit=$2
+user=$unit
+id "$user" >/dev/null 2>&1 ||
+  sudo useradd --system --home-dir "/var/lib/$unit" --no-create-home --shell /usr/sbin/nologin "$user"
+sudo install -d -m 0755 "/usr/local/lib/$unit"
+sudo install -m 0755 "$binary" "/usr/local/lib/$unit/cachedaddy"
+sudo install -d -m 0750 -o root -g "$user" "/etc/$unit"
+sudo tee "/etc/systemd/system/$unit.service" >/dev/null <<UNIT
+[Unit]
+Description=cachedaddy pub end-to-end cache
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=exec
+User=$user
+Group=$user
+ExecStart=/usr/local/lib/$unit/cachedaddy serve --config /etc/$unit/config.toml
+KillSignal=SIGTERM
+TimeoutStopSec=30
+LimitNOFILE=65536
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ReadWritePaths=/var/lib/$unit
+StateDirectory=$unit
+StateDirectoryMode=0750
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+sudo systemctl daemon-reload
+sudo systemctl enable -q "$unit"
+EOF
+    configure && fresh_store
+    check $? "pub: $E2E_UNIT serves on $BASE"
+    ;;
+
+  client)
+    on_client "$DIR" "$DART" "$DART_SHA256" "$DEPENDENCIES" <<'EOF'
+set -euo pipefail
+base=$HOME/$1 version=$2 sha256=$3 dependencies=$4
+mkdir -p "$base"
+cd "$base"
+if [ ! -x dart-sdk/bin/dart ] || [ "$(cat dart-sdk/version)" != "$version" ]; then
+  zip=dartsdk-$version.zip
+  curl -fsSL -o "$zip" \
+    "https://storage.googleapis.com/dart-archive/channels/stable/release/$version/sdk/dartsdk-linux-x64-release.zip"
+  echo "$sha256  $zip" | sha256sum -c --quiet
+  if [ -d dart-sdk ]; then rm -r -- dart-sdk; fi
+  unzip -q "$zip"
+  rm -- "$zip"
+fi
+echo "  Dart SDK $(cat dart-sdk/version)"
+printf 'name: e2e_pub\npublish_to: none\nenvironment:\n  sdk: ^3.6.0\n%s\n' "$dependencies" >pubspec.yaml
+echo "  pubspec.yaml written: $(grep -c ': any$' pubspec.yaml) dependencies"
+EOF
+    check $? "pub: Dart SDK $DART installed, pubspec.yaml written"
+    ;;
+
+  direct)
+    on_client "$DIR" <<'EOF'
+set -eu
+cd "$HOME/$1" && rm -f direct.lock direct.sha256
+EOF
+    pub_get direct direct resolve
+    check $? "pub: the project's packages fetched directly from pub.dev"
+    ;;
+
+  fresh)
+    fresh_store
+    check $? "pub: $E2E_UNIT restarted on an empty store"
+    ;;
+
+  install)
+    measured cold -- pub_get cold cache resolve
+    check $? "pub: cold dart pub get through the cache, pubspec.lock and archives equal to the direct run's"
+    cold=$FETCHED
+    measured warm -- pub_get warm cache frozen
+    check $? "pub: warm dart pub get --enforce-lockfile through the cache, archives equal to the direct run's"
+    [ "$FETCHED" = 0 ]
+    check $? "pub: the warm run inside the TTL fetched nothing upstream ($FETCHED; cold $cold)"
+    ;;
+
+  parallel)
+    fresh_store
+    since=$(server_now)
+    before=$(upstream_bodies)
+    bytes=$(upstream_bytes)
+    on_client "$DIR" "$PARALLEL" "$BASE" <<'EOF'
+set -euo pipefail
+base=$HOME/$1 n=$2 cache=$3
+export PATH=$base/dart-sdk/bin:$PATH PUB_HOSTED_URL=$cache
+cd "$base"
+for i in $(seq 1 "$n"); do
+  work=$base/work-par-$i
+  if [ -d "$work" ]; then rm -r -- "$work"; fi
+  mkdir -p "$work"
+  cp pubspec.yaml "$work/"
+  sed "s|url: \"https://pub.dev\"|url: \"$cache/\"|" direct.lock >"$work/pubspec.lock"
+done
+# The client host is shared: runs that need much of its memory hold its lock.
+exec 9>/tmp/cachedaddy-client.lock
+flock 9
+start=$(date +%s.%N)
+pids=()
+for i in $(seq 1 "$n"); do
+  work=$base/work-par-$i
+  (cd "$work" && PUB_CACHE=$work/pub-cache dart --disable-analytics pub get --enforce-lockfile) \
+    >"par-$i.log" 2>&1 &
+  pids+=($!)
+done
+fail=0
+for pid in "${pids[@]}"; do wait "$pid" || fail=1; done
+end=$(date +%s.%N)
+flock -u 9
+printf '  %s parallel cold dart pub get --enforce-lockfile: %.1f s\n' "$n" "$(echo "$end - $start" | bc)"
+for i in $(seq 1 "$n"); do
+  work=$base/work-par-$i
+  (cd "$work/pub-cache/hosted-hashes"/*/ 2>/dev/null && grep -H . -- *.sha256 | sort) >"par-$i.sha256" || true
+  if cmp -s direct.sha256 "par-$i.sha256"; then echo "  run $i: every archive equals the direct run's"; else
+    echo "  run $i: archives differ"; tail -5 "par-$i.log"; fail=1
+  fi
+  rm -f -- "par-$i.log" "par-$i.sha256"; rm -r -- "$work"
+done
+exit "$fail"
+EOF
+    check $? "pub: $PARALLEL parallel cold dart pub get succeeded, each with archives equal to the direct run's"
+    after=$(upstream_bodies)
+    lines=$(access_since "$since" | jq -c 'select(.cache == "pub")')
+    echo "  access lines by result:"; by_result <<<"$lines" | sed 's/^/    /'
+    distinct=$(jq -r 'select(.result == "miss") | .path' <<<"$lines" | sort -u | wc -l)
+    misses=$(jq -r 'select(.result == "miss") | .path' <<<"$lines" | wc -l)
+    echo "  requests $(wc -l <<<"$lines"), upstream bodies $((after - before)) ($(( ($(upstream_bytes) - bytes) / 1048576 )) MB), distinct objects fetched $distinct, misses $misses"
+    [ "$misses" -gt 0 ] && [ "$misses" = "$distinct" ] && [ "$((after - before))" -le "$distinct" ]
+    check $? "pub: one upstream fetch per object under $PARALLEL parallel runs"
+    ;;
+
+  revalidate)
+    upgrade_twice() {
+      on_client "$DIR" "$BASE" <<'EOF'
+set -euo pipefail
+base=$HOME/$1 cache=$2
+export PATH=$base/dart-sdk/bin:$PATH PUB_HOSTED_URL=$cache
+work=$base/work-revalidate
+if [ -d "$work" ]; then rm -r -- "$work"; fi
+mkdir -p "$work"
+cp "$base/pubspec.yaml" "$work/"
+cd "$work"
+export PUB_CACHE=$work/pub-cache
+for run in 1 2; do
+  start=$(date +%s.%N)
+  dart --disable-analytics pub upgrade >/dev/null
+  printf '  upgrade %s: %.1f s\n' "$run" "$(echo "$(date +%s.%N) - $start" | bc)"
+done
+rm -r -- "$work"
+EOF
+    }
+    since=$(server_now)
+    measured revalidate -- upgrade_twice
+    check $? "pub: two upgrades with one pub cache"
+    listings=$(access_since "$since" | jq -c 'select(.cache == "pub" and (.path | test("^/pub/api/packages/[^/]+$")))')
+    echo "  listings: $(jq -r '.status | tostring' <<<"$listings" | sort | uniq -c | tr '\n' ' ')"
+    [ "$(jq -r 'select(.status == 304) | .status' <<<"$listings" | wc -l)" -ge 1 ]
+    check $? "pub: the second upgrade asked the listings with their ETags (304)"
+    ;;
+
+  extras)
+    before=$(upstream_fetches)
+    on_client "$DIR" "$BASE" "$PACKAGE" <<'EOF'
+set -euo pipefail
+base=$HOME/$1 cache=$2 package=$3
+cd "$base"
+fail=0
+accept='Accept: application/vnd.pub.v2+json'
+# The latest archive through the cache's URL, equal to pub.dev's and to the listing's digest.
+curl -fsS -H "$accept" "$cache/api/packages/$package" >listing.json
+url=$(jq -r .latest.archive_url listing.json)
+sha=$(jq -r .latest.archive_sha256 listing.json)
+version=$(jq -r .latest.version listing.json)
+echo "  $package $version: archive_url $url"
+case $url in "$cache/packages/$package/versions/"*"?sha256=$sha") ;; *) echo "  not the cache's URL"; fail=1 ;; esac
+mine=$(curl -fsS "$url" | sha256sum | cut -d' ' -f1)
+direct=$(curl -fsS -H "$accept" "https://pub.dev/api/packages/$package" | jq -r .latest.archive_url)
+theirs=$(curl -fsSL "$direct" | sha256sum | cut -d' ' -f1)
+echo "  $mine through the cache, $theirs from pub.dev, $sha in the listing"
+[ "$mine" = "$theirs" ] && [ "$mine" = "$sha" ] || fail=1
+# The same archive under a digest it does not have: cut short, never served whole.
+forged=${url%%\?*}?sha256=$(printf '0%.0s' $(seq 64))
+if curl -fsS -o /dev/null "$forged" 2>/dev/null; then echo "  a forged digest was served"; fail=1; else
+  echo "  a forged digest: the transfer failed, as it must"; fi
+# Advisories and the deprecated version document.
+code=$(curl -sS -o advisories.json -w '%{http_code}' -H "$accept" "$cache/api/packages/$package/advisories")
+echo "  advisories: $code, $(jq '.advisories | length' advisories.json) advisories"
+[ "$code" = 200 ] || fail=1
+old=$(curl -fsS -H "$accept" "$cache/api/packages/$package/versions/$version" | jq -r .archive_url)
+echo "  deprecated version document: archive_url $old"
+case $old in "$cache/packages/$package/versions/"*) ;; *) fail=1 ;; esac
+# A missing package: 404 in the spec's error object, and dart pub's message.
+for _ in 1 2 3; do
+  code=$(curl -sS -o missing.json -w '%{http_code}' -H "$accept" "$cache/api/packages/no_such_package_e2e_cachedaddy")
+  [ "$code" = 404 ] || { echo "  a missing package: $code"; fail=1; }
+done
+echo "  a missing package: 404 three times"
+# Publishing refused, with a message the client prints.
+code=$(curl -sS -o publish.json -w '%{http_code}' -H "$accept" "$cache/api/packages/versions/new")
+echo "  publishing: $code, $(jq -c .error publish.json)"
+[ "$code" = 405 ] && [ "$(jq -r .error.code publish.json)" = MethodNotAllowed ] || fail=1
+rm -f listing.json advisories.json missing.json publish.json
+exit "$fail"
+EOF
+    check $? "pub: an archive equal to pub.dev's, a forged digest refused, advisories, a missing package, publishing refused"
+    after=$(upstream_fetches)
+    echo "  upstream requests: $((after - before))"
+    ;;
+
+  stop)
+    on_server "$E2E_UNIT" "$DATA" <<'EOF'
+set -eu
+unit=$1 data=$2
+sudo systemctl disable --now -q "$unit"
+if sudo test -d "$data"; then sudo rm -r -- "$data"; fi
+echo "  stopped and disabled $unit, deleted $data"
+EOF
+    uninstall_unit "$E2E_UNIT"
+    check $? "pub: $E2E_UNIT uninstalled (unit file, configuration, binary, data, user)"
+    on_client "$DIR" <<'EOF'
+set -eu
+if [ -d "$HOME/$1" ]; then rm -r -- "$HOME/$1"; fi
+echo "  removed ~/$1 on the client"
+EOF
+    ;;
+
+  *) echo "unknown step $step" >&2; exit 2 ;;
+  esac
+done

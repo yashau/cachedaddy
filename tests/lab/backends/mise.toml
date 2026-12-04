@@ -1,0 +1,10 @@
+#:schema https://mise.jdx.dev/schema/mise.json
+# The backends host's servers (roles/backends.sh): the same releases the repository's mise.toml
+# pins for CI's S3 and PostgreSQL tests, so the lab and CI test against one version of each.
+# Move them together. Run `mise lock` here after a change.
+[settings]
+lockfile = true
+
+[tools]
+"github:rustfs/rustfs" = "1.0.6"
+"github:theseus-rs/postgresql-binaries" = "18.7.0"

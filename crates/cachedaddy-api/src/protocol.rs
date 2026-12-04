@@ -297,7 +297,10 @@ pub trait Protocol: Send + Sync + Debug {
     /// an optional checksum file), failed, or too large for the memory cap. When none is, or
     /// the one read names nothing, the object is not verified by them. Each is classified as a
     /// `GET` of its path with its fields and the request's `base_url`, and must be
-    /// [`Class::Immutable`] or [`Class::Mutable`]. The default names none.
+    /// [`Class::Immutable`] or [`Class::Mutable`], or [`Class::Dependent`] when its own path is
+    /// in another document (a conda package's shard, by the hash its subdir's shard index
+    /// gives): that dependency is fetched as any request's is, and a document it cannot plan is
+    /// not at hand. The default names none.
     fn checksum_documents(&self, request: &Request, plan: &Plan) -> Vec<ChecksumDocument> {
         let _ = (request, plan);
         Vec::new()
@@ -324,6 +327,18 @@ pub trait Protocol: Send + Sync + Debug {
     /// after the name is resolved, that a redirect reaches no private address. The default is
     /// none.
     fn redirect_hosts(&self, upstream: &UpstreamRequest) -> &[String] {
+        let _ = upstream;
+        &[]
+    }
+
+    /// Response fields of the upstream's own answer that redirects `upstream` to another host,
+    /// carried onto the answer that host gives when it lacks them, so they are stored, served and
+    /// read ([`Protocol::stored_fields`], [`Protocol::answer_checksums`]) as if it had sent them:
+    /// the Hugging Face Hub names a file's commit, LFS digest and size on its redirect to its
+    /// storage CDN, whose answer names none of them. Taken from the last answer on the
+    /// upstream's own origin before the redirect leaves it; an answer from the upstream's own
+    /// origin keeps its own fields alone. Names lowercase. The default carries none.
+    fn redirect_fields(&self, upstream: &UpstreamRequest) -> &'static [&'static str] {
         let _ = upstream;
         &[]
     }

@@ -40,6 +40,7 @@ mod dependent;
 mod hold;
 mod min_age;
 mod parts;
+mod renew;
 mod replicas;
 mod telemetry;
 mod timeouts;
@@ -308,6 +309,16 @@ async fn upstream_answer(
                 text(200, &[("etag", "\"v1\"")], "the same every time")
             }
         }
+        // A stored field signed again on each answer, the 304s too.
+        ["refreshed"] => {
+            let n = state.calls.fetch_add(1, Ordering::SeqCst) + 1;
+            let field = [("etag", "\"r1\""), ("x-sum-sha1", &format!("signed {n}"))];
+            if headers.get("if-none-match").is_some_and(|v| v == "\"r1\"") {
+                reply(304, &field, Body::empty())
+            } else {
+                text(200, &field, "the same every time")
+            }
+        }
         ["changing"] => {
             let n = state.calls.fetch_add(1, Ordering::SeqCst) + 1;
             text(
@@ -394,6 +405,42 @@ async fn upstream_answer(
             &[("location", "http://elsewhere.invalid/x")],
             Body::empty(),
         ),
+        // `/signed/<away or near>/<right or wrong>`: redirected to `/hello` on another host
+        // (`localhost`) or on its own, naming the SHA-1 of `hello world`, or of other bytes, in
+        // a field the protocol carries across a redirect to another host.
+        ["signed", place, right] => {
+            use sha1::Digest as _;
+            let named: &[u8] = if *right == "right" {
+                b"hello world"
+            } else {
+                b"another body"
+            };
+            let sha1 = sha1::Sha1::digest(named)
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<Vec<_>>()
+                .concat();
+            let location = if *place == "away" {
+                format!("http://localhost:{port}/hello")
+            } else {
+                "/hello".to_owned()
+            };
+            reply(
+                302,
+                &[("location", &location), ("x-sum-sha1", &sha1)],
+                Body::empty(),
+            )
+        }
+        // A 404 whose reason is in a field the protocol stores, with a body or without one.
+        ["reasoned"] => text(
+            404,
+            &[
+                ("content-type", "text/plain"),
+                ("x-sum-sha1", "EntryNotFound"),
+            ],
+            "Entry not found",
+        ),
+        ["reasoned-bare"] => text(404, &[("x-sum-sha1", "EntryNotFound")], ""),
         ["away-allowed"] => reply(
             302,
             &[("location", &format!("http://localhost:{port}/hello"))],
@@ -703,8 +750,8 @@ impl Protocol for Proto {
         match kind {
             // `j`: its errors are worded by the protocol; `q`: so are they, and a final 401 or
             // 403 is answered as a 404; `c` and `n`: checked against a checksum document
-            // ([`Proto::checksum_documents`]).
-            "i" | "j" | "q" | "c" | "n" | "mi" => {}
+            // ([`Proto::checksum_documents`]); `o`: against one planned from another document.
+            "i" | "j" | "q" | "c" | "n" | "o" | "mi" => {}
             // `k`: the protocol names `localhost` as a redirect host for it; `y`: a POST keeps
             // its method and body through a 301 or 302.
             "k" | "y" => {
@@ -779,7 +826,8 @@ impl Protocol for Proto {
                 }
             }
             // ... and artefacts (`mi/info/...`, plain, dates a `names` listing): `mz/<version>/rel/<spec>`, refused with 404, `mg/...` with 403.
-            "mz" | "mg" => {
+            // `md/...`: dated by a listing planned from another document.
+            "mz" | "mg" | "md" => {
                 let (version, _) = rest.split_once('/').ok_or(Error::NotFound)?;
                 plan.upstreams = vec![upstream(format!("{}/blob/{version}", self.upstream))];
             }
@@ -914,6 +962,9 @@ impl Protocol for Proto {
         };
         if let Some(rest) = request.path.strip_prefix("/c/") {
             vec![document(format!("/i/{rest}.sha256"), true)]
+        } else if let Some(rest) = request.path.strip_prefix("/o/") {
+            // Planned from a document naming its path (`x`, `pointer`).
+            vec![document(format!("/x/i/pointer/i/{rest}.sha256"), true)]
         } else if let Some(rest) = request.path.strip_prefix("/n/") {
             vec![
                 document(format!("/h/{rest}.none"), false),
@@ -949,6 +1000,10 @@ impl Protocol for Proto {
         } else {
             &[]
         }
+    }
+
+    fn redirect_fields(&self, _upstream: &UpstreamRequest) -> &'static [&'static str] {
+        &["x-sum-sha1"]
     }
 
     fn redirect_keeps_post(&self, upstream: &UpstreamRequest) -> bool {
@@ -1089,7 +1144,7 @@ pub(crate) struct Setup {
     /// chosen so no other test can take the port; bound at start when none.
     pub(crate) internal_socket: Option<std::net::TcpListener>,
     /// Timeouts of the fake upstream's own (`fetch.upstreams`, keyed by its URL and port).
-    pub(crate) upstream_timeouts: Option<crate::settings::UpstreamTimeouts>,
+    pub(crate) upstream_timeouts: Option<crate::settings::UpstreamSettings>,
 }
 
 impl Default for Setup {
@@ -1203,6 +1258,7 @@ impl Harness {
             min_age: setup.min_age,
             deny: setup.deny,
             uploads_cap: None,
+            labels: crate::route::Labels::default(),
         };
         let server = Server::start(
             Spec {
@@ -1219,10 +1275,9 @@ impl Harness {
             Arc::clone(&metrics),
             crate::Inherited::default(),
         )
-        .await
         .unwrap();
         let address = server.addresses().await[0];
-        let internal = internal(setup.internal, setup.internal_socket, &fetcher, &server).await;
+        let internal = internal(setup.internal, setup.internal_socket, &fetcher, &server);
         Self {
             _dir: dir,
             upstream,
@@ -1347,7 +1402,7 @@ impl Harness {
 
 /// Streams between replicas when `settings` asks, on `socket` if one is bound already: the
 /// internal listener's address.
-async fn internal(
+fn internal(
     settings: Option<crate::settings::Internal>,
     socket: Option<std::net::TcpListener>,
     fetcher: &Fetcher,
@@ -1355,12 +1410,7 @@ async fn internal(
 ) -> Option<SocketAddr> {
     let endpoint = fetcher.stream_between_replicas(&settings?).unwrap();
     let inherited = crate::Inherited::from_sockets(socket.into_iter().collect());
-    Some(
-        server
-            .start_internal_from(endpoint, inherited)
-            .await
-            .unwrap(),
-    )
+    Some(server.start_internal_from(endpoint, inherited).unwrap())
 }
 
 /// The metadata store in `dir`, opened again.
@@ -1391,7 +1441,7 @@ impl Reply {
         }
     }
 
-    fn header(&self, name: &str) -> &str {
+    pub(crate) fn header(&self, name: &str) -> &str {
         self.headers
             .get(name)
             .map_or("", |v| v.to_str().unwrap_or(""))
@@ -1663,6 +1713,58 @@ async fn redirects_are_followed_within_the_hop_limit_and_the_allowlist() {
     // The result is keyed by the client's URL.
     assert_eq!(h.get("/i/away-allowed").await.text(), "hello world");
     assert_eq!(h.upstream.count("/away-allowed"), 1);
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn a_protocols_fields_of_a_redirect_to_another_host_are_carried_onto_its_answer() {
+    use sha1::Digest as _;
+    let h = Harness::new().await;
+    let named = sha1::Sha1::digest(b"hello world")
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect::<Vec<_>>()
+        .concat();
+    // Carried onto the other host's answer: stored and served with it, and checked.
+    for result in ["miss", "hit"] {
+        let away = h.get("/i/signed/away/right").await;
+        assert_eq!((away.status, away.text().as_str()), (200, "hello world"));
+        assert_eq!(away.header("x-sum-sha1"), named, "{result}");
+    }
+    assert_eq!(h.upstream.count("/signed/away/right"), 1);
+    let wrong = h.get("/i/signed/away/wrong").await;
+    assert_eq!(wrong.status, 200);
+    assert!(
+        wrong.body.is_err(),
+        "a carried checksum is checked: {wrong:?}"
+    );
+    // A redirect within the upstream's own origin: the answer keeps its own fields alone.
+    let near = h.get("/i/signed/near/wrong").await;
+    assert_eq!((near.status, near.text().as_str()), (200, "hello world"));
+    assert_eq!(near.header("x-sum-sha1"), "");
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn an_upstream_404_keeps_the_protocols_stored_fields() {
+    let h = Harness::new().await;
+    for (path, body) in [("/i/reasoned", "Entry not found"), ("/i/reasoned-bare", "")] {
+        for result in ["miss", "remembered"] {
+            let reply = h.get(path).await;
+            assert_eq!(reply.status, 404, "{path} {result}");
+            assert_eq!(
+                reply.header("x-sum-sha1"),
+                "EntryNotFound",
+                "{path} {result}"
+            );
+            assert_eq!(reply.text(), body, "{path} {result}");
+        }
+        let head = Reply::read(h.send("HEAD", path, &[]).await).await;
+        assert_eq!(head.status, 404, "{path}");
+        assert_eq!(head.header("x-sum-sha1"), "EntryNotFound", "{path} HEAD");
+    }
+    assert_eq!(h.upstream.count("/reasoned"), 1);
+    assert_eq!(h.upstream.count("/reasoned-bare"), 1);
     h.stop().await;
 }
 
@@ -2362,6 +2464,47 @@ async fn a_published_checksum_file_is_fetched_first_and_verifies_the_body() {
     assert_eq!(h.get("/i/nosum.sha256").await.status, 404);
     assert_eq!(h.upstream.count("/checked.sha256"), 1);
     assert_eq!(h.upstream.count("/nosum.sha256"), 1);
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn a_checksum_document_planned_from_another_document_verifies_the_body() {
+    let h = Harness::new().await;
+    for _ in 0..2 {
+        assert_eq!(h.get("/o/checked").await.text(), "checked body");
+    }
+    // The document naming it and the checksum file, each asked once; a hit asks for neither.
+    assert_eq!(h.upstream.count("/checked"), 1);
+    assert_eq!(h.upstream.count("/pointer/i/checked.sha256"), 1);
+    assert_eq!(h.upstream.count("/checked.sha256"), 1);
+    // Both are the entries clients asking for them get.
+    assert_eq!(
+        h.get("/i/checked.sha256").await.text(),
+        format!("{}  checked\n", hex(b"checked body"))
+    );
+    assert_eq!(h.upstream.count("/checked.sha256"), 1);
+
+    let wrong = h.get("/o/wrongsum").await;
+    assert!(wrong.body.is_err(), "a mismatch is an aborted stream");
+    assert!(
+        h.metadata
+            .get_entry(Harness::key("/o/wrongsum"))
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(h.metric("cachedaddy_verification_failures_total"), 1);
+
+    // The document it names is not found: stored unverified.
+    assert_eq!(h.get("/o/nosum").await.text(), "unsummed body");
+    assert_eq!(h.upstream.count("/nosum.sha256"), 1);
+    assert!(
+        h.metadata
+            .get_entry(Harness::key("/o/nosum"))
+            .await
+            .unwrap()
+            .is_some()
+    );
     h.stop().await;
 }
 
