@@ -370,6 +370,11 @@ impl BlobStore for FsBlobStore {
             }))
         }))
     }
+
+    /// A read holds the object's file open, and an open file keeps its bytes after the unlink.
+    fn open_reads_outlive_delete(&self) -> bool {
+        true
+    }
 }
 
 /// The size of the object file at `path`, or `None` if there is none.

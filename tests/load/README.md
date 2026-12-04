@@ -1,0 +1,113 @@
+# Load and performance tests
+
+How fast cachedaddy is, measured the same way every time: the performance targets in
+[AGENTS.md](../../AGENTS.md#performance-hard-targets) each have a script here that measures them
+and judges them. Like the end-to-end tests they run from an orchestrating machine over SSH on
+disposable hosts, never on a development machine, and they share
+[tests/e2e/lib.sh](../e2e/lib.sh) and its variables (`E2E_SERVER`, `E2E_CLIENT`, ...). Set the
+hosts up with [tests/lab](../lab/README.md) first.
+
+| Script | Measures | Target | Time |
+|---|---|---|---|
+| [ci-load.sh](ci-load.sh) | CI-shaped load: 1 to 100 concurrent jobs (npm, pnpm, pip, a PyTorch wheel, image pulls, apt, release archives, Actions cache saves and restores) against real upstreams, warm; each job's slowdown against its time alone, the server's CPU, memory and connections, requests/s, MB/s, hits and small responses' p99 | 2 | about 90 min for the full steps; 10 min for a short run |
+| [big.sh](big.sh) | multi-gigabyte files filled cold and served warm, one and many at once, with a probe of small requests beside them; MB/s, MB per server CPU-second, the probe's p50/p99/max, the origin-to-server ceiling | 1, 3 | about 10 min with 4 x 4 GiB |
+| [profile.sh](profile.sh) | a CPU profile of any running unit under its load: the hottest functions and a flame graph; with `LOAD_PROFILE_EXPECT="h1::serve sendfile"` (a plain-HTTP warm hit) it fails when those frames are missing, so a profile of an older binary or another path is not taken for the hit path | 5 | the profile's length (15 s) plus a minute |
+| [serve.sh](serve.sh) (its own `LOAD_SERVER`, `LOAD_CLIENT` and `LOAD_OUT` for now; moves to `lib.sh` in a follow-up) | warm hits against nginx on the same host, file and certificate: plain HTTP, TLS with AES-256-GCM and with ChaCha20-Poly1305, HTTP/2; one stream and 32; a 10 KiB file's requests/s; MB and requests per CPU-second; the suite each negotiates | 1 | about 15 min |
+| `npm-bigdocs.sh` (lands with #155) | 20 to 40 MB npm documents fetched, rewritten and served beside 300 small requests a second: the small ones' p99 against their baseline, cold, warm and with the big documents changing upstream | 1, 2 | about 10 min |
+
+## Running
+
+```sh
+eval "$(tests/lab/lab.sh env)"     # E2E_SERVER, E2E_CLIENT, ...
+cd tests/load
+
+# The CI-shaped load, short (three small steps, a minute each), then in full.
+LOAD_STEPS="1 4 8" LOAD_STEP_SECONDS=60 LOAD_TARGET_STEP=4 ./ci-load.sh setup cold steps collect analyse clean
+./ci-load.sh setup cold steps collect analyse clean
+
+# Big transfers, with the profiling build, and a profile of the warm hits.
+E2E_BINARY=cachedaddy/target/profiling/cachedaddy ./big.sh setup ceiling fill hit
+LOAD_PROFILE_EXPECT="h1::serve sendfile" E2E_UNIT=cachedaddy-big ./profile.sh big-hit-16x \
+  'for i in $(seq 16); do curl -s -o /dev/null -H "Host: big.load.example.test" http://server.lab.example:18221/files/big-1.bin & done; wait'
+./big.sh clean
+```
+
+Each script lists its steps and variables at its top. Each run writes to a directory of its own,
+`tests/load/runs/<UTC time>-<script>-<commit>/` (ignored by git; `LOAD_RUN` names another):
+
+| File | Holds |
+|---|---|
+| `meta.json` | this checkout's commit and whether it had changes; the server binary's version and commit (`~/cachedaddy/COMMIT`, written by the lab's build); the script and its arguments; every `E2E_*` and `LOAD_*` variable (none secret); per host: OS, kernel, CPU model, count and flags, memory, tool versions |
+| `config.toml` | cachedaddy's configuration for the run |
+| `results.txt` | the table the script printed |
+| `results.jsonl` | one JSON object per measurement (each script's header names the fields) |
+| `checks.txt` | every PASS and FAIL |
+| the rest | raw data: ci-load's job lines (`jobs/`, with each failed job's stderr in `jobs/failed/`), every host's samples, the access log as TSV, the server's warnings; a profile's `.top`, `.folded` and `.svg` |
+
+Two runs compare when `meta.json` matches in the binary, the CPU model and flags, the CPU count
+and the step variables. Keep the run directories of a release candidate with its notes.
+
+### ci-load.sh
+
+Real CI jobs, each in a fresh directory with no client-side cache, against one cachedaddy pinned
+to 4 CPUs (`LOAD_CPUS`), on the caches a CI system uses: npm (with a 1-minute metadata TTL, so
+revalidations run under load), PyPI and PyTorch's index, OCI (Docker Hub and GHCR), apt over plain
+HTTP, GitHub releases, Node.js and HashiCorp downloads, and the GitHub Actions cache with its real
+job-token validator. The Actions tokens come from a test issuer [ci-load/mint.py](ci-load/mint.py)
+makes for the run (a new RSA key in `LOAD_STATE`, deleted by `clean`); the server pins its key set
+in a file, so no token or key is ever committed or reused.
+
+The mix per worker ([ci-load/driver.py](ci-load/driver.py)): `npm ci` of a 320-package lockfile
+(twice as often as the rest), `pnpm install` of five packages, `pip download` of six wheels with
+their dependencies, the CPU PyTorch wheel, three image pulls (every layer), two apt jobs of four
+packages, four release archives, and an Actions save and restore of 200 MiB (one in five also
+1.5 GiB). The `cold` step runs each once to fill the cache; each step then runs N jobs at once for
+`LOAD_STEP_SECONDS`, split over the client hosts (`LOAD_CLIENTS`; four 4-vCPU clients for the full
+100 steps, so the clients are never the bottleneck: the table shows their CPU).
+
+The table, one row per step: jobs done and failed, jobs per hour, the median and p90 slowdown
+(each job's time over its type's median alone, at step 1), cachedaddy's CPU as a share of its
+CPUs, its peak RSS and connections, requests/s and MB/s served, the hit ratio, 5xx answers, and the
+p99 of small responses (under 1 MiB, the Actions cache aside) from the access log. The targets are
+judged at `LOAD_TARGET_STEP` (60): median slowdown within 1.2x, under 70 % CPU, small p99 under
+50 ms, more jobs per hour at the next step, and no failed job or 5xx at any step.
+
+Upstreams are the internet, so a step's time includes theirs for whatever expired (npm's metadata,
+image tags): compare runs from the same network. The files fetched are immutable releases and
+long-lived tags (`LOAD_IMAGES`, `LOAD_HTTP_FILES`, `LOAD_APT_PACKAGES` change them).
+
+## CPU features
+
+TLS and hashing dominate the server's CPU, and both depend on instructions the CPU may or may not
+offer, so a number is only comparable with one from a CPU with the same features
+(`meta.json`'s `cpu_flags`; `tests/lab/lab.sh check` prints them):
+
+- **AES-NI and PCLMULQDQ**: AES-GCM in hardware (the cipher clients prefer). Without carry-less
+  multiply GHASH runs in software and AES-GCM falls to a few hundred MB/s per core, below
+  ChaCha20-Poly1305.
+- **VAES and VPCLMULQDQ** (with AVX2 or AVX-512): AES-GCM over several blocks at once, about twice
+  the throughput per core of AES-NI alone, in the TLS library and in the client's OpenSSL.
+- **AVX2**: ChaCha20-Poly1305's fast path.
+- **SHA-NI**: SHA-256 in hardware, for the hash every fill and upload computes while it streams.
+
+Virtual machines hide what the CPU model does not pass through: a generic model (`qemu64`,
+`x86-64-v2`) has no AES-NI or SHA-NI at all. Give lab hosts the host's CPU model or one that
+includes those flags. The client's CPU matters too: its own TLS decrypts every byte, and a weak
+client caps what is measured (read the client CPU columns). On a laptop, fix the CPU governor and
+turn turbo off for repeatable numbers.
+
+## Profiles
+
+The lab's build makes `target/profiling/cachedaddy` beside the release binary: the release code
+with frame pointers and line tables (`[profile.profiling]` in [Cargo.toml](../../Cargo.toml),
+built with `RUSTFLAGS="-C force-frame-pointers=yes"`), so perf records whole call stacks at no
+measurable cost. Run any script with `E2E_BINARY=cachedaddy/target/profiling/cachedaddy` and
+[profile.sh](profile.sh) records its unit while the load runs. A performance PR states the
+before/after numbers and links the profile it was based on (AGENTS.md, target 5).
+
+## Gaps
+
+- The instruction-count benchmarks of the hit and write paths (AGENTS.md, target 4) do not exist
+  yet.
+- No step here measures latency over the internet from many sites; the lab's network is one
+  segment.

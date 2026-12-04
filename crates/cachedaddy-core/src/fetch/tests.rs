@@ -394,6 +394,42 @@ async fn upstream_answer(
             &[("location", "http://elsewhere.invalid/x")],
             Body::empty(),
         ),
+        // `/signed/<away or near>/<right or wrong>`: redirected to `/hello` on another host
+        // (`localhost`) or on its own, naming the SHA-1 of `hello world`, or of other bytes, in
+        // a field the protocol carries across a redirect to another host.
+        ["signed", place, right] => {
+            use sha1::Digest as _;
+            let named: &[u8] = if *right == "right" {
+                b"hello world"
+            } else {
+                b"another body"
+            };
+            let sha1 = sha1::Sha1::digest(named)
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<Vec<_>>()
+                .concat();
+            let location = if *place == "away" {
+                format!("http://localhost:{port}/hello")
+            } else {
+                "/hello".to_owned()
+            };
+            reply(
+                302,
+                &[("location", &location), ("x-sum-sha1", &sha1)],
+                Body::empty(),
+            )
+        }
+        // A 404 whose reason is in a field the protocol stores, with a body or without one.
+        ["reasoned"] => text(
+            404,
+            &[
+                ("content-type", "text/plain"),
+                ("x-sum-sha1", "EntryNotFound"),
+            ],
+            "Entry not found",
+        ),
+        ["reasoned-bare"] => text(404, &[("x-sum-sha1", "EntryNotFound")], ""),
         ["away-allowed"] => reply(
             302,
             &[("location", &format!("http://localhost:{port}/hello"))],
@@ -953,6 +989,10 @@ impl Protocol for Proto {
         } else {
             &[]
         }
+    }
+
+    fn redirect_fields(&self, _upstream: &UpstreamRequest) -> &'static [&'static str] {
+        &["x-sum-sha1"]
     }
 
     fn redirect_keeps_post(&self, upstream: &UpstreamRequest) -> bool {
@@ -1661,6 +1701,58 @@ async fn redirects_are_followed_within_the_hop_limit_and_the_allowlist() {
     // The result is keyed by the client's URL.
     assert_eq!(h.get("/i/away-allowed").await.text(), "hello world");
     assert_eq!(h.upstream.count("/away-allowed"), 1);
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn a_protocols_fields_of_a_redirect_to_another_host_are_carried_onto_its_answer() {
+    use sha1::Digest as _;
+    let h = Harness::new().await;
+    let named = sha1::Sha1::digest(b"hello world")
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect::<Vec<_>>()
+        .concat();
+    // Carried onto the other host's answer: stored and served with it, and checked.
+    for result in ["miss", "hit"] {
+        let away = h.get("/i/signed/away/right").await;
+        assert_eq!((away.status, away.text().as_str()), (200, "hello world"));
+        assert_eq!(away.header("x-sum-sha1"), named, "{result}");
+    }
+    assert_eq!(h.upstream.count("/signed/away/right"), 1);
+    let wrong = h.get("/i/signed/away/wrong").await;
+    assert_eq!(wrong.status, 200);
+    assert!(
+        wrong.body.is_err(),
+        "a carried checksum is checked: {wrong:?}"
+    );
+    // A redirect within the upstream's own origin: the answer keeps its own fields alone.
+    let near = h.get("/i/signed/near/wrong").await;
+    assert_eq!((near.status, near.text().as_str()), (200, "hello world"));
+    assert_eq!(near.header("x-sum-sha1"), "");
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn an_upstream_404_keeps_the_protocols_stored_fields() {
+    let h = Harness::new().await;
+    for (path, body) in [("/i/reasoned", "Entry not found"), ("/i/reasoned-bare", "")] {
+        for result in ["miss", "remembered"] {
+            let reply = h.get(path).await;
+            assert_eq!(reply.status, 404, "{path} {result}");
+            assert_eq!(
+                reply.header("x-sum-sha1"),
+                "EntryNotFound",
+                "{path} {result}"
+            );
+            assert_eq!(reply.text(), body, "{path} {result}");
+        }
+        let head = Reply::read(h.send("HEAD", path, &[]).await).await;
+        assert_eq!(head.status, 404, "{path}");
+        assert_eq!(head.header("x-sum-sha1"), "EntryNotFound", "{path} HEAD");
+    }
+    assert_eq!(h.upstream.count("/reasoned"), 1);
+    assert_eq!(h.upstream.count("/reasoned-bare"), 1);
     h.stop().await;
 }
 

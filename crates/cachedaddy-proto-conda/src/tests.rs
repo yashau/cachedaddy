@@ -333,6 +333,9 @@ fn a_package_is_dated_by_its_shard_and_repodata_is_not_filtered() {
         assert_eq!(conda.aged(&request, &plan), None, "{path}");
     }
     let at = 1_700_000_000_000;
+    // The cutoff comes from the caller (and the plugin does not use it); a fixed one keeps the
+    // test off the clock, which Miri's isolation refuses.
+    let cutoff = SystemTime::UNIX_EPOCH + Duration::from_millis(at);
     let shard = zstd(&shard(&[
         (FILE, [7; 32], Some(at)),
         ("numpy-1.10.4-py27_0.tar.bz2", [8; 32], None),
@@ -342,7 +345,7 @@ fn a_package_is_dated_by_its_shard_and_repodata_is_not_filtered() {
             &get("/conda-forge/linux-64/_shard/numpy"),
             &document(shard),
             &[],
-            SystemTime::now(),
+            cutoff,
         )
         .unwrap();
     assert_eq!(releases.more, Vec::<Source>::new());
@@ -359,7 +362,7 @@ fn a_package_is_dated_by_its_shard_and_repodata_is_not_filtered() {
         ]
     );
     assert!(matches!(
-        conda.release_times(&request, &document(b"x".to_vec()), &[], SystemTime::now()),
+        conda.release_times(&request, &document(b"x".to_vec()), &[], cutoff),
         Err(Error::Invalid(_))
     ));
     // The denylist names versions; a file's is read out of its name.

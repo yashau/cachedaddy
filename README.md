@@ -17,7 +17,7 @@
 </p>
 
 <p align="center">
-  📦 <b>20 ecosystems</b> &nbsp;·&nbsp; 🔐 <b>verified before stored</b><br>
+  📦 <b>21 ecosystems</b> &nbsp;·&nbsp; 🔐 <b>verified before stored</b><br>
   🔁 <b>one upstream fetch per object</b> &nbsp;·&nbsp; 🎬 <b>self-hosted Actions cache</b><br>
   🌍 <b>replicas that stream to each other</b> &nbsp;·&nbsp; 🦀 <b>one binary, one TOML file</b>
 </p>
@@ -220,7 +220,7 @@ groups:
 | 🧑‍💻 Language registries | 🟥 npm · 🐍 PyPI · ☕ Maven · 🐹 Go · 🦀 crates · 🎼 Composer · 💎 RubyGems · 🔷 NuGet · 🟢 Conda |
 | 🐧 OS packages | 🍥 apt · 🎩 RPM · 🏔️ apk · 🍺 Homebrew |
 | 🏗️ Containers and infra | 🐳 OCI · ⎈ Helm · 🌍 Terraform/OpenTofu |
-| 🧰 CI and tooling | 🎬 GitHub Actions cache · 🌿 git and Git LFS · ✍️ Sigstore TUF · 🌐 Generic HTTP |
+| 🧰 CI and tooling | 🎬 GitHub Actions cache · 🌿 git and Git LFS · 🤗 Hugging Face Hub · ✍️ Sigstore TUF · 🌐 Generic HTTP |
 
 Expand a group for what is cached and the one client setting that points at it.
 
@@ -265,14 +265,19 @@ Expand a group for what is cached and the one client setting that points at it.
 </details>
 
 <details>
-<summary><b>🧰 CI and tooling</b> (4 ecosystems)</summary>
+<summary><b>🧰 CI and tooling</b> (5 ecosystems)</summary>
 
 | Ecosystem | What's cached | Point the client at it |
 |---|---|---|
 | 🎬 **GitHub Actions cache** | cache service v2 entries, scoped to repository and branch by GitHub's rules | `ACTIONS_RESULTS_URL=https://actions-cache.example.org/` on a [patched runner](docs/design.md#github-actions-cache) |
 | 🌿 **git** | `info/refs` (1 min), clone-shaped packs (1 h), Git LFS objects (kept, sha256-verified) and batch answers (10 min); read-only | `git config --global url."https://cache.example.org/github/".insteadOf "https://github.com/"` |
+| 🤗 **Hugging Face Hub** | model, dataset and space files by commit (kept, verified by their LFS sha256), repository metadata and file listings (1 min); the Xet path turned off so downloads stay on the cache | `HF_ENDPOINT=https://cache.example.org/hf` |
 | ✍️ **Sigstore TUF** | versioned metadata and hashed targets (kept), `timestamp.json` (1 min) | `cosign initialize --mirror https://cache.example.org/tuf` |
 | 🌐 **Generic HTTP** | any upstream, a path allowlist, freshness per pattern; presets for GitHub releases (assets verified by their release's digest), the GitHub API's release and tag listings, codeload, mise's version lists and Homebrew's JSON API | `MISE_URL_REPLACEMENTS`, `PLAYWRIGHT_DOWNLOAD_HOST`, ... |
+
+> [!NOTE]
+> Hugging Face repositories cloned over git and Git LFS go through the git cache; the Hub's
+> file API (`huggingface_hub`, the `hf` CLI, `transformers`) is the Hugging Face Hub cache.
 
 </details>
 
@@ -282,19 +287,17 @@ Not built yet, so not in the count above. The same plugin shape applies to each:
 feature and one registry line.
 
 <details>
-<summary><b>🔮 13 more ecosystems on the roadmap</b></summary>
+<summary><b>🔮 12 more ecosystems on the roadmap</b></summary>
 
 | Group | Planned |
 |---|---|
 | 🧑‍💻 Language registries | 🎯 pub.dev · 💧 Hex · 🕊️ Swift · 📐 CRAN · 🔴 Julia · 🐪 CPAN · 🧱 Conan |
 | 🐧 OS packages | 🏹 pacman · 😈 FreeBSD pkg |
 | 🏗️ Containers and infra | 🅰️ Ansible Galaxy · 🔪 Chef Supermarket |
-| 🧰 CI and tooling | 🛡️ Go vulnerability database · 🤗 Hugging Face Hub |
+| 🧰 CI and tooling | 🛡️ Go vulnerability database |
 
 > [!NOTE]
-> Hugging Face repositories that are cloned over git and Git LFS already work through the
-> git cache; the Hub's own file API is the planned part. Anything else with a plain HTTP
-> upstream can be cached today with Generic HTTP.
+> Anything else with a plain HTTP upstream can be cached today with Generic HTTP.
 
 </details>
 
@@ -401,6 +404,7 @@ tested with real clients; each example is a complete, `check-config`-tested conf
 | 🎬 GitHub Actions | [design: GitHub Actions cache](docs/design.md#github-actions-cache) | [actions.toml](docs/examples/actions.toml) |
 | ⎈ helm (HTTP repositories) | [design: Helm chart repositories](docs/design.md#helm-chart-repositories) | [helm.toml](docs/examples/helm.toml) |
 | 🌍 terraform, tofu | [design: Terraform and OpenTofu](docs/design.md#terraform-and-opentofu) | [terraform.toml](docs/examples/terraform.toml) |
+| 🤗 huggingface_hub, hf, transformers | [design: Hugging Face Hub](docs/design.md#hugging-face-hub) | [huggingface.toml](docs/examples/huggingface.toml) |
 | ✍️ cosign, sigstore | [design: TUF repositories](docs/design.md#tuf-repositories) | [tuf.toml](docs/examples/tuf.toml) |
 | 🌐 curl, mise, Playwright, GitHub releases and API | [design: Generic HTTP](docs/design.md#generic-http) | [http.toml](docs/examples/http.toml) |
 
@@ -547,7 +551,7 @@ default build has them all), and configuration builds any number of instances of
 
 | Plugin kind | In the box |
 |---|---|
-| Protocols | oci, apt, rpm, apk, npm, pypi, maven, go, crates, composer, conda, rubygems, git, actions, tuf, helm, terraform, http |
+| Protocols | oci, apt, rpm, apk, npm, pypi, maven, go, crates, composer, conda, rubygems, git, actions, tuf, helm, terraform, huggingface, http |
 | Blob stores | fs, s3 |
 | Metadata stores | redb, postgres |
 | Coordination | in-process, postgres |
@@ -606,7 +610,8 @@ plugin passes its trait's shared conformance suite. Writing a DNS provider has
 - ❓ [Open questions](docs/open-questions.md): what is still to be measured.
 - 🔌 [Writing a DNS provider](docs/dns-providers.md).
 - 🧪 [Configuration examples](docs/examples/) and the [Helm chart](deploy/helm/cachedaddy/README.md).
-- 🎯 [End-to-end tests](tests/e2e/README.md): how it is tested with real clients.
+- 🎯 [Tests](tests/README.md): how it is tested, from unit tests to real clients, load and
+  performance runs on a lab anyone can set up.
 
 ## 🤝 Contributing
 

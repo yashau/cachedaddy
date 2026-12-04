@@ -6,3 +6,6 @@
 /fuzz/corpus.tar.new
 /fuzz/artifacts
 /fuzz/coverage
+# The test lab's inventory, and the load tests' results (tests/README.md).
+/tests/lab/lab.env
+/tests/load/runs

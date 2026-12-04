@@ -39,12 +39,15 @@ pub(crate) enum Cached {
     },
 }
 
-/// Upstream's own body for an object it does not have (a 404 or 410), and its content type:
-/// proxy.golang.org's `not found: ... unknown revision v9.9.9`, npm's `{"error":"Not found"}`.
+/// Upstream's own body for an object it does not have (a 404 or 410), its content type and
+/// the protocol's stored fields it carried: proxy.golang.org's `not found: ... unknown revision
+/// v9.9.9`, npm's `{"error":"Not found"}`, the Hugging Face Hub's `X-Error-Code: EntryNotFound`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Missing {
     pub(crate) content_type: Option<http::HeaderValue>,
     pub(crate) body: bytes::Bytes,
+    /// The protocol's [`cachedaddy_api::Protocol::stored_fields`] the answer had, in order.
+    pub(crate) fields: Vec<(http::HeaderName, http::HeaderValue)>,
 }
 
 struct Slot {
@@ -130,6 +133,11 @@ fn entry_bytes(key: &EntryKey, cached: &Cached) -> u64 {
                             .content_type
                             .as_ref()
                             .map_or(0, http::HeaderValue::len)
+                        + answer
+                            .fields
+                            .iter()
+                            .map(|(name, value)| name.as_str().len() + value.len() + 16)
+                            .sum::<usize>()
                 })
         }
     };

@@ -524,6 +524,9 @@ fn missing(status: StatusCode, answer: &Missing) -> Response {
             .headers_mut()
             .insert(header::CONTENT_TYPE, content_type.clone());
     }
+    for (name, value) in &answer.fields {
+        response.headers_mut().append(name.clone(), value.clone());
+    }
     response.extensions_mut().insert(Verbatim);
     response
 }
@@ -2210,7 +2213,9 @@ impl Inner {
             }
             Ok(answer) if matches!(answer.status, StatusCode::NOT_FOUND | StatusCode::GONE) => {
                 let status = answer.status;
-                let kept = self.missing_answer(answer).await;
+                let kept = self
+                    .missing_answer(answer, job.route.protocol.stored_fields())
+                    .await;
                 self.remember_missing(flight, job, status, None, kept);
             }
             // Still refused once the token flow ran.
@@ -2415,9 +2420,23 @@ impl Inner {
     /// [`MAX_MISSING`] once decoded, coded or not) and says something; else `None`, and the core
     /// words the answer. It costs no more than the round trip already made, and it is what the
     /// ecosystem's clients show: Go prints a `text/plain` answer's first lines (`unknown
-    /// revision`), npm and cargo a JSON error's message, OCI clients `{"errors":[...]}`.
-    async fn missing_answer(&self, answer: Answer) -> Option<Arc<Missing>> {
+    /// revision`), npm and cargo a JSON error's message, OCI clients `{"errors":[...]}`. The
+    /// protocol's stored fields (`extra`) it carries are kept with it, for clients that read the
+    /// reason from them (the Hugging Face Hub's `X-Error-Code`), also when its body is empty.
+    async fn missing_answer(&self, answer: Answer, extra: &[&str]) -> Option<Arc<Missing>> {
         let content_type = answer.headers.get(header::CONTENT_TYPE).cloned();
+        let fields: Vec<(HeaderName, HeaderValue)> = extra
+            .iter()
+            .filter_map(|name| HeaderName::from_bytes(name.as_bytes()).ok())
+            .flat_map(|name| {
+                answer
+                    .headers
+                    .get_all(&name)
+                    .iter()
+                    .map(|value| (name.clone(), value.clone()))
+                    .collect::<Vec<_>>()
+            })
+            .collect();
         let value = answer
             .headers
             .get(header::CONTENT_ENCODING)
@@ -2444,10 +2463,14 @@ impl Inner {
                 all.freeze()
             }
         };
-        if body.iter().all(u8::is_ascii_whitespace) {
+        if body.iter().all(u8::is_ascii_whitespace) && fields.is_empty() {
             return None;
         }
-        Some(Arc::new(Missing { content_type, body }))
+        Some(Arc::new(Missing {
+            content_type,
+            body,
+            fields,
+        }))
     }
 
     /// A 404 or 410 (with upstream's own `answer` if it was kept), or a protocol's answer to a
