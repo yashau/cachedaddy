@@ -195,7 +195,7 @@ key last so restore keys match by prefix:
 | Key | What |
 |---|---|
 | `e/<repository>/<version>/<scope>/<key>` | a committed entry, inserted only where absent (`insert_entry`): immutable, a second save is `Exists` |
-| `r/<repository>/<version>/<scope>/<key>` | its reservation while it uploads: an empty entry naming a random upload id, inserted only where absent; one older than an hour (an upload abandoned by a cancelled job) is taken over |
+| `r/<repository>/<version>/<scope>/<key>` | its reservation while it uploads: an empty entry naming a random upload id, inserted only where absent; one unused for the upload's time to live (an upload abandoned by a cancelled job) is taken over |
 | `p/<repository>/<upload>/whole`, `p/<repository>/<upload>/block/<id>` | the upload's bytes, whole or one block, each its own blob, so blocks may reach any replica |
 
 Scopes come only from the job token the route's validator verified (`JobScope`: the repository
@@ -209,6 +209,39 @@ for each readable ref in the token's order and each key in order, the exact key 
 newest entry the key prefixes (GitHub's matching); an entry whose blob is gone is dropped and the
 search goes on, since a download URL promises bytes. A download is served from the blob store
 like any hit, with the range the protocol chose (Azure clients send `x-ms-range`).
+
+**An upload in progress is never evicted.** It lives until it is finalized, or until it goes
+unused for its time to live, **one hour**, which each of its requests renews: every stored block,
+whole body and block list touches the reservation and the part it stored, at the same time. So
+the hour bounds the gap between two requests of one upload (one block's transfer, or the last
+one and the finalize), never the upload's whole length, which only the upload URL's own
+`upload_url_ttl` bounds; under load a 64 MiB block takes seconds to minutes, far within it. Every
+eviction policy leaves alone a reservation used within the hour and every part of an upload
+whose newest part was (`max-size`, `idle-age` and `repository-size` skip the entries, `budget`
+their blobs); their bytes still count toward each limit, which is met from the other entries.
+Past the hour the upload has expired: its requests are refused even while its entries are
+still there, so an upload a policy saw as expired never comes back, and the policies take its
+entries like any others. Only a full disk's emergency round and an admin purge may remove an
+upload in progress. Recency alone would not do: a reservation is an empty entry, and unrenewed
+it would be its repository's least recently used entry while its upload runs, the first to go
+when the repository passes its limit.
+
+**A request to an upload that is not there is never a silent 404.** It is answered with the
+reason (`WriteOutcome::Gone`), logged at WARN with the cache, repository, scope, version, key,
+upload id, call (`block`, `blob`, `block list`, `finalize`) and reason, and counted in
+`cachedaddy.actions.uploads_gone` by `reason`:
+
+| Reason | When |
+|---|---|
+| `committed` | the record was already finalized |
+| `replaced` | the upload expired unused and a later save of the same key and version took the record |
+| `expired` | no upload holds the record: it expired unused, was removed (a purge, a full disk), or was never reserved |
+| `incomplete` | a finalize of a live reservation that holds nothing: the upload's last step never succeeded |
+
+The Actions protocol answers each as its clients understand a missing upload: Azure's
+`BlobNotFound` (404) for an upload request and twirp `not_found` (404) for a finalize, the
+message saying why. Neither client retries a 404: the toolkit's save logs `Failed to save:` with
+the message as a warning and the job goes on without the cache, as with any failed save.
 
 *Dependent* is a request whose upstream is named by another document of the same cache: a
 Composer dist mirror request carries only a package, version, reference and type, and the
@@ -1538,7 +1571,7 @@ plugin (its `TYPE` is the `reason` its evictions are counted under):
 |---|---|---|---|
 | `max_idle` | `idle-age` | per cache | drop entries unused for longer |
 | `max_size` | `max-size` | per cache | past it, drop the cache's least recently used entries down to the low-water mark; a shared blob counts in full toward each cache, so dropping this cache's entries frees it here while another cache keeps the blob |
-| `Protocol::retention`'s size per repository | `repository-size` | per repository of a writing cache | past it, drop that repository's least recently used entries (committed, reserved and upload parts alike: each key names its repository) down to the low-water mark; other repositories keep theirs |
+| `Protocol::retention`'s size per repository | `repository-size` | per repository of a writing cache | past it, drop that repository's least recently used entries (committed entries, and reservations and upload parts no longer in progress: each key names its repository; an upload in progress counts but is never dropped, see *Client writes*) down to the low-water mark; other repositories keep theirs |
 | `[limits] max_size` | `budget` | everything but caches kept outside it | past it, drop the least recently used blobs, with every entry referring to them, down to the low-water mark; a writing cache kept outside the budget (the default) neither counts toward it nor loses a blob to it (`EvictionView::blob_caches`) |
 
 **The pass.** Every `[eviction] interval` (default `5m`), and soon after a commit (a limit may
@@ -5378,10 +5411,10 @@ hostname (`path_prefix = "/"`, the default).
 | Request | What it is | Answer |
 |---|---|---|
 | `POST /twirp/github.actions.results.api.v1.CacheService/CreateCacheEntry` | reserve a key and version in the token's writable scope | `{"ok":true,"signed_upload_url":...}`; twirp `already_exists` (409) if reserved or committed, as GitHub answers (BuildKit tolerates only that); `permission_denied` (403) `cache write denied: ...` for a read-only token (a low-trust trigger's) |
-| `POST .../FinalizeCacheEntryUpload` | commit the upload, `size_bytes` checked | `{"ok":true,"entry_id":"<n>"}`; `not_found` with no upload, `invalid_argument` on a size mismatch, `already_exists` |
+| `POST .../FinalizeCacheEntryUpload` | commit the upload, `size_bytes` checked | `{"ok":true,"entry_id":"<n>"}`; `not_found` with the reason when the upload is gone (see *Client writes*), `invalid_argument` on a size mismatch, `already_exists` |
 | `POST .../GetCacheEntryDownloadURL` | match the key and restore keys | `{"ok":true,"signed_download_url":...,"matched_key":...}`, or `{"ok":false,...}` for a miss; `permission_denied` `cache read denied: ...` for a write-only token |
 | `POST /twirp/<any other service>/...` | the artifact service and anything else on the results URL | forwarded to `results_upstream` with the job's token (R22's one exception), streamed back; a twirp `unavailable` (502) when GitHub does not answer, and 503 at once for `connect_timeout` after that (see *The artifact calls* below) |
-| `PUT /upload/<payload>?sig=...` | Azure `Put Blob` (no `comp`), `Put Block` (`comp=block&blockid=`), `Put Block List` (`comp=blocklist`, XML) | `201 Created` with `ETag`, `Last-Modified`, `x-ms-request-id`, `x-ms-version`; Azure's XML errors (`InvalidBlockList` for a block never uploaded, `BlobNotFound` for an expired or committed upload, `RequestBodyTooLarge` past `max_entry_size`, `AuthenticationFailed` for a bad or expired URL) |
+| `PUT /upload/<payload>?sig=...` | Azure `Put Blob` (no `comp`), `Put Block` (`comp=block&blockid=`), `Put Block List` (`comp=blocklist`, XML) | `201 Created` with `ETag`, `Last-Modified`, `x-ms-request-id`, `x-ms-version`; Azure's XML errors (`InvalidBlockList` for a block never uploaded, `BlobNotFound` with the reason for an upload that is gone: committed, replaced or expired, `RequestBodyTooLarge` past `max_entry_size`, `AuthenticationFailed` for a bad or expired URL) |
 | `GET`/`HEAD /download/<payload>?sig=...` | the committed entry's bytes | `200`, or `206` for `x-ms-range` (preferred, as Azure does: BuildKit resumes with it alone) or `Range` |
 
 Requests are read as both clients send them: protobuf JSON with proto field names (the
@@ -6547,7 +6580,8 @@ when full.
 `kind` and `result`, below) and
 `cachedaddy.verification_failures`, `cachedaddy.upstream.redirects_refused` (redirects refused for
 their host; the host is in the warning, not an attribute, since upstream chooses it),
-`cachedaddy.disk_full` (with `stage`), `cachedaddy.auth` (with
+`cachedaddy.disk_full` (with `stage`), `cachedaddy.actions.uploads_gone` (with `reason`; see
+*Client writes*), `cachedaddy.auth` (with
 `result` and, when allowed, `principal`; see *Client authentication*), `cachedaddy.replica.streams`
 (with `result`) and `cachedaddy.replica.fallbacks` (with `reason`), and without `cache`
 `cachedaddy.replica.refusals` (with `reason`; see *Streaming between replicas*), `cachedaddy.min_age.withheld` (with `what`
