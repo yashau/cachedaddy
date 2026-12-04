@@ -37,7 +37,7 @@ upstream = "https://prometheus-community.github.io/helm-charts"
 # set them from the environment as
 # CACHEDADDY_CACHE__HELM_PRIVATE__FETCH__HEADERS__AUTHORIZATION (`Basic <base64 of user:token>`).
 # Client credentials are never sent upstream, so anyone the cache admits reads what this account
-# can: the cache is limited to the office network. Charts only from the repository itself, the
+# can: the cache is limited to the internal network. Charts only from the repository itself, the
 # index fresh for an hour.
 [[cache]]
 name = "helm-private"

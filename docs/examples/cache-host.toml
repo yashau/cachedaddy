@@ -1,4 +1,4 @@
-# One host caching every ecosystem a team's machines and CI use: each cache by its own name under
+# One host caching every ecosystem its clients use (machines, clusters, CI): each cache by its own name under
 # one wildcard (*.cache.example.org), one ACME certificate for all of them through a delegated
 # challenge zone, HTTPS everywhere and plain HTTP for apt alone. Filesystem blobs, redb metadata.
 # `cachedaddy check-config --config docs/examples/cache-host.toml` prints it resolved.
@@ -8,7 +8,7 @@
 # front), and the challenge CNAME below. Clients are pointed at the caches by environment
 # variables and configuration files, so the names can be anything; these are a pattern.
 #
-# Sizes: a starting point for a team's shared cache; watch each cache's size and hit ratio in the
+# Sizes: a starting point for a shared cache; watch each cache's size and hit ratio in the
 # stats and adjust. The Actions cache usually needs the most room: CI writes every run's caches,
 # and too small a cap evicts entries still in use. Each fetched cache drops what nobody has used
 # for 30 days (`max_idle`), so it holds the working set, not history.
@@ -40,7 +40,7 @@ api_token = "replace-me-with-the-challenge-zone-token"
 # Better: api_token_file = "/run/credentials/cachedaddy.service/cloudflare"
 zone_id = "0123456789abcdef0123456789abcdef"
 
-# HTTPS for every cache. The office's private networks only: a cache that fetches on a miss is
+# HTTPS for every cache. Private networks only: a cache that fetches on a miss is
 # an open proxy to its upstreams for whoever reaches it.
 [[listener]]
 name = "https"
@@ -327,13 +327,13 @@ rules = [{ path = "/get/*-*.tgz", class = "immutable" }]
 max_idle = "30d"
 
 # Counts for a dashboard: the stats API on the admin listener, for the machine that draws it.
-# Clients named by network, so the stats can tell CI from people.
+# Clients named by network (any labels you choose), so the stats can tell one kind of client from another.
 [admin]
 address = "[::]:9464"
 allow = ["10.0.0.0/8", "127.0.0.0/8", "::1/128"]
 
 [stats]
-clients = { ci = ["10.20.0.0/16"], office = ["10.10.0.0/16"], cluster = ["10.30.0.0/16"] }
+clients = { ci = ["10.20.0.0/16"], apps = ["10.10.0.0/16"], cluster = ["10.30.0.0/16"] }
 
 [limits]
 memory = "2GiB"

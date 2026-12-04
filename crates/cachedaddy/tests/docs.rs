@@ -46,7 +46,7 @@ address = "127.0.0.1:0"
 address = "127.0.0.1:0"
 
 [[auth]]
-name = "staff"
+name = "local"
 type = "static"
 principals = [{ name = "ci", token_sha256 = "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08" }]
 
@@ -115,7 +115,7 @@ name = "crates"
 type = "crates"
 hosts = ["crates.cache.example.org"]
 auth_required = true
-auth = ["staff"]
+auth = ["local"]
 anonymous_from = ["10.20.0.0/16"]
 
 [[cache]]
@@ -253,7 +253,7 @@ async fn the_documents_of_a_sample_configuration_match_their_golden_files() {
         crates.contains("CARGO_REGISTRIES_CACHE_TOKEN=$TOKEN"),
         "{crates}"
     );
-    for secret in ["9f86d081", "10.20.", "staff"] {
+    for secret in ["9f86d081", "10.20.", "local"] {
         assert!(!crates.contains(secret), "{secret}: {crates}");
     }
 }
