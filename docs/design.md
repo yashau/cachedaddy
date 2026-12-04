@@ -52,7 +52,7 @@ registry line. Nothing in the core changes.
 
 | Trait | Plugins | The core guarantees | A plugin must |
 |---|---|---|---|
-| Protocol | oci, apt, rpm, apk, npm, pypi, maven, go, crates, composer, rubygems, http, git, actions, tuf, helm, nuget | routing, access, storage, coalescing, freshness bookkeeping, revalidation, stale-on-failure, ranges, eviction, stats, metrics; every response streamed | map a request to a cache key, a class (immutable, mutable with TTL, synthesised, pass-through, write) and an upstream request; give expected digests where known; rewrite or synthesise documents (pure, bounded by the memory cap); plan a request from another cached document (`Class::Dependent`: `dependency`, `resolve`, and `unresolved` for a plan without it); parse a client write and word what came of it (`Class::Write`: `write_call`, `write_answer`, `streams_body`); name its stats group; optionally set its negative TTL, name an upstream's redirect hosts (`redirect_hosts`), keep a POST through a 301 or 302 (`redirect_keeps_post`), answer an upstream's token challenge (`token_request`, `token`, `token_scope`), revalidate by `HEAD` (`head_validator`), record an object under its digest too (`digest_key`), answer an upstream's final 401 or 403 (`upstream_refused`), keep upstream fields of its own with an entry (`stored_fields`), keep the cache's upstream fields from an upstream they do not belong to (`upstream_credentials`), name the digests (SHA-256, SHA-1, SHA-512) a request, an answer or another document of the cache gives (`request_checksums`, `answer_checksums`, `checksum_documents`, `document_checksums`), word the core's errors (`error_document`), the `Cache-Control` clients get (`cache_control`), which documents may travel coded (`compressible`) and which upstream fields mark an older answer (`kept_headers`, `older`); for a minimum release age, say what a request is (`aged`), read release times (`release_times`), write a listing without held versions (`withhold`), the status a held version is refused with (`withheld_status`), the `ETag` of a listing it wrote, for clients that check one (`written_etag`) and package names' normal form (`package_name`); describe how clients use it, for the documents a deployment serves about itself (`describe`, see *Self-description*); never touch storage or the network directly |
+| Protocol | oci, apt, rpm, apk, npm, pypi, maven, go, crates, composer, rubygems, http, git, actions, tuf, helm, nuget, terraform | routing, access, storage, coalescing, freshness bookkeeping, revalidation, stale-on-failure, ranges, eviction, stats, metrics; every response streamed | map a request to a cache key, a class (immutable, mutable with TTL, synthesised, pass-through, write) and an upstream request; give expected digests where known; rewrite or synthesise documents (pure, bounded by the memory cap); plan a request from another cached document (`Class::Dependent`: `dependency`, `resolve`, and `unresolved` for a plan without it); parse a client write and word what came of it (`Class::Write`: `write_call`, `write_answer`, `streams_body`); name its stats group; optionally set its negative TTL, name an upstream's redirect hosts (`redirect_hosts`), keep a POST through a 301 or 302 (`redirect_keeps_post`), answer an upstream's token challenge (`token_request`, `token`, `token_scope`), revalidate by `HEAD` (`head_validator`), record an object under its digest too (`digest_key`), answer an upstream's final 401 or 403 (`upstream_refused`), keep upstream fields of its own with an entry (`stored_fields`), keep the cache's upstream fields from an upstream they do not belong to (`upstream_credentials`), name the digests (SHA-256, SHA-1, SHA-512) a request, an answer or another document of the cache gives (`request_checksums`, `answer_checksums`, `checksum_documents`, `document_checksums`), word the core's errors (`error_document`), the `Cache-Control` clients get (`cache_control`), which documents may travel coded (`compressible`) and which upstream fields mark an older answer (`kept_headers`, `older`); for a minimum release age, say what a request is (`aged`), read release times (`release_times`), write a listing without held versions (`withhold`), the status a held version is refused with (`withheld_status`), the `ETag` of a listing it wrote, for clients that check one (`written_etag`) and package names' normal form (`package_name`); describe how clients use it, for the documents a deployment serves about itself (`describe`, see *Self-description*); never touch storage or the network directly |
 | Blob store | fs, s3 | calls `put` only with a verified hash and the exact bytes; never reads an object it has not committed | the five operations in *Blob store*; idempotent `put`; check each body against its digest and size; never show a partial object; ranged reads; durable once `put` returns |
 | Metadata store | redb, postgres | reference-changing writes go through one call each; touches arrive in batches | atomic transactions over entries, blobs and counts; the eviction queries and `evict` returning what it dropped; reconciliation's `known_blobs` and `adopt_orphans`; per cache its entries and per stats group its bytes and entries, kept with the entries (stats, Actions, ACME and export queries join with those features); safe for concurrent callers; report the memory it keeps (`memory`), counted in the cap |
 | Coordination | in-process, postgres | asks for a lease before an upstream fetch, renews it while fetching and releases the latest renewal when the fetch ends (also when it is stopped at shutdown) | grant at most one live lease per key; expire leases of a dead owner, by one clock for every replica; give every grant a fencing token larger than any before it for the key, and renew or release only by key and token; report the owner's address |
@@ -384,7 +384,10 @@ client reached it, so the entry's key is the plan's key plus `#base=` and the re
 `base_url`: each alias (and each non-default port) has its own entry, while spellings of one
 name (case, a trailing dot, the default port) share one, since the authority is normalised (see
 *A request, end to end*). Before that, five spellings of one Host gave five upstream fetches
-and five entries for one npm document (the Envoy run).
+and five entries for one npm document (the Envoy run). An upstream `204 No Content` to a plan that
+rewrites is a document with an empty body, served as the `200` the rewrite makes it: a module
+registry's download step answers so, its location in a field (see *Terraform and OpenTofu*). To
+any other plan a 204 is an unexpected answer (502).
 
 **Compression.** Metadata documents are most of what a cold install moves: on the test VMs a
 cold npm install of about 350 packages took 430 MB from the registry, of which 52 MB were
@@ -1717,6 +1720,7 @@ grouping for stats (package, image, module...). Defaults below are configurable 
 | actions | committed entries (written by CI, never refetched; see *GitHub Actions cache*) | none | twirp answers and signed URLs; job tokens verified |
 | tuf | metadata by version (`<N>.root.json`, a consistent snapshot's `<N>.<role>.json`), hashed targets (verified by the digest in their name) | `timestamp.json`, files by a plain name, never older than the timestamp (1 min); 404s (1 min) | none (see *TUF repositories*) |
 | nuget | `.nupkg` (verified by the SHA-512 nuget.org's storage names), `.nuspec`, READMEs | the service index (1 h); version lists, registration documents, vulnerability data (10 min); search passed through; 404s (1 min) | the service index, registration documents and the vulnerability index, their links pointed at the cache (see *NuGet*) |
+| terraform | provider packages (verified by their download document's `shasum`), module archives | version listings (10 min), a version's download documents, `<version>.json` and module locations (24 h); 404s (1 min) | `index.json` and `<version>.json` written from the registry protocol, module locations pointed at the cache (see *Terraform and OpenTofu*) |
 | http | per pattern; by preset (see *Generic HTTP*); a tagged GitHub release asset verified by its release's JSON | per pattern (10 min); the GitHub API's release listings (5 min, ETag) and a release's JSON (1 h) | a listing's `Link` pointed at the cache (`github-api`) |
 
 Codeload tarballs, mise's version lists, GitHub release downloads and the GitHub API's release
@@ -4137,6 +4141,169 @@ not used by the official client) and push and delete (`PUT`, `DELETE`, `POST` on
 resource); nuget.org's service index, registration documents, vulnerability index and `.nupkg`
 answers' fields on 2026-12-04.
 
+## Terraform and OpenTofu
+
+`cachedaddy-proto-terraform`, `type = "terraform"`: a read-only pull-through cache of providers
+and modules from `registry.terraform.io`, `registry.opentofu.org` and any registry configured,
+told apart by the registry's host in the path. Providers are served by the provider network
+mirror protocol, written from the provider registry protocol; modules by the module registry
+protocol itself, their locations pointed at the cache. One type for both: they share the
+registries, their hosts and their credentials, and a client sets both up in one CLI
+configuration file. [examples/terraform.toml](examples/terraform.toml) is a complete
+configuration, checked by `check-config` in the tests.
+
+| Key | Default | Meaning |
+|---|---|---|
+| `registry` | `registry.opentofu.org` and `registry.terraform.io` | the registries served, each a `[[cache.registry]]` table; one with the host of a default replaces it |
+| `registry.host` | required | the registry's host as provider and module addresses write it (lowercase, an optional port): the path segment after `/providers/` and `/modules/` |
+| `registry.providers` | `https://<host>/v1/providers/` | its provider registry API (service `providers.v1`; both public registries' `/.well-known/terraform.json` name `/v1/providers/`) |
+| `registry.modules` | `https://<host>/v1/modules/` | its module registry API (service `modules.v1`) |
+| `registry.download_hosts` | `["releases.hashicorp.com", "github.com"]` for registry.terraform.io, `["github.com"]` for registry.opentofu.org, else none | hosts besides the API's that packages, checksum files and module archives are fetched from: exact names, or `*.<domain>` for any name below it |
+| `registry.credentials` | `false` | whether the cache's `fetch.headers` go to this registry's API: one cache serves several registries, and a token for one must not reach the others; they never go to a download host |
+| `git` | none | git caches that module sources on a git host point at, by host: a URL, or a path on the cache's own origin (`{ "github.com" = "/github" }`) |
+| `index_ttl` | `10m` | how long a version listing is fresh (a provider's `index.json`, a module's `versions`): a release is seen at most this late |
+| `version_ttl` | `24h` | how long a document about one version is fresh: its download documents, its `<version>.json`, a module version's location |
+| `negative_ttl` | `1m` | how long an upstream 404 or 410 is remembered; the core's `fetch.negative_ttl` overrides it |
+
+| Request | Class | Key | Upstream |
+|---|---|---|---|
+| `GET`/`HEAD /providers/<host>/<ns>/<type>/index.json` | mutable (`index_ttl`), rewritten, compressible | the path | `<providers>/<ns>/<type>/versions` |
+| `GET`/`HEAD /providers/<host>/<ns>/<type>/<version>.json` | planned from the `linux_amd64` download document (`Class::Dependent`): mutable (`version_ttl`), rewritten, compressible | the path | the checksum file (`shasums_url`) |
+| the same, when that document cannot be had | mutable (`index_ttl`), rewritten | the path and `?platforms` | `<providers>/<ns>/<type>/versions` |
+| `GET`/`HEAD /providers/<host>/<ns>/<type>/<version>/download/<os>/<arch>` | mutable (`version_ttl`), compressible | the path | `<providers>/<ns>/<type>/<version>/download/<os>/<arch>` |
+| `GET`/`HEAD /providers/<host>/<ns>/<type>/<version>/terraform-provider-<type>_<version>_<os>_<arch>.zip` | planned from that platform's download document: immutable, verified against its `shasum` | the path | its `download_url` |
+| `GET`/`HEAD /modules/<host>/<ns>/<name>/<system>/versions` | mutable (`index_ttl`), compressible | the path | `<modules>/<ns>/<name>/<system>/versions` |
+| `GET`/`HEAD /modules/<host>/<ns>/<name>/<system>/<version>/download` | mutable (`version_ttl`), rewritten | the path | `<modules>/<ns>/<name>/<system>/<version>/download` |
+| `GET`/`HEAD /modules/<host>/<ns>/<name>/<system>/<version>/archive/<hash>/<file>` | planned from the download step's answer: immutable, verified when its location has `checksum=sha256:` | the path (no query) | the archive the location names |
+| any other method | 405 | | |
+| anything else (a host no registry has) | 404 | | |
+
+**The mirror's documents.** A network mirror answers `<host>/<ns>/<type>/index.json` (a
+`versions` object whose keys are the versions) and `<host>/<ns>/<type>/<version>.json` (an
+`archives` object keyed `<os>_<arch>`, each with a `url` resolved against the document and
+optional `hashes`), both as `application/json`, which both CLIs require. `index.json` is the
+registry's version listing rewritten. `<version>.json` comes from the version's checksum file,
+the `sha256sum`-format `*_SHA256SUMS` the registry signs: every `<anything>_<version>_<os>_<arch>.zip`
+it lists is a package, linked to the cache as `<version>/terraform-provider-<type>_<version>_<os>_<arch>.zip`
+(relative, so it follows the alias the client used), with `zh:<sha256>`, the hash scheme for the
+SHA-256 of a registry's `.zip`. The file's URL is in a version's download document; the cache
+reads the `linux_amd64` one (every provider in both public registries publishes it), the same
+entry the `linux_amd64` package is planned from. A provider without it (its download document 404)
+gets the version's platforms from the version listing instead, without hashes: the protocol makes
+`hashes` optional, and the cache still verifies each package itself.
+
+**`h1:` hashes.** The other hash scheme, `h1:`, is computed over a package's unpacked files, so it
+cannot be had without fetching and unpacking every platform's package, and no registry document
+carries it. The cache serves `zh:` only and verifies the `.zip`'s SHA-256. A client installing
+from a mirror computes `h1:` itself from what it unpacked and records it in
+`.terraform.lock.hcl`, the same value a direct install records for that platform. terraform
+records a mirror's `zh:` hashes only from a signed source, so a lock file it writes through the
+cache holds the installed platform's `h1:`; tofu also records the installed platform's `zh:` from
+the mirror (seen in `tests/e2e/terraform.sh`). Either way every hash is one a direct install
+records too (a direct install records every platform's `zh:`, and tofu's every platform's `h1:`
+too, from its registry's `packages`), and a lock file from a direct install is kept as it is.
+`terraform providers lock` adds the other platforms'.
+
+**Packages.** A package is planned from its own platform's download document (cached, so a second
+platform costs one small document), fetched from its `download_url` (a relative one resolved
+against the document's URL, as the protocol says), and verified against its `shasum`, which the
+registry protocol defines as the package's entry in the checksum file; the client verifies the
+same bytes against the `zh:` from the checksum file. Only the registry's API host and its
+`download_hosts` are fetched from: a document naming any other is a 502. GitHub release downloads
+redirect to `release-assets.githubusercontent.com`, a redirect host for anything fetched from
+`github.com`. The checksum file's signature is not checked: the download document's keys come
+from the same registry over the same TLS, so it would add nothing without keys pinned in the
+configuration (a mirror install does no signature check either).
+
+**Modules.** The module registry protocol's version listing has no URLs and is served as the
+registry answers it. Its download step names the module's location: registry.terraform.io
+answers `204 No Content` with an `X-Terraform-Get` field, registry.opentofu.org a `200` with a
+JSON `location`. The core takes a 204 to a plan that rewrites as a document with no body (see
+`Plan::rewrite`), and the cache answers both kinds with a `200` carrying the location in both
+places: terraform reads the field after a 200 or 204, tofu the body's `location` first. A
+location takes a module `source`'s syntax (a forced getter such as `git::`, a URL, a
+`//subdirectory`, a query), and one of two kinds is pointed at the cache:
+- **An archive over HTTP**: an `http` or `https` URL on the registry's API host or its
+  `download_hosts`, or a location starting with `/`, `./` or `../`, which both clients resolve
+  against the download step's URL. Its link is `<version>/archive/<hash>/<file>` with the
+  location's `//subdirectory` and query after it: `<file>` is the URL's last segment, since the
+  client tells an archive's format by its extension or `archive=`, and `<hash>` is the first 16
+  hex digits of the location's SHA-256, so a location the registry changes is a new link. The
+  archive is planned from the download step's cached answer, which keeps the registry's own
+  location in `X-Cachedaddy-Upstream-Get`; a link whose hash or file is not that location's is a
+  404. It is fetched without the subdirectory and the client's own `archive` and `checksum`
+  arguments, verified when `checksum=sha256:<hex>` names its digest, and kept.
+- **A git repository over HTTP** (`git::https://<host>/<path>`, or GitHub's shorthand
+  `github.com/<owner>/<repo>`) on a host `git` names: `git::<git cache><path>`, the rest kept, so
+  the clone goes through cachedaddy's git cache (see *git*). Both public registries name their
+  modules as `git::https://github.com/...?ref=<commit or tag>`.
+
+Anything else is left as the registry named it, and the client fetches it there: a git host with
+no cache in `git`, `git::ssh://` and `git@` sources, `s3::`, `gcs::`, `hg::`, an archive on another
+host. Without `git`, a public registry's module is cloned from GitHub directly; the module's
+version listing and location still come through the cache.
+
+**Credentials.** Client credentials never go upstream (R22). The cache's `fetch.headers` go to
+the APIs of registries with `credentials = true` only (`Protocol::upstream_credentials`), never
+to another registry or a download host; a module archive below a credited registry's own API is
+that registry's and gets them.
+
+**Clients.** HTTPS is mandatory for a network mirror: both CLIs refuse a mirror URL of any other
+scheme. In `~/.terraformrc` (terraform) or `~/.tofurc` (tofu):
+
+```hcl
+provider_installation {
+  network_mirror {
+    url = "https://cache.example.org/terraform/providers/"
+  }
+}
+```
+
+For modules, a `host` block replaces the registry's service discovery with the cache's modules
+base for that host. Both CLIs read `host` blocks from their configuration (it is in their CLI
+configuration loaders, not in their published documentation). The block replaces the whole
+discovery document, so it names the registry's own `providers.v1` too, for a provider the mirror
+does not cover:
+
+```hcl
+host "registry.terraform.io" {
+  services = {
+    "modules.v1"   = "https://cache.example.org/terraform/modules/registry.terraform.io/"
+    "providers.v1" = "https://registry.terraform.io/v1/providers/"
+  }
+}
+```
+
+```hcl
+host "registry.opentofu.org" {
+  services = {
+    "modules.v1"   = "https://cache.example.org/terraform/modules/registry.opentofu.org/"
+    "providers.v1" = "https://registry.opentofu.org/v1/providers/"
+  }
+}
+```
+
+Checked with terraform 1.17.3 and OpenTofu 1.13.11 (`tests/e2e/terraform.sh`): `init` of
+hashicorp/aws 6.75.0, random 3.9.1 and null 3.3.2 and the registry module cloudposse/label/null
+0.25.0 (a `git::` source on GitHub, cloned through the git cache), cold and warm, its lock file
+agreeing with a direct `init`'s and a direct lock file left unchanged; 16 parallel cold inits
+fetching each object upstream once.
+
+**Checked against:** HashiCorp's and OpenTofu's provider network mirror protocol (the two paths,
+`application/json`, `versions`, `archives` keyed `<os>_<arch>`, `url` relative to the document,
+`hashes` optional, HTTPS only), provider registry protocol (`providers.v1`, `versions` with
+`platforms`, the download document's `download_url` (relative to the document), `shasums_url`,
+`shasums_signature_url`, `shasum` and `signing_keys`, the `sha256sum` format) and module registry
+protocol (`modules.v1`, the version listing, the download step's 204 and `X-Terraform-Get`, and in
+OpenTofu's the 200 with a JSON `location`, read first; a location starting with `/`, `./` or `../`
+resolved against the download URL); Terraform's dependency lock file documentation (`zh:` is the
+`.zip`'s SHA-256, `h1:` is over the package's contents, a mirror install records the installed
+platform's checksum only); both CLIs' sources for the mirror's `application/json` check, the
+HTTPS-only mirror, the `host` block and the lock file's hashes (`zh:` recorded only from a signed
+source); registry.terraform.io's and registry.opentofu.org's discovery documents, version
+listings, download documents (releases.hashicorp.com, GitHub releases) and module download steps
+on 2026-12-04.
+
 ## GitHub Actions cache
 
 `cachedaddy-proto-actions`, `type = "actions"` (R11): the cache service v2 that `actions/cache`,
@@ -6498,7 +6665,7 @@ removed with a `RequestHeaderModifier` filter (`remove: ["X-Forwarded-Host"]`).
 | `cachedaddy-conformance` | the shared test suite for each trait |
 | `cachedaddy-core` | listeners, router, request pipeline, admin endpoints, metrics, the fetcher (coalescer, upstream client, spool, freshness, hot index, memory budget, touches), the pins, the evictor with the built-in policies, the orphan sweep and startup reconciliation, the in-process coordinator, the stats history, and the `Certificates` resolvers listeners take |
 | `cachedaddy-acme` | ACME: the manager (one task per certificate), orders, the DNS lookups around a challenge, its state in the metadata store; in every build, beside the core |
-| `cachedaddy-proto-{http,oci,apt,rpm,apk,npm,pypi,maven,go,crates,composer,rubygems,git,actions,tuf,helm,nuget}` | protocol plugins, one per ecosystem |
+| `cachedaddy-proto-{http,oci,apt,rpm,apk,npm,pypi,maven,go,crates,composer,rubygems,git,actions,tuf,helm,nuget,terraform}` | protocol plugins, one per ecosystem |
 | `cachedaddy-mirror` | what the mirror-by-path protocols (apt, rpm, apk) share: repository paths, upstream lists, path allowlists, request paths, proxy-mode matching |
 | `cachedaddy-blob-{fs,s3}` | blob stores |
 | `cachedaddy-meta-{redb,pg}` | metadata stores |

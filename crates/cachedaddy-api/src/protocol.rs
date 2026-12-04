@@ -658,7 +658,10 @@ pub struct Plan {
     /// The object's digest when the request already names it (an OCI digest, a `#sha256=`
     /// fragment, a checksum file). The core refuses to store or serve a mismatch (R21).
     pub expected_digest: Option<Digest>,
-    /// Whether the fetched body is a document to pass through [`Protocol::rewrite`].
+    /// Whether the fetched body is a document to pass through [`Protocol::rewrite`]. An upstream
+    /// `204 No Content` is then a document with an empty body (a module registry's download
+    /// step answers in its `X-Terraform-Get` field), served as the `200` the rewrite makes it;
+    /// for any other plan a `204` is an unexpected answer (502).
     pub rewrite: bool,
     /// The stats group the request counts under (a package, image, module or crate), if any.
     pub group: Option<String>,
