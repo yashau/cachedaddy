@@ -1825,8 +1825,8 @@ grouping for stats (package, image, module...). Defaults below are configurable 
 | terraform | provider packages (verified by their download document's `shasum`), module archives | version listings (10 min), a version's download documents, `<version>.json` and module locations (24 h); 404s (1 min) | `index.json` and `<version>.json` written from the registry protocol, module locations pointed at the cache (see *Terraform and OpenTofu*) |
 | http | per pattern; by preset (see *Generic HTTP*); a tagged GitHub release asset verified by its release's JSON | per pattern (10 min); the GitHub API's release listings (5 min, ETag) and a release's JSON (1 h) | a listing's `Link` pointed at the cache (`github-api`) |
 
-Codeload tarballs, mise's version lists, GitHub release downloads and the GitHub API's release
-listings are presets of the generic `http` module (see *Generic HTTP*). The Maven module verifies an artefact against the SHA-256
+Codeload tarballs, mise's version lists, GitHub release downloads, the GitHub API's release
+listings and Homebrew's JSON API are presets of the generic `http` module (see *Generic HTTP*). The Maven module verifies an artefact against the SHA-256
 its repository gives, in a field or a `.sha256` file, before committing it (see *Maven*).
 
 ## Generic HTTP
@@ -1903,6 +1903,7 @@ requests only, its answers:
 | `mise-versions` | `https://mise-versions.jdx.dev` | `/data/**`, `/api/github/**` | mutable `5m`. Group: the first two segments | mise reads `data/<tool>.toml` (mise's `version_list_url`), `data/index.v1.json`, `data/github/<owner>/<repo>/{releases,tags}.json` and `data/<python index>.gz`; the mise-versions docs name `/api/github/...` as the older listings. Answers carry `Cache-Control: max-age=0, must-revalidate` and an `ETag` (revalidated with 304); the data is rebuilt every 15 minutes and mise keeps its own copy an hour; an unknown tool is 404. Its `/t` usage report is outside the paths (404) |
 | `github-releases` | `https://github.com` | `/<owner>/<repo>/releases/download/**`, `/<owner>/<repo>/releases/latest/download/**` | a tag's files immutable, each verified by the digest its release's JSON names (`github_api`, below); `latest/download` mutable `10m`. Group `<owner>/<repo>` | GitHub's docs name `releases/latest` and `releases/latest/download/<asset>`; `latest/download/<f>` answers 302 to `releases/download/<tag>/<f>` on github.com, which answers 302 to a signed `release-assets.githubusercontent.com` URL (GitHub's runner docs name that host for release assets). The cache needs `fetch.redirect_hosts = ["release-assets.githubusercontent.com"]` (the example adds `objects.githubusercontent.com`, the older asset host): a preset cannot set the core's keys. A release's assets can be deleted and uploaded again under the same name: see *GitHub releases* |
 | `github-api` | `https://api.github.com` | `/repos/<o>/<r>/releases`, `/repos/<o>/<r>/releases/latest`, `/repos/<o>/<r>/releases/tags/<tag>`, `/repos/<o>/<r>/tags`, and `/repositories/<id>/releases` and `/tags` (the pages their `Link` names) | mutable `5m`, revalidated with the `ETag`; the `Link` pointed at the cache (`rewrite_links`). Group `repos/<o>/<r>` | GitHub's REST docs for releases, tags and pagination (checked 2026-11-30): the listings take `per_page` (at most 100) and `page`, and their `Link` names `https://api.github.com/repositories/<id>/releases?per_page=..&page=..` (seen live, `rel="next"` and `rel="last"`). Answers carry a weak `ETag` and `Vary: Accept`; a conditional request answered 304 does not count against the primary rate limit *when made with an `Authorization` header* (GitHub's best-practices page), and an anonymous one does (seen live: `x-ratelimit-remaining` fell on a 304). 60 requests an hour per address anonymously, 5000 with a token |
+| `homebrew-api` | `https://formulae.brew.sh/api` | `/*.jws.json`, `/formula.json`, `/cask.json`, `/internal/*.json`, `/formula/*.json`, `/cask/*.json` | mutable `5m`, revalidated with the `ETag`, served as upstream sent it (the `.jws.json` files are signed). Group: the first segment | brew 7.0.19's source (checked 2026-12-04): `Homebrew::API.fetch_json_api_file` and `cmd/update.sh` fetch `<HOMEBREW_API_DOMAIN>/internal/packages.<bottle tag>.jws.json` and nothing else, with curl's `--compressed` and `--etag-compare` (brew 4.6 fetched `formula`, `cask`, `formula_tap_migrations` and `cask_tap_migrations`, each `.jws.json`); brew checks each file's JWS signature against the key it ships. formulae.brew.sh's API docs name `formula.json`, `cask.json`, `formula/<name>.json`, `cask/<token>.json` and the analytics files (not served). Answers (seen live): `Cache-Control: max-age=600`, a weak `ETag`, gzip with `Vary: Accept-Encoding`. Bottles are not here: see *Homebrew* |
 
 **GitHub releases.** GitHub's REST API gives each release asset a `digest`, `sha256:<hex>`
 (GitHub's release-asset docs list it as a required field, a string or `null`; the changelog of
@@ -2970,6 +2971,7 @@ switch, shown in brackets):
 | skopeo | `docker://cache.example.org/docker.io/library/alpine:3.20` (`--src-tls-verify=false`), or the podman `registries.conf` |
 | crane | `crane pull cache.example.org/docker.io/library/alpine:3.20 a.tar` (`--insecure`) |
 | oras | `oras pull` / `oras cp cache.example.org/ghcr.io/<repository>:<tag>` (`--plain-http`, `--from-plain-http`) |
+| Homebrew (bottles) | `HOMEBREW_ARTIFACT_DOMAIN=https://cache.example.org/v2/ghcr.io` for this cache at the root of its name; `HOMEBREW_ARTIFACT_DOMAIN=<cache URL>` for a cache whose default registry is ghcr.io, at any prefix (see *Homebrew*) |
 
 **Choices.** One cache for many registries, routed by the name's first component, `ns` or the
 default, rather than a cache per registry: the spellings clients use differ (containerd's `ns`,
@@ -2997,6 +2999,84 @@ host on 404 and on any status above 399) and `hosts.toml` docs, moby's mirror co
 `Accept` list and `registries.conf` docs, distribution's proxy and error codes, Zot's mirroring
 docs and Harbor's proxy cache docs (Harbor also checks a cached tag with `HEAD`, for the same
 reason).
+
+## Homebrew
+
+Homebrew needs no protocol of its own. Its bottles are OCI blobs in ghcr.io's `homebrew/core`
+repositories, which an `oci` cache serves as it serves any image's, and its JSON API is plain
+files from formulae.brew.sh, which the `homebrew-api` preset of `http` serves. Both run under one
+name, the API at `/api` (a longer prefix wins): [examples/homebrew.toml](examples/homebrew.toml).
+
+| Path (below the name) | What | Class |
+|---|---|---|
+| `/api/internal/packages.<tag>.jws.json` and the other API files | the signed package list brew 7 reads (see *Generic HTTP*, `homebrew-api`) | mutable, 5 minutes, revalidated with the `ETag`; served as upstream sent it |
+| `/v2/homebrew/core/<formula>/manifests/sha256:<hex>` | one bottle's manifest, by the digest the API names | immutable, verified against the digest |
+| `/v2/homebrew/core/<formula>/manifests/<version>` | a manifest by tag, which brew asks for only when neither the API nor the formula's bottle block names a digest | mutable, the `oci` cache's `ttl` (10 minutes) |
+| `/v2/homebrew/core/<formula>/blobs/sha256:<hex>` | a bottle, and Portable Ruby (`portable-ruby`) | immutable, verified against the digest |
+
+**Clients.** brew 7 (checked in its source, tag 7.0.19, and on the test VMs):
+
+| Setting | What brew does with it |
+|---|---|
+| `HOMEBREW_API_DOMAIN=https://homebrew.cache.example.org/api` | fetches `<value>/internal/packages.<bottle tag>.jws.json` there, with `--etag-compare`; if the cache fails, from formulae.brew.sh |
+| `HOMEBREW_ARTIFACT_DOMAIN=https://homebrew.cache.example.org` | puts the value in place of `https://ghcr.io` in every bottle's and manifest's URL (`<value>/v2/homebrew/core/...`), and of `https://ghcr.io/v2` when the value's path starts with `/v2` (so `https://cache.example.org/v2/ghcr.io` reaches an `oci` cache at the root of its name by ghcr.io's own name). If the cache fails, brew tries ghcr.io itself, unless `HOMEBREW_ARTIFACT_DOMAIN_NO_FALLBACK` is set. `brew vendor-install` fetches Portable Ruby the same way |
+| `HOMEBREW_BOTTLE_DOMAIN` | not for this cache, see below |
+
+The same `oci` cache is a ghcr.io mirror for container clients as well, set up as *OCI
+registries* shows: containerd's `/etc/containerd/certs.d/ghcr.io/hosts.toml` with
+`server = "https://ghcr.io"` and `[host."https://homebrew.cache.example.org"]`, podman's
+`[[registry]] prefix = "ghcr.io"`, `location = "ghcr.io"` with a `[[registry.mirror]]` at
+`location = "homebrew.cache.example.org/ghcr.io"`.
+
+A cache whose default registry is not ghcr.io, under a path prefix, cannot serve brew: brew
+writes `/v2` right after the value, so a registry's name never comes first. The `oci` cache's
+`/llms.txt` entry gives the value that works for it, or none.
+
+**What brew asks.** For each bottle, the manifest by the digest the API names (`Accept:
+application/vnd.oci.image.manifest.v1+json`), whose `sh.brew.tab` annotation it reads, then the
+bottle by its SHA-256, which the API also names and brew checks after the download. The cache
+checks the same digest before it keeps the bottle, so a bottle it serves is one brew accepts.
+
+**Credentials.** With `HOMEBREW_ARTIFACT_DOMAIN` set, brew sends no `Authorization` field with
+bottles and manifests (without it, brew sends its anonymous `Bearer QQ==` to ghcr.io), and the
+cache fetches with ghcr.io's own anonymous token flow. For a cache with `auth`,
+`HOMEBREW_DOCKER_REGISTRY_TOKEN=<token>` makes brew send `Authorization: Bearer <token>` with them
+(`HOMEBREW_DOCKER_REGISTRY_BASIC_AUTH_TOKEN`, base64 of `user:password`, a `Basic` one). brew
+also sends it to ghcr.io when it falls back, so set `HOMEBREW_ARTIFACT_DOMAIN_NO_FALLBACK=1`
+beside a token. brew sends no credential with its API requests: admit the clients' network with
+`anonymous_from` on the API cache, or leave that cache without `auth` (the files are public and
+signed).
+
+**Not through the cache.** brew 7 rewrites only ghcr.io's URLs (and those of its own
+`glibc-bootstrap` releases on GitHub) with `HOMEBREW_ARTIFACT_DOMAIN`, although its manpage says
+every download URL is prefixed: a source archive (`brew install --build-from-source`), a
+formula's Ruby file for a source build (from raw.githubusercontent.com) and a cask's download
+keep their own URLs (seen on the test VMs: the archive of `brew fetch --build-from-source jq`
+came from github.com, the cache saw only the API request). A `glibc-bootstrap` release is asked
+for at `<value>/Homebrew/glibc-bootstrap/releases/download/<tag>/<file>`, which the `oci` cache
+answers 404, and brew falls back to github.com.
+
+**Why not `HOMEBREW_BOTTLE_DOMAIN`.** brew takes a value that is not ghcr.io's as a mirror of
+bottle files by name: it asks for `<value>/<formula>-<version>.<tag>.bottle[.<rebuild>].tar.gz`
+(`jq-1.8.2.x86_64_linux.bottle.1.tar.gz`), with no digest in the path, and for the manifest at
+`<value>/<formula>/manifests/sha256:<hex>` with `Bearer QQ==`. The `oci` cache answers both 404,
+and brew prints "Bottle missing, falling back to the default domain" and downloads from ghcr.io
+itself, past the cache (seen on the test VMs). Serving bottles by file name would need the
+name-to-digest map the API holds.
+
+**Not filtered.** The API files are signed, so no minimum release age applies (a held version
+cannot be taken out of them). A version denylist entry refuses a bottle's manifest by tag or
+digest, as for any image (`ghcr.io/homebrew/core/jq@sha256:<hex>`).
+
+On the test VMs (`tests/e2e/homebrew.sh`, brew 7.0.19 on Linux, an 8-core client, `brew install
+jq wget`, 14 bottles with their dependencies): straight from upstream 30.2 s; through the cache
+cold 29.3 s (29 objects: 14 bottles, 14 manifests and the API file, and 95 upstream requests in
+all with ghcr.io's token flow and its blob redirects to pkg-containers.githubusercontent.com),
+warm 27.1 s with no upstream request, every bottle's SHA-256 equal to the direct install's and to
+the API's, every formula poured. 16 parallel cold `brew fetch --deps jq wget` (22 bottles, each
+with its own `HOMEBREW_CACHE`) took 15.6 s and fetched each of the 45 objects upstream once (86 MB
+from ghcr.io, 4.3 MB of API from formulae.brew.sh). `brew vendor-install ruby` fetched Portable
+Ruby through the cache, cold then warm.
 
 ## apk
 
@@ -5307,7 +5387,7 @@ Maven's `<server>`, in `settings.xml`'s `<servers>`, its `<id>` the mirror's:
 
 | Signal | Default | When configured |
 |---|---|---|
-| Logs | JSON (or pretty) to stdout, one access line per request with trace id | OTLP logs; Loki |
+| Logs | JSON (or pretty) to stdout, one access line per request with trace id (`[log] access = false` leaves them out) | OTLP logs; Loki: the server's own lines at the exporter's level, and only failed requests' access lines unless its `access` says more (see *Exporters*) |
 | Metrics | Prometheus `/metrics`; JSON stats API | OTLP metrics |
 | Traces | off | OTLP, sampling configurable; W3C context sent upstream |
 | Errors | logged | Sentry, with module, upstream and trace id; panics caught |
@@ -5405,12 +5485,31 @@ Each `[[exporter]]` is a plugin that only encodes; the core collects, queues, ba
 so every exporter runs on one bounded path (R37):
 
 - **Collection.** A `tracing` layer beside the stdout one turns events into log records and the
-  core's own spans (target `cachedaddy::span`) into span records; it sees what stdout sees, after
-  `[log] level`. Spans are never created unless an exporter is configured, and never reach
+  core's own spans (target `cachedaddy::span`) into span records; it sees what `[log] level`
+  passes (the access lines too, whatever `[log] access` says: each exporter's own `access`
+  chooses them, below). Spans are never created unless an exporter is configured, and never reach
   stdout, whose lines stay as they are. Metrics come from an OpenTelemetry periodic reader per
   exporter that takes them, on the same instruments as `/metrics`, cumulative, at the exporter's
   interval. The layer and the readers only `try_send` into the exporter's queue for that signal;
   a full queue drops the record and counts it. Nothing on a request's path waits on an exporter.
+- **Access lines.** One per request is too many to ship by default, so each exporter that takes
+  logs chooses its own with `access`: `errors` (the default) ships only the lines of requests
+  that went wrong: a 5xx (an upstream that failed or answered 5xx, a body that failed
+  verification before its head, the router's own 500 or 503), a client that left before the
+  response head (`client_gone`), a body that did not go out whole (`complete` false: an
+  upstream or verification failure mid-stream, or a client that left mid-body), and with
+  `access_slow = "10s"` any request that took at least that long (off by default). A 4xx is not
+  an error: a cache answers 404 to probes and 401 to clients that authenticate on a challenge
+  all day; use `all` to ship them. `all` ships every line, or with `access_sample` (0.0 to 1.0,
+  default 1.0) that share of requests by trace id, the same test a trace sampled at that ratio
+  passes (`sample_ratio` without the client's flag), so a kept line's trace is kept too; a failed
+  request's line always goes. `none` ships none. The layer decides from the line's status,
+  `complete`, `result`, `duration_ms` and (only when sampling, and no span gave it) its trace
+  id, before it formats a field or allocates a record: a line no exporter ships costs a few
+  comparisons. Each line an exporter's `access` leaves out is counted in
+  `cachedaddy.exporter.access_filtered` (by `exporter`), so its operators see what they are not
+  shipping. Every other line follows the exporter's level alone; stdout keeps every access line
+  unless `[log] access = false`.
 - **Sending.** One task per exporter and signal takes up to `batch_size` records, or what has
   arrived after `batch_interval`, has the plugin encode them, and posts each push with the core's
   own HTTP client (rustls, the Mozilla roots plus `ca_file`; HTTP/2 by prior knowledge or ALPN
@@ -5422,7 +5521,9 @@ so every exporter runs on one bounded path (R37):
   `WARN`, the HTTP and TLS stacks' (`hyper`, `h2`, `rustls`) are never exported.
 - **Counted.** `cachedaddy.exporter.exported` (by `exporter`, `signal`) and
   `cachedaddy.exporter.dropped` (by `exporter`, `signal`, `reason`: `queue_full`, `failed`,
-  `shutdown`), on `/metrics` and to every metrics exporter.
+  `shutdown`), and `cachedaddy.exporter.access_filtered` (by `exporter`, for one taking logs: the
+  access lines its `access` left out, by choice rather than loss), on `/metrics` and to every
+  metrics exporter.
 - **Shutdown.** After the drain and the last touches, the metrics are collected once more and
   every queue is sent, until the end of `shutdown.grace` from SIGTERM (at least one second);
   whatever is still queued then is dropped and counted (`reason="shutdown"`).
@@ -5488,6 +5589,9 @@ batch_size = 512
 batch_interval = "5s"
 timeout = "10s"
 # ca_file = "/etc/cachedaddy/collector-ca.pem"
+access = "errors"                             # the default; or "all", "none"
+# access_sample = 0.1                         # with "all": a tenth of requests, by trace id
+# access_slow = "10s"                         # a slower request counts as an error; off by default
 ```
 
 **Loki** (`type = "loki"`): log lines pushed as JSON to `<url>/loki/api/v1/push` (gzip if
@@ -5509,6 +5613,10 @@ headers = { authorization_file = "/run/credentials/cachedaddy.service/loki" }
 labels = { env = "prod", instance = "cache-1" }
 level = "info"                            # the default
 compression = "gzip"                      # default "none"
+access = "errors"                         # the default: failed requests' access lines only
+# access = "all"                          # every request's, or with access_sample a share of them
+# access_sample = 0.01
+# access_slow = "10s"                     # also ship requests that took this long; off by default
 ```
 
 **Sentry** (`type = "sentry"`): error lines (and warnings, with `level = "warn"`) as Sentry
@@ -5805,7 +5913,7 @@ secrets as `"<redacted>"` (or `"<redacted, read from /path>"`, see *Secrets from
 
 | Section | Keys |
 |---|---|
-| `[log]` | `format`: `json` (default) or `pretty`, overridden by `serve --log-format`; `level`: `info` (default) or `tracing` filter directives |
+| `[log]` | `format`: `json` (default) or `pretty`, overridden by `serve --log-format`; `level`: `info` (default) or `tracing` filter directives; `access` (default `true`): whether stdout gets the access lines (exporters choose theirs with their own `access`) |
 | `[limits]` | `memory`: the memory cap (default `1GiB`); `max_size`: the global storage budget (optional) |
 | `[admin]` | `address` (default `127.0.0.1:9464`, local only); `allow`; `auth` (`[[auth]]` names: credentials for all but the probes) and `auth_failures` (as a listener's). Serves `/livez`, `/readyz`, `/startupz`, `/metrics`, `/stats`, `/stats/top`, `/openapi.json`, `/openapi`, and with `auth` `POST /purge`; never a client listener's address |
 | `[docs]` | `llms_txt` (default `true`): `/llms.txt` on the client listeners; `openapi` (default `true`): `/openapi.json` and `/openapi` on the client listeners and the admin listener. See *Self-description* |
@@ -5822,7 +5930,7 @@ secrets as `"<redacted>"` (or `"<redacted, read from /path>"`, see *Secrets from
 | `[cache.job_token]`, `type = "github"` | the Actions cache's job-token validator (`cachedaddy-auth-github`): `issuer` (`https://token.actions.githubusercontent.com`, which a runtime token's `iss` must equal exactly); `jwks_url` (none: the issuer's discovery document names it); `jwks_file` (none: a pinned key set for a site without internet access, never fetched, valid until the issuer rotates its keys); `leeway` (`60s`, the clock skew allowed on `exp` and `nbf`); `refresh` (`1h`); `cooldown` (`30s`, the least time between fetches for tokens naming unknown keys); `timeout` (`10s`); `audience` (none: `aud` must be a results-service `vso:` audience; set, exactly this); `repository_owner_ids` and `repository_ids` (numeric ids, as numbers or strings; one of them required unless the cache is reachable only from private prefixes, see *Job tokens*) |
 | `[blob]`, `[metadata]` | `type`, then the plugin's keys. Both required. `type = "fs"`: `path`. `type = "s3"`: see *Blob store*, *S3*. `type = "redb"`: `path`; `cache_size` (default `64MiB`). `type = "postgres"`: `url` (a secret) or `host`, `hostaddr`, `port`, `user`, `password` (a secret), `database`, each else from libpq's `PG*` variables; `schema` (default `cachedaddy`); `tls` (`verify-full`, `verify-ca`, `require`, `disable`; default `verify-full`); `ca_file`; `pool` (`max_connections` 16, `min_connections` 0, `acquire_timeout` `10s`, `idle_timeout` `10m`, `max_lifetime` `30m`, `statement_timeout` `30s`): see *Metadata store* |
 | `[coordination]` | `type`: `in-process` (the default when the section is left out; no keys) or `postgres`: `lease` (default `30s`, at least `1s`), `owner` (what other replicas are told holds a lease; default the host name and process id; with `[internal]`, set from it and refused here), and the connection keys of `[metadata] type = "postgres"`: see *Coalescing* |
-| `[[exporter]]` | `name` (default: the `type`); `type`; `queue_size` (default 2048, per signal), `batch_size` (512), `batch_interval` (`5s`), `timeout` (`10s`, per push), `ca_file` (PEM certificates trusted besides the Mozilla roots); then the plugin's keys (see *Exporters*) |
+| `[[exporter]]` | `name` (default: the `type`); `type`; `queue_size` (default 2048, per signal), `batch_size` (512), `batch_interval` (`5s`), `timeout` (`10s`, per push), `ca_file` (PEM certificates trusted besides the Mozilla roots); for an exporter taking logs, `access`: the access lines it ships, `errors` (default: failed requests only; a 4xx is not a failure), `all` or `none`, `access_sample` (default `1.0`: with `all`, the share of requests by trace id; failures always go) and `access_slow` (none: a request taking at least this long counts as failed); then the plugin's keys (see *Exporters*) |
 | `[[auth]]` | `name` (default: the `type`); `type`; then the plugin's keys. `type = "static"`: `principals`, each `name` and one or both of a token (`token` or `token_sha256`, secrets) and `password_hash` (a secret). `type = "jwt"`: `issuer` and `audience` (required); `jwks_url` or `jwks_file` (none: discovery); `algorithms` (`["RS256"]`; asymmetric only); `principal_claim` (`sub`); `require` (none: a table of claim to value, or list of values any of which will do); `leeway` (`60s`); `refresh` (`1h`); `cooldown` (`10s`); `timeout` (`10s`). See *Client authentication* |
 | `[acme]` | Required by any `[[certificate]]`. `directory`: the CA's directory URL, `https://` (default Let's Encrypt's staging, `https://acme-staging-v02.api.letsencrypt.org/directory`); `accept_terms`: must be `true`; `contact`: URLs (`mailto:ops@example.org`); `ca_file`: PEM roots trusted for the CA's own HTTPS besides Mozilla's; `resolvers`: `address:port` recursive resolvers for CNAMEs, zones and nameservers (default `/etc/resolv.conf`'s); `nameservers`: `address:port` servers that must all serve a challenge record (default every NS of its zone, port 53); `propagation_timeout` (default `2m`, at least `1s`); `follow_cname` (default `true`) |
 | `[[certificate]]` | `name`; `names`: DNS names, the first the subject, `*.example.org` for a wildcard (IDNs as punycode); `dns`: the `[[dns]]` provider answering its challenges; `profile`: the CA's certificate profile (Let's Encrypt's `classic`, `tlsserver`, `shortlived`; default the CA's) |

@@ -392,9 +392,24 @@ impl Default for Shutdown {
     }
 }
 
+/// Which access lines (target `cachedaddy::access`) an exporter that takes logs ships.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AccessLines {
+    /// Only those of requests that went wrong: a 5xx, no response (`client_gone`), a body that
+    /// did not go out whole, and with `access_slow` the slow ones. A 4xx is not an error: a
+    /// cache answers 404 to probes all day.
+    #[default]
+    Errors,
+    /// Every one (thinned by `access_sample`; errors always go).
+    All,
+    /// None.
+    None,
+}
+
 /// The keys of an `[[exporter]]` the core reads: how its telemetry is queued and sent. Every
 /// other key is the exporter plugin's.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Export {
     /// Signals held per signal (logs, spans, metric collections) while they wait to be sent;
@@ -410,6 +425,17 @@ pub struct Export {
     /// private collector's CA.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ca_file: Option<PathBuf>,
+    /// Which access lines it ships, if it takes logs at `info`: decided before a line is queued,
+    /// and those left out are counted (`cachedaddy.exporter.access_filtered`). Other log lines
+    /// follow the exporter's level alone.
+    pub access: AccessLines,
+    /// With `access = "all"`, the share of requests whose line is shipped, from 0.0 to 1.0, by
+    /// trace id (as a trace sampled by the same ratio is, so a kept line's trace is kept too).
+    /// Errors always go.
+    pub access_sample: f64,
+    /// A request taking at least this long counts as an error for `access`. Off if unset.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub access_slow: Option<HumanDuration>,
 }
 
 impl Default for Export {
@@ -420,6 +446,9 @@ impl Default for Export {
             batch_interval: HumanDuration(Duration::from_secs(5)),
             timeout: HumanDuration(Duration::from_secs(10)),
             ca_file: None,
+            access: AccessLines::Errors,
+            access_sample: 1.0,
+            access_slow: None,
         }
     }
 }
@@ -449,6 +478,18 @@ impl Export {
             && !path.is_absolute()
         {
             problems.push(("ca_file".to_owned(), "must be an absolute path".to_owned()));
+        }
+        if !(0.0..=1.0).contains(&self.access_sample) {
+            problems.push((
+                "access_sample".to_owned(),
+                "must be from 0.0 to 1.0".to_owned(),
+            ));
+        }
+        if self.access_slow.is_some_and(|slow| slow.0.is_zero()) {
+            problems.push((
+                "access_slow".to_owned(),
+                "must be longer than 0ms".to_owned(),
+            ));
         }
         problems
     }
