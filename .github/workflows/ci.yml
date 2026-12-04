@@ -270,9 +270,11 @@ jobs:
 
   # The pure unit tests under Miri (`mise run test:miri`; AGENTS.md, Miri), which reports
   # undefined behaviour, when the change can move what it runs (scope's `miri`: library code, the
-  # manifests, the toolchain pins). Warm, about five minutes of interpretation that no cache
-  # shortens, beside the test job's three or four. Its build cache and the Miri sysroot are the
-  # ones miri.yml's daily run on main uses (the same keys), saved only on main by either.
+  # manifests, the toolchain pins). About 19 minutes (run 47404759485), of which the build is
+  # two and the rest Miri interpreting the tests, which no cache shortens: the longest job by far,
+  # so it sets a covered pull request's wall time. Its build cache and the Miri sysroot are the
+  # ones miri.yml's daily run on main uses (the same keys, as the two set the same Cargo
+  # environment, which rust-cache hashes), saved only on main by either.
   miri:
     name: miri
     needs: scope

@@ -4,10 +4,9 @@ name: Miri
 # gate so the gate stays fast. Miri interprets the tests, 10 to 100 times slower than native.
 #
 # Pull requests and pushes run it in ci.yml (its `miri` job, required through `ci`) when the change
-# can move what it runs: library code, the manifests and lockfiles, the toolchain pins. Warm, with
-# every compilation cached, it takes about five minutes (run 46255194656), nearly all of it Miri
-# interpreting the tests, which no cache shortens; it runs beside the other jobs, so it adds little
-# to a pull request's wall time. This workflow runs it as well once a day on main, and by hand
+# can move what it runs: library code, the manifests and lockfiles, the toolchain pins. It takes
+# about 19 minutes (run 47404759485), two of them the build and the rest Miri interpreting the
+# tests, which no cache shortens. This workflow runs it as well once a day on main, and by hand
 # (workflow_dispatch: `gh workflow run miri.yml --ref <branch>`): the daily run catches what no
 # change of this repository moved, such as a new nightly's Miri finding UB the old one missed in
 # the same code. The workspace forbids unsafe code, so what Miri can find is UB in dependencies'
@@ -35,6 +34,9 @@ env:
   # The same pin as ci.yml; see the comment there.
   PINNED_MISE_VERSION: "2026.11.14"
   CARGO_INCREMENTAL: "0"
+  # As in ci.yml, so that rust-cache, which hashes the Cargo environment into its key, gives this
+  # workflow and ci.yml's miri job the same build cache.
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: "1"
   # `mise run` installs every missing tool in mise.toml before it runs a task, though this job
