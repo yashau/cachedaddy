@@ -8,7 +8,7 @@ use cachedaddy_core::net::{AddrPrefix, Host, PathPrefix};
 use cachedaddy_core::settings::{Admin, Internal, Listener, TlsSource};
 use toml::Value;
 
-use super::{Cache, HEADER_SIZES, Log, Named, Problem, Problems};
+use super::{Cache, HEADER_SIZES, Instance, Log, Named, Problem, Problems};
 use crate::registry::Builder;
 
 /// Checks the listeners' names and the caches' `listeners`, and fills in a cache's left-out
@@ -179,7 +179,7 @@ pub(super) fn check_internal(
 pub(super) fn check_tls(
     acme: Option<&Acme>,
     certificates: &[Labelled<Certificate>],
-    providers: &[Labelled<(Named, Builder<dyn Dns01Provider>)>],
+    providers: &[Labelled<(Instance, Builder<dyn Dns01Provider>)>],
     listeners: &[Labelled<Listener>],
     p: &mut Problems,
 ) {
@@ -261,7 +261,7 @@ pub(super) fn check_auth(
     admin: &Admin,
     listeners: &[Labelled<Listener>],
     caches: &[Labelled<(Cache, Builder<dyn Protocol>)>],
-    schemes: &[Labelled<(Named, Builder<dyn AuthScheme>)>],
+    schemes: &[Labelled<(Instance, Builder<dyn AuthScheme>)>],
     declared: &[String],
     p: &mut Problems,
 ) {

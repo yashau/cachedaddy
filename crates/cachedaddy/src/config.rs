@@ -153,10 +153,10 @@ pub struct Config {
     pub certificate: Vec<Certificate>,
     /// `[[dns]]`: the DNS-01 providers certificates name.
     #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub dns: Vec<Named>,
+    pub dns: Vec<Instance>,
     /// `[[auth]]`: the auth schemes caches name in their `auth`.
     #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub auth: Vec<Named>,
+    pub auth: Vec<Instance>,
     /// `[blob]`, `[metadata]`, `[coordination]`, `[[exporter]]` and `[[dns]]` as written, after the
     /// environment overrides: their printed settings hide secrets, so a reload compares these
     /// too.
@@ -364,7 +364,8 @@ pub struct Backend {
     pub settings: Table,
 }
 
-/// One of several plugin instances of a kind: an `[[exporter]]`.
+/// An `[[exporter]]`: a plugin instance, with the keys the core reads to queue and send its
+/// telemetry.
 #[derive(Debug, Serialize)]
 pub struct Named {
     /// Unique among its kind; the `type` if not given.
@@ -375,6 +376,20 @@ pub struct Named {
     /// How the core queues and sends its telemetry.
     #[serde(flatten)]
     pub export: Export,
+    /// The plugin's settings, resolved, secrets redacted.
+    #[serde(flatten)]
+    pub settings: Table,
+}
+
+/// One of several plugin instances of a kind whose every key but `name` and `type` is the
+/// plugin's: a `[[dns]]` provider or an `[[auth]]` scheme.
+#[derive(Debug, Serialize)]
+pub struct Instance {
+    /// Unique among its kind; the `type` if not given.
+    pub name: InstanceName,
+    /// The plugin.
+    #[serde(rename = "type")]
+    pub type_name: String,
     /// The plugin's settings, resolved, secrets redacted.
     #[serde(flatten)]
     pub settings: Table,

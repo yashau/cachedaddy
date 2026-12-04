@@ -41,6 +41,11 @@ pub(crate) struct Settings {
     token: Option<Secret>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     ttl: Option<HumanDuration>,
+    /// As a DNS provider's or an auth scheme's own: an exporter's are the core's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    timeout: Option<HumanDuration>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ca_file: Option<String>,
 }
 
 /// The plugin: it does nothing.
@@ -56,6 +61,8 @@ pub(crate) fn shared() -> Dummy {
         path: None,
         token: None,
         ttl: None,
+        timeout: None,
+        ca_file: None,
     })
 }
 
