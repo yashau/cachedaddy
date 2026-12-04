@@ -19,7 +19,7 @@
 
 use sha2::{Digest as _, Sha256};
 
-use crate::url::Url;
+use crate::url::{Url, escaped};
 
 /// What a location names when it is an archive the cache serves.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -112,9 +112,15 @@ pub(crate) fn archive(location: &str, download: &Url) -> Option<Archive> {
         .collect();
     let file = url.path.rsplit('/').next().unwrap_or_default();
     let file = if file.is_empty() { "archive" } else { file };
+    // The arguments kept are fetched with the archive, so they go as a request target holds them.
+    let kept = if kept.is_empty() {
+        None
+    } else {
+        Some(escaped(&kept.join("&"), true)?)
+    };
     Some(Archive {
         url: Url {
-            query: (!kept.is_empty()).then(|| kept.join("&")),
+            query: kept,
             ..url.clone()
         },
         file: file.to_owned(),
@@ -215,6 +221,12 @@ mod tests {
         );
         assert_eq!(github.file, "v0.0.1");
         assert_eq!(github.subdir, "//*");
+        // The query it keeps is fetched, so it is sent percent-encoded too.
+        let escaped = archive("https://dl.example.com/x.zip?token=a|b", &download()).unwrap();
+        assert_eq!(
+            escaped.url.as_string(),
+            "https://dl.example.com/x.zip?token=a%7Cb"
+        );
         let forced = archive("https::https://dl.example.com/x/", &download()).unwrap();
         assert_eq!(forced.file, "archive");
         for other in [
