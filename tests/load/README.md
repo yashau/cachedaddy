@@ -11,7 +11,7 @@ hosts up with [tests/lab](../lab/README.md) first.
 |---|---|---|---|
 | [ci-load.sh](ci-load.sh) | CI-shaped load: 1 to 100 concurrent jobs (npm, pnpm, pip, a PyTorch wheel, image pulls, apt, release archives, Actions cache saves and restores) against real upstreams, warm; each job's slowdown against its time alone, the server's CPU, memory and connections, requests/s, MB/s, hits and small responses' p99 | 2 | about 90 min for the full steps; 10 min for a short run |
 | [big.sh](big.sh) | multi-gigabyte files filled cold and served warm, one and many at once, with a probe of small requests beside them; MB/s, MB per server CPU-second, the probe's p50/p99/max, the origin-to-server ceiling | 1, 3 | about 10 min with 4 x 4 GiB |
-| [profile.sh](profile.sh) | a CPU profile of any running unit under its load: the hottest functions and a flame graph | 5 | the profile's length (15 s) plus a minute |
+| [profile.sh](profile.sh) | a CPU profile of any running unit under its load: the hottest functions and a flame graph; with `LOAD_PROFILE_EXPECT="h1::serve sendfile"` (a plain-HTTP warm hit) it fails when those frames are missing, so a profile of an older binary or another path is not taken for the hit path | 5 | the profile's length (15 s) plus a minute |
 | [serve.sh](serve.sh) (its own `LOAD_SERVER`, `LOAD_CLIENT` and `LOAD_OUT` for now; moves to `lib.sh` in a follow-up) | warm hits against nginx on the same host, file and certificate: plain HTTP, TLS with AES-256-GCM and with ChaCha20-Poly1305, HTTP/2; one stream and 32; a 10 KiB file's requests/s; MB and requests per CPU-second; the suite each negotiates | 1 | about 15 min |
 | `npm-bigdocs.sh` (lands with #155) | 20 to 40 MB npm documents fetched, rewritten and served beside 300 small requests a second: the small ones' p99 against their baseline, cold, warm and with the big documents changing upstream | 1, 2 | about 10 min |
 
@@ -27,7 +27,7 @@ LOAD_STEPS="1 4 8" LOAD_STEP_SECONDS=60 LOAD_TARGET_STEP=4 ./ci-load.sh setup co
 
 # Big transfers, with the profiling build, and a profile of the warm hits.
 E2E_BINARY=cachedaddy/target/profiling/cachedaddy ./big.sh setup ceiling fill hit
-E2E_UNIT=cachedaddy-big ./profile.sh big-hit-16x \
+LOAD_PROFILE_EXPECT="h1::serve sendfile" E2E_UNIT=cachedaddy-big ./profile.sh big-hit-16x \
   'for i in $(seq 16); do curl -s -o /dev/null -H "Host: big.load.example.test" http://server.lab.example:18221/files/big-1.bin & done; wait'
 ./big.sh clean
 ```
