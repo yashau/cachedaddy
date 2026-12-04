@@ -218,9 +218,10 @@ impl Memory {
         }
         // Approximately least recently used: a slot among the newest quarter of the order stays
         // where it is, so a hot entry costs no reordering (and no key copy) on each use. It can
-        // then go before at most that quarter of the index, never before the older rest.
+        // then go before at most that quarter of the index, never before the older rest. The
+        // newest stays in an index of any size, a small one's too.
         let since = inner.tick - slot.tick;
-        if since >= quarter {
+        if since >= quarter.max(1) {
             inner.tick += 1;
             inner.order.remove(&slot.tick);
             slot.tick = inner.tick;
@@ -412,6 +413,19 @@ mod tests {
         assert!(memory.get(&key(5)).is_some());
         assert!(tick(5) > seven, "an older one moves to the newest");
         assert_eq!(memory.lock().order.len(), 8);
+    }
+
+    #[test]
+    fn the_newest_entry_keeps_its_place_in_a_small_index() {
+        let memory = Memory::new(1000 + 8 * ONE, 1000).unwrap();
+        memory.insert(key(0), entry());
+        let tick = memory.lock().tick;
+        assert!(memory.get(&key(0)).is_some());
+        assert_eq!(memory.lock().tick, tick, "the only entry stays");
+        memory.insert(key(1), entry());
+        assert!(memory.get(&key(0)).is_some());
+        assert!(memory.get(&key(0)).is_some());
+        assert_eq!(memory.lock().tick, tick + 2, "an older one moves, once");
     }
 
     #[test]

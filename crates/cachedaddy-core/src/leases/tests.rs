@@ -1,6 +1,7 @@
 //! Read marks: which reads take a lease, and when.
 
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use cachedaddy_api::{Coordinator, Digest};
@@ -14,7 +15,7 @@ fn digest(n: u8) -> Digest {
 
 fn marks() -> (ReadMarks, Arc<dyn Coordinator>) {
     let coordinator: Arc<dyn Coordinator> = Arc::new(InProcessCoordinator::new());
-    (ReadMarks::new(Arc::clone(&coordinator)), coordinator)
+    (ReadMarks::new(&coordinator), coordinator)
 }
 
 async fn reading(coordinator: &Arc<dyn Coordinator>, digest: Digest) -> bool {
@@ -81,7 +82,35 @@ async fn ended_reads_leave_their_slots_to_the_next() {
             .collect();
         drop(reads);
     }
-    let reads = marks.shared.lock();
+    let reads = marks.shared().lock();
     assert_eq!(reads.slots.len(), 4);
     assert!(reads.slots.iter().all(|slot| slot.read.is_none()));
+}
+
+#[tokio::test]
+async fn short_reads_one_after_another_keep_one_watcher() {
+    let (marks, _) = marks();
+    for n in 0..3 {
+        drop(marks.start(digest(n), Duration::from_mins(1)));
+        // The watcher runs between them, and finds no read.
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(marks.shared().watchers.load(Ordering::SeqCst), 1);
+    assert!(marks.shared().lock().watching);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_idle_watcher_ends_after_a_reads_delay() {
+    let (marks, _) = marks();
+    drop(marks.start(digest(1), Duration::from_secs(10)));
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert!(marks.shared().lock().watching, "lingers");
+    tokio::time::sleep(Duration::from_secs(30)).await;
+    assert!(!marks.shared().lock().watching, "then ends");
+    drop(marks.start(digest(2), Duration::from_secs(10)));
+    assert_eq!(
+        marks.shared().watchers.load(Ordering::SeqCst),
+        2,
+        "and starts again"
+    );
 }
