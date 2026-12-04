@@ -45,7 +45,6 @@ async fn start(routes: Vec<Route>) -> (Server, SocketAddr, SocketAddr) {
         Arc::new(Metrics::new().unwrap()),
         Inherited::default(),
     )
-    .await
     .unwrap();
     let bound = server.addresses().await;
     (server, bound[0], bound[1])

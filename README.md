@@ -513,6 +513,10 @@ The full list, by area. Click to expand.
 - 🔐 **TLS built in:** certificate files, or ACME by DNS-01 (wildcards, no port 80), renewed and
   swapped without a restart, with ARI renewal windows and `_acme-challenge` CNAME delegation. DNS
   providers: RFC 2136 (TSIG), Cloudflare, Route 53 and acme-dns.
+- 🛡️ **Post-quantum key exchange:** every TLS connection, in and out, agrees its keys with
+  X25519MLKEM768. Listeners refuse clients without it unless set to `pq-first`; outbound
+  connections fall back to classical groups only where the server has no ML-KEM, and count each
+  fallback.
 - 🔭 **Observability:** JSON access logs with trace ids, Prometheus `/metrics` with OpenTelemetry
   names, and optional OTLP (traces, metrics, logs), Loki and Sentry exporters on bounded queues
   that never sit on a request's path. Nothing leaves the machine unless you configure it.

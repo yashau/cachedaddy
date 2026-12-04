@@ -10,8 +10,11 @@ publish.workspace = true
 
 [dependencies]
 async-compression = { workspace = true, features = ["brotli", "gzip", "tokio", "zstd"] }
+# HMAC and randomness for the internal listener's signatures.
+aws-lc-rs.workspace = true
 bytes.workspace = true
 cachedaddy-api.workspace = true
+cachedaddy-tls.workspace = true
 futures-core.workspace = true
 http.workspace = true
 http-body.workspace = true
@@ -19,24 +22,24 @@ http-body-util.workspace = true
 httparse.workspace = true
 httpdate.workspace = true
 hyper = { workspace = true, features = ["client", "http1", "http2", "server"] }
-hyper-rustls = { workspace = true, features = ["http1", "http2", "ring", "tls12"] }
+hyper-rustls = { workspace = true, features = ["http1", "http2", "aws-lc-rs", "tls12"] }
 hyper-util = { workspace = true, features = ["client-legacy", "http1", "http2", "tokio"] }
 listenfd.workspace = true
 opentelemetry = { workspace = true, features = ["metrics"] }
 opentelemetry-prometheus.workspace = true
 opentelemetry_sdk = { workspace = true, features = ["metrics"] }
 prometheus = { workspace = true, features = ["process"] }
-ring.workspace = true
 rustix = { workspace = true, features = ["fs"] }
-rustls = { workspace = true, features = ["ring", "std", "tls12"] }
+rustls = { workspace = true, features = ["aws_lc_rs", "std", "tls12"] }
 serde.workspace = true
 serde_json.workspace = true
 sha1.workspace = true
 sha2.workspace = true
+socket2.workspace = true
 tempfile.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "sync", "time"] }
-tokio-rustls = { workspace = true, features = ["ring", "tls12"] }
+tokio-rustls = { workspace = true, features = ["aws_lc_rs", "tls12"] }
 tokio-util = { workspace = true, features = ["io"] }
 tower-service.workspace = true
 tracing.workspace = true
@@ -47,7 +50,7 @@ webpki-roots.workspace = true
 cachedaddy-blob-fs.workspace = true
 cachedaddy-conformance.workspace = true
 cachedaddy-meta-redb.workspace = true
-rcgen = { workspace = true, features = ["crypto", "pem", "ring"] }
+rcgen = { workspace = true, features = ["crypto", "pem", "aws_lc_rs"] }
 tokio = { workspace = true, features = ["rt-multi-thread", "test-util"] }
 tracing-subscriber = { workspace = true, features = ["fmt", "json"] }
 

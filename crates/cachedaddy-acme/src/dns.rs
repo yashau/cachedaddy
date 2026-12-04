@@ -243,17 +243,64 @@ pub async fn nameservers(resolvers: &[SocketAddr], zone: &Name) -> io::Result<Ve
             }
         }
     }
+    let names = || {
+        hosts
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
     if addresses.is_empty() {
         return Err(invalid(format!(
             "none of {zone}'s nameservers ({}) has an address",
-            hosts
-                .iter()
+            names()
+        )));
+    }
+    let all: Vec<SocketAddr> = addresses.into_iter().collect();
+    let reachable = routable(&all, system_route);
+    if reachable.is_empty() {
+        return Err(invalid(format!(
+            "none of {zone}'s nameservers ({}) has an address this host has a route to: {}",
+            names(),
+            all.iter()
                 .map(ToString::to_string)
                 .collect::<Vec<_>>()
                 .join(", ")
         )));
     }
-    Ok(addresses.into_iter().collect())
+    Ok(reachable)
+}
+
+/// Whether this host has a route to `address`: a UDP socket's `connect` asks the routing table
+/// and sends nothing.
+fn system_route(address: SocketAddr) -> io::Result<()> {
+    let any: SocketAddr = if address.is_ipv4() {
+        ([0, 0, 0, 0], 0).into()
+    } else {
+        ([0_u16; 8], 0).into()
+    };
+    std::net::UdpSocket::bind(any)?.connect(address)
+}
+
+/// Of `addresses`, those `route` finds a route to. A nameserver's addresses of a family this
+/// host cannot reach (an AAAA on an IPv4-only host, an A on an IPv6-only one) are left out, so
+/// the wait for a record asks the nameservers by the addresses it can, rather than failing on
+/// the others until it times out.
+fn routable(
+    addresses: &[SocketAddr],
+    route: impl Fn(SocketAddr) -> io::Result<()>,
+) -> Vec<SocketAddr> {
+    addresses
+        .iter()
+        .copied()
+        .filter(|&address| match route(address) {
+            Ok(()) => true,
+            Err(error) => {
+                debug!(%address, %error, "leaving out a nameserver address this host has no route to");
+                false
+            }
+        })
+        .collect()
 }
 
 /// The TXT values `server` serves at `name`, asked without recursion; each value's strings
@@ -325,7 +372,37 @@ pub async fn wait_visible(
 
 #[cfg(test)]
 mod tests {
-    use super::system_resolvers;
+    use std::io;
+    use std::net::SocketAddr;
+
+    use super::{routable, system_resolvers};
+
+    #[test]
+    fn nameserver_addresses_without_a_route_are_left_out() {
+        let addresses: Vec<SocketAddr> = ["192.0.2.53:53", "[2001:db8::53]:53", "198.51.100.53:53"]
+            .iter()
+            .map(|a| a.parse().unwrap())
+            .collect();
+        let ipv6_only = |address: SocketAddr| {
+            if address.is_ipv6() {
+                Ok(())
+            } else {
+                Err(io::Error::from(io::ErrorKind::NetworkUnreachable))
+            }
+        };
+        assert_eq!(routable(&addresses, ipv6_only), [addresses[1]]);
+        let ipv4_only = |address: SocketAddr| {
+            if address.is_ipv4() {
+                Ok(())
+            } else {
+                Err(io::Error::from(io::ErrorKind::NetworkUnreachable))
+            }
+        };
+        assert_eq!(
+            routable(&addresses, ipv4_only),
+            [addresses[0], addresses[2]]
+        );
+    }
 
     #[test]
     fn resolv_conf_gives_its_nameservers() {

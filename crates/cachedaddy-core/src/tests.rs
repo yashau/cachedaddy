@@ -5,6 +5,7 @@ mod admin;
 mod auth;
 mod docs;
 mod handover;
+mod ipv6;
 mod listeners;
 
 use std::fmt::Write as _;
@@ -263,7 +264,6 @@ async fn start_with(listener: Listener, routes: Vec<Route>, handler: Arc<dyn Han
         Arc::new(Metrics::new().unwrap()),
         Inherited::default(),
     )
-    .await
     .unwrap()
 }
 
@@ -839,7 +839,6 @@ async fn the_stats_api_counts_routed_requests() {
         Arc::clone(&metrics),
         Inherited::default(),
     )
-    .await
     .unwrap();
     let address = server.addresses().await[0];
     let admin = server.admin_address();
@@ -1388,7 +1387,7 @@ async fn tls_serves_both_protocols_by_alpn() {
     roots.add(certified.cert.der().clone()).unwrap();
     for alpn in [&b"h2"[..], b"http/1.1"] {
         let mut config = rustls::ClientConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
+            rustls::crypto::aws_lc_rs::default_provider(),
         ))
         .with_safe_default_protocol_versions()
         .unwrap()
@@ -1453,7 +1452,6 @@ async fn inherited_sockets_are_used_for_their_address() {
         Arc::new(Metrics::new().unwrap()),
         Inherited::from_sockets(vec![socket]),
     )
-    .await
     .unwrap();
     assert_eq!(server.addresses().await, [address]);
     assert_eq!(

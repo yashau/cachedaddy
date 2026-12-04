@@ -101,9 +101,21 @@ impl S3BlobStore {
     ///
     /// If the CA file cannot be read, or the client cannot be built from the configuration.
     pub fn open(config: &Config) -> Result<Self> {
-        // object_store's HTTP client (reqwest with rustls) uses the process's default crypto
-        // provider; the binary uses ring everywhere, so that is ring too. Already set is fine.
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        // object_store's HTTP client (reqwest, built without a provider) takes the process's
+        // default crypto provider, its one TLS hook: `ClientOptions` has none, and a connector of
+        // our own would have to rebuild all it sets up. So the store installs it, offering the key
+        // exchange `[outbound]` says and counting each handshake as its endpoint's. Nothing else
+        // in the binary builds a client on the process default; one installed already stays.
+        let host = config
+            .endpoint
+            .as_deref()
+            .and_then(|endpoint| config::endpoint_host(endpoint).ok())
+            .map_or_else(
+                || "s3.amazonaws.com".to_owned(),
+                |(_, host)| host.to_owned(),
+            );
+        let provider = cachedaddy_tls::observed_provider(cachedaddy_tls::outbound(), "s3", &host);
+        let _ = provider.install_default();
         let mut options = ClientOptions::new()
             .with_connect_timeout(Duration::from_secs(10))
             // Closed before the store closes it, as the fetcher's upstream pool is.

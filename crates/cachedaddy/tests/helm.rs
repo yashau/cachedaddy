@@ -243,7 +243,6 @@ impl Cache {
             metrics,
             Inherited::default(),
         )
-        .await
         .unwrap();
         let address = server.addresses().await[0];
         Self {
