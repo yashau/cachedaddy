@@ -352,3 +352,33 @@ fn clients_are_told_their_endpoint() {
         "HF_ENDPOINT=https://cache.example.org/hf"
     );
 }
+
+#[test]
+fn resolvers_and_the_api_spend_the_anonymous_limits() {
+    let budget = |hub: &HuggingFace, url: &str| {
+        hub.upstream_budget(&UpstreamRequest {
+            method: Method::Get,
+            url: url.to_owned(),
+            headers: Headers::new(),
+        })
+    };
+    let hub = hub();
+    let file = budget(
+        &hub,
+        &format!("https://huggingface.co/gpt2/resolve/{COMMIT}/config.json"),
+    )
+    .unwrap();
+    assert_eq!(file.scope, "huggingface-resolvers");
+    assert_eq!(file.requests, Some((3000, Duration::from_mins(5))));
+    let api = budget(&hub, "https://huggingface.co/api/models/gpt2/revision/main").unwrap();
+    assert_eq!(api.scope, "huggingface-api");
+    assert_eq!(api.requests, Some((500, Duration::from_mins(5))));
+    // Another host (a mirror, the CDN) publishes nothing.
+    assert_eq!(
+        budget(
+            &hub,
+            &format!("https://hf-mirror.example.org/gpt2/resolve/{COMMIT}/x")
+        ),
+        None
+    );
+}

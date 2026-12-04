@@ -40,6 +40,7 @@ mod dependent;
 mod hold;
 mod min_age;
 mod parts;
+mod ratelimit;
 mod renew;
 mod replicas;
 mod telemetry;
@@ -334,18 +335,8 @@ async fn upstream_answer(
                 text(503, &[], "down")
             }
         }
-        // Asks the cache to slow down: `limited/<status>/<retry-after>`, with no `Retry-After`
-        // for `-`; served fresh on the first call of a `limited/<status>/<retry-after>/once`.
-        ["limited", status, after, rest @ ..] => {
-            if rest == ["once"] && state.calls.fetch_add(1, Ordering::SeqCst) == 0 {
-                return text(200, &[("etag", "\"l1\"")], "before the limit");
-            }
-            let mut fields = vec![];
-            if *after != "-" {
-                fields.push(("retry-after", *after));
-            }
-            text(status.parse().unwrap(), &fields, "slow down")
-        }
+        // An upstream that asks the cache to slow down (tests/ratelimit.rs).
+        ["limited" | "rated" | "budgeted", ..] => ratelimit::answer(&state, &segments),
         // Fast on its first call, then 300 ms before each answer, a new version each time.
         ["sluggish"] => {
             let n = state.calls.fetch_add(1, Ordering::SeqCst) + 1;
@@ -1014,6 +1005,10 @@ impl Protocol for Proto {
         ["g/", "e/"]
             .iter()
             .any(|kind| plan.key.as_str().starts_with(kind))
+    }
+
+    fn upstream_budget(&self, upstream: &UpstreamRequest) -> Option<cachedaddy_api::Budget> {
+        ratelimit::budget(upstream)
     }
 
     fn upstream_refused(&self, plan: &Plan, status: u16) -> Option<Refusal> {

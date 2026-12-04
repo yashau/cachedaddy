@@ -25,13 +25,16 @@ use hyper_util::client::legacy::Client as Pooled;
 use hyper_util::client::legacy::connect::{Connected, Connection};
 use hyper_util::rt::{TokioExecutor, TokioTimer};
 use opentelemetry::KeyValue;
+use tokio::sync::OwnedSemaphorePermit;
 use tokio::time::{Instant, Sleep};
 use tracing::Instrument as _;
 use tracing::field::Empty;
 
+use self::budget::Budgets;
 use self::dial::{Dialer, Guard};
+use self::ratelimit::Signal;
 use super::hold::{self, Holds};
-use super::hygiene::{USER_AGENT, stripped};
+use super::hygiene::stripped;
 use super::{Warned, attributes};
 use crate::metrics::CacheMetrics;
 use crate::route::Route;
@@ -220,6 +223,11 @@ pub(crate) struct Answer {
     group: Option<String>,
     /// How long its body may go without a byte: its upstream's `read_timeout`.
     read_timeout: Duration,
+    /// What the upstream's own origin said of its rate limit, on this answer or on a redirect
+    /// that led to it ([`ratelimit::read`]).
+    pub(crate) rate: Option<Signal>,
+    /// The concurrent slot of the upstream's request budget it holds, given back with its body.
+    slot: Option<OwnedSemaphorePermit>,
 }
 
 /// One logical upstream request: what to send and with what.
@@ -261,6 +269,10 @@ pub(crate) struct Client {
     metrics: CacheMetrics,
     /// Upstream origins that asked the cache to slow down (429, or 503 with `Retry-After`).
     holds: Holds,
+    /// The request budgets of upstreams, in this process ([`budget`]).
+    budgets: Budgets,
+    /// Requests refused for a spent budget, warned of per cache and origin.
+    spent: Warned,
     /// Redirects refused for their host, warned of per cache and host.
     refused: Warned,
     /// Origins a forwarded request (one carrying the client's own `Authorization`) could not
@@ -432,7 +444,7 @@ fn outgoing_headers(route: &Route, request: &UpstreamRequest, extra: &Extra<'_>)
             headers.append(name, value);
         }
     }
-    headers.insert(header::USER_AGENT, HeaderValue::from_static(USER_AGENT));
+    headers.insert(header::USER_AGENT, limits::user_agent(route));
     // The stored bytes are the upstream's bytes: `identity` for every object but a compressible
     // document, which the cache stores in the coding the upstream chose.
     headers.insert(
@@ -568,6 +580,8 @@ impl Client {
             tokens: Mutex::new(HashMap::new()),
             metrics,
             holds: Holds::new(None),
+            budgets: Budgets::default(),
+            spent: Warned::default(),
             refused: Warned::default(),
             down: Mutex::new(HashMap::new()),
         }
@@ -722,54 +736,6 @@ impl Client {
         answer
     }
 
-    /// [`Client::send`], unless the request's origin is held: then nothing is sent. An answer
-    /// that asks the cache to slow down (429, or 503 with `Retry-After`) holds the origin, and is
-    /// a [`Failure::Held`] rather than an answer.
-    pub(crate) async fn held_send(&self, call: Call<'_>) -> Result<Answer, Failure> {
-        let Some(origin) = hold::origin(&call.request.url) else {
-            return self.send(call).await;
-        };
-        if let Some(until) = self.holds.held(&origin).await {
-            tracing::debug!(cache = %call.route.name, %origin, "the upstream is held; not asking it");
-            return Err(Failure::Held {
-                message: format!("{origin} asked the cache to slow down; held for now"),
-                until,
-            });
-        }
-        let answer = self.send(call).await?;
-        let now = std::time::SystemTime::now();
-        let asked = answer
-            .headers
-            .get(header::RETRY_AFTER)
-            .and_then(|v| v.to_str().ok());
-        let Some(hold) = hold::hold_for(answer.status, asked, now, &call.route.fetch) else {
-            return Ok(answer);
-        };
-        let until = now + hold;
-        if self.holds.hold(&origin, until).await {
-            tracing::warn!(
-                cache = %call.route.name,
-                %origin,
-                status = answer.status.as_u16(),
-                retry_after = asked.unwrap_or(""),
-                hold = ?hold,
-                "the upstream asked the cache to slow down; holding it: stale copies are served and misses answered 503 until then"
-            );
-            self.metrics.upstream.holds.add(
-                1,
-                &[
-                    KeyValue::new("cache", call.route.name.as_str().to_owned()),
-                    KeyValue::new("origin", origin.clone()),
-                    KeyValue::new("status", i64::from(answer.status.as_u16())),
-                ],
-            );
-        }
-        Err(Failure::Held {
-            message: format!("{origin} answered {}", answer.status),
-            until,
-        })
-    }
-
     /// A redirect from `from` to `host` was refused for its host: counted, and warned of at
     /// most once a minute per cache and host, naming the setting that would allow it. The
     /// client's 502 says it too, but clients rarely show a body (zypper: "temporarily
@@ -828,6 +794,7 @@ impl Client {
         let mut presented = bearer.is_some();
         let mut fetched: Option<(Secret, Option<Instant>)> = None;
         let mut challenged = false;
+        let mut rate: Option<Signal> = None;
         loop {
             let here = origin(&uri)
                 .ok_or_else(|| Failure::Refused(format!("not an http or https URL: {uri}")))?;
@@ -855,6 +822,10 @@ impl Client {
                     guarded,
                 )
                 .await?;
+            // What the upstream's own origin says of its rate limit, on any of its answers.
+            if own && let Some(signal) = ratelimit::read(&answer.headers, SystemTime::now()) {
+                rate = Some(signal);
+            }
             if is_redirect(answer.status)
                 && let Some(location) = answer
                     .headers
@@ -935,6 +906,7 @@ impl Client {
                 }
             }
             answer.elapsed = started.elapsed();
+            answer.rate = rate;
             return Ok(answer);
         }
     }
@@ -1031,6 +1003,10 @@ impl Client {
     /// arrived, is sent once more on a new connection: a pool cannot tell a connection the
     /// upstream is just closing (an idle timeout, a GOAWAY) from a live one, and no answer was
     /// lost. hyper-util resends a request only if it was never written; this covers one that was.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one exchange, its resend and its metrics, read in one place"
+    )]
     async fn exchange(
         &self,
         route: &Route,
@@ -1140,6 +1116,8 @@ impl Client {
             upstream: 0,
             group: group.map(str::to_owned),
             read_timeout: timeouts.read,
+            rate: None,
+            slot: None,
         })
     }
 
@@ -1272,6 +1250,7 @@ impl Answer {
             recorded: self.recorded,
             done: false,
             limit: None,
+            slot: self.slot,
         }
     }
 
@@ -1317,6 +1296,8 @@ pub(crate) struct Upstream {
     done: bool,
     /// The bytes the reader takes, if it stops before the body's end ([`Upstream::up_to`]).
     limit: Option<u64>,
+    /// The concurrent slot of the upstream's request budget, given back at the body's end.
+    slot: Option<OwnedSemaphorePermit>,
 }
 
 impl Upstream {
@@ -1343,6 +1324,7 @@ impl Upstream {
 
     fn end(&mut self, error: Option<&'static str>) {
         self.done = true;
+        self.slot = None;
         if !std::mem::replace(&mut self.counted, true) {
             // A body nobody reads any more is no upstream failure.
             let failed = error.is_some_and(|kind| kind != "cancelled");
@@ -1432,7 +1414,10 @@ impl Stream for Upstream {
     }
 }
 
+mod budget;
 mod dial;
+mod limits;
+pub(crate) mod ratelimit;
 
 #[cfg(test)]
 mod kx_tests;
