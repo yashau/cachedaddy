@@ -23,12 +23,18 @@ max_request_body = "16MiB"
 # signing_key_file = "/run/credentials/cachedaddy.service/actions-signing-key"
 signing_key = "replace-me-with-48-random-bytes-in-base64-from-openssl"
 
-# GitHub's defaults, spelled out: 7 days unused, 10 GiB per repository, outside the global
-# budget (the data cannot be refetched), entries up to 10 GiB.
+# Sized for a busy CI (design.md, "Sizing"): about 40 repositories saving 20 to 250 GB a day.
+# GitHub's defaults are 7 days unused and 10 GiB a repository; the busiest repositories here
+# restore about 25 GB a week (BuildKit layers, toolchains), so 10 GiB would evict entries before
+# their jobs restore them. The limit per repository is that working set and half again.
 idle = "7d"
-max_size_per_repository = "10GiB"
-in_global_budget = false
+max_size_per_repository = "40GiB"
 max_entry_size = "10GiB"
+# Outside the global budget ([limits] max_size), since the data cannot be refetched: the cache's
+# own max_size is its budget, the sum of the repositories' shares and a tenth more. Without it
+# only the limit per repository, times the repositories, would bound the cache.
+in_global_budget = false
+max_size = "550GiB"
 
 # The artifact actions' calls are forwarded to GitHub through this cache (a patched runner has
 # one results URL): while the cache is down, upload-artifact and download-artifact fail. GitHub

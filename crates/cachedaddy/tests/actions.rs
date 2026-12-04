@@ -578,7 +578,9 @@ fn check_config_accepts_the_example() {
     );
     for printed in [
         r#"type = "actions""#,
-        r#"max_size_per_repository = "10GiB""#,
+        r#"max_size_per_repository = "40GiB""#,
+        r#"max_size = "550GiB""#,
+        "repository_owner_ids = [",
         r#"upload_url_ttl = "6h""#,
         r#"results_upstream = "https://results-receiver.actions.githubusercontent.com""#,
         "[cache.job_token]",

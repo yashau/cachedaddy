@@ -3987,6 +3987,53 @@ outside the global budget unless `in_global_budget` (see *Eviction*). On a singl
 lives on its disk: losing it is an accepted loss (R46), only cache misses for the next jobs, with
 no repair. Replicated, it lives in the shared blob store and PostgreSQL.
 
+**Sizing.** GitHub's 10 GB a repository is a hosted service's ration, not a recommendation: a
+repository whose working set is larger evicts entries before the jobs that would restore them
+run, and every job then saves again (writes go up as hits go down). On a self-hosted cache the
+limits are the operator's, and four of them act on the Actions cache, in this order each
+eviction pass (*Eviction*):
+
+| Limit | Key | What it bounds | Past it |
+|---|---|---|---|
+| idle | `idle` (or the cache's `max_idle`), default `7d` | how long an unused entry stays | it goes, whatever the sizes |
+| one cache | the cache's own `max_size`, default none | all repositories together: the Actions cache's budget | the least recently used entries of the whole cache go, down to `low_water` |
+| per repository | `max_size_per_repository`, default `10GiB` | one repository, so a busy one cannot push the others out | that repository's least recently used entries go, down to `low_water` |
+| global | `[limits] max_size` | every other cache; the Actions cache only with `in_global_budget = true` | the least recently used blobs go |
+
+With the default `in_global_budget = false` nothing but these limits (and a full disk's
+emergency round) removes Actions entries, so set the cache's own `max_size`: without it the
+Actions cache is bounded only by `max_size_per_repository` times the number of repositories that
+write to it. With `in_global_budget = true` it competes with the refetchable caches for the
+global budget instead, which is rarely what is wanted for data that cannot be fetched again.
+
+How much each repository holds, with `W` the bytes it saves a day, `D` the idle time in days and
+`L` the limit per repository: `min(L, W × D)`, since what is not restored within `D` goes and the
+rest stays up to `L`. Choose `L` from the working set, not the write rate: the entries the
+repository's jobs restore in a week (each pipeline's keys times their size, for the default
+branch and each branch or pull request active at once), plus half again for keys whose version
+changes (lockfile updates, toolchain bumps). BuildKit's `type=gha` with `mode=max` is usually
+the largest part, 5 to 30 GB for one image's layers. The cache's `max_size` is then the sum of
+those shares, with headroom; the disk (or the bucket's quota) needs, beyond `max_size`:
+
+- the uploads in flight, spooled locally before they are stored: concurrent saves times their
+  size, up to `max_entry_size` each;
+- the blocks of uploads joined within the last `[eviction] orphan_grace` (`10m` by default: an
+  upload in blocks takes twice its size until the sweep frees its blocks);
+- the other caches' `[limits] max_size`.
+
+| | Formula | Example: a CI saving 20 to 250 GB a day across 40 repositories |
+|---|---|---|
+| per-repository limit `L` | working set × 1.5 | the busiest repositories restore about 25 GB a week (BuildKit layers, toolchains): `L = 40GiB` |
+| busy repository's share | `min(L, W × D)` | 60 GB a day × 7 days, capped: 40 GiB, for each of the 6 busiest: 240 GiB |
+| quiet repository's share | `min(L, W × D)` | 0.5 to 5 GB a day × 7: 3.5 to 35 GiB; 34 of them, about 250 GiB together |
+| the cache's `max_size` | sum of shares + 10% | `max_size = "550GiB"`; it drains to 95%, about 520 GiB, when passed |
+| disk for it | `max_size` + spool + orphaned blocks | 550 GiB + 16 saves at once × 2 GiB + ten minutes of joined blocks (a few GiB) ≈ 600 GiB |
+
+A cache that keeps hitting its `max_size` (`cachedaddy.evictions` with `reason="max-size"` on
+it every pass) evicts entries younger than `idle`: raise it, or lower `idle` so dead entries go
+sooner; one repository's `reason="repository-size"` evictions mean its `L` is below its working
+set. [examples/actions.toml](examples/actions.toml) carries this example's settings.
+
 **Pointing runners at the cache.** The stock runner writes `ACTIONS_RESULTS_URL` from the job's
 system connection into each action's environment after the step's own (`NodeScriptActionHandler`
 and `ContainerActionHandler` in actions/runner), so neither a workflow's `env:`, `$GITHUB_ENV`,
