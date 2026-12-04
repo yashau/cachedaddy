@@ -537,6 +537,8 @@ async fn upstream_answer(
             })),
         ),
         ["doc"] => text(200, &[("content-type", "text/plain")], "see {{BASE}}/file"),
+        // A module registry's download step: no content, the answer in a field.
+        ["nocontent"] => reply(204, &[("x-sum-sha1", "elsewhere")], Body::empty()),
         ["coded", coding, len] => coded_answer(headers, Some(coding), len.parse().unwrap()).await,
         ["packument", len] => coded_answer(headers, None, len.parse().unwrap()).await,
         ["cc"] => text(
@@ -700,6 +702,10 @@ impl Protocol for Proto {
         request.path.starts_with("/f/")
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one arm per kind of request the tests make, read in one place"
+    )]
     fn classify(&self, request: &Request) -> Result<Plan> {
         let path = request.path.trim_start_matches('/');
         let (kind, rest) = path.split_once('/').unwrap_or((path, ""));
@@ -765,9 +771,14 @@ impl Protocol for Proto {
                 plan.expected_digest = Some(hex.parse()?);
                 plan.upstreams = vec![upstream(format!("{}/{rest}", self.upstream))];
             }
-            // `f`: passed through with the client's own `Authorization`
-            // ([`Proto::forwards_authorization`]).
-            "p" | "f" => plan.class = Class::PassThrough,
+            // `f`: passed through with the client's own `Authorization`; `f/dead/<path>` to an
+            // upstream nothing listens on.
+            "p" | "f" => {
+                plan.class = Class::PassThrough;
+                if let Some(rest) = rest.strip_prefix("dead/") {
+                    plan.upstreams = vec![upstream(format!("{}/{rest}", self.dead))];
+                }
+            }
             "s" => {
                 plan.class = Class::Synthesised;
                 plan.upstreams.clear();
@@ -994,7 +1005,10 @@ impl Protocol for Proto {
     }
 
     fn error_document(&self, path: &str, status: u16, message: &str) -> Option<Document> {
-        if !path.starts_with("/j/") && !path.starts_with("/q/") {
+        if !["/j/", "/q/", "/f/"]
+            .iter()
+            .any(|kind| path.starts_with(kind))
+        {
             return None;
         }
         let mut headers = Headers::new();
@@ -1334,6 +1348,15 @@ impl Harness {
         let text = self.metrics.render().unwrap();
         text.lines()
             .filter(|line| line.starts_with(name) && !line.starts_with('#'))
+            .filter_map(|line| line.rsplit(' ').next()?.parse::<u64>().ok())
+            .sum()
+    }
+
+    /// [`Harness::metric`], only the series whose labels hold `label` (`result="answered"`).
+    pub(crate) fn metric_with(&self, name: &str, label: &str) -> u64 {
+        let text = self.metrics.render().unwrap();
+        text.lines()
+            .filter(|line| line.starts_with(name) && line.contains(label))
             .filter_map(|line| line.rsplit(' ').next()?.parse::<u64>().ok())
             .sum()
     }
@@ -1842,6 +1865,68 @@ impl cachedaddy_api::AuthScheme for AnyCredential {
             cachedaddy_api::AuthDecision::Allow(cachedaddy_api::Principal::configured("client"))
         })
     }
+}
+
+#[tokio::test]
+async fn a_forwarded_429_is_passed_back_and_holds_no_one() {
+    let h = Harness::new().await;
+    let job = [("authorization", "Bearer job-token")];
+    // A 429 answered to one job's credential is that job's: passed back as it is, with its
+    // `Retry-After`, and the next forwarded call is sent again.
+    for n in 1..=2 {
+        let limited = h.get_with("/f/limited/429/30", &job).await;
+        assert_eq!(limited.status, 429, "{limited:?}");
+        assert_eq!(limited.header("retry-after"), "30");
+        assert_eq!(limited.text(), "slow down", "the upstream's own answer");
+        assert_eq!(h.upstream.count("/limited/429/30"), n);
+    }
+    assert_eq!(h.metric("cachedaddy_upstream_holds_total"), 0);
+    // A hold another request started on the origin does not stop a forwarded call either.
+    assert_eq!(h.get("/i/limited/429/60").await.status, 503);
+    assert_eq!(h.get("/i/echo").await.status, 503, "the origin is held");
+    let forwarded = h.get_with("/f/echo", &job).await;
+    assert_eq!(forwarded.status, 200, "{forwarded:?}");
+    assert_eq!(
+        h.metric_with("cachedaddy_forwarded_total", "result=\"answered\""),
+        3
+    );
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn a_forwarded_call_to_an_unreachable_upstream_fails_fast_and_says_why() {
+    let h = Harness::new().await;
+    let job = [("authorization", "Bearer job-token")];
+    // The first call waits on the upstream, and is told why in the protocol's own words.
+    let first = h.get_with("/f/dead/twirp/x", &job).await;
+    assert_eq!(first.status, 502, "{first:?}");
+    assert_eq!(first.header("content-type"), "application/json");
+    assert!(first.text().contains("bad gateway"), "{}", first.text());
+    // The next ones, within the cache's connect timeout, are answered at once: 503, with when to
+    // come back.
+    for _ in 0..3 {
+        let fast = h.get_with("/f/dead/twirp/y", &job).await;
+        assert_eq!(fast.status, 503, "{fast:?}");
+        assert_eq!(fast.header("content-type"), "application/json");
+        assert!(
+            fast.text().contains("could not be reached a moment ago"),
+            "{}",
+            fast.text()
+        );
+        let after: u64 = fast.header("retry-after").parse().unwrap();
+        assert!((1..=2).contains(&after), "{after}");
+    }
+    assert_eq!(
+        h.metric_with("cachedaddy_forwarded_total", "result=\"unreachable\""),
+        1
+    );
+    assert_eq!(
+        h.metric_with("cachedaddy_forwarded_total", "result=\"failed_fast\""),
+        3
+    );
+    // Other origins are not affected, and a request that forwards nothing is not either.
+    assert_eq!(h.get_with("/f/echo", &job).await.status, 200);
+    h.stop().await;
 }
 
 #[tokio::test]
@@ -3093,6 +3178,17 @@ async fn synthesised_pass_through_and_rewritten_documents() {
     assert_eq!(doc.header("content-type"), "text/plain");
     assert_eq!(h.get("/r/doc").await.text(), "see http://cache.test/file");
     assert_eq!(h.upstream.count("/doc"), 1);
+
+    // A 204 is a document with no body when the protocol rewrites it: stored and served as the
+    // rewrite returns it, a 200; any other plan still finds it unexpected.
+    for _ in 0..2 {
+        let empty = h.get("/r/nocontent").await;
+        assert_eq!(empty.status, 200);
+        assert_eq!(empty.text(), "");
+        assert_eq!(empty.header("x-sum-sha1"), "elsewhere");
+    }
+    assert_eq!(h.upstream.count("/nocontent"), 1);
+    assert_eq!(h.get("/i/nocontent").await.status, 502);
     h.stop().await;
 }
 

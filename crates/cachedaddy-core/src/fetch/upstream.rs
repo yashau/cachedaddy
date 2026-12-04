@@ -8,7 +8,7 @@ use std::io;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::task::{Context, Poll};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use bytes::{Bytes, BytesMut};
 use cachedaddy_api::{
@@ -40,6 +40,10 @@ use crate::telemetry::{self, SPANS};
 
 /// The most of a token endpoint's answer the core reads.
 const MAX_TOKEN_ANSWER: usize = 64 * 1024;
+
+/// Origins remembered as unreachable by forwarded requests at most; past it, the ones whose
+/// time is up are forgotten.
+const MAX_DOWN: usize = 1024;
 
 /// How long an idle pooled connection is kept: shorter than upstreams keep theirs (nginx 75 s,
 /// load balancers 60 s, some fronts less), so the pool seldom hands out a connection the
@@ -257,6 +261,10 @@ pub(crate) struct Client {
     holds: Holds,
     /// Redirects refused for their host, warned of per cache and host.
     refused: Warned,
+    /// Origins a forwarded request (one carrying the client's own `Authorization`) could not
+    /// reach, why, and until when the next such request fails at once instead of waiting on them
+    /// again: the cache's `connect_timeout` after the failure.
+    down: Mutex<HashMap<String, (SystemTime, String)>>,
 }
 
 /// What a pool's connections are made with: the connect timeout, and for redirects to other
@@ -554,6 +562,7 @@ impl Client {
             metrics,
             holds: Holds::new(None),
             refused: Warned::default(),
+            down: Mutex::new(HashMap::new()),
         }
     }
 
@@ -639,7 +648,11 @@ impl Client {
                 range: None,
                 group,
             };
-            let mut answer = self.held_send(call).await;
+            let mut answer = if authorization.is_some() {
+                self.forward(call).await
+            } else {
+                self.held_send(call).await
+            };
             if let Ok(answer) = &mut answer {
                 answer.upstream = i;
             }
@@ -657,6 +670,44 @@ impl Client {
             last = answer;
         }
         last
+    }
+
+    /// [`Client::send`] for a request carrying the client's own credential (the Actions cache's
+    /// artifact calls). Its answer speaks for that client alone, so a 429 or a 503 is passed
+    /// back as it is, never a hold on the origin for every client, and holds others started do
+    /// not apply to it. An origin it cannot reach fails the forwarded requests after it at once,
+    /// for the cache's `connect_timeout`, rather than each waiting out the same timeouts.
+    async fn forward(&self, call: Call<'_>) -> Result<Answer, Failure> {
+        let origin = hold::origin(&call.request.url);
+        let now = SystemTime::now();
+        if let Some(origin) = &origin {
+            let mut down = self.down.lock().unwrap_or_else(PoisonError::into_inner);
+            match down.get(origin) {
+                Some((until, reason)) if *until > now => {
+                    return Err(Failure::Held {
+                        message: format!(
+                            "{origin} could not be reached a moment ago ({reason}); it is not \
+                             asked again until it may have recovered"
+                        ),
+                        until: *until,
+                    });
+                }
+                Some(_) => {
+                    down.remove(origin);
+                }
+                None => {}
+            }
+        }
+        let answer = self.send(call).await;
+        if let (Err(Failure::Unreachable(reason)), Some(origin)) = (&answer, origin) {
+            let until = SystemTime::now() + call.route.fetch.connect_timeout.0;
+            let mut down = self.down.lock().unwrap_or_else(PoisonError::into_inner);
+            if down.len() >= MAX_DOWN {
+                down.retain(|_, (until, _)| *until > now);
+            }
+            down.insert(origin, (until, reason.clone()));
+        }
+        answer
     }
 
     /// [`Client::send`], unless the request's origin is held: then nothing is sent. An answer
