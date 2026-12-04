@@ -32,11 +32,23 @@ each plugin feature alone and the default set), `test` (cargo test), the
 workflow linters `lint:actions` (actionlint, with shellcheck), `lint:zizmor` and `lint:pinact`
 (every action pinned to a commit SHA), `lint:k8s` (kubeconform and `helm lint` over the
 Kubernetes manifests in `docs/examples` and the Helm chart), `lint:docker` (hadolint over the
-`Dockerfile`), and `audit` (cargo audit over `Cargo.lock`: a known vulnerability or warning fails,
+`Dockerfile`), `lint:openapi` (vacuum over the generated OpenAPI golden files), `lint:loc` (file
+size, below), and `audit` (cargo audit over `Cargo.lock`: a known vulnerability or warning fails,
 ignores go in `.cargo/audit.toml` with their reason and a revisit date; it fetches the advisory
 database, falling back to a copy updated within three days). `mise run audit:bin <path>` checks a
 built binary's embedded dependency list (cargo auditable); the image workflow runs it as its
 release gate.
+**File size** (`lint:loc`, `scripts/loc-gate.sh`): no `.rs` file may exceed 1000 lines, counted raw
+(`wc -l`: blank and comment lines count, since a reader scrolls through them and they cannot be used
+to game the count). Other files (docs, golden files, lockfiles) are exempt. Files that were already
+over the limit are listed in `.loc-allowlist` with their line count, which they may not grow past;
+the list only shrinks. A file grows past its count: split what you are adding into its own module,
+or the lead raises the count with the reason in the commit message (`mise run lint:loc:reseed`
+rewrites every listed count from the tree, dropping files now within the limit; it never adds one).
+A listed file now within the limit: the task says so, and its entry is removed. Split by
+responsibility into well-named modules, each with a doc comment saying what it owns (never arbitrary
+chunks or `part2.rs`), as pure moves with the fewest visibility changes, and keep
+`cargo test -- --list` identical before and after.
 Miri is not part of the gate (it is slow): `mise run test:miri` runs the pure unit tests under
 Miri on a date-pinned nightly (`mise.toml`, carrying `miri` and `rust-src`; stable stays the
 default for everything else), and `.github/workflows/miri.yml` runs it once a day on main
