@@ -1,5 +1,8 @@
-//! A fake of Cloudflare's API (v4), in process, for the tests: one zone, its TXT records, and the
-//! calls the provider makes, answered with Cloudflare's envelope and error codes.
+//! A fake of Cloudflare's API (v4), in process, for the tests (and other crates' tests, with the
+//! feature `testing`): one zone, the only one its token can see, its TXT records, and the calls
+//! the provider makes, answered with Cloudflare's envelope and error codes. A hook
+//! ([`FakeCloudflare::on_change`]) hands every change to a test, so a fake DNS server can serve
+//! the records.
 
 use std::collections::HashMap;
 use std::convert::Infallible;
@@ -26,12 +29,41 @@ struct Record {
     content: String,
 }
 
-#[derive(Debug, Default)]
+/// What [`FakeCloudflare::on_change`] calls.
+type Hook = Arc<dyn Fn(&str, Vec<String>) + Send + Sync>;
+
+#[derive(Default)]
 struct State {
     records: Vec<Record>,
     next: u64,
-    /// Calls by method and path, for tests that check what was asked.
+    /// Calls by method, path and query, for tests that check what was asked.
     calls: Vec<String>,
+    hook: Option<Hook>,
+}
+
+impl State {
+    /// Hands the values now at `name` to the hook.
+    fn changed(&self, name: &str) {
+        if let Some(hook) = &self.hook {
+            hook(
+                name,
+                self.records
+                    .iter()
+                    .filter(|r| r.name == name)
+                    .map(|r| r.content.trim_matches('"').to_owned())
+                    .collect(),
+            );
+        }
+    }
+}
+
+impl std::fmt::Debug for State {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("State")
+            .field("records", &self.records)
+            .field("calls", &self.calls)
+            .finish_non_exhaustive()
+    }
 }
 
 /// A running fake.
@@ -77,6 +109,11 @@ fn query(uri: &http::Uri) -> HashMap<String, String> {
 
 impl FakeCloudflare {
     /// Starts a fake holding `zone` (no trailing dot).
+    ///
+    /// # Panics
+    ///
+    /// If it cannot bind.
+    #[must_use]
     pub fn start(zone: &str) -> Self {
         let (port, listener) = FakePort::bind();
         let state = Arc::new(Mutex::new(State::default()));
@@ -108,7 +145,17 @@ impl FakeCloudflare {
         fake
     }
 
+    /// Calls `hook` with a name (without its dot) and the TXT values there (unquoted) after
+    /// every change at that name.
+    pub fn on_change(&self, hook: impl Fn(&str, Vec<String>) + Send + Sync + 'static) {
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .hook = Some(Arc::new(hook));
+    }
+
     /// The TXT values at `name` (with or without its dot), unquoted.
+    #[must_use]
     pub fn values(&self, name: &str) -> Vec<String> {
         let name = name.trim_end_matches('.');
         self.state
@@ -122,6 +169,7 @@ impl FakeCloudflare {
     }
 
     /// The records' content at `name` as sent, quotes and all.
+    #[must_use]
     pub fn contents(&self, name: &str) -> Vec<String> {
         let name = name.trim_end_matches('.');
         self.state
@@ -134,7 +182,8 @@ impl FakeCloudflare {
             .collect()
     }
 
-    /// The calls made so far, as `METHOD /path`.
+    /// The calls made so far, as `METHOD /path` or `METHOD /path?query`.
+    #[must_use]
     pub fn calls(&self) -> Vec<String> {
         self.state
             .lock()
@@ -150,6 +199,7 @@ impl FakeCloudflare {
     }
 
     /// The zone it holds.
+    #[must_use]
     pub fn zone(&self) -> &str {
         &self.zone
     }
@@ -170,7 +220,7 @@ async fn handle(
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .calls
-        .push(format!("{} {path}", parts.method));
+        .push(format!("{} {}", parts.method, parts.uri));
     let token = parts
         .headers
         .get(http::header::AUTHORIZATION)
@@ -219,6 +269,7 @@ async fn handle(
                 name: name.to_owned(),
                 content: content.to_owned(),
             });
+            state.changed(name);
             ok(&json!({"id": id, "type": "TXT", "name": name, "content": content}))
         }
         (Method::GET, p) if p == records => {
@@ -233,13 +284,12 @@ async fn handle(
         }
         (Method::DELETE, p) if p.starts_with(&format!("{records}/")) => {
             let id = &p[records.len() + 1..];
-            let before = state.records.len();
-            state.records.retain(|r| r.id != id);
-            if state.records.len() == before {
-                error(StatusCode::NOT_FOUND, 81044, "Record does not exist.")
-            } else {
-                ok(&json!({"id": id}))
-            }
+            let Some(gone) = state.records.iter().position(|r| r.id == id) else {
+                return error(StatusCode::NOT_FOUND, 81044, "Record does not exist.");
+            };
+            let gone = state.records.remove(gone);
+            state.changed(&gone.name);
+            ok(&json!({"id": id}))
         }
         _ => error(StatusCode::NOT_FOUND, 7003, "Could not route to the path"),
     }

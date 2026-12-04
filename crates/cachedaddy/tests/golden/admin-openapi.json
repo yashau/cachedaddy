@@ -1,0 +1,1293 @@
+{
+  "components": {
+    "schemas": {
+      "CacheSummary": {
+        "additionalProperties": false,
+        "description": "One cache: its storage and objects now (configured caches only) and its counts per window.",
+        "properties": {
+          "24h": {
+            "$ref": "#/components/schemas/Counts"
+          },
+          "30d": {
+            "$ref": "#/components/schemas/Counts"
+          },
+          "7d": {
+            "$ref": "#/components/schemas/Counts"
+          },
+          "cache": {
+            "description": "the cache's name",
+            "type": "string"
+          },
+          "configured": {
+            "description": "whether it is in the configuration now",
+            "type": "boolean"
+          },
+          "ecosystem": {
+            "description": "its protocol, `null` for a cache no longer configured",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "objects": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "storage_bytes": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "cache",
+          "ecosystem",
+          "configured"
+        ],
+        "type": "object"
+      },
+      "Counts": {
+        "additionalProperties": false,
+        "description": "What a cache, group or client did over a window or in a bucket. `upstream_bytes`, `upstream_errors`, `evictions` and `storage_bytes` are counted per cache only.",
+        "properties": {
+          "bytes_served": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "coalesced": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "errors": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "evictions": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "hits": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "misses": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "negative": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "requests": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "revalidated": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "stale": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "storage_bytes": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "upstream_bytes": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "upstream_errors": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "bytes_served",
+          "coalesced",
+          "errors",
+          "evictions",
+          "hits",
+          "misses",
+          "negative",
+          "requests",
+          "revalidated",
+          "stale",
+          "upstream_bytes",
+          "upstream_errors"
+        ],
+        "type": "object"
+      },
+      "Error": {
+        "additionalProperties": false,
+        "description": "An error.",
+        "properties": {
+          "error": {
+            "description": "what went wrong",
+            "type": "string"
+          }
+        },
+        "required": [
+          "error"
+        ],
+        "type": "object"
+      },
+      "Point": {
+        "additionalProperties": false,
+        "description": "One bucket of a series.",
+        "properties": {
+          "bytes_served": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "coalesced": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "errors": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "evictions": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "hits": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "misses": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "negative": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "requests": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "revalidated": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "stale": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "start": {
+            "description": "the bucket's start",
+            "format": "date-time",
+            "type": "string"
+          },
+          "storage_bytes": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "upstream_bytes": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "upstream_errors": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "start",
+          "bytes_served",
+          "coalesced",
+          "errors",
+          "evictions",
+          "hits",
+          "misses",
+          "negative",
+          "requests",
+          "revalidated",
+          "stale",
+          "upstream_bytes",
+          "upstream_errors"
+        ],
+        "type": "object"
+      },
+      "PurgeStopped": {
+        "additionalProperties": false,
+        "description": "A purge that stopped part way: what it dropped before; nothing is applied in part, so purging again finishes it.",
+        "properties": {
+          "cache": {
+            "description": "the cache",
+            "type": "string"
+          },
+          "error": {
+            "description": "what stopped it",
+            "type": "string"
+          },
+          "prefix": {
+            "description": "the key prefix",
+            "type": "string"
+          },
+          "purged": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "error",
+          "cache",
+          "prefix",
+          "purged"
+        ],
+        "type": "object"
+      },
+      "Purged": {
+        "additionalProperties": false,
+        "description": "`POST /purge`: the entries dropped, and those kept because a reader held them.",
+        "properties": {
+          "cache": {
+            "description": "the cache",
+            "type": "string"
+          },
+          "in_use": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "prefix": {
+            "description": "the key prefix",
+            "type": "string"
+          },
+          "purged": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "cache",
+          "prefix",
+          "purged",
+          "in_use"
+        ],
+        "type": "object"
+      },
+      "Series": {
+        "additionalProperties": false,
+        "description": "`GET /stats?period=hour|day`: one point per bucket, zeros included.",
+        "properties": {
+          "bucket_seconds": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "cache": {
+            "description": "the cache asked for, if any",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "client": {
+            "description": "the named client asked for, if any",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "from": {
+            "description": "the first bucket's start",
+            "format": "date-time",
+            "type": "string"
+          },
+          "group": {
+            "description": "the group asked for, if any",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "period": {
+            "enum": [
+              "hour",
+              "day"
+            ],
+            "type": "string"
+          },
+          "points": {
+            "items": {
+              "$ref": "#/components/schemas/Point"
+            },
+            "type": "array"
+          },
+          "to": {
+            "description": "the last bucket's start",
+            "format": "date-time",
+            "type": "string"
+          }
+        },
+        "required": [
+          "period",
+          "bucket_seconds",
+          "from",
+          "to",
+          "cache",
+          "group",
+          "client",
+          "points"
+        ],
+        "type": "object"
+      },
+      "Summary": {
+        "additionalProperties": false,
+        "description": "`GET /stats`: every cache's counts over the last 24 hours, 7 and 30 days.",
+        "properties": {
+          "bucket_seconds": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "caches": {
+            "items": {
+              "$ref": "#/components/schemas/CacheSummary"
+            },
+            "type": "array"
+          },
+          "generated_at": {
+            "description": "when it was made",
+            "format": "date-time",
+            "type": "string"
+          },
+          "total": {
+            "$ref": "#/components/schemas/Total"
+          }
+        },
+        "required": [
+          "generated_at",
+          "bucket_seconds",
+          "caches",
+          "total"
+        ],
+        "type": "object"
+      },
+      "Top": {
+        "additionalProperties": false,
+        "description": "`GET /stats/top`: the most first, ties by cache and name.",
+        "properties": {
+          "by": {
+            "enum": [
+              "group",
+              "client"
+            ],
+            "type": "string"
+          },
+          "cache": {
+            "description": "the cache asked for, if any",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/TopItem"
+            },
+            "type": "array"
+          },
+          "sort": {
+            "description": "the count ranked by",
+            "type": "string"
+          },
+          "window": {
+            "enum": [
+              "24h",
+              "7d",
+              "30d"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "by",
+          "window",
+          "sort",
+          "cache",
+          "items"
+        ],
+        "type": "object"
+      },
+      "TopItem": {
+        "additionalProperties": false,
+        "description": "One group or named client and its counts over the window; a group also with its storage and objects now.",
+        "properties": {
+          "bytes_served": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "cache": {
+            "description": "the cache",
+            "type": "string"
+          },
+          "coalesced": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "errors": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "evictions": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "hits": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "misses": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "name": {
+            "description": "the group or the named client",
+            "type": "string"
+          },
+          "negative": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "objects": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "requests": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "revalidated": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "stale": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "storage_bytes": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "upstream_bytes": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "upstream_errors": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "cache",
+          "name",
+          "bytes_served",
+          "coalesced",
+          "errors",
+          "evictions",
+          "hits",
+          "misses",
+          "negative",
+          "requests",
+          "revalidated",
+          "stale",
+          "upstream_bytes",
+          "upstream_errors"
+        ],
+        "type": "object"
+      },
+      "Total": {
+        "additionalProperties": false,
+        "description": "Every cache together: `storage_bytes` counts every blob once, orphans included; `storage_bytes_cached` adds up the caches' sizes.",
+        "properties": {
+          "24h": {
+            "$ref": "#/components/schemas/Counts"
+          },
+          "30d": {
+            "$ref": "#/components/schemas/Counts"
+          },
+          "7d": {
+            "$ref": "#/components/schemas/Counts"
+          },
+          "objects": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "storage_bytes": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "storage_bytes_cached": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "24h",
+          "30d",
+          "7d",
+          "objects",
+          "storage_bytes",
+          "storage_bytes_cached"
+        ],
+        "type": "object"
+      }
+    },
+    "securitySchemes": {
+      "basic": {
+        "description": "a user name and a password or token; a token alone as the password (any user name) or as the user name (no password)",
+        "scheme": "basic",
+        "type": "http"
+      },
+      "bearer": {
+        "description": "a token; cargo sends its token with no scheme word, which is read the same",
+        "scheme": "bearer",
+        "type": "http"
+      }
+    }
+  },
+  "externalDocs": {
+    "description": "cachedaddy",
+    "url": "https://github.com/yashau/cachedaddy/blob/main/docs/design.md#observability"
+  },
+  "info": {
+    "description": "The admin listener: local by default and behind `[admin] allow`. `[admin] auth` guards every endpoint but the probes.",
+    "license": {
+      "identifier": "MIT",
+      "name": "MIT"
+    },
+    "summary": "Probes, metrics, the stats history and purges",
+    "title": "cachedaddy admin API",
+    "version": "1"
+  },
+  "openapi": "3.1.0",
+  "paths": {
+    "/livez": {
+      "get": {
+        "operationId": "livez",
+        "responses": {
+          "200": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "alive: `ok`"
+          }
+        },
+        "summary": "Liveness: the process answers",
+        "tags": [
+          "probes"
+        ]
+      }
+    },
+    "/metrics": {
+      "get": {
+        "operationId": "metrics",
+        "responses": {
+          "200": {
+            "content": {
+              "text/plain; version=0.0.4": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "the metrics"
+          },
+          "401": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "no credentials, or refused ones (with a `Basic` challenge)"
+          },
+          "429": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "too many refused credentials from this address"
+          },
+          "500": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "the metrics cannot be rendered"
+          },
+          "503": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "the credentials cannot be checked now"
+          }
+        },
+        "security": [
+          {
+            "basic": []
+          },
+          {
+            "bearer": []
+          }
+        ],
+        "summary": "The process's metrics, for Prometheus",
+        "tags": [
+          "admin"
+        ]
+      }
+    },
+    "/openapi": {
+      "get": {
+        "operationId": "openapi",
+        "responses": {
+          "200": {
+            "content": {
+              "text/html": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "the page"
+          },
+          "401": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "no credentials, or refused ones (with a `Basic` challenge)"
+          },
+          "429": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "too many refused credentials from this address"
+          },
+          "503": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "the credentials cannot be checked now"
+          }
+        },
+        "security": [
+          {
+            "basic": []
+          },
+          {
+            "bearer": []
+          }
+        ],
+        "summary": "This document as a page",
+        "tags": [
+          "admin"
+        ]
+      }
+    },
+    "/openapi.json": {
+      "get": {
+        "operationId": "openapi-json",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            },
+            "description": "the document"
+          },
+          "401": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "no credentials, or refused ones (with a `Basic` challenge)"
+          },
+          "429": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "too many refused credentials from this address"
+          },
+          "503": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "the credentials cannot be checked now"
+          }
+        },
+        "security": [
+          {
+            "basic": []
+          },
+          {
+            "bearer": []
+          }
+        ],
+        "summary": "This document: the admin API, OpenAPI 3.1",
+        "tags": [
+          "admin"
+        ]
+      }
+    },
+    "/purge": {
+      "post": {
+        "operationId": "purge",
+        "parameters": [
+          {
+            "description": "one cache's rows only",
+            "in": "query",
+            "name": "cache",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "the key prefix: every entry of the cache whose key starts with it; empty for all",
+            "in": "query",
+            "name": "prefix",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Purged"
+                }
+              }
+            },
+            "description": "the entries dropped, and those in use kept"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "a missing, bad or unknown parameter"
+          },
+          "401": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "no credentials, or refused ones (with a `Basic` challenge)"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "`[admin] auth` is not set, so nobody may purge"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "no such cache"
+          },
+          "429": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "too many refused credentials from this address"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PurgeStopped"
+                }
+              }
+            },
+            "description": "the metadata store failed; purge again"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "oneOf": [
+                    {
+                      "$ref": "#/components/schemas/Error"
+                    },
+                    {
+                      "$ref": "#/components/schemas/PurgeStopped"
+                    }
+                  ]
+                }
+              }
+            },
+            "description": "the evictor is not running yet, or the metadata store is unavailable; purge again"
+          }
+        },
+        "security": [
+          {
+            "basic": []
+          },
+          {
+            "bearer": []
+          }
+        ],
+        "summary": "Drops a cache's entries whose keys start with a prefix (every entry for an empty prefix); needs `[admin] auth`, and is logged",
+        "tags": [
+          "admin"
+        ]
+      }
+    },
+    "/readyz": {
+      "get": {
+        "operationId": "readyz",
+        "responses": {
+          "200": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "ready: `ok`"
+          },
+          "503": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "not ready"
+          }
+        },
+        "summary": "Readiness: started, not draining, and the blob store answers its probe",
+        "tags": [
+          "probes"
+        ]
+      }
+    },
+    "/startupz": {
+      "get": {
+        "operationId": "startupz",
+        "responses": {
+          "200": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "started: `ok`"
+          },
+          "503": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "still starting"
+          }
+        },
+        "summary": "Startup: every listener is bound and serving",
+        "tags": [
+          "probes"
+        ]
+      }
+    },
+    "/stats": {
+      "get": {
+        "operationId": "stats",
+        "parameters": [
+          {
+            "description": "a series of hourly or daily buckets in place of the summary",
+            "in": "query",
+            "name": "period",
+            "required": false,
+            "schema": {
+              "enum": [
+                "hour",
+                "day"
+              ],
+              "type": "string"
+            }
+          },
+          {
+            "description": "the first bucket: RFC 3339, a date, or seconds since the epoch (default: 24 hours or 30 days before `to`)",
+            "in": "query",
+            "name": "from",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "the last bucket, as `from` (default: the current one)",
+            "in": "query",
+            "name": "to",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "one cache's rows only",
+            "in": "query",
+            "name": "cache",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "one stats group's rows (a package, image, module...) in place of the caches'",
+            "in": "query",
+            "name": "group",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "one named client's rows in place of the caches'",
+            "in": "query",
+            "name": "client",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "oneOf": [
+                    {
+                      "$ref": "#/components/schemas/Summary"
+                    },
+                    {
+                      "$ref": "#/components/schemas/Series"
+                    }
+                  ]
+                }
+              }
+            },
+            "description": "the summary, or with `period` a series"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "a bad or unknown parameter"
+          },
+          "401": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "no credentials, or refused ones (with a `Basic` challenge)"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "the stats history is not running"
+          },
+          "429": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "too many refused credentials from this address"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "the metadata store failed"
+          },
+          "503": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "the credentials cannot be checked now"
+          }
+        },
+        "security": [
+          {
+            "basic": []
+          },
+          {
+            "bearer": []
+          }
+        ],
+        "summary": "The stats history: every cache's counts over 24 hours, 7 and 30 days; with `period`, a series of one point per bucket",
+        "tags": [
+          "admin"
+        ]
+      }
+    },
+    "/stats/top": {
+      "get": {
+        "operationId": "stats-top",
+        "parameters": [
+          {
+            "description": "rank groups or named clients (default `group`)",
+            "in": "query",
+            "name": "by",
+            "required": false,
+            "schema": {
+              "enum": [
+                "group",
+                "client"
+              ],
+              "type": "string"
+            }
+          },
+          {
+            "description": "the window counted (default `24h`)",
+            "in": "query",
+            "name": "window",
+            "required": false,
+            "schema": {
+              "enum": [
+                "24h",
+                "7d",
+                "30d"
+              ],
+              "type": "string"
+            }
+          },
+          {
+            "description": "the count ranked by (default `requests`); `storage_bytes` and `objects` rank groups by what they hold now",
+            "in": "query",
+            "name": "sort",
+            "required": false,
+            "schema": {
+              "enum": [
+                "bytes_served",
+                "coalesced",
+                "errors",
+                "evictions",
+                "hits",
+                "misses",
+                "negative",
+                "requests",
+                "revalidated",
+                "stale",
+                "upstream_bytes",
+                "upstream_errors",
+                "storage_bytes",
+                "objects"
+              ],
+              "type": "string"
+            }
+          },
+          {
+            "description": "the most items (default 20)",
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "maximum": 1000,
+              "minimum": 1,
+              "type": "integer"
+            }
+          },
+          {
+            "description": "one cache's rows only",
+            "in": "query",
+            "name": "cache",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Top"
+                }
+              }
+            },
+            "description": "the ranking, most first"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "a bad or unknown parameter"
+          },
+          "401": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "no credentials, or refused ones (with a `Basic` challenge)"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "the stats history is not running"
+          },
+          "429": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "too many refused credentials from this address"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "the metadata store failed"
+          },
+          "503": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "the credentials cannot be checked now"
+          }
+        },
+        "security": [
+          {
+            "basic": []
+          },
+          {
+            "bearer": []
+          }
+        ],
+        "summary": "The groups or named clients with the most of one count over a window, or the groups holding the most now",
+        "tags": [
+          "admin"
+        ]
+      }
+    }
+  },
+  "tags": [
+    {
+      "description": "Health, for the kubelet and systemd; never behind credentials.",
+      "name": "probes"
+    },
+    {
+      "description": "Metrics, the stats history, purges and this document.",
+      "name": "admin"
+    }
+  ]
+}

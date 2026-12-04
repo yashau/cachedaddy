@@ -32,13 +32,19 @@ webpki-roots.workspace = true
 x509-parser.workspace = true
 
 [dev-dependencies]
+# ACME-shaped challenge values.
+cachedaddy-conformance.workspace = true
+# Fakes of the providers' services, for a challenge name CNAMEd into a zone of its own.
+cachedaddy-dns-cloudflare = { workspace = true, features = ["testing"] }
 cachedaddy-dns-rfc2136 = { workspace = true, features = ["testing"] }
+cachedaddy-dns-route53 = { workspace = true, features = ["testing"] }
 cachedaddy-meta-redb.workspace = true
 opentelemetry_sdk = { workspace = true, features = ["metrics"] }
 rcgen = { workspace = true, features = ["crypto", "pem", "ring"] }
 tempfile.workspace = true
 tokio = { workspace = true, features = ["io-util", "rt-multi-thread"] }
 tokio-rustls = { workspace = true, features = ["ring", "tls12"] }
+toml.workspace = true
 tracing-subscriber = { workspace = true, features = ["env-filter", "fmt"] }
 
 [lints]

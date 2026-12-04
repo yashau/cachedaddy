@@ -23,6 +23,7 @@
 
 mod azure;
 mod config;
+mod describe;
 mod sign;
 mod twirp;
 
@@ -385,6 +386,10 @@ fn http_date(secs: u64) -> String {
 }
 
 impl cachedaddy_api::Protocol for Actions {
+    fn describe(&self, base: &cachedaddy_api::ClientBase) -> cachedaddy_api::Description {
+        describe::describe(base)
+    }
+
     fn classify(&self, request: &Request) -> Result<Plan> {
         let refuse = |allowed: &str| {
             Err(Error::Unsupported(format!(

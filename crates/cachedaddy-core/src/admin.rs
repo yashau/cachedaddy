@@ -1,7 +1,11 @@
 //! The admin listener's endpoints: `/livez`, `/readyz`, `/startupz` (R40), `/metrics`, the
-//! stats API, `/stats` and `/stats/top` (R38; see `crate::stats`), and `POST /purge`, which drops
-//! a cache's entries by key prefix. With `[admin] auth`, every endpoint but the probes needs a
+//! stats API, `/stats` and `/stats/top` (R38; see `crate::stats`), `POST /purge`, which drops
+//! a cache's entries by key prefix, and the admin API's own description, `/openapi.json` and
+//! `/openapi` (see `crate::docs`). With `[admin] auth`, every endpoint but the probes needs a
 //! credential one of those schemes allows (R43); `/purge` is refused without it.
+//!
+//! [`ROUTES`] lists every endpoint once: the listener answers only what it lists, and the
+//! `OpenAPI` document is generated from it.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
@@ -18,7 +22,7 @@ use crate::evict::{PurgeFailed, Purger};
 use crate::handler::Response;
 use crate::listener::{Conn, Service};
 use crate::net::allowed;
-use crate::settings::AuthFailures;
+use crate::settings::{AuthFailures, Docs};
 
 /// How long `/readyz` waits for the blob store's probe before it answers 503.
 pub const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
@@ -98,6 +102,8 @@ pub(crate) struct Admin {
     failures: Arc<Failures>,
     /// What `/purge` drops entries with, once the evictor is built.
     purger: OnceLock<Purger>,
+    /// Whether `/openapi.json` and `/openapi` are served (`[docs] openapi`, read at start).
+    docs: Docs,
 }
 
 impl Admin {
@@ -106,6 +112,7 @@ impl Admin {
         metrics: Arc<crate::metrics::Metrics>,
         auth: Vec<Arc<dyn AuthScheme>>,
         auth_failures: AuthFailures,
+        docs: Docs,
     ) -> Self {
         Self {
             health,
@@ -114,12 +121,18 @@ impl Admin {
             auth_failures,
             failures: Arc::default(),
             purger: OnceLock::new(),
+            docs,
         }
     }
 
     /// Lets `/purge` drop entries with `purger`. Set once; a later call is ignored.
     pub(crate) fn set_purger(&self, purger: Purger) {
         let _ = self.purger.set(purger);
+    }
+
+    /// The documents it serves, as `[docs]` was at start.
+    pub(crate) fn docs(&self) -> Docs {
+        self.docs
     }
 
     /// Replaces the auth schemes' instances (a reload's, rebuilt from the same names).
@@ -240,8 +253,12 @@ impl Service for Admin {
         if !allowed(&conn.settings.allow, conn.peer.ip()) {
             return ready(plain(StatusCode::FORBIDDEN, "forbidden\n"));
         }
+        // A path it does not serve is 404 once past the credentials, as any other.
+        let route = ROUTES
+            .iter()
+            .find(|route| route.path == request.uri().path() && route.on(self.docs));
         // `/purge` is the one endpoint that changes anything, so the one that takes a POST.
-        let purging = request.uri().path() == "/purge";
+        let purging = route.is_some_and(|route| route.method == AdminMethod::Post);
         let (method, allow) = if purging {
             (request.method() == Method::POST, "POST")
         } else {
@@ -258,13 +275,13 @@ impl Service for Admin {
             return ready(response);
         }
         // The probes never need credentials: the kubelet and systemd send none.
-        match request.uri().path() {
-            "/livez" => return ready(probe(true)),
-            "/readyz" => {
+        match route.map(|route| route.path) {
+            Some("/livez") => return ready(probe(true)),
+            Some("/readyz") => {
                 let health = Arc::clone(&self.health);
                 return Box::pin(async move { probe(health.check().await) });
             }
-            "/startupz" => return ready(probe(self.health.started())),
+            Some("/startupz") => return ready(probe(self.health.started())),
             _ => {}
         }
         let schemes = self.schemes();
@@ -276,6 +293,8 @@ impl Service for Admin {
         let client = conn.peer.ip();
         let authorization = request.headers().get(header::AUTHORIZATION).cloned();
         let purger = self.purger.get().cloned();
+        let configured = !schemes.is_empty();
+        let (served, docs) = (route.is_some(), self.docs);
         Box::pin(async move {
             let principal =
                 match authenticate(&schemes, (limit, &failures), client, authorization.as_ref())
@@ -294,7 +313,10 @@ impl Service for Admin {
                 };
                 return purge(purger.as_ref(), &principal, client, query.as_deref()).await;
             }
-            endpoint(&metrics, &path, query.as_deref()).await
+            if !served {
+                return not_found(docs);
+            }
+            endpoint(&metrics, &path, query.as_deref(), configured).await
         })
     }
 }
@@ -392,11 +414,25 @@ async fn purge(
 }
 
 /// The parameters `/purge` takes.
-const PURGE_PARAMS: [&str; 2] = ["cache", "prefix"];
+pub(crate) const PURGE_PARAMS: [&str; 2] = ["cache", "prefix"];
 
-/// `/metrics`, the stats API, or 404.
-async fn endpoint(metrics: &crate::metrics::Metrics, path: &str, query: Option<&str>) -> Response {
+/// `/metrics`, the stats API, the admin API's description, or 404. `auth` says whether `[admin]
+/// auth` is set, for the description.
+async fn endpoint(
+    metrics: &crate::metrics::Metrics,
+    path: &str,
+    query: Option<&str>,
+    auth: bool,
+) -> Response {
     match path {
+        "/openapi.json" => crate::docs::document(
+            crate::docs::json(&crate::docs::admin_openapi(auth)),
+            "application/json",
+        ),
+        "/openapi" => crate::docs::document(
+            crate::docs::page(&crate::docs::admin_openapi(auth)),
+            "text/html; charset=utf-8",
+        ),
         "/metrics" => match metrics.render() {
             Ok(body) => text(
                 StatusCode::OK,
@@ -409,19 +445,248 @@ async fn endpoint(metrics: &crate::metrics::Metrics, path: &str, query: Option<&
             }
         },
         "/stats" | "/stats/top" => stats_answer(metrics.stats(), path == "/stats/top", query).await,
-        _ => plain(
-            StatusCode::NOT_FOUND,
-            "not found: the admin listener serves /livez, /readyz, /startupz, /metrics, /stats, \
-             /stats/top and POST /purge\n",
-        ),
+        _ => not_found(Docs::default()),
     }
 }
 
+/// The 404 for a path the admin listener does not serve, naming those it does.
+fn not_found(docs: Docs) -> Response {
+    let served: Vec<String> = ROUTES
+        .iter()
+        .filter(|route| route.on(docs))
+        .map(|route| match route.method {
+            AdminMethod::Get => route.path.to_owned(),
+            AdminMethod::Post => format!("POST {}", route.path),
+        })
+        .collect();
+    text(
+        StatusCode::NOT_FOUND,
+        format!(
+            "not found: the admin listener serves {}\n",
+            served.join(", ")
+        ),
+        "text/plain; charset=utf-8",
+    )
+}
+
+/// How an admin endpoint is asked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AdminMethod {
+    /// `GET` and `HEAD`.
+    Get,
+    /// `POST` alone.
+    Post,
+}
+
+/// What an admin endpoint answers with one status.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Answer {
+    /// Plain text.
+    Text,
+    /// Prometheus's text exposition format.
+    Metrics,
+    /// JSON, by the name of its schema in [`crate::docs::schema`].
+    Json(&'static str),
+    /// JSON, one of two schemas.
+    Either(&'static str, &'static str),
+    /// An `OpenAPI` document.
+    Spec,
+    /// An HTML page.
+    Html,
+}
+
+/// One admin endpoint, as the listener serves it and its `OpenAPI` document describes it.
+#[derive(Debug)]
+pub(crate) struct AdminRoute {
+    /// The path.
+    pub(crate) path: &'static str,
+    /// How it is asked.
+    pub(crate) method: AdminMethod,
+    /// Whether `[admin] auth`, when set, guards it (every endpoint but the probes).
+    pub(crate) guarded: bool,
+    /// Whether it is one of the documents `[docs] openapi` turns off.
+    pub(crate) document: bool,
+    /// What it does.
+    pub(crate) summary: &'static str,
+    /// The query parameters it takes, each described by [`crate::docs::schema::parameter`].
+    pub(crate) parameters: &'static [&'static str],
+    /// Its answers: status, what it means, and the body.
+    pub(crate) answers: &'static [(u16, &'static str, Answer)],
+}
+
+impl AdminRoute {
+    /// Whether the listener serves it under `docs`.
+    pub(crate) fn on(&self, docs: Docs) -> bool {
+        !self.document || docs.openapi
+    }
+}
+
+/// The answers of an endpoint `[admin] auth` guards, besides its own.
+pub(crate) const GUARD_ANSWERS: [(u16, &str, Answer); 3] = [
+    (
+        401,
+        "no credentials, or refused ones (with a `Basic` challenge)",
+        Answer::Text,
+    ),
+    (
+        429,
+        "too many refused credentials from this address",
+        Answer::Text,
+    ),
+    (503, "the credentials cannot be checked now", Answer::Text),
+];
+
+/// Every admin endpoint.
+pub(crate) const ROUTES: [AdminRoute; 9] = [
+    AdminRoute {
+        path: "/livez",
+        method: AdminMethod::Get,
+        guarded: false,
+        document: false,
+        summary: "Liveness: the process answers",
+        parameters: &[],
+        answers: &[(200, "alive: `ok`", Answer::Text)],
+    },
+    AdminRoute {
+        path: "/readyz",
+        method: AdminMethod::Get,
+        guarded: false,
+        document: false,
+        summary: "Readiness: started, not draining, and the blob store answers its probe",
+        parameters: &[],
+        answers: &[
+            (200, "ready: `ok`", Answer::Text),
+            (503, "not ready", Answer::Text),
+        ],
+    },
+    AdminRoute {
+        path: "/startupz",
+        method: AdminMethod::Get,
+        guarded: false,
+        document: false,
+        summary: "Startup: every listener is bound and serving",
+        parameters: &[],
+        answers: &[
+            (200, "started: `ok`", Answer::Text),
+            (503, "still starting", Answer::Text),
+        ],
+    },
+    AdminRoute {
+        path: "/metrics",
+        method: AdminMethod::Get,
+        guarded: true,
+        document: false,
+        summary: "The process's metrics, for Prometheus",
+        parameters: &[],
+        answers: &[
+            (200, "the metrics", Answer::Metrics),
+            (500, "the metrics cannot be rendered", Answer::Text),
+        ],
+    },
+    AdminRoute {
+        path: "/stats",
+        method: AdminMethod::Get,
+        guarded: true,
+        document: false,
+        summary: "The stats history: every cache's counts over 24 hours, 7 and 30 days; with \
+                  `period`, a series of one point per bucket",
+        parameters: &SERIES_PARAMS,
+        answers: &[
+            (
+                200,
+                "the summary, or with `period` a series",
+                Answer::Either("Summary", "Series"),
+            ),
+            (400, "a bad or unknown parameter", Answer::Json("Error")),
+            (
+                404,
+                "the stats history is not running",
+                Answer::Json("Error"),
+            ),
+            (500, "the metadata store failed", Answer::Json("Error")),
+        ],
+    },
+    AdminRoute {
+        path: "/stats/top",
+        method: AdminMethod::Get,
+        guarded: true,
+        document: false,
+        summary: "The groups or named clients with the most of one count over a window, or the \
+                  groups holding the most now",
+        parameters: &TOP_PARAMS,
+        answers: &[
+            (200, "the ranking, most first", Answer::Json("Top")),
+            (400, "a bad or unknown parameter", Answer::Json("Error")),
+            (
+                404,
+                "the stats history is not running",
+                Answer::Json("Error"),
+            ),
+            (500, "the metadata store failed", Answer::Json("Error")),
+        ],
+    },
+    AdminRoute {
+        path: "/purge",
+        method: AdminMethod::Post,
+        guarded: true,
+        document: false,
+        summary: "Drops a cache's entries whose keys start with a prefix (every entry for an \
+                  empty prefix); needs `[admin] auth`, and is logged",
+        parameters: &PURGE_PARAMS,
+        answers: &[
+            (
+                200,
+                "the entries dropped, and those in use kept",
+                Answer::Json("Purged"),
+            ),
+            (
+                400,
+                "a missing, bad or unknown parameter",
+                Answer::Json("Error"),
+            ),
+            (
+                403,
+                "`[admin] auth` is not set, so nobody may purge",
+                Answer::Json("Error"),
+            ),
+            (404, "no such cache", Answer::Json("Error")),
+            (
+                500,
+                "the metadata store failed; purge again",
+                Answer::Json("PurgeStopped"),
+            ),
+            (
+                503,
+                "the evictor is not running yet, or the metadata store is unavailable; purge again",
+                Answer::Either("Error", "PurgeStopped"),
+            ),
+        ],
+    },
+    AdminRoute {
+        path: "/openapi.json",
+        method: AdminMethod::Get,
+        guarded: true,
+        document: true,
+        summary: "This document: the admin API, OpenAPI 3.1",
+        parameters: &[],
+        answers: &[(200, "the document", Answer::Spec)],
+    },
+    AdminRoute {
+        path: "/openapi",
+        method: AdminMethod::Get,
+        guarded: true,
+        document: true,
+        summary: "This document as a page",
+        parameters: &[],
+        answers: &[(200, "the page", Answer::Html)],
+    },
+];
+
 /// The parameters `/stats` takes; with `period` it is a series.
-const SERIES_PARAMS: [&str; 6] = ["period", "from", "to", "cache", "group", "client"];
+pub(crate) const SERIES_PARAMS: [&str; 6] = ["period", "from", "to", "cache", "group", "client"];
 
 /// The parameters `/stats/top` takes.
-const TOP_PARAMS: [&str; 5] = ["by", "window", "sort", "limit", "cache"];
+pub(crate) const TOP_PARAMS: [&str; 5] = ["by", "window", "sort", "limit", "cache"];
 
 fn json(status: StatusCode, value: &serde_json::Value) -> Response {
     let mut body = serde_json::to_vec_pretty(value).unwrap_or_default();

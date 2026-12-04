@@ -136,6 +136,15 @@ jobs:
           # saved 270 MB of its own. Only main saves it.
           cache_key: "{{cache_key_prefix}}-{{platform}}{{#if version}}-{{version}}{{/if}}{{#if install_args_hash}}-{{install_args_hash}}{{/if}}{{#if cache_period}}-p{{cache_period}}{{/if}}-${{ hashFiles('mise.lock') }}"
           cache_save: ${{ github.ref == 'refs/heads/main' }}
+          # Debug logging for the tool install, so a failed download shows each URL mise fetched
+          # and its HTTP status. On 2026-12-01 three runs of #120 failed `mise install --locked`
+          # from a cold cache: cargo-audit (and once oxipng) got a body of a few hundred bytes
+          # whose hash differed on every attempt, while the same lock installs cleanly at other
+          # times. The cause is not yet known; this is here to catch it.
+          log_level: debug
+      # mise-action exports its log level to every later step; the gate's own mise runs go
+      # back to info.
+      - run: echo "MISE_LOG_LEVEL=info" >> "$GITHUB_ENV"
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           # Only main writes the cache; PRs read it. Otherwise concurrent PRs overwrite each

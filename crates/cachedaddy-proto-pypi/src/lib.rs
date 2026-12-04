@@ -23,6 +23,7 @@
 mod accept;
 mod aged;
 mod config;
+mod describe;
 mod files;
 mod html;
 mod json;
@@ -285,6 +286,10 @@ fn normal_pattern(name: &str) -> String {
 }
 
 impl cachedaddy_api::Protocol for Pypi {
+    fn describe(&self, base: &cachedaddy_api::ClientBase) -> cachedaddy_api::Description {
+        describe::describe(base)
+    }
+
     fn classify(&self, request: &Request) -> Result<Plan> {
         if !matches!(request.method, Method::Get | Method::Head) {
             return Err(Error::Unsupported(

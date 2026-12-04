@@ -2,12 +2,13 @@
 
 use std::collections::HashMap;
 use std::fmt;
+use std::net::SocketAddr;
 use std::sync::Arc;
 
 use cachedaddy_api::{AuthScheme, CacheName, JobTokenValidator, Protocol};
 
 use crate::net::{AddrPrefix, Host, PathPrefix};
-use crate::settings::Fetch;
+use crate::settings::{Docs, Fetch};
 
 /// One cache as the router sees it: where it answers, who may use it, and its protocol.
 pub struct Route {
@@ -19,6 +20,10 @@ pub struct Route {
     pub hosts: Vec<Host>,
     /// The path it answers under on those hosts.
     pub path_prefix: PathPrefix,
+    /// The listeners it answers on, by their configured addresses (what identifies a listener
+    /// across a reload); `None` for every listener. On any other listener it does not exist: a
+    /// request there routes as if it were not configured.
+    pub listeners: Option<Vec<SocketAddr>>,
     /// Client address prefixes allowed, besides the listener's; empty allows all.
     pub allow: Vec<AddrPrefix>,
     /// The largest request body read, in bytes; larger gets 413.
@@ -43,6 +48,16 @@ pub struct Route {
     pub deny: Option<Arc<crate::deny::DenyList>>,
 }
 
+impl Route {
+    /// Whether it answers on the listener configured at `listener`.
+    #[must_use]
+    pub fn on(&self, listener: SocketAddr) -> bool {
+        self.listeners
+            .as_ref()
+            .is_none_or(|listeners| listeners.contains(&listener))
+    }
+}
+
 impl fmt::Debug for Route {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Route")
@@ -50,6 +65,7 @@ impl fmt::Debug for Route {
             .field("ecosystem", &self.ecosystem)
             .field("hosts", &self.hosts)
             .field("path_prefix", &self.path_prefix)
+            .field("listeners", &self.listeners)
             .field("allow", &self.allow)
             .field("max_request_body", &self.max_request_body)
             .field("auth", &self.auth.len())
@@ -67,6 +83,7 @@ impl fmt::Debug for Route {
 pub struct RouteTable {
     by_host: HashMap<String, Vec<Arc<Route>>>,
     caches: usize,
+    docs: Docs,
 }
 
 impl RouteTable {
@@ -98,17 +115,58 @@ impl RouteTable {
         for entries in by_host.values_mut() {
             entries.sort_by_key(|route| std::cmp::Reverse(route.path_prefix.as_str().len()));
         }
-        Ok(Self { by_host, caches })
+        Ok(Self {
+            by_host,
+            caches,
+            docs: Docs::default(),
+        })
     }
 
-    /// The cache for `host` (a name as [`Authority::host`] gives it) and `path`, and the path below its
-    /// prefix.
+    /// The table serving the documents `docs` turns on (`[docs]`; every one by default).
     #[must_use]
-    pub fn route<'p>(&self, host: &str, path: &'p str) -> Option<(&Arc<Route>, &'p str)> {
-        self.by_host
-            .get(host)?
+    pub fn with_docs(mut self, docs: Docs) -> Self {
+        self.docs = docs;
+        self
+    }
+
+    /// Which documents the client listeners serve.
+    #[must_use]
+    pub fn docs(&self) -> Docs {
+        self.docs
+    }
+
+    /// The caches answering on `host` (a name as [`Authority::host`] gives it), longest prefix
+    /// first; none for a host no cache names.
+    #[must_use]
+    pub fn on_host(&self, host: &str) -> &[Arc<Route>] {
+        self.by_host.get(host).map_or(&[], Vec::as_slice)
+    }
+
+    /// [`RouteTable::on_host`], only the caches on the listener configured at `listener`.
+    #[must_use]
+    pub fn on_listener(&self, listener: SocketAddr, host: &str) -> Vec<&Arc<Route>> {
+        self.on_host(host)
             .iter()
-            .find_map(|route| route.path_prefix.strip(path).map(|rest| (route, rest)))
+            .filter(|route| route.on(listener))
+            .collect()
+    }
+
+    /// The cache for `host` (a name as [`Authority::host`] gives it) and `path` on the listener
+    /// configured at `listener`, and the path below its prefix. A cache not on that listener is
+    /// passed over as if it were not configured, so a shorter prefix on the same host may answer.
+    #[must_use]
+    pub fn route<'p>(
+        &self,
+        listener: SocketAddr,
+        host: &str,
+        path: &'p str,
+    ) -> Option<(&Arc<Route>, &'p str)> {
+        self.by_host.get(host)?.iter().find_map(|route| {
+            if !route.on(listener) {
+                return None;
+            }
+            route.path_prefix.strip(path).map(|rest| (route, rest))
+        })
     }
 
     /// The number of caches.
@@ -184,6 +242,16 @@ impl Authority {
     #[must_use]
     pub fn host(&self) -> &str {
         &self.host
+    }
+
+    /// The same port on another host: how a client reaches an alias of a cache through the
+    /// listener it used.
+    #[must_use]
+    pub fn with_host(&self, host: &str) -> Self {
+        Self {
+            host: host.to_owned(),
+            port: self.port,
+        }
     }
 }
 

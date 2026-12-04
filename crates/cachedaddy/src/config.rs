@@ -16,8 +16,8 @@ use cachedaddy_api::{
 pub use cachedaddy_core::min_age::{Defaults as MinAgeDefaults, Settings as MinAgeSettings};
 pub use cachedaddy_core::net::{AddrPrefix, Host, PathPrefix};
 pub use cachedaddy_core::settings::{
-    Admin, Eviction, Export, Fetch, Internal, Listener, Shutdown, Spool, Stats, Tls, TlsSource,
-    Touches,
+    Admin, Docs, Eviction, Export, Fetch, Internal, Listener, Shutdown, Spool, Stats, Tls,
+    TlsSource, Touches,
 };
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -29,10 +29,11 @@ use crate::registry::{Builder, PrepareError, Registry, Slot};
 use crate::secrets::Files;
 
 /// The top-level sections.
-const SECTIONS: [&str; 21] = [
+const SECTIONS: [&str; 22] = [
     "log",
     "limits",
     "admin",
+    "docs",
     "internal",
     "shutdown",
     "handover",
@@ -54,11 +55,12 @@ const SECTIONS: [&str; 21] = [
 ];
 
 /// The keys of a `[[cache]]` table the core reads; every other key is the protocol plugin's.
-const CACHE_KEYS: [&str; 15] = [
+const CACHE_KEYS: [&str; 16] = [
     "name",
     "type",
     "hosts",
     "path_prefix",
+    "listeners",
     "allow",
     "max_size",
     "max_idle",
@@ -98,6 +100,8 @@ pub struct Config {
     pub limits: Limits,
     /// `[admin]`.
     pub admin: Admin,
+    /// `[docs]`: the documents a deployment serves about itself.
+    pub docs: Docs,
     /// `[internal]`: the listener other replicas stream in-flight fetches from; off if absent.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub internal: Option<Internal>,
@@ -345,6 +349,11 @@ pub struct CacheCommon {
     /// The path it answers under on those hosts; `/` by default.
     #[serde(default)]
     pub path_prefix: PathPrefix,
+    /// The `[[listener]]`s it answers on, by name (an unnamed listener's name is its address);
+    /// every listener when left out, which loading fills in so `check-config` shows them. On any
+    /// other listener the cache does not exist: its requests get the 404 of an unknown host.
+    #[serde(default)]
+    pub listeners: Option<Vec<String>>,
     /// Client address prefixes allowed, besides the listener's; empty allows all.
     #[serde(default)]
     pub allow: Vec<AddrPrefix>,
@@ -429,6 +438,9 @@ pub struct Loaded {
     pub config: Config,
     /// One builder per configured plugin instance.
     pub plugins: Plugins,
+    /// What is allowed but probably unwise, at a key: `check-config` prints these, and `serve`
+    /// logs them at startup and on every reload.
+    pub warnings: Vec<Problem>,
 }
 
 /// Builders for every configured plugin instance.
@@ -767,6 +779,7 @@ fn sections(mut table: Table, registry: &Registry, p: &mut Problems) -> Option<L
     let mut log = Log::default();
     let mut limits = Limits::default();
     let mut admin = Admin::default();
+    let mut docs = Docs::default();
     let mut shutdown = Shutdown::default();
     let mut handover = None;
     let mut spool = Spool::default();
@@ -802,6 +815,7 @@ fn sections(mut table: Table, registry: &Registry, p: &mut Problems) -> Option<L
             "log" => log = p.parse(value, "log").unwrap_or_default(),
             "limits" => limits = p.parse(value, "limits").unwrap_or_default(),
             "admin" => admin = p.parse(value, "admin").unwrap_or_default(),
+            "docs" => docs = p.parse(value, "docs").unwrap_or_default(),
             "shutdown" => shutdown = p.parse(value, "shutdown").unwrap_or_default(),
             "handover" => handover = p.parse::<Handover>(value, "handover"),
             "spool" => spool = p.parse(value, "spool").unwrap_or_default(),
@@ -810,7 +824,7 @@ fn sections(mut table: Table, registry: &Registry, p: &mut Problems) -> Option<L
             "stats" => stats = p.parse(value, "stats").unwrap_or_default(),
             "min_age" => min_age = p.parse(value, "min_age").unwrap_or_default(),
             "listener" => {
-                for (label, item) in p.elements(value, "listener", Naming::Index) {
+                for (label, item) in p.elements(value, "listener", Naming::Name) {
                     if let Some(listener) = p.parse(Value::Table(item), &label) {
                         listeners.push((label, listener));
                     }
@@ -905,6 +919,7 @@ fn sections(mut table: Table, registry: &Registry, p: &mut Problems) -> Option<L
         p.push(&format!("stats.{key}"), message);
     }
     check(&log, &admin, &listeners, &caches, &exporters, p);
+    let warnings = check_listeners(&listeners, &mut caches, p);
     if let Some(internal) = &internal {
         // Unknown when `[coordination]` itself is wrong: that is reported already.
         let replicated = match &coordination {
@@ -957,6 +972,7 @@ fn sections(mut table: Table, registry: &Registry, p: &mut Problems) -> Option<L
             log,
             limits,
             admin,
+            docs,
             internal,
             shutdown,
             handover,
@@ -994,7 +1010,88 @@ fn sections(mut table: Table, registry: &Registry, p: &mut Problems) -> Option<L
             validators,
             auth: auth_builders,
         },
+        warnings,
     })
+}
+
+/// Checks the listeners' names and the caches' `listeners`, and fills in a cache's left-out
+/// `listeners` with every listener's name. Returns the warnings: a cache that takes credentials
+/// reachable over plain HTTP.
+///
+/// That is a warning, not an error: a plain listener is also how cachedaddy runs behind a
+/// TLS-terminating proxy, and on a trusted network or loopback it may be what is wanted. A
+/// listener with `trusted_proxies` is taken to sit behind such a proxy and is not warned about.
+fn check_listeners(
+    listeners: &[Labelled<Listener>],
+    caches: &mut [Labelled<(Cache, Builder<dyn Protocol>)>],
+    p: &mut Problems,
+) -> Vec<Problem> {
+    let names: Vec<String> = listeners.iter().map(|(_, l)| l.name()).collect();
+    for (i, (label, listener)) in listeners.iter().enumerate() {
+        if listener.name.is_some() && names[..i].contains(&names[i]) {
+            p.push(
+                &format!("{label}.name"),
+                format!("another listener is named {:?}", names[i]),
+            );
+        }
+    }
+    let mut warnings = Vec::new();
+    for (label, (cache, _)) in caches.iter_mut() {
+        let common = &mut cache.common;
+        let key = format!("{label}.listeners");
+        match &common.listeners {
+            // Without listeners there is nothing to list; left out still means every one.
+            None if names.is_empty() => {}
+            None => common.listeners = Some(names.clone()),
+            Some(chosen) if chosen.is_empty() => p.push(
+                &key,
+                "names no listener, so no client could reach the cache; name at least one, \
+                 or leave the key out for every listener",
+            ),
+            Some(chosen) => {
+                for (j, name) in chosen.iter().enumerate() {
+                    if !names.contains(name) {
+                        p.push(
+                            &format!("{key}[{j}]"),
+                            if names.is_empty() {
+                                format!("no [[listener]] is named {name:?}; there are none")
+                            } else {
+                                format!(
+                                    "no [[listener]] is named {name:?}; there are {}",
+                                    names.join(", ")
+                                )
+                            },
+                        );
+                    }
+                }
+            }
+        }
+        let credentials = if !common.auth.is_empty() {
+            "client credentials, by `auth`"
+        } else if cache.job_token.is_some() || common.type_name == "actions" {
+            "the Actions cache's job tokens"
+        } else {
+            continue;
+        };
+        let chosen = common.listeners.as_deref().unwrap_or_default();
+        for (name, (_, listener)) in names.iter().zip(listeners) {
+            if chosen.contains(name)
+                && listener.tls.is_none()
+                && listener.trusted_proxies.is_empty()
+            {
+                warnings.push(Problem {
+                    key: key.clone(),
+                    message: format!(
+                        "it takes {credentials}, and listener {name:?} serves it over plain HTTP, \
+                         where they cross the network unencrypted; list only TLS listeners here, \
+                         or give that listener `tls`, or `trusted_proxies` if a TLS-terminating \
+                         proxy is in front of it"
+                    ),
+                });
+            }
+        }
+    }
+    warnings
 }
 
 /// A parsed section with the label its problems are reported under.
@@ -1438,9 +1535,7 @@ fn join(prefix: &str, path: &str) -> String {
 /// How the elements of an array of tables are named in problems.
 #[derive(Debug, Clone, Copy)]
 enum Naming {
-    /// By index only.
-    Index,
-    /// By `name`.
+    /// By `name`, else by index.
     Name,
     /// By `name`, which defaults to `type`.
     NameOrType,
@@ -1502,7 +1597,6 @@ impl Problems {
                 continue;
             };
             let name = match naming {
-                Naming::Index => None,
                 Naming::Name => table.get("name"),
                 Naming::NameOrType => table.get("name").or_else(|| table.get("type")),
             };

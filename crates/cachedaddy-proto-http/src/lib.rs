@@ -11,6 +11,7 @@
 //! one with `rewrite_links` points a paginated answer's `Link` at itself.
 
 mod config;
+mod describe;
 mod github;
 mod path;
 mod pattern;
@@ -178,6 +179,10 @@ impl Http {
 const GITHUB_API_VERSION: &str = "2022-11-28";
 
 impl cachedaddy_api::Protocol for Http {
+    fn describe(&self, base: &cachedaddy_api::ClientBase) -> cachedaddy_api::Description {
+        describe::describe(&self.config, base)
+    }
+
     fn classify(&self, request: &Request) -> Result<Plan> {
         if !matches!(request.method, Method::Get | Method::Head) {
             return Err(Error::Unsupported(

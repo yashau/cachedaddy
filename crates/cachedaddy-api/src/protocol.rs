@@ -6,8 +6,8 @@ use std::time::{Duration, SystemTime};
 use bytes::Bytes;
 
 use crate::{
-    Aged, CacheKey, Checksum, Digest, Error, Headers, Method, Releases, Request, Result, Secret,
-    Sourced, WriteAnswer, WriteCall, WriteOutcome,
+    Aged, CacheKey, Checksum, ClientBase, Description, Digest, Error, Headers, Method, Releases,
+    Request, Result, Secret, Sourced, WriteAnswer, WriteCall, WriteOutcome,
 };
 
 /// One ecosystem (npm, OCI, apt, generic HTTP...): it maps a client request to a cache key, a
@@ -33,6 +33,17 @@ pub trait Protocol: Send + Sync + Debug {
     /// [`Error::NotFound`] for a path no rule allows (the client gets 404, R13);
     /// [`Error::Invalid`] for a malformed request.
     fn classify(&self, request: &Request) -> Result<Plan>;
+
+    /// How clients use this cache when they reach it at `base`: what it is, each client's
+    /// setting with the cache's URL filled in, and the paths it answers. The core assembles the
+    /// documents a deployment serves about itself from it (`/llms.txt`, `/openapi.json`). Name an
+    /// upstream only where a client's setting is a rewrite of the upstream's own URL, never a
+    /// credential or anything else of the configuration clients do not use. The default
+    /// describes nothing; every plugin in the tree overrides it.
+    fn describe(&self, base: &ClientBase) -> Description {
+        let _ = base;
+        Description::default()
+    }
 
     /// Rewrites a fetched document that [`Plan::rewrite`] marked, so its links name the cache at
     /// [`Request::base_url`]. Gets the upstream's headers (the core's stored fields and the

@@ -27,6 +27,13 @@ use crate::{BoxFuture, Result};
 pub trait AuthScheme: Send + Sync + Debug {
     /// Allows or denies one credential.
     fn authenticate<'a>(&'a self, credential: &'a Credential) -> BoxFuture<'a, AuthDecision>;
+
+    /// What a client brings to pass it, in a few words for the documents a deployment serves
+    /// about itself (`a token, or a user name and password`); never a secret or a setting of
+    /// the scheme's. The default says `a credential`.
+    fn describe(&self) -> &'static str {
+        "a credential"
+    }
 }
 
 /// A credential as a client sent it. Never printed.

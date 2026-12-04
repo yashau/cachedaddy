@@ -235,6 +235,7 @@ impl Server {
         } = spec;
         let reuse_port = inherited.reuse_port;
         let health = Arc::new(Health::default());
+        let docs = routes.docs();
         let shared: SharedRoutes = Arc::new(RwLock::new(Arc::new(routes)));
         let router = Arc::new(Router {
             routes: Arc::clone(&shared),
@@ -255,6 +256,7 @@ impl Server {
             metrics,
             admin_auth,
             admin.auth_failures,
+            docs,
         ));
         let admin_running = Running::start(
             admin_socket,
@@ -424,6 +426,13 @@ impl Server {
             report
                 .needs_restart
                 .push("[admin] changed: the admin listener keeps its old settings".to_owned());
+        }
+        if routes.docs().openapi != self.admin_service.docs().openapi {
+            report.needs_restart.push(
+                "[docs] openapi changed: the client listeners follow it now, the admin listener \
+                 on a restart"
+                    .to_owned(),
+            );
         }
         *self
             .routes

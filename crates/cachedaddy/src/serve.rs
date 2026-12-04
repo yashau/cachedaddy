@@ -45,6 +45,7 @@ pub fn routes(
             ecosystem: common.type_name.clone(),
             hosts: common.hosts.clone(),
             path_prefix: common.path_prefix.clone(),
+            listeners: listener_addresses(config, common)?,
             allow: common.allow.clone(),
             max_request_body: common.max_request_body.0,
             protocol,
@@ -78,7 +79,35 @@ pub fn routes(
             deny: deny_list(common, protocol_names.as_ref())?,
         });
     }
-    RouteTable::new(routes)
+    Ok(RouteTable::new(routes)?.with_docs(config.docs))
+}
+
+/// The configured addresses of the listeners a cache's `listeners` names, which is how the core
+/// knows a listener (its address is also what keeps it across a reload, so a renamed listener's
+/// open connections follow the new names at once); `None`, every listener, when left out.
+///
+/// # Errors
+///
+/// If it names a listener that does not exist: loading checks that, so it is a bug.
+fn listener_addresses(
+    config: &Config,
+    common: &crate::config::CacheCommon,
+) -> Result<Option<Vec<std::net::SocketAddr>>, String> {
+    let Some(names) = &common.listeners else {
+        return Ok(None);
+    };
+    names
+        .iter()
+        .map(|name| {
+            config
+                .listener
+                .iter()
+                .find(|listener| listener.name() == *name)
+                .map(|listener| listener.address)
+                .ok_or_else(|| format!("cache {}: no listener is named {name:?}", common.name))
+        })
+        .collect::<Result<_, _>>()
+        .map(Some)
 }
 
 /// A cache's denylist from its `deny` and its `deny_file`, read now (at startup, and again on
@@ -294,6 +323,10 @@ mod tests {
     use crate::config::{self, build_caches};
     use crate::dummy;
 
+    /// A listener address, for configurations without listeners, whose caches are on every one.
+    const ANY: std::net::SocketAddr =
+        std::net::SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), 443);
+
     #[test]
     fn every_cache_is_routed_by_each_of_its_hosts() {
         let text = r#"
@@ -325,14 +358,16 @@ mod tests {
             .unwrap();
         let table = routes(&loaded.config, &protocols, &[], &[]).unwrap();
         assert_eq!(table.len(), 2);
-        let (npm, rest) = table.route("npm.old.example.org", "/lodash").unwrap();
+        let (npm, rest) = table.route(ANY, "npm.old.example.org", "/lodash").unwrap();
         assert_eq!((npm.name.as_str(), rest), ("npm", "/lodash"));
         assert_eq!(npm.max_request_body, 4096);
         assert_eq!(npm.ecosystem, "dummy");
-        let (pypi, rest) = table.route("cache.example.org", "/pypi/simple/").unwrap();
+        let (pypi, rest) = table
+            .route(ANY, "cache.example.org", "/pypi/simple/")
+            .unwrap();
         assert_eq!((pypi.name.as_str(), rest), ("pypi", "/simple/"));
         assert_eq!(pypi.max_request_body, 1 << 20);
-        assert!(table.route("cache.example.org", "/npm").is_none());
+        assert!(table.route(ANY, "cache.example.org", "/npm").is_none());
     }
 
     #[test]
@@ -379,7 +414,7 @@ mod tests {
             routes(&loaded.config, &protocols, &[], &[])
         };
         let table = built(&text).unwrap();
-        let (npm, _) = table.route("npm.example.org", "/x").unwrap();
+        let (npm, _) = table.route(ANY, "npm.example.org", "/x").unwrap();
         let deny = npm.deny.as_ref().unwrap();
         assert_eq!(deny.len(), 3);
         let same = |v: &str| v.to_owned();
@@ -387,13 +422,13 @@ mod tests {
         assert!(deny.denies("left-pad", "1.3.0", same));
         assert!(deny.denies("ua-parser-js", "0.7.29", same));
         assert!(!deny.denies("left-pad", "1.3.1", same));
-        let (pypi, _) = table.route("pypi.example.org", "/x").unwrap();
+        let (pypi, _) = table.route(ANY, "pypi.example.org", "/x").unwrap();
         assert!(pypi.deny.is_none());
         // Read again each time routes are built (a reload): a changed file, a new list.
         std::fs::write(&file, "left-pad@1.3.1\n").unwrap();
         let table = built(&text).unwrap();
         let deny = table
-            .route("npm.example.org", "/x")
+            .route(ANY, "npm.example.org", "/x")
             .unwrap()
             .0
             .deny

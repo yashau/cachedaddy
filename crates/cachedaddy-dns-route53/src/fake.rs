@@ -1,6 +1,9 @@
-//! A fake of Route 53's API, in process: one hosted zone, its TXT record sets, changes that are
-//! `PENDING` once and then `INSYNC`, and every request's `SigV4` signature checked against the
-//! secret it knows (so the provider's signing of real requests is tested, not just the vectors).
+//! A fake of Route 53's API, in process, for the tests (and other crates' tests, with the feature
+//! `testing`): one hosted zone, its TXT record sets, changes that are `PENDING` once and then
+//! `INSYNC`, and every request's `SigV4` signature checked against the secret it knows (so the
+//! provider's signing of real requests is tested, not just the vectors). A hook
+//! ([`FakeRoute53::on_change`]) hands every change to a test, so a fake DNS server can serve the
+//! records.
 
 #![allow(
     clippy::too_many_lines,
@@ -32,7 +35,10 @@ pub const SECRET: &str = "fake/secret/key";
 /// The hosted zone's id.
 pub const ZONE_ID: &str = "Z0FAKE000000000000000";
 
-#[derive(Debug, Default)]
+/// What [`FakeRoute53::on_change`] calls.
+type Hook = Arc<dyn Fn(&str, Vec<String>) + Send + Sync>;
+
+#[derive(Default)]
 struct State {
     /// TXT record sets by name (lowercase, with its dot): TTL and values as sent (quoted).
     sets: BTreeMap<String, (u32, Vec<String>)>,
@@ -40,6 +46,42 @@ struct State {
     changes: HashMap<String, u32>,
     next: u64,
     calls: Vec<String>,
+    hook: Option<Hook>,
+}
+
+impl State {
+    /// Hands the values now at `name` to the hook.
+    fn changed(&self, name: &str) {
+        if let Some(hook) = &self.hook {
+            hook(
+                name,
+                self.sets.get(name).map_or_else(Vec::new, |(_, values)| {
+                    values
+                        .iter()
+                        .map(|v| v.trim_matches('"').to_owned())
+                        .collect()
+                }),
+            );
+        }
+    }
+}
+
+impl std::fmt::Debug for State {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("State")
+            .field("sets", &self.sets)
+            .field("calls", &self.calls)
+            .finish_non_exhaustive()
+    }
+}
+
+/// A name's labels reversed (`net.example.challenge`), the order Route 53 lists its zones in.
+fn reversed(name: &str) -> Vec<String> {
+    name.trim_end_matches('.')
+        .split('.')
+        .rev()
+        .map(str::to_ascii_lowercase)
+        .collect()
 }
 
 /// A running fake.
@@ -116,6 +158,11 @@ fn parse_amz_date(text: &str) -> Option<SystemTime> {
 
 impl FakeRoute53 {
     /// Starts a fake holding the hosted zone `zone` (with its dot).
+    ///
+    /// # Panics
+    ///
+    /// If it cannot bind.
+    #[must_use]
     pub fn start(zone: &str) -> Self {
         let (port, listener) = FakePort::bind();
         let state = Arc::new(Mutex::new(State::default()));
@@ -147,7 +194,17 @@ impl FakeRoute53 {
         fake
     }
 
+    /// Calls `hook` with a name (lowercase, with its dot) and the TXT values there (unquoted)
+    /// after every change at that name.
+    pub fn on_change(&self, hook: impl Fn(&str, Vec<String>) + Send + Sync + 'static) {
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .hook = Some(Arc::new(hook));
+    }
+
     /// The TXT values at `name`, unquoted.
+    #[must_use]
     pub fn values(&self, name: &str) -> Vec<String> {
         let mut name = name.to_ascii_lowercase();
         if !name.ends_with('.') {
@@ -166,7 +223,8 @@ impl FakeRoute53 {
             })
     }
 
-    /// The calls so far, as `METHOD /path`.
+    /// The calls so far, as `METHOD /path` or `METHOD /path?query`.
+    #[must_use]
     pub fn calls(&self) -> Vec<String> {
         self.state
             .lock()
@@ -182,6 +240,7 @@ impl FakeRoute53 {
     }
 
     /// Its zone, with its dot.
+    #[must_use]
     pub fn zone(&self) -> &str {
         &self.zone
     }
@@ -246,7 +305,7 @@ async fn handle(
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .calls
-        .push(format!("{} {path}", parts.method));
+        .push(format!("{} {}", parts.method, parts.uri));
     if let Err(code) = signed(&parts, &body) {
         return error(
             StatusCode::FORBIDDEN,
@@ -260,7 +319,9 @@ async fn handle(
     match (parts.method, path.as_str()) {
         (Method::GET, "/2013-04-01/hostedzonesbyname") => {
             let wanted = params.get("dnsname").cloned().unwrap_or_default();
-            let zones = if wanted.eq_ignore_ascii_case(zone) {
+            // As Route 53: the zones from `dnsname` on, in the order of their reversed labels,
+            // so the one zone is listed for any name ordered before it, its own or not.
+            let zones = if reversed(zone) >= reversed(&wanted) {
                 format!(
                     "<HostedZone><Id>/hostedzone/{ZONE_ID}</Id><Name>{zone}</Name></HostedZone>"
                 )
@@ -336,7 +397,8 @@ async fn handle(
                     );
                 }
                 "UPSERT" => {
-                    state.sets.insert(name, (ttl, values));
+                    state.sets.insert(name.clone(), (ttl, values));
+                    state.changed(&name);
                 }
                 "DELETE" => {
                     if state.sets.get(&name) != Some(&(ttl, values)) {
@@ -347,6 +409,7 @@ async fn handle(
                         );
                     }
                     state.sets.remove(&name);
+                    state.changed(&name);
                 }
                 _ => return error(StatusCode::BAD_REQUEST, "InvalidInput", "Invalid action"),
             }

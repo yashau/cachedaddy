@@ -25,6 +25,7 @@
 
 mod aged;
 mod config;
+mod describe;
 mod json;
 mod path;
 
@@ -303,6 +304,10 @@ fn read_only() -> Error {
 }
 
 impl cachedaddy_api::Protocol for Composer {
+    fn describe(&self, base: &cachedaddy_api::ClientBase) -> cachedaddy_api::Description {
+        describe::describe(base)
+    }
+
     fn classify(&self, request: &Request) -> Result<Plan> {
         let read = matches!(request.method, Method::Get | Method::Head);
         Ok(match path::target(&request.path)? {

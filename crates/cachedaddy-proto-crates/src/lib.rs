@@ -25,6 +25,7 @@
 
 mod aged;
 mod config;
+mod describe;
 mod path;
 
 use std::sync::Arc;
@@ -140,6 +141,10 @@ fn read_only() -> Error {
 }
 
 impl cachedaddy_api::Protocol for Crates {
+    fn describe(&self, base: &cachedaddy_api::ClientBase) -> cachedaddy_api::Description {
+        describe::describe(base, self.config.auth_required)
+    }
+
     fn classify(&self, request: &Request) -> Result<Plan> {
         let read = matches!(request.method, Method::Get | Method::Head);
         // Index and crate paths take no query: cargo sends none, and it would change nothing

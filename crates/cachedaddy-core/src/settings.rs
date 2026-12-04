@@ -15,7 +15,12 @@ use crate::net::AddrPrefix;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Listener {
-    /// Where it listens, such as `[::]:443`.
+    /// What caches' `listeners` call it; its address (as [`Listener::name`] writes it) when
+    /// left out. Unique among listeners.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<InstanceName>,
+    /// Where it listens, such as `[::]:443`. Unique among listeners, so it is also what
+    /// identifies a listener across a reload.
     pub address: SocketAddr,
     /// Client address prefixes allowed; empty allows all.
     #[serde(default)]
@@ -200,6 +205,7 @@ impl Listener {
     #[must_use]
     pub fn new(address: SocketAddr) -> Self {
         Self {
+            name: None,
             address,
             allow: Vec::new(),
             trusted_proxies: Vec::new(),
@@ -212,6 +218,14 @@ impl Listener {
             idle_timeout: default_idle_timeout(),
             auth_failures: AuthFailures::default(),
         }
+    }
+
+    /// Its name: `name`, else its address (`0.0.0.0:80`, `[::]:443`).
+    #[must_use]
+    pub fn name(&self) -> String {
+        self.name
+            .as_ref()
+            .map_or_else(|| self.address.to_string(), |name| name.as_str().to_owned())
     }
 }
 
@@ -454,6 +468,29 @@ impl Default for Spool {
     fn default() -> Self {
         Self {
             path: PathBuf::from("/var/lib/cachedaddy/spool"),
+        }
+    }
+}
+
+/// `[docs]`: the documents a deployment serves about itself, each on by default (design.md,
+/// *Self-description*). Applied by a reload on the client listeners; the admin listener reads it
+/// at start, as the rest of `[admin]`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Docs {
+    /// `/llms.txt` on the client listeners: each cache of the host, its URL and its clients'
+    /// settings, generated from the configuration.
+    pub llms_txt: bool,
+    /// `/openapi.json` and its page, `/openapi`: on the client listeners the host's caches, on
+    /// the admin listener the admin API.
+    pub openapi: bool,
+}
+
+impl Default for Docs {
+    fn default() -> Self {
+        Self {
+            llms_txt: true,
+            openapi: true,
         }
     }
 }

@@ -29,6 +29,7 @@
 //! a name pointed at the cache) is matched by the upstream's own path instead.
 
 mod config;
+mod describe;
 mod repomd;
 
 use std::fmt::Write as _;
@@ -255,6 +256,10 @@ fn index_path(segments: &[String]) -> String {
 }
 
 impl cachedaddy_api::Protocol for Rpm {
+    fn describe(&self, base: &cachedaddy_api::ClientBase) -> cachedaddy_api::Description {
+        describe::describe(&self.config, base)
+    }
+
     fn classify(&self, request: &Request) -> Result<Plan> {
         let target = self.target(request)?;
         Ok(self.plan(&target, None))
