@@ -310,8 +310,8 @@ impl Fetcher {
             options.memory,
             options.set_aside + metadata.memory() + blob.memory(),
         )?;
-        let client = Client::new(metrics.cache.clone(), options.upstream_roots)
-            .with_holds(hold::Holds::new(Some(Arc::clone(&metadata))));
+        let client =
+            Client::new(metrics.cache.clone(), options.upstream_roots).shared_through(&metadata);
         let inner = Arc::new(Inner {
             blob,
             metadata,

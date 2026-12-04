@@ -14,9 +14,9 @@ use std::task::{Context, Poll};
 use std::time::{Duration, SystemTime};
 
 use cachedaddy_api::{
-    BlobSummary, BoxFuture, BoxStream, Bytes, CacheKey, CacheName, Digest, Entry, EntryKey,
-    EntrySummary, Error, EvictionView, GroupUsage, MetadataStore, Orphan, Result, StatsFlush,
-    StatsQuery, StatsRow, Touch, UsageOrder, Victims,
+    BlobSummary, BoxFuture, BoxStream, BudgetGrant, BudgetTake, Bytes, CacheKey, CacheName, Digest,
+    Entry, EntryKey, EntrySummary, Error, EvictionView, GroupUsage, MetadataStore, Orphan, Result,
+    StatsFlush, StatsQuery, StatsRow, Touch, UsageOrder, Victims,
 };
 use futures_core::Stream;
 use tokio::sync::{mpsc, watch};
@@ -264,6 +264,11 @@ impl MetadataStore for Releasable {
 
     fn put_state(&self, key: String, value: Bytes) -> BoxFuture<'_, Result<()>> {
         call!(self.put_state(key, value))
+    }
+
+    /// Released, it fails, and the core counts its budgets in this process meanwhile.
+    fn take_budget(&self, take: BudgetTake) -> BoxFuture<'_, Result<Option<BudgetGrant>>> {
+        call!(self.take_budget(take))
     }
 
     fn add_stats(&self, flush: StatsFlush) -> BoxFuture<'_, Result<()>> {

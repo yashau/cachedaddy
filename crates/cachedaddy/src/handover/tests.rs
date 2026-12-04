@@ -253,6 +253,15 @@ async fn a_shared_store_stays_open_through_a_handover() {
     let socket = scratch.path().join("handover.sock");
     let releasable = Arc::new(Releasable::new(Arc::new(crate::dummy::shared())));
     assert!(!releasable.exclusive());
+    // Its budgets are shared through it, not counted in this process alone.
+    let take = cachedaddy_api::BudgetTake {
+        key: "test".to_owned(),
+        limit: 10,
+        window: Duration::from_mins(1),
+        want: 3,
+    };
+    let grant = releasable.take_budget(take).await.unwrap();
+    assert_eq!(grant.map(|grant| grant.granted), Some(3));
     let store = Store {
         releasable: Arc::clone(&releasable),
         opener: Arc::new(|| Box::pin(async { panic!("a shared store is never opened again") })),

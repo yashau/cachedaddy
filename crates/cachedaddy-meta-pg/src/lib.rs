@@ -2,11 +2,10 @@
 //!
 //! The tables (`migrations/`, and docs/design.md) live in one schema of one database: entries,
 //! blob records with their reference counts, the per-cache counts behind `cache_size`, sharded
-//! size counters, the coordinator's lease table, state documents (ACME) and the
-//! stats history. Each
-//! [`MetadataStore`] call is one transaction, so every count changes with the rows it describes or
-//! not at all, whichever replica makes the call (`src/store/mod.rs` says how the locking keeps
-//! counts exact under concurrent writers).
+//! size counters, the coordinator's lease table, state documents (ACME), the stats history and the
+//! request budgets the replicas count together. Each [`MetadataStore`] call is one transaction,
+//! so every count changes with the rows it describes or not at all, whichever replica makes the
+//! call (`src/store/mod.rs` says how the locking keeps counts exact under concurrent writers).
 //!
 //! **Versions (R49).** Schema changes are `sqlx::migrate!` migrations, run when a store opens;
 //! the `meta` table records the schema version, and a store of a newer version than this build's
@@ -40,7 +39,7 @@ pub type Config = Connection;
 
 /// This build's schema version: the number of its last migration. A store migrated further, by a
 /// newer build, is refused.
-pub const SCHEMA_VERSION: i64 = 4;
+pub const SCHEMA_VERSION: i64 = 5;
 
 /// The migrations, embedded at build time.
 pub static MIGRATOR: Migrator = sqlx::migrate!();

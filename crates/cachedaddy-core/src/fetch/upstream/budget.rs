@@ -8,8 +8,14 @@
 //! that would wait longer is told when the budget comes back, and the fetcher answers it as if
 //! the upstream were held (a stale copy, or 503 with `Retry-After`). Nothing queues past that.
 //!
-//! Budgets are counted in each process alone: the upstream's own rate-limit fields and 429s,
-//! which start holds every replica honours, are what the replicas share.
+//! On a store the replicas share, a budget's requests per window are counted by the whole fleet
+//! too, in leases taken from the store ([`shared`]); each process counts its own besides, which
+//! is all a single node does, and what a replica falls back on while the store does not answer.
+//! Concurrent requests are counted in each process alone.
+
+#[cfg(test)]
+mod fleet_tests;
+mod shared;
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -19,9 +25,11 @@ use cachedaddy_api::Budget;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::time::Instant;
 
+use self::shared::{Fleet, Lease, Ledger, Shared};
+
 /// How many slots a window is counted in. A request leaves the count once its slot is wholly
 /// older than the window, so a budget comes back at most a sixteenth of a window late.
-pub(crate) const SLOTS: u64 = 32;
+pub(crate) const SLOTS: u64 = cachedaddy_api::BUDGET_SLOTS;
 
 /// The counters a window keeps: its slots and the current one.
 const CELLS: usize = 33;
@@ -121,6 +129,8 @@ impl Window {
 struct Pace {
     window: Option<Mutex<Window>>,
     concurrent: Option<Arc<Semaphore>>,
+    /// The key the fleet counts it under, and this replica's lease of it.
+    lease: (String, tokio::sync::Mutex<Lease>),
 }
 
 /// A budget's share taken for one request: the concurrent slot it holds until dropped (with the
@@ -136,6 +146,8 @@ pub(crate) struct Taken {
 pub(crate) struct Budgets {
     start: Instant,
     paces: Mutex<HashMap<Budget, Arc<Pace>>>,
+    /// Where the replicas count them together, if anywhere.
+    fleet: Option<Fleet>,
 }
 
 impl Default for Budgets {
@@ -143,11 +155,21 @@ impl Default for Budgets {
         Self {
             start: Instant::now(),
             paces: Mutex::new(HashMap::new()),
+            fleet: None,
         }
     }
 }
 
 impl Budgets {
+    /// Budgets counted together with the other replicas through `ledger` (the metadata store),
+    /// as well as in this process.
+    pub(crate) fn shared(ledger: impl Ledger + 'static) -> Self {
+        Self {
+            fleet: Some(Fleet::new(Box::new(ledger))),
+            ..Self::default()
+        }
+    }
+
     fn pace(&self, budget: &Budget) -> Arc<Pace> {
         let mut paces = self.paces.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(pace) = paces.get(budget) {
@@ -160,6 +182,7 @@ impl Budgets {
             concurrent: budget
                 .concurrent
                 .map(|n| Arc::new(Semaphore::new(usize::try_from(n.max(1)).unwrap_or(1)))),
+            lease: (key(budget), tokio::sync::Mutex::default()),
         });
         paces.insert(budget.clone(), Arc::clone(&pace));
         pace
@@ -185,6 +208,17 @@ impl Budgets {
             };
             taken.slot = Some(permit);
         }
+        if let (Some(fleet), Some(figures)) = (&self.fleet, budget.requests) {
+            match fleet
+                .take(&pace.lease.0, figures, &pace.lease.1, deadline)
+                .await
+            {
+                Shared::Granted(left) => taken.left = Some(left),
+                Shared::Spent(wait) => return Err(wait),
+                Shared::Local => {}
+            }
+        }
+        let fleet_left = taken.left;
         if let Some(window) = &pace.window {
             loop {
                 let now = Instant::now();
@@ -192,7 +226,7 @@ impl Budgets {
                     let mut window = window.lock().unwrap_or_else(PoisonError::into_inner);
                     let at = now - self.start;
                     if window.spend(at) {
-                        taken.left = Some(window.left());
+                        taken.left = fleet_left.or(Some(window.left()));
                         break;
                     }
                     window.wait(at)
@@ -205,6 +239,12 @@ impl Budgets {
         }
         Ok(taken)
     }
+}
+
+/// The key the fleet counts `budget`'s requests per window under: its scope and figures.
+fn key(budget: &Budget) -> String {
+    let (limit, window) = budget.requests.unwrap_or_default();
+    format!("{}/{limit}/{}ms", budget.scope, window.as_millis())
 }
 
 #[cfg(test)]

@@ -30,6 +30,7 @@ RUNS=${INSN_RUNS:-1}
 # Testing). The short run's iterations also warm what the first ones fill (the hot index, the
 # pools).
 PLAN="hit-small 20 1020
+hit-fields 20 1020
 hit-large 10 260
 fill 2 12"
 
@@ -67,10 +68,19 @@ count() { # <binary> <scenario> <iterations>
 # Lines of <scenario> <lowest> <highest> per iteration into <out.tsv>; a scenario that hashes
 # (the fill) has a second line without SHA-256, whose software code under Cachegrind (which has
 # no SHA instructions) is most of a fill's count and would hide a rise in the rest of the path.
+# A scenario the binary does not have (one a pull request adds, counted in its base) is left out:
+# the table then shows it for the head alone.
 measure() { # <binary> <out.tsv>
-  local binary=$1 tsv=$2 scenario short long run a b per rest low high rlow rhigh
+  local binary=$1 tsv=$2 scenario short long run a b per rest low high rlow rhigh known
   : > "$tsv"
+  # The bench names its scenarios in its usage line, which any argument it does not take prints.
+  known=$("$binary" scenarios 2>&1 | sed -n 's/.*scenarios: //p' || true)
+  [ -n "$known" ] || die "$binary named no scenarios"
   while read -r scenario short long; do
+    case ", $known, " in
+      *", $scenario, "*) ;;
+      *) echo "$scenario: not in $binary; left out" >&2; continue ;;
+    esac
     low="" high="" rlow="" rhigh=""
     for run in $(seq "$RUNS"); do
       read -r -a a <<< "$(count "$binary" "$scenario" "$short")"
