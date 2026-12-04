@@ -9,75 +9,77 @@
     feature = "auth-static"
 ))]
 
+mod spawned;
+
 use std::io::{Read as _, Write as _};
-use std::net::{TcpListener, TcpStream};
+use std::net::{Ipv4Addr, SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::Command;
 use std::thread;
 use std::time::{Duration, Instant};
+
+use spawned::Spawned;
 
 /// The token `ops` presents to the admin listener; the configuration holds its SHA-256.
 const TOKEN: &str = "test";
 const TOKEN_SHA256: &str = "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08";
 
+/// The admin listener's address, with port 0.
+const ADMIN: Ipv4Addr = Ipv4Addr::LOCALHOST;
+/// The client listener's: another loopback address, so the two are told apart.
+const LISTENER: Ipv4Addr = Ipv4Addr::new(127, 0, 0, 2);
+
 /// A `cachedaddy serve` writing its log to a file.
 struct Served {
-    child: Child,
+    // Dropped (stopped) before its scratch directory goes.
+    spawned: Spawned,
     config: PathBuf,
-    log: PathBuf,
-    admin: u16,
-    listener: u16,
+    admin: SocketAddr,
+    listener: SocketAddr,
     scratch: tempfile::TempDir,
 }
 
 impl Served {
     fn start(level: &str, args: &[&str]) -> Self {
         let scratch = tempfile::tempdir().unwrap();
-        let (admin, listener) = (free_port(), free_port());
         let config = scratch.path().join("config.toml");
-        std::fs::write(&config, config_text(scratch.path(), admin, listener, level)).unwrap();
-        let log = scratch.path().join("log");
-        let child = Command::new(env!("CARGO_BIN_EXE_cachedaddy"))
-            .args(["serve", "--config"])
-            .arg(&config)
-            .args(args)
-            .env_clear()
-            .stdout(std::fs::File::create(&log).unwrap())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap();
-        let served = Self {
-            child,
-            config,
-            log,
-            admin,
-            listener,
-            scratch,
-        };
+        std::fs::write(&config, config_text(scratch.path(), level)).unwrap();
+        let mut spawned = Spawned::start(
+            Command::new(env!("CARGO_BIN_EXE_cachedaddy"))
+                .args(["serve", "--config"])
+                .arg(&config)
+                .args(args)
+                .env_clear(),
+            scratch.path(),
+        );
+        let [admin, listener] = spawned.ports([ADMIN, LISTENER]);
+        let admin = SocketAddr::from((ADMIN, admin));
         let deadline = Instant::now() + Duration::from_secs(60);
         while !request(admin, "GET", "/startupz", "").starts_with("HTTP/1.1 200") {
-            assert!(Instant::now() < deadline, "never started");
+            spawned.check(deadline, "never started");
             thread::sleep(Duration::from_millis(20));
         }
-        served
+        Self {
+            spawned,
+            config,
+            admin,
+            listener: SocketAddr::from((LISTENER, listener)),
+            scratch,
+        }
     }
 
     /// Writes the configuration again with `level`, and sends SIGHUP.
     fn reload(&self, level: &str) {
-        std::fs::write(
-            &self.config,
-            config_text(self.scratch.path(), self.admin, self.listener, level),
-        )
-        .unwrap();
+        std::fs::write(&self.config, config_text(self.scratch.path(), level)).unwrap();
         let status = Command::new("kill")
-            .args(["-s", "HUP", &self.child.id().to_string()])
+            .args(["-s", "HUP", &self.spawned.child.id().to_string()])
             .status()
             .unwrap();
         assert!(status.success());
     }
 
     fn log(&self) -> String {
-        std::fs::read_to_string(&self.log).unwrap()
+        std::fs::read_to_string(&self.spawned.stdout).unwrap()
     }
 
     /// Waits until the log holds `text`.
@@ -116,15 +118,8 @@ impl Served {
     }
 }
 
-impl Drop for Served {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
-
-fn request(port: u16, method: &str, path: &str, headers: &str) -> String {
-    let Ok(mut stream) = TcpStream::connect(("127.0.0.1", port)) else {
+fn request(address: SocketAddr, method: &str, path: &str, headers: &str) -> String {
+    let Ok(mut stream) = TcpStream::connect(address) else {
         return String::new();
     };
     let _ = write!(
@@ -136,22 +131,14 @@ fn request(port: u16, method: &str, path: &str, headers: &str) -> String {
     response
 }
 
-fn free_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
-}
-
-fn config_text(scratch: &Path, admin: u16, listener: u16, level: &str) -> String {
+fn config_text(scratch: &Path, level: &str) -> String {
     format!(
         r#"
         [log]
         level = "{level}"
 
         [admin]
-        address = "127.0.0.1:{admin}"
+        address = "{ADMIN}:0"
         auth = ["local"]
 
         [[auth]]
@@ -160,7 +147,7 @@ fn config_text(scratch: &Path, admin: u16, listener: u16, level: &str) -> String
         principals = [{{ name = "ops", token_sha256 = "{TOKEN_SHA256}" }}]
 
         [[listener]]
-        address = "127.0.0.1:{listener}"
+        address = "{LISTENER}:0"
 
         [[cache]]
         name = "files"

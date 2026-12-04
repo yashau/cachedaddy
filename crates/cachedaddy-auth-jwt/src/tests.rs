@@ -309,7 +309,7 @@ async fn settings_are_checked_when_the_configuration_loads() {
             .unwrap_err()
             .contains("audience")
     );
-    let closed = cachedaddy_jwt::test_issuer::closed_url();
+    let closed = cachedaddy_jwt::test_issuer::ClosedUrl::new();
     for (text, message) in [
         (
             "issuer = \"sso.example.org\"\naudience = \"x\"".to_owned(),
