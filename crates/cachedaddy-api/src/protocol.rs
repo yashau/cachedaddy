@@ -368,6 +368,21 @@ pub trait Protocol: Send + Sync + Debug {
         None
     }
 
+    /// The request budget an upstream publishes for anonymous clients like the cache, which
+    /// `upstream` spends: at most so many requests in a window, or so many at once, per source
+    /// address. The core paces its requests to it and, once it is spent, answers as if the
+    /// upstream were held (stale copies served, misses answered 503 with `Retry-After`) rather
+    /// than send what the upstream would refuse. Only for a published figure that binds the
+    /// requests the cache makes, and only while the cache holds no credential for the upstream:
+    /// the protocol checks its own (an OCI registry's account), and the core skips this when the
+    /// cache's `fetch.headers` go to the upstream; a cache's `fetch.upstreams` budget replaces
+    /// it. The default, `None`, paces nothing: the upstream's own rate-limit fields still hold
+    /// it once it says its budget is spent.
+    fn upstream_budget(&self, upstream: &UpstreamRequest) -> Option<Budget> {
+        let _ = upstream;
+        None
+    }
+
     /// The body of an error the core answers for this cache, for clients that read errors in
     /// their ecosystem's own format (an OCI registry's `{"errors":[...]}`): given the request's
     /// path below the cache's prefix, the status and the core's message. Applied to every 4xx
@@ -658,6 +673,52 @@ pub struct Refusal {
     pub status: u16,
     /// The message, worded by [`Protocol::error_document`] when the protocol has one.
     pub message: String,
+}
+
+/// A request budget of an upstream ([`Protocol::upstream_budget`]).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct Budget {
+    /// What spends it: the requests of every cache whose budget has this scope (and the same
+    /// figures) count together, as the upstream counts them from one address
+    /// (`docker-hub-pulls`).
+    pub scope: std::borrow::Cow<'static, str>,
+    /// At most this many requests (at least 1) in any span of this length (at least 1 s).
+    pub requests: Option<(u32, Duration)>,
+    /// At most this many requests (at least 1) at once, each from its send to its body's end.
+    pub concurrent: Option<u32>,
+}
+
+impl Budget {
+    /// At most `requests` in any span of `window`, for `scope`.
+    #[must_use]
+    pub const fn per(scope: &'static str, requests: u32, window: Duration) -> Self {
+        Self {
+            scope: std::borrow::Cow::Borrowed(scope),
+            requests: Some((requests, window)),
+            concurrent: None,
+        }
+    }
+
+    /// At most `requests` at once, for `scope`.
+    #[must_use]
+    pub const fn at_once(scope: &'static str, requests: u32) -> Self {
+        Self {
+            scope: std::borrow::Cow::Borrowed(scope),
+            requests: None,
+            concurrent: Some(requests),
+        }
+    }
+
+    /// Whether `url` is on `origin` (`https://host`, without a trailing `/`), and what of it
+    /// follows: its path and query, `""` for the origin itself. A longer host
+    /// (`https://host.example`) is not on it.
+    #[must_use]
+    pub fn path_on<'a>(url: &'a str, origin: &str) -> Option<&'a str> {
+        let head = url.get(..origin.len())?;
+        let rest = &url[origin.len()..];
+        (head.eq_ignore_ascii_case(origin) && (rest.is_empty() || rest.starts_with(['/', '?'])))
+            .then_some(rest)
+    }
 }
 
 /// A token from a token endpoint.

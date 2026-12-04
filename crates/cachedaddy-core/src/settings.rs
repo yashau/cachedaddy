@@ -12,6 +12,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::net::AddrPrefix;
 
+mod upstreams;
+pub use upstreams::{BudgetSettings, MAX_BUDGET_WINDOW};
+
 /// One `[[listener]]`: a socket clients connect to.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -926,9 +929,13 @@ pub struct Fetch {
     /// `Retry-After`: nothing is sent to it meanwhile (stale copies are served, misses are
     /// answered 503 with `Retry-After`).
     pub rate_limit_hold: HumanDuration,
-    /// The longest hold an upstream's `Retry-After`, on a 429 or a 503, can start; `0ms` turns
-    /// holds off.
+    /// The longest hold an upstream's `Retry-After`, on a 429 or a 503, or its rate-limit
+    /// fields can start; `0ms` turns holds off.
     pub max_hold: HumanDuration,
+    /// The longest a request waits for room in its upstream's request budget; past it, held.
+    pub budget_wait: HumanDuration,
+    /// Added to the `User-Agent` sent upstream after a space: a contact, which some ask for.
+    pub user_agent_suffix: String,
     /// Header fields sent to the upstream's own origin with every request, such as
     /// `authorization`: the cache's upstream credentials. Never sent to a redirect's other
     /// origin, never logged, printed redacted.
@@ -969,6 +976,9 @@ pub struct UpstreamSettings {
     /// rather than falling back to classical groups. Absent: `[outbound] key_exchange`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub key_exchange: Option<KeyExchange>,
+    /// Its request budget, in place of the protocol's; an empty table sets none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub budget: Option<BudgetSettings>,
 }
 
 /// The timeouts one upstream request is made with ([`Fetch::timeouts`]).
@@ -1003,6 +1013,8 @@ impl Default for Fetch {
             revalidate_timeout: None,
             rate_limit_hold: HumanDuration(Duration::from_mins(1)),
             max_hold: HumanDuration(Duration::from_hours(1)),
+            budget_wait: HumanDuration(Duration::from_secs(2)),
+            user_agent_suffix: String::new(),
             headers: BTreeMap::new(),
             trace_context: false,
             parts: 4,
@@ -1074,32 +1086,7 @@ impl Fetch {
                 ));
             }
         }
-        for (prefix, timeouts) in &self.upstreams {
-            if let Some(problem) = prefix_problem(prefix) {
-                problems.push((format!("upstreams.{prefix:?}"), problem));
-            }
-            let set = [
-                ("connect_timeout", timeouts.connect_timeout),
-                ("response_timeout", timeouts.response_timeout),
-                ("read_timeout", timeouts.read_timeout),
-            ];
-            if set.iter().all(|(_, value)| value.is_none()) && timeouts.key_exchange.is_none() {
-                problems.push((
-                    format!("upstreams.{prefix:?}"),
-                    "sets nothing: give connect_timeout, response_timeout, read_timeout or \
-                     key_exchange"
-                        .to_owned(),
-                ));
-            }
-            for (key, value) in set {
-                if value.is_some_and(|value| value.0.is_zero()) {
-                    problems.push((
-                        format!("upstreams.{prefix:?}.{key}"),
-                        "must be longer than 0ms".to_owned(),
-                    ));
-                }
-            }
-        }
+        problems.extend(self.upstream_problems());
         problems
     }
 
@@ -1337,6 +1324,7 @@ mod tests {
                         response_timeout: Some(secs(90)),
                         read_timeout: None,
                         key_exchange: None,
+                        budget: None,
                     },
                 ),
                 (
@@ -1420,8 +1408,8 @@ mod tests {
             empty.problems(),
             [(
                 "upstreams.\"https://pq.example\"".to_owned(),
-                "sets nothing: give connect_timeout, response_timeout, read_timeout or \
-                 key_exchange"
+                "sets nothing: give connect_timeout, response_timeout, read_timeout, \
+                 key_exchange or budget"
                     .to_owned()
             )]
         );

@@ -867,3 +867,27 @@ fn homebrew_api_serves_brews_files_untouched_and_nothing_else() {
         Err(Error::Unsupported(_))
     ));
 }
+
+#[test]
+fn the_github_api_spends_its_anonymous_hourly_limit() {
+    let http = cache("preset = 'github-api'");
+    let upstream = |url: &str| UpstreamRequest {
+        method: Method::Get,
+        url: url.to_owned(),
+        headers: Headers::new(),
+    };
+    let budget = http
+        .upstream_budget(&upstream("https://api.github.com/repos/cli/cli/releases"))
+        .unwrap();
+    assert_eq!(budget.scope, "github-api");
+    assert_eq!(budget.requests, Some((60, Duration::from_hours(1))));
+    // Not another host, nor one that merely starts with the API's name.
+    assert_eq!(
+        http.upstream_budget(&upstream("https://github.com/cli/cli/releases")),
+        None
+    );
+    assert_eq!(
+        http.upstream_budget(&upstream("https://api.github.com.example.org/x")),
+        None
+    );
+}
