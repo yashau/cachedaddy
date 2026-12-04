@@ -34,7 +34,7 @@ use http::{Method, StatusCode, Version};
 use http_body::Body as _;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::sync::watch;
-use tokio::time::Instant;
+use tokio::time::{Instant, Sleep};
 
 use super::{Conn, IdleIo, Phase, Service};
 use crate::body::{Body, RequestBody};
@@ -46,7 +46,8 @@ const MAX_HEADERS: usize = 100;
 /// How much of a file is sent per check that its pages are cached; see [`send_file`].
 const WINDOW: u64 = 2 * 1024 * 1024;
 
-/// A body smaller than this goes out in the same write as its head.
+/// A body smaller than this goes out in the same write as its head; a file's span this small
+/// too, read without waiting when the page cache holds all of it.
 const SMALL: usize = 16 * 1024;
 
 /// How a connection served here ended.
@@ -73,8 +74,12 @@ pub(super) async fn serve(
     service: &Arc<dyn Service>,
     phase: &mut watch::Receiver<Phase>,
 ) -> Ended {
+    // Made once for the connection, not per request: each would register with the phase's
+    // sender and the runtime's timers anew.
+    let mut stopping = std::pin::pin!(super::stopping_owned(phase.clone()));
+    let mut timer = std::pin::pin!(tokio::time::sleep(conn.settings.header_timeout));
     loop {
-        let head = match read_head(io, &mut buffer, conn, phase).await {
+        let head = match read_head(io, &mut buffer, conn, stopping.as_mut(), timer.as_mut()).await {
             Read::Head(head) => head,
             Read::Closed => {
                 // While draining, this waits until the client has every byte (see `linger`).
@@ -149,7 +154,8 @@ async fn read_head(
     io: &mut IdleIo<Linger>,
     buffer: &mut Vec<u8>,
     conn: &Conn,
-    phase: &mut watch::Receiver<Phase>,
+    mut stopping: Pin<&mut impl std::future::Future<Output = ()>>,
+    mut timer: Pin<&mut Sleep>,
 ) -> Read {
     let settings = &conn.settings;
     // As hyper's `header_read_timeout`: the whole head, from the end of the last response, so
@@ -159,10 +165,11 @@ async fn read_head(
         // Between requests: a draining listener closes the connection now.
         tokio::select! {
             biased;
-            () = super::stopping(phase) => return Read::Closed,
-            read = tokio::time::timeout_at(deadline, io.read_buf(buffer)) => match read {
-                Ok(Ok(0) | Err(_)) | Err(_) => return Read::Closed,
-                Ok(Ok(_)) => {}
+            () = stopping.as_mut() => return Read::Closed,
+            () = until(timer.as_mut(), deadline) => return Read::Closed,
+            read = io.read_buf(buffer) => match read {
+                Ok(0) | Err(_) => return Read::Closed,
+                Ok(_) => {}
             },
         }
     }
@@ -180,10 +187,29 @@ async fn read_head(
         if buffer.len() >= settings.max_header_size {
             return Read::HandOff;
         }
-        match tokio::time::timeout_at(deadline, io.read_buf(buffer)).await {
-            Ok(Ok(0) | Err(_)) | Err(_) => return Read::Closed,
-            Ok(Ok(_)) => {}
+        tokio::select! {
+            () = until(timer.as_mut(), deadline) => return Read::Closed,
+            read = io.read_buf(buffer) => match read {
+                Ok(0) | Err(_) => return Read::Closed,
+                Ok(_) => {}
+            },
         }
+    }
+}
+
+/// Waits on `timer` until `deadline`. The timer may be set to an earlier one (a past request's):
+/// it is set again only when it fires before `deadline`, so a connection's requests touch the
+/// runtime's timers once a header timeout rather than once each.
+async fn until(mut timer: Pin<&mut Sleep>, deadline: Instant) {
+    if timer.deadline() > deadline {
+        timer.as_mut().reset(deadline);
+    }
+    loop {
+        timer.as_mut().await;
+        if Instant::now() >= deadline {
+            return;
+        }
+        timer.as_mut().reset(deadline);
     }
 }
 
@@ -341,13 +367,32 @@ async fn respond(
     if !headers.contains_key(header::DATE) {
         headers.insert(header::DATE, date());
     }
-    let head = encode_head(version, status, headers);
+    // Room for a small file's span after the head, so it needs no allocation of its own.
+    let small_file = match framing {
+        Framing::Length(len) if len < SMALL as u64 => body
+            .file_span()
+            .filter(|&(_, _, span)| span == len)
+            .map(|(file, start, _)| (Arc::clone(file), start, len)),
+        _ => None,
+    };
+    let room = small_file.as_ref().map_or(0, |&(_, _, len)| len);
+    let mut head = encode_head(version, status, headers, usize::try_from(room).unwrap_or(0));
 
     match framing {
         Framing::None => {
             io.write_all(&head).await?;
             // Dropped unsent, as hyper drops it: a whole body handed over counts as sent.
             drop(body);
+        }
+        // Read without waiting into the head's buffer, both sent in one write: two system
+        // calls for a small hit instead of a write, two checks of the cache and a `sendfile`.
+        Framing::Length(len)
+            if small_file
+                .as_ref()
+                .is_some_and(|(file, start, len)| read_after(&mut head, file, *start, *len)) =>
+        {
+            io.write_all(&head).await?;
+            body.sent_elsewhere(len, true);
         }
         Framing::Length(len) if body.file_span().is_some_and(|(_, _, span)| span == len) => {
             let span = body
@@ -562,8 +607,29 @@ async fn write_all_vectored(io: &mut IdleIo<Linger>, parts: &mut [&[u8]]) -> io:
 }
 
 /// The status line and fields.
-fn encode_head(version: Version, status: StatusCode, headers: &http::HeaderMap) -> Vec<u8> {
-    let mut head = Vec::with_capacity(64 + headers.len() * 48);
+/// Whether all `len` bytes at `start` of `file` were in the page cache, now read onto the end of
+/// `head`; if not, `head` is as it was.
+fn read_after(head: &mut Vec<u8>, file: &File, start: u64, len: u64) -> bool {
+    let Ok(len) = usize::try_from(len) else {
+        return false;
+    };
+    let at = head.len();
+    head.resize(at + len, 0);
+    if crate::file::cached(file, &mut head[at..], start) == Some(len) {
+        return true;
+    }
+    head.truncate(at);
+    false
+}
+
+/// The response head, with room for `room` bytes more.
+fn encode_head(
+    version: Version,
+    status: StatusCode,
+    headers: &http::HeaderMap,
+    room: usize,
+) -> Vec<u8> {
+    let mut head = Vec::with_capacity(64 + headers.len() * 48 + room);
     head.extend_from_slice(if version == Version::HTTP_10 {
         b"HTTP/1.0 "
     } else {

@@ -349,6 +349,11 @@ async fn stopping(phase: &mut watch::Receiver<Phase>) {
     let _ = phase.wait_for(|phase| *phase != Phase::Running).await;
 }
 
+/// [`stopping`], on a receiver of its own.
+async fn stopping_owned(mut phase: watch::Receiver<Phase>) {
+    stopping(&mut phase).await;
+}
+
 struct Accept {
     listener: TcpListener,
     settings: Arc<RwLock<Arc<Settings>>>,
@@ -649,10 +654,16 @@ async fn drive(conn: impl Graceful, phase: &mut watch::Receiver<Phase>, peer: So
 }
 
 /// Closes a connection on which nothing moves either way for `timeout`.
+///
+/// Bytes that move only note the time: the timer keeps the deadline it was set to, and when it
+/// fires before the true one (something moved since) it is set again, so a busy connection
+/// touches the runtime's timers once a timeout rather than on every read and write.
 struct IdleIo<T> {
     inner: T,
     timeout: Duration,
-    deadline: Pin<Box<Sleep>>,
+    /// When bytes last moved.
+    moved: Instant,
+    timer: Pin<Box<Sleep>>,
 }
 
 impl<T> IdleIo<T> {
@@ -660,21 +671,27 @@ impl<T> IdleIo<T> {
         Self {
             inner,
             timeout,
-            deadline: Box::pin(tokio::time::sleep(timeout)),
+            moved: Instant::now(),
+            timer: Box::pin(tokio::time::sleep(timeout)),
         }
     }
 
     fn moved(&mut self) {
-        let deadline = Instant::now() + self.timeout;
-        self.deadline.as_mut().reset(deadline);
+        self.moved = Instant::now();
     }
 
     fn expired<R>(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<R>> {
-        ready!(self.deadline.as_mut().poll(cx));
-        Poll::Ready(Err(io::Error::new(
-            io::ErrorKind::TimedOut,
-            "the connection was idle too long",
-        )))
+        loop {
+            ready!(self.timer.as_mut().poll(cx));
+            let deadline = self.moved + self.timeout;
+            if Instant::now() >= deadline {
+                return Poll::Ready(Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "the connection was idle too long",
+                )));
+            }
+            self.timer.as_mut().reset(deadline);
+        }
     }
 }
 
