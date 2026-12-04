@@ -163,6 +163,18 @@ struct Arrival {
     failures: Arc<Failures>,
 }
 
+/// The URL a client reached a cache at: `<scheme>://<authority><prefix>`, without the prefix
+/// when it is `/`.
+fn base_url(scheme: &str, authority: &Authority, prefix: &str) -> String {
+    let prefix = if prefix == "/" { "" } else { prefix };
+    let mut url = String::with_capacity(scheme.len() + 3 + 64 + prefix.len());
+    url.push_str(scheme);
+    url.push_str("://");
+    authority.push_to(&mut url);
+    url.push_str(prefix);
+    url
+}
+
 /// A plain-text response the router gives itself, with `result` for its access line.
 fn plain(status: StatusCode, result: &'static str, message: impl Into<String>) -> Response {
     let mut message = message.into();
@@ -277,10 +289,7 @@ async fn serve(
             path: rest.to_owned(),
             query: parts.uri.query().map(str::to_owned),
             headers: headers(&parts.headers),
-            base_url: format!(
-                "{scheme}://{authority}{}",
-                if prefix == "/" { "" } else { prefix }
-            ),
+            base_url: base_url(scheme, &authority, prefix),
             body: Bytes::new(),
         };
         let limit = (settings.auth_failures, failures.as_ref());
@@ -382,11 +391,8 @@ async fn authenticate(
         return Ok(None);
     }
     let count = |result: &'static str, principal: Option<&Principal>, scheme: Option<&str>| {
-        let mut attributes = vec![
-            KeyValue::new("cache", route.name.as_str().to_owned()),
-            KeyValue::new("ecosystem", route.ecosystem.clone()),
-            KeyValue::new("result", result),
-        ];
+        let [cache, ecosystem] = route.labels().clone();
+        let mut attributes = vec![cache, ecosystem, KeyValue::new("result", result)];
         if let Some(scheme) = scheme {
             attributes.push(KeyValue::new("scheme", scheme.to_owned()));
         }
@@ -720,10 +726,24 @@ fn trace_context(headers: &HeaderMap) -> TraceContext {
             })
         });
     given.unwrap_or_else(|| TraceContext {
-        id: format!("{:016x}{:016x}", telemetry::random(), telemetry::random()),
+        id: hex_id([telemetry::random(), telemetry::random()]),
         parent: None,
         sampled: None,
     })
+}
+
+/// `parts` as 32 lowercase hex digits, as `{:016x}{:016x}` writes them.
+fn hex_id(parts: [u64; 2]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut id = String::with_capacity(32);
+    for part in parts {
+        for shift in (0..16).rev() {
+            id.push(char::from(
+                HEX[usize::try_from(part >> (shift * 4) & 0xf).unwrap_or(0)],
+            ));
+        }
+    }
+    id
 }
 
 /// The request's trace id (see [`trace_context`]).
@@ -911,11 +931,13 @@ impl Tap for Record {
         drop(entered);
         telemetry::end(span);
         let version = version_name(self.version);
-        let mut attributes = vec![
+        // Room for all of them, so the vector is allocated once.
+        let mut attributes = Vec::with_capacity(8);
+        attributes.extend([
             KeyValue::new("http.request.method", method_attribute(&self.method)),
             KeyValue::new("url.scheme", self.scheme),
             KeyValue::new("network.protocol.version", version),
-        ];
+        ]);
         match self.status {
             Some(status) => {
                 attributes.push(KeyValue::new(
@@ -930,11 +952,11 @@ impl Tap for Record {
         }
         // Only routed requests name their host and cache: an unknown Host must not mint series.
         if let Some(route) = &self.cache {
-            if let Some(host) = &self.host {
-                attributes.push(KeyValue::new("server.address", host.clone()));
+            // The record is finished once: its host is not needed again.
+            if let Some(host) = self.host.take() {
+                attributes.push(KeyValue::new("server.address", host));
             }
-            attributes.push(KeyValue::new("cache", route.name.as_str().to_owned()));
-            attributes.push(KeyValue::new("ecosystem", route.ecosystem.clone()));
+            attributes.extend(route.labels().iter().cloned());
             let cache = &attributes[attributes.len() - 2..];
             let served = &self.metrics.cache.requests.bytes_served;
             served.add(self.bytes, cache);
@@ -955,7 +977,18 @@ impl Tap for Record {
 mod tests {
     use http::HeaderMap;
 
-    use super::{method_attribute, trace_id};
+    use super::{hex_id, method_attribute, trace_id};
+
+    #[test]
+    fn ids_are_the_hex_format_writes() {
+        for parts in [
+            [0, 0],
+            [1, u64::MAX],
+            [0x0123_4567_89ab_cdef, 0xfedc_ba98_7654_3210],
+        ] {
+            assert_eq!(hex_id(parts), format!("{:016x}{:016x}", parts[0], parts[1]));
+        }
+    }
 
     #[test]
     fn a_valid_traceparent_gives_the_trace_id() {

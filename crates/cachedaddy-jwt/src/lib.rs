@@ -169,9 +169,21 @@ impl Keys {
                 refresher: Mutex::new(None),
             }));
         }
-        // The process's TLS uses ring; reqwest is built without a provider of its own.
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        // A configuration of our own (reqwest is built without a provider): the key exchange
+        // `[outbound]` says, its handshakes counted for the issuer's host.
+        let host = reqwest::Url::parse(&source.issuer)
+            .ok()
+            .and_then(|url| url.host_str().map(str::to_owned))
+            .unwrap_or_default();
+        let tls = cachedaddy_tls::system_roots_config(
+            cachedaddy_tls::outbound(),
+            "jwt",
+            &host,
+            Vec::new(),
+        )
+        .map_err(|error| format!("cannot load the system's trusted roots: {error}"))?;
         let client = reqwest::Client::builder()
+            .tls_backend_preconfigured(tls)
             .timeout(source.timeout)
             // A redirect could lead off the issuer's origin; the documents are fetched where
             // they are named.

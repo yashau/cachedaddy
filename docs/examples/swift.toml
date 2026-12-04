@@ -1,0 +1,48 @@
+# Swift package registry caches on one node: filesystem blobs, redb metadata. `cachedaddy
+# check-config --config docs/examples/swift.toml` prints it resolved, defaults filled in. The
+# reference is design.md, "Swift package registry".
+#
+# SwiftPM names the cache as its registry:
+#   swift package-registry set --global https://cache.example.org/swift
+# Packages are then named by identifier (`.package(id: "apple.swift-argument-parser", from:
+# "1.6.0")`), or by their source URL with `swift package resolve --replace-scm-with-registry`.
+
+[[listener]]
+address = "[::]:443"
+tls = { cert = "/etc/cachedaddy/cert.pem", key = "/etc/cachedaddy/key.pem" }
+
+# A public registry that needs no account (Tuist's, which serves the packages the Swift Package
+# Index lists). Its source archives redirect to its object storage, which the cache follows.
+# Release lists and lookups are fresh for ten minutes, a release's metadata for an hour.
+[[cache]]
+name = "swift"
+type = "swift"
+hosts = ["cache.example.org"]
+path_prefix = "/swift"
+upstream = "https://tuist.dev/api/registry/swift"
+fetch = { redirect_hosts = ["t3.storage.dev"] }
+
+# A private registry with the cache's own token; set it from the environment as
+# CACHEDADDY_CACHE__SWIFT_PRIVATE__FETCH__HEADERS__AUTHORIZATION (`Bearer <token>`). Client
+# credentials are never sent upstream, so anyone the cache admits reads what this account can:
+# the cache is limited to the internal network.
+[[cache]]
+name = "swift-private"
+type = "swift"
+hosts = ["cache.example.org"]
+path_prefix = "/swift-private"
+upstream = "https://swift.internal.example.org"
+list_ttl = "1m"
+allow = ["10.0.0.0/8"]
+fetch = { headers = { authorization = "<set from the environment>" } }
+
+[limits]
+memory = "1GiB"
+
+[blob]
+type = "fs"
+path = "/var/lib/cachedaddy/blobs"
+
+[metadata]
+type = "redb"
+path = "/var/lib/cachedaddy/metadata.redb"

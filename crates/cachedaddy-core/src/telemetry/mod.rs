@@ -35,7 +35,6 @@ use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 use tracing::{info, warn};
-use tracing_subscriber::EnvFilter;
 use tracing_subscriber::Layer as _;
 
 use crate::settings::{AccessLines, Export};
@@ -346,16 +345,13 @@ impl Telemetry {
     }
 
     /// The layer feeding the exporters, to install in the process's subscriber beside the
-    /// stdout one. `events` is the `[log] level` filter (exporters see what stdout sees, at most);
-    /// `spans_possible` says whether any exporter is configured, so the core's spans may be
-    /// wanted: without it they are never even created.
-    pub fn layer<S>(
-        &self,
-        events: EnvFilter,
-        spans_possible: bool,
-    ) -> impl tracing_subscriber::Layer<S>
+    /// stdout one. `events` is the `[log] level` filter (an `EnvFilter`, or one the binary can
+    /// reload); `spans_possible` says whether any exporter is configured, so the core's spans may
+    /// be wanted: without it they are never even created.
+    pub fn layer<S, F>(&self, events: F, spans_possible: bool) -> impl tracing_subscriber::Layer<S>
     where
         S: tracing::Subscriber + for<'a> tracing_subscriber::registry::LookupSpan<'a>,
+        F: tracing_subscriber::layer::Filter<S> + Send + Sync + 'static,
     {
         layer::Export {
             hub: Arc::clone(&self.hub),

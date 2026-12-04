@@ -101,6 +101,8 @@ impl Registry {
         registry.protocol.add(cachedaddy_proto_apt::Factory);
         #[cfg(feature = "proto-composer")]
         registry.protocol.add(cachedaddy_proto_composer::Factory);
+        #[cfg(feature = "proto-conda")]
+        registry.protocol.add(cachedaddy_proto_conda::Factory);
         #[cfg(feature = "proto-crates")]
         registry.protocol.add(cachedaddy_proto_crates::Factory);
         #[cfg(feature = "proto-git")]
@@ -109,8 +111,12 @@ impl Registry {
         registry.protocol.add(cachedaddy_proto_go::Factory);
         #[cfg(feature = "proto-helm")]
         registry.protocol.add(cachedaddy_proto_helm::Factory);
+        #[cfg(feature = "proto-hex")]
+        registry.protocol.add(cachedaddy_proto_hex::Factory);
         #[cfg(feature = "proto-http")]
         registry.protocol.add(cachedaddy_proto_http::Factory);
+        #[cfg(feature = "proto-huggingface")]
+        registry.protocol.add(cachedaddy_proto_huggingface::Factory);
         #[cfg(feature = "proto-maven")]
         registry.protocol.add(cachedaddy_proto_maven::Factory);
         #[cfg(feature = "proto-npm")]
@@ -119,12 +125,16 @@ impl Registry {
         registry.protocol.add(cachedaddy_proto_nuget::Factory);
         #[cfg(feature = "proto-oci")]
         registry.protocol.add(cachedaddy_proto_oci::Factory);
+        #[cfg(feature = "proto-pub")]
+        registry.protocol.add(cachedaddy_proto_pub::Factory);
         #[cfg(feature = "proto-pypi")]
         registry.protocol.add(cachedaddy_proto_pypi::Factory);
         #[cfg(feature = "proto-rpm")]
         registry.protocol.add(cachedaddy_proto_rpm::Factory);
         #[cfg(feature = "proto-rubygems")]
         registry.protocol.add(cachedaddy_proto_rubygems::Factory);
+        #[cfg(feature = "proto-swift")]
+        registry.protocol.add(cachedaddy_proto_swift::Factory);
         #[cfg(feature = "proto-terraform")]
         registry.protocol.add(cachedaddy_proto_terraform::Factory);
         #[cfg(feature = "proto-tuf")]

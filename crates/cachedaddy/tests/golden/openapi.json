@@ -15,6 +15,598 @@
   },
   "openapi": "3.1.0",
   "paths": {
+    "/anaconda/{channel}/channeldata.json": {
+      "get": {
+        "operationId": "anaconda-3-get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "channel",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "the object, from the cache or fetched upstream now"
+          },
+          "404": {
+            "description": "not here, or a path the cache does not serve"
+          },
+          "default": {
+            "description": "an error, worded as the ecosystem's clients read errors"
+          }
+        },
+        "summary": "The channel's summary of its packages",
+        "tags": [
+          "anaconda"
+        ]
+      },
+      "head": {
+        "operationId": "anaconda-3-head",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "channel",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "the object, from the cache or fetched upstream now"
+          },
+          "404": {
+            "description": "not here, or a path the cache does not serve"
+          },
+          "default": {
+            "description": "an error, worded as the ecosystem's clients read errors"
+          }
+        },
+        "summary": "The channel's summary of its packages",
+        "tags": [
+          "anaconda"
+        ]
+      }
+    },
+    "/anaconda/{channel}/{subdir}/repodata.json": {
+      "get": {
+        "operationId": "anaconda-0-get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "channel",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "subdir",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "the object, from the cache or fetched upstream now"
+          },
+          "404": {
+            "description": "not here, or a path the cache does not serve"
+          },
+          "default": {
+            "description": "an error, worded as the ecosystem's clients read errors"
+          }
+        },
+        "summary": "A subdir's repodata (also `.zst`, `.bz2`, `current_repodata.json`, `run_exports.json`); the channel may be several segments (`pkgs/main`)",
+        "tags": [
+          "anaconda"
+        ]
+      },
+      "head": {
+        "operationId": "anaconda-0-head",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "channel",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "subdir",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "the object, from the cache or fetched upstream now"
+          },
+          "404": {
+            "description": "not here, or a path the cache does not serve"
+          },
+          "default": {
+            "description": "an error, worded as the ecosystem's clients read errors"
+          }
+        },
+        "summary": "A subdir's repodata (also `.zst`, `.bz2`, `current_repodata.json`, `run_exports.json`); the channel may be several segments (`pkgs/main`)",
+        "tags": [
+          "anaconda"
+        ]
+      }
+    },
+    "/anaconda/{channel}/{subdir}/repodata_shards.msgpack.zst": {
+      "get": {
+        "operationId": "anaconda-1-get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "channel",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "subdir",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "the object, from the cache or fetched upstream now"
+          },
+          "404": {
+            "description": "not here, or a path the cache does not serve"
+          },
+          "default": {
+            "description": "an error, worded as the ecosystem's clients read errors"
+          }
+        },
+        "summary": "The subdir's shard index (CEP 16); each shard is at `<sha256>.msgpack.zst` beside it",
+        "tags": [
+          "anaconda"
+        ]
+      },
+      "head": {
+        "operationId": "anaconda-1-head",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "channel",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "subdir",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "the object, from the cache or fetched upstream now"
+          },
+          "404": {
+            "description": "not here, or a path the cache does not serve"
+          },
+          "default": {
+            "description": "an error, worded as the ecosystem's clients read errors"
+          }
+        },
+        "summary": "The subdir's shard index (CEP 16); each shard is at `<sha256>.msgpack.zst` beside it",
+        "tags": [
+          "anaconda"
+        ]
+      }
+    },
+    "/anaconda/{channel}/{subdir}/{file}": {
+      "get": {
+        "operationId": "anaconda-2-get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "channel",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "subdir",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "file",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "the object, from the cache or fetched upstream now"
+          },
+          "404": {
+            "description": "not here, or a path the cache does not serve"
+          },
+          "default": {
+            "description": "an error, worded as the ecosystem's clients read errors"
+          }
+        },
+        "summary": "A package (`.conda` or `.tar.bz2`), verified against the `sha256` its shard names",
+        "tags": [
+          "anaconda"
+        ]
+      },
+      "head": {
+        "operationId": "anaconda-2-head",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "channel",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "subdir",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "file",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "the object, from the cache or fetched upstream now"
+          },
+          "404": {
+            "description": "not here, or a path the cache does not serve"
+          },
+          "default": {
+            "description": "an error, worded as the ecosystem's clients read errors"
+          }
+        },
+        "summary": "A package (`.conda` or `.tar.bz2`), verified against the `sha256` its shard names",
+        "tags": [
+          "anaconda"
+        ]
+      }
+    },
+    "/conda/{channel}/channeldata.json": {
+      "get": {
+        "operationId": "conda-3-get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "channel",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "the object, from the cache or fetched upstream now"
+          },
+          "404": {
+            "description": "not here, or a path the cache does not serve"
+          },
+          "default": {
+            "description": "an error, worded as the ecosystem's clients read errors"
+          }
+        },
+        "summary": "The channel's summary of its packages",
+        "tags": [
+          "conda"
+        ]
+      },
+      "head": {
+        "operationId": "conda-3-head",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "channel",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "the object, from the cache or fetched upstream now"
+          },
+          "404": {
+            "description": "not here, or a path the cache does not serve"
+          },
+          "default": {
+            "description": "an error, worded as the ecosystem's clients read errors"
+          }
+        },
+        "summary": "The channel's summary of its packages",
+        "tags": [
+          "conda"
+        ]
+      }
+    },
+    "/conda/{channel}/{subdir}/repodata.json": {
+      "get": {
+        "operationId": "conda-0-get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "channel",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "subdir",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "the object, from the cache or fetched upstream now"
+          },
+          "404": {
+            "description": "not here, or a path the cache does not serve"
+          },
+          "default": {
+            "description": "an error, worded as the ecosystem's clients read errors"
+          }
+        },
+        "summary": "A subdir's repodata (also `.zst`, `.bz2`, `current_repodata.json`, `run_exports.json`); the channel may be several segments (`pkgs/main`)",
+        "tags": [
+          "conda"
+        ]
+      },
+      "head": {
+        "operationId": "conda-0-head",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "channel",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "subdir",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "the object, from the cache or fetched upstream now"
+          },
+          "404": {
+            "description": "not here, or a path the cache does not serve"
+          },
+          "default": {
+            "description": "an error, worded as the ecosystem's clients read errors"
+          }
+        },
+        "summary": "A subdir's repodata (also `.zst`, `.bz2`, `current_repodata.json`, `run_exports.json`); the channel may be several segments (`pkgs/main`)",
+        "tags": [
+          "conda"
+        ]
+      }
+    },
+    "/conda/{channel}/{subdir}/repodata_shards.msgpack.zst": {
+      "get": {
+        "operationId": "conda-1-get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "channel",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "subdir",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "the object, from the cache or fetched upstream now"
+          },
+          "404": {
+            "description": "not here, or a path the cache does not serve"
+          },
+          "default": {
+            "description": "an error, worded as the ecosystem's clients read errors"
+          }
+        },
+        "summary": "The subdir's shard index (CEP 16); each shard is at `<sha256>.msgpack.zst` beside it",
+        "tags": [
+          "conda"
+        ]
+      },
+      "head": {
+        "operationId": "conda-1-head",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "channel",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "subdir",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "the object, from the cache or fetched upstream now"
+          },
+          "404": {
+            "description": "not here, or a path the cache does not serve"
+          },
+          "default": {
+            "description": "an error, worded as the ecosystem's clients read errors"
+          }
+        },
+        "summary": "The subdir's shard index (CEP 16); each shard is at `<sha256>.msgpack.zst` beside it",
+        "tags": [
+          "conda"
+        ]
+      }
+    },
+    "/conda/{channel}/{subdir}/{file}": {
+      "get": {
+        "operationId": "conda-2-get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "channel",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "subdir",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "file",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "the object, from the cache or fetched upstream now"
+          },
+          "404": {
+            "description": "not here, or a path the cache does not serve"
+          },
+          "default": {
+            "description": "an error, worded as the ecosystem's clients read errors"
+          }
+        },
+        "summary": "A package (`.conda` or `.tar.bz2`), verified against the `sha256` its shard names",
+        "tags": [
+          "conda"
+        ]
+      },
+      "head": {
+        "operationId": "conda-2-head",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "channel",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "subdir",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "file",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "the object, from the cache or fetched upstream now"
+          },
+          "404": {
+            "description": "not here, or a path the cache does not serve"
+          },
+          "default": {
+            "description": "an error, worded as the ecosystem's clients read errors"
+          }
+        },
+        "summary": "A package (`.conda` or `.tar.bz2`), verified against the `sha256` its shard names",
+        "tags": [
+          "conda"
+        ]
+      }
+    },
     "/github-releases/{part}/{part2}/releases/download/{path3}": {
       "get": {
         "operationId": "github-releases-0-get",
@@ -1085,6 +1677,664 @@
         ]
       }
     },
+    "/hex/docs/{file}": {
+      "get": {
+        "operationId": "hex-6-get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "file",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "the object, from the cache or fetched upstream now"
+          },
+          "404": {
+            "description": "not here, or a path the cache does not serve"
+          },
+          "default": {
+            "description": "an error, worded as the ecosystem's clients read errors"
+          }
+        },
+        "summary": "A release's documentation, `<name>-<version>.tar.gz`",
+        "tags": [
+          "hex"
+        ]
+      },
+      "head": {
+        "operationId": "hex-6-head",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "file",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "the object, from the cache or fetched upstream now"
+          },
+          "404": {
+            "description": "not here, or a path the cache does not serve"
+          },
+          "default": {
+            "description": "an error, worded as the ecosystem's clients read errors"
+          }
+        },
+        "summary": "A release's documentation, `<name>-<version>.tar.gz`",
+        "tags": [
+          "hex"
+        ]
+      }
+    },
+    "/hex/installs/{file}": {
+      "get": {
+        "operationId": "hex-7-get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "file",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "the object, from the cache or fetched upstream now"
+          },
+          "404": {
+            "description": "not here, or a path the cache does not serve"
+          },
+          "default": {
+            "description": "an error, worded as the ecosystem's clients read errors"
+          }
+        },
+        "summary": "Builds of Hex and rebar3 and their lists, for `mix local.hex` and `mix local.rebar`",
+        "tags": [
+          "hex"
+        ]
+      },
+      "head": {
+        "operationId": "hex-7-head",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "file",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "the object, from the cache or fetched upstream now"
+          },
+          "404": {
+            "description": "not here, or a path the cache does not serve"
+          },
+          "default": {
+            "description": "an error, worded as the ecosystem's clients read errors"
+          }
+        },
+        "summary": "Builds of Hex and rebar3 and their lists, for `mix local.hex` and `mix local.rebar`",
+        "tags": [
+          "hex"
+        ]
+      }
+    },
+    "/hex/keys/{list}": {
+      "get": {
+        "operationId": "hex-4-get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "list",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "the object, from the cache or fetched upstream now"
+          },
+          "404": {
+            "description": "not here, or a path the cache does not serve"
+          },
+          "default": {
+            "description": "an error, worded as the ecosystem's clients read errors"
+          }
+        },
+        "summary": "The signed key lists, `intermediate` and `signing`",
+        "tags": [
+          "hex"
+        ]
+      },
+      "head": {
+        "operationId": "hex-4-head",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "list",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "the object, from the cache or fetched upstream now"
+          },
+          "404": {
+            "description": "not here, or a path the cache does not serve"
+          },
+          "default": {
+            "description": "an error, worded as the ecosystem's clients read errors"
+          }
+        },
+        "summary": "The signed key lists, `intermediate` and `signing`",
+        "tags": [
+          "hex"
+        ]
+      }
+    },
+    "/hex/names": {
+      "get": {
+        "operationId": "hex-2-get",
+        "responses": {
+          "200": {
+            "description": "the object, from the cache or fetched upstream now"
+          },
+          "404": {
+            "description": "not here, or a path the cache does not serve"
+          },
+          "default": {
+            "description": "an error, worded as the ecosystem's clients read errors"
+          }
+        },
+        "summary": "Every package's name; signed",
+        "tags": [
+          "hex"
+        ]
+      },
+      "head": {
+        "operationId": "hex-2-head",
+        "responses": {
+          "200": {
+            "description": "the object, from the cache or fetched upstream now"
+          },
+          "404": {
+            "description": "not here, or a path the cache does not serve"
+          },
+          "default": {
+            "description": "an error, worded as the ecosystem's clients read errors"
+          }
+        },
+        "summary": "Every package's name; signed",
+        "tags": [
+          "hex"
+        ]
+      }
+    },
+    "/hex/packages/{name}": {
+      "get": {
+        "operationId": "hex-0-get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "the object, from the cache or fetched upstream now"
+          },
+          "404": {
+            "description": "not here, or a path the cache does not serve"
+          },
+          "default": {
+            "description": "an error, worded as the ecosystem's clients read errors"
+          }
+        },
+        "summary": "A package's releases, dependencies and checksums; signed, gzipped protobuf",
+        "tags": [
+          "hex"
+        ]
+      },
+      "head": {
+        "operationId": "hex-0-head",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "the object, from the cache or fetched upstream now"
+          },
+          "404": {
+            "description": "not here, or a path the cache does not serve"
+          },
+          "default": {
+            "description": "an error, worded as the ecosystem's clients read errors"
+          }
+        },
+        "summary": "A package's releases, dependencies and checksums; signed, gzipped protobuf",
+        "tags": [
+          "hex"
+        ]
+      }
+    },
+    "/hex/public_key": {
+      "get": {
+        "operationId": "hex-5-get",
+        "responses": {
+          "200": {
+            "description": "the object, from the cache or fetched upstream now"
+          },
+          "404": {
+            "description": "not here, or a path the cache does not serve"
+          },
+          "default": {
+            "description": "an error, worded as the ecosystem's clients read errors"
+          }
+        },
+        "summary": "The repository's public key",
+        "tags": [
+          "hex"
+        ]
+      },
+      "head": {
+        "operationId": "hex-5-head",
+        "responses": {
+          "200": {
+            "description": "the object, from the cache or fetched upstream now"
+          },
+          "404": {
+            "description": "not here, or a path the cache does not serve"
+          },
+          "default": {
+            "description": "an error, worded as the ecosystem's clients read errors"
+          }
+        },
+        "summary": "The repository's public key",
+        "tags": [
+          "hex"
+        ]
+      }
+    },
+    "/hex/tarballs/{file}": {
+      "get": {
+        "operationId": "hex-1-get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "file",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "the object, from the cache or fetched upstream now"
+          },
+          "404": {
+            "description": "not here, or a path the cache does not serve"
+          },
+          "default": {
+            "description": "an error, worded as the ecosystem's clients read errors"
+          }
+        },
+        "summary": "A release's tarball, `<name>-<version>.tar`, verified against its checksum",
+        "tags": [
+          "hex"
+        ]
+      },
+      "head": {
+        "operationId": "hex-1-head",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "file",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "the object, from the cache or fetched upstream now"
+          },
+          "404": {
+            "description": "not here, or a path the cache does not serve"
+          },
+          "default": {
+            "description": "an error, worded as the ecosystem's clients read errors"
+          }
+        },
+        "summary": "A release's tarball, `<name>-<version>.tar`, verified against its checksum",
+        "tags": [
+          "hex"
+        ]
+      }
+    },
+    "/hex/versions": {
+      "get": {
+        "operationId": "hex-3-get",
+        "responses": {
+          "200": {
+            "description": "the object, from the cache or fetched upstream now"
+          },
+          "404": {
+            "description": "not here, or a path the cache does not serve"
+          },
+          "default": {
+            "description": "an error, worded as the ecosystem's clients read errors"
+          }
+        },
+        "summary": "Every package's versions; signed",
+        "tags": [
+          "hex"
+        ]
+      },
+      "head": {
+        "operationId": "hex-3-head",
+        "responses": {
+          "200": {
+            "description": "the object, from the cache or fetched upstream now"
+          },
+          "404": {
+            "description": "not here, or a path the cache does not serve"
+          },
+          "default": {
+            "description": "an error, worded as the ecosystem's clients read errors"
+          }
+        },
+        "summary": "Every package's versions; signed",
+        "tags": [
+          "hex"
+        ]
+      }
+    },
+    "/hf/api/{kind}/{repo}": {
+      "get": {
+        "operationId": "huggingface-1-get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "kind",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "repo",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "the object, from the cache or fetched upstream now"
+          },
+          "404": {
+            "description": "not here, or a path the cache does not serve"
+          },
+          "default": {
+            "description": "an error, worded as the ecosystem's clients read errors"
+          }
+        },
+        "summary": "A repository's information (`models`, `datasets`, `spaces`, `kernels`); `/revision/{revision}` at a revision, `/refs` its branches and tags",
+        "tags": [
+          "huggingface"
+        ]
+      },
+      "head": {
+        "operationId": "huggingface-1-head",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "kind",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "repo",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "the object, from the cache or fetched upstream now"
+          },
+          "404": {
+            "description": "not here, or a path the cache does not serve"
+          },
+          "default": {
+            "description": "an error, worded as the ecosystem's clients read errors"
+          }
+        },
+        "summary": "A repository's information (`models`, `datasets`, `spaces`, `kernels`); `/revision/{revision}` at a revision, `/refs` its branches and tags",
+        "tags": [
+          "huggingface"
+        ]
+      }
+    },
+    "/hf/api/{kind}/{repo}/tree/{revision}": {
+      "get": {
+        "operationId": "huggingface-2-get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "kind",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "repo",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "revision",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "the object, from the cache or fetched upstream now"
+          },
+          "404": {
+            "description": "not here, or a path the cache does not serve"
+          },
+          "default": {
+            "description": "an error, worded as the ecosystem's clients read errors"
+          }
+        },
+        "summary": "A page of a repository's file listing, the next page's link naming the cache",
+        "tags": [
+          "huggingface"
+        ]
+      },
+      "head": {
+        "operationId": "huggingface-2-head",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "kind",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "repo",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "revision",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "the object, from the cache or fetched upstream now"
+          },
+          "404": {
+            "description": "not here, or a path the cache does not serve"
+          },
+          "default": {
+            "description": "an error, worded as the ecosystem's clients read errors"
+          }
+        },
+        "summary": "A page of a repository's file listing, the next page's link naming the cache",
+        "tags": [
+          "huggingface"
+        ]
+      }
+    },
+    "/hf/{repo}/resolve/{revision}/{file}": {
+      "get": {
+        "operationId": "huggingface-0-get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "repo",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "revision",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "file",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "the object, from the cache or fetched upstream now"
+          },
+          "404": {
+            "description": "not here, or a path the cache does not serve"
+          },
+          "default": {
+            "description": "an error, worded as the ecosystem's clients read errors"
+          }
+        },
+        "summary": "A model's file at a commit, branch or tag (the repository and the file have slashes; datasets, spaces and kernels below `/datasets/`, `/spaces/` and `/kernels/`), kept by commit once fetched, verified by its LFS SHA-256",
+        "tags": [
+          "huggingface"
+        ]
+      },
+      "head": {
+        "operationId": "huggingface-0-head",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "repo",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "revision",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "file",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "the object, from the cache or fetched upstream now"
+          },
+          "404": {
+            "description": "not here, or a path the cache does not serve"
+          },
+          "default": {
+            "description": "an error, worded as the ecosystem's clients read errors"
+          }
+        },
+        "summary": "A model's file at a commit, branch or tag (the repository and the file have slashes; datasets, spaces and kernels below `/datasets/`, `/spaces/` and `/kernels/`), kept by commit once fetched, verified by its LFS SHA-256",
+        "tags": [
+          "huggingface"
+        ]
+      }
+    },
     "/llms.txt": {
       "get": {
         "operationId": "document-llms-txt",
@@ -1662,6 +2912,270 @@
         ]
       }
     },
+    "/pub/api/packages/{package}": {
+      "get": {
+        "operationId": "pub-0-get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "package",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "the object, from the cache or fetched upstream now"
+          },
+          "404": {
+            "description": "not here, or a path the cache does not serve"
+          },
+          "default": {
+            "description": "an error, worded as the ecosystem's clients read errors"
+          }
+        },
+        "summary": "Every version of a package, each archive's URL pointing at the cache",
+        "tags": [
+          "pub"
+        ]
+      },
+      "head": {
+        "operationId": "pub-0-head",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "package",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "the object, from the cache or fetched upstream now"
+          },
+          "404": {
+            "description": "not here, or a path the cache does not serve"
+          },
+          "default": {
+            "description": "an error, worded as the ecosystem's clients read errors"
+          }
+        },
+        "summary": "Every version of a package, each archive's URL pointing at the cache",
+        "tags": [
+          "pub"
+        ]
+      }
+    },
+    "/pub/api/packages/{package}/advisories": {
+      "get": {
+        "operationId": "pub-1-get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "package",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "the object, from the cache or fetched upstream now"
+          },
+          "404": {
+            "description": "not here, or a path the cache does not serve"
+          },
+          "default": {
+            "description": "an error, worded as the ecosystem's clients read errors"
+          }
+        },
+        "summary": "The security advisories affecting a package",
+        "tags": [
+          "pub"
+        ]
+      },
+      "head": {
+        "operationId": "pub-1-head",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "package",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "the object, from the cache or fetched upstream now"
+          },
+          "404": {
+            "description": "not here, or a path the cache does not serve"
+          },
+          "default": {
+            "description": "an error, worded as the ecosystem's clients read errors"
+          }
+        },
+        "summary": "The security advisories affecting a package",
+        "tags": [
+          "pub"
+        ]
+      }
+    },
+    "/pub/api/packages/{package}/versions/{version}": {
+      "get": {
+        "operationId": "pub-2-get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "package",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "version",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "the object, from the cache or fetched upstream now"
+          },
+          "404": {
+            "description": "not here, or a path the cache does not serve"
+          },
+          "default": {
+            "description": "an error, worded as the ecosystem's clients read errors"
+          }
+        },
+        "summary": "One version's document, for clients older than Dart 2.8",
+        "tags": [
+          "pub"
+        ]
+      },
+      "head": {
+        "operationId": "pub-2-head",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "package",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "version",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "the object, from the cache or fetched upstream now"
+          },
+          "404": {
+            "description": "not here, or a path the cache does not serve"
+          },
+          "default": {
+            "description": "an error, worded as the ecosystem's clients read errors"
+          }
+        },
+        "summary": "One version's document, for clients older than Dart 2.8",
+        "tags": [
+          "pub"
+        ]
+      }
+    },
+    "/pub/packages/{package}/versions/{file}": {
+      "get": {
+        "operationId": "pub-3-get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "package",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "file",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "the object, from the cache or fetched upstream now"
+          },
+          "404": {
+            "description": "not here, or a path the cache does not serve"
+          },
+          "default": {
+            "description": "an error, worded as the ecosystem's clients read errors"
+          }
+        },
+        "summary": "A version's archive, `<version>.tar.gz`, verified against its SHA-256",
+        "tags": [
+          "pub"
+        ]
+      },
+      "head": {
+        "operationId": "pub-3-head",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "package",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "file",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "the object, from the cache or fetched upstream now"
+          },
+          "404": {
+            "description": "not here, or a path the cache does not serve"
+          },
+          "default": {
+            "description": "an error, worded as the ecosystem's clients read errors"
+          }
+        },
+        "summary": "A version's archive, `<version>.tar.gz`, verified against its SHA-256",
+        "tags": [
+          "pub"
+        ]
+      }
+    },
     "/pypi/files/{file}": {
       "get": {
         "operationId": "pypi-2-get",
@@ -2177,6 +3691,426 @@
         "summary": "Every gem's versions, appended to; read by range",
         "tags": [
           "rubygems"
+        ]
+      }
+    },
+    "/swift/availability": {
+      "get": {
+        "operationId": "swift-5-get",
+        "responses": {
+          "200": {
+            "description": "the object, from the cache or fetched upstream now"
+          },
+          "404": {
+            "description": "not here, or a path the cache does not serve"
+          },
+          "default": {
+            "description": "an error, worded as the ecosystem's clients read errors"
+          }
+        },
+        "summary": "Says the registry is available",
+        "tags": [
+          "swift"
+        ]
+      },
+      "head": {
+        "operationId": "swift-5-head",
+        "responses": {
+          "200": {
+            "description": "the object, from the cache or fetched upstream now"
+          },
+          "404": {
+            "description": "not here, or a path the cache does not serve"
+          },
+          "default": {
+            "description": "an error, worded as the ecosystem's clients read errors"
+          }
+        },
+        "summary": "Says the registry is available",
+        "tags": [
+          "swift"
+        ]
+      }
+    },
+    "/swift/identifiers": {
+      "get": {
+        "operationId": "swift-4-get",
+        "responses": {
+          "200": {
+            "description": "the object, from the cache or fetched upstream now"
+          },
+          "404": {
+            "description": "not here, or a path the cache does not serve"
+          },
+          "default": {
+            "description": "an error, worded as the ecosystem's clients read errors"
+          }
+        },
+        "summary": "The packages registered for `?url=`, a source repository's URL",
+        "tags": [
+          "swift"
+        ]
+      },
+      "head": {
+        "operationId": "swift-4-head",
+        "responses": {
+          "200": {
+            "description": "the object, from the cache or fetched upstream now"
+          },
+          "404": {
+            "description": "not here, or a path the cache does not serve"
+          },
+          "default": {
+            "description": "an error, worded as the ecosystem's clients read errors"
+          }
+        },
+        "summary": "The packages registered for `?url=`, a source repository's URL",
+        "tags": [
+          "swift"
+        ]
+      }
+    },
+    "/swift/{scope}/{name}": {
+      "get": {
+        "operationId": "swift-0-get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "scope",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "the object, from the cache or fetched upstream now"
+          },
+          "404": {
+            "description": "not here, or a path the cache does not serve"
+          },
+          "default": {
+            "description": "an error, worded as the ecosystem's clients read errors"
+          }
+        },
+        "summary": "A package's releases; `.json` may be appended, and a registry's page links are followed",
+        "tags": [
+          "swift"
+        ]
+      },
+      "head": {
+        "operationId": "swift-0-head",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "scope",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "the object, from the cache or fetched upstream now"
+          },
+          "404": {
+            "description": "not here, or a path the cache does not serve"
+          },
+          "default": {
+            "description": "an error, worded as the ecosystem's clients read errors"
+          }
+        },
+        "summary": "A package's releases; `.json` may be appended, and a registry's page links are followed",
+        "tags": [
+          "swift"
+        ]
+      }
+    },
+    "/swift/{scope}/{name}/{version}": {
+      "get": {
+        "operationId": "swift-1-get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "scope",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "version",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "the object, from the cache or fetched upstream now"
+          },
+          "404": {
+            "description": "not here, or a path the cache does not serve"
+          },
+          "default": {
+            "description": "an error, worded as the ecosystem's clients read errors"
+          }
+        },
+        "summary": "A release's metadata, with its source archive's checksum and signature",
+        "tags": [
+          "swift"
+        ]
+      },
+      "head": {
+        "operationId": "swift-1-head",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "scope",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "version",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "the object, from the cache or fetched upstream now"
+          },
+          "404": {
+            "description": "not here, or a path the cache does not serve"
+          },
+          "default": {
+            "description": "an error, worded as the ecosystem's clients read errors"
+          }
+        },
+        "summary": "A release's metadata, with its source archive's checksum and signature",
+        "tags": [
+          "swift"
+        ]
+      }
+    },
+    "/swift/{scope}/{name}/{version}.zip": {
+      "get": {
+        "operationId": "swift-3-get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "scope",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "version",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "the object, from the cache or fetched upstream now"
+          },
+          "404": {
+            "description": "not here, or a path the cache does not serve"
+          },
+          "default": {
+            "description": "an error, worded as the ecosystem's clients read errors"
+          }
+        },
+        "summary": "A release's source archive, verified against its metadata's checksum",
+        "tags": [
+          "swift"
+        ]
+      },
+      "head": {
+        "operationId": "swift-3-head",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "scope",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "version",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "the object, from the cache or fetched upstream now"
+          },
+          "404": {
+            "description": "not here, or a path the cache does not serve"
+          },
+          "default": {
+            "description": "an error, worded as the ecosystem's clients read errors"
+          }
+        },
+        "summary": "A release's source archive, verified against its metadata's checksum",
+        "tags": [
+          "swift"
+        ]
+      }
+    },
+    "/swift/{scope}/{name}/{version}/Package.swift": {
+      "get": {
+        "operationId": "swift-2-get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "scope",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "version",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "the object, from the cache or fetched upstream now"
+          },
+          "404": {
+            "description": "not here, or a path the cache does not serve"
+          },
+          "default": {
+            "description": "an error, worded as the ecosystem's clients read errors"
+          }
+        },
+        "summary": "A release's manifest; `?swift-version=` names a version-specific one",
+        "tags": [
+          "swift"
+        ]
+      },
+      "head": {
+        "operationId": "swift-2-head",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "scope",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "version",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "the object, from the cache or fetched upstream now"
+          },
+          "404": {
+            "description": "not here, or a path the cache does not serve"
+          },
+          "default": {
+            "description": "an error, worded as the ecosystem's clients read errors"
+          }
+        },
+        "summary": "A release's manifest; `?swift-version=` names a version-specific one",
+        "tags": [
+          "swift"
         ]
       }
     },
@@ -3330,6 +5264,22 @@
       "name": "oci"
     },
     {
+      "description": "The conda channels cache at `https://cache.example.org/anaconda/`. No credentials needed.",
+      "externalDocs": {
+        "description": "conda channels: layout, freshness and every client's settings",
+        "url": "https://github.com/yashau/cachedaddy/blob/main/docs/design.md#conda"
+      },
+      "name": "anaconda"
+    },
+    {
+      "description": "The conda channels cache at `https://cache.example.org/conda/`. No credentials needed.",
+      "externalDocs": {
+        "description": "conda channels: layout, freshness and every client's settings",
+        "url": "https://github.com/yashau/cachedaddy/blob/main/docs/design.md#conda"
+      },
+      "name": "conda"
+    },
+    {
       "description": "The git server mirror (read-only, with Git LFS) cache at `https://cache.example.org/github/`. No credentials needed.",
       "externalDocs": {
         "description": "git server mirror (read-only, with Git LFS): layout, freshness and every client's settings",
@@ -3362,6 +5312,22 @@
       "name": "jetstack"
     },
     {
+      "description": "The Hex repository (Elixir and Erlang packages) cache at `https://cache.example.org/hex/`. No credentials needed.",
+      "externalDocs": {
+        "description": "Hex repository (Elixir and Erlang packages): layout, freshness and every client's settings",
+        "url": "https://github.com/yashau/cachedaddy/blob/main/docs/design.md#hex"
+      },
+      "name": "hex"
+    },
+    {
+      "description": "The Hugging Face Hub cache at `https://cache.example.org/hf/`. No credentials needed.",
+      "externalDocs": {
+        "description": "Hugging Face Hub: layout, freshness and every client's settings",
+        "url": "https://github.com/yashau/cachedaddy/blob/main/docs/design.md#hugging-face-hub"
+      },
+      "name": "huggingface"
+    },
+    {
       "description": "The Maven repository cache at `https://cache.example.org/maven2/`. No credentials needed.",
       "externalDocs": {
         "description": "Maven repository: layout, freshness and every client's settings",
@@ -3378,6 +5344,14 @@
       "name": "nuget"
     },
     {
+      "description": "The Dart and Flutter package repository (pub) cache at `https://cache.example.org/pub/`. No credentials needed.",
+      "externalDocs": {
+        "description": "Dart and Flutter package repository (pub): layout, freshness and every client's settings",
+        "url": "https://github.com/yashau/cachedaddy/blob/main/docs/design.md#pub"
+      },
+      "name": "pub"
+    },
+    {
       "description": "The PyPI index cache at `https://cache.example.org/pypi/`. No credentials needed.",
       "externalDocs": {
         "description": "PyPI index: layout, freshness and every client's settings",
@@ -3392,6 +5366,14 @@
         "url": "https://github.com/yashau/cachedaddy/blob/main/docs/design.md#rubygems"
       },
       "name": "rubygems"
+    },
+    {
+      "description": "The Swift package registry cache at `https://cache.example.org/swift/`. No credentials needed.",
+      "externalDocs": {
+        "description": "Swift package registry: layout, freshness and every client's settings",
+        "url": "https://github.com/yashau/cachedaddy/blob/main/docs/design.md#swift-package-registry"
+      },
+      "name": "swift"
     },
     {
       "description": "The Terraform and OpenTofu provider mirror and module registry cache at `https://cache.example.org/terraform/`. No credentials needed.",

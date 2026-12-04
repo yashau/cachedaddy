@@ -67,8 +67,9 @@ pub fn parse(stored: &Stored) -> Result<Parsed, String> {
         .clone();
     let key = PrivateKeyDer::from_pem_slice(stored.key.as_bytes())
         .map_err(|error| format!("cannot read the private key: {error}"))?;
-    let certified = CertifiedKey::from_der(chain, key, &rustls::crypto::ring::default_provider())
-        .map_err(|error| format!("the certificate and key do not fit: {error}"))?;
+    let certified =
+        CertifiedKey::from_der(chain, key, &rustls::crypto::aws_lc_rs::default_provider())
+            .map_err(|error| format!("the certificate and key do not fit: {error}"))?;
     let (_, x509) = x509_parser::parse_x509_certificate(leaf.as_ref())
         .map_err(|error| format!("cannot parse the certificate: {error}"))?;
     let validity = x509.validity();

@@ -13,6 +13,7 @@ cachedaddy-api.workspace = true
 redb.workspace = true
 serde.workspace = true
 tokio = { workspace = true, features = ["rt", "sync"] }
+tracing.workspace = true
 
 [dev-dependencies]
 cachedaddy-conformance.workspace = true

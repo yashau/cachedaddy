@@ -13,16 +13,17 @@ bytes.workspace = true
 cachedaddy-api.workspace = true
 # The listeners' certificate map (`Certificates`), which the manager's slots fill.
 cachedaddy-core.workspace = true
+cachedaddy-tls.workspace = true
 # Queries for the zone, its nameservers and the challenge records; no TSIG here.
 hickory-proto = { workspace = true, features = ["std"] }
 http.workspace = true
-hyper-rustls = { workspace = true, features = ["http1", "http2", "ring", "tls12"] }
+hyper-rustls = { workspace = true, features = ["http1", "http2", "aws-lc-rs", "tls12"] }
 hyper-util = { workspace = true, features = ["client-legacy", "http1", "http2", "tokio"] }
-# Its own HTTP client is replaced by one on the `ring` provider (no aws-lc-rs); `rcgen` makes
+# Its own HTTP client is replaced by one on cachedaddy-tls (post-quantum, counted); `rcgen` makes
 # each certificate's key and CSR; `time` and `x509-parser` give renewal information (ARI).
-instant-acme = { workspace = true, features = ["rcgen", "ring", "time", "x509-parser"] }
+instant-acme = { workspace = true, features = ["rcgen", "aws-lc-rs", "time", "x509-parser"] }
 opentelemetry = { workspace = true, features = ["metrics"] }
-rustls = { workspace = true, features = ["ring", "std", "tls12"] }
+rustls = { workspace = true, features = ["aws_lc_rs", "std", "tls12"] }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
@@ -40,10 +41,10 @@ cachedaddy-dns-rfc2136 = { workspace = true, features = ["testing"] }
 cachedaddy-dns-route53 = { workspace = true, features = ["testing"] }
 cachedaddy-meta-redb.workspace = true
 opentelemetry_sdk = { workspace = true, features = ["metrics"] }
-rcgen = { workspace = true, features = ["crypto", "pem", "ring"] }
+rcgen = { workspace = true, features = ["crypto", "pem", "aws_lc_rs"] }
 tempfile.workspace = true
 tokio = { workspace = true, features = ["io-util", "rt-multi-thread"] }
-tokio-rustls = { workspace = true, features = ["ring", "tls12"] }
+tokio-rustls = { workspace = true, features = ["aws_lc_rs", "tls12"] }
 toml.workspace = true
 tracing-subscriber = { workspace = true, features = ["env-filter", "fmt"] }
 
