@@ -164,7 +164,8 @@ pub struct Config {
     /// What it ships: any of `traces`, `metrics`, `logs` (default all three).
     #[serde(default = "all_signals")]
     pub signals: Vec<SignalName>,
-    /// Log lines at this level or more severe (default `info`); `[log] level` filters first.
+    /// Log lines at this level or more severe (default `info`); `[log] level` filters first, and
+    /// the exporter's `access` (a key the core reads) chooses which access lines go.
     #[serde(default = "info")]
     pub log_level: LevelName,
     /// The share of traces kept, from 0.0 to 1.0 (default 1.0).
