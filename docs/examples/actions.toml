@@ -49,6 +49,9 @@ response_timeout = "30s"
 type = "github"
 # GitHub signs runtime tokens for every repository on github.com: name the owners (users or
 # organisations, by numeric id: `gh api users/<owner> --jq .id`) whose jobs may use the cache.
+# Required, since this listener allows any address; a cache reachable only from private ranges
+# (its or its listeners' `allow`, RFC 1918, carrier NAT, loopback, link-local, ULA) may leave it
+# out (design.md, "Job tokens").
 repository_owner_ids = [1234567]
 # And, to narrow it further, the repositories (`gh api repos/<owner>/<name> --jq .id`):
 # repository_ids = [123456789]

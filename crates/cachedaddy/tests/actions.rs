@@ -142,6 +142,7 @@ impl Cache {
             [cache.job_token]
             type = "github"
             jwks_file = "{jwks}"
+            repository_owner_ids = ["2152657"]
 
             [blob]
             type = "fs"
@@ -596,4 +597,78 @@ fn check_config_accepts_the_example() {
         !stdout.contains("replace-me"),
         "the signing key is redacted"
     );
+}
+
+/// `check-config` on the example changed by `edit`: whether it was accepted, and what it said.
+fn check_example(edit: impl Fn(String) -> String) -> (bool, String) {
+    let example = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../docs/examples/actions.toml"
+    ))
+    .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("actions.toml");
+    std::fs::write(&path, edit(example)).unwrap();
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_cachedaddy"))
+        .args(["check-config", "--config"])
+        .arg(&path)
+        .env_clear()
+        .output()
+        .unwrap();
+    (
+        output.status.success(),
+        String::from_utf8_lossy(&output.stderr).into_owned(),
+    )
+}
+
+fn unlisted(text: &str) -> String {
+    text.replace("repository_owner_ids = [1234567]\n", "")
+}
+
+/// The example without its owner list, the cache's `allow` set to `allow`.
+fn unlisted_allowing(allow: &str) -> impl Fn(String) -> String + '_ {
+    move |text| {
+        unlisted(&text).replace(
+            "hosts = [\"actions-cache.example.org\"]\n",
+            &format!("hosts = [\"actions-cache.example.org\"]\nallow = {allow}\n"),
+        )
+    }
+}
+
+#[test]
+fn a_cache_reachable_from_anywhere_must_name_whose_job_tokens_it_takes() {
+    // A public listener and no list: refused, saying how to fix it.
+    let (accepted, said) = check_example(|text| unlisted(&text));
+    assert!(!accepted);
+    assert!(
+        said.contains("cache.actions.job_token.repository_owner_ids")
+            && said.contains("repository_ids")
+            && said.contains("allow"),
+        "{said}"
+    );
+    // A list of repositories alone is enough.
+    let (accepted, said) = check_example(|text| {
+        unlisted(&text).replace(
+            "# repository_ids = [123456789]",
+            "repository_ids = [\"123456789\"]",
+        )
+    });
+    assert!(accepted, "{said}");
+    // Reachable from private ranges only: the cache's own allow...
+    let (accepted, said) = check_example(unlisted_allowing(
+        r#"["10.0.0.0/8", "fd00::/8", "100.64.0.0/10"]"#,
+    ));
+    assert!(accepted, "{said}");
+    // ... or its listener's.
+    let (accepted, said) = check_example(|text| {
+        unlisted(&text).replace(
+            "address = \"[::]:443\"\n",
+            "address = \"[::]:443\"\nallow = [\"192.168.0.0/16\", \"127.0.0.1\"]\n",
+        )
+    });
+    assert!(accepted, "{said}");
+    // One public prefix among private ones makes it reachable from there.
+    let (accepted, said) = check_example(unlisted_allowing(r#"["10.0.0.0/8", "203.0.113.0/24"]"#));
+    assert!(!accepted);
+    assert!(said.contains("repository_owner_ids"), "{said}");
 }
