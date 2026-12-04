@@ -38,7 +38,9 @@ HOST=${E2E_RPM_HOST:-$E2E_SERVER_ADDR}
 BASE="http://$HOST:$PORT"
 DIR=${E2E_RPM_CLIENT_DIR:-e2e-rpm} # on the client, under its home
 # The trees' upstreams, each one URL or several separated by spaces (mirrors, tried in order).
-FEDORA_UPSTREAM=${E2E_RPM_FEDORA_UPSTREAM:-https://dl.fedoraproject.org/pub/fedora/linux}
+# Fedora's from a public mirror: dl.fedoraproject.org is for mirrors to sync from, and
+# download.fedoraproject.org redirects each file to a mirror on any of many hosts.
+FEDORA_UPSTREAM=${E2E_RPM_FEDORA_UPSTREAM:-https://mirrors.kernel.org/fedora}
 ROCKY_UPSTREAM=${E2E_RPM_ROCKY_UPSTREAM:-https://download.rockylinux.org/pub/rocky}
 DOCKER_UPSTREAM=${E2E_RPM_DOCKER_UPSTREAM:-https://download.docker.com/linux}
 # One mirror's tree, not download.opensuse.org, which redirects packages and most metadata to
@@ -255,7 +257,7 @@ for name in jq oniguruma git-core; do
   first=$(echo "$file" | cut -c1 | tr '[:upper:]' '[:lower:]')
   direct=
   for tree in "updates/$release/Everything/x86_64/Packages" "releases/$release/Everything/x86_64/os/Packages"; do
-    direct=$(curl -fsS "$mirror/$tree/$first/$file" 2>/dev/null | sha256sum | cut -d' ' -f1) &&
+    direct=$(curl -fsS --retry 3 "$mirror/$tree/$first/$file" 2>/dev/null | sha256sum | cut -d' ' -f1) &&
       [ "$direct" != "$(printf '' | sha256sum | cut -d' ' -f1)" ] && break
     direct=
   done

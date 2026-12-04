@@ -197,7 +197,7 @@ hosts = ["rpm.cache.example.org"]
 
 [[cache.repository]]
 path = "/fedora"
-upstream = "https://dl.fedoraproject.org/pub/fedora/linux"
+upstream = "https://mirror.example.org/fedora/linux"
 
 [[cache]]
 name = "apk"

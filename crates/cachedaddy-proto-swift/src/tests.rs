@@ -442,3 +442,24 @@ fn only_documents_are_coded_and_versions_are_named_for_a_denylist() {
     assert_eq!(named("/mona/LinkedList"), None);
     assert_eq!(swift.package_name(" Mona.LinkedList "), "mona.linkedlist");
 }
+
+#[test]
+fn tuists_registry_spends_its_anonymous_limit() {
+    let budget = |upstream: &str, url: &str| {
+        Swift::new(SwiftConfig::new(upstream).unwrap()).upstream_budget(
+            &cachedaddy_api::UpstreamRequest {
+                method: Method::Get,
+                url: url.to_owned(),
+                headers: Headers::new(),
+            },
+        )
+    };
+    let tuist = "https://tuist.dev/api/registry/swift";
+    let read = budget(tuist, &format!("{tuist}/mona/linkedlist")).unwrap();
+    assert_eq!(read.scope, "tuist-registry");
+    assert_eq!(read.requests, Some((1000, Duration::from_mins(1))));
+    assert_eq!(
+        budget(UPSTREAM, &format!("{UPSTREAM}/mona/linkedlist")),
+        None
+    );
+}

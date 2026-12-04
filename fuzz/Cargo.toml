@@ -97,6 +97,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "ratelimit"
+path = "fuzz_targets/ratelimit.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "proto_actions"
 path = "fuzz_targets/proto_actions.rs"
 test = false
