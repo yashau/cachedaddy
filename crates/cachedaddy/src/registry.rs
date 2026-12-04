@@ -121,6 +121,8 @@ impl Registry {
         registry.protocol.add(cachedaddy_proto_nuget::Factory);
         #[cfg(feature = "proto-oci")]
         registry.protocol.add(cachedaddy_proto_oci::Factory);
+        #[cfg(feature = "proto-pub")]
+        registry.protocol.add(cachedaddy_proto_pub::Factory);
         #[cfg(feature = "proto-pypi")]
         registry.protocol.add(cachedaddy_proto_pypi::Factory);
         #[cfg(feature = "proto-rpm")]

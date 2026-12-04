@@ -52,7 +52,7 @@ registry line. Nothing in the core changes.
 
 | Trait | Plugins | The core guarantees | A plugin must |
 |---|---|---|---|
-| Protocol | oci, apt, rpm, apk, npm, pypi, maven, go, crates, composer, conda, rubygems, http, git, actions, tuf, helm, nuget, terraform | routing, access, storage, coalescing, freshness bookkeeping, revalidation, stale-on-failure, ranges, eviction, stats, metrics; every response streamed | map a request to a cache key, a class (immutable, mutable with TTL, synthesised, pass-through, write) and an upstream request; give expected digests where known; rewrite or synthesise documents (pure, bounded by the memory cap); plan a request from another cached document (`Class::Dependent`: `dependency`, `resolve`, and `unresolved` for a plan without it); parse a client write and word what came of it (`Class::Write`: `write_call`, `write_answer`, `streams_body`); name its stats group; optionally set its negative TTL, name an upstream's redirect hosts (`redirect_hosts`), keep a POST through a 301 or 302 (`redirect_keeps_post`), answer an upstream's token challenge (`token_request`, `token`, `token_scope`), revalidate by `HEAD` (`head_validator`), record an object under its digest too (`digest_key`), answer an upstream's final 401 or 403 (`upstream_refused`), keep upstream fields of its own with an entry (`stored_fields`), keep the cache's upstream fields from an upstream they do not belong to (`upstream_credentials`), name the digests (SHA-256, SHA-1, SHA-512) a request, an answer or another document of the cache gives (`request_checksums`, `answer_checksums`, `checksum_documents`, `document_checksums`), word the core's errors (`error_document`), the `Cache-Control` clients get (`cache_control`), which documents may travel coded (`compressible`) and which upstream fields mark an older answer (`kept_headers`, `older`); for a minimum release age, say what a request is (`aged`), read release times (`release_times`), write a listing without held versions (`withhold`), the status a held version is refused with (`withheld_status`), the `ETag` of a listing it wrote, for clients that check one (`written_etag`) and package names' normal form (`package_name`); describe how clients use it, for the documents a deployment serves about itself (`describe`, see *Self-description*); never touch storage or the network directly |
+| Protocol | oci, apt, rpm, apk, npm, pypi, maven, go, crates, composer, conda, pub, rubygems, http, git, actions, tuf, helm, nuget, terraform | routing, access, storage, coalescing, freshness bookkeeping, revalidation, stale-on-failure, ranges, eviction, stats, metrics; every response streamed | map a request to a cache key, a class (immutable, mutable with TTL, synthesised, pass-through, write) and an upstream request; give expected digests where known; rewrite or synthesise documents (pure, bounded by the memory cap); plan a request from another cached document (`Class::Dependent`: `dependency`, `resolve`, and `unresolved` for a plan without it); parse a client write and word what came of it (`Class::Write`: `write_call`, `write_answer`, `streams_body`); name its stats group; optionally set its negative TTL, name an upstream's redirect hosts (`redirect_hosts`), keep a POST through a 301 or 302 (`redirect_keeps_post`), answer an upstream's token challenge (`token_request`, `token`, `token_scope`), revalidate by `HEAD` (`head_validator`), record an object under its digest too (`digest_key`), answer an upstream's final 401 or 403 (`upstream_refused`), keep upstream fields of its own with an entry (`stored_fields`), keep the cache's upstream fields from an upstream they do not belong to (`upstream_credentials`), name the digests (SHA-256, SHA-1, SHA-512) a request, an answer or another document of the cache gives (`request_checksums`, `answer_checksums`, `checksum_documents`, `document_checksums`), word the core's errors (`error_document`), the `Cache-Control` clients get (`cache_control`), which documents may travel coded (`compressible`) and which upstream fields mark an older answer (`kept_headers`, `older`); for a minimum release age, say what a request is (`aged`), read release times (`release_times`), write a listing without held versions (`withhold`), the status a held version is refused with (`withheld_status`), the `ETag` of a listing it wrote, for clients that check one (`written_etag`) and package names' normal form (`package_name`); describe how clients use it, for the documents a deployment serves about itself (`describe`, see *Self-description*); never touch storage or the network directly |
 | Blob store | fs, s3 | calls `put` only with a verified hash and the exact bytes; never reads an object it has not committed | the five operations in *Blob store*; idempotent `put`; check each body against its digest and size; never show a partial object; ranged reads; durable once `put` returns |
 | Metadata store | redb, postgres | reference-changing writes go through one call each; touches arrive in batches | atomic transactions over entries, blobs and counts; the eviction queries and `evict` returning what it dropped; reconciliation's `known_blobs` and `adopt_orphans`; per cache its entries and per stats group its bytes and entries, kept with the entries (stats, Actions, ACME and export queries join with those features); safe for concurrent callers; report the memory it keeps (`memory`), counted in the cap |
 | Coordination | in-process, postgres | asks for a lease before an upstream fetch, renews it while fetching and releases the latest renewal when the fetch ends (also when it is stopped at shutdown) | grant at most one live lease per key; expire leases of a dead owner, by one clock for every replica; give every grant a fencing token larger than any before it for the key, and renew or release only by key and token; report the owner's address |
@@ -1652,7 +1652,7 @@ every client and tool behind it at once.
 
 `[min_age]` takes `age` and `mode`, and applies to every cache whose protocol supports a minimum
 release age (npm, PyPI, crates, Go, Composer, RubyGems and conda); a protocol without release times (OCI, apt,
-TUF, git, the generic cache) ignores it. Names are matched in the protocol's own normal form
+TUF, git, pub, the generic cache) ignores it. Names are matched in the protocol's own normal form
 (`Protocol::package_name`: a Python project's PEP 503 form, a crate's lowercase), the
 configuration's names put in it too. It reloads with SIGHUP, like the rest of a cache.
 
@@ -3738,6 +3738,140 @@ format, digests as bytes, `Cache-Control: immutable` for shards), CEP 15 (`base_
 (`[mirrors]`, `[repodata-config] disable-sharded`); conda.anaconda.org and repo.anaconda.com on
 2026-12-04 (the files, sizes and response fields above; packages answered directly, no redirect);
 the clients through the cache (`tests/e2e/conda.sh`).
+
+## pub
+
+`cachedaddy-proto-pub`, `type = "pub"`: a read-only pull-through cache of a hosted pub repository
+as `dart pub` and `flutter pub` read it, pub.dev by default: the hosted pub repository spec v2
+(dart-lang/pub, `doc/repository-spec-v2.md`). A package's listing names every version's archive
+by URL and SHA-256; the cache points those URLs at itself and verifies each archive against its
+digest. The plugin is pure classification and the listing's rewrite; the core does revalidation,
+stale on failure, coalescing, negative caching and verification.
+[examples/pub.toml](examples/pub.toml) is a complete configuration, checked by `check-config` in
+the tests.
+
+| Key | Default | Meaning |
+|---|---|---|
+| `upstream` | `https://pub.dev` | the repository's hosted URL, as `PUB_HOSTED_URL` names it (`http` or `https`, a host, an optional path; no query, fragment or credentials) |
+| `metadata_ttl` | `10m` | how long a package's listing, its advisories and a version's document are fresh before they are revalidated |
+| `negative_ttl` | `1m` | how long an upstream 404 or 410 is remembered; the core's `fetch.negative_ttl` overrides it |
+
+A private repository's token goes in the core's `fetch.headers` (`authorization = "Bearer
+<token>"`), sent to the upstream's origin only; anyone the cache admits reads what it can, so
+such a cache needs an `allow` list or auth.
+
+**Clients.** Each client's own setting, unchanged:
+- `dart pub` and `flutter pub`: `export PUB_HOSTED_URL=https://<cache>/pub`, the setting the pub
+  client reads for its default repository (dart.dev, *Pub environment variables*; Flutter's
+  mirror instructions name it too). `pubspec.lock` then names the cache as each package's `url`
+  (with the trailing `/` the client adds); its `sha256` values are pub.dev's, so a lockfile
+  written directly from pub.dev is used with `--enforce-lockfile` through the cache once its
+  `url`s name the cache.
+- A single dependency: its `hosted` `url` in `pubspec.yaml` (the spec, *Custom Package Repository
+  in pubspec.yaml*).
+- With client auth: `dart pub token add https://<cache>/pub --env-var PUB_TOKEN`; the client then
+  sends `Authorization: Bearer <token>` to the cache and to every URL below it (archives
+  included), and only over HTTPS (or to localhost).
+
+**Requests.** A package's name is what the pub client allows (dot-separated Dart identifiers,
+`[a-zA-Z_][a-zA-Z0-9_]*`); a version a semantic version's characters (`[0-9A-Za-z.+-]`, from a
+digit), `+` also written `%2B`. Anything but `GET` and `HEAD`, and `GET
+/api/packages/versions/new` (where `dart pub publish` starts), is 405 with a message the client
+prints, never asked upstream (R43); any other path is 404. Errors the cache answers itself are the
+spec's error object, `{"error": {"code": ..., "message": ...}}` as `application/vnd.pub.v2+json`,
+coded as pub.dev codes the same status (`NotFound`, `InvalidInput`, `MissingAuthentication`,
+`InsufficientPermissions`, `RateLimit`; 405 is `MethodNotAllowed`).
+
+| Request | Class | Upstream |
+|---|---|---|
+| `/api/packages/<package>` | mutable (`metadata_ttl`), rewritten; stats group the package | `<upstream>/api/packages/<package>`, `Accept: application/vnd.pub.v2+json` |
+| `/api/packages/<package>/advisories` | mutable (`metadata_ttl`) | the same path |
+| `/api/packages/<package>/versions/<version>` (deprecated since Dart 2.8) | mutable (`metadata_ttl`), rewritten | the same path |
+| `/packages/<package>/versions/<version>.tar.gz[?sha256=<hex>]` | immutable, verified | `<upstream>/packages/<package>/versions/<version>.tar.gz` |
+
+**The rewrite.** In a listing, `latest.archive_url` and each `versions[].archive_url` become
+`<cache>/packages/<package>/versions/<version>.tar.gz`, with `?sha256=<archive_sha256>` when the
+version has one, for the URL the client reached the cache by (each alias its own entry). Every
+other member is kept as the repository wrote it, in its order: `archive_sha256`, `pubspec`,
+`retracted`, `isDiscontinued`, `advisoriesUpdated` and pub.dev's `published`. A version whose
+`version` the cache's URL cannot name keeps its URL, so the client fetches that archive where
+the repository said. The deprecated version document is rewritten alike. Listings and advisories
+may travel coded (they are JSON); archives never. The client sends `If-None-Match` with the
+`ETag` of its own copy of a listing, and the cache answers 304 from its entry.
+
+**Archives.** The download path is the spec's own (*Download a specific version of a package*,
+which servers should still support), so the archive's upstream URL needs nothing from the
+listing: pub.dev answers it with a 303 to the archive, which the core follows. The spec lets an
+`archive_url` be anywhere, even a signed URL elsewhere; such a repository must still serve the
+download path, or the cache cannot fetch its archives.
+- With `?sha256=<hex>` (every URL the cache's listings give, when the listing names a digest),
+  the archive must hash to it (`Plan::expected_digest`) and is keyed with it, so an archive the
+  repository changed under the same version (the spec's `archive_sha256` lets a client notice
+  that) is a new object, and a digest a client makes up fails its own fetch only. On a hit the
+  entry's digest is compared with it, as for any expected digest.
+- Without one (an older client, a hand-written URL), it is verified against its version's
+  `archive_sha256` in the package's listing, which the core reads beside the fetch
+  (`Protocol::checksum_documents`), fetching it through the cache when it is not cached. A
+  version the listing gives no digest is not verified.
+
+An archive that does not match is never stored, and its client's body is cut short; `dart pub`
+retries a download that fails, and also checks the archive against the listing's
+`archive_sha256` itself.
+
+**Denylist and minimum release age.** An archive is one version of its package for a cache's
+`deny` (`Protocol::artefact_version`). pub.dev's listings date each version (`published`), but
+the spec does not, and the plugin does not read release times: a minimum release age does not
+apply to a pub cache yet.
+
+**On the test VMs** (`tests/e2e/pub.sh`, 2026-12-04; Dart SDK 3.14.2 on Ubuntu 26.04; a project of
+`args`, `collection`, `http`, `intl`, `json_annotation`, `path`, `shelf`, `shelf_router` and
+`yaml`, with `build_runner`, `json_serializable`, `lints` and `test` for development: 71
+packages, 8 MB of archives):
+- Direct from pub.dev, `dart pub get` into an empty pub cache took 2.0 s. Through the cache,
+  cold 3.3 s with 214 upstream requests (71 listings, 71 archives each through pub.dev's 303,
+  one package's advisories), warm 1.1 s with none; the SHA-256 the client computed of every
+  archive, and the `pubspec.lock` but for its `url`s, equal to the direct run's.
+- Sixteen cold `dart pub get --enforce-lockfile` at once, each with its own pub cache: 4.8 s,
+  2,288 requests, 1,923 coalesced, 143 upstream answers with a body for 143 distinct objects,
+  every run's archives equal to the direct run's.
+- `dart pub upgrade` twice with one pub cache: the second asked all 71 listings with their
+  `ETag`s and got 304 (0.3 s).
+- The latest `path` archive by the cache's URL equal to pub.dev's and to its `archive_sha256`; the
+  same archive under a made-up digest cut short; advisories and the deprecated version
+  document served; a missing package 404 three times; publishing refused (405, the spec's
+  error object).
+
+**Checked** (2026-12-04):
+- The hosted pub repository spec v2 (https://github.com/dart-lang/pub/blob/master/doc/repository-spec-v2.md,
+  at `ba7d522`): the hosted URL (no user-info, query or fragment), `Accept:
+  application/vnd.pub.v2+json`, the error object, `Authorization: Bearer` for HTTPS hosted URLs
+  and for an `archive_url` the hosted URL is a prefix of, the listing's members
+  (`archive_url`, `archive_sha256` as the hex SHA-256 of the archive and optional,
+  `retracted`, `isDiscontinued`, `replacedBy`, `advisoriesUpdated`), redirects followed for
+  `archive_url`, temporary and signed `archive_url`s with queries, the advisories endpoint, the
+  deprecated version document and download path that servers should still support, and the
+  publishing flow (`GET /api/packages/versions/new`).
+- The pub client (dart-lang/pub at `ba7d522`, `lib/src/source/hosted.dart`, `http.dart`,
+  `authentication/client.dart`, `command/token_add.dart`, `pubspec_parse.dart`): `PUB_HOSTED_URL`
+  validated and normalised to a path ending in `/`; the listing at `api/packages/<name>` and
+  advisories at `api/packages/<name>/advisories`, fetched only for a listing with
+  `advisoriesUpdated`; `archive_url` taken as an absolute URL; each archive's SHA-256 checked
+  against the fresh listing's `archive_sha256` while it downloads (and a GCS `x-goog-hash`
+  crc32c when present), a mismatch retried; `If-None-Match` from the `ETag` of its copy of a
+  listing; 5xx, 408 and 429 retried; a 401 deletes the stored token, a 403 does not; tokens only
+  for `https` (or localhost) and only for URLs below the hosted URL; package names as
+  dot-separated identifiers.
+- pub.dev's error codes (dart-lang/pub-dev at `95314cb`, `app/lib/shared/exceptions.dart`):
+  `InvalidInput` 400, `MissingAuthentication` 401, `InsufficientPermissions` 403, `NotFound` 404,
+  `RateLimit` 429.
+- pub.dev's answers: `/api/packages/path` (`application/json`, `max-age=120`, weak `ETag`, every
+  version with `archive_url` at `https://pub.dev/api/archives/<package>-<version>.tar.gz` with `+`
+  as `%2B`, `archive_sha256` and `published`), `/api/packages/path/advisories`, a missing
+  version's 404 `{"error":{"code":"NotFound",...}}`, `/packages/path/versions/1.9.1.tar.gz` and
+  `.../1.4.3+1.tar.gz` (either spelling of `+`) answered 303 to `/api/archives/...`, the archive
+  itself 200 `max-age=7200`.
+- dart.dev, *Pub environment variables* (`PUB_HOSTED_URL` for a mirror), and Flutter's *Using
+  Flutter in China* (`PUB_HOSTED_URL` for `flutter pub`'s mirror, unset to publish to pub.dev).
 
 ## RubyGems
 

@@ -38,6 +38,7 @@ cachedaddy-proto-http.workspace = true
 cachedaddy-proto-maven.workspace = true
 cachedaddy-proto-npm.workspace = true
 cachedaddy-proto-oci.workspace = true
+cachedaddy-proto-pub.workspace = true
 cachedaddy-proto-pypi.workspace = true
 cachedaddy-proto-rubygems.workspace = true
 cachedaddy-proto-terraform.workspace = true
@@ -186,6 +187,13 @@ bench = false
 [[bin]]
 name = "proto_oci"
 path = "fuzz_targets/proto_oci.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "proto_pub"
+path = "fuzz_targets/proto_pub.rs"
 test = false
 doc = false
 bench = false

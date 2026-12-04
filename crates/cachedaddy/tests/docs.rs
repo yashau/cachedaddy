@@ -21,6 +21,7 @@
     feature = "proto-npm",
     feature = "proto-nuget",
     feature = "proto-oci",
+    feature = "proto-pub",
     feature = "proto-pypi",
     feature = "proto-rpm",
     feature = "proto-rubygems",
@@ -57,6 +58,12 @@ principals = [{ name = "ci", token_sha256 = "9f86d081884c7d659a2feaa0c55ad015a3b
 name = "oci"
 type = "oci"
 hosts = ["cache.example.org"]
+
+[[cache]]
+name = "pub"
+type = "pub"
+hosts = ["cache.example.org"]
+path_prefix = "/pub"
 
 [[cache]]
 name = "pypi"
@@ -228,7 +235,7 @@ const HOSTS: [&str; 10] = [
 ];
 
 /// Every protocol in the box, each of which the sample holds a cache of.
-const PROTOCOLS: [&str; 19] = [
+const PROTOCOLS: [&str; 20] = [
     "actions",
     "apk",
     "apt",
@@ -243,6 +250,7 @@ const PROTOCOLS: [&str; 19] = [
     "npm",
     "nuget",
     "oci",
+    "pub",
     "pypi",
     "rpm",
     "rubygems",
