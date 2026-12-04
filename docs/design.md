@@ -392,8 +392,10 @@ than formatted (*The JSON lines*). 7% fewer user-space instructions per request 
 pin's count stays in its map at zero when its last pin goes (swept once such counts outnumber
 the pinned ones and a floor), so a hot entry's pin looks its key up once and shares the map's
 copy rather than copying and freeing it; and the read-mark watcher lingers rather than starting
-anew for each hit. 4,500 fewer instructions per warm 10 KiB hit under Cachegrind (65,700 to
-61,200). The kernel's
+anew for each hit; and the hot index's newest entry keeps its place in an index of any size.
+4,900 fewer instructions per warm 10 KiB hit under Cachegrind (65,700 to 60,800); on the build
+VM, 1.5% fewer user-space instructions per request and about 4% fewer cycles (medians of rounds
+at about 3 CPUs). The kernel's
 share is now below nginx's (one `recvfrom`, one `preadv2` and one `sendto` per hit, where nginx
 also opens and `sendfile`s); the gap is user space, about 60,000 cycles to nginx's 9,000: the hit
 path's lookups, pins and read marks (about a fifth of it), the access line (about a tenth of the
