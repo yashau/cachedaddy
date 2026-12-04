@@ -43,6 +43,11 @@ The contract:
 - **Beside, never instead.** A name and its wildcard share one challenge name, so two records
   can live there at once. Someone else's records may be there too. Add your record; never
   replace the set.
+- **The record's zone, not the certificate's.** With a delegated challenge name, `name` and
+  `zone` are where the CNAMEs led, often a zone kept for challenges alone and unrelated to the
+  certificate's names (design.md, "Delegating `_acme-challenge`"). Work from `name` and `zone`
+  only, and expect a credential scoped to that zone alone: never look up or touch the zone of the
+  certificate's own names.
 - **Idempotent.** Creating a record that already exists succeeds. Deleting one that is gone
   succeeds.
 - **When `create` returns.** Return once the service has accepted the record. If the service

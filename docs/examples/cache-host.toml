@@ -1,0 +1,342 @@
+# One host caching every ecosystem a team's machines and CI use: each cache by its own name under
+# one wildcard (*.cache.example.org), one ACME certificate for all of them through a delegated
+# challenge zone, HTTPS everywhere and plain HTTP for apt alone. Filesystem blobs, redb metadata.
+# `cachedaddy check-config --config docs/examples/cache-host.toml` prints it resolved.
+# The reference is design.md; each cache type has its own example beside this one.
+#
+# DNS: one wildcard record, *.cache.example.org, pointing at this host (DNS only, no CDN in
+# front), and the challenge CNAME below. Clients are pointed at the caches by environment
+# variables and configuration files, so the names can be anything; these are a pattern.
+#
+# Sizes: a starting point for a team's shared cache; watch each cache's size and hit ratio in the
+# stats and adjust. The Actions cache usually needs the most room: CI writes every run's caches,
+# and too small a cap evicts entries still in use. Each fetched cache drops what nobody has used
+# for 30 days (`max_idle`), so it holds the working set, not history.
+
+[acme]
+directory = "https://acme-v02.api.letsencrypt.org/directory"
+accept_terms = true
+contact = ["mailto:ops@example.org"]
+
+# One certificate for the apex and every cache's name. The name and its wildcard share one
+# challenge name, _acme-challenge.cache.example.org, which is a CNAME into a separate small zone
+# that holds nothing but challenge records (design.md, "Delegating _acme-challenge"):
+#   _acme-challenge.cache.example.org.  CNAME  cache.challenges.example.net.
+# The core follows the CNAME (`follow_cname`, on by default) and writes the TXT record at the
+# target, so the DNS token below needs that zone alone. A leaked token can at most have a
+# certificate issued for the names delegated to it; it cannot change example.org's records.
+[[certificate]]
+name = "main"
+names = ["cache.example.org", "*.cache.example.org"]
+dns = "challenges"
+
+# The challenge zone at a DNS provider. The token: Zone:DNS:Edit on challenges.example.net only,
+# best in a file only the service can read (LoadCredential=cloudflare:/etc/cachedaddy/cloudflare).
+# With `zone_id` set, it needs no Zone:Zone:Read.
+[[dns]]
+name = "challenges"
+type = "cloudflare"
+api_token = "replace-me-with-the-challenge-zone-token"
+# Better: api_token_file = "/run/credentials/cachedaddy.service/cloudflare"
+zone_id = "0123456789abcdef0123456789abcdef"
+
+# HTTPS for every cache. The office's private networks only: a cache that fetches on a miss is
+# an open proxy to its upstreams for whoever reaches it.
+[[listener]]
+name = "https"
+address = "[::]:443"
+tls = { certificate = "main" }
+allow = ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "127.0.0.0/8", "::1/128"]
+
+# Plain HTTP for apt alone (`listeners` on each cache below): apt verifies every repository's
+# signature itself, and machines that do not yet trust the certificate (a fresh install, a base
+# image) can still use the cache. Every other cache stays on HTTPS.
+[[listener]]
+name = "http"
+address = "[::]:80"
+allow = ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "127.0.0.0/8", "::1/128"]
+
+# Container images, at the root of their own name (dockerd's registry-mirrors and containerd's
+# hosts.toml ask for /v2/ there). Docker Hub is the default registry, so <name>/library/node and
+# <name>/node work as well as <name>/docker.io/library/node; the others by their name:
+# <name>/ghcr.io/<owner>/<image>.
+[[cache]]
+name = "oci"
+type = "oci"
+# A second, shorter name for the same cache (design.md, R16): extra names serve it alike, and
+# documents it rewrites name the host the client used. Also how a cache keeps answering on a
+# name it is moving away from, until the access log shows nobody asks for it.
+hosts = ["oci.cache.example.org", "registry.cache.example.org"]
+listeners = ["https"]
+max_size = "300GiB"
+max_idle = "30d"
+[cache.registries."docker.io"]
+username = "cachebot"
+password = "dckr_pat_example"
+# Better, in a file only the service can read:
+# password_file = "/run/credentials/cachedaddy.service/dockerhub"
+[cache.registries."ghcr.io"]
+[cache.registries."quay.io"]
+[cache.registries."mcr.microsoft.com"]
+
+# apt: Ubuntu (several mirrors, tried in order, so one mirror's outage costs nothing), its
+# security pocket, Debian, PostgreSQL's, Docker's and the GitHub CLI's repositories, each by its
+# path: deb http://apt.cache.example.org/ubuntu noble main.
+[[cache]]
+name = "apt"
+type = "apt"
+hosts = ["apt.cache.example.org"]
+listeners = ["http", "https"]
+max_size = "100GiB"
+max_idle = "30d"
+[[cache.repository]]
+path = "/ubuntu"
+upstream = [
+  "http://mirrors.edge.kernel.org/ubuntu",
+  "http://archive.ubuntu.com/ubuntu",
+]
+[[cache.repository]]
+path = "/ubuntu-security"
+upstream = ["http://mirrors.edge.kernel.org/ubuntu", "http://security.ubuntu.com/ubuntu"]
+release_ttl = "1m"
+[[cache.repository]]
+path = "/debian"
+upstream = "http://deb.debian.org/debian"
+[[cache.repository]]
+path = "/debian-security"
+upstream = "http://deb.debian.org/debian-security"
+[[cache.repository]]
+path = "/pgdg"
+upstream = "https://apt.postgresql.org/pub/repos/apt"
+[[cache.repository]]
+path = "/docker"
+upstream = "https://download.docker.com/linux"
+[[cache.repository]]
+path = "/github-cli"
+upstream = "https://cli.github.com/packages"
+
+# npm, pnpm, yarn and corepack: npm_config_registry=https://npm.cache.example.org/ (and pnpm's,
+# yarn's and corepack's own variables, which read only their own names).
+[[cache]]
+name = "npm"
+type = "npm"
+hosts = ["npm.cache.example.org"]
+listeners = ["https"]
+max_size = "100GiB"
+max_idle = "30d"
+
+# PyPI: PIP_INDEX_URL and UV_DEFAULT_INDEX at https://pypi.cache.example.org/simple/.
+[[cache]]
+name = "pypi"
+type = "pypi"
+hosts = ["pypi.cache.example.org"]
+listeners = ["https"]
+max_size = "60GiB"
+max_idle = "30d"
+
+# PyTorch's CPU wheels (its own index; a CUDA index is another cache like this one). A size of
+# its own, so its wheels, a gigabyte or more for a CUDA one, cannot push everything else out.
+[[cache]]
+name = "pytorch-cpu"
+type = "pypi"
+hosts = ["pytorch.cache.example.org"]
+listeners = ["https"]
+path_prefix = "/whl/cpu"
+upstream = "https://download.pytorch.org/whl/cpu/"
+file_hosts = ["download-r2.pytorch.org"]
+max_size = "20GiB"
+max_idle = "30d"
+
+# Go modules and the checksum database: GOPROXY=https://go.cache.example.org.
+[[cache]]
+name = "go"
+type = "go"
+hosts = ["go.cache.example.org"]
+listeners = ["https"]
+max_size = "50GiB"
+max_idle = "30d"
+
+# Cargo's sparse index and crates.
+[[cache]]
+name = "crates"
+type = "crates"
+hosts = ["crates.cache.example.org"]
+listeners = ["https"]
+max_size = "50GiB"
+max_idle = "30d"
+
+# Composer (Packagist), dists included.
+[[cache]]
+name = "composer"
+type = "composer"
+hosts = ["composer.cache.example.org"]
+listeners = ["https"]
+max_size = "30GiB"
+max_idle = "30d"
+
+# Alpine's packages, for images built on it: https://alpine.cache.example.org/alpine/v3.22/main.
+[[cache]]
+name = "alpine"
+type = "apk"
+hosts = ["alpine.cache.example.org"]
+listeners = ["https"]
+max_size = "20GiB"
+max_idle = "30d"
+[[cache.repository]]
+path = "/alpine"
+upstream = "https://dl-cdn.alpinelinux.org/alpine"
+
+# GitHub Actions' cache (actions/cache, setup-* and BuildKit's type=gha), at the root of its own
+# name, for self-hosted runners patched to read ACTIONS_RESULTS_URL=https://actions.cache.example.org/
+# (design.md, "GitHub Actions cache"). Its data cannot be fetched again, so it has its own size
+# outside any global budget. Self-hosted CI writes far more than GitHub's own 10 GB a repository
+# assumes: sized for a few hundred GB written a week, kept 30 days unused.
+[[cache]]
+name = "actions"
+type = "actions"
+hosts = ["actions.cache.example.org"]
+listeners = ["https"]
+signing_key = "replace-me-with-48-random-bytes-in-base64-from-openssl"
+# Better: signing_key_file = "/run/credentials/cachedaddy.service/actions-signing-key"
+max_request_body = "16MiB"
+max_size = "500GiB"
+idle = "30d"
+max_size_per_repository = "100GiB"
+[cache.job_token]
+type = "github"
+
+# Release downloads that tools fetch by URL: mise's MISE_URL_REPLACEMENTS points
+# https://github.com/<owner>/<repo>/releases/download/ at https://github.cache.example.org/.
+[[cache]]
+name = "github"
+type = "http"
+hosts = ["github.cache.example.org"]
+listeners = ["https"]
+preset = "github-releases"
+fetch = { redirect_hosts = ["release-assets.githubusercontent.com", "objects.githubusercontent.com"] }
+max_idle = "30d"
+
+# Playwright's browsers: PLAYWRIGHT_DOWNLOAD_HOST=https://playwright.cache.example.org.
+[[cache]]
+name = "playwright"
+type = "http"
+hosts = ["playwright.cache.example.org"]
+listeners = ["https"]
+upstream = "https://cdn.playwright.dev"
+paths = ["/**"]
+class = "immutable"
+group = 2
+max_idle = "30d"
+
+# Node.js: mise's node.mirror_url (MISE_NODE_MIRROR_URL=https://nodejs.cache.example.org/dist/).
+# Releases are immutable; the index and the latest-* aliases change.
+[[cache]]
+name = "nodejs"
+type = "http"
+hosts = ["nodejs.cache.example.org"]
+listeners = ["https"]
+upstream = "https://nodejs.org"
+paths = ["/dist/**"]
+class = "immutable"
+ttl = "5m"
+rules = [
+    { path = "/dist/index.json", class = "mutable" },
+    { path = "/dist/index.tab", class = "mutable" },
+    { path = "/dist/", class = "mutable" },
+    { path = "/dist/*/", class = "mutable" },
+]
+max_idle = "30d"
+
+# Go's own releases: mise's go.download_mirror, https://golang.cache.example.org/go.
+[[cache]]
+name = "golang"
+type = "http"
+hosts = ["golang.cache.example.org"]
+listeners = ["https"]
+upstream = "https://dl.google.com"
+paths = ["/go/go*"]
+class = "immutable"
+max_idle = "30d"
+
+# HashiCorp's releases (Terraform and the rest), through mise's URL replacements.
+[[cache]]
+name = "hashicorp"
+type = "http"
+hosts = ["hashicorp.cache.example.org"]
+listeners = ["https"]
+upstream = "https://releases.hashicorp.com"
+paths = ["/**"]
+deny_paths = ["/index.json"]
+class = "immutable"
+ttl = "10m"
+group = 1
+rules = [
+    { path = "/", class = "mutable", ttl = "2m" },
+    { path = "/*/", class = "mutable" },
+    { path = "/*/index.json", class = "mutable" },
+]
+max_idle = "30d"
+
+# Helm's binaries (get.helm.sh), through mise's URL replacements. Charts are another type
+# (design.md, "Helm chart repositories").
+[[cache]]
+name = "helm"
+type = "http"
+hosts = ["helm.cache.example.org"]
+listeners = ["https"]
+upstream = "https://get.helm.sh"
+paths = ["/helm-v*"]
+class = "immutable"
+max_idle = "30d"
+
+# conda channels' packages: a package file never changes; repodata does.
+[[cache]]
+name = "conda"
+type = "http"
+hosts = ["conda.cache.example.org"]
+listeners = ["https"]
+upstream = "https://conda.anaconda.org"
+paths = ["/**"]
+class = "mutable"
+ttl = "5m"
+rules = [
+    { path = "/*/*/*.conda", class = "immutable" },
+    { path = "/*/*/*.tar.bz2", class = "immutable" },
+    { path = "/*/*/*.msgpack.zst", class = "immutable" },
+]
+max_idle = "30d"
+
+# PHP extensions from PECL: versioned downloads are immutable, the REST metadata is not.
+[[cache]]
+name = "pecl"
+type = "http"
+hosts = ["pecl.cache.example.org"]
+listeners = ["https"]
+upstream = "https://pecl.php.net"
+paths = ["/get/**", "/rest/**"]
+class = "mutable"
+ttl = "10m"
+rules = [{ path = "/get/*-*.tgz", class = "immutable" }]
+max_idle = "30d"
+
+# Counts for a dashboard: the stats API on the admin listener, for the machine that draws it.
+# Clients named by network, so the stats can tell CI from people.
+[admin]
+address = "[::]:9464"
+allow = ["10.0.0.0/8", "127.0.0.0/8", "::1/128"]
+
+[stats]
+clients = { ci = ["10.20.0.0/16"], office = ["10.10.0.0/16"], cluster = ["10.30.0.0/16"] }
+
+[limits]
+memory = "2GiB"
+# Everything but the Actions cache, which is kept outside it (in_global_budget = false).
+max_size = "800GiB"
+
+[blob]
+type = "fs"
+path = "/var/lib/cachedaddy/blobs"
+
+[metadata]
+type = "redb"
+path = "/var/lib/cachedaddy/metadata.redb"

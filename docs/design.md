@@ -4057,8 +4057,6 @@ which the cache does not serve.
     hundred lines, but both hand out credentials that expire within hours, so the provider
     would have to hold refreshable credentials rather than a fixed key; left for when a
     deployment needs it.
-  - *Production's DNS credential* (owner, 2026-11-29): production reuses infra's Cloudflare token
-    for now. A delegated challenge zone (below) is the hardening option, to follow.
   - *Delegating `_acme-challenge`.* A cache need not hold a credential for its whole zone. Delegate
     a small zone for challenges to an authoritative server the cache may update (BIND or Knot by
     RFC 2136 with a key scoped to that zone, or acme-dns), and point the challenge name at it with
@@ -4108,6 +4106,47 @@ which the cache does not serve.
     - Checked on the test VMs: BIND serving `example.test` with the CNAME and NS above and the
       delegated zone, unbound as the CA's recursive resolver, Pebble validating through it; the
       record went to the delegated zone and the wait asked its nameservers.
+
+    **A challenge zone at a DNS provider.** The zone need not be a subzone or self-hosted: any
+    zone the cache's provider serves will do, kept for challenge records alone, such as
+    `challenges.example.net` at Cloudflare or Route 53. Point each challenge name at a name in it:
+
+    ```
+    _acme-challenge.cache.example.org.  CNAME  cache.challenges.example.net.
+    ```
+
+    ```toml
+    [[certificate]]
+    name = "main"
+    names = ["cache.example.org", "*.cache.example.org"]
+    dns = "challenges"
+
+    [[dns]]
+    name = "challenges"
+    type = "cloudflare"
+    api_token_file = "/run/credentials/cachedaddy.service/cloudflare"
+    zone_id = "<the challenge zone's id>"   # else the token also needs Zone:Zone:Read
+    ```
+
+    The core follows the CNAME as above, finds `challenges.example.net` from its SOA, and the
+    provider writes the TXT record at `cache.challenges.example.net` and deletes it after. The
+    credential is scoped to that zone alone:
+    - Cloudflare: `Zone:DNS:Edit` on `challenges.example.net`, plus `Zone:Zone:Read` without
+      `zone_id`.
+    - Route 53: `route53:ChangeResourceRecordSets` and `route53:ListResourceRecordSets` on the
+      challenge zone's ARN, and `route53:GetChange`, with `hosted_zone_id` set. The provider
+      reads the record set before each change and polls `GetChange` until `INSYNC`. Without
+      `hosted_zone_id` it also needs `route53:ListHostedZonesByName`, which IAM cannot limit to
+      one zone (it reveals every hosted zone's name and ID). Set `hosted_zone_id` too where a
+      private and a public zone share a name, since the lookup takes the first.
+
+    Of everything the zone serves, a leaked credential can change only challenge records, so at
+    most it can have a certificate issued for the names delegated to it, never move their traffic
+    or change any of `example.org`'s records. A name and its wildcard share one challenge name;
+    any other name on a certificate has its own, which needs its own CNAME. The CNAME is followed
+    again at every order, so moving the challenge zone needs only new CNAMEs. Tested (#124): in
+    process, and with Pebble on the test VMs, for a wildcard and its apex two levels below the
+    zone.
 - **Access**: anonymous by default; allowlists of address prefixes per listener and per cache
   (an IPv4 client seen through a dual-stack socket matches its IPv4 prefix); optional per-cache
   client authentication, below, with prefixes that may skip it (`anonymous_from`). A request must pass the allowlists *and* the cache's auth.
