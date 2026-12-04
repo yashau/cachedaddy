@@ -1,0 +1,11 @@
+#:schema https://mise.jdx.dev/schema/mise.json
+# The ACME host's CA (roles/acme.sh): Let's Encrypt's test CA, Pebble, the same release the
+# repository's mise.toml pins for CI's ACME tests (test:acme), so the lab and CI test against one
+# version. Move them together. Run `mise lock` here after a change.
+[settings]
+lockfile = true
+
+[tools]
+# The archive holds `pebble-linux-amd64/linux/amd64/pebble` without the executable bit, hence the
+# options (as in the repository's mise.toml).
+"github:letsencrypt/pebble" = { version = "2.10.3", strip_components = 1, bin_path = "linux/amd64", postinstall = "chmod +x \"$MISE_TOOL_INSTALL_PATH/linux/amd64/pebble\"" }

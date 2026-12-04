@@ -25,6 +25,8 @@ use hyper_util::rt::TokioIo;
 use sha2::{Digest as _, Sha256};
 use tokio::net::{TcpListener, TcpStream};
 
+mod common;
+
 /// The TTLs of a test that waits for an entry to expire ([`Cache::start_with_ttl`]).
 const TTL: Duration = Duration::from_millis(1500);
 
@@ -320,17 +322,13 @@ impl Cache {
         panic!("{key:?} was never committed");
     }
 
+    /// Whether no entry is stored under `key` once every fetch has finished
+    /// ([`common::settled_keys`]).
     async fn absent(&self, key: &str) -> bool {
-        let key = EntryKey {
-            cache: CacheName::new("crates").unwrap(),
-            key: CacheKey::new(key),
-        };
-        self.instances
-            .metadata
-            .get_entry(key)
+        !common::settled_keys(&self.fetcher, self.instances.metadata.as_ref(), "crates")
             .await
-            .unwrap()
-            .is_none()
+            .iter()
+            .any(|held| held == key)
     }
 
     async fn stop(mut self) {
@@ -593,7 +591,6 @@ async fn a_crate_that_does_not_match_its_checksum_is_refused_and_not_kept() {
     let reply = cache.get("crates.test", &path, &[]).await;
     // Verified before the last byte: the client never gets the whole wrong body.
     assert_eq!((reply.status, reply.aborted), (200, true), "{reply:?}");
-    tokio::time::sleep(Duration::from_millis(200)).await;
     assert!(
         cache
             .absent(&format!("/crates/evil/1.0.0/{}", sha256(CRATE)))

@@ -70,7 +70,7 @@ use self::upstream::{Answer, Client, Failure};
 use crate::body::Body;
 use crate::handler::{Handler, Outcome, Response, Served, Verbatim};
 use crate::leases::{Holding, ReadMark, ReadMarks};
-use crate::metrics::{CacheMetrics, Metrics};
+use crate::metrics::{CacheMetrics, Count, Metrics};
 use crate::pins::{Pin, Pins};
 use crate::route::Route;
 use crate::settings;
@@ -1386,24 +1386,23 @@ impl Inner {
     /// Counts what a lookup came to: in the request counters for a client's request, in
     /// `cachedaddy.lookups` (by `kind` and `result`) for a document read for another request.
     fn count(&self, route: &Route, lookup: Lookup, outcome: Counted) {
-        let attributes = attributes(route);
         let requests = &self.metrics.requests;
         match lookup {
             Lookup::Client => {
-                let counter = match outcome {
-                    Counted::Hit => &requests.hits,
-                    Counted::Miss => &requests.misses,
-                    Counted::Coalesced => &requests.coalesced,
-                    Counted::Negative => &requests.negative_hits,
-                    Counted::Stale => &requests.stale,
-                    Counted::Revalidation => &requests.revalidations,
-                    Counted::NotModified => &requests.not_modified,
-                    Counted::RevalidateTimeout => &requests.revalidate_timeouts,
+                let count = match outcome {
+                    Counted::Hit => Count::Hit,
+                    Counted::Miss => Count::Miss,
+                    Counted::Coalesced => Count::Coalesced,
+                    Counted::Negative => Count::Negative,
+                    Counted::Stale => Count::Stale,
+                    Counted::Revalidation => Count::Revalidation,
+                    Counted::NotModified => Count::NotModified,
+                    Counted::RevalidateTimeout => Count::RevalidateTimeout,
                 };
-                counter.add(1, &attributes);
+                requests.tallies.add(route, count, 1);
             }
             Lookup::For(kind) => {
-                let [cache, ecosystem] = attributes;
+                let [cache, ecosystem] = attributes(route);
                 requests.lookups.add(
                     1,
                     &[
@@ -2380,8 +2379,8 @@ impl Inner {
         let _ = answer.read_whole(0, &self.metrics).await;
         self.metrics
             .requests
-            .not_modified
-            .add(1, &attributes(route));
+            .tallies
+            .add(route, Count::NotModified, 1);
         self.renew_entry(flight, job, old, &headers).await
     }
 

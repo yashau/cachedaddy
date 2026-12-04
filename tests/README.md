@@ -15,9 +15,9 @@ with [tests/lab](lab/README.md) on any Linux machines reached over SSH.
 | The gate | formatting, clippy for every feature set, the tests, the workflow and manifest linters, the advisory audit | [mise.toml](../mise.toml) `ci` | `mise run ci`; CI on every pull request | about 9 min in CI |
 | Miri | no undefined behaviour in the pure unit tests | `mise run test:miri` (date-pinned nightly) | daily on main ([miri.yml](../.github/workflows/miri.yml)), or by hand | about 15 min |
 | Fuzzing | no panic or hang on hostile input in every parser of untrusted input | [fuzz/](../fuzz) (seeds and corpus committed) | `mise run fuzz:all <seconds>`; weekly in CI ([fuzz.yml](../.github/workflows/fuzz.yml)); long runs on a lab host | 15 min at 60 s a target |
-| End to end | the real binary as a systemd service with real clients (npm, pip, cargo, Maven, Go, apt, docker/podman, helm, git, ...) and real upstreams; restarts, eviction, TLS, the stores on real servers, replicas, the Actions cache | [tests/e2e](e2e/README.md) | on lab hosts: see its README | minutes per script; a full round is a day |
-| Load and performance | the performance targets: warm hits against nginx, the CI-shaped load, big transfers, big documents, profiles | [tests/load](load/README.md) | on lab hosts: see its README | 10 to 90 min per script |
-| The lab | the hosts the last two need, from bare Ubuntu | [tests/lab](lab/README.md) | `tests/lab/lab.sh all` | about 15 min (most of it apt and the first build) |
+| End to end | the real binary as a systemd service with real clients (npm, pip, cargo, Maven, Go, apt, docker/podman, helm, git, ...) and real upstreams; restarts, eviction, TLS, the stores on real servers, replicas, the Actions cache, ACME certificates issued and renewed over DNS-01, IPv6-only networks with NAT64 and k3s | [tests/e2e](e2e/README.md) | on lab hosts: see its README | minutes per script; a full round is a day |
+| Load and performance | the performance targets: warm hits against nginx, the CI-shaped load, big transfers, big documents, Actions uploads under eviction, profiles | [tests/load](load/README.md) | on lab hosts: see its README | 10 to 90 min per script |
+| The lab | the hosts the last two need, from bare Ubuntu, with a role for every script: `all` for most, the optional `acme` (Pebble, BIND and unbound) and `ipv6` (tayga, k3s, the image) for acme.sh and ipv6.sh | [tests/lab](lab/README.md) | `tests/lab/lab.sh all`, then `acme ipv6` | about 15 min (most of it apt and the first build), the optional roles 2 more |
 
 The development machine runs the gate's static checks and small in-process tests at most; the
 build, servers, containers and every end-to-end or load test run on disposable hosts
@@ -51,9 +51,9 @@ the lab 13, the end-to-end smoke 1.5, the short CI-shaped load 6, the big transf
 | Rust (stable and the nightly for Miri and fuzzing), every linter, RustFS, PostgreSQL and Pebble for the CI tests, cargo-fuzz, cargo-audit | [mise.toml](../mise.toml), [mise.lock](../mise.lock), [rust-toolchain.toml](../rust-toolchain.toml) |
 | GitHub Actions | each workflow, by commit SHA (`lint:pinact`) |
 | mise itself | the workflows' `PINNED_MISE_VERSION` and [tests/lab/versions.sh](lab/versions.sh) |
-| The lab's tools (sccache, inferno, the backends' servers, the client's package managers) | [tests/lab](lab/README.md#pinned-versions) |
+| The lab's tools (sccache, inferno, the backends' servers, the client's package managers, Pebble, k3s) | [tests/lab](lab/README.md#pinned-versions): [versions.sh](lab/versions.sh) and each role's `mise.toml` with its lock |
 | The end-to-end scripts' own downloads (Envoy, crane, ...) | at the top of each script, with its SHA-256 |
 | The load tests' inputs (an npm lockfile, the images and release archives fetched) | [tests/load/ci-load](load/ci-load) and the variables at the top of each script |
 
-Ubuntu's own packages (nginx, perf, podman, curl) follow the release's updates; every load run
+Ubuntu's own packages (nginx, perf, podman, curl, BIND, unbound, tayga) follow the release's updates; every load run
 records their versions in its `meta.json`.

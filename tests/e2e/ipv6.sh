@@ -24,18 +24,22 @@
 #               requests over both families
 #   nat64       on the backends host: tayga with a network-specific /96, an IPv4-only origin on
 #               the client reached through it, and the redirect guard with and without
-#               fetch.nat64_prefixes (needs E2E_BINARY on the backends host too, E2E_V6_BIN_B)
-#   k3s         on the backends host: k3s single-stack IPv6 (E2E_V6_K3S_VERSION), the chart
-#               (rendered here with helm and ipv6-k3s-values.yaml) with two replicas,
-#               SingleStack IPv6 Services, probes, the Services from a pod, a NodePort from the
-#               client, and one pod streaming from the other; k3s uninstalled at the end. Needs
-#               the image on the backends host as an OCI archive (E2E_V6_IMAGE, tagged
-#               localhost/cachedaddy:ipv6-e2e: the repository's Dockerfile, `podman save
-#               --format oci-archive`)
+#               fetch.nat64_prefixes (needs tayga and E2E_BINARY on the backends host too,
+#               E2E_V6_BIN_B)
+#   k3s         on the backends host: k3s single-stack IPv6 (E2E_V6_K3S_VERSION, by default
+#               tests/lab/versions.sh's K3S_VERSION, installed by the installer the lab put in
+#               ~/ipv6-e2e), the chart (rendered here with helm and ipv6-k3s-values.yaml) with
+#               two replicas, SingleStack IPv6 Services, probes, the Services from a pod, a
+#               NodePort from the client, and one pod streaming from the other; k3s uninstalled
+#               at the end. Needs the image on the backends host as an OCI archive (E2E_V6_IMAGE,
+#               tagged localhost/cachedaddy:ipv6-e2e)
 #   clean       stop everything, drop the schema, empty the key prefix, restore PostgreSQL, remove
 #               nginx and the files
 # Usage: ipv6.sh addrs origin backends start clients proxy stream activation nat64 k3s clean unaddrs
 #
+# `tests/lab/lab.sh ipv6` puts what nat64 and k3s need on the backends host (tayga, the k3s
+# installer, the binary and the image), and `lab.sh env` prints the variables for the lab's
+# hosts (its PostgreSQL's E2E_V6_PG_CONF and E2E_V6_PG_UNIT, the interface).
 # PostgreSQL and S3 come from an environment file on the server (E2E_V6_ENV, as replicas.sh's
 # E2E_REP_ENV: PG* and S3_*/AWS_*), PostgreSQL's certificate checked for E2E_V6_TLS_NAME. Nothing
 # secret is written to a configuration file or a command line.
@@ -57,7 +61,9 @@ PG_UNIT=${E2E_V6_PG_UNIT:-postgresql@18-main}
 BINARY=${E2E_V6_BINARY:-${E2E_BINARY:-cachedaddy/target/release/cachedaddy}}
 BIN_B=${E2E_V6_BIN_B:-ipv6-e2e/cachedaddy}
 IMAGE=${E2E_V6_IMAGE:-ipv6-e2e/image.tar}
-K3S_VERSION=${E2E_V6_K3S_VERSION:-v1.34.13+k3s1}
+# shellcheck source=../lab/versions.sh
+. "$E2E_DIR/../lab/versions.sh"
+K3S_VERSION=${E2E_V6_K3S_VERSION:-$K3S_VERSION}
 NAT64_PREFIX=${E2E_V6_NAT64_PREFIX:-fd00:cad:64::}
 SCHEMA=ipv6_e2e
 PREFIX=ipv6-e2e/
@@ -352,9 +358,8 @@ set -u
 prefix=$1 me=$2 client=$3 private=$4 bin=$HOME/$5 iface=$6
 # An IPv4 address inside the /96, as RFC 6052 lays it out: the last 32 bits.
 embed() { printf '%s%02x%02x:%02x%02x' "$prefix" $(echo "$1" | tr . ' '); }
+command -v tayga > /dev/null || { echo "no tayga on the backends host (tests/lab/lab.sh ipv6)"; exit 1; }
 d=$HOME/ipv6-e2e-nat64; mkdir -p "$d/data"
-sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -q tayga > /dev/null 2>&1
-sudo systemctl stop tayga 2>/dev/null || true
 printf 'tun-device nat64\nipv4-addr 192.168.255.1\nprefix %s/96\ndynamic-pool 192.168.255.0/24\ndata-dir %s/data\n' "$prefix" "$d" > "$d/tayga.conf"
 sudo tayga -c "$d/tayga.conf" --mktun > /dev/null
 sudo ip link set nat64 up
@@ -411,7 +416,6 @@ kill "$pid"; wait "$pid" 2>/dev/null
 sudo systemctl stop ipv6e2e-tayga; sudo systemctl reset-failed ipv6e2e-tayga 2>/dev/null || true
 sudo nft delete table ip ipv6e2e; sudo ip link delete nat64
 sudo sysctl -q -w "net.ipv4.ip_forward=$forward4" "net.ipv6.conf.all.forwarding=$forward6"
-sudo DEBIAN_FRONTEND=noninteractive apt-get purge -y -q tayga tayga-core > /dev/null 2>&1
 sudo rm -r -- "$d"
 EOF
       on_client <<<'sudo systemctl stop ipv4-origin; sudo systemctl reset-failed ipv4-origin 2>/dev/null; rm -f "$HOME/ipv6-origin.py"'
@@ -433,9 +437,10 @@ version=$1 me=$2 image=$HOME/$3 pgconf=$4 pgunit=$5 iface=$6
 # What k3s changes on the host and its uninstaller leaves: the forwarding sysctls, and empty
 # iptables-nft tables (the clean-up below restores the one and drops the other).
 sysctl -n net.ipv4.ip_forward net.ipv6.conf.all.forwarding > "$HOME/ipv6-e2e-forwarding"
-curl -sfL https://get.k3s.io -o "$HOME/install-k3s.sh"
-sudo env INSTALL_K3S_VERSION="$version" INSTALL_K3S_EXEC="server --node-ip=$me --cluster-cidr=fd42:1::/56 --service-cidr=fd42:2::/112 --flannel-ipv6-masq --flannel-iface=$iface --disable=traefik --disable=metrics-server" sh "$HOME/install-k3s.sh" > /dev/null 2>&1
-rm -f "$HOME/install-k3s.sh"
+# The installer of the pinned release, checked when the lab put it here (tests/lab/lab.sh ipv6).
+installer=$HOME/ipv6-e2e/install-k3s.sh
+[ -f "$installer" ] || { echo "no $installer (tests/lab/lab.sh ipv6)" >&2; exit 1; }
+sudo env INSTALL_K3S_VERSION="$version" INSTALL_K3S_EXEC="server --node-ip=$me --cluster-cidr=fd42:1::/56 --service-cidr=fd42:2::/112 --flannel-ipv6-masq --flannel-iface=$iface --disable=traefik --disable=metrics-server" sh "$installer" > /dev/null 2>&1
 for _ in $(seq 1 60); do sudo k3s kubectl get nodes 2>/dev/null | grep -q ' Ready ' && break; sleep 2; done
 sudo k3s ctr images import "$image" > /dev/null
 sudo grep -q 'fd42:1::/56' "$pgconf/pg_hba.conf" ||

@@ -16,7 +16,6 @@ use std::time::Duration;
 use bytes::Bytes;
 use cachedaddy::config::{self, Instances};
 use cachedaddy::registry::Registry;
-use cachedaddy_api::CacheName;
 use cachedaddy_core::{
     Fetcher, InProcessCoordinator, Inherited, Metrics, Options, Server, connection_memory,
 };
@@ -25,6 +24,8 @@ use http_body_util::{BodyExt as _, Full};
 use hyper::body::Incoming;
 use hyper_util::rt::TokioIo;
 use tokio::net::{TcpListener, TcpStream};
+
+mod common;
 
 const OID: &str = "7fd1a60b01f91b314f59955a4e4d4e80d8edf11d";
 const OID2: &str = "b1b3f9723831141a31a1a7252a213e216ea76e56";
@@ -386,33 +387,12 @@ impl Cache {
         }
     }
 
-    /// How many entries the cache holds.
+    /// How many entries the cache holds once every fetch has finished
+    /// ([`common::settled_keys`]).
     async fn entries(&self) -> usize {
-        let mut listing = self
-            .instances
-            .metadata
-            .entries_by_last_used(CacheName::new("github").unwrap());
-        let mut count = 0;
-        while let Some(entry) = std::future::poll_fn(|cx| listing.as_mut().poll_next(cx)).await {
-            entry.unwrap();
-            count += 1;
-        }
-        count
-    }
-
-    /// Waits until the cache holds `count` entries: the fetches so far committed, so the next
-    /// request finds them instead of joining a fetch.
-    async fn settled(&self, count: usize) {
-        for _ in 0..200 {
-            if self.entries().await == count {
-                return;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        panic!(
-            "the cache holds {} entries, not {count}",
-            self.entries().await
-        );
+        common::settled_keys(&self.fetcher, self.instances.metadata.as_ref(), "github")
+            .await
+            .len()
     }
 
     /// A request as git sends it (its user agent, and credentials a credential helper added),
@@ -507,7 +487,7 @@ async fn the_ref_advertisement_is_cached_per_protocol_version() {
     let cache = Cache::start().await;
     let v0 = cache.send("GET", REFS, &[], Vec::new()).await;
     assert_eq!(v0.status, 200);
-    cache.settled(1).await;
+    assert_eq!(cache.entries().await, 1);
     assert!(v0.text().contains("refs/heads/master"), "{}", v0.text());
     assert_eq!(
         v0.header("content-type"),
@@ -521,7 +501,7 @@ async fn the_ref_advertisement_is_cached_per_protocol_version() {
         .send("GET", REFS, &[("git-protocol", "version=2")], Vec::new())
         .await;
     assert!(v2.text().contains("version 2"), "{}", v2.text());
-    cache.settled(2).await;
+    assert_eq!(cache.entries().await, 2);
     // Both again: hits.
     assert_eq!(cache.send("GET", REFS, &[], Vec::new()).await.body, v0.body);
     assert_eq!(
@@ -548,7 +528,7 @@ async fn a_clone_is_fetched_once_with_its_body_whatever_the_agent_or_coding() {
     let first = cache.post(&v2, clone_v2("git/2.53.0-Linux")).await;
     assert_eq!(first.status, 200);
     assert_eq!(first.text(), "0008NAK\nPACK call 1");
-    cache.settled(1).await;
+    assert_eq!(cache.entries().await, 1);
     assert_eq!(
         first.header("content-type"),
         "application/x-git-upload-pack-result"
@@ -596,7 +576,7 @@ async fn a_clone_is_fetched_once_with_its_body_whatever_the_agent_or_coding() {
         cache.post(&v2, shallow.clone()).await.text(),
         "0008NAK\nPACK call 2"
     );
-    cache.settled(2).await;
+    assert_eq!(cache.entries().await, 2);
     assert_eq!(
         cache.post(&v2, shallow).await.text(),
         "0008NAK\nPACK call 2"
@@ -610,7 +590,7 @@ async fn a_clone_is_fetched_once_with_its_body_whatever_the_agent_or_coding() {
         cache.post(&[], v0.clone()).await.text(),
         "0008NAK\nPACK call 3"
     );
-    cache.settled(3).await;
+    assert_eq!(cache.entries().await, 3);
     assert_eq!(cache.post(&[], v0).await.text(), "0008NAK\nPACK call 3");
     assert_eq!(cache.upstream.requests(&format!("/scm{UPLOAD}")).len(), 3);
     cache.stop().await;
@@ -634,7 +614,7 @@ async fn ls_refs_is_cached_and_a_fetch_with_haves_is_forwarded() {
         cache.post(&v2, ls.clone()).await.text(),
         "0008NAK\nPACK call 1"
     );
-    cache.settled(1).await;
+    assert_eq!(cache.entries().await, 1);
     assert_eq!(cache.post(&v2, ls).await.text(), "0008NAK\nPACK call 1");
     let fetch = pkts(&[
         "command=fetch\n",
@@ -658,7 +638,7 @@ async fn ls_refs_is_cached_and_a_fetch_with_haves_is_forwarded() {
     // git's probe before a chunked request is forwarded too.
     assert_eq!(cache.post(&v2, b"0000".to_vec()).await.status, 200);
     assert_eq!(cache.upstream.requests(&format!("/scm{UPLOAD}")).len(), 4);
-    cache.settled(1).await;
+    assert_eq!(cache.entries().await, 1);
     cache.stop().await;
 }
 
@@ -759,7 +739,7 @@ async fn lfs_downloads_are_cached_verified_and_storage_never_gets_the_servers_to
             .to_owned()
     };
     let (stored, own, lie) = (link(STORED), link(OWN), link(LIE));
-    cache.settled(1).await;
+    assert_eq!(cache.entries().await, 1);
 
     // Another client's batch for the same objects (another ref, another transfer list) is
     // answered from the cache.
@@ -791,7 +771,7 @@ async fn lfs_downloads_are_cached_verified_and_storage_never_gets_the_servers_to
             object.header("cache-control"),
             "max-age=31536000, immutable"
         );
-        cache.settled(2).await;
+        assert_eq!(cache.entries().await, 2);
     }
     let fetched: Vec<Seen> = cache
         .upstream
@@ -817,7 +797,7 @@ async fn lfs_downloads_are_cached_verified_and_storage_never_gets_the_servers_to
         served[0].headers.get("authorization").unwrap(),
         "Bearer cache-token"
     );
-    cache.settled(3).await;
+    assert_eq!(cache.entries().await, 3);
 
     // Bytes that are not what the oid names are never served whole, nor kept.
     let lied = cache.send("GET", &lie, &[], Vec::new()).await;
@@ -826,7 +806,6 @@ async fn lfs_downloads_are_cached_verified_and_storage_never_gets_the_servers_to
         "a mismatch is refused: {lied:?}"
     );
     assert_ne!(lied.body, b"other bytes\n");
-    tokio::time::sleep(Duration::from_millis(100)).await;
     assert_eq!(cache.entries().await, 3, "the mismatch is not stored");
 
     // An upload is refused in the batch API's own error format, without asking upstream.

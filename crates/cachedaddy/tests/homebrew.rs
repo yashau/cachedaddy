@@ -20,7 +20,8 @@ use bytes::Bytes;
 use cachedaddy::config;
 use cachedaddy::registry::Registry;
 use cachedaddy_core::{
-    Fetcher, InProcessCoordinator, Inherited, Metrics, Options, Server, connection_memory,
+    Fetcher, Handler as _, InProcessCoordinator, Inherited, Metrics, Options, Server,
+    connection_memory,
 };
 use http::{HeaderMap, StatusCode};
 use http_body_util::{BodyExt as _, Full};
@@ -341,15 +342,11 @@ impl Cache {
         }
     }
 
-    /// Waits until the upstream has seen `target` `count` times: a fetch commits after its body
-    /// is served.
+    /// Waits until every fetch has committed (a fetch leaves the fetcher only after its
+    /// commit, while its client has the answer before), then checks the upstream has seen
+    /// `target` `count` times.
     async fn fetched(&self, target: &str, count: usize) {
-        for _ in 0..200 {
-            if self.upstream.count(target) == count {
-                return;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
+        self.fetcher.idle().await;
         assert_eq!(self.upstream.count(target), count, "{target}");
     }
 
@@ -388,19 +385,12 @@ async fn the_signed_api_file_is_served_untouched_and_revalidated_by_its_etag() {
     cache.fetched(PACKAGES_PATH, 1).await;
     let again = cache.get(PACKAGES_PATH, &[]).await;
     assert_eq!((again.status, again.body.as_slice()), (200, PACKAGES));
-    // Once the fetch has committed (a request joining it gets the whole body), the cache
-    // answers brew's conditional request itself.
-    let mut unchanged = 0;
-    for _ in 0..200 {
-        unchanged = cache
-            .get(PACKAGES_PATH, &[("if-none-match", &etag)])
-            .await
-            .status;
-        if unchanged == 304 {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+    // The fetch has committed (`fetched` waited for it): the cache answers brew's conditional
+    // request itself.
+    let unchanged = cache
+        .get(PACKAGES_PATH, &[("if-none-match", &etag)])
+        .await
+        .status;
     assert_eq!(unchanged, 304);
     assert_eq!(cache.upstream.count(PACKAGES_PATH), 1, "hits ask nothing");
     // Outside the API's files nothing is fetched.

@@ -17,16 +17,16 @@ use base64::Engine as _;
 use bytes::Bytes;
 use cachedaddy::config;
 use cachedaddy::registry::Registry;
-use cachedaddy_api::CacheName;
 use cachedaddy_core::{
-    Fetcher, Handler as _, InProcessCoordinator, Inherited, Metrics, Options, Server,
-    connection_memory,
+    Fetcher, InProcessCoordinator, Inherited, Metrics, Options, Server, connection_memory,
 };
 use http::{HeaderMap, StatusCode};
 use http_body_util::{BodyExt as _, Full};
 use hyper::body::Incoming;
 use hyper_util::rt::TokioIo;
 use tokio::net::{TcpListener, TcpStream};
+
+mod common;
 
 /// The packages the fake feed serves: a `.nupkg` is a zip archive; any bytes do here.
 const PACKAGE: &[u8] = b"demo 1.0.0, a zip archive as nuget pack writes it\n";
@@ -305,26 +305,12 @@ impl Cache {
         }
     }
 
-    /// How many entries the cache holds.
-    async fn entries(&self) -> usize {
-        let mut listing = self
-            .instances
-            .metadata
-            .entries_by_last_used(CacheName::new("demo").unwrap());
-        let mut count = 0;
-        while let Some(entry) = std::future::poll_fn(|cx| listing.as_mut().poll_next(cx)).await {
-            entry.unwrap();
-            count += 1;
-        }
-        count
-    }
-
-    /// How many entries the cache holds once every fetch has committed. A fetch leaves the
-    /// fetcher after its commit, so this waits for the commits themselves, not for a quiet spell
-    /// a loaded runner can outlast (an answer is served before its entry is recorded).
+    /// How many entries the cache holds once every fetch has finished
+    /// ([`common::settled_keys`]).
     async fn stable(&self) -> usize {
-        self.fetcher.idle().await;
-        self.entries().await
+        common::settled_keys(&self.fetcher, self.instances.metadata.as_ref(), "demo")
+            .await
+            .len()
     }
 
     /// A request as the `NuGet` client sends it, with the credentials a `nuget.config`
