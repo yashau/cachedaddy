@@ -12,7 +12,14 @@
 //! use is evicted, no blob is deleted while it is read or committed, and a commit that refers to
 //! a blob again either keeps the sweep away from it or waits for the delete and then writes the
 //! bytes anew. design.md, *Eviction*, has the argument.
+//!
+//! The state is striped by thread ([`crate::stripes`]), so pins on different threads, every hit
+//! taking one, never share a lock: a pin counts in its thread's stripe alone, under that
+//! stripe's lock. Every stripe holds every block, and a block or its lifting takes all the
+//! stripes' locks, so "one lock" above is each pin's stripe, which the evictor holds too.
 
+use std::borrow::Borrow;
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::hash::Hash;
 use std::pin::pin;
@@ -23,20 +30,29 @@ use std::time::Duration;
 use cachedaddy_api::{Digest, EntryKey, Victims};
 use tokio::sync::Notify;
 
+use crate::stripes::{STRIPES, stripe};
+
+/// One stripe: the pins taken on its threads, and every block.
 #[derive(Debug, Default)]
 struct State {
-    keys: HashMap<EntryKey, usize>,
-    digests: HashMap<Digest, usize>,
+    keys: Counts<Arc<EntryKey>>,
+    digests: Counts<Digest>,
     blocked_keys: HashSet<EntryKey>,
     blocked_digests: HashSet<Digest>,
-    /// Raised by every block, so a lookup can tell whether an eviction ran while it read.
-    epoch: u64,
 }
+
+/// A stripe's lock, on cache lines of its own.
+#[repr(align(128))]
+#[derive(Debug, Default)]
+struct Stripe(Mutex<State>);
 
 /// The pins and blocks of one process.
 #[derive(Debug, Default)]
 pub(crate) struct Pins {
-    state: Mutex<State>,
+    stripes: [Stripe; STRIPES],
+    /// Raised by every block, with every stripe locked, so a lookup can tell whether an
+    /// eviction ran while it read.
+    epoch: AtomicU64,
     /// Woken when a block is lifted.
     unblocked: Notify,
     /// Wakes the evictor: a commit may have pushed a budget over, or a disk is full.
@@ -56,7 +72,9 @@ pub(crate) struct Pins {
 #[derive(Debug)]
 pub(crate) struct Pin {
     pins: Arc<Pins>,
-    key: Option<EntryKey>,
+    /// The stripe it counts in.
+    stripe: usize,
+    key: Option<Arc<EntryKey>>,
     digest: Option<Digest>,
 }
 
@@ -68,21 +86,69 @@ pub(crate) struct Block {
     digests: Vec<Digest>,
 }
 
-fn add<T: Hash + Eq + Clone>(counts: &mut HashMap<T, usize>, item: &T) {
-    // Cloned only when it is new: an entry would clone it every time.
-    if let Some(count) = counts.get_mut(item) {
-        *count += 1;
-    } else {
-        counts.insert(item.clone(), 1);
+/// The most items [`Counts`] keeps at no pin beyond twice those pinned.
+const UNPINNED: usize = 256;
+
+/// How many pins hold each item. An item stays at a count of zero when its last pin goes, so
+/// pinning it again (a hot entry, on every hit) looks it up once and neither copies it nor
+/// allocates; items at zero are swept once they pass [`UNPINNED`] and twice those pinned.
+#[derive(Debug)]
+struct Counts<T> {
+    // A `Cell`, so the count changes beside the key that a lookup returns.
+    counts: HashMap<T, Cell<usize>>,
+    /// Items with a count above zero.
+    pinned: usize,
+}
+
+impl<T> Default for Counts<T> {
+    fn default() -> Self {
+        Self {
+            counts: HashMap::new(),
+            pinned: 0,
+        }
     }
 }
 
-fn remove<T: Hash + Eq>(counts: &mut HashMap<T, usize>, item: &T) {
-    if let Some(count) = counts.get_mut(item) {
-        *count -= 1;
-        if *count == 0 {
-            counts.remove(item);
+impl<T: Hash + Eq + Clone> Counts<T> {
+    /// Counts a pin of `item`, made by `owned` if it is new; returns the copy the pin holds.
+    fn add<Q: Hash + Eq + ?Sized>(&mut self, item: &Q, owned: impl FnOnce() -> T) -> T
+    where
+        T: Borrow<Q>,
+    {
+        if let Some((held, count)) = self.counts.get_key_value(item) {
+            if count.get() == 0 {
+                self.pinned += 1;
+            }
+            count.set(count.get() + 1);
+            return held.clone();
         }
+        let held = owned();
+        self.counts.insert(held.clone(), Cell::new(1));
+        self.pinned += 1;
+        held
+    }
+
+    /// Counts a pin of `item` gone.
+    fn remove(&mut self, item: &T) {
+        let Some(count) = self.counts.get(item) else {
+            return;
+        };
+        count.set(count.get() - 1);
+        if count.get() > 0 {
+            return;
+        }
+        self.pinned -= 1;
+        if self.counts.len() > UNPINNED + 2 * self.pinned {
+            self.counts.retain(|_, count| count.get() > 0);
+        }
+    }
+
+    /// Whether `item` is pinned.
+    fn holds<Q: Hash + Eq + ?Sized>(&self, item: &Q) -> bool
+    where
+        T: Borrow<Q>,
+    {
+        self.counts.get(item).is_some_and(|count| count.get() > 0)
     }
 }
 
@@ -91,8 +157,16 @@ impl Pins {
         Arc::new(Self::default())
     }
 
-    fn lock(&self) -> MutexGuard<'_, State> {
-        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    fn lock(&self, stripe: usize) -> MutexGuard<'_, State> {
+        self.stripes[stripe]
+            .0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Every stripe, locked in order.
+    fn lock_all(&self) -> Vec<MutexGuard<'_, State>> {
+        (0..STRIPES).map(|stripe| self.lock(stripe)).collect()
     }
 
     /// Pins `key` and `digest` (either may be absent), first waiting while either is blocked.
@@ -104,22 +178,22 @@ impl Pins {
         digest: Option<Digest>,
     ) -> (Pin, bool) {
         let mut waited = false;
+        let stripe = stripe();
         loop {
             let mut unblocked = pin!(self.unblocked.notified());
             {
-                let mut state = self.lock();
+                let mut state = self.lock(stripe);
                 let blocked = key.is_some_and(|key| state.blocked_keys.contains(key))
                     || digest.is_some_and(|digest| state.blocked_digests.contains(&digest));
                 if !blocked {
-                    if let Some(key) = key {
-                        add(&mut state.keys, key);
-                    }
+                    let key = key.map(|key| state.keys.add(key, || Arc::new(key.clone())));
                     if let Some(digest) = &digest {
-                        add(&mut state.digests, digest);
+                        state.digests.add(digest, || *digest);
                     }
                     let pin = Pin {
                         pins: Arc::clone(self),
-                        key: key.cloned(),
+                        stripe,
+                        key,
                         digest,
                     };
                     return (pin, waited);
@@ -145,15 +219,16 @@ impl Pins {
 
     /// The current epoch: compare it with [`Pins::unchanged`] after a read.
     pub(crate) fn epoch(&self) -> u64 {
-        self.lock().epoch
+        self.epoch.load(Ordering::SeqCst)
     }
 
-    /// Runs `then` if no block was taken since `epoch`, under the lock, so no eviction can start
-    /// in between; says whether it ran. A lookup fills the hot index this way, so an entry read
-    /// just before its eviction never lands in the index after the eviction cleaned it.
+    /// Runs `then` if no block was taken since `epoch`, under a stripe's lock (which every block
+    /// takes), so no eviction can start in between; says whether it ran. A lookup fills the hot
+    /// index this way, so an entry read just before its eviction never lands in the index after
+    /// the eviction cleaned it.
     pub(crate) fn unchanged(&self, epoch: u64, then: impl FnOnce()) -> bool {
-        let state = self.lock();
-        if state.epoch == epoch {
+        let state = self.lock(stripe());
+        if self.epoch.load(Ordering::SeqCst) == epoch {
             then();
             drop(state);
             true
@@ -165,23 +240,29 @@ impl Pins {
     /// Leaves out of `victims` every pinned entry and blob, and blocks the rest until the
     /// returned [`Block`] is dropped.
     pub(crate) fn block(self: &Arc<Self>, victims: Victims) -> (Victims, Block) {
-        let mut state = self.lock();
+        let mut stripes = self.lock_all();
         let entries: Vec<EntryKey> = victims
             .entries
             .into_iter()
-            .filter(|key| !state.keys.contains_key(key) && !state.blocked_keys.contains(key))
+            .filter(|key| {
+                !stripes[0].blocked_keys.contains(key)
+                    && !stripes.iter().any(|state| state.keys.holds(key))
+            })
             .collect();
         let blobs: Vec<Digest> = victims
             .blobs
             .into_iter()
             .filter(|digest| {
-                !state.digests.contains_key(digest) && !state.blocked_digests.contains(digest)
+                !stripes[0].blocked_digests.contains(digest)
+                    && !stripes.iter().any(|state| state.digests.holds(digest))
             })
             .collect();
-        state.blocked_keys.extend(entries.iter().cloned());
-        state.blocked_digests.extend(blobs.iter().copied());
-        state.epoch += 1;
-        drop(state);
+        for state in &mut stripes {
+            state.blocked_keys.extend(entries.iter().cloned());
+            state.blocked_digests.extend(blobs.iter().copied());
+        }
+        self.epoch.fetch_add(1, Ordering::SeqCst);
+        drop(stripes);
         let block = Block {
             pins: Arc::clone(self),
             keys: entries.clone(),
@@ -193,11 +274,16 @@ impl Pins {
     /// Blocks one digest for the orphan sweep; `None` if it is pinned or blocked already. The
     /// epoch stays: an orphan has no entry, so no lookup can be reading one of its entries.
     pub(crate) fn block_digest(self: &Arc<Self>, digest: Digest) -> Option<Block> {
-        let mut state = self.lock();
-        if state.digests.contains_key(&digest) || !state.blocked_digests.insert(digest) {
+        let mut stripes = self.lock_all();
+        if stripes[0].blocked_digests.contains(&digest)
+            || stripes.iter().any(|state| state.digests.holds(&digest))
+        {
             return None;
         }
-        drop(state);
+        for state in &mut stripes {
+            state.blocked_digests.insert(digest);
+        }
+        drop(stripes);
         Some(Block {
             pins: Arc::clone(self),
             keys: Vec::new(),
@@ -239,26 +325,28 @@ impl Pins {
 
 impl Drop for Pin {
     fn drop(&mut self) {
-        let mut state = self.pins.lock();
+        let mut state = self.pins.lock(self.stripe);
         if let Some(key) = &self.key {
-            remove(&mut state.keys, key);
+            state.keys.remove(key);
         }
         if let Some(digest) = &self.digest {
-            remove(&mut state.digests, digest);
+            state.digests.remove(digest);
         }
     }
 }
 
 impl Drop for Block {
     fn drop(&mut self) {
-        let mut state = self.pins.lock();
-        for key in &self.keys {
-            state.blocked_keys.remove(key);
+        let mut stripes = self.pins.lock_all();
+        for state in &mut stripes {
+            for key in &self.keys {
+                state.blocked_keys.remove(key);
+            }
+            for digest in &self.digests {
+                state.blocked_digests.remove(digest);
+            }
         }
-        for digest in &self.digests {
-            state.blocked_digests.remove(digest);
-        }
-        drop(state);
+        drop(stripes);
         self.pins.unblocked.notify_waiters();
     }
 }
@@ -319,5 +407,76 @@ mod tests {
             "an eviction's block raises it"
         );
         drop(block);
+    }
+
+    #[test]
+    fn a_pin_on_another_thread_s_stripe_is_left_out_too() {
+        let pins = Pins::new();
+        // A thread of another stripe than this one's (they are given out in turn).
+        let here = crate::stripes::stripe();
+        let held = loop {
+            let pins = std::sync::Arc::clone(&pins);
+            let (stripe, held) = std::thread::spawn(move || {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .build()
+                    .unwrap();
+                let held = runtime
+                    .block_on(pins.pin(Some(&key("a")), Some(digest(1))))
+                    .0;
+                (crate::stripes::stripe(), held)
+            })
+            .join()
+            .unwrap();
+            if stripe != here {
+                break held;
+            }
+        };
+        let (kept, block) = pins.block(Victims {
+            entries: vec![key("a")],
+            blobs: vec![digest(1)],
+        });
+        assert!(kept.entries.is_empty(), "{kept:?}");
+        assert!(kept.blobs.is_empty(), "{kept:?}");
+        assert!(pins.block_digest(digest(1)).is_none());
+        drop((block, held));
+        assert!(pins.block_digest(digest(1)).is_some());
+    }
+
+    #[tokio::test]
+    async fn an_entry_pinned_before_but_not_now_can_be_evicted() {
+        let pins = Pins::new();
+        drop(pins.pin(Some(&key("a")), Some(digest(1))).await.0);
+        let (kept, _block) = pins.block(Victims {
+            entries: vec![key("a")],
+            blobs: vec![digest(1)],
+        });
+        assert_eq!(kept.entries, [key("a")]);
+        assert_eq!(kept.blobs, [digest(1)]);
+    }
+
+    #[tokio::test]
+    async fn items_no_longer_pinned_are_swept() {
+        let pins = Pins::new();
+        let (_held, _) = pins.pin(Some(&key("held")), Some(digest(0))).await;
+        for n in 0..1000_u16 {
+            let name = n.to_string();
+            drop(pins.pin(Some(&key(&name)), None).await.0);
+        }
+        for n in 1..=255 {
+            drop(pins.pin(None, Some(digest(n))).await.0);
+        }
+        let state = pins.lock(crate::stripes::stripe());
+        assert!(
+            state.keys.counts.len() <= super::UNPINNED + 3,
+            "{}",
+            state.keys.counts.len()
+        );
+        assert!(state.keys.holds(&key("held")), "a pinned key stays");
+        assert_eq!(
+            state.digests.counts.len(),
+            256,
+            "below the bound, none is swept"
+        );
+        assert_eq!(state.digests.pinned, 1);
     }
 }

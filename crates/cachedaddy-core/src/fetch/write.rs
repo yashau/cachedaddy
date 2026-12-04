@@ -49,6 +49,7 @@ use sha2::{Digest as _, Sha256};
 use tracing::warn;
 
 use super::memory::Cached;
+use super::room::NO_ROOM_FOR_UPLOAD;
 use super::spool::Spool;
 use super::stream::{next, unfold};
 use super::{Inner, spool_body, with_outcome};
@@ -198,6 +199,12 @@ fn entry_id(digest: &Digest) -> i64 {
     id.max(1)
 }
 
+/// An upload's body and the length its request declared (`Content-Length`), if any.
+struct Declared {
+    body: ByteStream,
+    declared: Option<u64>,
+}
+
 impl Inner {
     /// Serves a [`Class::Write`] request; `body` is its streamed body when it is an upload.
     pub(super) async fn write(
@@ -221,6 +228,9 @@ impl Inner {
                 let body = body.ok_or_else(|| {
                     Error::Invalid("an upload's body must be streamed".to_owned())
                 })?;
+                let declared = request.headers.get("content-length");
+                let declared = declared.and_then(|length| length.trim().parse().ok());
+                let body = Declared { body, declared };
                 self.upload(&route, upload, block.as_deref(), *limit, body)
                     .await?
             }
@@ -509,15 +519,25 @@ impl Inner {
     }
 
     /// Spools `body`, hashing it, then stores it as a blob and records it under `at`. `None`
-    /// when it is larger than `limit`.
+    /// when it is larger than `limit`. A declared length within the limit takes its room on
+    /// the spool's disk first (`fetch/room.rs`): without room the body is read and dropped,
+    /// then refused with a 503 to try again.
     async fn store(
         &self,
         route: &Route,
         at: &EntryKey,
-        mut body: ByteStream,
+        body: Declared,
         limit: u64,
     ) -> Result<Option<Entry>> {
+        let Declared { mut body, declared } = body;
         let spool = Spool::create(&self.spool)?;
+        if let Some(size) = declared.filter(|&size| size <= limit) {
+            let Some(room) = self.room_for_spool(route, size).await else {
+                drain(body, limit).await;
+                return Err(Error::Unavailable(NO_ROOM_FOR_UPLOAD.to_owned()));
+            };
+            spool.hold(room);
+        }
         let mut hasher = Sha256::new();
         let mut written = 0u64;
         while let Some(chunk) = next(&mut body).await {
@@ -550,13 +570,13 @@ impl Inner {
         upload: &Upload,
         block: Option<&str>,
         limit: u64,
-        body: ByteStream,
+        body: Declared,
     ) -> Result<WriteOutcome> {
         let call = if block.is_some() { "block" } else { "blob" };
         if let Err(gone) = self.upload_live(route, upload).await? {
             // Read first: answered while the client still sends, it sees a reset connection
             // (EPIPE) instead of the reason.
-            drain(body, limit).await;
+            drain(body.body, limit).await;
             return Ok(self.gone(route, &upload.record, Some(&upload.id), call, gone));
         }
         let at = Self::key(

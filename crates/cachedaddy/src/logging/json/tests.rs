@@ -6,7 +6,7 @@ use tracing_subscriber::Layer as _;
 use tracing_subscriber::fmt::MakeWriter;
 use tracing_subscriber::layer::SubscriberExt as _;
 
-use super::{Lines, Stamp, civil};
+use super::{Lines, Stamp, civil, string};
 
 #[derive(Clone, Default)]
 struct Buffer(Arc<Mutex<Vec<u8>>>);
@@ -81,6 +81,7 @@ fn events() {
     }
     tracing::info!(parent: &span, "with a parent");
     tracing::info!(parent: None, "without a parent");
+    tracing::info!(target: "odd\"target", plain = 0, "quoted\"key" = 1, "tab\tkey" = "v", "odd");
 }
 
 /// What `layer` writes for [`events`], each timestamp taken out.
@@ -90,11 +91,15 @@ fn lines(fast: bool) -> Vec<String> {
         .json()
         .with_writer(buffer.clone());
     let subscriber = tracing_subscriber::registry().with(if fast {
-        layer.event_format(Lines::new()).boxed()
+        layer.event_format(Lines::new(buffer.clone())).boxed()
     } else {
         layer.boxed()
     });
-    tracing::subscriber::with_default(subscriber, events);
+    // Twice: a callsite's first line makes its keys, the next ones reuse them.
+    tracing::subscriber::with_default(subscriber, || {
+        events();
+        events();
+    });
     let text = String::from_utf8(buffer.0.lock().unwrap().clone()).unwrap();
     text.split_inclusive('\n')
         .map(|line| {
@@ -110,11 +115,43 @@ fn lines(fast: bool) -> Vec<String> {
 fn lines_are_tracing_subscribers_json_byte_for_byte() {
     let reference = lines(false);
     let fast = lines(true);
-    assert_eq!(reference.len(), 9, "{reference:#?}");
+    assert_eq!(reference.len(), 20, "{reference:#?}");
     for (fast, reference) in fast.iter().zip(&reference) {
         assert_eq!(fast, reference);
     }
     assert_eq!(fast.len(), reference.len());
+}
+
+#[test]
+fn strings_escape_as_serde_json_does() {
+    let check = |value: &str| {
+        let mut line = Vec::new();
+        string(&mut line, value);
+        assert_eq!(
+            String::from_utf8(line).unwrap(),
+            serde_json::to_string(value).unwrap(),
+            "{value:?}"
+        );
+    };
+    check("");
+    // Every ASCII character, at every place in and around the eight bytes checked at once.
+    for c in (0..=0x7f_u8).map(char::from) {
+        for len in 1..=19 {
+            for at in 0..len {
+                let mut value: String = "a".repeat(len);
+                value.replace_range(at..=at, c.encode_utf8(&mut [0; 4]));
+                check(&value);
+            }
+        }
+    }
+    // Text beyond ASCII is copied as it is, whatever its bytes.
+    for value in [
+        "caf\u{e9} \u{20ac}\u{1f600}\"\u{7f}\u{80}\u{ff}\\",
+        "\u{100}\u{120}\u{15c}\u{122}\u{8a2}\u{1e0c}\u{fffd}\u{10ffff}\n",
+        "GET /simple/numpy/ 200 \u{2028}\u{2029}",
+    ] {
+        check(value);
+    }
 }
 
 fn stamp(stamp: &mut Stamp, seconds: u64, micros: u32) -> String {

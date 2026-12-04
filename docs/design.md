@@ -320,7 +320,7 @@ CPU model with AES-NI, VAES and carry-less multiply; a 1 GB object, warm), again
 `sendfile on` serving the same file with the same certificate on the same VM; MB per CPU-second
 of the server process, 32 streams at once (one stream in brackets):
 
-| | before (d97bf5c) | now | nginx |
+| | before (853043d) | now | nginx |
 |---|---|---|---|
 | plain HTTP | 1,350 (1,395) | 19,900-22,100 (21,400-25,000) | 19,500-26,900 (20,000-25,000) |
 | TLS, AES-256-GCM | 1,009 (984) | 1,546-1,746 (1,540-1,960) | 1,520-1,752 (1,630-1,830) |
@@ -354,11 +354,13 @@ rounds:
 | | requests per CPU-second | cycles per request (user + kernel) | instructions per request (user + kernel) |
 |---|---|---|---|
 | nginx | 53,600-56,100 | 9,200-10,400 + 36,400-41,800 | 13,600 + 36,200 |
-| cachedaddy at 4964d4b | 23,500 (44%) | 80,000 + 48,000 | 97,800 + 39,900 |
-| cachedaddy at 0baf138 | 30,800 (57%) | 63,100 + 36,500 | 63,300 + 21,400 |
-| cachedaddy at 01b96ac | 31,400 (56%) | 61,700 + 36,800 | 57,000 + 21,300 |
-| cachedaddy at 18b2e99 | 33,400-35,000 | 42,700-53,700 + 32,800-39,500 | 51,700 + 22,400 |
-| cachedaddy now | 32,300-36,100 | 39,900-53,800 + 35,200-45,600 | 43,800 + 22,700 |
+| cachedaddy at b2a9c1b | 23,500 (44%) | 80,000 + 48,000 | 97,800 + 39,900 |
+| cachedaddy at c06c909 | 30,800 (57%) | 63,100 + 36,500 | 63,300 + 21,400 |
+| cachedaddy at fc76827 | 31,400 (56%) | 61,700 + 36,800 | 57,000 + 21,300 |
+| cachedaddy at 1814db8 | 33,400-35,000 | 42,700-53,700 + 32,800-39,500 | 51,700 + 22,400 |
+| cachedaddy at 8805796 | 32,300-36,100 | 39,900-53,800 + 35,200-45,600 | 43,800 + 22,700 |
+| cachedaddy at 895c485 | 32,200-38,800 | 40,900-54,500 + 33,800-40,300 | 43,800 + 21,900 |
+| cachedaddy now | 32,200-41,700 | 40,400-54,800 + 29,900-39,300 | 40,500 + 21,900 |
 
 What changed: the access line's JSON is written by a formatter of the core's own into a
 thread-local buffer, byte for byte `tracing-subscriber`'s format, and reaches stdout through a
@@ -367,11 +369,11 @@ lease is a slot in a table rather than a task (*Eviction*); a connection's timer
 when bytes move and are reset only when they fire early, and its wait for a drain or a cut is an
 atomic load and a waker kept per connection, not a lock per poll; the per-request metric
 attributes share interned strings rather than reference counts every core writes to. Since
-0baf138, the hit path's own work is leaner: a request path is normalised into one string and
+c06c909, the hit path's own work is leaner: a request path is normalised into one string and
 matched against patterns without a vector, the `Cache-Control`, `ETag` and base URL are written
 without `format!`, and the lookup shares its entry and skips the reordering of a hot one (above,
 *Hot index*); a tenth fewer instructions per request, within the rounds' spread in requests per
-CPU-second. Since 18b2e99 (per-thread metric counts, *Metrics on the hot path*, came before it),
+CPU-second. Since 1814db8 (per-thread metric counts, *Metrics on the hot path*, came before it),
 a hit's response fields are made once per entry rather than per request (*Hot index*), the
 plain HTTP/1 path writes its `date` field last from a string made once a second per thread
 and keeps a handler's own `Content-Length` rather than inserting another, and a request head is
@@ -379,11 +381,27 @@ copied once, its target and field values views of that copy rather than an alloc
 15% fewer instructions per request. On that build VM the cycles per request and nginx's own
 requests per CPU-second (34,500 to 52,700 within an hour) varied too much from round to round
 to show the change; by instructions per request (user + kernel), nginx's 51,000 are now 77% of
-cachedaddy's 66,500, against 68% before. The kernel's
+cachedaddy's 66,500, against 68% before. Since 895c485, the access line costs two fifths fewer
+instructions (8,000 to 4,600 per warm 10 KiB hit under Cachegrind, `mise run bench:insn`): its
+strings are escaped a word at a time rather than through `serde_json` a byte at a time, a
+callsite's keys and target are written once per thread and copied after, the line goes straight
+into the writer's buffer, and its method, path, trace id and client are recorded as text rather
+than formatted (*The JSON lines*). 7% fewer user-space instructions per request on the build VM
+(rounds at about 3 CPUs; cycles within the same spread), and by instructions per request nginx's
+49,900 are 80% of cachedaddy's 62,500. The pins and read marks then lost their per-hit work: a
+pin's count stays in its map at zero when its last pin goes (swept once such counts outnumber
+the pinned ones and a floor), so a hot entry's pin looks its key up once and shares the map's
+copy rather than copying and freeing it; and the read-mark watcher lingers rather than starting
+anew for each hit; and the hot index's newest entry keeps its place in an index of any size.
+4,900 fewer instructions per warm 10 KiB hit under Cachegrind (65,700 to 60,800); on the build
+VM, 1.5% fewer user-space instructions per request and about 4% fewer cycles (medians of rounds
+at about 3 CPUs). Striping the pins and read marks by thread then took the lock contention out:
+their share of the server's cycles under `pinned.sh` fell from 5.6% and 5.0% to 1.5% and 1.1%,
+for about 5% fewer cycles per request. The kernel's
 share is now below nginx's (one `recvfrom`, one `preadv2` and one `sendto` per hit, where nginx
 also opens and `sendfile`s); the gap is user space, about 60,000 cycles to nginx's 9,000: the hit
-path's lookups, pins and read marks (about a fifth of it), the access line (about a quarter of
-the user-space instructions: its fields gathered through `tracing`, then the JSON), the router,
+path's lookups, pins and read marks (about a fifth of it), the access line (about a tenth of the
+user-space instructions: its fields gathered through `tracing`, then the JSON), the router,
 the clone of the entry's response fields and the request's `HeaderMap`, allocation and the
 runtime's scheduling. A small
 request's latency while 32 large downloads ran on the same server was as nginx's (TLS p99 3.9 to
@@ -1790,7 +1808,10 @@ Before an `evict` the evictor *blocks* its victims under the same lock, leaving 
 one (it is chosen again by a later pass); a pin of something blocked waits for the block to lift
 (one metadata write), and a request that waited looks the key up again. So no entry is evicted
 while its fetch runs or a client streams it, and an entry read from the store just before its
-eviction is not put back in the hot index (a block raises an epoch the lookup checks).
+eviction is not put back in the hot index (a block raises an epoch the lookup checks). The pins
+are striped by thread, as the request counters are: a pin counts in its thread's stripe under
+that stripe's lock alone, so hits on different cores share no lock; every stripe holds every
+block, and a block takes every stripe's lock, so "the same lock" is each pin's stripe.
 
 **The orphan sweep.** Dropping an entry decrements its blob's count; a blob at zero is marked
 orphaned. The sweep, on the replica holding the sweep's lease, lists
@@ -1920,14 +1941,15 @@ What each refused write means to its client:
 |---|---|---|
 | A fill's blob | after the client was served from the spool | gets the body; it is not stored, so a later request fetches again |
 | A fill's spool, with a `Content-Length` | before the body is read | 503 with `Retry-After: 10` and the reason (a stale copy is not served: upstream did not fail) |
-| An Actions `Put Blob` or `Put Block` | after the body is spooled | 503 (Azure `ServerBusy`), which the Azure SDK retries with backoff; if every try fails, the toolkit warns `Failed to save` and the job goes on |
+| An Actions `Put Blob` or `Put Block`'s spool, with a `Content-Length` | before it is spooled (the body is read and dropped first, so the client sees the answer, not a reset) | 503 (Azure `ServerBusy`), which the Azure SDK retries with backoff; if every try fails, the toolkit warns `Failed to save` and the job goes on |
+| Its blob | after it is spooled | the same 503, retried the same way |
 | An Actions `Put Block List` (the join) | before the joined blob is written | the same 503, retried the same way |
 
 A finalize writes no blob, so it is never refused for room.
 
 **Where there is room to reserve.** Only disks whose free space is measured: the filesystem blob
 store's (`BlobStore::space`), and the spool's. An object store reports no room and has nothing to
-reserve. The spool shares the blob store's count when it is on the same filesystem (the device ids
+reserve. A client's upload declares its length (`Content-Length`, which the Azure SDK always sends), as a fill's upstream response does, so both are reserved before they are spooled; a chunked body is not, and lands in the mark. The spool shares the blob store's count when it is on the same filesystem (the device ids
 match, `Space::device`), so the sweep frees room for it too. On a disk of its own (an object store's
 node) it has its own count, which only the other spools there take from; with no sweep to free room
 there, a body that does not fit is refused at once.
@@ -1978,8 +2000,10 @@ without its fix:
    releases it when it ends or its client leaves; the sweep, holding the blob's lease, skips a
    blob any replica has a live read lease of (`Coordinator::reading`). Short reads, nearly all of
    them, cost nothing: a read registers in a slot of a process-wide table (a lock, no task, no
-   allocation once the table has grown), and one watcher task, running only while reads are
-   registered, sleeps until the earliest is due and leases the reads that come due.
+   allocation once the table has grown; one table per thread stripe, so hits on different cores
+   share no lock), and one watcher task per table sleeps until the earliest is due and leases
+   the reads that come due. It runs while reads come, ending only after a read's
+   delay with none registered or started, so hits one after another do not start it anew.
 4. *A read that starts late.* The read lease is taken half a grace in, so it must be in place
    before any sweep may delete: an orphan is deleted no sooner than the shortest grace after it
    was orphaned (`orphan_grace_min` short of room, above; "the grace" in this item), so a read
@@ -7062,8 +7086,14 @@ written pays the reload layer's read lock, about 20 to 40 ns on a 1.2 µs JSON a
 `tracing-subscriber`'s JSON format byte for byte (`timestamp`, `level`, `fields`, `target`, the
 timestamp RFC 3339 in microseconds, its date worked out once a second) into a thread-local
 buffer, without the format's intermediate map; an event inside a span, or one logged while a line
-is being formatted, takes `tracing-subscriber`'s own formatter. The line is then copied into a
-shared buffer that a thread of its own (`log-writer`) writes: the first line into an empty buffer
+is being formatted, takes `tracing-subscriber`'s own formatter. Strings are escaped as
+`serde_json` escapes them, checked eight bytes at a time and copied whole when nothing in them
+needs it (nearly always); a callsite's keys (`"name":`) and target are escaped on its first line
+in a thread and copied in every later one (for up to 64 callsites a thread; others escape them
+each time). The access line records its method, path, trace id and client as text, the client
+written without the formatting machinery. The line is then copied into a shared buffer, directly
+rather than through the logging layer's own string (which the layer then writes empty, as
+nothing), that a thread of its own (`log-writer`) writes: the first line into an empty buffer
 wakes it, and it lets more join for up to 10 ms or until 64 KiB wait, then writes them in one
 `write`. Busy, one system call carries hundreds of lines, and a request's thread makes none. A
 line reaches stdout at most 10 ms after it is logged. The buffer holds at most 1 MiB: when the

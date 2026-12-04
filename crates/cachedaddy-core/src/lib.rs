@@ -33,6 +33,7 @@ mod router;
 mod server;
 pub mod settings;
 pub mod stats;
+mod stripes;
 pub mod telemetry;
 
 #[cfg(test)]
