@@ -335,41 +335,8 @@ async fn upstream_answer(
                 text(503, &[], "down")
             }
         }
-        // Asks the cache to slow down: `limited/<status>/<retry-after>`, with no `Retry-After`
-        // for `-`; served fresh on the first call of a `limited/<status>/<retry-after>/once`.
-        ["limited", status, after, rest @ ..] => {
-            if rest == ["once"] && state.calls.fetch_add(1, Ordering::SeqCst) == 0 {
-                return text(200, &[("etag", "\"l1\"")], "before the limit");
-            }
-            let mut fields = vec![];
-            if *after != "-" {
-                fields.push(("retry-after", *after));
-            }
-            text(status.parse().unwrap(), &fields, "slow down")
-        }
-        // Says what is left of its rate limit: `rated/<status>/<family>/<remaining>`, with
-        // GitHub's fields (`gh`, a reset 30 s on), Docker Hub's (`docker`, no reset), the IETF
-        // draft's (`ietf`, 30 s), or none but `Retry-After: 30` (`retry`).
-        ["rated", status, family, remaining, ..] => {
-            let reset = (std::time::SystemTime::now() + Duration::from_secs(30))
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_secs()
-                .to_string();
-            let docker = format!("{remaining};w=21600");
-            let ietf = format!("\"resolvers\";r={remaining};t=30");
-            let fields: Vec<(&str, &str)> = match *family {
-                "gh" => vec![
-                    ("x-ratelimit-remaining", remaining),
-                    ("x-ratelimit-reset", &reset),
-                ],
-                "docker" => vec![("ratelimit-remaining", &docker)],
-                "ietf" => vec![("ratelimit", &ietf)],
-                _ => vec![("retry-after", "30")],
-            };
-            text(status.parse().unwrap(), &fields, "rated")
-        }
-        ["budgeted", ..] => text(200, &[], "budgeted"),
+        // An upstream that asks the cache to slow down (tests/ratelimit.rs).
+        ["limited" | "rated" | "budgeted", ..] => ratelimit::answer(&state, &segments),
         // Fast on its first call, then 300 ms before each answer, a new version each time.
         ["sluggish"] => {
             let n = state.calls.fetch_add(1, Ordering::SeqCst) + 1;
@@ -1040,12 +1007,8 @@ impl Protocol for Proto {
             .any(|kind| plan.key.as_str().starts_with(kind))
     }
 
-    /// Two requests an hour to the fake upstream's `/budgeted/...`.
     fn upstream_budget(&self, upstream: &UpstreamRequest) -> Option<cachedaddy_api::Budget> {
-        upstream
-            .url
-            .contains("/budgeted/")
-            .then(|| cachedaddy_api::Budget::per("test-budget", 2, Duration::from_hours(1)))
+        ratelimit::budget(upstream)
     }
 
     fn upstream_refused(&self, plan: &Plan, status: u16) -> Option<Refusal> {

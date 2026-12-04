@@ -2173,8 +2173,10 @@ tagged asset, `/<owner>/<repo>/releases/download/<tag>/<asset>`, against it:
   with nothing cached, or does not have the tag), the asset is served unverified
   (`Protocol::unresolved`), as it was before the JSON, since its download host is another
   service. A 401 or 403 from the API is remembered for the negative TTL (`upstream_refused`), so a
-  hot asset does not ask the API on every request while it is refused. A stale JSON is served
-  when the API fails (5xx, unreachable), as any mutable document is.
+  hot asset does not ask the API on every request while it is refused; a 403 that is its rate limit
+  (`x-ratelimit-remaining: 0`, or a `Retry-After`) holds the API's origin until the reset instead
+  (see *Upstreams that ask the cache to slow down*), which downloads, on another host, ignore. A
+  stale JSON is served when the API fails (5xx, unreachable), as any mutable document is.
 - *The token.* GitHub allows 60 API requests an hour per address anonymously and 5000 with a
   token, and a 304 is free only with an `Authorization` header. The cache's `fetch.headers`
   (`authorization_file` naming a file that holds `Bearer <token>`; a fine-grained token with no

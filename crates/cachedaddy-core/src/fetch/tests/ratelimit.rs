@@ -3,12 +3,65 @@
 //! left of its limit; the test protocol budgets `/budgeted/...` at two requests an hour.
 
 use std::collections::BTreeMap;
-use std::time::Duration;
+use std::sync::atomic::Ordering;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use cachedaddy_api::HumanDuration;
+use cachedaddy_api::{Budget, HumanDuration, UpstreamRequest};
 
-use super::{Harness, Reply, Setup};
+use super::{Harness, Reply, Setup, UpstreamState, text};
+use crate::body::Body;
 use crate::settings::{BudgetSettings, UpstreamSettings};
+
+/// The fake upstream's answers that ask the cache to slow down:
+/// - `limited/<status>/<retry-after>`, with no `Retry-After` for `-`; served fresh on the first
+///   call of a `limited/<status>/<retry-after>/once`;
+/// - `rated/<status>/<family>/<remaining>`, saying what is left of its rate limit with GitHub's
+///   fields (`gh`, a reset 30 s on), Docker Hub's (`docker`, no reset), the IETF draft's
+///   (`ietf`, 30 s), or none but `Retry-After: 30` (`retry`);
+/// - `budgeted/...`, a plain 200 the test protocol budgets ([`budget`]).
+pub(super) fn answer(state: &UpstreamState, segments: &[&str]) -> http::Response<Body> {
+    match segments {
+        ["limited", status, after, rest @ ..] => {
+            if rest == ["once"] && state.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                return text(200, &[("etag", "\"l1\"")], "before the limit");
+            }
+            let mut fields = vec![];
+            if *after != "-" {
+                fields.push(("retry-after", *after));
+            }
+            text(status.parse().unwrap(), &fields, "slow down")
+        }
+        ["rated", status, family, remaining, ..] => {
+            let reset = (SystemTime::now() + Duration::from_secs(30))
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_secs()
+                .to_string();
+            let docker = format!("{remaining};w=21600");
+            let ietf = format!("\"resolvers\";r={remaining};t=30");
+            let fields: Vec<(&str, &str)> = match *family {
+                "gh" => vec![
+                    ("x-ratelimit-remaining", remaining),
+                    ("x-ratelimit-reset", &reset),
+                ],
+                "docker" => vec![("ratelimit-remaining", &docker)],
+                "ietf" => vec![("ratelimit", &ietf)],
+                _ => vec![("retry-after", "30")],
+            };
+            text(status.parse().unwrap(), &fields, "rated")
+        }
+        ["budgeted", ..] => text(200, &[], "budgeted"),
+        _ => text(404, &[], "no such path"),
+    }
+}
+
+/// The test protocol's budget: two requests an hour to the fake upstream's `/budgeted/...`.
+pub(super) fn budget(upstream: &UpstreamRequest) -> Option<Budget> {
+    upstream
+        .url
+        .contains("/budgeted/")
+        .then(|| Budget::per("test-budget", 2, Duration::from_hours(1)))
+}
 
 /// The whole seconds a `Retry-After` says.
 fn retry_after(reply: &Reply) -> u64 {
