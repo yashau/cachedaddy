@@ -11,14 +11,13 @@ use cachedaddy_api::{AuthDecision, BoxFuture, Error, Headers, Method, Principal,
 use http::{HeaderMap, HeaderValue, StatusCode, Version, header};
 use http_body::Body as _;
 use http_body_util::{BodyExt as _, LengthLimitError, Limited};
-use hyper::body::Incoming;
 use opentelemetry::KeyValue;
 use tokio::time::Instant;
 use tracing::field::Empty;
 use tracing::{Instrument as _, Span, error, info, info_span, warn};
 
 use crate::auth::{self, Failures};
-use crate::body::{Body, Tap};
+use crate::body::{Body, RequestBody, Tap};
 use crate::forwarded;
 use crate::handler::{Handler, MinAgeNote, Outcome, Response, Served, Verbatim};
 use crate::listener::{Conn, Service, Settings};
@@ -43,7 +42,11 @@ pub(crate) struct Router {
 }
 
 impl Service for Router {
-    fn call(&self, conn: &Conn, request: http::Request<Incoming>) -> BoxFuture<'static, Response> {
+    fn call(
+        &self,
+        conn: &Conn,
+        request: http::Request<RequestBody>,
+    ) -> BoxFuture<'static, Response> {
         let routes = Arc::clone(
             &self
                 .routes
@@ -151,7 +154,7 @@ impl Service for Router {
 /// What [`serve`] needs of a request.
 struct Arrival {
     parts: http::request::Parts,
-    body: hyper::body::Incoming,
+    body: RequestBody,
     authority: Option<Authority>,
     scheme: &'static str,
     /// The listener's settings when the connection was accepted: allowlist, body timeout,
@@ -496,7 +499,7 @@ fn unauthorized(route: &Route, message: String) -> Response {
 /// Reads the whole body, at most `limit` bytes, within `timeout`; or the status and message to
 /// refuse it with.
 async fn read_body(
-    body: hyper::body::Incoming,
+    body: RequestBody,
     headers: &HeaderMap,
     limit: u64,
     timeout: Duration,
@@ -597,7 +600,7 @@ async fn upload(
 
 /// A request body as a stream of its data chunks, each within `idle` of the one before; an
 /// error ends it.
-fn streamed(body: hyper::body::Incoming, idle: Duration) -> cachedaddy_api::ByteStream {
+fn streamed(body: RequestBody, idle: Duration) -> cachedaddy_api::ByteStream {
     crate::fetch::stream::unfold(Some(body), move |body| async move {
         let mut body = body?;
         loop {

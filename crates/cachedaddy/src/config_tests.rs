@@ -1716,6 +1716,58 @@ fn exporters_take_the_cores_queue_and_send_keys_beside_their_own() {
 }
 
 #[test]
+fn exporters_choose_their_access_lines_and_stdout_its_own() {
+    // By default: failed requests' lines only, every one of them; stdout gets all.
+    let defaults = loaded(&format!("{MINIMAL}\n[[exporter]]\ntype = \"dummy\"\n"), &[]).config;
+    let export = &defaults.exporter[0].export;
+    assert_eq!(
+        export.access,
+        cachedaddy_core::settings::AccessLines::Errors
+    );
+    assert!((export.access_sample - 1.0).abs() < f64::EPSILON);
+    assert_eq!(export.access_slow, None);
+    assert!(defaults.log.access);
+    let rendered = render(&defaults).unwrap();
+    assert!(rendered.contains("access = \"errors\""), "{rendered}");
+
+    let text = format!(
+        "{MINIMAL}\n[log]\naccess = false\n[[exporter]]\ntype = \"dummy\"\naccess = \"all\"\naccess_sample = 0.01\naccess_slow = \"10s\"\n"
+    );
+    let config = loaded(&text, &[]).config;
+    let export = &config.exporter[0].export;
+    assert_eq!(export.access, cachedaddy_core::settings::AccessLines::All);
+    assert!((export.access_sample - 0.01).abs() < f64::EPSILON);
+    assert_eq!(
+        export.access_slow,
+        Some(HumanDuration(Duration::from_secs(10)))
+    );
+    assert!(!config.log.access);
+    // The core's keys, not the plugin's.
+    assert_eq!(config.exporter[0].settings.len(), 0);
+
+    let found = problems(
+        &format!(
+            "{MINIMAL}\n[[exporter]]\ntype = \"dummy\"\naccess_sample = 1.5\naccess_slow = \"0ms\"\n"
+        ),
+        &[],
+    );
+    for want in [
+        "exporter.dummy.access_sample: must be from 0.0 to 1.0",
+        "exporter.dummy.access_slow: must be longer than 0ms",
+    ] {
+        assert!(found.iter().any(|f| f == want), "no {want:?} in {found:#?}");
+    }
+    let found = problems(
+        &format!("{MINIMAL}\n[[exporter]]\ntype = \"dummy\"\naccess = \"some\"\n"),
+        &[],
+    );
+    assert!(
+        found.iter().any(|f| f.starts_with("exporter.dummy")),
+        "{found:#?}"
+    );
+}
+
+#[test]
 fn a_minimum_release_age_loads_from_the_section_and_each_cache() {
     let text = format!(
         "{MINIMAL}\n{}",
