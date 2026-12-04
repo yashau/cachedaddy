@@ -26,11 +26,14 @@ use cachedaddy_api::Stream;
 pub(crate) const STEP: u64 = 64 * 1024;
 
 /// Reads up to `len` bytes of `file` at `offset`: at once if the page cache holds some of them,
-/// else on the blocking pool. Fewer than `len` bytes only when only that many were cached.
+/// else on the blocking pool. Fewer than `len` bytes, but at least one, when only that many were
+/// cached or the file ends sooner: a read without waiting cannot tell the two apart, so the
+/// caller reads on from where it stopped, and the read that starts at the end fails.
 ///
 /// # Errors
 ///
-/// The read's error; [`io::ErrorKind::UnexpectedEof`] if the file ends before `offset + len`.
+/// The read's error; [`io::ErrorKind::UnexpectedEof`] if the file ends at `offset`, or, read on
+/// the blocking pool, before `offset + len`.
 pub(crate) async fn read_at(file: &Arc<File>, offset: u64, len: usize) -> io::Result<Bytes> {
     let mut buffer = BytesMut::zeroed(len);
     if len == 0 {
@@ -186,7 +189,14 @@ mod tests {
     #[tokio::test]
     async fn a_read_past_the_end_fails() {
         let (file, _) = file_of(100);
-        let error = read_at(&file, 50, 100).await.unwrap_err();
+        // Short of the end: an error, or (read without waiting, where the file system can) the
+        // bytes there are; never more, never none.
+        match read_at(&file, 50, 100).await {
+            Ok(chunk) => assert!(!chunk.is_empty() && chunk.len() <= 50, "{}", chunk.len()),
+            Err(error) => assert_eq!(error.kind(), std::io::ErrorKind::UnexpectedEof),
+        }
+        // At the end: always an error.
+        let error = read_at(&file, 100, 10).await.unwrap_err();
         assert_eq!(error.kind(), std::io::ErrorKind::UnexpectedEof);
         let mut stream = FileStream::new(file, 90, 20);
         let mut got = 0;
