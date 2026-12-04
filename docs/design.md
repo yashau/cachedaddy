@@ -1037,7 +1037,9 @@ commit together, in one transaction and one fsync: a durable commit costs about 
 ordinary disk, so a transaction per call would cap a node at about 200 metadata writes a second
 however many requests miss at once (700 concurrent puts take 0.28 s instead of 3.5 s). Each call
 keeps its own result: when one call in a group fails, the group's transaction is abandoned and
-each call runs again alone. Readers run beside the writer on their own snapshots. redb's page
+each call runs again alone. A commit the disk refuses takes the store out of service until it
+has opened the file again (*A full disk under the redb metadata store*). Readers run beside the
+writer on their own snapshots. redb's page
 cache is set by `cache_size` (default 64 MiB), since redb's own default is 1 GiB, the whole
 memory cap.
 
@@ -1616,6 +1618,25 @@ least recently used blobs down to a low-water share of what entries refer to (re
 grace count toward it, so a disk filled by them loses no entry. The blobs it evicts are orphans
 in turn, deleted once `orphan_grace_min` old while the store is still short of room. Nothing else
 stops.
+
+**A full disk under the redb metadata store.** A commit the file refuses fails redb for good:
+every later transaction on that database fails with "Previous I/O error occurred" until it is
+closed and opened again. The store does that by itself (`crates/cachedaddy-meta-redb/src/handle.rs`):
+
+- *Out of service.* The writer thread, which meets the failure first, takes the database out of
+  service and logs it at WARN (at most once a minute: a disk still full fails the first commit
+  after each reopen again). The calls of the refused commit fail, and none of them took effect.
+  Every later call is answered unavailable (503 for a request) until the store is back.
+- *Opened again.* The writer waits for the reads already begun to end, closes the database, and
+  opens the file again, which repairs it to its last commit. It tries before the next write, at
+  most once a second. A read that finds the store out of service wakes the writer too, so the
+  store comes back even with no writes. Until the disk has room for the repair, each attempt fails
+  and the store stays out of service, with a WARN at most once a minute. The evictor's emergency
+  round and the orphan sweep free blob space meanwhile, when the blobs share the disk.
+- *Back.* Once an attempt succeeds, it is logged at INFO and the store serves again, with no
+  restart. A commit is atomic, so nothing is half-written: the store holds every call that
+  succeeded and none of the refused ones. A commit whose final sync failed may have reached the
+  file anyway; its caller saw a failure, and for a cache that is only an entry kept after all.
 
 The Actions cache follows its own age and size limits (R11), from its protocol's retention
 defaults (`Protocol::retention`), GitHub's by default: entries unused for 7 days go (the cache's
