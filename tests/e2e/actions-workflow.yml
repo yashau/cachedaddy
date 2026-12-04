@@ -3,9 +3,10 @@
 # copies it to .github/workflows/ of that branch and deletes the branch afterwards.
 #   a branch ending in -a: save (whole and in blocks), restore by key and by restore key, 16
 #     parallel restores through the toolkit's own API, a forged token and the job's own ID tokens
-#     (same issuer and keys, another audience) refused, an artifact
-#     uploaded and downloaded through the cache's forwarding, and a short-lived token kept for
-#     the harness's expiry check.
+#     (same issuer and keys, another audience) refused, an artifact uploaded and downloaded
+#     through the cache's forwarding, a save and restore in a job container and a lookup from a
+#     container action (Docker on the runner), and a short-lived token kept for the harness's
+#     expiry check.
 #   a branch ending in -b: a sibling branch: none of the -a branch's caches may be found.
 name: actions-e2e
 
@@ -147,6 +148,62 @@ jobs:
       - run: |
           test "$(cat downloaded/artifact.txt)" = artifact-through-the-cache
           echo "E2E-CHECK artifact-forwarding PASS"
+
+  # A job in a container: its steps, actions/cache's included, run with `docker exec` and get
+  # only the job's variables. The cache's URL reaches them through the patch script's job
+  # started hook. Needs Docker on the runner.
+  container:
+    if: endsWith(github.ref_name, '-a')
+    runs-on: [self-hosted, __LABEL__]
+    timeout-minutes: 10
+    container: node:24-bookworm-slim@sha256:f3690d9da7fcdea20facb2f14f08cbd0f6e442164d8b4bae44f11e850597b48f
+    steps:
+      - run: |
+          echo "in the container, ACTIONS_RESULTS_URL=${ACTIONS_RESULTS_URL:-<unset>}"
+          mkdir -p c && head -c 1000000 /dev/urandom > c/data && sha256sum c/data > /tmp/c.sum
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: c
+          key: e2e-container-${{ github.run_id }}-${{ github.run_attempt }}
+      - run: rm -rf c
+      - id: restore
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: c
+          key: e2e-container-${{ github.run_id }}-${{ github.run_attempt }}
+          fail-on-cache-miss: true
+      - env:
+          HIT: ${{ steps.restore.outputs.cache-hit }}
+        run: |
+          echo "container job cache-hit=$HIT"
+          test "$HIT" = true
+          sha256sum -c /tmp/c.sum
+          echo "E2E-CHECK container-job PASS"
+      # The container runs as root: what it leaves in the workspace would be root's, and the
+      # runner's next jobs could not write over it.
+      - if: always()
+        run: rm -rf c
+
+  # A container action: `docker run` with the job's variables.
+  container-action:
+    if: endsWith(github.ref_name, '-a')
+    runs-on: [self-hosted, __LABEL__]
+    timeout-minutes: 10
+    steps:
+      # A lookup with the job's token at the URL the container was given: a miss, `ok: false`.
+      # The runner passes `args` as they are; `eval` lets the container's shell read the script.
+      - uses: docker://alpine@sha256:d9e853e87e55526f6b2917df91a2115c36dd7c696a35be12163d44e6e2a4b6bc
+        env:
+          SCRIPT: >-
+            echo "in the container action, ACTIONS_RESULTS_URL=${ACTIONS_RESULTS_URL:-<unset>}" &&
+            wget -q -O - --header 'content-type: application/json'
+            --header "authorization: Bearer $ACTIONS_RUNTIME_TOKEN"
+            --post-data '{"key":"e2e-none","version":"v"}'
+            "${ACTIONS_RESULTS_URL%/}/twirp/github.actions.results.api.v1.CacheService/GetCacheEntryDownloadURL" &&
+            echo && echo "E2E-CHECK container-action PASS"
+        with:
+          entrypoint: /bin/sh
+          args: -c "eval $SCRIPT"
 
   # A token that expires soon after the job (timeout-minutes + 10 minutes), kept on the runner's
   # disk (never printed) for the harness's expiry check, which removes it.

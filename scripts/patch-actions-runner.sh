@@ -7,7 +7,10 @@
 #
 # Usage: patch-actions-runner.sh <runner directory> [cache URL]
 #   With a cache URL (e.g. https://actions-cache.example.org/), also sets ACTIONS_RESULTS_URL in
-#   the runner's .env, which the runner loads at start.
+#   the runner's .env, which the runner loads at start, and installs a job started hook
+#   (cachedaddy-job-started.sh, ACTIONS_RUNNER_HOOK_JOB_STARTED in .env) that passes the URL to
+#   jobs with `container:` and to container actions, which otherwise lose the cache; a hook the
+#   runner already has is kept, and the script says what to add to it.
 # Then register (or keep) the runner with `./config.sh --disableupdate ...`: a self-update brings
 # back the stock binary. Run it again after installing a new runner release: GitHub stops giving
 # jobs to a runner not updated within 30 days of a release (design.md, "How long a runner may go
@@ -48,4 +51,27 @@ if [ -n "$url" ]; then
   printf 'ACTIONS_RESULTS_URL=%s\n' "$url" >> "$env.new"
   mv "$env.new" "$env"
   echo "ACTIONS_RESULTS_URL=$url in $env"
+
+  # Containers get only the job's variables, not the runner's own: a job started hook makes the
+  # URL one of the job's (through GITHUB_ENV), for jobs with `container:` and container actions.
+  hook="$dir/cachedaddy-job-started.sh"
+  cat > "$hook" <<'HOOK'
+#!/bin/sh
+# Installed by cachedaddy's patch-actions-runner.sh as the runner's job started hook: hands the
+# cache's URL (the runner's own ACTIONS_RESULTS_URL) to every step of the job through GITHUB_ENV,
+# so steps in a job container and container actions, which get only the job's variables, reach
+# the cache too.
+if [ -n "${ACTIONS_RESULTS_URL:-}" ] && [ -n "${GITHUB_ENV:-}" ]; then
+  printf 'ACTIONS_RESULTS_URL=%s\n' "$ACTIONS_RESULTS_URL" >> "$GITHUB_ENV"
+fi
+HOOK
+  chmod 0755 "$hook"
+  current=$(sed -n 's/^ACTIONS_RUNNER_HOOK_JOB_STARTED=//p' "$env" | tail -n 1)
+  if [ -z "$current" ]; then
+    printf 'ACTIONS_RUNNER_HOOK_JOB_STARTED=%s\n' "$hook" >> "$env"
+    echo "ACTIONS_RUNNER_HOOK_JOB_STARTED=$hook in $env"
+  elif [ "$current" != "$hook" ]; then
+    echo "the runner already has a job started hook ($current), left as it is: for container" >&2
+    echo "jobs and container actions to reach the cache, have it run $hook too" >&2
+  fi
 fi

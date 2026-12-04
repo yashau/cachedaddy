@@ -4091,9 +4091,27 @@ time out. So a patched fleet needs a routine within the 30 days: when actions/ru
 release, install it, run `scripts/patch-actions-runner.sh` (it refuses a release whose
 `Runner.Worker.dll` no longer holds the one string, and then the patch must be checked again),
 and restart the runner. Releases have come every two to six weeks (v2.336.0 2026-07-20, v2.337.0
-2026-08-26, v2.338.0 2026-10-06, v2.338.1 2026-10-22, v2.338.2 2026-10-26). Container actions (`runs: using: docker`) get only the variables the runner passes, so
-they lose the cache (falcondev's issue #126 reports it; not checked here); JavaScript and composite actions, and BuildKit through
-`docker/setup-buildx-action`, keep it. The runner sets `ACTIONS_CACHE_SERVICE_V2` from the job
+2026-08-26, v2.338.0 2026-10-06, v2.338.1 2026-10-22, v2.338.2 2026-10-26).
+
+**Container jobs and container actions.** The patch moves `ACTIONS_RESULTS_URL` from the job's
+variables to the runner's own environment, and a container gets only the job's: in a job with
+`container:` the runner runs every step, JavaScript actions included, with `docker exec -e` of
+the job's variables, and a container action (`runs: using: docker`, `uses: docker://...`) with
+`docker run -e` of them. Checked on 2026-12-04 with runner v2.338.2 and Docker 29.1.3: with the
+patch alone, both see `ACTIONS_RESULTS_URL` unset (and GitHub's URL as `ACTIONS_RESULTS_ORL`), and
+`actions/cache` in a container job fails to save and to restore ("An internal error has occurred
+in cache backend"; the job goes on, uncached). The patch script therefore also installs a job
+started hook (`ACTIONS_RUNNER_HOOK_JOB_STARTED=<runner>/cachedaddy-job-started.sh` in the
+`.env`), which writes `ACTIONS_RESULTS_URL` to `$GITHUB_ENV`: the hook runs on the host before the
+first step, and from then on the variable is one of the job's, which the runner passes into
+containers. With it, the same container job saved and restored through the cache
+(`cache-hit=true`) and the container action saw the cache's URL. Its marks: each job's log says
+"A job started hook has been configured by the self-hosted runner administrator", and each step's
+`env:` listing shows `ACTIONS_RESULTS_URL` (not a secret). A runner that already has a job started
+hook keeps it, and the script says which line to add to it. A container reaches the cache through
+Docker's network: by an address or a name in DNS, not a name only in the runner host's
+`/etc/hosts`. JavaScript and composite actions on the host, and BuildKit through
+`docker/setup-buildx-action` (which passes the runner's variables to BuildKit), need no hook. The runner sets `ACTIONS_CACHE_SERVICE_V2` from the job
 (github.com set it in the runs checked on 2026-11-29); without it the toolkit falls back to v1,
 which the cache does not serve.
 
@@ -4101,6 +4119,7 @@ which the cache does not serve.
 |---|---|
 | `actions/cache`, `actions/cache/restore`, `actions/cache/save`, `setup-node`, `setup-python`, `setup-go`, `setup-java` and every `@actions/cache` user | the patched runner with `ACTIONS_RESULTS_URL` in its `.env`; nothing in workflows |
 | BuildKit `type=gha` (`docker/build-push-action` with `cache-from`/`cache-to: type=gha`) | the same; `docker/setup-buildx-action` passes the runner's variables to BuildKit |
+| a job with `container:`, and container actions (`runs: using: docker`, `uses: docker://...`) | the same, with the job started hook the patch script installs: without it they lose the cache (checked 2026-12-04, above) |
 | `upload-artifact`, `download-artifact` | the same; their calls are forwarded to GitHub (`results_upstream`), so they fail while the cache is down (*The artifact calls* above) |
 
 ## TLS and access

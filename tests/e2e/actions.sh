@@ -113,7 +113,8 @@ push_branch() {
 wait_run() {
   local branch=$1 id status
   for _ in $(seq 1 60); do
-    id=$(gh run list -R "$REPO" --branch "$branch" --workflow actions-e2e --json databaseId --jq '.[0].databaseId')
+    # Until its first run exists, gh knows no such workflow (the file is on no default branch).
+    id=$(gh run list -R "$REPO" --branch "$branch" --workflow actions-e2e --json databaseId --jq '.[0].databaseId' 2>/dev/null)
     [ -n "$id" ] && break
     sleep 5
   done
@@ -258,15 +259,17 @@ echo "the runner is not listening" >&2; exit 1
     gh run view -R "$REPO" "$run_a" --log >"$E2E_OUT/actions-run-a.log" 2>&1
     conclusion=$(gh run view -R "$REPO" "$run_a" --json conclusion --jq .conclusion)
     check "$([ "$conclusion" = success ] && echo 0 || echo 1)" "actions: run $run_a on $BRANCH-a: $conclusion"
-    for name in restore-exact-and-prefix parallel-restores forged-token-refused id-token-refused artifact-forwarding; do
-      grep -q "E2E-CHECK $name PASS" "$E2E_OUT/actions-run-a.log"
+    for name in restore-exact-and-prefix parallel-restores forged-token-refused id-token-refused artifact-forwarding container-job container-action; do
+      # Printed by the step, after its timestamp: not the script's own source, which the log
+      # also shows.
+      grep -qE "[0-9]Z E2E-CHECK $name PASS\s*$" "$E2E_OUT/actions-run-a.log"
       check $? "actions: $name"
     done
-    grep -E "16 parallel restores|Cache Size|Cache saved|Cache restored|restore-key|forged token:|ID token \(" "$E2E_OUT/actions-run-a.log" | sed 's/^/    /' | cut -c1-220
+    grep -E "16 parallel restores|Cache Size|Cache saved|Cache restored|restore-key|forged token:|ID token \(|in the container|container job cache-hit|\"ok\":" "$E2E_OUT/actions-run-a.log" | sed 's/^/    /' | cut -c1-220
     push_branch "$BRANCH-b"
     run_b=$(wait_run "$BRANCH-b")
     gh run view -R "$REPO" "$run_b" --log >"$E2E_OUT/actions-run-b.log" 2>&1
-    grep -q "E2E-CHECK branch-isolation PASS" "$E2E_OUT/actions-run-b.log"
+    grep -qE "[0-9]Z E2E-CHECK branch-isolation PASS\s*$" "$E2E_OUT/actions-run-b.log"
     check $? "actions: a sibling branch finds none of the other's caches (run $run_b)"
     on_server "$E2E_UNIT" "$before" <<'EOF' | tee "$E2E_OUT/actions-access.txt"
 sudo journalctl -u "$1" --since "$2" -o cat | jq -rR 'fromjson? | .fields // empty | select(.cache == "actions") | "\(.method) \(.status) \(.result) \(.path | split("?")[0] | sub("^/(?<k>upload|download)/.*"; "/\(.k)/*") | sub("^/twirp/github.actions.results.api.v1."; ""))"' |
