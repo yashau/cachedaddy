@@ -18,6 +18,7 @@ mod fetch;
 mod file;
 pub mod forwarded;
 mod handler;
+mod hashing;
 mod leases;
 mod linger;
 mod listener;

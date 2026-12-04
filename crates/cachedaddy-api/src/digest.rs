@@ -1,14 +1,67 @@
 //! The SHA-256 digest that names every stored object.
 
+use std::collections::{HashMap, HashSet};
 use std::fmt;
+use std::hash::{BuildHasher, Hash, Hasher};
 use std::str::FromStr;
 
 use crate::Error;
 
 /// The SHA-256 of an object's bytes. Every blob is stored once under its digest, whichever caches
 /// refer to it.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Digest([u8; 32]);
+
+/// Its 32 bytes, in one write ([`ByDigest`] takes 8 of them).
+impl Hash for Digest {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        state.write(&self.0);
+    }
+}
+
+/// Hashes a [`Digest`] by 8 of its bytes. A SHA-256 output is already uniform, and no client can
+/// choose one without a preimage, so hashing it again buys nothing.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ByDigest;
+
+impl BuildHasher for ByDigest {
+    type Hasher = DigestHasher;
+
+    fn build_hasher(&self) -> DigestHasher {
+        DigestHasher(0)
+    }
+}
+
+/// [`ByDigest`]'s hasher.
+#[derive(Debug)]
+pub struct DigestHasher(u64);
+
+impl Hasher for DigestHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    /// A digest's 32 bytes. Anything else is not a [`Digest`]: a bug, caught in tests; built
+    /// without debug assertions, its bytes are folded in, so a map stays correct.
+    fn write(&mut self, bytes: &[u8]) {
+        if let Some((first, _)) = bytes.split_first_chunk::<8>()
+            && bytes.len() == 32
+        {
+            self.0 = u64::from_le_bytes(*first);
+            return;
+        }
+        debug_assert!(false, "ByDigest hashes only a Digest");
+        for byte in bytes {
+            self.0 = (self.0.rotate_left(5) ^ u64::from(*byte)).wrapping_mul(0x0100_0000_01b3);
+        }
+    }
+}
+
+/// A map keyed by digests, hashed by [`ByDigest`].
+pub type DigestMap<V> = HashMap<Digest, V, ByDigest>;
+
+/// A set of digests, hashed by [`ByDigest`].
+pub type DigestSet = HashSet<Digest, ByDigest>;
 
 impl Digest {
     /// Wraps the 32 bytes of a SHA-256 output.
@@ -210,7 +263,28 @@ fn base64(text: &str) -> Option<Vec<u8>> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Algorithm, Checksum, Digest};
+    use std::hash::{BuildHasher, Hasher};
+
+    use super::{Algorithm, ByDigest, Checksum, Digest, DigestMap};
+
+    #[test]
+    fn a_digest_hashes_by_its_first_8_bytes() {
+        let digest = Digest::from_bytes(std::array::from_fn(|n| u8::try_from(n).unwrap()));
+        assert_eq!(
+            ByDigest.hash_one(digest),
+            u64::from_le_bytes([0, 1, 2, 3, 4, 5, 6, 7])
+        );
+        let mut map = DigestMap::default();
+        map.insert(digest, 1);
+        assert_eq!(map.get(&Digest::from_bytes(*digest.as_bytes())), Some(&1));
+        assert_eq!(map.get(&Digest::from_bytes([9; 32])), None);
+    }
+
+    #[test]
+    #[should_panic = "ByDigest hashes only a Digest"]
+    fn by_digest_refuses_anything_but_a_digest() {
+        ByDigest.build_hasher().write(b"not a digest");
+    }
 
     #[test]
     fn hex_is_appended_as_displayed() {

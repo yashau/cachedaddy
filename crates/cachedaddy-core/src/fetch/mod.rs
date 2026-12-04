@@ -74,6 +74,7 @@ use self::stream::{next, unfold};
 use self::upstream::{Answer, Client, Failure};
 use crate::body::Body;
 use crate::handler::{Handler, Outcome, Response, Served};
+use crate::hashing::HashedKey;
 use crate::leases::{Holding, ReadMark, ReadMarks};
 use crate::metrics::{CacheMetrics, Count, Metrics};
 use crate::pins::{Pin, Pins};
@@ -421,7 +422,7 @@ impl Fetcher {
 
     /// Whether the hot index holds `key`.
     #[cfg(test)]
-    pub(crate) fn indexed(&self, key: &EntryKey) -> bool {
+    pub(crate) fn indexed(&self, key: &HashedKey) -> bool {
         self.inner.memory.get(key).is_some()
     }
 
@@ -1250,12 +1251,12 @@ impl Inner {
     /// the store joins the index only if no eviction ran meanwhile, so an entry read just before
     /// its eviction never outlives it in the index. One the index has held for longer than
     /// [`Inner::recheck`] is read from the store again: another replica may have evicted it.
-    async fn lookup(&self, key: &EntryKey) -> Result<Option<Cached>> {
+    async fn lookup(&self, key: &HashedKey) -> Result<Option<Cached>> {
         if let Some(cached) = self.memory.get_within(key, self.recheck()) {
             return Ok(Some(cached));
         }
         let epoch = self.pins.epoch();
-        let entry = self.metadata.get_entry(key.clone()).await?;
+        let entry = self.metadata.get_entry(EntryKey::clone(key)).await?;
         Ok(entry.map(|entry| {
             let cached = Cached::Entry(Hot::new(entry));
             self.pins.unchanged(epoch, || {
@@ -1266,7 +1267,7 @@ impl Inner {
     }
 
     /// [`Inner::lookup`] in a `lookup` span saying what it found.
-    async fn traced_lookup(&self, route: &Route, key: &EntryKey) -> Result<Option<Cached>> {
+    async fn traced_lookup(&self, route: &Route, key: &HashedKey) -> Result<Option<Cached>> {
         let span = info_span!(
             target: SPANS,
             "lookup",
@@ -1310,7 +1311,7 @@ impl Inner {
             {
                 return Ok(false);
             }
-            if let Some(Cached::Entry(other)) = self.lookup(&key).await? {
+            if let Some(Cached::Entry(other)) = self.lookup(&HashedKey::new(key.clone())).await? {
                 if other.fetched_at > fetched_at {
                     return Ok(false);
                 }
@@ -1378,15 +1379,15 @@ impl Inner {
         lookup: Lookup,
     ) -> Result<Response> {
         // A rewritten document names the cache as the client reached it, so each base URL (each
-        // alias) has its own entry.
-        let key = EntryKey {
+        // alias) has its own entry. Hashed once, here, for every map the request looks it up in.
+        let key = HashedKey::new(EntryKey {
             cache: route.name.clone(),
             key: if plan.rewrite {
                 CacheKey::new(format!("{}#base={}", plan.key, request.base_url))
             } else {
                 plan.key.clone()
             },
-        };
+        });
         // Whatever is found is pinned before it is used; a pin that had to wait for an eviction
         // of it looks again, since what was found may be gone. A miss joins the key's fetch in
         // flight, or leads one.
@@ -1469,7 +1470,7 @@ impl Inner {
                 request: request.clone(),
                 plan: plan.clone(),
                 lookup,
-                key: key.clone(),
+                key: EntryKey::clone(&key),
                 checksums: route.protocol.request_checksums(&request, &plan),
                 later: Mutex::new(None),
                 released,
@@ -1536,7 +1537,14 @@ impl Inner {
             return Ok(Ok(started));
         }
         if let Some(response) = self
-            .revalidation_late(route, request, plan, key, &entry, (limit.0, lookup))
+            .revalidation_late(
+                route,
+                request,
+                plan,
+                &HashedKey::new(key.clone()),
+                &entry,
+                (limit.0, lookup),
+            )
             .await?
         {
             return Ok(Err(response));
@@ -1553,7 +1561,7 @@ impl Inner {
         route: &Route,
         request: &Request,
         plan: &Plan,
-        key: &EntryKey,
+        key: &HashedKey,
         entry: &Entry,
         (limit, lookup): (Duration, Lookup),
     ) -> Result<Option<Response>> {
@@ -1608,7 +1616,7 @@ impl Inner {
         route: &Route,
         request: &Request,
         plan: &Plan,
-        key: &EntryKey,
+        key: &HashedKey,
         flight: &Arc<Flight>,
         leader: bool,
         lookup: Lookup,
@@ -1772,7 +1780,7 @@ impl Inner {
         route: &Route,
         request: &Request,
         plan: &Plan,
-        key: &EntryKey,
+        key: &HashedKey,
         (entry, hot): (&Entry, Option<&Hot>),
         warning: Option<&'static str>,
         pin: Pin,
@@ -2371,15 +2379,17 @@ impl Inner {
             Ok(true) => {}
             Ok(false) => {
                 info!(cache = %job.route.name, key = %job.key.key, "the copy upstream confirmed is gone from the blob store; fetching it whole");
-                self.memory.remove(&job.key);
+                self.memory.remove(&HashedKey::new(job.key.clone()));
                 return Renewal::Gone;
             }
             Err(error) => {
                 error!(cache = %job.route.name, key = %job.key.key, %error, "cannot renew an entry");
             }
         }
-        self.memory
-            .insert(job.key.clone(), Cached::Entry(Hot::new(entry.clone())));
+        self.memory.insert(
+            HashedKey::new(job.key.clone()),
+            Cached::Entry(Hot::new(entry.clone())),
+        );
         flight.settle(Settled::Entry {
             entry,
             result: "revalidated",
@@ -2489,7 +2499,7 @@ impl Inner {
             && let Some(until) = Instant::now().checked_add(ttl)
         {
             self.memory.insert(
-                job.key.clone(),
+                HashedKey::new(job.key.clone()),
                 Cached::Negative {
                     status: status.as_u16(),
                     message: message.as_deref().map(Arc::from),
@@ -2865,14 +2875,14 @@ impl Inner {
             match self.metadata.put_entry(key.clone(), entry.clone()).await {
                 Ok(()) => self
                     .memory
-                    .insert(key, Cached::Entry(Hot::new(entry.clone()))),
+                    .insert(HashedKey::new(key), Cached::Entry(Hot::new(entry.clone()))),
                 Err(error) => {
                     error!(cache = %route.name, key = %key.key, %error, "cannot record the entry under its digest");
                 }
             }
         }
         self.memory
-            .insert(at.clone(), Cached::Entry(Hot::new(entry)));
+            .insert(HashedKey::new(at.clone()), Cached::Entry(Hot::new(entry)));
         self.pins.committed();
         true
     }

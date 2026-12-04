@@ -3,7 +3,10 @@ resolver = "3"
 members = ["crates/*", "fuzz"]
 
 [workspace.package]
-version = "0.0.0"
+# What every build that is not a release says it is (`cachedaddy 0.0.0-dev`). A release build
+# takes its version from its tag instead (CalVer, `2026.12.0`): the release workflow stamps it here
+# and in Cargo.lock in its own checkout (`scripts/release-version.sh stamp`), never committed.
+version = "0.0.0-dev"
 edition = "2024"
 # Kept in step with the toolchain pin in mise.toml and rust-toolchain.toml.
 rust-version = "1.100"
@@ -80,6 +83,8 @@ clap = { version = "4.6.10", features = ["derive"] }
 data-encoding = "2.11.1"
 # gzip, for git's coded request bodies; the pure-Rust backend (no C library, so Miri runs it).
 flate2 = { version = "1.1.11", default-features = false, features = ["rust_backend"] }
+# Seeded hashing for the maps only the configuration keys (cachedaddy-core's hashing.rs).
+foldhash = { version = "0.2.0", default-features = false, features = ["std"] }
 futures-core = "0.3.34"
 getrandom = "0.4.3"
 # DNS messages: queries for ACME's challenge checks, RFC 2136 updates and their TSIG signer.

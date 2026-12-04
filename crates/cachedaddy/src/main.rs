@@ -18,7 +18,13 @@ use clap::{Parser, Subcommand};
 use process::serve;
 
 #[derive(Debug, Parser)]
-#[command(name = "cachedaddy", about = "An all-in-one, modular download cache")]
+// `version`: `--version` (and `-V`) print the banner, as the `version` subcommand does; a release
+// build's version is its tag's (RELEASING.md).
+#[command(
+    name = "cachedaddy",
+    version,
+    about = "An all-in-one, modular download cache"
+)]
 struct Cli {
     #[command(subcommand)]
     command: Command,
@@ -241,7 +247,16 @@ impl Logs {
 mod tests {
     use clap::Parser as _;
 
-    use super::{Cli, Command, Logs};
+    use super::{Cli, Command, Logs, banner};
+
+    #[test]
+    fn version_flag_prints_the_banner() {
+        for flag in ["--version", "-V"] {
+            let shown = Cli::try_parse_from(["cachedaddy", flag]).unwrap_err();
+            assert_eq!(shown.kind(), clap::error::ErrorKind::DisplayVersion);
+            assert_eq!(shown.to_string(), format!("{}\n", banner()));
+        }
+    }
 
     #[test]
     fn serve_log_level_overrides_the_configured_one_and_is_checked() {

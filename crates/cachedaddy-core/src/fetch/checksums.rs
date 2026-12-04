@@ -22,6 +22,7 @@ use super::hot::Hot;
 use super::memory::{Cached, Reservation};
 use super::stream::next;
 use super::{Inner, Lookup};
+use crate::hashing::HashedKey;
 use crate::route::Route;
 
 /// The object a fetch is about to fetch, for its checksum documents.
@@ -212,7 +213,7 @@ impl Inner {
         path: &str,
         key: &EntryKey,
     ) -> Option<(Document, Vec<Reservation>)> {
-        let entry = match self.lookup(key).await {
+        let entry = match self.lookup(&HashedKey::new(key.clone())).await {
             Ok(Some(Cached::Entry(entry))) => Hot::into_entry(entry),
             Ok(_) => return None,
             Err(error) => {
@@ -229,7 +230,10 @@ impl Inner {
         }
         // Pinned while it is read, so an eviction leaves its blob alone; one that just ran may
         // have taken it.
-        let (_pin, waited) = self.pins.pin(Some(key), Some(entry.digest)).await;
+        let (_pin, waited) = self
+            .pins
+            .pin(Some(&HashedKey::new(key.clone())), Some(entry.digest))
+            .await;
         if waited {
             return None;
         }

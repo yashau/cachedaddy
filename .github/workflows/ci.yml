@@ -12,17 +12,21 @@ name: CI
 #          └─ servers  test:s3, test:pg, test:acme against their own servers (test's cache)
 #   insn               instruction counts, PR against its base (no scope: it decides for itself)
 #   ci                 needs all of the above; the required check
-#   housekeeping       push to main only: overdue schedules, superseded caches (not in the gate)
 
 on:
   push:
     branches: [main]
   pull_request:
     branches: [main]
+  # The release workflow (release.yml) runs the whole gate on the commit it releases. Called so,
+  # `github` is the caller's context (a tag push, or a dispatch), so every job runs (no base to
+  # work out a scope from) and nothing saves a cache (not main).
+  workflow_call:
 
-# Least privilege: nothing in the gate writes to the repository. A pull request from a fork gets a
-# read-only token and no secrets, and no job here uses a secret. Only `housekeeping`, which runs
-# on a push to main alone, holds a write scope (`actions`). There is no pull_request_target.
+# Least privilege: nothing here writes to the repository. A pull request from a fork gets a
+# read-only token and no secrets, and no job here uses a secret. The jobs on a push to main that
+# need `actions: write` are in housekeeping.yml, so a caller of this workflow grants no write.
+# There is no pull_request_target.
 permissions:
   contents: read
 
@@ -381,73 +385,3 @@ jobs:
             fi
           done
           exit "$failed"
-
-  # On a push to main only, beside the gate and not part of it (`ci` does not wait for it). A job
-  # of its own so that no gate job holds `actions: write`. Nothing is installed; each step warns
-  # rather than fails.
-  housekeeping:
-    name: housekeeping
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 5
-    permissions:
-      contents: read
-      actions: write # dispatches overdue scheduled workflows, deletes superseded caches
-    steps:
-      # GitHub's schedules are best effort: Miri's daily cron was on main from #32, yet its first
-      # due run (02:37 UTC on 2026-11-30) was never created, with nothing wrong in the workflow or
-      # the repository's settings. So every push to main also checks each scheduled workflow and
-      # dispatches it on main when its last run there (of any event) is older than its period plus
-      # a margin for a late schedule. A failed check warns, since the schedule may yet fire. `gh`
-      # is the runner image's.
-      - name: dispatch overdue scheduled workflows
-        env:
-          GH_TOKEN: ${{ github.token }}
-          REPOSITORY: ${{ github.repository }}
-        run: |
-          now=$(date +%s)
-          # <workflow file> <hours>: the period plus a margin, so a schedule that is merely late
-          # is not doubled by a dispatch.
-          while read -r workflow hours; do
-            if ! last=$(gh api "repos/$REPOSITORY/actions/workflows/$workflow/runs?branch=main&per_page=1" \
-                --jq '.workflow_runs[0].created_at // ""'); then
-              echo "::warning::could not read the runs of $workflow; not dispatching it"
-              continue
-            fi
-            if [ -n "$last" ] && [ $(( now - $(date -d "$last" +%s) )) -lt $(( hours * 3600 )) ]; then
-              echo "$workflow last ran on main at $last: not overdue"
-              continue
-            fi
-            echo "$workflow last ran on main at ${last:-never}, over ${hours} h ago: dispatching it"
-            gh workflow run "$workflow" --repo "$REPOSITORY" --ref main \
-              || echo "::warning::could not dispatch $workflow"
-          done <<'EOF'
-          miri.yml 26
-          fuzz.yml 192
-          EOF
-      # The repository's caches share a 10 GB budget, beyond which GitHub evicts the least
-      # recently used: the weekly fuzz build and the daily Miri caches first. Only main saves
-      # caches (every cache step here and in miri.yml and fuzz.yml), but each save under a new
-      # key (a new Cargo.lock or manifest for rust-cache, a new mise.lock) leaves the previous
-      # entry behind, never read again. So each push to main keeps the newest entry of each kind
-      # on main and deletes the rest. An entry's kind is its key without the last `-` segment
-      # (the hash that changes), so each job's caches are their own kinds. Nothing outside main
-      # is touched. A failed list or delete warns.
-      - name: delete superseded caches
-        env:
-          GH_TOKEN: ${{ github.token }}
-          REPOSITORY: ${{ github.repository }}
-        run: |
-          set -o pipefail
-          if ! stale=$(gh api --paginate --slurp "repos/$REPOSITORY/actions/caches?ref=refs/heads/main&per_page=100" \
-              | jq -r '[.[].actions_caches[]] | group_by(.key | sub("-[^-]*$"; "")) | .[]
-                  | sort_by(.created_at) | .[:-1][] | "\(.id) \(.size_in_bytes) \(.key)"'); then
-            echo "::warning::could not list the caches on main; deleting none"
-            exit 0
-          fi
-          while read -r id size key; do
-            [ -n "$id" ] || continue
-            echo "deleting superseded cache $key ($(( size / 1048576 )) MB)"
-            gh api -X DELETE "repos/$REPOSITORY/actions/caches/$id" \
-              || echo "::warning::could not delete cache $key"
-          done <<< "$stale"

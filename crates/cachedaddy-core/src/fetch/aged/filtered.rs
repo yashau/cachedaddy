@@ -16,6 +16,7 @@ use super::{
 use crate::fetch::memory::Cached;
 use crate::fetch::{Hot, Inner, coded, once, with_outcome, with_served};
 use crate::handler::Response;
+use crate::hashing::HashedKey;
 use crate::min_age;
 use crate::route::Route;
 
@@ -38,7 +39,7 @@ impl Inner {
         // The same filtered bytes as before keep their `Last-Modified`, so a client asking with
         // `If-Modified-Since` (Composer) gets 304; new ones are modified now, whatever the
         // document's own date, since a version maturing changes them while it stays the same.
-        let previous = match self.lookup(key).await {
+        let previous = match self.lookup(&HashedKey::new(key.clone())).await {
             Ok(Some(Cached::Entry(entry))) => Some(Hot::into_entry(entry)),
             _ => None,
         };
@@ -119,8 +120,10 @@ impl Inner {
         let renewed = Entry { headers, ..entry };
         match self.metadata.put_entry(key.clone(), renewed.clone()).await {
             Ok(()) => {
-                self.memory
-                    .insert(key.clone(), Cached::Entry(Hot::new(renewed.clone())));
+                self.memory.insert(
+                    HashedKey::new(key.clone()),
+                    Cached::Entry(Hot::new(renewed.clone())),
+                );
                 renewed
             }
             Err(error) => {
@@ -144,12 +147,23 @@ impl Inner {
         warning: Option<HeaderValue>,
         now: SystemTime,
     ) -> Result<Option<Response>> {
-        let (pin, _) = self.pins.pin(Some(key), Some(entry.digest)).await;
+        let (pin, _) = self
+            .pins
+            .pin(Some(&HashedKey::new(key.clone())), Some(entry.digest))
+            .await;
         let Some(mut response) = self
-            .serve_entry(route, request, base_plan, key, (entry, None), None, pin)
+            .serve_entry(
+                route,
+                request,
+                base_plan,
+                &HashedKey::new(key.clone()),
+                (entry, None),
+                None,
+                pin,
+            )
             .await?
         else {
-            self.memory.remove(key);
+            self.memory.remove(&HashedKey::new(key.clone()));
             return Ok(None);
         };
         let until = entry
