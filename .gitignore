@@ -9,3 +9,6 @@
 # The test lab's inventory, and the load tests' results (tests/README.md).
 /tests/lab/lab.env
 /tests/load/runs
+# The end-to-end harnesses' run output (E2E_OUT, tests/e2e/README.md): logs and checks of a run,
+# which name the test machines.
+e2e-out/

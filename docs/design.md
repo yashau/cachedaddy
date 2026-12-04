@@ -1741,7 +1741,7 @@ every client and tool behind it at once.
 | `packages` | `{}` | an age of its own per package, which wins over `exempt` and `age`; `0ms` exempts one |
 
 `[min_age]` takes `age` and `mode`, and applies to every cache whose protocol supports a minimum
-release age (npm, PyPI, crates, Go, Composer, RubyGems and conda); a protocol without release times (OCI, apt,
+release age (npm, PyPI, crates, Go, Composer, RubyGems, conda and Hex); a protocol without release times (OCI, apt,
 TUF, git, pub, the generic cache) ignores it. Names are matched in the protocol's own normal form
 (`Protocol::package_name`: a Python project's PEP 503 form, a crate's lowercase), the
 configuration's names put in it too. It reloads with SIGHUP, like the rest of a cache.
@@ -4100,6 +4100,147 @@ indexes are served as upstream wrote them.
   `Digest`, `Accept-Ranges`, `206` with `Content-Range`, never gzip even when asked), `/info/rack`
   and `/info/nokogiri` (every line with `created_at`, platforms as suffixes), `/names`,
   `/specs.4.8.gz` (6.4 MB), `/gems/rack-3.1.8.gem` (served directly, `max-age=31536000`).
+
+## Hex
+
+`cachedaddy-proto-hex`, `type = "hex"`: a read-only pull-through cache of a Hex repository as Mix
+and rebar3 read it, Hex.pm's (`repo.hex.pm`) by default, and of the builds of Hex and rebar3 that
+`mix local.hex` and `mix local.rebar` install. The repository is described by Hex's
+specifications (hexpm/specifications, *Endpoints*, *Registry v2*, *Registry signing keys*). The
+plugin classifies and reads registry files for checksums and release times; the core does
+revalidation, stale on failure, coalescing, negative caching and verification.
+[examples/hex.toml](examples/hex.toml) is a complete configuration, checked by `check-config` in
+the tests.
+
+| Key | Default | Meaning |
+|---|---|---|
+| `upstream` | `https://repo.hex.pm` | the repository (`http` or `https`, a host, an optional path; no query, fragment or credentials) |
+| `builds_upstream` | `https://builds.hex.pm` | where `/installs/` paths are fetched from |
+| `package_ttl` | `1m` | how long a package's `/packages/<name>` is fresh before it is revalidated (Hex.pm's own `max-age=3600`) |
+| `index_ttl` | `5m` | how long `/names`, `/versions`, `/keys/*`, `/public_key`, documentation tarballs and `/installs/` lists are fresh |
+| `negative_ttl` | `1m` | how long an upstream 404 or 410 is remembered; the core's `fetch.negative_ttl` overrides it |
+
+A private repository's credentials go in the core's `fetch.headers`, sent to the upstream's
+origin only; anyone the cache admits reads what they can, so such a cache needs an `allow` list
+or auth.
+
+**Clients.** Each client's own setting, unchanged:
+- Mix: `export HEX_MIRROR=https://<cache>/hex` (or `HEX_MIRROR_URL`), or
+  `mix hex.config mirror_url https://<cache>/hex` (Hex's `Hex.State`, `mirror_url`). The
+  repository stays `hexpm`, so `mix.lock` is the same with and without the cache. Hex treats this
+  mirror as untrusted: it sends it no repository key and verifies every registry file as it would
+  Hex.pm's.
+- rebar3: `export HEX_CDN=https://<cache>/hex` (falling back to `HEX_MIRROR`), or
+  `{rebar_packages_cdn, "https://<cache>/hex"}.` in the global `~/.config/rebar3/rebar.config`
+  (rebar3's `rebar3.erl`, `rebar_hex_repos.erl`).
+- `mix local.hex` and `mix local.rebar`: `export HEX_BUILDS_URL=https://<cache>/hex`; without it
+  they read `HEX_MIRROR` too (Elixir's `Mix.Hex.url/0`). Hex's own update check reads
+  `/installs/hex-1.x.csv` from the mirror.
+- With client auth: a `~/.netrc` line `machine <cache host> login ci password $TOKEN`, which Hex
+  sends as Basic auth to that host (`Hex.HTTP`, `Hex.Netrc`).
+
+**Requests.** A package's name is `[A-Za-z0-9_]+`; a version starts with a digit and holds
+letters, digits, `.`, `-` and `+` (Hex.pm's own names are `[a-z][a-z0-9_]*`, its versions
+SemVer). An install path's segments hold `[A-Za-z0-9._-]`, never `.` or `..`. The query is
+dropped. Organizations' repositories (`/repos/<org>/...`, private, keyed per user), the
+deprecated `/registry.ets.gz` and any other path are 404, and anything but `GET` and `HEAD` 405,
+never asked upstream.
+
+| Request | Class | Upstream |
+|---|---|---|
+| `/packages/<name>` | mutable (`package_ttl`); stats group the package | `<upstream>/packages/<name>` |
+| `/names`, `/versions`, `/public_key`, `/keys/intermediate`, `/keys/signing` | mutable (`index_ttl`) | the same path |
+| `/tarballs/<name>-<version>.tar` | planned from `/packages/<name>`: immutable, kept under and verified against its outer checksum | the same path, `+` as `%2B` |
+| `/docs/<name>-<version>.tar.gz` | mutable (`index_ttl`) | the same path |
+| `/installs/hex.csv`, `/installs/rebar.csv`, `/installs/hex-1.x.csv` and other lists | mutable (`index_ttl`) | `<builds_upstream>` and the same path |
+| `/installs/<elixir>/hex-<version>-otp-<otp>.ez`, `/installs/<elixir>/rebar3-<version>-otp-<otp>` | immutable, verified against its list's SHA-512 | `<builds_upstream>` and the same path |
+
+A tarball's version may hold `+` (build metadata). Mix asks for it as written, rebar3 (through
+`hex_core`) percent-encoded; both name one entry, and upstream is asked with `%2B`.
+
+**Registry files are signed.** `/names`, `/versions` and `/packages/<name>` are gzipped protobuf
+`Signed` messages: the payload, Hex.pm's RSA signature of it, and (Hex's main branch, its next
+release) signatures by keys that chain to root keys built into the client through the signed
+key lists `/keys/intermediate` and `/keys/signing`. Each answer of Hex.pm's also carries
+`x-hex-freshness: expires=<unix time>; key=...; signature=...`, Hex.pm's signed statement that
+the file is current until then (about a day after the answer, re-signed on every answer,
+`304`s included). The cache serves every registry file and key list byte for byte, never
+rewritten, and keeps `x-hex-freshness` with the entry (`Protocol::stored_fields`) so that it is
+served with every hit, as the specification's *Mirrors and proxies* asks. A revalidation's `304`
+replaces it (RFC 9111, 4.3.4: the core renews the protocol's stored fields from a `304`, not only
+the validators, unless the document is rewritten), so a cached file's statement is never older
+than `package_ttl` or `index_ttl`, well inside its day.
+
+**Integrity.** A tarball is planned from its package's registry file (`Class::Dependent`), which
+the core serves to itself as to a client: cached, revalidated after `package_ttl`, fetched
+through the cache when it is not cached (Mix and rebar3 read it before any tarball, so it
+usually is). The plan is the release's `outer_checksum` (SHA-256 of the whole `.tar`, field 5 of
+`Release`): the tarball is kept under `/tarballs/<name>-<version>.tar@sha256:<outer checksum>`
+and verified against it (`Plan::expected_digest`). A tarball that does not match is never
+stored, and its client's body is cut short. A release the file does not name is 404; a file of
+another package, or one that cannot be read, 502. The cache reads only the payload; the
+signature is the client's to check. A release without an outer checksum (a registry written
+before the field) is kept under its own name, unverified. A build of Hex or rebar3 is verified
+against the SHA-512 its line in `hex.csv` or `rebar.csv` names (`version,sha512,elixir,otp`), as
+`mix local.hex` itself checks it. Documentation tarballs have no published digest.
+
+Hex.pm lets a release be replaced (`mix hex.publish --replace`) within an hour of its
+publication, or a day of its package's creation. The replaced release's registry file names a
+new outer checksum, so once the cache revalidates that file (within `package_ttl`) the tarball
+is a new entry, fetched and verified; the old one is never served for it again, and is evicted
+like any unused entry. Each tarball request reads its package's registry file from the cache
+and decodes it (once per response; a package's file is a few to tens of kilobytes gzipped).
+
+**Minimum release age.** See *Minimum release age*: each release is dated by its registry file's
+`published_at` (field 7, a protobuf `Timestamp`); a release without one is held. A held release's
+tarball is 404. The registry files are signed, so they are served whole, the held release in
+them: Mix and rebar3 may resolve to it and then fail its download (`Request failed (404)`), and a
+project that must avoid young releases pins older ones in its lock. Builds and documentation are
+not held.
+
+**On the test VMs** (`tests/e2e/hex.sh`, 2026-12-04; Erlang/OTP 28.5.0.9, Elixir 1.19.7, Hex
+2.7.0, rebar3 3.28.0; a Mix project of Phoenix 1.8, LiveView, Ecto with Postgrex, Bandit, Swoosh
+and Req: 28 packages, 3.2 MB; a rebar3 project of cowboy, jsx, hackney and recon: 14):
+- Direct from Hex.pm, `mix local.hex` and `mix deps.get` took 3.7 s. Through the cache
+  (`HEX_MIRROR`, the client's HTTPS proxy a closed port), cold 2.8 s with 79 upstream requests
+  (5.4 MB: the Hex build and its lists, 46 registry files, 28 tarballs), warm 1.8 s with none;
+  `mix.lock` and every tarball's sha256 equal to the direct run's.
+- rebar3 through the cache (`HEX_CDN`): `rebar.lock` and every tarball equal to the direct run's.
+- Sixteen cold `mix deps.get` at once, each with its own Hex home: 4.8 s, 1,200 requests, 63
+  coalesced, 75 upstream fetches for 75 distinct objects, every run's tarballs equal to the
+  direct run's.
+- Hex built from its main branch, which verifies registry files with the root keys, the key
+  lists and `x-hex-freshness`, fetched the project through the cache.
+- Registry files, key lists, `/public_key` and a tarball equal to Hex.pm's byte for byte,
+  `x-hex-freshness` served, a `304` for the `ETag`; a Hex build matching `hex.csv`;
+  `/repos/...` and `/registry.ets.gz` 404, a `POST` 405.
+- A 30-day `min_age`: the 14 locked releases published within it had their tarballs refused, an
+  older one's served, and `mix deps.get` of the lock failed at the first held tarball.
+
+**Checked** (2026-12-04):
+- Hex's specifications (hexpm/specifications): *Endpoints* (the repository's paths,
+  organizations under `/repos/<org>`), *Registry v2* (`Signed`, `Package` and `Release` messages,
+  `outer_checksum` the SHA-256 of the tarball, `published_at`), *Registry signing keys* (root
+  keys, key lists, `x-hex-freshness`, and *Mirrors and proxies*: serve the key lists, pass the
+  header through on `200` and `304`, refetch before it expires).
+- Hex (hexpm/hex, 2.7.0 and main): `Hex.State` (`HEX_MIRROR`, `HEX_MIRROR_URL`,
+  `HEX_TRUSTED_MIRROR`, `mirror_url`), `mix hex.config`, `Hex.Repo` (tarball URLs with `+` kept),
+  `Hex.HTTP` and `Hex.Netrc` (Basic auth from `~/.netrc`), `Hex.Registry.Server` (the freshness
+  header and key lists on main), the update check's `installs/hex-1.x.csv`.
+- `hex_core` (hexpm/hex_core): `hex_repo` (the paths, percent-encoded segments), `hex_registry`
+  (decoding and signature checks).
+- rebar3 (erlang/rebar3): `rebar3.erl` (`HEX_CDN`, then `HEX_MIRROR`), `rebar_hex_repos.erl`
+  (`rebar_packages_cdn`, the mirror overrides).
+- Elixir (elixir-lang/elixir): `Mix.Hex.url/0` (`HEX_BUILDS_URL`, then `HEX_MIRROR`, then
+  `builds.hex.pm`), `mix local.hex` and `mix local.rebar` (`/installs/hex.csv` and `rebar.csv`,
+  each build checked against its SHA-512).
+- Hex.pm's server (hexpm/hexpm): package names, replacing a release within an hour of
+  publication or a day of the package's creation, its mirrors page, `max-age=3600` on registry
+  files.
+- Hex.pm's answers: `/packages/jason` (gzipped `Signed`; jason 1.4.4's `outer_checksum` equal to
+  the sha256 of `/tarballs/jason-1.4.4.tar`), `x-hex-freshness` on `200` and `304`, about a day
+  ahead; `repo.hex.pm/installs/*` redirecting to `builds.hex.pm`, whose `hex.csv` names the SHA-512
+  of `hex-2.7.0-otp-29.ez`.
 
 ## git
 

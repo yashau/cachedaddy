@@ -1677,6 +1677,410 @@
         ]
       }
     },
+    "/hex/docs/{file}": {
+      "get": {
+        "operationId": "hex-6-get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "file",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "the object, from the cache or fetched upstream now"
+          },
+          "404": {
+            "description": "not here, or a path the cache does not serve"
+          },
+          "default": {
+            "description": "an error, worded as the ecosystem's clients read errors"
+          }
+        },
+        "summary": "A release's documentation, `<name>-<version>.tar.gz`",
+        "tags": [
+          "hex"
+        ]
+      },
+      "head": {
+        "operationId": "hex-6-head",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "file",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "the object, from the cache or fetched upstream now"
+          },
+          "404": {
+            "description": "not here, or a path the cache does not serve"
+          },
+          "default": {
+            "description": "an error, worded as the ecosystem's clients read errors"
+          }
+        },
+        "summary": "A release's documentation, `<name>-<version>.tar.gz`",
+        "tags": [
+          "hex"
+        ]
+      }
+    },
+    "/hex/installs/{file}": {
+      "get": {
+        "operationId": "hex-7-get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "file",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "the object, from the cache or fetched upstream now"
+          },
+          "404": {
+            "description": "not here, or a path the cache does not serve"
+          },
+          "default": {
+            "description": "an error, worded as the ecosystem's clients read errors"
+          }
+        },
+        "summary": "Builds of Hex and rebar3 and their lists, for `mix local.hex` and `mix local.rebar`",
+        "tags": [
+          "hex"
+        ]
+      },
+      "head": {
+        "operationId": "hex-7-head",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "file",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "the object, from the cache or fetched upstream now"
+          },
+          "404": {
+            "description": "not here, or a path the cache does not serve"
+          },
+          "default": {
+            "description": "an error, worded as the ecosystem's clients read errors"
+          }
+        },
+        "summary": "Builds of Hex and rebar3 and their lists, for `mix local.hex` and `mix local.rebar`",
+        "tags": [
+          "hex"
+        ]
+      }
+    },
+    "/hex/keys/{list}": {
+      "get": {
+        "operationId": "hex-4-get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "list",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "the object, from the cache or fetched upstream now"
+          },
+          "404": {
+            "description": "not here, or a path the cache does not serve"
+          },
+          "default": {
+            "description": "an error, worded as the ecosystem's clients read errors"
+          }
+        },
+        "summary": "The signed key lists, `intermediate` and `signing`",
+        "tags": [
+          "hex"
+        ]
+      },
+      "head": {
+        "operationId": "hex-4-head",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "list",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "the object, from the cache or fetched upstream now"
+          },
+          "404": {
+            "description": "not here, or a path the cache does not serve"
+          },
+          "default": {
+            "description": "an error, worded as the ecosystem's clients read errors"
+          }
+        },
+        "summary": "The signed key lists, `intermediate` and `signing`",
+        "tags": [
+          "hex"
+        ]
+      }
+    },
+    "/hex/names": {
+      "get": {
+        "operationId": "hex-2-get",
+        "responses": {
+          "200": {
+            "description": "the object, from the cache or fetched upstream now"
+          },
+          "404": {
+            "description": "not here, or a path the cache does not serve"
+          },
+          "default": {
+            "description": "an error, worded as the ecosystem's clients read errors"
+          }
+        },
+        "summary": "Every package's name; signed",
+        "tags": [
+          "hex"
+        ]
+      },
+      "head": {
+        "operationId": "hex-2-head",
+        "responses": {
+          "200": {
+            "description": "the object, from the cache or fetched upstream now"
+          },
+          "404": {
+            "description": "not here, or a path the cache does not serve"
+          },
+          "default": {
+            "description": "an error, worded as the ecosystem's clients read errors"
+          }
+        },
+        "summary": "Every package's name; signed",
+        "tags": [
+          "hex"
+        ]
+      }
+    },
+    "/hex/packages/{name}": {
+      "get": {
+        "operationId": "hex-0-get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "the object, from the cache or fetched upstream now"
+          },
+          "404": {
+            "description": "not here, or a path the cache does not serve"
+          },
+          "default": {
+            "description": "an error, worded as the ecosystem's clients read errors"
+          }
+        },
+        "summary": "A package's releases, dependencies and checksums; signed, gzipped protobuf",
+        "tags": [
+          "hex"
+        ]
+      },
+      "head": {
+        "operationId": "hex-0-head",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "the object, from the cache or fetched upstream now"
+          },
+          "404": {
+            "description": "not here, or a path the cache does not serve"
+          },
+          "default": {
+            "description": "an error, worded as the ecosystem's clients read errors"
+          }
+        },
+        "summary": "A package's releases, dependencies and checksums; signed, gzipped protobuf",
+        "tags": [
+          "hex"
+        ]
+      }
+    },
+    "/hex/public_key": {
+      "get": {
+        "operationId": "hex-5-get",
+        "responses": {
+          "200": {
+            "description": "the object, from the cache or fetched upstream now"
+          },
+          "404": {
+            "description": "not here, or a path the cache does not serve"
+          },
+          "default": {
+            "description": "an error, worded as the ecosystem's clients read errors"
+          }
+        },
+        "summary": "The repository's public key",
+        "tags": [
+          "hex"
+        ]
+      },
+      "head": {
+        "operationId": "hex-5-head",
+        "responses": {
+          "200": {
+            "description": "the object, from the cache or fetched upstream now"
+          },
+          "404": {
+            "description": "not here, or a path the cache does not serve"
+          },
+          "default": {
+            "description": "an error, worded as the ecosystem's clients read errors"
+          }
+        },
+        "summary": "The repository's public key",
+        "tags": [
+          "hex"
+        ]
+      }
+    },
+    "/hex/tarballs/{file}": {
+      "get": {
+        "operationId": "hex-1-get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "file",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "the object, from the cache or fetched upstream now"
+          },
+          "404": {
+            "description": "not here, or a path the cache does not serve"
+          },
+          "default": {
+            "description": "an error, worded as the ecosystem's clients read errors"
+          }
+        },
+        "summary": "A release's tarball, `<name>-<version>.tar`, verified against its checksum",
+        "tags": [
+          "hex"
+        ]
+      },
+      "head": {
+        "operationId": "hex-1-head",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "file",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "the object, from the cache or fetched upstream now"
+          },
+          "404": {
+            "description": "not here, or a path the cache does not serve"
+          },
+          "default": {
+            "description": "an error, worded as the ecosystem's clients read errors"
+          }
+        },
+        "summary": "A release's tarball, `<name>-<version>.tar`, verified against its checksum",
+        "tags": [
+          "hex"
+        ]
+      }
+    },
+    "/hex/versions": {
+      "get": {
+        "operationId": "hex-3-get",
+        "responses": {
+          "200": {
+            "description": "the object, from the cache or fetched upstream now"
+          },
+          "404": {
+            "description": "not here, or a path the cache does not serve"
+          },
+          "default": {
+            "description": "an error, worded as the ecosystem's clients read errors"
+          }
+        },
+        "summary": "Every package's versions; signed",
+        "tags": [
+          "hex"
+        ]
+      },
+      "head": {
+        "operationId": "hex-3-head",
+        "responses": {
+          "200": {
+            "description": "the object, from the cache or fetched upstream now"
+          },
+          "404": {
+            "description": "not here, or a path the cache does not serve"
+          },
+          "default": {
+            "description": "an error, worded as the ecosystem's clients read errors"
+          }
+        },
+        "summary": "Every package's versions; signed",
+        "tags": [
+          "hex"
+        ]
+      }
+    },
     "/hf/api/{kind}/{repo}": {
       "get": {
         "operationId": "huggingface-1-get",
@@ -4486,6 +4890,14 @@
         "url": "https://github.com/yashau/cachedaddy/blob/main/docs/design.md#helm-chart-repositories"
       },
       "name": "jetstack"
+    },
+    {
+      "description": "The Hex repository (Elixir and Erlang packages) cache at `https://cache.example.org/hex/`. No credentials needed.",
+      "externalDocs": {
+        "description": "Hex repository (Elixir and Erlang packages): layout, freshness and every client's settings",
+        "url": "https://github.com/yashau/cachedaddy/blob/main/docs/design.md#hex"
+      },
+      "name": "hex"
     },
     {
       "description": "The Hugging Face Hub cache at `https://cache.example.org/hf/`. No credentials needed.",
