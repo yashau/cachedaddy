@@ -245,6 +245,8 @@ pub(crate) struct Running {
     pub(crate) local: SocketAddr,
     /// The cap it was started with; a change needs a restart.
     pub(crate) max_connections: usize,
+    /// Whether it was bound IPv6-only; a change needs a restart.
+    pub(crate) ipv6_only: bool,
     settings: Arc<RwLock<Arc<Settings>>>,
     phase: watch::Sender<Phase>,
     tracker: Arc<Tracker>,
@@ -280,6 +282,7 @@ impl Running {
             configured,
             local,
             max_connections,
+            ipv6_only: false,
             settings,
             phase,
             tracker,

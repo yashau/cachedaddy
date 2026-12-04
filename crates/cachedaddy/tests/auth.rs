@@ -196,7 +196,6 @@ async fn a_cache_with_auth_admits_its_principals_and_nothing_reaches_upstream() 
         metrics,
         Inherited::default(),
     )
-    .await
     .unwrap();
     let address = server.addresses().await[0];
 

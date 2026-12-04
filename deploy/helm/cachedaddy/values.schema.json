@@ -133,7 +133,14 @@
         "annotations": { "$ref": "#/definitions/stringMap" },
         "loadBalancerClass": { "type": "string" },
         "externalTrafficPolicy": { "enum": ["", "Cluster", "Local"] },
-        "nodePort": { "type": ["integer", "null"] }
+        "nodePort": { "type": ["integer", "null"] },
+        "ipFamilyPolicy": { "enum": ["", "SingleStack", "PreferDualStack", "RequireDualStack"] },
+        "ipFamilies": {
+          "type": "array",
+          "maxItems": 2,
+          "uniqueItems": true,
+          "items": { "enum": ["IPv4", "IPv6"] }
+        }
       }
     },
     "internal": {

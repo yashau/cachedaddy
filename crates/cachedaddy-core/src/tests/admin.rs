@@ -30,7 +30,7 @@ impl AuthScheme for Only {
     }
 }
 
-async fn start(admin: Admin, admin_auth: Vec<Arc<dyn AuthScheme>>) -> Server {
+fn start(admin: Admin, admin_auth: Vec<Arc<dyn AuthScheme>>) -> Server {
     Server::start(
         Spec {
             listeners: vec![Listener::new(local())],
@@ -43,13 +43,12 @@ async fn start(admin: Admin, admin_auth: Vec<Arc<dyn AuthScheme>>) -> Server {
         Arc::new(Metrics::new().unwrap()),
         Inherited::default(),
     )
-    .await
     .unwrap()
 }
 
 #[tokio::test]
 async fn admin_auth_guards_metrics_and_stats_but_not_the_probes() {
-    let server = start(admin(), vec![Arc::new(Token)]).await;
+    let server = start(admin(), vec![Arc::new(Token)]);
     let address = server.admin_address();
     for path in ["/livez", "/readyz", "/startupz"] {
         let reply = send(address, &get("localhost", path)).await;
@@ -91,7 +90,7 @@ async fn admin_auth_guards_metrics_and_stats_but_not_the_probes() {
 
 #[tokio::test]
 async fn an_unavailable_scheme_gets_503_on_the_admin_listener_and_counts_no_refusal() {
-    let server = start(admin(), vec![Arc::new(Sso)]).await;
+    let server = start(admin(), vec![Arc::new(Sso)]);
     let address = server.admin_address();
     let metrics = |token: &str| {
         with_headers(
@@ -116,14 +115,14 @@ async fn an_unavailable_scheme_gets_503_on_the_admin_listener_and_counts_no_refu
 
 #[tokio::test]
 async fn without_admin_auth_the_endpoints_follow_allow_alone() {
-    let server = start(admin(), Vec::new()).await;
+    let server = start(admin(), Vec::new());
     let address = server.admin_address();
     let reply = send(address, &get("localhost", "/metrics")).await;
     assert_eq!(reply.status, 200, "{reply:?}");
     // `allow` still comes first, probes included: the connection is closed unanswered.
     let mut closed = admin();
     closed.allow = super::prefixes(&["192.0.2.0/24"]);
-    let server = start(closed, vec![Arc::new(Token)]).await;
+    let server = start(closed, vec![Arc::new(Token)]);
     let address = server.admin_address();
     for path in ["/livez", "/metrics"] {
         let reply = send(
@@ -142,7 +141,7 @@ async fn refused_admin_credentials_are_limited() {
         max: 2,
         per: HumanDuration(Duration::from_hours(1)),
     };
-    let server = start(limited, vec![Arc::new(Token)]).await;
+    let server = start(limited, vec![Arc::new(Token)]);
     let address = server.admin_address();
     let wrong = with_headers("localhost", "/metrics", "Authorization: Bearer bad\r\n");
     for _ in 0..2 {
@@ -159,7 +158,7 @@ async fn refused_admin_credentials_are_limited() {
 
 #[tokio::test]
 async fn a_reload_swaps_in_the_rebuilt_schemes_while_admin_is_unchanged() {
-    let server = start(admin(), vec![Arc::new(Only("first-token"))]).await;
+    let server = start(admin(), vec![Arc::new(Only("first-token"))]);
     let address = server.admin_address();
     let with = |token: &str| {
         with_headers(
@@ -213,7 +212,7 @@ fn post_admin(path: &str, headers: &str) -> Vec<u8> {
 async fn purge_is_a_post_that_needs_admin_auth_and_names_a_cache_and_prefix() {
     let good = "Authorization: Bearer good\r\n";
     // Without `[admin] auth`, `allow` alone never lets anyone purge.
-    let server = start(admin(), Vec::new()).await;
+    let server = start(admin(), Vec::new());
     let reply = send(
         server.admin_address(),
         &post_admin("/purge?cache=npm&prefix=x", ""),
@@ -222,7 +221,7 @@ async fn purge_is_a_post_that_needs_admin_auth_and_names_a_cache_and_prefix() {
     assert_eq!(reply.status, 403, "{reply:?}");
     assert!(reply.body.contains("needs [admin] auth"), "{reply:?}");
 
-    let server = start(admin(), vec![Arc::new(Token)]).await;
+    let server = start(admin(), vec![Arc::new(Token)]);
     let address = server.admin_address();
     // A purge is a POST, and nothing else is.
     let reply = send(address, &with_headers("localhost", "/purge", good)).await;
