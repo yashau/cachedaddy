@@ -1,0 +1,222 @@
+//! An upstream's rate-limit fields, a 403 that is a rate limit, request budgets and the
+//! `User-Agent` suffix. The fake upstream's `rated/<status>/<family>/<remaining>` says what is
+//! left of its limit; the test protocol budgets `/budgeted/...` at two requests an hour.
+
+use std::collections::BTreeMap;
+use std::time::Duration;
+
+use cachedaddy_api::HumanDuration;
+
+use super::{Harness, Reply, Setup};
+use crate::settings::{BudgetSettings, UpstreamSettings};
+
+/// The whole seconds a `Retry-After` says.
+fn retry_after(reply: &Reply) -> u64 {
+    reply
+        .header("retry-after")
+        .parse()
+        .unwrap_or_else(|_| panic!("a Retry-After in seconds: {reply:?}"))
+}
+
+#[tokio::test]
+async fn an_answer_with_nothing_left_is_served_and_holds_its_origin_until_the_reset() {
+    for family in ["gh", "ietf"] {
+        let h = Harness::new().await;
+        let path = format!("/i/rated/200/{family}/0");
+        let spent = h.get(&path).await;
+        assert_eq!(spent.status, 200, "{family}: the answer stands: {spent:?}");
+        assert_eq!(spent.text(), "rated");
+        // The next request is not sent: the origin is held until the reset, 30 s on.
+        let next = h.get("/i/hello").await;
+        assert_eq!(next.status, 503, "{family}: {next:?}");
+        assert!((1..=30).contains(&retry_after(&next)), "{next:?}");
+        assert_eq!(h.upstream.count("/hello"), 0);
+        assert_eq!(
+            h.metric_with("cachedaddy_upstream_holds_total", "cause=\"headers\""),
+            1
+        );
+        // Shared with replicas, as any hold.
+        let key = format!("hold/http://127.0.0.1:{}", h.upstream_port);
+        assert!(h.metadata.state(key).await.unwrap().is_some());
+        h.stop().await;
+    }
+}
+
+#[tokio::test]
+async fn requests_left_hold_nothing_and_are_measured() {
+    let h = Harness::new().await;
+    assert_eq!(h.get("/i/rated/200/gh/5").await.status, 200);
+    assert_eq!(h.get("/i/hello").await.status, 200);
+    assert_eq!(
+        h.metric_with(
+            "cachedaddy_upstream_rate_limit_remaining",
+            "source=\"headers\""
+        ),
+        5
+    );
+    assert_eq!(h.metric("cachedaddy_upstream_holds_total"), 0);
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn a_spent_window_without_a_reset_holds_for_rate_limit_hold() {
+    let mut setup = Setup::default();
+    setup.fetch.rate_limit_hold = HumanDuration(Duration::from_millis(600));
+    let h = Harness::with(setup).await;
+    assert_eq!(h.get("/i/rated/200/docker/0").await.status, 200);
+    let held = h.get("/i/hello").await;
+    assert_eq!(held.status, 503, "{held:?}");
+    assert_eq!(retry_after(&held), 1, "600 ms, rounded up");
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    assert_eq!(h.get("/i/hello").await.status, 200, "the hold is over");
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn a_403_that_is_a_rate_limit_holds_and_is_never_remembered_as_a_refusal() {
+    // `q/`: the protocol answers a final 403 as a 404 and remembers it.
+    for (path, family) in [
+        ("/q/rated/403/gh/0", "nothing left"),
+        ("/q/rated/403/retry/-", "Retry-After"),
+    ] {
+        let h = Harness::new().await;
+        let limited = h.get(path).await;
+        assert_eq!(limited.status, 503, "{family}: {limited:?}");
+        assert!((1..=30).contains(&retry_after(&limited)), "{limited:?}");
+        assert_eq!(
+            h.metric_with("cachedaddy_upstream_holds_total", "cause=\"status\""),
+            1,
+            "{family}"
+        );
+        assert_eq!(h.get("/i/hello").await.status, 503, "{family}: held");
+        h.stop().await;
+    }
+    // A 403 with requests left is a refusal, remembered as the protocol answers it.
+    let h = Harness::new().await;
+    assert_eq!(h.get("/q/rated/403/gh/5").await.status, 404);
+    assert_eq!(h.get("/q/rated/403/gh/5").await.status, 404);
+    assert_eq!(h.upstream.count("/rated/403/gh/5"), 1, "remembered");
+    assert_eq!(h.get("/i/hello").await.status, 200, "not held");
+    h.stop().await;
+}
+
+fn budgeted(budget: BudgetSettings) -> Setup {
+    Setup {
+        upstream_timeouts: Some(UpstreamSettings {
+            budget: Some(budget),
+            ..UpstreamSettings::default()
+        }),
+        ..Setup::default()
+    }
+}
+
+#[tokio::test]
+async fn a_spent_budget_answers_as_held_and_serves_stale_copies() {
+    let h = Harness::with(budgeted(BudgetSettings {
+        requests: Some(3),
+        window: Some(HumanDuration(Duration::from_hours(1))),
+        concurrent: None,
+    }))
+    .await;
+    assert_eq!(h.get("/m/limited/429/30/once").await.status, 200);
+    assert_eq!(h.get("/i/hello").await.status, 200);
+    assert_eq!(h.get("/i/echo").await.status, 200);
+    assert_eq!(
+        h.metric_with(
+            "cachedaddy_upstream_rate_limit_remaining",
+            "source=\"budget\""
+        ),
+        0
+    );
+    // Spent: a miss is answered at once, and nothing is sent.
+    let miss = h.get("/i/rated/200/gh/9").await;
+    assert_eq!(miss.status, 503, "{miss:?}");
+    assert!((1..=60).contains(&retry_after(&miss)), "{miss:?}");
+    assert_eq!(h.upstream.count("/rated/200/gh/9"), 0);
+    // A stale copy is served; hits spend nothing.
+    let stale = h.get("/m/limited/429/30/once").await;
+    assert_eq!(stale.status, 200, "{stale:?}");
+    assert!(stale.header("warning").starts_with("110 "), "{stale:?}");
+    assert_eq!(h.get("/i/hello").await.status, 200);
+    assert_eq!(h.upstream.count("/limited/429/30/once"), 1);
+    assert_eq!(h.metric("cachedaddy_upstream_budget_spent_total"), 2);
+    // A budget is no hold: nothing shared.
+    let key = format!("hold/http://127.0.0.1:{}", h.upstream_port);
+    assert!(h.metadata.state(key).await.unwrap().is_none());
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn a_concurrent_budget_waits_briefly_then_answers_as_held() {
+    let mut setup = budgeted(BudgetSettings {
+        concurrent: Some(1),
+        ..BudgetSettings::default()
+    });
+    setup.fetch.budget_wait = HumanDuration(Duration::from_millis(100));
+    let h = Harness::with(setup).await;
+    // `/gated` sends its head, then half its body, and waits: the first request holds the one
+    // slot until its body is whole, so the second waits 100 ms for it, then gives up.
+    let (first, second) = tokio::join!(h.get("/i/gated/262144"), async {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        // Not `get`, which waits for every fetch to end, the first one's included.
+        let second = Reply::read(h.send("GET", "/i/delayed/101", &[]).await).await;
+        h.upstream.gate.add_permits(1);
+        second
+    });
+    assert_eq!(first.status, 200, "{first:?}");
+    assert_eq!(second.status, 503, "{second:?}");
+    assert_eq!(retry_after(&second), 1);
+    assert_eq!(h.upstream.count("/delayed/101"), 0);
+    // The slot came back with the first body.
+    assert_eq!(h.get("/i/delayed/102").await.status, 200);
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn the_protocols_budget_holds_without_credentials_and_a_table_replaces_it() {
+    // The protocol's budget: two an hour, unless the cache's credentials go upstream.
+    let mut anonymous = Setup::default();
+    anonymous.fetch.headers = BTreeMap::new();
+    let h = Harness::with(anonymous).await;
+    assert_eq!(h.get("/i/budgeted/1").await.status, 200);
+    assert_eq!(h.get("/i/budgeted/2").await.status, 200);
+    assert_eq!(h.get("/i/budgeted/3").await.status, 503);
+    assert_eq!(h.upstream.count("/budgeted/3"), 0);
+    assert_eq!(h.get("/i/hello").await.status, 200, "only its requests");
+    h.stop().await;
+
+    let h = Harness::new().await;
+    for i in 1..=3 {
+        let path = format!("/i/budgeted/{i}");
+        assert_eq!(h.get(&path).await.status, 200, "credentialed: {path}");
+    }
+    h.stop().await;
+
+    // An empty table sets no budget, the protocol's included.
+    let mut off = budgeted(BudgetSettings::default());
+    off.fetch.headers = BTreeMap::new();
+    let h = Harness::with(off).await;
+    for i in 1..=3 {
+        let path = format!("/i/budgeted/{i}");
+        assert_eq!(h.get(&path).await.status, 200, "no budget: {path}");
+    }
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn the_user_agent_carries_the_configured_suffix() {
+    let mut setup = Setup::default();
+    setup.fetch.user_agent_suffix = "(+mailto:ops@example.org)".to_owned();
+    let h = Harness::with(setup).await;
+    assert_eq!(h.get("/i/echo").await.status, 200);
+    let seen = &h.upstream.seen("/echo")[0].headers;
+    assert_eq!(
+        seen["user-agent"],
+        concat!(
+            "cachedaddy/",
+            env!("CARGO_PKG_VERSION"),
+            " (+mailto:ops@example.org)"
+        )
+    );
+    h.stop().await;
+}

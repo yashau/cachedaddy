@@ -21,13 +21,16 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use cachedaddy_api::{
-    BoxFuture, CacheKey, Class, Document, Error, Headers, Method, Plan, Refusal, Request, Result,
-    UpstreamRequest,
+    BoxFuture, Budget, CacheKey, Class, Document, Error, Headers, Method, Plan, Refusal, Request,
+    Result, UpstreamRequest,
 };
 
 pub use config::{ClassName, GithubApi, HttpConfig, QueryMode, Rule, Upstream};
 pub use pattern::Pattern;
 pub use preset::Preset;
+
+/// GitHub's REST API.
+const GITHUB_API: &str = "https://api.github.com";
 
 /// The factory, registered as `type = "http"`.
 #[derive(Debug, Clone, Copy, Default)]
@@ -240,6 +243,14 @@ impl cachedaddy_api::Protocol for Http {
     /// A release JSON the API refuses (a rate limit, or a token without access) is remembered
     /// for the negative TTL, so a hot asset does not ask the API on every request while it lasts;
     /// its assets are served unverified meanwhile ([`Self::unresolved`]).
+    /// GitHub's REST API allows 60 requests an hour from an address without a token
+    /// (<https://docs.github.com/en/rest/using-the-rest-api/rate-limits-for-the-rest-api>). The
+    /// core drops this budget when the cache's `fetch.headers` (its token) go to the API.
+    fn upstream_budget(&self, upstream: &UpstreamRequest) -> Option<Budget> {
+        Budget::path_on(&upstream.url, GITHUB_API)
+            .map(|_| Budget::per("github-api", 60, Duration::from_hours(1)))
+    }
+
     fn upstream_refused(&self, plan: &Plan, status: u16) -> Option<Refusal> {
         plan.upstreams
             .first()

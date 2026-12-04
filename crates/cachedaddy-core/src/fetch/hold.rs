@@ -1,8 +1,9 @@
 //! Holds on upstream origins that asked the cache to slow down.
 //!
 //! An upstream that answers 429 Too Many Requests, or 503 Service Unavailable with a
-//! `Retry-After` (RFC 9110 15.5.20, 15.6.4, 10.2.3), is held: until the hold ends, no request
-//! goes to that origin (scheme, host and port) from any cache. Stale copies are served meanwhile,
+//! `Retry-After` (RFC 9110 15.5.20, 15.6.4, 10.2.3), or whose rate-limit fields say nothing is
+//! left ([`super::ratelimit`]), is held: until the hold ends, no request goes to that origin
+//! (scheme, host and port) from any cache. Stale copies are served meanwhile,
 //! and misses are answered 503 with the `Retry-After` that is left, rather than sending the
 //! origin more of what it refused.
 //!
@@ -17,11 +18,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
 use cachedaddy_api::MetadataStore;
-use http::StatusCode;
 use tokio::time::Instant;
 use tracing::{debug, warn};
-
-use crate::settings::Fetch;
 
 /// How long a replica trusts what it last read of an origin's shared hold before it reads it
 /// again; a hold another replica starts reaches this one within it.
@@ -67,31 +65,6 @@ pub(crate) fn retry_after(value: &str, now: SystemTime) -> Option<Duration> {
             .ok()?
     };
     (!delay.is_zero()).then_some(delay)
-}
-
-/// How long an answer with `status` and `retry_after` (the field's value, if sent) holds its
-/// origin under `fetch`, or `None` for no hold: a 429 holds for its `Retry-After`, else for
-/// `rate_limit_hold`; a 503 only with a `Retry-After`; either at most `max_hold`, and nothing
-/// when that is `0ms`.
-#[must_use]
-pub(crate) fn hold_for(
-    status: StatusCode,
-    retry_after_value: Option<&str>,
-    now: SystemTime,
-    fetch: &Fetch,
-) -> Option<Duration> {
-    let max = fetch.max_hold.0;
-    if max.is_zero() {
-        return None;
-    }
-    let asked = retry_after_value.and_then(|value| retry_after(value, now));
-    let hold = match status {
-        StatusCode::TOO_MANY_REQUESTS => asked.unwrap_or(fetch.rate_limit_hold.0),
-        StatusCode::SERVICE_UNAVAILABLE => asked?,
-        _ => return None,
-    };
-    let hold = hold.min(max);
-    (!hold.is_zero()).then_some(hold)
 }
 
 /// Encodes a hold's end for its state document: nanoseconds since the Unix epoch, in decimal.
@@ -211,7 +184,7 @@ mod tests {
 
     use http::StatusCode;
 
-    use super::{decode, encode, hold_for, origin, retry_after};
+    use super::{decode, encode, origin, retry_after};
     use cachedaddy_api::HumanDuration;
 
     use crate::settings::Fetch;
@@ -247,6 +220,16 @@ mod tests {
             retry_after("99999999999999999999999", now),
             Some(Duration::from_secs(u64::MAX))
         );
+    }
+
+    /// The hold an answer without rate-limit fields starts ([`crate::fetch::ratelimit::hold`]).
+    fn hold_for(
+        status: StatusCode,
+        value: Option<&str>,
+        now: SystemTime,
+        fetch: &Fetch,
+    ) -> Option<Duration> {
+        crate::fetch::ratelimit::hold(status, value, None, now, fetch).map(|(hold, _)| hold)
     }
 
     #[test]

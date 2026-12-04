@@ -40,6 +40,7 @@ mod dependent;
 mod hold;
 mod min_age;
 mod parts;
+mod ratelimit;
 mod renew;
 mod replicas;
 mod telemetry;
@@ -346,6 +347,29 @@ async fn upstream_answer(
             }
             text(status.parse().unwrap(), &fields, "slow down")
         }
+        // Says what is left of its rate limit: `rated/<status>/<family>/<remaining>`, with
+        // GitHub's fields (`gh`, a reset 30 s on), Docker Hub's (`docker`, no reset), the IETF
+        // draft's (`ietf`, 30 s), or none but `Retry-After: 30` (`retry`).
+        ["rated", status, family, remaining, ..] => {
+            let reset = (std::time::SystemTime::now() + Duration::from_secs(30))
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs()
+                .to_string();
+            let docker = format!("{remaining};w=21600");
+            let ietf = format!("\"resolvers\";r={remaining};t=30");
+            let fields: Vec<(&str, &str)> = match *family {
+                "gh" => vec![
+                    ("x-ratelimit-remaining", remaining),
+                    ("x-ratelimit-reset", &reset),
+                ],
+                "docker" => vec![("ratelimit-remaining", &docker)],
+                "ietf" => vec![("ratelimit", &ietf)],
+                _ => vec![("retry-after", "30")],
+            };
+            text(status.parse().unwrap(), &fields, "rated")
+        }
+        ["budgeted", ..] => text(200, &[], "budgeted"),
         // Fast on its first call, then 300 ms before each answer, a new version each time.
         ["sluggish"] => {
             let n = state.calls.fetch_add(1, Ordering::SeqCst) + 1;
@@ -1014,6 +1038,14 @@ impl Protocol for Proto {
         ["g/", "e/"]
             .iter()
             .any(|kind| plan.key.as_str().starts_with(kind))
+    }
+
+    /// Two requests an hour to the fake upstream's `/budgeted/...`.
+    fn upstream_budget(&self, upstream: &UpstreamRequest) -> Option<cachedaddy_api::Budget> {
+        upstream
+            .url
+            .contains("/budgeted/")
+            .then(|| cachedaddy_api::Budget::per("test-budget", 2, Duration::from_hours(1)))
     }
 
     fn upstream_refused(&self, plan: &Plan, status: u16) -> Option<Refusal> {

@@ -96,9 +96,18 @@ pub(crate) struct UpstreamMetrics {
     pub(crate) client_duration: Histogram<f64>,
     /// `cachedaddy.upstream_bytes`: body bytes received from upstreams.
     pub(crate) upstream_bytes: Counter<u64>,
-    /// `cachedaddy.upstream.holds`: holds started on an upstream origin, by `cache`, `origin`
-    /// and `status` (429, or 503 with `Retry-After`).
+    /// `cachedaddy.upstream.holds`: holds started on an upstream origin, by `cache`, `origin`,
+    /// `status` and `cause`: `status` for a refusal (429, a 503 with `Retry-After`, a 403 that
+    /// is a rate limit), `headers` for an answer whose rate-limit fields said nothing was left.
     pub(crate) holds: Counter<u64>,
+    /// `cachedaddy.upstream.rate_limit.remaining`: the requests an upstream origin has left, by
+    /// `cache`, `origin` and `source`: `headers` as its last answer's rate-limit fields said,
+    /// `budget` as the cache's request budget for it counts.
+    pub(crate) remaining: Gauge<u64>,
+    /// `cachedaddy.upstream.budget_spent`: requests not sent upstream because the cache's
+    /// request budget for the origin was spent, by `cache` and `origin`; each was answered as
+    /// if the origin were held.
+    pub(crate) budget_spent: Counter<u64>,
     /// `cachedaddy.held`: requests answered 503 with `Retry-After` because every upstream of
     /// their plan was held and nothing stale could be served.
     pub(crate) held: Counter<u64>,
@@ -342,7 +351,20 @@ impl UpstreamMetrics {
             holds: counter(
                 meter,
                 "cachedaddy.upstream.holds",
-                "Holds started on upstream origins that answered 429, or 503 with Retry-After.",
+                "Holds started on upstream origins that asked the cache to slow down or said \
+                 their rate limit was spent.",
+            ),
+            remaining: meter
+                .u64_gauge("cachedaddy.upstream.rate_limit.remaining")
+                .with_description(
+                    "Requests an upstream origin has left, by its rate-limit fields or the \
+                     cache's budget.",
+                )
+                .build(),
+            budget_spent: counter(
+                meter,
+                "cachedaddy.upstream.budget_spent",
+                "Requests not sent upstream because the cache's request budget was spent.",
             ),
             held: counter(
                 meter,

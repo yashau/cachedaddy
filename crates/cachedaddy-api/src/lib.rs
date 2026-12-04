@@ -70,8 +70,8 @@ pub use metadata::{
 pub use min_age::{Aged, Artefact, Listing, Released, Releases, SemVer, Source, Sourced, rfc3339};
 pub use names::{CacheKey, CacheName, InstanceName, InvalidName};
 pub use protocol::{
-    Challenge, ChecksumDocument, Class, Document, Freshness, IMMUTABLE_MAX_AGE, Plan, Protocol,
-    Refusal, Retention, Token, TokenRequest, UpstreamRequest, cache_control,
+    Budget, Challenge, ChecksumDocument, Class, Document, Freshness, IMMUTABLE_MAX_AGE, Plan,
+    Protocol, Refusal, Retention, Token, TokenRequest, UpstreamRequest, cache_control,
 };
 pub use request::{Headers, Method, Request};
 pub use stats::{Dimension, DimensionKind, Period, StatsCounts, StatsFlush, StatsQuery, StatsRow};

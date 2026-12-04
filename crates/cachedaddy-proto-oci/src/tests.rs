@@ -605,3 +605,44 @@ fn homebrew_is_offered_the_artifact_domain_that_reaches_ghcr() {
     let without = cache("[registries.'docker.io']");
     assert_eq!(homebrew(&without, "/"), Vec::<String>::new());
 }
+
+#[test]
+fn anonymous_manifest_pulls_spend_the_published_pull_limits() {
+    let budget = |oci: &Oci, method: Method, path: &str| {
+        let mut upstream = plan(oci, path).unwrap().upstreams.remove(0);
+        upstream.method = method;
+        oci.upstream_budget(&upstream)
+    };
+    let oci =
+        cache("[registries.'docker.io']\n[registries.'public.ecr.aws']\n[registries.'quay.io']\n");
+    let hub = budget(&oci, Method::Get, "/v2/library/alpine/manifests/3.20").unwrap();
+    assert_eq!(hub.scope, "docker-hub-pulls");
+    assert_eq!(hub.requests, Some((100, Duration::from_hours(6))));
+    assert_eq!(hub.concurrent, None);
+    let digest = format!("/v2/library/alpine/manifests/sha256:{HEX}");
+    assert_eq!(budget(&oci, Method::Get, &digest), Some(hub));
+    // A HEAD and a blob are not pulls; quay.io publishes no figure.
+    assert_eq!(
+        budget(&oci, Method::Head, "/v2/library/alpine/manifests/3.20"),
+        None
+    );
+    let blob = format!("/v2/library/alpine/blobs/sha256:{HEX}");
+    assert_eq!(budget(&oci, Method::Get, &blob), None);
+    assert_eq!(
+        budget(&oci, Method::Get, "/v2/quay.io/x/y/manifests/1"),
+        None
+    );
+    let ecr = budget(
+        &oci,
+        Method::Get,
+        "/v2/public.ecr.aws/docker/library/redis/manifests/7",
+    )
+    .unwrap();
+    assert_eq!(ecr.requests, Some((1, Duration::from_secs(1))));
+    // With an account, the anonymous figure does not apply.
+    let account = cache("[registries.'docker.io']\nusername = 'me'\npassword = 'pw'\n");
+    assert_eq!(
+        budget(&account, Method::Get, "/v2/library/alpine/manifests/3.20"),
+        None
+    );
+}

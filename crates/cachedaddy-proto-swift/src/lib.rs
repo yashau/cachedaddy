@@ -36,8 +36,8 @@ use std::time::Duration;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use cachedaddy_api::{
-    Algorithm, BoxFuture, Bytes, CacheKey, Checksum, ChecksumDocument, Class, Document, Error,
-    Headers, Method, Plan, Request, Result, UpstreamRequest,
+    Algorithm, BoxFuture, Budget, Bytes, CacheKey, Checksum, ChecksumDocument, Class, Document,
+    Error, Headers, Method, Plan, Request, Result, UpstreamRequest,
 };
 use serde::Deserialize;
 
@@ -349,6 +349,14 @@ impl cachedaddy_api::Protocol for Swift {
 
     fn negative_ttl(&self) -> Duration {
         self.config.negative_ttl.0
+    }
+
+    /// Tuist's public registry allows 1,000 requests a minute from an address without a login
+    /// (<https://tuist.dev/en/docs/guides/features/registry>); the core drops it when the
+    /// cache's `fetch.headers` (a token) go to it.
+    fn upstream_budget(&self, upstream: &UpstreamRequest) -> Option<Budget> {
+        Budget::path_on(&upstream.url, "https://tuist.dev")
+            .map(|_| Budget::per("tuist-registry", 1000, Duration::from_mins(1)))
     }
 
     fn stored_fields(&self) -> &'static [&'static str] {

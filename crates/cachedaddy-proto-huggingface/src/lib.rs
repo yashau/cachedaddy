@@ -45,7 +45,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use cachedaddy_api::{
-    BoxFuture, CacheKey, Checksum, Class, Document, Error, Headers, Method, Plan, Protocol,
+    BoxFuture, Budget, CacheKey, Checksum, Class, Document, Error, Headers, Method, Plan, Protocol,
     Refusal, Request, Result, UpstreamRequest,
 };
 use serde::Deserialize;
@@ -315,6 +315,22 @@ impl Protocol for HuggingFace {
     /// cannot read (403 for a token without access): the client gets the same status, which
     /// `huggingface_hub` reports as a repository it cannot access, remembered for the negative
     /// TTL like a 404.
+    /// The Hub's anonymous limits per address, over fixed 5-minute windows: 3,000 requests to
+    /// its resolvers (every URL with a `/resolve/` segment) and 500 to its API
+    /// (<https://huggingface.co/docs/hub/rate-limits>). Only on huggingface.co itself; the core
+    /// drops them when the cache's `fetch.headers` (a token) go to it.
+    fn upstream_budget(&self, upstream: &UpstreamRequest) -> Option<Budget> {
+        let path = Budget::path_on(&upstream.url, config::DEFAULT_UPSTREAM)?;
+        let window = Duration::from_mins(5);
+        if path.contains("/resolve/") {
+            Some(Budget::per("huggingface-resolvers", 3000, window))
+        } else if path.starts_with("/api/") {
+            Some(Budget::per("huggingface-api", 500, window))
+        } else {
+            None
+        }
+    }
+
     fn upstream_refused(&self, _plan: &Plan, status: u16) -> Option<Refusal> {
         Some(Refusal {
             status,
