@@ -76,7 +76,7 @@ pub use protocol::{
 pub use request::{Headers, Method, Request};
 pub use stats::{Dimension, DimensionKind, Period, StatsCounts, StatsFlush, StatsQuery, StatsRow};
 pub use stream::ByteStream;
-pub use write::{JobToken, Record, Upload, WriteAnswer, WriteCall, WriteOutcome};
+pub use write::{Gone, JobToken, Record, Upload, WriteAnswer, WriteCall, WriteOutcome};
 
 /// A boxed, sendable future: what every async trait method returns, so the traits stay
 /// object-safe.

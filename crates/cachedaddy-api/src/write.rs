@@ -122,13 +122,19 @@ pub enum WriteOutcome {
     Reserved(Upload),
     /// The record is already reserved or committed: entries are immutable.
     Exists,
+    /// Not reserved: what uploads in progress hold is at its cap, for the reason given. The core
+    /// has logged it and counted it; the client is told why and saves nothing (the toolkit warns
+    /// with the reason and does not retry; the job goes on).
+    Refused(String),
     /// Committed, with an id for the client.
     Committed {
         /// The entry's id (positive).
         id: i64,
     },
-    /// No such upload: never reserved, expired, or already committed.
-    NoUpload,
+    /// The upload is not there to take this call, for the reason given. The core has logged it
+    /// (WARN) and counted it (`cachedaddy.actions.uploads_gone`); the protocol answers it as
+    /// its clients understand a missing upload, with [`Gone::explain`] in the message.
+    Gone(Gone),
     /// The upload holds `stored` bytes, not the `claimed` the client finalized with.
     SizeMismatch {
         /// What the client said.
@@ -165,6 +171,61 @@ pub enum WriteOutcome {
     Unauthenticated(String),
     /// The token could not be checked now (the issuer's keys cannot be fetched).
     Unavailable(String),
+}
+
+/// Why an upload is not there ([`WriteOutcome::Gone`]). An upload in progress is never
+/// evicted: it lasts until it is finalized, or until it goes unused for its time to live,
+/// which each of its requests renews.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Gone {
+    /// Its record was committed: the upload was finalized already.
+    Committed,
+    /// Another upload holds its record now: this one went unused past its time to live and a
+    /// later save took the record over.
+    Replaced,
+    /// No upload holds its record: it went unused past its time to live (a cancelled job's
+    /// upload), was removed (a purge, a full disk), or was never reserved.
+    Expired,
+    /// A finalize found the upload reserved but holding nothing: its last upload request
+    /// (`Put Blob` or `Put Block List`) never succeeded.
+    Incomplete,
+}
+
+impl Gone {
+    /// The reason as a metric attribute and log field: `committed`, `replaced`, `expired`,
+    /// `incomplete`.
+    #[must_use]
+    pub const fn reason(self) -> &'static str {
+        match self {
+            Self::Committed => "committed",
+            Self::Replaced => "replaced",
+            Self::Expired => "expired",
+            Self::Incomplete => "incomplete",
+        }
+    }
+
+    /// What a client is told.
+    #[must_use]
+    pub const fn explain(self) -> &'static str {
+        match self {
+            Self::Committed => "this upload was already finalized: the cache entry is saved",
+            Self::Replaced => {
+                "this upload expired unused and another save of the same key and version took its place"
+            }
+            Self::Expired => {
+                "no upload for this key and version: it expired unused, was removed, or was never reserved; save again"
+            }
+            Self::Incomplete => {
+                "nothing was uploaded for this key and version: the upload's last step did not succeed"
+            }
+        }
+    }
+}
+
+impl fmt::Display for Gone {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.reason())
+    }
 }
 
 /// A protocol's answer to a write: the status and the document sent.

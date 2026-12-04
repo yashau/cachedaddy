@@ -195,7 +195,7 @@ key last so restore keys match by prefix:
 | Key | What |
 |---|---|
 | `e/<repository>/<version>/<scope>/<key>` | a committed entry, inserted only where absent (`insert_entry`): immutable, a second save is `Exists` |
-| `r/<repository>/<version>/<scope>/<key>` | its reservation while it uploads: an empty entry naming a random upload id, inserted only where absent; one older than an hour (an upload abandoned by a cancelled job) is taken over |
+| `r/<repository>/<version>/<scope>/<key>` | its reservation while it uploads: an empty entry naming a random upload id, inserted only where absent; one unused for the upload's time to live (an upload abandoned by a cancelled job) is taken over |
 | `p/<repository>/<upload>/whole`, `p/<repository>/<upload>/block/<id>` | the upload's bytes, whole or one block, each its own blob, so blocks may reach any replica |
 
 Scopes come only from the job token the route's validator verified (`JobScope`: the repository
@@ -209,6 +209,59 @@ for each readable ref in the token's order and each key in order, the exact key 
 newest entry the key prefixes (GitHub's matching); an entry whose blob is gone is dropped and the
 search goes on, since a download URL promises bytes. A download is served from the blob store
 like any hit, with the range the protocol chose (Azure clients send `x-ms-range`).
+
+**An upload in progress is never evicted.** It lives until it is finalized, or until it goes
+unused for its time to live, **one hour**, which each of its requests renews: every stored block,
+whole body and block list touches the reservation and the part it stored, at the same time. So
+the hour bounds the gap between two requests of one upload (one block's transfer, or the last
+one and the finalize), never the upload's whole length, which only the upload URL's own
+`upload_url_ttl` bounds; under load a 64 MiB block takes seconds to minutes, far within it. Every
+eviction policy leaves alone a reservation used within the hour and every part of an upload
+whose newest part was (`max-size`, `idle-age` and `repository-size` skip the entries, `budget`
+their blobs); their bytes still count toward each limit, which is met from the other entries.
+Past the hour the upload has expired: its requests are refused even while its entries are
+still there, so an upload a policy saw as expired never comes back, and the policies take its
+entries like any others. Only a full disk's emergency round and an admin purge may remove an
+upload in progress. Recency alone would not do: a reservation is an empty entry, and unrenewed
+it would be its repository's least recently used entry while its upload runs, the first to go
+when the repository passes its limit.
+
+**A request to an upload that is not there is never a silent 404.** It is answered with the
+reason (`WriteOutcome::Gone`), logged at WARN with the cache, repository, scope, version, key,
+upload id, call (`block`, `blob`, `block list`, `finalize`) and reason, and counted in
+`cachedaddy.actions.uploads_gone` by `reason`:
+
+| Reason | When |
+|---|---|
+| `committed` | the record was already finalized |
+| `replaced` | the upload expired unused and a later save of the same key and version took the record |
+| `expired` | no upload holds the record: it expired unused, was removed (a purge, a full disk), or was never reserved |
+| `incomplete` | a finalize of a live reservation that holds nothing: the upload's last step never succeeded |
+
+The Actions protocol answers each as its clients understand a missing upload: Azure's
+`BlobNotFound` (404) for an upload request and twirp `not_found` (404) for a finalize, the
+message saying why. Neither client retries a 404: the toolkit's save logs `Failed to save:` with
+the message as a warning and the job goes on without the cache, as with any failed save. An
+upload request's body is read (and dropped) before the 404, up to the call's limit: answered
+while the client still sends a 64 MiB block, the client would see its connection reset (`EPIPE`)
+instead of the reason.
+
+**What uploads in progress hold is capped**, since no eviction policy may touch them: without a
+cap a burst of large saves can pin more than the cache's size and evict every committed entry to
+make room, and then each other's reservations as the hour passes. A reservation
+(`CreateCacheEntry`) is refused while the parts of live uploads already hold `uploads_share`
+(default 50%) of the repository's `max_size_per_repository`, or of the cache's `max_size` (or,
+with `in_global_budget`, of `[limits] max_size`). The refusal is twirp `ok: false` with the
+reason as its `message`, never a 429: the toolkit warns `Cache reservation failed:` with it,
+saves nothing and does not retry, and the job goes on, as with a key another job is saving. A
+429 would be retried with backoff and hold the job. Each refusal is logged at WARN (cache,
+repository, scope, version, key, which cap, bytes held, the cap) and counted in
+`cachedaddy.actions.reservations_refused` by `reason` (`repository` or `cache`). The cap is on
+what new uploads may start: uploads reserved before it was reached still finish, so the bytes
+held can pass it by what they send afterwards (at most their remaining sizes, each up to
+`max_entry_size`). An upload counts while it is live: a finished one's parts are gone, and a
+cancelled job's count until its hour unused passes. Keep the share well under 100% so committed
+entries keep the rest.
 
 *Dependent* is a request whose upstream is named by another document of the same cache: a
 Composer dist mirror request carries only a package, version, reference and type, and the
@@ -300,7 +353,8 @@ rounds:
 |---|---|---|---|
 | nginx | 53,600-56,100 | 9,200-10,400 + 36,400-41,800 | 13,600 + 36,200 |
 | cachedaddy at 4964d4b | 23,500 (44%) | 80,000 + 48,000 | 97,800 + 39,900 |
-| cachedaddy now | 31,800 (57%) | 60,000 + 35,800 | 63,700 + 21,400 |
+| cachedaddy at 0baf138 | 30,800 (57%) | 63,100 + 36,500 | 63,300 + 21,400 |
+| cachedaddy now | 31,400 (56%) | 61,700 + 36,800 | 57,000 + 21,300 |
 
 What changed: the access line's JSON is written by a formatter of the core's own into a
 thread-local buffer, byte for byte `tracing-subscriber`'s format, and reaches stdout through a
@@ -308,7 +362,12 @@ writer thread that gathers lines (see *The JSON lines*); a small body goes out w
 lease is a slot in a table rather than a task (*Eviction*); a connection's timers note the time
 when bytes move and are reset only when they fire early, and its wait for a drain or a cut is an
 atomic load and a waker kept per connection, not a lock per poll; the per-request metric
-attributes share interned strings rather than reference counts every core writes to. The kernel's
+attributes share interned strings rather than reference counts every core writes to. Since
+0baf138, the hit path's own work is leaner: a request path is normalised into one string and
+matched against patterns without a vector, the `Cache-Control`, `ETag` and base URL are written
+without `format!`, and the lookup shares its entry and skips the reordering of a hot one (above,
+*Hot index*); a tenth fewer instructions per request, within the rounds' spread in requests per
+CPU-second. The kernel's
 share is now below nginx's (one `recvfrom`, one `preadv2` and one `sendto` per hit, where nginx
 also opens and `sendfile`s); the gap is user space, about 60,000 cycles to nginx's 9,000: the hit
 path's lookups, pins and read marks (about a fifth of it), the router and the response's
@@ -895,6 +954,20 @@ needs:
   The trait's edges that S3 lacks are settled with a `HeadObject`: an empty range, and a start at
   or past the end (S3 answers 416, the empty object's included). A ranged body that ends cleanly
   but short is an error, not a short object (`object_store` passes it on as complete).
+- **Timeouts.** No bound on a whole request: `object_store`'s default (30 s) cut every body that
+  took longer (a large object read by many clients at once) and resumed it with a ranged
+  `GetObject` on a new connection, one more request and TLS handshake every 30 s, and a body
+  slower than about 30 s times its retries failed outright. Instead a request may go
+  `read_timeout` (default `30s`) without receiving a byte: from its start until its answer
+  begins, then between reads of its body. A body that keeps arriving streams on its one request however long it takes; a
+  stalled one is resumed as above. Opening a connection, TCP and TLS, has `connect_timeout`
+  (default `10s`). The other requests (`HeadObject`, listing, `DeleteObject`, the multipart
+  calls) are bounded the same way, and a timeout is retried as `object_store` retries one: an
+  idempotent request (each the store sends but `DeleteObject`, which the next sweep sends again)
+  up to 10 times within 3 minutes. For a `PutObject` or a part, the answer begins only once
+  its body is sent, so the whole part must go up within `read_timeout`: 16 MiB in 30 s is
+  0.56 MB/s per part in flight, ample on a LAN; raise it (or lower `part_size`) for a slow link to
+  the store.
 - **Deletes** are single `DeleteObject`s: `object_store`'s bulk `DeleteObjects` is turned off,
   since the core deletes one blob at a time and not every S3-compatible store has the bulk call.
 - **Listing** is `ListObjectsV2` under the whole key segments the hex prefix allows
@@ -956,6 +1029,8 @@ is fetched again.
 | `part_size` | `16MiB` | the single-put limit and the multipart part size, 5 MiB to 5 GiB |
 | `upload_memory` | `64MiB`, at least twice `part_size` | the memory every put's buffers share, counted in `[limits] memory` |
 | `abort_uploads_after` | `1d`, at least `1m` | incomplete multipart uploads under the prefix older than this are aborted (*Interrupted uploads*); keep it far above the longest put |
+| `connect_timeout` | `10s`, at least `1s` | how long opening a connection, TCP and TLS, may take |
+| `read_timeout` | `30s`, at least `1s` | how long a request may go without receiving a byte: until its answer begins (a put's whole body or part goes up in that time), then between reads of its body; a stalled read resumes where it stopped (*Timeouts*, above) |
 
 With no keys, `object_store`'s chain reads `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` and
 `AWS_SESSION_TOKEN`, then web identity (`AWS_WEB_IDENTITY_TOKEN_FILE` with `AWS_ROLE_ARN`), the
@@ -1292,7 +1367,10 @@ tested redb to PostgreSQL and back, byte for byte, through the commands too.
 
 **Hot index.** An in-memory, bounded map of recently used entries answers most hits without
 touching the store. The store mostly sees misses and periodic flushes. It is an LRU map sized
-by the memory cap (see *The fetcher*); an entry evicted from it is still in the store.
+by the memory cap (see *The fetcher*); an entry evicted from it is still in the store. The order is
+approximate: a use of an entry already among the newest quarter of the order leaves it in place,
+so a hot entry costs no reordering, and it can then go before at most that quarter of the index,
+never before the older rest. A hit shares the index's copy of an entry rather than copying it.
 
 **Touches.** Last-used times are collected in memory and flushed in one batch every 60 s
 (`[touches] interval`), and at shutdown. A crash loses at most one interval of touches, which
@@ -1458,7 +1536,7 @@ plugin (its `TYPE` is the `reason` its evictions are counted under):
 |---|---|---|---|
 | `max_idle` | `idle-age` | per cache | drop entries unused for longer |
 | `max_size` | `max-size` | per cache | past it, drop the cache's least recently used entries down to the low-water mark; a shared blob counts in full toward each cache, so dropping this cache's entries frees it here while another cache keeps the blob |
-| `Protocol::retention`'s size per repository | `repository-size` | per repository of a writing cache | past it, drop that repository's least recently used entries (committed, reserved and upload parts alike: each key names its repository) down to the low-water mark; other repositories keep theirs |
+| `Protocol::retention`'s size per repository | `repository-size` | per repository of a writing cache | past it, drop that repository's least recently used entries (committed entries, and reservations and upload parts no longer in progress: each key names its repository; an upload in progress counts but is never dropped, see *Client writes*) down to the low-water mark; other repositories keep theirs |
 | `[limits] max_size` | `budget` | everything but caches kept outside it | past it, drop the least recently used blobs, with every entry referring to them, down to the low-water mark; a writing cache kept outside the budget (the default) neither counts toward it nor loses a blob to it (`EvictionView::blob_caches`) |
 
 **The pass.** Every `[eviction] interval` (default `5m`), and soon after a commit (a limit may
@@ -5289,10 +5367,10 @@ hostname (`path_prefix = "/"`, the default).
 | Request | What it is | Answer |
 |---|---|---|
 | `POST /twirp/github.actions.results.api.v1.CacheService/CreateCacheEntry` | reserve a key and version in the token's writable scope | `{"ok":true,"signed_upload_url":...}`; twirp `already_exists` (409) if reserved or committed, as GitHub answers (BuildKit tolerates only that); `permission_denied` (403) `cache write denied: ...` for a read-only token (a low-trust trigger's) |
-| `POST .../FinalizeCacheEntryUpload` | commit the upload, `size_bytes` checked | `{"ok":true,"entry_id":"<n>"}`; `not_found` with no upload, `invalid_argument` on a size mismatch, `already_exists` |
+| `POST .../FinalizeCacheEntryUpload` | commit the upload, `size_bytes` checked | `{"ok":true,"entry_id":"<n>"}`; `not_found` with the reason when the upload is gone (see *Client writes*), `invalid_argument` on a size mismatch, `already_exists` |
 | `POST .../GetCacheEntryDownloadURL` | match the key and restore keys | `{"ok":true,"signed_download_url":...,"matched_key":...}`, or `{"ok":false,...}` for a miss; `permission_denied` `cache read denied: ...` for a write-only token |
 | `POST /twirp/<any other service>/...` | the artifact service and anything else on the results URL | forwarded to `results_upstream` with the job's token (R22's one exception), streamed back; a twirp `unavailable` (502) when GitHub does not answer, and 503 at once for `connect_timeout` after that (see *The artifact calls* below) |
-| `PUT /upload/<payload>?sig=...` | Azure `Put Blob` (no `comp`), `Put Block` (`comp=block&blockid=`), `Put Block List` (`comp=blocklist`, XML) | `201 Created` with `ETag`, `Last-Modified`, `x-ms-request-id`, `x-ms-version`; Azure's XML errors (`InvalidBlockList` for a block never uploaded, `BlobNotFound` for an expired or committed upload, `RequestBodyTooLarge` past `max_entry_size`, `AuthenticationFailed` for a bad or expired URL) |
+| `PUT /upload/<payload>?sig=...` | Azure `Put Blob` (no `comp`), `Put Block` (`comp=block&blockid=`), `Put Block List` (`comp=blocklist`, XML) | `201 Created` with `ETag`, `Last-Modified`, `x-ms-request-id`, `x-ms-version`; Azure's XML errors (`InvalidBlockList` for a block never uploaded, `BlobNotFound` with the reason for an upload that is gone: committed, replaced or expired, `RequestBodyTooLarge` past `max_entry_size`, `AuthenticationFailed` for a bad or expired URL) |
 | `GET`/`HEAD /download/<payload>?sig=...` | the committed entry's bytes | `200`, or `206` for `x-ms-range` (preferred, as Azure does: BuildKit resumes with it alone) or `Range` |
 
 Requests are read as both clients send them: protobuf JSON with proto field names (the
@@ -5325,6 +5403,7 @@ working). The URLs name the cache by the alias the client used.
 | `max_entry_size` | `10GiB` | the largest entry |
 | `idle` | `7d` | entries unused for longer go (GitHub's), unless the cache's `max_idle` is set |
 | `max_size_per_repository` | `10GiB` | past it, a repository's least recently used entries go (GitHub's) |
+| `uploads_share` | `50` | the per cent of the cache's size (its `max_size`, or `[limits] max_size` with `in_global_budget`) and of `max_size_per_repository` that uploads in progress may hold; past it a save is refused (*Client writes*) |
 | `in_global_budget` | `false` | whether `[limits] max_size` may evict the cache too; by default only its own limits do, since the data cannot be refetched |
 | `results_upstream` | `https://results-receiver.actions.githubusercontent.com` | where the other twirp calls go: `https` on `*.actions.githubusercontent.com` only, the one host the token may reach |
 
@@ -6458,7 +6537,8 @@ when full.
 `kind` and `result`, below) and
 `cachedaddy.verification_failures`, `cachedaddy.upstream.redirects_refused` (redirects refused for
 their host; the host is in the warning, not an attribute, since upstream chooses it),
-`cachedaddy.disk_full` (with `stage`), `cachedaddy.auth` (with
+`cachedaddy.disk_full` (with `stage`), `cachedaddy.actions.uploads_gone` and
+`cachedaddy.actions.reservations_refused` (each with `reason`; see *Client writes*), `cachedaddy.auth` (with
 `result` and, when allowed, `principal`; see *Client authentication*), `cachedaddy.replica.streams`
 (with `result`) and `cachedaddy.replica.fallbacks` (with `reason`), and without `cache`
 `cachedaddy.replica.refusals` (with `reason`; see *Streaming between replicas*), `cachedaddy.min_age.withheld` (with `what`
@@ -6508,6 +6588,30 @@ transfer, with `http.request.method` (`_OTHER` for unknown methods), `http.respo
 code, when the client left before the response head) and, for a
 routed request only, `server.address` (the cache host), `cache` and `ecosystem`, so a client
 cannot mint series with made-up hosts.
+
+**Metrics on the hot path.** Every request records a duration and one or two counts, so these
+must cost little next to serving a small hit. A synchronous OpenTelemetry instrument builds its
+attribute list, hashes it, takes the instrument's shared read lock and finds the series, on every
+call; for a 10 KiB hit that was about a tenth of the user-space instructions. So:
+- *The request counts* (`cachedaddy.hits`, `misses`, `revalidations`, `not_modified`, `stale`,
+  `revalidate_timeouts`, `coalesced`, `negative_hits` and `bytes_served`) are observable counters.
+  A request adds a relaxed atomic to its thread's stripe of its cache's counts (16 stripes on cache
+  lines of their own, a thread taking one in turn), found once per route and kept for the process,
+  so a reload counts on; the counters' callbacks sum the stripes at collection. A series is
+  exported once something was added to it, as before.
+- *`http.server.request.duration`* cannot be read that way: OpenTelemetry has no observable
+  histogram. It is recorded through handles bound to each attribute set (opentelemetry's
+  `experimental_metrics_bound_instruments`), which each thread keeps, up to 1,024, by a key of
+  values the request already has (the interned cache and ecosystem, the host's place among the
+  cache's hosts, method, scheme, version and status), so the attributes are built and hashed once
+  per set rather than per request. The feature is experimental: its API may change between
+  releases, so `opentelemetry` and `opentelemetry_sdk` are pinned to exact versions, and its use is
+  confined to one module of the core (`metrics/bound.rs`), whose fallback, a plain `record` with
+  the attribute list kept per set the same way, changes nothing else. Measured with
+  [tests/load/pinned.sh](../tests/load/pinned.sh) (10 KiB hits): bound handles 51,700 user
+  instructions per request, the fallback 54,700, before either 57,000.
+- A test records the same requests from several threads both ways, through these and through the
+  synchronous instruments as they were, and compares every line of the families in `/metrics`.
 
 The access line (target `cachedaddy::access`) has `method`, `host`, `path` (without the query,
 which may hold tokens), `status`, `bytes` sent, `complete` (false when the body failed or the

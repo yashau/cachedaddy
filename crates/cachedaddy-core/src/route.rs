@@ -47,15 +47,39 @@ pub struct Route {
     pub min_age: Option<Arc<crate::min_age::Policy>>,
     /// Its version denylist, if it has one (see [`crate::deny`]).
     pub deny: Option<Arc<crate::deny::DenyList>>,
+    /// The most bytes its uploads in progress may hold (a writing cache's); `None` for no cap.
+    pub uploads_cap: Option<UploadsCap>,
     /// Its metrics' attributes, made on first use: `Labels::default()`.
     pub labels: Labels,
 }
 
+/// The most bytes a writing cache's uploads in progress may hold before it refuses a new
+/// reservation. An upload in progress is never evicted, so without a cap a burst of large saves
+/// could pin more than the cache's size and evict every committed entry to make room.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct UploadsCap {
+    /// Over the whole cache; `None` for no cap.
+    pub cache: Option<u64>,
+    /// For each repository; `None` for no cap.
+    pub repository: Option<u64>,
+}
+
 /// A route's `cache` and `ecosystem` metric attributes, made once. Their strings are
 /// [`interned`], so the clones a request's counters and histograms take are copies of a pointer:
-/// a shared reference count would be one cache line every core's requests write to.
+/// a shared reference count would be one cache line every core's requests write to. Also the
+/// route's request counts, found once ([`crate::metrics::Tallies`]).
 #[derive(Debug, Default)]
-pub struct Labels(OnceLock<[KeyValue; 2]>);
+pub struct Labels {
+    made: OnceLock<Made>,
+    tally: crate::metrics::TallySlot,
+}
+
+#[derive(Debug)]
+struct Made {
+    attributes: [KeyValue; 2],
+    /// The interned name and ecosystem: one pointer each per distinct string, for ever.
+    names: (&'static str, &'static str),
+}
 
 /// `name`, kept for the life of the process: each distinct name is leaked once, the first time
 /// it is seen, so configurations reloaded again and again leak no more than their names.
@@ -73,11 +97,30 @@ pub(crate) fn interned(name: &str) -> &'static str {
 impl Route {
     /// Its `cache` and `ecosystem` metric attributes.
     pub(crate) fn labels(&self) -> &[KeyValue; 2] {
-        self.labels.0.get_or_init(|| {
-            [
-                KeyValue::new("cache", interned(self.name.as_str())),
-                KeyValue::new("ecosystem", interned(self.ecosystem.as_str())),
-            ]
+        &self.made().attributes
+    }
+
+    /// The interned `cache` and `ecosystem` of [`Route::labels`]: equal strings are one pointer.
+    pub(crate) fn label_names(&self) -> (&'static str, &'static str) {
+        self.made().names
+    }
+
+    /// Where its request counts are kept, once found.
+    pub(crate) fn tally_slot(&self) -> &crate::metrics::TallySlot {
+        &self.labels.tally
+    }
+
+    fn made(&self) -> &Made {
+        self.labels.made.get_or_init(|| {
+            let cache = interned(self.name.as_str());
+            let ecosystem = interned(self.ecosystem.as_str());
+            Made {
+                attributes: [
+                    KeyValue::new("cache", cache),
+                    KeyValue::new("ecosystem", ecosystem),
+                ],
+                names: (cache, ecosystem),
+            }
         })
     }
 
@@ -105,6 +148,7 @@ impl fmt::Debug for Route {
             .field("fetch", &self.fetch)
             .field("min_age", &self.min_age)
             .field("deny", &self.deny.as_ref().map(|d| d.tag().to_owned()))
+            .field("uploads_cap", &self.uploads_cap)
             .finish_non_exhaustive()
     }
 }
@@ -287,6 +331,35 @@ impl Authority {
     }
 }
 
+impl Authority {
+    /// Appends the authority to `out`, as [`fmt::Display`] writes it, without the formatting
+    /// machinery: a hit's base URL is made of it.
+    pub(crate) fn push_to(&self, out: &mut String) {
+        if self.host.contains(':') {
+            out.push('[');
+            out.push_str(&self.host);
+            out.push(']');
+        } else {
+            out.push_str(&self.host);
+        }
+        if let Some(port) = self.port {
+            out.push(':');
+            let mut digits = [0u8; 5];
+            let mut at = digits.len();
+            let mut n = port;
+            loop {
+                at -= 1;
+                digits[at] = b'0' + u8::try_from(n % 10).unwrap_or(0);
+                n /= 10;
+                if n == 0 {
+                    break;
+                }
+            }
+            out.extend(digits[at..].iter().map(|&digit| char::from(digit)));
+        }
+    }
+}
+
 impl fmt::Display for Authority {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         if self.host.contains(':') {
@@ -304,6 +377,23 @@ impl fmt::Display for Authority {
 #[cfg(test)]
 mod tests {
     use super::{Authority, interned};
+
+    #[test]
+    fn an_authority_is_appended_as_displayed() {
+        for (text, scheme) in [
+            ("npm.example.org", "https"),
+            ("npm.example.org:8443", "https"),
+            ("npm.example.org:1", "http"),
+            ("npm.example.org:65535", "http"),
+            ("[2001:db8::1]:8080", "http"),
+            ("[2001:db8::1]", "https"),
+        ] {
+            let authority = Authority::parse(text, scheme).unwrap();
+            let mut out = String::from("x");
+            authority.push_to(&mut out);
+            assert_eq!(out, format!("x{authority}"), "{text}");
+        }
+    }
 
     #[test]
     fn a_name_is_kept_once() {

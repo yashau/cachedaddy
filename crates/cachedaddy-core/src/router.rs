@@ -21,7 +21,7 @@ use crate::body::{Body, RequestBody, Tap};
 use crate::forwarded;
 use crate::handler::{Handler, MinAgeNote, Outcome, Response, Served, Verbatim};
 use crate::listener::{Conn, Service, Settings};
-use crate::metrics::Metrics;
+use crate::metrics::{Count, Metrics, Point};
 use crate::net::allowed;
 use crate::route::{Authority, Route, RouteTable};
 use crate::settings::AuthFailures;
@@ -163,6 +163,18 @@ struct Arrival {
     failures: Arc<Failures>,
 }
 
+/// The URL a client reached a cache at: `<scheme>://<authority><prefix>`, without the prefix
+/// when it is `/`.
+fn base_url(scheme: &str, authority: &Authority, prefix: &str) -> String {
+    let prefix = if prefix == "/" { "" } else { prefix };
+    let mut url = String::with_capacity(scheme.len() + 3 + 64 + prefix.len());
+    url.push_str(scheme);
+    url.push_str("://");
+    authority.push_to(&mut url);
+    url.push_str(prefix);
+    url
+}
+
 /// A plain-text response the router gives itself, with `result` for its access line.
 fn plain(status: StatusCode, result: &'static str, message: impl Into<String>) -> Response {
     let mut message = message.into();
@@ -277,10 +289,7 @@ async fn serve(
             path: rest.to_owned(),
             query: parts.uri.query().map(str::to_owned),
             headers: headers(&parts.headers),
-            base_url: format!(
-                "{scheme}://{authority}{}",
-                if prefix == "/" { "" } else { prefix }
-            ),
+            base_url: base_url(scheme, &authority, prefix),
             body: Bytes::new(),
         };
         let limit = (settings.auth_failures, failures.as_ref());
@@ -921,36 +930,10 @@ impl Tap for Record {
         );
         drop(entered);
         telemetry::end(span);
-        let version = version_name(self.version);
-        // Room for all of them, so the vector is allocated once.
-        let mut attributes = Vec::with_capacity(8);
-        attributes.extend([
-            KeyValue::new("http.request.method", method_attribute(&self.method)),
-            KeyValue::new("url.scheme", self.scheme),
-            KeyValue::new("network.protocol.version", version),
-        ]);
-        match self.status {
-            Some(status) => {
-                attributes.push(KeyValue::new(
-                    "http.response.status_code",
-                    i64::from(status),
-                ));
-                if status >= 500 {
-                    attributes.push(KeyValue::new("error.type", status.to_string()));
-                }
-            }
-            None => attributes.push(KeyValue::new("error.type", CLIENT_GONE)),
-        }
         // Only routed requests name their host and cache: an unknown Host must not mint series.
         if let Some(route) = &self.cache {
-            // The record is finished once: its host is not needed again.
-            if let Some(host) = self.host.take() {
-                attributes.push(KeyValue::new("server.address", host));
-            }
-            attributes.extend(route.labels().iter().cloned());
-            let cache = &attributes[attributes.len() - 2..];
-            let served = &self.metrics.cache.requests.bytes_served;
-            served.add(self.bytes, cache);
+            let tallies = &self.metrics.cache.requests.tallies;
+            tallies.add(route, Count::BytesServed, self.bytes);
             self.metrics.stats.request(&Finished {
                 cache: route.name.as_str(),
                 group: self.group.get().map(String::as_str),
@@ -960,7 +943,17 @@ impl Tap for Record {
                 bytes: self.bytes,
             });
         }
-        self.metrics.request(elapsed.as_secs_f64(), &attributes);
+        let point = Point {
+            method: method_attribute(&self.method),
+            scheme: self.scheme,
+            version: version_name(self.version),
+            status: self.status,
+            routed: self
+                .cache
+                .as_deref()
+                .and_then(|route| Some((route, self.host.as_deref()?))),
+        };
+        self.metrics.request(elapsed.as_secs_f64(), &point);
     }
 }
 

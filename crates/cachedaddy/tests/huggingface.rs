@@ -19,7 +19,6 @@ use std::time::Duration;
 use bytes::Bytes;
 use cachedaddy::config::{self, Instances};
 use cachedaddy::registry::Registry;
-use cachedaddy_api::CacheName;
 use cachedaddy_core::{
     Fetcher, InProcessCoordinator, Inherited, Metrics, Options, Server, connection_memory,
 };
@@ -28,6 +27,8 @@ use http_body_util::{BodyExt as _, Full};
 use hyper::body::Incoming;
 use hyper_util::rt::TokioIo;
 use tokio::net::{TcpListener, TcpStream};
+
+mod common;
 
 const COMMIT: &str = "1110a243fdf4706b3f48f1d95db1a4f5529b4d41";
 /// Weights in LFS, kept on the CDN.
@@ -355,32 +356,12 @@ impl Cache {
         }
     }
 
-    /// How many entries the cache holds.
-    async fn entries(&self) -> usize {
-        let mut listing = self
-            .instances
-            .metadata
-            .entries_by_last_used(CacheName::new("hf").unwrap());
-        let mut count = 0;
-        while let Some(entry) = std::future::poll_fn(|cx| listing.as_mut().poll_next(cx)).await {
-            entry.unwrap();
-            count += 1;
-        }
-        count
-    }
-
-    /// Waits until the number of entries stops changing, and returns it.
+    /// How many entries the cache holds once every fetch has finished
+    /// ([`common::settled_keys`]).
     async fn stable(&self) -> usize {
-        let mut last = self.entries().await;
-        for _ in 0..200 {
-            tokio::time::sleep(Duration::from_millis(50)).await;
-            let now = self.entries().await;
-            if now == last && now > 0 {
-                return now;
-            }
-            last = now;
-        }
-        panic!("the cache's entries never settled");
+        common::settled_keys(&self.fetcher, self.instances.metadata.as_ref(), "hf")
+            .await
+            .len()
     }
 
     /// A request as `huggingface_hub` sends it, with the user's own token.
@@ -499,8 +480,7 @@ async fn a_file_in_lfs_is_named_as_the_hub_names_it_and_kept_by_its_commit() {
     let lie = cache.get(&format!("/o/m/resolve/{COMMIT}/lie.bin")).await;
     assert!(lie.aborted || lie.status >= 500, "{lie:?}");
     assert_ne!(lie.body, b"other bytes\n");
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    assert_eq!(cache.entries().await, entries, "the mismatch is not stored");
+    assert_eq!(cache.stable().await, entries, "the mismatch is not stored");
     cache.stop().await;
 }
 

@@ -156,7 +156,7 @@ fn prefixes(texts: &[&str]) -> Vec<AddrPrefix> {
         .collect()
 }
 
-fn route(name: &str, hosts: &[&str], prefix: &str) -> Route {
+pub(crate) fn route(name: &str, hosts: &[&str], prefix: &str) -> Route {
     Route {
         name: CacheName::new(name).unwrap(),
         ecosystem: "echo".to_owned(),
@@ -175,6 +175,7 @@ fn route(name: &str, hosts: &[&str], prefix: &str) -> Route {
         fetch: crate::settings::Fetch::default(),
         min_age: None,
         deny: None,
+        uploads_cap: None,
         labels: crate::route::Labels::default(),
     }
 }

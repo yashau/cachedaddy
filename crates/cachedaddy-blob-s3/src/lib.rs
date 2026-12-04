@@ -117,7 +117,14 @@ impl S3BlobStore {
         let provider = cachedaddy_tls::observed_provider(cachedaddy_tls::outbound(), "s3", &host);
         let _ = provider.install_default();
         let mut options = ClientOptions::new()
-            .with_connect_timeout(Duration::from_secs(10))
+            .with_connect_timeout(config.connect_timeout.0)
+            // No bound on a whole request: object_store's (30 s by default) cut every body that
+            // took longer, a large object's warm read among them, and resumed it with a ranged
+            // `GetObject` on a new connection. A stall is caught instead: no byte for this long,
+            // from a request's start until its answer begins (a put's upload included), then
+            // between reads of its body.
+            .with_timeout_disabled()
+            .with_read_timeout(config.read_timeout.0)
             // Closed before the store closes it, as the fetcher's upstream pool is.
             .with_pool_idle_timeout(Duration::from_secs(15))
             .with_http1_only();
