@@ -65,7 +65,7 @@ fn subscriber<W>(
     writer: W,
 ) -> Result<(impl tracing::Subscriber + Send + Sync, Arc<LogLevel>), String>
 where
-    W: for<'w> MakeWriter<'w> + Send + Sync + 'static,
+    W: for<'w> MakeWriter<'w> + Clone + Send + Sync + 'static,
 {
     let directives = log_level::filter(level)?;
     let floor = AccessFloor::new();
@@ -78,7 +78,7 @@ where
     let stdout = match format {
         LogFormat::Json => tracing_subscriber::fmt::layer()
             .json()
-            .event_format(json::Lines::new())
+            .event_format(json::Lines::new(writer.clone()))
             .with_writer(writer)
             .with_filter(to_stdout)
             .boxed(),

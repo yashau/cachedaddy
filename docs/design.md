@@ -358,7 +358,9 @@ rounds:
 | cachedaddy at 0baf138 | 30,800 (57%) | 63,100 + 36,500 | 63,300 + 21,400 |
 | cachedaddy at 01b96ac | 31,400 (56%) | 61,700 + 36,800 | 57,000 + 21,300 |
 | cachedaddy at 18b2e99 | 33,400-35,000 | 42,700-53,700 + 32,800-39,500 | 51,700 + 22,400 |
-| cachedaddy now | 32,300-36,100 | 39,900-53,800 + 35,200-45,600 | 43,800 + 22,700 |
+| cachedaddy at 0f61fd7 | 32,300-36,100 | 39,900-53,800 + 35,200-45,600 | 43,800 + 22,700 |
+| cachedaddy at d9b163d | 32,200-38,800 | 40,900-54,500 + 33,800-40,300 | 43,800 + 21,900 |
+| cachedaddy now | 32,200-41,700 | 40,400-54,800 + 29,900-39,300 | 40,500 + 21,900 |
 
 What changed: the access line's JSON is written by a formatter of the core's own into a
 thread-local buffer, byte for byte `tracing-subscriber`'s format, and reaches stdout through a
@@ -379,11 +381,18 @@ copied once, its target and field values views of that copy rather than an alloc
 15% fewer instructions per request. On that build VM the cycles per request and nginx's own
 requests per CPU-second (34,500 to 52,700 within an hour) varied too much from round to round
 to show the change; by instructions per request (user + kernel), nginx's 51,000 are now 77% of
-cachedaddy's 66,500, against 68% before. The kernel's
+cachedaddy's 66,500, against 68% before. Since d9b163d, the access line costs two fifths fewer
+instructions (8,000 to 4,600 per warm 10 KiB hit under Cachegrind, `mise run bench:insn`): its
+strings are escaped a word at a time rather than through `serde_json` a byte at a time, a
+callsite's keys and target are written once per thread and copied after, the line goes straight
+into the writer's buffer, and its method, path, trace id and client are recorded as text rather
+than formatted (*The JSON lines*). 7% fewer user-space instructions per request on the build VM
+(rounds at about 3 CPUs; cycles within the same spread), and by instructions per request nginx's
+49,900 are 80% of cachedaddy's 62,500. The kernel's
 share is now below nginx's (one `recvfrom`, one `preadv2` and one `sendto` per hit, where nginx
 also opens and `sendfile`s); the gap is user space, about 60,000 cycles to nginx's 9,000: the hit
-path's lookups, pins and read marks (about a fifth of it), the access line (about a quarter of
-the user-space instructions: its fields gathered through `tracing`, then the JSON), the router,
+path's lookups, pins and read marks (about a fifth of it), the access line (about a tenth of the
+user-space instructions: its fields gathered through `tracing`, then the JSON), the router,
 the clone of the entry's response fields and the request's `HeaderMap`, allocation and the
 runtime's scheduling. A small
 request's latency while 32 large downloads ran on the same server was as nginx's (TLS p99 3.9 to
@@ -7007,8 +7016,14 @@ written pays the reload layer's read lock, about 20 to 40 ns on a 1.2 µs JSON a
 `tracing-subscriber`'s JSON format byte for byte (`timestamp`, `level`, `fields`, `target`, the
 timestamp RFC 3339 in microseconds, its date worked out once a second) into a thread-local
 buffer, without the format's intermediate map; an event inside a span, or one logged while a line
-is being formatted, takes `tracing-subscriber`'s own formatter. The line is then copied into a
-shared buffer that a thread of its own (`log-writer`) writes: the first line into an empty buffer
+is being formatted, takes `tracing-subscriber`'s own formatter. Strings are escaped as
+`serde_json` escapes them, checked eight bytes at a time and copied whole when nothing in them
+needs it (nearly always); a callsite's keys (`"name":`) and target are escaped on its first line
+in a thread and copied in every later one (for up to 64 callsites a thread; others escape them
+each time). The access line records its method, path, trace id and client as text, the client
+written without the formatting machinery. The line is then copied into a shared buffer, directly
+rather than through the logging layer's own string (which the layer then writes empty, as
+nothing), that a thread of its own (`log-writer`) writes: the first line into an empty buffer
 wakes it, and it lets more join for up to 10 ms or until 64 KiB wait, then writes them in one
 `write`. Busy, one system call carries hundreds of lines, and a request's thread makes none. A
 line reaches stdout at most 10 ms after it is logged. The buffer holds at most 1 MiB: when the
