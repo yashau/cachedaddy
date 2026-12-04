@@ -106,12 +106,14 @@ Print the version:
 cachedaddy version
 ```
 
-It prints the name and the version of your checkout. Built from the repository before the first
-release, that is:
+It prints the name and the version. A release build carries its release's version (CalVer,
+such as `2026.12.0`); a build from a checkout says:
 
 ```text
-cachedaddy 0.0.0
+cachedaddy 0.0.0-dev
 ```
+
+`cachedaddy --version` prints the same.
 
 From the image, run the same subcommand in place of the default one:
 

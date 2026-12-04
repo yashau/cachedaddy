@@ -60,6 +60,13 @@ Every harness, fake upstream and load script lives in the repository (`tests/e2e
   after. CI counts instructions on the hit and write paths and fails on a rise over 2%.
 - A change in behaviour updates the pages that describe it in the same pull request.
 
+## Releases
+
+Releases use CalVer tags (`v2026.12.0`), which only the owner pushes. The release workflow builds,
+checks and drafts each release; every other build calls itself `0.0.0-dev`.
+[RELEASING.md](https://github.com/yashau/cachedaddy/blob/main/RELEASING.md) has the steps, the
+version rules and the dry run.
+
 ## Write docs
 
 This site lives in `docs/`, as Nimbus (Astro) pages in `docs/src/content/docs/`. Serve it locally
