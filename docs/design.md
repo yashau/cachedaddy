@@ -781,7 +781,7 @@ runs under Miri and has a fuzz target. The requests left go to the gauge
 `cachedaddy.upstream.rate_limit.remaining` (`cache`, `origin`, `source="headers"`). An answer
 that says none are left is served as usual, and holds its origin pre-emptively, so the next
 request is not the one the upstream refuses: until the reset, at most `max_hold`, shared with
-replicas as any hold, logged once at WARN ("its rate-limit fields say no request is left"),
+replicas as any hold, logged once at WARN ("the upstream says its rate limit is spent"),
 counted with `cause="headers"`. Docker Hub gives no reset: its window is rolling (a pull counts
 for six hours, so the first slot comes back when the oldest pull ages out, which the cache cannot
 know), so a spent Docker Hub limit holds for `rate_limit_hold` (`1m`), and the first manifest

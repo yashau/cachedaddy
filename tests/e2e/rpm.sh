@@ -257,7 +257,7 @@ for name in jq oniguruma git-core; do
   first=$(echo "$file" | cut -c1 | tr '[:upper:]' '[:lower:]')
   direct=
   for tree in "updates/$release/Everything/x86_64/Packages" "releases/$release/Everything/x86_64/os/Packages"; do
-    direct=$(curl -fsS "$mirror/$tree/$first/$file" 2>/dev/null | sha256sum | cut -d' ' -f1) &&
+    direct=$(curl -fsS --retry 3 "$mirror/$tree/$first/$file" 2>/dev/null | sha256sum | cut -d' ' -f1) &&
       [ "$direct" != "$(printf '' | sha256sum | cut -d' ' -f1)" ] && break
     direct=
   done

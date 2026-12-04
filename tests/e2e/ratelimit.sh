@@ -20,7 +20,8 @@
 #              once; after the reset the upstream is asked again.
 #   forbidden  a 403 with x-ratelimit-remaining 0 is answered 503 with a Retry-After (a hold,
 #              cause="status"), and asked again after the hold rather than remembered; a 403
-#              with requests left is passed on as the protocol answers it.
+#              with requests left is answered as the protocol answers it (502 for generic HTTP),
+#              and holds nothing.
 #   github     a release listing from api.github.com through /gh: the requests left that GitHub's
 #              x-ratelimit-remaining reports go to cachedaddy_upstream_rate_limit_remaining
 #              (source="headers"), beside the protocol's budget of 60 an hour (source="budget").
@@ -226,7 +227,7 @@ EOF
       after=$(get "/fake/spent/plain/9/0/3")
       warned=$(on_server "$E2E_UNIT" "$since" <<'EOF'
 journalctl -u "$1" --since "$2" -o cat --no-pager | grep '^{' |
-  jq -r 'select(.level == "WARN") | .fields.message' | grep -c 'no request is left' || true
+  jq -r 'select(.level == "WARN") | .fields.message' | grep -c 'rate limit is spent' || true
 EOF
 )
       echo "  $family: answer $first; next miss $next (asked $asked_next); holds cause=headers $holds; WARN lines $warned; after the reset $after"
@@ -250,9 +251,10 @@ EOF
     check "$ok" "ratelimit: a 403 that is a rate limit holds (503, Retry-After) and is asked again after, never remembered"
     sleep 6
     refused=$(get "/fake/forbidden/gh/5/5/2?status=403")
-    echo "  403 with requests left: $refused"
-    if [ "${refused%% *}" = 403 ]; then ok=0; else ok=1; fi
-    check "$ok" "ratelimit: a 403 with requests left is passed on"
+    next=$(get "/fake/forbidden/plain/9/0/3")
+    echo "  403 with requests left: $refused (the generic protocol's answer); the next miss: $next"
+    if [ "${refused%% *}" != 503 ] && [ "${next%% *}" = 200 ]; then ok=0; else ok=1; fi
+    check "$ok" "ratelimit: a 403 with requests left is the protocol's to answer, and holds nothing"
     ;;
 
   github)
