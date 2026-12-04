@@ -14,6 +14,7 @@ use cachedaddy_api::{
     HumanDuration, InstanceName, JobTokenValidator, MetadataStore, Protocol, Secret,
 };
 pub use cachedaddy_core::min_age::{Defaults as MinAgeDefaults, Settings as MinAgeSettings};
+use cachedaddy_core::net::sockets_clash;
 pub use cachedaddy_core::net::{AddrPrefix, Host, PathPrefix};
 pub use cachedaddy_core::settings::{
     Admin, Docs, Eviction, Export, Fetch, Internal, Listener, Shutdown, Spool, Stats, Tls,
@@ -1194,9 +1195,11 @@ fn check_internal(
             "streaming between replicas needs replicas: `[coordination] type = \"postgres\"`",
         );
     }
-    if internal.address.port() != 0
-        && (internal.address == admin.address
-            || listeners.iter().any(|(_, l)| l.address == internal.address))
+    let internal_socket = (internal.address, false);
+    if sockets_clash(internal_socket, (admin.address, false))
+        || listeners
+            .iter()
+            .any(|(_, l)| sockets_clash(internal_socket, (l.address, l.ipv6_only)))
     {
         p.push(
             "internal.address",
@@ -1355,6 +1358,47 @@ fn check_auth(
     }
 }
 
+/// Checks the listeners' sockets: none takes another's connections (see
+/// [`sockets_clash`]), and `ipv6_only` is only on IPv6 addresses.
+fn check_sockets(admin: &Admin, listeners: &[Labelled<Listener>], p: &mut Problems) {
+    for (i, (label, listener)) in listeners.iter().enumerate() {
+        let socket = (listener.address, listener.ipv6_only);
+        if let Some((_, earlier)) = listeners[..i]
+            .iter()
+            .find(|(_, l)| sockets_clash(socket, (l.address, l.ipv6_only)))
+        {
+            let message = if earlier.address == listener.address {
+                format!("{} is used by an earlier listener", listener.address)
+            } else {
+                // A wildcard takes the other's connections; `[::]` takes IPv4 too.
+                let families = if listener.address.is_ipv4() == earlier.address.is_ipv4() {
+                    ""
+                } else {
+                    ", which takes IPv4 as well as IPv6: set ipv6_only = true on the IPv6 one"
+                };
+                format!(
+                    "{} overlaps an earlier listener's {}{families}",
+                    listener.address, earlier.address
+                )
+            };
+            p.push(&format!("{label}.address"), message);
+        }
+        // Port 0 is a fresh port for each, so it never clashes.
+        if sockets_clash(socket, (admin.address, false)) {
+            p.push(
+                &format!("{label}.address"),
+                format!("{} is the admin listener's", listener.address),
+            );
+        }
+        if listener.ipv6_only && listener.address.is_ipv4() {
+            p.push(
+                &format!("{label}.ipv6_only"),
+                format!("{} is an IPv4 address", listener.address),
+            );
+        }
+    }
+}
+
 /// Checks across sections, once each has parsed.
 fn check(
     log: &Log,
@@ -1367,23 +1411,8 @@ fn check(
     if let Err(error) = cachedaddy_core::log_level::filter(&log.level) {
         p.push("log.level", error);
     }
-    for (i, (label, listener)) in listeners.iter().enumerate() {
-        if listeners[..i]
-            .iter()
-            .any(|(_, l)| l.address == listener.address)
-        {
-            p.push(
-                &format!("{label}.address"),
-                format!("{} is used by an earlier listener", listener.address),
-            );
-        }
-        // Port 0 is a fresh port for each, so it never clashes.
-        if listener.address == admin.address && admin.address.port() != 0 {
-            p.push(
-                &format!("{label}.address"),
-                format!("{} is the admin listener's", listener.address),
-            );
-        }
+    check_sockets(admin, listeners, p);
+    for (label, listener) in listeners {
         if listener.max_connections == 0 {
             p.push(&format!("{label}.max_connections"), "must be at least 1");
         }

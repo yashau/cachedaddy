@@ -118,6 +118,9 @@ serde_json = "1.0.154"
 serde_path_to_error = "0.1.20"
 sha1 = "0.11.0"
 sha2 = "0.11.3"
+# Listening sockets with IPV6_V6ONLY set explicitly (tokio's TcpSocket has no setter); already in
+# the build through tokio.
+socket2 = { version = "0.6.5", features = ["all"] }
 # PostgreSQL for the shared metadata store and the lease table; features are chosen per crate.
 sqlx = { version = "0.9.1", default-features = false }
 subtle = "2.6.1"

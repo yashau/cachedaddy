@@ -31,9 +31,20 @@ pub(crate) fn path_ok(path: &str) -> bool {
             .all(|segment| segment != "." && segment != "..")
 }
 
-/// Whether an authority is a host and an optional port: no credentials, no IP literal in
-/// brackets (it would not be a valid path segment of a cache link).
+/// Whether an authority is a host and an optional port: a name (letters, digits, `-`, `.`,
+/// `_`), or an IPv6 literal in brackets (`[2001:db8::1]`, which a cache link carries as it is);
+/// no credentials.
 pub(crate) fn authority_ok(authority: &str) -> bool {
+    if let Some(rest) = authority.strip_prefix('[') {
+        let Some((address, port)) = rest.split_once(']') else {
+            return false;
+        };
+        return address.parse::<std::net::Ipv6Addr>().is_ok()
+            && (port.is_empty()
+                || port.strip_prefix(':').is_some_and(|port| {
+                    !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit())
+                }));
+    }
     !authority.is_empty()
         && authority
             .bytes()
@@ -128,7 +139,11 @@ mod tests {
             "ftp://h/x",
             "https:///x",
             "https://u:p@h/x",
-            "https://[::1]/x",
+            "https://[::1/x",
+            "https://[::1]x/x",
+            "https://[::1]:/x",
+            "https://[fe80::1%25eth0]/x",
+            "https://[charts.example.org]/x",
             "https://h/a/../b",
             "https://h/a b",
             "https://h/a\\b",
@@ -136,6 +151,21 @@ mod tests {
         ] {
             assert_eq!(Url::parse(bad), None, "{bad}");
         }
+    }
+
+    #[test]
+    fn an_ipv6_repository_is_fetched_by_its_literal() {
+        let url = Url::parse("http://[2001:db8::5]:8080/charts").unwrap();
+        assert_eq!(url.authority, "[2001:db8::5]:8080");
+        assert_eq!(url.host(), "[2001:db8::5]");
+        assert_eq!(
+            url.resolve("a-1.tgz").map(|url| url.as_string()).as_deref(),
+            Some("http://[2001:db8::5]:8080/charts/a-1.tgz")
+        );
+        assert_eq!(
+            Url::parse("https://[2001:db8::5]/x").unwrap().host(),
+            "[2001:db8::5]"
+        );
     }
 
     #[test]

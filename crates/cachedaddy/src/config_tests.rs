@@ -530,8 +530,8 @@ fn fetch_settings_are_checked() {
             "cache.npm.fetch.parts: must be from 1 (every object whole) to 16",
             "cache.npm.fetch.part_size: must be at least 1MiB",
             "cache.npm.fetch.max_redirects: must be at most 20",
-            "cache.npm.fetch.redirect_hosts[0]: \"Upper.example.org\" is not a lowercase host name, or `*.` and one (`*.example.com`)",
-            "cache.npm.fetch.redirect_hosts[1]: \"*.\" is not a lowercase host name, or `*.` and one (`*.example.com`)",
+            "cache.npm.fetch.redirect_hosts[0]: \"Upper.example.org\" is not a lowercase host name, `*.` and one (`*.example.com`), or an IP address in its canonical form, without brackets (`2001:db8::1`)",
+            "cache.npm.fetch.redirect_hosts[1]: \"*.\" is not a lowercase host name, `*.` and one (`*.example.com`), or an IP address in its canonical form, without brackets (`2001:db8::1`)",
             "cache.npm.fetch.headers.Authorization: not a lowercase header name",
             "cache.npm.fetch.headers.x-forwarded-for: the core sets or strips this field itself",
             "cache.npm.fetch.headers.x-api-key: not a valid header value",
@@ -802,6 +802,55 @@ fn clashes_between_sections_are_caught() {
         "cache.a.hosts: x.example.org/ is also cache \"a\"",
         "cache.b.hosts: list at least one host",
         "exporter.dummy.name: another exporter is named \"dummy\"",
+    ];
+    for want in expected {
+        assert!(
+            found.iter().any(|f| f.starts_with(want)),
+            "no {want:?} in {found:#?}"
+        );
+    }
+    assert_eq!(found.len(), expected.len(), "{found:#?}");
+}
+
+#[test]
+fn listeners_that_would_take_each_others_connections_are_refused() {
+    let found = problems(
+        &format!(
+            "{MINIMAL}\n{}",
+            r#"
+            [admin]
+            address = "[::]:9464"
+
+            [[listener]]
+            address = "[::]:443"
+            [[listener]]
+            address = "0.0.0.0:443"
+            [[listener]]
+            address = "127.0.0.1:9464"
+            [[listener]]
+            name = "v6"
+            address = "[::]:80"
+            ipv6_only = true
+            [[listener]]
+            name = "v4"
+            address = "0.0.0.0:80"
+            [[listener]]
+            name = "specific"
+            address = "192.0.2.1:80"
+            [[listener]]
+            name = "mapped"
+            address = "0.0.0.0:8080"
+            ipv6_only = true
+            "#
+        ),
+        &[],
+    );
+    let expected = [
+        "listener[1].address: 0.0.0.0:443 overlaps an earlier listener's [::]:443, which takes \
+         IPv4 as well as IPv6: set ipv6_only = true on the IPv6 one",
+        "listener[2].address: 127.0.0.1:9464 is the admin listener's",
+        "listener.specific.address: 192.0.2.1:80 overlaps an earlier listener's 0.0.0.0:80",
+        "listener.mapped.ipv6_only: 0.0.0.0:8080 is an IPv4 address",
     ];
     for want in expected {
         assert!(
@@ -1942,6 +1991,38 @@ fn the_internal_listener_names_the_lease_owner_and_reads_its_secrets() {
     let rendered = render(&config).unwrap();
     assert!(!rendered.contains(&"s".repeat(32)), "{rendered}");
     assert!(!rendered.contains(&rotating), "{rendered}");
+}
+
+#[test]
+#[cfg(all(feature = "coord-pg", feature = "blob-fs", feature = "meta-redb"))]
+fn an_ipv6_replica_advertises_a_bracketed_address() {
+    let secret = "s".repeat(32);
+    for (advertise, owner) in [
+        // A pod IP from the downward API, as it comes, of either family.
+        ("2001:db8::5", "http://[2001:db8::5]:9465"),
+        ("10.0.0.5", "http://10.0.0.5:9465"),
+        ("[2001:db8::5]:9466", "http://[2001:db8::5]:9466"),
+        (
+            "cachedaddy-0.cachedaddy-internal:9465",
+            "http://cachedaddy-0.cachedaddy-internal:9465",
+        ),
+    ] {
+        let text = replicated(&format!(
+            "[internal]\naddress = \"[::]:9465\"\nadvertise = {advertise:?}\nsecret = {secret:?}\n"
+        ));
+        let config = parse(&text, vars(&[]), &crate::registry::Registry::compiled_in())
+            .unwrap_or_else(|problems| panic!("{advertise}: {problems:#?}"))
+            .config;
+        assert_eq!(
+            config
+                .coordination
+                .settings
+                .get("owner")
+                .and_then(|v| v.as_str()),
+            Some(owner),
+            "{advertise}"
+        );
+    }
 }
 
 /// `[internal]` is refused without replicas, with an owner given twice, with a short secret, an
