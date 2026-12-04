@@ -490,7 +490,8 @@ Serilog.Sinks.Console, Polly and Microsoft.Extensions.Hosting with a lock file. 
 ```
 
 Every run has its own packages folder (`NUGET_PACKAGES`), HTTP cache and `DOTNET_CLI_HOME`, and a
-`nuget.config` with `<clear />` and one source. `direct` restores, builds and runs the project
+`nuget.config` with `<clear />` and one source, marked `allowInsecureConnections="true"` since the
+cache is reached over plain HTTP (the .NET 9 SDK and later refuse such a source otherwise, NU1302). `direct` restores, builds and runs the project
 straight from nuget.org and checks that each package's `x-ms-meta-sha512` there is the SHA-512 the
 SDK computed of it; `cold` and `warm` do the same through the cache with `HTTPS_PROXY` pointing at
 a closed port, so the SDK reaches nothing but the cache (the vulnerability audit included: no

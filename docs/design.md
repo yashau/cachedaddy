@@ -3906,9 +3906,11 @@ version is "very rare" and breaks the client's own assumption too). The catalog'
 whose URLs are not predictable (the registration leaf, then its `catalogEntry`), and the core's
 `checksum_documents` reads one document at a path made from the request; so the catalog is not
 used. nuget.org's package storage names the same digest in every `.nupkg` answer's
-`x-ms-meta-sha512` field (Azure Blob Storage user metadata; seen equal to the catalog's
-`packageHash` for every package `tests/e2e/nuget.sh` restores): `answer_checksums` reads it, and
-the core stores nothing and serves no whole body that does not match. An answer without the field
+`x-ms-meta-sha512` field (Azure Blob Storage user metadata, which the NuGet API docs do not
+mention, so the check relies on an undocumented field; seen equal to the catalog's `packageHash`
+and to the package's own SHA-512 for all 33 packages `tests/e2e/nuget.sh` restores):
+`answer_checksums` reads it, and the core fails closed on a mismatch, storing nothing and serving
+no whole body. An answer without the field
 (another feed) is stored unverified; `verify_blob_sha512 = false` turns it off. Clients verify
 anyway: nuget.org repository-signs every package, which a restore verifies on Windows and, from
 the .NET 8 SDK, on Linux (`DOTNET_NUGET_SIGNATURE_VERIFICATION`; Microsoft's "NuGet signed-package
@@ -3960,7 +3962,20 @@ dotnet nuget update source cache --username ci --password $TOKEN --store-passwor
 ```
 
 Then `dotnet restore`, `dotnet add package`, `dotnet list package --outdated` and `dotnet package
-search` as usual.
+search` as usual. NuGet in the .NET 9 SDK and later refuses a plain-HTTP source (NU1302): reach the
+cache over HTTPS, or, on a network you trust, add `allowInsecureConnections="true"` to the `<add>`
+element (`--allow-insecure-connections` for `dotnet nuget add source`).
+
+On the test VMs (`tests/e2e/nuget.sh`, .NET SDK 10.0.404, plain HTTP, 2026-12-04), a console
+project with Newtonsoft.Json, Serilog, Serilog.Sinks.Console, Polly and
+Microsoft.Extensions.Hosting (33 packages) restored, built and ran with nuget.org blocked: cold in
+5.8 s with 71 upstream requests (the service index, the vulnerability index and its two files, the
+repository signatures, 33 version lists, 33 packages; 12.3 MB), warm in 3.6 s with none; the lock
+file and every package's SHA-512 equal a restore straight from nuget.org, and no NU1900 (the audit
+went through the cache). Sixteen parallel cold restores, each with its own packages folder and
+HTTP cache, wrote the same lock file in 24.5 s and fetched each of the 71 objects upstream once
+(138 requests joined a fetch under way). `dotnet list package --outdated`, `dotnet package search`
+and `dotnet nuget add source` worked through the cache; `dotnet nuget push` got 405.
 
 **Checked against:** Microsoft's NuGet Server API reference (learn.microsoft.com/nuget/api): the
 overview (resources and which are required, redirects, the methods), the service index

@@ -90,7 +90,7 @@ cat >"$work/nuget.config" <<XML
 <configuration>
   <packageSources>
     <clear />
-    <add key="feed" value="$source" />
+    <add key="feed" value="$source" allowInsecureConnections="true" />
   </packageSources>
 </configuration>
 XML
@@ -201,11 +201,15 @@ mkdir -p "$base"
 channel=$(echo "$version" | cut -d. -f1,2)
 if [ ! -x "$base/sdk/dotnet" ] || [ "$("$base/sdk/dotnet" --version)" != "$version" ]; then
   archive=dotnet-sdk-$version-linux-x64.tar.gz
-  url=https://builds.dotnet.microsoft.com/dotnet/Sdk/$version/$archive
-  want=$(curl -fsSL "https://builds.dotnet.microsoft.com/dotnet/release-metadata/$channel/releases.json" |
-    jq -r --arg v "$version" --arg n "$archive" \
-      '.releases[].sdks[]? | select(.version == $v) | .files[] | select(.name == $n) | .hash' | head -1)
-  [ -n "$want" ] || { echo "no SHA-512 for $archive in Microsoft's release metadata" >&2; exit 1; }
+  # The release metadata names each SDK's files generically, with their URL and SHA-512.
+  file=$(curl -fsSL "https://builds.dotnet.microsoft.com/dotnet/release-metadata/$channel/releases.json" |
+    jq -c --arg v "$version" \
+      '[.releases[].sdks[]? | select(.version == $v) | .files[] | select(.name == "dotnet-sdk-linux-x64.tar.gz")][0]')
+  url=$(jq -r '.url // empty' <<<"$file")
+  want=$(jq -r '.hash // empty' <<<"$file")
+  if [ -z "$want" ] || [ "${url##*/}" != "$archive" ]; then
+    echo "no $archive in Microsoft's release metadata" >&2; exit 1
+  fi
   curl -fsSL "$url" -o "$base/$archive"
   echo "$want  $base/$archive" | sha512sum -c --quiet -
   if [ -d "$base/sdk" ]; then rm -r -- "$base/sdk"; fi
@@ -298,7 +302,7 @@ EOF
     check "$ok" "nuget: $step restore, build and run through the cache equal the direct restore"
     if [ "$step" = warm ]; then
       misses=$(jq -r 'select(.result != "hit" and .result != "negative") | .result' <<<"$lines" | wc -l)
-      [ "$misses" = 0 ] && [ "$((after - before))" = 0 ]
+      [ "$ok" = 0 ] && [ "$misses" = 0 ] && [ "$((after - before))" = 0 ]
       check $? "nuget: warm asked nothing upstream (upstream requests $((after - before)))"
     fi
     ;;
@@ -315,7 +319,7 @@ mkdir -p "$work"; cp -r "$base/project/." "$work/"; cd "$work"
 export NUGET_PACKAGES=$work/packages NUGET_HTTP_CACHE_PATH=$work/http-cache
 fail=0
 dotnet new nugetconfig >/dev/null
-dotnet nuget add source "$source" --name cache --configfile nuget.config >/dev/null || fail=1
+dotnet nuget add source "$source" --name cache --allow-insecure-connections --configfile nuget.config >/dev/null || fail=1
 dotnet nuget remove source nuget --configfile nuget.config >/dev/null || fail=1
 echo "  sources: $(dotnet nuget list source --configfile nuget.config --format short | tr '\n' ' ')"
 dotnet restore >restore.log 2>&1 || { tail -5 restore.log; fail=1; }
@@ -351,7 +355,7 @@ mkdir -p "$work"
 one() {
   local dir=$work/p$1
   mkdir -p "$dir"; cp -r "$base/project/." "$dir/"
-  printf '<configuration><packageSources><clear /><add key="feed" value="%s" /></packageSources></configuration>\n' "$source" >"$dir/nuget.config"
+  printf '<configuration><packageSources><clear /><add key="feed" value="%s" allowInsecureConnections="true" /></packageSources></configuration>\n' "$source" >"$dir/nuget.config"
   cd "$dir"
   DOTNET_CLI_HOME=$dir/home NUGET_PACKAGES=$dir/packages NUGET_HTTP_CACHE_PATH=$dir/http-cache \
     dotnet restore >restore.log 2>&1 || { tail -5 restore.log; return 1; }
@@ -378,7 +382,7 @@ EOF
     fetched=$(jq -r 'select(.result == "miss")' <<<"$lines" | jq -s length)
     distinct=$(jq -r 'select(.result != "pass") | .path' <<<"$lines" | sort -u | wc -l)
     echo "  objects $distinct, fetched upstream $fetched, upstream requests $((after - before))"
-    [ "$misses" = 0 ] && [ "$fetched" = "$distinct" ]
+    [ "$distinct" -gt 0 ] && [ "$misses" = 0 ] && [ "$fetched" = "$distinct" ]
     check $? "nuget: $PARALLEL parallel cold restores fetched each object upstream once ($distinct)"
     ;;
 
