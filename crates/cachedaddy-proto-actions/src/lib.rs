@@ -316,6 +316,9 @@ impl Actions {
                 let url = self.url(request, Kind::Upload, &Claim::upload(&upload, expires));
                 json(200, twirp::created(&url))
             }
+            // `ok: false`, never a 429: the toolkit retries a 429, and an upload refused for want
+            // of room would only be refused again.
+            WriteOutcome::Refused(reason) => json(200, twirp::refused(&reason)),
             WriteOutcome::Committed { id } => json(200, twirp::finalized(id)),
             WriteOutcome::Found { record, .. } => {
                 let claim = Claim {
@@ -459,6 +462,7 @@ impl cachedaddy_api::Protocol for Actions {
             max_idle: Some(self.config.idle.0),
             max_size_per_repository: Some(self.config.max_size_per_repository.0),
             in_global_budget: self.config.in_global_budget,
+            uploads_share: Some(self.config.uploads_share),
         })
     }
 
