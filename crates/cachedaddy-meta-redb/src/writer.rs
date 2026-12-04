@@ -6,6 +6,9 @@
 //! writes a second however many requests miss at once; a group commit pays one fsync for the
 //! whole queue. Each call keeps its own result: if any call in a group fails, the group's
 //! transaction is abandoned, so none of its calls took effect, and each is run again alone.
+//!
+//! A write the file refused (a full disk) fails redb for good; the writer then takes the
+//! database out of service and opens the file again before the next call (`src/handle.rs`).
 
 use std::io;
 use std::sync::Arc;
@@ -15,6 +18,7 @@ use cachedaddy_api::{Error, Result};
 use redb::Database;
 use tokio::sync::{mpsc, oneshot};
 
+use crate::handle::{Handle, Recovery, failed};
 use crate::tables::{Tables, backend};
 
 /// One call's work in a write transaction. Its result is a flag (whether `forget_orphan`
@@ -41,11 +45,22 @@ pub(crate) struct Writer {
 }
 
 impl Writer {
-    pub(crate) fn start(db: Arc<Database>) -> io::Result<Self> {
+    pub(crate) fn start(handle: Arc<Handle>) -> io::Result<Self> {
         let (jobs, queue) = mpsc::channel(QUEUE);
+        // A call that does nothing: the writer, woken by it, opens the file again if it is out of
+        // service. Weak, so that it never keeps the writer running once the store is dropped.
+        let weak = jobs.downgrade();
+        handle.set_wake(Box::new(move || {
+            if let Some(jobs) = weak.upgrade() {
+                let (reply, _) = oneshot::channel();
+                let op: Op = Box::new(|_| Ok(false));
+                // A full queue wakes it anyway.
+                let _ = jobs.try_send(Job { op, reply });
+            }
+        }));
         let thread = thread::Builder::new()
             .name("redb-writer".to_owned())
-            .spawn(move || run(&db, queue))?;
+            .spawn(move || run(&handle, queue))?;
         Ok(Self {
             jobs: Some(jobs),
             thread: Some(thread),
@@ -72,7 +87,8 @@ impl Drop for Writer {
     }
 }
 
-fn run(db: &Database, mut queue: mpsc::Receiver<Job>) {
+fn run(handle: &Handle, mut queue: mpsc::Receiver<Job>) {
+    let mut recovery = Recovery::default();
     while let Some(first) = queue.blocking_recv() {
         let mut group = vec![first];
         while group.len() < MAX_GROUP {
@@ -81,20 +97,56 @@ fn run(db: &Database, mut queue: mpsc::Receiver<Job>) {
                 Err(_) => break,
             }
         }
-        match commit(db, &group) {
+        let db = match recovery.database(handle) {
+            Ok(db) => db,
+            Err(error) => {
+                let message = error.to_string();
+                for job in group {
+                    let _ = job.reply.send(Err(Error::Unavailable(message.clone())));
+                }
+                continue;
+            }
+        };
+        match commit(&db, &group) {
             Ok(results) => {
                 for (job, result) in group.into_iter().zip(results) {
                     // A caller that stopped waiting does not need its answer.
                     let _ = job.reply.send(Ok(result));
                 }
             }
+            // The file refused the write: none of the group took effect, and nothing will
+            // until the file is opened again.
+            Err(error) if failed(&db) => {
+                recovery.failed(handle, db, &error);
+                for job in group {
+                    let _ = job.reply.send(Err(Error::Unavailable(format!(
+                        "the metadata store failed a write: {error}"
+                    ))));
+                }
+            }
             Err(error) if group.len() == 1 => {
                 let _ = group.pop().expect("one job").reply.send(Err(error));
             }
             Err(_) => {
-                for job in group {
-                    let result = commit(db, std::slice::from_ref(&job)).map(|results| results[0]);
+                let mut jobs = group.into_iter();
+                for job in jobs.by_ref() {
+                    let result = commit(&db, std::slice::from_ref(&job)).map(|results| results[0]);
+                    let broke = match &result {
+                        Err(error) if failed(&db) => {
+                            recovery.failed(handle, Arc::clone(&db), error);
+                            true
+                        }
+                        _ => false,
+                    };
                     let _ = job.reply.send(result);
+                    if broke {
+                        break;
+                    }
+                }
+                for job in jobs {
+                    let _ = job.reply.send(Err(Error::Unavailable(
+                        "the metadata store failed a write".to_owned(),
+                    )));
                 }
             }
         }
@@ -124,6 +176,7 @@ mod tests {
     use redb::{Database, ReadableDatabase, ReadableTable};
 
     use super::{Op, Writer};
+    use crate::handle::Handle;
     use crate::tables::{META, Tables};
 
     fn set(name: &'static str) -> Op {
@@ -138,8 +191,13 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_failing_call_does_not_take_its_group_down() {
         let dir = tempfile::tempdir().unwrap();
-        let db = Arc::new(Database::create(dir.path().join("db.redb")).unwrap());
-        let writer = Arc::new(Writer::start(Arc::clone(&db)).unwrap());
+        let path = dir.path().join("db.redb");
+        let handle = Arc::new(Handle::new(
+            Database::create(&path).unwrap(),
+            path,
+            Box::new(|| unreachable!("the store never fails here")),
+        ));
+        let writer = Arc::new(Writer::start(Arc::clone(&handle)).unwrap());
         let call = |op: Op| {
             let writer = Arc::clone(&writer);
             tokio::spawn(async move { writer.write(op).await })
@@ -163,7 +221,7 @@ mod tests {
         assert!(matches!(failing.await.unwrap(), Err(Error::Invalid(_))));
         assert!(after.await.unwrap().unwrap());
 
-        let txn = db.begin_read().unwrap();
+        let txn = handle.get().unwrap().begin_read().unwrap();
         let meta = txn.open_table(META).unwrap();
         let expected = [
             ("slow", true),
