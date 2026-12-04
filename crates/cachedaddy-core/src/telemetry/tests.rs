@@ -23,7 +23,7 @@ use tracing::subscriber::DefaultGuard;
 use tracing_subscriber::EnvFilter;
 use tracing_subscriber::layer::SubscriberExt as _;
 
-use super::{ACCESS, ExporterSpec, Reason, SPANS, Signal, Telemetry};
+use super::{ACCESS, AccessFloor, ExporterSpec, Reason, SPANS, Signal, Telemetry};
 use crate::Metrics;
 use crate::settings::{AccessLines, Export};
 
@@ -176,9 +176,24 @@ pub(crate) fn held(queue_size: usize) -> Export {
 
 /// Telemetry with `exporter` started as `rec`, and its layer installed for this thread.
 pub(crate) fn install(exporter: Arc<dyn Exporter>, settings: Export) -> (Telemetry, DefaultGuard) {
+    install_at(exporter, settings, "trace")
+}
+
+/// [`install`], with the process's level at `process` (as `log_level::filter` gives it) and the
+/// access lines following it, as the binary composes them.
+fn install_at(
+    exporter: Arc<dyn Exporter>,
+    settings: Export,
+    process: &str,
+) -> (Telemetry, DefaultGuard) {
     let telemetry = Telemetry::new();
-    let subscriber =
-        tracing_subscriber::registry().with(telemetry.layer(EnvFilter::new("trace"), true));
+    let floor = AccessFloor::new();
+    let directives = match floor.follow(process) {
+        Some(lines) => format!("{process},{lines}"),
+        None => process.to_owned(),
+    };
+    let events = floor.filter(EnvFilter::new(directives));
+    let subscriber = tracing_subscriber::registry().with(telemetry.layer(events, true));
     let guard = tracing::subscriber::set_default(subscriber);
     telemetry
         .start(vec![ExporterSpec {
@@ -510,9 +525,14 @@ fn requests() {
 /// What reached the exporter with `settings`: the access lines' statuses (0 for none) and the
 /// other lines' messages; and how many access lines it left out.
 async fn shipped(settings: Export) -> (Vec<i64>, Vec<String>, u64) {
+    shipped_at(settings, LOGS, "trace").await
+}
+
+/// [`shipped`], for an exporter taking `takes`, in a process at `process`.
+async fn shipped_at(settings: Export, takes: Takes, process: &str) -> (Vec<i64>, Vec<String>, u64) {
     let receiver = Receiver::start(Answer::Take).await;
-    let recorder = Recorder::new(&receiver, LOGS);
-    let (telemetry, _guard) = install(recorder.clone(), settings);
+    let recorder = Recorder::new(&receiver, takes);
+    let (telemetry, _guard) = install_at(recorder.clone(), settings, process);
     requests();
     let filtered = telemetry.sink("rec").unwrap().counts.access_filtered();
     telemetry.shutdown(soon()).await;
@@ -561,6 +581,39 @@ async fn access_all_and_none_ship_every_line_and_none() {
     assert_eq!(statuses, Vec::<i64>::new());
     assert_eq!(others, ["listening", "odd"]);
     assert_eq!(filtered, 5);
+}
+
+#[tokio::test]
+async fn access_lines_follow_the_process_level() {
+    // `info` and more verbose: every line.
+    for process in ["info", "debug"] {
+        let (statuses, others, _) = shipped_at(held(64), LOGS, process).await;
+        assert_eq!(statuses, [200, 404, 503, 0, 200], "{process}");
+        assert_eq!(others, ["listening", "odd"], "{process}");
+    }
+    // `warning`: the 4xx and the failed requests (the 503, the client that left, the body cut
+    // short), not the hit. A line the level leaves out is not counted as the exporter's choice.
+    let (statuses, others, filtered) = shipped_at(held(64), LOGS, "warn").await;
+    assert_eq!(statuses, [404, 503, 0, 200]);
+    assert_eq!((others, filtered), (vec!["odd".to_owned()], 0));
+    // `error`: the failed requests only.
+    let (statuses, others, filtered) = shipped_at(held(64), LOGS, "error").await;
+    assert_eq!(statuses, [503, 0, 200]);
+    assert_eq!((others.len(), filtered), (0, 0));
+}
+
+#[tokio::test]
+async fn access_lines_follow_an_exporters_level() {
+    let at = |level| Takes {
+        logs: Some(level),
+        ..LOGS
+    };
+    let (statuses, others, filtered) = shipped_at(held(64), at(Level::Warn), "trace").await;
+    assert_eq!(statuses, [404, 503, 0, 200]);
+    assert_eq!((others, filtered), (vec!["odd".to_owned()], 0));
+    let (statuses, others, filtered) = shipped_at(held(64), at(Level::Error), "trace").await;
+    assert_eq!(statuses, [503, 0, 200]);
+    assert_eq!((others.len(), filtered), (0, 0));
 }
 
 #[tokio::test]
@@ -634,8 +687,8 @@ async fn access_lines_left_out_are_counted_per_exporter() {
 }
 
 #[tokio::test]
-async fn an_exporter_below_info_counts_no_access_line_as_filtered() {
-    // Beside one taking `info`, so the access lines reach the exporters' layer at all.
+async fn an_exporter_below_info_counts_only_what_its_access_left_out() {
+    // Beside one taking `info`.
     let receiver = Receiver::start(Answer::Take).await;
     let warn = Takes {
         logs: Some(Level::Warn),
@@ -669,9 +722,9 @@ async fn an_exporter_below_info_counts_no_access_line_as_filtered() {
         .unwrap();
     requests();
     assert_eq!(telemetry.sink("info").unwrap().counts.access_filtered(), 2);
-    // Its level left them out, not its `access`.
-    assert_eq!(telemetry.sink("warn").unwrap().counts.access_filtered(), 0);
+    // At `warn` its level left the hit out, and its `access` the 404.
+    assert_eq!(telemetry.sink("warn").unwrap().counts.access_filtered(), 1);
     telemetry.shutdown(soon()).await;
     let messages: Vec<_> = warned.logs().into_iter().map(|l| l.message).collect();
-    assert_eq!(messages, ["odd"]);
+    assert_eq!(messages, ["request", "request", "request", "odd"]);
 }
