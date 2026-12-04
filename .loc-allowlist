@@ -16,7 +16,6 @@
 1167 crates/cachedaddy-core/src/stats.rs
 1022 crates/cachedaddy-core/src/stats/tests.rs
 1514 crates/cachedaddy-core/src/tests.rs
-1803 crates/cachedaddy-meta-pg/src/store.rs
 1710 crates/cachedaddy/src/config.rs
 2102 crates/cachedaddy/src/config_tests.rs
 1104 crates/cachedaddy/src/main.rs
