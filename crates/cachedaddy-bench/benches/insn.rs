@@ -9,6 +9,10 @@
 //! the scenario `iterations` times over one kept-alive plain HTTP/1.1 connection:
 //! - `hit-small`: a warm hit of a stored 10 KiB entry, from the request's bytes to the last byte
 //!   of the body (the core's own HTTP/1 path: the head and the small body in one write);
+//! - `hit-fields`: `hit-small` with the fields of a typical request (a package manager's
+//!   `user-agent`, `accept`, `accept-encoding`) and of a typical upstream answer (`content-type`,
+//!   `etag`, `last-modified`, `cache-control`, beside ones a cache does not keep): the costs that
+//!   grow with the fields, which `hit-small`'s bare request and answer leave out;
 //! - `hit-large`: the same for a 4 MiB entry (the head, then `sendfile` in two windows);
 //! - `fill`: a cold fill of a 1 MiB object, each iteration a new one: fetched from the upstream,
 //!   hashed while it streams to the client and the spool, then committed to the stores (the blob
@@ -47,7 +51,23 @@ const LARGE: usize = 4 * 1024 * 1024;
 /// Each cold fill's object.
 const FILL: usize = 1024 * 1024;
 
-const SCENARIOS: [&str; 3] = ["hit-small", "hit-large", "fill"];
+const SCENARIOS: [&str; 4] = ["hit-small", "hit-fields", "hit-large", "fill"];
+
+/// A typical client's fields after `host` (`hit-fields`).
+const REQUEST_FIELDS: &str = "user-agent: pip/24.0 CPython/3.12.3 Linux/6.8.0\r\n\
+                              accept: */*\r\naccept-encoding: gzip, deflate\r\n";
+
+/// A typical upstream answer's fields (`hit-fields`): what the entry keeps and serves, and ones
+/// it drops.
+const UPSTREAM_FIELDS: [(&str, &str); 7] = [
+    ("server", "example"),
+    ("content-type", "application/octet-stream"),
+    ("etag", "\"5f3c-61e2b7a4c3d80\""),
+    ("last-modified", "Tue, 01 Dec 2026 00:00:00 GMT"),
+    ("cache-control", "public, max-age=300"),
+    ("x-request-id", "4d6f1a9e2c7b4e1f"),
+    ("vary", "accept-encoding"),
+];
 
 fn main() {
     // `cargo bench` passes `--bench`; flags are not ours.
@@ -101,23 +121,32 @@ async fn run(scenario: &str, iterations: usize, log: bool) -> (Cache, Client) {
     let cache = Cache::start(log).await;
     let mut client = Client::connect(cache.address).await;
     match scenario {
-        "hit-small" | "hit-large" => {
-            let (path, len) = if scenario == "hit-small" {
-                ("/files/small.bin", SMALL)
-            } else {
-                ("/files/large.bin", LARGE)
+        "hit-small" | "hit-fields" | "hit-large" => {
+            let (path, len, fields, served): (_, _, _, &[&str]) = match scenario {
+                "hit-small" => ("/files/small.bin", SMALL, "", &[]),
+                // The stored fields a hit serves.
+                "hit-fields" => (
+                    "/files/fields.bin",
+                    SMALL,
+                    REQUEST_FIELDS,
+                    &["content-type", "etag", "last-modified", "cache-control"],
+                ),
+                _ => ("/files/large.bin", LARGE, "", &[]),
             };
             // The fill, then a first hit (the entry joins the hot index) before the counted ones.
-            assert_eq!(client.get(path).await, len);
+            assert_eq!(client.get(path, fields, &[]).await, len);
             cache.fetcher.idle().await;
-            assert_eq!(client.get(path).await, len);
+            assert_eq!(client.get(path, fields, served).await, len);
             for _ in 0..iterations {
-                assert_eq!(client.get(path).await, len);
+                assert_eq!(client.get(path, fields, &[]).await, len);
             }
         }
         "fill" => {
             for i in 0..iterations {
-                assert_eq!(client.get(&format!("/files/fill/{i}.bin")).await, FILL);
+                assert_eq!(
+                    client.get(&format!("/files/fill/{i}.bin"), "", &[]).await,
+                    FILL
+                );
                 // The commit ends after the body: a fill is done when the fetcher is idle.
                 cache.fetcher.idle().await;
             }
@@ -297,7 +326,7 @@ async fn upstream() -> SocketAddr {
             tokio::spawn(async move {
                 let service = hyper::service::service_fn(move |request: http::Request<_>| {
                     let path = request.uri().path();
-                    let body = if path == "/files/small.bin" {
+                    let body = if path == "/files/small.bin" || path == "/files/fields.bin" {
                         Some(Frames::one(small.clone()))
                     } else if path == "/files/large.bin" {
                         Some(Frames::one(large.clone()))
@@ -315,6 +344,13 @@ async fn upstream() -> SocketAddr {
                     let mut response =
                         http::Response::new(body.unwrap_or_else(|| Frames::one(Bytes::new())));
                     *response.status_mut() = status;
+                    if path == "/files/fields.bin" {
+                        for (name, value) in UPSTREAM_FIELDS {
+                            response
+                                .headers_mut()
+                                .insert(name, http::HeaderValue::from_static(value));
+                        }
+                    }
                     async move { Ok::<_, Infallible>(response) }
                 });
                 let _ = hyper::server::conn::http1::Builder::new()
@@ -398,9 +434,10 @@ impl Client {
         }
     }
 
-    /// GETs `path` and reads the whole answer; the body's length. Panics unless it is a 200.
-    async fn get(&mut self, path: &str) -> usize {
-        let request = format!("GET {path} HTTP/1.1\r\nhost: files.example.org\r\n\r\n");
+    /// GETs `path` with `fields` after `host` and reads the whole answer; the body's length.
+    /// Panics unless it is a 200 with each of the fields `served`.
+    async fn get(&mut self, path: &str, fields: &str, served: &[&str]) -> usize {
+        let request = format!("GET {path} HTTP/1.1\r\nhost: files.example.org\r\n{fields}\r\n");
         self.stream
             .write_all(request.as_bytes())
             .await
@@ -423,6 +460,14 @@ impl Client {
         };
         let head = std::str::from_utf8(&self.buffer[..end]).expect("a text head");
         assert!(head.starts_with("HTTP/1.1 200 "), "not a 200: {head}");
+        for field in served {
+            assert!(
+                head.lines().any(|line| line
+                    .split_once(':')
+                    .is_some_and(|(name, _)| name.eq_ignore_ascii_case(field))),
+                "no {field}: {head}"
+            );
+        }
         let len: usize = head
             .lines()
             .find_map(|line| {

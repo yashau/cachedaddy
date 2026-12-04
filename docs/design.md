@@ -8416,8 +8416,10 @@ behind features; conformance suites are one crate every plugin's tests use.
   the fetcher, the server, JSON access lines through the log writer thread, the metrics) with a
   fake upstream inside the process, on one current-thread runtime, and drives it over one kept-alive
   plain HTTP/1.1 connection on loopback: a warm hit of a 10 KiB entry (its body read onto its head),
-  of a 4 MiB one (`sendfile`, two windows), and a cold fill of a new 1 MiB object, hashed while it
-  streams and committed. Valgrind's Cachegrind counts every instruction of the process, in every
+  the same with a typical client's request fields and an entry holding a typical upstream's fields
+  (what costs more with each field: parsing, the router's copy, the response's head; the bare one
+  has none), a warm hit of a 4 MiB entry (`sendfile`, two windows), and a cold fill of a new 1 MiB
+  object, hashed while it streams and committed. Valgrind's Cachegrind counts every instruction of the process, in every
   thread, on a simulated CPU, so the count does not move with the host's load and needs no hardware
   counter (GitHub's hosted runners expose none, so `perf stat -e instructions:u`, which
   `tests/load/pinned.sh` uses on a lab host, cannot run there). Setup is left out by difference:
