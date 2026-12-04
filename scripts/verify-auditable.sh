@@ -39,8 +39,11 @@ for bin in "$@"; do
   out="$(MISE_TASK_RUN_AUTO_INSTALL=false mise run audit:bin "$bin" 2>&1)" || status=$?
   printf '%s\n' "$out"
   echo "::endgroup::"
+  # Colour codes stripped first: with CARGO_TERM_COLOR=always, `Found` is coloured apart from the
+  # rest of its line.
   count="$(
     printf '%s\n' "$out" \
+      | sed 's/\x1b\[[0-9;]*m//g' \
       | sed -n "s/.*Found 'cargo auditable' data in .*(\([0-9][0-9]*\) dependencies).*/\1/p" \
       | head -n 1
   )"
