@@ -71,13 +71,13 @@ pub(crate) struct File {
     /// (`refs%2Fpr%2F1`).
     pub(crate) revision: String,
     /// The file's path in the repository, percent-encoding kept.
-    pub(crate) file: String,
+    pub(crate) path: String,
 }
 
 impl File {
     /// Its path below the cache, at `revision`.
     pub(crate) fn path_at(&self, revision: &str) -> String {
-        format!("/{}/resolve/{revision}/{}", self.repo.group(), self.file)
+        format!("/{}/resolve/{revision}/{}", self.repo.group(), self.path)
     }
 
     /// The path of the API document naming the commit its revision is at.
@@ -187,7 +187,7 @@ pub(crate) fn parse(path: &str) -> Option<Path> {
     Some(Path::File(File {
         repo: Repo { kind, id },
         revision: (*revision).to_owned(),
-        file: file.join("/"),
+        path: file.join("/"),
     }))
 }
 
@@ -201,10 +201,7 @@ fn api(segments: &[&str]) -> Option<Path> {
             document,
         })
     };
-    for (marker, document) in [
-        ("revision", Document::Revision),
-        ("tree", Document::Tree),
-    ] {
+    for (marker, document) in [("revision", Document::Revision), ("tree", Document::Tree)] {
         if let Some((id, rest)) = split_repo(segments, marker) {
             let fits = match document {
                 Document::Revision => rest.len() == 1,
@@ -239,7 +236,7 @@ mod tests {
                 id: id.to_owned(),
             },
             revision: revision.to_owned(),
-            file: path.to_owned(),
+            path: path.to_owned(),
         }))
     }
 
@@ -260,7 +257,9 @@ mod tests {
             file(Kind::Model, "example-org/demo-model", "main", "config.json")
         );
         assert_eq!(
-            parse("/datasets/example-org/demo/resolve/refs%2Fconvert%2Fparquet/data/train-00000.parquet"),
+            parse(
+                "/datasets/example-org/demo/resolve/refs%2Fconvert%2Fparquet/data/train-00000.parquet"
+            ),
             file(
                 Kind::Dataset,
                 "example-org/demo",

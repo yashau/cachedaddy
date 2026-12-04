@@ -4,7 +4,11 @@
 //! test, answering as the Hub does: a file in LFS with a redirect to its CDN (here `localhost`)
 //! that names the file's commit, SHA-256 and size, a file in git with a redirect within the Hub,
 //! a 404 that names its reason, the API documents and a gated repository. No other network.
-#![cfg(all(feature = "proto-huggingface", feature = "blob-fs", feature = "meta-redb"))]
+#![cfg(all(
+    feature = "proto-huggingface",
+    feature = "blob-fs",
+    feature = "meta-redb"
+))]
 
 use std::convert::Infallible;
 use std::ffi::OsString;
@@ -28,7 +32,7 @@ use tokio::net::{TcpListener, TcpStream};
 const COMMIT: &str = "1110a243fdf4706b3f48f1d95db1a4f5529b4d41";
 /// Weights in LFS, kept on the CDN.
 const WEIGHTS: &[u8] = b"weights of a demo model, in LFS\n";
-/// A file in git, served by the Hub itself; its git blob's SHA-1 is its ETag.
+/// A file in git, served by the Hub itself; its git blob's SHA-1 is its `ETag`.
 const CONFIG: &[u8] = b"{\"model_type\": \"demo\"}\n";
 const CONFIG_BLOB: &str = "72b987fd805cfa2b58c4c8c952b274a11bfd5a00";
 /// The cache's own token, for the Hub alone.
@@ -103,7 +107,10 @@ fn to_cdn(port: &str, object: &str, named: &[u8]) -> http::Response<Full<Bytes>>
             ("x-repo-commit", COMMIT),
             ("x-linked-etag", &etag),
             ("x-linked-size", &size),
-            ("x-xet-hash", "789fdf16a3e59f4fbfb6002967ecee539a198dadb5be74ca549aa7dc9b1b55fb"),
+            (
+                "x-xet-hash",
+                "789fdf16a3e59f4fbfb6002967ecee539a198dadb5be74ca549aa7dc9b1b55fb",
+            ),
             ("link", &link),
             ("cache-control", "no-store"),
         ],
@@ -116,6 +123,20 @@ fn revision_document() -> Vec<u8> {
         r#"{{"_id":"0","id":"o/m","private":false,"gated":false,"sha":"{COMMIT}","siblings":[{{"rfilename":"config.json"}},{{"rfilename":"model.safetensors"}}]}}"#
     )
     .into_bytes()
+}
+
+/// A page of the file listing, an entry naming a Xet hash, the next page linked absolutely.
+fn tree_page(port: &str) -> http::Response<Full<Bytes>> {
+    let json = ("content-type", "application/json; charset=utf-8");
+    let link = format!(
+        "<http://127.0.0.1:{port}/api/models/o/m/tree/{COMMIT}?recursive=true&expand=false&cursor=Mg%3D%3D>; rel=\"next\""
+    );
+    let page = format!(
+        r#"[{{"type":"file","oid":"d49e","size":{size},"lfs":{{"oid":"{sha}","size":{size},"pointerSize":133}},"xetHash":"789f","path":"model.safetensors"}}]"#,
+        size = WEIGHTS.len(),
+        sha = sha256(WEIGHTS),
+    );
+    reply(200, &[json, ("link", &link)], page.into_bytes())
 }
 
 fn answer(state: &Upstream, request: &http::Request<Incoming>) -> http::Response<Full<Bytes>> {
@@ -161,7 +182,10 @@ fn answer(state: &Upstream, request: &http::Request<Incoming>) -> http::Response
                 Vec::new(),
             )
         }
-        t if t.starts_with(&format!("/api/resolve-cache/models/o/m/{COMMIT}/config.json")) => {
+        t if t.starts_with(&format!(
+            "/api/resolve-cache/models/o/m/{COMMIT}/config.json"
+        )) =>
+        {
             let etag = format!("\"{CONFIG_BLOB}\"");
             reply(
                 200,
@@ -198,22 +222,17 @@ fn answer(state: &Upstream, request: &http::Request<Incoming>) -> http::Response
             b"{\"error\":\"Invalid rev id: nobranch\"}".to_vec(),
         ),
         t if t == format!("/api/models/o/m/tree/{COMMIT}?recursive=true&expand=false") => {
-            let link = format!(
-                "<http://127.0.0.1:{port}/api/models/o/m/tree/{COMMIT}?recursive=true&expand=false&cursor=Mg%3D%3D>; rel=\"next\""
-            );
-            let page = format!(
-                r#"[{{"type":"file","oid":"d49e","size":{size},"lfs":{{"oid":"{sha}","size":{size},"pointerSize":133}},"xetHash":"789f","path":"model.safetensors"}}]"#,
-                size = WEIGHTS.len(),
-                sha = sha256(WEIGHTS),
-            );
-            reply(200, &[json, ("link", &link)], page.into_bytes())
+            tree_page(port)
         }
         // A gated repository the cache's token cannot read.
         t if t.starts_with("/gated/m/resolve/") => reply(
             401,
             &[
                 ("x-error-code", "GatedRepo"),
-                ("www-authenticate", "Bearer realm=\"Authentication required\""),
+                (
+                    "www-authenticate",
+                    "Bearer realm=\"Authentication required\"",
+                ),
             ],
             b"Access to model gated/m is restricted.".to_vec(),
         ),
@@ -421,10 +440,6 @@ struct Reply {
 }
 
 impl Reply {
-    fn text(&self) -> String {
-        String::from_utf8_lossy(&self.body).into_owned()
-    }
-
     fn header(&self, name: &str) -> &str {
         self.headers
             .get(name)
@@ -470,7 +485,10 @@ async fn a_file_in_lfs_is_named_as_the_hub_names_it_and_kept_by_its_commit() {
     assert_eq!(cache.upstream.count("/api/models/o/m/revision/main"), 1);
     // The cache's token goes to the Hub alone; a client's token goes nowhere.
     for seen in cache.upstream.all() {
-        let sent = seen.headers.get("authorization").map(|v| v.to_str().unwrap());
+        let sent = seen
+            .headers
+            .get("authorization")
+            .map(|v| v.to_str().unwrap());
         if seen.target.starts_with("/xet-bridge/") {
             assert_eq!(sent, None, "the CDN gets no token: {seen:?}");
         } else {
@@ -491,12 +509,17 @@ async fn a_file_in_lfs_is_named_as_the_hub_names_it_and_kept_by_its_commit() {
 async fn a_file_in_git_and_the_hubs_404s_keep_what_clients_read() {
     let cache = Cache::start().await;
     // A file in git: the Hub's own answer after its redirect within the Hub.
-    let config = cache.head(&format!("/o/m/resolve/{COMMIT}/config.json")).await;
+    let config = cache
+        .head(&format!("/o/m/resolve/{COMMIT}/config.json"))
+        .await;
     assert_eq!(config.status, 200, "{config:?}");
     assert_eq!(config.header("x-repo-commit"), COMMIT);
     assert_eq!(config.header("etag"), format!("\"{CONFIG_BLOB}\""));
     assert_eq!(config.header("content-length"), CONFIG.len().to_string());
-    assert_eq!(cache.get("/o/m/resolve/main/config.json").await.body, CONFIG);
+    assert_eq!(
+        cache.get("/o/m/resolve/main/config.json").await.body,
+        CONFIG
+    );
     // A missing file says so, with the commit (`huggingface_hub` remembers it as missing there).
     for target in [
         format!("/o/m/resolve/{COMMIT}/nope.json"),
@@ -552,7 +575,12 @@ async fn a_file_listing_names_the_cache_and_no_xet_hash() {
     assert_eq!(revision.body, revision_document());
     let post = cache.send("POST", "/api/models/o/m/paths-info/main").await;
     assert_eq!(post.status, 405, "{post:?}");
-    assert!(cache.upstream.requests("/api/models/o/m/paths-info/main").is_empty());
+    assert!(
+        cache
+            .upstream
+            .requests("/api/models/o/m/paths-info/main")
+            .is_empty()
+    );
     assert_eq!(cache.get("/o/m/blob/main/config.json").await.status, 404);
     cache.stop().await;
 }

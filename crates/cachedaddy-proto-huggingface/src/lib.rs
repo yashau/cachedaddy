@@ -17,10 +17,10 @@
 //! `spaces/` or `kernels/` for those kinds; `<kind>s` is `models`, `datasets`, `spaces` or
 //! `kernels`. Everything else is 404, and only `GET` and `HEAD` are served.
 //!
-//! **A file.** The Hub answers a file's URL with its commit (`X-Repo-Commit`), its ETag and size
+//! **A file.** The Hub answers a file's URL with its commit (`X-Repo-Commit`), its `ETag` and size
 //! (`X-Linked-Etag`, `X-Linked-Size`: the SHA-256 for a file in LFS, the git blob's SHA-1
 //! otherwise) and, for a file in LFS, a redirect to its storage CDN; `huggingface_hub` reads them
-//! from a `HEAD` and needs the commit and an ETag to download at all. The core follows the
+//! from a `HEAD` and needs the commit and an `ETag` to download at all. The core follows the
 //! redirect and carries those three fields from the Hub's answer onto the CDN's
 //! ([`Protocol::redirect_fields`]), so they are stored with the file and served exactly as the
 //! Hub sent them; the SHA-256 is checked as the file streams in. A file is kept by its commit
@@ -254,7 +254,9 @@ impl Protocol for HuggingFace {
                 ..
             })
         ) {
-            return Err(Error::Invalid("only a file listing is rewritten".to_owned()));
+            return Err(Error::Invalid(
+                "only a file listing is rewritten".to_owned(),
+            ));
         }
         let body = tree::without_xet(&document.body)
             .map_err(|why| Error::Invalid(format!("the file listing is {why}")))?;

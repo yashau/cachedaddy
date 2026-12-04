@@ -21,6 +21,11 @@
 #             huggingface_hub's own exceptions, as they do against the Hub.
 #   parallel  on an empty store, E2E_HF_PARALLEL homes download the first model at once: each
 #             file fetched upstream once.
+#   latency   small-request latency while large files move: GETs of the first model's small
+#             files (cached by cold) at E2E_HF_PROBE_RATE a second, alone, while one and then two
+#             cold E2E_HF_BIG files fill from a static upstream on the server's loopback (no
+#             internet), and while 4 rate-limited and 8 unlimited clients download a warm one in a
+#             loop; p50, p99 and max of each phase.
 #   stop      stops the unit and uninstalls it: data, configuration, binary, user.
 # Needs sudo on the server, python3 with venv on the client. Usage: huggingface.sh <step>...
 # A missing repository is a RepositoryNotFoundError from the Hub, and through a plain-HTTP cache an
@@ -47,6 +52,14 @@ MODELS=${E2E_HF_MODELS:-sentence-transformers/all-MiniLM-L6-v2=*.json,*.txt,mode
 # Long enough for the warm run to follow the cold one with no revalidation.
 METADATA_TTL=${E2E_HF_METADATA_TTL:-10m}
 PARALLEL=${E2E_HF_PARALLEL:-16}
+# The latency step: a local static upstream on the server, the size of its large files, and the
+# small-request probe's rate (requests a second) and length (seconds per phase).
+LOCAL_PORT=${E2E_HF_LOCAL_PORT:-18156}
+BIG=${E2E_HF_BIG:-3G}
+PROBE_RATE=${E2E_HF_PROBE_RATE:-50}
+PROBE_SECONDS=${E2E_HF_PROBE_SECONDS:-12}
+# A commit for the local upstream's files.
+LOCAL_COMMIT=1110a243fdf4706b3f48f1d95db1a4f5529b4d41
 DATA=/var/lib/$E2E_UNIT
 
 upstream_fetches() { # upstream requests so far
@@ -122,9 +135,9 @@ for step in "$@"; do
   echo "== $step"
   case $step in
   setup)
-    on_server "$E2E_BINARY" "$E2E_UNIT" "$PORT" "$E2E_ADMIN" "$HOST" "$METADATA_TTL" <<'EOF'
+    on_server "$E2E_BINARY" "$E2E_UNIT" "$PORT" "$E2E_ADMIN" "$HOST" "$METADATA_TTL" "$LOCAL_PORT" <<'EOF'
 set -eu
-binary=$HOME/$1 unit=$2 port=$3 admin=$4 host=$5 ttl=$6
+binary=$HOME/$1 unit=$2 port=$3 admin=$4 host=$5 ttl=$6 local=$7
 user=$unit
 id "$user" >/dev/null 2>&1 ||
   sudo useradd --system --home-dir "/var/lib/$unit" --no-create-home --shell /usr/sbin/nologin "$user"
@@ -158,6 +171,15 @@ type = "huggingface"
 hosts = ["$host"]
 path_prefix = "/hf"
 metadata_ttl = "$ttl"
+
+# The latency step's local upstream: a static server on the server host, serving large files.
+[[cache]]
+name = "hflocal"
+type = "huggingface"
+hosts = ["$host"]
+path_prefix = "/hflocal"
+upstream = "http://127.0.0.1:$local"
+fetch = { redirect_private = ["127.0.0.0/8"] }
 
 [blob]
 type = "fs"
@@ -372,6 +394,82 @@ EOF
     echo "$fetched"
     [ "$twice" = 0 ] && [ -n "$fetched" ]
     check $? "huggingface: $PARALLEL parallel cold homes fetched each object upstream once"
+    ;;
+
+  latency)
+    on_server "$LOCAL_PORT" "$BIG" "$LOCAL_COMMIT" <<'EOF'
+set -eu
+port=$1 size=$2 commit=$3
+dir=/var/tmp/e2e-hf-local/o/m/resolve/$commit
+mkdir -p "$dir"
+[ -s "$dir/big1.bin" ] || head -c "$size" /dev/urandom >"$dir/big1.bin"
+# The same bytes under other names: each a cold object of its own.
+for i in 2 3 4; do ln -f "$dir/big1.bin" "$dir/big$i.bin"; done
+pkill -f "http.server $port --bind 127.0.0.1" || true
+(setsid nohup python3 -m http.server "$port" --bind 127.0.0.1 -d /var/tmp/e2e-hf-local >/dev/null 2>&1 &)
+for _ in $(seq 1 50); do curl -fsI "http://127.0.0.1:$port/o/m/resolve/$commit/big1.bin" >/dev/null 2>&1 && exit 0; sleep 0.1; done
+exit 1
+EOF
+    check $? "huggingface: a local upstream of $BIG files on the server"
+    small=$(awk '$3 ~ /\.json$/ { printf "/hf/%s/resolve/%s/%s\n", $1, $2, $3 }' "$E2E_OUT/huggingface-direct.txt" | head -4 | tr '\n' ' ')
+    on_client "$DIR" "http://$HOST:$PORT" "$LOCAL_COMMIT" "$PROBE_SECONDS" "$PROBE_RATE" "$small" <<'EOF'
+set -uo pipefail
+base=$HOME/$1 cache=$2 commit=$3 seconds=$4 rate=$5 small=$6
+big=$cache/hflocal/o/m/resolve/$commit
+mkdir -p "$base"
+cat >"$base/probe.py" <<'PY'
+"""GETs of small files at a fixed rate, a new connection each, one thread a request so a slow
+answer does not hold back the next: p50, p99 and max."""
+import sys, threading, time, urllib.request
+base, seconds, rate, paths = sys.argv[1], float(sys.argv[2]), float(sys.argv[3]), sys.argv[4:]
+times, errors, lock = [], [0], threading.Lock()
+def one(url):
+    start = time.perf_counter()
+    try:
+        with urllib.request.urlopen(url, timeout=10) as answer:
+            answer.read()
+        with lock:
+            times.append(time.perf_counter() - start)
+    except Exception:
+        with lock:
+            errors[0] += 1
+start, n, threads = time.perf_counter(), 0, []
+while time.perf_counter() - start < seconds:
+    thread = threading.Thread(target=one, args=(base + paths[n % len(paths)],))
+    thread.start()
+    threads.append(thread)
+    n += 1
+    time.sleep(max(0.0, start + n / rate - time.perf_counter()))
+for thread in threads:
+    thread.join()
+times.sort()
+at = lambda q: times[min(len(times) - 1, int(q * len(times)))] * 1000
+print(f"n={len(times)} errors={errors[0]} p50={at(0.5):.2f} ms p99={at(0.99):.2f} ms max={times[-1] * 1000:.2f} ms")
+PY
+# shellcheck disable=SC2086
+probe() { printf '  %-26s' "$1:"; python3 -I "$base/probe.py" "$cache" "$seconds" "$rate" $small; }
+for path in $small; do curl -fsS -o /dev/null "$cache$path" || exit 1; done
+probe "alone"
+curl -fsS -o /dev/null -w '  (the cold fill took %{time_total} s)\n' "$big/big1.bin" >"$base/cold.txt" &
+sleep 1; probe "one cold fill"; wait; cat "$base/cold.txt"
+curl -fsS -o /dev/null "$big/big2.bin" & curl -fsS -o /dev/null "$big/big3.bin" &
+sleep 1; probe "two cold fills"; wait
+loop() { # <clients> [curl option...]: download the warm file in a loop for the probe's length
+  local n=$1 end i; shift
+  end=$(($(date +%s) + seconds + 3))
+  for i in $(seq 1 "$n"); do
+    (while [ "$(date +%s)" -lt "$end" ]; do curl -fsS -o /dev/null "$@" "$big/big1.bin"; done) &
+  done
+}
+loop 4 --limit-rate 100M; sleep 1; probe "4 warm at 100 MB/s each"; wait
+loop 8; sleep 1; probe "8 warm, unlimited"; wait
+rm -f -- "$base/cold.txt" "$base/probe.py"
+EOF
+    check $? "huggingface: small-request latency measured while large files move"
+    on_server "$LOCAL_PORT" <<'EOF'
+pkill -f "http.server $1 --bind 127.0.0.1" || true
+if [ -d /var/tmp/e2e-hf-local ]; then rm -r -- /var/tmp/e2e-hf-local; fi
+EOF
     ;;
 
   stop)

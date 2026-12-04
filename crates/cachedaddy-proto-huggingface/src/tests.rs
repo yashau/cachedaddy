@@ -66,8 +66,13 @@ fn a_file_at_a_commit_is_immutable_and_fetched_from_the_hub() {
         assert!(hub().fetch_in_parts(&plan), "large files come in parts");
     }
     // A browser's `?download=true` names the same file.
-    let plan = classify(&format!("/datasets/o/n/resolve/{COMMIT}/a.csv?download=true"));
-    assert_eq!(plan.key.as_str(), format!("/datasets/o/n/resolve/{COMMIT}/a.csv"));
+    let plan = classify(&format!(
+        "/datasets/o/n/resolve/{COMMIT}/a.csv?download=true"
+    ));
+    assert_eq!(
+        plan.key.as_str(),
+        format!("/datasets/o/n/resolve/{COMMIT}/a.csv")
+    );
     assert_eq!(
         plan.upstreams[0].url,
         format!("https://huggingface.co/datasets/o/n/resolve/{COMMIT}/a.csv")
@@ -93,7 +98,9 @@ fn a_file_at_a_branch_is_planned_from_its_revisions_commit() {
     assert!(matches!(dependency.class, Class::Mutable { .. }));
     let revision = document(
         "application/json; charset=utf-8",
-        &format!(r#"{{"_id":"x","id":"example-org/demo-model","private":false,"sha":"{COMMIT}","siblings":[{{"rfilename":"config.json"}}]}}"#),
+        &format!(
+            r#"{{"_id":"x","id":"example-org/demo-model","private":false,"sha":"{COMMIT}","siblings":[{{"rfilename":"config.json"}}]}}"#
+        ),
     );
     let resolved = hub.resolve(&at_branch, revision).unwrap();
     let at_commit = hub
@@ -108,11 +115,24 @@ fn a_file_at_a_branch_is_planned_from_its_revisions_commit() {
             "/datasets/o/n/resolve/refs%2Fconvert%2Fparquet/x.parquet",
             "/api/datasets/o/n/revision/refs%2Fconvert%2Fparquet",
         ),
-        ("/spaces/o/n/resolve/v1.0/app.py", "/api/spaces/o/n/revision/v1.0"),
-        ("/kernels/o/n/resolve/main/a.so", "/api/kernels/o/n/revision/main"),
-        ("/demo/resolve/main/config.json", "/api/models/demo/revision/main"),
+        (
+            "/spaces/o/n/resolve/v1.0/app.py",
+            "/api/spaces/o/n/revision/v1.0",
+        ),
+        (
+            "/kernels/o/n/resolve/main/a.so",
+            "/api/kernels/o/n/revision/main",
+        ),
+        (
+            "/demo/resolve/main/config.json",
+            "/api/models/demo/revision/main",
+        ),
     ] {
-        assert_eq!(hub.dependency(&get(target)).unwrap(), dependency, "{target}");
+        assert_eq!(
+            hub.dependency(&get(target)).unwrap(),
+            dependency,
+            "{target}"
+        );
     }
     // A document naming no commit cannot be read: 502.
     for body in [r#"{"id":"x"}"#, r#"{"sha":"main"}"#, "[]", "not json"] {
@@ -128,9 +148,7 @@ fn a_file_at_a_branch_is_planned_from_its_revisions_commit() {
 
 #[test]
 fn without_its_revision_a_file_is_fetched_at_the_branch_for_the_metadata_ttl() {
-    let hub = HuggingFace::new(
-        toml::from_str::<HuggingFaceConfig>("metadata_ttl = '5m'").unwrap(),
-    );
+    let hub = HuggingFace::new(toml::from_str::<HuggingFaceConfig>("metadata_ttl = '5m'").unwrap());
     let at_branch = get("/example-org/demo-model/resolve/refs%2Fpr%2F1/config.json");
     let plan = hub.unresolved(&at_branch).unwrap();
     assert_eq!(
@@ -154,7 +172,10 @@ fn without_its_revision_a_file_is_fetched_at_the_branch_for_the_metadata_ttl() {
 fn api_documents_are_mutable_compressible_and_keyed_with_their_query() {
     for (target, rewrite) in [
         ("/api/models/example-org/demo-model", false),
-        ("/api/models/example-org/demo-model/revision/main?blobs=True", false),
+        (
+            "/api/models/example-org/demo-model/revision/main?blobs=True",
+            false,
+        ),
         ("/api/datasets/o/n/revision/refs%2Fpr%2F1", false),
         ("/api/models/o/n/refs", false),
         (
@@ -230,7 +251,10 @@ fn the_hubs_file_fields_are_carried_stored_and_checked() {
         assert!(hub.stored_fields().contains(&field), "{field}");
     }
     assert!(!hub.stored_fields().iter().any(|f| f.starts_with("x-xet")));
-    assert_eq!(hub.redirect_hosts(&upstream), ["*.hf.co", "*.huggingface.co"]);
+    assert_eq!(
+        hub.redirect_hosts(&upstream),
+        ["*.hf.co", "*.huggingface.co"]
+    );
     let other = HuggingFace::new(
         toml::from_str::<HuggingFaceConfig>("upstream = 'https://hub.example.org'").unwrap(),
     );
@@ -247,7 +271,10 @@ fn the_hubs_file_fields_are_carried_stored_and_checked() {
     assert_eq!(hub.answer_checksums(&file, &weak), sums);
     // A file in git names its blob's SHA-1, which is not a digest of the bytes alone.
     let mut git = Headers::new();
-    git.append("x-linked-etag", "\"72b987fd805cfa2b58c4c8c952b274a11bfd5a00\"");
+    git.append(
+        "x-linked-etag",
+        "\"72b987fd805cfa2b58c4c8c952b274a11bfd5a00\"",
+    );
     git.append("etag", "\"72b987fd805cfa2b58c4c8c952b274a11bfd5a00\"");
     assert!(hub.answer_checksums(&file, &git).is_empty());
     assert!(hub.answer_checksums(&file, &Headers::new()).is_empty());

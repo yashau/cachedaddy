@@ -54,7 +54,8 @@ mod tests {
     #[test]
     fn xet_hashes_are_dropped_and_everything_else_kept() {
         let page = br#"[{"type":"directory","oid":"ffe7","size":0,"path":"onnx"},{"type":"file","oid":"d49e","size":90868376,"lfs":{"oid":"53aa","size":90868376,"pointerSize":133},"xetHash":"789f","path":"model.safetensors"},{"type":"file","oid":"72b9","size":612,"path":"config.json"}]"#;
-        let served: serde_json::Value = serde_json::from_slice(&without_xet(page).unwrap()).unwrap();
+        let served: serde_json::Value =
+            serde_json::from_slice(&without_xet(page).unwrap()).unwrap();
         let mut expected: serde_json::Value = serde_json::from_slice(page).unwrap();
         expected[1].as_object_mut().unwrap().remove("xetHash");
         assert_eq!(served, expected);
@@ -87,7 +88,11 @@ mod tests {
             assert_eq!(link(value, hub, base), value);
         }
         assert_eq!(
-            link("<https://huggingface.co/a>; rel=\"prev\", <https://huggingface.co/b>; rel=\"next\"", hub, base),
+            link(
+                "<https://huggingface.co/a>; rel=\"prev\", <https://huggingface.co/b>; rel=\"next\"",
+                hub,
+                base
+            ),
             "<https://cache.example.org/hf/a>; rel=\"prev\", <https://cache.example.org/hf/b>; rel=\"next\""
         );
     }

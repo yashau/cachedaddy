@@ -422,7 +422,10 @@ async fn upstream_answer(
         // A 404 whose reason is in a field the protocol stores, with a body or without one.
         ["reasoned"] => text(
             404,
-            &[("content-type", "text/plain"), ("x-sum-sha1", "EntryNotFound")],
+            &[
+                ("content-type", "text/plain"),
+                ("x-sum-sha1", "EntryNotFound"),
+            ],
             "Entry not found",
         ),
         ["reasoned-bare"] => text(404, &[("x-sum-sha1", "EntryNotFound")], ""),
@@ -1718,7 +1721,10 @@ async fn a_protocols_fields_of_a_redirect_to_another_host_are_carried_onto_its_a
     assert_eq!(h.upstream.count("/signed/away/right"), 1);
     let wrong = h.get("/i/signed/away/wrong").await;
     assert_eq!(wrong.status, 200);
-    assert!(wrong.body.is_err(), "a carried checksum is checked: {wrong:?}");
+    assert!(
+        wrong.body.is_err(),
+        "a carried checksum is checked: {wrong:?}"
+    );
     // A redirect within the upstream's own origin: the answer keeps its own fields alone.
     let near = h.get("/i/signed/near/wrong").await;
     assert_eq!((near.status, near.text().as_str()), (200, "hello world"));
@@ -1729,14 +1735,15 @@ async fn a_protocols_fields_of_a_redirect_to_another_host_are_carried_onto_its_a
 #[tokio::test]
 async fn an_upstream_404_keeps_the_protocols_stored_fields() {
     let h = Harness::new().await;
-    for (path, body) in [
-        ("/i/reasoned", "Entry not found"),
-        ("/i/reasoned-bare", ""),
-    ] {
+    for (path, body) in [("/i/reasoned", "Entry not found"), ("/i/reasoned-bare", "")] {
         for result in ["miss", "remembered"] {
             let reply = h.get(path).await;
             assert_eq!(reply.status, 404, "{path} {result}");
-            assert_eq!(reply.header("x-sum-sha1"), "EntryNotFound", "{path} {result}");
+            assert_eq!(
+                reply.header("x-sum-sha1"),
+                "EntryNotFound",
+                "{path} {result}"
+            );
             assert_eq!(reply.text(), body, "{path} {result}");
         }
         let head = Reply::read(h.send("HEAD", path, &[]).await).await;

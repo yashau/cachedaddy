@@ -27,7 +27,7 @@ path_prefix = "/hf"
 # repositories that account can read; set it from the environment as
 # CACHEDADDY_CACHE__HF_TEAM__FETCH__HEADERS__AUTHORIZATION (`Bearer hf_...`). It goes to the Hub
 # alone, never to its CDN. Client tokens are never sent upstream, so anyone the cache admits reads
-# what this account can: the cache is limited to the office network. Metadata fresh for ten
+# what this account can: the cache is limited to the internal network. Metadata fresh for ten
 # minutes.
 [[cache]]
 name = "hf-team"
