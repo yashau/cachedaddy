@@ -1955,6 +1955,7 @@ fn the_internal_listener_names_the_lease_owner_and_reads_its_secrets() {
 }
 
 #[test]
+#[cfg(all(feature = "coord-pg", feature = "blob-fs", feature = "meta-redb"))]
 fn an_ipv6_replica_advertises_a_bracketed_address() {
     let secret = "s".repeat(32);
     for (advertise, owner) in [
