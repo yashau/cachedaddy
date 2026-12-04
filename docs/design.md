@@ -5989,6 +5989,7 @@ Composer's `auth.json` and apt's `auth.conf`; curl, pip and uv match the host na
 | rubygems | Bundler | `bundle config set --global cache.example.org ci:$TOKEN` (or `BUNDLE_CACHE__EXAMPLE__ORG=ci:$TOKEN`), which Bundler sends to that host as a source or as a mirror (`Basic`) |
 | rubygems | RubyGems | the user and token in the source's URL: `gem sources --add https://ci:$TOKEN@cache.example.org/rubygems/` |
 | git | git | the user and token in the URL (`https://ci:$TOKEN@cache.example.org/git/...`, or an `insteadOf` base), or a credential helper (`git credential approve`); git answers the challenge |
+| huggingface | huggingface_hub, hf | `HF_TOKEN=$TOKEN`, which `huggingface_hub` sends as `Bearer` |
 | tuf | cosign | `cosign initialize --mirror https://ci:$TOKEN@cache.example.org/tuf` |
 
 Maven's `<server>`, in `settings.xml`'s `<servers>`, its `<id>` the mirror's:
