@@ -30,6 +30,9 @@ signing_key = "replace-me-with-48-random-bytes-in-base64-from-openssl"
 idle = "7d"
 max_size_per_repository = "40GiB"
 max_entry_size = "10GiB"
+# Uploads in progress, which eviction leaves alone, may hold half the cache and half a
+# repository's limit; a save past that is refused with the reason, and the job goes on.
+uploads_share = 50
 # Outside the global budget ([limits] max_size), since the data cannot be refetched: the cache's
 # own max_size is its budget, the sum of the repositories' shares and a tenth more. Without it
 # only the limit per repository, times the repositories, would bound the cache.
