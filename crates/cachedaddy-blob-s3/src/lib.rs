@@ -9,12 +9,16 @@
 //! - **The key layout.** Objects are at `<prefix>sha256/<2 hex>/<2 hex>/<64 hex>`
 //!   ([`Digest::object_key`]).
 //! - **Idempotent puts.** A put asks `HeadObject` first: an object already there is a no-op.
-//! - **Verification.** Every body is counted and hashed as it is read. A body up to
-//!   `part_size` is checked before its one `PutObject`; a larger one goes up as a multipart
-//!   upload in parts of `part_size`, completed only once the whole body has the right size and
-//!   digest, and aborted otherwise. S3 shows an object only once its `PutObject` or
-//!   `CompleteMultipartUpload` succeeds, so no partial object is ever visible; a put dropped
-//!   part way (cancelled) aborts its upload from a task of its own.
+//! - **Verification, once.** The core hashed the body before the put, so the store hashes
+//!   nothing: it counts every body as it is read. A body up to `part_size` goes up in one
+//!   `PutObject` signed with the digest itself as its payload hash (`direct`), so S3 checks the
+//!   bytes it receives against the blob's address; a larger one goes up as a multipart upload in
+//!   parts of `part_size`, completed only once the whole body has the right size, and aborted
+//!   otherwise. Over TLS its parts are sent as `UNSIGNED-PAYLOAD` (TLS protects them); over
+//!   plain HTTP each part is signed by its hash, so nothing on the way can change it. S3 shows
+//!   an object only once its `PutObject` or `CompleteMultipartUpload` succeeds, so no partial
+//!   object is ever visible; a put dropped part way (cancelled) aborts its upload from a task of
+//!   its own.
 //! - **Bounded memory.** The buffers of every put together come out of `upload_memory`, which
 //!   [`BlobStore::memory`] reports for the core's memory cap: a single put holds its object, a
 //!   multipart put two parts (one filling, one sending).
@@ -22,6 +26,7 @@
 //!   with 416, and a ranged body that ends short, which `object_store` passes as complete.
 
 mod config;
+mod direct;
 mod uploads;
 
 use std::fmt;
@@ -42,7 +47,6 @@ use object_store::{
     Certificate, ClientOptions, GetOptions, GetRange, ObjectStore, ObjectStoreExt as _, PutPayload,
     WriteMultipart,
 };
-use sha2::{Digest as _, Sha256};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 
 pub use config::{
@@ -78,6 +82,8 @@ pub struct S3BlobStore {
     upload_memory: u64,
     /// Units of [`MEMORY_UNIT`] bytes of `upload_memory` not held by a put.
     memory: Arc<Semaphore>,
+    /// Sends single puts signed with their digest.
+    direct: direct::Direct,
     /// Lists and aborts what crashed puts left.
     uploads: uploads::Uploads,
 }
@@ -168,21 +174,34 @@ impl S3BlobStore {
                 builder = builder.with_token(token.expose());
             }
         }
+        let client = ReqwestConnector::default()
+            .connect(&options)
+            .map_err(backend)?;
+        let bucket_url = bucket_url(&builder, config);
+        let region = builder
+            .get_config_value(&AmazonS3ConfigKey::Region)
+            .unwrap_or_else(|| "us-east-1".to_owned());
         let uploads = uploads::Uploads {
-            client: ReqwestConnector::default()
-                .connect(&options)
-                .map_err(backend)?,
-            bucket_url: bucket_url(&builder, config),
-            region: builder
-                .get_config_value(&AmazonS3ConfigKey::Region)
-                .unwrap_or_else(|| "us-east-1".to_owned()),
+            client: client.clone(),
+            bucket_url: bucket_url.clone(),
+            region: region.clone(),
             prefix: format!("{}sha256/", config.prefix),
             older_than: config.abort_uploads_after.0,
         };
+        // Only a multipart upload's parts carry a body object_store signs (a single put goes
+        // through `direct`): over TLS, `UNSIGNED-PAYLOAD`, rather than hash every part a second
+        // time; over plain HTTP the signed hash is what keeps the bytes from being changed on the
+        // way, so it stays.
         let s3 = builder
+            .with_unsigned_payload(unsigned_payload(&bucket_url))
             .with_client_options(options)
             .build()
             .map_err(backend)?;
+        let direct = direct::Direct {
+            client,
+            bucket_url,
+            region,
+        };
         let units = usize::try_from(config.upload_memory.0 / MEMORY_UNIT)
             .unwrap_or(usize::MAX)
             .min(Semaphore::MAX_PERMITS);
@@ -197,12 +216,17 @@ impl S3BlobStore {
             part_size: config.part_size.0,
             upload_memory: config.upload_memory.0,
             memory: Arc::new(Semaphore::new(units)),
+            direct,
             uploads,
         })
     }
 
+    fn key(&self, digest: Digest) -> String {
+        format!("{}{}", self.prefix, digest.object_key())
+    }
+
     fn path(&self, digest: Digest) -> Path {
-        Path::from(format!("{}{}", self.prefix, digest.object_key()))
+        Path::from(self.key(digest))
     }
 
     /// Holds `bytes` of the upload memory until the permit drops.
@@ -242,11 +266,15 @@ impl S3BlobStore {
                 chunks.push(check.take(chunk?)?);
             }
             check.finish()?;
-            self.s3
-                .put(&path, PutPayload::from_iter(chunks))
-                .await
-                .map_err(backend)?;
-            return Ok(());
+            return self
+                .direct
+                .put(
+                    &self.s3,
+                    &self.key(digest),
+                    digest,
+                    PutPayload::from_iter(chunks),
+                )
+                .await;
         }
 
         // Parts of `part_size`, or larger for an object that would need more than S3 allows.
@@ -418,12 +446,12 @@ fn bucket_url(builder: &AmazonS3Builder, config: &Config) -> String {
     }
 }
 
-/// Counts and hashes a body as it is read, refusing it as soon as it is longer than its size.
+/// Counts a body as it is read, refusing it as soon as it is longer than its size. It does not
+/// hash it: the core verified the digest before the put (`BlobStore::put`).
 struct Check {
     digest: Digest,
     size: u64,
     received: u64,
-    hasher: Sha256,
 }
 
 impl Check {
@@ -432,7 +460,6 @@ impl Check {
             digest,
             size,
             received: 0,
-            hasher: Sha256::new(),
         }
     }
 
@@ -444,7 +471,6 @@ impl Check {
                 self.digest, self.size
             )));
         }
-        self.hasher.update(&chunk);
         Ok(chunk)
     }
 
@@ -453,13 +479,6 @@ impl Check {
             return Err(Error::Invalid(format!(
                 "the body of {:?} ended after {} of {} bytes",
                 self.digest, self.received, self.size
-            )));
-        }
-        let actual = Digest::from_bytes(std::mem::take(&mut self.hasher).finalize().into());
-        if actual != self.digest {
-            return Err(Error::Invalid(format!(
-                "the body hashes to {actual:?}, not {:?}",
-                self.digest
             )));
         }
         Ok(())
@@ -493,6 +512,11 @@ async fn abort(writer: WriteMultipart) {
             "cannot abort a multipart upload; its parts stay until a bucket lifecycle rule for incomplete uploads removes them"
         );
     }
+}
+
+/// Whether requests to the bucket at `url` go over TLS, which protects a body sent unsigned.
+fn unsigned_payload(url: &str) -> bool {
+    url.starts_with("https://")
 }
 
 /// Lists the store's objects whose digest starts with `hex`, under the narrowest whole key
@@ -665,6 +689,15 @@ mod tests {
         std::fs::write(&good, ca.cert.pem()).unwrap();
         let store = S3BlobStore::open(&with_ca(&good)).unwrap();
         assert_eq!(store.memory(), 64 << 20);
+    }
+
+    #[test]
+    fn parts_go_unsigned_over_tls_only() {
+        assert!(super::unsigned_payload("https://s3.example.org/cache"));
+        assert!(super::unsigned_payload(
+            "https://cache.s3.us-east-1.amazonaws.com"
+        ));
+        assert!(!super::unsigned_payload("http://127.0.0.1:9000/cache"));
     }
 
     #[tokio::test]

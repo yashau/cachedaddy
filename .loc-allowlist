@@ -15,4 +15,3 @@
 1429 crates/cachedaddy-core/src/settings.rs
 1710 crates/cachedaddy/src/config.rs
 2102 crates/cachedaddy/src/config_tests.rs
-1104 crates/cachedaddy/src/main.rs

@@ -170,6 +170,7 @@ macro_rules! metadata_store_tests {
             concurrent_stats_flushes_sum,
             group_usage_follows_the_entries,
             concurrent_group_writers_keep_counts,
+            shared_budgets_keep_their_limit,
         );
     };
 }

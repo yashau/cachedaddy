@@ -53,14 +53,17 @@ static ONE_AT_A_TIME: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(())
 /// Ports handed out so far in this process: none is handed out twice.
 static HANDED_OUT: std::sync::Mutex<Vec<u16>> = std::sync::Mutex::new(Vec::new());
 
-/// `count` distinct ports, none handed out before in this process, each from `bind` (which
-/// returns a port and what keeps it bound). Every socket is held until all are chosen, so the
-/// system cannot hand out one port twice among them; they are released when the caller drops
-/// what is returned with them, just before Pebble binds them.
-fn distinct_ports<H>(count: usize, mut bind: impl FnMut() -> (u16, H)) -> (Vec<u16>, Vec<H>) {
-    let mut handed = HANDED_OUT
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+/// `count` distinct ports, none in `handed` (the ports handed out before; the chosen ones are
+/// added to it), each from `bind` (which returns a port and what keeps it bound). Every socket is
+/// held until all are chosen, so the system cannot hand out one port twice among them; they are
+/// released when the caller drops what is returned with them, just before Pebble binds them.
+/// Labs pass [`HANDED_OUT`]; the unit test passes a list of its own, since the Labs running
+/// beside it put real ports, which may be any it offers, into that one.
+fn distinct_ports<H>(
+    handed: &mut Vec<u16>,
+    count: usize,
+    mut bind: impl FnMut() -> (u16, H),
+) -> (Vec<u16>, Vec<H>) {
     let (mut ports, mut held) = (Vec::new(), Vec::new());
     let mut tries = 0;
     while ports.len() < count {
@@ -86,13 +89,14 @@ fn bind_loopback() -> (u16, std::net::TcpListener) {
 #[test]
 fn ports_are_never_handed_out_twice() {
     // A system handing out 40001 twice in a row, then 40001 again later.
+    let mut handed = Vec::new();
     let mut offered = [40_001_u16, 40_001, 40_002, 40_001, 40_003].into_iter();
-    let (ports, held) = distinct_ports(3, || (offered.next().unwrap(), ()));
+    let (ports, held) = distinct_ports(&mut handed, 3, || (offered.next().unwrap(), ()));
     assert_eq!(ports, [40_001, 40_002, 40_003]);
     assert_eq!(held.len(), 3);
     // Nor across calls: those three are taken for good.
     let mut again = [40_002_u16, 40_004].into_iter();
-    let (ports, _) = distinct_ports(1, || (again.next().unwrap(), ()));
+    let (ports, _) = distinct_ports(&mut handed, 1, || (again.next().unwrap(), ()));
     assert_eq!(ports, [40_004]);
 }
 
@@ -150,7 +154,13 @@ impl Lab {
         .unwrap();
         // Pebble listens on the first two; the others are where its validation would connect
         // for HTTP-01 and TLS-ALPN-01, which these tests do not use.
-        let (ports, held) = distinct_ports(4, bind_loopback);
+        let (ports, held) = distinct_ports(
+            &mut HANDED_OUT
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+            4,
+            bind_loopback,
+        );
         let listen = SocketAddr::from((Ipv4Addr::LOCALHOST, ports[0]));
         let management = SocketAddr::from((Ipv4Addr::LOCALHOST, ports[1]));
         let config = serde_json::json!({

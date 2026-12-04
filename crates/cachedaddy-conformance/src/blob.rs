@@ -2,7 +2,7 @@
 //!
 //! Every case starts from a fresh, empty store from the harness. Together they pin the trait's
 //! contract: the five operations, ranges at their edges, idempotent and concurrent puts, refusal
-//! of a body that does not match its digest or size, bounded memory for a large streamed put, and
+//! of a body that does not match its size, bounded memory for a large streamed put, and
 //! that no partial object is ever visible, during a put, after it fails, or after it is cancelled.
 
 #![allow(
@@ -279,27 +279,24 @@ pub async fn put_is_idempotent<H: BlobHarness>() {
     assert_eq!(listed(&*store, "").await, BTreeSet::from([digest]));
 }
 
-/// A body that does not hash to its digest, or is shorter or longer than its size, is refused
-/// with `Invalid`, and nothing is stored under either digest.
+/// A body shorter or longer than its size is refused with `Invalid`, and nothing is stored. (The
+/// digest is the core's to verify, once, as the bytes arrive: a store need not hash the body.)
 pub async fn mismatches_are_rejected<H: BlobHarness>() {
     let harness = H::new().await;
     let store = harness.store();
     let object = data(50_000, 4);
     let actual = sha256(&object);
-    let claimed = sha256(b"something else");
     let size = len(&object);
     let cases = [
-        (claimed, size, "a body with another digest"),
-        (actual, size + 1, "a body shorter than its size"),
-        (actual, size - 1, "a body longer than its size"),
+        (size + 1, "a body shorter than its size"),
+        (size - 1, "a body longer than its size"),
     ];
-    for (digest, size, what) in cases {
-        let result = store.put(digest, size, body_of(&object, 8 * 1024)).await;
+    for (size, what) in cases {
+        let result = store.put(actual, size, body_of(&object, 8 * 1024)).await;
         assert!(
             matches!(result, Err(Error::Invalid(_))),
             "{what} gave {result:?}, not Invalid"
         );
-        assert_absent(&*store, claimed, &format!("after {what}")).await;
         assert_absent(&*store, actual, &format!("after {what}")).await;
     }
     // The refusals left nothing in the way of a correct put.

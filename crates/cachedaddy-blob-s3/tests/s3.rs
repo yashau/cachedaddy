@@ -123,11 +123,20 @@ async fn a_failed_or_cancelled_multipart_put_aborts_its_upload() {
         assert_eq!(store.head(digest).await.unwrap(), None);
     }
 
-    // A whole body that hashes to another digest, and one that ends early.
+    // A single put whose body hashes to another digest: the server checks the body against the
+    // digest the request is signed with, and refuses it. (Nothing hashes a multipart body again:
+    // the core verified it.)
+    let small = data(1000, 4);
     let other = sha256(b"something else");
-    let result = store.put(other, size, body_of(&object, 1 << 20)).await;
-    assert!(matches!(result, Err(Error::Invalid(_))), "{result:?}");
-    assert_no_uploads_left(&scratch, "after a mismatched digest").await;
+    let result = store
+        .put(other, small.len() as u64, body_of(&small, 256))
+        .await;
+    assert!(
+        matches!(&result, Err(Error::Invalid(message)) if message.contains("does not hash to its digest")),
+        "{result:?}"
+    );
+    assert_eq!(store.head(other).await.unwrap(), None);
+    // A body that ends early.
     let result = store
         .put(digest, size, body_of(&object[..8 << 20], 1 << 20))
         .await;
