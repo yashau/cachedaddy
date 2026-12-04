@@ -6,7 +6,7 @@ use tokio::io::AsyncWriteExt as _;
 use tokio::net::TcpSocket;
 
 use super::*;
-use crate::body::Body;
+use crate::body::{Body, RequestBody};
 
 /// Answers every request with `0` bytes of `x`.
 #[derive(Debug)]
@@ -16,7 +16,7 @@ impl Service for Fixed {
     fn call(
         &self,
         _conn: &Conn,
-        _request: http::Request<Incoming>,
+        _request: http::Request<RequestBody>,
     ) -> BoxFuture<'static, Response> {
         let body = Body::full(vec![b'x'; self.0]);
         Box::pin(async move { http::Response::new(body) })

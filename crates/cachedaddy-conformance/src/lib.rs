@@ -110,6 +110,7 @@ macro_rules! blob_store_tests {
             mismatches_are_rejected,
             concurrent_puts_of_one_digest,
             no_partial_object_is_visible,
+            local_files,
         );
 
         /// Runs `large_put_child` alone in a child process, so its memory is measured with no

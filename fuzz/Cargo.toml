@@ -65,6 +65,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "h1"
+path = "fuzz_targets/h1.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "headers"
 path = "fuzz_targets/headers.rs"
 test = false
