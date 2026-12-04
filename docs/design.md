@@ -52,7 +52,7 @@ registry line. Nothing in the core changes.
 
 | Trait | Plugins | The core guarantees | A plugin must |
 |---|---|---|---|
-| Protocol | oci, apt, rpm, apk, npm, pypi, maven, go, crates, composer, http, git, actions, tuf, helm, nuget | routing, access, storage, coalescing, freshness bookkeeping, revalidation, stale-on-failure, ranges, eviction, stats, metrics; every response streamed | map a request to a cache key, a class (immutable, mutable with TTL, synthesised, pass-through, write) and an upstream request; give expected digests where known; rewrite or synthesise documents (pure, bounded by the memory cap); plan a request from another cached document (`Class::Dependent`: `dependency`, `resolve`, and `unresolved` for a plan without it); parse a client write and word what came of it (`Class::Write`: `write_call`, `write_answer`, `streams_body`); name its stats group; optionally set its negative TTL, name an upstream's redirect hosts (`redirect_hosts`), keep a POST through a 301 or 302 (`redirect_keeps_post`), answer an upstream's token challenge (`token_request`, `token`, `token_scope`), revalidate by `HEAD` (`head_validator`), record an object under its digest too (`digest_key`), answer an upstream's final 401 or 403 (`upstream_refused`), keep upstream fields of its own with an entry (`stored_fields`), keep the cache's upstream fields from an upstream they do not belong to (`upstream_credentials`), name the digests (SHA-256, SHA-1, SHA-512) a request, an answer or another document of the cache gives (`request_checksums`, `answer_checksums`, `checksum_documents`, `document_checksums`), word the core's errors (`error_document`), the `Cache-Control` clients get (`cache_control`), which documents may travel coded (`compressible`) and which upstream fields mark an older answer (`kept_headers`, `older`); for a minimum release age, say what a request is (`aged`), read release times (`release_times`), write a listing without held versions (`withhold`), the status a held version is refused with (`withheld_status`) and package names' normal form (`package_name`); describe how clients use it, for the documents a deployment serves about itself (`describe`, see *Self-description*); never touch storage or the network directly |
+| Protocol | oci, apt, rpm, apk, npm, pypi, maven, go, crates, composer, rubygems, http, git, actions, tuf, helm, nuget | routing, access, storage, coalescing, freshness bookkeeping, revalidation, stale-on-failure, ranges, eviction, stats, metrics; every response streamed | map a request to a cache key, a class (immutable, mutable with TTL, synthesised, pass-through, write) and an upstream request; give expected digests where known; rewrite or synthesise documents (pure, bounded by the memory cap); plan a request from another cached document (`Class::Dependent`: `dependency`, `resolve`, and `unresolved` for a plan without it); parse a client write and word what came of it (`Class::Write`: `write_call`, `write_answer`, `streams_body`); name its stats group; optionally set its negative TTL, name an upstream's redirect hosts (`redirect_hosts`), keep a POST through a 301 or 302 (`redirect_keeps_post`), answer an upstream's token challenge (`token_request`, `token`, `token_scope`), revalidate by `HEAD` (`head_validator`), record an object under its digest too (`digest_key`), answer an upstream's final 401 or 403 (`upstream_refused`), keep upstream fields of its own with an entry (`stored_fields`), keep the cache's upstream fields from an upstream they do not belong to (`upstream_credentials`), name the digests (SHA-256, SHA-1, SHA-512) a request, an answer or another document of the cache gives (`request_checksums`, `answer_checksums`, `checksum_documents`, `document_checksums`), word the core's errors (`error_document`), the `Cache-Control` clients get (`cache_control`), which documents may travel coded (`compressible`) and which upstream fields mark an older answer (`kept_headers`, `older`); for a minimum release age, say what a request is (`aged`), read release times (`release_times`), write a listing without held versions (`withhold`), the status a held version is refused with (`withheld_status`), the `ETag` of a listing it wrote, for clients that check one (`written_etag`) and package names' normal form (`package_name`); describe how clients use it, for the documents a deployment serves about itself (`describe`, see *Self-description*); never touch storage or the network directly |
 | Blob store | fs, s3 | calls `put` only with a verified hash and the exact bytes; never reads an object it has not committed | the five operations in *Blob store*; idempotent `put`; check each body against its digest and size; never show a partial object; ranged reads; durable once `put` returns |
 | Metadata store | redb, postgres | reference-changing writes go through one call each; touches arrive in batches | atomic transactions over entries, blobs and counts; the eviction queries and `evict` returning what it dropped; reconciliation's `known_blobs` and `adopt_orphans`; per cache its entries and per stats group its bytes and entries, kept with the entries (stats, Actions, ACME and export queries join with those features); safe for concurrent callers; report the memory it keeps (`memory`), counted in the cap |
 | Coordination | in-process, postgres | asks for a lease before an upstream fetch, renews it while fetching and releases the latest renewal when the fetch ends (also when it is stopped at shutdown) | grant at most one live lease per key; expire leases of a dead owner, by one clock for every replica; give every grant a fencing token larger than any before it for the key, and renew or release only by key and token; report the owner's address |
@@ -1518,7 +1518,7 @@ every client and tool behind it at once.
 | `packages` | `{}` | an age of its own per package, which wins over `exempt` and `age`; `0ms` exempts one |
 
 `[min_age]` takes `age` and `mode`, and applies to every cache whose protocol supports a minimum
-release age (npm, PyPI, crates, Go and Composer); a protocol without release times (OCI, apt,
+release age (npm, PyPI, crates, Go, Composer and RubyGems); a protocol without release times (OCI, apt,
 TUF, git, the generic cache) ignores it. Names are matched in the protocol's own normal form
 (`Protocol::package_name`: a Python project's PEP 503 form, a crate's lowercase), the
 configuration's names put in it too. It reloads with SIGHUP, like the rest of a cache.
@@ -1563,8 +1563,10 @@ digest of the document it came from, that document's fetch time and when its fir
 matures (`cachedaddy-*` fields, never served). A request is served from it with two index lookups
 while the document is fresh, still the one it was made from, and nothing held has matured; past
 that the document is read again (revalidated if stale), and an unchanged one renews the filtered
-entry, while a changed one, or a maturity passed, makes it again. Its `ETag` is its digest, so a
-client's `If-None-Match` gets 304 until its bytes change; its `Last-Modified` is when its bytes
+entry, while a changed one, or a maturity passed, makes it again. Its `ETag` is its digest, or
+the protocol's own for clients that check the bytes against it (`Protocol::written_etag`: a
+RubyGems info file's MD5, as Bundler 2.4 checks it), so a client's `If-None-Match` gets 304 until
+its bytes change; its `Last-Modified` is when its bytes
 last changed (kept across remakes that come out the same), so a client asking with
 `If-Modified-Since` (Composer) also sees a version that matured while the document stayed the
 same. It is fresh (`Cache-Control: max-age`) no longer than the document, nor past the first
@@ -1598,6 +1600,7 @@ back), and `result` `filtered` or `withheld`.
 | crates | index files (`pubtime` per line) | crate files, by the index file | lines dropped byte for byte; yanked lines judged like the rest; a line without `pubtime` is held |
 | Go | `@v/list` (each version's `.info`, from the newest down to the newest release old enough), `@latest` (its own `Time`; when held, retargeted to the newest version left from the list), a query's `.info` | a canonical version's `.info`, `.mod` and `.zip`, by its `.info`; a pseudo-version by the time in its name | 403 for anything held; a pseudo-version is held like a release (a commit made an hour ago is as new as a tag); `Time` is the commit's; versions below the newest old release are listed undated and judged only when asked for |
 | Composer | `/p2/<vendor>/<name>.json` (each version's `time`) | dist mirror requests, by the metadata file | expanded, filtered and minified again (composer/metadata-minifier's format); dev versions (`~dev.json`, branches) not judged (the owner's decision, 2026-11-30): a branch is not a release, and its `time` is only its last commit's; Composer fetches a refused archive from `dist.url` itself, so the listing filter is what holds it back |
+| RubyGems | `/info/<gem>` (each line's `created_at`, the compact index's version 2 format) | gems and gemspecs, by the info file | judged per line, so each platform of a version on its own; lines dropped byte for byte; the written file's `ETag` is its MD5 and its `Repr-Digest` its SHA-256, which Bundler checks; `/versions` is served as upstream wrote it (filtering it would need every gem's info file, and would break its appends), so its MD5 for a gem with a held version differs from the info file served and Bundler asks for that file again on each run (304); a line without `created_at` (a server of the version 1 format) is held, where Bundler's own cooldown lets it through |
 
 **On the test VMs** (`tests/e2e/min-age.sh`, 2026-11-30, a 3-day age, the AWS SDKs): through the
 cache with the policy npm and pnpm resolved `@aws-sdk/client-s3` 3.1178.0 (released 2026-11-25)
@@ -1612,7 +1615,7 @@ itself too: without the cache's policy it resolved 3.1179.0, not the newest, unt
 
 **Limits.** Times come from the registry and are unsigned; a registry that lies about them
 defeats the policy, and one that gives none (an HTML-only Python index, a cargo registry without
-`pubtime`) cannot be judged and holds everything. Go's time is a commit's, not the tag's push. A
+`pubtime`, a gem server without `created_at`) cannot be judged and holds everything. Go's time is a commit's, not the tag's push. A
 client that fetches an archive from its origin itself (Composer falls back to a package's
 `dist.url` when the mirror refuses it) is out of the cache's reach; the listing filter keeps a
 resolution from choosing it.
@@ -1702,6 +1705,7 @@ grouping for stats (package, image, module...). Defaults below are configurable 
 | go | canonical `.info/.mod/.zip`, sumdb tiles and lookups | lists, `@latest`, queries, sumdb `latest` (10 min); 404s (1 min) | `/sumdb/<name>/supported` (see *Go modules*) |
 | crates | crate files, verified by the `cksum` in their path | `config.json`, index files (1 min) | `config.json` rewritten (`dl`, `api`; see *crates*) |
 | composer | dists (GitHub archives by commit, from codeload; others verified by their `shasum`), asked of the cache as the preferred dist mirror and planned from `/p2/` | `packages.json`, `/p2/`, filter lists (10 min); 404s (1 min) | `packages.json`, with the cache as dist mirror (see *Composer*) |
+| rubygems | gems (verified by their info file's `checksum`), gemspecs | `/info/<gem>` (1 min); `/versions`, `/names`, the Marshal indexes (5 min); all served by range, never coded | none (see *RubyGems*) |
 | apk | packages | `APKINDEX.tar.gz` (2 min), ordered upstream failover | none |
 | git | none: a pack for wants and no haves is keyed by its request, mutable (1 h, see *git*) | `info/refs`, v2 `ls-refs` (1 min); clone-shaped packs (1 h); other `upload-pack` requests forwarded | none |
 | actions | committed entries (written by CI, never refetched; see *GitHub Actions cache*) | none | twirp answers and signed URLs; job tokens verified |
@@ -3376,6 +3380,143 @@ reaches GitHub's API.
   `codeload.github.com/<owner>/<repo>/legacy.zip/<commit>`, which serves the archive for any
   case of the names.
 
+## RubyGems
+
+`cachedaddy-proto-rubygems`, `type = "rubygems"`: a read-only pull-through cache of a gem server
+as Bundler and RubyGems read it, RubyGems.org by default. The compact index (the RubyGems guides,
+*Compact Index API*) is what both clients resolve with; gems are fetched by file name. The plugin
+is pure classification; the core does ranges, revalidation, stale on failure, coalescing,
+negative caching and verification. [examples/rubygems.toml](examples/rubygems.toml) is a
+complete configuration, checked by `check-config` in the tests.
+
+| Key | Default | Meaning |
+|---|---|---|
+| `upstream` | `https://rubygems.org` | the gem server, as a Gemfile's `source` names it (`http` or `https`, a host, an optional path; no query, fragment or credentials) |
+| `index_ttl` | `1m` | how long a gem's `/info/<gem>` is fresh before it is revalidated (RubyGems.org's own `max-age=60`) |
+| `full_index_ttl` | `5m` | how long `/versions`, `/names` and the Marshal indexes are fresh before they are revalidated |
+| `negative_ttl` | `1m` | how long an upstream 404 or 410 is remembered; the core's `fetch.negative_ttl` overrides it |
+
+A private server's credentials go in the core's `fetch.headers` (`authorization = "Basic
+<base64 of user:key>"`), sent to the upstream's origin only; anyone the cache admits reads what
+they can, so such a cache needs an `allow` list or auth.
+
+**Clients.** Each client's own setting, unchanged:
+- Bundler, every Gemfile at once: `bundle config set --global mirror.https://rubygems.org
+  https://<cache>/rubygems/` (Bundler's *bundle config*, mirrors of gem sources). The Gemfile and
+  `Gemfile.lock` keep naming RubyGems.org, so a lockfile is the same with and without the cache.
+- Bundler, one Gemfile: `source "https://<cache>/rubygems/"` (the lockfile then names the cache).
+- RubyGems: `gem sources --add https://<cache>/rubygems/ --remove https://rubygems.org/`, which
+  loads the source's list of released gems before adding it (`Gem::Source#load_specs`).
+- With client auth: `bundle config set --global <cache host> ci:$TOKEN` (Bundler's credentials for
+  gem sources, also used for a mirror), and `https://ci:$TOKEN@<cache>/rubygems/` for RubyGems.
+
+**Requests.** A gem's name, and a file's name, may hold what RubyGems allows in a name
+(`[A-Za-z0-9._-]`); never `.` or `..`. The query is dropped. Any other path is 404 and anything
+but `GET` and `HEAD` 405 (`gem push`, `gem yank`, owner changes: R43), never asked upstream.
+
+| Request | Class | Upstream |
+|---|---|---|
+| `/versions` | mutable (`full_index_ttl`), uncoded | `<upstream>/versions` |
+| `/info/<gem>` | mutable (`index_ttl`), uncoded; stats group the gem | `<upstream>/info/<gem>` |
+| `/names`, `/specs.4.8.gz`, `/latest_specs.4.8.gz`, `/prerelease_specs.4.8.gz` | mutable (`full_index_ttl`) | the same path |
+| `/gems/<name>-<version>[-<platform>].gem` | immutable, verified against the info file's `checksum` | the same path |
+| `/quick/Marshal.4.8/<name>-<version>[-<platform>].gemspec.rz` | immutable | the same path |
+
+**Ranges, validators and digests.** `/versions` lists every gem's versions with the MD5 of its
+info file; RubyGems.org's is 24 MB, appended to as gems are released and rewritten each month.
+`/info/<gem>` is appended to as versions are released and rewritten on a yank. A client keeps
+both and asks for what was added with `Range: bytes=<its size - 1>-` and `If-None-Match` (the
+guide, *Fetching and Caching*; Bundler's compact index updater):
+- The cache serves each from its own copy, `206` for the range, `304` when the `ETag` matches,
+  `416` for a copy longer than its own (Bundler then asks for the whole file). Never coded: a
+  range of one coding is not a range of another, so a coded document is served whole, which
+  would cost Bundler the whole file on every update.
+- The `ETag` is upstream's, the MD5 of the file. Bundler 2.4 (Ubuntu 24.04's) takes it for that:
+  after an update it compares the file's MD5 with it, and refuses the file when they differ
+  twice.
+- `Repr-Digest` (RFC 9530, the whole file's SHA-256, on a `206` too) and RubyGems.org's older
+  `Digest` are kept with the entry (`Protocol::stored_fields`) and served. Bundler 2.5 and later
+  check the appended file against it, and without it throw the append away and fetch the whole
+  file again: 24 MB for every update of `/versions`.
+
+The cache fetches each whole: a revalidation that finds `/versions` changed costs 24 MB, which
+`full_index_ttl` bounds (five minutes: at most a dozen an hour, however many clients). A newly
+released version shows through `/versions` at most that late; a client that asks for its gem's
+info file sees it within `index_ttl`. The two need not agree: Bundler reads `/versions` for the
+MD5 of each info file, fetches the info files whose MD5 differs from its own copy's, and checks
+each against its own `ETag` and digest, never against `/versions`.
+
+**Gem files.** A file is `<name>-<version>[-<suffix>].gem`, the suffix a platform
+(`x86_64-linux-gnu`, `java`) or a content address (8 to 64 hex digits of the gem's SHA-256).
+The info file's lines name `<version>[-<suffix>]` and split it at the first `-`, so a version has
+none; a name may hold `-` and digits. The file name is split at each `-` before a digit whose
+rest is a version (digits, then dot-separated letters and digits) followed by nothing, a content
+address or a platform; the likeliest first: a suffix that is surely a platform (its first segment
+a CPU or OS RubyGems knows: `x86_64`, `arm64`, `java`, `universal`...) or none, then the shortest
+name. So `bootstrap-4-rails-4.0.0` is gem `bootstrap-4-rails` and `ffi-1.17.0-arm64-darwin-23` gem
+`ffi`. The likeliest split names the stats group and, under a minimum release age, the info file
+that dates it.
+
+**Integrity.** A gem is verified against the `checksum` (SHA-256 of the `.gem`) its version's
+line gives in its gem's info file, which the core reads beside the fetch
+(`Protocol::checksum_documents`): the likeliest split's info file, fetched through the cache when
+it is not cached (Bundler reads it before any gem, so it usually is), then the other splits'
+only when cached. A gem that does not match is never stored, and its client's body is cut
+short. A gemspec has no published digest; the client reads it as Marshal data and the gem
+itself is verified.
+
+**Minimum release age.** See *Minimum release age*: each info file line is dated by its
+`created_at` (the compact index's version 2 format, which RubyGems.org serves for every
+version), and an info file is served without the held lines, every other byte kept, with its own
+MD5 as `ETag` (`Protocol::written_etag`) and its own `Repr-Digest`, so both Bundler 2.4 and later
+versions accept it. A held version's gem and gemspec are 404. `/versions` and the Marshal
+indexes are served as upstream wrote them.
+
+**On the test VMs** (`tests/e2e/rubygems.sh`, 2026-12-04; Ubuntu 26.04's Ruby 3.3.8, Bundler
+2.6.7, RubyGems 3.6.7; a Gemfile of Rails 8.1, Puma, sqlite3, Sidekiq and rspec-rails: 75 gems,
+16 MB):
+- Direct from RubyGems.org, `bundle install` took 35.6 s. Through the cache as Bundler's mirror,
+  cold 44.0 s with 379 upstream requests (41 MB: `/versions`, 303 info files, 75 gems), warm 0
+  upstream requests; the `Gemfile.lock` and every `.gem`'s sha256 equal to the direct run's, and
+  the same with the cache as the Gemfile's `source`. The install's time is Bundler building
+  native extensions on the client, not the cache.
+- Sixteen cold runs at once, each with its own Bundler home and path, resolving and downloading
+  as `bundle install` does (`bundle cache --no-install`; sixteen extension builds at once do not
+  fit the 2-vCPU, 4 GB client, nor do sixteen Bundlers, at about 265 MB each holding the parsed
+  `/versions`: its OOM killer took three of them after their downloads): 46.4 s, 6,064
+  requests, 4,051 coalesced, 379 upstream fetches for 379 distinct objects, every run's gems
+  equal to the direct run's.
+- One Bundler home installing twice: the second asked `/versions` with its `ETag` (304) and took
+  2.3 s. `/versions` by range from its last byte: 206 with the whole file's `Repr-Digest`; its
+  `ETag` the file's MD5.
+- `gem sources --add` and `gem install rack` through the cache, the gem equal to RubyGems.org's;
+  `gem push` refused with the cache's message, push and yank 405, a missing gem 404.
+- A 3-day `[min_age]`: aws-sdk-core 3.273.0 (released within the three days) left out of its
+  info file, whose `ETag` is still its MD5; `bundle lock` resolved 3.272.0, a pin of 3.273.0
+  failed ("Could not find gem"), and its `.gem` was 404.
+
+**Checked** (2026-12-04):
+- The RubyGems guides, *Compact Index API* (https://guides.rubygems.org/rubygems-org-compact-index-api/):
+  the three endpoints and their formats, `ETag` and `If-None-Match`, `Range`, `Repr-Digest` of the
+  whole file on a partial answer, `Digest` deprecated, `/versions` append-only within a month,
+  info files rewritten on a yank, `checksum` the SHA-256 of the `.gem`, `created_at` in format
+  version 2, the first `-` of `VERSION[-SUFFIX]` splitting the suffix off.
+- The guides' glossary (content-addressable gem: `name-version-<SHA-256 prefix>.gem`) and
+  *How to delay new gem versions with cooldown* (versions without `created_at`).
+- Bundler and RubyGems sources (rubygems/rubygems): the compact index client's updater (the
+  range from the copy's size minus one, `If-None-Match`, a `206` appended and checked against
+  `Repr-Digest` or `Digest`, else the whole file asked for; in Bundler 2.4, against the `ETag` as
+  MD5, retried once and then refused), its cache (an info file fetched when its MD5 in
+  `/versions` differs from the copy's), Bundler's downloader (a `416` retried without `Range`, a
+  404 a fallback error), Bundler's `Source::Rubygems::Remote` (a mirror gets the credentials
+  configured for its own host), its *bundle config* manual (*Mirrors of gem sources*,
+  *Credentials for gem sources*), and RubyGems' `Gem::Source` (`/versions` then `info/`, the
+  Marshal indexes without a compact index).
+- RubyGems.org's answers: `/versions` (24 MB, `text/plain`, `ETag` the MD5, `Repr-Digest` and
+  `Digest`, `Accept-Ranges`, `206` with `Content-Range`, never gzip even when asked), `/info/rack`
+  and `/info/nokogiri` (every line with `created_at`, platforms as suffixes), `/names`,
+  `/specs.4.8.gz` (6.4 MB), `/gems/rack-3.1.8.gem` (served directly, `max-age=31536000`).
+
 ## git
 
 `cachedaddy-proto-git`, `type = "git"`: clone and fetch through the cache over git's smart HTTP,
@@ -4688,6 +4829,8 @@ Composer's `auth.json` and apt's `auth.conf`; curl, pip and uv match the host na
 | go | go | `~/.netrc` (go's default `GOAUTH=netrc`): `machine cache.example.org login ci password $TOKEN`, the port included when there is one; go sends credentials only over HTTPS |
 | crates | cargo | the cache's `auth_required = true`; `.cargo/config.toml`: `[registries.cache] index = "sparse+https://cache.example.org/crates/"`, `[source.crates-io] replace-with = "cache"`, `[registry] global-credential-providers = ["cargo:token"]`; and `CARGO_REGISTRIES_CACHE_TOKEN=$TOKEN` (or `cargo login --registry cache`). cargo asks for `config.json` without the token, takes the 401, and sends the token from then on |
 | composer | Composer | `auth.json` (or `COMPOSER_AUTH`): `{"bearer": {"cache.example.org": "$TOKEN"}}`, or `{"http-basic": {"cache.example.org": {"username": "ci", "password": "$TOKEN"}}}` |
+| rubygems | Bundler | `bundle config set --global cache.example.org ci:$TOKEN` (or `BUNDLE_CACHE__EXAMPLE__ORG=ci:$TOKEN`), which Bundler sends to that host as a source or as a mirror (`Basic`) |
+| rubygems | RubyGems | the user and token in the source's URL: `gem sources --add https://ci:$TOKEN@cache.example.org/rubygems/` |
 | git | git | the user and token in the URL (`https://ci:$TOKEN@cache.example.org/git/...`, or an `insteadOf` base), or a credential helper (`git credential approve`); git answers the challenge |
 | tuf | cosign | `cosign initialize --mirror https://ci:$TOKEN@cache.example.org/tuf` |
 
@@ -6165,7 +6308,7 @@ removed with a `RequestHeaderModifier` filter (`remove: ["X-Forwarded-Host"]`).
 | `cachedaddy-conformance` | the shared test suite for each trait |
 | `cachedaddy-core` | listeners, router, request pipeline, admin endpoints, metrics, the fetcher (coalescer, upstream client, spool, freshness, hot index, memory budget, touches), the pins, the evictor with the built-in policies, the orphan sweep and startup reconciliation, the in-process coordinator, the stats history, and the `Certificates` resolvers listeners take |
 | `cachedaddy-acme` | ACME: the manager (one task per certificate), orders, the DNS lookups around a challenge, its state in the metadata store; in every build, beside the core |
-| `cachedaddy-proto-{http,oci,apt,rpm,apk,npm,pypi,maven,go,crates,composer,git,actions,tuf,helm,nuget}` | protocol plugins, one per ecosystem |
+| `cachedaddy-proto-{http,oci,apt,rpm,apk,npm,pypi,maven,go,crates,composer,rubygems,git,actions,tuf,helm,nuget}` | protocol plugins, one per ecosystem |
 | `cachedaddy-mirror` | what the mirror-by-path protocols (apt, rpm, apk) share: repository paths, upstream lists, path allowlists, request paths, proxy-mode matching |
 | `cachedaddy-blob-{fs,s3}` | blob stores |
 | `cachedaddy-meta-{redb,pg}` | metadata stores |
@@ -6309,6 +6452,7 @@ docs.rs page or repository. Only what is listed here was verified.
 | opendal | 0.59.5 (2026-10-18) | fs and s3 services, `read_with().range()`, chunked concurrent writers; docs.rs build of 0.59.5 failed | alternative |
 | sha2 | 0.11.2 (2026-11-25) | RustCrypto, maintained; `Sha256`, `Sha512` | SHA-256, and SHA-512 for an expected digest in it; built with `opt-level = 3` in test builds too, where unoptimised hashing is slow |
 | sha1 | 0.11.0 (2026-03-27), already in the build through sqlx | RustCrypto, the same `Digest` trait as sha2 | SHA-1, only for an expected digest in it (Maven's `x-checksum-sha1`, npm's older `integrity`) |
+| md-5 | 0.11.0 (2026-03-27), MIT or Apache-2.0, already in the build through sqlx and object_store | RustCrypto, the same `Digest` trait as sha2 | MD5, only for the `ETag` of a RubyGems info file written without its held versions, which Bundler 2.4 checks as the file's MD5; never for integrity |
 | tokio-util | 0.7.20 (2026-10-09) | `io::ReaderStream::with_capacity` turns an `AsyncRead` into a stream of `Bytes`; `io::StreamReader` the reverse | ranged reads of the filesystem store; the coders of compressible documents |
 | serde_json | 1.0.154 (2026-10-11) | serde's JSON, one value per call (`to_writer`, `from_str`) | the metadata dump |
 | tempfile | 3.27.0 (2026-03-11) | `tempdir()` under `TMPDIR`, removed on drop; `tempfile_in(dir)`, a file unlinked at once (`O_TMPFILE` on Linux) | test directories; spool files |
