@@ -3,6 +3,8 @@
 //! request, when its response body ends.
 
 mod addr;
+mod record;
+mod trace;
 
 use std::net::IpAddr;
 use std::sync::{Arc, RwLock};
@@ -16,19 +18,20 @@ use http_body_util::{BodyExt as _, LengthLimitError, Limited};
 use opentelemetry::KeyValue;
 use tokio::time::Instant;
 use tracing::field::Empty;
-use tracing::{Instrument as _, Span, error, info, info_span, warn};
+use tracing::{Instrument as _, Span, error, info_span, warn};
 
 use crate::auth::{self, Failures};
-use crate::body::{Body, RequestBody, Tap};
+use crate::body::{Body, RequestBody};
 use crate::forwarded;
 use crate::handler::{Handler, MinAgeNote, Outcome, Response, Served, Verbatim};
 use crate::listener::{Conn, Service, Settings};
-use crate::metrics::{Count, Metrics, Point};
+use crate::metrics::Metrics;
 use crate::net::allowed;
 use crate::route::{Authority, Route, RouteTable};
 use crate::settings::AuthFailures;
-use crate::stats::Finished;
-use crate::telemetry::{self, SPANS};
+use crate::telemetry::SPANS;
+
+use trace::trace_context;
 
 /// The route table every client listener reads; a reload replaces it whole.
 pub(crate) type SharedRoutes = Arc<RwLock<Arc<RouteTable>>>;
@@ -696,71 +699,6 @@ fn headers(map: &HeaderMap) -> Headers {
     headers
 }
 
-/// The request's trace context: the W3C `traceparent`'s trace id, parent span and sampled flag
-/// when it has a valid one, so the access line and the spans join the caller's trace; else a
-/// new random trace id.
-struct TraceContext {
-    id: String,
-    parent: Option<String>,
-    sampled: Option<bool>,
-}
-
-/// Looked up by name, not by a string parsed into one on each request.
-static TRACEPARENT: http::HeaderName = http::HeaderName::from_static("traceparent");
-
-fn trace_context(headers: &HeaderMap) -> TraceContext {
-    let given = headers
-        .get(&TRACEPARENT)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|value| {
-            let mut fields = value.split('-');
-            let version = fields.next()?;
-            let id = fields.next()?;
-            let parent = fields.next()?;
-            let flags = fields.next()?;
-            let hex = |s: &str, len: usize| {
-                s.len() == len && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-            };
-            (hex(version, 2)
-                && version != "ff"
-                && hex(id, 32)
-                && id.bytes().any(|b| b != b'0')
-                && hex(parent, 16)
-                && parent.bytes().any(|b| b != b'0')
-                && hex(flags, 2))
-            .then(|| TraceContext {
-                id: id.to_owned(),
-                parent: Some(parent.to_owned()),
-                sampled: u8::from_str_radix(flags, 16).ok().map(|f| f & 1 == 1),
-            })
-        });
-    given.unwrap_or_else(|| TraceContext {
-        id: hex_id([telemetry::random(), telemetry::random()]),
-        parent: None,
-        sampled: None,
-    })
-}
-
-/// `parts` as 32 lowercase hex digits, as `{:016x}{:016x}` writes them.
-fn hex_id(parts: [u64; 2]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut id = String::with_capacity(32);
-    for part in parts {
-        for shift in (0..16).rev() {
-            id.push(char::from(
-                HEX[usize::try_from(part >> (shift * 4) & 0xf).unwrap_or(0)],
-            ));
-        }
-    }
-    id
-}
-
-/// The request's trace id (see [`trace_context`]).
-#[cfg(test)]
-fn trace_id(headers: &HeaderMap) -> String {
-    trace_context(headers).id
-}
-
 /// A plan's class, as the request span's `cachedaddy.class` names it.
 fn class_name(class: &cachedaddy_api::Class) -> &'static str {
     use cachedaddy_api::Class;
@@ -834,27 +772,6 @@ impl Record {
     }
 }
 
-/// Milliseconds since the Unix epoch, for an access line.
-fn unix_ms(at: std::time::SystemTime) -> Option<u64> {
-    let since = at.duration_since(std::time::UNIX_EPOCH).ok()?;
-    u64::try_from(since.as_millis()).ok()
-}
-
-/// The result of a request whose client left before the response head.
-const CLIENT_GONE: &str = "client_gone";
-
-impl Drop for Record {
-    fn drop(&mut self) {
-        if !self.written {
-            self.outcome = Some(Outcome {
-                result: CLIENT_GONE,
-                upstream: None,
-            });
-            self.finished(false);
-        }
-    }
-}
-
 /// The `http.request.method` value: known methods by name, the rest `_OTHER`, as the semantic
 /// conventions say, so a client cannot mint new series.
 fn method_attribute(method: &str) -> &'static str {
@@ -867,150 +784,9 @@ fn method_attribute(method: &str) -> &'static str {
         .unwrap_or("_OTHER")
 }
 
-impl Tap for Record {
-    fn sent(&mut self, len: usize) {
-        self.bytes += len as u64;
-    }
-
-    fn finished(&mut self, complete: bool) {
-        if std::mem::replace(&mut self.written, true) {
-            return;
-        }
-        // HTTP/1 stops polling a body once its `Content-Length` is sent, so it never sees the
-        // end: a body that sent that many bytes went out whole.
-        let complete = complete || self.length.is_some_and(|length| self.bytes == length);
-        let elapsed = self.started.elapsed();
-        let cache = self.cache.as_ref().map(|route| route.name.as_str());
-        // A handler that does not say what it did.
-        let result = self.outcome.map_or("unknown", |outcome| outcome.result);
-        let upstream_ms = self
-            .outcome
-            .and_then(|outcome| outcome.upstream)
-            .map(|upstream| upstream.as_secs_f64() * 1000.0);
-        let served = self.served.as_ref();
-        let key = served.map(|served| served.key.as_str());
-        let fetched_at_ms = served.and_then(|served| unix_ms(served.fetched_at?));
-        let stale_fetched_at_ms = served.and_then(|served| unix_ms(served.stale_fetched_at?));
-        let span = &self.span;
-        if !span.is_disabled() {
-            let method = method_attribute(&self.method);
-            match cache {
-                Some(cache) => span.record("otel.name", format!("{method} {cache}")),
-                None => span.record("otel.name", method),
-            };
-            span.record("http.response.status_code", self.status);
-            span.record("http.response.body.size", self.bytes);
-            span.record("cachedaddy.result", result);
-            span.record("cachedaddy.complete", complete);
-            match self.status {
-                Some(status) if status >= 500 => {
-                    span.record("error.type", status.to_string());
-                    span.record("otel.status_message", format!("answered {status}"));
-                }
-                Some(_) => {}
-                None => {
-                    span.record("error.type", CLIENT_GONE);
-                    span.record("otel.status_message", "the client left before the response");
-                }
-            }
-        }
-        let entered = span.enter();
-        info!(
-            target: "cachedaddy::access",
-            method = self.method.as_str(),
-            host = self.host.as_deref().unwrap_or(""),
-            path = self.path.as_str(),
-            status = self.status,
-            bytes = self.bytes,
-            complete,
-            duration_ms = elapsed.as_secs_f64() * 1000.0,
-            cache = cache.unwrap_or(""),
-            result,
-            upstream_ms,
-            key,
-            fetched_at_ms,
-            stale_fetched_at_ms,
-            min_age = self.min_age.map(|note| note.decision),
-            min_age_held = self.min_age.map(|note| note.held),
-            principal = self.principal.as_deref(),
-            client = addr::AddrText::new(self.client).as_str(),
-            trace_id = self.trace_id.as_str(),
-            "request"
-        );
-        drop(entered);
-        telemetry::end(span);
-        // Only routed requests name their host and cache: an unknown Host must not mint series.
-        if let Some(route) = &self.cache {
-            let tallies = &self.metrics.cache.requests.tallies;
-            tallies.add(route, Count::BytesServed, self.bytes);
-            self.metrics.stats.request(&Finished {
-                cache: route.name.as_str(),
-                group: self.group.get().map(String::as_str),
-                client: self.client,
-                result,
-                status: self.status,
-                bytes: self.bytes,
-            });
-        }
-        let point = Point {
-            method: method_attribute(&self.method),
-            scheme: self.scheme,
-            version: version_name(self.version),
-            status: self.status,
-            routed: self
-                .cache
-                .as_deref()
-                .and_then(|route| Some((route, self.host.as_deref()?))),
-        };
-        self.metrics.request(elapsed.as_secs_f64(), &point);
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use http::HeaderMap;
-
-    use super::{hex_id, method_attribute, trace_id};
-
-    #[test]
-    fn ids_are_the_hex_format_writes() {
-        for parts in [
-            [0, 0],
-            [1, u64::MAX],
-            [0x0123_4567_89ab_cdef, 0xfedc_ba98_7654_3210],
-        ] {
-            assert_eq!(hex_id(parts), format!("{:016x}{:016x}", parts[0], parts[1]));
-        }
-    }
-
-    #[test]
-    fn a_valid_traceparent_gives_the_trace_id() {
-        let mut headers = HeaderMap::new();
-        headers.insert(
-            "traceparent",
-            "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
-                .parse()
-                .unwrap(),
-        );
-        assert_eq!(trace_id(&headers), "4bf92f3577b34da6a3ce929d0e0e4736");
-    }
-
-    #[test]
-    fn otherwise_a_fresh_id_each_time() {
-        let mut headers = HeaderMap::new();
-        headers.insert(
-            "traceparent",
-            "00-00000000000000000000000000000000-00f067aa0ba902b7-01"
-                .parse()
-                .unwrap(),
-        );
-        let first = trace_id(&headers);
-        let second = trace_id(&HeaderMap::new());
-        assert_eq!(first.len(), 32);
-        assert!(first.bytes().all(|b| b.is_ascii_hexdigit()));
-        assert_ne!(first, second);
-        assert_ne!(first, "0".repeat(32));
-    }
+    use super::method_attribute;
 
     #[test]
     fn unknown_methods_are_other() {

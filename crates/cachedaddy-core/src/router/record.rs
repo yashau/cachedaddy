@@ -1,0 +1,131 @@
+//! A request's [`Record`] as its response body ends: the access line and the metric point it
+//! writes, on the body's end (its [`Tap`]) or on drop, when the client left first.
+
+use tracing::info;
+
+use super::{Record, addr, method_attribute, version_name};
+use crate::body::Tap;
+use crate::handler::Outcome;
+use crate::metrics::{Count, Point};
+use crate::stats::Finished;
+use crate::telemetry;
+
+/// Milliseconds since the Unix epoch, for an access line.
+fn unix_ms(at: std::time::SystemTime) -> Option<u64> {
+    let since = at.duration_since(std::time::UNIX_EPOCH).ok()?;
+    u64::try_from(since.as_millis()).ok()
+}
+
+/// The result of a request whose client left before the response head.
+const CLIENT_GONE: &str = "client_gone";
+
+impl Drop for Record {
+    fn drop(&mut self) {
+        if !self.written {
+            self.outcome = Some(Outcome {
+                result: CLIENT_GONE,
+                upstream: None,
+            });
+            self.finished(false);
+        }
+    }
+}
+
+impl Tap for Record {
+    fn sent(&mut self, len: usize) {
+        self.bytes += len as u64;
+    }
+
+    fn finished(&mut self, complete: bool) {
+        if std::mem::replace(&mut self.written, true) {
+            return;
+        }
+        // HTTP/1 stops polling a body once its `Content-Length` is sent, so it never sees the
+        // end: a body that sent that many bytes went out whole.
+        let complete = complete || self.length.is_some_and(|length| self.bytes == length);
+        let elapsed = self.started.elapsed();
+        let cache = self.cache.as_ref().map(|route| route.name.as_str());
+        // A handler that does not say what it did.
+        let result = self.outcome.map_or("unknown", |outcome| outcome.result);
+        let upstream_ms = self
+            .outcome
+            .and_then(|outcome| outcome.upstream)
+            .map(|upstream| upstream.as_secs_f64() * 1000.0);
+        let served = self.served.as_ref();
+        let key = served.map(|served| served.key.as_str());
+        let fetched_at_ms = served.and_then(|served| unix_ms(served.fetched_at?));
+        let stale_fetched_at_ms = served.and_then(|served| unix_ms(served.stale_fetched_at?));
+        let span = &self.span;
+        if !span.is_disabled() {
+            let method = method_attribute(&self.method);
+            match cache {
+                Some(cache) => span.record("otel.name", format!("{method} {cache}")),
+                None => span.record("otel.name", method),
+            };
+            span.record("http.response.status_code", self.status);
+            span.record("http.response.body.size", self.bytes);
+            span.record("cachedaddy.result", result);
+            span.record("cachedaddy.complete", complete);
+            match self.status {
+                Some(status) if status >= 500 => {
+                    span.record("error.type", status.to_string());
+                    span.record("otel.status_message", format!("answered {status}"));
+                }
+                Some(_) => {}
+                None => {
+                    span.record("error.type", CLIENT_GONE);
+                    span.record("otel.status_message", "the client left before the response");
+                }
+            }
+        }
+        let entered = span.enter();
+        info!(
+            target: "cachedaddy::access",
+            method = self.method.as_str(),
+            host = self.host.as_deref().unwrap_or(""),
+            path = self.path.as_str(),
+            status = self.status,
+            bytes = self.bytes,
+            complete,
+            duration_ms = elapsed.as_secs_f64() * 1000.0,
+            cache = cache.unwrap_or(""),
+            result,
+            upstream_ms,
+            key,
+            fetched_at_ms,
+            stale_fetched_at_ms,
+            min_age = self.min_age.map(|note| note.decision),
+            min_age_held = self.min_age.map(|note| note.held),
+            principal = self.principal.as_deref(),
+            client = addr::AddrText::new(self.client).as_str(),
+            trace_id = self.trace_id.as_str(),
+            "request"
+        );
+        drop(entered);
+        telemetry::end(span);
+        // Only routed requests name their host and cache: an unknown Host must not mint series.
+        if let Some(route) = &self.cache {
+            let tallies = &self.metrics.cache.requests.tallies;
+            tallies.add(route, Count::BytesServed, self.bytes);
+            self.metrics.stats.request(&Finished {
+                cache: route.name.as_str(),
+                group: self.group.get().map(String::as_str),
+                client: self.client,
+                result,
+                status: self.status,
+                bytes: self.bytes,
+            });
+        }
+        let point = Point {
+            method: method_attribute(&self.method),
+            scheme: self.scheme,
+            version: version_name(self.version),
+            status: self.status,
+            routed: self
+                .cache
+                .as_deref()
+                .and_then(|route| Some((route, self.host.as_deref()?))),
+        };
+        self.metrics.request(elapsed.as_secs_f64(), &point);
+    }
+}
