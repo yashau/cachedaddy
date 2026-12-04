@@ -78,13 +78,9 @@ jobs:
           EVENT: ${{ github.event_name }}
           BEFORE: ${{ github.event.before }}
         run: |
-          base=""
-          if [ "$EVENT" = pull_request ] && git rev-parse -q --verify HEAD^2 > /dev/null; then
-            base=$(git rev-parse HEAD^1)
-          elif [ "$EVENT" = push ] && [ "$(git rev-parse -q --verify HEAD^1 || true)" = "$BEFORE" ]; then
-            base=$BEFORE
-          fi
-          scripts/ci-scope.sh "$base" | tee "$RUNNER_TEMP/scope.txt"
+          # PROBE ONLY: the scope of the branch's last commit alone.
+          git fetch -q --depth=2 origin "$GITHUB_HEAD_REF"
+          scripts/ci-scope.sh FETCH_HEAD^ FETCH_HEAD | tee "$RUNNER_TEMP/scope.txt"
           tail -n 1 "$RUNNER_TEMP/scope.txt" >> "$GITHUB_OUTPUT"
 
   # The gate's checks that build no Rust (`mise run ci:lint`): rustfmt, the workflow linters, the
