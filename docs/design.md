@@ -8205,7 +8205,9 @@ behind features; conformance suites are one crate every plugin's tests use.
   instructions, per large hit 74,966 to 75,516, per fill 116,610,602 to 116,639,915 (beside
   SHA-256, 4,289,011 to 4,309,440); at most 0.75% apart (what is left varies with the time a run
   takes: the `date` field formatted once a second, the runtime's timer wheel). The 2% threshold is
-  nearly three times that. A large hit costs what a small one does, as `sendfile` should make it;
+  nearly three times that. The counts differ between CPUs (the C library picks its copy and
+  string routines by what the CPU offers), which is why the base is counted in the same job as
+  the head, never against numbers from another machine. A large hit costs what a small one does, as `sendfile` should make it;
   a fill is 116.6 million, 112.3 million of it SHA-256, since the filesystem store hashes each blob
   again as it writes it, to check its digest.
   CI's `insn` job runs it on every pull request that touches a crate the bench links (by `cargo
