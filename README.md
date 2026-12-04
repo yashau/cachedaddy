@@ -606,7 +606,8 @@ plugin passes its trait's shared conformance suite. Writing a DNS provider has
 - ❓ [Open questions](docs/open-questions.md): what is still to be measured.
 - 🔌 [Writing a DNS provider](docs/dns-providers.md).
 - 🧪 [Configuration examples](docs/examples/) and the [Helm chart](deploy/helm/cachedaddy/README.md).
-- 🎯 [End-to-end tests](tests/e2e/README.md): how it is tested with real clients.
+- 🎯 [Tests](tests/README.md): how it is tested, from unit tests to real clients, load and
+  performance runs on a lab anyone can set up.
 
 ## 🤝 Contributing
 

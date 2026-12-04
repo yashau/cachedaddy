@@ -5,8 +5,11 @@
 # shellcheck source=lib.sh
 . "$(dirname "$0")/lib.sh"
 
-# What to fetch: each line is `label cache path direct-url`. Override with E2E_CORRECTNESS_LIST
-# (a file of such lines). The defaults are public files: a ~124 MB GitHub release asset, a
+# What to fetch: each line is `label cache path direct-url ranges`, where `ranges` is what the
+# cache must answer in Accept-Ranges: `bytes`, or `-` for a compressible document, which is
+# served whole whatever the upstream offers (design.md, *Ranges*). Which documents those are is
+# the cache's configuration, so the list says it. Override with E2E_CORRECTNESS_LIST (a file of
+# such lines). The defaults are public files: a ~124 MB GitHub release asset, a
 # release's `latest/download` file, a codeload tarball by full commit and by branch, mise's
 # version list, a Playwright WebKit archive (behind a redirect) and a HashiCorp zip.
 CODELOAD_REPO=${E2E_CODELOAD_REPO:-BurntSushi/ripgrep}
@@ -14,15 +17,15 @@ CODELOAD_SHA=${E2E_CODELOAD_SHA:-3e85c6c148fdce38a99ceeb9d2780dc7b03b4a4f}
 CODELOAD_BRANCH=${E2E_CODELOAD_BRANCH:-master}
 default_list() {
   cat <<EOF
-gh-electron github /electron/electron/releases/download/v45.5.0/electron-v45.5.0-linux-x64.zip https://github.com/electron/electron/releases/download/v45.5.0/electron-v45.5.0-linux-x64.zip
-gh-latest github /jqlang/jq/releases/latest/download/jq-linux-amd64 https://github.com/jqlang/jq/releases/latest/download/jq-linux-amd64
-codeload-sha codeload /$CODELOAD_REPO/tar.gz/$CODELOAD_SHA https://codeload.github.com/$CODELOAD_REPO/tar.gz/$CODELOAD_SHA
-codeload-branch codeload /$CODELOAD_REPO/tar.gz/$CODELOAD_BRANCH https://codeload.github.com/$CODELOAD_REPO/tar.gz/$CODELOAD_BRANCH
-mise-jq mise /data/jq.toml https://mise-versions.jdx.dev/data/jq.toml
-mise-node mise /data/node.toml https://mise-versions.jdx.dev/data/node.toml
-pw-webkit playwright /dbazure/download/playwright/builds/webkit/2388/webkit-ubuntu-24.04.zip https://cdn.playwright.dev/dbazure/download/playwright/builds/webkit/2388/webkit-ubuntu-24.04.zip
-hc-terraform hashicorp /terraform/1.14.0/terraform_1.14.0_linux_amd64.zip https://releases.hashicorp.com/terraform/1.14.0/terraform_1.14.0_linux_amd64.zip
-hc-index hashicorp /terraform/index.json https://releases.hashicorp.com/terraform/index.json
+gh-electron github /electron/electron/releases/download/v45.5.0/electron-v45.5.0-linux-x64.zip https://github.com/electron/electron/releases/download/v45.5.0/electron-v45.5.0-linux-x64.zip bytes
+gh-latest github /jqlang/jq/releases/latest/download/jq-linux-amd64 https://github.com/jqlang/jq/releases/latest/download/jq-linux-amd64 bytes
+codeload-sha codeload /$CODELOAD_REPO/tar.gz/$CODELOAD_SHA https://codeload.github.com/$CODELOAD_REPO/tar.gz/$CODELOAD_SHA bytes
+codeload-branch codeload /$CODELOAD_REPO/tar.gz/$CODELOAD_BRANCH https://codeload.github.com/$CODELOAD_REPO/tar.gz/$CODELOAD_BRANCH bytes
+mise-jq mise /data/jq.toml https://mise-versions.jdx.dev/data/jq.toml -
+mise-node mise /data/node.toml https://mise-versions.jdx.dev/data/node.toml -
+pw-webkit playwright /dbazure/download/playwright/builds/webkit/2388/webkit-ubuntu-24.04.zip https://cdn.playwright.dev/dbazure/download/playwright/builds/webkit/2388/webkit-ubuntu-24.04.zip bytes
+hc-terraform hashicorp /terraform/1.14.0/terraform_1.14.0_linux_amd64.zip https://releases.hashicorp.com/terraform/1.14.0/terraform_1.14.0_linux_amd64.zip bytes
+hc-index hashicorp /terraform/index.json https://releases.hashicorp.com/terraform/index.json -
 EOF
 }
 if [ -n "${E2E_CORRECTNESS_LIST:-}" ]; then list=$(cat "$E2E_CORRECTNESS_LIST"); else list=$(default_list); fi
@@ -32,7 +35,7 @@ out=$E2E_OUT/01-correctness.txt
 before=$(mktemp -p "$E2E_OUT"); after=$(mktemp -p "$E2E_OUT")
 snapshot >"$before"
 since=$(server_now)
-while read -r label cache path direct; do
+while read -r label cache path direct ranges; do
   [ -n "$label" ] || continue
   cached=$(url "$cache" "$path")
   rows=$(on_client "$E2E_CLIENT_DIR/01/$label" direct "$direct" cold "$cached" warm "$cached" \
@@ -47,12 +50,12 @@ while read -r label cache path direct; do
     [ "$cl" = "$dcl" ] || echo "NOTE $label $which: Content-Length $cl, direct $dcl" | tee -a "$out"
     [ "$etag" = "$detag" ] || echo "NOTE $label $which: ETag $etag, direct $detag" | tee -a "$out"
     [ "$ct" = "$dct" ] || echo "NOTE $label $which: Content-Type $ct, direct $dct" | tee -a "$out"
-    # A compressible document is served whole, without Accept-Ranges, and decoded for a client
-    # sending no Accept-Encoding (as curl here does) under a weak ETag (design.md, *Ranges*).
+    # A compressible document is served whole, without Accept-Ranges, whatever the upstream
+    # offers. Decoded for a client sending no Accept-Encoding (as curl here does), its ETag is
+    # weak, and only then.
+    check "$([ "$ar" = "${ranges:-bytes}" ]; echo $?)" "$label $which: Accept-Ranges $ar (want ${ranges:-bytes})"
     if [[ $etag == W/* && $detag != W/* ]]; then
-      check "$([ "$ar" = - ]; echo $?)" "$label $which: compressible, served whole, Accept-Ranges $ar"
-    else
-      check "$([ "$ar" = bytes ]; echo $?)" "$label $which: Accept-Ranges $ar"
+      check "$([ "${ranges:-bytes}" = - ]; echo $?)" "$label $which: weak ETag $etag only on a compressible document"
     fi
   done
 done <<<"$list"
