@@ -15,6 +15,7 @@ pub mod deny;
 pub mod docs;
 pub mod evict;
 mod fetch;
+mod file;
 pub mod forwarded;
 mod handler;
 mod leases;
@@ -85,5 +86,49 @@ pub mod fuzzing {
     #[must_use]
     pub fn credential(value: &str) -> Option<Credential> {
         crate::auth::credential(value)
+    }
+
+    /// What the plain HTTP/1 path makes of the request head at the start of `bytes`.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    #[expect(
+        clippy::large_enum_variant,
+        reason = "for the fuzz target alone, one value per input"
+    )]
+    pub enum H1 {
+        /// A request it serves: its method, target, fields and keep-alive, and the length of
+        /// its head.
+        Head {
+            /// `GET` or `HEAD`.
+            method: http::Method,
+            /// The request target.
+            uri: http::Uri,
+            /// The fields, in order.
+            headers: http::HeaderMap,
+            /// Whether the client keeps the connection.
+            keep_alive: bool,
+            /// The head's length in bytes.
+            len: usize,
+        },
+        /// The head is not complete yet.
+        Partial,
+        /// Anything else: hyper's.
+        HandOff,
+    }
+
+    /// Parses a request head as the plain HTTP/1 path does.
+    #[must_use]
+    pub fn h1(bytes: &[u8]) -> H1 {
+        use crate::listener::h1::{Parsed, parse};
+        match parse(bytes) {
+            Parsed::Head(head, len) => H1::Head {
+                method: head.parts.method,
+                uri: head.parts.uri,
+                headers: head.parts.headers,
+                keep_alive: head.keep_alive,
+                len,
+            },
+            Parsed::Partial => H1::Partial,
+            Parsed::HandOff => H1::HandOff,
+        }
     }
 }

@@ -14,11 +14,10 @@ use std::time::Duration;
 
 use cachedaddy_api::{AuthDecision, AuthScheme, BlobStore, BoxFuture, CacheName, HumanDuration};
 use http::{HeaderValue, Method, StatusCode, header};
-use hyper::body::Incoming;
 use tokio::time::Instant;
 
 use crate::auth::{self, Failures};
-use crate::body::Body;
+use crate::body::{Body, RequestBody};
 use crate::evict::{PurgeFailed, Purger};
 use crate::handler::Response;
 use crate::listener::{Conn, Service};
@@ -259,7 +258,11 @@ fn ready(response: Response) -> BoxFuture<'static, Response> {
 }
 
 impl Service for Admin {
-    fn call(&self, conn: &Conn, request: http::Request<Incoming>) -> BoxFuture<'static, Response> {
+    fn call(
+        &self,
+        conn: &Conn,
+        request: http::Request<RequestBody>,
+    ) -> BoxFuture<'static, Response> {
         if !allowed(&conn.settings.allow, conn.peer.ip()) {
             return ready(plain(StatusCode::FORBIDDEN, "forbidden\n"));
         }

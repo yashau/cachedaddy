@@ -7,10 +7,13 @@ into [design.md](design.md). Numbers stay with their question once settled.
    consistent hash are not documented to accept `:path`. To check on a test VM. Affinity is an
    optimisation only, so the answer changes the example deployment, not the design.
 4. **Spool throughput.** The fetcher writes and reads its spool through the blocking pool, one
-   `pwrite` per upstream chunk and one `pread` of up to 64 KiB per reader step. In process, a
-   256 MiB body misses and hits in a few seconds in a debug build; whether that keeps a 10 Gb/s
-   link full with many readers is to measure on a test VM. If not, chunks are batched before
-   writing and readers read larger steps; the design does not change.
+   `pwrite` per upstream chunk and one `pread` of up to 64 KiB per reader step. Whether that keeps
+   a 10 Gb/s link full with many readers of a fetch still arriving is to measure on a test VM,
+   with the cold fills and uploads (hashing once as they stream). Hits no longer read this way
+   (measured 2026-12-04): reading a blob through the blocking pool 64 KiB at a time cost a third
+   of a busy server's time in hand-offs, so a hit is now read on the request's own thread with
+   `RWF_NOWAIT`, or sent with `sendfile` on plain HTTP, and matches nginx per CPU-second (see
+   design.md, *Serving a hit*). If the spool falls short, its readers take the same path.
 ## Settled
 
 1. **The `/metrics` exporter's names** (settled 2026-11-29). opentelemetry-prometheus 0.33.1
