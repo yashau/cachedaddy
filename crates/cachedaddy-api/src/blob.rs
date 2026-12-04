@@ -1,6 +1,8 @@
 //! The blob store trait: content-addressed object storage.
 
 use std::fmt::Debug;
+use std::fs::File;
+use std::sync::Arc;
 
 use crate::{BoxFuture, BoxStream, ByteStream, Digest, Result};
 
@@ -34,6 +36,21 @@ pub trait BlobStore: Send + Sync + Debug {
     /// [`crate::Error::NotFound`] if it does not exist; [`crate::Error::Invalid`] if the range
     /// starts past its end or ends before it starts.
     fn get(&self, digest: Digest, range: ByteRange) -> BoxFuture<'_, Result<ByteStream>>;
+
+    /// The object as a local file, opened for reading, if the store keeps objects as files on
+    /// this machine; `None` (the default) if it does not, and the core reads with
+    /// [`BlobStore::get`] instead. The core serves a file without copying it through memory
+    /// where it can (`sendfile`), and reads it in large steps otherwise. The file must be the
+    /// whole object and must never change while open (a store replaces an object only by
+    /// rename and removes it only by unlinking, so an open file stays whole).
+    ///
+    /// # Errors
+    ///
+    /// [`crate::Error::NotFound`] if the object does not exist; otherwise the backend's error.
+    fn open_local(&self, digest: Digest) -> BoxFuture<'_, Result<Option<LocalBlob>>> {
+        let _ = digest;
+        Box::pin(std::future::ready(Ok(None)))
+    }
 
     /// The object's size, or `None` if it does not exist.
     ///
@@ -95,6 +112,16 @@ pub trait BlobStore: Send + Sync + Debug {
     fn space(&self) -> BoxFuture<'_, Result<Option<Space>>> {
         Box::pin(std::future::ready(Ok(None)))
     }
+
+    /// Whether a read already open keeps its bytes when the object is deleted under it, as an
+    /// open file outlives its unlink. With a metadata store one process holds at a time
+    /// ([`crate::MetadataStore::exclusive`]), nothing outside the process can then be reading
+    /// an orphan, so the evictor, short of room, deletes orphans of any age that nothing in the
+    /// process uses, instead of keeping those younger than `[eviction] orphan_grace_min`. The
+    /// default is no.
+    fn open_reads_outlive_delete(&self) -> bool {
+        false
+    }
 }
 
 /// A blob store's room ([`BlobStore::space`]): for a filesystem, the filesystem holding it.
@@ -104,6 +131,15 @@ pub struct Space {
     pub total: u64,
     /// What the store can still write, in bytes.
     pub available: u64,
+}
+
+/// An object as an open local file ([`BlobStore::open_local`]).
+#[derive(Debug)]
+pub struct LocalBlob {
+    /// The file, open for reading. Shared: a store may keep it open for the next reader.
+    pub file: Arc<File>,
+    /// Its size in bytes, which is the object's.
+    pub size: u64,
 }
 
 /// A byte range of an object: from `start` to `end` (exclusive), or to the object's end.

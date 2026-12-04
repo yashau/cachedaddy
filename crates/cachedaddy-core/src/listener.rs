@@ -21,22 +21,58 @@ use std::time::Duration;
 use cachedaddy_api::BoxFuture;
 use hyper::body::Incoming;
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
-use rustls::ServerConfig;
 use rustls::pki_types::pem::PemObject as _;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::server::ResolvesServerCert;
 use rustls::sign::{CertifiedKey, SingleCertAndKey};
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{Notify, Semaphore, watch};
+use tokio::sync::{Notify, Semaphore};
 use tokio::time::{Instant, Sleep};
 use tokio_rustls::TlsAcceptor;
-use tracing::{debug, warn};
+use tracing::{debug, info, warn};
 
+use crate::body::RequestBody;
 use crate::handler::Response;
 use crate::linger::Linger;
 use crate::net::{AddrPrefix, allowed};
-use crate::settings::{self, TlsSource};
+use crate::settings::{self, KeyExchange, TlsSource};
+
+/// A listener's TLS: the acceptor, and its handshakes' counters.
+#[derive(Clone)]
+pub(crate) struct Tls {
+    acceptor: TlsAcceptor,
+    handshakes: Arc<cachedaddy_tls::ServerHandshakes>,
+}
+
+impl Tls {
+    /// TLS answering with `resolver`'s certificate and accepting `kx`'s groups, its handshakes
+    /// counted as `listener`'s. The mode in effect is logged.
+    fn new(resolver: Arc<dyn ResolvesServerCert>, kx: KeyExchange, listener: &str) -> Self {
+        match kx {
+            KeyExchange::PqOnly => info!(
+                listener,
+                key_exchange = %kx,
+                "TLS key exchange: X25519MLKEM768 only, over TLS 1.3; a client without it is refused"
+            ),
+            KeyExchange::PqFirst => info!(
+                listener,
+                key_exchange = %kx,
+                "TLS key exchange: X25519MLKEM768 for clients that offer it, classical groups for the rest"
+            ),
+        }
+        Self {
+            acceptor: acceptor(resolver, kx),
+            handshakes: cachedaddy_tls::ServerHandshakes::for_listener(listener),
+        }
+    }
+}
+
+pub(crate) mod h1;
+mod phase;
+
+use phase::Phases;
+pub(crate) use phase::Watch;
 
 /// A listener's settings as connections use them. A reload swaps in new settings; connections
 /// accepted after that use them, earlier ones keep theirs.
@@ -47,7 +83,7 @@ pub(crate) struct Settings {
     pub(crate) allow: Vec<AddrPrefix>,
     pub(crate) trusted_proxies: Vec<AddrPrefix>,
     pub(crate) forwarded_headers: settings::ForwardedHeaders,
-    pub(crate) tls: Option<TlsAcceptor>,
+    pub(crate) tls: Option<Tls>,
     pub(crate) max_header_size: usize,
     pub(crate) header_timeout: Duration,
     pub(crate) body_timeout: Duration,
@@ -93,21 +129,23 @@ impl Settings {
                         })?)
                     }
                 };
-                Some(acceptor(resolver).map_err(failed)?)
+                Some(Tls::new(resolver, tls.key_exchange, &listener.name()))
             }
             None => None,
         };
         Ok(Self::with_tls(listener, tls))
     }
 
-    /// The internal listener's settings: TLS from its files, if it has them; default limits.
+    /// The internal listener's settings: TLS from its files, if it has them, post-quantum only
+    /// (both ends are cachedaddy); default limits.
     pub(crate) fn internal(internal: &settings::Internal) -> Result<Self, String> {
         let mut listener = settings::Listener::new(internal.address);
         listener.allow.clone_from(&internal.allow);
         let tls = match &internal.tls {
             Some(tls) => {
                 let failed = |error: String| format!("[internal] TLS: {error}");
-                Some(acceptor(files(&tls.cert, &tls.key).map_err(failed)?).map_err(failed)?)
+                let resolver = files(&tls.cert, &tls.key).map_err(failed)?;
+                Some(Tls::new(resolver, KeyExchange::PqOnly, "internal"))
             }
             None => None,
         };
@@ -121,7 +159,7 @@ impl Settings {
         Self::with_tls(&listener, None)
     }
 
-    fn with_tls(listener: &settings::Listener, tls: Option<TlsAcceptor>) -> Self {
+    fn with_tls(listener: &settings::Listener, tls: Option<Tls>) -> Self {
         Self {
             address: listener.address,
             allow: listener.allow.clone(),
@@ -152,25 +190,21 @@ fn files(cert: &Path, key: &Path) -> Result<Arc<dyn ResolvesServerCert>, String>
     }
     let key = PrivateKeyDer::from_pem_file(key)
         .map_err(|error| format!("cannot read the key {}: {error}", key.display()))?;
-    let certified = CertifiedKey::from_der(certs, key, &provider())
+    // Only the key's loading is the provider's; its groups do not matter here.
+    let provider = cachedaddy_tls::provider(KeyExchange::PqFirst);
+    let certified = CertifiedKey::from_der(certs, key, &provider)
         .map_err(|error| format!("the certificate and key do not fit: {error}"))?;
     Ok(Arc::new(SingleCertAndKey::from(certified)))
 }
 
-fn provider() -> rustls::crypto::CryptoProvider {
-    rustls::crypto::ring::default_provider()
-}
-
-/// Builds a TLS acceptor answering with `resolver`'s certificate, offering HTTP/2 and HTTP/1.1
-/// by ALPN.
-fn acceptor(resolver: Arc<dyn ResolvesServerCert>) -> Result<TlsAcceptor, String> {
-    let mut config = ServerConfig::builder_with_provider(Arc::new(provider()))
-        .with_safe_default_protocol_versions()
-        .map_err(|error| error.to_string())?
+/// Builds a TLS acceptor answering with `resolver`'s certificate, accepting `kx`'s key exchange
+/// groups, offering HTTP/2 and HTTP/1.1 by ALPN.
+fn acceptor(resolver: Arc<dyn ResolvesServerCert>, kx: KeyExchange) -> TlsAcceptor {
+    let mut config = cachedaddy_tls::server_builder(kx)
         .with_no_client_auth()
         .with_cert_resolver(resolver);
     config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
-    Ok(TlsAcceptor::from(Arc::new(config)))
+    TlsAcceptor::from(Arc::new(config))
 }
 
 /// One accepted connection, as services see it.
@@ -187,11 +221,15 @@ pub(crate) struct Conn {
 /// What answers the requests on a listener: the router, or the admin endpoints.
 pub(crate) trait Service: Send + Sync + 'static {
     /// Answers one request. Every failure is a response; the connection never sees an error.
-    fn call(&self, conn: &Conn, request: http::Request<Incoming>) -> BoxFuture<'static, Response>;
+    fn call(
+        &self,
+        conn: &Conn,
+        request: http::Request<RequestBody>,
+    ) -> BoxFuture<'static, Response>;
 }
 
-/// Where a listener is in its life.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Where a listener is in its life, in the order it goes through them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Phase {
     /// Accepting and serving.
     Running,
@@ -245,8 +283,10 @@ pub(crate) struct Running {
     pub(crate) local: SocketAddr,
     /// The cap it was started with; a change needs a restart.
     pub(crate) max_connections: usize,
+    /// Whether it was bound IPv6-only; a change needs a restart.
+    pub(crate) ipv6_only: bool,
     settings: Arc<RwLock<Arc<Settings>>>,
-    phase: watch::Sender<Phase>,
+    phase: Phases,
     tracker: Arc<Tracker>,
 }
 
@@ -261,13 +301,13 @@ impl Running {
     ) -> io::Result<Self> {
         let local = listener.local_addr()?;
         let settings = Arc::new(RwLock::new(Arc::new(settings)));
-        let (phase, _) = watch::channel(Phase::Running);
+        let phase = Phases::new();
         let tracker = Arc::new(Tracker::default());
         let accept = Accept {
             listener,
             settings: Arc::clone(&settings),
             slots: Arc::new(Semaphore::new(max_connections)),
-            phase: phase.subscribe(),
+            phase: phase.watch(),
             tracker: Arc::clone(&tracker),
             service,
         };
@@ -280,6 +320,7 @@ impl Running {
             configured,
             local,
             max_connections,
+            ipv6_only: false,
             settings,
             phase,
             tracker,
@@ -298,12 +339,12 @@ impl Running {
     /// Stops accepting (the socket closes) and asks every connection to finish its requests and
     /// close.
     pub(crate) fn drain(&self) {
-        self.phase.send_replace(Phase::Draining);
+        self.phase.set(Phase::Draining);
     }
 
     /// Cuts every connection.
     pub(crate) fn abort(&self) {
-        self.phase.send_replace(Phase::Abort);
+        self.phase.set(Phase::Abort);
     }
 
     /// Open connections, and the accept loop if it is still running.
@@ -333,30 +374,30 @@ impl Running {
 
 impl Drop for Running {
     fn drop(&mut self) {
-        self.phase.send_replace(Phase::Abort);
+        self.phase.set(Phase::Abort);
     }
 }
 
-/// Waits until `phase` leaves [`Phase::Running`] (or its sender is gone).
-async fn stopping(phase: &mut watch::Receiver<Phase>) {
-    let _ = phase.wait_for(|phase| *phase != Phase::Running).await;
+/// Waits until `phase` leaves [`Phase::Running`].
+async fn stopping(phase: &Watch) {
+    phase.reached(Phase::Draining).await;
 }
 
 struct Accept {
     listener: TcpListener,
     settings: Arc<RwLock<Arc<Settings>>>,
     slots: Arc<Semaphore>,
-    phase: watch::Receiver<Phase>,
+    phase: Watch,
     tracker: Arc<Tracker>,
     service: Arc<dyn Service>,
 }
 
 impl Accept {
-    async fn run(mut self) {
+    async fn run(self) {
         loop {
             let slot = tokio::select! {
                 biased;
-                () = stopping(&mut self.phase) => return,
+                () = stopping(&self.phase) => return,
                 slot = Arc::clone(&self.slots).acquire_owned() => match slot {
                     Ok(slot) => slot,
                     Err(_) => return,
@@ -364,7 +405,7 @@ impl Accept {
             };
             let (stream, peer) = tokio::select! {
                 biased;
-                () = stopping(&mut self.phase) => return,
+                () = stopping(&self.phase) => return,
                 accepted = self.listener.accept() => match accepted {
                     Ok(accepted) => accepted,
                     Err(error) => {
@@ -396,7 +437,7 @@ impl Accept {
                 peer,
                 settings,
                 service: Arc::clone(&self.service),
-                phase: self.phase.clone(),
+                phase: self.phase.subscribe(),
             };
             tokio::spawn(async move {
                 connection.run().await;
@@ -418,20 +459,65 @@ struct Connection {
     peer: SocketAddr,
     settings: Arc<Settings>,
     service: Arc<dyn Service>,
-    phase: watch::Receiver<Phase>,
+    phase: Watch,
 }
 
 impl Connection {
-    async fn run(mut self) {
+    async fn run(self) {
         let _ = self.stream.set_nodelay(true);
         let settings = Arc::clone(&self.settings);
         // While draining, its close waits until the client has every byte (see `linger`).
         let stream = Linger::new(self.stream, settings.idle_timeout, self.phase.clone());
-        let stream = IdleIo::new(stream, settings.idle_timeout);
+        let mut stream = IdleIo::new(stream, settings.idle_timeout);
+        let conn = |tls| {
+            Arc::new(Conn {
+                peer: self.peer,
+                tls,
+                settings: Arc::clone(&settings),
+            })
+        };
+        if settings.tls.is_none() {
+            // Plain: HTTP/2 with prior knowledge goes to hyper; HTTP/1 is served by `h1` until
+            // a request needs hyper.
+            let sniff = tokio::time::timeout(settings.header_timeout, sniff(&mut stream));
+            let sniffed = tokio::select! {
+                biased;
+                () = stopping(&self.phase) => return,
+                sniffed = sniff => sniffed,
+            };
+            let (seen, http2) = match sniffed {
+                Ok(Ok(sniffed)) => sniffed,
+                Ok(Err(error)) => {
+                    debug!(peer = %self.peer, %error, "connection closed before its first request");
+                    return;
+                }
+                Err(_) => {
+                    debug!(peer = %self.peer, "connection closed: no request head in time");
+                    return;
+                }
+            };
+            let conn = conn(false);
+            let seen = if http2 {
+                seen
+            } else {
+                let ended = tokio::select! {
+                    biased;
+                    () = self.phase.reached(Phase::Abort) => return,
+                    ended = h1::serve(&mut stream, seen, &conn, &self.service, &self.phase) => ended,
+                };
+                match ended {
+                    h1::Ended::Closed => return,
+                    h1::Ended::HandOff(rest) => rest,
+                }
+            };
+            let io = Prefixed::new(seen, Box::new(stream) as Box<dyn Io>);
+            hyper_serve(io, http2, conn, self.service, &self.phase, self.peer).await;
+            return;
+        }
         let setup = tokio::time::timeout(settings.header_timeout, setup(stream, &settings));
         let setup = tokio::select! {
             biased;
-            () = stopping(&mut self.phase) => return,
+            () = stopping(&self.phase) => return,
             setup = setup => setup,
         };
         let (io, tls, http2) = match setup {
@@ -445,41 +531,38 @@ impl Connection {
                 return;
             }
         };
-        let conn = Arc::new(Conn {
-            peer: self.peer,
-            tls,
-            settings: Arc::clone(&settings),
-        });
-        let service = self.service;
-        let service = hyper::service::service_fn(move |request| {
-            let response = service.call(&conn, request);
-            async move { Ok::<_, Infallible>(response.await) }
-        });
-        let io = TokioIo::new(io);
-        if http2 {
-            let mut builder = hyper::server::conn::http2::Builder::new(TokioExecutor::new());
-            builder
-                .timer(TokioTimer::new())
-                .max_header_list_size(u32::try_from(settings.max_header_size).unwrap_or(u32::MAX));
-            drive(
-                builder.serve_connection(io, service),
-                &mut self.phase,
-                self.peer,
-            )
-            .await;
-        } else {
-            let mut builder = hyper::server::conn::http1::Builder::new();
-            builder
-                .timer(TokioTimer::new())
-                .header_read_timeout(settings.header_timeout)
-                .max_header_size(settings.max_header_size);
-            drive(
-                builder.serve_connection(io, service),
-                &mut self.phase,
-                self.peer,
-            )
-            .await;
-        }
+        hyper_serve(io, http2, conn(tls), self.service, &self.phase, self.peer).await;
+    }
+}
+
+/// Serves the rest of a connection with hyper.
+async fn hyper_serve(
+    io: Prefixed<Box<dyn Io>>,
+    http2: bool,
+    conn: Arc<Conn>,
+    service: Arc<dyn Service>,
+    phase: &Watch,
+    peer: SocketAddr,
+) {
+    let settings = Arc::clone(&conn.settings);
+    let service = hyper::service::service_fn(move |request: http::Request<Incoming>| {
+        let response = service.call(&conn, request.map(RequestBody::Hyper));
+        async move { Ok::<_, Infallible>(response.await) }
+    });
+    let io = TokioIo::new(io);
+    if http2 {
+        let mut builder = hyper::server::conn::http2::Builder::new(TokioExecutor::new());
+        builder
+            .timer(TokioTimer::new())
+            .max_header_list_size(u32::try_from(settings.max_header_size).unwrap_or(u32::MAX));
+        drive(builder.serve_connection(io, service), phase, peer).await;
+    } else {
+        let mut builder = hyper::server::conn::http1::Builder::new();
+        builder
+            .timer(TokioTimer::new())
+            .header_read_timeout(settings.header_timeout)
+            .max_header_size(settings.max_header_size);
+        drive(builder.serve_connection(io, service), phase, peer).await;
     }
 }
 
@@ -489,8 +572,21 @@ async fn setup(
     settings: &Settings,
 ) -> io::Result<(Prefixed<Box<dyn Io>>, bool, bool)> {
     let (mut io, tls, alpn): (Box<dyn Io>, bool, Option<bool>) = match &settings.tls {
-        Some(acceptor) => {
-            let stream = acceptor.accept(stream).await?;
+        Some(tls) => {
+            let stream = match tls.acceptor.accept(stream).await {
+                Ok(stream) => stream,
+                Err(error) => {
+                    if tls.handshakes.failed(&error) {
+                        debug!(
+                            listener = %settings.address,
+                            "TLS handshake refused: the client offers no key exchange group this \
+                             listener accepts (under pq-only, no X25519MLKEM768)"
+                        );
+                    }
+                    return Err(error);
+                }
+            };
+            tls.handshakes.completed(stream.get_ref().1);
             let alpn = stream.get_ref().1.alpn_protocol().map(|p| p == b"h2");
             (Box::new(stream), true, alpn)
         }
@@ -499,6 +595,13 @@ async fn setup(
     if let Some(http2) = alpn {
         return Ok((Prefixed::new(Vec::new(), io), tls, http2));
     }
+    let (seen, http2) = sniff(&mut io).await?;
+    Ok((Prefixed::new(seen, io), tls, http2))
+}
+
+/// Reads the first bytes, as many as tell HTTP/2's preface from anything else: the bytes, and
+/// whether they are the preface.
+async fn sniff(io: &mut (impl AsyncRead + Unpin)) -> io::Result<(Vec<u8>, bool)> {
     let mut seen = vec![0; H2_PREFACE.len()];
     let mut filled = 0;
     while filled < seen.len() {
@@ -509,10 +612,10 @@ async fn setup(
         filled += read;
         if seen[..filled] != H2_PREFACE[..filled] {
             seen.truncate(filled);
-            return Ok((Prefixed::new(seen, io), tls, false));
+            return Ok((seen, false));
         }
     }
-    Ok((Prefixed::new(seen, io), tls, true))
+    Ok((seen, true))
 }
 
 /// A hyper connection that can be asked to finish gracefully.
@@ -549,19 +652,21 @@ where
 
 /// Runs a connection to its end, finishing gracefully when the listener drains and dropping it
 /// when the listener aborts.
-async fn drive(conn: impl Graceful, phase: &mut watch::Receiver<Phase>, peer: SocketAddr) {
+async fn drive(conn: impl Graceful, phase: &Watch, peer: SocketAddr) {
     let mut conn = pin!(conn);
     let mut draining = false;
     loop {
-        let now = *phase.borrow_and_update();
-        match now {
+        let next = match phase.now() {
             Phase::Abort => return,
-            Phase::Draining if !draining => {
-                draining = true;
-                conn.as_mut().graceful();
+            Phase::Draining => {
+                if !draining {
+                    draining = true;
+                    conn.as_mut().graceful();
+                }
+                Phase::Abort
             }
-            _ => {}
-        }
+            Phase::Running => Phase::Draining,
+        };
         tokio::select! {
             ended = conn.as_mut() => {
                 if let Err(error) = ended {
@@ -569,20 +674,22 @@ async fn drive(conn: impl Graceful, phase: &mut watch::Receiver<Phase>, peer: So
                 }
                 return;
             }
-            changed = phase.changed() => {
-                if changed.is_err() {
-                    return;
-                }
-            }
+            () = phase.reached(next) => {}
         }
     }
 }
 
 /// Closes a connection on which nothing moves either way for `timeout`.
+///
+/// Bytes that move only note the time: the timer keeps the deadline it was set to, and when it
+/// fires before the true one (something moved since) it is set again, so a busy connection
+/// touches the runtime's timers once a timeout rather than on every read and write.
 struct IdleIo<T> {
     inner: T,
     timeout: Duration,
-    deadline: Pin<Box<Sleep>>,
+    /// When bytes last moved.
+    moved: Instant,
+    timer: Pin<Box<Sleep>>,
 }
 
 impl<T> IdleIo<T> {
@@ -590,21 +697,50 @@ impl<T> IdleIo<T> {
         Self {
             inner,
             timeout,
-            deadline: Box::pin(tokio::time::sleep(timeout)),
+            moved: Instant::now(),
+            timer: Box::pin(tokio::time::sleep(timeout)),
         }
     }
 
     fn moved(&mut self) {
-        let deadline = Instant::now() + self.timeout;
-        self.deadline.as_mut().reset(deadline);
+        self.moved = Instant::now();
     }
 
     fn expired<R>(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<R>> {
-        ready!(self.deadline.as_mut().poll(cx));
-        Poll::Ready(Err(io::Error::new(
-            io::ErrorKind::TimedOut,
-            "the connection was idle too long",
-        )))
+        loop {
+            ready!(self.timer.as_mut().poll(cx));
+            let deadline = self.moved + self.timeout;
+            if Instant::now() >= deadline {
+                return Poll::Ready(Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "the connection was idle too long",
+                )));
+            }
+            self.timer.as_mut().reset(deadline);
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl IdleIo<Linger> {
+    /// [`Linger::poll_send_file`], within the idle timeout.
+    fn poll_send_file(
+        &mut self,
+        cx: &mut Context<'_>,
+        file: &std::fs::File,
+        offset: &mut u64,
+        count: usize,
+    ) -> Poll<io::Result<usize>> {
+        match self.inner.poll_send_file(cx, file, offset, count) {
+            Poll::Ready(Ok(sent)) => {
+                if sent > 0 {
+                    self.moved();
+                }
+                Poll::Ready(Ok(sent))
+            }
+            Poll::Ready(Err(error)) => Poll::Ready(Err(error)),
+            Poll::Pending => self.expired(cx),
+        }
     }
 }
 
@@ -745,3 +881,5 @@ impl<T: AsyncWrite + Unpin> AsyncWrite for Prefixed<T> {
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tls_tests;

@@ -530,13 +530,13 @@ fn fetch_settings_are_checked() {
             "cache.npm.fetch.parts: must be from 1 (every object whole) to 16",
             "cache.npm.fetch.part_size: must be at least 1MiB",
             "cache.npm.fetch.max_redirects: must be at most 20",
-            "cache.npm.fetch.redirect_hosts[0]: \"Upper.example.org\" is not a lowercase host name, or `*.` and one (`*.example.com`)",
-            "cache.npm.fetch.redirect_hosts[1]: \"*.\" is not a lowercase host name, or `*.` and one (`*.example.com`)",
+            "cache.npm.fetch.redirect_hosts[0]: \"Upper.example.org\" is not a lowercase host name, `*.` and one (`*.example.com`), or an IP address in its canonical form, without brackets (`2001:db8::1`)",
+            "cache.npm.fetch.redirect_hosts[1]: \"*.\" is not a lowercase host name, `*.` and one (`*.example.com`), or an IP address in its canonical form, without brackets (`2001:db8::1`)",
             "cache.npm.fetch.headers.Authorization: not a lowercase header name",
             "cache.npm.fetch.headers.x-forwarded-for: the core sets or strips this field itself",
             "cache.npm.fetch.headers.x-api-key: not a valid header value",
             "cache.npm.fetch.upstreams.\"ftp://mirror.example.org\": not an http:// or https:// URL prefix with a host (and no query)",
-            "cache.npm.fetch.upstreams.\"https://empty.example.org\": sets no timeout: give connect_timeout, response_timeout or read_timeout",
+            "cache.npm.fetch.upstreams.\"https://empty.example.org\": sets nothing: give connect_timeout, response_timeout, read_timeout or key_exchange",
             "cache.npm.fetch.upstreams.\"https://mirror.example.org\".connect_timeout: must be longer than 0ms",
         ]
     );
@@ -712,7 +712,7 @@ fn errors_name_the_key_including_inside_plugin_settings() {
         "cache[3]: missing field `name`",
         "cache.prefix.path_prefix: invalid path prefix \"/x/\"",
         "limits.memory: invalid size \"lots\"",
-        "logs: unknown section; the sections are log, limits, admin, docs, internal, shutdown, handover, spool, touches, eviction, stats, min_age, listener, cache, blob, metadata, coordination, exporter, acme, certificate, dns",
+        "logs: unknown section; the sections are log, limits, admin, docs, internal, shutdown, outbound, handover, spool, touches, eviction, stats, min_age, listener, cache, blob, metadata, coordination, exporter, acme, certificate, dns",
         "listener[0].tls: `cert` needs `key`",
     ];
     assert_eq!(found.len(), expected.len(), "{found:#?}");
@@ -796,12 +796,61 @@ fn clashes_between_sections_are_caught() {
     );
     let found = problems(&text, &[]);
     let expected = [
-        "log.level: not a level or filter",
+        "log.level: not a level",
         "listener[1].address: [::]:80 is used by an earlier listener",
         "cache.a.name: another cache is named \"a\"",
         "cache.a.hosts: x.example.org/ is also cache \"a\"",
         "cache.b.hosts: list at least one host",
         "exporter.dummy.name: another exporter is named \"dummy\"",
+    ];
+    for want in expected {
+        assert!(
+            found.iter().any(|f| f.starts_with(want)),
+            "no {want:?} in {found:#?}"
+        );
+    }
+    assert_eq!(found.len(), expected.len(), "{found:#?}");
+}
+
+#[test]
+fn listeners_that_would_take_each_others_connections_are_refused() {
+    let found = problems(
+        &format!(
+            "{MINIMAL}\n{}",
+            r#"
+            [admin]
+            address = "[::]:9464"
+
+            [[listener]]
+            address = "[::]:443"
+            [[listener]]
+            address = "0.0.0.0:443"
+            [[listener]]
+            address = "127.0.0.1:9464"
+            [[listener]]
+            name = "v6"
+            address = "[::]:80"
+            ipv6_only = true
+            [[listener]]
+            name = "v4"
+            address = "0.0.0.0:80"
+            [[listener]]
+            name = "specific"
+            address = "192.0.2.1:80"
+            [[listener]]
+            name = "mapped"
+            address = "0.0.0.0:8080"
+            ipv6_only = true
+            "#
+        ),
+        &[],
+    );
+    let expected = [
+        "listener[1].address: 0.0.0.0:443 overlaps an earlier listener's [::]:443, which takes \
+         IPv4 as well as IPv6: set ipv6_only = true on the IPv6 one",
+        "listener[2].address: 127.0.0.1:9464 is the admin listener's",
+        "listener.specific.address: 192.0.2.1:80 overlaps an earlier listener's 0.0.0.0:80",
+        "listener.mapped.ipv6_only: 0.0.0.0:8080 is an IPv4 address",
     ];
     for want in expected {
         assert!(
@@ -903,8 +952,17 @@ fn a_reload_names_only_the_restart_only_sections_that_changed() {
         changes(&FULL.replace("max_groups = 500", "max_groups = 600"), &[]),
         ["stats"]
     );
+    // Of `[log]`, a reload applies the level; the format and the access lines need a restart.
     assert_eq!(
         changes(FULL, &[("CACHEDADDY_LOG__LEVEL", "debug")]),
+        Vec::<&str>::new()
+    );
+    assert_eq!(
+        changes(FULL, &[("CACHEDADDY_LOG__FORMAT", "json")]),
+        ["log"]
+    );
+    assert_eq!(
+        changes(FULL, &[("CACHEDADDY_LOG__ACCESS", "false")]),
         ["log"]
     );
     assert_eq!(
@@ -1716,6 +1774,88 @@ fn exporters_take_the_cores_queue_and_send_keys_beside_their_own() {
 }
 
 #[test]
+fn the_log_level_takes_the_modes_the_alias_and_directives() {
+    for level in ["debug", "info", "warning", "warn", "error", "trace"] {
+        let text = format!("{MINIMAL}\n[log]\nlevel = \"{level}\"\n");
+        assert_eq!(loaded(&text, &[]).config.log.level, level);
+    }
+    let directives = format!("{MINIMAL}\n[log]\nlevel = \"warn,cachedaddy::access=info\"\n");
+    assert_eq!(
+        loaded(&directives, &[]).config.log.level,
+        "warn,cachedaddy::access=info"
+    );
+    // The environment overrides it.
+    let from_env = loaded(MINIMAL, &[("CACHEDADDY_LOG__LEVEL", "warning")]).config;
+    assert_eq!(from_env.log.level, "warning");
+    // A misspelt mode is refused, naming the key and the modes.
+    let found = problems(&format!("{MINIMAL}\n[log]\nlevel = \"debgu\"\n"), &[]);
+    assert_eq!(found.len(), 1, "{found:#?}");
+    assert!(
+        found[0].starts_with("log.level: not a level: \"debgu\"") && found[0].contains("warning"),
+        "{found:#?}"
+    );
+    let found = problems(MINIMAL, &[("CACHEDADDY_LOG__LEVEL", "loud")]);
+    assert!(
+        found
+            .iter()
+            .any(|f| f.starts_with("log.level: not a level")),
+        "{found:#?}"
+    );
+}
+
+#[test]
+fn exporters_choose_their_access_lines_and_stdout_its_own() {
+    // By default: failed requests' lines only, every one of them; stdout gets all.
+    let defaults = loaded(&format!("{MINIMAL}\n[[exporter]]\ntype = \"dummy\"\n"), &[]).config;
+    let export = &defaults.exporter[0].export;
+    assert_eq!(
+        export.access,
+        cachedaddy_core::settings::AccessLines::Errors
+    );
+    assert!((export.access_sample - 1.0).abs() < f64::EPSILON);
+    assert_eq!(export.access_slow, None);
+    assert!(defaults.log.access);
+    let rendered = render(&defaults).unwrap();
+    assert!(rendered.contains("access = \"errors\""), "{rendered}");
+
+    let text = format!(
+        "{MINIMAL}\n[log]\naccess = false\n[[exporter]]\ntype = \"dummy\"\naccess = \"all\"\naccess_sample = 0.01\naccess_slow = \"10s\"\n"
+    );
+    let config = loaded(&text, &[]).config;
+    let export = &config.exporter[0].export;
+    assert_eq!(export.access, cachedaddy_core::settings::AccessLines::All);
+    assert!((export.access_sample - 0.01).abs() < f64::EPSILON);
+    assert_eq!(
+        export.access_slow,
+        Some(HumanDuration(Duration::from_secs(10)))
+    );
+    assert!(!config.log.access);
+    // The core's keys, not the plugin's.
+    assert_eq!(config.exporter[0].settings.len(), 0);
+
+    let found = problems(
+        &format!(
+            "{MINIMAL}\n[[exporter]]\ntype = \"dummy\"\naccess_sample = 1.5\naccess_slow = \"0ms\"\n"
+        ),
+        &[],
+    );
+    for want in [
+        "exporter.dummy.access_sample: must be from 0.0 to 1.0",
+        "exporter.dummy.access_slow: must be longer than 0ms",
+    ] {
+        assert!(found.iter().any(|f| f == want), "no {want:?} in {found:#?}");
+    }
+    let found = problems(
+        &format!("{MINIMAL}\n[[exporter]]\ntype = \"dummy\"\naccess = \"some\"\n"),
+        &[],
+    );
+    assert!(
+        found.iter().any(|f| f.starts_with("exporter.dummy")),
+        "{found:#?}"
+    );
+}
+
+#[test]
 fn a_minimum_release_age_loads_from_the_section_and_each_cache() {
     let text = format!(
         "{MINIMAL}\n{}",
@@ -1853,6 +1993,38 @@ fn the_internal_listener_names_the_lease_owner_and_reads_its_secrets() {
     assert!(!rendered.contains(&rotating), "{rendered}");
 }
 
+#[test]
+#[cfg(all(feature = "coord-pg", feature = "blob-fs", feature = "meta-redb"))]
+fn an_ipv6_replica_advertises_a_bracketed_address() {
+    let secret = "s".repeat(32);
+    for (advertise, owner) in [
+        // A pod IP from the downward API, as it comes, of either family.
+        ("2001:db8::5", "http://[2001:db8::5]:9465"),
+        ("10.0.0.5", "http://10.0.0.5:9465"),
+        ("[2001:db8::5]:9466", "http://[2001:db8::5]:9466"),
+        (
+            "cachedaddy-0.cachedaddy-internal:9465",
+            "http://cachedaddy-0.cachedaddy-internal:9465",
+        ),
+    ] {
+        let text = replicated(&format!(
+            "[internal]\naddress = \"[::]:9465\"\nadvertise = {advertise:?}\nsecret = {secret:?}\n"
+        ));
+        let config = parse(&text, vars(&[]), &crate::registry::Registry::compiled_in())
+            .unwrap_or_else(|problems| panic!("{advertise}: {problems:#?}"))
+            .config;
+        assert_eq!(
+            config
+                .coordination
+                .settings
+                .get("owner")
+                .and_then(|v| v.as_str()),
+            Some(owner),
+            "{advertise}"
+        );
+    }
+}
+
 /// `[internal]` is refused without replicas, with an owner given twice, with a short secret, an
 /// address no replica can dial, or another listener's address.
 #[cfg(all(feature = "coord-pg", feature = "blob-fs", feature = "meta-redb"))]
@@ -1926,4 +2098,5 @@ fn deny_entries_are_package_at_version() {
     );
 }
 
+mod key_exchange;
 mod listeners;

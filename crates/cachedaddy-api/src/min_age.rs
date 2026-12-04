@@ -50,7 +50,10 @@ pub struct Artefact {
     /// commit time): then no listing is read.
     pub released: Option<SystemTime>,
     /// The document whose [`Protocol::release_times`](crate::Protocol::release_times) date the
-    /// version: its package's packument, index file or project page.
+    /// version: its package's packument, index file or project page. Besides a cached document
+    /// it may be one classified [`Class::Dependent`](crate::Class::Dependent), whose own path is
+    /// in another document (a conda package's shard, by the hash its subdir's shard index
+    /// gives): planned from that one first, and a listing it does not name dates nothing.
     pub listing: Source,
 }
 

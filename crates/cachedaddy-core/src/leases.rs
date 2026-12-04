@@ -4,11 +4,12 @@
 
 use std::hash::{BuildHasher as _, RandomState};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime};
 
 use cachedaddy_api::{Acquired, Coordinator, Digest, Lease, LeaseKey, Result};
 use tokio::task::JoinHandle;
+use tokio::time::Instant;
 use tracing::warn;
 
 /// How soon a lease another holder has is asked for again, at first; the wait doubles up to
@@ -156,55 +157,196 @@ fn reader() -> u64 {
     RandomState::new().hash_one(COUNT.fetch_add(1, Ordering::Relaxed)) >> 1
 }
 
-/// Marks a long read of a blob where every replica's sweep sees it: once the read has lasted
-/// `after`, a [`LeaseKey::Read`] lease of the blob is taken and renewed until the mark is
-/// dropped (the read ended, or its client left), then released. A short read costs nothing.
+/// Long reads of blobs, marked where every replica's sweep sees them: once a read has lasted
+/// `after`, a [`LeaseKey::Read`] lease of its blob is taken and renewed until its [`ReadMark`] is
+/// dropped (the read ended, or its client left), then released. One watcher task, running while
+/// any read is registered, takes the leases as reads come due; a read costs two short critical
+/// sections of a mutex and nothing more unless it lasts. (A task and a timer per read were a
+/// twentieth of a small hit's CPU.)
 #[derive(Debug)]
-pub(crate) struct ReadMark {
-    task: JoinHandle<()>,
-    held: Arc<Mutex<Option<Holding>>>,
+pub(crate) struct ReadMarks {
+    shared: Arc<Marks>,
 }
 
-impl ReadMark {
-    pub(crate) fn start(
-        coordinator: Arc<dyn Coordinator>,
-        digest: Digest,
-        after: Duration,
-    ) -> Self {
-        let held = Arc::new(Mutex::new(None));
-        let task = tokio::spawn({
-            let held = Arc::clone(&held);
-            async move {
-                tokio::time::sleep(after).await;
-                let key = LeaseKey::Read {
-                    digest,
-                    reader: reader(),
-                };
-                match Holding::try_acquire(&coordinator, key).await {
-                    Ok(Some(holding)) => {
-                        *held.lock().unwrap_or_else(PoisonError::into_inner) = Some(holding);
-                    }
-                    // Another read with the same number holds it: kept all the same.
-                    Ok(None) => {}
-                    Err(error) => {
-                        warn!(%digest, %error, "cannot mark a long read; another replica's sweep may delete its blob");
+#[derive(Debug)]
+struct Marks {
+    coordinator: Arc<dyn Coordinator>,
+    reads: Mutex<Reads>,
+    /// A read comes due sooner than the watcher wakes.
+    sooner: tokio::sync::Notify,
+}
+
+/// The registered reads, in slots reused as reads end.
+#[derive(Debug, Default)]
+struct Reads {
+    slots: Vec<Slot>,
+    free: Vec<usize>,
+    /// The watcher is running.
+    watching: bool,
+    /// When the watcher wakes next, if a read is still to come due.
+    wakes: Option<Instant>,
+}
+
+#[derive(Debug, Default)]
+struct Slot {
+    /// Counts the reads the slot has held, so a late lease finds whether its read is still there.
+    generation: u64,
+    read: Option<Read>,
+}
+
+#[derive(Debug)]
+struct Read {
+    digest: Digest,
+    due: Instant,
+    /// Its lease is being taken, or held.
+    marking: bool,
+    held: Option<Holding>,
+}
+
+impl ReadMarks {
+    pub(crate) fn new(coordinator: Arc<dyn Coordinator>) -> Self {
+        Self {
+            shared: Arc::new(Marks {
+                coordinator,
+                reads: Mutex::default(),
+                sooner: tokio::sync::Notify::new(),
+            }),
+        }
+    }
+
+    /// Registers a read of `digest`, to be marked once it has lasted `after`.
+    pub(crate) fn start(&self, digest: Digest, after: Duration) -> ReadMark {
+        let due = Instant::now() + after;
+        let mut reads = self.shared.lock();
+        let slot = if let Some(slot) = reads.free.pop() {
+            slot
+        } else {
+            reads.slots.push(Slot::default());
+            reads.slots.len() - 1
+        };
+        reads.slots[slot].read = Some(Read {
+            digest,
+            due,
+            marking: false,
+            held: None,
+        });
+        let generation = reads.slots[slot].generation;
+        let start = !std::mem::replace(&mut reads.watching, true);
+        let sooner = !start && reads.wakes.is_none_or(|wakes| due < wakes);
+        if sooner {
+            reads.wakes = Some(due);
+        }
+        drop(reads);
+        if start {
+            tokio::spawn(Arc::clone(&self.shared).watch());
+        } else if sooner {
+            self.shared.sooner.notify_one();
+        }
+        ReadMark {
+            shared: Arc::clone(&self.shared),
+            slot,
+            generation,
+        }
+    }
+}
+
+impl Marks {
+    fn lock(&self) -> MutexGuard<'_, Reads> {
+        self.reads.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The watcher: marks each read as it comes due, until no read is registered.
+    async fn watch(self: Arc<Self>) {
+        loop {
+            let now = Instant::now();
+            let mut due = Vec::new();
+            let mut wakes: Option<Instant> = None;
+            {
+                let mut reads = self.lock();
+                if reads.free.len() == reads.slots.len() {
+                    reads.watching = false;
+                    reads.wakes = None;
+                    return;
+                }
+                for (slot, entry) in reads.slots.iter_mut().enumerate() {
+                    let Some(read) = entry.read.as_mut().filter(|read| !read.marking) else {
+                        continue;
+                    };
+                    if read.due <= now {
+                        read.marking = true;
+                        due.push((slot, entry.generation, read.digest));
+                    } else {
+                        wakes = Some(wakes.map_or(read.due, |wakes| wakes.min(read.due)));
                     }
                 }
+                reads.wakes = wakes;
             }
-        });
-        Self { task, held }
+            for (slot, generation, digest) in due {
+                tokio::spawn(Arc::clone(&self).mark(slot, generation, digest));
+            }
+            if let Some(wakes) = wakes {
+                tokio::select! {
+                    () = tokio::time::sleep_until(wakes) => {}
+                    () = self.sooner.notified() => {}
+                }
+            } else {
+                self.sooner.notified().await;
+            }
+        }
     }
+
+    /// Takes the lease of a read that came due, kept if the read is still going.
+    async fn mark(self: Arc<Self>, slot: usize, generation: u64, digest: Digest) {
+        let key = LeaseKey::Read {
+            digest,
+            reader: reader(),
+        };
+        let holding = match Holding::try_acquire(&self.coordinator, key).await {
+            Ok(holding) => holding,
+            Err(error) => {
+                warn!(%digest, %error, "cannot mark a long read; another replica's sweep may delete its blob");
+                return;
+            }
+        };
+        let mut reads = self.lock();
+        let entry = &mut reads.slots[slot];
+        if entry.generation == generation
+            && let Some(read) = entry.read.as_mut()
+        {
+            // `None`: another read with the same number holds it, kept all the same.
+            read.held = holding;
+            return;
+        }
+        // The read ended meanwhile: dropping the holding releases it.
+        drop(reads);
+        drop(holding);
+    }
+}
+
+/// A read registered with [`ReadMarks`]; dropping it ends the read, releasing its lease if it has
+/// one.
+#[derive(Debug)]
+pub(crate) struct ReadMark {
+    shared: Arc<Marks>,
+    slot: usize,
+    generation: u64,
 }
 
 impl Drop for ReadMark {
     fn drop(&mut self) {
-        self.task.abort();
+        let mut reads = self.shared.lock();
+        let entry = &mut reads.slots[self.slot];
+        if entry.generation != self.generation {
+            return;
+        }
+        entry.generation += 1;
+        let read = entry.read.take();
+        reads.free.push(self.slot);
+        drop(reads);
         // Dropping the holding releases it.
-        drop(
-            self.held
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .take(),
-        );
+        drop(read);
     }
 }
+
+#[cfg(test)]
+mod tests;

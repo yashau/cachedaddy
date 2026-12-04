@@ -34,9 +34,20 @@ pub(crate) fn path_ok(path: &str) -> bool {
             .all(|segment| segment != "." && segment != "..")
 }
 
-/// Whether an authority is a host and an optional port: no credentials, no IP literal in
-/// brackets (it would not be a valid path segment of a cache link).
+/// Whether an authority is a host and an optional port: a name (letters, digits, `-`, `.`,
+/// `_`), or an IPv6 literal in brackets (`[2001:db8::1]`, which a cache link carries as it is);
+/// no credentials.
 pub(crate) fn authority_ok(authority: &str) -> bool {
+    if let Some(rest) = authority.strip_prefix('[') {
+        let Some((address, port)) = rest.split_once(']') else {
+            return false;
+        };
+        return address.parse::<std::net::Ipv6Addr>().is_ok()
+            && (port.is_empty()
+                || port.strip_prefix(':').is_some_and(|port| {
+                    !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit())
+                }));
+    }
     !authority.is_empty()
         && authority
             .bytes()
@@ -105,6 +116,17 @@ mod tests {
     use super::Url;
 
     #[test]
+    fn an_ipv6_literal_is_fetched_by_its_literal() {
+        let url = Url::parse("http://[2001:db8::5]:8080/v3/index.json").unwrap();
+        assert_eq!(url.authority, "[2001:db8::5]:8080");
+        assert_eq!(url.host(), "[2001:db8::5]");
+        assert_eq!(
+            Url::parse("https://[2001:db8::5]/x").unwrap().host(),
+            "[2001:db8::5]"
+        );
+    }
+
+    #[test]
     fn parses_what_the_cache_fetches_and_refuses_the_rest() {
         let url =
             Url::parse("https://Api.Example.org:8443/v3/a%20b/index.json?x=1#page/1/2").unwrap();
@@ -132,7 +154,9 @@ mod tests {
             "ftp://h/x",
             "https:///x",
             "https://u:p@h/x",
-            "https://[::1]/x",
+            "https://[::1/x",
+            "https://[::1]x/x",
+            "https://[fe80::1%25eth0]/x",
             "https://h/a/../b",
             "https://h/a b",
             "https://h/a\\b",

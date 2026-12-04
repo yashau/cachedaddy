@@ -1,11 +1,12 @@
 //! The route table: which cache answers a Host and path (R16).
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::fmt;
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use cachedaddy_api::{AuthScheme, CacheName, JobTokenValidator, Protocol};
+use opentelemetry::KeyValue;
 
 use crate::net::{AddrPrefix, Host, PathPrefix};
 use crate::settings::{Docs, Fetch};
@@ -46,9 +47,40 @@ pub struct Route {
     pub min_age: Option<Arc<crate::min_age::Policy>>,
     /// Its version denylist, if it has one (see [`crate::deny`]).
     pub deny: Option<Arc<crate::deny::DenyList>>,
+    /// Its metrics' attributes, made on first use: `Labels::default()`.
+    pub labels: Labels,
+}
+
+/// A route's `cache` and `ecosystem` metric attributes, made once. Their strings are
+/// [`interned`], so the clones a request's counters and histograms take are copies of a pointer:
+/// a shared reference count would be one cache line every core's requests write to.
+#[derive(Debug, Default)]
+pub struct Labels(OnceLock<[KeyValue; 2]>);
+
+/// `name`, kept for the life of the process: each distinct name is leaked once, the first time
+/// it is seen, so configurations reloaded again and again leak no more than their names.
+pub(crate) fn interned(name: &str) -> &'static str {
+    static NAMES: Mutex<BTreeSet<&'static str>> = Mutex::new(BTreeSet::new());
+    let mut names = NAMES.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(&kept) = names.get(name) {
+        return kept;
+    }
+    let kept: &'static str = Box::leak(name.into());
+    names.insert(kept);
+    kept
 }
 
 impl Route {
+    /// Its `cache` and `ecosystem` metric attributes.
+    pub(crate) fn labels(&self) -> &[KeyValue; 2] {
+        self.labels.0.get_or_init(|| {
+            [
+                KeyValue::new("cache", interned(self.name.as_str())),
+                KeyValue::new("ecosystem", interned(self.ecosystem.as_str())),
+            ]
+        })
+    }
+
     /// Whether it answers on the listener configured at `listener`.
     #[must_use]
     pub fn on(&self, listener: SocketAddr) -> bool {
@@ -255,6 +287,35 @@ impl Authority {
     }
 }
 
+impl Authority {
+    /// Appends the authority to `out`, as [`fmt::Display`] writes it, without the formatting
+    /// machinery: a hit's base URL is made of it.
+    pub(crate) fn push_to(&self, out: &mut String) {
+        if self.host.contains(':') {
+            out.push('[');
+            out.push_str(&self.host);
+            out.push(']');
+        } else {
+            out.push_str(&self.host);
+        }
+        if let Some(port) = self.port {
+            out.push(':');
+            let mut digits = [0u8; 5];
+            let mut at = digits.len();
+            let mut n = port;
+            loop {
+                at -= 1;
+                digits[at] = b'0' + u8::try_from(n % 10).unwrap_or(0);
+                n /= 10;
+                if n == 0 {
+                    break;
+                }
+            }
+            out.extend(digits[at..].iter().map(|&digit| char::from(digit)));
+        }
+    }
+}
+
 impl fmt::Display for Authority {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         if self.host.contains(':') {
@@ -271,7 +332,33 @@ impl fmt::Display for Authority {
 
 #[cfg(test)]
 mod tests {
-    use super::Authority;
+    use super::{Authority, interned};
+
+    #[test]
+    fn an_authority_is_appended_as_displayed() {
+        for (text, scheme) in [
+            ("npm.example.org", "https"),
+            ("npm.example.org:8443", "https"),
+            ("npm.example.org:1", "http"),
+            ("npm.example.org:65535", "http"),
+            ("[2001:db8::1]:8080", "http"),
+            ("[2001:db8::1]", "https"),
+        ] {
+            let authority = Authority::parse(text, scheme).unwrap();
+            let mut out = String::from("x");
+            authority.push_to(&mut out);
+            assert_eq!(out, format!("x{authority}"), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_name_is_kept_once() {
+        let first = interned("npm-interned");
+        let again = interned(&String::from("npm-interned"));
+        assert_eq!(first, "npm-interned");
+        assert!(std::ptr::eq(first, again));
+        assert!(!std::ptr::eq(first, interned("pypi-interned")));
+    }
 
     fn normal(text: &str, scheme: &str) -> Option<String> {
         Authority::parse(text, scheme).map(|a| a.to_string())

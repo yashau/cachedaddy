@@ -30,9 +30,9 @@ cachedaddy's internal listener on `internal.port` (never on the client Service),
 fetch finds another pod fetching the same object streams it from that pod as it arrives, instead
 of waiting for the whole fetch and its upload. Pods sign their requests with a shared secret from
 an existing Secret (`internal.secret.name`; at least 32 bytes, `openssl rand -hex 32`) and name
-their own address in the leases they hold: the pod IP by default, or with
-`internal.advertise: dns` the pod's name under the headless Service `<release>-internal` (for
-IPv6 clusters, or certificates issued for names). `internal.tls.secretName` adds TLS between pods
+their own address in the leases they hold: the pod IP by default (IPv4 or IPv6; an IPv6 one is
+bracketed in the internal URL), or with `internal.advertise: dns` the pod's name under the
+headless Service `<release>-internal` (for certificates issued for names). `internal.tls.secretName` adds TLS between pods
 (a Secret with `tls.crt`, `tls.key` and `ca.crt`, as cert-manager writes; `serverName` when the
 certificate does not name pod IPs), and `internal.networkPolicy.enabled` lets only the release's
 pods reach the internal port. To rotate the secret: put the new one under
@@ -41,6 +41,39 @@ pods reach the internal port. To rotate the secret: put the new one under
 ```sh
 kubectl create secret generic cachedaddy-internal --from-literal=secret="$(openssl rand -hex 32)"
 ```
+
+## IPv6
+
+The chart's listeners are on `[::]`, which takes IPv6 and IPv4 alike, so the same values serve
+an IPv4, a dual-stack and an IPv6-only cluster: the probes, the ServiceMonitor's scrapes and the
+pods' streams to each other reach the pod's address of whichever family it has. The Services
+take the cluster's default family unless `service.ipFamilyPolicy` and `service.ipFamilies` say
+otherwise (applied to the client, admin and internal Services alike). On an IPv6-only cluster:
+
+```yaml
+service:
+  ipFamilyPolicy: SingleStack
+  ipFamilies: [IPv6]
+config:
+  listener:
+    - address: "[::]:8080"
+      # An ingress controller's pod network, to trust its forwarded headers:
+      trusted_proxies: ["fd00:10:42::/56"]
+  cache:
+    - name: pypi
+      type: pypi
+      hosts: ["pypi.cache.example.org"]
+      upstream: "https://pypi.org/simple/"
+      # Upstreams with only IPv4 addresses are reached through the cluster's NAT64 and DNS64.
+      # The well-known 64:ff9b::/96 needs nothing; a network-specific prefix is listed, so a
+      # redirect to a private IPv4 address behind it is still refused:
+      fetch:
+        nat64_prefixes: ["2001:db8:64::/96"]
+```
+
+Upstream requests go straight to the upstream: the cache does not use an HTTP proxy
+(`HTTPS_PROXY` is not read for upstream fetches), so an IPv6-only cluster needs NAT64 and DNS64,
+or upstreams that have IPv6 addresses, rather than an egress proxy. See docs/design.md, "IPv6".
 
 ## What the chart checks
 

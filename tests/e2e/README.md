@@ -4,7 +4,9 @@ Scripts that run cachedaddy for real, as a systemd service with generic HTTP cac
 real upstreams (GitHub releases, codeload, mise's version lists, Playwright's browser builds,
 HashiCorp releases), and test it with real clients. They are not part of the gate and never run
 in CI: they need two hosts, root on them, and the internet. Never run them on a development
-machine; use two disposable test hosts.
+machine; use two disposable test hosts. [tests/lab](../lab/README.md) sets such hosts up with
+every tool these scripts need, and `tests/lab/lab.sh env` prints the variables below for them;
+[tests/README.md](../README.md) is the index of every level of testing.
 
 ## Shape
 
@@ -94,10 +96,14 @@ upstreams low (the 64-client tests hit the cache, which makes one upstream fetch
 | `09-logs.sh` | every WARN and ERROR of the run, and the health endpoints through a drain |
 | `blob-s3.sh` | the S3 blob store, on its own unit (`cachedaddy-blob-s3`, port 18120) in front of an origin it starts on the client (no internet): a 1 GiB file cold, warm and 32 parallel, on S3 and on the filesystem for comparison; eviction and the orphan sweep deleting objects while a client reads a pinned one; a stray object adopted and swept; a deleted object fetched again. It names the S3 store by an environment file on the server (`E2E_S3_ENV`: `S3_ENDPOINT`, `S3_BUCKET`, `S3_REGION`, `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`), which only the unit and curl read, and uses the key prefix `E2E_S3_PREFIX` (default `blob-s3-test/`), emptied by its `clean` step. Its other variables are at its top. `blob-s3.sh origin s3 fs evict clean` |
 | `meta-pg.sh` | the PostgreSQL metadata store and coordinator, on their own units (`cachedaddy-meta-pg`, port 18121, and for `pair` also `cachedaddy-meta-pg-2`, port 18122) in front of an origin it starts on the client (no internet): one instance on the filesystem store, a 256 MiB file cold and warm, then 64 parallel cold downloads making one upstream fetch; then two instances sharing PostgreSQL and an S3 store, 32 clients on each for one cold file, making one upstream fetch across both, every client's bytes compared. It names the servers by an environment file on the server (`E2E_PG_ENV`: libpq's `PGHOST` as the address, `PGPORT`, `PGUSER`, `PGPASSWORD`, `PGDATABASE`, and the S3 variables above), which only the units, psql and curl read, checks TLS as `verify-full` against `E2E_PG_TLS_NAME` with the CA in `E2E_PG_CA` (fetched from the server once if absent), and uses the schemas `E2E_PG_SCHEMA` (default `meta_pg_e2e`, and `_pair` after it) and the key prefix `E2E_PG_S3_PREFIX` (default `meta-pg-test/`), dropped and emptied by its `clean` step. `meta-pg.sh origin single pair clean` |
+| `meta-disk-full.sh` | the redb metadata store on a disk that fills and gets room again, on its own unit (`cachedaddy-meta-full`, port 18197, admin 18198) with a generic HTTP cache in front of a local origin on the server (port 18196, no internet) and its metadata on a small tmpfs (`E2E_META_SIZE`, default `16m`): fills the tmpfs to the last byte while fetching (the store goes out of service, 503), frees it, and checks with no restart (the same process) that fetches are stored and served again, the files stored before are still hits, and the store logged going out of service and coming back. Needs `E2E_BINARY`, a release build on the server. `meta-disk-full.sh setup run stop` |
 | `replicas.sh` | two replicas (`cachedaddy-rep1` and `cachedaddy-rep2`, ports 18150 and 18151) sharing an S3 key prefix (`E2E_REP_S3_PREFIX`, default `replicas-e2e/`), PostgreSQL metadata and the PostgreSQL coordinator (schema `E2E_REP_SCHEMA`, default `replicas_e2e`), in front of an origin it starts on the client (no internet): `evict` reads files slowly from replica 2 while replica 1 is pushed past its budget, every download whole and right, the read leases and orphans sampled as it runs; `crash` kills replica 1 during a multipart upload and shows the restarted replica abort it once older than `abort_uploads_after`; `wait` times a client on replica 2 for an object replica 1 is fetching from a slow origin (the baseline for streaming across replicas). The same environment file and TLS checking as `meta-pg.sh` (`E2E_REP_ENV`, `E2E_REP_TLS_NAME`). `replicas.sh origin start evict crash wait clean` |
+| `ipv6.sh` | IPv6 on three hosts on one segment (server, client, and a backends host with PostgreSQL and S3, `E2E_BACKENDS`), each given a unique local address at run time (`E2E_V6_SERVER`, `E2E_V6_CLIENT`, `E2E_V6_BACKENDS` on `E2E_V6_IFACE`; no IPv6 routing needed): two replicas on `[::]` (`cachedaddy-v6`, `cachedaddy-v6b`, ports 18180 to 18191) with PostgreSQL and S3 by IPv6 address and an origin bound to IPv6 alone (`ipv6-origin.py`); curl, pip and apt by literal, npm by an AAAA-only name, IPv4 through the same socket, an allowlist by IPv6 address; nginx setting `Forwarded` over IPv6; a replica streaming from the other over IPv6; socket activation and a handover on `[::]`; NAT64 with tayga and `fetch.nat64_prefixes`; k3s single-stack IPv6 with the chart (`ipv6-k3s-values.yaml`; the image as an OCI archive on the backends host, `E2E_V6_IMAGE`). The environment file and TLS checking as `replicas.sh` (`E2E_V6_ENV`, `E2E_V6_TLS_NAME`). `ipv6.sh addrs origin backends start clients proxy stream activation nat64 k3s clean unaddrs` |
 | `s3-rgw.sh` | the S3 blob store on a real S3 service (written for Ceph RGW), with real clients, on its own unit (`cachedaddy-rgw`, port 18122, admin `127.0.0.1:28122`, data in `/var/lib/cachedaddy-rgw`), redb metadata: an npm cache, an OCI cache (Docker Hub) and a generic HTTP cache in front of an origin it starts on the client. 16 parallel cold `crane pull`s of one image (one upstream fetch per blob); `npm install` cold and `npm ci` warm; `crane pull`s cold and warm (digests as the registry's); a 1 GiB file over the part size (its object's ETag names the part count); a restart (nothing upstream, the same objects); a SIGKILL during a multipart upload (the incomplete upload it leaves, listed with `ListMultipartUploads`, and the entry fetched again); a budget below what is stored (the objects gone from the bucket, counted by listing); the bucket's lifecycle configuration (`E2E_RGW_LIFECYCLE_PUT=1` puts a rule aborting incomplete uploads under the prefix, reads it back and deletes it, only where the bucket has none). The store is named by `E2E_S3_ENV` on the server (`S3_ENDPOINT`, `S3_BUCKET`, `S3_REGION` or `AWS_REGION`, the keys), read only by the unit's `EnvironmentFile` and curl, under the key prefix `E2E_S3_PREFIX` (default `s3-rgw-test/`), emptied with every upload aborted by its `clean` step. About 1 GB from the internet. `s3-rgw.sh setup parallel npm oci large restart interrupt evict lifecycle clean` |
 | `envoy.sh` | cachedaddy behind Envoy terminating TLS ([envoy.yaml](envoy.yaml), the official release binary `E2E_ENVOY_VERSION` with its sha256 checked), on its own units (`cachedaddy-envoy`, plain HTTP on `127.0.0.1:18145` with `trusted_proxies = ["127.0.0.1/32"]`, admin `127.0.0.1:28145`, data in `/var/lib/cachedaddy-envoy`; `cachedaddy-envoy-proxy`, HTTPS on 18445, admin `127.0.0.1:19145`): one name (`E2E_ENVOY_NAME`, default `envoy.<E2E_DOMAIN>`) with OCI at the root and npm, PyPI, crates, Composer, Go, apt, git and GitHub releases below their paths, a test CA it makes in the client's system store and the name in its `/etc/hosts`. npm, pip, uv, cargo, Composer, Go, crane, apt, a git clone and a 102 MiB file through Envoy, cold then warm into empty client caches (the warm run makes no upstream request), with the URLs they record and the rewritten documents naming `https://<name>:18445`, never the internal address; with Envoy forwarding over HTTP/1.1 (`proxy-h1`) and h2c (`proxy-h2`); throttled downloads that complete with the tuned timeouts and are reset by Envoy's default 15 s route timeout (`proxy-defaults`); forwarding fields a client sends through Envoy and straight to cachedaddy's port (ignored), and what a client's `Forwarded` does when Envoy passes it on (`proxy-noscrub`); `trusted_proxies` unset (`untrusted`). About 0.5 GB from the internet. `envoy.sh setup client proxy-h1 fresh urls npm pip uv cargo composer go oci apt git large timeout spoof proxy-h2 fresh ... proxy-defaults timeout proxy-noscrub spoof proxy-h1 untrusted cleanup` |
+| `pq-tls.sh` | post-quantum key exchange (design.md, *Post-quantum key exchange*), on its own unit (`cachedaddy-pq`, TLS on 18170 with the default `pq-only`, admin `127.0.0.1:28170`): a test CA (P-256) for `*.E2E_PQ_DOMAIN` (default `pq.example.test`, names in the client's `/etc/hosts` on marked lines); the startup log names the mode; openssl and curl agree X25519MLKEM768 and are refused when forced to X25519 or TLS 1.2; pip, uv, npm, node, cargo, go, Java's HttpClient, Maven, apt and podman each fetch through the cache (go and uv installed into the client's directory, pinned, when missing); an upstream with X25519MLKEM768 (`E2E_PQ_UPSTREAM_PQ`, default files.pythonhosted.org), a classical one (`E2E_PQ_UPSTREAM_CLASSICAL`, default ftp.gnu.org) counted as a fallback, and refused when held to `pq-only`; the `pq-first` escape hatch by reload. The TLS metrics after each step. A few MB from the internet. `pq-tls.sh setup clients upstreams hatch stop` |
 | `listeners.sh` | caches per listener (design.md, *Caches per listener*), on its own unit (`cachedaddy-listeners`, plain HTTP on 18140 as listener `http`, TLS on 18440 as `https`, admin `127.0.0.1:28140`, data in `/var/lib/cachedaddy-listeners`): apt at the server's address on every listener, npm at `E2E_LISTENERS_NPM_HOST` (default `npm.listeners.example.test`, put in the client's `/etc/hosts` on one marked line) with `listeners = ["https"]` and a test CA. check-config shows both lists; `apt-get update` and `apt-get download` through the plain listener into a lists directory of its own; `npm view` and `npm install` refused over plain HTTP with the 404 of an unknown host, working over HTTPS; a reload putting npm on both listeners and back. A few MB from the internet. `listeners.sh setup apt npm reload stop` |
+| `../load/npm-bigdocs.sh` | whether a few huge npm packuments (20 to 40 MB, synthetic, from a made-up registry it starts on the client) slow every other request: small packument requests at an open-loop rate beside clients looping over the big ones, cold, warm and while the big ones change upstream; the small requests' p99 must stay under 50 ms on the client and, inside the server (its access log), within 1.2× of the warm reference; on its own unit (`cachedaddy-npmbig`, plain HTTP on 18195, four CPUs). The steps and variables are in its header. `../load/npm-bigdocs.sh origin server prime baseline cold warm churn judge clean` |
 
 ## The npm cache
 
@@ -270,6 +276,41 @@ hundred MB from the internet:
   resolves an older one, a pin of the newest fails, and its `.gem` is 404. The unit is restarted
   without it.
 - `stop` disables the unit and deletes its data.
+
+## The pub cache
+
+[pub.sh](pub.sh) runs on its own unit (`cachedaddy-pub`, plain HTTP on port 18200, admin on
+`127.0.0.1:28200`, data in `/var/lib/cachedaddy-pub`): pub.dev at `/pub`. It needs `E2E_SERVER`,
+`E2E_CLIENT` and the binary; the client gets the Dart SDK from its official archive (version
+`E2E_PUB_DART`, checked against the archive's published SHA-256; about 270 MB). `E2E_PUB_*` at its
+top change the port, the SDK, the project's dependencies, the parallel run and the package the
+extras check. Each run of the project fetches about 8 MB of archives:
+
+```sh
+./pub.sh setup client direct fresh install parallel revalidate extras stop
+```
+
+- `direct` runs `dart pub get` for a project of `args`, `http`, `shelf`, `intl`, `yaml` and more,
+  with `build_runner`, `json_serializable` and `test` as development dependencies (71 packages),
+  straight from pub.dev into an empty pub cache.
+- `install` runs `dart pub get` through the cache (`PUB_HOSTED_URL`), each into an empty pub
+  cache, and compares the SHA-256 the client computed of every archive (its `hosted-hashes`) and
+  the `pubspec.lock` with the direct run's, each package's `url` aside:
+  - cold, resolving with no lockfile;
+  - warm, `--enforce-lockfile` on the direct run's lockfile, which must make no upstream request.
+- `parallel` runs 16 cold `dart pub get --enforce-lockfile` at once under the client's lock, each
+  with its own pub cache, compares each run's archives with the direct run's, and counts the
+  upstream answers with a body against the objects.
+- `revalidate` upgrades twice with one pub cache: the second asks each listing with the `ETag` of
+  the client's own copy, and the cache answers 304.
+- `extras` checks:
+  - the latest `path` archive by the URL the cache's listing gives, equal to pub.dev's and to the
+    listing's `archive_sha256`;
+  - the same archive under a digest it does not have, cut short;
+  - the advisories and the deprecated version document;
+  - a missing package's remembered 404;
+  - publishing refused (405, the spec's error object) without asking upstream.
+- `stop` disables the unit, deletes its data and removes the client's directory.
 
 ## The Composer cache
 
@@ -516,6 +557,139 @@ cache's index names the same digest, and run `helm install --dry-run=client` of 
 warm run must make no upstream request. `parallel` runs 16 helm homes at once on an empty store
 and expects each index and chart fetched upstream once; `dependency` runs `helm dependency
 update` for a chart whose dependency names the cache as its repository.
+
+## The Hugging Face Hub cache
+
+[huggingface.sh](huggingface.sh) runs on its own unit (`cachedaddy-huggingface`, plain HTTP on
+port 18155, admin on `127.0.0.1:28155`, data in `/var/lib/cachedaddy-huggingface`): one
+`huggingface` cache at `/hf`, its metadata fresh for 10 minutes so the warm run follows the cold
+one without a revalidation. `client` installs `huggingface_hub` (2.5.0 by default, with
+`hf_xet`, its default dependency) in a virtualenv on the client. The variables `E2E_HF_*` at its
+top change the port, the version, the models (each with the `hf download --include` patterns
+that leave out its other frameworks' weights) and the parallel run. About 1 GB from the internet:
+two models of about 90 and 270 MB, each downloaded directly and through the cache, and the small
+one again for the parallel run:
+
+```sh
+./huggingface.sh setup client direct fresh cold warm branch errors parallel latency stop
+```
+
+Every run has its own `HF_HOME`, and through the cache `HTTPS_PROXY` points at a closed port, so
+the client reaches nothing but the cache: not the Hub, not its CDN, not Xet storage. `direct`
+runs `hf download` of each model straight from the Hub; `cold` and `warm` run it through the
+cache and compare every file's path, SHA-256, the commit huggingface_hub files it under and the
+blob name it keeps it by (the file's ETag) with the direct download; the warm run must make no
+upstream request. `branch` asks `hf_hub_download` for files at `main`, which must be the
+commit's copies with no file fetched again; `errors` checks a missing file, revision and
+repository raise the same exceptions through the cache as from the Hub. `parallel` runs 16
+homes at once on an empty store and expects each object fetched upstream once.
+`latency` measures small requests (the first model's JSON files, cached hits, 50 a second on new
+connections) alone, during one and two cold 3 GB fills from a static server on the server's own
+loopback (a second cache, `hflocal`, so no internet is used), and while 4 rate-limited and 8
+unlimited clients download a warm 3 GB file in a loop: p50, p99 and max of each phase. It needs
+about 3 GB free in `/var/tmp` on the server and deletes the files after.
+
+## The conda channel cache
+
+[conda.sh](conda.sh) runs on its own unit (`cachedaddy-conda`, plain HTTP on port 18153, admin on
+`127.0.0.1:28153`, data in `/var/lib/cachedaddy-conda`): a `conda` cache of conda.anaconda.org at
+`/conda`, every default, and the same at `/conda-held` with a minimum release age
+(`E2E_CONDA_MIN_AGE`, 30 days, so some package of the environment is young enough to be held).
+`setup` installs micromamba and pixi on the client with mise, at the versions `E2E_CONDA_MICROMAMBA`
+and `E2E_CONDA_PIXI`. The variables `E2E_CONDA_*` at its top change the port, the channel, the
+specs (`python=3.13 numpy pandas`) and the parallel run. About 1.5 GB from the internet, most of
+it repodata (`repodata`) and the direct and cold creates' packages:
+
+```sh
+./conda.sh setup direct fresh cold warm pixi parallel repodata minage extras stop
+```
+
+Every create has its own package cache (`CONDA_PKGS_DIRS`) and root prefix, and through the cache
+`HTTPS_PROXY` points at a closed port, so the client reaches nothing but the cache. `direct`
+creates the environment straight from conda.anaconda.org; `cold` and `warm` create it through the
+cache (`channel_alias`) and compare each package's file name and SHA-256 with the direct run's,
+check each is the SHA-256 its record names and that every URL is the cache's (fetching each
+again through it); the warm run must fetch nothing upstream (micromamba's `HEAD` probes of
+`repodata.json.zst` are passed through by design, and a shard index past its TTL is revalidated).
+micromamba keeps shards below `XDG_CACHE_HOME`, so each create gets its own. The memory-heavy
+steps (`pixi`, `parallel`) hold `E2E_CONDA_CLIENT_LOCK` (`/tmp/cachedaddy-client.lock`) on the
+client, for a client shared with other runs. micromamba reads sharded repodata, so a create fetches the shard index
+of each subdir and one shard per package its solve looks at (about 1,700 for these specs).
+`pixi` installs a workspace of the same specs directly, then installs that lock file through the
+cache (a `[mirrors]` entry) and expects the lock file unchanged. `parallel` runs 16 creates at
+once on an empty store and expects each object fetched upstream once. `repodata` fetches
+conda-forge's `repodata.json.zst` (linux-64 and noarch) through the cache, cold and warm, equal to
+the upstream's, and linux-64's `repodata.json` in each coding. `minage` expects the direct
+environment's youngest package refused through `/conda-held` and its oldest served, and a create
+through it to fail. Anaconda's `defaults` (repo.anaconda.com) are not exercised: their terms of
+service are for an operator to settle (design.md, *Conda*).
+
+## The Hex cache
+
+[hex.sh](hex.sh) runs on its own unit (`cachedaddy-hex`, plain HTTP on port 18201, admin on
+`127.0.0.1:28201`, data in `/var/lib/cachedaddy-hex`): a `hex` cache of Hex.pm at `/hex`
+(`package_ttl` `E2E_HEX_PACKAGE_TTL`, 15 minutes, so the warm run revalidates nothing), and the
+same at `/hex-held` with a minimum release age (`E2E_HEX_MIN_AGE`, 30 days). `client` installs
+Erlang, Elixir and rebar3 with mise at `E2E_HEX_ERLANG`, `E2E_HEX_ELIXIR` and `E2E_HEX_REBAR`
+(Erlang built from source, under the client lock) and writes a Mix project (`E2E_HEX_DEPS`:
+Phoenix, LiveView, Ecto with Postgrex, Bandit, Swoosh, Req) and a rebar3 one
+(`E2E_HEX_REBAR_DEPS`). Its logs and checks go to `$TMPDIR/cachedaddy-e2e-hex` unless `E2E_OUT`
+is set. About 20 MB from the internet:
+
+```sh
+./hex.sh setup client direct fresh install rebar parallel rootkeys extras minage stop
+```
+
+Every run has its own `HEX_HOME`, `MIX_HOME` and `MIX_ARCHIVES` (mise points the last two at the
+Elixir install) or rebar3 cache, and through the cache `HTTPS_PROXY` points at a closed port, so
+the client reaches nothing but the cache. `direct` runs `mix local.hex` and `mix deps.get` straight
+from Hex.pm; `install` runs both through the cache (`HEX_MIRROR`, which `mix local.hex` also
+reads), cold resolving without a lockfile and warm from the direct run's, and compares the
+`mix.lock` and every tarball's sha256 with the direct run's; the warm run must fetch nothing
+upstream. `rebar` does the same with `rebar3 get-deps` and `HEX_CDN`. `parallel` runs 16
+`mix deps.get` at once on an empty store and expects each object fetched upstream once.
+`rootkeys` builds Hex from a commit of its main branch (`E2E_HEX_MAIN_REF`), which verifies the
+registry with Hex.pm's root keys, its key lists and the signed `x-hex-freshness` header, and
+fetches the project through the cache with it. `extras` compares registry files, key lists and a
+tarball byte for byte with Hex.pm's, checks `x-hex-freshness` and a 304, a Hex build against
+`hex.csv`, and the 404s and 405 that never reach upstream. `minage` dates each locked release
+with Hex.pm's API and expects the young ones' tarballs refused through `/hex-held`, an old one's
+served, and `mix deps.get` of the lock to fail.
+
+## The Swift package registry cache
+
+[swift.sh](swift.sh) runs on its own unit (`cachedaddy-swift`, plain HTTP on port 18202, admin on
+`127.0.0.1:28202`, data in `/var/lib/cachedaddy-swift`): a `swift` cache of a public registry that
+needs no account (`E2E_SWIFT_UPSTREAM`, Tuist's) at `/swift`, following its archives' redirects to
+its storage (`E2E_SWIFT_STORAGE`). `client` installs the Swift toolchain (`E2E_SWIFT_VERSION`,
+6.4.3) from swift.org, its signature checked with swift.org's keys, and writes a project naming
+swift-argument-parser, swift-log, swift-collections and swift-algorithms by registry identifier.
+The variables `E2E_SWIFT_*` at its top change the port, the packages, the releases `extras`
+checks and the parallel run. About 1.1 GB from the internet, nearly all of it the toolchain; the
+packages are a few MB a round:
+
+```sh
+./swift.sh setup client direct fresh cold warm build scm parallel extras stop
+```
+
+Every resolve has its own SwiftPM configuration, security and cache paths (`--config-path`,
+`--security-path`, `--cache-path`): SwiftPM keeps them below the account's home otherwise, whatever
+`HOME` says (it still makes empty `~/.swiftpm` directories, a link to
+`~/.cache/org.swift.swiftpm` and an empty `~/.cache/org.swift.foundation.URLCache` there). Each
+runs with `--replace-scm-with-registry`, so swift-numerics, which
+swift-algorithms names by its source URL, is looked up through `/identifiers` and comes from the
+registry too, and no run clones a repository. `direct` resolves straight from the registry; `cold`
+(no `Package.resolved`) and `warm` (the direct run's) resolve through the cache, set with
+`swift package-registry set --global --allow-insecure-http`, and compare `Package.resolved` and the
+checksums SwiftPM records for each archive and manifest (its fingerprints) with the direct run's;
+the warm run must make no upstream request. `build` builds and runs the warm resolve's project.
+`scm` resolves a package named only by its source URL. `parallel` runs 16 cold resolves at once on
+an empty store and expects each object fetched upstream once (an archive is two requests: the
+registry's redirect, and its storage). `extras` checks the API version, the release URLs and an
+alternate manifest's `Link` naming the cache, a release's checksum against its archive both ways,
+a `swift-version` manifest the registry redirects, another API version (400), a write and a login
+(405), `/availability` and a missing package's remembered 404. `build` and `parallel` hold the
+client lock `E2E_SWIFT_CLIENT_LOCK` (`/tmp/cachedaddy-client.lock`).
 
 ## The Homebrew caches
 

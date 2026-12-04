@@ -15,10 +15,18 @@
 //! snapshots, on the blocking pool. Every write goes to one writer thread, which commits the
 //! calls queued behind a commit together, in one transaction and one fsync, while each call
 //! keeps its own result (see `src/writer.rs`).
+//!
+//! **After a failed write.** A write the file refuses (a full disk) fails redb for good; the
+//! writer takes the database out of service, answers every call [`Error::Unavailable`] meanwhile,
+//! and opens the file again (which repairs it to its last commit) once it can, without a restart
+//! (see `src/handle.rs`).
 
 mod dump;
+mod handle;
 mod paged;
 mod tables;
+#[cfg(test)]
+mod tests;
 mod writer;
 
 use std::collections::BTreeMap;
@@ -42,6 +50,7 @@ use serde::{Deserialize, Serialize};
 pub use cachedaddy_api::dump::{Counts, DUMP_VERSION};
 pub use dump::{export, import};
 
+use handle::{Handle, Opener};
 use paged::{PAGE, Paged, ReadPage};
 use tables::{
     BLOB_ENTRIES, BLOBS, BLOBS_BY_LAST_USED, CACHE_OBJECTS, CACHE_SIZES, ENTRIES,
@@ -89,7 +98,7 @@ impl api::Factory for Factory {
 
 /// The metadata store in one redb file.
 pub struct RedbMetadataStore {
-    db: Arc<Database>,
+    handle: Arc<Handle>,
     writer: Writer,
     path: PathBuf,
     /// redb's page cache, in bytes: the memory the store keeps.
@@ -120,12 +129,19 @@ impl RedbMetadataStore {
         let db = tokio::task::spawn_blocking(move || open_database(&opened, cache_size, true))
             .await
             .map_err(|error| Error::Other(Box::new(error)))??;
-        let db = Arc::new(db);
+        let again = path.clone();
+        let open: Opener = Box::new(move || open_database(&again, cache_size, false));
+        Self::with(db, path, memory, open)
+    }
+
+    /// The store on `db`, opened at `path`, that `open` opens again after a failed write.
+    fn with(db: Database, path: PathBuf, cache_size: u64, open: Opener) -> Result<Self> {
+        let handle = Arc::new(Handle::new(db, path.clone(), open));
         Ok(Self {
-            writer: Writer::start(Arc::clone(&db))?,
-            db,
+            writer: Writer::start(Arc::clone(&handle))?,
+            handle,
             path,
-            cache_size: memory,
+            cache_size,
         })
     }
 
@@ -142,10 +158,11 @@ impl RedbMetadataStore {
         &self,
         work: impl FnOnce(&redb::ReadTransaction) -> Result<T> + Send + 'static,
     ) -> Result<T> {
-        let db = Arc::clone(&self.db);
-        tokio::task::spawn_blocking(move || work(&db.begin_read().map_err(backend)?))
+        let db = self.handle.get()?;
+        let read = tokio::task::spawn_blocking(move || work(&db.begin_read().map_err(backend)?))
             .await
-            .map_err(|error| Error::Other(Box::new(error)))?
+            .map_err(|error| Error::Other(Box::new(error)))?;
+        self.handle.checked(read)
     }
 
     fn paged<T, C>(&self, read: Arc<ReadPage<T, C>>) -> BoxStream<'_, Result<T>>
@@ -153,7 +170,7 @@ impl RedbMetadataStore {
         T: Send + Unpin + 'static,
         C: Clone + Send + Unpin + 'static,
     {
-        Box::pin(Paged::new(Arc::clone(&self.db), read))
+        Box::pin(Paged::new(Arc::clone(&self.handle), read))
     }
 }
 
