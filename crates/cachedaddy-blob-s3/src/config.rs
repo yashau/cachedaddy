@@ -21,6 +21,12 @@ pub const DEFAULT_PART_SIZE: ByteSize = ByteSize(16 << 20);
 /// The default bound on the upload buffers of every put together.
 pub const DEFAULT_UPLOAD_MEMORY: ByteSize = ByteSize(64 << 20);
 
+/// How many parts of one multipart put are sent at once, at most, by default.
+pub const DEFAULT_UPLOAD_PARTS: u32 = 4;
+
+/// The most parts of one multipart put `upload_parts` may send at once.
+pub const MAX_UPLOAD_PARTS: u32 = 16;
+
 /// How long an incomplete multipart upload is kept before the store aborts it, by default: a
 /// day, as long as the shortest lifecycle rule S3 allows.
 pub const DEFAULT_ABORT_UPLOADS_AFTER: HumanDuration = HumanDuration(Duration::from_hours(24));
@@ -37,6 +43,9 @@ pub const DEFAULT_READ_TIMEOUT: HumanDuration = HumanDuration(Duration::from_sec
 
 /// The shortest `connect_timeout` and `read_timeout`.
 pub const MIN_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// The shortest `hedge_after`.
+pub const MIN_HEDGE_AFTER: Duration = Duration::from_millis(1);
 
 /// How requests name the bucket.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -92,8 +101,13 @@ pub struct Config {
     pub part_size: ByteSize,
     /// The memory the upload buffers of every put share (default `64MiB`, at least twice
     /// `part_size`): a single put holds its object, a multipart put two parts (one filling, one
-    /// sending), and a put waits for its share. Counted in `[limits] memory`.
+    /// sending) and more while the memory has room (see `upload_parts`), and a put waits for its
+    /// share. Counted in `[limits] memory`.
     pub upload_memory: ByteSize,
+    /// The most parts of one multipart put sent at once (default `4`, 1 to 16): a put takes one
+    /// part's memory for each beyond the first only if `upload_memory` has it free then, so
+    /// puts at once share the memory rather than wait for each other.
+    pub upload_parts: u32,
     /// Incomplete multipart uploads under the prefix started longer ago than this (default
     /// `1d`, at least `1m`) are aborted, from one replica at a time, hourly: what a crashed put
     /// left. Keep it far above the longest put, whose upload would otherwise be aborted under it.
@@ -105,6 +119,12 @@ pub struct Config {
     /// body), then between reads of the answer's body. A body that keeps arriving is never cut,
     /// however long it takes; a stalled one is retried, a read resuming where it stopped.
     pub read_timeout: HumanDuration,
+    /// Hedged reads (off by default): a `GetObject` whose answer has not begun within this
+    /// long (at least `1ms`, below `read_timeout`) is sent once more on another connection, and
+    /// whichever answer begins first is read. Set above the store's usual time to first byte
+    /// (its p95 or p99), since each hedge is a second request.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hedge_after: Option<HumanDuration>,
 }
 
 /// What a configuration table says, before it is checked.
@@ -124,9 +144,11 @@ struct Raw {
     ca_file: Option<PathBuf>,
     part_size: Option<ByteSize>,
     upload_memory: Option<ByteSize>,
+    upload_parts: Option<u32>,
     abort_uploads_after: Option<HumanDuration>,
     connect_timeout: Option<HumanDuration>,
     read_timeout: Option<HumanDuration>,
+    hedge_after: Option<HumanDuration>,
 }
 
 impl TryFrom<Raw> for Config {
@@ -189,6 +211,12 @@ impl TryFrom<Raw> for Config {
                 "upload_memory {upload_memory} is below twice part_size {part_size}: a multipart put holds two parts, one filling and one sending"
             ));
         }
+        let upload_parts = raw.upload_parts.unwrap_or(DEFAULT_UPLOAD_PARTS);
+        if !(1..=MAX_UPLOAD_PARTS).contains(&upload_parts) {
+            return Err(format!(
+                "upload_parts {upload_parts} is outside 1 to {MAX_UPLOAD_PARTS}"
+            ));
+        }
         let abort_uploads_after = raw
             .abort_uploads_after
             .unwrap_or(DEFAULT_ABORT_UPLOADS_AFTER);
@@ -197,16 +225,7 @@ impl TryFrom<Raw> for Config {
                 "abort_uploads_after {abort_uploads_after} is below 1m: a running put's upload could be aborted"
             ));
         }
-        let connect_timeout = raw.connect_timeout.unwrap_or(DEFAULT_CONNECT_TIMEOUT);
-        let read_timeout = raw.read_timeout.unwrap_or(DEFAULT_READ_TIMEOUT);
-        for (key, value) in [
-            ("connect_timeout", connect_timeout),
-            ("read_timeout", read_timeout),
-        ] {
-            if value.0 < MIN_TIMEOUT {
-                return Err(format!("{key} {value} is below 1s"));
-            }
-        }
+        let (connect_timeout, read_timeout, hedge_after) = timeouts(&raw)?;
         Ok(Self {
             endpoint: raw.endpoint,
             region: raw.region,
@@ -219,11 +238,35 @@ impl TryFrom<Raw> for Config {
             ca_file: raw.ca_file,
             part_size,
             upload_memory,
+            upload_parts,
             abort_uploads_after,
             connect_timeout,
             read_timeout,
+            hedge_after,
         })
     }
+}
+
+/// `connect_timeout`, `read_timeout` and `hedge_after`, defaulted and checked.
+fn timeouts(raw: &Raw) -> Result<(HumanDuration, HumanDuration, Option<HumanDuration>), String> {
+    let connect_timeout = raw.connect_timeout.unwrap_or(DEFAULT_CONNECT_TIMEOUT);
+    let read_timeout = raw.read_timeout.unwrap_or(DEFAULT_READ_TIMEOUT);
+    for (key, value) in [
+        ("connect_timeout", connect_timeout),
+        ("read_timeout", read_timeout),
+    ] {
+        if value.0 < MIN_TIMEOUT {
+            return Err(format!("{key} {value} is below 1s"));
+        }
+    }
+    if let Some(hedge_after) = raw.hedge_after
+        && !(MIN_HEDGE_AFTER..read_timeout.0).contains(&hedge_after.0)
+    {
+        return Err(format!(
+            "hedge_after {hedge_after} is outside 1ms to read_timeout ({read_timeout})"
+        ));
+    }
+    Ok((connect_timeout, read_timeout, raw.hedge_after))
 }
 
 impl Config {
@@ -242,9 +285,11 @@ impl Config {
             ca_file: None,
             part_size: DEFAULT_PART_SIZE,
             upload_memory: DEFAULT_UPLOAD_MEMORY,
+            upload_parts: DEFAULT_UPLOAD_PARTS,
             abort_uploads_after: DEFAULT_ABORT_UPLOADS_AFTER,
             connect_timeout: DEFAULT_CONNECT_TIMEOUT,
             read_timeout: DEFAULT_READ_TIMEOUT,
+            hedge_after: None,
         }
     }
 }
@@ -321,8 +366,10 @@ mod tests {
             ca_file = "/etc/cachedaddy/s3-ca.pem"
             part_size = "32MiB"
             upload_memory = "256MiB"
+            upload_parts = 8
             connect_timeout = "5s"
             read_timeout = "2m"
+            hedge_after = "150ms"
             "#,
         )
         .unwrap();
@@ -334,8 +381,13 @@ mod tests {
         assert_eq!(config.url_style, UrlStyle::VirtualHosted);
         assert_eq!(config.part_size, ByteSize(32 << 20));
         assert_eq!(config.upload_memory, ByteSize(256 << 20));
+        assert_eq!(config.upload_parts, 8);
         assert_eq!(config.connect_timeout.0, Duration::from_secs(5));
         assert_eq!(config.read_timeout.0, Duration::from_mins(2));
+        assert_eq!(
+            config.hedge_after,
+            Some(cachedaddy_api::HumanDuration(Duration::from_millis(150)))
+        );
     }
 
     #[test]
@@ -344,10 +396,12 @@ mod tests {
         assert_eq!(config, Config::new("cache"));
         assert_eq!(config.part_size, ByteSize(16 << 20));
         assert_eq!(config.upload_memory, ByteSize(64 << 20));
+        assert_eq!(config.upload_parts, 4);
         assert_eq!(config.url_style, UrlStyle::Path);
         assert_eq!(config.prefix, "");
         assert_eq!(config.connect_timeout.0, Duration::from_secs(10));
         assert_eq!(config.read_timeout.0, Duration::from_secs(30));
+        assert_eq!(config.hedge_after, None, "reads are not hedged by default");
         // A part size above half the default memory raises the memory to two parts.
         let big = parse("bucket = \"cache\"\npart_size = \"128MiB\"").unwrap();
         assert_eq!(big.upload_memory, ByteSize(256 << 20));
@@ -410,12 +464,28 @@ mod tests {
                 "below twice part_size",
             ),
             (
+                "bucket = \"c\"\nupload_parts = 0",
+                "upload_parts 0 is outside 1 to 16",
+            ),
+            (
+                "bucket = \"c\"\nupload_parts = 17",
+                "upload_parts 17 is outside 1 to 16",
+            ),
+            (
                 "bucket = \"c\"\nread_timeout = \"500ms\"",
                 "read_timeout 500ms is below 1s",
             ),
             (
                 "bucket = \"c\"\nconnect_timeout = \"0s\"",
                 "connect_timeout 0ms is below 1s",
+            ),
+            (
+                "bucket = \"c\"\nhedge_after = \"0s\"",
+                "hedge_after 0ms is outside 1ms to read_timeout (30s)",
+            ),
+            (
+                "bucket = \"c\"\nhedge_after = \"30s\"",
+                "hedge_after 30s is outside 1ms to read_timeout (30s)",
             ),
             (
                 "bucket = \"c\"\nurl_style = \"dns\"",

@@ -749,7 +749,14 @@ impl Inner {
         }
         let whole = Self::key(route, whole_key(&record.repository, &id));
         let Some(uploaded) = self.metadata.get_entry(whole.clone()).await? else {
-            return Ok(self.gone(route, &record, Some(&id), "finalize", Gone::Incomplete));
+            // A finalize racing this one may have committed the upload since its reservation was
+            // read here, dropping the reservation and the upload's parts with it: then the
+            // record is committed, not incomplete.
+            let gone = match self.vanished(route, &record).await? {
+                Gone::Committed => Gone::Committed,
+                _ => Gone::Incomplete,
+            };
+            return Ok(self.gone(route, &record, Some(&id), "finalize", gone));
         };
         if uploaded.size != size {
             return Ok(WriteOutcome::SizeMismatch {

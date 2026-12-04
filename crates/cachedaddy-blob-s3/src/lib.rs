@@ -8,7 +8,10 @@
 //!
 //! - **The key layout.** Objects are at `<prefix>sha256/<2 hex>/<2 hex>/<64 hex>`
 //!   ([`Digest::object_key`]).
-//! - **Idempotent puts.** A put asks `HeadObject` first: an object already there is a no-op.
+//! - **Idempotent puts.** A single `PutObject` is conditional (`If-None-Match: *`): S3 creates
+//!   the object only if the key is free, and a put that finds it taken checks its size. A
+//!   multipart put, or any put on a service that does not take the condition, asks `HeadObject`
+//!   first. An object already there with the same size is a no-op.
 //! - **Verification, once.** The core hashed the body before the put, so the store hashes
 //!   nothing: it counts every body as it is read. A body up to `part_size` goes up in one
 //!   `PutObject` signed with the digest itself as its payload hash (`direct`), so S3 checks the
@@ -21,12 +24,15 @@
 //!   its own.
 //! - **Bounded memory.** The buffers of every put together come out of `upload_memory`, which
 //!   [`BlobStore::memory`] reports for the core's memory cap: a single put holds its object, a
-//!   multipart put two parts (one filling, one sending).
+//!   multipart put two parts (one filling, one sending), and up to `upload_parts` sending when
+//!   the memory has room for them as the put starts.
 //! - **The trait's range edges** (empty ranges, a start at or past the end), which S3 answers
 //!   with 416, and a ranged body that ends short, which `object_store` passes as complete.
 
 mod config;
+mod conn;
 mod direct;
+mod hedge;
 mod sign;
 mod uploads;
 
@@ -48,6 +54,8 @@ use object_store::{
     Certificate, ClientOptions, GetOptions, GetRange, ObjectStore, ObjectStoreExt as _, PutPayload,
     WriteMultipart,
 };
+use rustls::pki_types::CertificateDer;
+use rustls::pki_types::pem::PemObject as _;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 
 pub use config::{
@@ -85,6 +93,8 @@ pub struct S3BlobStore {
     prefix: String,
     part_size: u64,
     upload_memory: u64,
+    /// The most parts of one multipart put sent at once.
+    upload_parts: u32,
     /// Units of [`MEMORY_UNIT`] bytes of `upload_memory` not held by a put.
     memory: Arc<Semaphore>,
     /// Sends single puts signed with their digest.
@@ -127,21 +137,11 @@ impl S3BlobStore {
             );
         let provider = cachedaddy_tls::observed_provider(cachedaddy_tls::outbound(), "s3", &host);
         let _ = provider.install_default();
-        let mut options = ClientOptions::new()
-            .with_connect_timeout(config.connect_timeout.0)
-            // No bound on a whole request: object_store's (30 s by default) cut every body that
-            // took longer, a large object's warm read among them, and resumed it with a ranged
-            // `GetObject` on a new connection. A stall is caught instead: no byte for this long,
-            // from a request's start until its answer begins (a put's upload included), then
-            // between reads of its body.
-            .with_timeout_disabled()
-            .with_read_timeout(config.read_timeout.0)
-            // Closed before the store closes it, as the fetcher's upstream pool is.
-            .with_pool_idle_timeout(Duration::from_secs(15))
-            .with_http1_only();
-        if let Some(path) = &config.ca_file {
-            options = trusting(options, path)?;
-        }
+        let extra = match &config.ca_file {
+            Some(path) => ca_certificates(path)?,
+            None => Vec::new(),
+        };
+        let mut options = client_options(config, &extra)?;
         let mut builder = AmazonS3Builder::from_env()
             .with_bucket_name(&config.bucket)
             .with_virtual_hosted_style_request(config.url_style == UrlStyle::VirtualHosted)
@@ -177,7 +177,14 @@ impl S3BlobStore {
             .get_config_value(&AmazonS3ConfigKey::Region)
             .unwrap_or_else(|| "us-east-1".to_owned());
         let keys = Arc::new(sign::Keys::new(&bucket_url, &region));
-        let signer = HttpClient::new(sign::Signer::new(client, Arc::clone(&keys)));
+        let pool = own_connections(config, &bucket_url, keys.host(), &host, extra);
+        let hedge = config.hedge_after.map(|after| after.0);
+        let signer = HttpClient::new(sign::Signer::new(
+            client,
+            Arc::clone(&keys),
+            pool.clone(),
+            hedge,
+        ));
         let uploads = uploads::Uploads {
             client: signer.clone(),
             bucket_url: bucket_url.clone(),
@@ -198,13 +205,14 @@ impl S3BlobStore {
         let reads = builder
             .with_skip_signature(true)
             .with_credentials(Arc::clone(s3.credentials()))
-            .with_http_connector(sign::Connector(Arc::clone(&keys)))
+            .with_http_connector(sign::Connector(Arc::clone(&keys), pool, hedge))
             .with_client_options(options)
             .build()
             .map_err(backend)?;
         let direct = direct::Direct {
             client: signer,
             bucket_url,
+            conditional: std::sync::atomic::AtomicBool::new(true),
         };
         let units = usize::try_from(config.upload_memory.0 / MEMORY_UNIT)
             .unwrap_or(usize::MAX)
@@ -220,6 +228,7 @@ impl S3BlobStore {
             prefix: config.prefix.clone(),
             part_size: config.part_size.0,
             upload_memory: config.upload_memory.0,
+            upload_parts: config.upload_parts,
             memory: Arc::new(Semaphore::new(units)),
             direct,
             uploads,
@@ -244,6 +253,26 @@ impl S3BlobStore {
             .expect("the semaphore is never closed"))
     }
 
+    /// Holds the memory of a multipart put in parts of `part_size`: two, waited for (one filling,
+    /// one sending), and one more for each further part sent at once, up to `upload_parts`, as
+    /// far as the memory has them free now. Returns how many parts may be sending at once.
+    async fn reserve_parts(&self, part_size: u64) -> Result<(OwnedSemaphorePermit, usize)> {
+        let mut held = self.reserve(2 * part_size).await?;
+        let units = u32::try_from(part_size.div_ceil(MEMORY_UNIT))
+            .map_err(|_| Error::Invalid(format!("parts of {part_size} bytes")))?;
+        let mut sending = 1;
+        while sending < self.upload_parts {
+            match Arc::clone(&self.memory).try_acquire_many_owned(units) {
+                Ok(more) => {
+                    held.merge(more);
+                    sending += 1;
+                }
+                Err(_) => break,
+            }
+        }
+        Ok((held, usize::try_from(sending).expect("at most 16")))
+    }
+
     async fn size_of(&self, path: &Path) -> Result<Option<u64>> {
         match self.reads.head(path).await {
             Ok(meta) => Ok(Some(meta.size)),
@@ -254,27 +283,38 @@ impl S3BlobStore {
 
     async fn put_inner(&self, digest: Digest, size: u64, mut body: ByteStream) -> Result<()> {
         let path = self.path(digest);
-        if let Some(existing) = self.size_of(&path).await? {
-            return if existing == size {
-                Ok(())
-            } else {
-                Err(Error::Invalid(format!(
-                    "{digest:?} is stored with {existing} bytes, not {size}"
-                )))
-            };
+        let single = size <= self.part_size;
+        // A conditional `PutObject` finds a taken key itself; anything else asks first.
+        if !(single && self.direct.conditional())
+            && let Some(existing) = self.size_of(&path).await?
+        {
+            return stored_as(digest, existing, size);
         }
         let mut check = Check::new(digest, size);
-        if size <= self.part_size {
+        if single {
             let _memory = self.reserve(size).await?;
             let mut chunks = Vec::new();
             while let Some(chunk) = next(&mut body).await {
                 chunks.push(check.take(chunk?)?);
             }
             check.finish()?;
-            return self
-                .direct
-                .put(&self.key(digest), digest, PutPayload::from_iter(chunks))
-                .await;
+            let payload = PutPayload::from_iter(chunks);
+            let key = self.key(digest);
+            // Twice at most: once more if the key was taken but is free by the time it is asked
+            // about (deleted between), or if the service refused the condition.
+            for _ in 0..2 {
+                match self.direct.put(&key, digest, payload.clone()).await? {
+                    direct::Put::Stored => return Ok(()),
+                    direct::Put::Exists | direct::Put::Unconditional => {
+                        if let Some(existing) = self.size_of(&path).await? {
+                            return stored_as(digest, existing, size);
+                        }
+                    }
+                }
+            }
+            return Err(Error::Unavailable(format!(
+                "{digest:?}: the service found its key taken, then had no object there"
+            )));
         }
 
         // Parts of `part_size`, or larger for an object that would need more than S3 allows.
@@ -287,7 +327,7 @@ impl S3BlobStore {
                 self.upload_memory
             )));
         }
-        let _memory = self.reserve(2 * part_size).await?;
+        let (_memory, sending) = self.reserve_parts(part_size).await?;
         let upload = self.s3.put_multipart(&path).await.map_err(backend)?;
         let mut upload = Upload(Some(WriteMultipart::new_with_chunk_size(
             upload,
@@ -295,14 +335,14 @@ impl S3BlobStore {
         )));
         let sent = async {
             let writer = upload.0.as_mut().expect("the upload is open");
-            // Bytes in the part filling now. One part sends while the next fills: a chunk that
-            // completes a part waits until the part before it is sent.
+            // Bytes in the part filling now. Up to `sending` parts send while the next fills: a
+            // chunk that completes a part waits until fewer than `sending` are in flight.
             let mut filling = 0;
             while let Some(chunk) = next(&mut body).await {
                 let chunk = check.take(chunk?)?;
                 let length = u64::try_from(chunk.len()).expect("a chunk's length fits in u64");
                 if filling + length >= part_size {
-                    writer.wait_for_capacity(1).await.map_err(backend)?;
+                    writer.wait_for_capacity(sending).await.map_err(backend)?;
                 }
                 writer.put(chunk);
                 filling = (filling + length) % part_size;
@@ -423,19 +463,66 @@ impl BlobStore for S3BlobStore {
     }
 }
 
-/// `options` trusting the CA certificates of the PEM file at `path` too.
-fn trusting(mut options: ClientOptions, path: &std::path::Path) -> Result<ClientOptions> {
-    let unreadable =
-        |error: &dyn fmt::Display| Error::Invalid(format!("ca_file {}: {error}", path.display()));
-    let pem = std::fs::read(path).map_err(|e| unreadable(&e))?;
-    let certificates = Certificate::from_pem_bundle(&pem).map_err(|e| unreadable(&e))?;
-    if certificates.is_empty() {
-        return Err(unreadable(&"no PEM certificate in it"));
-    }
-    for certificate in certificates {
+/// `object_store`'s client: its timeouts, HTTP/1.1, and trusting `extra` besides the system's
+/// roots.
+fn client_options(config: &Config, extra: &[CertificateDer<'static>]) -> Result<ClientOptions> {
+    let mut options = ClientOptions::new()
+        .with_connect_timeout(config.connect_timeout.0)
+        // No bound on a whole request: object_store's (30 s by default) cut every body that took
+        // longer, a large object's warm read among them, and resumed it with a ranged
+        // `GetObject` on a new connection. A stall is caught instead: no byte for this long, from
+        // a request's start until its answer begins (a put's upload included), then between
+        // reads of its body.
+        .with_timeout_disabled()
+        .with_read_timeout(config.read_timeout.0)
+        // Closed before the store closes it, as the fetcher's upstream pool is.
+        .with_pool_idle_timeout(Duration::from_secs(15))
+        .with_http1_only();
+    for der in extra {
+        let certificate = Certificate::from_der(der).map_err(backend)?;
         options = options.with_root_certificate(certificate);
     }
     Ok(options)
+}
+
+/// The CA certificates of the PEM file at `path`.
+fn ca_certificates(path: &std::path::Path) -> Result<Vec<CertificateDer<'static>>> {
+    let unreadable =
+        |error: &dyn fmt::Display| Error::Invalid(format!("ca_file {}: {error}", path.display()));
+    let pem = std::fs::read(path).map_err(|e| unreadable(&e))?;
+    let certificates = CertificateDer::pem_slice_iter(&pem)
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(|e| unreadable(&e))?;
+    if certificates.is_empty() {
+        return Err(unreadable(&"no PEM certificate in it"));
+    }
+    Ok(certificates)
+}
+
+/// The store's own connections to the bucket's host ([`conn`]), with TLS for an `https`
+/// endpoint as `object_store`'s client has it (the provider counting handshakes as `endpoint`'s,
+/// the system's roots and `extra`); none if a proxy is set, or the TLS configuration cannot be
+/// made (then `object_store`'s client carries every request).
+fn own_connections(
+    config: &Config,
+    bucket_url: &str,
+    host: &str,
+    endpoint: &str,
+    extra: Vec<CertificateDer<'static>>,
+) -> Option<Arc<conn::Pool>> {
+    let tls = if bucket_url.starts_with("https://") {
+        match cachedaddy_tls::system_roots_config(cachedaddy_tls::outbound(), "s3", endpoint, extra)
+        {
+            Ok(tls) => Some(Arc::new(tls)),
+            Err(error) => {
+                tracing::warn!(%error, "the S3 store's own connections have no TLS configuration: reqwest carries its requests");
+                return None;
+            }
+        }
+    } else {
+        None
+    };
+    conn::Pool::new(host, tls, config.connect_timeout.0, config.read_timeout.0).map(Arc::new)
 }
 
 /// The bucket's URL, as `object_store` builds it from the same settings: the endpoint (the
@@ -641,6 +728,17 @@ fn invalid_range(digest: Digest, range: ByteRange, size: u64) -> Error {
 }
 
 /// An error and its causes, on one line.
+/// A put of `size` bytes that found `digest` stored with `existing`: a no-op if they agree.
+fn stored_as(digest: Digest, existing: u64, size: u64) -> Result<()> {
+    if existing == size {
+        Ok(())
+    } else {
+        Err(Error::Invalid(format!(
+            "{digest:?} is stored with {existing} bytes, not {size}"
+        )))
+    }
+}
+
 fn chain(error: &dyn std::error::Error) -> String {
     let mut text = error.to_string();
     let mut source = error.source();
@@ -672,7 +770,7 @@ async fn next_item<T>(stream: &mut ObjectStream<T>) -> Option<object_store::Resu
 
 #[cfg(test)]
 mod tests {
-    use cachedaddy_api::{BlobStore as _, ByteStream, Bytes, Error, Stream};
+    use cachedaddy_api::{BlobStore as _, ByteSize, ByteStream, Bytes, Error, Stream};
 
     use super::{Body, Config, S3BlobStore, next};
 
@@ -733,6 +831,39 @@ mod tests {
                 .expect("released memory is reserved again")
                 .unwrap();
         drop(first);
+    }
+
+    /// A multipart put waits for two parts of memory and takes more, up to `upload_parts` sending,
+    /// only while they are free: with the defaults (64 MiB, parts of 16 MiB) a lone put sends
+    /// three at once, a put beside another holding half the memory one.
+    #[tokio::test]
+    async fn multipart_puts_send_more_parts_while_the_memory_has_room() {
+        let part = 16 << 20;
+        let store = S3BlobStore::open(&Config::new("cache")).unwrap();
+        let (alone, sending) = store.reserve_parts(part).await.unwrap();
+        assert_eq!(
+            sending, 3,
+            "four parts of memory: three sending, one filling"
+        );
+        drop(alone);
+
+        let other = store.reserve(32 << 20).await.unwrap();
+        let (beside, sending) = store.reserve_parts(part).await.unwrap();
+        assert_eq!(sending, 1, "only two parts were free");
+        let waiting = tokio::time::timeout(
+            std::time::Duration::from_millis(100),
+            store.reserve_parts(part),
+        )
+        .await;
+        assert!(waiting.is_err(), "a put went past upload_memory");
+        drop((other, beside));
+
+        let mut config = Config::new("cache");
+        config.upload_memory = ByteSize(256 << 20);
+        config.upload_parts = 6;
+        let store = S3BlobStore::open(&config).unwrap();
+        let (_held, sending) = store.reserve_parts(part).await.unwrap();
+        assert_eq!(sending, 6, "upload_parts bounds a put with memory to spare");
     }
 
     #[tokio::test]

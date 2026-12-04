@@ -345,6 +345,22 @@ exchange*). Small files are
 the open gap: the request's own work (routing, the lookup, the access line's JSON, the metric
 point) costs about as much again as the kernel's, the access line alone a fifth of it.
 
+The latest comparison (at 3bbb353, [tests/load/ab.sh](../tests/load/ab.sh)): cachedaddy and nginx
+each pinned to the same 4 CPUs of one host, five alternating rounds, medians; per CPU-second of
+the server, plain HTTP. The README's chart shows the last column, rounded down:
+
+| Warm hits, plain HTTP | cachedaddy | nginx | cachedaddy / nginx |
+|---|---|---|---|
+| 1000 MB file, 1 stream | 19,207 MB | 23,350 MB | 82.3% |
+| 1000 MB file, 32 streams | 17,945 MB | 19,366 MB | 92.7% |
+| a mix of sizes shaped like CI traffic (`mix-plain-N`), 32 clients | 12,552 MB | 14,666 MB | 85.6% |
+| 10 KiB file, 1 client | 25,619 requests | 36,062 requests | 71.0% |
+| 10 KiB file, 32 clients | 25,109 requests | 36,264 requests | 69.2% |
+
+Large files and the mix meet the 80% target; small files do not yet. TLS was left out of this
+comparison: on that CPU model nginx's OpenSSL takes a slow AES-GCM path, so a lead there says more
+about the CPU than about either server.
+
 [tests/load/pinned.sh](../tests/load/pinned.sh) measures small hits on one host, nginx and
 cachedaddy each a unit pinned to the same 4 CPUs and the curl clients on others, rounds
 alternating, with the instructions and cycles per request from `perf stat`. On a 32-CPU build VM
@@ -1086,8 +1102,7 @@ spool is also what waiting clients read). Then:
 ### S3
 
 A thin adapter from the trait to the `object_store` crate's S3 client (`AmazonS3`), which does
-the S3 work: the AWS credential chain, SigV4 signing of multipart uploads, path-style or virtual-hosted requests, TLS
-(reqwest with rustls on `aws-lc-rs`, the system's roots plus `ca_file`), retries with backoff (its
+the S3 work: the AWS credential chain, SigV4 signing of multipart uploads, path-style or virtual-hosted requests, retries with backoff (its
 defaults: up to 10 retries within 3 minutes, of 5xx, 429 and 408 answers and of connection
 errors; each part of a multipart upload is retried on its own), multipart uploads and their
 abort, ranged reads and listing pagination. The crate adds only what the trait's contract
@@ -1109,16 +1124,59 @@ needs:
   the empty body's, a small in-memory body's hash, or `UNSIGNED-PAYLOAD` over TLS; it refuses a
   streamed body over plain HTTP. Multipart uploads stay with `object_store`'s signer, a request
   per part.
+- **Connections.** The signer sends the requests to the bucket's host on the store's own pool
+  of HTTP/1.1 connections (hyper's client connection, rustls on `aws-lc-rs` with the system's
+  roots plus `ca_file`, each handshake counted), not through `object_store`'s reqwest client.
+  reqwest runs every connection as a task of its own, so each read of a body woke two tasks,
+  often on two threads, and handed the chunk across a channel. Here the request's own task polls
+  its connection: while it waits for the head, then before each poll of the body, so a chunk is
+  read and handed over in one poll, and no task runs beside a request. A body read to its end
+  returns its connection; one dropped part way closes it, since the rest is still on it. It
+  keeps the client's settings: `connect_timeout` for the TCP and TLS handshakes, `read_timeout`
+  until the head and between reads of the body, idle connections closed after 15 s, new
+  connections spread over the host's addresses in turn. A connection the service closed while
+  idle is noticed before it is used (a poll that does not wait); a request on one closed as the
+  request arrives is sent once more on a new connection (before any answer, as reqwest's pool
+  does). With a proxy in the environment (`HTTPS_PROXY` and the like), and for any other host
+  (credential endpoints), reqwest still carries the request. Against an RGW (`s3.sh` small hits
+  at 32 clients, four each), the CPU per small hit fell from 0.20 to 0.17 ms and futex calls
+  from 6 to 10% of the profile to 5 to 7%; the hits per second stay the RGW's (12k to 16k), and
+  large hits and fills are unchanged.
+- **Hedged reads** (`hedge_after`, off by default). A slow first byte from S3 is usually one
+  slow server behind the endpoint (a cold disk, a busy gateway), not a slow store. With
+  `hedge_after` set, a `GetObject` whose answer has not begun within that long is sent once
+  more, on another connection, and whichever answer begins first is read; the other request is
+  dropped and its connection closed. A failure of one waits for the other (both failing give the
+  first's error). Only the wait for the head is hedged, never a body, and only `GET`s to the
+  bucket's host: `HeadObject`, puts and multipart requests are never sent twice. Each hedge is a
+  second request, so the threshold belongs above the store's usual time to first byte (its p95
+  or p99); unset, a read costs one branch more, and set, one timer per `GetObject`, nothing per
+  chunk. Against a healthy RGW (`s3.sh` hits, two runs each, off against `10ms` and `2ms`) it
+  changed nothing measurable: 0.16 to 0.21 ms of CPU per small hit and a small hit's p99 of 1.5
+  to 4.7 ms either way. That RGW has no slow server to hedge around; the tests show the case it
+  is for, an answer 2 s late replaced by another after `hedge_after`.
 - **Puts.** The core calls `put` once the body is in the spool and verified, with a stream that
-  reads it back. A put asks `HeadObject` first: an object already there with the same size is a
-  no-op, which makes puts idempotent without conditional writes (another size is refused). A
-  body up to `part_size` is read into memory, checked against its size, and sent in one
-  `PutObject` signed with the blob's digest as its payload hash (`x-amz-content-sha256`), built
+  reads it back. An object already there with the same size makes a put a no-op (another size
+  is refused). A body up to `part_size` is read into memory, checked against its size, and sent
+  in one `PutObject` with `If-None-Match: *`, so it asks nothing first: S3 creates the object
+  only if the key is free and answers 412 otherwise (AWS since 2024; RGW 20 and RustFS answer
+  so too, checked), and only then does the store ask the size of what is there with `HeadObject`. S3
+  answers 409 to a conditional write racing another to the same key, which is retried. A
+  service that does not take the condition (501, or `NotImplemented`) gets the put again after
+  a `HeadObject`, and from then on every put asks first (one warning in the log); one that
+  ignores it overwrites the object with the same bytes, which is harmless. Against an RGW
+  ([tests/load/s3.sh](../tests/load/README.md) `fills`, 2000 cold fills of 10 KiB from 32
+  clients, four runs each), the dropped `HeadObject` took the CPU per fill from 0.84 to 0.68 ms
+  and the fills per second from 2.1k to 2.3k. The `PutObject` is
+  signed with the blob's digest as its payload hash (`x-amz-content-sha256`), built
   by the store and signed by its signer, since `object_store` hashes every body it signs and
   takes no digest: nothing hashes it here, and S3 refuses a body that does not hash to
   it (`XAmzContentSHA256Mismatch`, which RustFS and RGW enforce too), over plain HTTP as well. It
-  is retried as `object_store` retries a put. A larger one is a multipart upload
-  (`WriteMultipart`) in parts of `part_size`, one part sending while the next fills; it is
+  is retried as `object_store` retries a put. A larger one asks `HeadObject` first
+  (`object_store` completes an upload unconditionally, and the question costs nothing beside
+  the body), and is a multipart upload
+  (`WriteMultipart`) in parts of `part_size`, up to `upload_parts` sending while the next fills
+  (see *Memory*); it is
   completed only once the whole body has the right size, and aborted otherwise. A part needs its
   own payload hash to be signed, which no hash of the whole blob gives: over TLS the parts go as
   `UNSIGNED-PAYLOAD` (S3 allows it; TLS keeps them from being changed on the way, and the core
@@ -1132,8 +1190,16 @@ needs:
   its own, once the parts in flight have stopped. A process that dies leaves the upload and the
   parts it sent; the store aborts them later (*Interrupted uploads*, below).
 - **Memory.** Every put's buffers come out of one budget, `upload_memory`: a single put holds
-  its object, a multipart put two parts. A put waits for its share, so commits queue rather
-  than grow memory. `BlobStore::memory` reports the budget, and the core sets it aside from
+  its object, a multipart put two parts (one filling, one sending), waited for, and one more
+  for each further part sent at once, up to `upload_parts` (default 4), taken only if the
+  budget has it free as the put starts: a lone large put sends three parts at once under the
+  defaults (64 MiB, parts of 16 MiB), and puts at once share the budget instead of waiting for
+  each other's. The last, shorter part goes as the upload finishes, in the memory of the part
+  that was filling. A put waits for its share, so commits queue rather than grow memory.
+  Against an RGW (tests/load/s3.sh `fill`, two runs each), three parts at once took a 1 GiB
+  write from 219-233 MB/s to 529-639 MB/s and a 100 MiB one from 137-175 to 244-251 MB/s, past
+  the 263 MB/s of one `PutObject` by curl; eight parts in 256 MiB went no faster (484 MB/s),
+  the RGW's limit for that host. `BlobStore::memory` reports the budget, and the core sets it aside from
   `[limits] memory`.
 - **Reads** are one `GetObject`, with a `Range` for a byte range. `object_store` resumes a body
   that fails part way with a ranged `GetObject` of the rest, only while the `ETag` is unchanged.
@@ -1190,7 +1256,7 @@ collection, by default no sooner than two hours after), while a fresh or ranged 
 the delete answered 404 on both; AWS documents nothing. So nothing like the filesystem's open-file
 grace is relied on. On a single node the pins cover it: a client streaming from the blob store
 pins the entry and its blob until its body ends or it leaves, the sweep leaves pinned blobs alone,
-and a commit pins its digest from before its `HeadObject` until the entry is in the index, so a put
+and a commit pins its digest from before its put until the entry is in the index, so a put
 that found the object (a no-op) cannot lose it to the sweep before `put_entry` (see *Eviction*).
 Tested on the test VMs: a client reading one blob at 20 MB/s while a commit pushed the store past
 its budget got the whole object, the budget evicted the next least recently used blob instead,
@@ -1214,8 +1280,10 @@ is fetched again.
 | `ca_file` | none | a PEM file of CA certificates trusted besides the system's, for a private endpoint |
 | `part_size` | `16MiB` | the single-put limit and the multipart part size, 5 MiB to 5 GiB |
 | `upload_memory` | `64MiB`, at least twice `part_size` | the memory every put's buffers share, counted in `[limits] memory` |
+| `upload_parts` | `4`, 1 to 16 | the most parts of one multipart put sent at once, while `upload_memory` has room for them |
 | `abort_uploads_after` | `1d`, at least `1m` | incomplete multipart uploads under the prefix older than this are aborted (*Interrupted uploads*); keep it far above the longest put |
 | `connect_timeout` | `10s`, at least `1s` | how long opening a connection, TCP and TLS, may take |
+| `hedge_after` | none (off), at least `1ms`, below `read_timeout` | a `GetObject` with no answer this long is sent once more on another connection, and the first answer to begin is read (*Hedged reads*, above) |
 | `read_timeout` | `30s`, at least `1s` | how long a request may go without receiving a byte: until its answer begins (a put's whole body or part goes up in that time), then between reads of its body; a stalled read resumes where it stopped (*Timeouts*, above) |
 
 With no keys, `object_store`'s chain reads `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` and
@@ -1322,13 +1390,14 @@ on the filesystem, and 1.2 (direct) to 1.7 (proxy) s per GB against 0.07. A smal
 until the store's own signer kept the key for the day: signing fell to 2% of a small hit, and a
 small hit at 32 clients from 0.25 to 0.20 ms of CPU, 12.0k to 13.7k hits/s, four runs each),
 malloc and its arena lock (about 30%, under `MALLOC_ARENA_MAX=2`) and waking the client's
-connection task; a large hit's to decrypting TLS (ChaCha20 through the proxy, which prefers it;
+connection task (until the store drove its own connections, see *Connections*); a large hit's to decrypting TLS (ChaCha20 through the proxy, which prefers it;
 AES-GCM direct), the socket reads and a user-space copy to the client (no `sendfile`). A cold
 fill streams in as fast as from the filesystem store; its write reaches the RGW at 134 to 164
 MB/s direct and 115 to 130 MB/s through the proxy, against 233 to 260 MB/s for one
 `PutObject` by curl over HTTP/1.1: SHA-256 runs three times over the body (the fetch's check,
 the store's check, SigV4's payload hash; a third of the fill's cycles) and two parts are in
-flight. HTTP/2 through that proxy uploaded at 61 MB/s (it buffers the whole body), which the
+flight (one sending: now up to `upload_parts`, which took a 1 GiB write to 529-639 MB/s, see
+*Memory*). HTTP/2 through that proxy uploaded at 61 MB/s (it buffers the whole body), which the
 store's HTTP/1.1-only client avoids. A proxy of one layer, or the RGW itself, costs less than
 the two-layer one measured here. A short CI-shaped load on S3 through the proxy (ci-load.sh, 4 and
 8 jobs, the apt, download and npm jobs) slowed its jobs as much as on the filesystem store
@@ -1590,7 +1659,11 @@ after the generic tests 01 and 02 had run on it (some 60 entries, parts fetches 
 103.6 and 106.2 MiB, and 30 s later, idle with 6 threads left of 57, 108.7 MiB resident (85 MB
 anonymous). With `MALLOC_ARENA_MAX=2`: 79.6 MiB fresh, then 83.4, 83.4, 83.4 and 83.9 MiB across
 four repeats after the same tests (level: no leak), 61 MB anonymous when idle. Throughput was
-unchanged (over HTTPS, each run's last download ended at 32.8 to 34.3 s either way). So the shipped
+unchanged (over HTTPS, each run's last download ended at 32.8 to 34.3 s either way). Warm hits from
+S3 on 4 CPUs agree ([tests/load/s3.sh](../tests/load/README.md), `LOAD_S3_MALLOC_ARENA_MAX`): two
+arenas against glibc's default added about 2 points of arena lock waits to a small hit's profile
+(3.2 to 3.8% against 1.5%) and no measurable CPU or throughput (0.15 to 0.17 ms per small hit at
+32 clients either way, large hits and fills alike). So the shipped
 deployments set it: the container image (`ENV`), the Helm chart (`mallocArenaMax`, default 2) and
 the systemd units in this document (`Environment=MALLOC_ARENA_MAX=2`). No other allocator is linked in:
 glibc's, bounded so, is enough, and another would be a dependency with C code of its own (see
@@ -6331,7 +6404,7 @@ How each client is given the configuration (and where a crate offers no hook):
 | DNS providers (Cloudflare, acme-dns, Route 53) | hyper-rustls | `with_tls_config` | `Observed` |
 | OTLP, Loki, Sentry exporters | the core's hyper client | `with_tls_config` (the exporters only encode; the core sends) | `Observed` |
 | Replica streaming | hyper-rustls | `with_tls_config`, always `pq-only` | `Observed` |
-| S3 (object_store) | reqwest (`rustls-no-provider`) | none in `ClientOptions`; reqwest takes the process-default `CryptoProvider`, which the S3 store installs with the `[outbound]` groups (`with_http_connector` would mean rebuilding every client option object_store sets, address shuffling included) | by the groups themselves (`observed_provider`: each counts the key exchange it completes), as `s3` with the endpoint's host; a `pq-only` refusal shows only as the store's error |
+| S3 | the store's own connections (tokio-rustls); object_store's reqwest (`rustls-no-provider`) with a proxy set, and for credential endpoints | `system_roots_config` for its own connections (the `[outbound]` groups, the system's roots and `ca_file`); none in `ClientOptions`, so reqwest takes the process-default `CryptoProvider`, which the S3 store installs with the same groups | by the groups themselves (`observed_provider`: each counts the key exchange it completes), as `s3` with the endpoint's host; a `pq-only` refusal shows only as the store's error |
 | JWT and job-token key fetches | reqwest | `tls_backend_preconfigured` with a configuration of ours (the system's roots, as reqwest verifies them) | `observed_provider`, as `jwt` with the issuer's host |
 | PostgreSQL (sqlx) | sqlx `tls-rustls-aws-lc-rs` | **none**: sqlx builds its `ClientConfig` from `aws_lc_rs::default_provider()` itself. With rustls's `prefer-post-quantum` feature (on) that offers X25519MLKEM768 first, so it is `pq-first`; `pq-only` cannot be enforced and fallbacks are not counted | not counted |
 
