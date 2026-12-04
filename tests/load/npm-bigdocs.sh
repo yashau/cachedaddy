@@ -2,17 +2,17 @@
 # Very large npm packuments beside many small requests: whether a few huge documents (20 to 40
 # MB, thousands of versions, as the most published packages have) slow everything else down.
 # A made-up registry on the client (npm-bigdocs/upstream.py: synthetic packuments, an upstream's
-# latency, gzip, ETags) is the npm cache's upstream; the load is E2E_NPMBIG_RATE small packument
+# latency, gzip, ETags) is the npm cache's upstream; the load is LOAD_NPMBIG_RATE small packument
 # GETs a second (npm-bigdocs/load.py, open loop, timed to the last byte) while
-# E2E_NPMBIG_BIG clients loop over the big ones with curl, both forms, gzip or not. No internet.
+# LOAD_NPMBIG_BIG clients loop over the big ones with curl, both forms, gzip or not. No internet.
 #
 # Its own instance: unit E2E_UNIT (default cachedaddy-npmbig), configuration /etc/<unit>, data
-# /var/lib/<unit>, plain HTTP on E2E_NPMBIG_PORT, limited to the CPUs in E2E_NPMBIG_CPUS (four
+# /var/lib/<unit>, plain HTTP on LOAD_NPMBIG_PORT, limited to the CPUs in LOAD_NPMBIG_CPUS (four
 # by default, the size of machine the targets are set for). Steps, each runnable alone:
 #   origin    copies the made-up registry to the client and starts it (it takes a minute to
 #             generate its documents)
 #   server    writes the configuration and starts the unit on an empty store: one cache with
-#             the default metadata_ttl, and one (npm-churn) with E2E_NPMBIG_CHURN_TTL in front of
+#             the default metadata_ttl, and one (npm-churn) with LOAD_NPMBIG_CHURN_TTL in front of
 #             the same registry, for the churn phase
 #   prime     every small packument, both forms, fetched once (cold), so the phases below hit
 #   baseline  the small requests alone, warm: the reference latency
@@ -20,7 +20,7 @@
 #             fetched yet: every big one fetched, rewritten and coded while they run
 #   warm      the same with every big packument cached: big hits, served at line rate
 #   churn     the small requests while the big clients go to npm-churn, whose big packuments
-#             expire every E2E_NPMBIG_CHURN_TTL and change upstream (the registry is started
+#             expire every LOAD_NPMBIG_CHURN_TTL and change upstream (the registry is started
 #             with --churn), so each revalidation brings a new 40 MB document to rewrite
 #   judge     the checks below, over the phases run
 #   profile-<phase>  that phase with the server profiled (perf record; needs perf on the server)
@@ -29,59 +29,62 @@
 #
 # Each phase prints the small requests' latency as the client saw it (p50/p99/max, to the last
 # byte) and as the server logged it (`duration_ms` of their access lines), the big ones' count and
-# throughput, and the server's CPU, into $E2E_OUT/npm-bigdocs.txt. Checks: no small request fails;
-# the small requests' p99 stays under E2E_NPMBIG_P99_MS; and, server side, within
-# E2E_NPMBIG_P99_FACTOR (or 2 ms) of a reference: for warm the baseline's, and for cold and churn
+# throughput, and the server's CPU (results.txt). Checks: no small request fails;
+# the small requests' p99 stays under LOAD_NPMBIG_P99_MS; and, server side, within
+# LOAD_NPMBIG_P99_FACTOR (or 2 ms) of a reference: for warm the baseline's, and for cold and churn
 # warm's, which has the same big traffic with nothing to fetch, rewrite or code, so the comparison
 # isolates that work. (Client side, warm's own latency is mostly the link: 3 GB/s of big answers
 # queue the small ones behind them in the network, which ping shows as well.)
+#
+# The run directory is lib.sh's: meta.json, config.toml, checks.txt, results.txt, the profiles
+# (<phase>.perf.txt) and results.jsonl, one object per phase: {"phase", "small": {load.py's
+# "sent", "done", "errors", "statuses", "p50_ms", "p99_ms", "max_ms", ...}, "big": {"count",
+# "not_ok", "bytes", "mb_per_s", "p50_s", "max_s", "overrun_s"}, "lock_wait_s", "server_small":
+# {"count", "p50_ms", "p99_ms", "max_ms"}, "server_cpu_pct"}. `judge` reads the phases of the same
+# run: run the steps in one invocation, or set LOAD_RUN to the run directory to add to it. Phases
+# hold LOAD_CLIENT_LOCK on the client when it is set (lib.sh).
 # Remote snippets are single-quoted on purpose: they expand on the server or the client.
 # shellcheck disable=SC2016
 E2E_UNIT=${E2E_UNIT:-cachedaddy-npmbig}
-E2E_ADMIN=${E2E_ADMIN:-127.0.0.1:28195}
-E2E_CLIENT_DIR=${E2E_CLIENT_DIR:-e2e-npmbig}
-# The end-to-end scripts' helpers (SSH to the two hosts, checks, unit removal).
-# shellcheck source=../e2e/lib.sh
-. "$(dirname "$0")/../e2e/lib.sh"
-HERE=$(cd "$(dirname "$0")" && pwd)
+LOAD_NPMBIG_ADMIN=${LOAD_NPMBIG_ADMIN:-127.0.0.1:28195}
+export E2E_ADMIN=$LOAD_NPMBIG_ADMIN
+# shellcheck source=lib.sh
+. "$(dirname "$0")/lib.sh"
 
+CLIENT_DIR=${LOAD_NPMBIG_CLIENT_DIR:-load-npmbig}
 BINARY=${E2E_BINARY:-cachedaddy/target/release/cachedaddy} # on the server, from its home
-PORT=${E2E_NPMBIG_PORT:-18195}
-CPUS=${E2E_NPMBIG_CPUS:-4-7}
+PORT=${LOAD_NPMBIG_PORT:-18195}
+CPUS=${LOAD_NPMBIG_CPUS:-4-7}
 CLIENT_ADDR=${E2E_CLIENT_ADDR:-${E2E_CLIENT#*@}}
-ORIGIN_PORT=${E2E_NPMBIG_ORIGIN_PORT:-18196}
+ORIGIN_PORT=${LOAD_NPMBIG_ORIGIN_PORT:-18196}
 # Upstream latency (ms, ±30 %), the big packuments' sizes (MB) and how many small ones.
-LATENCY=${E2E_NPMBIG_LATENCY_MS:-100}
-BIG_SIZES=${E2E_NPMBIG_SIZES:-40 40 40 37 36 23 21 20}
-SMALL=${E2E_NPMBIG_SMALL:-1000}
-RATE=${E2E_NPMBIG_RATE:-300}
-DURATION=${E2E_NPMBIG_DURATION:-30}
-BIG=${E2E_NPMBIG_BIG:-20}
-CHURN=${E2E_NPMBIG_CHURN:-20}         # seconds between the registry's changes of a big packument
-CHURN_TTL=${E2E_NPMBIG_CHURN_TTL:-10s} # npm-churn's metadata_ttl
-MIN_AGE=${E2E_NPMBIG_MIN_AGE:-}        # e.g. 3d: both caches filter by release age
-MAX_SIZE=${E2E_NPMBIG_MAX_SIZE:-4GiB} # the store's budget: the churn phase writes a GB a minute
-# A lock file on the client each phase holds (flock), for a client other runs share; none by default.
-LOCK=${E2E_NPMBIG_LOCK:-}
+LATENCY=${LOAD_NPMBIG_LATENCY_MS:-100}
+BIG_SIZES=${LOAD_NPMBIG_SIZES:-40 40 40 37 36 23 21 20}
+SMALL=${LOAD_NPMBIG_SMALL:-1000}
+RATE=${LOAD_NPMBIG_RATE:-300}
+DURATION=${LOAD_NPMBIG_DURATION:-30}
+BIG=${LOAD_NPMBIG_BIG:-20}
+CHURN=${LOAD_NPMBIG_CHURN:-20}         # seconds between the registry's changes of a big packument
+CHURN_TTL=${LOAD_NPMBIG_CHURN_TTL:-10s} # npm-churn's metadata_ttl
+MIN_AGE=${LOAD_NPMBIG_MIN_AGE:-}        # e.g. 3d: both caches filter by release age
+MAX_SIZE=${LOAD_NPMBIG_MAX_SIZE:-4GiB} # the store's budget: the churn phase writes a GB a minute
 # CPUs on the client for the small requests and for the big clients (taskset lists), each its
 # own when the client has enough; empty for no pinning.
-SMALL_CPUS=${E2E_NPMBIG_SMALL_CPUS:-0}
-BIG_CPUS=${E2E_NPMBIG_BIG_CPUS:-2-7}
-ORIGIN_CPUS=${E2E_NPMBIG_ORIGIN_CPUS:-1}
-P99_FACTOR=${E2E_NPMBIG_P99_FACTOR:-1.2}
-P99_MS=${E2E_NPMBIG_P99_MS:-50}
+SMALL_CPUS=${LOAD_NPMBIG_SMALL_CPUS:-0}
+BIG_CPUS=${LOAD_NPMBIG_BIG_CPUS:-2-7}
+ORIGIN_CPUS=${LOAD_NPMBIG_ORIGIN_CPUS:-1}
+P99_FACTOR=${LOAD_NPMBIG_P99_FACTOR:-1.2}
+P99_MS=${LOAD_NPMBIG_P99_MS:-50}
 NAME=npm.npmbig.example.test
 CHURN_NAME=npm-churn.npmbig.example.test
-out=$E2E_OUT/npm-bigdocs.txt
-log() { echo "$*" | tee -a "$out"; }
 
 origin() {
   local nbig
   nbig=$(wc -w <<<"$BIG_SIZES")
   log "origin: $nbig big packuments ($BIG_SIZES MB), $SMALL small, ${LATENCY} ms, churn every ${CHURN} s"
-  on_client "$E2E_CLIENT_DIR" <<<'mkdir -p "$HOME/$1"'
-  scp -q "$HERE/npm-bigdocs/upstream.py" "$HERE/npm-bigdocs/load.py" "$E2E_CLIENT:$E2E_CLIENT_DIR/"
-  on_client "$E2E_CLIENT_DIR" "$ORIGIN_PORT" "http://$CLIENT_ADDR:$ORIGIN_PORT" "$LATENCY" "$CHURN" \
+  on_client "$CLIENT_DIR" <<<'mkdir -p "$HOME/$1"'
+  scp -q "$LOAD_DIR/npm-bigdocs/upstream.py" "$LOAD_DIR/npm-bigdocs/load.py" "$E2E_CLIENT:$CLIENT_DIR/"
+  on_client "$CLIENT_DIR" "$ORIGIN_PORT" "http://$CLIENT_ADDR:$ORIGIN_PORT" "$LATENCY" "$CHURN" \
     "$SMALL" "$BIG_SIZES" "$ORIGIN_CPUS" <<'EOF'
 set -eu
 dir=$HOME/$1
@@ -103,7 +106,7 @@ EOF
 server() {
   local min_age=""
   [ -z "$MIN_AGE" ] || min_age="min_age = { age = \"$MIN_AGE\" }"
-  on_server "$E2E_UNIT" "$PORT" "$E2E_ADMIN" "$BINARY" "$CPUS" "http://$CLIENT_ADDR:$ORIGIN_PORT" \
+  on_server "$E2E_UNIT" "$PORT" "$LOAD_NPMBIG_ADMIN" "$BINARY" "$CPUS" "http://$CLIENT_ADDR:$ORIGIN_PORT" \
     "$NAME" "$CHURN_NAME" "$CHURN_TTL" "$min_age" "$MAX_SIZE" <<'EOF'
 set -eu
 unit=$1 port=$2 admin=$3 binary=$4 cpus=$5 upstream=$6 name=$7 churn_name=$8 churn_ttl=$9
@@ -157,6 +160,7 @@ sudo systemd-run --quiet --unit="$unit" -p User="$(id -un)" -p AllowedCPUs="$cpu
 for _ in $(seq 1 100); do curl -fsS "http://$admin/readyz" >/dev/null 2>&1 && exit 0; sleep 0.1; done
 echo "$unit is not ready" >&2; journalctl -u "$unit" -n 30 --no-pager >&2; exit 1
 EOF
+  on_server "$E2E_UNIT" <<<'cat "/etc/$1/config.toml"' >"$LOAD_RUN/config.toml"
   log "server: $E2E_UNIT on :$PORT, CPUs $CPUS${MIN_AGE:+, min_age $MIN_AGE}"
 }
 
@@ -205,8 +209,8 @@ phase() { # <label> <host for the big clients, or "">
   local label=$1 big_host=$2 result before after cpu from to server
   before=$(cpu_now)
   from=$(server_clock)
-  result=$(on_client "$E2E_CLIENT_DIR" "$E2E_SERVER_ADDR" "$PORT" "$NAME" "$RATE" "$DURATION" \
-    "$SMALL" "$big_host" "$BIG" "$(wc -w <<<"$BIG_SIZES")" "$LOCK" "$SMALL_CPUS" "$BIG_CPUS" <<'EOF'
+  result=$(on_client "$CLIENT_DIR" "$E2E_SERVER_ADDR" "$PORT" "$NAME" "$RATE" "$DURATION" \
+    "$SMALL" "$big_host" "$BIG" "$(wc -w <<<"$BIG_SIZES")" "$LOAD_CLIENT_LOCK" "$SMALL_CPUS" "$BIG_CPUS" <<'EOF'
 set -eu
 dir=$HOME/$1 addr=$2 port=$3 name=$4 rate=$5 duration=$6 small=$7 big_host=$8 big=$9 nbig=${10}
 small_cpus=${12} big_cpus=${13}
@@ -264,25 +268,28 @@ EOF
   result=$(jq -c --argjson cpu "$cpu" --argjson server "$server" \
     '. + {server_small: $server, server_cpu_pct: $cpu}' <<<"$result")
   log "$label: $result"
-  echo "$label $result" >>"$E2E_OUT/npm-bigdocs.json.txt"
+  result "$(jq -c --arg p "$label" '{phase: $p} + .' <<<"$result")"
 }
 
-# A value of the latest result of a phase: `result <label> <jq path>`; empty if none.
-result() { grep "^$1 " "$E2E_OUT/npm-bigdocs.json.txt" 2>/dev/null | tail -1 | cut -d' ' -f2- | jq -r "$2 // empty"; }
+# A value of the latest result of a phase in this run: `value <label> <jq path>`; empty if none.
+value() {
+  [ -f "$LOAD_RUN/results.jsonl" ] || return 0
+  jq -c --arg p "$1" 'select(.phase == $p)' "$LOAD_RUN/results.jsonl" | tail -1 | jq -r "$2 // empty"
+}
 
 judge() {
   local label ref errors p99 sp99 sref
   for label in cold warm churn; do
-    [ -n "$(result "$label" .small.p99_ms)" ] || continue
-    errors=$(result "$label" '.small.errors + (.small.sent - .small.done) + ([.small.statuses | to_entries[] | select(.key != "200") | .value] | add // 0)')
+    [ -n "$(value "$label" .small.p99_ms)" ] || continue
+    errors=$(value "$label" '.small.errors + (.small.sent - .small.done) + ([.small.statuses | to_entries[] | select(.key != "200") | .value] | add // 0)')
     check "$([ "$errors" = 0 ] && echo 0 || echo 1)" "npm-bigdocs $label: every small request answered 200 ($errors not)"
-    p99=$(result "$label" .small.p99_ms)
+    p99=$(value "$label" .small.p99_ms)
     check "$(awk -v p="$p99" -v m="$P99_MS" 'BEGIN { exit !(p < m) }' && echo 0 || echo 1)" \
       "npm-bigdocs $label: small p99 ${p99} ms (client side) under ${P99_MS} ms"
     ref=baseline
-    if [ "$label" != warm ] && [ -n "$(result warm .server_small.p99_ms)" ]; then ref=warm; fi
-    sp99=$(result "$label" .server_small.p99_ms)
-    sref=$(result "$ref" .server_small.p99_ms)
+    if [ "$label" != warm ] && [ -n "$(value warm .server_small.p99_ms)" ]; then ref=warm; fi
+    sp99=$(value "$label" .server_small.p99_ms)
+    sref=$(value "$ref" .server_small.p99_ms)
     [ -n "$sref" ] || continue
     check "$(awk -v p="$sp99" -v b="$sref" -v f="$P99_FACTOR" 'BEGIN { exit !(p <= b * f || p <= b + 2) }' &&
       echo 0 || echo 1)" \
@@ -291,7 +298,7 @@ judge() {
 }
 
 # A phase (cold, warm or churn) with the server profiled (perf record, every thread, for the
-# phase's duration): the symbols with the most samples, into $E2E_OUT/npm-bigdocs-<phase>.perf.txt.
+# phase's duration): the symbols with the most samples, into <phase>.perf.txt in the run directory.
 profile() { # <phase>
   on_server "$E2E_UNIT" "$DURATION" <<'EOF'
 pid=$(systemctl show -p MainPID --value "$1")
@@ -302,7 +309,7 @@ EOF
     warm) phase profiled-warm "$NAME" ;;
     churn) phase profiled-churn "$CHURN_NAME" ;;
   esac
-  on_server "$E2E_UNIT" <<'EOF' | tee "$E2E_OUT/npm-bigdocs-$1.perf.txt"
+  on_server "$E2E_UNIT" <<'EOF' | tee "$LOAD_RUN/$1.perf.txt"
 sleep 3
 sudo perf report -i "/var/tmp/$1-perf.data" --no-children --stdio --percent-limit 1 \
   --sort dso,symbol 2>/dev/null | grep -v '^#' | grep -v '^$' | sed 's/  *$//' | head -40
@@ -312,7 +319,7 @@ EOF
 clean() {
   uninstall_unit "$E2E_UNIT"
   on_server "$E2E_UNIT" <<<'sudo rm -f "/var/tmp/$1-perf.data"'
-  on_client "$E2E_CLIENT_DIR" <<'EOF'
+  on_client "$CLIENT_DIR" <<'EOF'
 dir=$HOME/$1
 if [ -f "$dir/origin.pid" ]; then kill "$(cat "$dir/origin.pid")" 2>/dev/null || true; fi
 for f in upstream.py load.py origin.log origin.pid; do rm -f "$dir/$f"; done
@@ -322,7 +329,9 @@ EOF
   log "clean: unit uninstalled, registry stopped"
 }
 
+[ -f "$LOAD_RUN/meta.json" ] || record_run "$@"
 for step in "$@"; do
+  log "== npm-bigdocs $step"
   case $step in
     origin | server | prime | judge | clean) "$step" ;;
     profile-cold | profile-warm | profile-churn) profile "${step#profile-}" ;;

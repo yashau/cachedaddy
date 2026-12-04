@@ -14,7 +14,6 @@ use std::time::Duration;
 use bytes::Bytes;
 use cachedaddy::config::{self, Instances};
 use cachedaddy::registry::Registry;
-use cachedaddy_api::CacheName;
 use cachedaddy_core::{
     Fetcher, InProcessCoordinator, Inherited, Metrics, Options, Server, connection_memory,
 };
@@ -23,6 +22,8 @@ use http_body_util::{BodyExt as _, Full};
 use hyper::body::Incoming;
 use hyper_util::rt::TokioIo;
 use tokio::net::{TcpListener, TcpStream};
+
+mod common;
 
 /// The charts the fake repository serves: as `helm package` writes them they are gzip
 /// archives; any bytes do here.
@@ -255,46 +256,12 @@ impl Cache {
         }
     }
 
-    /// How many entries the cache holds.
-    async fn entries(&self) -> usize {
-        let mut listing = self
-            .instances
-            .metadata
-            .entries_by_last_used(CacheName::new("demo").unwrap());
-        let mut count = 0;
-        while let Some(entry) = std::future::poll_fn(|cx| listing.as_mut().poll_next(cx)).await {
-            entry.unwrap();
-            count += 1;
-        }
-        count
-    }
-
-    /// Waits until the number of entries stops changing, and returns it.
+    /// How many entries the cache holds once every fetch has finished
+    /// ([`common::settled_keys`]).
     async fn stable(&self) -> usize {
-        let mut last = self.entries().await;
-        for _ in 0..200 {
-            tokio::time::sleep(Duration::from_millis(50)).await;
-            let now = self.entries().await;
-            if now == last && now > 0 {
-                return now;
-            }
-            last = now;
-        }
-        panic!("the cache's entries never settled");
-    }
-
-    /// Waits until the cache holds `count` entries.
-    async fn settled(&self, count: usize) {
-        for _ in 0..200 {
-            if self.entries().await == count {
-                return;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        panic!(
-            "the cache holds {} entries, not {count}",
-            self.entries().await
-        );
+        common::settled_keys(&self.fetcher, self.instances.metadata.as_ref(), "demo")
+            .await
+            .len()
     }
 
     /// A `GET` as Helm sends it, with credentials `helm repo add --username` would add.
@@ -406,7 +373,7 @@ async fn the_index_names_the_cache_and_charts_are_cached_and_verified() {
         let chart = cache.get(&own).await;
         assert_eq!(chart.status, 200, "{}", chart.text());
         assert_eq!(chart.body, OWN);
-        cache.settled(index_entries + 1).await;
+        assert_eq!(cache.stable().await, index_entries + 1);
     }
     let fetched = cache.upstream.requests("/repo/charts/demo-1.0.0.tgz");
     assert_eq!(fetched.len(), 1);
@@ -419,7 +386,7 @@ async fn the_index_names_the_cache_and_charts_are_cached_and_verified() {
     let prov = cache.get(&format!("{own}.prov")).await;
     assert_eq!(prov.status, 200, "{}", prov.text());
     assert_eq!(prov.body, PROVENANCE);
-    cache.settled(index_entries + 2).await;
+    assert_eq!(cache.stable().await, index_entries + 2);
 
     // A chart on another host: fetched without the repository's credentials.
     let chart = cache.get(&elsewhere).await;
@@ -431,7 +398,7 @@ async fn the_index_names_the_cache_and_charts_are_cached_and_verified() {
         fetched[0].headers.get("authorization").is_none(),
         "another host never gets the repository's credentials: {fetched:?}"
     );
-    cache.settled(index_entries + 3).await;
+    assert_eq!(cache.stable().await, index_entries + 3);
 
     // Bytes that are not what the digest names are never served whole, nor kept.
     let lied = cache.get(&lie).await;
@@ -440,9 +407,8 @@ async fn the_index_names_the_cache_and_charts_are_cached_and_verified() {
         "a mismatch is refused: {lied:?}"
     );
     assert_ne!(lied.body, b"other bytes\n");
-    tokio::time::sleep(Duration::from_millis(100)).await;
     assert_eq!(
-        cache.entries().await,
+        cache.stable().await,
         index_entries + 3,
         "the mismatch is not stored"
     );

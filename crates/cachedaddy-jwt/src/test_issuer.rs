@@ -336,9 +336,46 @@ impl Issuer {
     }
 }
 
-/// A URL on loopback nothing answers at.
-#[must_use]
-pub fn closed_url() -> String {
-    let socket = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    format!("http://{}", socket.local_addr().unwrap())
+/// A URL on loopback nothing answers at: its port is bound without listening, so a connection
+/// to it is refused, and held while this lives, so nothing else can take it meanwhile.
+#[derive(Debug)]
+pub struct ClosedUrl {
+    url: String,
+    _socket: tokio::net::TcpSocket,
+}
+
+impl ClosedUrl {
+    /// Binds a port on 127.0.0.1.
+    ///
+    /// # Panics
+    ///
+    /// If no port can be bound.
+    #[must_use]
+    pub fn new() -> Self {
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.bind(SocketAddr::from(([127, 0, 0, 1], 0))).unwrap();
+        let url = format!("http://{}", socket.local_addr().unwrap());
+        Self {
+            url,
+            _socket: socket,
+        }
+    }
+
+    /// The URL.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.url
+    }
+}
+
+impl Default for ClosedUrl {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl std::fmt::Display for ClosedUrl {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.url)
+    }
 }

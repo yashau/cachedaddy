@@ -520,6 +520,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "cachedaddy-bench"
+version = "0.0.0"
+dependencies = [
+ "bytes",
+ "cachedaddy",
+ "cachedaddy-core",
+ "http",
+ "http-body",
+ "hyper",
+ "hyper-util",
+ "rustix 1.1.6",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
 name = "cachedaddy-blob-fs"
 version = "0.0.0"
 dependencies = [
