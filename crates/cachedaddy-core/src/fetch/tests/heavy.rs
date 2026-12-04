@@ -112,23 +112,39 @@ async fn a_hit_on_a_filtered_listing_does_no_work_on_it() {
 /// CPU's SHA instructions, 150 ms without. Now it is under 2 ms of an unoptimised build,
 /// whatever the size: the work is on the blocking pool, the store is handed the document a chunk
 /// per poll, and the document is freed off the runtime.
+///
+/// A thread's CPU time is not only the poll's own work: a kernel that does not account steal and
+/// interrupt time apart charges a vCPU paused by its hypervisor, or an interrupt, to the thread
+/// that was running, and a page fault that has to reclaim memory first is the thread's system
+/// time. Beside a parallel build one such pause now and then lands in one poll (14 and 47 ms seen,
+/// the next fetch back at 2 ms), while the regression exceeds the bound in every fetch (32 ms).
+/// So a fetch over the bound is tried again with another document, up to three in all.
 #[tokio::test]
 async fn a_big_rewrite_never_holds_a_runtime_worker() {
+    const TRIES: usize = 3;
     let h = Harness::with(Setup {
         memory: 512 << 20,
         ..Setup::default()
     })
     .await;
-    let len = 48 << 20;
-    let path = format!("/e/coded/gzip/{len}");
-    let reply = h.get_with(&path, &[("accept-encoding", "gzip")]).await;
-    assert_eq!(reply.status, 200, "{reply:?}");
-    assert_eq!(reply.header("content-encoding"), "gzip");
-    let longest = longest_poll(&h);
-    eprintln!("the longest poll: {longest:?} of CPU");
-    assert!(
-        longest < Duration::from_millis(10),
-        "a poll held its thread for {longest:?} of CPU"
-    );
-    h.stop().await;
+    let mut seen = Vec::new();
+    for attempt in 0..TRIES {
+        h.fetcher
+            .inner
+            .heavy
+            .longest_poll
+            .store(0, Ordering::Relaxed);
+        let path = format!("/e/coded/gzip/{}", (48 << 20) + attempt);
+        let reply = h.get_with(&path, &[("accept-encoding", "gzip")]).await;
+        assert_eq!(reply.status, 200, "{reply:?}");
+        assert_eq!(reply.header("content-encoding"), "gzip");
+        let longest = longest_poll(&h);
+        eprintln!("the longest poll: {longest:?} of CPU");
+        if longest < Duration::from_millis(10) {
+            h.stop().await;
+            return;
+        }
+        seen.push(longest);
+    }
+    panic!("a poll held its thread for over 10 ms of CPU in each of {TRIES} fetches: {seen:?}");
 }
