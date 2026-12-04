@@ -52,11 +52,11 @@ registry line. Nothing in the core changes.
 
 | Trait | Plugins | The core guarantees | A plugin must |
 |---|---|---|---|
-| Protocol | oci, apt, rpm, apk, npm, pypi, maven, go, crates, composer, http, git, actions, tuf, helm | routing, access, storage, coalescing, freshness bookkeeping, revalidation, stale-on-failure, ranges, eviction, stats, metrics; every response streamed | map a request to a cache key, a class (immutable, mutable with TTL, synthesised, pass-through, write) and an upstream request; give expected digests where known; rewrite or synthesise documents (pure, bounded by the memory cap); plan a request from another cached document (`Class::Dependent`: `dependency`, `resolve`, and `unresolved` for a plan without it); parse a client write and word what came of it (`Class::Write`: `write_call`, `write_answer`, `streams_body`); name its stats group; optionally set its negative TTL, name an upstream's redirect hosts (`redirect_hosts`), keep a POST through a 301 or 302 (`redirect_keeps_post`), answer an upstream's token challenge (`token_request`, `token`, `token_scope`), revalidate by `HEAD` (`head_validator`), record an object under its digest too (`digest_key`), answer an upstream's final 401 or 403 (`upstream_refused`), keep upstream fields of its own with an entry (`stored_fields`), keep the cache's upstream fields from an upstream they do not belong to (`upstream_credentials`), name the digests (SHA-256, SHA-1, SHA-512) a request, an answer or another document of the cache gives (`request_checksums`, `answer_checksums`, `checksum_documents`, `document_checksums`), word the core's errors (`error_document`), the `Cache-Control` clients get (`cache_control`), which documents may travel coded (`compressible`) and which upstream fields mark an older answer (`kept_headers`, `older`); for a minimum release age, say what a request is (`aged`), read release times (`release_times`), write a listing without held versions (`withhold`), the status a held version is refused with (`withheld_status`) and package names' normal form (`package_name`); never touch storage or the network directly |
+| Protocol | oci, apt, rpm, apk, npm, pypi, maven, go, crates, composer, http, git, actions, tuf, helm | routing, access, storage, coalescing, freshness bookkeeping, revalidation, stale-on-failure, ranges, eviction, stats, metrics; every response streamed | map a request to a cache key, a class (immutable, mutable with TTL, synthesised, pass-through, write) and an upstream request; give expected digests where known; rewrite or synthesise documents (pure, bounded by the memory cap); plan a request from another cached document (`Class::Dependent`: `dependency`, `resolve`, and `unresolved` for a plan without it); parse a client write and word what came of it (`Class::Write`: `write_call`, `write_answer`, `streams_body`); name its stats group; optionally set its negative TTL, name an upstream's redirect hosts (`redirect_hosts`), keep a POST through a 301 or 302 (`redirect_keeps_post`), answer an upstream's token challenge (`token_request`, `token`, `token_scope`), revalidate by `HEAD` (`head_validator`), record an object under its digest too (`digest_key`), answer an upstream's final 401 or 403 (`upstream_refused`), keep upstream fields of its own with an entry (`stored_fields`), keep the cache's upstream fields from an upstream they do not belong to (`upstream_credentials`), name the digests (SHA-256, SHA-1, SHA-512) a request, an answer or another document of the cache gives (`request_checksums`, `answer_checksums`, `checksum_documents`, `document_checksums`), word the core's errors (`error_document`), the `Cache-Control` clients get (`cache_control`), which documents may travel coded (`compressible`) and which upstream fields mark an older answer (`kept_headers`, `older`); for a minimum release age, say what a request is (`aged`), read release times (`release_times`), write a listing without held versions (`withhold`), the status a held version is refused with (`withheld_status`) and package names' normal form (`package_name`); describe how clients use it, for the documents a deployment serves about itself (`describe`, see *Self-description*); never touch storage or the network directly |
 | Blob store | fs, s3 | calls `put` only with a verified hash and the exact bytes; never reads an object it has not committed | the five operations in *Blob store*; idempotent `put`; check each body against its digest and size; never show a partial object; ranged reads; durable once `put` returns |
 | Metadata store | redb, postgres | reference-changing writes go through one call each; touches arrive in batches | atomic transactions over entries, blobs and counts; the eviction queries and `evict` returning what it dropped; reconciliation's `known_blobs` and `adopt_orphans`; per cache its entries and per stats group its bytes and entries, kept with the entries (stats, Actions, ACME and export queries join with those features); safe for concurrent callers; report the memory it keeps (`memory`), counted in the cap |
 | Coordination | in-process, postgres | asks for a lease before an upstream fetch, renews it while fetching and releases the latest renewal when the fetch ends (also when it is stopped at shutdown) | grant at most one live lease per key; expire leases of a dead owner, by one clock for every replica; give every grant a fencing token larger than any before it for the key, and renew or release only by key and token; report the owner's address |
-| Auth scheme | static (bearer, basic), jwt (an OIDC issuer's tokens) | runs it after the address allowlist, before the protocol; logs no secret | turn request credentials into allow or deny (and a principal) without upstream calls on the hot path |
+| Auth scheme | static (bearer, basic), jwt (an OIDC issuer's tokens) | runs it after the address allowlist, before the protocol; logs no secret | turn request credentials into allow or deny (and a principal) without upstream calls on the hot path; say in a few words what a client brings (`describe`), never a secret |
 | Job-token validator | GitHub Actions | runs it on every Actions cache call that carries a token; a cache without one refuses every token | verify the token's signature against cached published keys and its expiry, and return its repository id and its refs, each readable, writable or both |
 | DNS-01 provider | cloudflare, rfc2136 | asks for one TXT record per challenge and removes it after | create the record, returning once it is visible; delete it |
 | Exporter | otlp, loki, sentry (Prometheus `/metrics` is not one: it is pulled from the core on each scrape, with no queue to bound, see *Observability*) | collects the logs, spans and metric collections it `takes` into a bounded queue per signal, off the request path; batches them; sends each `Push` it encodes with its timeout and TLS settings; drops and counts (`cachedaddy.exporter.dropped`) on a full queue or a failed push, never retrying; sends what is queued at shutdown within the grace period | encode a batch into the HTTP requests that ship it, without I/O (`encode`); say which signals it takes (`takes`) and whether an answer means accepted (`accepted`); keep secrets out of errors |
@@ -1867,6 +1867,11 @@ Client settings, checked against each tool's source on 2026-11-30:
 | Renovate | none useful: its `github-releases` and `github-tags` datasources read GraphQL | |
 | GitHub Actions (setup-* actions using `GITHUB_API_URL`) | none: `GITHUB_*` variables cannot be overwritten in a workflow (GitHub's variables reference) | an action that takes an API URL input can be given the cache |
 
+A deployment with only one of the two caches gives mise its rule alone:
+`MISE_URL_REPLACEMENTS='{"regex:^https://github\\.com/([^/]+/[^/]+/releases/download/)":"https://<releases cache>/$1"}'`
+for `github-releases`, `MISE_URL_REPLACEMENTS='{"https://api.github.com/":"https://<cache>/"}'` for
+`github-api`.
+
 **Choices.** POST and PUT are 405 (the read-only surface, R43): the method is what is refused,
 not the request's form, and it is the status the OCI cache answers pushes with. The query is kept in the key by default, since keying is never wrong
 and stripping can be. An empty query (`?` alone) is no query. `paths` is required rather than
@@ -2215,6 +2220,16 @@ or to Central; `maven.google.com` with 301 to `dl.google.com`) needs those hosts
 | Gradle | `repositories { maven { url = uri("<url>") } }` in the build (or once in `settings.gradle(.kts)`'s `dependencyResolutionManagement`); plugins through `pluginManagement { repositories { maven { url = uri("<plugin portal cache>") } } }` in `settings.gradle(.kts)`. A plain `http` cache also needs `isAllowInsecureProtocol = true` |
 | sbt | `~/.sbt/repositories` with `[repositories]`, `local`, `cache: <url>`, and `-Dsbt.override.build.repos=true` so builds' own resolvers are ignored (not tested) |
 | coursier | `COURSIER_REPOSITORIES="ivy2Local\|<url>"` (`\|`-separated, the `-r` syntax; not tested) |
+
+The mirror, in `settings.xml`'s `<mirrors>`:
+
+```xml
+<mirror>
+  <id>cache</id>
+  <mirrorOf>central</mirrorOf>
+  <url>https://cache.example.org/maven2</url>
+</mirror>
+```
 
 **Choices.** One repository per cache, rather than one cache answering for several under
 sub-paths: the core's router already gives every cache its prefix, and a cache that tried a
@@ -4355,7 +4370,8 @@ principal, or `anonymous`): those series are bounded. A name a client sent is ne
 attribute, and neither is one a token names (a JWT's claim), which only the access line carries.
 
 **Admin (R43).** The admin listener (`/livez`, `/readyz`, `/startupz`, `/metrics`, `/stats`,
-`/stats/top`, and `POST /purge`, see *Eviction*) is local by default and has its own `allow`. `[admin] auth` names `[[auth]]`
+`/stats/top`, `POST /purge`, see *Eviction*, and its own `OpenAPI` document, `/openapi.json` and
+`/openapi`, see *Self-description*) is local by default and has its own `allow`. `[admin] auth` names `[[auth]]`
 schemes, as a cache does; with it, `/metrics` and the stats API need a credential one of them
 allows, read and checked as above (the same three forms, a `Basic` challenge with realm
 `cachedaddy-admin`, refusals limited per address by `[admin] auth_failures`, and 503 without
@@ -4422,6 +4438,16 @@ Composer's `auth.json` and apt's `auth.conf`; curl, pip and uv match the host na
 | composer | Composer | `auth.json` (or `COMPOSER_AUTH`): `{"bearer": {"cache.example.org": "$TOKEN"}}`, or `{"http-basic": {"cache.example.org": {"username": "ci", "password": "$TOKEN"}}}` |
 | git | git | the user and token in the URL (`https://ci:$TOKEN@cache.example.org/git/...`, or an `insteadOf` base), or a credential helper (`git credential approve`); git answers the challenge |
 | tuf | cosign | `cosign initialize --mirror https://ci:$TOKEN@cache.example.org/tuf` |
+
+Maven's `<server>`, in `settings.xml`'s `<servers>`, its `<id>` the mirror's:
+
+```xml
+<server>
+  <id>cache</id>
+  <username>ci</username>
+  <password>$TOKEN</password>
+</server>
+```
 
 ## Observability
 
@@ -4811,6 +4837,106 @@ report page shows hits and misses since its logs began, read from its logs. The 
 the small part of those that a cache needs: counts by bucket, per cache and per group, kept by
 the store it already has.
 
+## Self-description
+
+A deployment says what it serves and how to use it, so a person or an AI agent pointed at
+`https://cache.example.org/` can set up its clients without the operator writing it down. Three
+documents, each generated from the live configuration on every request (a reload changes them at
+once), never written by hand:
+
+| Path | What | Where |
+|---|---|---|
+| `/llms.txt` | the host's caches in the [llmstxt.org](https://llmstxt.org/) format: an H1 title, a blockquote summary, free text without headings (each cache: its name, what it is, its URL on this host and its other names, the credentials it needs, and each client's setting with the URL filled in), then H2 sections that only list links (the `OpenAPI` documents, each ecosystem's section of this design, client authentication) | client listeners, `text/markdown` |
+| `/openapi.json` | `OpenAPI` 3.1: on a client listener the host's caches in summary (each cache a tag, with the paths its ecosystem's clients ask for below its prefix, path parameters declared, credentials as `basic` or `bearer` security where needed), and the documents themselves; on the admin listener the admin API (every endpoint, its parameters, its answers and their schemas) | both |
+| `/openapi` | the same document as one HTML page, rendered here from the document: no script, no stylesheet, font or anything else from elsewhere, so it works on an internal network; `Content-Security-Policy: default-src 'none'` says so to the browser | both |
+
+```toml
+[docs]
+llms_txt = true    # /llms.txt on the client listeners
+openapi = true     # /openapi.json and /openapi, on the client listeners and the admin listener
+```
+
+**From the protocols.** Each protocol describes itself (`Protocol::describe(base)`: a title, the
+anchor of its section here, its clients' settings, its clients' credential settings, its paths),
+and the core assembles the documents, so a new ecosystem documents itself with the rest of its
+crate. A protocol may read its configuration (the OCI cache names its registries, apt, RPM and
+apk their trees, a generic HTTP cache its preset and its paths), and names an upstream only where
+a client's setting rewrites the upstream's own URL (git's `insteadOf`, a generic HTTP cache's
+`<cache>/<path>` in place of `<upstream>/<path>`): an upstream the client already uses, never a
+credential (no upstream URL may hold one). README.md's client table and this design's settings
+sections stay the source of truth for the wording: `every_setting_reads_as_the_readme_and_the_design_word_it`
+(`crates/cachedaddy/tests/docs.rs`) builds every protocol from a sample configuration placed
+where the examples here put it, and fails if any part of a setting other than the cache's URL and
+a `<placeholder>` is in neither file, or if a protocol describes no client, no path or a section
+that does not exist.
+
+**Where, and who sees what.** On a client listener, the documents answer a `GET` or `HEAD` of
+their path on any host a cache names, unless a cache on that host answers the path itself: the
+core asks the cache's protocol to classify a plain `GET` of it, and a cache that would serve it
+keeps it: an npm cache at a host's root (`openapi` and `llms.txt` are package names), a TUF
+cache at a host's root for `/openapi.json` (a role's metadata by its plain name), and a generic
+HTTP cache whose `paths` take them; such a host has no documents at those paths
+unless the cache moves below a prefix. Every other protocol refuses the three paths wherever it sits
+(OCI's are below `/v2/`), which `a_cache_keeps_the_paths_its_protocol_serves` checks for
+every protocol at a host's root. Each document shows the caches the request may use, decided as the caches
+themselves decide (*A request, end to end*, step 3):
+
+- the listener's allowlist first, then each cache's: a cache the address may not use is left
+  out, and an address no cache on the host takes gets 403;
+- a cache without `auth` is shown;
+- without a credential, a cache with `auth` is shown when the address is in its
+  `anonymous_from` ("none needed from your address"); otherwise it is left out, the document
+  says that more caches need credentials, and if no cache is left, the request gets 401 with a
+  `Basic` challenge (realm `cachedaddy`), so `curl -u` and browsers answer it;
+- with a credential, each scheme of the host's caches is asked once; a cache any of its schemes
+  allows is shown, with its clients' credential settings (`ci` standing for the user, `$TOKEN`
+  for the token). A credential no scheme allows is refused with 401 and counted against the
+  address like a cache's refusal (`auth_failures`, 429 past it), even where open caches would
+  show: a credential sent is meant, as on a cache; one no scheme can judge now is 503.
+
+So a host whose caches all need credentials needs them for its documents too, and a host
+that mixes open and private caches shows each requester what it may use. A reduced document for
+everyone was the alternative; it would either name private caches to anyone (their names,
+prefixes and ecosystems) or describe nothing useful, and it would teach clients no more than the
+401 does. Nothing secret is ever written: no credential, scheme name, principal, address prefix
+(`anonymous_from` and `allow` are never named) or upstream credential, and on a client listener
+no software version (the documents' `info.version` is the document format's, `1`). Answers carry
+`Cache-Control: private, no-cache` and `Vary: Authorization`, since they depend on who asks. The
+URLs are the request's own scheme and authority (as `base_url`, behind a trusted proxy the
+forwarded ones), and a cache's other `hosts` are shown on the same port.
+
+On the admin listener, `/openapi.json` and `/openapi` sit with `/metrics` behind `[admin] allow`
+and, when set, `[admin] auth` (the probes stay open); the admin document says whether `auth`
+guards it. `[docs] openapi` applies to the client listeners on a reload and to the admin listener
+on a restart, as `[admin]` does.
+
+**Kept in step with the code.** The admin listener answers from one table of its routes
+(`admin::ROUTES`: path, method, whether `auth` guards it, its parameters and its answers with the
+schema of each), and its `OpenAPI` document is generated from that table; a path not in it is the
+listener's 404. The answers' schemas are written beside it (`docs::schema`), the counts' read off
+`StatsCounts` itself, and every answer the stats and purge tests get from the real code is checked
+against the schema its route documents, strictly (no field missing, none extra, every type):
+a field added, renamed or dropped fails a test until the schema follows.
+`the_admin_document_follows_the_admin_routes` asks the listener for every path its document
+names, by the method it names. The client documents of a sample configuration are golden files
+(`crates/cachedaddy/tests/golden/`: `llms.txt`, `openapi.json`, `admin-openapi.json`), compared
+by `the_documents_of_a_sample_configuration_match_their_golden_files` and rewritten with
+`CACHEDADDY_BLESS=1`; `mise run lint:openapi` (in the gate) validates both `OpenAPI` files with
+vacuum (pinned in `mise.toml`), errors failing, the `OpenAPI` 3.1 schema among its rules.
+
+**Why built here, not derived.** A derive-based generator (utoipa 5.5) was measured on a probe
+crate on the development machine (2026-12-01): its proc macro and runtime crates (utoipa,
+utoipa-gen; syn, indexmap and serde already in the build) took a two-job debug build from 4.8 s
+to 10.9 s and the probe's code from 0.48 MB to 1.21 MB of text (debug), and `cargo audit` passed
+on it. It would describe only the admin API: the client document is built from the configuration
+at run time, which no derive sees, and the stats answers are assembled as JSON values, so deriving
+their schemas would first mean rewriting them as types. Building the document from the route
+table and the counts' type, with the strict schema check over real answers, keeps spec and code
+in step without a dependency. Revisit if the admin API grows to many typed endpoints.
+
+**Size.** For the sample configuration (eight caches on `cache.example.org`), `llms.txt` is
+about 5 KB, the client `openapi.json` about 55 KB, the admin one about 33 KB.
+
 ## Configuration
 
 TOML, one file, with environment overrides for secrets and containers. `cachedaddy check-config
@@ -4821,7 +4947,8 @@ secrets as `"<redacted>"` (or `"<redacted, read from /path>"`, see *Secrets from
 |---|---|
 | `[log]` | `format`: `json` (default) or `pretty`, overridden by `serve --log-format`; `level`: `info` (default) or `tracing` filter directives |
 | `[limits]` | `memory`: the memory cap (default `1GiB`); `max_size`: the global storage budget (optional) |
-| `[admin]` | `address` (default `127.0.0.1:9464`, local only); `allow`; `auth` (`[[auth]]` names: credentials for all but the probes) and `auth_failures` (as a listener's). Serves `/livez`, `/readyz`, `/startupz`, `/metrics`, `/stats`, `/stats/top`, and with `auth` `POST /purge`; never a client listener's address |
+| `[admin]` | `address` (default `127.0.0.1:9464`, local only); `allow`; `auth` (`[[auth]]` names: credentials for all but the probes) and `auth_failures` (as a listener's). Serves `/livez`, `/readyz`, `/startupz`, `/metrics`, `/stats`, `/stats/top`, `/openapi.json`, `/openapi`, and with `auth` `POST /purge`; never a client listener's address |
+| `[docs]` | `llms_txt` (default `true`): `/llms.txt` on the client listeners; `openapi` (default `true`): `/openapi.json` and `/openapi` on the client listeners and the admin listener. See *Self-description* |
 | `[internal]` | Streaming between replicas, off when left out; needs `[coordination] type = "postgres"`, whose `owner` it sets. `address`; `advertise` (`host:port`; default `address` unless a wildcard or port 0); `secret` (a secret, at least 32 bytes); `rotating_secret` (a secret, accepted, never signed with); `window` (default `30s`, `1s` to `10m`); `allow`; `tls = { cert, key, ca_file, server_name }`. See *Coalescing*, *Streaming between replicas* |
 | `[shutdown]` | `grace`: how long in-flight requests may run after SIGTERM (default `30s`) |
 | `[handover]` | Off when left out; Linux only. `socket`: the control socket, an absolute path of at most 96 bytes; `timeout`: how long each step of a handover may take (default `30s`). Every listener binds with `SO_REUSEPORT`; `serve --handover` takes over from the process serving there. See *Shutdown, restart and health* |
@@ -5837,6 +5964,7 @@ docs.rs page or repository. Only what is listed here was verified.
 | rustix | 1.1.6, already in the build through tempfile | feature `time`: `clock_gettime(ClockId::Monotonic)`, safe, on Linux through raw system calls (no libc) | `MONOTONIC_USEC` for sd_notify; the datagram itself is std's `UnixDatagram` (`SocketAddrExt::from_abstract_name` for `@` names) |
 | sd-notify | 0.5.0, MIT or Apache-2.0 | pure Rust over libc; opens a socket per message; its variants that unset `NOTIFY_SOCKET` are `unsafe` (`remove_var`) | not used: the protocol is a few lines, and only the clock needs `unsafe`, which rustix keeps |
 | tower, tower-http | 0.5.3 (2026-01-12), 0.7.1 (2026-08-31) | `timeout`, `limit`, `trace`, `sensitive-headers` features | not used: the few layers needed are written directly |
+| utoipa | 5.5.0, MIT or Apache-2.0 | `derive(ToSchema)`, `#[utoipa::path]`, `derive(OpenApi)`; with utoipa-gen, two crates beyond syn, indexmap and serde already in the build; `cargo audit` clean (2026-12-01) | not used: the client document is built from the configuration at run time and the stats answers are JSON values, so it would describe only part of the admin API (see *Self-description*) |
 | axum | 0.8.9 (2026-04-14) | maintained (tokio-rs); `json`, `query` features | not used for the admin endpoints (four fixed paths); maybe for the stats API |
 | rustls, tokio-rustls | 0.23.46 (2026-10-14), 0.26.6 (2026-09-28) | `aws-lc-rs` and `ring` providers, `tls12`; `pki_types::pem::PemObject` reads PEM certificates and keys | TLS, `ring` provider |
 | rcgen | 0.14.10 (2026-08-28) | `generate_simple_self_signed`, `ring` feature | test certificates; through instant-acme's `rcgen` feature, each ACME certificate's key and CSR |

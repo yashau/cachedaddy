@@ -22,6 +22,7 @@
 
 mod aged;
 mod config;
+mod describe;
 mod path;
 
 use std::sync::Arc;
@@ -197,6 +198,10 @@ impl Go {
 }
 
 impl cachedaddy_api::Protocol for Go {
+    fn describe(&self, base: &cachedaddy_api::ClientBase) -> cachedaddy_api::Description {
+        describe::describe(base)
+    }
+
     fn classify(&self, request: &Request) -> Result<Plan> {
         if !matches!(request.method, Method::Get | Method::Head) {
             return Err(Error::Unsupported(

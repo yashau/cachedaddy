@@ -20,6 +20,7 @@
 //! provenance file at the chart's URL with `.prov` appended.
 
 mod config;
+mod describe;
 mod index;
 mod url;
 
@@ -193,6 +194,10 @@ impl Helm {
 }
 
 impl cachedaddy_api::Protocol for Helm {
+    fn describe(&self, base: &cachedaddy_api::ClientBase) -> cachedaddy_api::Description {
+        describe::describe(base)
+    }
+
     fn classify(&self, request: &Request) -> Result<Plan> {
         if !matches!(request.method, Method::Get | Method::Head) {
             return Err(Error::Unsupported(

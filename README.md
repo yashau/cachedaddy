@@ -160,12 +160,29 @@ Every name and field: [Observability](docs/design.md#observability) and
 Every deployment describes itself, so a person or a coding agent can find out what it serves and
 how to use it without reading its configuration:
 
-- 📜 **`/llms.txt`:** the live caches and the exact client settings to use them, generated from
-  the running configuration.
-- 🧾 **`/openapi.json`:** an OpenAPI 3.1 spec, generated from the code.
-- 📖 **`/openapi`:** the same spec as a readable page.
+- 📜 **`/llms.txt`:** the host's caches in the llmstxt.org format: each cache's URL as clients
+  see it, the credentials it needs, and every client's exact setting (`.npmrc`, `PIP_INDEX_URL`,
+  `GOPROXY`, `registry-mirrors`, cargo's source replacement...), generated from the running
+  configuration and regenerated on reload.
+- 🧾 **`/openapi.json`:** an OpenAPI 3.1 spec, generated from the code: on a client listener the
+  host's caches and the paths each answers, on the admin listener the admin API with the schemas
+  of its answers.
+- 📖 **`/openapi`:** the same spec as a readable page, rendered by the server: no script, nothing
+  loaded from elsewhere.
 
-Each can be switched off in the configuration.
+Each request sees only the caches it may use: allowlists apply, and a cache that needs
+credentials is shown to requests that bring them (or come from its `anonymous_from`), so a host
+whose caches all need credentials needs them for these documents too. No secret, address prefix
+or upstream credential is ever written. A cache that serves one of these paths itself keeps it.
+Each can be switched off in the configuration:
+
+```toml
+[docs]
+llms_txt = true    # /llms.txt on the client listeners
+openapi = true     # /openapi.json and /openapi, client and admin listeners
+```
+
+How each is built and kept in step with the code: [Self-description](docs/design.md#self-description).
 
 ## 🚫 What cachedaddy is not
 
@@ -176,7 +193,8 @@ Each can be switched off in the configuration.
 >   packages, images or builds in it;
 > - **no artifact promotion or repository management:** no staging, no release workflows, no
 >   virtual repositories to curate;
-> - **no UI:** configuration is one TOML file, and the state is in `/metrics` and `/stats`;
+> - **no UI:** configuration is one TOML file, and the state is in `/metrics` and `/stats` (the
+>   `/openapi` page documents the API; it is not a console);
 > - **no vulnerability database or scanner:** `min_age` and denylists are guards, not a scanner;
 > - **no user and role management** beyond what a cache's access control needs: address
 >   allowlists, tokens, passwords and OIDC per cache.
@@ -340,7 +358,8 @@ npm install && pip install -r requirements.txt   # cold: fetched once; every run
 ```
 
 > [!TIP]
-> The admin listener on `127.0.0.1:9464` answers `/metrics`, `/stats` and the health probes.
+> The admin listener on `127.0.0.1:9464` answers `/metrics`, `/stats` and the health probes;
+> `http://localhost:8080/llms.txt` lists the caches and each client's setting.
 > For TLS, aliases, limits and the rest, start from the complete, commented
 > [examples](docs/examples/).
 

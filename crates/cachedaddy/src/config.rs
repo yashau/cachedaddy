@@ -16,8 +16,8 @@ use cachedaddy_api::{
 pub use cachedaddy_core::min_age::{Defaults as MinAgeDefaults, Settings as MinAgeSettings};
 pub use cachedaddy_core::net::{AddrPrefix, Host, PathPrefix};
 pub use cachedaddy_core::settings::{
-    Admin, Eviction, Export, Fetch, Internal, Listener, Shutdown, Spool, Stats, Tls, TlsSource,
-    Touches,
+    Admin, Docs, Eviction, Export, Fetch, Internal, Listener, Shutdown, Spool, Stats, Tls,
+    TlsSource, Touches,
 };
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -29,10 +29,11 @@ use crate::registry::{Builder, PrepareError, Registry, Slot};
 use crate::secrets::Files;
 
 /// The top-level sections.
-const SECTIONS: [&str; 21] = [
+const SECTIONS: [&str; 22] = [
     "log",
     "limits",
     "admin",
+    "docs",
     "internal",
     "shutdown",
     "handover",
@@ -98,6 +99,8 @@ pub struct Config {
     pub limits: Limits,
     /// `[admin]`.
     pub admin: Admin,
+    /// `[docs]`: the documents a deployment serves about itself.
+    pub docs: Docs,
     /// `[internal]`: the listener other replicas stream in-flight fetches from; off if absent.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub internal: Option<Internal>,
@@ -767,6 +770,7 @@ fn sections(mut table: Table, registry: &Registry, p: &mut Problems) -> Option<L
     let mut log = Log::default();
     let mut limits = Limits::default();
     let mut admin = Admin::default();
+    let mut docs = Docs::default();
     let mut shutdown = Shutdown::default();
     let mut handover = None;
     let mut spool = Spool::default();
@@ -802,6 +806,7 @@ fn sections(mut table: Table, registry: &Registry, p: &mut Problems) -> Option<L
             "log" => log = p.parse(value, "log").unwrap_or_default(),
             "limits" => limits = p.parse(value, "limits").unwrap_or_default(),
             "admin" => admin = p.parse(value, "admin").unwrap_or_default(),
+            "docs" => docs = p.parse(value, "docs").unwrap_or_default(),
             "shutdown" => shutdown = p.parse(value, "shutdown").unwrap_or_default(),
             "handover" => handover = p.parse::<Handover>(value, "handover"),
             "spool" => spool = p.parse(value, "spool").unwrap_or_default(),
@@ -957,6 +962,7 @@ fn sections(mut table: Table, registry: &Registry, p: &mut Problems) -> Option<L
             log,
             limits,
             admin,
+            docs,
             internal,
             shutdown,
             handover,

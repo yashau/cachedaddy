@@ -521,6 +521,15 @@ async fn the_next_flush_is_due_at_the_interval_or_the_bucket_end() {
     assert_eq!(h.stats.until_next(), Duration::from_millis(29_750));
 }
 
+/// Checks an answer against the admin API's schema of it, strictly: what the code answers and
+/// what `/openapi.json` says it answers cannot drift apart.
+#[track_caller]
+fn schema(value: &Value, name: &str) {
+    if let Err(mismatch) = crate::docs::schema::check_named(value, name) {
+        panic!("the answer does not match the schema {name}: {mismatch}\n{value:#}");
+    }
+}
+
 fn get<'a>(value: &'a Value, path: &str) -> &'a Value {
     path.split('.')
         .fold(value, |value, key| match key.parse::<usize>() {
@@ -539,6 +548,7 @@ async fn the_summary_counts_windows_and_what_is_not_flushed_yet() {
     h.clock.set(t(10, 2, 0));
     h.request("npm", Some("lodash"), "10.0.0.1", "miss", 50);
     let summary = h.stats.summary().await.unwrap();
+    schema(&summary, "Summary");
     assert_eq!(get(&summary, "generated_at"), "2026-11-29T10:02:00Z");
     assert_eq!(get(&summary, "bucket_seconds"), 3600);
     assert_eq!(get(&summary, "caches.0.cache"), "npm");
@@ -572,6 +582,7 @@ async fn the_summary_counts_windows_and_what_is_not_flushed_yet() {
     harness_add(&h, "pypi").await;
     h.clock.set(t(10, 2, 0));
     let summary = h.stats.summary().await.unwrap();
+    schema(&summary, "Summary");
     assert_eq!(get(&summary, "caches.1.24h.requests"), 0);
     assert_eq!(get(&summary, "caches.1.7d.requests"), 0);
     assert_eq!(get(&summary, "caches.1.30d.requests"), 1);
@@ -620,6 +631,7 @@ async fn a_series_has_a_point_per_bucket() {
         ))
         .await
         .unwrap();
+    schema(&series, "Series");
     assert_eq!(get(&series, "period"), "hour");
     assert_eq!(get(&series, "from"), "2026-11-29T07:00:00Z");
     let points = series["points"].as_array().unwrap();
@@ -656,6 +668,7 @@ async fn a_series_has_a_point_per_bucket() {
         ))
         .await
         .unwrap();
+    schema(&group, "Series");
     assert_eq!(get(&group, "group"), "@types/node");
     let requests: Vec<u64> = group["points"]
         .as_array()
@@ -666,6 +679,7 @@ async fn a_series_has_a_point_per_bucket() {
     assert_eq!(requests, [1, 1, 0], "from 08:00 to the current bucket");
 
     let days = h.stats.series(&params("period=day")).await.unwrap();
+    schema(&days, "Series");
     let points = days["points"].as_array().unwrap();
     assert_eq!(points.len(), 30, "the last 30 days by default");
     assert_eq!(points[29]["start"], "2026-11-29T00:00:00Z");
@@ -675,6 +689,7 @@ async fn a_series_has_a_point_per_bucket() {
         .series(&params("period=day&client=office"))
         .await
         .unwrap();
+    schema(&client, "Series");
     assert_eq!(client["points"][29]["requests"], 2);
 
     for (query, error) in [
@@ -712,6 +727,7 @@ async fn top_lists_the_most_first() {
     h.request("npm", Some("c"), "10.0.0.1", "hit", 1);
 
     let top = h.stats.top(&params("cache=npm")).await.unwrap();
+    schema(&top, "Top");
     let names: Vec<(&str, u64)> = top["items"]
         .as_array()
         .unwrap()
@@ -724,10 +740,12 @@ async fn top_lists_the_most_first() {
         .top(&params("sort=bytes_served&limit=1&window=7d"))
         .await
         .unwrap();
+    schema(&by_bytes, "Top");
     assert_eq!(get(&by_bytes, "items.0.name"), "a");
     assert_eq!(get(&by_bytes, "items.0.cache"), "npm");
     assert_eq!(by_bytes["items"].as_array().unwrap().len(), 1);
     let clients = h.stats.top(&params("by=client&window=30d")).await.unwrap();
+    schema(&clients, "Top");
     let names: Vec<(&str, &str, u64)> = clients["items"]
         .as_array()
         .unwrap()
@@ -905,6 +923,7 @@ async fn top_and_the_summary_show_what_groups_and_caches_hold() {
             .collect()
     };
     let by_storage = h.stats.top(&params("sort=storage_bytes")).await.unwrap();
+    schema(&by_storage, "Top");
     assert_eq!(get(&by_storage, "sort"), "storage_bytes");
     assert_eq!(
         items(&by_storage),
@@ -920,9 +939,11 @@ async fn top_and_the_summary_show_what_groups_and_caches_hold() {
         .top(&params("sort=objects&cache=npm&limit=1"))
         .await
         .unwrap();
+    schema(&by_objects, "Top");
     assert_eq!(items(&by_objects), [("npm/many".to_owned(), 90, 3, 1)]);
     // Ranked by a count, groups still carry what they hold.
     let by_requests = h.stats.top(&params("cache=npm")).await.unwrap();
+    schema(&by_requests, "Top");
     assert_eq!(
         items(&by_requests),
         [
@@ -932,6 +953,7 @@ async fn top_and_the_summary_show_what_groups_and_caches_hold() {
     );
     // Clients hold nothing.
     let clients = h.stats.top(&params("by=client")).await.unwrap();
+    schema(&clients, "Top");
     assert!(
         clients["items"][0].get("storage_bytes").is_none(),
         "{clients}"
@@ -947,6 +969,7 @@ async fn top_and_the_summary_show_what_groups_and_caches_hold() {
     );
 
     let summary = h.stats.summary().await.unwrap();
+    schema(&summary, "Summary");
     assert_eq!(get(&summary, "caches.0.cache"), "npm");
     assert_eq!(get(&summary, "caches.0.storage_bytes"), 900 + 90 + 5);
     assert_eq!(get(&summary, "caches.0.objects"), 6);

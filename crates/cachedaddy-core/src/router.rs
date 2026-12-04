@@ -177,6 +177,10 @@ fn plain(status: StatusCode, result: &'static str, message: impl Into<String>) -
     response
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "the pipeline's steps in order, the documents included, read in one place"
+)]
 async fn serve(
     routes: &RouteTable,
     handler: &dyn Handler,
@@ -210,6 +214,28 @@ async fn serve(
         );
     };
     let path = parts.uri.path();
+    // The documents about this host, where no cache answers the path itself.
+    if let Some(doc) = crate::docs::Doc::at(path)
+        && doc.on(routes.docs())
+        && matches!(method, Method::Get | Method::Head)
+        && !routes.on_host(&host).is_empty()
+        && !crate::docs::owned(routes, &host, path, &format!("{scheme}://{authority}"))
+    {
+        let authorization = parts
+            .headers
+            .get(header::AUTHORIZATION)
+            .map(|value| value.to_str().unwrap_or_default());
+        return crate::docs::serve(crate::docs::Asked {
+            doc,
+            routes,
+            scheme,
+            authority,
+            client: record.client,
+            authorization,
+            limit: (settings.auth_failures, failures.as_ref()),
+        })
+        .await;
+    }
     let Some((route, rest)) = routes.route(&host, path) else {
         return plain(
             StatusCode::NOT_FOUND,

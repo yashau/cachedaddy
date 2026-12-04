@@ -1,0 +1,2001 @@
+{
+  "externalDocs": {
+    "description": "cachedaddy",
+    "url": "https://github.com/yashau/cachedaddy"
+  },
+  "info": {
+    "description": "The caches on this host, in summary: each cache is a tag, with the paths its ecosystem's clients ask for below its prefix. Clients need no change but the cache's URL; `/llms.txt` gives each client's setting.",
+    "license": {
+      "identifier": "MIT",
+      "name": "MIT"
+    },
+    "summary": "A read-through caching proxy for CI/CD",
+    "title": "cachedaddy at cache.example.org",
+    "version": "1"
+  },
+  "openapi": "3.1.0",
+  "paths": {
+    "/github-releases/{part}/{part2}/releases/download/{path3}": {
+      "get": {
+        "operationId": "github-releases-0-get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "part",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "part2",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "path3",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "the object, from the cache or fetched upstream now"
+          },
+          "404": {
+            "description": "not here, or a path the cache does not serve"
+          },
+          "default": {
+            "description": "an error, worded as the ecosystem's clients read errors"
+          }
+        },
+        "summary": "Served as `/*/*/releases/download/**` below the upstream",
+        "tags": [
+          "github-releases"
+        ]
+      },
+      "head": {
+        "operationId": "github-releases-0-head",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "part",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "part2",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "path3",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "the object, from the cache or fetched upstream now"
+          },
+          "404": {
+            "description": "not here, or a path the cache does not serve"
+          },
+          "default": {
+            "description": "an error, worded as the ecosystem's clients read errors"
+          }
+        },
+        "summary": "Served as `/*/*/releases/download/**` below the upstream",
+        "tags": [
+          "github-releases"
+        ]
+      }
+    },
+    "/github-releases/{part}/{part2}/releases/latest/download/{path3}": {
+      "get": {
+        "operationId": "github-releases-1-get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "part",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "part2",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "path3",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "the object, from the cache or fetched upstream now"
+          },
+          "404": {
+            "description": "not here, or a path the cache does not serve"
+          },
+          "default": {
+            "description": "an error, worded as the ecosystem's clients read errors"
+          }
+        },
+        "summary": "Served as `/*/*/releases/latest/download/**` below the upstream",
+        "tags": [
+          "github-releases"
+        ]
+      },
+      "head": {
+        "operationId": "github-releases-1-head",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "part",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "part2",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "path3",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "the object, from the cache or fetched upstream now"
+          },
+          "404": {
+            "description": "not here, or a path the cache does not serve"
+          },
+          "default": {
+            "description": "an error, worded as the ecosystem's clients read errors"
+          }
+        },
+        "summary": "Served as `/*/*/releases/latest/download/**` below the upstream",
+        "tags": [
+          "github-releases"
+        ]
+      }
+    },
+    "/github/{repository}/git-upload-pack": {
+      "post": {
+        "operationId": "github-1-post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "repository",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "the object, from the cache or fetched upstream now"
+          },
+          "404": {
+            "description": "not here, or a path the cache does not serve"
+          },
+          "default": {
+            "description": "an error, worded as the ecosystem's clients read errors"
+          }
+        },
+        "summary": "Fetch and clone (protocol v0, v1 and v2); push is refused",
+        "tags": [
+          "github"
+        ]
+      }
+    },
+    "/github/{repository}/info/lfs/objects/batch": {
+      "post": {
+        "operationId": "github-2-post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "repository",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "the object, from the cache or fetched upstream now"
+          },
+          "404": {
+            "description": "not here, or a path the cache does not serve"
+          },
+          "default": {
+            "description": "an error, worded as the ecosystem's clients read errors"
+          }
+        },
+        "summary": "Git LFS batch API, downloads only",
+        "tags": [
+          "github"
+        ]
+      }
+    },
+    "/github/{repository}/info/lfs/objects/{object}": {
+      "get": {
+        "operationId": "github-3-get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "repository",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "object",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "the object, from the cache or fetched upstream now"
+          },
+          "404": {
+            "description": "not here, or a path the cache does not serve"
+          },
+          "default": {
+            "description": "an error, worded as the ecosystem's clients read errors"
+          }
+        },
+        "summary": "A Git LFS object, as a batch answer links it, verified against its oid",
+        "tags": [
+          "github"
+        ]
+      },
+      "head": {
+        "operationId": "github-3-head",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "repository",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "object",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "the object, from the cache or fetched upstream now"
+          },
+          "404": {
+            "description": "not here, or a path the cache does not serve"
+          },
+          "default": {
+            "description": "an error, worded as the ecosystem's clients read errors"
+          }
+        },
+        "summary": "A Git LFS object, as a batch answer links it, verified against its oid",
+        "tags": [
+          "github"
+        ]
+      }
+    },
+    "/github/{repository}/info/refs": {
+      "get": {
+        "operationId": "github-0-get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "repository",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "the object, from the cache or fetched upstream now"
+          },
+          "404": {
+            "description": "not here, or a path the cache does not serve"
+          },
+          "default": {
+            "description": "an error, worded as the ecosystem's clients read errors"
+          }
+        },
+        "summary": "The refs (`?service=git-upload-pack`); `{repository}` is the server's path, such as `<owner>/<repo>.git`",
+        "tags": [
+          "github"
+        ]
+      },
+      "head": {
+        "operationId": "github-0-head",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "repository",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "the object, from the cache or fetched upstream now"
+          },
+          "404": {
+            "description": "not here, or a path the cache does not serve"
+          },
+          "default": {
+            "description": "an error, worded as the ecosystem's clients read errors"
+          }
+        },
+        "summary": "The refs (`?service=git-upload-pack`); `{repository}` is the server's path, such as `<owner>/<repo>.git`",
+        "tags": [
+          "github"
+        ]
+      }
+    },
+    "/go/sumdb/{database}/latest": {
+      "get": {
+        "operationId": "go-8-get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "database",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "the object, from the cache or fetched upstream now"
+          },
+          "404": {
+            "description": "not here, or a path the cache does not serve"
+          },
+          "default": {
+            "description": "an error, worded as the ecosystem's clients read errors"
+          }
+        },
+        "summary": "The log's latest signed tree head",
+        "tags": [
+          "go"
+        ]
+      },
+      "head": {
+        "operationId": "go-8-head",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "database",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "the object, from the cache or fetched upstream now"
+          },
+          "404": {
+            "description": "not here, or a path the cache does not serve"
+          },
+          "default": {
+            "description": "an error, worded as the ecosystem's clients read errors"
+          }
+        },
+        "summary": "The log's latest signed tree head",
+        "tags": [
+          "go"
+        ]
+      }
+    },
+    "/go/sumdb/{database}/lookup/{module_version}": {
+      "get": {
+        "operationId": "go-6-get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "database",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "module_version",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "the object, from the cache or fetched upstream now"
+          },
+          "404": {
+            "description": "not here, or a path the cache does not serve"
+          },
+          "default": {
+            "description": "an error, worded as the ecosystem's clients read errors"
+          }
+        },
+        "summary": "The checksum database's record of `<module>@<version>`",
+        "tags": [
+          "go"
+        ]
+      },
+      "head": {
+        "operationId": "go-6-head",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "database",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "module_version",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "the object, from the cache or fetched upstream now"
+          },
+          "404": {
+            "description": "not here, or a path the cache does not serve"
+          },
+          "default": {
+            "description": "an error, worded as the ecosystem's clients read errors"
+          }
+        },
+        "summary": "The checksum database's record of `<module>@<version>`",
+        "tags": [
+          "go"
+        ]
+      }
+    },
+    "/go/sumdb/{database}/supported": {
+      "get": {
+        "operationId": "go-5-get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "database",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "the object, from the cache or fetched upstream now"
+          },
+          "404": {
+            "description": "not here, or a path the cache does not serve"
+          },
+          "default": {
+            "description": "an error, worded as the ecosystem's clients read errors"
+          }
+        },
+        "summary": "Says the checksum database is proxied",
+        "tags": [
+          "go"
+        ]
+      },
+      "head": {
+        "operationId": "go-5-head",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "database",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "the object, from the cache or fetched upstream now"
+          },
+          "404": {
+            "description": "not here, or a path the cache does not serve"
+          },
+          "default": {
+            "description": "an error, worded as the ecosystem's clients read errors"
+          }
+        },
+        "summary": "Says the checksum database is proxied",
+        "tags": [
+          "go"
+        ]
+      }
+    },
+    "/go/sumdb/{database}/tile/{tile}": {
+      "get": {
+        "operationId": "go-7-get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "database",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "tile",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "the object, from the cache or fetched upstream now"
+          },
+          "404": {
+            "description": "not here, or a path the cache does not serve"
+          },
+          "default": {
+            "description": "an error, worded as the ecosystem's clients read errors"
+          }
+        },
+        "summary": "A tile of the checksum database's log (several segments)",
+        "tags": [
+          "go"
+        ]
+      },
+      "head": {
+        "operationId": "go-7-head",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "database",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "tile",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "the object, from the cache or fetched upstream now"
+          },
+          "404": {
+            "description": "not here, or a path the cache does not serve"
+          },
+          "default": {
+            "description": "an error, worded as the ecosystem's clients read errors"
+          }
+        },
+        "summary": "A tile of the checksum database's log (several segments)",
+        "tags": [
+          "go"
+        ]
+      }
+    },
+    "/go/{module}/@latest": {
+      "get": {
+        "operationId": "go-4-get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "module",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "the object, from the cache or fetched upstream now"
+          },
+          "404": {
+            "description": "not here, or a path the cache does not serve"
+          },
+          "default": {
+            "description": "an error, worded as the ecosystem's clients read errors"
+          }
+        },
+        "summary": "The latest version",
+        "tags": [
+          "go"
+        ]
+      },
+      "head": {
+        "operationId": "go-4-head",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "module",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "the object, from the cache or fetched upstream now"
+          },
+          "404": {
+            "description": "not here, or a path the cache does not serve"
+          },
+          "default": {
+            "description": "an error, worded as the ecosystem's clients read errors"
+          }
+        },
+        "summary": "The latest version",
+        "tags": [
+          "go"
+        ]
+      }
+    },
+    "/go/{module}/@v/list": {
+      "get": {
+        "operationId": "go-0-get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "module",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "the object, from the cache or fetched upstream now"
+          },
+          "404": {
+            "description": "not here, or a path the cache does not serve"
+          },
+          "default": {
+            "description": "an error, worded as the ecosystem's clients read errors"
+          }
+        },
+        "summary": "A module's versions; `{module}` is the case-encoded module path (several segments)",
+        "tags": [
+          "go"
+        ]
+      },
+      "head": {
+        "operationId": "go-0-head",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "module",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "the object, from the cache or fetched upstream now"
+          },
+          "404": {
+            "description": "not here, or a path the cache does not serve"
+          },
+          "default": {
+            "description": "an error, worded as the ecosystem's clients read errors"
+          }
+        },
+        "summary": "A module's versions; `{module}` is the case-encoded module path (several segments)",
+        "tags": [
+          "go"
+        ]
+      }
+    },
+    "/go/{module}/@v/{version}.info": {
+      "get": {
+        "operationId": "go-1-get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "module",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "version",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "the object, from the cache or fetched upstream now"
+          },
+          "404": {
+            "description": "not here, or a path the cache does not serve"
+          },
+          "default": {
+            "description": "an error, worded as the ecosystem's clients read errors"
+          }
+        },
+        "summary": "A version's metadata",
+        "tags": [
+          "go"
+        ]
+      },
+      "head": {
+        "operationId": "go-1-head",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "module",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "version",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "the object, from the cache or fetched upstream now"
+          },
+          "404": {
+            "description": "not here, or a path the cache does not serve"
+          },
+          "default": {
+            "description": "an error, worded as the ecosystem's clients read errors"
+          }
+        },
+        "summary": "A version's metadata",
+        "tags": [
+          "go"
+        ]
+      }
+    },
+    "/go/{module}/@v/{version}.mod": {
+      "get": {
+        "operationId": "go-2-get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "module",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "version",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "the object, from the cache or fetched upstream now"
+          },
+          "404": {
+            "description": "not here, or a path the cache does not serve"
+          },
+          "default": {
+            "description": "an error, worded as the ecosystem's clients read errors"
+          }
+        },
+        "summary": "A version's go.mod",
+        "tags": [
+          "go"
+        ]
+      },
+      "head": {
+        "operationId": "go-2-head",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "module",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "version",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "the object, from the cache or fetched upstream now"
+          },
+          "404": {
+            "description": "not here, or a path the cache does not serve"
+          },
+          "default": {
+            "description": "an error, worded as the ecosystem's clients read errors"
+          }
+        },
+        "summary": "A version's go.mod",
+        "tags": [
+          "go"
+        ]
+      }
+    },
+    "/go/{module}/@v/{version}.zip": {
+      "get": {
+        "operationId": "go-3-get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "module",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "version",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "the object, from the cache or fetched upstream now"
+          },
+          "404": {
+            "description": "not here, or a path the cache does not serve"
+          },
+          "default": {
+            "description": "an error, worded as the ecosystem's clients read errors"
+          }
+        },
+        "summary": "A version's source",
+        "tags": [
+          "go"
+        ]
+      },
+      "head": {
+        "operationId": "go-3-head",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "module",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "version",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "the object, from the cache or fetched upstream now"
+          },
+          "404": {
+            "description": "not here, or a path the cache does not serve"
+          },
+          "default": {
+            "description": "an error, worded as the ecosystem's clients read errors"
+          }
+        },
+        "summary": "A version's source",
+        "tags": [
+          "go"
+        ]
+      }
+    },
+    "/helm/jetstack/charts/{chart}": {
+      "get": {
+        "operationId": "jetstack-1-get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "chart",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "the object, from the cache or fetched upstream now"
+          },
+          "404": {
+            "description": "not here, or a path the cache does not serve"
+          },
+          "default": {
+            "description": "an error, worded as the ecosystem's clients read errors"
+          }
+        },
+        "summary": "A chart or its `.prov` file as the index links it (several segments), verified against the index's digest",
+        "tags": [
+          "jetstack"
+        ]
+      },
+      "head": {
+        "operationId": "jetstack-1-head",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "chart",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "the object, from the cache or fetched upstream now"
+          },
+          "404": {
+            "description": "not here, or a path the cache does not serve"
+          },
+          "default": {
+            "description": "an error, worded as the ecosystem's clients read errors"
+          }
+        },
+        "summary": "A chart or its `.prov` file as the index links it (several segments), verified against the index's digest",
+        "tags": [
+          "jetstack"
+        ]
+      }
+    },
+    "/helm/jetstack/index.yaml": {
+      "get": {
+        "operationId": "jetstack-0-get",
+        "responses": {
+          "200": {
+            "description": "the object, from the cache or fetched upstream now"
+          },
+          "404": {
+            "description": "not here, or a path the cache does not serve"
+          },
+          "default": {
+            "description": "an error, worded as the ecosystem's clients read errors"
+          }
+        },
+        "summary": "The repository's index, its chart links pointing at the cache",
+        "tags": [
+          "jetstack"
+        ]
+      },
+      "head": {
+        "operationId": "jetstack-0-head",
+        "responses": {
+          "200": {
+            "description": "the object, from the cache or fetched upstream now"
+          },
+          "404": {
+            "description": "not here, or a path the cache does not serve"
+          },
+          "default": {
+            "description": "an error, worded as the ecosystem's clients read errors"
+          }
+        },
+        "summary": "The repository's index, its chart links pointing at the cache",
+        "tags": [
+          "jetstack"
+        ]
+      }
+    },
+    "/llms.txt": {
+      "get": {
+        "operationId": "document-llms-txt",
+        "responses": {
+          "200": {
+            "content": {
+              "text/markdown": {}
+            },
+            "description": "the document, for the caches the request may use"
+          },
+          "401": {
+            "description": "every cache here needs credentials, or the ones sent were refused"
+          },
+          "403": {
+            "description": "the address may use no cache on this host"
+          }
+        },
+        "summary": "This host's caches and their clients' settings, for people and agents (llmstxt.org)",
+        "tags": [
+          "documents"
+        ]
+      }
+    },
+    "/maven2/{group}/{artifact}/maven-metadata.xml": {
+      "get": {
+        "operationId": "maven-1-get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "group",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "artifact",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "the object, from the cache or fetched upstream now"
+          },
+          "404": {
+            "description": "not here, or a path the cache does not serve"
+          },
+          "default": {
+            "description": "an error, worded as the ecosystem's clients read errors"
+          }
+        },
+        "summary": "An artifact's versions",
+        "tags": [
+          "maven"
+        ]
+      },
+      "head": {
+        "operationId": "maven-1-head",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "group",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "artifact",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "the object, from the cache or fetched upstream now"
+          },
+          "404": {
+            "description": "not here, or a path the cache does not serve"
+          },
+          "default": {
+            "description": "an error, worded as the ecosystem's clients read errors"
+          }
+        },
+        "summary": "An artifact's versions",
+        "tags": [
+          "maven"
+        ]
+      }
+    },
+    "/maven2/{group}/{artifact}/{version}/{file}": {
+      "get": {
+        "operationId": "maven-0-get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "group",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "artifact",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "version",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "file",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "the object, from the cache or fetched upstream now"
+          },
+          "404": {
+            "description": "not here, or a path the cache does not serve"
+          },
+          "default": {
+            "description": "an error, worded as the ecosystem's clients read errors"
+          }
+        },
+        "summary": "An artefact, its checksum or signature; `{group}` is the groupId as directories",
+        "tags": [
+          "maven"
+        ]
+      },
+      "head": {
+        "operationId": "maven-0-head",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "group",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "artifact",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "version",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "file",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "the object, from the cache or fetched upstream now"
+          },
+          "404": {
+            "description": "not here, or a path the cache does not serve"
+          },
+          "default": {
+            "description": "an error, worded as the ecosystem's clients read errors"
+          }
+        },
+        "summary": "An artefact, its checksum or signature; `{group}` is the groupId as directories",
+        "tags": [
+          "maven"
+        ]
+      }
+    },
+    "/openapi": {
+      "get": {
+        "operationId": "document-openapi",
+        "responses": {
+          "200": {
+            "content": {
+              "text/html": {}
+            },
+            "description": "the document, for the caches the request may use"
+          },
+          "401": {
+            "description": "every cache here needs credentials, or the ones sent were refused"
+          },
+          "403": {
+            "description": "the address may use no cache on this host"
+          }
+        },
+        "summary": "This document as a page",
+        "tags": [
+          "documents"
+        ]
+      }
+    },
+    "/openapi.json": {
+      "get": {
+        "operationId": "document-openapi-json",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {}
+            },
+            "description": "the document, for the caches the request may use"
+          },
+          "401": {
+            "description": "every cache here needs credentials, or the ones sent were refused"
+          },
+          "403": {
+            "description": "the address may use no cache on this host"
+          }
+        },
+        "summary": "This document",
+        "tags": [
+          "documents"
+        ]
+      }
+    },
+    "/pypi/files/{file}": {
+      "get": {
+        "operationId": "pypi-2-get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "file",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "the object, from the cache or fetched upstream now"
+          },
+          "404": {
+            "description": "not here, or a path the cache does not serve"
+          },
+          "default": {
+            "description": "an error, worded as the ecosystem's clients read errors"
+          }
+        },
+        "summary": "A file a page links (several segments), and with `.metadata` its core metadata; kept once fetched, verified against the page's sha256",
+        "tags": [
+          "pypi"
+        ]
+      },
+      "head": {
+        "operationId": "pypi-2-head",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "file",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "the object, from the cache or fetched upstream now"
+          },
+          "404": {
+            "description": "not here, or a path the cache does not serve"
+          },
+          "default": {
+            "description": "an error, worded as the ecosystem's clients read errors"
+          }
+        },
+        "summary": "A file a page links (several segments), and with `.metadata` its core metadata; kept once fetched, verified against the page's sha256",
+        "tags": [
+          "pypi"
+        ]
+      }
+    },
+    "/pypi/simple/": {
+      "get": {
+        "operationId": "pypi-0-get",
+        "responses": {
+          "200": {
+            "description": "the object, from the cache or fetched upstream now"
+          },
+          "404": {
+            "description": "not here, or a path the cache does not serve"
+          },
+          "default": {
+            "description": "an error, worded as the ecosystem's clients read errors"
+          }
+        },
+        "summary": "The project list",
+        "tags": [
+          "pypi"
+        ]
+      },
+      "head": {
+        "operationId": "pypi-0-head",
+        "responses": {
+          "200": {
+            "description": "the object, from the cache or fetched upstream now"
+          },
+          "404": {
+            "description": "not here, or a path the cache does not serve"
+          },
+          "default": {
+            "description": "an error, worded as the ecosystem's clients read errors"
+          }
+        },
+        "summary": "The project list",
+        "tags": [
+          "pypi"
+        ]
+      }
+    },
+    "/pypi/simple/{project}/": {
+      "get": {
+        "operationId": "pypi-1-get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "the object, from the cache or fetched upstream now"
+          },
+          "404": {
+            "description": "not here, or a path the cache does not serve"
+          },
+          "default": {
+            "description": "an error, worded as the ecosystem's clients read errors"
+          }
+        },
+        "summary": "A project's page, HTML or JSON (PEP 503, 691), its links pointing at the cache",
+        "tags": [
+          "pypi"
+        ]
+      },
+      "head": {
+        "operationId": "pypi-1-head",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "the object, from the cache or fetched upstream now"
+          },
+          "404": {
+            "description": "not here, or a path the cache does not serve"
+          },
+          "default": {
+            "description": "an error, worded as the ecosystem's clients read errors"
+          }
+        },
+        "summary": "A project's page, HTML or JSON (PEP 503, 691), its links pointing at the cache",
+        "tags": [
+          "pypi"
+        ]
+      }
+    },
+    "/tuf/targets/{target}": {
+      "get": {
+        "operationId": "tuf-1-get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "target",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "the object, from the cache or fetched upstream now"
+          },
+          "404": {
+            "description": "not here, or a path the cache does not serve"
+          },
+          "default": {
+            "description": "an error, worded as the ecosystem's clients read errors"
+          }
+        },
+        "summary": "A target file (several segments); `<hex>.<name>` verified against its digest",
+        "tags": [
+          "tuf"
+        ]
+      },
+      "head": {
+        "operationId": "tuf-1-head",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "target",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "the object, from the cache or fetched upstream now"
+          },
+          "404": {
+            "description": "not here, or a path the cache does not serve"
+          },
+          "default": {
+            "description": "an error, worded as the ecosystem's clients read errors"
+          }
+        },
+        "summary": "A target file (several segments); `<hex>.<name>` verified against its digest",
+        "tags": [
+          "tuf"
+        ]
+      }
+    },
+    "/tuf/{metadata}.json": {
+      "get": {
+        "operationId": "tuf-0-get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "metadata",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "the object, from the cache or fetched upstream now"
+          },
+          "404": {
+            "description": "not here, or a path the cache does not serve"
+          },
+          "default": {
+            "description": "an error, worded as the ecosystem's clients read errors"
+          }
+        },
+        "summary": "Metadata: `<N>.root.json`, `timestamp.json`, a consistent snapshot's `<N>.<role>.json`",
+        "tags": [
+          "tuf"
+        ]
+      },
+      "head": {
+        "operationId": "tuf-0-head",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "metadata",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "the object, from the cache or fetched upstream now"
+          },
+          "404": {
+            "description": "not here, or a path the cache does not serve"
+          },
+          "default": {
+            "description": "an error, worded as the ecosystem's clients read errors"
+          }
+        },
+        "summary": "Metadata: `<N>.root.json`, `timestamp.json`, a consistent snapshot's `<N>.<role>.json`",
+        "tags": [
+          "tuf"
+        ]
+      }
+    },
+    "/v2/": {
+      "get": {
+        "operationId": "oci-0-get",
+        "responses": {
+          "200": {
+            "description": "the object, from the cache or fetched upstream now"
+          },
+          "404": {
+            "description": "not here, or a path the cache does not serve"
+          },
+          "default": {
+            "description": "an error, worded as the ecosystem's clients read errors"
+          }
+        },
+        "summary": "The API's root, for clients checking the version",
+        "tags": [
+          "oci"
+        ]
+      },
+      "head": {
+        "operationId": "oci-0-head",
+        "responses": {
+          "200": {
+            "description": "the object, from the cache or fetched upstream now"
+          },
+          "404": {
+            "description": "not here, or a path the cache does not serve"
+          },
+          "default": {
+            "description": "an error, worded as the ecosystem's clients read errors"
+          }
+        },
+        "summary": "The API's root, for clients checking the version",
+        "tags": [
+          "oci"
+        ]
+      }
+    },
+    "/v2/{name}/blobs/{digest}": {
+      "get": {
+        "operationId": "oci-2-get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "digest",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "the object, from the cache or fetched upstream now"
+          },
+          "404": {
+            "description": "not here, or a path the cache does not serve"
+          },
+          "default": {
+            "description": "an error, worded as the ecosystem's clients read errors"
+          }
+        },
+        "summary": "A blob by digest, kept once fetched and verified",
+        "tags": [
+          "oci"
+        ]
+      },
+      "head": {
+        "operationId": "oci-2-head",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "digest",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "the object, from the cache or fetched upstream now"
+          },
+          "404": {
+            "description": "not here, or a path the cache does not serve"
+          },
+          "default": {
+            "description": "an error, worded as the ecosystem's clients read errors"
+          }
+        },
+        "summary": "A blob by digest, kept once fetched and verified",
+        "tags": [
+          "oci"
+        ]
+      }
+    },
+    "/v2/{name}/manifests/{reference}": {
+      "get": {
+        "operationId": "oci-1-get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "reference",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "the object, from the cache or fetched upstream now"
+          },
+          "404": {
+            "description": "not here, or a path the cache does not serve"
+          },
+          "default": {
+            "description": "an error, worded as the ecosystem's clients read errors"
+          }
+        },
+        "summary": "A manifest by tag or digest; `{name}` is `<registry>/<repository>` (several segments), the registry one of `docker.io` (the default), `gcr.io`, `ghcr.io`, `quay.io`, `registry.k8s.io`, or a repository of the default registry alone",
+        "tags": [
+          "oci"
+        ]
+      },
+      "head": {
+        "operationId": "oci-1-head",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "reference",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "the object, from the cache or fetched upstream now"
+          },
+          "404": {
+            "description": "not here, or a path the cache does not serve"
+          },
+          "default": {
+            "description": "an error, worded as the ecosystem's clients read errors"
+          }
+        },
+        "summary": "A manifest by tag or digest; `{name}` is `<registry>/<repository>` (several segments), the registry one of `docker.io` (the default), `gcr.io`, `ghcr.io`, `quay.io`, `registry.k8s.io`, or a repository of the default registry alone",
+        "tags": [
+          "oci"
+        ]
+      }
+    },
+    "/v2/{name}/referrers/{digest}": {
+      "get": {
+        "operationId": "oci-4-get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "digest",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "the object, from the cache or fetched upstream now"
+          },
+          "404": {
+            "description": "not here, or a path the cache does not serve"
+          },
+          "default": {
+            "description": "an error, worded as the ecosystem's clients read errors"
+          }
+        },
+        "summary": "What refers to a manifest",
+        "tags": [
+          "oci"
+        ]
+      },
+      "head": {
+        "operationId": "oci-4-head",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "digest",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "the object, from the cache or fetched upstream now"
+          },
+          "404": {
+            "description": "not here, or a path the cache does not serve"
+          },
+          "default": {
+            "description": "an error, worded as the ecosystem's clients read errors"
+          }
+        },
+        "summary": "What refers to a manifest",
+        "tags": [
+          "oci"
+        ]
+      }
+    },
+    "/v2/{name}/tags/list": {
+      "get": {
+        "operationId": "oci-3-get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "the object, from the cache or fetched upstream now"
+          },
+          "404": {
+            "description": "not here, or a path the cache does not serve"
+          },
+          "default": {
+            "description": "an error, worded as the ecosystem's clients read errors"
+          }
+        },
+        "summary": "A repository's tags",
+        "tags": [
+          "oci"
+        ]
+      },
+      "head": {
+        "operationId": "oci-3-head",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "the object, from the cache or fetched upstream now"
+          },
+          "404": {
+            "description": "not here, or a path the cache does not serve"
+          },
+          "default": {
+            "description": "an error, worded as the ecosystem's clients read errors"
+          }
+        },
+        "summary": "A repository's tags",
+        "tags": [
+          "oci"
+        ]
+      }
+    }
+  },
+  "servers": [
+    {
+      "url": "https://cache.example.org"
+    }
+  ],
+  "tags": [
+    {
+      "description": "The OCI registry mirror cache at `https://cache.example.org/`. No credentials needed.",
+      "externalDocs": {
+        "description": "OCI registry mirror: layout, freshness and every client's settings",
+        "url": "https://github.com/yashau/cachedaddy/blob/main/docs/design.md#oci-registries"
+      },
+      "name": "oci"
+    },
+    {
+      "description": "The git server mirror (read-only, with Git LFS) cache at `https://cache.example.org/github/`. No credentials needed.",
+      "externalDocs": {
+        "description": "git server mirror (read-only, with Git LFS): layout, freshness and every client's settings",
+        "url": "https://github.com/yashau/cachedaddy/blob/main/docs/design.md#git"
+      },
+      "name": "github"
+    },
+    {
+      "description": "The GitHub release downloads cache at `https://cache.example.org/github-releases/`. No credentials needed.",
+      "externalDocs": {
+        "description": "GitHub release downloads: layout, freshness and every client's settings",
+        "url": "https://github.com/yashau/cachedaddy/blob/main/docs/design.md#generic-http"
+      },
+      "name": "github-releases"
+    },
+    {
+      "description": "The Go module proxy cache at `https://cache.example.org/go/`. No credentials needed.",
+      "externalDocs": {
+        "description": "Go module proxy: layout, freshness and every client's settings",
+        "url": "https://github.com/yashau/cachedaddy/blob/main/docs/design.md#go-modules"
+      },
+      "name": "go"
+    },
+    {
+      "description": "The Helm chart repository cache at `https://cache.example.org/helm/jetstack/`. No credentials needed.",
+      "externalDocs": {
+        "description": "Helm chart repository: layout, freshness and every client's settings",
+        "url": "https://github.com/yashau/cachedaddy/blob/main/docs/design.md#helm-chart-repositories"
+      },
+      "name": "jetstack"
+    },
+    {
+      "description": "The Maven repository cache at `https://cache.example.org/maven2/`. No credentials needed.",
+      "externalDocs": {
+        "description": "Maven repository: layout, freshness and every client's settings",
+        "url": "https://github.com/yashau/cachedaddy/blob/main/docs/design.md#maven"
+      },
+      "name": "maven"
+    },
+    {
+      "description": "The PyPI index cache at `https://cache.example.org/pypi/`. No credentials needed.",
+      "externalDocs": {
+        "description": "PyPI index: layout, freshness and every client's settings",
+        "url": "https://github.com/yashau/cachedaddy/blob/main/docs/design.md#pypi"
+      },
+      "name": "pypi"
+    },
+    {
+      "description": "The TUF repository (Sigstore) cache at `https://cache.example.org/tuf/`. No credentials needed.",
+      "externalDocs": {
+        "description": "TUF repository (Sigstore): layout, freshness and every client's settings",
+        "url": "https://github.com/yashau/cachedaddy/blob/main/docs/design.md#tuf-repositories"
+      },
+      "name": "tuf"
+    },
+    {
+      "description": "What this host serves, described from its configuration.",
+      "name": "documents"
+    }
+  ]
+}

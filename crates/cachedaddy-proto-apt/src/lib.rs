@@ -23,6 +23,7 @@
 //! as a proxy for exactly the configured repositories, and nothing else.
 
 mod config;
+mod describe;
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -196,6 +197,10 @@ fn read_only() -> Error {
 }
 
 impl cachedaddy_api::Protocol for Apt {
+    fn describe(&self, base: &cachedaddy_api::ClientBase) -> cachedaddy_api::Description {
+        describe::describe(&self.config, base)
+    }
+
     /// A package file in `pool/` (a `.deb`, `.udeb`, `.ddeb` or `.dsc`) is that version of its
     /// package (the source package's, for a `.dsc`). The signed indexes that list it are never
     /// changed; clients pinning a denied version are refused its download.

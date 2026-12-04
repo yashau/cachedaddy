@@ -652,7 +652,7 @@ fn errors_name_the_key_including_inside_plugin_settings() {
         "cache[3]: missing field `name`",
         "cache.prefix.path_prefix: invalid path prefix \"/x/\"",
         "limits.memory: invalid size \"lots\"",
-        "logs: unknown section; the sections are log, limits, admin, internal, shutdown, handover, spool, touches, eviction, stats, min_age, listener, cache, blob, metadata, coordination, exporter, acme, certificate, dns",
+        "logs: unknown section; the sections are log, limits, admin, docs, internal, shutdown, handover, spool, touches, eviction, stats, min_age, listener, cache, blob, metadata, coordination, exporter, acme, certificate, dns",
         "listener[0].tls: `cert` needs `key`",
     ];
     assert_eq!(found.len(), expected.len(), "{found:#?}");

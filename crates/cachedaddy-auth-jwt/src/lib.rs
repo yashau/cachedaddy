@@ -320,6 +320,10 @@ impl Jwt {
 }
 
 impl AuthScheme for Jwt {
+    fn describe(&self) -> &'static str {
+        "a JWT from the deployment's identity provider (OIDC)"
+    }
+
     fn authenticate<'a>(&'a self, credential: &'a Credential) -> BoxFuture<'a, AuthDecision> {
         let token = match credential {
             Credential::Token(token) => token.as_str(),

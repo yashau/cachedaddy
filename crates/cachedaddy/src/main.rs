@@ -693,7 +693,12 @@ async fn start(
     for address in server.addresses().await {
         info!(%address, "listening");
     }
-    info!(address = %server.admin_address(), "admin listener serving /livez, /readyz, /startupz, /metrics, /stats, /purge");
+    info!(
+        address = %server.admin_address(),
+        openapi = config.docs.openapi,
+        "admin listener serving /livez, /readyz, /startupz, /metrics, /stats, /stats/top, /purge, \
+         and with openapi /openapi.json and /openapi"
+    );
     Some(Started {
         instances,
         acme,

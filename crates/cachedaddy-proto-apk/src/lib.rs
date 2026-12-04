@@ -18,6 +18,7 @@
 //! or a name pointed at the cache) is matched by the upstream's own path instead.
 
 mod config;
+mod describe;
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -101,6 +102,10 @@ fn read_only() -> Error {
 }
 
 impl cachedaddy_api::Protocol for Apk {
+    fn describe(&self, base: &cachedaddy_api::ClientBase) -> cachedaddy_api::Description {
+        describe::describe(&self.config, base)
+    }
+
     fn classify(&self, request: &Request) -> Result<Plan> {
         if !matches!(request.method, Method::Get | Method::Head) {
             return Err(read_only());

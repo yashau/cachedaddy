@@ -28,6 +28,7 @@
 //! is answered 404, so git does not prompt for credentials the cache would not pass on.
 
 mod config;
+mod describe;
 mod lfs;
 mod pkt;
 
@@ -262,6 +263,10 @@ fn read_only() -> Error {
 }
 
 impl cachedaddy_api::Protocol for Git {
+    fn describe(&self, base: &cachedaddy_api::ClientBase) -> cachedaddy_api::Description {
+        describe::describe(self.config.upstream.as_str(), base)
+    }
+
     fn classify(&self, request: &Request) -> Result<Plan> {
         if request.method == Method::Put {
             return Err(read_only());

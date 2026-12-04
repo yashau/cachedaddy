@@ -22,6 +22,7 @@
 //! the root it trusts, its versions and its expiry, and every target against the metadata.
 
 mod config;
+mod describe;
 mod path;
 
 use std::sync::Arc;
@@ -138,6 +139,10 @@ impl Tuf {
 }
 
 impl cachedaddy_api::Protocol for Tuf {
+    fn describe(&self, base: &cachedaddy_api::ClientBase) -> cachedaddy_api::Description {
+        describe::describe(base)
+    }
+
     /// A target file of a consistent snapshot (`targets/<dir>/<hex>.<name>`) is version `<hex>`
     /// of the target `<dir>/<name>`: a denylist entry `trusted_root.json@<sha256>` refuses that
     /// file, whatever signed metadata names it.
