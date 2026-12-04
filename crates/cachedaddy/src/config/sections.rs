@@ -2,7 +2,7 @@
 //! instances, before the checks across sections.
 
 use cachedaddy_acme::config::{Acme, Certificate};
-use cachedaddy_api::{JobTokenValidator, Protocol};
+use cachedaddy_api::{InstanceName, JobTokenValidator, Protocol};
 use cachedaddy_core::min_age::Defaults as MinAgeDefaults;
 use cachedaddy_core::settings::{
     Admin, Docs, Eviction, Export, Internal, Outbound, Shutdown, Spool, Stats, Touches,
@@ -14,8 +14,8 @@ use super::check::{
 };
 use super::{
     Backend, CACHE_KEYS, Cache, CacheCommon, Config, EXPORTER_KEYS, FILES, Handover, IN_PROCESS,
-    Limits, Loaded, Log, MetadataSection, Named, Naming, Plugins, Problems, SECTIONS, join, plugin,
-    split,
+    Instance, Limits, Loaded, Log, MetadataSection, Named, Naming, Plugins, Problems, SECTIONS,
+    join, plugin, split,
 };
 use crate::registry::{Builder, Registry, Slot};
 
@@ -137,7 +137,7 @@ pub(super) fn sections(mut table: Table, registry: &Registry, p: &mut Problems) 
             }
             "dns" => {
                 for (label, item) in p.elements(value, "dns", Naming::NameOrType) {
-                    if let Some(provider) = named(item, &label, &registry.dns, p) {
+                    if let Some(provider) = instance(item, &label, &registry.dns, p) {
                         providers.push((label, provider));
                     }
                 }
@@ -149,7 +149,7 @@ pub(super) fn sections(mut table: Table, registry: &Registry, p: &mut Problems) 
                     {
                         declared.push(name.to_owned());
                     }
-                    if let Some(scheme) = named(item, &label, &registry.auth, p) {
+                    if let Some(scheme) = instance(item, &label, &registry.auth, p) {
                         schemes.push((label, scheme));
                     }
                 }
@@ -352,13 +352,65 @@ fn backend<P: ?Sized + 'static>(
     ))
 }
 
+/// An `[[exporter]]`: the keys the core reads (`EXPORTER_KEYS`) and the plugin's.
 fn named<P: ?Sized + 'static>(
     table: Table,
     label: &str,
     slot: &Slot<P>,
     p: &mut Problems,
 ) -> Option<(Named, Builder<P>)> {
-    let (mut core, settings) = split(table, &EXPORTER_KEYS);
+    let Parts { name, core, plugin } = parts(table, &EXPORTER_KEYS, label, slot, p);
+    let export: Option<Export> = p.parse(Value::Table(core), label);
+    let (settings, builder) = plugin?;
+    Some((
+        Named {
+            name: name?,
+            type_name: builder.type_name().to_owned(),
+            export: export?,
+            settings,
+        },
+        builder,
+    ))
+}
+
+/// A `[[dns]]` provider or an `[[auth]]` scheme: every key but `name` and `type` is the
+/// plugin's, `timeout` and `ca_file` among them.
+fn instance<P: ?Sized + 'static>(
+    table: Table,
+    label: &str,
+    slot: &Slot<P>,
+    p: &mut Problems,
+) -> Option<(Instance, Builder<P>)> {
+    let Parts { name, plugin, .. } = parts(table, &["name", "type"], label, slot, p);
+    let (settings, builder) = plugin?;
+    Some((
+        Instance {
+            name: name?,
+            type_name: builder.type_name().to_owned(),
+            settings,
+        },
+        builder,
+    ))
+}
+
+/// A named instance read apart, each part `None` if it is wrong.
+struct Parts<P: ?Sized + 'static> {
+    name: Option<InstanceName>,
+    /// The rest of the keys in `core`, without `name` and `type`.
+    core: Table,
+    /// The plugin's settings and builder.
+    plugin: Option<(Table, Builder<P>)>,
+}
+
+/// Reads a named instance apart: its keys in `core` and the plugin's.
+fn parts<P: ?Sized + 'static>(
+    table: Table,
+    core: &[&str],
+    label: &str,
+    slot: &Slot<P>,
+    p: &mut Problems,
+) -> Parts<P> {
+    let (mut core, settings) = split(table, core);
     let plugin = plugin(&core, settings, label, slot, p);
     let name = match core.remove("name") {
         Some(name) => p.parse(name, &format!("{label}.name")),
@@ -373,15 +425,5 @@ fn named<P: ?Sized + 'static>(
             }),
     };
     core.remove("type");
-    let export: Option<Export> = p.parse(Value::Table(core), label);
-    let (settings, builder) = plugin?;
-    Some((
-        Named {
-            name: name?,
-            type_name: builder.type_name().to_owned(),
-            export: export?,
-            settings,
-        },
-        builder,
-    ))
+    Parts { name, core, plugin }
 }
