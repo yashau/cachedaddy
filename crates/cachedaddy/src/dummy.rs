@@ -8,8 +8,8 @@ use std::time::SystemTime;
 
 use cachedaddy_api::{
     self as api, BlobSummary, BoxFuture, BoxStream, ByteRange, ByteStream, CacheKey, CacheName,
-    Digest, Entry, EntryKey, EntrySummary, Error, EvictionView, Factory, HumanDuration, Plan,
-    Request, Result, Secret, Stream, Touch, Victims,
+    Digest, Entry, EntryKey, EntrySummary, Error, EvictionView, Factory, HumanDuration, Orphan,
+    Plan, Request, Result, Secret, Stream, Touch, Victims,
 };
 use serde::{Deserialize, Serialize};
 
@@ -159,7 +159,7 @@ impl api::MetadataStore for Dummy {
     fn evict(&self, _: Victims, _: SystemTime) -> BoxFuture<'_, Result<Vec<EntryKey>>> {
         fail()
     }
-    fn orphans(&self, _: SystemTime) -> BoxStream<'_, Result<Digest>> {
+    fn orphans(&self, _: SystemTime) -> BoxStream<'_, Result<Orphan>> {
         nothing()
     }
     fn forget_orphan(&self, _: Digest) -> BoxFuture<'_, Result<bool>> {

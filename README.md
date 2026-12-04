@@ -17,7 +17,7 @@
 </p>
 
 <p align="center">
-  📦 <b>17 ecosystems</b> &nbsp;·&nbsp; 🔐 <b>verified before stored</b><br>
+  📦 <b>19 ecosystems</b> &nbsp;·&nbsp; 🔐 <b>verified before stored</b><br>
   🔁 <b>one upstream fetch per object</b> &nbsp;·&nbsp; 🎬 <b>self-hosted Actions cache</b><br>
   🌍 <b>replicas that stream to each other</b> &nbsp;·&nbsp; 🦀 <b>one binary, one TOML file</b>
 </p>
@@ -212,14 +212,14 @@ repository for that, and let cachedaddy sit in front of the public upstreams.
 ## 📦 Supported ecosystems
 
 Every ecosystem is a protocol plugin, and a deployment runs any number of caches of each type
-(two npm registries, five PyPI indexes, a dozen HTTP upstreams). 17 of them are built, in four
+(two npm registries, five PyPI indexes, a dozen HTTP upstreams). 19 of them are built, in four
 groups:
 
 | Group | Ecosystems |
 |---|---|
 | 🧑‍💻 Language registries | 🟥 npm · 🐍 PyPI · ☕ Maven · 🐹 Go · 🦀 crates · 🎼 Composer · 💎 RubyGems · 🔷 NuGet |
-| 🐧 OS packages | 🍥 apt · 🎩 RPM · 🏔️ apk |
-| 🏗️ Containers and infra | 🐳 OCI · ⎈ Helm |
+| 🐧 OS packages | 🍥 apt · 🎩 RPM · 🏔️ apk · 🍺 Homebrew |
+| 🏗️ Containers and infra | 🐳 OCI · ⎈ Helm · 🌍 Terraform/OpenTofu |
 | 🧰 CI and tooling | 🎬 GitHub Actions cache · 🌿 git and Git LFS · ✍️ Sigstore TUF · 🌐 Generic HTTP |
 
 Expand a group for what is cached and the one client setting that points at it.
@@ -241,23 +241,25 @@ Expand a group for what is cached and the one client setting that points at it.
 </details>
 
 <details>
-<summary><b>🐧 OS packages</b> (3 ecosystems)</summary>
+<summary><b>🐧 OS packages</b> (4 ecosystems)</summary>
 
 | Ecosystem | What's cached | Point the client at it |
 |---|---|---|
 | 🍥 **apt** | `pool/` files and `by-hash` indexes (kept), `InRelease` and indexes (2 min), ordered upstream failover | `deb http://apt.cache.example.org/ubuntu noble main` |
 | 🎩 **RPM** (dnf, yum, zypper) | packages and metadata named by checksum (kept, metadata verified against `repomd.xml`), `repomd.xml` and its signature (2 min), ordered upstream failover | `baseurl=http://rpm.cache.example.org/fedora/updates/$releasever/Everything/$basearch/` in place of `metalink=` |
 | 🏔️ **Alpine apk** | packages (kept), `APKINDEX.tar.gz` (2 min), ordered upstream failover | `http://apk.cache.example.org/alpine/v3.22/main` in `/etc/apk/repositories` |
+| 🍺 **Homebrew** | bottles and their manifests from ghcr.io (kept, verified by digest), the signed JSON API (5 min, served untouched); an `oci` cache and the `homebrew-api` preset under one name | `HOMEBREW_ARTIFACT_DOMAIN=https://homebrew.cache.example.org` and `HOMEBREW_API_DOMAIN=https://homebrew.cache.example.org/api` |
 
 </details>
 
 <details>
-<summary><b>🏗️ Containers and infra</b> (2 ecosystems)</summary>
+<summary><b>🏗️ Containers and infra</b> (3 ecosystems)</summary>
 
 | Ecosystem | What's cached | Point the client at it |
 |---|---|---|
 | 🐳 **OCI registries** | blobs and manifests by digest (kept), tags and tag lists (10 min), digests preserved | dockerd `"registry-mirrors"` (Docker Hub), containerd `hosts.toml`, or `registry.cache.example.org/docker.io/library/alpine:3.20` |
 | ⎈ **Helm chart repositories** | charts and `.prov` files (kept, verified against the index's digest), `index.yaml` (10 min), one cache per repository | `helm repo add jetstack https://cache.example.org/helm/jetstack` |
+| 🌍 **Terraform/OpenTofu** | provider packages (kept, sha256-verified) through the provider network mirror protocol, module archives (kept); version listings (10 min), a version's documents and module locations (24 h); registry.terraform.io, registry.opentofu.org and any registry configured; HTTPS only | `network_mirror { url = "https://cache.example.org/terraform/providers/" }` in `provider_installation` (`~/.terraformrc`, `~/.tofurc`); a `host` block's `modules.v1` for modules |
 
 </details>
 
@@ -269,7 +271,7 @@ Expand a group for what is cached and the one client setting that points at it.
 | 🎬 **GitHub Actions cache** | cache service v2 entries, scoped to repository and branch by GitHub's rules | `ACTIONS_RESULTS_URL=https://actions-cache.example.org/` on a [patched runner](docs/design.md#github-actions-cache) |
 | 🌿 **git** | `info/refs` (1 min), clone-shaped packs (1 h), Git LFS objects (kept, sha256-verified) and batch answers (10 min); read-only | `git config --global url."https://cache.example.org/github/".insteadOf "https://github.com/"` |
 | ✍️ **Sigstore TUF** | versioned metadata and hashed targets (kept), `timestamp.json` (1 min) | `cosign initialize --mirror https://cache.example.org/tuf` |
-| 🌐 **Generic HTTP** | any upstream, a path allowlist, freshness per pattern; presets for GitHub releases (assets verified by their release's digest), the GitHub API's release and tag listings, codeload and mise's version lists | `MISE_URL_REPLACEMENTS`, `PLAYWRIGHT_DOWNLOAD_HOST`, ... |
+| 🌐 **Generic HTTP** | any upstream, a path allowlist, freshness per pattern; presets for GitHub releases (assets verified by their release's digest), the GitHub API's release and tag listings, codeload, mise's version lists and Homebrew's JSON API | `MISE_URL_REPLACEMENTS`, `PLAYWRIGHT_DOWNLOAD_HOST`, ... |
 
 </details>
 
@@ -279,13 +281,13 @@ Not built yet, so not in the count above. The same plugin shape applies to each:
 feature and one registry line.
 
 <details>
-<summary><b>🔮 16 more ecosystems on the roadmap</b></summary>
+<summary><b>🔮 14 more ecosystems on the roadmap</b></summary>
 
 | Group | Planned |
 |---|---|
 | 🧑‍💻 Language registries | 🟢 Conda · 🎯 pub.dev · 💧 Hex · 🕊️ Swift · 📐 CRAN · 🔴 Julia · 🐪 CPAN · 🧱 Conan |
-| 🐧 OS packages | 🏹 pacman · 😈 FreeBSD pkg · 🍺 Homebrew |
-| 🏗️ Containers and infra | 🌍 Terraform/OpenTofu · 🅰️ Ansible Galaxy · 🔪 Chef Supermarket |
+| 🐧 OS packages | 🏹 pacman · 😈 FreeBSD pkg |
+| 🏗️ Containers and infra | 🅰️ Ansible Galaxy · 🔪 Chef Supermarket |
 | 🧰 CI and tooling | 🛡️ Go vulnerability database · 🤗 Hugging Face Hub |
 
 > [!NOTE]
@@ -396,6 +398,7 @@ tested with real clients; each example is a complete, `check-config`-tested conf
 | 🌿 git, Git LFS | [design: git](docs/design.md#git) | [git.toml](docs/examples/git.toml) |
 | 🎬 GitHub Actions | [design: GitHub Actions cache](docs/design.md#github-actions-cache) | [actions.toml](docs/examples/actions.toml) |
 | ⎈ helm (HTTP repositories) | [design: Helm chart repositories](docs/design.md#helm-chart-repositories) | [helm.toml](docs/examples/helm.toml) |
+| 🌍 terraform, tofu | [design: Terraform and OpenTofu](docs/design.md#terraform-and-opentofu) | [terraform.toml](docs/examples/terraform.toml) |
 | ✍️ cosign, sigstore | [design: TUF repositories](docs/design.md#tuf-repositories) | [tuf.toml](docs/examples/tuf.toml) |
 | 🌐 curl, mise, Playwright, GitHub releases and API | [design: Generic HTTP](docs/design.md#generic-http) | [http.toml](docs/examples/http.toml) |
 
@@ -538,7 +541,7 @@ default build has them all), and configuration builds any number of instances of
 
 | Plugin kind | In the box |
 |---|---|
-| Protocols | oci, apt, rpm, apk, npm, pypi, maven, go, crates, composer, rubygems, git, actions, tuf, helm, http |
+| Protocols | oci, apt, rpm, apk, npm, pypi, maven, go, crates, composer, rubygems, git, actions, tuf, helm, terraform, http |
 | Blob stores | fs, s3 |
 | Metadata stores | redb, postgres |
 | Coordination | in-process, postgres |

@@ -1104,7 +1104,7 @@ struct Job {
 
 impl Inner {
     /// How long the hot index serves an entry before reading the metadata store again: a
-    /// quarter of the orphan grace, at most a minute. Another replica's eviction reaches this
+    /// quarter of the shortest orphan grace, at most a minute. Another replica's eviction reaches this
     /// one's index within it, so no read here starts on a blob orphaned longer ago than this
     /// (design.md, *Eviction*, *Across replicas*).
     fn recheck(&self) -> Duration {
@@ -1112,7 +1112,7 @@ impl Inner {
     }
 
     /// A read of `digest` from the blob store, to be marked where every replica's sweep sees it
-    /// once it has lasted half the orphan grace ([`ReadMark`]).
+    /// once it has lasted half the shortest orphan grace ([`ReadMark`]).
     fn read_mark(&self, digest: Digest) -> ReadMark {
         ReadMark::start(
             Arc::clone(&self.coordinator),
@@ -1877,20 +1877,51 @@ impl Inner {
                 None => return Ok(None),
             }
         } else {
-            match self.blob.get(entry.digest, byte_range).await {
-                Ok(stream) => Body::stream(ByteStream::new(Held {
-                    stream,
-                    _pin: pin,
-                    _read: Some(self.read_mark(entry.digest)),
-                })),
-                Err(Error::NotFound) => return Ok(None),
-                Err(error) => return Err(error),
+            match self.entry_body(entry.digest, size, byte_range, pin).await? {
+                Some(body) => body,
+                None => return Ok(None),
             }
         };
         let mut response = Response::new(body);
         *response.status_mut() = status;
         *response.headers_mut() = headers;
         Ok(Some(response))
+    }
+
+    /// The body of `range` of a stored object of `size` bytes, holding `pin` and a read mark
+    /// while it is sent; `None` if the blob is gone. From the object's local file when the store
+    /// keeps one (see `Body::file`), else streamed from the store.
+    async fn entry_body(
+        &self,
+        digest: Digest,
+        size: u64,
+        range: ByteRange,
+        pin: Pin,
+    ) -> Result<Option<Body>> {
+        match self.blob.open_local(digest).await {
+            Ok(Some(blob)) if blob.size == size => {
+                let end = range.end.unwrap_or(size);
+                let guard = (pin, self.read_mark(digest));
+                Ok(Some(Body::file(
+                    blob.file,
+                    range.start,
+                    end - range.start,
+                    Box::new(guard),
+                )))
+            }
+            // Not the object the entry names: as if it were gone, so it is fetched again.
+            Ok(Some(_)) | Err(Error::NotFound) => Ok(None),
+            Err(error) => Err(error),
+            Ok(None) => match self.blob.get(digest, range).await {
+                Ok(stream) => Ok(Some(Body::stream(ByteStream::new(Held {
+                    stream,
+                    _pin: pin,
+                    _read: Some(self.read_mark(digest)),
+                })))),
+                Err(Error::NotFound) => Ok(None),
+                Err(error) => Err(error),
+            },
+        }
     }
 
     /// Waits until no fetch is in flight.
@@ -2158,7 +2189,12 @@ impl Inner {
             let _ = flight.upstream.set(answer.elapsed);
         }
         match answer {
-            Ok(answer) if answer.status == StatusCode::OK => {
+            // A 204 to a plan that rewrites is a document with no body: the rewrite makes it what
+            // clients are served (a module registry's download step names its answer in a field).
+            Ok(answer)
+                if answer.status == StatusCode::OK
+                    || (answer.status == StatusCode::NO_CONTENT && job.plan.rewrite) =>
+            {
                 if let Some(old) = stale
                     && route.protocol.older(
                         &job.plan,

@@ -1,0 +1,6 @@
+GET /modules/registry.terraform.io/acme/net/aws/1.0.0/download
+--
+
+--
+x-terraform-get: git::https://github.com/acme/terraform-aws-net?ref=v1.0.0
+

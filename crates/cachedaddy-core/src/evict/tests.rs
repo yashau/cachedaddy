@@ -13,7 +13,7 @@ use bytes::Bytes;
 use cachedaddy_api::{
     BlobStore, BlobSummary, BoxFuture, BoxStream, ByteRange, ByteSize, ByteStream, CacheKey,
     CacheName, Digest, Entry, EntryKey, EntrySummary, Error, EvictionView, Headers, MetadataStore,
-    Result, Stream, Touch, Validators, Victims,
+    Orphan, Result, Stream, Touch, Validators, Victims,
 };
 use cachedaddy_blob_fs::FsBlobStore;
 use cachedaddy_conformance::support::{body_of, data, sha256};
@@ -28,6 +28,7 @@ use crate::fetch::{Fetcher, Options};
 use crate::{InProcessCoordinator, Metrics, settings};
 
 mod replicas;
+mod room;
 
 // ---------------------------------------------------------------------------------------------
 // Helpers.
@@ -66,7 +67,8 @@ fn mins(n: u64) -> Duration {
     Duration::from_secs(60 * n)
 }
 
-/// An evictor over `fetcher` for `limits`, with `grace` as the orphan grace.
+/// An evictor over `fetcher` for `limits`, with `grace` as the orphan grace and no early sweep
+/// for want of room (whatever room the machine running the tests has).
 async fn evictor(
     fetcher: &Fetcher,
     metrics: &Metrics,
@@ -74,10 +76,21 @@ async fn evictor(
     grace: Duration,
 ) -> Evictor {
     let settings = settings::Eviction {
-        interval: settings::Eviction::default().interval,
         low_water: limits.low_water,
         orphan_grace: cachedaddy_api::HumanDuration(grace),
+        free_space_low: settings::SpaceMark::Percent(0),
+        ..settings::Eviction::default()
     };
+    evictor_with(fetcher, metrics, limits, settings).await
+}
+
+/// An evictor over `fetcher` for `limits`, with `settings`.
+async fn evictor_with(
+    fetcher: &Fetcher,
+    metrics: &Metrics,
+    limits: &Limits,
+    settings: settings::Eviction,
+) -> Evictor {
     let caches = limits
         .caches
         .iter()
@@ -132,9 +145,15 @@ struct Store {
 
 impl Store {
     async fn new() -> Self {
+        Self::with(|blob| blob).await
+    }
+
+    /// A store whose filesystem blob store is wrapped by `wrap`.
+    async fn with(wrap: impl FnOnce(Arc<dyn BlobStore>) -> Arc<dyn BlobStore>) -> Self {
         let dir = tempfile::tempdir().unwrap();
-        let blob: Arc<dyn BlobStore> =
-            Arc::new(FsBlobStore::open(dir.path().join("blobs")).await.unwrap());
+        let blob: Arc<dyn BlobStore> = wrap(Arc::new(
+            FsBlobStore::open(dir.path().join("blobs")).await.unwrap(),
+        ));
         let metadata: Arc<dyn MetadataStore> = Arc::new(
             RedbMetadataStore::open(dir.path().join("meta.redb"), ByteSize(1 << 20))
                 .await
@@ -1043,12 +1062,12 @@ pub(crate) struct Gated {
 
 /// A listing handed over only after a future resolves.
 struct Later<'a> {
-    pending: Option<BoxFuture<'a, Result<Vec<Digest>>>>,
-    items: VecDeque<Digest>,
+    pending: Option<BoxFuture<'a, Result<Vec<Orphan>>>>,
+    items: VecDeque<Orphan>,
 }
 
 impl Stream for Later<'_> {
-    type Item = Result<Digest>;
+    type Item = Result<Orphan>;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         if let Some(pending) = self.pending.as_mut() {
@@ -1160,7 +1179,7 @@ impl MetadataStore for Gated {
         }
         self.inner.evict(victims, now)
     }
-    fn orphans(&self, before: SystemTime) -> BoxStream<'_, Result<Digest>> {
+    fn orphans(&self, before: SystemTime) -> BoxStream<'_, Result<Orphan>> {
         if !self.gate.at_listing.swap(false, Ordering::SeqCst) {
             return self.inner.orphans(before);
         }

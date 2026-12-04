@@ -1,0 +1,8 @@
+GET /providers/registry.terraform.io/hashicorp/null/3.2.4.json
+--
+
+--
+content-type: text/plain
+
+aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa  terraform-provider-null_3.2.4_linux_amd64.zip
+bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb  terraform-provider-null_3.2.4_darwin_arm64.zip

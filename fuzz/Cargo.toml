@@ -39,6 +39,7 @@ cachedaddy-proto-npm.workspace = true
 cachedaddy-proto-oci.workspace = true
 cachedaddy-proto-pypi.workspace = true
 cachedaddy-proto-rubygems.workspace = true
+cachedaddy-proto-terraform.workspace = true
 cachedaddy-proto-tuf.workspace = true
 http.workspace = true
 libfuzzer-sys.workspace = true
@@ -58,6 +59,13 @@ pedantic = { level = "warn", priority = -1 }
 [[bin]]
 name = "config"
 path = "fuzz_targets/config.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "h1"
+path = "fuzz_targets/h1.rs"
 test = false
 doc = false
 bench = false
@@ -128,6 +136,13 @@ bench = false
 [[bin]]
 name = "proto_helm"
 path = "fuzz_targets/proto_helm.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "proto_terraform"
+path = "fuzz_targets/proto_terraform.rs"
 test = false
 doc = false
 bench = false

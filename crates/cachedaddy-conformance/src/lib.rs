@@ -110,6 +110,7 @@ macro_rules! blob_store_tests {
             mismatches_are_rejected,
             concurrent_puts_of_one_digest,
             no_partial_object_is_visible,
+            local_files,
         );
 
         /// Runs `large_put_child` alone in a child process, so its memory is measured with no
@@ -155,6 +156,7 @@ macro_rules! metadata_store_tests {
             strays_are_adopted_as_orphans,
             shared_blob_kept_while_referenced,
             orphans_are_forgotten_in_two_steps,
+            orphans_are_listed_oldest_first,
             concurrent_writers_keep_counts,
             insert_never_replaces,
             concurrent_inserts_insert_once,

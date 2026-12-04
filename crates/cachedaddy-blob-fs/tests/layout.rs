@@ -199,3 +199,55 @@ async fn the_probe_needs_the_objects_directory() {
     fs::write(dir.path().join("sha256"), b"not a directory").unwrap();
     assert!(store.probe().await.is_err(), "the objects path is a file");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_hot_object_is_opened_once_and_forgotten_when_deleted() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = FsBlobStore::open(dir.path().to_owned()).await.unwrap();
+    let object = data(10_000, 5);
+    let digest = sha256(&object);
+    let size = u64::try_from(object.len()).unwrap();
+    store
+        .put(digest, size, body_of(&object, 4096))
+        .await
+        .unwrap();
+    let first = store.open_local(digest).await.unwrap().unwrap();
+    let again = store.open_local(digest).await.unwrap().unwrap();
+    assert!(
+        std::sync::Arc::ptr_eq(&first.file, &again.file),
+        "the second read reuses the open file"
+    );
+    store.delete(digest).await.unwrap();
+    assert!(matches!(
+        store.open_local(digest).await,
+        Err(cachedaddy_api::Error::NotFound)
+    ));
+    // Stored again: a new file, not the deleted one.
+    store
+        .put(digest, size, body_of(&object, 4096))
+        .await
+        .unwrap();
+    let renewed = store.open_local(digest).await.unwrap().unwrap();
+    assert!(!std::sync::Arc::ptr_eq(&first.file, &renewed.file));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn its_room_is_the_filesystems() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = FsBlobStore::open(dir.path().to_owned()).await.unwrap();
+    let space = store
+        .space()
+        .await
+        .unwrap()
+        .expect("a filesystem store knows its room");
+    assert!(space.total > 0, "{space:?}");
+    assert!(
+        space.available > 0 && space.available <= space.total,
+        "{space:?}"
+    );
+    fs::rename(dir.path().join("sha256"), dir.path().join("moved")).unwrap();
+    assert!(
+        store.space().await.is_err(),
+        "the objects directory is gone"
+    );
+}

@@ -518,6 +518,35 @@ warm run must make no upstream request. `parallel` runs 16 helm homes at once on
 and expects each index and chart fetched upstream once; `dependency` runs `helm dependency
 update` for a chart whose dependency names the cache as its repository.
 
+## The Homebrew caches
+
+[homebrew.sh](homebrew.sh) runs on its own unit (`cachedaddy-homebrew`, plain HTTP on port
+18154, admin on `127.0.0.1:28154`, data in `/var/lib/cachedaddy-homebrew`): under one name, an
+`oci` cache at the root whose default registry is ghcr.io (bottles, `HOMEBREW_ARTIFACT_DOMAIN`)
+and the `homebrew-api` preset at `/api` (`HOMEBREW_API_DOMAIN`). `client` installs Homebrew on
+Linux in its default prefix with the official installer (pinned by commit) and pins brew to a
+tag; it needs sudo on the client, as the installer does. The variables `E2E_HOMEBREW_*` at its
+top change the port, the installer's commit, brew's tag, the formulae and the parallel run.
+About 200 MB from the internet:
+
+```sh
+./homebrew.sh setup client direct fresh cold warm parallel ruby tarball bottle-domain stop
+```
+
+`direct` empties the prefix and installs the formulae (`jq wget` by default, with their
+dependencies) straight from upstream with a fresh `HOMEBREW_CACHE`, checking each bottle's
+SHA-256 is the one the API names; `cold` and `warm` do the same through the cache with
+`HOMEBREW_ARTIFACT_DOMAIN_NO_FALLBACK` set, so a bottle the cache failed is an error rather than
+a silent download from ghcr.io, and compare every bottle with the direct install's; the warm run
+must make no upstream request. `parallel` runs 16 `brew fetch --deps` at once on an empty store,
+each with its own `HOMEBREW_CACHE`, and expects each object fetched upstream once; 16 brew
+processes need most of a 4 GB client's memory, so the run takes the client lock
+`E2E_CLIENT_LOCK` (`/tmp/cachedaddy-client.lock`) first. `ruby` reinstalls Portable Ruby through
+the cache (`brew vendor-install ruby`); `tarball` shows that `HOMEBREW_ARTIFACT_DOMAIN` leaves a
+source archive's URL alone; `bottle-domain` shows that `HOMEBREW_BOTTLE_DOMAIN` asks for bottles
+by file name, which the cache answers 404, so brew falls back to ghcr.io (design.md, *Homebrew*).
+`stop` also empties the client's prefix of formulae.
+
 ## The NuGet feed cache
 
 [nuget.sh](nuget.sh) runs on its own unit (`cachedaddy-nuget`, plain HTTP on port 18152, admin on
@@ -545,6 +574,38 @@ run must make no upstream request. `tools` makes a `nuget.config` with `dotnet n
 (registrations), `dotnet package search` (search, passed through) and `dotnet nuget push`, which
 the cache refuses with 405. `parallel` runs 16 restores at once on an empty store and expects
 each object fetched upstream once.
+
+## The Terraform and OpenTofu registry cache
+
+[terraform.sh](terraform.sh) runs on its own unit (`cachedaddy-terraform`, HTTPS on port 18150
+with a test CA it makes, admin on `127.0.0.1:28150`, data in `/var/lib/cachedaddy-terraform`): a
+`terraform` cache at `/terraform` for registry.terraform.io and registry.opentofu.org, whose module
+sources on github.com point at a `git` cache at `/github`. The provider mirror protocol is HTTPS
+only, so the client trusts the test CA beside its system roots (`SSL_CERT_FILE`, and
+`GIT_SSL_CAINFO` for git's clone of a module). It needs mise on the client, which installs the CLIs
+(`E2E_TF_CLIS`, terraform and OpenTofu by default); `E2E_TF_HOST` is the name (or address) the
+client reaches the server at and the certificate names. The variables `E2E_TF_*` at its top change
+the port, the CLIs, the providers (aws, random and null by default), the registry module and the
+parallel run. About 1 GB from the internet, mostly the aws provider (some 150 MB per platform and
+registry):
+
+```sh
+./terraform.sh setup direct fresh cold warm parallel stop
+```
+
+Every `init` has its own data directory (`TF_DATA_DIR`) and CLI configuration
+(`TF_CLI_CONFIG_FILE`): `provider_installation { network_mirror { ... } }` and a `host` block for the
+registry's `modules.v1`, and through the cache `HTTPS_PROXY` points at a closed port, so the CLI and
+git reach nothing but the cache. `direct` inits straight from each CLI's registry and keeps the lock
+file; `cold` and `warm` init through the cache with no lock file and check its lock file holds one
+`h1:` per provider and only hashes the direct one has (a mirror install records the installed
+platform's hashes only, see design.md, *Terraform and OpenTofu*), then init again through the cache
+from the direct lock file and check it is left unchanged; each runs `validate`, which starts every
+provider. The warm run must make no request of the registries (the git cache revalidates a
+repository's refs after its own one-minute `refs_ttl`). `parallel` runs 16 cold inits at once, from
+one SSH session, on an empty store, without `validate` (16 aws providers at once do not fit a small
+client's memory), expects the same lock file from each and each object of the terraform cache
+fetched upstream once.
 
 ## The TUF repository cache
 

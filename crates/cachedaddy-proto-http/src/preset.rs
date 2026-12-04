@@ -37,6 +37,13 @@ pub enum Preset {
     /// `/repositories/<id>/...` pages their `Link` fields name): mutable (5 minutes), revalidated
     /// with their `ETag`, the `Link` pointed at the cache. No other API path is served.
     GithubApi,
+    /// Homebrew's JSON API, `formulae.brew.sh/api/...`: the signed `*.jws.json` files brew
+    /// reads (`internal/packages.<tag>.jws.json` in brew 7; `formula.jws.json`, `cask.jws.json`
+    /// and their tap migrations in brew 4), and the unsigned `formula.json`,
+    /// `cask.json`, `formula/<name>.json` and `cask/<token>.json`: mutable for 5 minutes, served
+    /// as upstream sent them (a rewrite would break their signatures). Analytics are not served.
+    /// Bottles are OCI blobs on ghcr.io, for an `oci` cache (design.md, *Homebrew*).
+    HomebrewApi,
 }
 
 fn patterns(texts: &[&str]) -> Vec<Pattern> {
@@ -134,6 +141,21 @@ impl Preset {
                 ..Written::default()
             }
             .upstream(&["https://api.github.com"]),
+            Self::HomebrewApi => Written {
+                paths: Some(patterns(&[
+                    "/*.jws.json",
+                    "/formula.json",
+                    "/cask.json",
+                    "/internal/*.json",
+                    "/formula/*.json",
+                    "/cask/*.json",
+                ])),
+                class: Some(ClassName::Mutable),
+                ttl: Some(HumanDuration(Duration::from_mins(5))),
+                group: Some(1),
+                ..Written::default()
+            }
+            .upstream(&["https://formulae.brew.sh/api"]),
         }
     }
 }

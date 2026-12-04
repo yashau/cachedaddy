@@ -77,8 +77,9 @@ pub trait MetadataStore: EvictionView {
     fn evict(&self, victims: Victims, now: SystemTime) -> BoxFuture<'_, Result<Vec<EntryKey>>>;
 
     /// Blobs with no references, marked orphaned strictly before `before` (now minus the grace
-    /// period).
-    fn orphans(&self, before: SystemTime) -> BoxStream<'_, Result<Digest>>;
+    /// period), oldest first (by orphaned time, then digest): the sweep, short of space, deletes
+    /// the oldest first and stops once it has freed enough.
+    fn orphans(&self, before: SystemTime) -> BoxStream<'_, Result<Orphan>>;
 
     /// Deletes the record of an orphaned blob if it still has no references, and says whether it
     /// did; only then does the core delete the bytes.
@@ -352,6 +353,17 @@ pub struct EntrySummary {
     pub size: u64,
     /// When it was last used.
     pub last_used: SystemTime,
+}
+
+/// A blob no entry refers to, as the orphan sweep sees it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Orphan {
+    /// The blob.
+    pub digest: Digest,
+    /// Its size.
+    pub size: u64,
+    /// When its last reference went (or when it was adopted).
+    pub orphaned_at: SystemTime,
 }
 
 /// A blob as eviction sees it.
