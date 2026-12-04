@@ -61,7 +61,7 @@ impl Tap for Record {
         let stale_fetched_at_ms = served.and_then(|served| unix_ms(served.stale_fetched_at?));
         let span = &self.span;
         if !span.is_disabled() {
-            let method = method_attribute(&self.method);
+            let method = method_attribute(self.method.as_str());
             match cache {
                 Some(cache) => span.record("otel.name", format!("{method} {cache}")),
                 None => span.record("otel.name", method),
@@ -121,7 +121,7 @@ impl Tap for Record {
             });
         }
         let point = Point {
-            method: method_attribute(&self.method),
+            method: method_attribute(self.method.as_str()),
             scheme: self.scheme,
             version: version_name(self.version),
             status: self.status,
