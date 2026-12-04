@@ -30,6 +30,7 @@ RUNS=${INSN_RUNS:-1}
 # Testing). The short run's iterations also warm what the first ones fill (the hot index, the
 # pools).
 PLAN="hit-small 20 1020
+hit-fields 20 1020
 hit-large 10 260
 fill 2 12"
 
