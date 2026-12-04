@@ -20,6 +20,7 @@
 //! it ends. A body that fails after its head aborts the connection without its last chunk, as
 //! hyper does, so a client never takes it for whole.
 
+use std::cell::Cell;
 use std::fs::File;
 use std::future::poll_fn;
 use std::io::{self, IoSlice};
@@ -345,22 +346,25 @@ async fn respond(
 
     let headers = &mut parts.headers;
     let dated = frame(headers, framing, declared, version, keep_alive);
-    // Room for a small file's span after the head, so it needs no allocation of its own.
-    let small_file = match framing {
+    let head = encode_head(version, status, headers, !dated);
+    // A small file's span read without waiting after a copy of the head, both sent in one
+    // write: two system calls for a small hit instead of a write, two checks of the cache and a
+    // `sendfile`.
+    let mut small_file = match framing {
         Framing::Length(len) if len < SMALL as u64 => body
             .file_span()
             .filter(|&(_, _, span)| span == len)
-            .map(|(file, start, _)| (Arc::clone(file), start, len)),
+            .and_then(|(file, start, _)| {
+                let mut buffer = spare();
+                if let Some(end) = read_after(&head, file, start, len, &mut buffer) {
+                    Some((buffer, end))
+                } else {
+                    give_back(buffer);
+                    None
+                }
+            }),
         _ => None,
     };
-    let room = small_file.as_ref().map_or(0, |&(_, _, len)| len);
-    let mut head = encode_head(
-        version,
-        status,
-        headers,
-        !dated,
-        usize::try_from(room).unwrap_or(0),
-    );
 
     match framing {
         Framing::None => {
@@ -368,14 +372,11 @@ async fn respond(
             // Dropped unsent, as hyper drops it: a whole body handed over counts as sent.
             drop(body);
         }
-        // Read without waiting into the head's buffer, both sent in one write: two system
-        // calls for a small hit instead of a write, two checks of the cache and a `sendfile`.
-        Framing::Length(len)
-            if small_file
-                .as_ref()
-                .is_some_and(|(file, start, len)| read_after(&mut head, file, *start, *len)) =>
-        {
-            io.write_all(&head).await?;
+        Framing::Length(len) if small_file.is_some() => {
+            if let Some((buffer, end)) = small_file.take() {
+                io.write_all(&buffer[..end]).await?;
+                give_back(buffer);
+            }
             body.sent_elsewhere(len, true);
         }
         Framing::Length(len) if body.file_span().is_some_and(|(_, _, span)| span == len) => {
@@ -590,23 +591,43 @@ async fn write_all_vectored(io: &mut IdleIo<Linger>, parts: &mut [&[u8]]) -> io:
     Ok(())
 }
 
-/// The status line and fields.
-/// Whether all `len` bytes at `start` of `file` were in the page cache, now read onto the end of
-/// `head`; if not, `head` is as it was.
-fn read_after(head: &mut Vec<u8>, file: &File, start: u64, len: u64) -> bool {
-    let Ok(len) = usize::try_from(len) else {
-        return false;
-    };
-    let at = head.len();
-    head.resize(at + len, 0);
-    if crate::file::cached(file, &mut head[at..], start) == Some(len) {
-        return true;
-    }
-    head.truncate(at);
-    false
+thread_local! {
+    /// The buffer a small file's span is sent from, kept by each thread from response to
+    /// response (taken while one is sent, so another meanwhile makes its own).
+    static SPARE: Cell<Vec<u8>> = const { Cell::new(Vec::new()) };
 }
 
-/// The response head, with room for `room` bytes more.
+fn spare() -> Vec<u8> {
+    SPARE.with(Cell::take)
+}
+
+fn give_back(buffer: Vec<u8>) {
+    SPARE.with(|spare| spare.set(buffer));
+}
+
+/// `head`, then the `len` bytes at `start` of `file`, into `buffer`: their length, if all of them
+/// were in the page cache. The file is read into `buffer` in place: it keeps its length from use
+/// to use, so it is zeroed only where it grows, and a hit neither allocates nor zeroes a buffer
+/// for its body.
+fn read_after(
+    head: &[u8],
+    file: &File,
+    start: u64,
+    len: u64,
+    buffer: &mut Vec<u8>,
+) -> Option<usize> {
+    let len = usize::try_from(len).ok()?;
+    let end = head.len().checked_add(len)?;
+    if buffer.len() < end {
+        buffer.resize(end, 0);
+    }
+    if crate::file::cached(file, &mut buffer[head.len()..end], start) != Some(len) {
+        return None;
+    }
+    buffer[..head.len()].copy_from_slice(head);
+    Some(end)
+}
+
 /// A `Content-Length` as it may go out unchanged: digits only (`u64`'s parser takes a `+`).
 fn declared_length(value: &HeaderValue) -> Option<u64> {
     let digits = value.as_bytes();
@@ -658,14 +679,14 @@ fn frame(
     headers.contains_key(header::DATE)
 }
 
+/// The status line and fields.
 fn encode_head(
     version: Version,
     status: StatusCode,
     headers: &http::HeaderMap,
     date: bool,
-    room: usize,
 ) -> Vec<u8> {
-    let mut head = Vec::with_capacity(64 + headers.len() * 48 + room);
+    let mut head = Vec::with_capacity(64 + headers.len() * 48);
     head.extend_from_slice(if version == Version::HTTP_10 {
         b"HTTP/1.0 "
     } else {
