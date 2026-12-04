@@ -1008,8 +1008,8 @@ reservation or a touch needs the room.
 `[touches] interval` (default `60s`), early when they pass an eighth of the budget, and once more
 at shutdown after the drain.
 
-**Not built yet:** streaming from another replica's fetch (in flight). (W3C trace context
-upstream is built: `fetch.trace_context`, #52.)
+A fetch in flight on another replica is streamed from it (*Streaming between replicas*), and W3C
+trace context goes upstream (`fetch.trace_context`, #52).
 
 ## Blob store
 
