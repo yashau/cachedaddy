@@ -30,7 +30,8 @@ The gate is `mise run ci`; every commit passes it and CI runs it. It covers `fmt
 (rustfmt), `lint` (clippy, workspace lints in `Cargo.toml`), `lint:features` (clippy for no features,
 each plugin feature alone and the default set), `test` (cargo test), the
 workflow linters `lint:actions` (actionlint, with shellcheck), `lint:zizmor` and `lint:pinact`
-(every action pinned to a commit SHA), `lint:k8s` (kubeconform and `helm lint` over the
+(every action pinned to a commit SHA), `lint:lock` (`mise lock --check`, offline: `mise.lock` holds
+every tool's version in `mise.toml` with a URL and checksum for each platform), `lint:k8s` (kubeconform and `helm lint` over the
 Kubernetes manifests in `docs/examples` and the Helm chart), `lint:docker` (hadolint over the
 `Dockerfile`), `lint:openapi` (vacuum over the generated OpenAPI golden files), `lint:loc` (file
 size, below), and `audit` (cargo audit over `Cargo.lock`: a known vulnerability or warning fails,

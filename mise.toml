@@ -420,6 +420,14 @@ fi
 description = "Fail if any action is not pinned to a full commit SHA"
 run = "pinact run --check"
 
+[tasks."lint:lock"]
+description = "Fail if mise.lock does not match mise.toml or lacks a URL or checksum for any platform"
+# Offline: it reads the lock and the config and writes nothing. Nothing else in the gate reads the
+# lock: a plain `mise install` rewrites it to match mise.toml (and needs GitHub's API to do so),
+# and CI's install (`--locked`) checks only the platform it runs on, so a lock with a version
+# missing, or an entry missing for another platform, passed the gate.
+run = "mise lock --check > /dev/null"
+
 [tasks."lint:k8s"]
 description = "Check the Kubernetes manifests in docs/examples and the Helm chart against the Kubernetes schemas"
 # The chart is linted, then rendered with its defaults and with each values file in its ci/
@@ -526,4 +534,4 @@ run = "cargo-audit audit bin \"{{ usage.binary }}\""
 
 [tasks."ci"]
 description = "The gate: everything CI runs"
-depends = ["fmt:check", "lint", "lint:features", "lint:actions", "lint:zizmor", "lint:pinact", "lint:k8s", "lint:docker", "lint:openapi", "lint:loc", "audit", "test"]
+depends = ["fmt:check", "lint", "lint:features", "lint:actions", "lint:zizmor", "lint:pinact", "lint:lock", "lint:k8s", "lint:docker", "lint:openapi", "lint:loc", "audit", "test"]
