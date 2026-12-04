@@ -1,0 +1,11 @@
+GET /mona/LinkedList/1.1.1/Package.swift?swift-version=5.8
+accept: application/vnd.swift.registry.v1+swift
+--
+
+--
+content-type: text/x-swift
+content-version: 1
+link: </api/registry/swift/mona/LinkedList/1.1.1/Package.swift?swift-version=5.8>; rel="alternate"; filename="Package@swift-5.8.swift"; swift-tools-version="5.8"
+
+// swift-tools-version:5.7
+import PackageDescription

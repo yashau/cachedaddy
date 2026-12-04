@@ -1,0 +1,8 @@
+GET /api/datasets/example-org/demo/tree/main?recursive=true&expand=false
+--
+
+--
+content-type: application/json; charset=utf-8
+link: <https://huggingface.co/api/datasets/example-org/demo/tree/main?recursive=true&cursor=ZXlK%3D>; rel="next"
+
+[{"type":"directory","oid":"ffe79e29723a82be6e47be2645d46f5e6cb7d4c6","size":0,"path":"data"},{"type":"file","oid":"d49eff1e4a6f0e3ba5069f21c6d20aad156dd2c9","size":5,"lfs":{"oid":"f2ca1bb6c7e907d06dafe4687e579fce76b37e4e93b7605022da52e6ccc26fd2","size":5,"pointerSize":129},"xetHash":"0000000000000000000000000000000000000000000000000000000000000000","path":"data/train.parquet"}]

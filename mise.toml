@@ -64,6 +64,12 @@ rust = [
 # The OpenAPI linter (lint:openapi): validates the generated documents' golden files against the
 # OpenAPI 3.1 schema and its rules (MIT).
 "aqua:daveshanley/vacuum" = "0.41.0"
+# Valgrind, for the instruction-count benchmarks (bench:insn): Cachegrind counts every instruction
+# the process executes, on a simulated CPU, so the counts do not move with the host's load or its
+# performance counters (which GitHub's hosted runners do not expose). Not in the aqua registry and
+# built from source upstream; conda-forge's build, through mise's conda backend with the checksums
+# locked.
+"conda:valgrind" = { version = "3.28.0", os = ["linux"] }
 # Lossless PNG optimiser for the images under docs/assets, run by hand when one is added or
 # changed (`oxipng -o max --strip safe --alpha docs/assets/logo.png`).
 "aqua:oxipng/oxipng" = "10.2.1"
@@ -91,7 +97,7 @@ run = """
 set -eu
 clippy() { cargo clippy -p cachedaddy --all-targets --locked "$@" -- -D warnings; }
 clippy --no-default-features
-for feature in auth-github auth-jwt auth-static blob-fs blob-s3 coord-pg dns-acmedns dns-cloudflare dns-rfc2136 dns-route53 export-loki export-otlp export-sentry meta-pg meta-redb proto-actions proto-apk proto-apt proto-composer proto-crates proto-git proto-go proto-helm proto-http proto-maven proto-npm proto-nuget proto-oci proto-pypi proto-rpm proto-rubygems proto-terraform proto-tuf; do
+for feature in auth-github auth-jwt auth-static blob-fs blob-s3 coord-pg dns-acmedns dns-cloudflare dns-rfc2136 dns-route53 export-loki export-otlp export-sentry meta-pg meta-redb proto-actions proto-apk proto-apt proto-composer proto-conda proto-crates proto-git proto-go proto-helm proto-hex proto-http proto-huggingface proto-maven proto-npm proto-nuget proto-oci proto-pub proto-pypi proto-rpm proto-rubygems proto-swift proto-terraform proto-tuf; do
   clippy --no-default-features --features "$feature"
 done
 clippy
@@ -135,7 +141,8 @@ started=$(date +%s)
 cargo miri test --locked --lib -p cachedaddy-api \\
   -p cachedaddy-mirror -p cachedaddy-proto-actions -p cachedaddy-proto-apk -p cachedaddy-proto-apt -p cachedaddy-proto-git -p cachedaddy-proto-http -p cachedaddy-proto-maven \\
   -p cachedaddy-proto-npm -p cachedaddy-proto-oci -p cachedaddy-proto-pypi -p cachedaddy-proto-rpm \\
-  -p cachedaddy-proto-go -p cachedaddy-proto-crates -p cachedaddy-proto-composer -p cachedaddy-proto-tuf -p cachedaddy-proto-helm -p cachedaddy-proto-rubygems -p cachedaddy-proto-nuget -p cachedaddy-proto-terraform
+  -p cachedaddy-proto-go -p cachedaddy-proto-crates -p cachedaddy-proto-composer -p cachedaddy-proto-tuf -p cachedaddy-proto-helm -p cachedaddy-proto-huggingface -p cachedaddy-proto-rubygems -p cachedaddy-proto-nuget -p cachedaddy-proto-terraform \\
+  -p cachedaddy-proto-conda -p cachedaddy-proto-pub -p cachedaddy-proto-hex -p cachedaddy-proto-swift
 echo "test:miri: api and protocol crates done at $(( $(date +%s) - started ))s"
 cargo miri test --locked --lib -p cachedaddy-core -- \\
   forwarded:: docs::html::tests:: docs::schema::tests:: evict::policy:: fetch::range:: fetch::coding:: fetch::hygiene:: fetch::memory:: fetch::hold::tests:: \\
@@ -255,6 +262,16 @@ if [ -n "$failed" ]; then
   exit 1
 fi
 """
+
+[tasks."bench:insn"]
+description = "Instructions per hit and per cold fill under Cachegrind; with a base commit, compared with it (a rise over 2% fails)"
+# The benches are crates/cachedaddy/benches/insn.rs; scripts/insn-bench.sh builds them (release),
+# counts each scenario and compares (AGENTS.md, Performance, target 4). CI's insn job runs this
+# with the pull request's base. Not part of the gate: a release build, and Valgrind (Linux only).
+# The base is checked out in a worktree under target/insn, so it needs the repository's history:
+# where there is none (a copy of the tree), count each tree with no base and compare the tables.
+usage = 'arg "[base]" help="A commit to compare with, e.g. origin/main"'
+run = 'scripts/insn-bench.sh run {{ usage.base }}'
 
 [tasks."test:s3"]
 description = "The S3 blob store's tests against a local RustFS (CI only: it starts a server)"

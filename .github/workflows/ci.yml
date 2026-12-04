@@ -211,3 +211,95 @@ jobs:
       - name: disk after the gate
         if: always() && steps.scope.outputs.scope == 'full'
         run: df -h / && du -sh target || true
+
+  # The instruction counts of the hit and write paths (AGENTS.md, Performance, target 4;
+  # scripts/insn-bench.sh): a warm small and large hit and a cold 1 MiB fill under Cachegrind,
+  # which counts instructions on a simulated CPU, so a shared runner's load does not move them
+  # and no performance counter is needed (hosted runners expose none). On a pull request the base
+  # (main as the branch merges into it) is built and counted in the same job, with the same
+  # toolchain, and a count that rose more than 2% fails; the table is in the job's summary. On a
+  # push to main the counts are recorded and the build cache saved. A job of its own beside the
+  # gate, not a step of it: the release build (both sides) would add its minutes to the gate's,
+  # and its disk to the gate's tight margin. It stops after its first steps when the change
+  # touches nothing the bench links (most protocol and documentation changes).
+  insn:
+    name: insn
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    permissions:
+      contents: read
+      pull-requests: read # its labels: `insn-regression-accepted` accepts a rise
+    env:
+      # Only what this job installs (Rust and Valgrind), not every tool in mise.toml.
+      MISE_TASK_RUN_AUTO_INSTALL: "false"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          # The base to compare with: the merge's first parent, or the commit main was at.
+          fetch-depth: 2
+      - id: base
+        name: the commit to compare with
+        env:
+          EVENT: ${{ github.event_name }}
+          BEFORE: ${{ github.event.before }}
+        run: |
+          base=""
+          if [ "$EVENT" = pull_request ] && git rev-parse -q --verify HEAD^2 > /dev/null; then
+            base=$(git rev-parse HEAD^1)
+          elif [ "$EVENT" = push ] && [ "$(git rev-parse -q --verify HEAD^1 || true)" = "$BEFORE" ]; then
+            base=$BEFORE
+          fi
+          echo "base=$base" >> "$GITHUB_OUTPUT"
+      - uses: jdx/mise-action@d5574b52816a478f9d4e6529a3f6ff17a8a36785 # v5.2.8
+        with:
+          version: ${{ env.PINNED_MISE_VERSION }}
+          install_args: rust conda:valgrind
+          # Keyed on mise.lock and saved only on main, as above.
+          cache_key: "{{cache_key_prefix}}-{{platform}}{{#if version}}-{{version}}{{/if}}{{#if install_args_hash}}-{{install_args_hash}}{{/if}}{{#if cache_period}}-p{{cache_period}}{{/if}}-${{ hashFiles('mise.lock') }}"
+          cache_save: ${{ github.ref == 'refs/heads/main' }}
+      - run: scripts/ci-rust-toolchains.sh
+      # Whether the change touches a crate the bench links (cargo tree), a lockfile, the
+      # toolchain or this job; without a base (a push of several commits), it measures.
+      - id: affects
+        env:
+          BASE: ${{ steps.base.outputs.base }}
+        run: |
+          if [ -z "$BASE" ]; then echo "relevant=true" >> "$GITHUB_OUTPUT"; exit 0; fi
+          scripts/insn-bench.sh affects "$BASE" | tee "$RUNNER_TEMP/affects.txt"
+          tail -n 1 "$RUNNER_TEMP/affects.txt" >> "$GITHUB_OUTPUT"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: steps.affects.outputs.relevant == 'true'
+        with:
+          # The release build's own cache, apart from the gate's debug one.
+          shared-key: insn
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: count and compare
+        if: steps.affects.outputs.relevant == 'true'
+        env:
+          EVENT: ${{ github.event_name }}
+          BASE: ${{ steps.base.outputs.base }}
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number }}
+        run: |
+          echo "runner: $(nproc) CPUs, $(grep -m1 'model name' /proc/cpuinfo | cut -d: -f2-)"
+          # Outside target/, which rust-cache saves; on the runner's disk, not a tmpfs.
+          export INSN_OUT="$RUNNER_TEMP/insn"
+          if [ "$EVENT" != pull_request ]; then
+            mise run bench:insn
+            exit 0
+          fi
+          status=0
+          mise run bench:insn "$BASE" || status=$?
+          if [ "$status" = 1 ]; then
+            # Read now, not from the event, so that labelling the pull request and re-running
+            # this job is enough.
+            if gh api "repos/$REPOSITORY/pulls/$PR" --jq '.labels[].name' | grep -qx insn-regression-accepted; then
+              echo "A rise past the threshold, accepted by the insn-regression-accepted label." | tee -a "$GITHUB_STEP_SUMMARY"
+              status=0
+            else
+              echo "::error::An instruction count rose past the threshold (the table is in the job's summary). If the rise is intended, say why in the pull request and label it insn-regression-accepted."
+            fi
+          fi
+          exit "$status"

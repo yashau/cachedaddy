@@ -13,6 +13,9 @@ metadata:
   {{- end }}
 spec:
   type: ClusterIP
+  {{- with include "cachedaddy.ipFamilies" . }}
+  {{- . | nindent 2 }}
+  {{- end }}
   selector:
     {{- include "cachedaddy.selectorLabels" . | nindent 4 }}
   ports:

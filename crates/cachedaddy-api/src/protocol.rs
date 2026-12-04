@@ -297,7 +297,10 @@ pub trait Protocol: Send + Sync + Debug {
     /// an optional checksum file), failed, or too large for the memory cap. When none is, or
     /// the one read names nothing, the object is not verified by them. Each is classified as a
     /// `GET` of its path with its fields and the request's `base_url`, and must be
-    /// [`Class::Immutable`] or [`Class::Mutable`]. The default names none.
+    /// [`Class::Immutable`] or [`Class::Mutable`], or [`Class::Dependent`] when its own path is
+    /// in another document (a conda package's shard, by the hash its subdir's shard index
+    /// gives): that dependency is fetched as any request's is, and a document it cannot plan is
+    /// not at hand. The default names none.
     fn checksum_documents(&self, request: &Request, plan: &Plan) -> Vec<ChecksumDocument> {
         let _ = (request, plan);
         Vec::new()
@@ -324,6 +327,18 @@ pub trait Protocol: Send + Sync + Debug {
     /// after the name is resolved, that a redirect reaches no private address. The default is
     /// none.
     fn redirect_hosts(&self, upstream: &UpstreamRequest) -> &[String] {
+        let _ = upstream;
+        &[]
+    }
+
+    /// Response fields of the upstream's own answer that redirects `upstream` to another host,
+    /// carried onto the answer that host gives when it lacks them, so they are stored, served and
+    /// read ([`Protocol::stored_fields`], [`Protocol::answer_checksums`]) as if it had sent them:
+    /// the Hugging Face Hub names a file's commit, LFS digest and size on its redirect to its
+    /// storage CDN, whose answer names none of them. Taken from the last answer on the
+    /// upstream's own origin before the redirect leaves it; an answer from the upstream's own
+    /// origin keeps its own fields alone. Names lowercase. The default carries none.
+    fn redirect_fields(&self, upstream: &UpstreamRequest) -> &'static [&'static str] {
         let _ = upstream;
         &[]
     }
@@ -556,26 +571,48 @@ pub const IMMUTABLE_MAX_AGE: Duration = Duration::from_hours(365 * 24);
 /// the cache revalidates on its own schedule.
 #[must_use]
 pub fn cache_control(freshness: Freshness, upstream: Option<&str>) -> String {
-    let mut directives: Vec<String> = upstream
-        .into_iter()
-        .flat_map(|value| value.split(','))
-        .filter_map(|directive| {
-            let name = directive.split('=').next().unwrap_or_default().trim();
-            ["public", "private", "no-transform"]
-                .iter()
-                .find(|kept| name.eq_ignore_ascii_case(kept))
-                .map(|kept| (*kept).to_owned())
-        })
-        .collect();
-    directives.dedup();
+    // Written into one string: it is made for every hit.
+    let mut value = String::with_capacity(40);
+    let mut last = None;
+    for directive in upstream.into_iter().flat_map(|value| value.split(',')) {
+        let name = directive.split('=').next().unwrap_or_default().trim();
+        let Some(kept) = ["public", "private", "no-transform"]
+            .into_iter()
+            .find(|kept| name.eq_ignore_ascii_case(kept))
+        else {
+            continue;
+        };
+        // A directive repeated in a row is kept once.
+        if last != Some(kept) {
+            value.push_str(kept);
+            value.push_str(", ");
+            last = Some(kept);
+        }
+    }
+    value.push_str("max-age=");
     match freshness {
         Freshness::Immutable => {
-            directives.push(format!("max-age={}", IMMUTABLE_MAX_AGE.as_secs()));
-            directives.push("immutable".to_owned());
+            push_decimal(&mut value, IMMUTABLE_MAX_AGE.as_secs());
+            value.push_str(", immutable");
         }
-        Freshness::Remaining(left) => directives.push(format!("max-age={}", left.as_secs())),
+        Freshness::Remaining(left) => push_decimal(&mut value, left.as_secs()),
     }
-    directives.join(", ")
+    value
+}
+
+/// Appends `n` in decimal.
+fn push_decimal(out: &mut String, mut n: u64) {
+    let mut digits = [0u8; 20];
+    let mut at = digits.len();
+    loop {
+        at -= 1;
+        digits[at] = b'0' + u8::try_from(n % 10).unwrap_or(0);
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    out.extend(digits[at..].iter().map(|&digit| char::from(digit)));
 }
 
 /// A `WWW-Authenticate` challenge from an upstream, parsed: the scheme and its parameters
@@ -641,6 +678,9 @@ pub struct Retention {
     pub max_size_per_repository: Option<u64>,
     /// Whether the global budget may evict it too; otherwise only its own limits do.
     pub in_global_budget: bool,
+    /// For a cache that takes uploads: the share, in per cent, of its `max_size` and of
+    /// `max_size_per_repository` that uploads in progress may hold before a new one is refused.
+    pub uploads_share: Option<u8>,
 }
 
 /// What the core does with one request.
@@ -743,6 +783,24 @@ mod tests {
     use std::time::Duration;
 
     use super::{Freshness, cache_control};
+
+    #[test]
+    fn a_directive_repeated_in_a_row_is_kept_once() {
+        let left = Freshness::Remaining(Duration::from_secs(12_345_678_901));
+        assert_eq!(
+            cache_control(left, Some("public, PUBLIC")),
+            "public, max-age=12345678901"
+        );
+        // Not in a row: each kept where it stands.
+        assert_eq!(
+            cache_control(left, Some("public, private, public")),
+            "public, private, public, max-age=12345678901"
+        );
+        assert_eq!(
+            cache_control(Freshness::Remaining(Duration::ZERO), Some("")),
+            "max-age=0"
+        );
+    }
 
     #[test]
     fn cache_control_keeps_who_may_store_and_replaces_freshness() {

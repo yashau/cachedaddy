@@ -1,0 +1,32 @@
+[package]
+name = "cachedaddy-tls"
+description = "TLS for every connection cachedaddy makes or accepts: rustls on aws-lc-rs, post-quantum key exchange, and its handshakes counted"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+http.workspace = true
+# Only the connector type it wraps, to read each outbound handshake's group.
+hyper-rustls = { workspace = true, features = ["aws-lc-rs", "tls12"] }
+hyper-util = { workspace = true, features = ["tokio"] }
+# `prefer-post-quantum` puts X25519MLKEM768 first in aws-lc-rs's own default provider too, which
+# clients that build their own configuration from it use (sqlx).
+rustls = { workspace = true, features = ["aws_lc_rs", "prefer-post-quantum", "std", "tls12"] }
+rustls-platform-verifier.workspace = true
+serde.workspace = true
+tower-service.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+hyper-rustls = { workspace = true, features = ["aws-lc-rs", "http1", "tls12"] }
+hyper-util = { workspace = true, features = ["client-legacy", "http1", "tokio"] }
+rcgen = { workspace = true, features = ["aws_lc_rs", "crypto", "pem"] }
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt-multi-thread"] }
+tokio-rustls = { workspace = true, features = ["aws_lc_rs", "tls12"] }
+
+[lints]
+workspace = true

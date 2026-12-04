@@ -268,6 +268,28 @@ pub(crate) fn schemas() -> Map<String, Value> {
         ),
     );
     schemas.insert(
+        "LogLevel".to_owned(),
+        object(
+            Map::from_iter([
+                ("level".to_owned(), string("the level in force")),
+                (
+                    "configured".to_owned(),
+                    string("the configured level, which comes back when the time is up"),
+                ),
+                (
+                    "until".to_owned(),
+                    json!({
+                        "type": ["string", "null"],
+                        "format": "date-time",
+                        "description": "when the configured level comes back; null if in force",
+                    }),
+                ),
+            ]),
+            &["level", "configured", "until"].map(str::to_owned),
+            "`POST /log-level`: the level now and when the configured one returns.",
+        ),
+    );
+    schemas.insert(
         "Error".to_owned(),
         object(
             Map::from_iter([("error".to_owned(), string("what went wrong"))]),
@@ -329,6 +351,15 @@ pub(crate) fn parameter(name: &str) -> Option<(&'static str, Value)> {
         ),
         "prefix" => (
             "the key prefix: every entry of the cache whose key starts with it; empty for all",
+            json!({ "type": "string" }),
+        ),
+        "level" => (
+            "the level: `debug`, `info`, `warning` (or `warn`), `error`, `trace`, or `tracing` \
+             filter directives such as `info,cachedaddy::fetch=debug`",
+            json!({ "type": "string" }),
+        ),
+        "for" => (
+            "how long, such as `10m` (at most `24h`); then the configured level again",
             json!({ "type": "string" }),
         ),
         _ => return None,

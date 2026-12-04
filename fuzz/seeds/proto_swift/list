@@ -1,0 +1,10 @@
+GET /mona/LinkedList?page=2
+accept: application/vnd.swift.registry.v1+json
+--
+
+--
+content-type: application/json
+content-version: 1
+link: <https://example.org/mona/LinkedList>; rel="canonical", </api/registry/swift/mona/LinkedList/1.1.1>; rel="latest-version", <https://registry.example.org/api/registry/swift/mona/LinkedList?page=3>; rel="next"
+
+{"releases":{"1.1.1":{"url":"/api/registry/swift/mona/LinkedList/1.1.1"},"1.1.0":{"url":"https://registry.example.org/api/registry/swift/mona/LinkedList/1.1.0","problem":{"status":410,"title":"Gone","detail":"this release was removed from the registry"}},"1.0.0":{}}}

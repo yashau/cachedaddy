@@ -1,0 +1,39 @@
+[package]
+name = "cachedaddy-bench"
+description = "The instruction-count benchmarks of the hit and write paths (AGENTS.md, Performance)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+# Only the bench: no library, so `cargo test` builds nothing here, and clippy (`--all-targets`)
+# checks it. A crate of its own rather than a bench of the binary crate, whose dev-dependencies
+# (the PostgreSQL test harness among them) every one of its benches would link and CI would build
+# in release for nothing.
+autolib = false
+
+# One scenario per process, under Cachegrind: scripts/insn-bench.sh (`mise run bench:insn`), and
+# benches/insn.rs says how. Not libtest's harness.
+[[bench]]
+name = "insn"
+harness = false
+
+[dependencies]
+bytes.workspace = true
+# The binary's own path, with the plugins a plain HTTP cache on local storage needs and no others.
+# By path: the workspace's entry has every plugin, and a member cannot turn its defaults off.
+cachedaddy = { path = "../cachedaddy", default-features = false, features = ["blob-fs", "meta-redb", "proto-http"] }
+cachedaddy-core.workspace = true
+http.workspace = true
+http-body.workspace = true
+hyper = { workspace = true, features = ["http1", "server"] }
+hyper-util = { workspace = true, features = ["tokio"] }
+# A read without waiting, to check the scratch directory's filesystem serves hits as a disk does.
+rustix = { workspace = true, features = ["fs"] }
+tempfile.workspace = true
+tokio = { workspace = true, features = ["io-util", "net", "rt", "time"] }
+
+[lints]
+workspace = true

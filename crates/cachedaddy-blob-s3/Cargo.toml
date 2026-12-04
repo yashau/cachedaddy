@@ -10,13 +10,14 @@ publish.workspace = true
 
 [dependencies]
 cachedaddy-api.workspace = true
+cachedaddy-tls.workspace = true
 http.workspace = true
-# S3 only, signing with ring like the rest of the binary. reqwest is named only to give
-# object_store's client rustls without a provider of its own: it uses ring, installed here.
-object_store = { workspace = true, features = ["aws-base", "reqwest", "ring", "tokio"] }
+# S3 only, signing with AWS-LC like the rest of the binary. reqwest is named only to give
+# object_store's client rustls without a provider: it takes the process default, installed here.
+object_store = { workspace = true, features = ["aws-base", "reqwest", "aws-lc-rs", "tokio"] }
 quick-xml = { workspace = true, features = ["serialize"] }
 reqwest = { workspace = true, features = ["rustls-no-provider"] }
-rustls = { workspace = true, features = ["ring", "std", "tls12"] }
+rustls = { workspace = true, features = ["aws_lc_rs", "std", "tls12"] }
 serde.workspace = true
 sha2.workspace = true
 tokio = { workspace = true, features = ["rt", "sync"] }
@@ -24,9 +25,9 @@ tracing.workspace = true
 
 [dev-dependencies]
 cachedaddy-conformance.workspace = true
-rcgen = { workspace = true, features = ["crypto", "pem", "ring"] }
+rcgen = { workspace = true, features = ["crypto", "pem", "aws_lc_rs"] }
 tempfile.workspace = true
-tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt-multi-thread", "test-util", "time"] }
 toml.workspace = true
 
 [lints]

@@ -8,24 +8,43 @@
 //! - `e/<repository>/<version>/<scope>/<key>`: a committed entry, immutable once inserted;
 //! - `r/<repository>/<version>/<scope>/<key>`: its reservation while it uploads, an empty entry
 //!   naming the upload's id; inserted only where absent, so a second reservation gets
-//!   [`WriteOutcome::Exists`], and taken over once older than [`RESERVATION_TTL`];
+//!   [`WriteOutcome::Exists`], and taken over once unused for [`UPLOAD_TTL`];
 //! - `p/<repository>/<upload>/whole` and `p/<repository>/<upload>/block/<block id>`: the
 //!   upload's bytes, whole or a block
 //!   of them, each its own blob, so blocks may arrive at any replica.
 //!
+//! **An upload in progress is never evicted.** Each of its requests (a block, the whole body,
+//! the block list) renews its reservation and the part it stored, and every eviction policy
+//! leaves alone a reservation used within [`UPLOAD_TTL`] and every part of an upload whose newest
+//! part was (`evict::policy`). Past that, the upload has expired: its requests are refused even
+//! while its entries are still there, so an upload a policy saw expired never comes back. A
+//! request to an upload that is not there is answered [`WriteOutcome::Gone`] with the reason,
+//! logged at WARN and counted (`cachedaddy.actions.uploads_gone`): never a silent 404. Its
+//! body is read (and dropped) first, up to the call's limit, so a client still sending a block
+//! gets the 404 rather than a reset connection.
+//!
+//! **What uploads in progress hold is capped** ([`Route::uploads_cap`]), since eviction cannot
+//! touch them: a reservation is refused ([`WriteOutcome::Refused`], logged at WARN and counted
+//! in `cachedaddy.actions.reservations_refused`) while the parts of live uploads already hold
+//! the repository's cap or the cache's. Uploads reserved before the cap was reached still
+//! finish, so the store can go past it by what they send after; the cap bounds what new
+//! uploads may start, not bytes in flight.
+//!
 //! Scopes come only from the job token the route's validator verified: a call without a valid
 //! one is refused, and a cache without a validator refuses every token.
 
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::fmt::Write as _;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use cachedaddy_api::{
-    ByteRange, ByteStream, CacheKey, Class, Digest, Entry, EntryKey, Error, Headers, JobScope,
-    JobToken, Plan, Record, Request, Result, Upload, Validators, Victims, WriteCall, WriteOutcome,
+    ByteRange, ByteStream, CacheKey, Class, Digest, Entry, EntryKey, Error, Gone, Headers,
+    JobScope, JobToken, Plan, Record, Request, Result, Touch, Upload, Validators, Victims,
+    WriteCall, WriteOutcome,
 };
 use http::{HeaderValue, StatusCode, header};
+use opentelemetry::KeyValue;
 use sha2::{Digest as _, Sha256};
 use tracing::warn;
 
@@ -37,9 +56,39 @@ use crate::body::Body;
 use crate::handler::{Response, Verbatim};
 use crate::route::Route;
 
-/// How long a reservation holds its record without being finalized before another save may take
-/// it over: an upload abandoned by a cancelled job must not block the key forever.
-pub(super) const RESERVATION_TTL: Duration = Duration::from_hours(1);
+/// How long an upload lives unused: each of its requests renews it, so it bounds the time
+/// between two requests of one upload (a block's transfer, or the last one and the finalize),
+/// not the upload's whole length, which only its URL's own expiry bounds. Until then eviction
+/// leaves the upload alone and no other save may take its record over; past it, the upload has
+/// expired (a cancelled job's must not hold its key or its bytes for long). An hour is far more
+/// than one 64 MiB block takes on a loaded link.
+pub(crate) const UPLOAD_TTL: Duration = Duration::from_hours(1);
+
+/// Whether an upload entry last used at `last_used` is still live at `now`.
+pub(crate) fn live(last_used: SystemTime, now: SystemTime) -> bool {
+    last_used
+        .checked_add(UPLOAD_TTL)
+        .is_none_or(|until| until > now)
+}
+
+/// What a key of this module is to an upload in progress.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum UploadKey<'a> {
+    /// A reservation (`r/`).
+    Reservation,
+    /// A part of an upload (`p/`): its repository and id, `<repository>/<upload>` as in the key.
+    Part(&'a str),
+}
+
+/// What `key` is to an upload in progress, if anything.
+pub(crate) fn upload_of(key: &str) -> Option<UploadKey<'_>> {
+    if key.starts_with("r/") {
+        return Some(UploadKey::Reservation);
+    }
+    let rest = key.strip_prefix("p/")?;
+    let (end, _) = rest.match_indices('/').nth(1)?;
+    Some(UploadKey::Part(&rest[..end]))
+}
 
 /// The field of a reservation entry that names its upload.
 const UPLOAD_FIELD: &str = "x-cachedaddy-upload";
@@ -126,6 +175,18 @@ fn new_entry(digest: Digest, size: u64, headers: Headers, now: SystemTime) -> En
         fetched_at: now,
         last_used: now,
         group: None,
+    }
+}
+
+/// Reads `body` to its end and drops it, or stops past `limit` bytes or at an error (the
+/// connection is then closed rather than read on).
+async fn drain(mut body: ByteStream, limit: u64) {
+    let mut read = 0u64;
+    while let Some(Ok(chunk)) = next(&mut body).await {
+        read = read.saturating_add(chunk.len() as u64);
+        if read > limit {
+            break;
+        }
     }
 }
 
@@ -267,12 +328,35 @@ impl Inner {
         }))
     }
 
-    /// Whether `upload` is still the live upload of its record.
-    async fn upload_live(&self, route: &Route, upload: &Upload) -> Result<bool> {
-        Ok(self
-            .reservation(route, &upload.record)
+    /// Whether `upload` is still the live upload of its record, or why not.
+    async fn upload_live(
+        &self,
+        route: &Route,
+        upload: &Upload,
+    ) -> Result<std::result::Result<(), Gone>> {
+        match self.reservation(route, &upload.record).await? {
+            Some((held, id)) if id == upload.id => Ok(if live(held.last_used, SystemTime::now()) {
+                Ok(())
+            } else {
+                Err(Gone::Expired)
+            }),
+            Some(_) => Ok(Err(Gone::Replaced)),
+            None => Ok(Err(self.vanished(route, &upload.record).await?)),
+        }
+    }
+
+    /// Why a record has no reservation: committed, or expired (or removed).
+    async fn vanished(&self, route: &Route, record: &Record) -> Result<Gone> {
+        let committed = self
+            .metadata
+            .get_entry(Self::key(route, committed_key(record)))
             .await?
-            .is_some_and(|(_, id)| id == upload.id))
+            .is_some();
+        Ok(if committed {
+            Gone::Committed
+        } else {
+            Gone::Expired
+        })
     }
 
     fn writable(scope: &JobScope, key: &str, version: &str) -> Option<Record> {
@@ -303,6 +387,9 @@ impl Inner {
         {
             return Ok(WriteOutcome::Exists);
         }
+        if let Some(refused) = self.over_cap(route, &record).await? {
+            return Ok(refused);
+        }
         let reserved = Self::key(route, reserved_key(&record));
         // Twice at most: once more after taking over an expired reservation.
         for _ in 0..2 {
@@ -317,11 +404,7 @@ impl Inner {
             let Some((held, old)) = self.reservation(route, &record).await? else {
                 continue;
             };
-            let expired = held
-                .fetched_at
-                .checked_add(RESERVATION_TTL)
-                .is_none_or(|until| until <= now);
-            if !expired {
+            if live(held.last_used, now) {
                 return Ok(WriteOutcome::Exists);
             }
             self.drop_entries(vec![
@@ -331,6 +414,98 @@ impl Inner {
             .await?;
         }
         Ok(WriteOutcome::Exists)
+    }
+
+    /// The refusal of a reservation of `record` while uploads in progress hold the
+    /// repository's cap or the cache's, if they do.
+    async fn over_cap(&self, route: &Route, record: &Record) -> Result<Option<WriteOutcome>> {
+        let Some(cap) = route.uploads_cap else {
+            return Ok(None);
+        };
+        let caps = [
+            (
+                "repository",
+                cap.repository,
+                format!("p/{}/", field(&record.repository)),
+            ),
+            ("cache", cap.cache, "p/".to_owned()),
+        ];
+        for (over, limit, prefix) in caps {
+            let Some(limit) = limit else {
+                continue;
+            };
+            let held = self.uploads_held(route, prefix).await?;
+            if held >= limit {
+                return Ok(Some(
+                    self.reservation_refused(route, record, over, held, limit),
+                ));
+            }
+        }
+        Ok(None)
+    }
+
+    /// The bytes the parts of live uploads hold, of those whose keys start with `prefix`.
+    async fn uploads_held(&self, route: &Route, prefix: String) -> Result<u64> {
+        let now = SystemTime::now();
+        let mut listing = self
+            .metadata
+            .entries_with_prefix(route.name.clone(), prefix);
+        // By upload: its newest part's last use (as eviction judges it) and its bytes.
+        let mut uploads: HashMap<String, (SystemTime, u64)> = HashMap::new();
+        while let Some(item) = next(&mut listing).await {
+            let (key, entry) = item?;
+            let Some(UploadKey::Part(upload)) = upload_of(key.as_str()) else {
+                continue;
+            };
+            let held = uploads
+                .entry(upload.to_owned())
+                .or_insert((entry.last_used, 0));
+            held.0 = held.0.max(entry.last_used);
+            held.1 = held.1.saturating_add(entry.size);
+        }
+        Ok(uploads
+            .values()
+            .filter(|(used, _)| live(*used, now))
+            .fold(0, |sum, (_, size)| sum.saturating_add(*size)))
+    }
+
+    /// A reservation refused at the uploads' cap (`over` is `repository` or `cache`): logged at
+    /// WARN and counted, then answered.
+    fn reservation_refused(
+        &self,
+        route: &Route,
+        record: &Record,
+        over: &'static str,
+        held: u64,
+        limit: u64,
+    ) -> WriteOutcome {
+        warn!(
+            cache = %route.name,
+            repository = %record.repository,
+            scope = %record.scope,
+            version = %record.version,
+            key = %record.key,
+            over,
+            held,
+            limit,
+            "an Actions cache reservation is refused: uploads in progress hold their cap"
+        );
+        self.metrics.actions.reservations_refused.add(
+            1,
+            &[
+                KeyValue::new("cache", route.name.as_str().to_owned()),
+                KeyValue::new("reason", over),
+            ],
+        );
+        let whose = if over == "repository" {
+            "this repository's"
+        } else {
+            "this cache's"
+        };
+        WriteOutcome::Refused(format!(
+            "{whose} uploads in progress hold {held} bytes, at their cap of {limit}: \
+             this save is skipped; a later one goes ahead once they finish"
+        ))
     }
 
     /// Spools `body`, hashing it, then stores it as a blob and records it under `at`. `None`
@@ -377,8 +552,12 @@ impl Inner {
         limit: u64,
         body: ByteStream,
     ) -> Result<WriteOutcome> {
-        if !self.upload_live(route, upload).await? {
-            return Ok(WriteOutcome::NoUpload);
+        let call = if block.is_some() { "block" } else { "blob" };
+        if let Err(gone) = self.upload_live(route, upload).await? {
+            // Read first: answered while the client still sends, it sees a reset connection
+            // (EPIPE) instead of the reason.
+            drain(body, limit).await;
+            return Ok(self.gone(route, &upload.record, Some(&upload.id), call, gone));
         }
         let at = Self::key(
             route,
@@ -388,9 +567,58 @@ impl Inner {
             ),
         );
         Ok(match self.store(route, &at, body, limit).await? {
-            Some(_) => WriteOutcome::Stored,
+            Some(_) => {
+                self.renew_upload(route, upload, at).await?;
+                WriteOutcome::Stored
+            }
             None => WriteOutcome::TooLarge { limit },
         })
+    }
+
+    /// Renews an upload after a request stored `part`: its reservation and the part, at the
+    /// same time, so the part's upload is live exactly as long as its reservation.
+    async fn renew_upload(&self, route: &Route, upload: &Upload, part: EntryKey) -> Result<()> {
+        let at = SystemTime::now();
+        self.metadata
+            .touch(vec![
+                Touch {
+                    key: Self::key(route, reserved_key(&upload.record)),
+                    at,
+                },
+                Touch { key: part, at },
+            ])
+            .await
+    }
+
+    /// An upload that is not there: logged at WARN with the reason and counted, then answered.
+    fn gone(
+        &self,
+        route: &Route,
+        record: &Record,
+        upload: Option<&str>,
+        call: &'static str,
+        gone: Gone,
+    ) -> WriteOutcome {
+        warn!(
+            cache = %route.name,
+            repository = %record.repository,
+            scope = %record.scope,
+            version = %record.version,
+            key = %record.key,
+            upload = upload.unwrap_or(""),
+            call,
+            reason = gone.reason(),
+            "an Actions cache upload is gone: {}",
+            gone.explain()
+        );
+        self.metrics.actions.uploads_gone.add(
+            1,
+            &[
+                KeyValue::new("cache", route.name.as_str().to_owned()),
+                KeyValue::new("reason", gone.reason()),
+            ],
+        );
+        WriteOutcome::Gone(gone)
     }
 
     /// Joins the blocks, in order, into the whole upload: one pass to hash them, one to store
@@ -401,8 +629,8 @@ impl Inner {
         upload: &Upload,
         blocks: &[String],
     ) -> Result<WriteOutcome> {
-        if !self.upload_live(route, upload).await? {
-            return Ok(WriteOutcome::NoUpload);
+        if let Err(gone) = self.upload_live(route, upload).await? {
+            return Ok(self.gone(route, &upload.record, Some(&upload.id), "block list", gone));
         }
         let mut parts = Vec::with_capacity(blocks.len());
         let mut pins = Vec::with_capacity(blocks.len());
@@ -449,6 +677,7 @@ impl Inner {
         };
         drop(pins);
         let _ = entry;
+        self.renew_upload(route, upload, whole).await?;
         let dropped: BTreeSet<EntryKey> = parts.into_iter().map(|(key, _)| key).collect();
         self.drop_entries(dropped.into_iter().collect()).await?;
         Ok(WriteOutcome::Stored)
@@ -491,12 +720,16 @@ impl Inner {
         let Some(record) = Self::writable(scope, key, version) else {
             return Ok(WriteOutcome::Denied { write: true });
         };
-        let Some((_, id)) = self.reservation(route, &record).await? else {
-            return Ok(WriteOutcome::NoUpload);
+        let Some((held, id)) = self.reservation(route, &record).await? else {
+            let gone = self.vanished(route, &record).await?;
+            return Ok(self.gone(route, &record, None, "finalize", gone));
         };
+        if !live(held.last_used, SystemTime::now()) {
+            return Ok(self.gone(route, &record, Some(&id), "finalize", Gone::Expired));
+        }
         let whole = Self::key(route, whole_key(&record.repository, &id));
         let Some(uploaded) = self.metadata.get_entry(whole.clone()).await? else {
-            return Ok(WriteOutcome::NoUpload);
+            return Ok(self.gone(route, &record, Some(&id), "finalize", Gone::Incomplete));
         };
         if uploaded.size != size {
             return Ok(WriteOutcome::SizeMismatch {

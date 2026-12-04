@@ -1,0 +1,47 @@
+# Dart and Flutter package repository caches on one node: filesystem blobs, redb metadata.
+# `cachedaddy check-config --config docs/examples/pub.toml` prints it resolved, defaults filled
+# in. The reference is design.md, "pub".
+#
+# `dart pub` and `flutter pub` name the cache in place of pub.dev:
+#   export PUB_HOSTED_URL=https://cache.example.org/pub
+# (pubspec.lock then names the cache as each package's `url`; the archives' sha256 are pub.dev's).
+
+[[listener]]
+address = "[::]:443"
+tls = { cert = "/etc/cachedaddy/cert.pem", key = "/etc/cachedaddy/key.pem" }
+
+[[listener]]
+address = "[::]:8080"
+
+# pub.dev, every default: each package's listing and advisories fresh for 10 minutes, archives
+# kept and verified against the listing's sha256.
+[[cache]]
+name = "pub"
+type = "pub"
+hosts = ["cache.example.org"]
+path_prefix = "/pub"
+
+# A private repository with the cache's own token; set it from the environment as
+# CACHEDADDY_CACHE__PUB_PRIVATE__FETCH__HEADERS__AUTHORIZATION (`Bearer <token>`). Client
+# credentials are never sent upstream, so anyone the cache admits reads what this token can: the
+# cache is limited to the internal network.
+[[cache]]
+name = "pub-private"
+type = "pub"
+hosts = ["cache.example.org"]
+path_prefix = "/pub-private"
+upstream = "https://pub.internal.example.org/private"
+metadata_ttl = "1m"
+allow = ["10.0.0.0/8"]
+fetch = { headers = { authorization = "<set from the environment>" } }
+
+[limits]
+memory = "1GiB"
+
+[blob]
+type = "fs"
+path = "/var/lib/cachedaddy/blobs"
+
+[metadata]
+type = "redb"
+path = "/var/lib/cachedaddy/metadata.redb"

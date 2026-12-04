@@ -1,11 +1,11 @@
-//! The HTTPS client instant-acme talks to the ACME server with: hyper over rustls on the `ring`
-//! provider (named, not the process default, which another plugin may have installed or not),
-//! trusting Mozilla's roots plus an optional private CA.
+//! The HTTPS client instant-acme talks to the ACME server with: hyper over rustls with
+//! cachedaddy-tls's configuration (post-quantum key exchange as `[outbound]` says, its handshakes
+//! counted; not instant-acme's own client, which takes no configuration), trusting Mozilla's roots
+//! plus an optional private CA.
 
 use std::future::Future;
 use std::path::Path;
 use std::pin::Pin;
-use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -20,7 +20,7 @@ use rustls::pki_types::pem::PemObject as _;
 /// How long one request to the ACME server may take, to the end of its answer.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 
-type Connector = hyper_rustls::HttpsConnector<HttpConnector>;
+type Connector = cachedaddy_tls::Observed<hyper_rustls::HttpsConnector<HttpConnector>>;
 
 /// The ACME server's HTTPS client.
 pub struct Https(Client<Connector, BodyWrapper<Bytes>>);
@@ -50,13 +50,8 @@ impl Https {
                 return Err(format!("{} holds no usable certificate", path.display()));
             }
         }
-        let config = rustls::ClientConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
-        ))
-        .with_safe_default_protocol_versions()
-        .map_err(|error| error.to_string())?
-        .with_root_certificates(roots)
-        .with_no_client_auth();
+        let kx = cachedaddy_tls::outbound();
+        let config = cachedaddy_tls::client_config(kx, roots);
         let connector = hyper_rustls::HttpsConnectorBuilder::new()
             .with_tls_config(config)
             .https_only()
@@ -67,7 +62,7 @@ impl Https {
             Client::builder(TokioExecutor::new())
                 .pool_timer(TokioTimer::new())
                 .pool_idle_timeout(Duration::from_secs(30))
-                .build(connector),
+                .build(cachedaddy_tls::Observed::new(connector, "acme", kx)),
         ))
     }
 }
@@ -124,7 +119,7 @@ mod tests {
         let key = rustls::pki_types::PrivateKeyDer::try_from(certified.signing_key.serialize_der())
             .unwrap();
         let config = rustls::ServerConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
+            rustls::crypto::aws_lc_rs::default_provider(),
         ))
         .with_safe_default_protocol_versions()
         .unwrap()

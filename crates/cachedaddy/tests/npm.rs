@@ -24,6 +24,8 @@ use hyper::body::Incoming;
 use hyper_util::rt::TokioIo;
 use tokio::net::{TcpListener, TcpStream};
 
+mod common;
+
 /// The TTLs of a test that waits for an entry to expire ([`Cache::start_with_ttl`]).
 const TTL: Duration = Duration::from_millis(1500);
 
@@ -313,7 +315,6 @@ impl Cache {
             metrics,
             Inherited::default(),
         )
-        .await
         .unwrap();
         let address = server.addresses().await[0];
         Self {
@@ -393,18 +394,13 @@ impl Cache {
         panic!("{key:?} was never committed");
     }
 
-    /// Whether an entry is stored under `key`.
+    /// Whether an entry is stored under `key` once every fetch has finished
+    /// ([`common::settled_keys`]).
     async fn stored(&self, key: &str) -> bool {
-        let key = EntryKey {
-            cache: CacheName::new("npm").unwrap(),
-            key: CacheKey::new(key),
-        };
-        self.instances
-            .metadata
-            .get_entry(key)
+        common::settled_keys(&self.fetcher, self.instances.metadata.as_ref(), "npm")
             .await
-            .unwrap()
-            .is_some()
+            .iter()
+            .any(|held| held == key)
     }
 
     async fn stop(mut self) {
