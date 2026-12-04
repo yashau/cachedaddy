@@ -71,8 +71,8 @@ impl Tls {
 pub(crate) mod h1;
 mod phase;
 
-pub(crate) use phase::Watch;
 use phase::Phases;
+pub(crate) use phase::Watch;
 
 /// A listener's settings as connections use them. A reload swaps in new settings; connections
 /// accepted after that use them, earlier ones keep theirs.
@@ -531,15 +531,7 @@ impl Connection {
                 return;
             }
         };
-        hyper_serve(
-            io,
-            http2,
-            conn(tls),
-            self.service,
-            &self.phase,
-            self.peer,
-        )
-        .await;
+        hyper_serve(io, http2, conn(tls), self.service, &self.phase, self.peer).await;
     }
 }
 

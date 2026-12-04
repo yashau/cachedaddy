@@ -426,7 +426,10 @@ async fn steady(server: &Running, count: usize, gap: Duration) -> TcpStream {
     let mut got = Vec::new();
     let mut chunk = vec![0; 1 << 16];
     for n in 1..=count {
-        stream.write_all(b"GET /other HTTP/1.1\r\n\r\n").await.unwrap();
+        stream
+            .write_all(b"GET /other HTTP/1.1\r\n\r\n")
+            .await
+            .unwrap();
         while got.windows(9).filter(|w| *w == b"HTTP/1.1 ").count() < n {
             let read = tokio::time::timeout(Duration::from_secs(5), stream.read(&mut chunk))
                 .await
