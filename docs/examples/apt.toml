@@ -4,10 +4,14 @@
 
 # Plain HTTP on port 80, which most apt sources use (and minimal images, with no CA bundle, can
 # only use): apt checks the archive's signature on InRelease itself, so HTTP is safe (apt-secure).
+# Another cache added here would answer on port 80 too; give it `listeners = ["https"]` to keep it
+# on HTTPS (design.md, "Caches per listener").
 [[listener]]
+name = "http"
 address = "[::]:80"
 
 [[listener]]
+name = "https"
 address = "[::]:443"
 tls = { cert = "/etc/cachedaddy/cert.pem", key = "/etc/cachedaddy/key.pem" }
 
