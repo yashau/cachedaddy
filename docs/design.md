@@ -3987,6 +3987,25 @@ outside the global budget unless `in_global_budget` (see *Eviction*). On a singl
 lives on its disk: losing it is an accepted loss (R46), only cache misses for the next jobs, with
 no repair. Replicated, it lives in the shared blob store and PostgreSQL.
 
+**Uploads across replicas need no affinity.** The toolkit's save is several requests (reserve,
+up to eight `Put Block`s at once, `Put Block List`, finalize), and a load balancer may send each
+to a different replica. Nothing of an upload stays on the replica that took a request: a block's
+body is spooled to that replica's local spool only while it arrives and is hashed, then stored as
+a blob in the shared store and recorded in PostgreSQL (`p/<repository>/<upload>/block/<id>`)
+before the `201` goes out; the reservation, the joined upload (`.../whole`) and the committed
+entry are entries in PostgreSQL too, and every step reads them from there, not from a replica's
+hot index. So a `Put Block List` on one replica joins blocks stored by others, and a finalize on
+a third commits it. What replicas must share: the blob store (S3; a filesystem store per replica
+would lose each other's blocks), the PostgreSQL metadata store, and the same `signing_key`, which
+every replica checks the upload and download URLs with. Each replica needs spool room for the
+uploads in flight through it (64 MiB a block, 128 MiB a whole `Put Blob`, at most
+`max_entry_size`). The load balancer must pass the `Host` the runner sent, port included
+(nginx: `proxy_set_header Host $http_host`, not `$host`), or `X-Forwarded-*` from an address in
+`trusted_proxies`: the upload and download URLs are built from it, and the first real-runner run
+behind nginx with `$host` had every upload sent to port 80 (`connect ECONNREFUSED ...:80`).
+Checked in process (`an_upload_spread_over_replicas_is_joined_and_committed_on_any_of_them`)
+and with a real runner behind a round-robin load balancer (`tests/e2e/actions.sh replicas`).
+
 **Sizing.** GitHub's 10 GB a repository is a hosted service's ration, not a recommendation: a
 repository whose working set is larger evicts entries before the jobs that would restore them
 run, and every job then saves again (writes go up as hits go down). On a self-hosted cache the
