@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 
 use crate::jws::{self, Algorithm, Refusal, Rules};
 use crate::test_issuer::{
-    CURRENT, Issuer, ROTATED, TestKey, closed_url, hmac_signed, now, unsigned,
+    CURRENT, ClosedUrl, Issuer, ROTATED, TestKey, hmac_signed, now, unsigned,
 };
 use crate::{Failure, Keys, Source};
 
@@ -400,9 +400,10 @@ async fn a_pinned_file_needs_keys_the_algorithms_take() {
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("jwks.json");
     std::fs::write(&file, json!({"keys": [p256.jwk("e")]}).to_string()).unwrap();
+    let closed = ClosedUrl::new();
     let keys = Keys::start(Source {
         jwks_file: Some(file.clone()),
-        ..source(&closed_url())
+        ..source(closed.as_str())
     })
     .await
     .unwrap();
@@ -415,16 +416,26 @@ async fn a_pinned_file_needs_keys_the_algorithms_take() {
     let error = Keys::start(Source {
         jwks_file: Some(file),
         algorithms: vec![Algorithm::Rs256],
-        ..source(&closed_url())
+        ..source(closed.as_str())
     })
     .await
     .unwrap_err();
     assert!(error.contains("holds no RSA signing key"), "{error}");
     let error = Keys::start(Source {
         algorithms: Vec::new(),
-        ..source(&closed_url())
+        ..source(closed.as_str())
     })
     .await
     .unwrap_err();
     assert!(error.contains("at least one algorithm"), "{error}");
+}
+
+#[tokio::test]
+async fn a_closed_url_refuses_connections_and_keeps_its_port() {
+    let closed = ClosedUrl::new();
+    let address = closed.as_str().strip_prefix("http://").unwrap();
+    let refused = tokio::net::TcpStream::connect(address).await.unwrap_err();
+    assert_eq!(refused.kind(), std::io::ErrorKind::ConnectionRefused);
+    let taken = std::net::TcpListener::bind(address).unwrap_err();
+    assert_eq!(taken.kind(), std::io::ErrorKind::AddrInUse);
 }
