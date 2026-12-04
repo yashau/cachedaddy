@@ -111,6 +111,8 @@ impl Registry {
         registry.protocol.add(cachedaddy_proto_helm::Factory);
         #[cfg(feature = "proto-http")]
         registry.protocol.add(cachedaddy_proto_http::Factory);
+        #[cfg(feature = "proto-huggingface")]
+        registry.protocol.add(cachedaddy_proto_huggingface::Factory);
         #[cfg(feature = "proto-maven")]
         registry.protocol.add(cachedaddy_proto_maven::Factory);
         #[cfg(feature = "proto-npm")]

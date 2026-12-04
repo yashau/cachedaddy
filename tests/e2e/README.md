@@ -474,6 +474,32 @@ warm run must make no upstream request. `parallel` runs 16 helm homes at once on
 and expects each index and chart fetched upstream once; `dependency` runs `helm dependency
 update` for a chart whose dependency names the cache as its repository.
 
+## The Hugging Face Hub cache
+
+[huggingface.sh](huggingface.sh) runs on its own unit (`cachedaddy-huggingface`, plain HTTP on
+port 18155, admin on `127.0.0.1:28155`, data in `/var/lib/cachedaddy-huggingface`): one
+`huggingface` cache at `/hf`, its metadata fresh for 10 minutes so the warm run follows the cold
+one without a revalidation. `client` installs `huggingface_hub` (2.5.0 by default, with
+`hf_xet`, its default dependency) in a virtualenv on the client. The variables `E2E_HF_*` at its
+top change the port, the version, the models (each with the `hf download --include` patterns
+that leave out its other frameworks' weights) and the parallel run. About 1 GB from the internet:
+two models of about 90 and 270 MB, each downloaded directly and through the cache, and the small
+one again for the parallel run:
+
+```sh
+./huggingface.sh setup client direct fresh cold warm branch errors parallel stop
+```
+
+Every run has its own `HF_HOME`, and through the cache `HTTPS_PROXY` points at a closed port, so
+the client reaches nothing but the cache: not the Hub, not its CDN, not Xet storage. `direct`
+runs `hf download` of each model straight from the Hub; `cold` and `warm` run it through the
+cache and compare every file's path, SHA-256, the commit huggingface_hub files it under and the
+blob name it keeps it by (the file's ETag) with the direct download; the warm run must make no
+upstream request. `branch` asks `hf_hub_download` for files at `main`, which must be the
+commit's copies with no file fetched again; `errors` checks a missing file, revision and
+repository raise the same exceptions through the cache as from the Hub. `parallel` runs 16
+homes at once on an empty store and expects each object fetched upstream once.
+
 ## The TUF repository cache
 
 [tuf.sh](tuf.sh) runs on its own unit (`cachedaddy-tuf`, plain HTTP on port 18110, admin on
