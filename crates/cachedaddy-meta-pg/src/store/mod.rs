@@ -22,6 +22,7 @@
 //! then blob rows (by digest), then `cache_blobs` and `group_blobs` rows (taken only while their
 //! blob's row is held, so nobody ever waits for one), then `group_sizes` rows (by cache, group,
 //! shard), then `cache_sizes` rows (by cache, then shard), then `sizes` rows (by shard). Several rows of one table are locked by one statement with `order by` first.
+//! A budget's advisory lock (`budgets.rs`) is taken by a transaction that takes no other lock.
 //! A deadlock (40P01) or a serialization failure (40001), which this order should make
 //! impossible, is still retried, up to five times.
 //!
@@ -30,6 +31,7 @@
 //! of its blob, so commits of different blobs rarely wait on one counter row (the layers of one
 //! image, the files of one package, committed at once); a reader sums the shards.
 
+mod budgets;
 mod counters;
 mod entries;
 mod eviction;
@@ -43,9 +45,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use cachedaddy_api::{
-    BoxFuture, BoxStream, CacheKey, CacheName, Digest, Entry, EntryKey, Error, GroupUsage,
-    MetadataStore, Orphan, Period, Result, StatsFlush, StatsQuery, StatsRow, Touch, UsageOrder,
-    Victims,
+    BoxFuture, BoxStream, BudgetGrant, BudgetTake, CacheKey, CacheName, Digest, Entry, EntryKey,
+    Error, GroupUsage, MetadataStore, Orphan, Period, Result, StatsFlush, StatsQuery, StatsRow,
+    Touch, UsageOrder, Victims,
 };
 use sqlx::{AssertSqlSafe, PgConnection, PgPool};
 
@@ -597,6 +599,10 @@ impl MetadataStore for PgMetadataStore {
             .map_err(db)?;
             Ok(())
         })
+    }
+
+    fn take_budget(&self, take: BudgetTake) -> BoxFuture<'_, Result<Option<BudgetGrant>>> {
+        Box::pin(async move { budgets::take_budget(&self.pool, take).await.map(Some) })
     }
 
     fn cache_objects(&self, cache: CacheName) -> BoxFuture<'_, Result<u64>> {
