@@ -1,6 +1,6 @@
 # cachedaddy at cache.example.org
 
-> A read-through caching proxy for CI/CD: 15 caches of packages, images and downloads on this host, each fetched once from its upstream and then served from the cache's own storage. Point each client's standard setting at a cache's URL below; nothing else changes.
+> A read-through caching proxy for CI/CD: 16 caches of packages, images and downloads on this host, each fetched once from its upstream and then served from the cache's own storage. Point each client's standard setting at a cache's URL below; nothing else changes.
 
 Artefacts are verified against the digests their ecosystem publishes and never altered, so clients still verify end to end; indexes are fresh for a short time, then revalidated. Every cache is read-only but a GitHub Actions cache, which CI writes to. Credentials go to this cache only, never upstream.
 
@@ -84,6 +84,10 @@ Artefacts are verified against the digests their ecosystem publishes and never a
   - rebar3: `export HEX_CDN=https://cache.example.org/hex`
   - rebar3, in `~/.config/rebar3/rebar.config`: `{rebar_packages_cdn, "https://cache.example.org/hex"}.`
   - mix local.hex, mix local.rebar: `export HEX_BUILDS_URL=https://cache.example.org/hex`
+
+- **huggingface**: Hugging Face Hub, at `https://cache.example.org/hf/`
+  - Credentials: none needed.
+  - huggingface_hub, the hf CLI, transformers, sentence-transformers: `HF_ENDPOINT=https://cache.example.org/hf`
 
 - **maven**: Maven repository, at `https://cache.example.org/maven2/`
   - Credentials: none needed.
@@ -185,6 +189,7 @@ Artefacts are verified against the digests their ecosystem publishes and never a
 - [Go module proxy](https://github.com/yashau/cachedaddy/blob/main/docs/design.md#go-modules): its layout, freshness and every client's settings
 - [Helm chart repository](https://github.com/yashau/cachedaddy/blob/main/docs/design.md#helm-chart-repositories): its layout, freshness and every client's settings
 - [Hex repository (Elixir and Erlang packages)](https://github.com/yashau/cachedaddy/blob/main/docs/design.md#hex): its layout, freshness and every client's settings
+- [Hugging Face Hub](https://github.com/yashau/cachedaddy/blob/main/docs/design.md#hugging-face-hub): its layout, freshness and every client's settings
 - [Maven repository](https://github.com/yashau/cachedaddy/blob/main/docs/design.md#maven): its layout, freshness and every client's settings
 - [NuGet v3 feed](https://github.com/yashau/cachedaddy/blob/main/docs/design.md#nuget): its layout, freshness and every client's settings
 - [Dart and Flutter package repository (pub)](https://github.com/yashau/cachedaddy/blob/main/docs/design.md#pub): its layout, freshness and every client's settings
