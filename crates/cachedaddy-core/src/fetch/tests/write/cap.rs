@@ -1,17 +1,24 @@
-//! The cap on what uploads in progress hold, and a gone upload's body read before its 404.
+//! What uploads may take: the cap on what uploads in progress hold, room on the disk for a
+//! body before it is spooled, and a gone upload's body read before its 404.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use bytes::Bytes;
+use cachedaddy_api::{
+    BlobStore, BoxFuture, BoxStream, ByteRange, ByteSize, ByteStream, Digest, Result, Space,
+};
+use cachedaddy_blob_fs::FsBlobStore;
+use cachedaddy_meta_redb::RedbMetadataStore;
 use http_body_util::StreamBody;
 use hyper::body::Frame;
 use hyper_util::rt::TokioIo;
 use tokio::net::TcpStream;
 
 use super::{LIMIT, Write, bytes, record_query};
-use crate::UploadsCap;
 use crate::fetch::tests::Reply;
+use crate::{InProcessCoordinator, UploadsCap};
 
 impl Write {
     /// One whose uploads in progress may hold `cap`.
@@ -190,4 +197,100 @@ impl cachedaddy_api::Stream for Counted {
     ) -> std::task::Poll<Option<Self::Item>> {
         std::task::Poll::Ready(self.0.next().map(|chunk| Ok(Frame::data(chunk))))
     }
+}
+
+/// A filesystem store that reports `available` of 10 MiB free, on its real device (where the
+/// spool is too), so a 10% mark is 1 MiB.
+#[derive(Debug)]
+struct Short {
+    inner: FsBlobStore,
+    available: Arc<AtomicU64>,
+}
+
+impl BlobStore for Short {
+    fn put(&self, digest: Digest, size: u64, body: ByteStream) -> BoxFuture<'_, Result<()>> {
+        self.inner.put(digest, size, body)
+    }
+    fn get(&self, digest: Digest, range: ByteRange) -> BoxFuture<'_, Result<ByteStream>> {
+        self.inner.get(digest, range)
+    }
+    fn head(&self, digest: Digest) -> BoxFuture<'_, Result<Option<u64>>> {
+        self.inner.head(digest)
+    }
+    fn delete(&self, digest: Digest) -> BoxFuture<'_, Result<()>> {
+        self.inner.delete(digest)
+    }
+    fn list(&self, prefix: String) -> BoxStream<'_, Result<Digest>> {
+        self.inner.list(prefix)
+    }
+    fn space(&self) -> BoxFuture<'_, Result<Option<Space>>> {
+        Box::pin(async move {
+            let device = self.inner.space().await?.and_then(|space| space.device);
+            Ok(Some(Space {
+                total: 10 << 20,
+                available: self.available.load(Ordering::SeqCst),
+                device,
+            }))
+        })
+    }
+}
+
+/// A block whose declared length the disk has no room for above the mark is refused before it
+/// is spooled, with a 503 to try again (the Azure SDK retries `ServerBusy`), and stored once
+/// there is room.
+#[tokio::test]
+async fn a_block_without_room_to_spool_is_refused_with_a_503_before_it_is_spooled() {
+    let dir = tempfile::tempdir().unwrap();
+    let available = Arc::new(AtomicU64::new(5 << 19));
+    let blob: Arc<dyn BlobStore> = Arc::new(Short {
+        inner: FsBlobStore::open(dir.path().join("blobs")).await.unwrap(),
+        available: Arc::clone(&available),
+    });
+    let metadata: Arc<dyn cachedaddy_api::MetadataStore> = Arc::new(
+        RedbMetadataStore::open(dir.path().join("meta.redb"), ByteSize(1 << 20))
+            .await
+            .unwrap(),
+    );
+    let coordinator = Arc::new(InProcessCoordinator::new());
+    let w = Write::on(dir, blob, metadata, coordinator, true, None).await;
+    let evictor = w.evictor(None, None).await;
+    evictor.spawn();
+    let upload = w.reserve("main", "big").await;
+    // 2 MiB, declared, would leave 0.5 MiB of 2.5 MiB free, below the 1 MiB mark.
+    let block = bytes(4, 2 << 20);
+    let length = block.len().to_string();
+    let path = format!(
+        "/upload?{}&id={}&block=AA",
+        record_query(&upload.record),
+        upload.id
+    );
+    let chunks = || block.chunks(64 << 10).map(Bytes::copy_from_slice).collect();
+    let headers = [("content-length", length.as_str())];
+    let refused = w.send("PUT", &path, &headers, chunks()).await;
+    assert_eq!(refused.status, 503, "{}", refused.text());
+    assert!(
+        refused.text().contains("no room on the disk"),
+        "{}",
+        refused.text()
+    );
+    let refusals = |stage: &str| {
+        let label = format!("stage=\"{stage}\"");
+        w.metrics
+            .render()
+            .unwrap()
+            .lines()
+            .filter(|line| line.starts_with("cachedaddy_writes_refused_total"))
+            .filter(|line| line.contains(&label))
+            .filter_map(|line| line.rsplit(' ').next()?.parse::<u64>().ok())
+            .sum::<u64>()
+    };
+    assert_eq!(
+        (refusals("spool"), refusals("blob")),
+        (1, 0),
+        "refused before it was spooled"
+    );
+    available.store(100 << 20, Ordering::SeqCst);
+    let stored = w.send("PUT", &path, &headers, chunks()).await;
+    assert_eq!(stored.text(), "Stored");
+    w.stop().await;
 }

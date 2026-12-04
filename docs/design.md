@@ -1865,14 +1865,15 @@ What each refused write means to its client:
 |---|---|---|
 | A fill's blob | after the client was served from the spool | gets the body; it is not stored, so a later request fetches again |
 | A fill's spool, with a `Content-Length` | before the body is read | 503 with `Retry-After: 10` and the reason (a stale copy is not served: upstream did not fail) |
-| An Actions `Put Blob` or `Put Block` | after the body is spooled | 503 (Azure `ServerBusy`), which the Azure SDK retries with backoff; if every try fails, the toolkit warns `Failed to save` and the job goes on |
+| An Actions `Put Blob` or `Put Block`'s spool, with a `Content-Length` | before it is spooled (the body is read and dropped first, so the client sees the answer, not a reset) | 503 (Azure `ServerBusy`), which the Azure SDK retries with backoff; if every try fails, the toolkit warns `Failed to save` and the job goes on |
+| Its blob | after it is spooled | the same 503, retried the same way |
 | An Actions `Put Block List` (the join) | before the joined blob is written | the same 503, retried the same way |
 
 A finalize writes no blob, so it is never refused for room.
 
 **Where there is room to reserve.** Only disks whose free space is measured: the filesystem blob
 store's (`BlobStore::space`), and the spool's. An object store reports no room and has nothing to
-reserve. The spool shares the blob store's count when it is on the same filesystem (the device ids
+reserve. A client's upload declares its length (`Content-Length`, which the Azure SDK always sends), as a fill's upstream response does, so both are reserved before they are spooled; a chunked body is not, and lands in the mark. The spool shares the blob store's count when it is on the same filesystem (the device ids
 match, `Space::device`), so the sweep frees room for it too. On a disk of its own (an object store's
 node) it has its own count, which only the other spools there take from; with no sweep to free room
 there, a body that does not fit is refused at once.
