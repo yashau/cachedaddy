@@ -17,7 +17,7 @@
 </p>
 
 <p align="center">
-  📦 <b>15 ecosystems</b> &nbsp;·&nbsp; 🔐 <b>verified before stored</b><br>
+  📦 <b>16 ecosystems</b> &nbsp;·&nbsp; 🔐 <b>verified before stored</b><br>
   🔁 <b>one upstream fetch per object</b> &nbsp;·&nbsp; 🎬 <b>self-hosted Actions cache</b><br>
   🌍 <b>replicas that stream to each other</b> &nbsp;·&nbsp; 🦀 <b>one binary, one TOML file</b>
 </p>
@@ -210,12 +210,12 @@ repository for that, and let cachedaddy sit in front of the public upstreams.
 ## 📦 Supported ecosystems
 
 Every ecosystem is a protocol plugin, and a deployment runs any number of caches of each type
-(two npm registries, five PyPI indexes, a dozen HTTP upstreams). 15 of them are built, in four
+(two npm registries, five PyPI indexes, a dozen HTTP upstreams). 16 of them are built, in four
 groups:
 
 | Group | Ecosystems |
 |---|---|
-| 🧑‍💻 Language registries | 🟥 npm · 🐍 PyPI · ☕ Maven · 🐹 Go · 🦀 crates · 🎼 Composer |
+| 🧑‍💻 Language registries | 🟥 npm · 🐍 PyPI · ☕ Maven · 🐹 Go · 🦀 crates · 🎼 Composer · 🟢 Conda |
 | 🐧 OS packages | 🍥 apt · 🎩 RPM · 🏔️ apk |
 | 🏗️ Containers and infra | 🐳 OCI · ⎈ Helm |
 | 🧰 CI and tooling | 🎬 GitHub Actions cache · 🌿 git and Git LFS · ✍️ Sigstore TUF · 🌐 Generic HTTP |
@@ -223,7 +223,7 @@ groups:
 Expand a group for what is cached and the one client setting that points at it.
 
 <details>
-<summary><b>🧑‍💻 Language registries</b> (6 ecosystems)</summary>
+<summary><b>🧑‍💻 Language registries</b> (7 ecosystems)</summary>
 
 | Ecosystem | What's cached | Point the client at it |
 |---|---|---|
@@ -233,6 +233,7 @@ Expand a group for what is cached and the one client setting that points at it.
 | 🐹 **Go modules** | `.info`, `.mod`, `.zip` and sumdb tiles (kept), lists and `@latest` (10 min); the checksum database proxied | `GOPROXY=https://cache.example.org/go` (no `,direct` needed) |
 | 🦀 **crates** | crate files (kept, `cksum`-verified), sparse index (1 min), `config.json` synthesised | `[source.crates-io] replace-with = "cache"` with `registry = "sparse+https://crates.cache.example.org/index/"` |
 | 🎼 **Composer** | dists (GitHub archives by commit from codeload; no API token), `packages.json` and `/p2/` (10 min) | `composer config -g repos.packagist composer https://composer.cache.example.org` |
+| 🟢 **Conda** | packages (kept, verified against their shard's sha256), shards (kept), repodata in every form (10 min), shard indexes (1 min); conda-forge, bioconda, `defaults` | `channel_alias: https://cache.example.org/conda` in `.condarc` (conda, mamba, micromamba); a `[mirrors]` entry for pixi |
 
 </details>
 
@@ -275,11 +276,11 @@ Not built yet, so not in the count above. The same plugin shape applies to each:
 feature and one registry line.
 
 <details>
-<summary><b>🔮 18 more ecosystems on the roadmap</b></summary>
+<summary><b>🔮 17 more ecosystems on the roadmap</b></summary>
 
 | Group | Planned |
 |---|---|
-| 🧑‍💻 Language registries | 🟢 Conda · 💎 RubyGems · 🔷 NuGet · 🎯 pub.dev · 💧 Hex · 🕊️ Swift · 📐 CRAN · 🔴 Julia · 🐪 CPAN · 🧱 Conan |
+| 🧑‍💻 Language registries | 💎 RubyGems · 🔷 NuGet · 🎯 pub.dev · 💧 Hex · 🕊️ Swift · 📐 CRAN · 🔴 Julia · 🐪 CPAN · 🧱 Conan |
 | 🐧 OS packages | 🏹 pacman · 😈 FreeBSD pkg · 🍺 Homebrew |
 | 🏗️ Containers and infra | 🌍 Terraform/OpenTofu · 🅰️ Ansible Galaxy · 🔪 Chef Supermarket |
 | 🧰 CI and tooling | 🛡️ Go vulnerability database · 🤗 Hugging Face Hub |
@@ -388,6 +389,7 @@ tested with real clients; each example is a complete, `check-config`-tested conf
 | 🐹 Go | [design: Go modules](docs/design.md#go-modules) | [go.toml](docs/examples/go.toml) |
 | 🦀 cargo | [design: crates](docs/design.md#crates) | [crates.toml](docs/examples/crates.toml) |
 | 🎼 Composer | [design: Composer](docs/design.md#composer) | [composer.toml](docs/examples/composer.toml) |
+| 🟢 conda, mamba, micromamba, pixi | [design: Conda](docs/design.md#conda) | [conda.toml](docs/examples/conda.toml) |
 | 🌿 git, Git LFS | [design: git](docs/design.md#git) | [git.toml](docs/examples/git.toml) |
 | 🎬 GitHub Actions | [design: GitHub Actions cache](docs/design.md#github-actions-cache) | [actions.toml](docs/examples/actions.toml) |
 | ⎈ helm (HTTP repositories) | [design: Helm chart repositories](docs/design.md#helm-chart-repositories) | [helm.toml](docs/examples/helm.toml) |
@@ -533,7 +535,7 @@ default build has them all), and configuration builds any number of instances of
 
 | Plugin kind | In the box |
 |---|---|
-| Protocols | oci, apt, rpm, apk, npm, pypi, maven, go, crates, composer, git, actions, tuf, helm, http |
+| Protocols | oci, apt, rpm, apk, npm, pypi, maven, go, crates, composer, conda, git, actions, tuf, helm, http |
 | Blob stores | fs, s3 |
 | Metadata stores | redb, postgres |
 | Coordination | in-process, postgres |

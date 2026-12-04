@@ -11,6 +11,7 @@
     feature = "proto-apk",
     feature = "proto-apt",
     feature = "proto-composer",
+    feature = "proto-conda",
     feature = "proto-crates",
     feature = "proto-git",
     feature = "proto-go",
@@ -84,6 +85,20 @@ type = "helm"
 hosts = ["cache.example.org"]
 path_prefix = "/helm/jetstack"
 upstream = "https://charts.jetstack.io"
+
+[[cache]]
+name = "conda"
+type = "conda"
+hosts = ["cache.example.org"]
+path_prefix = "/conda"
+upstream = "https://conda.anaconda.org"
+
+[[cache]]
+name = "anaconda"
+type = "conda"
+hosts = ["cache.example.org"]
+path_prefix = "/anaconda"
+upstream = "https://repo.anaconda.com"
 
 [[cache]]
 name = "tuf"
@@ -377,8 +392,8 @@ async fn every_setting_reads_as_the_readme_and_the_design_word_it() {
     assert_eq!(
         seen,
         [
-            "actions", "apk", "apt", "composer", "crates", "git", "go", "helm", "http", "maven",
-            "npm", "oci", "pypi", "rpm", "tuf"
+            "actions", "apk", "apt", "composer", "conda", "crates", "git", "go", "helm", "http",
+            "maven", "npm", "oci", "pypi", "rpm", "tuf"
         ],
         "every protocol in the box describes itself here"
     );
