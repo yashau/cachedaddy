@@ -1,0 +1,177 @@
+---
+title: Command line
+description: Every subcommand and flag of the cachedaddy binary, with its help output.
+sidebar:
+  order: 3
+---
+
+`cachedaddy` is one binary with subcommands. The definitions are in [crates/cachedaddy/src/main.rs](https://github.com/yashau/cachedaddy/blob/main/crates/cachedaddy/src/main.rs).
+
+| Command | What it does |
+|---|---|
+| `cachedaddy serve --config <file>` | Load the configuration and serve until SIGTERM or SIGINT. |
+| `cachedaddy check-config --config <file>` | Validate the configuration and print it resolved. |
+| `cachedaddy version` | Print the version. |
+| `cachedaddy hash-password` | Hash a password for a `static` auth principal. |
+| `cachedaddy new-token` | Make a token for a `static` auth principal. |
+| `cachedaddy meta export --config <file>` | Write the metadata store as a portable dump. |
+| `cachedaddy meta import --config <file> --input <dump>` | Read a dump into a new metadata store. |
+| `cachedaddy help [<command>]` | Print help; `-h` and `--help` work on every command. |
+
+Every command that reads a configuration applies the `CACHEDADDY_` environment overrides and reads `<key>_file` secrets, as `serve` does (see [configuration keys](/reference/configuration/overview)).
+
+## serve
+
+```text
+Usage: cachedaddy serve [OPTIONS] --config <CONFIG>
+```
+
+| Flag | Meaning |
+|---|---|
+| `--config <CONFIG>` | The configuration file. Required. |
+| `--log-format <LOG_FORMAT>` | The log format, overriding `[log] format`: `json` (one JSON object per line) or `pretty` (multi-line, for people). |
+| `--log-level <LOG_LEVEL>` | The log level, overriding `[log] level`, also on a reload: `debug`, `info`, `warning` (or `warn`), `error`, `trace`, or `tracing` filter directives. Checked as `[log] level` is. |
+| `--handover` | Take over from the process serving with this configuration's `[handover] socket`: it drains once this one is ready. Linux only. |
+
+Signals: SIGHUP reloads the configuration (a bad one is rejected and the running one stays); SIGTERM and SIGINT stop accepting and drain within `[shutdown] grace`. See [shutdown](/operations/shutdown) and [the configuration file](/configuration/file).
+
+## check-config
+
+```text
+Usage: cachedaddy check-config --config <CONFIG>
+```
+
+| Flag | Meaning |
+|---|---|
+| `--config <CONFIG>` | The configuration file. Required. |
+
+Prints the configuration on standard output as TOML: defaults filled in, environment overrides applied, secrets redacted (`"<redacted>"`, or `"<redacted, read from /path>"` for a secret read from a file). Warnings (allowed but probably unwise settings) go to standard error, as `warning: <key>: <message>`. On an invalid configuration it prints every problem, each at its key, and exits 1.
+
+```sh
+cachedaddy check-config --config /etc/cachedaddy/config.toml > resolved.toml
+```
+
+## version
+
+```text
+Usage: cachedaddy version
+```
+
+Prints `cachedaddy` and the version.
+
+## hash-password
+
+```text
+Usage: cachedaddy hash-password
+```
+
+Reads one line from standard input (the password, without its newline) and prints an Argon2id PHC string for a `static` principal's `password_hash`. Present in builds with the `auth-static` plugin (the default).
+
+```sh
+cachedaddy hash-password < password.txt
+```
+
+## new-token
+
+```text
+Usage: cachedaddy new-token
+```
+
+Prints a random token on the first line, for the client, and its SHA-256 on the second, for a `static` principal's `token_sha256`. Present in builds with the `auth-static` plugin.
+
+## meta export
+
+```text
+Usage: cachedaddy meta export [OPTIONS] --config <CONFIG>
+```
+
+| Flag | Meaning |
+|---|---|
+| `--config <CONFIG>` | The configuration file; its `[metadata]` names the store. Required. |
+| `--output <OUTPUT>` | The dump to write; `-` or absent is standard output. Never overwrites a file. |
+
+Offline: stop the server first. The counts of what was exported go to standard error.
+
+## meta import
+
+```text
+Usage: cachedaddy meta import --config <CONFIG> --input <INPUT>
+```
+
+| Flag | Meaning |
+|---|---|
+| `--config <CONFIG>` | The configuration file; the store is created at the path its `[metadata]` names. Required. |
+| `--input <INPUT>` | The dump to read; `-` is standard input. Required. |
+
+Never overwrites a store. With `meta export`, it moves the metadata between stores, such as from redb to PostgreSQL.
+
+```sh
+cachedaddy meta export --config old.toml --output metadata.dump
+cachedaddy meta import --config new.toml --input metadata.dump
+```
+
+## Help output
+
+The output of `cachedaddy --help`:
+
+```text
+An all-in-one, modular download cache
+
+Usage: cachedaddy <COMMAND>
+
+Commands:
+  serve          Load the configuration and serve until SIGTERM or SIGINT
+  check-config   Validate the configuration and print it resolved: defaults filled in, environment overrides applied, secrets redacted
+  version        Print the version
+  hash-password  Hash a client password for a `static` auth principal's `password_hash`: reads one line from standard input (the password, without its newline) and prints an Argon2id PHC string
+  new-token      Make a client token for a `static` auth principal: prints a random token on the first line, for the client, and its SHA-256 on the second, for `token_sha256`
+  meta           Move the metadata store through the portable dump (offline: stop the server first)
+  help           Print this message or the help of the given subcommand(s)
+
+Options:
+  -h, --help  Print help
+```
+
+The output of `cachedaddy serve --help`:
+
+```text
+Load the configuration and serve until SIGTERM or SIGINT
+
+Usage: cachedaddy serve [OPTIONS] --config <CONFIG>
+
+Options:
+      --config <CONFIG>
+          The configuration file
+
+      --log-format <LOG_FORMAT>
+          The log format, overriding `log.format`
+
+          Possible values:
+          - json:   One JSON object per line
+          - pretty: Multi-line, for people
+
+      --log-level <LOG_LEVEL>
+          The log level, overriding `log.level` (also on a reload): `debug`, `info`, `warning` (or `warn`), `error`, `trace`, or `tracing` filter directives
+
+      --handover
+          Take over from the process serving with this configuration's `[handover] socket`: it drains once this one is ready (Linux)
+
+  -h, --help
+          Print help (see a summary with '-h')
+```
+
+The output of `cachedaddy meta --help`:
+
+```text
+Move the metadata store through the portable dump (offline: stop the server first)
+
+Usage: cachedaddy meta <COMMAND>
+
+Commands:
+  export  Write the metadata store named by `[metadata]` as a dump. Never overwrites a file
+  import  Read a dump into a new metadata store at the path `[metadata]` names. Never overwrites a store
+  help    Print this message or the help of the given subcommand(s)
+
+Options:
+  -h, --help  Print help
+```

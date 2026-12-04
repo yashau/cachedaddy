@@ -1,4 +1,4 @@
-//! Rewritten documents (design.md, *The fetcher*, *Rewritten documents*): spooled and verified,
+//! Rewritten documents (the docs, *The fetcher*, *Rewritten documents*): spooled and verified,
 //! then read whole, decoded, rewritten and hashed as one piece of heavy work ([`super::heavy`]),
 //! stored, and their codings derived, all before the fetch's waiters are served. Once per fetch:
 //! a hit streams the stored bytes and a 304 renews the entry without touching them.
@@ -106,7 +106,7 @@ impl Inner {
         {
             drop(held);
             // Derived before the waiters are served, so a cold client gets a coding it accepts
-            // too; a document's codings take milliseconds (design.md, *Compression*).
+            // too; a document's codings take milliseconds (the docs, *Compression*).
             if coded {
                 self.derive(
                     &job.route,

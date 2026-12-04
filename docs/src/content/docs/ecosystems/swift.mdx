@@ -1,0 +1,114 @@
+---
+title: "Swift package registry"
+description: "A read-only pull-through cache of a Swift package registry as SwiftPM reads it."
+sidebar:
+  order: 23
+---
+
+`cachedaddy-proto-swift`, `type = "swift"`: a read-only pull-through cache of a Swift package
+registry as SwiftPM reads it (SE-0292; the Swift Package Registry Service specification, API
+version 1). It caches a registry, never a git host: packages are fetched as the source archives
+the registry publishes. Swift has no registry every client uses by default, so `upstream` is
+required; [examples/swift.toml](https://github.com/yashau/cachedaddy/blob/main/docs/examples/swift.toml) is a complete configuration, checked by
+`check-config` in the tests, with a public registry that needs no account (Tuist's, which serves
+the packages the Swift Package Index lists, its archives redirected to its object storage) and a
+private one.
+
+| Key | Default | Meaning |
+|---|---|---|
+| `upstream` | required | the registry, as `swift package-registry set` names it (`http` or `https`, a host, an optional path; no query, fragment or credentials) |
+| `list_ttl` | `10m` | how long a package's release list and an `/identifiers` lookup are fresh: a release is seen at most this late |
+| `release_ttl` | `1h` | how long a release's metadata is fresh: its body does not change once published, but a registry may withdraw a release, and its `Link` field names the latest one |
+| `negative_ttl` | `1m` | how long an upstream 404 or 410 is remembered; the core's `fetch.negative_ttl` overrides it |
+
+A private registry's token goes in the core's `fetch.headers` (`authorization = "Bearer <token>"`), sent to the upstream's origin only; a registry that redirects archives to its
+storage needs that host in `fetch.redirect_hosts`.
+
+**Clients.** SwiftPM's own setting, unchanged:
+- `swift package-registry set --global https://<cache>/swift` (without `--global`, for one
+  package), which writes `~/.swiftpm/configuration/registries.json` (`.swiftpm/configuration/`
+  in the package): `{"version": 1, "registries": {"[default]": {"url": "https://<cache>/swift"}}}`.
+  `--scope <scope>` sets it for one scope; a plain `http` URL needs `--allow-insecure-http`.
+- Packages named by identifier, `.package(id: "mona.LinkedList", from: "1.0.0")`, resolve through
+  it. Packages named by their source URL do with
+  `swift package resolve --replace-scm-with-registry` (or `swift build
+  --replace-scm-with-registry`), which asks `/identifiers?url=` for each.
+- With client auth: `machine cache.example.org login ci password $TOKEN` in `~/.netrc`, which
+  SwiftPM reads for registries and sends as `Basic` (a `login` of `token` is sent as `Bearer`).
+  `swift package-registry login` posts to the registry's `/login`, which a read-only cache
+  refuses; write `~/.netrc` instead.
+
+**Requests.** A scope is letters, digits and single inner hyphens (39 at most), a name letters,
+digits and single inner hyphens or underscores (100 at most), a version a semantic version's
+characters (`+` also as `%2B`); anything else is 404, and anything but `GET` and `HEAD` 405
+(publishing, login), never asked upstream. Scopes and names are case-insensitive (3.6): the key
+holds them in lowercase, the upstream request as the client spelled them. Each upstream request
+carries the `Accept` SwiftPM sends for it. A request naming an API version other than 1 in its
+`Accept` is 400.
+
+| Request | Class | Key | Upstream |
+|---|---|---|---|
+| `/<scope>/<name>[.json][?<query>]` | mutable (`list_ttl`), rewritten, compressible; stats group `scope.name` | `/<scope>/<name>`, the query kept (a registry's pages) | `<upstream>/<scope>/<name>[?<query>]` |
+| `/<scope>/<name>/<version>[.json]` | mutable (`release_ttl`), rewritten, compressible | `/<scope>/<name>/<version>` | the same path |
+| `/<scope>/<name>/<version>/Package.swift[?swift-version=<v>]` | immutable, rewritten, compressible | the path, with `swift-version` alone of the query | the same |
+| `/<scope>/<name>/<version>.zip` | immutable, verified | the path | the same, its redirects followed |
+| `/identifiers?url=<url>` | mutable (`list_ttl`), compressible; `url` required (400 without) | the path and `url` as written | the same |
+| `/availability` | synthesised: `200`, `Content-Version: 1` | | none |
+
+**Rewrites.** A registry names its own URLs in a release list's `releases.<version>.url` and in
+the `Link` field of a list (`latest-version`, the pages `next`, `prev`, `first`, `last`), of a
+release (`latest-version`, `successor-version`, `predecessor-version`) and of a manifest (an
+`alternate` for each version-specific manifest), absolute or relative to the document (one
+registry writes them relative to its origin). Each one below the upstream is pointed at the cache
+by the alias the client used; links elsewhere (the source repository, a sponsor page, a mirror)
+stay. A release list keeps every member, release and `problem` in order with its text as
+written, only its white space going; metadata and manifests keep their bodies byte for byte, so
+a release's `signing` (its signature, base64, and format) is served as the registry wrote it.
+SwiftPM follows `next` to the cache, and reads an alternate manifest's `filename` and
+`swift-tools-version`, which stay.
+
+**Integrity.** A source archive is verified against the `checksum` (SHA-256, hex) of the
+`source-archive` resource of its release's metadata (4.4.1), which the core reads beside the
+fetch (`Protocol::checksum_documents`), fetched through the cache when it is not cached
+(SwiftPM reads it before every archive, so it usually is); and against the answer's `Digest`
+field when it has one (`sha-256=`, base64, or hex as the specification's own example writes it).
+An archive that matches neither is never stored, and its client's body is cut short. SwiftPM
+checks the same checksum, and the archive's signature when it is signed, itself.
+
+**Fields.** Each answer keeps the registry's `Content-Version` (SwiftPM refuses a JSON answer or
+an unqualified manifest without `Content-Version: 1`), `Content-Disposition`, `Link`, an
+archive's `Digest` and a signed archive's `X-Swift-Package-Signature-Format` and
+`X-Swift-Package-Signature` (`Protocol::stored_fields`). An archive's `Link` (its `duplicate`
+mirrors) is served as the registry wrote it; SwiftPM does not read it. Errors the cache answers
+itself are problem details (RFC 7807, `application/problem+json`) with `Content-Version: 1`, as
+the specification has a registry answer them; a 404 the registry answered is served as it came,
+and SwiftPM reads it by its status.
+
+**Not done.** Publishing and login: the cache is read-only. A minimum release age: a release's
+`publishedAt` is optional and in its metadata only, one document per version, and the public
+registry above omits it. A denylist matches `scope.name` in lowercase and the version of an
+archive or manifest.
+
+**Checked against:** the Swift Package Registry Service specification
+(`Documentation/PackageRegistry/Registry.md` in swift-package-manager: the endpoints, `Accept`
+and `Content-Version`, scope and name rules, `releases`, `problem`, the `Link` relations,
+`resources[].checksum` and `signing`, the manifest's alternate links and `303`, the archive's
+`Digest`, signature fields and redirects, `/identifiers`); SwiftPM 6.4.3's sources
+(`RegistryClient`: the requests it sends and the `Content-Version` and `Content-Type` it checks,
+the `next` link it follows, the release `url` it does not read, `/availability`; the registry
+command's `set`, `--global`, `--scope`, `--allow-insecure-http`; `registries.json`; `~/.netrc`
+for registries); and a public registry's answers on 2026-12-04 (`tuist.dev/api/registry/swift`:
+links relative to its origin, archives by `303` to its object storage, no `publishedAt`).
+
+**On the test VMs** (`tests/e2e/swift.sh`, 2026-12-04, SwiftPM 6.4.3, Tuist's public registry; a
+project naming swift-argument-parser, swift-log, swift-collections and swift-algorithms by
+identifier, which brings swift-numerics by its source URL): a resolve straight from the registry
+took 14.1 s; through an empty cache 11.6 s (21 requests, 26 upstream: each object once and each
+archive's redirect, 7 MB), warm 2.8 s with nothing fetched upstream. Both wrote the direct run's
+`Package.resolved` (every pin a registry release, no repository cloned) and recorded the same
+checksum for every archive and manifest; the project built and ran. A package named only by its
+source URL resolved through the cache's `/identifiers` as a registry release. 16 resolves at once
+on an empty store took 12.0 s: 336 requests, 21 objects fetched once each (26 upstream requests),
+269 joined a fetch under way, and each run's pins and checksums equal the direct run's. A
+release's checksum through the cache equalled the registry's and its archive's SHA-256 both ways;
+an alternate manifest's `Link` named the cache and the manifest it names equalled the registry's.

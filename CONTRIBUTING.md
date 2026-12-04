@@ -1,7 +1,8 @@
 # Contributing to cachedaddy
 
 Thank you for helping. [AGENTS.md](AGENTS.md) holds the same rules for coding agents; where the two
-disagree, AGENTS.md applies. Read [docs/design.md](docs/design.md) before changing the architecture.
+disagree, AGENTS.md applies. Read the docs' [Concepts and design](docs/src/content/docs/concepts/overview.mdx)
+pages before changing the architecture.
 
 ## Setting up
 
@@ -82,8 +83,9 @@ A cache that slows its clients is a bug. For changes to the serve, fetch or stor
 - Branch from the latest `main` (from a fork if you cannot push) and open a PR. Never push to
   `main`; never `--no-verify`. PRs are merged with a merge commit, only when CI is green.
 - No compatibility shims or deprecation windows until the first release.
-- A change in behaviour updates [docs/design.md](docs/design.md) (and the README, where it describes
-  the behaviour) in the same PR.
+- A change in behaviour updates the documentation's pages on it (in `docs/src/content/docs/`: the
+  concept, the ecosystem, the configuration key, metric or flag in `reference/`) and the README, where it
+  describes the behaviour, in the same PR. `mise run docs:dev` serves the site as you edit.
 - Docs and examples describe the general case: never a particular deployment's names, hosts,
   numbers or history. Use `example.org`-style names.
 

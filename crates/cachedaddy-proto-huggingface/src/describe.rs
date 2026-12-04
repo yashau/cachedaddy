@@ -1,4 +1,4 @@
-//! How clients use a Hugging Face Hub cache (design.md, *Hugging Face Hub*).
+//! How clients use a Hugging Face Hub cache (the docs, *Hugging Face Hub*).
 
 use cachedaddy_api::{ApiPath, ClientBase, ClientSetting, Description};
 
@@ -6,7 +6,7 @@ pub(crate) fn describe(base: &ClientBase) -> Description {
     let url = base.url();
     Description {
         title: "Hugging Face Hub".to_owned(),
-        reference: "hugging-face-hub",
+        reference: "ecosystems/huggingface",
         clients: vec![ClientSetting::new(
             "huggingface_hub, the hf CLI, transformers, sentence-transformers",
             format!("HF_ENDPOINT={url}"),

@@ -1,0 +1,148 @@
+---
+title: Metrics and access lines
+description: Every metric cachedaddy emits, with its type, unit and attributes, and the fields of the access line.
+sidebar:
+  order: 4
+---
+
+cachedaddy's metrics are OpenTelemetry instruments. The admin listener's `/metrics` serves them in the Prometheus format, and an `otlp` exporter that takes `metrics` pushes the same instruments. See [observability](/operations/observability) for how to use them.
+
+## Names in Prometheus
+
+`/metrics` uses the standard OpenTelemetry-to-Prometheus translation: dots become underscores, the unit is added as a suffix (`By` as `_bytes`, `s` as `_seconds`), and counters end in `_total`. So `http.server.request.duration` is `http_server_request_duration_seconds`, and `cachedaddy.upstream_bytes` is `cachedaddy_upstream_bytes_bytes_total`. Each series also carries `otel_scope_name="cachedaddy"`, and a `target_info` gauge holds the resource (`service_name="cachedaddy"` and its version).
+
+On Linux, the same registry holds the Prometheus client's process metrics, such as `process_cpu_seconds_total`, `process_resident_memory_bytes`, `process_virtual_memory_bytes`, `process_open_fds`, `process_max_fds`, `process_threads` and `process_start_time_seconds`.
+
+A series appears once something was recorded in it. Attributes named `cache` and `ecosystem` are the cache's `name` and `type`.
+
+## HTTP
+
+| Metric | Type | Unit | Attributes | Meaning |
+|---|---|---|---|---|
+| `http.server.request.duration` | histogram | s | `http.request.method` (`_OTHER` for unknown methods), `http.response.status_code`, `url.scheme`, `network.protocol.version`, `error.type` (the status for a 5xx; `client_gone`, with no status, when the client left before the response head); for a routed request also `server.address` (the cache host), `cache`, `ecosystem` | Each client request, recorded when its response body ends, so it covers the whole transfer. |
+| `http.client.request.duration` | histogram | s | `http.request.method`, `url.scheme`, `server.address`, `server.port` (when the URL has one), `http.response.status_code`, `cache`, `ecosystem`, `error.type` (`connect`, `request`, `timeout`, `body`, `cancelled`, or the 5xx status) | Each upstream call, to its response head, or for a body that is fetched, to its end. |
+
+Both histograms use the bucket boundaries 0.005, 0.01, 0.025, 0.05, 0.075, 0.1, 0.25, 0.5, 0.75, 1, 2.5, 5, 7.5, 10, 30, 60, 300 and 1800 seconds.
+
+## Requests
+
+Each has `cache` and `ecosystem`. These counters count clients' requests only, so a hit ratio from them is the clients'.
+
+| Metric | Type | Unit | Meaning |
+|---|---|---|---|
+| `cachedaddy.hits` | counter | | Served from storage while fresh. |
+| `cachedaddy.misses` | counter | | Fetched upstream with nothing usable stored. |
+| `cachedaddy.revalidations` | counter | | A stale entry asked upstream again. |
+| `cachedaddy.not_modified` | counter | | Revalidations answered 304, the entry renewed. |
+| `cachedaddy.stale` | counter | | A stale copy served because upstream failed. |
+| `cachedaddy.revalidate_timeouts` | counter | | A stale copy served because its revalidation took longer than `fetch.revalidate_timeout`. |
+| `cachedaddy.coalesced` | counter | | Requests that joined another request's fetch. |
+| `cachedaddy.negative_hits` | counter | | Answered from a remembered upstream 404 or 410. |
+| `cachedaddy.bytes_served` | counter | By | Response body bytes sent to a cache's clients. |
+| `cachedaddy.lookups` | counter | | Documents the cache read for another request, by `kind` (`dependency`, `release_time`, `checksum`) and `result` (`hit`, `miss`, `coalesced`, `negative`, `stale`, `revalidation`, `not_modified`, `revalidate_timeout`). |
+| `cachedaddy.auth` | counter | | Requests to a cache with `auth` schemes, by `result` (`allowed`, `missing`, `refused`, `limited`), `scheme` when one decided, and `principal` for a principal named in the configuration. |
+
+## Upstreams
+
+| Metric | Type | Unit | Attributes | Meaning |
+|---|---|---|---|---|
+| `cachedaddy.upstream_bytes` | counter | By | `cache`, `ecosystem` | Body bytes received from upstreams. |
+| `cachedaddy.upstream.holds` | counter | | `cache`, `origin`, `status`, `cause` (`status` for a 429, a 503 with `Retry-After` or a 403 that is a rate limit; `headers` for rate-limit fields that said nothing was left) | Holds started on an upstream origin. |
+| `cachedaddy.upstream.rate_limit.remaining` | gauge | | `cache`, `origin`, `source` (`headers` or `budget`) | The requests an upstream origin has left, by its last answer's rate-limit fields or the cache's request budget. |
+| `cachedaddy.upstream.budget_spent` | counter | | `cache`, `origin` | Requests not sent upstream because the cache's request budget for the origin was spent. |
+| `cachedaddy.held` | counter | | `cache`, `ecosystem` | Requests answered 503 with `Retry-After` because every upstream was held and nothing stale could be served. |
+| `cachedaddy.verification_failures` | counter | | `cache`, `ecosystem` | Fetched bodies refused for a wrong digest or size. |
+| `cachedaddy.upstream.redirects_refused` | counter | | `cache`, `ecosystem` | Upstream redirects refused because their host is not in `fetch.redirect_hosts`. The host is in the warning log line, not an attribute. |
+| `cachedaddy.forwarded` | counter | | `cache`, `ecosystem`, `result` (`answered` with the upstream's `status`, `unreachable`, `failed_fast`) | Requests sent upstream with the client's own credential (the Actions cache's artifact calls). |
+
+See [upstreams that slow the cache down](/concepts/fetcher/slow-down).
+
+## Storage and policies
+
+| Metric | Type | Unit | Attributes | Meaning |
+|---|---|---|---|---|
+| `cachedaddy.disk_full` | counter | | `cache`, `ecosystem`, `stage` (`spool`, `blob`) | Writes that found the disk full; each failed its commit and woke the evictor. |
+| `cachedaddy.writes_refused` | counter | | `cache`, `ecosystem`, `stage` (`spool`, `blob`) | Writes refused before they started, for want of room above the evictor's free-space mark. |
+| `cachedaddy.variants` | counter | | `cache`, `ecosystem`, `coding` (`zstd`, `br`, `gzip`) | Coded variants of a compressible document derived and stored. |
+| `cachedaddy.min_age.withheld` | counter | | `cache`, `ecosystem`, `what` (`version`, `artefact`, `listing`), `mode` (`enforce`, `report`) | What a minimum release age held back, or in `report` mode would have. |
+| `cachedaddy.denied` | counter | | `cache`, `ecosystem`, `what` | What a denylist held back, counted as `cachedaddy.min_age.withheld` counts it. |
+| `cachedaddy.actions.uploads_gone` | counter | | `cache`, `reason` (`committed`, `replaced`, `expired`, `incomplete`) | Requests to an Actions cache upload that was not there. |
+| `cachedaddy.actions.reservations_refused` | counter | | `cache`, `reason` (`repository`, `cache`) | Reservations refused while uploads in progress held their cap. |
+
+## Eviction
+
+| Metric | Type | Unit | Attributes | Meaning |
+|---|---|---|---|---|
+| `cachedaddy.evictions` | counter | | `cache`, `ecosystem`, `reason` (`idle-age`, `max-size`, `repository-size`, `budget`, `disk-full`, `missing-blob`) | Entries evicted. |
+| `cachedaddy.storage.used` | gauge | By | `cache`, `ecosystem`; none for the total | Bytes stored per cache (each blob it refers to, in full even when shared) and in total (each blob once, orphans included). |
+| `cachedaddy.orphans.pending` | gauge | By | none | Bytes of blobs no entry refers to, waiting out their grace. |
+| `cachedaddy.orphans.grace` | gauge | s | none | The grace in effect at the last sweep: the configured one, or after an early sweep the age of the youngest orphan it deleted. |
+| `cachedaddy.orphans.deleted` | counter | | none | Blobs the sweep deleted. |
+| `cachedaddy.orphans.early_sweeps` | counter | | `trigger` (`free-space`, `disk-full`) | Sweeps that deleted orphans before their full grace. |
+| `cachedaddy.orphans.deleted_early` | counter | By | none | Bytes of orphans deleted before their full grace. |
+| `cachedaddy.reconciled` | counter | | `result` (`stray-blob`, `missing-blob`) | What startup reconciliation found. |
+
+The gauges are recorded at the end of every evictor pass. See [eviction](/concepts/eviction/overview).
+
+## Replicas
+
+| Metric | Type | Unit | Attributes | Meaning |
+|---|---|---|---|---|
+| `cachedaddy.replica.streams` | counter | | `cache`, `ecosystem`, `result` (`complete`, `cut`) | Fetches another replica led, streamed from its internal endpoint while in flight. |
+| `cachedaddy.replica.fallbacks` | counter | | `cache`, `ecosystem`, `reason` (`no_endpoint`, `unreachable`, `refused`, `not_in_flight`) | Fetches another replica led that waited for its commit instead of streaming. |
+| `cachedaddy.replica.refusals` | counter | | `reason` (`malformed`, `signature`, `expired`, `replayed`, `busy`) | Requests the internal listener refused. |
+
+See [replicas](/concepts/replicas).
+
+## TLS and certificates
+
+| Metric | Type | Unit | Attributes | Meaning |
+|---|---|---|---|---|
+| `cachedaddy.tls.handshakes` | counter | | `listener`, `group` | TLS handshakes a listener completed, by key exchange group. |
+| `cachedaddy.tls.refused` | counter | | `listener` | Handshakes a listener refused for want of a shared group: under `pq-only`, clients without X25519MLKEM768. |
+| `cachedaddy.tls.client.handshakes` | counter | | `client` (such as `upstream`, `replica`, `s3`, `acme`, `exporter`, `dns-cloudflare`), `host`, `group` | Outbound handshakes; a classical group is a fallback from X25519MLKEM768. |
+| `cachedaddy.tls.client.refused` | counter | | `client`, `host` | Outbound handshakes refused under `pq-only`: the server offers no X25519MLKEM768. |
+| `cachedaddy.acme.orders` | counter | | `certificate`, `result` (`issued`, `failed`) | Certificate orders finished. |
+| `cachedaddy.acme.failures` | gauge | | `certificate` | Failed orders in a row since the certificate's last issuance. |
+| `cachedaddy.certificate.not_after` | gauge | s | `certificate` | When the certificate served expires, in seconds since the Unix epoch. |
+
+See [post-quantum key exchange](/network/post-quantum) and [ACME](/network/acme).
+
+## Exporters
+
+These exist only when an `[[exporter]]` is configured.
+
+| Metric | Type | Unit | Attributes | Meaning |
+|---|---|---|---|---|
+| `cachedaddy.exporter.exported` | counter | | `exporter`, `signal` | Signals the exporters sent and their endpoints took. |
+| `cachedaddy.exporter.dropped` | counter | | `exporter`, `signal`, `reason` (`queue_full`, `failed`, `shutdown`) | Signals dropped. |
+| `cachedaddy.exporter.access_filtered` | counter | | `exporter` | Access lines an exporter's `access` setting left out. |
+
+## Access line
+
+Each request writes one access line, target `cachedaddy::access`, when its response body ends (or when the client leaves). In JSON format its fields are:
+
+| Field | Meaning |
+|---|---|
+| `method` | The request method. |
+| `host` | The `Host` it was sent to. |
+| `path` | The path, without the query (which may hold tokens). |
+| `status` | The response status; absent when the client left before the response head. |
+| `bytes` | Body bytes sent. |
+| `complete` | `false` when the body failed or the client left before its end. |
+| `duration_ms` | The whole request, to the body's end, in milliseconds. |
+| `cache` | The cache's name; empty for an unrouted request. |
+| `result` | What happened; see below. |
+| `upstream_ms` | Time to the upstream response head; absent when upstream was not asked. |
+| `key` | The entry's key, for a cached answer. |
+| `fetched_at_ms` | When the entry served was fetched, in milliseconds since the epoch; absent for one streamed from its own fetch. |
+| `stale_fetched_at_ms` | When the stale entry a fetch revalidated was fetched; absent for a first fetch. |
+| `min_age` | What a minimum release age did: `filtered` or `withheld`. |
+| `min_age_held` | How many versions it held back. |
+| `principal` | Who the cache's auth schemes allowed; absent otherwise. |
+| `client` | The client's address, after trusted forwarded headers. |
+| `trace_id` | The incoming W3C `traceparent`'s trace id when valid, else a fresh one. |
+
+`result` is the handler's outcome: `hit`, `miss`, `revalidated`, `stale`, `coalesced`, `negative`, `pass`, `synthesised`, `filtered`, `withheld` or `error`. For a request the router answers itself it is `no_route`, `not_allowed`, `forbidden`, `unauthorized`, `limited`, `rejected`, `unavailable`, `docs` or `error`. It is `client_gone` when the client left before the response head (a line with no `status`), and `unknown` from a handler that does not say.
+
+Which access lines are logged follows `[log] level` and `[log] access`; which an exporter ships follows its `access` key (see [observability keys](/reference/configuration/observability)).

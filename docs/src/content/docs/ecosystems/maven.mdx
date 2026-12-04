@@ -1,0 +1,147 @@
+---
+title: "Maven"
+description: "A read-only pull-through cache of a repository in the Maven 2 layout, for Maven and Gradle."
+sidebar:
+  order: 4
+---
+
+`cachedaddy-proto-maven`, `type = "maven"`: a read-only pull-through cache of one repository in
+the Maven 2 layout, Maven Central (`https://repo.maven.apache.org/maven2`) by default (R5).
+Another repository (the Gradle plugin portal, Google's, JitPack, a vendor's, a SNAPSHOT
+repository) is another cache, under its own path prefix; any number run side by side. A cache
+never asks a second repository for what the first lacks (R17): build tools list their
+repositories and ask each in turn themselves. [examples/maven.toml](https://github.com/yashau/cachedaddy/blob/main/docs/examples/maven.toml) runs
+Central, the plugin portal, Google's repository and a SNAPSHOT repository.
+
+**Layout.** An artefact is `<groupId as directories>/<artifactId>/<baseVersion>/<artifactId>-<version>[-<classifier>].<extension>`;
+checksum files (`.md5`, `.sha1`, `.sha256`, `.sha512`) and signatures (`.asc`, and their
+checksums) sit beside the file they are of.
+
+| Path | Class |
+|---|---|
+| a file of a release version (jar, pom, `.module`, aar, `-sources.jar`, `-javadoc.jar`, any classifier and extension), its checksums and signature | immutable |
+| a file of a SNAPSHOT version (a base version ending in `SNAPSHOT`, any case, as Maven's `ArtifactUtils.isSnapshot`; the file `<artifactId>-<base>SNAPSHOT...` or `<artifactId>-<base><yyyyMMdd.HHmmss>-<build>...`), its checksums and signature | mutable, `snapshot_ttl` (`10m`) |
+| `maven-metadata.xml` at the group level (plugin prefixes), the artifact level (versions) and a SNAPSHOT's version level, and its checksums | mutable, `metadata_ttl` (`10m`) |
+| `archetype-catalog.xml` and `.meta/prefixes.txt` (Maven Resolver's prefix filter) at the root, and their checksums | mutable, `metadata_ttl` |
+| anything else: a file that is not its directory's artefact, a directory listing, the Nexus index | 404 without asking upstream (`layout = "strict"`), or mutable `metadata_ttl` (`layout = "permissive"`) |
+
+GET and HEAD only; `PUT` (`mvn deploy`) and `POST` are 405 (R43). With `versions = "release"`
+a SNAPSHOT's files and version-level metadata are 404 without asking upstream, and with
+`"snapshot"` a release's files, as Nexus's version policy does. The query is left out of the key
+and of the upstream request: no client sends one and no repository's file depends on one. A path
+is decoded once (`%2B` and `+` are one file) and sent upstream with each segment encoded where
+RFC 3986 requires it; a `.` or `..` segment, an empty one, an encoded `/`, `\` or NUL, a raw `\`
+or an escape that is not UTF-8 is 400. The stats group is `<groupId>:<artifactId>`.
+
+**Checksums and verification.** Every file is stored and served as upstream sent it, checksum
+files and signatures included (R21). Central answers every file with `x-checksum-sha1` and
+`x-checksum-md5`; Artifactory adds `x-checksum-sha256`; Nexus 2 names the SHA-1 in its `ETag`
+(`{SHA1{...}}`). These fields are stored with the entry and replayed (`x-checksum-sha1`, `-md5`,
+`-sha256`, `-sha512`, and Google Cloud Storage's `x-goog-meta-checksum-sha1` and `-md5`); the
+`ETag` the core replays anyway. Maven Resolver's "smart checksums" (on by default) check a
+download against `x-checksum-sha1`/`-md5` or the Nexus `ETag` and then skip fetching the `.sha1`
+file; Gradle reads `x-checksum-sha1` (or the Nexus `ETag`) before fetching `.sha1` to match a
+file it already has. An artefact is verified against every digest the repository gives for it:
+its answer's `x-checksum-sha1` (Central sends it with every file), `-sha256` (Artifactory) and
+`-sha512` (`Protocol::answer_checksums`, each only if it reads as a digest of its own algorithm),
+and a release artefact also against the first of its `checksum_files` (on Maven Central by
+default `.sha512`, elsewhere none unless set) the repository has, fetched through the cache beside it on a miss (`Protocol::checksum_documents`,
+fetched: see [*The fetcher*](/concepts/fetcher/overview), [*Checksum documents*](/concepts/fetcher/fetching); a file holding the hex alone, `sha256sum`'s
+`<hex>  <file>` or BSD's `SHA256 (<file>) = <hex>`, counting only in the algorithm of its
+extension). The file is so the entry a client asking for it next gets, and a missing one (a 404)
+is remembered for `negative_ttl` and never fails the artefact. A mismatch is stored nowhere and
+every client gets an aborted body. MD5 is not checked. Central's requirements make `.md5` and
+`.sha1` mandatory and `.sha256` and `.sha512` optional; many artefacts published lately have
+both (guava 33.5.0, jackson-core 2.20.1, JUnit 6.0.0, micrometer 1.16.0), others neither
+(spring-boot 4.0.0, maven-core 4.0.0-rc-5, guava 33.3.1), and Central names neither in its
+answers' fields. So on Central `.sha512`, the strongest, is fetched by default, and on an
+artefact without one costs a 404 (one request, remembered). Another repository checks none
+(the owner's decision, 2026-11-30) unless its cache sets `checksum_files`, since a repository's checksum files need not match its
+own files: the Gradle plugin portal serves plugin marker POMs it makes itself (Spring Boot's
+`org.springframework.boot.gradle.plugin-4.0.10.pom`, 682 bytes, its `.sha1` matching) but answers
+their `.sha256` and `.sha512` with a 303 to Central's, which are of the different POM Central
+holds under that name; checked against it, every Gradle build applying the plugin failed (seen
+on the test VMs). Google's repository publishes `.sha256` for every file: `["sha256"]`. A SNAPSHOT's files are not checked against their
+files: a repository may replace them between the artefact's fetch and its checksum file's, each
+fresh for its own TTL, and the artefact would fail against an older file. On the test VMs
+(`tests/e2e/maven.sh`), Apache's Maven 3.9.12 resolving a Spring Boot application (865 files)
+through the cache made 875 requests and asked for no `.sha1`; Ubuntu's `maven` package of the
+same version, which ships without Maven Resolver's HTTP transporter and falls back to Wagon (it
+reads no checksum fields), made 1750, a `.sha1` for every file. Gradle 9.8 asked for no `.sha1`
+either: it sent `HEAD`s for the files it already had from the plugin portal and took the
+replayed `x-checksum-sha1` for them. Neither asks for a `.sha256` or `.sha512` (Maven 3.9.12 and
+Gradle 9.8.2 through the cache, 2026-11-30), so the cache's own check is the only one against
+them. Its cost on the same resolve, on an empty cache each time (three runs each, alternating):
+a median of 21.8 s (20.2 to 22.0) with Central's default `.sha512` fetched beside each
+artefact, against 18.7 s (18.2 to 19.2) with `checksum_files = []`, and 1740 upstream requests
+against 875; warm, none either way. Sixteen parallel cold resolves still fetched each object
+and each `.sha512` once.
+
+**Metadata checksums.** `maven-metadata.xml` and its `.sha1` are two entries, each fresh for
+`metadata_ttl`, so across an upstream change a client can get the new metadata with the old
+`.sha1` for up to one TTL. The replayed `x-checksum-sha1` always matches the metadata it comes
+with, so Maven, which reads it first, does not ask for the `.sha1` at all.
+
+**Settings.**
+
+| Key | Default | Meaning |
+|---|---|---|
+| `upstream` | `https://repo.maven.apache.org/maven2` | the repository's root (`http` or `https`; credentials go in `fetch.headers`, sent only to its origin), or a list of mirrors of that one repository, tried in order on a connect error, a timeout or a 5xx |
+| `metadata_ttl` | `10m` | `maven-metadata.xml`, its checksums, the root's catalog and prefix file |
+| `snapshot_ttl` | `10m` | a SNAPSHOT version's files |
+| `negative_ttl` | `2m` | an upstream 404 or 410; the core's `fetch.negative_ttl` overrides it |
+| `versions` | `mixed` | `mixed`, `release` or `snapshot` |
+| `layout` | `strict` | `strict` or `permissive` |
+| `checksum_files` | `["sha512"]` on Maven Central (every upstream `repo.maven.apache.org/maven2` or `repo1.maven.org/maven2`), else `[]` | the checksum files (`sha512`, `sha256`, `sha1`) a release artefact is verified against, tried in order on its miss, the first the repository has counting; `[]` for none. Google's repository publishes `.sha256` alone: `["sha256"]` |
+
+A repository that redirects (the plugin portal answers with 303 to `plugins-artifacts.gradle.org`
+or to Central; `maven.google.com` with 301 to `dl.google.com`) needs those hosts in
+`fetch.redirect_hosts`; the result is kept under the cache's own URL.
+
+**Clients**, with only the repository URL changed (`https://cache.example.org/maven2`):
+
+| Client | Setting |
+|---|---|
+| Maven | a `<mirror>` in `~/.m2/settings.xml`: `<mirrorOf>central</mirrorOf>` for Central alone, `*` for every repository a build names, `<url>` the cache |
+| Gradle | `repositories { maven { url = uri("<url>") } }` in the build (or once in `settings.gradle(.kts)`'s `dependencyResolutionManagement`); plugins through `pluginManagement { repositories { maven { url = uri("<plugin portal cache>") } } }` in `settings.gradle(.kts)`. A plain `http` cache also needs `isAllowInsecureProtocol = true` |
+| sbt | `~/.sbt/repositories` with `[repositories]`, `local`, `cache: <url>`, and `-Dsbt.override.build.repos=true` so builds' own resolvers are ignored (not tested) |
+| coursier | `COURSIER_REPOSITORIES="ivy2Local\|<url>"` (`\|`-separated, the `-r` syntax; not tested) |
+
+The mirror, in `settings.xml`'s `<mirrors>`:
+
+```xml
+<mirror>
+  <id>cache</id>
+  <mirrorOf>central</mirrorOf>
+  <url>https://cache.example.org/maven2</url>
+</mirror>
+```
+
+**Choices.** One repository per cache, rather than one cache answering for several under
+sub-paths: the core's router already gives every cache its prefix, and a cache that tried a
+second repository on a 404 would fall back behind the client's back (R17). Strict layout by
+default, as Nexus's strict layout policy: a mistyped or odd path costs no upstream call, and a
+mutable file can never be kept as immutable. SNAPSHOT files are mutable even when timestamped,
+as R5 says: a repository may delete or rebuild them. A 404 is remembered for two minutes: long
+enough that a Gradle build asking several repositories for each module asks each once, short
+enough that a release published while builds run shows up within two.
+
+**Checked** on 2026-11-29: Maven's repository layout reference (paths, `baseVersion` against the
+timestamped `version` of a deployed SNAPSHOT) and its repository metadata reference (the three
+levels and what each holds); Maven's `ArtifactUtils.isSnapshot` and `Artifact.VERSION_FILE_PATTERN`;
+Central's publishing requirements (`.md5` and `.sha1` required, `.sha256` and `.sha512` optional,
+an `.asc` per file, no SNAPSHOT versions); Maven Resolver 1.9's HTTP transporter (`Cache-Control:
+no-cache, no-store` and `Pragma: no-cache` on every request, `Range` with `If-Unmodified-Since`
+to resume) and checksum extractors (`x-checksum-sha1`/`-md5` "Central style", Google's
+`x-goog-meta-checksum-*`, the Nexus 2 `ETag`), and `ChecksumValidator` (provided, then included,
+then external checksums); Gradle's `HttpResponseResource` (`X-Checksum-Sha1`, the Nexus `ETag`),
+`DefaultCacheAwareExternalResourceAccessor` (`HEAD`, then `.sha1` only when it has a candidate
+file) and its dependency caching docs; sbt's proxy repository docs; coursier's
+`COURSIER_REPOSITORIES`; Nexus OSS's Maven proxy (strict layout policy, its path parser, version
+policy, a cache controller of its own for metadata) and Reposilite's mirror service (in-flight
+fetches coalesced, a metadata max age, hosts tried in order on a 404). Answers checked with
+`HEAD`: repo.maven.apache.org (`x-checksum-sha1`/`-md5` on every file, no `.sha256` or `.sha512`
+for guava 33.3.1 or spring-boot 4.0.0, `.meta/prefixes.txt` and `archetype-catalog.xml`
+present), plugins.gradle.org/m2 (303s, `x-checksum-sha1` on metadata), maven.google.com (301 to
+dl.google.com, `.sha256` files, no checksum fields), repo.spring.io (Artifactory:
+`x-checksum-sha256`), repository.apache.org (Nexus 2: `ETag: "{SHA1{...}}"`).

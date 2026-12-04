@@ -52,7 +52,7 @@ impl Default for Admin {
     }
 }
 
-/// `[internal]`: the listener other replicas stream in-flight fetches from (design.md,
+/// `[internal]`: the listener other replicas stream in-flight fetches from (the docs,
 /// *Coalescing*, *Streaming between replicas*), never a client listener. Off unless configured;
 /// only for replicas (`[coordination] type = "postgres"`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -317,7 +317,7 @@ impl Default for Spool {
     }
 }
 
-/// `[docs]`: the documents a deployment serves about itself, each on by default (design.md,
+/// `[docs]`: the documents a deployment serves about itself, each on by default (the docs,
 /// *Self-description*). Applied by a reload on the client listeners; the admin listener reads it
 /// at start, as the rest of `[admin]`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

@@ -1,0 +1,36 @@
+---
+title: "Protocol modules"
+description: "What a protocol module supplies, and the ecosystems cachedaddy caches."
+sidebar:
+  order: 2
+---
+
+A module supplies: its configuration section; request parsing into key and class; freshness
+defaults; optional synthesised or rewritten documents; optional digest expectations; and its
+grouping for stats (package, image, module...). Defaults below are configurable per cache.
+
+| Module | Immutable | Mutable (default TTL) | Synthesised or rewritten |
+|---|---|---|---|
+| oci | blobs and manifests by digest | tags (10 min, revalidated with `HEAD`), tag lists and referrers (10 min) | `/v2/`; digests preserved (see [*OCI registries*](/ecosystems/oci)) |
+| apt | `pool/` files, `by-hash` indexes (a SHA-256 one verified) | `InRelease`, `Release`, indexes by name (2 min, each index never older than its release), fetched whole, ordered upstream failover | none |
+| rpm | packages; `repodata/` files named by checksum (each `repodata/` file verified against `repomd.xml`) | `repomd.xml` (2 min), its signature (planned from it, one per `repomd.xml`), metadata by a plain name (never older than its `repomd.xml`), ordered upstream failover | none |
+| npm | tarballs | packuments, version documents, dist-tags, signing keys, attestations (30 min, ETag) | tarball URLs (see *npm*) |
+| pypi | files and their metadata, verified by the page's sha256 | project pages (10 min), the project list (1 day) | file links to the cache, every other byte (fragments, `data-*`, upload times) kept (see [*PyPI*](/ecosystems/pypi)) |
+| maven | release artefacts and checksums | `maven-metadata.xml`, SNAPSHOT files (10 min); 404s (2 min) | none |
+| go | canonical `.info/.mod/.zip`, sumdb tiles and lookups | lists, `@latest`, queries, sumdb `latest` (10 min); 404s (1 min) | `/sumdb/<name>/supported` (see [*Go modules*](/ecosystems/go)) |
+| crates | crate files, verified by the `cksum` in their path | `config.json`, index files (1 min) | `config.json` rewritten (`dl`, `api`; see *crates*) |
+| composer | dists (GitHub archives by commit, from codeload; others verified by their `shasum`), asked of the cache as the preferred dist mirror and planned from `/p2/` | `packages.json`, `/p2/`, filter lists (10 min); 404s (1 min) | `packages.json`, with the cache as dist mirror (see [*Composer*](/ecosystems/composer)) |
+| rubygems | gems (verified by their info file's `checksum`), gemspecs | `/info/<gem>` (1 min); `/versions`, `/names`, the Marshal indexes (5 min); all served by range, never coded | none (see [*RubyGems*](/ecosystems/rubygems)) |
+| swift | release manifests, source archives (verified by their release metadata's `checksum`) | release lists and `/identifiers` (10 min), release metadata (1 h); 404s (1 min) | release lists' `url`s and the `Link` field pointed at the cache; `/availability` (see [*Swift package registry*](/ecosystems/swift)) |
+| apk | packages | `APKINDEX.tar.gz` (2 min), ordered upstream failover | none |
+| git | none: a pack for wants and no haves is keyed by its request, mutable (1 h, see *git*) | `info/refs`, v2 `ls-refs` (1 min); clone-shaped packs (1 h); other `upload-pack` requests forwarded | none |
+| actions | committed entries (written by CI, never refetched; see [*GitHub Actions cache*](/actions-cache/overview)) | none | twirp answers and signed URLs; job tokens verified |
+| tuf | metadata by version (`<N>.root.json`, a consistent snapshot's `<N>.<role>.json`), hashed targets (verified by the digest in their name) | `timestamp.json`, files by a plain name, never older than the timestamp (1 min); 404s (1 min) | none (see [*TUF repositories*](/ecosystems/tuf)) |
+| huggingface | a file at a commit (verified by its LFS SHA-256); a file at a branch or tag is planned from its revision's commit | repository information, revisions, refs and file listings (1 min) | a file listing without Xet hashes, its next page's `Link` at the cache (see [*Hugging Face Hub*](/ecosystems/huggingface)) |
+| nuget | `.nupkg` (verified by the SHA-512 nuget.org's storage names), `.nuspec`, READMEs | the service index (1 h); version lists, registration documents, vulnerability data (10 min); search passed through; 404s (1 min) | the service index, registration documents and the vulnerability index, their links pointed at the cache (see [*NuGet*](/ecosystems/nuget)) |
+| terraform | provider packages (verified by their download document's `shasum`), module archives | version listings (10 min), a version's download documents, `<version>.json` and module locations (24 h); 404s (1 min) | `index.json` and `<version>.json` written from the registry protocol, module locations pointed at the cache (see [*Terraform and OpenTofu*](/ecosystems/terraform)) |
+| http | per pattern; by preset (see [*Generic HTTP*](/ecosystems/http)); a tagged GitHub release asset verified by its release's JSON | per pattern (10 min); the GitHub API's release listings (5 min, ETag) and a release's JSON (1 h) | a listing's `Link` pointed at the cache (`github-api`) |
+
+Codeload tarballs, mise's version lists, GitHub release downloads, the GitHub API's release
+listings and Homebrew's JSON API are presets of the generic `http` module (see [*Generic HTTP*](/ecosystems/http)). The Maven module verifies an artefact against the SHA-256
+its repository gives, in a field or a `.sha256` file, before committing it (see [*Maven*](/ecosystems/maven)).

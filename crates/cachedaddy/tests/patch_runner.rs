@@ -1,6 +1,6 @@
 //! `scripts/patch-actions-runner.sh` on a made-up runner directory: the one string renamed in
 //! `bin/Runner.Worker.dll`, the cache's URL in `.env`, and the job started hook that hands it to
-//! container jobs and container actions (design.md, *Container jobs and container actions*).
+//! container jobs and container actions (the docs, *Container jobs and container actions*).
 //! Needs bash and perl, as the script does.
 
 use std::path::{Path, PathBuf};

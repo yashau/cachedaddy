@@ -16,7 +16,7 @@ pub const DEFAULT_API: &str = "https://packagist.org";
 /// Where GitHub's archives are fetched from: the host `api.github.com`'s `zipball` redirects to.
 pub const DEFAULT_CODELOAD: &str = "https://codeload.github.com";
 
-/// How long `packages.json` and a package's metadata are fresh: ten minutes (design.md's table).
+/// How long `packages.json` and a package's metadata are fresh: ten minutes (the docs' table).
 /// Packagist's CDN serves them with `max-age=900`; Composer revalidates every metadata file it
 /// reads on every run with `If-Modified-Since`, which the cache answers itself, so the TTL only
 /// bounds how long a new release takes to show through the cache.

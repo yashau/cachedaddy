@@ -1,0 +1,121 @@
+---
+title: "Eviction"
+description: "The eviction policies, the pass, hysteresis, what is kept while in use, and the orphan sweep."
+sidebar:
+  order: 8
+---
+
+`cachedaddy_core::Evictor` (`crates/cachedaddy-core/src/evict`). Every limit is optional and
+they combine freely (R31). Each is a built-in policy registered through a `Factory` like any
+plugin (its `TYPE` is the `reason` its evictions are counted under):
+
+| Limit | Policy | Scope | Action |
+|---|---|---|---|
+| `max_idle` | `idle-age` | per cache | drop entries unused for longer |
+| `max_size` | `max-size` | per cache | past it, drop the cache's least recently used entries down to the low-water mark; a shared blob counts in full toward each cache, so dropping this cache's entries frees it here while another cache keeps the blob |
+| `Protocol::retention`'s size per repository | `repository-size` | per repository of a writing cache | past it, drop that repository's least recently used entries (committed entries, and reservations and upload parts no longer in progress: each key names its repository; an upload in progress counts but is never dropped, see [*Client writes*](/concepts/fetcher/client-writes)) down to the low-water mark; other repositories keep theirs |
+| `[limits] max_size` | `budget` | everything but caches kept outside it | past it, drop the least recently used blobs, with every entry referring to them, down to the low-water mark; a writing cache kept outside the budget (the default) neither counts toward it nor loses a blob to it (`EvictionView::blob_caches`) |
+
+**The pass.** Every `[eviction] interval` (default `5m`), and soon after a commit (a limit may
+now be over) or a full disk, at most once a second: write the pending touches first, so the
+policies see current last-used times; run the policies in order (every idle age, then every max
+size, then every size per repository, then the budget), each one's victims applied with one `MetadataStore::evict` before the
+next reads the view, and each called again until it chooses nothing (at most `Victims::MAX`,
+4096, a call, so one eviction is one bounded transaction); drop every entry `evict` returns from
+the hot index; then the orphan sweep; after a full disk, one emergency round, less what the sweep
+freed; then the gauges.
+
+**Hysteresis.** A size limit starts draining when usage passes it and drains, across calls and
+passes, until usage is at the low-water mark, `[eviction] low_water` per cent of the limit
+(default 95): a cache at its limit is not evicted a little on every commit. At the limit is
+within it.
+
+**The budget counts what entries refer to** (`total_size - orphaned_size`): orphans waiting out
+their grace go anyway, and counting them would evict live blobs for space the sweep frees
+regardless. The disk can hold more than the budget by what was orphaned within the last grace
+([*Sizing the disk*](/concepts/eviction/disk)), and when it runs short of room the sweep shortens the grace (*Short
+of room*).
+
+**What is in use is kept** (`crates/cachedaddy-core/src/pins.rs`). The fetcher pins:
+
+- while a fetch for a key is in flight, the key and the stale entry's blob it may renew;
+- while a client streams an entry from the blob store, the entry and its blob (the pin travels
+  in the response body and drops when it ends or the client leaves);
+- during a commit, its digest, from before `BlobStore::put` until the entry is in the hot index.
+
+Before an `evict` the evictor *blocks* its victims under the same lock, leaving out every pinned
+one (it is chosen again by a later pass); a pin of something blocked waits for the block to lift
+(one metadata write), and a request that waited looks the key up again. So no entry is evicted
+while its fetch runs or a client streams it, and an entry read from the store just before its
+eviction is not put back in the hot index (a block raises an epoch the lookup checks). The pins
+are striped by thread, as the request counters are: a pin counts in its thread's stripe under
+that stripe's lock alone, so hits on different cores share no lock; every stripe holds every
+block, and a block takes every stripe's lock, so "the same lock" is each pin's stripe.
+
+**The orphan sweep.** Dropping an entry decrements its blob's count; a blob at zero is marked
+orphaned. The sweep, on the replica holding the sweep's lease, lists
+`orphans(now - orphan_grace)` (default `10m`), oldest first, and for each blob not pinned: blocks it, takes the
+blob's lease (skipping it if held), skips it if a long read anywhere holds a read lease of it,
+asks `forget_orphan`, and only on `true` deletes the bytes, then lifts the block and releases the
+lease ([*Across replicas*](/concepts/eviction/replicas)). The race with a commit that refers to the blob again cannot
+lose bytes:
+
+- a commit that pinned the digest first keeps the sweep away from it;
+- a commit whose `put_entry` lands before `forget_orphan` makes it answer `false`, so nothing is
+  deleted;
+- a commit that comes while the blob is blocked waits for the delete, and its `put` then writes
+  the bytes anew (it is not the no-op it would have been), before `put_entry` refers to them.
+
+A delete that fails records the blob as an orphan again (`adopt_orphans`) for the next sweep.
+Within one process pins cover readers; across replicas the read leases and the hot index's
+bound do ([*Across replicas*](/concepts/eviction/replicas)).
+
+**Short of room.** The grace keeps an orphan's bytes while a read elsewhere may still want them,
+and costs disk: under steady churn, about `orphan_grace` × the write rate is orphans waiting.
+When the blob store runs short of room, the sweep spends that first:
+
+- *When.* Each pass, the replica holding the sweep's lease asks the blob store for its room
+  (`BlobStore::space`: on a filesystem, the filesystem's size and what can still be written).
+  Below `[eviction] free_space_low` (default `10%` of the store's size, or a size such as
+  `"20GiB"`), it is short by the difference. A store that cannot tell (S3) has no room to run
+  out of unless `[eviction] capacity` is set (a bucket's quota, say): its room is then the
+  capacity less every stored blob's bytes, orphans included (`total_size`); on a filesystem,
+  with a capacity too, the lesser room counts. A write that found the disk full ([*A full disk*](/concepts/eviction/purge)) makes
+  the shortfall unbounded.
+- *What.* The sweep then lists `orphans(now - orphan_grace_min)` (default `1m`) instead, oldest
+  first, and deletes, blob by blob exactly as above, those past their full grace and then the
+  oldest of the rest, until what it freed covers the shortfall; the youngest it keeps are the
+  ones that went last into the grace. No orphan younger than `orphan_grace_min` goes, whatever
+  the shortfall, a full disk included, except on a single node (below). The next pass (a commit
+  wakes the evictor, at most once a second) measures again.
+- *A single node has no floor.* The floor keeps an orphan's bytes for reads this process cannot
+  see: another replica's, or the old process's during a handover. Within the process, pins cover
+  every read. With a metadata store one process holds at a time (`MetadataStore::exclusive`:
+  redb) over a blob store whose open reads keep their bytes after a delete
+  (`BlobStore::open_reads_outlive_delete`: the filesystem), there are no such reads. So short of
+  room the sweep lists every orphan and deletes the oldest of any age that nothing in the process
+  uses, until the shortfall is freed. A request that looked an entry up just before it was
+  replaced, and finds its blob gone, fetches it again, as it does for any missing blob.
+  `orphan_grace_min` then only bounds the cross-replica reads, and there are none. Without this,
+  the floor alone can fill a disk: a minute of churn at a few hundred MB/s is tens of GB of
+  orphans that may not go.
+- *How it shows.* `cachedaddy.orphans.early_sweeps` counts sweeps that deleted anything early,
+  by `trigger` (`free-space` or `disk-full`), `cachedaddy.orphans.deleted_early` their bytes,
+  and `cachedaddy.orphans.grace` is the grace in effect at the last sweep (the configured one;
+  after an early sweep, the age of the youngest orphan it deleted; short with nothing left to
+  delete, `orphan_grace_min`). A sweep that could not free the shortfall (what entries refer to
+  fills the disk, or the orphans left are in use or younger than the minimum) warns, at most once
+  an interval: the size limits leave too little headroom.
+- *Why it is safe.* What keeps a commit's bytes from a sweep is the pin, the block, the blob's
+  lease and `forget_orphan` (above, and 1 and 5 in [*Across replicas*](/concepts/eviction/replicas)), and none of them depends on the grace: an
+  early sweep goes through the same steps, so a commit racing it either keeps the blob or puts
+  the bytes again (tested by the same two deterministic races, swept early). What does depend on
+  the grace is a read on another replica that has not yet taken its read lease (3 and 4 in [*Across replicas*](/concepts/eviction/replicas)):
+  those bounds derive from the shortest grace a sweep may use, `orphan_grace_min` (or
+  `orphan_grace` if shorter), so a read is leased after half the minimum and the hot index reads
+  the store again after a quarter of it. With the default minute: a read is leased after 30 s,
+  and a hot key costs one metadata read per 15 s. Within one process pins cover every read, and
+  on a filesystem an open file outlives its unlink. Every replica must share `[eviction]`, as
+  it must the grace.
+- *Off.* `free_space_low = "0%"` stops sweeping early for want of room (a full disk still does);
+  `orphan_grace_min` equal to `orphan_grace` stops shortening the grace at all.

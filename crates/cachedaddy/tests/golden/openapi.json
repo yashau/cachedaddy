@@ -5259,7 +5259,7 @@
       "description": "The OCI registry mirror cache at `https://cache.example.org/`. No credentials needed.",
       "externalDocs": {
         "description": "OCI registry mirror: layout, freshness and every client's settings",
-        "url": "https://github.com/yashau/cachedaddy/blob/main/docs/design.md#oci-registries"
+        "url": "https://github.com/yashau/cachedaddy/blob/main/docs/src/content/docs/ecosystems/oci.mdx"
       },
       "name": "oci"
     },
@@ -5267,7 +5267,7 @@
       "description": "The conda channels cache at `https://cache.example.org/anaconda/`. No credentials needed.",
       "externalDocs": {
         "description": "conda channels: layout, freshness and every client's settings",
-        "url": "https://github.com/yashau/cachedaddy/blob/main/docs/design.md#conda"
+        "url": "https://github.com/yashau/cachedaddy/blob/main/docs/src/content/docs/ecosystems/conda.mdx"
       },
       "name": "anaconda"
     },
@@ -5275,7 +5275,7 @@
       "description": "The conda channels cache at `https://cache.example.org/conda/`. No credentials needed.",
       "externalDocs": {
         "description": "conda channels: layout, freshness and every client's settings",
-        "url": "https://github.com/yashau/cachedaddy/blob/main/docs/design.md#conda"
+        "url": "https://github.com/yashau/cachedaddy/blob/main/docs/src/content/docs/ecosystems/conda.mdx"
       },
       "name": "conda"
     },
@@ -5283,7 +5283,7 @@
       "description": "The git server mirror (read-only, with Git LFS) cache at `https://cache.example.org/github/`. No credentials needed.",
       "externalDocs": {
         "description": "git server mirror (read-only, with Git LFS): layout, freshness and every client's settings",
-        "url": "https://github.com/yashau/cachedaddy/blob/main/docs/design.md#git"
+        "url": "https://github.com/yashau/cachedaddy/blob/main/docs/src/content/docs/ecosystems/git.mdx"
       },
       "name": "github"
     },
@@ -5291,7 +5291,7 @@
       "description": "The GitHub release downloads cache at `https://cache.example.org/github-releases/`. No credentials needed.",
       "externalDocs": {
         "description": "GitHub release downloads: layout, freshness and every client's settings",
-        "url": "https://github.com/yashau/cachedaddy/blob/main/docs/design.md#generic-http"
+        "url": "https://github.com/yashau/cachedaddy/blob/main/docs/src/content/docs/ecosystems/http.mdx"
       },
       "name": "github-releases"
     },
@@ -5299,7 +5299,7 @@
       "description": "The Go module proxy cache at `https://cache.example.org/go/`. No credentials needed.",
       "externalDocs": {
         "description": "Go module proxy: layout, freshness and every client's settings",
-        "url": "https://github.com/yashau/cachedaddy/blob/main/docs/design.md#go-modules"
+        "url": "https://github.com/yashau/cachedaddy/blob/main/docs/src/content/docs/ecosystems/go.mdx"
       },
       "name": "go"
     },
@@ -5307,7 +5307,7 @@
       "description": "The Helm chart repository cache at `https://cache.example.org/helm/jetstack/`. No credentials needed.",
       "externalDocs": {
         "description": "Helm chart repository: layout, freshness and every client's settings",
-        "url": "https://github.com/yashau/cachedaddy/blob/main/docs/design.md#helm-chart-repositories"
+        "url": "https://github.com/yashau/cachedaddy/blob/main/docs/src/content/docs/ecosystems/helm.mdx"
       },
       "name": "jetstack"
     },
@@ -5315,7 +5315,7 @@
       "description": "The Hex repository (Elixir and Erlang packages) cache at `https://cache.example.org/hex/`. No credentials needed.",
       "externalDocs": {
         "description": "Hex repository (Elixir and Erlang packages): layout, freshness and every client's settings",
-        "url": "https://github.com/yashau/cachedaddy/blob/main/docs/design.md#hex"
+        "url": "https://github.com/yashau/cachedaddy/blob/main/docs/src/content/docs/ecosystems/hex.mdx"
       },
       "name": "hex"
     },
@@ -5323,7 +5323,7 @@
       "description": "The Hugging Face Hub cache at `https://cache.example.org/hf/`. No credentials needed.",
       "externalDocs": {
         "description": "Hugging Face Hub: layout, freshness and every client's settings",
-        "url": "https://github.com/yashau/cachedaddy/blob/main/docs/design.md#hugging-face-hub"
+        "url": "https://github.com/yashau/cachedaddy/blob/main/docs/src/content/docs/ecosystems/huggingface.mdx"
       },
       "name": "huggingface"
     },
@@ -5331,7 +5331,7 @@
       "description": "The Maven repository cache at `https://cache.example.org/maven2/`. No credentials needed.",
       "externalDocs": {
         "description": "Maven repository: layout, freshness and every client's settings",
-        "url": "https://github.com/yashau/cachedaddy/blob/main/docs/design.md#maven"
+        "url": "https://github.com/yashau/cachedaddy/blob/main/docs/src/content/docs/ecosystems/maven.mdx"
       },
       "name": "maven"
     },
@@ -5339,7 +5339,7 @@
       "description": "The NuGet v3 feed cache at `https://cache.example.org/nuget/`. No credentials needed.",
       "externalDocs": {
         "description": "NuGet v3 feed: layout, freshness and every client's settings",
-        "url": "https://github.com/yashau/cachedaddy/blob/main/docs/design.md#nuget"
+        "url": "https://github.com/yashau/cachedaddy/blob/main/docs/src/content/docs/ecosystems/nuget.mdx"
       },
       "name": "nuget"
     },
@@ -5347,7 +5347,7 @@
       "description": "The Dart and Flutter package repository (pub) cache at `https://cache.example.org/pub/`. No credentials needed.",
       "externalDocs": {
         "description": "Dart and Flutter package repository (pub): layout, freshness and every client's settings",
-        "url": "https://github.com/yashau/cachedaddy/blob/main/docs/design.md#pub"
+        "url": "https://github.com/yashau/cachedaddy/blob/main/docs/src/content/docs/ecosystems/pub.mdx"
       },
       "name": "pub"
     },
@@ -5355,7 +5355,7 @@
       "description": "The PyPI index cache at `https://cache.example.org/pypi/`. No credentials needed.",
       "externalDocs": {
         "description": "PyPI index: layout, freshness and every client's settings",
-        "url": "https://github.com/yashau/cachedaddy/blob/main/docs/design.md#pypi"
+        "url": "https://github.com/yashau/cachedaddy/blob/main/docs/src/content/docs/ecosystems/pypi.mdx"
       },
       "name": "pypi"
     },
@@ -5363,7 +5363,7 @@
       "description": "The RubyGems gem server (compact index) cache at `https://cache.example.org/rubygems/`. No credentials needed.",
       "externalDocs": {
         "description": "RubyGems gem server (compact index): layout, freshness and every client's settings",
-        "url": "https://github.com/yashau/cachedaddy/blob/main/docs/design.md#rubygems"
+        "url": "https://github.com/yashau/cachedaddy/blob/main/docs/src/content/docs/ecosystems/rubygems.mdx"
       },
       "name": "rubygems"
     },
@@ -5371,7 +5371,7 @@
       "description": "The Swift package registry cache at `https://cache.example.org/swift/`. No credentials needed.",
       "externalDocs": {
         "description": "Swift package registry: layout, freshness and every client's settings",
-        "url": "https://github.com/yashau/cachedaddy/blob/main/docs/design.md#swift-package-registry"
+        "url": "https://github.com/yashau/cachedaddy/blob/main/docs/src/content/docs/ecosystems/swift.mdx"
       },
       "name": "swift"
     },
@@ -5379,7 +5379,7 @@
       "description": "The Terraform and OpenTofu provider mirror and module registry cache at `https://cache.example.org/terraform/`. No credentials needed.",
       "externalDocs": {
         "description": "Terraform and OpenTofu provider mirror and module registry: layout, freshness and every client's settings",
-        "url": "https://github.com/yashau/cachedaddy/blob/main/docs/design.md#terraform-and-opentofu"
+        "url": "https://github.com/yashau/cachedaddy/blob/main/docs/src/content/docs/ecosystems/terraform.mdx"
       },
       "name": "terraform"
     },
@@ -5387,7 +5387,7 @@
       "description": "The TUF repository (Sigstore) cache at `https://cache.example.org/tuf/`. No credentials needed.",
       "externalDocs": {
         "description": "TUF repository (Sigstore): layout, freshness and every client's settings",
-        "url": "https://github.com/yashau/cachedaddy/blob/main/docs/design.md#tuf-repositories"
+        "url": "https://github.com/yashau/cachedaddy/blob/main/docs/src/content/docs/ecosystems/tuf.mdx"
       },
       "name": "tuf"
     },

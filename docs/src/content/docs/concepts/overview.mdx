@@ -1,0 +1,31 @@
+---
+title: "Design overview"
+description: "What cachedaddy is made of: one binary, a shared core and plugins, and how a request moves through them."
+sidebar:
+  order: 1
+---
+
+How cachedaddy meets [the requirements](/concepts/requirements) (cited as `R<n>`). The choices behind it
+are in [the decisions](/concepts/decisions); what is still open is in
+[the open questions](/concepts/open-questions). Read this before changing the architecture.
+
+## Shape
+
+One binary. A shared core does everything that is the same for every ecosystem: listening, TLS,
+routing, access, coalescing, storage, freshness, eviction, metrics. Every other part is a plugin
+behind a trait (see [*Plugins*](/concepts/plugins)): each ecosystem is a protocol plugin that maps its requests to
+cache keys and upstream fetches and rewrites the few documents that must name the cache; storage,
+coordination, auth, DNS providers, exporters and eviction policies are plugins too.
+
+```text
+client ─► listener (TCP, rustls) ─► router (Host, path prefix) ─► access check
+        ─► protocol module ─► core: hot index ─► metadata store
+                                   │ miss/stale
+                                   ▼
+                     coalescer (in-process; PostgreSQL lease when replicated)
+                                   ▼
+                     fetcher ─► upstream
+                        │ tee: SHA-256 hasher, local spool, waiting clients
+                        ▼
+                     blob store (filesystem or S3) + metadata commit
+```

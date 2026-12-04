@@ -1,0 +1,220 @@
+---
+title: "S3 blob store"
+description: "The S3 blob store: the client it uses, eviction on S3, and its configuration."
+sidebar:
+  order: 1
+---
+
+A thin adapter from the trait to the `object_store` crate's S3 client (`AmazonS3`), which does
+the S3 work: the AWS credential chain, SigV4 signing of multipart uploads, path-style or virtual-hosted requests, retries with backoff (its
+defaults: up to 10 retries within 3 minutes, of 5xx, 429 and 408 answers and of connection
+errors; each part of a multipart upload is retried on its own), multipart uploads and their
+abort, ranged reads and listing pagination. The crate adds only what the trait's contract
+needs:
+
+- **Keys.** `<prefix>sha256/<2 hex>/<2 hex>/<64 hex>` in one bucket, so a bucket can be shared
+  under a prefix.
+- **Signing.** `object_store` signs each request from scratch: it derives the SigV4 signing key
+  (four HMACs of the date, region, service and `aws4_request` under the secret) and builds the
+  canonical request in several strings, an eighth of a small hit's CPU. Every request but a
+  multipart upload's goes out unsigned (`skip_signature`) through the store's own signer, an
+  `HttpService` in front of `object_store`'s client: it keeps the derived key until the UTC day
+  or the credential changes (the credential still comes from `object_store`'s provider, so
+  refreshed and session credentials work) and builds the canonical request in one buffer, so a
+  request costs one SHA-256 of the canonical request and one HMAC. It signs only requests to the
+  bucket's host, as `object_store` would (every header but `authorization`, `content-length` and
+  `user-agent`, the path as sent, the query canonicalized), and checks itself against the SigV4
+  documentation's examples. A body is signed by the hash the request carries (a blob's digest),
+  the empty body's, a small in-memory body's hash, or `UNSIGNED-PAYLOAD` over TLS; it refuses a
+  streamed body over plain HTTP. Multipart uploads stay with `object_store`'s signer, a request
+  per part.
+- **Connections.** The signer sends the requests to the bucket's host on the store's own pool
+  of HTTP/1.1 connections (hyper's client connection, rustls on `aws-lc-rs` with the system's
+  roots plus `ca_file`, each handshake counted), not through `object_store`'s reqwest client.
+  reqwest runs every connection as a task of its own, so each read of a body woke two tasks,
+  often on two threads, and handed the chunk across a channel. Here the request's own task polls
+  its connection: while it waits for the head, then before each poll of the body, so a chunk is
+  read and handed over in one poll, and no task runs beside a request. A body read to its end
+  returns its connection; one dropped part way closes it, since the rest is still on it. It
+  keeps the client's settings: `connect_timeout` for the TCP and TLS handshakes, `read_timeout`
+  until the head and between reads of the body, idle connections closed after 15 s, new
+  connections spread over the host's addresses in turn. A connection the service closed while
+  idle is noticed before it is used (a poll that does not wait); a request on one closed as the
+  request arrives is sent once more on a new connection (before any answer, as reqwest's pool
+  does). With a proxy in the environment (`HTTPS_PROXY` and the like), and for any other host
+  (credential endpoints), reqwest still carries the request. Against an RGW (`s3.sh` small hits
+  at 32 clients, four each), the CPU per small hit fell from 0.20 to 0.17 ms and futex calls
+  from 6 to 10% of the profile to 5 to 7%; the hits per second stay the RGW's (12k to 16k), and
+  large hits and fills are unchanged.
+- **Hedged reads** (`hedge_after`, off by default). A slow first byte from S3 is usually one
+  slow server behind the endpoint (a cold disk, a busy gateway), not a slow store. With
+  `hedge_after` set, a `GetObject` whose answer has not begun within that long is sent once
+  more, on another connection, and whichever answer begins first is read; the other request is
+  dropped and its connection closed. A failure of one waits for the other (both failing give the
+  first's error). Only the wait for the head is hedged, never a body, and only `GET`s to the
+  bucket's host: `HeadObject`, puts and multipart requests are never sent twice. Each hedge is a
+  second request, so the threshold belongs above the store's usual time to first byte (its p95
+  or p99); unset, a read costs one branch more, and set, one timer per `GetObject`, nothing per
+  chunk. Against a healthy RGW (`s3.sh` hits, two runs each, off against `10ms` and `2ms`) it
+  changed nothing measurable: 0.16 to 0.21 ms of CPU per small hit and a small hit's p99 of 1.5
+  to 4.7 ms either way. That RGW has no slow server to hedge around; the tests show the case it
+  is for, an answer 2 s late replaced by another after `hedge_after`.
+- **Puts.** The core calls `put` once the body is in the spool and verified, with a stream that
+  reads it back. An object already there with the same size makes a put a no-op (another size
+  is refused). A body up to `part_size` is read into memory, checked against its size, and sent
+  in one `PutObject` with `If-None-Match: *`, so it asks nothing first: S3 creates the object
+  only if the key is free and answers 412 otherwise (AWS since 2024; RGW 20 and RustFS answer
+  so too, checked), and only then does the store ask the size of what is there with `HeadObject`. S3
+  answers 409 to a conditional write racing another to the same key, which is retried. A
+  service that does not take the condition (501, or `NotImplemented`) gets the put again after
+  a `HeadObject`, and from then on every put asks first (one warning in the log); one that
+  ignores it overwrites the object with the same bytes, which is harmless. Against an RGW
+  ([tests/load/s3.sh](https://github.com/yashau/cachedaddy/blob/main/tests/load/README.md) `fills`, 2000 cold fills of 10 KiB from 32
+  clients, four runs each), the dropped `HeadObject` took the CPU per fill from 0.84 to 0.68 ms
+  and the fills per second from 2.1k to 2.3k. The `PutObject` is
+  signed with the blob's digest as its payload hash (`x-amz-content-sha256`), built
+  by the store and signed by its signer, since `object_store` hashes every body it signs and
+  takes no digest: nothing hashes it here, and S3 refuses a body that does not hash to
+  it (`XAmzContentSHA256Mismatch`, which RustFS and RGW enforce too), over plain HTTP as well. It
+  is retried as `object_store` retries a put. A larger one asks `HeadObject` first
+  (`object_store` completes an upload unconditionally, and the question costs nothing beside
+  the body), and is a multipart upload
+  (`WriteMultipart`) in parts of `part_size`, up to `upload_parts` sending while the next fills
+  (see *Memory*); it is
+  completed only once the whole body has the right size, and aborted otherwise. A part needs its
+  own payload hash to be signed, which no hash of the whole blob gives: over TLS the parts go as
+  `UNSIGNED-PAYLOAD` (S3 allows it; TLS keeps them from being changed on the way, and the core
+  verified the bytes), and over plain HTTP each part is signed by its SHA-256, a second pass over
+  the bytes that is what protects them there. (Per-part hashes taken during the download would be
+  a second pass too, and streaming `aws-chunked` signatures hash every chunk.) A body longer than
+  its size is refused at the chunk that makes it so. An object above 10,000 parts' worth gets
+  parts of `size / 10000`, rounded up to a MiB. S3 shows an object only once `PutObject` or
+  `CompleteMultipartUpload` succeeds, so no partial object is ever visible. A put dropped part
+  way (cancelled, or stopped at the end of a shutdown's grace) aborts its upload from a task of
+  its own, once the parts in flight have stopped. A process that dies leaves the upload and the
+  parts it sent; the store aborts them later (*Interrupted uploads*, below).
+- **Memory.** Every put's buffers come out of one budget, `upload_memory`: a single put holds
+  its object, a multipart put two parts (one filling, one sending), waited for, and one more
+  for each further part sent at once, up to `upload_parts` (default 4), taken only if the
+  budget has it free as the put starts: a lone large put sends three parts at once under the
+  defaults (64 MiB, parts of 16 MiB), and puts at once share the budget instead of waiting for
+  each other's. The last, shorter part goes as the upload finishes, in the memory of the part
+  that was filling. A put waits for its share, so commits queue rather than grow memory.
+  Against an RGW (tests/load/s3.sh `fill`, two runs each), three parts at once took a 1 GiB
+  write from 219-233 MB/s to 529-639 MB/s and a 100 MiB one from 137-175 to 244-251 MB/s, past
+  the 263 MB/s of one `PutObject` by curl; eight parts in 256 MiB went no faster (484 MB/s),
+  the RGW's limit for that host. `BlobStore::memory` reports the budget, and the core sets it aside from
+  `[limits] memory`.
+- **Reads** are one `GetObject`, with a `Range` for a byte range. `object_store` resumes a body
+  that fails part way with a ranged `GetObject` of the rest, only while the `ETag` is unchanged.
+  The trait's edges that S3 lacks are settled with a `HeadObject`: an empty range, and a start at
+  or past the end (S3 answers 416, the empty object's included). A ranged body that ends cleanly
+  but short is an error, not a short object (`object_store` passes it on as complete).
+- **Timeouts.** No bound on a whole request: `object_store`'s default (30 s) cut every body that
+  took longer (a large object read by many clients at once) and resumed it with a ranged
+  `GetObject` on a new connection, one more request and TLS handshake every 30 s, and a body
+  slower than about 30 s times its retries failed outright. Instead a request may go
+  `read_timeout` (default `30s`) without receiving a byte: from its start until its answer
+  begins, then between reads of its body. A body that keeps arriving streams on its one request however long it takes; a
+  stalled one is resumed as above. Opening a connection, TCP and TLS, has `connect_timeout`
+  (default `10s`). The other requests (`HeadObject`, listing, `DeleteObject`, the multipart
+  calls) are bounded the same way, and a timeout is retried as `object_store` retries one: an
+  idempotent request (each the store sends but `DeleteObject`, which the next sweep sends again)
+  up to 10 times within 3 minutes. For a `PutObject` or a part, the answer begins only once
+  its body is sent, so the whole part must go up within `read_timeout`: 16 MiB in 30 s is
+  0.56 MB/s per part in flight, ample on a LAN; raise it (or lower `part_size`) for a slow link to
+  the store.
+- **Deletes** are single `DeleteObject`s: `object_store`'s bulk `DeleteObjects` is turned off,
+  since the core deletes one blob at a time and not every S3-compatible store has the bulk call.
+- **Listing** is `ListObjectsV2` under the whole key segments the hex prefix allows
+  (`object_store` lists by segment), filtered to the exact hex; keys that are not an object's are
+  skipped.
+- **The probe** is one `ListObjectsV2` page at the prefix. It fails for a missing bucket and for
+  refused credentials; a `HeadObject` of a missing key would answer 404 for a missing bucket too.
+
+- **Interrupted uploads.** `BlobStore::clean`, which the evictor calls hourly from the replica
+  holding the sweep's lease ([*Eviction*](/concepts/eviction/overview)), lists the multipart uploads under
+  `<prefix>sha256/` (`ListMultipartUploads`, signed with `object_store`'s signer, since
+  `object_store` has no call for it) and aborts every one started more than
+  `abort_uploads_after` ago (default `1d`): what a killed process left. A running put is never
+  that old; one that were would fail at `CompleteMultipartUpload` and be fetched again, never
+  stored wrong. Uploads elsewhere in the bucket are not the store's and are left alone. A
+  bucket lifecycle rule (`AbortIncompleteMultipartUpload`) does the same job and may be set as
+  well, but is not needed: not every S3-compatible store has one, its smallest age is a day,
+  RGW applies it only in a daily window, and whoever runs cachedaddy under a prefix of a shared
+  bucket may not own the bucket's lifecycle.
+
+The credentials need `s3:ListBucket` and `s3:ListBucketMultipartUploads` on the bucket and
+`s3:GetObject`, `s3:PutObject`, `s3:DeleteObject` and `s3:AbortMultipartUpload` on its objects
+(without the listing permission the hourly cleanup logs a warning and nothing else changes).
+
+Not built: streaming the upload beside the download when the digest is known in advance (OCI,
+PyPI, Maven). The core puts from the spool after verification, so a cold object reaches S3 after
+its last byte reaches the clients (they do not wait for it).
+
+**Eviction on S3.** A deleted object fails a read in progress if the read is resumed: the
+ranged `GetObject` answers 404. A `GetObject` already streaming is another matter, and S3 does not
+say: tested on 2026-11-29 with a 200 MiB object read at 8 MB/s and deleted 3 s in, RustFS 1.0.6 and
+Ceph RGW 20 both sent the whole body (RGW deletes an object's tail data later, in its garbage
+collection, by default no sooner than two hours after), while a fresh or ranged `GetObject` after
+the delete answered 404 on both; AWS documents nothing. So nothing like the filesystem's open-file
+grace is relied on. On a single node the pins cover it: a client streaming from the blob store
+pins the entry and its blob until its body ends or it leaves, the sweep leaves pinned blobs alone,
+and a commit pins its digest from before its put until the entry is in the index, so a put
+that found the object (a no-op) cannot lose it to the sweep before `put_entry` (see [*Eviction*](/concepts/eviction/overview)).
+Tested on the test VMs: a client reading one blob at 20 MB/s while a commit pushed the store past
+its budget got the whole object, the budget evicted the next least recently used blob instead,
+and the sweep deleted that blob's object. Replicas sharing the bucket do not see each other's pins;
+what keeps their commits and reads whole is in [*Eviction*](/concepts/eviction/overview), [*Across replicas*](/concepts/eviction/replicas).
+
+A lost object costs a refetch, never wrong bytes: its next read answers not found, and the entry
+is fetched again.
+
+## Configuration
+
+| Key | Default | Meaning |
+|---|---|---|
+| `endpoint` | AWS's endpoint for the region | the store's URL, `https://host[:port]` (`http://` sends in the clear), no path |
+| `region` | `AWS_REGION`, else `us-east-1` | the region requests are signed for |
+| `bucket` | required | an existing bucket: letters, digits, `-`, `.`, `_` |
+| `prefix` | `""` | a key prefix of path segments, stored with one trailing `/` |
+| `access_key_id`, `secret_access_key` | the AWS environment and credential chain | both or neither; secrets |
+| `session_token` | none | for temporary keys; a secret |
+| `url_style` | `path` | `path` (`https://host/bucket/key`, what RustFS, Ceph RGW and most self-hosted stores expect) or `virtual-hosted` (`https://bucket.host/key`; the bucket goes in front of the endpoint's host) |
+| `ca_file` | none | a PEM file of CA certificates trusted besides the system's, for a private endpoint |
+| `part_size` | `16MiB` | the single-put limit and the multipart part size, 5 MiB to 5 GiB |
+| `upload_memory` | `64MiB`, at least twice `part_size` | the memory every put's buffers share, counted in `[limits] memory` |
+| `upload_parts` | `4`, 1 to 16 | the most parts of one multipart put sent at once, while `upload_memory` has room for them |
+| `abort_uploads_after` | `1d`, at least `1m` | incomplete multipart uploads under the prefix older than this are aborted (*Interrupted uploads*); keep it far above the longest put |
+| `connect_timeout` | `10s`, at least `1s` | how long opening a connection, TCP and TLS, may take |
+| `hedge_after` | none (off), at least `1ms`, below `read_timeout` | a `GetObject` with no answer this long is sent once more on another connection, and the first answer to begin is read (*Hedged reads*, above) |
+| `read_timeout` | `30s`, at least `1s` | how long a request may go without receiving a byte: until its answer begins (a put's whole body or part goes up in that time), then between reads of its body; a stalled read resumes where it stopped (*Timeouts*, above) |
+
+With no keys, `object_store`'s chain reads `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` and
+`AWS_SESSION_TOKEN`, then web identity (`AWS_WEB_IDENTITY_TOKEN_FILE` with `AWS_ROLE_ARN`), the
+ECS and EKS container endpoints, then the instance metadata service; it does not read
+`~/.aws/credentials` or profiles. Keys left out of the table are also taken from the `AWS_*`
+variables (`AWS_REGION`, `AWS_ENDPOINT`), and cachedaddy's own overrides work as for any key
+(`CACHEDADDY_BLOB__SECRET_ACCESS_KEY`), as do files (`secret_access_key_file`, see
+*Configuration*).
+
+```toml
+[blob]
+type = "s3"
+endpoint = "https://s3.example.org"
+region = "us-east-1"
+bucket = "cachedaddy"
+prefix = "cache/"
+# Or leave both keys out for the AWS environment and credential chain; or set the secret with
+# CACHEDADDY_BLOB__SECRET_ACCESS_KEY, or read it from a file with secret_access_key_file.
+access_key_id = "AKIA..."
+secret_access_key = "..."
+# url_style = "virtual-hosted"
+# ca_file = "/etc/cachedaddy/s3-ca.pem"
+```
+
+Measured on the test VMs (a 4-core server, RustFS 1.0.6 on a 2-core VM on the same host, a
+1 GiB object over plain HTTP, four runs on S3 and two on the filesystem): a warm single download 0.9 to 1.7 GB/s from S3
+against 2.1 GB/s from the filesystem; 32 parallel warm downloads 1.1 to 3.3 GB/s from S3, with
+RustFS's two cores at 100%, against 3.0 to 3.2 GB/s from the filesystem; a cold download about
+240 MB/s on both (the test's origin is the limit).

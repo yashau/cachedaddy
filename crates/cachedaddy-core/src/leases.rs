@@ -1,5 +1,5 @@
 //! Leases the fetcher and the evictor hold on the coordinator besides a fetch's own: a blob's,
-//! the sweep's, and a long read's (design.md, *Eviction*, *Across replicas*). Each is renewed
+//! the sweep's, and a long read's (the docs, *Eviction*, *Across replicas*). Each is renewed
 //! from a task of its own while held and released when dropped.
 
 use std::hash::{BuildHasher as _, RandomState};

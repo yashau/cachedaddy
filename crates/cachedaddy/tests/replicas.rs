@@ -2,11 +2,11 @@
 //! the test's own), PostgreSQL metadata and the PostgreSQL coordinator (a schema of the test's
 //! own), each replica with its own fetcher, server and evictor, built through the binary's
 //! configuration path. One replica's eviction and sweep must not delete bytes the other is
-//! reading or renewing (design.md, *Eviction*, *Across replicas*); the core's own tests hold each
+//! reading or renewing (the docs, *Eviction*, *Across replicas*); the core's own tests hold each
 //! race open with gates, and these show the leases work on the real lease table and bucket.
 //!
 //! With internal listeners, a replica streams the other's fetch in flight from it, its leases
-//! naming its endpoint in the real lease table (design.md, *Coalescing*, *Streaming between
+//! naming its endpoint in the real lease table (the docs, *Coalescing*, *Streaming between
 //! replicas*).
 //!
 //! They need both servers, so they run only where `CACHEDADDY_TEST_PG=1` and

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Request budgets two replicas count together through their PostgreSQL metadata store
-# (design.md, *Budgets across replicas*), against the fake upstream (ratelimit-upstream.py) on the
+# (the docs, *Budgets across replicas*), against the fake upstream (ratelimit-upstream.py) on the
 # server's loopback, with the requests sent from the client.
 #   setup   starts a throwaway PostgreSQL on the server (its own data directory, loopback, a
 #           password made on the server), the fake upstream, and two replicas sharing a schema

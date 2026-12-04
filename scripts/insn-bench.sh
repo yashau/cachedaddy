@@ -26,7 +26,7 @@ THRESHOLD=${INSN_THRESHOLD:-2}
 RUNS=${INSN_RUNS:-1}
 # <scenario> <iterations of the short run> <of the long run>: the runs differ by 2e7 to 1.2e9
 # instructions, against setups that vary by a few thousand, so what varies per iteration is what
-# the iterations do (ten runs of each on a shared build VM: at most 0.75% apart; docs/design.md,
+# the iterations do (ten runs of each on a shared build VM: at most 0.75% apart; the docs,
 # Testing). The short run's iterations also warm what the first ones fill (the hot index, the
 # pools).
 PLAN="hit-small 20 1020

@@ -331,7 +331,7 @@ impl cachedaddy_api::Protocol for Conda {
 
     /// A package is one file of a package's build, dated by its record in its shard. A subdir's
     /// repodata is a listing of every package's files (each judged by its own package's age),
-    /// and its shard index and patch log are withheld (see design.md, *Conda*).
+    /// and its shard index and patch log are withheld (see the docs, *Conda*).
     fn aged(&self, request: &Request, _plan: &Plan) -> Option<Aged> {
         let target = self.target(request)?;
         if let Some(filtered) = filtered(target) {

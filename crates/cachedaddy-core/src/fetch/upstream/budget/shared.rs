@@ -1,5 +1,5 @@
 //! Request budgets the replicas count together, through the metadata store they share
-//! ([`MetadataStore::take_budget`]; design.md, *Request budgets*).
+//! ([`MetadataStore::take_budget`]; the docs, *Request budgets*).
 //!
 //! A replica does not ask the store once per request: it takes a **lease** of up to
 //! [`MAX_BATCH`] requests at once, which the store counts in its current slot (a 32nd of the

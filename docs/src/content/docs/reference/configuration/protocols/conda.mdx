@@ -1,0 +1,29 @@
+---
+title: Conda cache keys
+description: The configuration keys of a cache with type "conda", which serves conda channels.
+---
+
+These are the keys of a `[[cache]]` with `type = "conda"`, besides the [common keys](/reference/configuration/caches). How to point conda, mamba and pixi at it is in [Conda](/ecosystems/conda).
+
+## Keys
+
+| Key | Type | Default | Meaning |
+| --- | --- | --- | --- |
+| `upstream` | string | required | The URL channels are found below. A request for `<channel>/<subdir>/<file>` is fetched from `<upstream>/<channel>/<subdir>/<file>`. Use `https://conda.anaconda.org` for conda-forge, bioconda and the other community channels, `https://repo.anaconda.com` for `pkgs/main` and the rest of `defaults`. Must be `http://` or `https://` with a host; no query, fragment or credentials (put credentials in `fetch.headers`), no whitespace. A trailing `/` is dropped. |
+| `channels` | array of strings | `[]` | The channels served, each as its path below the upstream (`conda-forge`, `pkgs/main`). A listed channel's labels (`conda-forge/label/broken`) are served with it; any other channel is 404. Empty serves every channel the upstream has. Each segment is non-empty, not `.` or `..`, and uses letters, digits and `._+!-`; no leading or trailing `/`. |
+| `repodata_ttl` | duration | `"10m"` | How long repodata (`repodata.json` in every form, `current_repodata.json`, `run_exports.json`) and `channeldata.json` are fresh before they are revalidated. |
+| `shard_index_ttl` | duration | `"1m"` | How long a subdir's shard index (sharded repodata) is fresh. |
+| `negative_ttl` | duration | `"1m"` | How long an upstream 404 or 410 is remembered. The cache's `fetch.negative_ttl` overrides it. |
+
+The common `min_age` key applies: repodata is served without the packages built too recently. See [minimum release age](/concepts/min-age).
+
+## Example
+
+```toml
+[[cache]]
+name = "conda"
+type = "conda"
+hosts = ["conda.example.org"]
+upstream = "https://conda.anaconda.org"
+channels = ["conda-forge", "bioconda"]
+```

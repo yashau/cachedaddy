@@ -1,4 +1,4 @@
-//! A minimum release age for a pub repository (design.md, *Minimum release age*, *pub*): each
+//! A minimum release age for a pub repository (the docs, *Minimum release age*, *pub*): each
 //! version is dated by its `published` time, which pub.dev gives every version of a package's
 //! listing and its version document. The repository spec v2 does not name the field, so a
 //! repository that sends none dates nothing: a version without `published` is let through,

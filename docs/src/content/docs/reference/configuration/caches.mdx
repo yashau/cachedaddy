@@ -1,0 +1,109 @@
+---
+title: Cache keys
+description: The keys every [[cache]] takes whatever its type, including the fetch table that sets how it talks to its upstreams.
+sidebar:
+  order: 3
+---
+
+A `[[cache]]` is one cache: a protocol plugin (its `type`) answering on some hosts. The keys on this page are the ones the core reads, the same for every type. Every other key in the table belongs to the protocol: see [protocol keys](/reference/configuration/protocols/overview). A reload applies every key on this page.
+
+## Common keys
+
+| Key | Type | Default | Meaning |
+|---|---|---|---|
+| `name` | name | required | Unique among caches. Metrics, logs and overrides name the cache by it. |
+| `type` | string | required | The protocol plugin: `actions`, `apk`, `apt`, `composer`, `conda`, `crates`, `git`, `go`, `helm`, `hex`, `http`, `huggingface`, `maven`, `npm`, `nuget`, `oci`, `pub`, `pypi`, `rpm`, `rubygems`, `swift`, `terraform` or `tuf` (in a default build). |
+| `hosts` | array of hosts | required | The hostnames it answers to; more than one are aliases. At least one. A host and `path_prefix` pair belongs to one cache only. |
+| `path_prefix` | path prefix | `"/"` | The path it answers under on those hosts. |
+| `listeners` | array of strings | every listener | The `[[listener]]`s it answers on, by name (an unnamed listener's name is its address). An empty list is refused. On any other listener the cache does not exist. See [caches per listener](/configuration/caches-per-listener). |
+| `allow` | array of address prefixes | `[]` (all) | Client address prefixes allowed, besides the listener's own `allow`. |
+| `max_size` | size | none | The cache's own storage cap; past it, its least recently used entries go. See [eviction](/concepts/eviction/overview). |
+| `max_idle` | duration | none | Entries unused for longer are evicted. |
+| `max_request_body` | size | `"1MiB"` | The largest request body the cache reads (git's `upload-pack` negotiation, the Actions cache API); larger gets 413. |
+| `fetch` | table | see below | How it talks to its upstreams. |
+| `auth` | array of names | `[]` | The `[[auth]]` schemes whose principals may use it. Empty admits anyone the allowlists do. Any one scheme allowing a request's credential is enough. See [client authentication](/security/client-authentication). |
+| `anonymous_from` | array of address prefixes | `[]` | Client address prefixes whose requests may come without a credential, admitted as the principal `anonymous`. Only with `auth`. A credential sent from them is still checked. |
+| `job_token` | table | none | A job-token validator for a cache that takes writes, `[cache.job_token]` with a `type`. See [client authentication keys](/reference/configuration/auth). |
+| `min_age` | table | `[min_age]`'s | The cache's minimum release age; see below and [minimum release age](/concepts/min-age). |
+| `deny` | array of strings | `[]` | Versions never served: `<package>@<version>` or `<package>@*`. They are left out of listings the protocol rewrites, and their downloads get 403. See [denylist](/concepts/denylist). |
+| `deny_file` | path | none | A file of more such entries, one a line, `#` comments; read at startup and on every reload. |
+
+## The fetch table
+
+`[cache.fetch]`, or `fetch = { ... }` inline. See [the fetcher](/concepts/fetcher/overview) for what these do.
+
+| Key | Type | Default | Meaning |
+|---|---|---|---|
+| `fetch.connect_timeout` | duration | `"10s"` | How long a TCP connection and TLS handshake to an upstream may take. Longer than 0. |
+| `fetch.response_timeout` | duration | `"30s"` | How long an upstream may take to send its response head. Longer than 0. |
+| `fetch.read_timeout` | duration | `"60s"` | How long an upstream body may go without a byte. Longer than 0. |
+| `fetch.max_redirects` | integer | `5` | Redirects followed per request at most; one more is an error. At most 20. |
+| `fetch.redirect_hosts` | array of strings | `[]` | Hosts a redirect may lead to besides the upstream's own: lowercase names, `*.example.org` for any name below `example.org`, or IP addresses in canonical form without brackets. A redirect elsewhere, or from HTTPS to HTTP, fails. Protocols add their own known hosts. |
+| `fetch.redirect_private` | array of address prefixes | `[]` | Non-public address ranges a redirect or token realm on another host may still connect to. Otherwise a hop whose host resolves only to loopback, private, link-local or other non-public addresses fails. |
+| `fetch.nat64_prefixes` | array of address prefixes | `[]` | The network's NAT64 prefixes besides `64:ff9b::/96`; an address in one is judged as the IPv4 address it translates to. IPv6 prefixes of length 32, 40, 48, 56, 64 or 96. See [IPv6](/network/ipv6). |
+| `fetch.negative_ttl` | duration | the protocol's (usually `"1m"`) | How long an upstream 404 or 410 is remembered; `"0ms"` turns it off. |
+| `fetch.stale_if_error` | duration | `"24h"` | How long past its freshness a mutable entry may still be served, marked stale, while every upstream fails; `"0ms"` never serves stale. |
+| `fetch.revalidate_timeout` | duration | none (wait) | How long a revalidation may take to its response head before a waiting request gets the stale copy instead. Longer than 0. |
+| `fetch.rate_limit_hold` | duration | `"1m"` | How long an upstream origin is held after a 429 without `Retry-After`. See [upstreams that slow the cache down](/concepts/fetcher/slow-down). |
+| `fetch.max_hold` | duration | `"1h"` | The longest hold a `Retry-After` or rate-limit field can start; `"0ms"` turns holds off. |
+| `fetch.budget_wait` | duration | `"2s"` | The longest a request waits for room in its upstream's request budget; past it, held. |
+| `fetch.user_agent_suffix` | string | `""` | Added to the `User-Agent` sent upstream after a space, such as a contact. At most 256 characters of visible ASCII and spaces. |
+| `fetch.headers` | table of secrets | `{}` | Header fields sent to the upstream's own origin with every request, such as `authorization`. Names lowercase; fields the core sets or strips itself are refused. Never sent to a redirect's other origin. Each takes `<name>_file`. See [upstream credentials](/security/credentials). |
+| `fetch.trace_context` | boolean | `false` | Send the W3C `traceparent` to the upstream's own origin. Needs an exporter that takes spans. |
+| `fetch.parts` | integer | `4` | Connections one large object is fetched over in parts. From 1 (whole) to 16. |
+| `fetch.part_size` | size | `"16MiB"` | The size of each part. At least 1 MiB. |
+| `fetch.parts_above` | size | `"64MiB"` | The smallest object fetched in parts. |
+| `fetch.upstreams` | table | `{}` | Settings for particular upstreams, by URL prefix; see below. |
+
+## Per-upstream settings
+
+`[cache.fetch.upstreams."https://mirror.example.org"]` sets keys for requests to an upstream whose URL the key prefixes (at a `/`, `?` or port boundary; the longest prefix wins), and for their redirects and parts. A key is an `http://` or `https://` URL with a host, no query. Keys left out are the cache's (for `key_exchange`, `[outbound]`'s). An entry must set at least one key.
+
+| Key | Type | Default | Meaning |
+|---|---|---|---|
+| `connect_timeout` | duration | the cache's | As `fetch.connect_timeout`. |
+| `response_timeout` | duration | the cache's | As `fetch.response_timeout`. |
+| `read_timeout` | duration | the cache's | As `fetch.read_timeout`. |
+| `key_exchange` | string | `[outbound] key_exchange` | `pq-only` or `pq-first`. |
+| `budget.requests` | integer | none | At most this many requests in any span of `window`. At least 1. Goes with `window`. |
+| `budget.window` | duration | none | The span `requests` are counted over, from 1s to 7d. |
+| `budget.concurrent` | integer | none | At most this many requests at once. At least 1. |
+
+A `budget` table replaces the protocol's own budget for that upstream; an empty `budget = {}` sets none.
+
+## The min_age table
+
+A cache's `min_age` overrides the top-level `[min_age]` key by key (see [Server and limits](/reference/configuration/server)).
+
+| Key | Type | Default | Meaning |
+|---|---|---|---|
+| `min_age.age` | duration | `[min_age] age` | How long after its release a version is held; `"0ms"` holds nothing. |
+| `min_age.mode` | string | `[min_age] mode` | `enforce` (leave held versions out and refuse their downloads) or `report` (serve everything, log and count what would be held). |
+| `min_age.exempt` | array of strings | `[]` | Packages never held, as patterns: `*` any run of characters but `/`, `**` any run at all (`@myorg/*`, `github.com/myorg/**`). Not empty. |
+| `min_age.packages` | table of durations | `{}` | Ages of their own for named packages, before the exemptions and the cache's age; `"0ms"` exempts one. Names, not patterns. |
+
+## Example
+
+```toml
+[[cache]]
+name = "npm"
+type = "npm"
+hosts = ["npm.example.org"]
+listeners = ["public"]
+max_size = "200GiB"
+max_idle = "30d"
+auth = ["sso"]
+anonymous_from = ["10.0.0.0/8"]
+deny = ["event-stream@3.3.6"]
+
+[cache.fetch]
+response_timeout = "60s"
+user_agent_suffix = "(+mailto:ops@example.org)"
+
+[cache.fetch.upstreams."https://registry.npmjs.org"]
+budget = { concurrent = 32 }
+
+[cache.min_age]
+age = "3d"
+exempt = ["@example/*"]
+```

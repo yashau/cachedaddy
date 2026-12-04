@@ -1,0 +1,80 @@
+---
+title: "Purge, reconciliation and a full disk"
+description: "Dropping a bad object at once, reconciling stores at startup, and what happens when a disk fills up."
+sidebar:
+  order: 3
+---
+
+**Purge.** An operator drops a bad object at once with the admin listener's `POST /purge?cache=<name>&prefix=<key prefix>` (`crates/cachedaddy-core/src/evict/mod.rs`, `Purger`): every
+entry of that cache whose key starts with the prefix (`prefix=` for every entry), its coded
+variants and rewritten copies with it (their keys extend the object's: `#coding=`, `#base=`), goes
+through the same path an eviction takes, counted under reason `purge`, and so with the same
+guarantees: an entry being streamed to a client, or whose fetch is in flight, is blocked out and
+waited for (at most 10 s; then the answer's `in_use` says how many are left, and purging again
+drops them once released); its blob is orphaned, not deleted, so a read in progress on any
+replica finishes, and the sweep deletes it after the orphan grace unless another entry refers to
+it (the blob lease and read leases, in [*Across replicas*](/concepts/eviction/replicas)). The replica that purges also forgets the 404s it
+remembers under the prefix. Keys are the access line's `key` field. It needs `[admin] auth` (a
+purge names who asked; `allow` alone never permits one: 403), and each one is logged at WARN with
+the cache, prefix, principal, client and counts. The answer is JSON: `{"cache", "prefix", "purged", "in_use"}`.
+
+*Across replicas* the metadata is shared, so every replica's next lookup of a purged key misses;
+what each other replica still holds in memory goes within the hot index's bound (a quarter of the
+shortest orphan grace, at most a minute, see 4 in [*Across replicas*](/concepts/eviction/replicas)), and the 404s it remembers within the
+negative TTL.
+A fetch already in flight when the purge runs commits its fresh copy afterwards, which is what a
+purge followed by a refetch wants.
+
+*During a handover* (see [*Shutdown, restart and health*](/operations/shutdown)), the old process's metadata store is
+handed over: its listings and evictions fail as unavailable. A purge then answers 503 with
+`purged` (how many entries went before the store did) and says to purge again; each batch of up
+to 4096 entries is dropped in one transaction, and the hot index and remembered 404s change only
+for what the store dropped, so nothing is applied in part, and the same purge sent again (to the
+process now serving) finishes it.
+
+**Startup reconciliation**, in the background so serving starts at once (R39): every referenced
+blob is looked up with `BlobStore::head`, and those whose object is gone are evicted with their
+entries (reason `missing-blob`); every one of the 256 two-hex-digit prefixes is listed with
+`BlobStore::list`, checked with `known_blobs`, and the objects no record names (a crash between
+`put` and `put_entry`) are recorded as orphans with `adopt_orphans`, so the sweep deletes them
+after the grace unless a commit refers to one first. It works in pages of 256 with a 10 ms pause
+after each, and holds at most one prefix's listing (about 1/256 of the store) in memory.
+
+**A full disk.** A spool or blob store write that fails with `ENOSPC` or `EDQUOT` fails that
+fetch's commit: for a streamed body its clients already have the verified bytes, unless the
+spool itself was full, when every waiter's body is aborted; a rewritten document answers 503. It
+is logged, counted in `cachedaddy.disk_full` (`stage` `spool` or `blob`), and wakes the evictor.
+Its sweep (on the replica holding the sweep's lease) first deletes every orphan past
+`orphan_grace_min`, oldest first ([*Short of room*](/concepts/eviction/overview)); then, at most once an interval, it evicts the
+least recently used blobs down to a low-water share of what entries refer to (reason
+`disk-full`), whatever the limits say, less what the sweep freed: orphans waiting out their
+grace count toward it, so a disk filled by them loses no entry. The blobs it evicts are orphans
+in turn, deleted once `orphan_grace_min` old while the store is still short of room. Nothing else
+stops.
+
+**A full disk under the redb metadata store.** A commit the file refuses fails redb for good:
+every later transaction on that database fails with "Previous I/O error occurred" until it is
+closed and opened again. The store does that by itself (`crates/cachedaddy-meta-redb/src/handle.rs`):
+
+- *Out of service.* The writer thread, which meets the failure first, takes the database out of
+  service and logs it at WARN (at most once a minute: a disk still full fails the first commit
+  after each reopen again). The calls of the refused commit fail, and none of them took effect.
+  Every later call is answered unavailable (503 for a request) until the store is back.
+- *Opened again.* The writer waits for the reads already begun to end, closes the database, and
+  opens the file again, which repairs it to its last commit. It tries before the next write, at
+  most once a second. A read that finds the store out of service wakes the writer too, so the
+  store comes back even with no writes. Until the disk has room for the repair, each attempt fails
+  and the store stays out of service, with a WARN at most once a minute. The evictor's emergency
+  round and the orphan sweep free blob space meanwhile, when the blobs share the disk.
+- *Back.* Once an attempt succeeds, it is logged at INFO and the store serves again, with no
+  restart. A commit is atomic, so nothing is half-written: the store holds every call that
+  succeeded and none of the refused ones. A commit whose final sync failed may have reached the
+  file anyway; its caller saw a failure, and for a cache that is only an entry kept after all.
+
+The Actions cache follows its own age and size limits (R11), from its protocol's retention
+defaults (`Protocol::retention`), GitHub's by default: entries unused for 7 days go (the cache's
+`max_idle` overrides it), and a repository past 10 GB loses its least recently used entries.
+Its data cannot be refetched, so the global budget leaves it alone unless its protocol is
+configured to put it in. A full disk's emergency round is the exception: it frees space whatever
+the limits say, the Actions cache included; on a single node that is an accepted loss (R46),
+and a lost entry is only a cache miss for the next job.

@@ -1,6 +1,6 @@
 # Conda channel caches on one node: filesystem blobs, redb metadata. One cache per channel host.
 # `cachedaddy check-config --config docs/examples/conda.toml` prints it resolved, defaults filled
-# in. The reference is design.md, "Conda".
+# in. The reference is the docs, "Conda".
 #
 # conda, mamba and micromamba find community channels below the cache with `.condarc`:
 #   channel_alias: https://cache.example.org/conda
@@ -42,7 +42,7 @@ path_prefix = "/anaconda"
 upstream = "https://repo.anaconda.com"
 
 # Only the channels a team uses, with a policy: a package built less than three days ago is
-# refused (dated by its shard's timestamp; see design.md, "Conda", for what that holds).
+# refused (dated by its shard's timestamp; see the docs, "Conda", for what that holds).
 [[cache]]
 name = "conda-held"
 type = "conda"

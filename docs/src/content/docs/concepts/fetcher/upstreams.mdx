@@ -1,0 +1,168 @@
+---
+title: "Upstream client"
+description: "The upstream HTTP client, SSRF protection, header hygiene, bearer tokens, revalidation and negative caching."
+sidebar:
+  order: 4
+---
+
+**Upstream client.** hyper-util's pooled client over hyper-rustls (`aws-lc-rs`, X25519MLKEM768
+first, see [*Post-quantum key exchange*](/network/post-quantum); Mozilla's roots built
+in through webpki-roots, so a minimal image needs no CA bundle), HTTP/1.1 and HTTP/2 by ALPN; a
+pool per distinct connect timeout; idle connections closed after 15 s, sooner than upstreams close
+theirs (nginx 75 s, load balancers often 60 s, some fronts less). The race left, a connection the
+upstream closes (an idle timeout, a GOAWAY) just as the pool hands it out, fails a request that
+was already written, which hyper-util does not resend: so a GET or HEAD that fails on a
+connection made before it was sent, before any of a response arrived, is sent once more on a
+new connection (R17). Each connection carries when it was made, in its `Connected` extras, to
+tell the two apart. TCP connections are the core's own dialer's, not hyper-util's
+`HttpConnector`: that tries well (the first address's family first, its addresses in turn with
+an equal share of `connect_timeout`, the other family started 300 ms in, `set_happy_eyeballs_timeout`,
+or as soon as the first gives up) but keeps one error, so a host whose IPv4 path was blocked and
+that has no IPv6 route was reported as "Network unreachable", the IPv6 attempt's (e2e round 2,
+N1). The dialer tries the same way and fails with every address and what became of it (`cannot connect to <host>: <address> <error>; ...`), each attempt also logged at DEBUG. Before trying, it
+asks the routing table about each address (a UDP socket's `connect`, which sends nothing) and
+leaves out those with no route, noting them as `not tried, no route`: a host with no global IPv6
+route never waits on an AAAA record, in the spirit of RFC 8305. A failure is logged and answered with its whole chain of causes, not only
+hyper's first ("http2 error"). When it leaves a client with a 502 or 504 and nothing cached to
+serve, it is a WARN with the cache, upstream host and error, at most once per cache and host a
+minute (with the count left out). Per cache, `fetch`:
+`connect_timeout` (10 s), `response_timeout` (30 s, to the response head), `read_timeout` (60 s
+without a body byte). **Per upstream**, `fetch.upstreams` sets any of the three for the upstreams
+whose URL a key prefixes, for a cache that lists several upstreams or mirrors (a far mirror given
+longer, a near one shorter):
+
+```toml
+[cache.fetch.upstreams."https://far-mirror.example.org"]
+connect_timeout = "20s"
+response_timeout = "2m"      # read_timeout left out: the cache's
+```
+
+A key is an `http://` or `https://` URL, an origin or with a path, without a query; it prefixes
+an upstream's URL at a boundary (the whole URL, or followed by `/`, `?`, or for an origin without
+a port, `:` and one), case aside in the scheme and host, and the longest key that does wins. What
+it leaves out is the cache's `fetch` table's, not a shorter key's. The upstream's timeouts hold
+for its request's redirects and token requests too; a token request to another origin takes its
+own URL's. Configuration loading refuses a key that is not such a URL, an entry setting none of
+the three, and a zero. Keyed by URL in the core rather than by each protocol's upstream list, so
+every protocol has it without a change, and an upstream list keeps its plain strings. The
+plan's upstreams are tried in order on a connect error, a timeout or a
+5xx; the last answer stands. Redirects (301, 302, 303, 307, 308) are followed up to
+`max_redirects` (5; one more is 502), each hop to the upstream's own host, one of
+`redirect_hosts` (exact names, or `*.example.com` for names below it) or one of the protocol's
+for that upstream (`Protocol::redirect_hosts`: OCI names each well-known registry's storage
+hosts), never from HTTPS to plain HTTP; a 303, and a 301 or 302 of a POST, continue as GET without a
+body (RFC 9110's historical rule, which browsers, fetch, Go's and Python's clients follow), unless
+the protocol's client keeps a POST through them (`Protocol::redirect_keeps_post`: git). The
+result is keyed by the client's URL. A protocol may name fields of the upstream's own answer that
+redirects to another host (`Protocol::redirect_fields`): taken from the last answer on the
+upstream's origin before the redirect leaves it, they are added to the other host's answer where
+it lacks them, then stored, served and read for checksums as if that host had sent them (the
+Hugging Face Hub names a file's commit, SHA-256 and size on its redirect to its CDN, whose answer
+names none of them). An answer from the upstream's own origin keeps its own fields alone. A redirect refused for its host is the client's 502 (its
+body names the host), counted in `cachedaddy.upstream.redirects_refused`, and warned of at most
+once a minute per cache and host (the host, the upstream host that redirected, how many were left
+out, and that `fetch.redirect_hosts` would allow it): clients rarely show a 502's body (zypper
+says only that the repository is "temporarily unaccessible"), so the server's log is where an
+operator finds it.
+
+**No redirect reaches a private address (SSRF).** An allowlist of names is not enough: a name on
+it (or any name, through a wildcard) can resolve to the cache's own network, and an upstream
+that is compromised, or simply trusted too far, could aim the cache at a metadata service or an
+internal API, and a blob's digest check does not help, since the request has already gone. So
+a hop to a host other than the plan's upstream's goes through a pool whose dialer checks every
+address after resolution, on the very addresses it then connects to, so neither a name that
+resolves privately nor one rebound between two lookups gets past it; an address literal in the
+`Location` is checked the same way. It refuses, unless `fetch.redirect_private` lists a prefix
+holding it: this network (`0.0.0.0/8`), loopback, RFC 1918 private, shared (`100.64.0.0/10`,
+carrier NAT and some clouds' metadata), link-local (`169.254.0.0/16`, most clouds' metadata),
+`192.0.0.0/24`, benchmarking (`198.18.0.0/15`), multicast, reserved and broadcast (`240.0.0.0/4`);
+in IPv6 unspecified, loopback, unique local (`fc00::/7`, AWS's `fd00:ec2::254`), link-local,
+site-local and multicast, and an IPv4 address mapped (`::ffff:0:0/96`) or translated
+(`64:ff9b::/96`, or a prefix in `fetch.nat64_prefixes`) as that address; the local-use NAT64
+prefix `64:ff9b:1::/48` is refused unless the prefix used inside it is listed. Of a name's addresses only the allowed are tried; when none is,
+the fetch fails as refused (502, not failed over to the next upstream, not served stale), the
+error naming each address and why. The plan's own upstreams are not checked, since the
+configuration names them (an internal registry on `10.0.0.5` is fine), and neither are
+redirects that stay on the upstream's own host. A token request (see *Bearer tokens*) is guarded
+the same way: its URL is built from the challenge's `realm`, which the upstream chooses, so a
+realm on a host other than the upstream's goes through the same dialer, with the same
+`fetch.redirect_private` escape hatch for an internal registry whose token server sits on another
+private host; refused, the fetch fails as refused, before anything is sent to the realm. A realm on the upstream's own host is not checked. hyper-util's connector has no hook between
+resolution and connecting (a custom resolver sees names, not literals, and its `HttpInfo` comes
+after the connection), which is one reason the core dials itself (see *Upstream client*).
+
+**Hygiene (R22).** From a protocol's fields, whatever it copied, the core strips `authorization`,
+`proxy-authorization`, `cookie`, `forwarded`, `via`, `x-forwarded-*`, `x-real-ip`,
+`true-client-ip`, `x-client-ip`, `cf-connecting-ip`, hop-by-hop and framing fields, and the
+fields it sets itself: `user-agent` (`cachedaddy/<version>`, then `fetch.user_agent_suffix`), `accept-encoding` (`identity`, so
+the stored bytes are upstream's bytes; `zstd, br, gzip` for a compressible document, see [*Compression*](/concepts/fetcher/compression)), `range` (a client's never sent: only the core's own, for a part, with `If-Range`; R20) and the conditionals. The
+cache's `fetch.headers` (secrets, printed redacted) and the validators go only to the origin
+(scheme, host, port) of the plan's upstream URL, never to a redirect's other origin; and
+`fetch.headers` only to an upstream the protocol says they belong to
+(`Protocol::upstream_credentials`, default every one: a GitHub release cache's token goes to the
+API alone, see [*Generic HTTP*](/ecosystems/http)).
+
+**Bearer tokens.** A `401` with a `WWW-Authenticate` challenge from the upstream's own origin is
+parsed (`Challenge`: scheme and parameters) and handed to `Protocol::token_request`; if the
+protocol answers, the core sends that request (with the cache's credentials when the protocol
+asks), reads at most 64 KiB of the answer, gets the token from `Protocol::token`, and retries the
+request once with `Authorization: Bearer`. A token with an `expires_in` is reused for the same
+challenge until a tenth of its life (at most a minute) before it lapses. A protocol that can name
+a request's scope before sending it (`Protocol::token_scope`: for OCI, the repository, the action
+and the account) has the token held for that scope too, per cache and upstream origin, and tried
+first, so only the first request of a scope pays the 401 round trip; a held token the upstream
+refuses is dropped and the challenge answered afresh, and a token whose retry is still refused
+is not held. A protocol may give the token request credentials of its own
+(`TokenRequest::authorization`, for a cache fronting several registries with an account each);
+they go to the token URL only, never to a redirect.
+
+**A final 401 or 403.** An upstream that still answers 401 or 403 once the token flow has run
+(or with no challenge the protocol answers) is answered 502 by default, uncached: the cache, not
+the client, lacks what the upstream wants. A protocol may answer it otherwise
+(`Protocol::upstream_refused`, a 4xx status and a message): OCI answers 404 `NAME_UNKNOWN`,
+since that is Docker Hub's answer for a repository that does not exist or is private. That
+answer is remembered for the negative TTL like a 404, message and all, so a missing repository
+does not go upstream on every pull. The upstream's `WWW-Authenticate` never reaches the client
+(no upstream field does, on an answer the core makes), so no client starts a login against the
+cache.
+
+**Revalidation by HEAD.** For an upstream that counts `GET`s (Docker Hub's pull limit counts
+manifest `GET`s, not `HEAD`s), a protocol may name a stored field a stale entry is revalidated by
+(`Protocol::head_validator`, OCI's `docker-content-digest`): the plan's upstreams are asked with
+`HEAD` and the entry's validators, and a 304, or a 200 whose field equals the stored one, renews
+the entry without a `GET`. An unreachable upstream or a 5xx fails the revalidation as a `GET`
+would (the stale copy is served); any other answer (a changed field, a 404) goes on to the usual
+conditional `GET`.
+
+**Recorded under its digest too.** A protocol may name a second key for an object it fetched
+(`Protocol::digest_key`, given the body's digest): an OCI manifest fetched by tag is also the
+manifest of its digest, so the commit records the same entry under both keys, and the request by
+digest that follows (containerd resolves a tag with `HEAD`, then fetches by digest) is a hit.
+
+**Negative and stale caching.** An upstream 404 or 410 (or a final 401 or 403 a protocol answers
+with a 4xx) is remembered in the hot index for the
+cache's `fetch.negative_ttl`, else `Protocol::negative_ttl()` (default 1 min; `0ms` turns it off),
+and answered with the same status. Memory only: a restart forgets them. A 404 or 410 is answered
+with upstream's own body and `Content-Type`, remembered with it, when the body (decoded, if it
+came coded in a coding the cache decodes, within the memory cap) is at most 4 KiB and not blank:
+that is the upstream's explanation in its ecosystem's own format, and the clients show it (Go
+prints a `text/plain` answer's first lines, so proxy.golang.org's `unknown revision v9.9.9`
+reaches the user; npm and cargo a JSON error's message; OCI clients `{"errors":[...]}`), so it
+holds for every protocol rather than by a flag, and the protocol's error wording
+(`error_document`) leaves it alone. The protocol's stored fields (`Protocol::stored_fields`) the
+404 or 410 carried are kept and served with it too, also when its body is empty: the Hugging Face
+Hub names the reason in `X-Error-Code` (`EntryNotFound`, `RevisionNotFound`), which its clients
+read to tell a missing file from a missing revision. Larger bodies (an HTML error page) and empty
+ones without such fields get the core's words. It costs a read of at most 4 KiB on the answer already in hand, and that much
+memory per remembered key, counted in the cap. A mutable entry whose
+revalidation fails (every upstream unreachable, timed out or 5xx) is served stale, with `Warning:
+110 cachedaddy "Response is Stale", 111 cachedaddy "Revalidation Failed"`, while `now <= fetched_at + ttl + fetch.stale_if_error` (default `1d`; `0ms` never serves stale). A 404 on
+revalidation is not a failure: it is answered and remembered. Immutable entries are never stale.
+
+**An older answer.** A protocol may keep upstream fields with each entry (`Protocol::kept_headers`,
+stored and served beside the core's own) and compare them when a revalidation is answered 200
+(`Protocol::older`): an answer older than the entry it would replace, from an upstream node that
+lags behind the one asked before, is dropped unread, and the entry is served as a stale copy
+(the `Warning` above, counted as stale) whatever `stale_if_error` says, since it is the newer of
+the two, and is not renewed, so the next request asks again. A lagging CDN so cannot roll the
+cache back. PyPI compares pypi.org's `X-PyPI-Last-Serial` (see [*PyPI*](/ecosystems/pypi)).

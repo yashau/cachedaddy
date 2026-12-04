@@ -1,0 +1,190 @@
+---
+title: "Post-quantum key exchange"
+description: "X25519MLKEM768 on every TLS connection, the settings, the clients that offer it, and its cost."
+sidebar:
+  order: 2
+---
+
+Every TLS connection cachedaddy accepts or makes agrees its keys with **X25519MLKEM768**, the
+hybrid of X25519 and ML-KEM-768 (draft-ietf-tls-ecdhe-mlkem, group `0x11ec`; what OpenSSL 3.5,
+Go, Chrome, Firefox and Cloudflare offer first). What is post-quantum is the **key exchange**: it
+protects recorded traffic from being decrypted later by a quantum computer ("harvest now, decrypt
+later"). **Certificates stay classical** (ECDSA or RSA; public CAs issue no post-quantum ones):
+forging a signature would need a quantum computer during the handshake, not years after it, so
+the signature can wait for post-quantum certificates without exposing today's traffic. Being a
+hybrid, the group is at least as strong as X25519 alone.
+
+The TLS provider is rustls's `aws-lc-rs` (AWS-LC), since `ring` has no ML-KEM; `cachedaddy-tls`
+builds every configuration, so the groups are chosen in one place. Building it needs a C compiler
+only: `aws-lc-sys` compiles AWS-LC with the `cc` crate, without CMake, Go or NASM on Linux, from
+pregenerated bindings for x86_64 and aarch64 (no bindgen), so development machines, CI and the image's
+build stage (`gcc` natively, `gcc-aarch64-linux-gnu` for arm64) need nothing new. Checked: a
+release build on a test VM with no CMake installed. ring is gone from the build: nothing depends
+on it (`cargo tree -i ring` finds no path; `Cargo.lock` names it only as an optional dependency of
+crates whose `ring` features are off). The HMACs, digests and signature checks that used ring
+(replica signatures, SigV4, TSIG, JWT and job-token signatures) use aws-lc-rs's ring-compatible
+modules.
+
+**Listeners** accept, per listener, `tls.key_exchange`:
+
+- `pq-only` (the default): X25519MLKEM768 alone, over TLS 1.3 (the group exists only there). A
+  client that offers no X25519MLKEM768, or TLS 1.2 alone, fails the handshake
+  (`handshake_failure` or `protocol_version`) and is counted.
+- `pq-first`: X25519MLKEM768 for clients that offer it, else X25519, P-256 or P-384, and TLS 1.2
+  too: the escape hatch for clients whose TLS library has no ML-KEM yet (see the table below).
+  The client's preference decides among groups both offer, as TLS 1.3 says.
+
+```toml
+[[listener]]
+address = "[::]:443"
+tls = { certificate = "main" }                 # pq-only
+
+[[listener]]
+name = "legacy"
+address = "[::]:8443"
+tls = { certificate = "main", key_exchange = "pq-first" }
+```
+
+Each listener logs the mode in effect when it starts and on every reload
+(`TLS key exchange: X25519MLKEM768 only, over TLS 1.3; a client without it is refused`), and
+counts its handshakes: `cachedaddy.tls.handshakes` (by `listener` and `group`, one of
+`X25519MLKEM768`, `X25519`, `secp256r1`, `secp384r1`, `other`) and `cachedaddy.tls.refused` (by
+`listener`: handshakes failed for want of a shared group or of TLS 1.3). A refusal is also logged
+at `DEBUG`. Counting is two atomic additions per handshake, nothing per request.
+
+**The internal listener and its client** (`[internal.tls]`, [*Streaming between replicas*](/concepts/replicas)) are
+`pq-only`, with no setting: both ends are cachedaddy.
+
+**Outbound clients** offer `[outbound] key_exchange`: `pq-first` by default (X25519MLKEM768 first,
+the classical groups after it for a server without it), or `pq-only`, which refuses such a
+server. A cache's `fetch.upstreams` may set `key_exchange` per upstream URL prefix, for that
+upstream's requests, redirects and parts:
+
+```toml
+[outbound]
+key_exchange = "pq-first"        # the default; "pq-only" for every client
+
+[[cache]]
+name = "pypi"
+type = "pypi"
+hosts = ["pypi.cache.example.org"]
+fetch.upstreams."https://files.pythonhosted.org" = { key_exchange = "pq-only" }
+```
+
+A pq-first client sends key shares for X25519MLKEM768 and for X25519 (the hybrid's own X25519
+half, so no second key is made), so a classical server answers without a retry. Each outbound
+handshake is counted in `cachedaddy.tls.client.handshakes` by `client` (`upstream`, `s3`,
+`acme`, `dns-cloudflare`, `dns-acmedns`, `dns-route53`, `exporter`, `replica`, `jwt`), `host` and
+`group`: a classical `group` is a fallback, and the first per client and host is warned of
+(`TLS fell back to classical key exchange: the server offers no X25519MLKEM768`). Under
+`pq-only` a refusal (the server's `handshake_failure`) is counted in
+`cachedaddy.tls.client.refused` (by `client`, `host`) and warned of once per host. Hosts are those
+the configuration names, and redirects only reach the ones `redirect_hosts` allows, so `host`
+mints no series per request.
+
+How each client is given the configuration (and where a crate offers no hook):
+
+| Client | Crate | Hook | Counted |
+|---|---|---|---|
+| Upstream fetches | hyper-rustls | `with_tls_config`: a pool per connect timeout and key exchange | by `Observed`, which reads each new connection's group (`MaybeHttpsStream` → `negotiated_key_exchange_group`) with the URI's host |
+| ACME | instant-acme | its `HttpClient` trait: our hyper-rustls client replaces its `DefaultClient`, which takes no configuration | `Observed` |
+| DNS providers (Cloudflare, acme-dns, Route 53) | hyper-rustls | `with_tls_config` | `Observed` |
+| OTLP, Loki, Sentry exporters | the core's hyper client | `with_tls_config` (the exporters only encode; the core sends) | `Observed` |
+| Replica streaming | hyper-rustls | `with_tls_config`, always `pq-only` | `Observed` |
+| S3 | the store's own connections (tokio-rustls); object_store's reqwest (`rustls-no-provider`) with a proxy set, and for credential endpoints | `system_roots_config` for its own connections (the `[outbound]` groups, the system's roots and `ca_file`); none in `ClientOptions`, so reqwest takes the process-default `CryptoProvider`, which the S3 store installs with the same groups | by the groups themselves (`observed_provider`: each counts the key exchange it completes), as `s3` with the endpoint's host; a `pq-only` refusal shows only as the store's error |
+| JWT and job-token key fetches | reqwest | `tls_backend_preconfigured` with a configuration of ours (the system's roots, as reqwest verifies them) | `observed_provider`, as `jwt` with the issuer's host |
+| PostgreSQL (sqlx) | sqlx `tls-rustls-aws-lc-rs` | **none**: sqlx builds its `ClientConfig` from `aws_lc_rs::default_provider()` itself. With rustls's `prefer-post-quantum` feature (on) that offers X25519MLKEM768 first, so it is `pq-first`; `pq-only` cannot be enforced and fallbacks are not counted | not counted |
+
+The smallest route for sqlx is upstream: a feature (or `PgConnectOptions` setting) that takes the
+process-default provider, as reqwest's `rustls-no-provider` does, or an `Arc<ClientConfig>`.
+Until then a `pq-only` `[outbound]` does not reach PostgreSQL; run it over a private network or
+TLS that the database's side requires.
+
+**Clients, as they come.** Every common client on Ubuntu 26.04 reached a `pq-only` listener
+through the cache and agreed X25519MLKEM768 (counted by the listener), but podman: its Go build
+keeps ML-KEM off. Checked on the test VMs (2026-12-04), fetching through the cache:
+
+| Client | Version | TLS | Against `pq-only` | Escape hatch |
+|---|---|---|---|---|
+| openssl s_client | 3.5.5 | OpenSSL 3.5.5 (X25519MLKEM768 first in its default groups) | X25519MLKEM768 | |
+| curl | 8.18.0 | OpenSSL 3.5.5 | X25519MLKEM768 | |
+| pip | 25.1.1 (Python 3.14) | `ssl`, OpenSSL 3.5.5 | works | |
+| uv | 0.13.12 | rustls, or `--native-tls` | works, both | |
+| npm | 9.2.0 (Node 22.22.1) | OpenSSL 3.5.5 | works | |
+| cargo | 1.100.0 | libcurl, OpenSSL 3.5.5 | works | |
+| go (`go mod download`) | 1.27.4 | crypto/tls (ML-KEM on by default since 1.24) | works | |
+| Java `HttpClient`, Maven | JDK 25.0.5.1, Maven 3.9.12 | JSSE | works | |
+| apt | 3.2.1 | OpenSSL 3.5.5 | works | |
+| podman | 5.7.0 (built with Go 1.25.0) | crypto/tls, ML-KEM off (`tlsmlkem=0`: Go keeps a module's defaults for the Go version its `go.mod` names) | **refused** (`remote error: tls: handshake failure`) | `GODEBUG=tlsmlkem=1` on the client (checked: pulls), or `key_exchange = "pq-first"` on the listener (checked: pulls with X25519) |
+| older clients: `openssl -groups X25519`, `curl --curves X25519`, TLS 1.2 only | | | **refused** (`handshake_failure`, `protocol_version`), counted | `pq-first` (checked: X25519 and TLS 1.2 accepted) |
+
+`tests/e2e/pq-tls.sh` runs these checks (and the upstream ones below) against a unit of its own.
+Not installed on the test VMs, so not checked: containerd (Go, like podman: ML-KEM on only when
+built with a `go.mod` of Go 1.24 or later, else `GODEBUG=tlsmlkem=1`), and .NET (`SslStream` uses
+the system's OpenSSL on Linux, 3.5 on Ubuntu 26.04, which offers it; older systems' OpenSSL 3.0 to
+3.4 do not, so `pq-first` for those). A client on an OpenSSL before 3.5, GnuTLS, Go before 1.24,
+or an older JDK has no X25519MLKEM768: give it a `pq-first` listener of its own, as above.
+
+Upstreams, checked from the test VMs the same day: files.pythonhosted.org, pypi.org,
+index.crates.io, static.crates.io, repo.maven.apache.org, proxy.golang.org, deb.debian.org and
+objects.githubusercontent.com agree X25519MLKEM768; registry.npmjs.org, registry-1.docker.io,
+github.com, ftp.gnu.org and archive.apache.org do not, so their fetches are counted fallbacks
+under `pq-first` and refused under `pq-only`.
+
+**Cost.** Measured on a test VM (QEMU vCPU with AES-NI and AVX2 but no PCLMULQDQ), one core, full
+TLS 1.3 handshakes in memory with a P-256 certificate, no resumption (the median of three runs of
+`crates/cachedaddy-tls/examples/handshakes.rs`; the ring row with ring's provider put in its
+place):
+
+| Provider and group | Server µs per handshake | Server handshakes/s per core | Client µs | Bytes exchanged |
+|---|---|---|---|---|
+| ring, X25519 (before) | 127 | 7,900 | 219 | 1,150 |
+| aws-lc-rs, X25519 | 109 | 9,170 | 205 | 1,158 |
+| aws-lc-rs, X25519MLKEM768 | 131 | 7,600 | 247 | 3,430 |
+
+The hybrid costs the server about 20 µs per full handshake over X25519 on the same provider (a
+sixth fewer handshakes per core) and about 2.3 KB more on the wire (ML-KEM's 1,184-byte key share
+and 1,088-byte ciphertext), which leaves it within 4% of what ring's X25519 cost before. A
+handshake happens once per connection, and clients keep connections alive. Sealing records, the
+part of a TLS hit that grows with the body, got faster with the provider on that CPU: AES-256-GCM
+in 16 KiB writes, 174 MB/s per core on ring and 490 MB/s on aws-lc-rs on the same VM (ring has no
+fast GHASH without PCLMULQDQ). On other CPUs it did not (*Cipher suites*, below). The release
+binary grows by 1.7 MB (37.3 MB to 39.0 MB stripped).
+
+**Cipher suites.** Every configuration offers aws-lc-rs's suites in its order (TLS 1.3's
+AES-256-GCM, AES-128-GCM, ChaCha20-Poly1305, then TLS 1.2's; `cachedaddy_tls::cipher_suites`),
+and a listener follows the client's order: OpenSSL's clients (Python's, curl's) get
+AES-256-GCM. Preferring AES-128-GCM on the listener was measured and left out: AES-128-GCM
+seals a sixth to a fifth faster, but on a whole TLS hit the difference was within the noise
+(1,330 MB per CPU-second forced against AES-256-GCM's 1,369, below), and it would move what
+those clients negotiate from NIST's fifth post-quantum category (AES-256) to its first (AES-128;
+X25519MLKEM768 sits in the third). ChaCha20-Poly1305 costs a server with AES instructions about
+a third more per byte (858 MB per CPU-second); clients pick it when they lack AES instructions.
+
+AES-GCM comes from the faster library on the CPU (`AesGcm`): aws-lc-rs has AES-GCM code for VAES
+with AVX-512 and for AES-NI one block at a time, but none for VAES with AVX2 alone, which *ring*
+has. Sealing 16 KiB records on one core, MB/s:
+
+| CPU features | ring AES-128 / AES-256 | aws-lc-rs AES-128 / AES-256 | ChaCha20 (either) |
+|---|---|---|---|
+| VAES and AVX2, no AVX-512 (a VM's x86-64-v3 with AES, PCLMULQDQ, VAES, SHA-NI) | 8,750-9,150 / 7,600-7,720 | 5,940 / 4,930-5,040 | 1,840-2,030 |
+| VAES and AVX-512 (the host's CPU model, Sapphire Rapids) | 8,990-9,090 / 7,620-7,670 | 13,530-14,030 / 10,420-11,800 | 1,930-1,980 |
+| AES-NI without PCLMULQDQ (QEMU's plain x86-64-v3) | 200-207 / 172-173 | 495-498 / 477-491 | 1,850-1,970 |
+
+So *ring*'s AES-GCM is used on a CPU with VAES, VPCLMULQDQ and AVX2 but not AVX-512 F, DQ, BW
+and VL (AMD Zen 3, Intel's client cores, a virtual CPU that hides AVX-512), and aws-lc-rs's
+everywhere else; key exchange, signatures, hashing and ChaCha20-Poly1305 stay aws-lc-rs's. On
+such a VM (4 vCPUs, the cachedaddy servers pinned to them, 32 curl clients on another VM,
+`tests/load/ab.sh`, medians of three alternating rounds), MB per CPU-second of the server:
+
+| Warm hits (curl's offer, so AES-256-GCM) | before (ring) | aws-lc-rs | now | nginx 1.28 |
+|---|---|---|---|---|
+| 300 MB file, TLS, 1 stream | 1,803 | 1,302-1,619 | 1,505 | 1,089-1,291 |
+| 300 MB file, TLS, 32 streams | 1,457 | 1,200-1,305 | 1,369 | 1,012-1,185 |
+| a mix of sizes shaped like CI traffic, TLS, 32 clients | 1,353 | 1,122-1,317 | 1,490 (against 1,317 in the same rounds) | 1,030-1,109 |
+| 300 MB file, plain HTTP, 32 streams | 15,500 | 14,273-17,455 | 15,428 | 17,364-19,939 |
+
+In a profile of the TLS hits, AES-GCM's share of the server's samples falls from 26% (aws-lc-rs's
+one-block AES-NI code) to 17% (*ring*'s VAES code); the rest is the kernel's copies into socket
+buffers and its zeroing of the pages it allocates for them. A TLS hit is encrypted in user space:
+it has neither `sendfile` nor kernel TLS.

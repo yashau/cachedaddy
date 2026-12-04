@@ -1,4 +1,4 @@
-//! How clients use a Swift package registry cache (design.md, *Swift package registry*).
+//! How clients use a Swift package registry cache (the docs, *Swift package registry*).
 
 use cachedaddy_api::{ApiPath, ClientBase, ClientSetting, Description};
 
@@ -6,7 +6,7 @@ pub(crate) fn describe(base: &ClientBase) -> Description {
     let url = base.url();
     Description {
         title: "Swift package registry".to_owned(),
-        reference: "swift-package-registry",
+        reference: "ecosystems/swift",
         clients: vec![
             ClientSetting::new(
                 "SwiftPM",

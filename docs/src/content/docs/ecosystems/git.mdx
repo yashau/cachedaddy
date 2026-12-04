@@ -1,0 +1,202 @@
+---
+title: "git"
+description: "Clone and fetch through the cache over git's smart HTTP."
+sidebar:
+  order: 17
+---
+
+`cachedaddy-proto-git`, `type = "git"`: clone and fetch through the cache over git's smart HTTP,
+read-only, R9. One cache fronts one git server: GitHub by default, or any server that speaks
+smart HTTP (GitLab, Gitea, Forgejo, git's own `http-backend`). The plugin reads each request
+and names its key; the core stores, coalesces and streams the answers. It runs no git and keeps
+no repository. [examples/git.toml](https://github.com/yashau/cachedaddy/blob/main/docs/examples/git.toml) is a complete configuration, checked by
+`check-config` in the tests.
+
+| Key | Default | Meaning |
+|---|---|---|
+| `upstream` | `https://github.com` | the server's base URL; a client's repository path is appended to it (credentials go in `fetch.headers`, sent only to its origin) |
+| `refs_ttl` | `1m` | how long `info/refs` and a protocol v2 `ls-refs` answer are fresh: a push is seen at most this late |
+| `pack_ttl` | `1h` | how long the answer to a clone-shaped request is fresh |
+| `negative_ttl` | `1m` | how long an upstream 404 or refusal is remembered; the core's `fetch.negative_ttl` overrides it |
+| `lfs_batch_ttl` | `10m` | how long the answer to a Git LFS batch request is fresh; keep it well below the life of the server's storage URLs (GitHub's: 1 hour) |
+| `lfs_hosts` | `["github-cloud.githubusercontent.com"]` for GitHub, `["*.hf.co"]` for `huggingface.co`, else none | hosts besides the server's own that Git LFS objects are fetched from: exact names, or `*.<domain>` for any name below it |
+
+A git cache wants a larger `max_request_body` than the core's default (`8MiB` in the example: a
+protocol v0 clone sends one `want` per ref), and a longer `fetch.response_timeout` for large
+repositories whose pack an upstream may take a while to start sending.
+
+**The protocol.** Smart HTTP (gitprotocol-http) is `GET <repo>/info/refs?service=git-upload-pack`,
+the ref advertisement (protocol v0/v1) or the server's capabilities (v2, asked for with
+`Git-Protocol: version=2`; gitprotocol-v2), then one or more `POST <repo>/git-upload-pack`, each
+a pkt-line request answered by the server with a document it builds for it: a pack, or a v2
+`ls-refs` listing. A pack is not a file the server has: identical requests get answers that
+differ byte for byte (two identical v0 clones of one commit from GitHub, 2026-11-29: different
+SHA-256s; v2 ones matched), with the same objects. Nothing checks those bytes but the client,
+which checks the pack itself, so the cache keeps the first answer and serves it again. Caching
+by the request is what GitLab's Gitaly does for its pack-objects cache (the key is the request
+and the objects asked for; it too helps CI's repeated fetches of one commit, and nothing else).
+
+**Requests.** The repository is the path before `/info/refs` or `/git-upload-pack`: one or more
+segments, none empty, `.` or `..`, kept as the client sent it (with or without `.git`, groups
+nested). Its stats group is that path without a trailing `.git`.
+
+| Request | Class | Key | Upstream |
+|---|---|---|---|
+| `GET`/`HEAD <repo>/info/refs?service=git-upload-pack` | mutable (`refs_ttl`), compressible | the path and query, then `#protocol=<Git-Protocol>` | `<upstream><repo>/info/refs?service=git-upload-pack`, with the client's `Git-Protocol` |
+| `POST <repo>/git-upload-pack`, a v2 `ls-refs` | mutable (`refs_ttl`), compressible | `<repo>/git-upload-pack#protocol=<Git-Protocol>#ls-refs/<sha256>` | `POST <upstream><repo>/git-upload-pack` with the client's body, `Content-Encoding` and `Git-Protocol` |
+| `POST <repo>/git-upload-pack`, wants and no haves, ending in `done` (v0/v1 or v2 `fetch`) | mutable (`pack_ttl`) | `...#pack/<sha256>` | as above |
+| `POST <repo>/git-upload-pack`, anything else | pass-through | | as above |
+| `<repo>/info/refs?service=git-receive-pack`, `POST <repo>/git-receive-pack`, any `PUT` | 405 | | |
+| anything else (the dumb protocol's `info/refs` without a query, `HEAD`, `objects/...`) | 404 | | |
+
+The `<sha256>` is over the request's pkt-lines, decoded from gzip (git codes a body over 1 KiB,
+`remote-curl.c`), each line framed with its length, less the client's identity: the
+`agent=<version>` and `session-id=<id>` capabilities (a v2 capability line, a v0 capability on
+the first want). gitprotocol-v2 says an agent string is "purely informative" and "MUST NOT be
+used to programmatically assume the presence or absence of particular features", and a session
+id is one process's; GitHub answered two clone requests that differed only in `agent=` with
+identical bytes. Every other line stays: wants, `shallow`, `deepen`, `deepen-since`,
+`deepen-relative`, `filter`, `thin-pack`, `ofs-delta`, `no-progress` (it changes the answer's
+progress messages), `include-tag`, `object-format`, `server-option`. The `Git-Protocol` header
+is part of every key, since a v0 and a v2 `info/refs` share a URL; one that is not a list of
+`key=value` parameters (letters, digits, `=:._-`, at most 256 bytes) is 400.
+
+**What is cached.** A request with wants and no `have`, its negotiation finished in the one
+request (`done`), names its objects completely: a clone, a shallow (`--depth`) or partial
+(`--filter`) clone, a fetch into an empty repository (`actions/checkout`'s `git fetch --depth=1 origin +<sha>:refs/remotes/origin/<branch>`), and a partial clone's fetch of the blobs it lacks.
+These are what CI repeats. Everything else is forwarded uncached: a fetch with haves (it depends
+on what one clone has, rarely the same twice), a negotiation round without `done`, `want-ref`
+and `deepen-not` (they name refs, which the server resolves as they are now), `packfile-uris`
+(URIs of the server's choosing in place of objects), other v2 commands (`object-info`,
+`bundle-uri`), git's 4-byte `0000` probe before a chunked request, a body coded other than gzip,
+one that is not pkt-lines, and one that decodes past 64 MiB.
+
+**Why packs are not immutable.** The objects a commit names never change, but a server answers a
+want it cannot serve with `ERR upload-pack: not our ref <oid>` in a `200` (GitHub and GitLab,
+2026-11-29), for a commit not pushed yet, say, and the cache cannot tell that answer from a pack
+without reading it. So a pack is fresh for `pack_ttl` and fetched again after it: an error is
+served for at most that long, and CI's repeats of one commit mostly fall within an hour. A
+stale pack is served when the upstream fails (R19).
+
+**Freshness and consistency.** `info/refs` and `ls-refs` are up to `refs_ttl` old, so a client
+sees a push up to a minute late, and two clients may see different tips within that minute.
+What they then fetch is consistent: a pack is keyed by the commits it names. A cached pack may
+lack a tag created after it was fetched that `include-tag` would now add; `git fetch`, following
+tags (its default), fetches in a second request the advertised tags that point at objects it
+now has (`builtin/fetch.c`, `backfill_tags`), so nothing is missed.
+
+**Answers.** Each answer keeps upstream's `Content-Type` (`application/x-git-upload-pack-
+advertisement` or `-result`), and is served with `Cache-Control: no-cache, max-age=0,
+must-revalidate`, as GitHub sends: gitprotocol-http says a server SHOULD keep `info/refs` from
+being cached and MUST keep an `upload-pack` answer from being reused, and git never reuses one
+(`Protocol::cache_control`). `info/refs` and `ls-refs` may travel coded (git accepts `deflate,
+gzip, br, zstd`); a pack never is.
+
+**Credentials.** Client credentials never go upstream (R22), so a client's own GitHub token
+cannot open a private repository through the cache, and one client's private answer can never be
+served to another. The cache reaches public repositories anonymously, or what its own
+`fetch.headers` credentials reach, for every client it admits: such a cache is limited by its
+`allow` list (and client authentication, R42, once built). An upstream `401` (GitHub's answer
+for a repository that does not exist or is private, `WWW-Authenticate: Basic realm="GitHub"`) is
+answered 404 (`Protocol::upstream_refused`), so git reports "repository not found" instead of
+asking its credential helpers for credentials the cache would drop; a `403` stays 403. Both are
+remembered for the negative TTL.
+
+**Clients.** Rewrite the server's URLs to the cache's, so remotes, submodules and recorded URLs
+keep naming the server (git-config `url.<base>.insteadOf`):
+
+```sh
+git config --global url."https://cache.example.org/github/".insteadOf "https://github.com/"
+git -c url."https://cache.example.org/github/".insteadOf=https://github.com/ clone https://github.com/<owner>/<repo>
+# In CI, without a config file:
+export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=url.https://cache.example.org/github/.insteadOf \
+  GIT_CONFIG_VALUE_0=https://github.com/
+```
+
+Push still goes to the server (`insteadOf` rewrites push URLs too unless `pushInsteadOf` is set,
+so a push through the cache is refused with 405: set `url."https://github.com/".pushInsteadOf
+"https://github.com/"` to keep pushing directly). Protocol v2 (git's default) and v0
+(`-c protocol.version=0`) both work.
+
+**Upstream behaviour relied on** (checked 2026-11-29 with curl and git 2.53 against GitHub,
+gitlab.com and codeberg.org): all three serve smart HTTP to a `User-Agent` that is not git's
+(the core sends its own); all accept a gzip-coded request body; none advertises `session-id`,
+`sideband-all`, `packfile-uris`, `ref-in-want` or `bundle-uri` (v2: `ls-refs=unborn`,
+`fetch=shallow wait-for-done filter`, `server-option`, `object-format=sha1`); all answer an
+unknown want with `ERR` in a `200`; GitHub answers a missing or private repository with 401.
+
+**Git LFS.** A repository's large files are pointers in git (`oid sha256:<hex>`, `size <n>`)
+whose content git-lfs downloads from an LFS server, the batch API (git-lfs `docs/api/batch.md`).
+git-lfs finds that server from the remote's URL by appending `.git/info/lfs` (once, with or
+without `.git` already there: `docs/api/server-discovery.md`), and it takes the remote's URL
+after git's `url.<base>.insteadOf`, so the `insteadOf` rule above sends LFS to the cache too, on
+the same prefix, with no other client setting (checked with git-lfs 3.7.1, 2026-11-30: `git lfs
+env` names `<cache>/<repo>.git/info/lfs` as the endpoint, and clones through the cache send their
+batch requests to `<cache>/<repo>.git/info/lfs/objects/batch`; git-lfs's own docs say nothing
+either way).
+`lfs.url` (or `remote.<name>.lfsurl`) set to `<cache>/<repo>.git/info/lfs` does the same for
+one repository. Downloads only: an `upload` batch is 405.
+
+| Request | Class | Key | Upstream |
+|---|---|---|---|
+| `POST <repo>/info/lfs/objects/batch`, `"operation": "download"` | mutable (`lfs_batch_ttl`), rewritten | `<repo>/info/lfs/objects/batch#<sha256>` | `POST <upstream><repo>/info/lfs/objects/batch` with the client's body |
+| `GET`/`HEAD <repo>/info/lfs/objects/<oid>/<scheme>/<authority><path>[?<query>]`, a link of a rewritten answer | immutable, verified against `<oid>` | `<repo>/info/lfs/objects/<oid>` | `GET <scheme>://<authority><path>[?<query>]`, the server's storage URL |
+| an `upload` batch, a `PUT` | 405 | | |
+| anything else below `info/lfs/` (the locking API, the legacy object API) | 404 | | |
+
+The batch's `<sha256>` is over its objects' `oid` and `size`, in order: the `ref`, `transfers`
+and `hash_algo` a client sends do not change a download's answer for the cache's own
+credentials, so two clients asking for the same objects share it. A batch whose `hash_algo` is
+not `sha256`, whose `transfers` lack `basic`, or whose oid is not 64 lowercase hex digits is 400.
+The answer is rewritten so each download's `href` names the cache, carrying the storage URL the
+server gave (GitHub: `https://github-cloud.githubusercontent.com/alambic/media/...?X-Amz-...`,
+signed for an hour); `authenticated` is set, so git-lfs asks for no credentials for it;
+`expires_in` is dropped where `expires_at` is given, since it counts from when the answer is
+received and a cached answer is served later. Per-object errors (a 404 for an object the server
+lacks) pass through. An answer in another `transfer` or `hash_algo` is a 502.
+
+An object is the same bytes whatever URL brings it, so its key is the repository and oid: the
+next batch's freshly signed URL is a hit, and the bytes are verified against the oid before
+anyone is served. The cache fetches only from the server's own host and `lfs_hosts`, so a link
+a client makes up cannot send the cache anywhere else (404). The cache's `fetch.headers` go to
+the server's own origin only (`Protocol::upstream_credentials`): a storage host gets no token (S3
+refuses a request with both a signature and an `Authorization`), while an object the server
+serves itself (Gitea, GitLab) gets the cache's credentials. A refusal from storage (an expired
+signature) is a 502, never remembered. A download the cache cannot serve becomes a per-object
+error (code 422) naming why, so git-lfs reports it instead of going around the cache: one whose
+`header` names fields (the batch API lets a server require them; GitHub and Hugging Face send
+none for public repositories), or one on a host outside `lfs_hosts`. Errors the cache answers
+below `info/lfs/` are the batch API's JSON (`{"message": ...}`), which git-lfs shows.
+
+LFS objects of a private repository follow the rule for git itself: client credentials never go
+upstream, so a client's own token cannot open them through the cache, and only what the cache's
+own `fetch.headers` reach is served, to every client the cache admits.
+
+**Not done.** A fetch with haves is never served from the cache: serving one needs a repository
+to compute the pack against (Google's goblet keeps a local mirror per repository and runs
+`upload-pack` on it, forwarding `ls-refs` upstream), which is stateful, runs git, and does I/O a
+protocol plugin may not. git's dumb HTTP protocol, SSH and `git://` are not served.
+
+**Renamed repositories.** git follows the redirect of its first request (`info/refs`) and then
+sends its `POST`s to the new name (`http.followRedirects=initial`, `update_url_from_redirect`
+in `http.c`); with `http.followRedirects=true` it follows a redirected `POST` as a `POST`, since
+`http.c` sets `CURLOPT_POSTREDIR` to `CURL_REDIR_POST_ALL`. Through the cache git never sees the
+`info/refs` redirect (the core follows it), so its `POST` names the old name, and the cache
+follows its `301` or `302` keeping the method and body, as git would
+(`Protocol::redirect_keeps_post`). Followed as a `GET`, the core's default, it would fail.
+
+**Checked against:** gitprotocol-http, gitprotocol-v2, gitprotocol-pack, gitprotocol-common
+(pkt-lines, `LARGE_PACKET_MAX`); git's `remote-curl.c` (`post_rpc`: gzip over 1 KiB, the probe,
+`Git-Protocol`, `Accept`, `Content-Type`) and `fetch-pack.c` (when `done`, `want-ref`,
+`agent=`, `session-id=` and `packfile-uris` are sent); git 2.53's requests (GIT_TRACE_PACKET,
+GIT_TRACE_CURL) for clone, `--depth`, `--filter=blob:none`, the `actions/checkout` fetch and a
+fetch in an up-to-date clone; Gitaly's pack-objects cache design and its key changes (gitaly!5716
+dropped identity fields that split identical requests); goblet (its v2 handler: `ls-refs`
+forwarded, `fetch` served from a local mirror); git-cache-http-server (local mirrors, client
+basic credentials checked upstream). Git LFS: git-lfs's `docs/api/batch.md` (the request and
+answer fields, `expires_in` preferred to `expires_at`, per-object errors and their codes, the
+error body), `docs/api/server-discovery.md` (`.git/info/lfs` appended to the remote URL) and
+`git-lfs-config` (`lfs.url`, `remote.<name>.lfsurl`); batch answers of GitHub and Hugging Face
+for public repositories (2026-11-30: no `header`, GitHub's `expires_in` 3600 with
+`X-Amz-Expires=3600`, Hugging Face's `authenticated: true` and `transfer: basic`); git-lfs
+3.7.1's requests through the cache (`tests/e2e/lfs.sh`).

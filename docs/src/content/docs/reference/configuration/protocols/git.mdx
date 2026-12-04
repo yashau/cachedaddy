@@ -1,0 +1,33 @@
+---
+title: Git cache keys
+description: The configuration keys of a cache with type "git", their defaults and the values they accept.
+---
+
+These are the keys of a `[[cache]]` with `type = "git"`, besides the [common keys](/reference/configuration/caches) every cache has. Every key is optional: an empty section caches GitHub over smart HTTP. How to point git at the cache is in [Git](/ecosystems/git).
+
+Durations are a whole number with a unit: `ms`, `s`, `m`, `h` or `d` (`"30s"`, `"10m"`).
+
+## Keys
+
+| Key | Type | Default | Meaning |
+| --- | --- | --- | --- |
+| `upstream` | string | `"https://github.com"` | The git server's base URL; a client's repository path is appended to it. An `http://` or `https://` URL with a host and an optional path; no query, fragment or credentials (put credentials in `fetch.headers`). A trailing `/` is dropped. One server per cache: a second server is a second cache. |
+| `refs_ttl` | duration | `"1m"` | How long a ref advertisement (`info/refs`) and a protocol v2 `ls-refs` answer are fresh. A client sees a pushed commit at most this late. |
+| `pack_ttl` | duration | `"1h"` | How long the answer to a clone-shaped `upload-pack` request (wants and no haves) is fresh. |
+| `lfs_batch_ttl` | duration | `"10m"` | How long the answer to a Git LFS batch request is fresh. Keep it well below the life of the server's storage URLs (GitHub's last an hour). |
+| `lfs_hosts` | array of strings | `["github-cloud.githubusercontent.com"]` for `github.com`, `["*.hf.co"]` for `huggingface.co`, else `[]` | Hosts, besides the server's own, that the cache fetches Git LFS objects from when a batch answer links them. Exact names, or `*.<domain>` for any name below it; lowercase, no port, scheme or path. An object linked anywhere else is answered with an error. The default is chosen by the upstream's host. |
+| `negative_ttl` | duration | `"1m"` | How long an upstream 404 or refusal is remembered. The cache's `fetch.negative_ttl` overrides it. |
+
+The cache's `fetch.headers` go only to the git server's own origin, never to a storage host an LFS batch answer links.
+
+A git cache usually wants a larger common `max_request_body` than the default (a protocol v0 clone sends one `want` per ref), and a longer `fetch.response_timeout` for large repositories.
+
+## Example
+
+```toml
+[[cache]]
+name = "github"
+type = "git"
+hosts = ["git.example.org"]
+max_request_body = "8MiB"
+```

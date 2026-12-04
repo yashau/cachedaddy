@@ -2,8 +2,8 @@
 //! binary's own path (the configuration loaded with the compiled-in registry, every plugin
 //! built): the generated `/llms.txt` and both `OpenAPI` documents against golden files, which
 //! `mise run lint:openapi` also validates against the `OpenAPI` 3.1 schema; every protocol
-//! describing itself; and every client setting agreeing with the README and the design, which
-//! stay the source of truth for their wording.
+//! describing itself; and every client setting agreeing with the README and the documentation's
+//! pages (docs/src/content/docs), which stay the source of truth for their wording.
 //!
 //! `CACHEDADDY_BLESS=1 cargo test -p cachedaddy --test docs` rewrites the golden files.
 #![cfg(all(
@@ -44,7 +44,7 @@ use cachedaddy_api::ClientBase;
 use cachedaddy_core::docs::{View, admin_openapi, client_openapi, llms_txt, page};
 use cachedaddy_core::{Authority, RouteTable};
 
-/// One cache of every protocol, each where the README and the design's examples put it.
+/// One cache of every protocol, each where the README and the documentation's examples put it.
 const SAMPLE: &str = r#"
 [admin]
 address = "127.0.0.1:0"
@@ -374,28 +374,44 @@ fn fragments(setting: &str, base: &ClientBase) -> Vec<String> {
         .collect()
 }
 
+/// Where the documentation's pages are, from the workspace's root.
+const PAGES: &str = "docs/src/content/docs";
+
+/// Every `.mdx` page below `dir`, in a stable order.
+fn mdx_files(dir: &Path) -> Vec<PathBuf> {
+    let mut entries: Vec<PathBuf> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    entries.sort();
+    let mut files = Vec::new();
+    for path in entries {
+        if path.is_dir() {
+            files.extend(mdx_files(&path));
+        } else if path.extension().is_some_and(|ext| ext == "mdx") {
+            files.push(path);
+        }
+    }
+    files
+}
+
+/// A page's text as a reader sees it: MDX's escapes outside code (`&lt;`, `\{`, `\}`) undone.
+fn unescape(text: &str) -> String {
+    text.replace("&lt;", "<")
+        .replace("\\{", "{")
+        .replace("\\}", "}")
+}
+
 #[tokio::test]
-async fn every_setting_reads_as_the_readme_and_the_design_word_it() {
+async fn every_setting_reads_as_the_readme_and_the_docs_word_it() {
     let scratch = tempfile::tempdir().unwrap();
     let routes = routes(scratch.path()).await;
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let docs = std::fs::read_to_string(root.join("README.md")).unwrap()
-        + &std::fs::read_to_string(root.join("docs/design.md")).unwrap();
-    let headings: Vec<String> = docs
-        .lines()
-        .filter_map(|line| {
-            line.strip_prefix("## ")
-                .or_else(|| line.strip_prefix("### "))
-        })
-        .map(|heading| {
-            heading
-                .to_lowercase()
-                .chars()
-                .filter(|c| c.is_alphanumeric() || *c == ' ' || *c == '-')
-                .collect::<String>()
-                .replace(' ', "-")
-        })
-        .collect();
+    let pages = root.join(PAGES);
+    let mut docs = std::fs::read_to_string(root.join("README.md")).unwrap();
+    for page in mdx_files(&pages) {
+        docs.push_str(&unescape(&std::fs::read_to_string(page).unwrap()));
+    }
     let mut seen = Vec::new();
     let mut unworded = Vec::new();
     for host in HOSTS {
@@ -407,8 +423,10 @@ async fn every_setting_reads_as_the_readme_and_the_design_word_it() {
             let name = route.name.as_str();
             assert!(!description.title.is_empty(), "{name}");
             assert!(
-                headings.iter().any(|h| h == description.reference),
-                "{name}: no heading #{} in the design",
+                pages
+                    .join(format!("{}.mdx", description.reference))
+                    .is_file(),
+                "{name}: no page {PAGES}/{}.mdx",
                 description.reference
             );
             assert!(
@@ -454,7 +472,7 @@ async fn every_setting_reads_as_the_readme_and_the_design_word_it() {
     }
     assert!(
         unworded.is_empty(),
-        "in neither README.md nor docs/design.md:\n{}",
+        "in neither README.md nor the pages in {PAGES}:\n{}",
         unworded.join("\n")
     );
     seen.sort_unstable();
@@ -485,7 +503,7 @@ fn every_protocol_crate_is_registered() {
 }
 
 /// Which protocols would answer the documents' paths themselves, were they at a host's root:
-/// only those the documents give way to (design.md, *Self-description*).
+/// only those the documents give way to (the docs, *Self-description*).
 #[tokio::test]
 async fn a_cache_keeps_the_paths_its_protocol_serves() {
     let scratch = tempfile::tempdir().unwrap();
@@ -516,6 +534,6 @@ async fn a_cache_keeps_the_paths_its_protocol_serves() {
             "npm /openapi.json",
             "npm /openapi"
         ],
-        "a protocol that serves these paths keeps them: say so in the design"
+        "a protocol that serves these paths keeps them: say so in the docs"
     );
 }

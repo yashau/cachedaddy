@@ -11,7 +11,7 @@
 //! pin of something blocked waits until the block is lifted (one metadata write). So nothing in
 //! use is evicted, no blob is deleted while it is read or committed, and a commit that refers to
 //! a blob again either keeps the sweep away from it or waits for the delete and then writes the
-//! bytes anew. design.md, *Eviction*, has the argument.
+//! bytes anew. The docs' *Eviction* has the argument.
 //!
 //! The state is striped by thread ([`crate::stripes`]), so pins on different threads, every hit
 //! taking one, never share a lock: a pin counts in its thread's stripe alone, under that

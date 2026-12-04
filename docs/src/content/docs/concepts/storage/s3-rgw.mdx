@@ -1,0 +1,95 @@
+---
+title: "S3 on Ceph RGW"
+description: "Running the S3 store against Ceph RGW: settings, the test suite, a crash during an upload, and its speed."
+sidebar:
+  order: 2
+---
+
+Tested on 2026-11-29 against Ceph Object Gateway "tentacle" (Ceph 20; RGW names only the
+release in its `Server` header), through an HTTPS reverse proxy with a public certificate, from
+a test VM: a bucket of its own, owned by a user with one key and a 100 GB quota. Nothing in
+cachedaddy needed changing. The settings:
+
+- `url_style = "path"` (the default): virtual-hosted requests need a wildcard DNS name for the
+  buckets, which an RGW behind one name does not have.
+- `region`: RGW checks the signature but not the region in it (requests signed for `default`,
+  `us-east-1` and a made-up region were all accepted, and the bucket's location answers
+  `us-east-1`), so any value works; use the zonegroup's name for clarity.
+- `ca_file` only when talking to RGW directly with a private CA; through a proxy with a public
+  certificate the system's roots are enough.
+- `part_size` as the default, 16 MiB: RGW enforces S3's 5 MiB minimum for every part but the
+  last (`EntityTooSmall` at `CompleteMultipartUpload`, which leaves the upload in place, as on
+  AWS), and `MIN_PART_SIZE` already keeps the configuration above it.
+- No lifecycle rule is needed for crashed uploads: the store aborts its own (*Interrupted
+  uploads*); the cleanup needs `s3:ListBucketMultipartUploads`, which RGW grants a bucket's
+  owner.
+
+**The S3 suite** (`test:s3`'s tests, the blob store conformance cases and the S3 crate's own:
+12 tests) passed on four runs, under a prefix of their own, each in under 2 s. **Behaviour
+probed by hand** beside it, and how it compares with what the store relies on: a single put's
+`ETag` is the body's MD5 and a multipart one's `<md5>-<parts>` (RGW adds
+`x-amz-mp-parts-count`); `If-None-Match: *` on an existing key and `If-Match` with another ETag
+answer 412 `PreconditionFailed`; `DeleteObject` of a missing key answers 204, and bulk
+`DeleteObjects` and `CopyObject` work (the store uses neither); a range starting at the end, and
+any range of an empty object, answer 416 `InvalidRange`, and a range past the end is clipped
+(206), which the store's edge handling expects; a wrong `Content-MD5` is refused (`BadDigest`)
+and so is a wrong `x-amz-content-sha256` (`XAmzContentSHA256Mismatch`), while
+`UNSIGNED-PAYLOAD` is accepted; a new object is listed at once. The one difference from AWS:
+the flexible checksum headers (`x-amz-checksum-crc32`, `-crc64nvme`, `-sha256`,
+`x-amz-checksum-algorithm` on `CreateMultipartUpload`) are neither checked nor stored (a wrong
+CRC32 is accepted, `GetObjectAttributes` returns an empty `Checksum`) on this endpoint; whether
+the proxy or RGW drops them was not settled (user metadata headers do pass through it).
+`object_store` 0.14 sends none of them; the core's SHA-256 is what verifies a body, and a single
+put's payload hash (the digest) lets the server check it again.
+
+**End to end** ([tests/e2e/s3-rgw.sh](https://github.com/yashau/cachedaddy/blob/main/tests/e2e/README.md), redb metadata, the single-node
+default): `npm install` of the e2e project (365 packages) cold in 183 to 191 s with 612
+upstream requests, the registry's packument sizes being the limit, leaving 1,581 objects
+(598 MB) in the bucket, and `npm ci` warm from an empty npm cache in 3.9 to 4.1 s with none;
+`crane pull` of nginx and python:3.13-slim cold in 4 to 6 s and warm in 0.24 to 0.33 s, with
+the registry's digests; 16 parallel cold pulls of python:3.13-slim in 5.6 to 6.1 s, one upstream
+fetch per blob (5 blobs, 14 upstream requests in all with tokens and redirects, the other 105
+blob requests coalesced); a 1 GiB file cold at 244 to 262 MB/s (the test's origin) and warm at
+204 to 1,033 MB/s, stored as a 64-part upload; a restart, after which all of it came warm with
+nothing upstream and the same 1,600 objects in the bucket; a budget below what was stored,
+whose sweep deleted exactly as many objects as it counted orphans (1,600 of 1,601, and 19 of
+20 on a smaller run). No warning or error was logged.
+
+**A crash during an upload** (the server killed with SIGKILL as a 1 GiB object's multipart
+upload began) leaves that upload and the parts it sent (one 16 MiB part here), listed by
+`ListMultipartUploads` and still there after the restart; startup reconciliation does not
+touch uploads, the object is absent, and the entry is fetched again on its next request. The
+bucket's owner can set a lifecycle configuration: RGW accepted, returned and deleted a rule
+`AbortIncompleteMultipartUpload` with `DaysAfterInitiation` 1 under a prefix. Its effect was
+not watched: a day is the smallest age, and RGW runs lifecycle in a daily window
+(`rgw_lifecycle_work_time`, by default 00:00 to 06:00).
+
+**Speed against RGW** ([tests/load/s3.sh](https://github.com/yashau/cachedaddy/blob/main/tests/load/README.md), 2026-12-04: a 4-vCPU
+server with SHA and carry-less multiply instructions on a host with a 100 Gb/s link, an RGW of
+four gateways behind one name, reached two ways: direct to the RGW over HTTP/1.1, and through an HTTP proxy of two layers that
+offers HTTP/2). A warm hit from S3 costs what the RGW costs and little more: its time to first
+byte is the RGW's own within 0 to 1 ms, and its throughput the RGW's (one 1 GiB download at 394
+MB/s direct and 217 MB/s through the proxy, against 403 and 218 MB/s from curl straight to the
+RGW; 32 at once about 350 MB/s, the RGW's aggregate). It is the RGW's pace, not the filesystem's:
+3.2 GB/s for the same download from the filesystem store, and 10.8k (direct) and 8.3k (proxy)
+small hits/s at 32 clients against 28.9k. The CPU is higher: 0.27 ms per small hit against 0.05
+on the filesystem, and 1.2 (direct) to 1.7 (proxy) s per GB against 0.07. A small hit's goes to
+`object_store`'s request (SigV4 signing alone 13%, the signing key derived again per request,
+until the store's own signer kept the key for the day: signing fell to 2% of a small hit, and a
+small hit at 32 clients from 0.25 to 0.20 ms of CPU, 12.0k to 13.7k hits/s, four runs each),
+malloc and its arena lock (about 30%, under `MALLOC_ARENA_MAX=2`) and waking the client's
+connection task (until the store drove its own connections, see [*Connections*](/concepts/storage/s3)); a large hit's to decrypting TLS (ChaCha20 through the proxy, which prefers it;
+AES-GCM direct), the socket reads and a user-space copy to the client (no `sendfile`). A cold
+fill streams in as fast as from the filesystem store; its write reaches the RGW at 134 to 164
+MB/s direct and 115 to 130 MB/s through the proxy, against 233 to 260 MB/s for one
+`PutObject` by curl over HTTP/1.1: SHA-256 runs three times over the body (the fetch's check,
+the store's check, SigV4's payload hash; a third of the fill's cycles) and two parts are in
+flight (one sending: now up to `upload_parts`, which took a 1 GiB write to 529-639 MB/s, see
+[*Memory*](/concepts/storage/s3)). HTTP/2 through that proxy uploaded at 61 MB/s (it buffers the whole body), which the
+store's HTTP/1.1-only client avoids. A proxy of one layer, or the RGW itself, costs less than
+the two-layer one measured here. A short CI-shaped load on S3 through the proxy (ci-load.sh, 4 and
+8 jobs, the apt, download and npm jobs) slowed its jobs as much as on the filesystem store
+(x1.1 at 4), at 2.5 to 3 times the server's CPU (12% of four against 4%) and a small-response
+p99 of 51 ms against 31.
+
+Other backends (Azure Blob, GCS, WebDAV) fit the same trait later.

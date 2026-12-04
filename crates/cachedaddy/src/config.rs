@@ -192,7 +192,7 @@ impl Handover {
         if !cfg!(target_os = "linux") {
             problems.push((
                 ".",
-                "the handover is Linux-only; restart instead (see docs/design.md)".to_owned(),
+                "the handover is Linux-only; restart instead (see the docs, *Handover*)".to_owned(),
             ));
         }
         if !self.socket.is_absolute() {

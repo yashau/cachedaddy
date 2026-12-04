@@ -27,7 +27,7 @@ ports:
 
 # The configuration file, written as YAML and rendered to TOML (/etc/cachedaddy/config.toml):
 # each map is a TOML table, each list of maps an array of tables ([[listener]], [[cache]]).
-# Every key is cachedaddy's own (docs/design.md, "Configuration"); `cachedaddy check-config`
+# Every key is cachedaddy's own (the docs, "Configuration"); `cachedaddy check-config`
 # validates the rendered file. Never put a secret here: it lands in a ConfigMap. Secrets come
 # from existing Secrets, as environment overrides (secretEnv) or as files (secretFiles) named by
 # `<key>_file`.
@@ -82,7 +82,7 @@ config:
   #   database: cachedaddy
   #   password_file: /run/secrets/cachedaddy/pg/password
 
-# Streaming between replicas (docs/design.md, "Streaming between replicas"): each pod runs an
+# Streaming between replicas (the docs, "Streaming between replicas"): each pod runs an
 # internal listener, and a pod whose fetch finds another pod fetching the same object streams it
 # from that pod as it arrives, rather than waiting for the whole fetch and its upload (a client
 # would otherwise get no byte for that long; pip gives up after 15 s). Needs replicas
@@ -141,7 +141,7 @@ secretFiles: []
 extraEnv: []
 
 # MALLOC_ARENA_MAX for glibc's malloc: how many arenas it keeps memory in. Two bound the memory
-# freed by short-lived threads that it keeps (docs/design.md, "Memory cap"); null leaves glibc's
+# freed by short-lived threads that it keeps (the docs, "Memory cap"); null leaves glibc's
 # default (eight per core).
 mallocArenaMax: 2
 
@@ -179,7 +179,7 @@ terminationGracePeriodSeconds: null
 # accepting (cachedaddy closes its listening sockets at once on SIGTERM). 0 turns it off.
 preStopSleepSeconds: 5
 
-# Probes on the admin listener (docs/design.md, "Shutdown, restart and health"): /startupz once
+# Probes on the admin listener (the docs, "Shutdown, restart and health"): /startupz once
 # every listener is bound, /livez while the process runs, /readyz while it serves and the blob
 # store answers its probe within 2 s (so timeoutSeconds stays above 2). Each map is merged over
 # the chart's defaults.

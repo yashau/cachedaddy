@@ -1,0 +1,174 @@
+---
+title: "Upstreams that ask the cache to slow down"
+description: "Rate limits, budgets and holds: how the cache answers an upstream's 429s and keeps within its limits."
+sidebar:
+  order: 5
+---
+
+**Upstreams that ask the cache to slow down** (`crates/cachedaddy-core/src/fetch/hold.rs`,
+`upstream/ratelimit.rs`). An upstream that answers 429 Too Many Requests, or 503 Service Unavailable with a
+`Retry-After` (RFC 9110 15.5.20, 15.6.4, 10.2.3: delay-seconds or an HTTP-date), puts its origin
+(scheme, host and port) on hold: for the `Retry-After`, or for a 429 without one the reset its
+rate-limit fields give (below), else `fetch.rate_limit_hold` (default `1m`), at most
+`fetch.max_hold` (default `1h`; `0ms` turns holds off, and a 429 is then an ordinary 502). A 503
+without `Retry-After` is an ordinary failure. A 403 Forbidden is a rate limit, and holds the same
+way, when it carries a `Retry-After` or fields that say no request is left (GitHub's API answers
+an anonymous client over its limit with 403 and `x-ratelimit-remaining: 0`); it is then never
+remembered as a 404 or refusal, as the protocol's `upstream_refused` would have it. Any other 403
+is the protocol's to answer. While an origin is held nothing
+is sent to it, from any cache: the plan's next upstream is tried, a stale copy is served (within
+`stale_if_error`, marked as in [*Negative and stale caching*](/concepts/fetcher/upstreams)), and otherwise the client gets 503 with a `Retry-After` of the
+whole seconds left, at most 60 (worded by the protocol's `error_document`): the hold itself runs
+its whole length, but a client that honours `Retry-After` (pip sleeps it before each retry) is
+not kept waiting longer than a minute, and is answered at once if the hold still lasts; a pass-through request too, and a
+dependent request whose document is held. The answer that started the hold is dropped unread.
+A hold is logged once, at WARN, with the origin, status and `Retry-After`; counted in
+`cachedaddy.upstream.holds` (`cache`, `origin`, `status`, and `cause`: `status` for a 429, 503 or
+403 that held, `headers` for an answer held for its fields alone); every 503 it causes in
+`cachedaddy.held`.
+A request forwarded with the client's own credential (the Actions cache's artifact calls) is the
+exception: its 429 or 503 speaks for that client's credential alone, so it is passed back as it
+is, `Retry-After` included, and starts no hold; nor do holds others started stop it. Instead an
+origin such a request could not reach (no connection, no answer within the timeouts) fails the
+forwarded requests after it at once for the cache's `connect_timeout`: 503 with a `Retry-After`
+of the seconds left, rather than each waiting out the same timeouts. In this process only.
+
+*Across replicas* holds go through the metadata store, not the coordinator: a hold is the state
+document `hold/<origin>` (its end, in nanoseconds since the epoch), written when it starts, and a
+replica reads an origin's document before sending to the origin, at most every 5 s, and holds
+what it finds. So a 429 seen by one replica stops the others within 5 s, a single node keeps
+honouring a `Retry-After` across a restart, and neither needs a trait or table of its own: the
+metadata store is what every replica shares (the coordinator is in-process unless configured),
+and state documents are already shared, dumped and restored. The cost is one small read per
+origin every 5 s on a replica that is fetching from it, none on hits. The end is the writing
+replica's clock; skew between replicas moves it by the skew, small beside any `Retry-After`. A
+store that cannot be read or written leaves the hold in the process alone. A hold is per origin,
+not per credential: two caches reaching one registry with different accounts share it.
+
+*Rate-limit fields* (`fetch/upstream/ratelimit.rs`). Every answer from a plan's upstream's own origin
+(not a redirect's CDN) is read for what it says of the origin's limit: three families, all
+optional.
+- `X-RateLimit-Remaining`, `-Reset`, `-Limit`: GitHub's REST API and Hex, the reset a time in
+  seconds since the epoch
+  ([GitHub](https://docs.github.com/en/rest/using-the-rest-api/rate-limits-for-the-rest-api)).
+- `RateLimit-Remaining`, `-Reset`, `-Limit`: GitLab
+  ([rate limits](https://docs.gitlab.com/user/gitlab_com/rate_limits/)) and early drafts of the
+  IETF fields, the reset a delay; and Docker Hub's `ratelimit-remaining: 76;w=21600`, which names
+  its window and no reset ([usage](https://docs.docker.com/docker-hub/usage/pulls/)).
+- The IETF draft's structured `RateLimit` and `RateLimit-Policy`
+  ([draft-ietf-httpapi-ratelimit-headers](https://datatracker.ietf.org/doc/draft-ietf-httpapi-ratelimit-headers/)):
+  `"resolvers";r=0;t=120` (`r` left, `t` seconds to the reset) and
+  `"fixed window";"resolvers";q=3000;w=300`, as the Hugging Face Hub sends them
+  ([rate limits](https://huggingface.co/docs/hub/rate-limits)), or the older
+  `remaining=0, reset=120`.
+
+A reset of at least 10^9 is a time since the epoch, a smaller one a delay (no window lasts 31
+years); where several limits are given, the one with the fewest requests left speaks. The parser
+is pure and bounded (values over 1 KiB and list members past 16 are ignored, numbers saturate),
+runs under Miri and has a fuzz target. The requests left go to the gauge
+`cachedaddy.upstream.rate_limit.remaining` (`cache`, `origin`, `source="headers"`). An answer
+that says none are left is served as usual, and holds its origin pre-emptively, so the next
+request is not the one the upstream refuses: until the reset, at most `max_hold`, shared with
+replicas as any hold, logged once at WARN ("the upstream says its rate limit is spent"),
+counted with `cause="headers"`. Docker Hub gives no reset: its window is rolling (a pull counts
+for six hours, so the first slot comes back when the oldest pull ages out, which the cache cannot
+know), so a spent Docker Hub limit holds for `rate_limit_hold` (`1m`), and the first manifest
+request after it asks again (a 429, which holds again, or room). Holding the window (six hours,
+capped at `max_hold`) would keep the origin closed long after slots came back. Requests forwarded
+with a client's own credential (the Actions cache) are not read: their limit is that client's.
+
+*Request budgets* (`fetch/upstream/budget.rs`). Some upstreams publish a per-IP limit they enforce before
+saying anything in fields, or say nothing at all, and a cache is one IP for all of its clients. A
+budget paces the requests the cache sends to them: `requests` in any `window` (a sliding window,
+counted in 32 slots of the window: never more than `requests` in any span of the window, a slot
+coming back at most a 32nd of the window late), and at most `concurrent` at once (a request holds
+its slot until its body is read or dropped). Only requests sent upstream spend it (304s
+included), never hits: the hit path takes no lock and counts nothing more. A request that would
+wait for room waits at most `fetch.budget_wait` (default `2s`: a once-a-second budget's slot comes
+back within it), then is answered as if the origin were held: the next upstream, a stale copy,
+or 503 with a `Retry-After` of the wait left (at most 60). Nothing queues unboundedly. Counted in
+`cachedaddy.upstream.budget_spent` (`cache`, `origin`), logged at WARN at most once a minute per cache and
+origin, and the requests left go to the same gauge with `source="budget"` (the fleet's, on a
+shared store). A budget is not a hold: it is not a state document.
+
+A budget comes from the protocol, where the upstream publishes an anonymous per-IP number that
+binds a cache (`Protocol::upstream_budget`), or from configuration:
+`fetch.upstreams.<prefix>.budget = { requests = 100, window = "6h", concurrent = 4 }`, which
+replaces the protocol's for the upstream URLs under the prefix (an empty table turns it off). The
+protocol's applies only while the cache sends no credentials of its own to the upstream (no
+`fetch.headers`, or `Protocol::upstream_credentials` says they do not go there; OCI: no
+registry credentials): an authenticated cache has the account's limit, which the fields above
+report, and a deployment that wants to pace that too configures it.
+
+| Protocol | Upstream | Budget, anonymous | Source |
+|---|---|---|---|
+| OCI | Docker Hub (`registry-1.docker.io`), manifest `GET`s (a pull; a `HEAD` is free) | 100 per 6 h | [Docker Hub usage and limits](https://docs.docker.com/docker-hub/usage/), [pulls](https://docs.docker.com/docker-hub/usage/pulls/) |
+| OCI | `public.ecr.aws`, manifest `GET`s | 1 per 1 s | [Amazon ECR Public quotas](https://docs.aws.amazon.com/AmazonECR/latest/public/public-service-quotas.html) |
+| Generic HTTP | `api.github.com` | 60 per hour | [GitHub REST API rate limits](https://docs.github.com/en/rest/using-the-rest-api/rate-limits-for-the-rest-api) |
+| Hugging Face | `huggingface.co`, `/resolve/` (file downloads) | 3000 per 5 min | [Hub rate limits](https://huggingface.co/docs/hub/rate-limits) |
+| Hugging Face | `huggingface.co`, `/api/` | 500 per 5 min | [Hub rate limits](https://huggingface.co/docs/hub/rate-limits) |
+| Composer | `repo.packagist.org` and `packagist.org`, together | 10 at once | [Packagist API](https://packagist.org/apidoc) |
+| Swift | `tuist.dev` | 1000 per minute | [Tuist registry](https://tuist.dev/en/docs/guides/features/registry) |
+
+No default where no official number binds: quay.io publishes "a few requests per second" without
+a figure ([429](https://docs.quay.io/issues/429.html)); RubyGems' 10 per second is the API and
+site's, not the CDN-served paths the cache fetches
+([rate limits](https://guides.rubygems.org/rubygems-org-rate-limits/)); GitLab's are reported in
+its fields; crates.io's once a second is its API's, and the cache reads the sparse index and
+static.crates.io ([RFC 3463](https://rust-lang.github.io/rfcs/3463-crates-io-policy-update.html)). Most other
+registries publish none.
+
+*Budgets across replicas* (`fetch/upstream/budget/shared.rs`). Replicas sharing a metadata store
+count a budget's `requests` per `window` together, so N replicas behind one egress address send
+the upstream's figure between them, not N times it; each budget is configured as the upstream
+publishes it. The store keeps the count (`MetadataStore::take_budget`; PostgreSQL: the
+`budget_slots` table and the `budget_take` function, one statement under an advisory lock of the
+budget's own, slots by the database server's clock, so the replicas' clocks need not agree), in
+the same 32 slots a replica counts in. A replica does not ask it per request: it takes a lease of
+up to 16 requests at once (at most a 64th of the limit; twice what it sent of its last lease once
+that ran out, one to start, so a quiet replica takes one), counted in the store's current slot,
+and sends them before that slot ends. One store round trip per lease, not per request; the
+budget's lease in a replica is asked for by one request at a time, and the others wait for it.
+
+The bound: the fleet never sends more than the limit in any span of the window, as one process
+would not, since each leased request is counted in the slot it is sent in. What batching costs is
+the other way: requests a replica leased and did not send before the slot ended were counted and
+not sent, at most 15 per replica per slot, so a fleet at the edge of its budget may send up to
+R × 15 fewer in a slot than the limit (R replicas), and less when a quiet replica takes small
+leases. Each replica also counts its own requests in its own window as before, which is all a
+single node does: redb (`exclusive`) does not share budgets (`take_budget` answers `None`, the
+default for a store), and they cost no store call.
+
+A store that fails, or does not answer within 1 s, is not asked again for 5 s, and meanwhile each
+replica counts in its own process alone (fail open, warned at most once a minute): a fleet may
+then send up to R times a budget. Holding instead would stop every miss of a budgeted upstream
+because of the store, while the upstream may have room; and a store that does not answer stops
+little else (entries are not recorded either), so the fleet is short-lived there. What the
+upstream itself says stays shared as long as the store answers: its fields and 429s start holds,
+which go through the metadata store as above, and a replica's own hold stops it at once
+regardless. `concurrent` is counted in each replica alone (a request holds its slot for as long
+as its body takes; a shared count would need a release per request and a lease that expires with
+a lost replica): with R replicas, up to R × `concurrent` at once, so set it to the upstream's
+figure divided by R where that matters (Packagist's 10 at once is the one default).
+
+*An identifying `User-Agent`.* Packagist asks for one with contact details
+([API](https://packagist.org/apidoc)). `fetch.user_agent_suffix` (default
+empty, at most 256 characters) is appended to `cachedaddy/<version>` after a space, for example
+`(+https://example.org/cache; mailto=ops@example.org)`.
+
+What clients do with the 503 (from their source): npm (make-fetch-happen) retries 408, 420, 429
+and every 5xx, twice by default, waiting 10 s then 60 s (`fetch-retries`, `fetch-retry-mintimeout`,
+`fetch-retry-maxtimeout`), and ignores `Retry-After`; pip retries 500, 502, 503, 520 and 527 up to
+5 times through urllib3, which sleeps for the `Retry-After` of a 413, 429 or 503; cargo retries 429
+and 5xx 3 times (`net.retry`) and waits the `Retry-After` of a 429 or 503, at most 10 s; the go
+command does not retry, and after a 503 does not move on to the next `GOPROXY` entry unless the
+entries are separated by `|` (a `,` moves on only after 404 or 410), so a held miss fails the
+build; dockerd retries a failed layer download 5 times, 5 s more each time, and ignores
+`Retry-After`. On the test VMs (2026-11-30, `tests/e2e/policy.sh`, a proxy answering 429 with
+`Retry-After: 30` in front of the caches), every warm install succeeded from stale copies, and
+each origin was asked again only once its 30 s had passed (ten 429s, ten holds); a miss during
+the hold failed in npm 9.2 after 70 s (three requests), pip 25.1 after 95 s (four requests 30 s
+apart: its pooled connection had been closed meanwhile, since an idle HTTP/1 connection lives
+`header_timeout`, 30 s, so urllib3 spent retries on the reconnects), cargo 1.100 after 30 s (four
+requests, 10 s apart), go 1.27 at once (one request) and podman 5.7 after 3 s (four requests, 1 s
+apart); each installed once the hold was over.

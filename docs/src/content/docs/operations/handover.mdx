@@ -1,0 +1,72 @@
+---
+title: "Handover"
+description: "Restarting without dropping a connection: handing the listening sockets to a new process."
+sidebar:
+  order: 6
+---
+
+- **Handover** (Linux; for a server run without systemd, by hand or a script): a new process
+  takes over from the serving one, and no connection is refused or reset. `[handover] socket`
+  turns it on: every listener (clients, `[admin]`, `[internal]`, and those a reload adds) is
+  bound with `SO_REUSEPORT`, so another process of the same user can bind the same addresses,
+  and the serving process listens on the control socket (mode `0600`: a connection can take its
+  metadata store away). A new process started with `serve --handover` (same socket) takes over:
+  1. It binds its own control socket beside the path (`<socket>.<pid>`), connects to the path
+     and says `release`. With a store one process may hold at a time
+     (`MetadataStore::exclusive`: redb, which locks its file), the old process closes it at
+     once: new calls are answered without it, streams reading it end, and the store is dropped
+     once the calls already running have ended (bounded by `timeout`), which closes the file.
+     Until it exits the old process serves without it: a lookup finds nothing, so a request is
+     fetched from upstream and streamed to its client but not recorded (the next request fetches
+     it again; its blob, if stored, is recorded by the next fetch of the same bytes, or adopted by
+     startup reconciliation); every other call fails as unavailable (logged), so in-flight
+     downloads still finish streaming to their clients and are not recorded, and touches, stats
+     and eviction from then on are lost. With PostgreSQL nothing is closed: the two processes
+     share the store and overlap cleanly. Either way it answers `released`.
+  2. The new process opens its stores (redb: trying again every 100 ms while the old one's last
+     calls still hold the file, up to `timeout`), builds everything, binds with `SO_REUSEPORT`,
+     and is ready (`/startupz` 200). It says `drain`; the old process answers `draining`, then
+     does what SIGTERM does: readiness drops, it stops accepting at once and closes its listening
+     sockets, and drains its connections (`Linger` included) and fetches within `shutdown.grace`,
+     then exits 0. Connections the kernel had queued on its listening sockets, not yet accepted,
+     move to the new process's sockets only with `net.ipv4.tcp_migrate_req = 1` (Linux 5.14);
+     with the default 0 they are reset (seen on the test VMs: 99 of 200 queued connections reset
+     with 0, none with 1). **Set it to 1 for no resets**; a process with `[handover]` reads it at
+     startup and warns if it is not 1 (or cannot be read).
+  3. The new process renames its control socket over the path (`rename(2)`, atomic), so the path
+     names the serving process at every instant. The old one stops serving handovers once
+     draining, and leaves the path alone after a handover (removing it could race the rename and
+     remove the new process's socket: seen on the test VMs); stopped otherwise (SIGTERM), it
+     removes the path if it is still its own socket (device and inode).
+
+  **Failures.** If the new process exits or its startup fails before `drain` (a bad
+  configuration, a port it cannot bind, SIGTERM), the kernel closes its end of the connection;
+  the old process opens its store again (redb: retrying every 100 ms until the new process has
+  let it go) and serves on, and its next handover works the same way. The new process's listening
+  sockets close as it exits, and their queued connections move to the old process's (with
+  `tcp_migrate_req = 1`). **Timeouts:** every step waits at most `[handover] timeout` (default
+  `30s`): the new process for `released` and for `draining` (it stops if either is late), the
+  old one for `release` after a connection and for `drain` after `released`. An old process kept
+  waiting for `drain` says `abort`, closes the connection and opens its store again (retrying
+  until the new process has let it go); a new process told `abort` (while starting, or in answer
+  to `drain`) stops: during startup at once, once serving by draining, and exits 1. An old process
+  that has gone (closed the connection without a word) leaves the new one serving. A process
+  started without `--handover` whose control socket answers refuses to start (another serves
+  there); a socket left by a killed process (nothing listening) is replaced. `--handover` with no
+  process answering is an error. The first upgrade to a build with `[handover]`, or turning it on,
+  is a restart: the old process must have bound with `SO_REUSEPORT` too.
+
+  **When to use which.** Under systemd, `Type=notify-reload` stays the way: SIGHUP for a
+  configuration change, and for an upgrade a restart (socket activation, a short
+  `shutdown.grace`). A handover changes the main process, which systemd tracks (`MAINPID`,
+  `NotifyAccess=main`, the stop on the old one's exit), so it is not supported under a unit;
+  use it where nothing supervises the process, or a supervisor that does not track its process
+  id. Elsewhere than Linux (`SO_REUSEPORT` without the kernel's load balancing or
+  `tcp_migrate_req`), `[handover]` is a configuration error: restart instead.
+- Startup serves at once: the hot index fills lazily; no storage scan blocks serving (startup
+  reconciliation runs in the background, see [*Eviction*](/concepts/eviction/overview)).
+- `/livez`, `/readyz` and `/startupz` on an admin listener (R40). `/startupz` answers 200 once
+  every listener is bound; `/readyz` once started and until the drain begins, and while the blob
+  store answers its probe (`BlobStore::probe`) within 2 s; each failure is logged with its cause.
+  The probe runs on every `/readyz`, so it is a cheap request. The metadata store joins when its
+  trait has a probe.

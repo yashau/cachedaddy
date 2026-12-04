@@ -1,4 +1,4 @@
-//! The cost of the key exchange (design.md, *Post-quantum key exchange*, *Cost*): full TLS 1.3
+//! The cost of the key exchange (the docs, *Post-quantum key exchange*, *Cost*): full TLS 1.3
 //! handshakes in memory on one thread, no resumption, with a P-256 certificate, per group; the
 //! server's and the client's time per handshake and the bytes exchanged; then the server sealing
 //! 256 MiB in 16 KiB writes. Pin it to a core for steady numbers:

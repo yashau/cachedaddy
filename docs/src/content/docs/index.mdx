@@ -1,0 +1,34 @@
+---
+title: cachedaddy
+description: An open-source caching proxy for package managers, registries and CI. One binary, one TOML file, every ecosystem.
+---
+
+cachedaddy is a caching proxy for CI/CD. Point each client's standard setting at it: the first
+request fetches from upstream and stores the bytes once, and every later request is served from
+cachedaddy's own storage. You need no client plugins and no patched package managers. Every name,
+upstream and credential is configuration.
+
+It is one Rust binary with one TOML file. It runs on a single VM, or as replicas on a cluster.
+
+## What it caches
+
+npm, PyPI, Maven, Go modules, apt, RPM, OCI registries (Docker Hub, ghcr.io and the rest),
+Homebrew, apk, crates, Composer, Conda, pub, RubyGems, Hex, git, TUF repositories, Helm chart
+repositories, the Hugging Face Hub, NuGet, Terraform and OpenTofu, Swift packages and any
+upstream over plain HTTP. It is also a self-hosted GitHub Actions cache. Each has its own page
+under [Ecosystems](/ecosystems/overview), with the client settings that point at the cache.
+
+## Where to read next
+
+- [Ecosystems](/ecosystems/overview): what each protocol caches, how fresh it keeps it, and the client settings.
+- [GitHub Actions cache](/actions-cache/overview): `actions/cache` and BuildKit's `type=gha` on your own storage.
+- [Deployment](/deployment/overview): the container image, the Helm chart, and running behind a reverse proxy.
+- [Configuration](/configuration/file): the TOML file, environment overrides, secrets and reloads.
+- [Operations](/operations/observability): metrics, logs, traces, stats history and graceful restarts.
+- [Networking and TLS](/network/tls) and [Access control](/security/client-authentication): listeners, ACME, post-quantum TLS, IPv6, and who may use a cache.
+- [Concepts and design](/concepts/overview): how cachedaddy works inside, and why.
+- [Performance](/concepts/performance): how a warm hit measures against nginx on the same machine.
+- [Reference](/reference/overview): every configuration key, the command line, the metrics and the admin API.
+- [Development](/development/workspace): the crates, the tests, and writing a plugin.
+
+The source is on [GitHub](https://github.com/yashau/cachedaddy).

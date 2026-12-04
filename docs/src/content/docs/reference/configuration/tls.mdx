@@ -1,0 +1,149 @@
+---
+title: TLS and networking keys
+description: The keys of [acme], [[certificate]], the [[dns]] providers, [outbound] and the [internal] listener.
+sidebar:
+  order: 7
+---
+
+A listener's own TLS keys (`cert`, `key`, `certificate`, `key_exchange`) are on the [listener page](/reference/configuration/listeners). This page covers certificates ACME keeps, the DNS providers that answer their challenges, the TLS of connections cachedaddy makes, and the listener replicas use between themselves. Every section here needs a restart to change.
+
+See [TLS and listeners](/network/tls), [ACME](/network/acme) and [post-quantum key exchange](/network/post-quantum).
+
+## acme
+
+`[acme]`: the ACME server and account. Needed by any `[[certificate]]`.
+
+| Key | Type | Default | Meaning |
+|---|---|---|---|
+| `directory` | string | Let's Encrypt staging, `https://acme-staging-v02.api.letsencrypt.org/directory` | The ACME server's directory URL. Must be `https://`. For production Let's Encrypt, `https://acme-v02.api.letsencrypt.org/directory`. |
+| `accept_terms` | boolean | `false` | Agreement to the ACME server's terms of service. Must be `true`. |
+| `contact` | array of strings | `[]` | Contact URLs for the account, such as `mailto:ops@example.org`. |
+| `ca_file` | path | none | A PEM file of further roots to trust for the ACME server's own HTTPS: for a private ACME server. |
+| `resolvers` | array of addresses | `[]` (the system's) | Recursive resolvers (`address:port`) for following `_acme-challenge` CNAMEs and finding each name's zone. |
+| `nameservers` | array of addresses | `[]` (the zone's NS) | Servers that must all answer with a challenge's TXT record before the CA is asked to validate. For split-horizon DNS, or a zone served on another port. |
+| `propagation_timeout` | duration | `"120s"` | How long a challenge's record may take to reach every nameserver. At least `1s`. |
+| `follow_cname` | boolean | `true` | Follow an `_acme-challenge` CNAME, so the record is made where it points. |
+
+## certificate
+
+`[[certificate]]`: one certificate ACME orders and renews. A listener uses it with `tls.certificate`.
+
+| Key | Type | Default | Meaning |
+|---|---|---|---|
+| `name` | name | required | Unique among certificates. |
+| `names` | array of strings | required | The DNS names it covers, the first as its subject; `*.example.org` for a wildcard. At least one, no repeats, each with at least two labels. |
+| `dns` | name | required | The `[[dns]]` provider that answers its challenges. |
+| `profile` | string | the CA's default | The CA's certificate profile, such as Let's Encrypt's `classic`, `tlsserver` or `shortlived`. |
+
+## dns
+
+`[[dns]]`: a DNS-01 provider, named by certificates' `dns`. Every provider takes `name` (unique among providers; its `type` when left out) and `type`.
+
+### acme-dns
+
+`type = "acme-dns"`.
+
+| Key | Type | Default | Meaning |
+|---|---|---|---|
+| `server` | string | required | The acme-dns server's API, such as `https://acme-dns.example.org`. |
+| `accounts` | array of tables | required | The accounts `/register` gave, one per name (and its wildcard). |
+| `accounts[].fulldomain` | string | required | `<subdomain>.<acme-dns domain>`, where the name's `_acme-challenge` CNAME points. |
+| `accounts[].subdomain` | string | required | The account's subdomain. |
+| `accounts[].username` | string | required | Its user (`X-Api-User`). |
+| `accounts[].password` | secret | required | Its key (`X-Api-Key`); or `password_file`. |
+| `timeout` | duration | `"10s"` | How long one API call may take. |
+
+### cloudflare
+
+`type = "cloudflare"`.
+
+| Key | Type | Default | Meaning |
+|---|---|---|---|
+| `api_token` | secret | required | An API token with `Zone:DNS:Edit`; or `api_token_file`. |
+| `zone_id` | string | looked up by name | The zone's id. |
+| `ttl` | integer | `60` | The records' TTL in seconds: at least 60, or 1 for Cloudflare's automatic TTL. |
+| `timeout` | duration | `"10s"` | How long one API call may take. |
+| `endpoint` | string | `https://api.cloudflare.com/client/v4` | The API's base URL, for a test double or a proxy. |
+
+### rfc2136
+
+`type = "rfc2136"`: dynamic DNS updates, as BIND, Knot and PowerDNS take them. Give `tsig_key` and `tsig_secret`, or `unsigned = true`.
+
+| Key | Type | Default | Meaning |
+|---|---|---|---|
+| `server` | string | required | The zone's primary server, `host:port`, which takes the updates. |
+| `zone` | string | found from the record's name | The zone to update. |
+| `tsig_key` | string | none | The TSIG key's name, as the server knows it. Needs `tsig_secret`. |
+| `tsig_algorithm` | string | `"hmac-sha256"` | `hmac-sha256`, `hmac-sha384` or `hmac-sha512`. |
+| `tsig_secret` | secret | none | The TSIG secret, base64, as in BIND's and Knot's key files; or `tsig_secret_file`. Needs `tsig_key`. |
+| `unsigned` | boolean | `false` | Send updates unsigned: only for a server that allows them by address. Takes no TSIG key. |
+| `ttl` | integer | `60` | The records' TTL in seconds. |
+| `timeout` | duration | `"10s"` | How long one update may take, connection included. |
+
+### route53
+
+`type = "route53"`. Credentials come from these keys, else the environment, else the shared credentials file.
+
+| Key | Type | Default | Meaning |
+|---|---|---|---|
+| `hosted_zone_id` | string | found by the zone's name | The hosted zone's id (`Z...`). |
+| `access_key_id` | string | none | An access key id, with `secret_access_key`. |
+| `secret_access_key` | secret | none | The secret access key; or `secret_access_key_file`. |
+| `session_token` | secret | none | The session token of temporary credentials; or `session_token_file`. |
+| `profile` | string | `AWS_PROFILE`, else `default` | The profile of the shared credentials file. |
+| `ttl` | integer | `60` | The records' TTL in seconds. |
+| `timeout` | duration | `"10s"` | How long one API call may take. |
+| `propagation_timeout` | duration | `"120s"` | How long a change may take to reach `INSYNC`. |
+| `region` | string | `"us-east-1"` | The region requests are signed for (`cn-northwest-1` in China). |
+| `endpoint` | string | `https://route53.amazonaws.com` | The API's base URL, for a test double or another partition. |
+
+## outbound
+
+`[outbound]`: the TLS of every connection cachedaddy makes (upstreams, the S3 and PostgreSQL stores, ACME and its DNS providers, exporters, token issuers), unless a setting of its own says otherwise (a cache's `fetch.upstreams`).
+
+| Key | Type | Default | Meaning |
+|---|---|---|---|
+| `key_exchange` | string | `"pq-first"` | `pq-first`: X25519MLKEM768 first, classical groups for a server without it, each fallback counted and warned of once per host. `pq-only`: a server without X25519MLKEM768 is refused. |
+
+## internal
+
+`[internal]`: the listener other replicas stream in-flight fetches from. Off unless configured; only for replicas (`[coordination] type = "postgres"`). Its address may not be the admin listener's or a client listener's. See [replicas](/concepts/replicas).
+
+| Key | Type | Default | Meaning |
+|---|---|---|---|
+| `address` | address | required | Where it listens, such as `0.0.0.0:9465`. |
+| `advertise` | string | `address`, unless that is a wildcard or port 0 | The `host:port` other replicas dial, recorded in this replica's fetch leases: its pod IP on Kubernetes. A bare IP address of either family takes `address`'s port; an IPv6 address with a port is bracketed (`[2001:db8::5]:9465`). Required when `address` is a wildcard. |
+| `secret` | secret | required | The cluster's shared secret, at least 32 bytes: requests between replicas are signed with it (HMAC-SHA256). The same on every replica. |
+| `rotating_secret` | secret | none | A second secret accepted beside `secret` but never signed with: the one being rotated in or out. At least 32 bytes. |
+| `window` | duration | `"30s"` | How far a signed request's time may be from this replica's clock; its nonce is remembered for twice that. From `1s` to `10m`. |
+| `allow` | array of address prefixes | `[]` (all) | Peer address prefixes allowed. |
+| `tls.cert` | path | required with `tls` | This replica's certificate chain. Without `tls`, plain HTTP. |
+| `tls.key` | path | required with `tls` | Its private key. |
+| `tls.ca_file` | path | the Mozilla roots | The CA certificates other replicas' certificates are verified by. |
+| `tls.server_name` | string | the advertised host | The name other replicas' certificates are verified for, when it is not their advertised host. |
+
+## Example
+
+```toml
+[acme]
+directory = "https://acme-v02.api.letsencrypt.org/directory"
+accept_terms = true
+contact = ["mailto:ops@example.org"]
+
+[[dns]]
+name = "zone"
+type = "cloudflare"
+api_token_file = "/run/secrets/cloudflare-token"
+
+[[certificate]]
+name = "main"
+names = ["cache.example.org", "*.cache.example.org"]
+dns = "zone"
+
+[[listener]]
+address = "[::]:443"
+tls = { certificate = "main" }
+
+[outbound]
+key_exchange = "pq-first"
+```

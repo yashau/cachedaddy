@@ -195,7 +195,7 @@ pub trait MetadataStore: EvictionView {
     ) -> BoxFuture<'_, Result<Vec<GroupUsage>>>;
 
     /// Takes up to [`BudgetTake::want`] requests from a request budget the replicas sharing the
-    /// store count together (design.md, *Request budgets*): at most [`BudgetTake::limit`] in any
+    /// store count together (the docs, *Request budgets*): at most [`BudgetTake::limit`] in any
     /// span of [`BudgetTake::window`], counted as the core counts its own (the window in
     /// [`BUDGET_SLOTS`] slots plus the current one, a slot leaving the count once it is wholly
     /// older than the window), by the store's one clock. What is granted is counted in the
@@ -221,7 +221,7 @@ pub trait MetadataStore: EvictionView {
 
     /// Whether one process at a time may hold the store (a file it locks, as redb's), so a
     /// process taking over from another needs it closed first (see the handover in
-    /// docs/design.md). The default is no: a server any number of processes share.
+    /// the docs). The default is no: a server any number of processes share.
     fn exclusive(&self) -> bool {
         false
     }

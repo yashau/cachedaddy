@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Caches per listener (design.md, "Caches per listener"): apt on a plain-HTTP listener, npm on the
+# Caches per listener (the docs, "Caches per listener"): apt on a plain-HTTP listener, npm on the
 # TLS listener only, with real clients. Its own unit on the server, so it runs beside the others.
 #   setup   installs the binary as unit E2E_LISTENERS_UNIT with its own user, a test CA and a
 #           certificate for the npm name, and a configuration: listener "http" (plain, on
