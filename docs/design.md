@@ -1644,6 +1644,54 @@ where the margin is what is orphaned between two passes (at most a second of chu
 busiest), plus the orphans that reads still hold. Short of room, the orphans are held to that
 margin at any churn. The grace then only keeps orphans for reuse while the disk has room.
 
+**Room is taken before a write, not found missing during it** (`crates/cachedaddy-core/src/reserve.rs`,
+`fetch/room.rs`). Free space alone tells the sweep only what has landed. Writes already under way
+can land within one sweep interval and fill the disk from its mark: an Actions block list joins a
+whole upload (gigabytes) while its blocks are still stored, and eight at once added 8 GB in 10 s
+on a load run, filling a disk that sat at `free_space_low` with tens of gigabytes of orphans the
+sweep could have freed. Every blob the core stores has its size known before its first byte, and so
+does a body with a `Content-Length`, so each such write reserves its size on its disk first.
+The reservation counts what is still to be written: bytes come off as they pass to the store, and
+the rest when the write ends. With that:
+
+- **The sweep counts reservations as used.** Its shortfall is `free_space_low` less (free space
+  less what is reserved), so short of room it frees orphans for writes still to come.
+- **A write that would leave less than the mark free waits for one pass.** It wakes the evictor and
+  waits (at most 30 s) for a pass that started after it reserved, whose sweep has counted it (a
+  pass already running may have measured the room without it; on a load run, ending such a pass
+  released two writers short by a few megabytes). If there is still not room above the
+  mark, the write is refused before its first byte: not stored, logged at WARN, counted in
+  `cachedaddy.writes_refused` (by `stage`), and the evictor runs its full-disk round, as a write
+  that found the disk full would have had it do. No write fails part-way, and no other write fails
+  with it.
+- **Reserved writes never cut into the mark.** The mark is kept for what is not reserved: bodies of
+  unknown length (chunked), the metadata store, and other files on the disk. It does not need to
+  grow with the write rate: writes of known size are reserved whatever their rate, and what is left
+  is what lands unreserved between two passes (at most a second of it).
+
+What each refused write means to its client:
+
+| Write | Refused | The client |
+|---|---|---|
+| A fill's blob | after the client was served from the spool | gets the body; it is not stored, so a later request fetches again |
+| A fill's spool, with a `Content-Length` | before the body is read | 503 with `Retry-After: 10` and the reason (a stale copy is not served: upstream did not fail) |
+| An Actions `Put Blob` or `Put Block` | after the body is spooled | 503 (Azure `ServerBusy`), which the Azure SDK retries with backoff; if every try fails, the toolkit warns `Failed to save` and the job goes on |
+| An Actions `Put Block List` (the join) | before the joined blob is written | the same 503, retried the same way |
+
+A finalize writes no blob, so it is never refused for room.
+
+**Where there is room to reserve.** Only disks whose free space is measured: the filesystem blob
+store's (`BlobStore::space`), and the spool's. An object store reports no room and has nothing to
+reserve. The spool shares the blob store's count when it is on the same filesystem (the device ids
+match, `Space::device`), so the sweep frees room for it too. On a disk of its own (an object store's
+node) it has its own count, which only the other spools there take from; with no sweep to free room
+there, a body that does not fit is refused at once.
+
+**One process's count is the whole count.** The filesystem store and redb are single-node (the Helm
+chart refuses replicas without S3 and PostgreSQL), and replicas share only the object store, each
+spooling on its own disk. So no other process writes to a disk whose room is reserved, and nothing
+needs sharing between replicas.
+
 **On the filesystem store** a client already reading a blob is safe even without its pin: the
 read holds the file open, and on Linux an open file outlives its unlink (tested in
 `cachedaddy-blob-fs`). **On S3** the pins are what keep a read whole on one node; across replicas,
@@ -6515,8 +6563,9 @@ when full.
 `kind` and `result`, below) and
 `cachedaddy.verification_failures`, `cachedaddy.upstream.redirects_refused` (redirects refused for
 their host; the host is in the warning, not an attribute, since upstream chooses it),
-`cachedaddy.disk_full` (with `stage`), `cachedaddy.actions.uploads_gone` and
-`cachedaddy.actions.reservations_refused` (each with `reason`; see *Client writes*), `cachedaddy.auth` (with
+`cachedaddy.disk_full` and `cachedaddy.writes_refused` (each with `stage`; see *Sizing the disk*),
+`cachedaddy.actions.uploads_gone` and `cachedaddy.actions.reservations_refused` (each with
+`reason`; see *Client writes*), `cachedaddy.auth` (with
 `result` and, when allowed, `principal`; see *Client authentication*), `cachedaddy.replica.streams`
 (with `result`) and `cachedaddy.replica.fallbacks` (with `reason`), and without `cache`
 `cachedaddy.replica.refusals` (with `reason`; see *Streaming between replicas*), `cachedaddy.min_age.withheld` (with `what`

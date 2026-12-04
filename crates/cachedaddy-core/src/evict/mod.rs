@@ -17,7 +17,8 @@
 //! either way no entry refers to bytes that are gone. The same pass, at most hourly, has the
 //! blob store clean what crashed puts left (`BlobStore::clean`).
 //!
-//! **Short of room** (the blob store below `free_space_low`, or a write found the disk full), the
+//! **Short of room** (the blob store below `free_space_low`, counting the bytes writes under way
+//! have reserved ([`crate::reserve`]) as used, or a write found the disk full), the
 //! sweep lists `orphans(now - orphan_grace_min)` instead, oldest first, and deletes the oldest
 //! until it has freed the shortfall, the same way, blob by blob: what keeps a commit's bytes is
 //! the pin, the block, the blob's lease and `forget_orphan`, none of which depends on the grace.
@@ -388,8 +389,17 @@ impl Inner {
         }
     }
 
+    /// One pass at a time; writers waiting for room are told when one starts (it counts their
+    /// reservations) and when it has finished, whatever came of it.
     async fn pass(&self) -> Result<Pass> {
         let _one = self.passing.lock().await;
+        self.pins.reserved.starting();
+        let pass = self.pass_once().await;
+        self.pins.reserved.passed();
+        pass
+    }
+
+    async fn pass_once(&self) -> Result<Pass> {
         let now = SystemTime::now();
         let touches = self.memory.take_touches();
         if !touches.is_empty() {
@@ -636,7 +646,13 @@ impl Inner {
         }
         let mut short = 0;
         match self.blob.space().await {
-            Ok(Some(space)) => short = mark.of(space.total).saturating_sub(space.available),
+            Ok(Some(space)) => {
+                let low = mark.of(space.total);
+                self.pins.reserved.set_mark(low);
+                // Writes under way count as used, so room is freed for them before they land.
+                let free = space.available.saturating_sub(self.pins.reserved.blob());
+                short = low.saturating_sub(free);
+            }
             Ok(None) => {}
             Err(error) => {
                 warn!(%error, "cannot read the blob store's free space; sweeping as if it had room");

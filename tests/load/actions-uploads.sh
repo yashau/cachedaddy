@@ -5,18 +5,22 @@
 # lost to eviction (no 404, nothing in cachedaddy.actions.uploads_gone, no "upload is gone"
 # warning), that every save is restored whole, and that eviction did run. A save refused at the
 # uploads' cap (uploads_share) is no failure, as for the toolkit: it is counted, with the
-# refusals the server logged and counted, and the store's largest size (sampled every 10 s)
-# against max_size.
+# refusals the server logged and counted. Every 10 s it samples the store: what entries and
+# uploads refer to must stay within max_size plus one save per worker (eviction runs within a
+# second of a commit), and the disk's room above free_space_low (LOAD_UPLOADS_FREE_LOW per cent,
+# the server's default 10); the size on disk, orphans in their grace included, is reported beside
+# them. It also reports what the saves sent per server CPU-second.
 #   setup   a throwaway test issuer (actions-uploads/mint.py: an RSA key, its key set and one job
 #           token a repository, in LOAD_STATE, never in the run directory: repositories 1 to 6
 #           for the small workers, one each from 7 for the big ones); on the server a unit
 #           (E2E_UNIT, default cachedaddy-actions-load) running E2E_BINARY with one `actions`
 #           cache at LOAD_UPLOADS_HOST on plain HTTP LOAD_UPLOADS_PORT, a fresh signing key, the
 #           issuer's key set and data in /var/lib/<unit>, and a unit <unit>-du sampling the
-#           store's size; on the client: client.py, drive.py and the tokens in ~/<unit>
+#           store (its size on disk, the disk's room and size, the evictor's gauges); on the
+#           client: client.py, drive.py and the tokens in ~/<unit>
 #   run     the load on the client (drive.py): LOAD_UPLOADS_SMALL + LOAD_UPLOADS_BIG workers for
 #           LOAD_UPLOADS_SECONDS, under `flock LOAD_CLIENT_LOCK` when set (lib.sh)
-#   check   fetches the jobs, the server's metrics, the store's peak size and this unit's journal
+#   check   fetches the jobs, the server's metrics, the store's samples, its CPU time and this unit's journal
 #           into the run directory and judges them; nonzero when it fails
 #   stop    stops both units and removes their configuration, data, the client's directory and
 #           LOAD_STATE
@@ -27,9 +31,12 @@
 # on the server, relative to the SSH user's home), E2E_UNIT, LOAD_STATE and the LOAD_UPLOADS_*
 # below. The run directory (lib.sh) gets meta.json, config.toml, checks.txt, results.txt, the
 # jobs (jobs-<label>.csv: label, worker, step, key, start, end, seconds, exit code, last output
-# line; exit code 6 is a refused save), metrics.txt, du-peak.txt, journal.jsonl and
-# results.jsonl: one object per check {"label", "saves", "restores", "failed", "saves_refused",
-# "refused_counted", "refused_logged", "store_peak_bytes", "max_size_bytes", "not_found",
+# line; exit code 6 is a refused save), metrics.txt, samples.txt (every 10 s: bytes on disk,
+# room, disk size, bytes entries and uploads refer to, orphans' bytes), cpu-ns.txt,
+# journal.jsonl and results.jsonl: one object per check {"label", "saves", "restores", "failed",
+# "saves_refused", "refused_counted", "refused_logged", "store_peak_bytes", "referred_peak_bytes",
+# "referred_bound_bytes", "orphans_peak_bytes", "least_room_bytes", "free_low_bytes",
+# "max_size_bytes", "saved_mb", "cpu_s", "not_found",
 # "uploads_gone", "gone_warnings", "evictions", "evictions_by_reason", "other_warnings",
 # "steps": {<step>: {"n", "median_s", "max_s"}}}.
 # Remote snippets are single-quoted on purpose: they expand on the remote host.
@@ -47,6 +54,7 @@ ALLOW=${LOAD_UPLOADS_ALLOW:-'"10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "1
 PER_REPOSITORY=${LOAD_UPLOADS_PER_REPOSITORY:-2GiB}
 MAX_SIZE=${LOAD_UPLOADS_MAX_SIZE:-20GiB}
 SHARE=${LOAD_UPLOADS_SHARE:-50}
+FREE_LOW=${LOAD_UPLOADS_FREE_LOW:-10}
 SMALL=${LOAD_UPLOADS_SMALL:-26}
 BIG=${LOAD_UPLOADS_BIG:-4}
 SMALL_MIB=${LOAD_UPLOADS_SMALL_MIB:-200}
@@ -110,9 +118,19 @@ type = "redb"
 path = "/var/lib/$unit/metadata.redb"
 TOML
 sudo systemd-run --quiet --unit="$unit" -p User="$me" "$binary" serve --config "/etc/$unit/config.toml"
-# The store's size every 10 s, for the check's peak.
-sudo systemd-run --quiet --unit="$unit-du" -p User="$me" sh -c \
-  "while sleep 10; do du -sb /var/lib/$unit/blobs >>/var/lib/$unit/du.log; done"
+# Every 10 s, for the check: the store's size on disk, the disk's room and size, and the
+# evictor's gauges, the bytes the cache's entries and uploads refer to and the orphans' bytes.
+cat >"/var/lib/$unit/sample.sh" <<'SH'
+blobs=$1 admin=$2
+while sleep 10; do
+  m=$(curl -fsS "http://$admin/metrics" 2>/dev/null) || m=
+  used=$(printf '%s\n' "$m" | awk '/^cachedaddy_storage_used_bytes\{cache="actions"/ { print $NF }')
+  orphans=$(printf '%s\n' "$m" | awk '/^cachedaddy_orphans_pending_bytes/ { print $NF }')
+  echo "$(du -sb "$blobs" | cut -f1) $(df -B1 --output=avail,size "$blobs" | tail -1) ${used:-0} ${orphans:-0}"
+done
+SH
+sudo systemd-run --quiet --unit="$unit-du" -p User="$me" \
+  sh -c "sh /var/lib/$unit/sample.sh /var/lib/$unit/blobs $admin >>/var/lib/$unit/samples.log"
 for _ in $(seq 50); do curl -fsS "http://$admin/metrics" >/dev/null 2>&1 && exit 0; sleep 0.2; done
 sudo journalctl -u "$unit" --no-pager | tail -20
 exit 1
@@ -140,14 +158,17 @@ EOF
 check_() {
   scp -q -o BatchMode=yes "$E2E_CLIENT:$CLIENT_DIR/jobs-$LABEL.csv" "$LOAD_RUN/"
   on_server "$LOAD_UPLOADS_ADMIN" <<<'curl -fsS "http://$1/metrics"' >"$LOAD_RUN/metrics.txt"
-  on_server "$E2E_UNIT" <<<'cut -f1 "/var/lib/$1/du.log" | sort -n | tail -1' >"$LOAD_RUN/du-peak.txt"
+  on_server "$E2E_UNIT" <<<'cat "/var/lib/$1/samples.log"' >"$LOAD_RUN/samples.txt"
+  on_server "$E2E_UNIT" <<<'systemctl show -p CPUUsageNSec --value "$1"' >"$LOAD_RUN/cpu-ns.txt"
   # This run's lines only: a unit of the same name run before keeps its journal.
   on_server "$E2E_UNIT" <<<'sudo journalctl _SYSTEMD_INVOCATION_ID="$(systemctl show -p InvocationID --value "$1")" --no-pager -o cat' \
     >"$LOAD_RUN/journal.jsonl"
   local verdict rc=0
-  verdict=$(python3 -I - "$LOAD_RUN" "$LABEL" "$MAX_SIZE" <<'EOF'
+  verdict=$(python3 -I - "$LOAD_RUN" "$LABEL" "$MAX_SIZE" "$SMALL" "$BIG" "$SMALL_MIB" "$BIG_MIB" \
+    "$FREE_LOW" <<'EOF'
 import collections, csv, json, sys
 out, label, max_size = sys.argv[1], sys.argv[2], sys.argv[3]
+small, big, small_mib, big_mib, free_low = (int(a) for a in sys.argv[4:9])
 rows = list(csv.reader(open("%s/jobs-%s.csv" % (out, label))))
 by = collections.Counter((r[2], r[7]) for r in rows)
 print("steps (step, exit code):", dict(sorted(by.items())))
@@ -195,18 +216,45 @@ for line in open("%s/journal.jsonl" % out):
         print("  log:", o.get("level"), f.get("message"))
 units = {"KiB": 1 << 10, "MiB": 1 << 20, "GiB": 1 << 30, "TiB": 1 << 40}
 limit = int(max_size[:-3]) * units[max_size[-3:]] if max_size[-3:] in units else int(max_size)
-peak = int((open("%s/du-peak.txt" % out).read().strip() or "0"))
 print("saves %d, restores %d, failed steps %d, saves refused %d (server: counted %d, logged %d)"
       % (saves, restores, len(failed), refused_saves, refused, refusal_lines))
-print("store peak %.1f GiB against max_size %.1f GiB (%.0f%%)" % (peak / (1 << 30), limit / (1 << 30), 100 * peak / limit))
+# The store: what entries and uploads refer to is held to max_size by eviction, which runs within
+# a second of each commit; past it by at most one save per worker landing before that pass. The
+# disk also holds orphans for their grace while it has room (design.md, *Sizing the disk*), so
+# its size on disk is reported, not judged; its room is judged instead: writes reserve theirs, so
+# it stays above free_space_low.
+gib = 1 << 30
+samples = [[int(float(v)) for v in l.split()] for l in open("%s/samples.txt" % out) if len(l.split()) == 5]
+peak = max((s[0] for s in samples), default=0)
+referred = max((s[3] for s in samples), default=0)
+orphans = max((s[4] for s in samples), default=0)
+room = min((s[1] for s in samples), default=0)
+disk = max((s[2] for s in samples), default=0)
+bound = limit + (small * small_mib + big * big_mib) * (1 << 20)
+margin = disk * free_low // 100
+print("store peak %.1f GiB on disk: entries and uploads %.1f GiB against max_size %.1f GiB (bound %.1f GiB), orphans %.1f GiB"
+      % (peak / gib, referred / gib, limit / gib, bound / gib, orphans / gib))
+print("least room %.1f GiB of %.1f GiB against free_space_low %.1f GiB (%d%%), %d samples"
+      % (room / gib, disk / gib, margin / gib, free_low, len(samples)))
+# The write path's cost: what the saves that went through sent, per second and per server CPU-second.
+mib = {"small": small_mib, "big": big_mib}
+saved = sum(mib[r[2].split("-")[0]] for r in rows if r[2].endswith("-save") and r[7] == "0") * 1.048576
+span = (max(float(r[5]) for r in rows) - min(float(r[4]) for r in rows)) if rows else 0
+cpu = int(open("%s/cpu-ns.txt" % out).read().strip() or "0") / 1e9
+print("saved %.0f MB in %.0f s: %.0f MB/s, server CPU %.0f s, %.0f MB per CPU-second"
+      % (saved, span, saved / span if span else 0, cpu, saved / cpu if cpu else 0))
 print("404s %d, uploads gone %d (warned %d), evictions %d %s, other warnings and errors %d"
       % (not_found, gone, warned, evicted, dict(by_reason), errors))
 ok = not failed and saves == restores and saves > 0 and not_found == 0 and gone == 0 and warned == 0 and evicted > 0
 ok = ok and refused == refused_saves == refusal_lines
+ok = ok and bool(samples) and referred <= bound and room >= margin
 with open("%s/results.jsonl" % out, "a") as f:
     f.write(json.dumps({"label": label, "saves": saves, "restores": restores, "failed": len(failed),
                         "saves_refused": refused_saves, "refused_counted": refused,
                         "refused_logged": refusal_lines, "store_peak_bytes": peak,
+                        "referred_peak_bytes": referred, "referred_bound_bytes": bound,
+                        "orphans_peak_bytes": orphans, "least_room_bytes": room,
+                        "free_low_bytes": margin, "saved_mb": saved, "cpu_s": cpu,
                         "max_size_bytes": limit, "not_found": not_found, "uploads_gone": gone, "gone_warnings": warned,
                         "evictions": evicted, "evictions_by_reason": dict(by_reason),
                         "other_warnings": errors, "steps": steps}) + "\n")
@@ -215,7 +263,7 @@ sys.exit(0 if ok else 1)
 EOF
   ) || rc=$?
   log "$verdict"
-  check "$rc" "actions-uploads $LABEL: every save restored, none lost to eviction, eviction ran"
+  check "$rc" "actions-uploads $LABEL: every save restored, none lost to eviction, eviction ran, entries within max_size, room above free_space_low"
   return "$rc"
 }
 

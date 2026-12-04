@@ -123,6 +123,10 @@ pub(crate) struct StorageMetrics {
     /// `cachedaddy.disk_full`: writes that found the disk full, by `stage` (`spool` or
     /// `blob`); each failed its fetch's commit and woke the evictor.
     pub(crate) disk_full: Counter<u64>,
+    /// `cachedaddy.writes_refused`: writes refused before they started, for want of room on the
+    /// disk above the evictor's free-space mark, by `stage` (`spool` or `blob`); see
+    /// `fetch::room`.
+    pub(crate) writes_refused: Counter<u64>,
     /// `cachedaddy.variants`: coded variants of a compressible document derived and stored, by
     /// `coding` (`zstd`, `br`, `gzip`).
     pub(crate) variants: Counter<u64>,
@@ -365,6 +369,11 @@ impl StorageMetrics {
                 meter,
                 "cachedaddy.disk_full",
                 "Writes that found the disk full.",
+            ),
+            writes_refused: counter(
+                meter,
+                "cachedaddy.writes_refused",
+                "Writes refused before they started, for want of room on the disk.",
             ),
             variants: counter(
                 meter,
