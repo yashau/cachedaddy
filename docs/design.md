@@ -304,8 +304,11 @@ pin and read lease until it ends:
   with `RWF_NOWAIT`) is read on the blocking pool and written instead, so a cold object never
   stalls a runtime thread on the disk, and the read brings its pages in for the windows after.
   No user-space copy, buffer or frame per chunk. A whole body under 16 KiB that the page cache
-  holds is read onto the end of the head with one `preadv2` (`RWF_NOWAIT`) and goes out with it
-  in one `write`: one system call fewer per small hit, and one segment.
+  holds is read after a copy of the head with one `preadv2` (`RWF_NOWAIT`) and goes out with it
+  in one `write`: one system call fewer per small hit, and one segment. The buffer is the
+  thread's own, kept from response to response at its length, so a small hit neither allocates
+  nor zeroes one (zeroing 10 KiB before each read was a sixth of a small hit's count under
+  Cachegrind, below).
 - *TLS and HTTP/2*: read 64 KiB at a time on the request's own thread, with `preadv2` and
   `RWF_NOWAIT`, which copies what the page cache holds and never waits for the disk; only bytes
   not cached go to the blocking pool. A 64 KiB step is one of the two chunks a connection's
@@ -8690,7 +8693,13 @@ behind features; conformance suites are one crate every plugin's tests use.
   takes: the `date` field formatted once a second, the runtime's timer wheel). The 2% threshold is
   nearly three times that. The counts differ between CPUs (the C library picks its copy and
   string routines by what the CPU offers), which is why the base is counted in the same job as
-  the head, never against numbers from another machine. A large hit costs what a small one does, as `sendfile` should make it;
+  the head, never against numbers from another machine. Valgrind counts a `rep movsb` or
+  `rep stosb` once per byte it moves, where the CPU retires it as one instruction, and the C
+  library's `memcpy` and `memset` use them past a few KiB: a large copy or zeroing weighs far
+  more in this count than in a profile or in time (a 10 KiB zeroing was 10,000 of a small hit's
+  60,000 here, and one instruction under `perf stat`). Such a count is still worth taking out,
+  as a copy or zeroing that should not happen, but its share of the bench overstates what it
+  costs. A large hit costs what a small one does, as `sendfile` should make it;
   a fill is 116.6 million, 112.3 million of it SHA-256, since the filesystem store hashes each blob
   again as it writes it, to check its digest.
   CI's `insn` job runs it on every pull request that touches a crate the bench links (by `cargo

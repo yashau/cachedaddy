@@ -149,7 +149,21 @@ fn classifies_the_registry_tarballs_docs_and_installs() {
         let plan = get(&hex, target).unwrap();
         assert_eq!(plan.class, class, "{target}");
         assert_eq!(plan.key.as_str(), key, "{target}");
-        assert_eq!(url(&plan), upstream, "{target}");
+        if class == Class::Dependent {
+            // A tarball is fetched by the plan its package's registry file resolves it to.
+            let (name, version) = key
+                .strip_prefix("/tarballs/")
+                .and_then(|file| file.strip_suffix(".tar"))
+                .and_then(|release| release.split_once('-'))
+                .unwrap();
+            let registry = encode::package(name, &[encode::release(version, None, None)]);
+            let resolved = hex
+                .resolve(&request(Method::Get, target), document(registry))
+                .unwrap();
+            assert_eq!(url(&resolved), upstream, "{target}");
+        } else {
+            assert_eq!(url(&plan), upstream, "{target}");
+        }
         assert_eq!(plan.group.as_deref(), group, "{target}");
         assert!(!plan.rewrite, "{target}: signed files are never rewritten");
         assert_eq!(plan.expected_digest, None);
@@ -160,6 +174,17 @@ fn classifies_the_registry_tarballs_docs_and_installs() {
             "{target}"
         );
     }
+}
+
+/// A fuzz finding (`proto_hex`): a tarball's plan, classified [`Class::Dependent`], named the
+/// tarball's upstream, which a dependent plan must not (the API's `Plan::upstreams`): the core
+/// fetches a tarball by the plan `resolve` makes from its package's registry file.
+#[test]
+fn a_tarball_is_planned_from_its_registry_file_alone() {
+    let hex = hex("");
+    let plan = get(&hex, "/tarballs/demo-1.0.0.tar").unwrap();
+    assert_eq!(plan.class, Class::Dependent);
+    assert_eq!(plan.upstreams, Vec::new());
 }
 
 #[test]

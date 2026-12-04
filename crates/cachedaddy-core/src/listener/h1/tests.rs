@@ -454,7 +454,6 @@ fn a_response_head_keeps_a_handlers_length_and_ends_with_its_date() {
             http::StatusCode::OK,
             headers,
             !dated,
-            0,
         );
         String::from_utf8(head).unwrap()
     };
@@ -544,21 +543,26 @@ async fn bytes_that_keep_moving_keep_the_connection_past_an_idle_timeout() {
 #[cfg(target_os = "linux")]
 #[test]
 fn a_small_span_the_page_cache_holds_is_read_onto_the_head() {
-    let mut file = tempfile::tempfile().unwrap();
+    // Beside the crate rather than in the temporary directory, which may be a tmpfs. Unnamed:
+    // nothing is left behind.
+    let mut file = tempfile::tempfile_in(env!("CARGO_MANIFEST_DIR")).unwrap();
     file.write_all(&contents()[..100]).unwrap();
-    let mut head = b"head".to_vec();
+    let mut buffer = Vec::new();
     // tmpfs, for one, cannot read without waiting: nothing is taken there, and the file is sent
     // as before.
     let nowait = crate::file::cached(&file, &mut [0], 0).is_some();
-    assert_eq!(read_after(&mut head, &file, 10, 20), nowait);
+    let read = read_after(b"head", &file, 10, 20, &mut buffer);
+    assert_eq!(read.is_some(), nowait);
     if nowait {
-        assert_eq!(&head[..4], b"head");
-        assert_eq!(&head[4..], &contents()[10..30]);
-    } else {
-        assert_eq!(head, b"head");
+        assert_eq!(read, Some(24));
+        assert_eq!(&buffer[..4], b"head");
+        assert_eq!(&buffer[4..24], &contents()[10..30]);
+        // The buffer again, for a shorter head and span: exactly those, in front of what is left.
+        assert_eq!(read_after(b"hd", &file, 50, 5, &mut buffer), Some(7));
+        assert_eq!(&buffer[..2], b"hd");
+        assert_eq!(&buffer[2..7], &contents()[50..55]);
+        assert_eq!(buffer.len(), 24, "kept, not zeroed again");
     }
-    // Past the end: a short read, so nothing is taken and the head is as it was.
-    let mut head = b"head".to_vec();
-    assert!(!read_after(&mut head, &file, 90, 20));
-    assert_eq!(head, b"head");
+    // Past the end: a short read, so nothing is taken.
+    assert_eq!(read_after(b"head", &file, 90, 20, &mut buffer), None);
 }
