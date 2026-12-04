@@ -1,0 +1,118 @@
+# The CI-shaped load's server (ci-load.sh fills the @...@ fields): the caches a CI job uses, each
+# by its own name under @DOMAIN@, HTTPS with a test CA, plain HTTP for apt. Real upstreams: the
+# load is measured warm, after a cold pass has filled the cache. Filesystem blobs, redb metadata,
+# the sizes of a small cache host.
+
+[log]
+format = "json"
+
+[limits]
+memory = "@MEMORY@"
+max_size = "@MAX_SIZE@"
+
+[admin]
+address = "@ADMIN@"
+
+[spool]
+path = "@DATA@/spool"
+
+[[listener]]
+name = "https"
+address = "[::]:@TLS_PORT@"
+tls = { cert = "@CONF@/cert.pem", key = "@CONF@/key.pem" }
+
+[[listener]]
+name = "http"
+address = "[::]:@PORT@"
+
+[[cache]]
+name = "oci"
+type = "oci"
+hosts = ["oci.@DOMAIN@"]
+listeners = ["https"]
+[cache.registries."docker.io"]
+[cache.registries."ghcr.io"]
+
+[[cache]]
+name = "apt"
+type = "apt"
+hosts = ["apt.@DOMAIN@"]
+listeners = ["http", "https"]
+[[cache.repository]]
+path = "/ubuntu"
+upstream = "http://archive.ubuntu.com/ubuntu"
+
+# A short metadata TTL, so revalidations run under the load, not only hits.
+[[cache]]
+name = "npm"
+type = "npm"
+hosts = ["npm.@DOMAIN@"]
+listeners = ["https"]
+metadata_ttl = "1m"
+
+[[cache]]
+name = "pypi"
+type = "pypi"
+hosts = ["pypi.@DOMAIN@"]
+listeners = ["https"]
+
+[[cache]]
+name = "pytorch-cpu"
+type = "pypi"
+hosts = ["pytorch.@DOMAIN@"]
+listeners = ["https"]
+path_prefix = "/whl/cpu"
+upstream = "https://download.pytorch.org/whl/cpu/"
+file_hosts = ["download-r2.pytorch.org"]
+
+# The Actions cache with its real job-token validator: a test issuer made by mint.py for this
+# run, its key set pinned in a file.
+[[cache]]
+name = "actions"
+type = "actions"
+hosts = ["actions.@DOMAIN@"]
+listeners = ["https"]
+signing_key_file = "@CONF@/actions-signing-key"
+max_request_body = "16MiB"
+max_size = "@ACTIONS_MAX_SIZE@"
+[cache.job_token]
+type = "github"
+issuer = "@ISSUER@"
+jwks_file = "@CONF@/jwks.json"
+repository_owner_ids = [@OWNER@]
+
+[[cache]]
+name = "github"
+type = "http"
+hosts = ["github.@DOMAIN@"]
+listeners = ["https"]
+preset = "github-releases"
+fetch = { redirect_hosts = ["release-assets.githubusercontent.com", "objects.githubusercontent.com"] }
+
+[[cache]]
+name = "nodejs"
+type = "http"
+hosts = ["nodejs.@DOMAIN@"]
+listeners = ["https"]
+upstream = "https://nodejs.org"
+paths = ["/dist/**"]
+class = "immutable"
+rules = [{ path = "/dist/index.json", class = "mutable" }, { path = "/dist/", class = "mutable" }]
+
+[[cache]]
+name = "hashicorp"
+type = "http"
+hosts = ["hashicorp.@DOMAIN@"]
+listeners = ["https"]
+upstream = "https://releases.hashicorp.com"
+paths = ["/**"]
+class = "immutable"
+rules = [{ path = "/", class = "mutable" }, { path = "/*/", class = "mutable" }]
+
+[blob]
+type = "fs"
+path = "@DATA@/blobs"
+
+[metadata]
+type = "redb"
+path = "@DATA@/metadata.redb"
