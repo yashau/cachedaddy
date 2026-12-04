@@ -8177,13 +8177,13 @@ behind features; conformance suites are one crate every plugin's tests use.
   CPU, which has no SHA extensions, SHA-256 runs in software and is most of a fill's count, so the
   fill is also counted beside SHA-256. A scratch directory on tmpfs is refused: it cannot read
   without waiting, so a hit there is read and written instead of sent with `sendfile`.
-  Five runs of each on a 32-CPU build VM shared with other builds: per small hit 76,179 to 76,500
-  instructions, per large hit 74,966 to 75,457, per fill 116,610,602 to 116,635,373; at most 0.65%
-  apart (what is left varies with the time a run takes: the `date` field formatted once a second,
-  the runtime's timer wheel). The 2% threshold is three times that. A large hit costs what a small
-  one does, as `sendfile` should make it; a fill is 116.6 million, 112.3 million of it SHA-256,
-  since the filesystem store hashes each blob again as it writes it, to check its digest, and
-  4.3 million beside it.
+  Ten runs of each on a 32-CPU build VM shared with other builds: per small hit 76,179 to 76,500
+  instructions, per large hit 74,966 to 75,516, per fill 116,610,602 to 116,639,915 (beside
+  SHA-256, 4,289,011 to 4,309,440); at most 0.75% apart (what is left varies with the time a run
+  takes: the `date` field formatted once a second, the runtime's timer wheel). The 2% threshold is
+  nearly three times that. A large hit costs what a small one does, as `sendfile` should make it;
+  a fill is 116.6 million, 112.3 million of it SHA-256, since the filesystem store hashes each blob
+  again as it writes it, to check its digest.
   CI's `insn` job runs it on every pull request that touches a crate the bench links (by `cargo
   tree`), a lockfile, the toolchain pin or the job: the base (main, as the branch merges into it)
   is built in a worktree and counted in the same job with the same toolchain, and a count more
