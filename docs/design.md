@@ -6381,7 +6381,7 @@ such a VM (4 vCPUs, the cachedaddy servers pinned to them, 32 curl clients on an
 |---|---|---|---|---|
 | 300 MB file, TLS, 1 stream | 1,803 | 1,302-1,619 | 1,505 | 1,089-1,291 |
 | 300 MB file, TLS, 32 streams | 1,457 | 1,200-1,305 | 1,369 | 1,012-1,185 |
-| a mix of sizes shaped like CI traffic, TLS, 32 clients | 1,353 | 1,122-1,259 | 1,284 | 1,030-1,109 |
+| a mix of sizes shaped like CI traffic, TLS, 32 clients | 1,353 | 1,122-1,317 | 1,490 (against 1,317 in the same rounds) | 1,030-1,109 |
 | 300 MB file, plain HTTP, 32 streams | 15,500 | 14,273-17,455 | 15,428 | 17,364-19,939 |
 
 In a profile of the TLS hits, AES-GCM's share of the server's samples falls from 26% (aws-lc-rs's
