@@ -52,7 +52,7 @@ registry line. Nothing in the core changes.
 
 | Trait | Plugins | The core guarantees | A plugin must |
 |---|---|---|---|
-| Protocol | oci, apt, rpm, apk, npm, pypi, maven, go, crates, composer, conda, pub, rubygems, http, git, actions, tuf, helm, nuget, terraform | routing, access, storage, coalescing, freshness bookkeeping, revalidation, stale-on-failure, ranges, eviction, stats, metrics; every response streamed | map a request to a cache key, a class (immutable, mutable with TTL, synthesised, pass-through, write) and an upstream request; give expected digests where known; rewrite or synthesise documents (pure, bounded by the memory cap); plan a request from another cached document (`Class::Dependent`: `dependency`, `resolve`, and `unresolved` for a plan without it); parse a client write and word what came of it (`Class::Write`: `write_call`, `write_answer`, `streams_body`); name its stats group; optionally set its negative TTL, name an upstream's redirect hosts (`redirect_hosts`), keep a POST through a 301 or 302 (`redirect_keeps_post`), answer an upstream's token challenge (`token_request`, `token`, `token_scope`), revalidate by `HEAD` (`head_validator`), record an object under its digest too (`digest_key`), answer an upstream's final 401 or 403 (`upstream_refused`), keep upstream fields of its own with an entry (`stored_fields`), keep the cache's upstream fields from an upstream they do not belong to (`upstream_credentials`), name the digests (SHA-256, SHA-1, SHA-512) a request, an answer or another document of the cache gives (`request_checksums`, `answer_checksums`, `checksum_documents`, `document_checksums`), word the core's errors (`error_document`), the `Cache-Control` clients get (`cache_control`), which documents may travel coded (`compressible`) and which upstream fields mark an older answer (`kept_headers`, `older`); for a minimum release age, say what a request is (`aged`), read release times (`release_times`), write a listing without held versions (`withhold`), the status a held version is refused with (`withheld_status`), the `ETag` of a listing it wrote, for clients that check one (`written_etag`) and package names' normal form (`package_name`); describe how clients use it, for the documents a deployment serves about itself (`describe`, see *Self-description*); never touch storage or the network directly |
+| Protocol | oci, apt, rpm, apk, npm, pypi, maven, go, crates, composer, conda, pub, rubygems, http, git, actions, tuf, helm, nuget, terraform, huggingface | routing, access, storage, coalescing, freshness bookkeeping, revalidation, stale-on-failure, ranges, eviction, stats, metrics; every response streamed | map a request to a cache key, a class (immutable, mutable with TTL, synthesised, pass-through, write) and an upstream request; give expected digests where known; rewrite or synthesise documents (pure, bounded by the memory cap); plan a request from another cached document (`Class::Dependent`: `dependency`, `resolve`, and `unresolved` for a plan without it); parse a client write and word what came of it (`Class::Write`: `write_call`, `write_answer`, `streams_body`); name its stats group; optionally set its negative TTL, name an upstream's redirect hosts (`redirect_hosts`), carry fields of its redirect to another host onto that host's answer (`redirect_fields`), keep a POST through a 301 or 302 (`redirect_keeps_post`), answer an upstream's token challenge (`token_request`, `token`, `token_scope`), revalidate by `HEAD` (`head_validator`), record an object under its digest too (`digest_key`), answer an upstream's final 401 or 403 (`upstream_refused`), keep upstream fields of its own with an entry (`stored_fields`), keep the cache's upstream fields from an upstream they do not belong to (`upstream_credentials`), name the digests (SHA-256, SHA-1, SHA-512) a request, an answer or another document of the cache gives (`request_checksums`, `answer_checksums`, `checksum_documents`, `document_checksums`), word the core's errors (`error_document`), the `Cache-Control` clients get (`cache_control`), which documents may travel coded (`compressible`) and which upstream fields mark an older answer (`kept_headers`, `older`); for a minimum release age, say what a request is (`aged`), read release times (`release_times`), write a listing without held versions (`withhold`), the status a held version is refused with (`withheld_status`), the `ETag` of a listing it wrote, for clients that check one (`written_etag`) and package names' normal form (`package_name`); describe how clients use it, for the documents a deployment serves about itself (`describe`, see *Self-description*); never touch storage or the network directly |
 | Blob store | fs, s3 | calls `put` only with a verified hash and the exact bytes; never reads an object it has not committed | the five operations in *Blob store*; idempotent `put`; check each body against its digest and size; never show a partial object; ranged reads; durable once `put` returns |
 | Metadata store | redb, postgres | reference-changing writes go through one call each; touches arrive in batches | atomic transactions over entries, blobs and counts; the eviction queries and `evict` returning what it dropped; reconciliation's `known_blobs` and `adopt_orphans`; per cache its entries and per stats group its bytes and entries, kept with the entries (stats, Actions, ACME and export queries join with those features); safe for concurrent callers; report the memory it keeps (`memory`), counted in the cap |
 | Coordination | in-process, postgres | asks for a lease before an upstream fetch, renews it while fetching and releases the latest renewal when the fetch ends (also when it is stopped at shutdown) | grant at most one live lease per key; expire leases of a dead owner, by one clock for every replica; give every grant a fencing token larger than any before it for the key, and renew or release only by key and token; report the owner's address |
@@ -546,7 +546,12 @@ for that upstream (`Protocol::redirect_hosts`: OCI names each well-known registr
 hosts), never from HTTPS to plain HTTP; a 303, and a 301 or 302 of a POST, continue as GET without a
 body (RFC 9110's historical rule, which browsers, fetch, Go's and Python's clients follow), unless
 the protocol's client keeps a POST through them (`Protocol::redirect_keeps_post`: git). The
-result is keyed by the client's URL. A redirect refused for its host is the client's 502 (its
+result is keyed by the client's URL. A protocol may name fields of the upstream's own answer that
+redirects to another host (`Protocol::redirect_fields`): taken from the last answer on the
+upstream's origin before the redirect leaves it, they are added to the other host's answer where
+it lacks them, then stored, served and read for checksums as if that host had sent them (the
+Hugging Face Hub names a file's commit, SHA-256 and size on its redirect to its CDN, whose answer
+names none of them). An answer from the upstream's own origin keeps its own fields alone. A redirect refused for its host is the client's 502 (its
 body names the host), counted in `cachedaddy.upstream.redirects_refused`, and warned of at most
 once a minute per cache and host (the host, the upstream host that redirected, how many were left
 out, and that `fetch.redirect_hosts` would allow it): clients rarely show a 502's body (zypper
@@ -637,8 +642,11 @@ that is the upstream's explanation in its ecosystem's own format, and the client
 prints a `text/plain` answer's first lines, so proxy.golang.org's `unknown revision v9.9.9`
 reaches the user; npm and cargo a JSON error's message; OCI clients `{"errors":[...]}`), so it
 holds for every protocol rather than by a flag, and the protocol's error wording
-(`error_document`) leaves it alone. Larger bodies (an HTML error page) and empty ones get the
-core's words. It costs a read of at most 4 KiB on the answer already in hand, and that much
+(`error_document`) leaves it alone. The protocol's stored fields (`Protocol::stored_fields`) the
+404 or 410 carried are kept and served with it too, also when its body is empty: the Hugging Face
+Hub names the reason in `X-Error-Code` (`EntryNotFound`, `RevisionNotFound`), which its clients
+read to tell a missing file from a missing revision. Larger bodies (an HTML error page) and empty
+ones without such fields get the core's words. It costs a read of at most 4 KiB on the answer already in hand, and that much
 memory per remembered key, counted in the cap. A mutable entry whose
 revalidation fails (every upstream unreachable, timed out or 5xx) is served stale, with `Warning:
 110 cachedaddy "Response is Stale", 111 cachedaddy "Revalidation Failed"`, while `now <=
@@ -1888,6 +1896,7 @@ grouping for stats (package, image, module...). Defaults below are configurable 
 | git | none: a pack for wants and no haves is keyed by its request, mutable (1 h, see *git*) | `info/refs`, v2 `ls-refs` (1 min); clone-shaped packs (1 h); other `upload-pack` requests forwarded | none |
 | actions | committed entries (written by CI, never refetched; see *GitHub Actions cache*) | none | twirp answers and signed URLs; job tokens verified |
 | tuf | metadata by version (`<N>.root.json`, a consistent snapshot's `<N>.<role>.json`), hashed targets (verified by the digest in their name) | `timestamp.json`, files by a plain name, never older than the timestamp (1 min); 404s (1 min) | none (see *TUF repositories*) |
+| huggingface | a file at a commit (verified by its LFS SHA-256); a file at a branch or tag is planned from its revision's commit | repository information, revisions, refs and file listings (1 min) | a file listing without Xet hashes, its next page's `Link` at the cache (see *Hugging Face Hub*) |
 | nuget | `.nupkg` (verified by the SHA-512 nuget.org's storage names), `.nuspec`, READMEs | the service index (1 h); version lists, registration documents, vulnerability data (10 min); search passed through; 404s (1 min) | the service index, registration documents and the vulnerability index, their links pointed at the cache (see *NuGet*) |
 | terraform | provider packages (verified by their download document's `shasum`), module archives | version listings (10 min), a version's download documents, `<version>.json` and module locations (24 h); 404s (1 min) | `index.json` and `<version>.json` written from the registry protocol, module locations pointed at the cache (see *Terraform and OpenTofu*) |
 | http | per pattern; by preset (see *Generic HTTP*); a tagged GitHub release asset verified by its release's JSON | per pattern (10 min); the GitHub API's release listings (5 min, ETag) and a release's JSON (1 h) | a listing's `Link` pointed at the cache (`github-api`) |
@@ -4505,6 +4514,109 @@ prometheus-community.github.io/helm-charts and grafana.github.io/helm-charts (Gi
 assets, redirected to `release-assets.githubusercontent.com`) on 2026-11-30; Helm 3 and 4 through
 the cache (`tests/e2e/helm.sh`): the digest `helm pull` saves is the index's.
 
+## Hugging Face Hub
+
+`cachedaddy-proto-huggingface`, `type = "huggingface"`: a read-only pull-through cache of the
+Hugging Face Hub's file downloads and the API documents its clients read on the way.
+`huggingface_hub` (and the `hf` CLI, `transformers`, `sentence-transformers` and the rest built on
+it) reach it with one setting, `HF_ENDPOINT=https://cache.example.org/hf`; git and Git LFS clones
+of Hub repositories go through a `git` cache instead (see *git*, `lfs_hosts`).
+[examples/huggingface.toml](examples/huggingface.toml) is a complete configuration, checked by
+`check-config` in the tests.
+
+| Key | Default | Meaning |
+|---|---|---|
+| `upstream` | `https://huggingface.co` | the Hub's URL, as `HF_ENDPOINT` takes it (credentials go in `fetch.headers`, sent only to its origin) |
+| `metadata_ttl` | `1m` | how long the `/api/` documents are fresh, and so which commit a branch or tag names: a push is seen at most this late |
+| `negative_ttl` | `1m` | how long an upstream 404 or 410, or a refusal, is remembered; the core's `fetch.negative_ttl` overrides it |
+
+`<repo>` is `<namespace>/<name>` (one name for the oldest models), after `datasets/`, `spaces/` or
+`kernels/` for those kinds of repository; `<kind>s` is `models`, `datasets`, `spaces` or `kernels`.
+Revisions and file paths are kept percent-encoded as the client sent them (`huggingface_hub`
+encodes a revision whole: `refs%2Fpr%2F1`).
+
+| Request | Class | Key | Upstream |
+|---|---|---|---|
+| `GET`/`HEAD /<repo>/resolve/<commit>/<file>` (40 hex digits) | immutable, verified by the SHA-256 the Hub names, fetched in parts when large | the path (any query dropped) | `<upstream>/<repo>/resolve/<commit>/<file>`, its redirect to the CDN followed |
+| `GET`/`HEAD /<repo>/resolve/<branch or tag>/<file>` | planned from `/api/<kind>s/<repo>/revision/<rev>`: the file at the commit its `sha` names, as above | the commit's | as above |
+| the same when that document is out of reach (not found, refused, too large) | mutable (`metadata_ttl`) | the path | `<upstream>/<repo>/resolve/<rev>/<file>` |
+| `GET`/`HEAD /api/<kind>s/<repo>`, `.../revision/<rev>`, `.../refs` | mutable (`metadata_ttl`), compressible | path and query | the same below `<upstream>` |
+| `GET`/`HEAD /api/<kind>s/<repo>/tree/<rev>[/<path>]` | mutable (`metadata_ttl`), compressible, rewritten | path and query | the same below `<upstream>` |
+| any other method | 405 | | |
+| anything else (`/<repo>/blob/...`, the Xet token, `paths-info`, uploads) | 404 | | |
+
+**A file.** `hf_hub_download` sends a `HEAD` of the file's `resolve` URL and reads its commit
+(`X-Repo-Commit`), its ETag (`X-Linked-Etag`, else `ETag`) and its size (`X-Linked-Size`, else
+`Content-Length`); without a commit or an ETag it refuses to download. It then downloads with a
+`GET` of the URL in `Location` when the Hub redirected it to another host, else of the URL it asked
+(`huggingface_hub` 2.5.0, `file_download.py`: `get_hf_file_metadata`,
+`_get_metadata_or_catch_error`). The Hub answers a file in LFS with a 302 to its CDN
+(`us.aws.cdn.hf.co`, `cas-bridge.xethub.hf.co`, `cdn-lfs.hf.co`: below `hf.co`) carrying those
+three fields, `X-Linked-Etag` being the file's SHA-256, the LFS pointer's oid; it answers a file in
+git with a 307 within the Hub (`/api/resolve-cache/...`) whose answer carries the commit and the git
+blob's SHA-1 as its `ETag` (both seen on 2026-12-04). The cache follows the redirect itself, so
+the client gets a 200 with no `Location` and downloads from the cache. It carries the three fields
+from the Hub's redirect onto the CDN's answer (`Protocol::redirect_fields`, see *The fetcher*), so
+they are stored with the file and served exactly as the Hub sent them, and checks the bytes
+against the SHA-256 as they stream in (`answer_checksums`; a git blob's SHA-1 hashes a header with
+the bytes, so a file in git is not verified by it). The CDN's own `ETag` (its Xet hash) is served
+as `ETag`; clients read `X-Linked-Etag` first. A file at a branch or tag is planned from the
+revision's document (`Class::Dependent`): the document `snapshot_download` and `model_info` read
+themselves, cached for `metadata_ttl`, names the commit in `sha`, and the file is the commit's
+entry, fetched once for every branch, tag and commit that names it. `snapshot_download` asks for
+every file at the commit it read, so it never needs that step. The commit's document can be large
+for a repository of many files (its `siblings`); past the memory cap, or when it is not found or
+refused, the file is fetched at the branch and kept for `metadata_ttl`, so the Hub's own answer
+(its 404 and `X-Error-Code` included) reaches the client.
+
+**Xet.** The Hub stores new files in Xet, and `huggingface_hub` downloads a file from Xet storage
+directly (`hf_xet`, a default dependency) when the `HEAD` names an `X-Xet-Hash` and a `Link` with
+`rel="xet-auth"`, or when the file listing it keeps from `snapshot_download` names an `xetHash`,
+fetching a token from `<endpoint>/api/<kind>s/<repo>/xet-read-token/<commit>` and then the Xet
+services, never the endpoint (`utils/_xet.py`, `_tree_cache.py`). The cache never serves those
+fields (only the core's and the protocol's stored fields are served), drops `xetHash` from every
+entry of a file listing, and answers the token's path 404, so clients download with plain `GET`s
+through the cache, with no client setting (`HF_HUB_DISABLE_XET` is not needed).
+
+**Listings.** A file listing (`list_repo_tree`, which `snapshot_download` reads at the commit) is
+paginated, 1000 entries a page, the next page linked absolutely in `Link: <...>; rel="next"`
+(`utils/_pagination.py`); the rewrite points it at the cache, as the GitHub API preset does. A
+rewritten listing is JSON written again: its entries' keys may come in another order, and nothing
+else changes (`lfs.oid` and `lfs.size` stay).
+
+**Errors.** The Hub's 404 names its reason in `X-Error-Code` (`EntryNotFound`, `RevisionNotFound`)
+and, for a missing file, the commit in `X-Repo-Commit`; `huggingface_hub` raises
+`RemoteEntryNotFoundError` or `RevisionNotFoundError` from them, records a missing file at that
+commit, and libraries built on it probe optional files that way (`utils/_http.py`,
+`hf_raise_for_status`). Both fields are stored fields, kept with the remembered 404 (see *The
+fetcher*, negative caching). The Hub answers 401 for a private, gated or missing repository it will
+not show the cache, 403 for a token without access; the cache answers the same status
+(`upstream_refused`), remembered for the negative TTL, and `huggingface_hub` reports a repository
+it cannot access.
+
+**Credentials.** The cache fetches as itself: anonymously, or with the token in its
+`fetch.headers` (`authorization = "Bearer hf_..."`, from the environment), which goes to the Hub's
+origin alone and never to the CDN, whose URLs are signed. A client's token never goes upstream
+(R22; `huggingface_hub` sends the logged-in user's token to the endpoint on every request), so
+nothing a token of one client can read is ever served to another: what the cache holds is what
+its own identity reads. Passing clients' tokens through uncached would leave every logged-in user
+uncached, and keying entries by token would store a copy of each file per user; neither is done. A
+private or gated repository is cached only when the operator gives the cache a token that reads
+it, and then every client the cache admits reads it: such a cache belongs behind `allow` or client
+authentication (R42). With client authentication, clients send the cache's token as `HF_TOKEN`,
+which `huggingface_hub` sends as `Authorization: Bearer`.
+
+**Clients.** `HF_ENDPOINT=https://cache.example.org/hf` for `huggingface_hub` (`hf_hub_download`,
+`snapshot_download`, `HfApi.model_info`, `list_repo_tree`), the `hf` CLI (`hf download`) and
+everything built on them. Checked with `huggingface_hub` 2.5.0 (`tests/e2e/huggingface.sh`). The
+`hf` CLI also asks for `/api/agent-harnesses` (a registry it uses to name the AI agent running it,
+`utils/_detect_agent.py`); the cache answers 404 and the CLI goes on without it.
+
+**Checked against:** `huggingface_hub` 2.5.0's source (`file_download.py`, `_snapshot_download.py`,
+`_tree_cache.py`, `hf_api.py`, `utils/_http.py`, `utils/_xet.py`, `utils/_pagination.py`,
+`constants.py`) and its environment variables reference (`HF_ENDPOINT`); the Hub's answers on
+2026-12-04 for a public model's files in LFS and in git, a missing file and revision, a missing and
+a gated repository, a revision's document, a file listing and a paginated one.
 ## NuGet
 
 `cachedaddy-proto-nuget`, `type = "nuget"`: a read-only pull-through cache of one NuGet v3 feed
