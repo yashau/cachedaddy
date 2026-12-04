@@ -259,16 +259,20 @@ fn serve(path: &Path, log_format: Option<LogFormat>, take_over: bool) -> ExitCod
         let log = &loaded.config.log;
         let telemetry = Telemetry::new();
         let exporters = !loaded.config.exporter.is_empty();
-        if let Err(error) = logging::init(
+        // Held to the end: dropping it writes the lines still buffered.
+        let _flush = match logging::init(
             log_format.unwrap_or(log.format),
             &log.level,
             log.access,
             &telemetry,
             exporters,
         ) {
-            eprintln!("cannot start logging: {error}");
-            return ExitCode::FAILURE;
-        }
+            Ok(flush) => flush,
+            Err(error) => {
+                eprintln!("cannot start logging: {error}");
+                return ExitCode::FAILURE;
+            }
+        };
         let inherited = match inherited {
             Ok(inherited) => inherited,
             Err(error) => {
