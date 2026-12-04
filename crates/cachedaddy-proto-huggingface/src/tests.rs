@@ -86,7 +86,7 @@ fn a_file_at_a_branch_is_planned_from_its_revisions_commit() {
     let at_branch = get("/example-org/demo-model/resolve/main/config.json");
     let plan = hub.classify(&at_branch).unwrap();
     assert_eq!(plan.class, Class::Dependent);
-    assert!(plan.upstreams.is_empty());
+    assert_eq!(plan.upstreams, []);
     assert_eq!(
         hub.dependency(&at_branch).unwrap(),
         "/api/models/example-org/demo-model/revision/main"
@@ -258,7 +258,7 @@ fn the_hubs_file_fields_are_carried_stored_and_checked() {
     let other = HuggingFace::new(
         toml::from_str::<HuggingFaceConfig>("upstream = 'https://hub.example.org'").unwrap(),
     );
-    assert!(other.redirect_hosts(&upstream).is_empty());
+    assert_eq!(other.redirect_hosts(&upstream), [] as [String; 0]);
 
     let file = classify(&format!("/o/n/resolve/{COMMIT}/model.safetensors"));
     let mut lfs = Headers::new();
@@ -276,13 +276,10 @@ fn the_hubs_file_fields_are_carried_stored_and_checked() {
         "\"72b987fd805cfa2b58c4c8c952b274a11bfd5a00\"",
     );
     git.append("etag", "\"72b987fd805cfa2b58c4c8c952b274a11bfd5a00\"");
-    assert!(hub.answer_checksums(&file, &git).is_empty());
-    assert!(hub.answer_checksums(&file, &Headers::new()).is_empty());
+    assert_eq!(hub.answer_checksums(&file, &git), []);
+    assert_eq!(hub.answer_checksums(&file, &Headers::new()), []);
     // Documents name no digest of themselves.
-    assert!(
-        hub.answer_checksums(&classify("/api/models/o/n"), &lfs)
-            .is_empty()
-    );
+    assert_eq!(hub.answer_checksums(&classify("/api/models/o/n"), &lfs), []);
 }
 
 #[test]

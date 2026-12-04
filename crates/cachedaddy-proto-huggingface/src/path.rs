@@ -229,56 +229,66 @@ fn api(segments: &[&str]) -> Option<Path> {
 mod tests {
     use super::{Document, File, Kind, Path, Repo, is_commit, parse};
 
-    fn file(kind: Kind, id: &str, revision: &str, path: &str) -> Option<Path> {
-        Some(Path::File(File {
+    fn file(kind: Kind, id: &str, revision: &str, path: &str) -> Path {
+        Path::File(File {
             repo: Repo {
                 kind,
                 id: id.to_owned(),
             },
             revision: revision.to_owned(),
             path: path.to_owned(),
-        }))
+        })
     }
 
-    fn api(kind: Kind, id: &str, document: Document) -> Option<Path> {
-        Some(Path::Api {
+    fn api(kind: Kind, id: &str, document: Document) -> Path {
+        Path::Api {
             repo: Repo {
                 kind,
                 id: id.to_owned(),
             },
             document,
-        })
+        }
     }
 
     #[test]
     fn files_are_read_for_every_kind_and_both_id_forms() {
         assert_eq!(
             parse("/example-org/demo-model/resolve/main/config.json"),
-            file(Kind::Model, "example-org/demo-model", "main", "config.json")
+            Some(file(
+                Kind::Model,
+                "example-org/demo-model",
+                "main",
+                "config.json"
+            ))
         );
         assert_eq!(
             parse(
                 "/datasets/example-org/demo/resolve/refs%2Fconvert%2Fparquet/data/train-00000.parquet"
             ),
-            file(
+            Some(file(
                 Kind::Dataset,
                 "example-org/demo",
                 "refs%2Fconvert%2Fparquet",
                 "data/train-00000.parquet"
-            )
+            ))
         );
         assert_eq!(
             parse("/spaces/example-org/app/resolve/v1.0/app.py"),
-            file(Kind::Space, "example-org/app", "v1.0", "app.py")
+            Some(file(Kind::Space, "example-org/app", "v1.0", "app.py"))
         );
         assert_eq!(
             parse("/kernels/example-org/kernel/resolve/main/build/a%20b.so"),
-            file(Kind::Kernel, "example-org/kernel", "main", "build/a%20b.so")
+            Some(file(
+                Kind::Kernel,
+                "example-org/kernel",
+                "main",
+                "build/a%20b.so"
+            ))
         );
         // The oldest models have one segment.
         assert_eq!(
             parse("/demo/resolve/main/config.json"),
-            file(Kind::Model, "demo", "main", "config.json")
+            Some(file(Kind::Model, "demo", "main", "config.json"))
         );
         let File { repo, .. } = match parse("/datasets/o/n/resolve/main/x").unwrap() {
             Path::File(file) => file,
@@ -291,31 +301,31 @@ mod tests {
     fn api_documents_are_read() {
         assert_eq!(
             parse("/api/models/example-org/demo-model"),
-            api(Kind::Model, "example-org/demo-model", Document::Info)
+            Some(api(Kind::Model, "example-org/demo-model", Document::Info))
         );
         assert_eq!(
             parse("/api/models/demo/revision/main"),
-            api(Kind::Model, "demo", Document::Revision)
+            Some(api(Kind::Model, "demo", Document::Revision))
         );
         assert_eq!(
             parse("/api/datasets/o/n/revision/refs%2Fpr%2F1"),
-            api(Kind::Dataset, "o/n", Document::Revision)
+            Some(api(Kind::Dataset, "o/n", Document::Revision))
         );
         assert_eq!(
             parse("/api/spaces/o/n/tree/main"),
-            api(Kind::Space, "o/n", Document::Tree)
+            Some(api(Kind::Space, "o/n", Document::Tree))
         );
         assert_eq!(
             parse("/api/kernels/o/n/tree/main/sub%2Fdir"),
-            api(Kind::Kernel, "o/n", Document::Tree)
+            Some(api(Kind::Kernel, "o/n", Document::Tree))
         );
         assert_eq!(
             parse("/api/models/o/n/refs"),
-            api(Kind::Model, "o/n", Document::Refs)
+            Some(api(Kind::Model, "o/n", Document::Refs))
         );
         assert_eq!(
             parse("/api/models/demo"),
-            api(Kind::Model, "demo", Document::Info)
+            Some(api(Kind::Model, "demo", Document::Info))
         );
     }
 

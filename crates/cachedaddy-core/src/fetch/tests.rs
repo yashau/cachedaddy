@@ -404,10 +404,11 @@ async fn upstream_answer(
             } else {
                 b"another body"
             };
-            let sha1: String = sha1::Sha1::digest(named)
+            let sha1 = sha1::Sha1::digest(named)
                 .iter()
                 .map(|b| format!("{b:02x}"))
-                .collect();
+                .collect::<Vec<_>>()
+                .concat();
             let location = if *place == "away" {
                 format!("http://localhost:{port}/hello")
             } else {
@@ -1708,10 +1709,11 @@ async fn redirects_are_followed_within_the_hop_limit_and_the_allowlist() {
 async fn a_protocols_fields_of_a_redirect_to_another_host_are_carried_onto_its_answer() {
     use sha1::Digest as _;
     let h = Harness::new().await;
-    let named: String = sha1::Sha1::digest(b"hello world")
+    let named = sha1::Sha1::digest(b"hello world")
         .iter()
         .map(|b| format!("{b:02x}"))
-        .collect();
+        .collect::<Vec<_>>()
+        .concat();
     // Carried onto the other host's answer: stored and served with it, and checked.
     for result in ["miss", "hit"] {
         let away = h.get("/i/signed/away/right").await;
