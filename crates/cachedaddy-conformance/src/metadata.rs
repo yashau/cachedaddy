@@ -19,8 +19,8 @@ use std::collections::BTreeMap;
 
 use cachedaddy_api::{
     BlobSummary, CacheKey, CacheName, Digest, Dimension, DimensionKind, Entry, EntryKey,
-    EntrySummary, GroupUsage, Headers, MetadataStore, Period, Result, StatsCounts, StatsFlush,
-    StatsQuery, StatsRow, Touch, UsageOrder, Validators, Victims,
+    EntrySummary, GroupUsage, Headers, MetadataStore, Orphan, Period, Result, StatsCounts,
+    StatsFlush, StatsQuery, StatsRow, Touch, UsageOrder, Validators, Victims,
 };
 
 use crate::support::{collect, next, sha256};
@@ -121,6 +121,7 @@ async fn orphans(store: &dyn MetadataStore, before: SystemTime) -> BTreeSet<Dige
         .await
         .unwrap()
         .into_iter()
+        .map(|orphan| orphan.digest)
         .collect()
 }
 
@@ -574,6 +575,50 @@ pub async fn shared_blob_kept_while_referenced<H: MetadataHarness>() {
     evict(&*store, &[pypi], &[], 20).await;
     assert_eq!(orphans(&*store, at(21)).await, BTreeSet::from([shared]));
     assert_eq!(blob_digests(&*store).await, Vec::<Digest>::new());
+}
+
+/// `orphans` lists the oldest first (by orphaned time, then digest), each with its size and
+/// when it was orphaned: the sweep, short of space, deletes the oldest first and stops once it
+/// has freed enough.
+pub async fn orphans_are_listed_oldest_first<H: MetadataHarness>() {
+    let harness = H::new().await;
+    let store = open(&harness).await;
+    let (a, b, c, d) = (blob(1), blob(2), blob(3), blob(4));
+    put(&*store, &key("npm", "b"), entry(b, 200, 1)).await;
+    put(&*store, &key("npm", "a"), entry(a, 100, 1)).await;
+    put(&*store, &key("npm", "c"), entry(c, 300, 1)).await;
+    put(&*store, &key("npm", "d"), entry(d, 400, 1)).await;
+    evict(&*store, &[key("npm", "b")], &[], 30).await;
+    evict(&*store, &[key("npm", "a"), key("npm", "d")], &[], 20).await;
+    evict(&*store, &[key("npm", "c")], &[], 10).await;
+    let stray = blob(5);
+    store.adopt_orphans(vec![(stray, 50)], at(5)).await.unwrap();
+
+    let (first, second) = if a < d {
+        ((a, 100), (d, 400))
+    } else {
+        ((d, 400), (a, 100))
+    };
+    let orphan = |(digest, size): (Digest, u64), secs| Orphan {
+        digest,
+        size,
+        orphaned_at: at(secs),
+    };
+    assert_eq!(
+        collect(store.orphans(later())).await.unwrap(),
+        [
+            orphan((stray, 50), 5),
+            orphan((c, 300), 10),
+            orphan(first, 20),
+            orphan(second, 20),
+            orphan((b, 200), 30),
+        ]
+    );
+    assert_eq!(
+        collect(store.orphans(at(20))).await.unwrap(),
+        [orphan((stray, 50), 5), orphan((c, 300), 10)],
+        "strictly before the time"
+    );
 }
 
 /// The orphan sweep's two steps: `orphans` lists blobs orphaned before its time; then
