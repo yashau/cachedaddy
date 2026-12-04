@@ -10,6 +10,8 @@
 //! - [`KeyExchange`] says which groups a configuration offers or accepts: `pq-only`
 //!   (X25519MLKEM768 alone, so TLS 1.3 only) or `pq-first` (X25519MLKEM768, then X25519, P-256
 //!   and P-384). Listeners default to `pq-only`, outbound clients to `pq-first` ([`outbound`]).
+//! - [`cipher_suites`] are AES-128-GCM, AES-256-GCM and ChaCha20-Poly1305 in that order of a
+//!   listener's preference, AES-GCM from whichever library is faster on the CPU ([`AesGcm`]).
 //! - [`ServerHandshakes`] counts a listener's handshakes by group, and those refused for want of
 //!   a shared group, without a lock.
 //! - Outbound handshakes are counted by client, host and group ([`client_handshake`]): by
@@ -107,14 +109,160 @@ impl std::fmt::Display for KeyExchange {
     }
 }
 
-/// aws-lc-rs's provider with `kx`'s groups. Its signature algorithms and randomness are the
-/// provider's own. Every configuration, listener or client, starts here: so cipher suites are
-/// tuned here too (their order, as aws-lc-rs's defaults for now).
+/// aws-lc-rs's provider with `kx`'s groups and [`cipher_suites`]. Its signature algorithms and
+/// randomness are the provider's own. Every configuration, listener or client, starts here.
 #[must_use]
 pub fn provider(kx: KeyExchange) -> CryptoProvider {
     let mut provider = aws_lc_rs::default_provider();
     provider.kx_groups = kx.groups();
+    provider.cipher_suites = cipher_suites();
     provider
+}
+
+/// Which library's AES-GCM the cipher suites use: the faster one on this CPU.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AesGcm {
+    /// aws-lc-rs's, the provider's own.
+    AwsLc,
+    /// *ring*'s.
+    Ring,
+}
+
+/// The CPU features that decide [`AesGcm`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[allow(clippy::struct_excessive_bools)] // one per CPU feature
+pub struct AesGcmFeatures {
+    /// VAES and VPCLMULQDQ with AVX2: AES-GCM over two blocks per instruction.
+    pub vaes_avx2: bool,
+    /// AVX-512 F, DQ, BW and VL: with VAES and VPCLMULQDQ, four blocks per instruction.
+    pub avx512: bool,
+}
+
+impl AesGcmFeatures {
+    /// This CPU's, as the operating system lets them be used.
+    #[must_use]
+    pub fn detect() -> Self {
+        #[cfg(target_arch = "x86_64")]
+        {
+            use std::arch::is_x86_feature_detected as has;
+            Self {
+                vaes_avx2: has!("vaes") && has!("vpclmulqdq") && has!("avx2"),
+                avx512: has!("avx512f") && has!("avx512dq") && has!("avx512bw") && has!("avx512vl"),
+            }
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        Self::default()
+    }
+
+    /// The faster AES-GCM with these features. aws-lc-rs has AES-GCM code for VAES with AVX-512
+    /// but none for VAES with AVX2 alone, where it falls back to one block per instruction;
+    /// *ring* has the AVX2 code. On a CPU with VAES and AVX2 but not AVX-512 (AMD Zen 3,
+    /// Intel's client cores, a virtual CPU that hides AVX-512) *ring* seals 16 KiB records in
+    /// about two thirds of aws-lc-rs's time; with AVX-512, aws-lc-rs is the faster by a third;
+    /// without VAES, aws-lc-rs is as fast or (without carry-less multiply) faster.
+    #[must_use]
+    pub const fn faster(self) -> AesGcm {
+        if self.vaes_avx2 && !self.avx512 {
+            AesGcm::Ring
+        } else {
+            AesGcm::AwsLc
+        }
+    }
+}
+
+/// This CPU's faster AES-GCM, chosen once.
+#[must_use]
+pub fn aes_gcm() -> AesGcm {
+    static CHOSEN: OnceLock<AesGcm> = OnceLock::new();
+    *CHOSEN.get_or_init(|| AesGcmFeatures::detect().faster())
+}
+
+/// The cipher suites of every configuration, in the order a listener prefers them: TLS 1.3's
+/// AES-128-GCM, AES-256-GCM, ChaCha20-Poly1305, then TLS 1.2's the same way (ECDSA certificates
+/// before RSA), AES-GCM from [`aes_gcm`]. AES-128-GCM first: ten AES rounds against
+/// AES-256-GCM's fourteen, a sixth to a fifth less of the cipher's time on every byte served.
+/// A key search by a quantum computer is what separates the two: AES-128 is the yardstick of
+/// NIST's first post-quantum security category, AES-256 of its fifth, and X25519MLKEM768 sits
+/// in the third. A client that wants AES-256-GCM alone still gets it. ChaCha20-Poly1305 last:
+/// on a CPU with AES instructions it costs the server about a third more per byte, so a
+/// listener takes it first only from a client that asks for it first ([`leads_with_chacha`]).
+#[must_use]
+pub fn cipher_suites() -> Vec<rustls::SupportedCipherSuite> {
+    cipher_suites_with(aes_gcm())
+}
+
+/// [`cipher_suites`] with AES-GCM from `aes`.
+#[must_use]
+pub fn cipher_suites_with(aes: AesGcm) -> Vec<rustls::SupportedCipherSuite> {
+    use rustls::crypto::aws_lc_rs::cipher_suite as lc;
+    use rustls::crypto::ring::cipher_suite as ring;
+    let (aes13, aes12) = match aes {
+        AesGcm::AwsLc => (
+            [lc::TLS13_AES_128_GCM_SHA256, lc::TLS13_AES_256_GCM_SHA384],
+            [
+                lc::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
+                lc::TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
+                lc::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
+                lc::TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,
+            ],
+        ),
+        AesGcm::Ring => (
+            [
+                ring::TLS13_AES_128_GCM_SHA256,
+                ring::TLS13_AES_256_GCM_SHA384,
+            ],
+            [
+                ring::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
+                ring::TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
+                ring::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
+                ring::TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,
+            ],
+        ),
+    };
+    vec![
+        aes13[0],
+        aes13[1],
+        lc::TLS13_CHACHA20_POLY1305_SHA256,
+        aes12[0],
+        aes12[1],
+        lc::TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256,
+        aes12[2],
+        aes12[3],
+        lc::TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256,
+    ]
+}
+
+/// Whether a client's offer puts ChaCha20-Poly1305 before AES-GCM: the first suite it offers
+/// that [`cipher_suites`] has (skipping GREASE and the rest) is a ChaCha20 one. A client does so
+/// when its CPU has no AES instructions, and AES-GCM would then cost it several times what
+/// ChaCha20 does; a listener follows the client's order for it and its own for every other.
+#[must_use]
+pub fn leads_with_chacha(offered: &[rustls::CipherSuite]) -> bool {
+    use rustls::CipherSuite as S;
+    offered
+        .iter()
+        .find(|suite| {
+            matches!(
+                suite,
+                S::TLS13_AES_128_GCM_SHA256
+                    | S::TLS13_AES_256_GCM_SHA384
+                    | S::TLS13_CHACHA20_POLY1305_SHA256
+                    | S::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256
+                    | S::TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384
+                    | S::TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256
+                    | S::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256
+                    | S::TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384
+                    | S::TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256
+            )
+        })
+        .is_some_and(|suite| {
+            matches!(
+                suite,
+                S::TLS13_CHACHA20_POLY1305_SHA256
+                    | S::TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256
+                    | S::TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256
+            )
+        })
 }
 
 /// A server configuration on [`provider`]`(kx)` and `kx`'s protocol versions, to be given its
