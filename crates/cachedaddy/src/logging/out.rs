@@ -165,7 +165,7 @@ impl Drop for Flush {
 }
 
 /// stdout as the log layer writes to it: through the writer thread (JSON lines), or directly.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(crate) enum Stdout {
     Gathered(Out),
     Direct,
