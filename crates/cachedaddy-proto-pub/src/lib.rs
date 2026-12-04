@@ -317,3 +317,4 @@ impl cachedaddy_api::Protocol for Pub {
 
 #[cfg(test)]
 mod tests;
+fn   probe_badly_formatted( ){}
