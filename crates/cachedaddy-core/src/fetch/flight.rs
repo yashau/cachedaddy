@@ -81,6 +81,9 @@ pub(crate) enum Settled {
     /// Every upstream is held until this time ([`super::hold`]) and no stale copy could be
     /// served: answer 503 with a `Retry-After` of what is left, and this message.
     Held(SystemTime, Arc<str>),
+    /// No room on the disk to spool the body ([`super::room`]): answer 503 with a `Retry-After`
+    /// and this message.
+    NoRoom(Arc<str>),
 }
 
 /// One fetch.

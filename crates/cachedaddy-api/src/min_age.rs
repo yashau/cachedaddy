@@ -27,7 +27,10 @@ pub enum Aged {
 pub struct Listing {
     /// The package, named as the protocol normalises names
     /// ([`Protocol::package_name`](crate::Protocol::package_name)): what the policy's exemptions
-    /// and per-package ages match.
+    /// and per-package ages match. Empty for a listing of several packages' versions (a conda
+    /// subdir's repodata), each judged by its own package's age
+    /// ([`Protocol::version_package`](crate::Protocol::version_package)); the denylist, which
+    /// names one package's versions, does not filter it.
     pub package: String,
     /// The document the times are read from and that is filtered, when it is not the request's
     /// own: npm's full packument for a request for the abbreviated one, which has no times.

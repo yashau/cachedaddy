@@ -33,6 +33,7 @@ mod parts;
 pub(crate) mod range;
 mod remote;
 mod rewritten;
+mod room;
 mod spool;
 pub(crate) mod stream;
 pub(crate) mod upstream;
@@ -309,8 +310,8 @@ impl Fetcher {
             options.memory,
             options.set_aside + metadata.memory() + blob.memory(),
         )?;
-        let client = Client::new(metrics.cache.clone(), options.upstream_roots)
-            .with_holds(hold::Holds::new(Some(Arc::clone(&metadata))));
+        let client =
+            Client::new(metrics.cache.clone(), options.upstream_roots).shared_through(&metadata);
         let inner = Arc::new(Inner {
             blob,
             metadata,
@@ -915,33 +916,6 @@ fn header_map(headers: &Headers) -> HeaderMap {
         }
     }
     map
-}
-
-/// Whether an error is, or was caused by, a full disk or an exhausted quota (`ENOSPC`,
-/// `EDQUOT`).
-fn disk_full(error: &Error) -> bool {
-    match error {
-        Error::Io(error) => io_full(error),
-        Error::Other(error) => io_full(&**error),
-        _ => false,
-    }
-}
-
-/// [`disk_full`] for any error and its causes.
-fn io_full(error: &(dyn std::error::Error + 'static)) -> bool {
-    let mut cause = Some(error);
-    while let Some(error) = cause {
-        if let Some(io) = error.downcast_ref::<std::io::Error>()
-            && matches!(
-                io.kind(),
-                std::io::ErrorKind::StorageFull | std::io::ErrorKind::QuotaExceeded
-            )
-        {
-            return true;
-        }
-        cause = error.source();
-    }
-    false
 }
 
 /// A body that holds a pin until it ends or is dropped (the client left).
@@ -1711,6 +1685,9 @@ impl Inner {
             State::Settled(Settled::Held(until, message)) => {
                 self.metrics.upstream.held.add(1, &attributes(route));
                 held_response(until, &message)
+            }
+            State::Settled(Settled::NoRoom(message)) => {
+                held_response(SystemTime::now() + room::RETRY, &message)
             }
         };
         Ok(served(
@@ -2608,6 +2585,9 @@ impl Inner {
             .get(header::CONTENT_LENGTH)
             .and_then(|v| v.to_str().ok())
             .and_then(|v| v.parse::<u64>().ok());
+        if !self.spool_room(flight, route, &spool, declared).await {
+            return None;
+        }
         let upstream_headers = answer.headers.clone();
         let expected = expected_checksums(job, &upstream_headers);
         if publish {
@@ -2745,15 +2725,6 @@ impl Inner {
         );
     }
 
-    /// Logs a spool error, or handles it as a full disk.
-    fn spool_failed(&self, route: &Route, error: &std::io::Error, message: &'static str) {
-        if io_full(error) {
-            self.disk_full(route, "spool", error);
-        } else {
-            error!(cache = %route.name, %error, message);
-        }
-    }
-
     /// Writes a chunk to a spool, or fails as a test asked.
     async fn spool_write(&self, spool: &Spool, offset: u64, chunk: Bytes) -> std::io::Result<()> {
         #[cfg(test)]
@@ -2859,6 +2830,9 @@ impl Inner {
         body: ByteStream,
         also: Option<CacheKey>,
     ) -> bool {
+        let Some(room) = self.room_for_blob(route, entry.size).await else {
+            return false;
+        };
         let (_pin, _) = self.pins.pin(None, Some(entry.digest)).await;
         // Held until the entry refers to the bytes, so no replica's sweep deletes them between a
         // put that finds them stored and the `put_entry`; dropped (released) on every return.
@@ -2869,8 +2843,12 @@ impl Inner {
                 return false;
             }
         };
-        if let Err(error) = self.blob.put(entry.digest, entry.size, body).await {
-            if disk_full(&error) {
+        if let Err(error) = self
+            .blob
+            .put(entry.digest, entry.size, room.meter(body))
+            .await
+        {
+            if room::disk_full(&error) {
                 self.disk_full(route, "blob", &error);
             } else {
                 error!(cache = %route.name, key = %at.key, %error, "cannot store the blob");
@@ -2899,18 +2877,6 @@ impl Inner {
             .insert(at.clone(), Cached::Entry(Hot::new(entry)));
         self.pins.committed();
         true
-    }
-
-    /// A write found the disk full: logged, counted, and the evictor woken to make room. The
-    /// fetch fails; nothing else does.
-    fn disk_full(&self, route: &Route, stage: &'static str, error: &dyn std::fmt::Display) {
-        error!(cache = %route.name, stage, %error, "the disk is full; this fetch is not stored, and eviction runs now");
-        let [cache, ecosystem] = attributes(route);
-        self.metrics
-            .storage
-            .disk_full
-            .add(1, &[cache, ecosystem, KeyValue::new("stage", stage)]);
-        self.pins.disk_full();
     }
 
     /// Writes pending touches to the metadata store.

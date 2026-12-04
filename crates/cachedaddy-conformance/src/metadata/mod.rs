@@ -10,6 +10,7 @@
     reason = "every case is a test: it panics, naming what failed, when the store breaks the contract"
 )]
 
+mod budgets;
 mod entries;
 mod eviction;
 mod groups;
@@ -28,6 +29,7 @@ use cachedaddy_api::{
 
 use crate::support::{collect, sha256};
 
+pub use budgets::shared_budgets_keep_their_limit;
 pub use entries::{
     concurrent_inserts_insert_once, entries_listed_by_prefix, entries_put_get_replace,
     insert_never_replaces, renewal_keeps_one_reference, touches_arrive_in_batches,

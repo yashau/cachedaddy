@@ -620,16 +620,20 @@ check each is the SHA-256 its record names and that every URL is the cache's (fe
 again through it); the warm run must fetch nothing upstream (micromamba's `HEAD` probes of
 `repodata.json.zst` are passed through by design, and a shard index past its TTL is revalidated).
 micromamba keeps shards below `XDG_CACHE_HOME`, so each create gets its own. The memory-heavy
-steps (`pixi`, `parallel`) hold `E2E_CONDA_CLIENT_LOCK` (`/tmp/cachedaddy-client.lock`) on the
+steps (`pixi`, `parallel`, `minage`) hold `E2E_CONDA_CLIENT_LOCK` (`/tmp/cachedaddy-client.lock`) on the
 client, for a client shared with other runs. micromamba reads sharded repodata, so a create fetches the shard index
 of each subdir and one shard per package its solve looks at (about 1,700 for these specs).
 `pixi` installs a workspace of the same specs directly, then installs that lock file through the
 cache (a `[mirrors]` entry) and expects the lock file unchanged. `parallel` runs 16 creates at
 once on an empty store and expects each object fetched upstream once. `repodata` fetches
 conda-forge's `repodata.json.zst` (linux-64 and noarch) through the cache, cold and warm, equal to
-the upstream's, and linux-64's `repodata.json` in each coding. `minage` expects the direct
-environment's youngest package refused through `/conda-held` and its oldest served, and a create
-through it to fail. Anaconda's `defaults` (repo.anaconda.com) are not exercised: their terms of
+the upstream's, and linux-64's `repodata.json` in each coding. `minage` (after `direct`, and
+`pixi` for its comparison) expects through `/conda-held` the shard indexes and `repodata.jlap`
+withheld (404), repodata in each form (linux-64's and noarch's `.zst`, noarch's `.bz2`, plain and
+`current_repodata.json.zst`) lacking exactly the files built within the age, against the same
+through `/conda`, with every undated file kept; micromamba and pixi then create the environment
+with no build younger than the age, older builds where the direct environment has young ones, and
+an undated build with no dependencies installs by its exact spec. Anaconda's `defaults` (repo.anaconda.com) are not exercised: their terms of
 service are for an operator to settle (design.md, *Conda*).
 
 ## The Hex cache
@@ -1013,6 +1017,26 @@ change the ports, the budget and the repository read. One or two requests to api
 shows each family's "nothing left" holding the origin until its reset (5 s), warned of once.
 `forbidden` shows a 403 with `x-ratelimit-remaining: 0` held rather than remembered. `github` reads
 api.github.com's `x-ratelimit-remaining` into `cachedaddy_upstream_rate_limit_remaining`.
+
+### Budgets across replicas
+
+[shared-budgets.sh](shared-budgets.sh) starts a throwaway PostgreSQL on the server (its own data
+directory in `/var/lib/cachedaddy-sb`, loopback port 18234, a password made there), the same fake
+upstream (port 18233), and two replicas (`cachedaddy-sb1` and `cachedaddy-sb2`, ports 18231 and
+18232, admin on 28231 and 28232) sharing a schema of it, each with blobs of its own. The client
+sends the misses, alternating replicas, holding `E2E_CLIENT_LOCK`. It needs PostgreSQL's server
+binaries on the server (`E2E_SB_PGBIN`, default `/usr/lib/postgresql/18/bin`):
+
+```sh
+./shared-budgets.sh setup share lease failing stopped clean
+```
+
+`share` sends three times a budget of 20 an hour and sees exactly 20 fetched between the two
+replicas. `lease` sends 1920 against 1280 an hour: at most 1280 fetched, at most a lease's
+leftovers per replica fewer, in a small fraction as many `budget_take` calls. `failing` renames
+`budget_take` away: each replica warns once and counts alone (more than the budget, at most the
+budget per replica), and together again once it is back. `stopped` stops PostgreSQL: misses are
+answered 503 without asking the upstream.
 
 ## Purges
 

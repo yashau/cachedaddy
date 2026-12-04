@@ -134,6 +134,9 @@ pub struct Space {
     pub total: u64,
     /// What the store can still write, in bytes.
     pub available: u64,
+    /// The filesystem's device id (`st_dev`), so the core can tell whether its spool is on the
+    /// same disk; `None` if it has none.
+    pub device: Option<u64>,
 }
 
 /// An object as an open local file ([`BlobStore::open_local`]).

@@ -22,11 +22,12 @@ use super::{
 use crate::fetch::tests::{Harness, Reply, Setup};
 use crate::settings::{self, SpaceMark};
 
-/// The room a [`Roomy`] store reports.
+/// The room a [`Roomy`] store reports; the spool's disk's too when `spool_disk`.
 #[derive(Debug)]
 struct Room {
     total: u64,
     available: AtomicU64,
+    spool_disk: bool,
 }
 
 impl Room {
@@ -34,6 +35,16 @@ impl Room {
         Arc::new(Self {
             total,
             available: AtomicU64::new(available),
+            spool_disk: false,
+        })
+    }
+
+    /// Room the spool shares: the store reports its real disk's device.
+    fn with_spool(total: u64, available: u64) -> Arc<Self> {
+        Arc::new(Self {
+            total,
+            available: AtomicU64::new(available),
+            spool_disk: true,
         })
     }
 }
@@ -64,11 +75,18 @@ impl BlobStore for Roomy {
         self.inner.list(prefix)
     }
     fn space(&self) -> BoxFuture<'_, Result<Option<Space>>> {
-        let space = Space {
-            total: self.room.total,
-            available: self.room.available.load(Ordering::SeqCst),
-        };
-        Box::pin(async move { Ok(Some(space)) })
+        Box::pin(async move {
+            let device = if self.room.spool_disk {
+                self.inner.space().await?.and_then(|space| space.device)
+            } else {
+                None
+            };
+            Ok(Some(Space {
+                total: self.room.total,
+                available: self.room.available.load(Ordering::SeqCst),
+                device,
+            }))
+        })
     }
     fn open_reads_outlive_delete(&self) -> bool {
         self.outlive && self.inner.open_reads_outlive_delete()
@@ -399,17 +417,22 @@ async fn a_full_disk_counts_the_orphans_it_deletes_toward_its_emergency() {
 // The orphan race, swept early: the same two races as at the full grace (`super`), with the
 // grace far off and the blob store out of room, so only the early sweep can reach the blob.
 
+/// The harness, gate, evictor and orphan of [`orphaned_hello_short_of_room`], and the room its
+/// blob store reports.
+type Orphaned = (Harness, Arc<Gate>, Arc<super::Evictor>, Digest, Arc<Room>);
+
 /// A gated harness out of room with `/i/hello` committed and then evicted, so its blob is an
 /// orphan well within its 10-minute grace; and an evictor that sweeps it early.
-async fn orphaned_hello_short_of_room() -> (Harness, Arc<Gate>, Arc<super::Evictor>, Digest) {
+async fn orphaned_hello_short_of_room() -> Orphaned {
     let gate = Arc::new(Gate::new());
     let shared = Arc::clone(&gate);
     let room = Room::new(1000, 0);
+    let reported = Arc::clone(&room);
     let setup = Setup {
         wrap: Some(Box::new(move |blob, metadata| {
             let blob: Arc<dyn BlobStore> = Arc::new(Roomy {
                 inner: blob,
-                room,
+                room: reported,
                 outlive: false,
             });
             let gated: Arc<dyn MetadataStore> = Arc::new(Gated {
@@ -437,18 +460,20 @@ async fn orphaned_hello_short_of_room() -> (Harness, Arc<Gate>, Arc<super::Evict
         }
     );
     tokio::time::sleep(Duration::from_millis(5)).await;
-    (h, gate, evictor, digest)
+    (h, gate, evictor, digest, room)
 }
 
 #[tokio::test]
 async fn a_commit_between_an_early_listing_and_forget_keeps_the_blob() {
-    let (h, gate, evictor, digest) = orphaned_hello_short_of_room().await;
+    let (h, gate, evictor, digest, room) = orphaned_hello_short_of_room().await;
     gate.at_listing.store(true, Ordering::SeqCst);
     let sweeping = tokio::spawn({
         let evictor = Arc::clone(&evictor);
         async move { evictor.pass().await.unwrap() }
     });
     gate.arrived.notified().await;
+    // The sweep has measured the room and is short; the commit has room to go ahead.
+    room.available.store(1000, Ordering::SeqCst);
     // Listed for an early sweep; now fetched again and committed in full before forget_orphan.
     assert_eq!(h.get("/i/hello").await.text(), "hello world");
     assert_eq!(gate.put_entries.load(Ordering::SeqCst), 2);
@@ -462,7 +487,7 @@ async fn a_commit_between_an_early_listing_and_forget_keeps_the_blob() {
 
 #[tokio::test]
 async fn a_commit_during_an_early_delete_writes_the_bytes_again() {
-    let (h, gate, evictor, digest) = orphaned_hello_short_of_room().await;
+    let (h, gate, evictor, digest, room) = orphaned_hello_short_of_room().await;
     let pins = h.fetcher.eviction_parts().pins;
     gate.at_forget.store(true, Ordering::SeqCst);
     let sweeping = tokio::spawn({
@@ -472,6 +497,8 @@ async fn a_commit_during_an_early_delete_writes_the_bytes_again() {
     // The early sweep has forgotten the blob and is about to delete it; the same bytes are
     // fetched again, and the commit comes to the blob store now.
     gate.arrived.notified().await;
+    // The sweep has measured the room and is short; the commit has room to go ahead.
+    room.available.store(1000, Ordering::SeqCst);
     let reply = Reply::read(h.send("GET", "/i/hello", &[]).await).await;
     assert_eq!(reply.text(), "hello world");
     eventually(async || pins.waiting() > 0 || gate.put_entries.load(Ordering::SeqCst) == 2).await;
@@ -491,5 +518,96 @@ async fn a_commit_during_an_early_delete_writes_the_bytes_again() {
     );
     assert_eq!(h.get("/i/hello").await.text(), "hello world");
     assert_eq!(h.upstream.count("/hello"), 2, "a hit");
+    h.stop().await;
+}
+
+/// A write under way counts as used: with room on the disk, but not for what writes have
+/// reserved, the oldest orphans go before the bytes land, not after they fill the disk.
+#[tokio::test]
+async fn reserved_writes_count_as_used_so_room_is_made_before_they_land() {
+    let room = Room::new(1000, 150);
+    let s = single(&room).await;
+    let old = orphan(&s, "old", 1, 40, mins(5)).await;
+    let none = limits(Vec::new(), None, 95);
+    let evictor = evictor_with(&s.fetcher, &s.metrics, &none, short_of_room()).await;
+    // 15% free, above the 10% mark: an orphan within its grace stays.
+    assert_eq!(evictor.pass().await.unwrap().deleted, 0);
+    assert!(stored(&s, old).await);
+    // 100 bytes about to be written would leave 5%.
+    let reserved = Arc::clone(&s.fetcher.eviction_parts().pins.reserved);
+    let write = reserved.reserve(crate::reserve::Disk::Blob, 100);
+    assert_eq!(evictor.pass().await.unwrap().deleted, 1);
+    assert!(!stored(&s, old).await, "freed for the write still to come");
+    assert_eq!(reserved.mark(), 100, "the mark the writers keep free");
+    drop(write);
+    assert_eq!(reserved.blob(), 0);
+}
+
+/// A harness whose blob store reports `room`, and an evictor over it whose first pass has set
+/// the free-space mark (100 of 1000), running in the background as a server's does.
+async fn reporting(room: &Arc<Room>) -> (Harness, super::Evictor) {
+    let room = Arc::clone(room);
+    let setup = Setup {
+        wrap: Some(Box::new(move |blob, metadata| {
+            let blob: Arc<dyn BlobStore> = Arc::new(Roomy {
+                inner: blob,
+                room,
+                outlive: true,
+            });
+            (blob, metadata)
+        })),
+        ..Setup::default()
+    };
+    let h = Harness::with(setup).await;
+    let none = limits(Vec::new(), None, 95);
+    let evictor = evictor_with(&h.fetcher, &h.metrics, &none, short_of_room()).await;
+    evictor.pass().await.unwrap();
+    evictor.spawn();
+    (h, evictor)
+}
+
+/// A blob that would leave less than the mark free, with no orphan to free for it, is refused
+/// before a byte is written: the client still gets the body (from the spool), nothing is
+/// stored, and the refusal is counted; once there is room, the next fill stores it.
+#[tokio::test]
+async fn a_blob_without_room_above_the_mark_is_refused_before_it_is_written() {
+    let room = Room::new(1000, 105);
+    let (h, _evictor) = reporting(&room).await;
+    let digest = sha256(b"hello world");
+    assert_eq!(h.get("/i/hello").await.text(), "hello world");
+    h.fetcher.idle().await;
+    assert_eq!(h.blob.head(digest).await.unwrap(), None, "nothing written");
+    let refused = [("stage", "blob")];
+    assert_eq!(metric(&h.metrics, "cachedaddy_writes_refused", &refused), 1);
+    assert_eq!(
+        metric(&h.metrics, "cachedaddy_disk_full", &[]),
+        0,
+        "it never found the disk full"
+    );
+    room.available.store(500, Ordering::SeqCst);
+    assert_eq!(h.get("/i/hello").await.text(), "hello world");
+    h.fetcher.idle().await;
+    assert_eq!(h.blob.head(digest).await.unwrap(), Some(11));
+    h.stop().await;
+}
+
+/// A body of declared length that the spool's disk (here the blob store's) has no room for
+/// above the mark is refused before it is spooled: 503, with when to try again.
+#[tokio::test]
+async fn a_body_without_room_to_spool_is_refused_with_a_503_to_try_again() {
+    let room = Room::with_spool(1000, 105);
+    let (h, _evictor) = reporting(&room).await;
+    let refused = h.get("/i/hello").await;
+    assert_eq!(refused.status, 503, "{}", refused.text());
+    assert_eq!(refused.header("retry-after"), "10");
+    assert!(
+        refused.text().contains("no room on the disk"),
+        "{}",
+        refused.text()
+    );
+    let spool = [("stage", "spool")];
+    assert_eq!(metric(&h.metrics, "cachedaddy_writes_refused", &spool), 1);
+    room.available.store(500, Ordering::SeqCst);
+    assert_eq!(h.get("/i/hello").await.text(), "hello world");
     h.stop().await;
 }

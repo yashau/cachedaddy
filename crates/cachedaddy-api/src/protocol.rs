@@ -6,8 +6,8 @@ use std::time::{Duration, SystemTime};
 use bytes::Bytes;
 
 use crate::{
-    Aged, CacheKey, Checksum, ClientBase, Description, Digest, Error, Headers, Method, Releases,
-    Request, Result, Secret, Sourced, WriteAnswer, WriteCall, WriteOutcome,
+    Aged, CacheKey, Checksum, ClientBase, Description, Digest, Error, Headers, Method, Released,
+    Releases, Request, Result, Secret, Sourced, WriteAnswer, WriteCall, WriteOutcome,
 };
 
 /// One ecosystem (npm, OCI, apt, generic HTTP...): it maps a client request to a cache key, a
@@ -526,6 +526,26 @@ pub trait Protocol: Send + Sync + Debug {
     fn written_etag(&self, plan: &Plan, body: &[u8]) -> Option<String> {
         let _ = (plan, body);
         None
+    }
+
+    /// The package a version of a listing of several packages ([`Listing::package`] empty: a
+    /// conda subdir's repodata names every file of every package) belongs to, in the form
+    /// [`Protocol::package_name`] gives, so each version is judged by its own package's age.
+    /// `None` (the default) for one it cannot place, judged by the policy's longest age.
+    ///
+    /// [`Listing::package`]: crate::Listing::package
+    fn version_package(&self, version: &str) -> Option<String> {
+        let _ = version;
+        None
+    }
+
+    /// How an artefact is judged when its listing does not date it: the listing does not name
+    /// its version, or upstream has no such listing. The default, [`Released::Unknown`], holds
+    /// it, since a policy that cannot tell must not let it through; a protocol whose registry
+    /// leaves files undated by design may let them through (conda: some records have no
+    /// `timestamp`, and a channel without shards dates no file).
+    fn undated(&self) -> Released {
+        Released::Unknown
     }
 
     /// A package name from the policy's configuration (an exemption pattern or a per-package
