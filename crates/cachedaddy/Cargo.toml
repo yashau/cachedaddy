@@ -87,6 +87,7 @@ cachedaddy-proto-rubygems = { workspace = true, optional = true }
 cachedaddy-proto-swift = { workspace = true, optional = true }
 cachedaddy-proto-terraform = { workspace = true, optional = true }
 cachedaddy-proto-tuf = { workspace = true, optional = true }
+cachedaddy-tls.workspace = true
 clap.workspace = true
 futures-core.workspace = true
 rustix = { workspace = true, features = ["time"] }
@@ -99,6 +100,8 @@ tracing.workspace = true
 tracing-subscriber = { workspace = true, features = ["ansi", "env-filter", "fmt", "json"] }
 
 [dev-dependencies]
+# Signs the Actions cache tests' runtime tokens.
+aws-lc-rs.workspace = true
 base64.workspace = true
 bytes.workspace = true
 cachedaddy-conformance.workspace = true
@@ -110,8 +113,6 @@ hyper = { workspace = true, features = ["client", "http1", "server"] }
 hyper-util = { workspace = true, features = ["tokio"] }
 # The ETag a RubyGems info file is served with, its MD5.
 md-5.workspace = true
-# Signs the Actions cache tests' runtime tokens.
-ring.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 tempfile.workspace = true

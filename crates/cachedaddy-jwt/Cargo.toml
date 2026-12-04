@@ -13,13 +13,14 @@ publish.workspace = true
 test-issuer = ["dep:http-body-util", "dep:hyper", "dep:hyper-util", "tokio/net"]
 
 [dependencies]
+# RSA, ECDSA and Ed25519 signature checks, on the AWS-LC the binary already carries for TLS.
+aws-lc-rs.workspace = true
 base64.workspace = true
-# The issuer's keys over HTTPS, verified against the system's roots; TLS on ring, as in the rest
-# of the binary, installed by this crate.
+cachedaddy-tls.workspace = true
+# The issuer's keys over HTTPS, verified against the system's roots, with a TLS configuration of
+# this crate's own (post-quantum key exchange, counted).
 reqwest = { workspace = true, features = ["rustls-no-provider"] }
-# RSA, ECDSA and Ed25519 signature checks, on the ring the binary already carries for TLS.
-ring.workspace = true
-rustls = { workspace = true, features = ["ring", "std", "tls12"] }
+rustls = { workspace = true, features = ["aws_lc_rs", "std", "tls12"] }
 serde.workspace = true
 serde_json.workspace = true
 tokio = { workspace = true, features = ["fs", "rt", "sync", "time"] }
