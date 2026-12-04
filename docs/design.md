@@ -8603,8 +8603,7 @@ behind features; conformance suites are one crate every plugin's tests use.
 - **Conformance suites** against every plugin on every PR: every protocol plugin in process;
   blob stores filesystem and S3; metadata stores redb and PostgreSQL; the in-process and
   PostgreSQL coordinators. CI starts RustFS (local S3-compatible server), pinned through mise's
-  `github:` backend with a locked checksum (`mise run test:s3`, beside the gate once its tests are
-  done: one process and one bucket, gone with the job), and PostgreSQL 18 the same way (`mise run test:pg`: theseus-rs's
+  `github:` backend with a locked checksum (`mise run test:s3`, in CI's servers job: one process and one bucket, gone with the job), and PostgreSQL 18 the same way (`mise run test:pg`: theseus-rs's
   prebuilt PostgreSQL binaries, `initdb` on a scratch directory with a throwaway password, loopback
   only, without fsync; each test makes and drops a schema of its own). A pinned service container
   (an image by digest) was the alternative; mise keeps one way of pinning every tool, needs no
@@ -8699,27 +8698,35 @@ behind features; conformance suites are one crate every plugin's tests use.
   is built in a worktree and counted in the same job with the same toolchain, and a count more
   than 2% above the base's fails the job, with the table in its summary. An intended rise is
   explained in the pull request and labelled `insn-regression-accepted`.
-- **CI** (GitHub-hosted runners; minutes are metered while the repository is private). `ci.yml`
-  runs the gate and the server-backed suites on every pull request and every push to main: the
-  required check. A change to documentation alone (`scripts/ci-scope.sh`: Markdown at the top
-  level, in `docs/` or `tests/e2e/`, and `docs/assets/`) runs nothing beyond a check of what it
-  touches, and with `README.md` or this file among it only the test that reads them
-  (`mise run test:docs`); the job still reports as `ci`. Only the Rust toolchains `mise.toml`
-  pins stay installed (`scripts/ci-rust-toolchains.sh`), as the build cache's key hashes every
-  installed toolchain and the runner image's own stable moves with each image. `miri.yml` runs `test:miri` once a day on main (a schedule, skipped when main
-  has not moved since a run tested it) and by hand on any branch, never on pull requests: warm, it
-  is minutes of interpretation no cache shortens. GitHub's schedules are best effort (Miri's
-  first one, due 2026-11-30, was never created, with nothing wrong in the workflow or the
-  repository), so the gate job's first step, on a push to main, dispatches each scheduled
-  workflow whose last run on main is older than its period plus a margin; a job of its own would
-  be billed a minute per push. **Failures surface as issues:** a scheduled or dispatched run that
+- **CI** (GitHub-hosted runners, free for the public repository). `ci.yml` runs the gate and the
+  server-backed suites on every pull request and every push to main, as parallel jobs that each
+  run a group of the gate's tasks (the groups `mise run ci` is composed of): `lint` (`ci:lint`:
+  rustfmt and the linters that build nothing), `audit`, `clippy` (`ci:clippy`: `lint` and
+  `lint:features`) and `test` (`cargo test`), plus `servers` (`ci:servers`: `test:s3`, then
+  `test:pg`, with `test:acme` beside them, each starting its own servers) and `insn`. Clippy and
+  the tests each keep a build cache of their own, which only main saves; `servers` reads the
+  tests' cache. A final job named `ci`, the required check, waits for all of them
+  and passes only when each passed or was skipped because the change does not need it. A change
+  to documentation alone (`scripts/ci-scope.sh`: Markdown at the top level, in `docs/` or
+  `tests/e2e/`, and `docs/assets/`) runs none of them but `insn` (which finds nothing to
+  measure), and with `README.md` or this file among it the test job runs only the test that reads
+  them (`mise run test:docs`); `ci` still reports. Only the Rust toolchains `mise.toml` pins stay
+  installed (`scripts/ci-rust-toolchains.sh`), as the build cache's key hashes every installed
+  toolchain and the runner image's own stable moves with each image. `miri.yml` runs `test:miri`
+  once a day on main (a schedule, skipped when main has not moved since a run tested it) and by
+  hand on any branch, never on pull requests: warm, it is minutes of interpretation no cache
+  shortens. GitHub's schedules are best effort (Miri's first one, due 2026-11-30, was never
+  created, with nothing wrong in the workflow or the repository), so on a push to main ci.yml's
+  `housekeeping` job (not part of the gate, and the only one holding `actions: write`) dispatches
+  each scheduled workflow whose last run on main is older than its period plus a margin.
+  **Failures surface as issues:** a scheduled or dispatched run that
   fails on main opens an issue with a fixed title per workflow ("Miri failed on main"), labelled
   `ci-failure` and assigned to the account in the workflow's `FAILURE_ISSUE_ASSIGNEE`, with the
   run, the commit and the first error lines of the failed steps; a later failure comments on it
   while it is open, and the next run on main that passes closes it with a link. A separate
   `report` job does it (`scripts/ci-issue.sh`, with `gh` and the job's token), the only job given
   `issues: write`; runs on other branches report nothing. `fuzz.yml` (weekly) works the same way
-  ("Fuzzing failed on main"), and the gate's dispatch step covers it with an eight-day period.
+  ("Fuzzing failed on main"), and the housekeeping job's dispatch covers it with an eight-day period.
 
 ## Build order
 
