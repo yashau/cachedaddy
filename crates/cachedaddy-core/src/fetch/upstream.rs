@@ -746,6 +746,10 @@ impl Client {
         })?;
         let fetch = &call.route.fetch;
         let protocol_hosts = call.route.protocol.redirect_hosts(call.request);
+        // The protocol's fields of the last answer on the upstream's own origin that redirected,
+        // carried onto an answer from another host ([`Protocol::redirect_fields`]).
+        let carry = call.route.protocol.redirect_fields(call.request);
+        let mut carried: Vec<(HeaderName, HeaderValue)> = Vec::new();
         let mut uri = call.at.cloned().unwrap_or(first);
         let mut verb = method(call.request.method);
         let mut body = call.body.clone();
@@ -794,6 +798,16 @@ impl Client {
                     .get(header::LOCATION)
                     .and_then(|v| v.to_str().ok())
             {
+                if own && !carry.is_empty() {
+                    carried = carry
+                        .iter()
+                        .filter_map(|name| {
+                            let name = HeaderName::from_bytes(name.as_bytes()).ok()?;
+                            let value = answer.headers.get(&name)?.clone();
+                            Some((name, value))
+                        })
+                        .collect();
+                }
                 hops += 1;
                 if hops > fetch.max_redirects {
                     return Err(Failure::Refused(format!(
@@ -849,6 +863,13 @@ impl Client {
                 && let (Some(key), Some((token, Some(until)))) = (scope, fetched)
             {
                 self.tokens().insert(key, (token, until));
+            }
+            if !own {
+                for (name, value) in carried {
+                    if !answer.headers.contains_key(&name) {
+                        answer.headers.insert(name, value);
+                    }
+                }
             }
             answer.elapsed = started.elapsed();
             return Ok(answer);
