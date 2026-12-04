@@ -6,4 +6,3 @@
 #
 # <lines> <path>
 2978 crates/cachedaddy-core/src/fetch/mod.rs
-4146 crates/cachedaddy-core/src/fetch/tests.rs
