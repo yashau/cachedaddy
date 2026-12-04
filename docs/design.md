@@ -300,7 +300,8 @@ rounds:
 |---|---|---|---|
 | nginx | 53,600-56,100 | 9,200-10,400 + 36,400-41,800 | 13,600 + 36,200 |
 | cachedaddy at 4964d4b | 23,500 (44%) | 80,000 + 48,000 | 97,800 + 39,900 |
-| cachedaddy now | 31,800 (57%) | 60,000 + 35,800 | 63,700 + 21,400 |
+| cachedaddy at 0baf138 | 30,800 (57%) | 63,100 + 36,500 | 63,300 + 21,400 |
+| cachedaddy now | 31,400 (56%) | 61,700 + 36,800 | 57,000 + 21,300 |
 
 What changed: the access line's JSON is written by a formatter of the core's own into a
 thread-local buffer, byte for byte `tracing-subscriber`'s format, and reaches stdout through a
@@ -308,7 +309,12 @@ writer thread that gathers lines (see *The JSON lines*); a small body goes out w
 lease is a slot in a table rather than a task (*Eviction*); a connection's timers note the time
 when bytes move and are reset only when they fire early, and its wait for a drain or a cut is an
 atomic load and a waker kept per connection, not a lock per poll; the per-request metric
-attributes share interned strings rather than reference counts every core writes to. The kernel's
+attributes share interned strings rather than reference counts every core writes to. Since
+0baf138, the hit path's own work is leaner: a request path is normalised into one string and
+matched against patterns without a vector, the `Cache-Control`, `ETag` and base URL are written
+without `format!`, and the lookup shares its entry and skips the reordering of a hot one (above,
+*Hot index*); a tenth fewer instructions per request, within the rounds' spread in requests per
+CPU-second. The kernel's
 share is now below nginx's (one `recvfrom`, one `preadv2` and one `sendto` per hit, where nginx
 also opens and `sendfile`s); the gap is user space, about 60,000 cycles to nginx's 9,000: the hit
 path's lookups, pins and read marks (about a fifth of it), the router and the response's
@@ -1247,7 +1253,10 @@ tested redb to PostgreSQL and back, byte for byte, through the commands too.
 
 **Hot index.** An in-memory, bounded map of recently used entries answers most hits without
 touching the store. The store mostly sees misses and periodic flushes. It is an LRU map sized
-by the memory cap (see *The fetcher*); an entry evicted from it is still in the store.
+by the memory cap (see *The fetcher*); an entry evicted from it is still in the store. The order is
+approximate: a use of an entry already among the newest quarter of the order leaves it in place,
+so a hot entry costs no reordering, and it can then go before at most that quarter of the index,
+never before the older rest. A hit shares the index's copy of an entry rather than copying it.
 
 **Touches.** Last-used times are collected in memory and flushed in one batch every 60 s
 (`[touches] interval`), and at shutdown. A crash loses at most one interval of touches, which
