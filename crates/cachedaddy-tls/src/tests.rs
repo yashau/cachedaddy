@@ -321,7 +321,10 @@ fn cipher_suites_prefer_aes_128_gcm_then_aes_256_gcm_then_chacha20() {
     for aes in [AesGcm::AwsLc, AesGcm::Ring] {
         let suites = cipher_suites_with(aes);
         assert_eq!(
-            suites.iter().map(|s| s.suite()).collect::<Vec<_>>(),
+            suites
+                .iter()
+                .map(rustls::SupportedCipherSuite::suite)
+                .collect::<Vec<_>>(),
             [
                 S::TLS13_AES_128_GCM_SHA256,
                 S::TLS13_AES_256_GCM_SHA384,

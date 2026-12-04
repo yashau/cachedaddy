@@ -233,9 +233,10 @@ pub fn cipher_suites_with(aes: AesGcm) -> Vec<rustls::SupportedCipherSuite> {
 }
 
 /// Whether a client's offer puts ChaCha20-Poly1305 before AES-GCM: the first suite it offers
-/// that [`cipher_suites`] has (skipping GREASE and the rest) is a ChaCha20 one. A client does so
-/// when its CPU has no AES instructions, and AES-GCM would then cost it several times what
-/// ChaCha20 does; a listener follows the client's order for it and its own for every other.
+/// that [`cipher_suites`] has (skipping GREASE and the rest) is a ChaCha20-Poly1305 one. A
+/// client does so when its CPU has no AES instructions, and AES-GCM would then cost it several
+/// times what ChaCha20-Poly1305 does; a listener follows the client's order for it and its own
+/// for every other.
 #[must_use]
 pub fn leads_with_chacha(offered: &[rustls::CipherSuite]) -> bool {
     use rustls::CipherSuite as S;

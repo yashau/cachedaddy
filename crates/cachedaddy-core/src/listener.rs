@@ -209,17 +209,17 @@ struct Configs {
 
 impl Configs {
     fn new(resolver: Arc<dyn ResolvesServerCert>, kx: KeyExchange) -> Self {
-        let config = |ignore_client_order| {
+        let config = |resolver, ignore_client_order| {
             let mut config = cachedaddy_tls::server_builder(kx)
                 .with_no_client_auth()
-                .with_cert_resolver(Arc::clone(&resolver));
+                .with_cert_resolver(resolver);
             config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
             config.ignore_client_order = ignore_client_order;
             Arc::new(config)
         };
         Self {
-            server_order: config(true),
-            client_order: config(false),
+            server_order: config(Arc::clone(&resolver), true),
+            client_order: config(resolver, false),
         }
     }
 
