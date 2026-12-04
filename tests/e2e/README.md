@@ -4,7 +4,9 @@ Scripts that run cachedaddy for real, as a systemd service with generic HTTP cac
 real upstreams (GitHub releases, codeload, mise's version lists, Playwright's browser builds,
 HashiCorp releases), and test it with real clients. They are not part of the gate and never run
 in CI: they need two hosts, root on them, and the internet. Never run them on a development
-machine; use two disposable test hosts.
+machine; use two disposable test hosts. [tests/lab](../lab/README.md) sets such hosts up with
+every tool these scripts need, and `tests/lab/lab.sh env` prints the variables below for them;
+[tests/README.md](../README.md) is the index of every level of testing.
 
 ## Shape
 

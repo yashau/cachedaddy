@@ -7571,7 +7571,10 @@ behind features; conformance suites are one crate every plugin's tests use.
   files; a small request's latency alone and beside 32 large downloads; and `perf` profiles (with
   flame graphs where inferno is installed). Its run directory starts with the binary's version
   and the server's CPU flags, since AES-GCM's cost depends on them. Rerun it after a change to the
-  serving path (*Serving a hit* has its last numbers).
+  serving path (*Serving a hit* has its last numbers). `ci-load.sh` runs the CI-shaped load of
+  the performance targets, `big.sh` multi-gigabyte fills and hits, `profile.sh` a profile of any
+  of them; [tests/README.md](../tests/README.md) indexes every level and `tests/lab` sets up
+  the hosts.
 - **Fuzzing** (`fuzz/`, cargo fuzz on libFuzzer, the nightly in `mise.toml`, AddressSanitizer
   and debug assertions on) where untrusted bytes meet a parser. Every protocol plugin has a target
   that drives its whole pure interface with a request and a document: classify, rewrite,
