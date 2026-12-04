@@ -120,7 +120,7 @@ async fn a_cache_with_auth_admits_its_principals_and_nothing_reaches_upstream() 
         address = "127.0.0.1:0"
 
         [[auth]]
-        name = "staff"
+        name = "local"
         type = "static"
         principals = [
             {{ name = "ci", token = "{TOKEN}" }},
@@ -133,7 +133,7 @@ async fn a_cache_with_auth_admits_its_principals_and_nothing_reaches_upstream() 
         hosts = ["private.test"]
         upstream = "http://{upstream}"
         paths = ["/**"]
-        auth = ["staff"]
+        auth = ["local"]
         # The cache's own upstream credential, which the upstream sees instead.
         fetch = {{ headers = {{ authorization = "Bearer upstream-secret" }} }}
 

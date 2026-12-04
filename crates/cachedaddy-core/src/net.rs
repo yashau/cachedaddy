@@ -31,6 +31,47 @@ impl AddrPrefix {
         let shift = max - u32::from(self.len);
         bits.checked_shr(shift).unwrap_or(0) == network.checked_shr(shift).unwrap_or(0)
     }
+
+    /// Whether every address of the prefix is a private one: IPv4 private (RFC 1918:
+    /// `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`), shared address space (RFC 6598, carrier
+    /// NAT: `100.64.0.0/10`), loopback (`127.0.0.0/8`) and link-local (`169.254.0.0/16`); IPv6
+    /// unique local (RFC 4193: `fc00::/7`), loopback (`::1`) and link-local (`fe80::/10`). An
+    /// IPv4-mapped IPv6 prefix (inside `::ffff:0:0/96`) counts as its IPv4 prefix. Nothing else
+    /// counts, not even other ranges that are not public (documentation, benchmarking).
+    #[must_use]
+    pub fn is_private(&self) -> bool {
+        const V4: [([u8; 4], u8); 6] = [
+            ([10, 0, 0, 0], 8),
+            ([172, 16, 0, 0], 12),
+            ([192, 168, 0, 0], 16),
+            ([100, 64, 0, 0], 10),
+            ([127, 0, 0, 0], 8),
+            ([169, 254, 0, 0], 16),
+        ];
+        const V6: [(u128, u8); 3] = [(0xfc00 << 112, 7), (1, 128), (0xfe80 << 112, 10)];
+        let within = |range: Self| range.len <= self.len && range.contains(self.address);
+        match self.address {
+            IpAddr::V4(_) => V4.iter().any(|&(octets, len)| {
+                within(Self {
+                    address: IpAddr::from(octets),
+                    len,
+                })
+            }),
+            IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+                Some(v4) if self.len >= 96 => Self {
+                    address: IpAddr::V4(v4),
+                    len: self.len - 96,
+                }
+                .is_private(),
+                _ => V6.iter().any(|&(bits, len)| {
+                    within(Self {
+                        address: IpAddr::V6(std::net::Ipv6Addr::from(bits)),
+                        len,
+                    })
+                }),
+            },
+        }
+    }
 }
 
 /// The well-known NAT64 prefix, `64:ff9b::/96` (RFC 6052), which [`not_public`] always judges
@@ -364,6 +405,45 @@ mod tests {
 
     fn v6(text: &str) -> std::net::Ipv6Addr {
         text.parse().unwrap()
+    }
+
+    #[test]
+    fn private_prefixes_are_the_private_ranges_and_what_they_hold() {
+        for private in [
+            "10.0.0.0/8",
+            "10.1.2.0/24",
+            "172.16.0.0/12",
+            "172.31.255.255",
+            "192.168.0.0/16",
+            "100.64.0.0/10",
+            "100.127.0.0/16",
+            "127.0.0.1",
+            "169.254.0.0/16",
+            "fc00::/7",
+            "fd12:3456::/48",
+            "::1",
+            "fe80::/10",
+            "::ffff:10.0.0.0/104",
+        ] {
+            assert!(prefix(private).is_private(), "{private}");
+        }
+        for public in [
+            "0.0.0.0/0",
+            "10.0.0.0/7",
+            "172.0.0.0/8",
+            "172.32.0.0/16",
+            "100.128.0.0/16",
+            "192.0.2.0/24",
+            "198.18.0.0/15",
+            "203.0.113.7",
+            "::/0",
+            "fc00::/6",
+            "2001:db8::/32",
+            "::ffff:0:0/96",
+            "::ffff:8.8.8.8",
+        ] {
+            assert!(!prefix(public).is_private(), "{public}");
+        }
     }
 
     #[test]

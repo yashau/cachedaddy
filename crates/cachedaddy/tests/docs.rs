@@ -18,9 +18,12 @@
     feature = "proto-http",
     feature = "proto-maven",
     feature = "proto-npm",
+    feature = "proto-nuget",
     feature = "proto-oci",
     feature = "proto-pypi",
     feature = "proto-rpm",
+    feature = "proto-rubygems",
+    feature = "proto-terraform",
     feature = "proto-tuf",
     feature = "auth-static",
     feature = "blob-fs",
@@ -45,7 +48,7 @@ address = "127.0.0.1:0"
 address = "127.0.0.1:0"
 
 [[auth]]
-name = "staff"
+name = "local"
 type = "static"
 principals = [{ name = "ci", token_sha256 = "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08" }]
 
@@ -79,6 +82,12 @@ hosts = ["cache.example.org"]
 path_prefix = "/github"
 
 [[cache]]
+name = "nuget"
+type = "nuget"
+hosts = ["cache.example.org"]
+path_prefix = "/nuget"
+
+[[cache]]
 name = "jetstack"
 type = "helm"
 hosts = ["cache.example.org"]
@@ -86,10 +95,22 @@ path_prefix = "/helm/jetstack"
 upstream = "https://charts.jetstack.io"
 
 [[cache]]
+name = "terraform"
+type = "terraform"
+hosts = ["cache.example.org"]
+path_prefix = "/terraform"
+
+[[cache]]
 name = "tuf"
 type = "tuf"
 hosts = ["cache.example.org"]
 path_prefix = "/tuf"
+
+[[cache]]
+name = "rubygems"
+type = "rubygems"
+hosts = ["cache.example.org"]
+path_prefix = "/rubygems"
 
 [[cache]]
 name = "github-releases"
@@ -108,7 +129,7 @@ name = "crates"
 type = "crates"
 hosts = ["crates.cache.example.org"]
 auth_required = true
-auth = ["staff"]
+auth = ["local"]
 anonymous_from = ["10.20.0.0/16"]
 
 [[cache]]
@@ -155,6 +176,19 @@ type = "http"
 hosts = ["api.github.cache.example.org"]
 preset = "github-api"
 
+[[cache]]
+name = "homebrew-api"
+type = "http"
+hosts = ["homebrew.cache.example.org"]
+path_prefix = "/api"
+preset = "homebrew-api"
+
+[[cache]]
+name = "homebrew"
+type = "oci"
+hosts = ["homebrew.cache.example.org"]
+default_registry = "ghcr.io"
+
 [blob]
 type = "fs"
 path = "{scratch}/blobs"
@@ -165,7 +199,7 @@ path = "{scratch}/metadata.redb"
 "#;
 
 /// The sample's hosts.
-const HOSTS: [&str; 9] = [
+const HOSTS: [&str; 10] = [
     "cache.example.org",
     "npm.cache.example.org",
     "crates.cache.example.org",
@@ -175,6 +209,29 @@ const HOSTS: [&str; 9] = [
     "apk.cache.example.org",
     "actions-cache.example.org",
     "api.github.cache.example.org",
+    "homebrew.cache.example.org",
+];
+
+/// Every protocol in the box, each of which the sample holds a cache of.
+const PROTOCOLS: [&str; 18] = [
+    "actions",
+    "apk",
+    "apt",
+    "composer",
+    "crates",
+    "git",
+    "go",
+    "helm",
+    "http",
+    "maven",
+    "npm",
+    "nuget",
+    "oci",
+    "pypi",
+    "rpm",
+    "rubygems",
+    "terraform",
+    "tuf",
 ];
 
 /// The sample's route table, as `serve` builds it.
@@ -246,7 +303,7 @@ async fn the_documents_of_a_sample_configuration_match_their_golden_files() {
         crates.contains("CARGO_REGISTRIES_CACHE_TOKEN=$TOKEN"),
         "{crates}"
     );
-    for secret in ["9f86d081", "10.20.", "staff"] {
+    for secret in ["9f86d081", "10.20.", "local"] {
         assert!(!crates.contains(secret), "{secret}: {crates}");
     }
 }
@@ -375,11 +432,7 @@ async fn every_setting_reads_as_the_readme_and_the_design_word_it() {
     seen.sort_unstable();
     seen.dedup();
     assert_eq!(
-        seen,
-        [
-            "actions", "apk", "apt", "composer", "crates", "git", "go", "helm", "http", "maven",
-            "npm", "oci", "pypi", "rpm", "tuf"
-        ],
+        seen, PROTOCOLS,
         "every protocol in the box describes itself here"
     );
 }

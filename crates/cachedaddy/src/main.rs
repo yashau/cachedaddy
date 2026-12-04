@@ -262,6 +262,7 @@ fn serve(path: &Path, log_format: Option<LogFormat>, take_over: bool) -> ExitCod
         if let Err(error) = logging::init(
             log_format.unwrap_or(log.format),
             &log.level,
+            log.access,
             &telemetry,
             exporters,
         ) {

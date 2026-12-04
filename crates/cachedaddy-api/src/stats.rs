@@ -303,7 +303,7 @@ mod tests {
         for dimension in [
             Dimension::Cache,
             Dimension::Group("lodash".to_owned()),
-            Dimension::Client("office".to_owned()),
+            Dimension::Client("apps".to_owned()),
         ] {
             let kind = dimension.kind().as_str();
             assert_eq!(

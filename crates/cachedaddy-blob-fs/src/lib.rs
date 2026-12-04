@@ -29,7 +29,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use cachedaddy_api::{
     self as api, BlobStore, BoxFuture, BoxStream, ByteRange, ByteStream, Digest, Error, Result,
-    Stream,
+    Space, Stream,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
@@ -248,6 +248,20 @@ impl BlobStore for FsBlobStore {
                 )))
             }
         })
+    }
+
+    /// The filesystem holding the objects (`statvfs`): its size, and what an unprivileged
+    /// process can still write to it. Other files on it (the spool, the metadata store) count, as
+    /// they fill the same disk.
+    fn space(&self) -> BoxFuture<'_, Result<Option<Space>>> {
+        let objects = self.objects.clone();
+        Box::pin(blocking(move || {
+            let stat = rustix::fs::statvfs(&objects)?;
+            Ok(Some(Space {
+                total: stat.f_blocks.saturating_mul(stat.f_frsize),
+                available: stat.f_bavail.saturating_mul(stat.f_frsize),
+            }))
+        }))
     }
 }
 

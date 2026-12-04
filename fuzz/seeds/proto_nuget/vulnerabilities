@@ -1,0 +1,7 @@
+GET /vulnerabilities/https/api.example.org/v3/vulnerabilities/index.json
+--
+
+--
+content-type: application/json
+
+[{"@name":"base","@id":"https://api.example.org/v3-vulnerabilities/1/vulnerability.base.json","@updated":"2026-12-03T23:44:28Z"}]

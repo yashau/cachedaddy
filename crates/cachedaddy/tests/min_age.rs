@@ -9,6 +9,7 @@
     feature = "proto-crates",
     feature = "proto-go",
     feature = "proto-composer",
+    feature = "proto-rubygems",
     feature = "blob-fs",
     feature = "meta-redb"
 ))]
@@ -186,8 +187,48 @@ fn answer(state: &Upstream, request: &http::Request<Incoming>) -> http::Response
                 r#"{{"minified":"composer/2.0","packages":{{"acme/demo":[{{"name":"acme/demo","version":"1.1.0","version_normalized":"1.1.0.0","time":"{new}","dist":{{"type":"zip","url":"https://api.github.com/repos/acme/demo/zipball/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","reference":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}}}},{{"version":"1.0.0","version_normalized":"1.0.0.0","time":"{old}","dist":{{"type":"zip","url":"https://api.github.com/repos/acme/demo/zipball/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","reference":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}}}]}}}}"#
             ),
         ),
+        // RubyGems: an info file with a `created_at` per line, and the gems it names.
+        "/rubygems/info/demo" => rubygems_info(&old, &new),
+        "/rubygems/gems/demo-1.0.0.gem" => reply(200, "application/octet-stream", "old gem"),
+        "/rubygems/gems/demo-1.1.0.gem" => reply(200, "application/octet-stream", "new gem"),
+        "/rubygems/gems/demo-1.1.0-java.gem" => {
+            reply(200, "application/octet-stream", "new java gem")
+        }
         _ => reply(404, "text/plain", "not found"),
     }
+}
+
+/// Lowercase hex.
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().fold(String::new(), |mut hex, byte| {
+        use std::fmt::Write as _;
+        let _ = write!(hex, "{byte:02x}");
+        hex
+    })
+}
+
+/// A gem's info file as RubyGems.org serves it: one version released `old`, and one with a
+/// platform's build released `new`; its `ETag` and digest fields are upstream's.
+fn rubygems_info(old: &str, new: &str) -> http::Response<Full<Bytes>> {
+    use sha2::Digest as _;
+    let checksum = |gem: &[u8]| hex(&sha2::Sha256::digest(gem));
+    let body = format!(
+        "---\n1.0.0 |checksum:{},created_at:{old}\n1.1.0 |checksum:{},created_at:{new}\n1.1.0-java |checksum:{},created_at:{new}\n",
+        checksum(b"old gem"),
+        checksum(b"new gem"),
+        checksum(b"new java gem"),
+    );
+    let mut response = reply(200, "text/plain; charset=utf-8", body);
+    for (name, value) in [
+        ("etag", "\"upstream-md5\""),
+        ("repr-digest", "sha-256=\"upstream\""),
+        ("digest", "sha-256=\"upstream\""),
+    ] {
+        response
+            .headers_mut()
+            .insert(name, http::HeaderValue::from_static(value));
+    }
+    response
 }
 
 async fn start_upstream() -> (SocketAddr, Arc<Upstream>) {
@@ -247,6 +288,51 @@ impl Reply {
     }
 }
 
+/// A cache of each ecosystem with a minimum release age, on the fake upstream at `up`.
+fn caches(up: SocketAddr) -> String {
+    format!(
+        r#"
+        [[cache]]
+        name = "npm"
+        type = "npm"
+        hosts = ["npm.test"]
+        upstream = "http://{up}/npm"
+
+        [[cache]]
+        name = "pypi"
+        type = "pypi"
+        hosts = ["pypi.test"]
+        upstream = "http://{up}/pypi/simple"
+
+        [[cache]]
+        name = "crates"
+        type = "crates"
+        hosts = ["crates.test"]
+        index = "http://{up}/index"
+        download = "http://{up}/dl"
+
+        [[cache]]
+        name = "go"
+        type = "go"
+        hosts = ["go.test"]
+        upstream = "http://{up}/go"
+        sumdb = {{}}
+
+        [[cache]]
+        name = "composer"
+        type = "composer"
+        hosts = ["composer.test"]
+        upstream = "http://{up}/composer"
+
+        [[cache]]
+        name = "rubygems"
+        type = "rubygems"
+        hosts = ["rubygems.test"]
+        upstream = "http://{up}/rubygems"
+        "#
+    )
+}
+
 impl Cache {
     async fn start(mode: &str) -> Self {
         let (up, upstream) = start_upstream().await;
@@ -267,37 +353,7 @@ impl Cache {
             address = "127.0.0.1:0"
             max_connections = 64
 
-            [[cache]]
-            name = "npm"
-            type = "npm"
-            hosts = ["npm.test"]
-            upstream = "http://{up}/npm"
-
-            [[cache]]
-            name = "pypi"
-            type = "pypi"
-            hosts = ["pypi.test"]
-            upstream = "http://{up}/pypi/simple"
-
-            [[cache]]
-            name = "crates"
-            type = "crates"
-            hosts = ["crates.test"]
-            index = "http://{up}/index"
-            download = "http://{up}/dl"
-
-            [[cache]]
-            name = "go"
-            type = "go"
-            hosts = ["go.test"]
-            upstream = "http://{up}/go"
-            sumdb = {{}}
-
-            [[cache]]
-            name = "composer"
-            type = "composer"
-            hosts = ["composer.test"]
-            upstream = "http://{up}/composer"
+            {caches}
 
             [blob]
             type = "fs"
@@ -314,6 +370,7 @@ impl Cache {
             blobs = scratch.path().join("blobs").display(),
             metadata = scratch.path().join("metadata.redb").display(),
             spool = scratch.path().join("spool").display(),
+            caches = caches(up),
         );
         let loaded = config::parse(
             &text,
@@ -586,6 +643,54 @@ async fn composer_leaves_the_new_version_out_of_the_metadata_and_refuses_its_mir
         )
         .await;
     assert_eq!(again.status, 304);
+    cache.stop().await;
+}
+
+#[tokio::test]
+async fn rubygems_leaves_new_lines_out_of_the_info_file_with_its_own_validators() {
+    use base64::Engine as _;
+    use md5::Digest as _;
+    let cache = Cache::start("enforce").await;
+    let info = cache.get("rubygems.test", "/info/demo", &[]).await;
+    assert_eq!(info.status, 200, "{}", info.text());
+    let text = info.text();
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines.len(), 2, "{lines:?}");
+    assert_eq!(lines[0], "---");
+    assert!(lines[1].starts_with("1.0.0 |checksum:"), "{lines:?}");
+    // Bundler 2.4 checks an info file against its ETag as its MD5, and Bundler 2.5 and later
+    // against its Repr-Digest: both are the file served, not upstream's.
+    let etag = format!("\"{}\"", hex(&md5::Md5::digest(&info.body)));
+    assert_eq!(info.header("etag"), etag);
+    let sha256 = sha2::Sha256::digest(&info.body);
+    assert_eq!(
+        info.header("repr-digest"),
+        format!(
+            "sha-256=:{}:",
+            base64::engine::general_purpose::STANDARD.encode(sha256)
+        )
+    );
+    assert_eq!(info.header("digest"), "");
+    // Bundler 2.4's next run asks with its copy's MD5.
+    let again = cache
+        .get("rubygems.test", "/info/demo", &[("if-none-match", &etag)])
+        .await;
+    assert_eq!(again.status, 304);
+    assert_eq!(
+        cache
+            .get("rubygems.test", "/gems/demo-1.0.0.gem", &[])
+            .await
+            .text(),
+        "old gem"
+    );
+    for path in ["/gems/demo-1.1.0.gem", "/gems/demo-1.1.0-java.gem"] {
+        assert_eq!(
+            cache.get("rubygems.test", path, &[]).await.status,
+            404,
+            "{path}"
+        );
+    }
+    assert_eq!(cache.upstream.count("/rubygems/gems/demo-1.1.0.gem"), 0);
     cache.stop().await;
 }
 

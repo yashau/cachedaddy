@@ -1,0 +1,7 @@
+GET /flat/https/api.example.org/v3-flatcontainer/demo/1.0.0/demo.1.0.0.nupkg
+--
+
+--
+x-ms-meta-sha512: JsZpzQgUrEDlModSshxKpkUNFileTuwwNWoGqRHCOYOq6+EtXaOO7r/BshO+ZQSY34QZGU1aJsfgpQrxVoU8eQ==
+
+demo
