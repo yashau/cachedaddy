@@ -38,6 +38,9 @@ pub(super) const RETRY: Duration = Duration::from_secs(10);
 
 /// What a client whose body could not be spooled is told, with a 503.
 const NO_ROOM: &str = "service unavailable: no room on the disk for this body; try again later";
+/// Why a client's upload was refused before it was spooled ([`cachedaddy_api::Error::Unavailable`]
+/// adds `service unavailable:`).
+pub(super) const NO_ROOM_FOR_UPLOAD: &str = "no room on the disk for this body; try again later";
 
 /// Whether `space`, less what is reserved on its disk, keeps `mark` bytes free.
 fn fits(space: Space, reserved: u64, mark: u64) -> bool {
@@ -75,7 +78,7 @@ impl Inner {
     }
 
     /// Room for a spooled body of `size` bytes on the spool's disk, or `None`, refused.
-    async fn room_for_spool(&self, route: &Route, size: u64) -> Option<Reservation> {
+    pub(super) async fn room_for_spool(&self, route: &Route, size: u64) -> Option<Reservation> {
         let reserved = &self.pins.reserved;
         let blob = self.blob.space().await.ok().flatten();
         let spool = spool_space(self.spool.clone()).await;

@@ -6,8 +6,6 @@
 use std::net::{Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 
-use tokio::net::TcpStream;
-
 use super::access::{access_lines, capture};
 use super::{PlanStub, Token, admin, get, prefixes, route, send, start_with, with_headers};
 use crate::settings::{ForwardedHeaders, Listener};
@@ -92,23 +90,45 @@ async fn one_listener_on_the_ipv6_wildcard_takes_both_families() {
     }
 }
 
+/// A server on `listener` whose one cache, `name`, answers `family.example.org`, so a reply
+/// names the listener that took the connection.
+fn family_server(listener: Listener, name: &str) -> Result<Server, StartError> {
+    start_on(
+        listener,
+        vec![route(name, &["family.example.org"], "/")],
+        Inherited::default(),
+    )
+}
+
 #[tokio::test]
 async fn an_ipv6_only_listener_leaves_ipv4_to_another() {
     if !ipv6_loopback() {
         return;
     }
-    let mut listener = Listener::new(any6());
-    listener.ipv6_only = true;
-    let (_server, port) = serve(listener).await;
-    let reply = send(at("::1", port), &get("v6.example.org", "/x")).await;
-    assert_eq!(reply.status, 501, "{reply:?}");
-    let refused = TcpStream::connect(at("127.0.0.1", port)).await.unwrap_err();
-    assert_eq!(refused.kind(), std::io::ErrorKind::ConnectionRefused);
-    // So an IPv4 listener can take the same port.
-    let (_v4, v4_port) = serve(Listener::new(at("0.0.0.0", port))).await;
-    assert_eq!(v4_port, port);
-    let reply = send(at("127.0.0.1", port), &get("v4.example.org", "/x")).await;
-    assert_eq!(reply.status, 501, "{reply:?}");
+    // The IPv4 listener binds first, so the port's IPv4 side is this test's and no other socket
+    // on the host answers there; the IPv6-only listener then takes the same port, which a
+    // dual-stack one cannot. The IPv4 bind leaves the port's IPv6 side free to any socket, so
+    // one may hold it there: a few ports are tried. A dual-stack listener fails on each.
+    let mut failures = Vec::new();
+    let (_v4, _v6, port) = loop {
+        let v4 = family_server(Listener::new(at("0.0.0.0", 0)), "on-v4").unwrap();
+        let port = v4.addresses().await[0].port();
+        let mut listener = Listener::new(SocketAddr::from((Ipv6Addr::UNSPECIFIED, port)));
+        listener.ipv6_only = true;
+        match family_server(listener, "on-v6") {
+            Ok(v6) => break (v4, v6, port),
+            Err(error) if failures.len() < 4 => failures.push(error.to_string()),
+            Err(error) => panic!("no IPv6-only listener beside an IPv4 one: {error}; {failures:?}"),
+        }
+    };
+    for (client, cache) in [("127.0.0.1", "on-v4"), ("::1", "on-v6")] {
+        let reply = send(at(client, port), &get("family.example.org", "/x")).await;
+        assert_eq!(reply.status, 501, "{client}: {reply:?}");
+        assert!(
+            reply.body.contains(&format!("cache: {cache}\n")),
+            "{client}: {reply:?}"
+        );
+    }
 }
 
 /// A listening socket on `ip` (port 0) with `IPV6_V6ONLY` as given, as systemd would pass it.
@@ -125,13 +145,17 @@ fn passed(ip: Ipv6Addr, v6_only: bool) -> std::net::TcpListener {
     socket.into()
 }
 
-fn start_on(listener: Listener, inherited: Inherited) -> Result<Server, StartError> {
+fn start_on(
+    listener: Listener,
+    routes: Vec<Route>,
+    inherited: Inherited,
+) -> Result<Server, StartError> {
     Server::start(
         Spec {
             listeners: vec![listener],
             admin: admin(),
             admin_auth: Vec::new(),
-            routes: RouteTable::new(routes()).unwrap(),
+            routes: RouteTable::new(routes).unwrap(),
             certificates: crate::Certificates::new(),
         },
         Arc::new(PlanStub),
@@ -150,7 +174,7 @@ async fn a_socket_systemd_passed_must_agree_on_ipv6_only() {
         let socket = passed(Ipv6Addr::UNSPECIFIED, socket_v6_only);
         let mut listener = Listener::new(socket.local_addr().unwrap());
         listener.ipv6_only = listener_v6_only;
-        let error = start_on(listener, Inherited::from_sockets(vec![socket]))
+        let error = start_on(listener, routes(), Inherited::from_sockets(vec![socket]))
             .map(|_| ())
             .unwrap_err()
             .to_string();
@@ -164,7 +188,7 @@ async fn a_socket_systemd_passed_must_agree_on_ipv6_only() {
     let address = socket.local_addr().unwrap();
     let mut listener = Listener::new(address);
     listener.ipv6_only = true;
-    let server = start_on(listener, Inherited::from_sockets(vec![socket])).unwrap();
+    let server = start_on(listener, routes(), Inherited::from_sockets(vec![socket])).unwrap();
     assert_eq!(server.addresses().await, [address]);
     let reply = send(at("::1", address.port()), &get("v6.example.org", "/x")).await;
     assert_eq!(reply.status, 501, "{reply:?}");
@@ -176,7 +200,7 @@ async fn a_socket_systemd_passed_must_agree_on_ipv6_only() {
         let address = socket.local_addr().unwrap();
         let mut listener = Listener::new(address);
         listener.ipv6_only = listener_v6_only;
-        let server = start_on(listener, Inherited::from_sockets(vec![socket])).unwrap();
+        let server = start_on(listener, routes(), Inherited::from_sockets(vec![socket])).unwrap();
         let reply = send(address, &get("v6.example.org", "/x")).await;
         assert_eq!(reply.status, 501, "{reply:?}");
         drop(server);
