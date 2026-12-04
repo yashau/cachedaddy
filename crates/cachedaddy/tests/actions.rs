@@ -18,6 +18,8 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use aws_lc_rs::rand::SystemRandom;
+use aws_lc_rs::signature::{KeyPair as _, RSA_PKCS1_SHA256, RsaKeyPair};
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use bytes::Bytes;
@@ -29,8 +31,6 @@ use cachedaddy_core::{
 use http::HeaderMap;
 use http_body_util::{BodyExt as _, Full};
 use hyper_util::rt::TokioIo;
-use ring::rand::SystemRandom;
-use ring::signature::{RSA_PKCS1_SHA256, RsaKeyPair};
 use serde_json::{Value, json};
 use tokio::net::TcpStream;
 
@@ -76,7 +76,7 @@ fn token_with(pair: &RsaKeyPair, repository: &str, scopes: &[(&str, u8)], exp: u
         URL_SAFE_NO_PAD.encode(json!({"alg": "RS256", "kid": "k1", "typ": "JWT"}).to_string()),
         URL_SAFE_NO_PAD.encode(claims.to_string())
     );
-    let mut signature = vec![0; pair.public().modulus_len()];
+    let mut signature = vec![0; pair.public_modulus_len()];
     pair.sign(
         &RSA_PKCS1_SHA256,
         &SystemRandom::new(),
@@ -111,7 +111,8 @@ struct Cache {
 impl Cache {
     async fn start() -> Self {
         let scratch = tempfile::tempdir().unwrap();
-        let public: ring::rsa::PublicKeyComponents<Vec<u8>> = key_pair(KEY_PEM).public().into();
+        let public: aws_lc_rs::rsa::PublicKeyComponents<Vec<u8>> =
+            key_pair(KEY_PEM).public_key().into();
         let jwks = json!({"keys": [{
             "kty": "RSA", "kid": "k1", "use": "sig", "alg": "RS256",
             "n": URL_SAFE_NO_PAD.encode(&public.n),
@@ -193,7 +194,6 @@ impl Cache {
             metrics,
             Inherited::default(),
         )
-        .await
         .unwrap();
         let address = server.addresses().await[0];
         Self {

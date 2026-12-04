@@ -165,7 +165,7 @@ impl Scratch {
 
 /// A plain `object_store` client on the test bucket.
 pub fn raw() -> AmazonS3 {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let endpoint = var("CACHEDADDY_TEST_S3_ENDPOINT");
     AmazonS3Builder::from_env()
         .with_endpoint(&endpoint)

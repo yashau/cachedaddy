@@ -1,12 +1,13 @@
 //! The server: every client listener and the admin listener; reload and shutdown.
 
 use std::fmt;
-use std::net::SocketAddr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::{Arc, OnceLock, RwLock};
 use std::time::Duration;
 
 use cachedaddy_api::AuthScheme;
-use tokio::net::{TcpListener, TcpSocket};
+use socket2::{Domain, SockRef, Socket, Type};
+use tokio::net::TcpListener;
 use tracing::{info, warn};
 
 use crate::admin::{Admin, Health};
@@ -184,32 +185,83 @@ pub struct Server {
 }
 
 /// The backlog of a socket bound here: tokio's own for [`TcpListener::bind`].
-const BACKLOG: u32 = 1024;
+const BACKLOG: i32 = 1024;
 
-/// Binds `address` with `SO_REUSEADDR`, as [`TcpListener::bind`] does, and `SO_REUSEPORT`.
-fn bind_shared(address: SocketAddr) -> std::io::Result<TcpListener> {
-    let socket = if address.is_ipv4() {
-        TcpSocket::new_v4()?
-    } else {
-        TcpSocket::new_v6()?
+/// Opens a listening socket on `address` with `make` (the system's `socket`, or a test's):
+/// `SO_REUSEADDR`, as [`TcpListener::bind`] sets it; `SO_REUSEPORT` if `reuse_port`; and on
+/// IPv6, `IPV6_V6ONLY` as `v6_only` says rather than as the system's default
+/// (`net.ipv6.bindv6only`) would leave it, so `[::]` takes IPv4 clients too unless the
+/// listener is IPv6-only. A `[::]` the system cannot open a socket for (IPv6 turned off in the
+/// kernel) listens on `0.0.0.0` instead, with a warning, so one configuration serves hosts with
+/// and without IPv6.
+fn open(
+    address: SocketAddr,
+    v6_only: bool,
+    reuse_port: bool,
+    make: impl Fn(Domain) -> std::io::Result<Socket>,
+) -> std::io::Result<std::net::TcpListener> {
+    let (address, socket) = match make(Domain::for_address(address)) {
+        Err(error)
+            if address.ip() == IpAddr::V6(Ipv6Addr::UNSPECIFIED)
+                && !v6_only
+                && error.raw_os_error() == Some(rustix::io::Errno::AFNOSUPPORT.raw_os_error()) =>
+        {
+            let v4 = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), address.port());
+            warn!(%address, %error, "this host has no IPv6; listening on {v4} instead");
+            (v4, make(Domain::IPV4)?)
+        }
+        socket => (address, socket?),
     };
-    socket.set_reuseaddr(true)?;
-    socket.set_reuseport(true)?;
-    socket.bind(address)?;
-    socket.listen(BACKLOG)
+    if address.is_ipv6() {
+        socket.set_only_v6(v6_only)?;
+    }
+    socket.set_reuse_address(true)?;
+    if reuse_port {
+        socket.set_reuse_port(true)?;
+    }
+    socket.set_nonblocking(true)?;
+    socket.bind(&address.into())?;
+    socket.listen(BACKLOG)?;
+    Ok(socket.into())
 }
 
-async fn bind(address: SocketAddr, inherited: &mut Inherited) -> Result<TcpListener, StartError> {
+fn tcp_socket(domain: Domain) -> std::io::Result<Socket> {
+    Socket::new(domain, Type::STREAM, Some(socket2::Protocol::TCP))
+}
+
+/// Binds `address` (IPv6-only if `v6_only`), or takes the socket systemd passed for it, whose
+/// `IPV6_V6ONLY` must then agree when it is `[::]`: it is fixed once a socket is bound.
+fn bind(
+    address: SocketAddr,
+    v6_only: bool,
+    inherited: &mut Inherited,
+) -> Result<TcpListener, StartError> {
     let failed = |source| StartError::Bind { address, source };
-    match inherited.take(address) {
+    let socket = match inherited.take(address) {
         Some(socket) => {
+            // Only on `[::]` does the flag say anything: Linux makes a socket bound to a
+            // particular IPv6 address IPv6-only whatever was asked.
+            if address.ip() == IpAddr::V6(Ipv6Addr::UNSPECIFIED) {
+                let passed = SockRef::from(&socket).only_v6().map_err(failed)?;
+                if passed != v6_only {
+                    let (passed, wanted) = if passed {
+                        ("IPv6-only (BindIPv6Only=ipv6-only)", "both families")
+                    } else {
+                        ("both families (BindIPv6Only=both)", "IPv6 alone")
+                    };
+                    return Err(failed(std::io::Error::other(format!(
+                        "systemd passed a socket taking {passed}, but the listener is configured \
+                         for {wanted}: set BindIPv6Only= in the socket unit to match ipv6_only"
+                    ))));
+                }
+            }
             socket.set_nonblocking(true).map_err(failed)?;
             info!(%address, "using the socket passed by systemd");
-            TcpListener::from_std(socket).map_err(failed)
+            socket
         }
-        None if inherited.reuse_port => bind_shared(address).map_err(failed),
-        None => TcpListener::bind(address).await.map_err(failed),
-    }
+        None => open(address, v6_only, inherited.reuse_port, tcp_socket).map_err(failed)?,
+    };
+    TcpListener::from_std(socket).map_err(failed)
 }
 
 impl Server {
@@ -220,7 +272,7 @@ impl Server {
     ///
     /// The first listener that cannot be bound or whose TLS files cannot be loaded; nothing is
     /// left listening.
-    pub async fn start(
+    pub fn start(
         spec: Spec,
         handler: Arc<dyn Handler>,
         metrics: Arc<Metrics>,
@@ -250,7 +302,7 @@ impl Server {
                 Settings::client(listener, &certificates).map_err(StartError::Tls)?,
             ));
         }
-        let admin_socket = bind(admin.address, &mut inherited).await?;
+        let admin_socket = bind(admin.address, false, &mut inherited)?;
         let admin_service = Arc::new(Admin::new(
             Arc::clone(&health),
             metrics,
@@ -271,20 +323,20 @@ impl Server {
         })?;
         let mut running = Vec::new();
         for (listener, settings) in prepared {
-            let socket = bind(listener.address, &mut inherited).await?;
-            running.push(
-                Running::start(
-                    socket,
-                    listener.address,
-                    listener.max_connections,
-                    settings,
-                    Arc::clone(&router) as _,
-                )
-                .map_err(|source| StartError::Bind {
-                    address: listener.address,
-                    source,
-                })?,
-            );
+            let socket = bind(listener.address, listener.ipv6_only, &mut inherited)?;
+            let mut started = Running::start(
+                socket,
+                listener.address,
+                listener.max_connections,
+                settings,
+                Arc::clone(&router) as _,
+            )
+            .map_err(|source| StartError::Bind {
+                address: listener.address,
+                source,
+            })?;
+            started.ipv6_only = listener.ipv6_only;
+            running.push(started);
         }
         for address in inherited.unclaimed() {
             warn!(%address, "systemd passed a socket no listener is configured for; closing it");
@@ -322,9 +374,8 @@ impl Server {
     ///
     /// If its address cannot be bound, its TLS files cannot be loaded, or it was started
     /// already.
-    pub async fn start_internal(&self, endpoint: Endpoint) -> Result<SocketAddr, StartError> {
+    pub fn start_internal(&self, endpoint: Endpoint) -> Result<SocketAddr, StartError> {
         self.start_internal_from(endpoint, Inherited::none(self.reuse_port))
-            .await
     }
 
     /// [`Server::start_internal`] on the socket in `inherited` bound to its address, if there
@@ -335,14 +386,14 @@ impl Server {
     /// # Errors
     ///
     /// As [`Server::start_internal`].
-    pub async fn start_internal_from(
+    pub fn start_internal_from(
         &self,
         endpoint: Endpoint,
         mut inherited: Inherited,
     ) -> Result<SocketAddr, StartError> {
         let address = endpoint.settings.address;
         let settings = Settings::internal(&endpoint.settings).map_err(StartError::Tls)?;
-        let socket = bind(address, &mut inherited).await?;
+        let socket = bind(address, false, &mut inherited)?;
         let running = Running::start(
             socket,
             address,
@@ -421,7 +472,11 @@ impl Server {
         let mut sockets = Vec::new();
         for (listener, _) in &prepared {
             if !running.iter().any(|r| r.configured == listener.address) {
-                let socket = bind(listener.address, &mut Inherited::none(self.reuse_port)).await?;
+                let socket = bind(
+                    listener.address,
+                    listener.ipv6_only,
+                    &mut Inherited::none(self.reuse_port),
+                )?;
                 sockets.push((listener.address, socket));
             }
         }
@@ -452,6 +507,12 @@ impl Server {
             {
                 let kept = running.swap_remove(index);
                 kept.update(settings);
+                if kept.ipv6_only != listener.ipv6_only {
+                    report.needs_restart.push(format!(
+                        "listener {}: ipv6_only stays {}",
+                        listener.address, kept.ipv6_only
+                    ));
+                }
                 if kept.max_connections != listener.max_connections {
                     report.needs_restart.push(format!(
                         "listener {}: max_connections stays {}",
@@ -465,7 +526,7 @@ impl Server {
                 .position(|(address, _)| *address == listener.address)
             {
                 let (_, socket) = sockets.swap_remove(index);
-                let started = Running::start(
+                let mut started = Running::start(
                     socket,
                     listener.address,
                     listener.max_connections,
@@ -476,6 +537,7 @@ impl Server {
                     address: listener.address,
                     source,
                 })?;
+                started.ipv6_only = listener.ipv6_only;
                 report.added.push(listener.address);
                 next.push(started);
             }
@@ -529,5 +591,35 @@ impl Server {
         }
         self.admin.stop(Duration::from_secs(1)).await;
         Drained { cut, stopped }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::SocketAddr;
+
+    use socket2::Domain;
+
+    use super::{open, tcp_socket};
+
+    #[test]
+    fn the_ipv6_wildcard_falls_back_to_ipv4_on_a_host_without_ipv6() {
+        // As socket(2) answers with IPv6 turned off in the kernel (ipv6.disable=1).
+        let no_ipv6 = |domain: Domain| {
+            if domain == Domain::IPV6 {
+                Err(std::io::Error::from_raw_os_error(
+                    rustix::io::Errno::AFNOSUPPORT.raw_os_error(),
+                ))
+            } else {
+                tcp_socket(domain)
+            }
+        };
+        let any6: SocketAddr = "[::]:0".parse().unwrap();
+        let socket = open(any6, false, false, no_ipv6).unwrap();
+        assert!(socket.local_addr().unwrap().ip().is_unspecified());
+        assert!(socket.local_addr().unwrap().is_ipv4());
+        // Not for an IPv6-only listener, nor a particular address: those need IPv6.
+        assert!(open(any6, true, false, no_ipv6).is_err());
+        assert!(open("[2001:db8::1]:0".parse().unwrap(), false, false, no_ipv6).is_err());
     }
 }

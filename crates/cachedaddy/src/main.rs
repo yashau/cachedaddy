@@ -474,6 +474,18 @@ async fn run(
         warnings,
     } = loaded;
     info!(version = env!("CARGO_PKG_VERSION"), config = %path.display(), "starting");
+    // Before any client is built: each takes it then.
+    cachedaddy_tls::set_outbound(config.outbound.key_exchange);
+    info!(
+        key_exchange = %config.outbound.key_exchange,
+        "outbound TLS: {}",
+        match config.outbound.key_exchange {
+            cachedaddy_tls::KeyExchange::PqOnly =>
+                "X25519MLKEM768 only; a server without it is refused",
+            cachedaddy_tls::KeyExchange::PqFirst =>
+                "X25519MLKEM768 first; a server without it gets a classical group, counted and warned of",
+        }
+    );
     for warning in warnings {
         warn!(key = warning.key, "{}", warning.message);
     }
@@ -728,9 +740,7 @@ async fn start(
         Arc::clone(&fetcher) as _,
         Arc::clone(&metrics),
         inherited,
-    )
-    .await
-    {
+    ) {
         Ok(server) => server,
         Err(error) => {
             error!(%error, "cannot start");
@@ -738,7 +748,7 @@ async fn start(
         }
     };
     if let Some(settings) = &config.internal {
-        internal(settings, &fetcher, &server).await?;
+        internal(settings, &fetcher, &server)?;
     }
     server.health().probe_blob(Arc::clone(&instances.blob));
     server.set_purger(evictor.purger());
@@ -812,12 +822,9 @@ async fn build(
 /// Streams between replicas: the fetcher streams other replicas' fetches, and the internal
 /// listener serves this one's; `None` (logged) if it cannot start. Called once the client
 /// listeners run, before startup is reported to systemd.
-async fn internal(settings: &config::Internal, fetcher: &Fetcher, server: &Server) -> Option<()> {
+fn internal(settings: &config::Internal, fetcher: &Fetcher, server: &Server) -> Option<()> {
     let started = match fetcher.stream_between_replicas(settings) {
-        Ok(endpoint) => server
-            .start_internal(endpoint)
-            .await
-            .map_err(|e| e.to_string()),
+        Ok(endpoint) => server.start_internal(endpoint).map_err(|e| e.to_string()),
         Err(error) => Err(error),
     };
     match started {

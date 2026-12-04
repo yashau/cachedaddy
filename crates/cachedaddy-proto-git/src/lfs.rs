@@ -142,9 +142,20 @@ fn path_ok(path: &str) -> bool {
             .all(|segment| segment != "." && segment != "..")
 }
 
-/// Whether an authority is a host and an optional port: no credentials, no IP literal in
-/// brackets (it would not be a valid path segment).
+/// Whether an authority is a host and an optional port: a name (letters, digits, `-`, `.`,
+/// `_`), or an IPv6 literal in brackets (`[2001:db8::1]`, which a cache link carries as it is);
+/// no credentials.
 fn authority_ok(authority: &str) -> bool {
+    if let Some(rest) = authority.strip_prefix('[') {
+        let Some((address, port)) = rest.split_once(']') else {
+            return false;
+        };
+        return address.parse::<std::net::Ipv6Addr>().is_ok()
+            && (port.is_empty()
+                || port.strip_prefix(':').is_some_and(|port| {
+                    !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit())
+                }));
+    }
     !authority.is_empty()
         && authority
             .bytes()
@@ -477,11 +488,16 @@ mod tests {
             })
         );
         assert_eq!(parse("http://h").unwrap().path, "/");
+        let ipv6 = parse("http://[2001:db8::5]:8080/lfs/x").unwrap();
+        assert_eq!(ipv6.authority, "[2001:db8::5]:8080");
+        assert_eq!(ipv6.host(), "[2001:db8::5]");
         for bad in [
             "ftp://h/x",
             "https:///x",
             "https://user:pw@h/x",
-            "https://[::1]/x",
+            "https://[::1/x",
+            "https://[::1]x/x",
+            "https://[fe80::1%25eth0]/x",
             "https://h/a/../b",
             "https://h/a b",
             "https://h/a\\b",

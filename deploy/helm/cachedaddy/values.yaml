@@ -93,9 +93,9 @@ internal:
   enabled: false
   # The container port it listens on, never on the client Service.
   port: 9465
-  # How pods address each other: "podIP" (the pod's IP address from the downward API; IPv4), or
-  # "dns" (the pod's name under the headless Service the chart creates, <release>-internal; for
-  # IPv6 clusters, or certificates issued for names).
+  # How pods address each other: "podIP" (the pod's IP address from the downward API, IPv4 or
+  # IPv6: on a dual-stack cluster, the pod's primary family), or "dns" (the pod's name under the
+  # headless Service the chart creates, <release>-internal; for certificates issued for names).
   advertise: podIP
   secret:
     # An existing Secret holding the shared secret: at least 32 bytes (`openssl rand -hex 32`),
@@ -237,6 +237,13 @@ serviceAccount:
 service:
   type: ClusterIP
   port: 80
+  # The IP families of the chart's Services (client, admin, internal), as Kubernetes takes them:
+  # empty leaves the cluster's default (its primary family). For an IPv6-only cluster
+  # ipFamilyPolicy: SingleStack with ipFamilies: [IPv6]; for both families on a dual-stack
+  # cluster PreferDualStack (or RequireDualStack) with ipFamilies: [IPv6, IPv4] or [IPv4, IPv6].
+  # The listeners on "[::]" take both families either way.
+  ipFamilyPolicy: ""
+  ipFamilies: []
   annotations: {}
   # For type LoadBalancer or NodePort.
   loadBalancerClass: ""

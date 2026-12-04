@@ -1093,7 +1093,7 @@ pub(crate) struct Setup {
     /// chosen so no other test can take the port; bound at start when none.
     pub(crate) internal_socket: Option<std::net::TcpListener>,
     /// Timeouts of the fake upstream's own (`fetch.upstreams`, keyed by its URL and port).
-    pub(crate) upstream_timeouts: Option<crate::settings::UpstreamTimeouts>,
+    pub(crate) upstream_timeouts: Option<crate::settings::UpstreamSettings>,
 }
 
 impl Default for Setup {
@@ -1222,10 +1222,9 @@ impl Harness {
             Arc::clone(&metrics),
             crate::Inherited::default(),
         )
-        .await
         .unwrap();
         let address = server.addresses().await[0];
-        let internal = internal(setup.internal, setup.internal_socket, &fetcher, &server).await;
+        let internal = internal(setup.internal, setup.internal_socket, &fetcher, &server);
         Self {
             _dir: dir,
             upstream,
@@ -1350,7 +1349,7 @@ impl Harness {
 
 /// Streams between replicas when `settings` asks, on `socket` if one is bound already: the
 /// internal listener's address.
-async fn internal(
+fn internal(
     settings: Option<crate::settings::Internal>,
     socket: Option<std::net::TcpListener>,
     fetcher: &Fetcher,
@@ -1358,12 +1357,7 @@ async fn internal(
 ) -> Option<SocketAddr> {
     let endpoint = fetcher.stream_between_replicas(&settings?).unwrap();
     let inherited = crate::Inherited::from_sockets(socket.into_iter().collect());
-    Some(
-        server
-            .start_internal_from(endpoint, inherited)
-            .await
-            .unwrap(),
-    )
+    Some(server.start_internal_from(endpoint, inherited).unwrap())
 }
 
 /// The metadata store in `dir`, opened again.
