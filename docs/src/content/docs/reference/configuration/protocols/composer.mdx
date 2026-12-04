@@ -1,0 +1,34 @@
+---
+title: Composer cache keys
+description: The configuration keys of a cache with type "composer", their defaults and the values they accept.
+---
+
+These are the keys of a `[[cache]]` with `type = "composer"`, besides the [common keys](/reference/configuration/caches) every cache has. Every key is optional: an empty section caches Packagist. How to point Composer at the cache is in [Composer](/ecosystems/composer).
+
+Durations are a whole number with a unit: `ms`, `s`, `m`, `h` or `d` (`"30s"`, `"10m"`).
+
+## Keys
+
+| Key | Type | Default | Meaning |
+| --- | --- | --- | --- |
+| `upstream` | string | `"https://repo.packagist.org"` | The Composer repository: where `packages.json` and `/p2/` are. An `http://` or `https://` URL with a host and an optional path; no query, fragment or credentials (put credentials in `fetch.headers`). A trailing `/` is dropped. |
+| `api` | string | `"https://packagist.org"` when `upstream` is `https://repo.packagist.org`, else unset | The web API the online endpoints go to: search, the package list, providers, download notifications and the security advisory API. Same URL rules as `upstream`. Unset, the online endpoints never go upstream. |
+| `metadata_ttl` | duration | `"10m"` | How long `packages.json` and each package's metadata file are fresh before they are revalidated. |
+| `negative_ttl` | duration | `"1m"` | How long an upstream 404 or 410 is remembered. The cache's `fetch.negative_ttl` overrides it. |
+| `online` | string | `"pass-through"` | What the online endpoints do. None is ever cached. `pass-through`: forwarded to `api` and streamed back; `packages.json` names the cache for each. `refuse`: left out of `packages.json` and answered 404 without asking upstream. |
+| `dist_hosts` | array of strings | `[]` | Hosts besides GitHub whose dist archives are fetched through the cache. Each is a host name (letters, digits, `-`, dots) with an optional port from 1 to 65535; it is lowercased, sorted and deduplicated. A dist on any other host keeps its own URL, and Composer fetches it directly. |
+| `codeload` | string | `"https://codeload.github.com"` | Where GitHub's archives by commit are fetched from, as `<codeload>/<owner>/<repo>/legacy.zip/<commit>`. Same URL rules as `upstream`. GitHub's dists are always served through the cache. |
+
+## Protocol defaults
+
+Packagist asks clients for at most 10 requests at once. A `composer` cache applies that [request budget](/concepts/fetcher/slow-down) to its requests to `https://repo.packagist.org` and `https://packagist.org` together. The budget is skipped when the cache's `fetch.headers` go to the upstream, and a `fetch.upstreams` budget replaces it.
+
+## Example
+
+```toml
+[[cache]]
+name = "composer"
+type = "composer"
+hosts = ["composer.example.org"]
+dist_hosts = ["gitlab.com"]
+```

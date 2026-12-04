@@ -1,4 +1,4 @@
-//! Content codings of compressible documents (design.md, *Compression*): what a client accepts,
+//! Content codings of compressible documents (the docs, *Compression*): what a client accepts,
 //! and streaming encoders and decoders over a [`ByteStream`].
 //!
 //! Only documents a protocol marks compressible are ever encoded
@@ -24,7 +24,7 @@ pub(crate) const MIN_DERIVE: u64 = 1024;
 /// The chunk size of a coded or decoded stream.
 const CHUNK: usize = 64 * 1024;
 
-/// The levels, chosen from measurements of real documents (design.md, *Compression*):
+/// The levels, chosen from measurements of real documents (the docs, *Compression*):
 /// `typescript`'s abbreviated packument (8.8 MB) and `boto3`'s `PyPI` JSON page (2.3 MB) take 175 ms
 /// and 49 ms at gzip 6, 18 ms and 7 ms at zstd 3, 75 ms and 34 ms at brotli 4; higher levels
 /// gain a few per cent for several times the time.

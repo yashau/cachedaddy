@@ -1,0 +1,49 @@
+---
+title: "Hot index and memory"
+description: "The in-memory hot index, touches, the memory cap, and glibc's malloc arenas."
+sidebar:
+  order: 4
+---
+
+**Hot index.** An in-memory, bounded map of recently used entries answers most hits without
+touching the store. The store mostly sees misses and periodic flushes. It is an LRU map sized
+by the memory cap (see [*The fetcher*](/concepts/fetcher/overview)); an entry evicted from it is still in the store. The order is
+approximate: a use of an entry already among the newest quarter of the order leaves it in place,
+so a hot entry costs no reordering, and it can then go before at most that quarter of the index,
+never before the older rest. A hit shares the index's copy of an entry rather than copying it,
+and the response fields its hits send: made on the entry's first hit (the stored fields parsed,
+the core's own taken out, then `ETag`, `Last-Modified`, `Accept-Ranges` and `Content-Length`,
+in the order they always went out), kept with the entry (one copy for a plan that rewrites it,
+whose `ETag` is the digest's, one for a plan that does not), and copied by each hit, which sets
+only what changes with time or with the request: `Cache-Control` (the protocol's, for what is
+left of the entry's freshness), a stale answer's `Warning`, a range's length. The memory cap
+counts an entry's stored fields twice for it.
+
+**Touches.** Last-used times are collected in memory and flushed in one batch every 60 s
+(`[touches] interval`), and at shutdown. A crash loses at most one interval of touches, which
+only makes eviction a little early (R33).
+
+**Memory cap.** One budget (default about 1 GiB, R28) is shared by the hot index, metadata caches,
+rewrite buffers, in-flight buffers and connection buffers. Over budget, the hot index shrinks
+first; a document too large to rewrite inside the budget is an error, never an OOM. The
+accounting is in [*The fetcher*](/concepts/fetcher/overview).
+
+**glibc's malloc arenas: `MALLOC_ARENA_MAX=2`.** The cap counts what cachedaddy allocates, not what
+the allocator keeps. glibc's malloc gives threads arenas of their own (up to eight per core), and
+memory freed in an arena stays mapped for that arena's next use; the blocking pool's threads (file
+reads and writes, hashing) come and go, so after a busy spell a process holds memory none of its
+live data needs. Measured on the test VMs (e2e round 3's O1, 64 clients reading one 124 MB object
+over HTTPS from the filesystem store at once, peak resident memory): on a fresh process 90.4 MiB;
+after the generic tests 01 and 02 had run on it (some 60 entries, parts fetches of 124 MB files),
+103.6 and 106.2 MiB, and 30 s later, idle with 6 threads left of 57, 108.7 MiB resident (85 MB
+anonymous). With `MALLOC_ARENA_MAX=2`: 79.6 MiB fresh, then 83.4, 83.4, 83.4 and 83.9 MiB across
+four repeats after the same tests (level: no leak), 61 MB anonymous when idle. Throughput was
+unchanged (over HTTPS, each run's last download ended at 32.8 to 34.3 s either way). Warm hits from
+S3 on 4 CPUs agree ([tests/load/s3.sh](https://github.com/yashau/cachedaddy/blob/main/tests/load/README.md), `LOAD_S3_MALLOC_ARENA_MAX`): two
+arenas against glibc's default added about 2 points of arena lock waits to a small hit's profile
+(3.2 to 3.8% against 1.5%) and no measurable CPU or throughput (0.15 to 0.17 ms per small hit at
+32 clients either way, large hits and fills alike). So the shipped
+deployments set it: the container image (`ENV`), the Helm chart (`mallocArenaMax`, default 2) and
+the systemd units in this document (`Environment=MALLOC_ARENA_MAX=2`). No other allocator is linked in:
+glibc's, bounded so, is enough, and another would be a dependency with C code of its own (see
+[*Container image*](/deployment/overview#container-image)).

@@ -6,7 +6,7 @@ use std::fmt::Write as _;
 
 use cachedaddy_api::ClientSetting;
 
-use super::{Access, REPOSITORY, Shown, View};
+use super::{Access, REPOSITORY, Shown, View, docs_page};
 
 /// The `/llms.txt` of `view`.
 #[must_use]
@@ -62,20 +62,20 @@ pub fn llms_txt(view: &View) -> String {
         seen.push(description.reference);
         let _ = writeln!(
             out,
-            "- [{}]({REPOSITORY}/blob/main/docs/design.md#{}): its layout, freshness and \
-             every client's settings",
-            description.title, description.reference,
+            "- [{}]({}): its layout, freshness and every client's settings",
+            description.title,
+            docs_page(description.reference),
         );
     }
     out.push_str("\n## Optional\n\n");
     let _ = writeln!(
         out,
-        "- [cachedaddy]({REPOSITORY}): the project, its README and its design"
+        "- [cachedaddy]({REPOSITORY}): the project, its README and its documentation"
     );
     let _ = writeln!(
         out,
-        "- [Client authentication]({REPOSITORY}/blob/main/docs/design.md#client-authentication): \
-         how each client sends a credential"
+        "- [Client authentication]({}): how each client sends a credential",
+        docs_page("security/client-authentication"),
     );
     out
 }

@@ -1,0 +1,68 @@
+---
+title: "Caches per listener"
+description: "Serving a cache on some listeners only."
+sidebar:
+  order: 1
+---
+
+A cache answers on every `[[listener]]` unless its `listeners` names some. On any other listener
+it does not exist: a request there is routed as if the cache were not configured, so it gets the
+same 404 as an unknown host (`not found: no cache answers at <host><path>`), never a 403 that
+would say the cache is there, and a shorter `path_prefix` on the same host may answer instead.
+Hosts and prefixes are matched per listener in that sense; two caches still may not claim one host
+and prefix, whatever their listeners. The admin and internal listeners are not `[[listener]]`s
+and are unaffected.
+
+A listener is named by its `name`, or else by its address as written back (`0.0.0.0:80`,
+`[::]:443`; check-config prints each cache's list, a left-out one filled in with every name).
+Internally a cache's list resolves to the listeners' addresses, which is also what keeps a
+listener across a reload, so renaming a listener changes nothing for the connections it has open.
+
+Loading refuses a name no listener has (`cache.npm.listeners[1]: no [[listener]] is named
+"htps"; there are http, https`), an empty list (no client could reach the cache), and two
+listeners with one name. It **warns** when a cache that takes credentials (any `auth`, or the
+Actions cache's job tokens) is reachable on a plain-HTTP listener: the credentials would cross the
+network unencrypted. A warning rather than an error, because a plain listener is also how
+cachedaddy runs behind a TLS-terminating proxy ([*Behind a reverse proxy*](/deployment/reverse-proxy)) and may be what a
+trusted network or loopback wants; a plain listener with `trusted_proxies` is taken to be behind
+such a proxy and is not warned about.
+
+The shape is a list of names on the cache, as a router names its entry points, rather than a flag
+such as `tls_only`: a flag says only "HTTPS", and cannot keep a cache to an internal listener, or
+to one plain listener among several; and behind a TLS-terminating proxy every listener is plain,
+so the flag would misjudge them. Plain HTTP for apt (apt verifies the archive's signatures
+itself, and many apt sources and minimal images are `http://` only) beside HTTPS for everything
+else:
+
+```toml
+[[listener]]
+name = "http"
+address = "[::]:80"
+
+[[listener]]
+name = "https"
+address = "[::]:443"
+tls = { cert = "/etc/cachedaddy/cert.pem", key = "/etc/cachedaddy/key.pem" }
+
+[[cache]]
+name = "apt"
+type = "apt"
+hosts = ["apt.cache.example.org"]          # on both: left out is every listener
+
+[[cache]]
+name = "npm"
+type = "npm"
+hosts = ["npm.cache.example.org"]
+listeners = ["https"]                       # http://npm.cache.example.org/ is a 404
+upstream = "https://registry.npmjs.org/"
+
+[[cache]]
+name = "actions"
+type = "actions"
+hosts = ["actions-cache.example.org"]
+listeners = ["https"]                       # job tokens never cross port 80
+```
+
+`/llms.txt` and the OpenAPI documents ([*Self-description*](/operations/self-description)) follow the same rule: a listener's
+documents describe only its caches, so a client reading them on port 80 sees only apt, and a host
+whose caches are all on other listeners has no documents there (the same 404).

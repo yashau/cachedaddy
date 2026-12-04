@@ -1,6 +1,6 @@
 # cargo registry caches on one node: filesystem blobs, redb metadata.
 # `cachedaddy check-config --config docs/examples/crates.toml` prints it resolved, defaults filled in.
-# The reference is design.md, "crates".
+# The reference is the docs, "crates".
 
 [[listener]]
 address = "[::]:443"

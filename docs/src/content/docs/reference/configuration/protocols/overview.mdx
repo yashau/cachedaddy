@@ -1,0 +1,36 @@
+---
+title: Protocol keys
+description: The configuration keys each cache type adds to its [[cache]] table, one page per protocol plugin.
+sidebar:
+  order: 10
+---
+
+A `[[cache]]` table holds two kinds of keys side by side: the common ones the core reads (see [cache keys](/reference/configuration/caches)), and the keys of its protocol plugin, chosen by `type`. A key the protocol does not know is an error. A reload applies them all.
+
+| Type | Serves | Keys |
+|---|---|---|
+| `actions` | the GitHub Actions cache, which runners write to | [actions](/reference/configuration/protocols/actions) |
+| `apk` | Alpine package repositories | [apk](/reference/configuration/protocols/apk) |
+| `apt` | Debian and Ubuntu repositories | [apt](/reference/configuration/protocols/apt) |
+| `composer` | Composer repositories such as Packagist | [composer](/reference/configuration/protocols/composer) |
+| `conda` | conda channels | [conda](/reference/configuration/protocols/conda) |
+| `crates` | cargo sparse registries | [crates](/reference/configuration/protocols/crates) |
+| `git` | git repositories over smart HTTP, and Git LFS | [git](/reference/configuration/protocols/git) |
+| `go` | the Go module proxy protocol | [go](/reference/configuration/protocols/go) |
+| `helm` | Helm chart repositories | [helm](/reference/configuration/protocols/helm) |
+| `hex` | Hex repositories | [hex](/reference/configuration/protocols/hex) |
+| `http` | any upstream, by path | [http](/reference/configuration/protocols/http) |
+| `huggingface` | the Hugging Face Hub | [huggingface](/reference/configuration/protocols/huggingface) |
+| `maven` | Maven repositories | [maven](/reference/configuration/protocols/maven) |
+| `npm` | npm registries | [npm](/reference/configuration/protocols/npm) |
+| `nuget` | NuGet v3 feeds | [nuget](/reference/configuration/protocols/nuget) |
+| `oci` | container registries | [oci](/reference/configuration/protocols/oci) |
+| `pub` | Dart and Flutter package repositories | [pub](/reference/configuration/protocols/pub) |
+| `pypi` | Python package indexes | [pypi](/reference/configuration/protocols/pypi) |
+| `rpm` | dnf, yum and zypper repositories | [rpm](/reference/configuration/protocols/rpm) |
+| `rubygems` | RubyGems sources | [rubygems](/reference/configuration/protocols/rubygems) |
+| `swift` | Swift package registries | [swift](/reference/configuration/protocols/swift) |
+| `terraform` | Terraform and OpenTofu registries | [terraform](/reference/configuration/protocols/terraform) |
+| `tuf` | TUF repositories | [tuf](/reference/configuration/protocols/tuf) |
+
+How to point each ecosystem's clients at its cache is in [ecosystems](/ecosystems/overview).

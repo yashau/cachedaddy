@@ -1,4 +1,4 @@
-//! How clients use an npm cache (design.md, *npm*).
+//! How clients use an npm cache (the docs, *npm*).
 
 use cachedaddy_api::{ApiPath, ClientBase, ClientSetting, Description, Method};
 
@@ -6,7 +6,7 @@ pub(crate) fn describe(base: &ClientBase) -> Description {
     let url = base.url();
     Description {
         title: "npm registry".to_owned(),
-        reference: "npm",
+        reference: "ecosystems/npm",
         clients: vec![
             ClientSetting::new("npm", format!("npm config set registry {url}/")),
             ClientSetting::in_file("pnpm", ".npmrc", format!("registry={url}/")),

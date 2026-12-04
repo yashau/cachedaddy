@@ -412,7 +412,7 @@ fn keeps_the_freshness_field_and_describes_each_client() {
     assert_eq!(hex.stored_fields(), ["x-hex-freshness"]);
     assert_eq!(hex.negative_ttl(), Duration::from_mins(1));
     let description = hex.describe(&ClientBase::new("https", "cache.example.org", "/hex"));
-    assert_eq!(description.reference, "hex");
+    assert_eq!(description.reference, "ecosystems/hex");
     let settings: Vec<&str> = description
         .clients
         .iter()

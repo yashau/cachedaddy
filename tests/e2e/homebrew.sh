@@ -20,7 +20,7 @@
 #             once, each with its own HOMEBREW_CACHE: every object fetched upstream once.
 #   bottle-domain  `brew fetch` of one formula with HOMEBREW_BOTTLE_DOMAIN at the cache instead:
 #             brew asks for the bottle by file name, which an OCI cache does not serve, and
-#             fetches it from ghcr.io itself (design.md, *Homebrew*).
+#             fetches it from ghcr.io itself (the docs, *Homebrew*).
 #   ruby      `brew vendor-install ruby` with HOMEBREW_ARTIFACT_DOMAIN at the cache (and no
 #             fallback): Portable Ruby, brew's own interpreter, is a ghcr.io blob too.
 #   tarball   `brew fetch --build-from-source` of one formula through the cache: its source

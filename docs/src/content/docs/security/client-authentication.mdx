@@ -1,0 +1,98 @@
+---
+title: "Client authentication"
+description: "Auth schemes, principals and anonymous networks: who may use a cache."
+sidebar:
+  order: 8
+---
+
+R42. A cache with `auth` admits only clients that prove they are one of the principals of the
+auth schemes it names; every request to it is checked, reads included (every cache is
+read-only but the Actions cache, whose job tokens are R11's, not this). A cache without `auth`
+stays anonymous.
+
+**Configuration.** Auth schemes are plugins (`AuthScheme`), instantiated as named `[[auth]]`
+sections like exporters; a cache names the ones whose principals may use it. Two plugins:
+`static` (`cachedaddy-auth-static`) holds a list of principals, and `jwt`
+(`cachedaddy-auth-jwt`) takes an identity provider's tokens ([*JWT and OIDC*](/security/jwt)):
+
+```toml
+[[auth]]
+name = "local"                 # default: the type
+type = "static"
+
+[[auth.principals]]
+name = "ci"                    # in logs and metrics, and the Basic user name
+token_sha256 = "9f2c...e1"     # `cachedaddy new-token` prints a token and this
+# or: token = "..."  /  token_file = "/run/credentials/cachedaddy.service/ci-token"
+
+[[auth.principals]]
+name = "alice"
+password_hash = "$argon2id$v=19$m=19456,t=2,p=1$..."   # `cachedaddy hash-password`
+# or a bcrypt hash from `htpasswd -nB alice` ($2y$...)
+
+[[cache]]
+name = "npm"
+type = "npm"
+hosts = ["npm.cache.example.org"]
+auth = ["local"]               # any listed scheme allowing is enough
+
+[[listener]]
+address = "[::]:443"
+auth_failures = { max = 10, per = "1m" }   # the default
+```
+
+- **Principals.** A name (1 to 64 of ASCII letters, digits, `.`, `_`, `-`, `@`) and a token, a
+  password hash, or both. Every secret key is a secret (`<key>_file`, `CACHEDADDY_*`:
+  `CACHEDADDY_AUTH__LOCAL__PRINCIPALS__CI__TOKEN`), printed redacted by `check-config`. Errors
+  are reported when the configuration loads, keyed by scheme and principal.
+- **Tokens** are machine secrets of at least 16 characters, kept as their SHA-256: with that much
+  entropy a fast hash cannot be reversed, and the check costs one SHA-256 per request. Two
+  principals cannot share a token.
+- **Passwords** are given only as a hash: Argon2 (PHC string; at most 64 MiB of memory per hash)
+  or bcrypt (cost 4 to 14; `htpasswd -B` files from distribution, Zot, Verdaccio or nginx carry
+  over). A slow hash on every request would cost each npm install hundreds of hashes, so each
+  principal's last verified password is remembered as a digest keyed by a random per-instance
+  key: a request with the same password costs one SHA-256. Only a new or wrong password runs the
+  hash, on the blocking pool, at most two at a time (bounding memory, R28). A reload builds new
+  instances, so a changed hash takes effect at once.
+- **Reload.** `[[auth]]` and each cache's `auth` and `anonymous_from` are applied by a reload
+  like the caches; secret files are read again. A listener's `auth_failures` applies to the
+  connections it accepts after a reload; the refusal counts themselves survive reloads.
+
+**Anonymous networks.** A cache's `anonymous_from` lists address prefixes whose requests need
+no credential, while everyone else authenticates: the internal or the CI network reads freely,
+the internet signs in.
+
+```toml
+[[cache]]
+name = "npm"
+type = "npm"
+hosts = ["npm.cache.example.org"]
+auth = ["local"]
+anonymous_from = ["10.20.0.0/16", "2001:db8:20::/48"]
+```
+
+- **Where it sits.** On the cache, beside `allow` (the other per-cache list of prefixes) and
+  `auth`, not on an `[[auth]]` scheme: a scheme is shared by the caches that name it, while which
+  networks may skip credentials differs per cache; and a scheme only judges credentials, so
+  "no credential needed here" is not a question any scheme is asked. It needs `auth` (on a cache
+  without it everyone is admitted already, so the configuration is refused as meaningless). The
+  `allow` lists still apply first: `anonymous_from` admits without a credential, it never admits
+  an address the allowlists refuse.
+- **The address** is the client address the listener resolved: the socket's, or the client a
+  trusted proxy's forwarded fields name, read only in the listener's `forwarded_headers` family
+  ([*TLS and access*](/network/tls)); the same address the allowlists and the refusal limit see. A client
+  cannot claim a place in an anonymous prefix: forwarded fields from an untrusted peer, the other
+  family's fields, and addresses a client wrote left of its proxy's entry are never read (tested
+  in `forwarded_fields_place_no_one_in_an_anonymous_prefix_unless_trusted`). A proxy's own
+  address is the client only for what it sends itself, so list a proxy in `anonymous_from` only
+  if everything it forwards may skip credentials.
+- **A credential sent from an anonymous prefix is checked** like any other: allowed, the request
+  is logged and counted as its principal; refused, it gets 401 (and counts toward
+  `auth_failures`), never admitted as anonymous instead. A client that sends a credential means
+  to be someone: a wrong token silently let in would work inside the network and fail the day the
+  client leaves it, and the logs would name nobody. Being strict costs nothing on the network,
+  where a client can simply send no credential.
+- **Logs and metrics** call a request admitted without a credential `principal="anonymous"`
+  (`cachedaddy_auth_total{result="allowed",principal="anonymous"}`); the name is reserved, so no
+  scheme may allow a principal called `anonymous`.

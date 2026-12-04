@@ -1,0 +1,223 @@
+---
+title: "Metadata store"
+description: "What the metadata store holds, its two backends (redb and PostgreSQL), the conformance suite and format upgrades."
+sidebar:
+  order: 3
+---
+
+One trait, two backends: **redb** for a single node, **PostgreSQL** for replicas. It holds:
+
+| Data | Notes |
+|---|---|
+| Entries | cache id + key -> blob hash, headers, validators, fetched-at, last-used, stats group; put (replacing) or inserted only where absent (`insert_entry`), listed by key prefix in byte order (`entries_with_prefix`) |
+| Blobs | hash -> size, reference count, last-used, orphaned-at |
+| Leases | key -> fencing token, owner replica (its internal address), holder, expires-at on the database's clock (PostgreSQL only) |
+| Stats roll-ups | hourly and daily buckets (see [*Stats history*](/operations/stats-history)) |
+| Actions cache | cache records, scopes, upload state |
+| ACME state | small JSON documents by key (`state`, `put_state`): the account, each certificate with its key, its failed orders; so replicas share one certificate (see [*TLS and access*](/network/tls)) |
+
+Each write that changes references (add an entry, replace it, evict it) is one transaction that
+adjusts reference counts, so a count cannot drift. A cache's size counts each blob it refers to
+once, however many of its entries share it; the total counts orphans until they are forgotten,
+and the orphaned size is that part of it. The same transactions keep, per cache, its entries
+(`cache_objects`) and, per stats group (R38: the protocol's `Plan::group` of the request that
+stored the entry, kept on the entry), its entries and the bytes of the distinct blobs they refer
+to (`top_groups`, `group_usage`), by a count per (cache, group, blob) as a cache's size is kept by
+a count per (cache, blob).
+
+**redb** (`cachedaddy-meta-redb`), one file:
+
+| Table | Key | Value |
+|---|---|---|
+| `meta` | name | `schema` (4), `format` (the redb major that wrote the file), `total_size`, `orphaned_size` |
+| `entries` | (cache, key) | digest, size, fetched-at, last-used, ETag, Last-Modified, headers, stats group |
+| `entries_by_last_used` | (cache, last-used, key) | none: each cache's LRU order |
+| `blobs` | digest | size, reference count, last-used, orphaned-at |
+| `blobs_by_last_used` | (last-used, digest) | none: referenced blobs in LRU order |
+| `blob_entries` | (digest, cache, key) | none: who refers to a blob, to evict it whole |
+| `cache_blobs` | (cache, digest) | how many of the cache's entries refer to the blob |
+| `cache_sizes` | cache | bytes of the distinct blobs the cache refers to |
+| `cache_objects` | cache | how many entries the cache has |
+| `group_blobs` | (cache, group, digest) | how many of the group's entries refer to the blob |
+| `group_sizes` | (cache, group) | bytes of the distinct blobs the group refers to, its entries |
+| `orphans` | (orphaned-at, digest) | none: unreferenced blobs, oldest first |
+| `stats_hourly`, `stats_daily` | (bucket start in seconds, cache, kind, name) | the twelve counts, the storage level (see [*Stats history*](/operations/stats-history)) |
+
+Times are nanoseconds since the Unix epoch. Every index changes in the transaction that changes
+its rows. Listings read 256 rows a page, each page its own snapshot, so a policy that stops early
+reads no further. Every write goes to one writer thread, which commits the calls queued behind a
+commit together, in one transaction and one fsync: a durable commit costs about 5 ms on an
+ordinary disk, so a transaction per call would cap a node at about 200 metadata writes a second
+however many requests miss at once (700 concurrent puts take 0.28 s instead of 3.5 s). Each call
+keeps its own result: when one call in a group fails, the group's transaction is abandoned and
+each call runs again alone. A commit the disk refuses takes the store out of service until it
+has opened the file again ([*A full disk under the redb metadata store*](/concepts/eviction/purge)). Readers run beside the
+writer on their own snapshots. redb's page
+cache is set by `cache_size` (default 64 MiB), since redb's own default is 1 GiB, the whole
+memory cap.
+
+*Creating the file.* redb's own create sizes the file before it writes the header and its magic
+number, so a create cut short in between (a kill during startup did it) leaves a file every
+later open refuses ("not a redb database"). So a new store is built beside its path, at
+`<path>.creating.<pid>`: created, given its versions and tables in one committed (fsynced)
+transaction, hard-linked into place, which fails rather than replace a store another process
+linked first (that one is then opened), and the directory fsynced. An interruption at any point
+leaves nothing at the path or the whole store: tested by killing a create at moments spread over
+its run, 120 times. A partial store left beside the path never holds data (it is never written
+once linked, and a linked store keeps its data under the path), so each open that may create
+removes them. A file at the path that is not a redb database is never removed or rewritten: the
+open is refused, naming the file and what to do (restore it, or move it aside for a new store).
+
+**PostgreSQL** (`cachedaddy-meta-pg`, `type = "postgres"`), on sqlx: one schema of one database
+(`schema`, default `cachedaddy`, created if absent), so several stores can share a database.
+Shared by every replica.
+
+| Table | Key | Columns |
+|---|---|---|
+| `meta` | name | `schema` (4): the version the store was last migrated to |
+| `entries` | (cache, key) | digest, size, fetched-at, last-used, ETag, Last-Modified, header names and values (two arrays, in order), stats group (`grp`) |
+| `blobs` | digest | size, reference count, last-used, orphaned-at (set exactly while the count is zero) |
+| `cache_blobs` | (cache, digest) | how many of the cache's entries refer to the blob |
+| `cache_sizes` | (cache, shard) | bytes of the distinct blobs the cache refers to and its entries, in 16 shards |
+| `group_blobs` | (cache, grp, digest) | how many of the group's entries refer to the blob |
+| `group_sizes` | (cache, grp, shard) | bytes of the distinct blobs the group refers to and its entries, in 16 shards |
+| `sizes` | shard | bytes of every blob with a record and of the orphaned ones, in 16 shards |
+| `leases` | (cache, key, part) | the coordinator's: fencing token, owner, holder, expires-at (see [*Coalescing*](/concepts/replicas)) |
+| `stats_hourly`, `stats_daily` | (start, cache, kind, name) | the twelve counts and `storage_bytes` (see [*Stats history*](/operations/stats-history)) |
+
+Indexes: `entries (cache, last_used, key)` for each cache's LRU order, `entries (digest)` to evict a
+blob with every entry referring to it, and two partial indexes on `blobs`: `(last_used, digest)
+where refs > 0` for the referenced blobs' LRU order and `(orphaned_at, digest) where orphaned_at
+is not null` for the orphans. Text keys use the `"C"` collation and digests are `bytea`, so every
+order is by bytes, as redb's is. Times are nanoseconds since the Unix epoch in `bigint` (the years
+1970 to 2262). Check constraints hold what the code relies on (counts and sizes never below zero,
+the orphan mark set exactly while unreferenced, a shard's orphaned bytes within its total), so a
+bug fails its transaction instead of corrupting a count. Listings read 256 rows a page, keyset
+paginated, each page its own query; touches and evictions are one batched statement per step
+(`unnest` of arrays), puts a handful of single-row statements.
+
+*Isolation and locking.* Every call is one transaction at READ COMMITTED, set for every session
+whatever the server's default. Each statement then reads the latest committed rows, and a row a
+statement locks (`for update`, `update`, `delete`) is read again once the lock is granted. Every
+read that a write depends on is made under a row lock held to commit: an entry's row before it is
+replaced or dropped, a blob's row before its count, orphan mark or last use change, and a cache's
+count of a blob only while that blob's row is held. The sizes only ever move by a delta (`size =
+size + $1`), never read and written back. So two transactions on the same rows, from any
+replicas, run as if one after the other, and no count can drift. What READ COMMITTED does not
+give, a snapshot across statements, no call needs: an eviction that misses an entry committed after
+it listed a blob's referrers is that entry being committed after the eviction. A statement after a
+lock touches only the rows the lock returned: an `update` reads a later snapshot, in which a row
+committed meanwhile would match too and be locked out of order (found on the test VMs as
+deadlocks between touches and evictions, and fixed). SERIALIZABLE was the alternative: as safe,
+but every conflict would abort and retry a transaction, and its predicate locks make conflicts of
+unrelated keys.
+
+*No deadlocks*, by one lock order: entry rows by (cache, key), then blob rows by digest, then
+`cache_blobs` and `group_blobs` rows (taken only under their blob's lock, so never waited for),
+then `group_sizes` rows by (cache, group, shard), then `cache_sizes` rows by (cache, shard), then
+`sizes` rows by shard (a stats flush locks only stats rows, in key order, in a transaction of its own); several rows of a table are locked by one
+`select ... order by ... for update`. PostgreSQL's deadlock (40P01) and serialization (40001)
+aborts are still retried, up to five times, but logged as warnings and counted (`retried()`),
+since they mean the order is broken; the concurrency test requires none.
+
+*Counters in shards.* A blob's bytes count in shard `digest[0] % 16` of `sizes` and of its caches'
+`cache_sizes` and groups' `group_sizes` (an entry counts as an object in its blob's shard), and a
+reader sums the 16: commits of different blobs on different replicas rarely wait on the same
+counter row, which one total row would make every commit do. That matters for groups too: the
+layers of one image, or the files of one package, are committed at once.
+
+Tested against PostgreSQL 18.6 on a test VM: four replicas (pools of their own) with twelve writers each,
+7200 random calls over 48 keys and 10 blobs racing on the same rows (puts, renewals and
+replacements, touches, evictions of entries and blobs, forgets, adoptions), then every count
+recomputed from the rows (`check_counts`): exact, no retry, no deadlock, 3.5 s.
+
+*Connection.* `url` (a `postgres://` URL, a secret as a whole, without `sslmode`) or the separate
+keys `host`, `hostaddr` (connect to this address, check the certificate for `host`), `port`,
+`user`, `password` (a secret) and `database`. What is left out comes from libpq's environment
+(`PGHOST`, `PGHOSTADDR`, `PGPORT`, `PGUSER`, `PGPASSWORD`, `PGDATABASE`, `PGAPPNAME`), then
+`~/.pgpass`, then libpq's defaults, so a password can live in the service's environment file.
+`tls`: `verify-full` (default: the certificate checked against the trusted roots and its name
+against `host`), `verify-ca`, `require` (encrypted, not checked) or `disable`; rustls on `aws-lc-rs`
+(X25519MLKEM768 first, see [*Post-quantum key exchange*](/network/post-quantum)),
+Mozilla's roots built in, and `ca_file` (PEM) trusted besides them. `pool`: `max_connections`
+(16), `min_connections` (0), `acquire_timeout` (`10s`), `idle_timeout` (`10m`), `max_lifetime`
+(`30m`), `statement_timeout` (`30s`, sent as the session's `statement_timeout`). The store counts
+1 MiB per pooled connection against the memory cap (an allowance for buffers and the statement
+cache).
+
+*Versions.* Schema changes are `sqlx::migrate!` migrations embedded in the binary and run when a
+store opens, one replica at a time (sqlx holds an advisory lock while it migrates); `meta` records
+the version, and a store migrated further by a newer build is refused, naming both versions.
+PostgreSQL's own on-disk format is PostgreSQL's (`pg_upgrade`), so there is no format version.
+
+```toml
+[metadata]
+type = "postgres"
+host = "db.example.org"
+user = "cachedaddy"
+database = "cachedaddy"
+# password = "..."           # or PGPASSWORD in the service's environment, or the whole
+# url = "postgres://..."     # connection as one secret URL instead of the keys
+schema = "cachedaddy"
+tls = "verify-full"
+ca_file = "/etc/cachedaddy/db-ca.pem"
+pool = { max_connections = 16, statement_timeout = "30s" }
+
+# Leases for replicas, in the same schema (see *Coalescing*): the same connection keys, and these.
+[coordination]
+type = "postgres"
+host = "db.example.org"
+user = "cachedaddy"
+database = "cachedaddy"
+schema = "cachedaddy"
+ca_file = "/etc/cachedaddy/db-ca.pem"
+lease = "30s"
+# owner: with [internal], set to its endpoint (http://<advertise>); else a name for the logs.
+```
+
+**One conformance test suite** lives with the trait and runs against every backend (redb in the
+gate, PostgreSQL in CI and on the test VMs), so redb and PostgreSQL cannot drift: transactions and
+reference counts, eviction queries; stats roll-ups and retention and Actions cache records join
+with those features. The leases have a suite of their own, with the coordinator.
+
+**Format upgrades** (R49). redb promises no stable file format, so its major version is pinned
+and each store records a schema and format version, checked at open: a store of any other
+version is refused with what to do. `cachedaddy meta export` and `cachedaddy meta import` write
+and read a portable dump (any backend to any backend), so a redb major upgrade is offline:
+export, upgrade, import. Schema changes within a backend are migrations run at startup
+(PostgreSQL's, above).
+
+`cachedaddy meta export --config <path> [--output <file>|-]` writes the store `[metadata]` names
+(standard output by default; a file is never overwritten, and one an export fails to finish is
+removed), and `cachedaddy meta import --config <path> --input <file>|-` reads a dump into a new
+store and refuses one that exists. They are generic over the backend: the `MetadataStore` trait
+does not carry the dump; each backend crate provides `export` and `import` beside its store, and
+the binary dispatches on `type`; another `type` fails with "export/import not implemented for
+&lt;type>". For redb both are offline, with the server stopped (a running server holds the file's
+lock, and the command says so); an export reads one snapshot, and an import builds the store
+beside its path and renames it into place only once the whole dump has been read and checked.
+For PostgreSQL an export is one `repeatable read`, read-only transaction, so it is consistent
+even beside running servers; an import runs in one transaction that locks the tables against
+writers and refuses a store holding any blob, entry, state document or stats row ("exists"), so
+a failed import leaves the store as empty as it found it.
+
+The dump is JSON Lines: a header `{"dump":{"version":2}}`; every blob record
+(`{"blob":{"digest","size","last_used_ns","orphaned_at_ns"}}`); every entry
+(`{"entry":{"cache","key","digest","size","headers","etag","last_modified","fetched_at_ns","last_used_ns","group"}}`,
+headers as `[name, value]` pairs in order, `group` the stats group or `null`); every state document (`{"state":{"key","value"}}`,
+the value in standard base64: the ACME account, certificates and failure counts, so a restored
+store serves its certificates without ordering again); every stats row (`{"stats":{"period", "start_s","cache","kind","name","counts"}}`, hourly rows then daily, the counts by name with
+`storage_bytes` `null` where the row has no level: the whole history, R38); and
+`{"end":{"blobs":n,"entries":n,"state":n,"stats":n}}`, so a truncated dump is an error, not a
+smaller store. Version 1 (blobs and entries only) is not read: no release wrote one, and a
+format upgrade that dropped the history and the certificates would lose what R49 promises to
+keep. Times are nanoseconds since the Unix epoch, a bucket's start seconds. Reference
+counts, cache and group sizes and objects, and indexes are not in it: an import derives them from
+the entries, so they
+cannot disagree, and a blob the dump calls referenced that no entry refers to is orphaned by the
+import. The format, its writer and its checking reader (order, version, counts, every field,
+naming the line of the first problem) are `cachedaddy_api::dump`, shared by both backends; a
+backend checks only what needs its store (an entry, a blob, a state document or a stats row
+twice). Both list blobs by digest, entries by (cache, key), state by key and stats rows by
+(start, cache, kind, name), by bytes, so one store dumps to the same bytes from either backend:
+tested redb to PostgreSQL and back, byte for byte, through the commands too.

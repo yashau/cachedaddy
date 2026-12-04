@@ -1,0 +1,29 @@
+---
+title: Swift registry cache keys
+description: The configuration keys of a cache with type "swift", a pull-through cache of a Swift package registry.
+---
+
+These are the keys of a `[[cache]]` with `type = "swift"`, besides the [common keys](/reference/configuration/caches). `upstream` is required: Swift has no registry every client uses by default. How to point SwiftPM at it is in [Swift](/ecosystems/swift).
+
+## Keys
+
+| Key | Type | Default | Meaning |
+| --- | --- | --- | --- |
+| `upstream` | string | required | The registry's URL, as `swift package-registry set` names it: a package's releases are `<upstream>/<scope>/<name>`. `http://` or `https://` with a host and an optional path; no query, fragment or credentials (put credentials in `fetch.headers`). A trailing `/` is dropped. |
+| `list_ttl` | duration | `"10m"` | How long a package's release list (`/<scope>/<name>`) and an `/identifiers` lookup are fresh before they are revalidated: how late a newly published release shows to SwiftPM. |
+| `release_ttl` | duration | `"1h"` | How long a release's metadata (`/<scope>/<name>/<version>`) is fresh before it is revalidated. The registry may withdraw a release, and its `Link` field names the package's latest release. |
+| `negative_ttl` | duration | `"1m"` | How long an upstream 404 or 410 is remembered. The cache's `fetch.negative_ttl` overrides it; `"0ms"` turns it off. |
+
+## Protocol defaults
+
+Requests to `https://tuist.dev` (Tuist's public registry) get a [request budget](/concepts/fetcher/slow-down) of 1,000 a minute, Tuist's limit for an address without a login. It is dropped when the cache's `fetch.headers` (a token) go to it.
+
+## Example
+
+```toml
+[[cache]]
+name = "swift"
+type = "swift"
+hosts = ["swift.example.org"]
+upstream = "https://swift-registry.example.org"
+```

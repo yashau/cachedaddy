@@ -1,4 +1,4 @@
-//! TLS for every connection cachedaddy makes or accepts (design.md, *Post-quantum key
+//! TLS for every connection cachedaddy makes or accepts (the docs, *Post-quantum key
 //! exchange*): rustls on aws-lc-rs, with the hybrid X25519MLKEM768 key exchange (X25519 and
 //! ML-KEM-768 together, draft-ietf-tls-ecdhe-mlkem) everywhere.
 //!

@@ -1,6 +1,6 @@
 # TUF repository caches on one node: filesystem blobs, redb metadata.
 # `cachedaddy check-config --config docs/examples/tuf.toml` prints it resolved, defaults filled in.
-# The reference is design.md, "TUF repositories".
+# The reference is the docs, "TUF repositories".
 #
 # Clients name the cache as their TUF mirror and keep the root they already trust: the cache
 # serves the repository's own bytes, which every client verifies against that root.

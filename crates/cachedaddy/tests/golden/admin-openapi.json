@@ -578,7 +578,7 @@
   },
   "externalDocs": {
     "description": "cachedaddy",
-    "url": "https://github.com/yashau/cachedaddy/blob/main/docs/design.md#observability"
+    "url": "https://github.com/yashau/cachedaddy/blob/main/docs/src/content/docs/operations/observability.mdx"
   },
   "info": {
     "description": "The admin listener: local by default and behind `[admin] allow`. `[admin] auth` guards every endpoint but the probes.",

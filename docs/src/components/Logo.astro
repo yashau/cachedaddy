@@ -1,0 +1,14 @@
+---
+/* The site's logo: the project's own (docs/assets/logo.png, and logo-dark.png with its wordmark
+   light for dark mode), one shown per mode. The social cards (src/pages/og/_card.ts) draw the
+   light one too, and the favicon (public/favicon.svg) is the mark on its box. */
+import { Image } from "astro:assets";
+import light from "../../assets/logo.png";
+import dark from "../../assets/logo-dark.png";
+
+interface Props { class?: string }
+// Callers size it by height (`h-10 w-auto`); the image keeps its ratio.
+const { class: cls = "h-10 w-auto" } = Astro.props;
+---
+<Image src={light} alt="" width={180} class:list={[cls, "dark:hidden"]} />
+<Image src={dark} alt="" width={180} class:list={[cls, "hidden dark:block"]} />

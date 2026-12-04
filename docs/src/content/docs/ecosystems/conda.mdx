@@ -1,0 +1,182 @@
+---
+title: "Conda"
+description: "A read-only pull-through cache of conda channels, for conda, mamba and pixi."
+sidebar:
+  order: 13
+---
+
+`cachedaddy-proto-conda`, `type = "conda"`: a read-only pull-through cache of the conda channels
+below one upstream: `https://conda.anaconda.org` for conda-forge, bioconda and the other community
+channels, `https://repo.anaconda.com` for Anaconda's `defaults` (`pkgs/main`, `pkgs/r`,
+`pkgs/msys2`), or any host that lays channels out the same way. One cache per upstream.
+[examples/conda.toml](https://github.com/yashau/cachedaddy/blob/main/docs/examples/conda.toml) is a complete configuration, checked by
+`check-config` in the tests.
+
+| Key | Default | Meaning |
+|---|---|---|
+| `upstream` | required | the URL channels are below: `<channel>/<subdir>/<file>` is fetched from `<upstream>/<channel>/<subdir>/<file>` (credentials go in `fetch.headers`) |
+| `channels` | `[]`: every channel | the channels served, each as its path below the upstream (`conda-forge`, `pkgs/main`); a listed channel's labels (`conda-forge/label/broken`) with it; any other is 404 |
+| `repodata_ttl` | `10m` | how long repodata in every form and `channeldata.json` are fresh |
+| `shard_index_ttl` | `1m` | how long a subdir's shard index is fresh |
+| `negative_ttl` | `1m` | how long an upstream 404 or 410 is remembered; the core's `fetch.negative_ttl` overrides it |
+
+A channel is one path segment or several (`conda-forge`, `pkgs/main`, `conda-forge/label/rc`); a
+subdir is `noarch` or `<platform>-<arch>` (`linux-64`, `osx-arm64`, `win-64`, `linux-aarch64`,
+`emscripten-wasm32`).
+
+| Request (`GET`, `HEAD`) | Class | Upstream |
+|---|---|---|
+| `/<channel>/<subdir>/repodata.json`, `current_repodata.json`, `run_exports.json` | mutable (`repodata_ttl`), compressible | the same path |
+| the same with `.zst` or `.bz2`; `/<channel>/<subdir>/repodata.jlap` | mutable (`repodata_ttl`) | the same path |
+| `HEAD` of any of those repodata paths | passed through (a `HEAD` upstream, nothing stored) | the same path |
+| `/<channel>/channeldata.json` | mutable (`repodata_ttl`), compressible | the same path |
+| `/<channel>/<subdir>/repodata_shards.msgpack.zst` | mutable (`shard_index_ttl`) | the same path |
+| `/<channel>/<subdir>/<sha256>.msgpack.zst`, or `/<channel>/<subdir>/shards/<sha256>.msgpack.zst` | immutable, verified against `<sha256>` | the same path |
+| `/<channel>/<subdir>/<name>-<version>-<build>.conda` or `.tar.bz2` | immutable, verified against its shard's `sha256` | the same path |
+| `/<channel>/<subdir>/_shard/<name>` (the cache's own) | planned from the shard index (`Class::Dependent`): the shard of `<name>` | the shard's path |
+| any other method | 405 | |
+| anything else (a query, another file, a channel not in `channels`) | 404 | |
+
+The key is the path. Repodata names each package by its file name, relative to its subdir, so no
+document is rewritten; a channel whose repodata sets an absolute `base_url` (CEP 15) would send
+clients past the cache, and none of anaconda.org's does.
+
+**Repodata.** `repodata.json` lists every package of a subdir with its `sha256`, `md5`, `size`,
+`depends` and, for most, `timestamp` (milliseconds since 1970). It is large: on 2026-12-04
+conda-forge's `linux-64/repodata.json` was 477 MB plain and 61 MB as `repodata.json.zst`
+(64 MB as `.bz2`), its `noarch` 199 MB plain, and `pkgs/main`'s `linux-64` 139 MB. anaconda.org
+serves it gzip-coded with a weak `ETag`, the `.zst` and `.bz2` files plain with a strong one,
+all with `Cache-Control: max-age=1200`; repo.anaconda.com with `max-age=30`. conda, mamba and
+micromamba ask for `repodata.json.zst` first and fall back to `repodata.json`; `current_repodata.json`
+is a smaller copy with only each package's newest builds. The plain JSON forms are compressible
+(the core stores the coding upstream sent and derives the others, see [*The fetcher*](/concepts/fetcher/overview)); the `.zst`
+and `.bz2` files are compressed already and travel as they are. Each is fresh for `repodata_ttl`,
+then revalidated with its validators, so a subdir that has not changed costs a 304. Repodata is
+never read or parsed by the cache: whole, conda-forge's would not fit any sensible memory cap.
+micromamba sends a `HEAD` for `repodata.json.zst` in each subdir before it decides whether to use
+shards or which form to fetch; cached like a `GET`, that probe filled 91 MB of linux-64's and
+noarch's `.zst` on the test VMs that no client then asked for (and would again whenever a
+revalidation found them changed). So a `HEAD` of a repodata path is passed through: one small
+upstream request, nothing stored.
+
+**JLAP.** conda can fetch `repodata.jlap`, a log of JSON patches to `repodata.json`, with `Range`
+requests for its tail (an experimental option of conda's, not its default). Neither anaconda.org
+nor repo.anaconda.com publishes one (404 on 2026-12-04 for conda-forge's and `pkgs/main`'s). The path is served as a mutable document when a channel
+has one (the core answers ranges from the stored entry), else 404 is remembered and conda falls
+back to the whole file.
+
+**Sharded repodata** (CEP 16). A subdir's `repodata_shards.msgpack.zst` (zstd-compressed
+MessagePack) maps each package name to the SHA-256 of its shard, `<shards_base_url><sha256>.msgpack.zst`
+(relative to the index), which holds that package's records as `repodata.json` has them
+(`packages`, `packages.conda`, `removed`), digests as bytes. On 2026-12-04 conda.anaconda.org
+served them for conda-forge and bioconda (conda-forge's `linux-64` index: 584 KB, 14,393 packages;
+numpy's shard 65 KB), with `shards_base_url` empty, so shards sit beside the index; repo.anaconda.com
+served none (404). conda (with the libmamba and rattler solvers), mamba 2.6 and later, and pixi use
+shards by default where a channel has them, and fetch only the shards of the packages a solve
+needs instead of the whole repodata. A shard is immutable, and its name is its digest: the core
+verifies it as it is fetched. The index is fresh for `shard_index_ttl` (CEP 16 suggests a
+`max-age` of a minute to an hour). conda does not check a shard against its name; the cache does.
+
+**Packages.** A package file never changes (a rebuild gets a new build string or number), so it
+is immutable. Its `sha256` is in its record, which the request alone cannot name, and reading the
+repodata for it is out of the question (above). So each package's plan names, as the document its
+digest is in (`Protocol::checksum_documents`), the cache's own path `/<channel>/<subdir>/_shard/<name>`
+(`<name>` read from the file name: its stem split at the last two `-`, which a version or a build
+never holds). That path is `Class::Dependent`: planned from the subdir's shard index, which names
+the shard's digest, so it resolves to the shard's own plan. The core fetches it beside the
+package, through the cache like any client's request for them (one index per `shard_index_ttl` and
+one shard per package name, coalesced and kept), reads the file's record (`packages.conda` for a
+`.conda`, `packages` for a `.tar.bz2`), and refuses to store or serve a package whose bytes are not
+its `sha256`. This needed one core change: a checksum document may be `Class::Dependent`, its
+dependency fetched as any request's is (and the same for the listing a minimum release age dates
+an artefact by, below). A package the index or its shard does not name, a channel without shards
+(`pkgs/main`), or an index or shard out of reach leaves the package unverified by the cache;
+every client checks a package's `sha256` (or `md5`) from the repodata it read itself. A hit reads
+neither.
+
+**Minimum release age.** A package is judged per file by its record's `timestamp` in its shard
+(milliseconds; a value below 10^11 is read as seconds); see *Minimum release age* for the table.
+A record without a `timestamp`, a file its shard does not name and every file of a channel
+without shards are let through (`Protocol::undated`): conda's channels leave old builds undated.
+
+A subdir's repodata (`repodata.json`, `current_repodata.json`, each plain, `.zst` or `.bz2`) is a
+listing of every package's files (`Listing::package` empty), so a resolver never sees a held
+build: `release_times` reads the document as a stream (`crates/cachedaddy-proto-conda/src/
+repodata.rs`, one record held at a time, at most 16 MiB) and names only the files built after the
+cutoff of the longest age that applies (22,456 of conda-forge's 827,433 `linux-64` files were
+built within the 30 days before 2026-12-04); each is judged by its own package's age; `withhold` streams the document
+again, decoded (`codec.rs`: libzstd with a 128 MiB window limit, bzip2's pure-Rust port; 4 GiB
+decoded at most), the held files' members dropped and every other byte copied, into the same form
+(zstd level 3 with a checksum, bzip2 at its default level; at most twice the document). Nothing
+held: the document is served as upstream sent it. The filtered entry is made again when upstream's
+document changes (every `repodata_ttl` at most) or its first held build matures, one request at a
+time, the others waiting for it. Both run in the heavy-work slots, and the
+document is held whole within the memory cap like any listing: conda-forge's `linux-64`
+`repodata.json.zst` (61.5 MB) needs 185 MB of it, the plain `repodata.json` (477 MB) 1.4 GB,
+and a document that cannot fit is answered 503 (mamba, micromamba, pixi and conda read the
+`.zst` form first). No hash of repodata is checked by clients beyond the `ETag` of a conditional
+request, which is the filtered entry's own.
+
+The shard index and `repodata.jlap` are withheld with 404 while a policy enforces: a shard is
+named by its SHA-256, which rattler checks (and keeps shards under), so a shard without its held
+records would need a new name and a rewritten index, and the index has no times to say which
+shards hold a recent build without reading every one of them; a patch log applies to upstream's
+repodata, and conda's own copy would no longer match it. Clients fall back to repodata: rattler
+(pixi) and libmamba take a 404 for the index as "no shards" and read `repodata.json.zst`; conda
+takes a 404 for the patch log as "no patches". The cache still reads both itself, to verify and
+date packages. In report mode both are served.
+
+**Clients.**
+- conda, mamba and micromamba, in `.condarc`: `channel_alias: https://cache.example.org/conda`
+  makes every channel named by its name (`-c conda-forge`, `channels: [conda-forge]`) resolve
+  below the cache; `custom_channels` does it for some channels alone. Anaconda's `defaults` come
+  from a second cache whose upstream is `https://repo.anaconda.com`:
+  `default_channels:\n  - https://cache.example.org/anaconda/pkgs/main\n  - https://cache.example.org/anaconda/pkgs/r`.
+  A channel can also be named by its full URL: `-c https://cache.example.org/conda/conda-forge`.
+- pixi, in `~/.pixi/config.toml` (or a workspace's `.pixi/config.toml`): `[mirrors]\n"https://conda.anaconda.org" = ["https://cache.example.org/conda"]`,
+  so the lock file keeps naming conda.anaconda.org while every fetch goes through the cache;
+  `defaults` the same way, `"https://repo.anaconda.com" = ["https://cache.example.org/anaconda"]`.
+- The URLs in an explicit spec (`conda list --explicit`) and a lock file name where a package was
+  fetched from; through the cache they name the cache, with the same `sha256` as a direct install.
+
+**On the test VMs** (`tests/e2e/conda.sh`, 2026-12-04, micromamba 2.10.0 and pixi 0.84.2,
+`python=3.13 numpy pandas` from conda-forge, 34 packages): micromamba read sharded repodata,
+the two subdirs' shard indexes and 1,698 shards. A create straight from conda.anaconda.org took
+14.0 s; through an empty cache 15.0 s (104.6 MB from upstream: 1,734 requests, each object once),
+warm 6.6 to 7.7 s with nothing fetched upstream. Every package had the same file name and SHA-256
+as the direct create, its record's, at the cache's URL. pixi installed the direct `pixi.lock`
+through a `[mirrors]` entry and left it unchanged. 16 creates at once on an empty store, each
+with its own package and shard cache, took 61.8 s for the same environment: 27,808 client
+requests, 1,734 upstream, each object once (19,356 shard requests and 10 package requests
+joined a fetch under way). `repodata.json.zst` through the cache matched the upstream's (61.5 MB
+linux-64 in 1.3 s cold, 0.5 s warm); `repodata.json` came from upstream gzip-coded (76.0 MB) and
+its zstd and brotli variants (78.0 MB and 84.4 MB) were derived in the background once it was
+stored (not yet ten seconds later: clients asking only zstd got it decoded meanwhile).
+With a 30-day `min_age` (`/conda-held`, 2026-12-04, a 2 GiB memory cap, peak 1.2 GB): the shard
+indexes and `repodata.jlap` were 404; `linux-64/repodata.json.zst` came through in 7.9 s cold
+(fetched and filtered; 75.7 MB written at zstd level 3 against upstream's 61.5 MB), without the
+22,456 of its 827,433 files built within the age and with all 33,134 undated ones; noarch's (8,651 of
+399,068 left out) the same in `.zst` (3.5 s), `.bz2` (27.5 s, bzip2's encoder being slow), plain
+(194 MB, 23.1 s) and `current_repodata.json.zst`, every other member equal to the unfiltered
+document's. micromamba created the environment through it, falling back from the withheld shard
+index to `repodata.json.zst`, with no build younger than 30 days: 12 of the direct environment's
+34 packages came as older builds (`libzlib` 1.3.2 build 4, 0.9 days old, became build 3, 128 days
+old; `pandas` 3.1.2, 3.8 days old, became 3.1.0; `pip` 26.3 became 26.2.2). pixi 0.84.2 solved the
+same way (9 of its 36 packages older than its direct lock's). An undated build
+(`ag-grid-14.1.1-0.tar.bz2`, no `timestamp` in its record) installed through the policy by its
+exact spec.
+
+**Anaconda's terms.** Anaconda's terms of service govern who may use the `defaults` channels
+(repo.anaconda.com) and on what terms; caching them does not change that, and whether a
+deployment may is for its operator to settle. conda-forge, bioconda and the other community
+channels on anaconda.org are not under those terms.
+
+**Checked against:** conda's documentation (channels, `channel_alias`, `default_channels`,
+`custom_channels`, mirroring; sharded repodata: the index at `<subdir>/repodata_shards.msgpack.zst`,
+shards at `<shards_base_url><sha256>.msgpack.zst`, the fallback to `repodata.json` without one,
+shards not checked against their names, `repodata_use_shards`), CEP 16 (the index's and shards'
+format, digests as bytes, `Cache-Control: immutable` for shards), CEP 15 (`base_url`), mamba
+2.6.0's release notes (`use_sharded_repodata`, on by default), pixi's configuration reference
+(`[mirrors]`, `[repodata-config] disable-sharded`); conda.anaconda.org and repo.anaconda.com on
+2026-12-04 (the files, sizes and response fields above; packages answered directly, no redirect);
+the clients through the cache (`tests/e2e/conda.sh`).

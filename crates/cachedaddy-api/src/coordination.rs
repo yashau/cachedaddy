@@ -8,7 +8,7 @@ use crate::{BoxFuture, Digest, EntryKey, Result};
 
 /// Leases that make concurrent misses on several replicas one upstream fetch (R26), and that
 /// keep one replica's orphan sweep from deleting a blob another replica is committing or reading
-/// (design.md, *Eviction*, *Across replicas*). The in-process coordinator (one replica) keeps
+/// (the docs, *Eviction*, *Across replicas*). The in-process coordinator (one replica) keeps
 /// them in memory; the PostgreSQL one keeps a lease table.
 ///
 /// **The core guarantees:** it coalesces within the process first, so it asks for a fetch's lease

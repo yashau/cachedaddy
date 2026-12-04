@@ -1,0 +1,114 @@
+---
+title: "Client writes and uploads"
+description: "The one cache clients write to: uploads in progress, their caps, and what a missing upload answers."
+sidebar:
+  order: 1
+---
+
+**Client writes.** The Actions cache (R11) is the one cache clients write to, and its data cannot
+be refetched (R46). Its protocol parses each request into a `WriteCall`
+(`Protocol::write_call`, pure: twirp calls, Azure Blob uploads, signed URLs) and words the
+`WriteOutcome` (`Protocol::write_answer`); the core does the call
+(`crates/cachedaddy-core/src/fetch/write.rs`). An upload's body is streamed: the protocol says so
+from the request's head (`Protocol::streams_body`), the router hands the body to
+`Handler::upload` unread, any size, each chunk within the listener's `body_timeout`, and the core
+spools and hashes it, then stores it as a blob, as a fetch's commit does. Everything is an
+ordinary entry of the cache, so reference counts, eviction, reconciliation and export need
+nothing new; the fields of a key are percent-encoded where they could hold a `/`, the client's
+key last so restore keys match by prefix:
+
+| Key | What |
+|---|---|
+| `e/<repository>/<version>/<scope>/<key>` | a committed entry, inserted only where absent (`insert_entry`): immutable, a second save is `Exists` |
+| `r/<repository>/<version>/<scope>/<key>` | its reservation while it uploads: an empty entry naming a random upload id, inserted only where absent; one unused for the upload's time to live (an upload abandoned by a cancelled job) is taken over |
+| `p/<repository>/<upload>/whole`, `p/<repository>/<upload>/block/<id>` | the upload's bytes, whole or one block, each its own blob, so blocks may reach any replica |
+
+Scopes come only from the job token the route's validator verified (`JobScope`: the repository
+id and its refs, each readable, writable or both); a route without a validator refuses every
+token, never trusting one unverified. A save goes to the token's first writable ref. Joining
+blocks (`Assemble`) checks each listed block exists, reads them in list order once to hash them
+and once more to store the result under its digest (one blob per entry, every invariant kept; a
+single block is the whole upload as it is), then drops the blocks. A finalize checks the
+uploaded size, inserts the committed entry and drops the reservation and upload. A lookup tries,
+for each readable ref in the token's order and each key in order, the exact key and then the
+newest entry the key prefixes (GitHub's matching); an entry whose blob is gone is dropped and the
+search goes on, since a download URL promises bytes. A download is served from the blob store
+like any hit, with the range the protocol chose (Azure clients send `x-ms-range`).
+
+**An upload in progress is never evicted.** It lives until it is finalized, or until it goes
+unused for its time to live, **one hour**, which each of its requests renews: every stored block,
+whole body and block list touches the reservation and the part it stored, at the same time. So
+the hour bounds the gap between two requests of one upload (one block's transfer, or the last
+one and the finalize), never the upload's whole length, which only the upload URL's own
+`upload_url_ttl` bounds; under load a 64 MiB block takes seconds to minutes, far within it. Every
+eviction policy leaves alone a reservation used within the hour and every part of an upload
+whose newest part was (`max-size`, `idle-age` and `repository-size` skip the entries, `budget`
+their blobs); their bytes still count toward each limit, which is met from the other entries.
+Past the hour the upload has expired: its requests are refused even while its entries are
+still there, so an upload a policy saw as expired never comes back, and the policies take its
+entries like any others. Only a full disk's emergency round and an admin purge may remove an
+upload in progress. Recency alone would not do: a reservation is an empty entry, and unrenewed
+it would be its repository's least recently used entry while its upload runs, the first to go
+when the repository passes its limit.
+
+**A request to an upload that is not there is never a silent 404.** It is answered with the
+reason (`WriteOutcome::Gone`), logged at WARN with the cache, repository, scope, version, key,
+upload id, call (`block`, `blob`, `block list`, `finalize`) and reason, and counted in
+`cachedaddy.actions.uploads_gone` by `reason`:
+
+| Reason | When |
+|---|---|
+| `committed` | the record was already finalized |
+| `replaced` | the upload expired unused and a later save of the same key and version took the record |
+| `expired` | no upload holds the record: it expired unused, was removed (a purge, a full disk), or was never reserved |
+| `incomplete` | a finalize of a live reservation that holds nothing: the upload's last step never succeeded |
+
+The Actions protocol answers each as its clients understand a missing upload: Azure's
+`BlobNotFound` (404) for an upload request and twirp `not_found` (404) for a finalize, the
+message saying why. Neither client retries a 404: the toolkit's save logs `Failed to save:` with
+the message as a warning and the job goes on without the cache, as with any failed save. An
+upload request's body is read (and dropped) before the 404, up to the call's limit: answered
+while the client still sends a 64 MiB block, the client would see its connection reset (`EPIPE`)
+instead of the reason.
+
+**What uploads in progress hold is capped**, since no eviction policy may touch them: without a
+cap a burst of large saves can pin more than the cache's size and evict every committed entry to
+make room, and then each other's reservations as the hour passes. A reservation
+(`CreateCacheEntry`) is refused while the parts of live uploads already hold `uploads_share`
+(default 50%) of the repository's `max_size_per_repository`, or of the cache's `max_size` (or,
+with `in_global_budget`, of `[limits] max_size`). The refusal is twirp `ok: false` with the
+reason as its `message`, never a 429: the toolkit warns `Cache reservation failed:` with it,
+saves nothing and does not retry, and the job goes on, as with a key another job is saving. A
+429 would be retried with backoff and hold the job. Each refusal is logged at WARN (cache,
+repository, scope, version, key, which cap, bytes held, the cap) and counted in
+`cachedaddy.actions.reservations_refused` by `reason` (`repository` or `cache`). The cap is on
+what new uploads may start: uploads reserved before it was reached still finish, so the bytes
+held can pass it by what they send afterwards (at most their remaining sizes, each up to
+`max_entry_size`). An upload counts while it is live: a finished one's parts are gone, and a
+cancelled job's count until its hour unused passes. Keep the share well under 100% so committed
+entries keep the rest.
+
+*Dependent* is a request whose upstream is named by another document of the same cache: a
+Composer dist mirror request carries only a package, version, reference and type, and the
+archive's origin is the `dist.url` in the package's metadata. Protocols do no I/O, so the core
+does the lookup in two pure steps around it (`crates/cachedaddy-core/src/fetch/dependent.rs`):
+1. `Protocol::dependency(request)` names the document, as a path below the cache's prefix. The
+   core classifies a `GET` of that path (no query, no client fields, the request's `base_url`)
+   and serves it to itself exactly as to a client: looked up, coalesced with clients' own
+   requests for it, revalidated past its TTL, served stale when upstream fails, a 404
+   remembered. So the dependency is the same entry clients read, and a request costs it nothing
+   when it is fresh. Its plan must be immutable or mutable: anything else, a dependency that is
+   itself dependent included, is a protocol bug, answered 500.
+2. The document's whole body (decoded: the request names no coding), read within the memory cap
+   as a rewrite's is, and its fields go to `Protocol::resolve(request, document)` on the
+   blocking pool. The plan it returns is served as if `classify` had returned it; a dependent
+   one is refused (500): one level, never a chain.
+
+A dependency upstream does not have (404, 410) and a document that names no such object
+(`Error::NotFound`) answer 404; a dependency upstream fails with nothing cached, or that cannot be
+read (`Error::Invalid`), 502; one too large for the memory cap, 503. A protocol whose request can
+be served without its document, only less well, names the plan for that
+(`Protocol::unresolved`): whenever the dependency is not answered 200 (not found, refused,
+failed, too large), that plan is served instead (a GitHub release asset unverified, as without
+its release's JSON, see [*Generic HTTP*](/ecosystems/http)). The dependent request itself
+is never stored: its access line is the final plan's.

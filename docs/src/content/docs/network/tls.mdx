@@ -1,0 +1,72 @@
+---
+title: "TLS and listeners"
+description: "TLS, listeners, serving behind a proxy, and access by address."
+sidebar:
+  order: 7
+---
+
+- **TLS** with rustls via tokio-rustls, from certificate files or ACME (`cachedaddy-acme`, see
+  [*ACME*](/network/acme)). ACME uses instant-acme, whose challenge types include HTTP-01, DNS-01 and
+  TLS-ALPN-01; cachedaddy orders by DNS-01 only, so wildcards work and no port 80 is needed. DNS-01
+  providers are plugins: RFC 2136 dynamic update first (`cachedaddy-dns-rfc2136`), built with
+  hickory-proto's update messages and signed with its TSIG signer (RFC 8945, HMAC-SHA256 by
+  default); unsigned updates only when configured explicitly. Cloudflare's API
+  (`cachedaddy-dns-cloudflare`) with an API token. Amazon Route 53
+  (`cachedaddy-dns-route53`), signed with Signature Version 4.
+  A renewed certificate is swapped in without a restart.
+  TLS uses rustls's `aws-lc-rs` provider, with ALPN offering `h2` and `http/1.1`, and
+  post-quantum key exchange everywhere (X25519MLKEM768; see [*Post-quantum key exchange*](/network/post-quantum)).
+- **Listeners** serve HTTP/1.1 and HTTP/2 on every listener: by ALPN over TLS, by HTTP/2's
+  connection preface on plain TCP (prior knowledge). A plain HTTP/1 connection is served by the
+  core's own HTTP/1 path (`listener/h1.rs`) for as long as its requests are `GET` or `HEAD`
+  without a body: each head is parsed with httparse (hyper's own parser, and a fuzz target), the
+  request handed to the router as hyper would hand it over, and the response written there, a
+  file's span with `sendfile` ([*Serving a hit*](/concepts/performance)). The first request that is anything else (another
+  method, a body or a `Content-Length` other than 0, `Transfer-Encoding`, `Expect`, `Upgrade`, a
+  head the parser refuses or larger than `max_header_size`) hands the connection to hyper for the
+  rest of its life, with every byte read so far replayed first, so hyper answers it, its errors
+  (400, 431) included, exactly as it would have from the start. The responses follow hyper's
+  rules: `HTTP/1.0` to an HTTP/1.0 client, `Content-Length` when the length is known, else chunked
+  (HTTP/1.1) or delimited by the close (HTTP/1.0); no body for `HEAD`, 204 and 304; a `date`
+  field; keep-alive unless either side says `close` or the listener drains; a body that fails
+  after its head closes the connection without its last chunk; a client that closes the
+  connection while its answer is prepared drops it; `header_timeout` holds for every head and
+  between requests. Everything else (TLS, HTTP/2, requests with a body) is served by hyper 1. The HTTP/1.1 upgrade to HTTP/2
+  (`Upgrade: h2c`, which cargo and other libcurl clients asking for HTTP/2 send over plain HTTP)
+  is ignored, and the request is answered over HTTP/1.1, as RFC 7540 allows. Taking it would mean
+  answering the upgraded request on HTTP/2 stream 1, which neither hyper nor h2 can do: h2's
+  server takes streams only from HEADERS frames it receives, and hyper-util's auto builder
+  only sniffs the preface. RFC 9113 dropped the upgrade, and HTTPS gives every client HTTP/2 by
+  ALPN, so HTTPS is the recommendation where it matters (see *crates*). Each connection is
+  served by hyper's own HTTP/1 or HTTP/2 builder rather than hyper-util's auto builder, whose protocol sniffing has no
+  timeout and which does not expose HTTP/1's header size limit. Per listener: `max_connections`
+  (past it the listener stops accepting, so clients wait in the kernel's backlog rather than
+  being refused); `max_header_size` (431 for HTTP/1, HTTP/2's header list limit);
+  `header_timeout` for the TLS handshake, the preface and every HTTP/1 request head, which is
+  also how long an idle HTTP/1 keep-alive connection lives (slow-loris protection);
+  `idle_timeout` closing a connection on which no byte moves either way (an idle HTTP/2
+  connection, a client that stopped reading); `body_timeout` for a request body.
+- **Behind a proxy**, listeners run plain HTTP; forwarded headers are trusted only from
+  configured proxy addresses, and only the family the listener's `forwarded_headers` names:
+  `x-forwarded` (the default: `X-Forwarded-For`, `-Proto`, `-Host`) or `forwarded` (RFC 7239).
+  The other family is ignored entirely: proxies pass on what a client sent in a field they do
+  not set themselves, and Envoy, nginx, Caddy, Traefik and ingress-nginx set only
+  `X-Forwarded-*`, so a `Forwarded` that won over them let any client choose the address the
+  allowlists judge and the scheme and host of `base_url` (the Envoy run: a client's
+  `Forwarded` set the logged client to 192.0.2.66). The address list is walked from the right
+  past every trusted proxy; the first untrusted address is the client (an `unknown` or
+  obfuscated one stops the walk at the last trusted hop), so what a client put to the left of
+  what the proxy appended is never reached: a proxy may append to the address list or overwrite
+  it. The scheme and host are taken only from what trusted proxies added: in `Forwarded`, the
+  walked element nearest the client that has them; `X-Forwarded-Proto` and `X-Forwarded-Host`,
+  the last value, so the proxy appends or overwrites those too, or removes a client's when it
+  does not set them. They set the request's `base_url` and, for the host, its route. What the
+  proxy must do (forwarded fields, timeouts, buffering) is in [*Behind a reverse proxy*](/deployment/reverse-proxy).
+
+- **Access**: anonymous by default; allowlists of address prefixes per listener and per cache
+  (an IPv4 client seen through a dual-stack socket matches its IPv4 prefix; see [*IPv6*](/network/ipv6)); optional per-cache
+  [client authentication](/security/client-authentication), with prefixes that may skip it (`anonymous_from`). A request must pass the allowlists *and* the cache's auth.
+  A cache may also be kept to some listeners (`listeners`; see [*Configuration*](/configuration/file), *Caches per
+  listener*), so a plain-HTTP listener for apt does not expose the rest in plain text.
+- **Actions cache**: every request's job token (a JWT) is verified against GitHub's published
+  keys (fetched and cached), and its claims scope the request to repository and branch.

@@ -1,7 +1,11 @@
 # Working on cachedaddy
 
 An open-source caching proxy. Rust, one binary.
-Read [docs/design.md](docs/design.md) before changing architecture.
+Read the docs' [Concepts and design](docs/src/content/docs/concepts/overview.mdx) pages before changing architecture.
+The documentation is a Nimbus site (Astro) in `docs/`: pages in `docs/src/content/docs`, one
+subject per page, the sidebar in `docs/astro.config.ts`. `mise run docs:dev` serves it,
+`docs:build` builds it into `docs/dist`, `docs:lint` builds and lints it (part of the gate). Nimbus's authoring rules (frontmatter, components, the sidebar, upgrades) are in [docs/AGENT.md](docs/AGENT.md).
+Code comments cite the docs by section name: `(the docs, *Compression*)`.
 
 ## Where things run
 
@@ -45,7 +49,8 @@ workflow linters `lint:actions` (actionlint, with shellcheck), `lint:zizmor` and
 every tool's version in `mise.toml` with a URL and checksum for each platform), `lint:k8s` (kubeconform and `helm lint` over the
 Kubernetes manifests in `docs/examples` and the Helm chart), `lint:docker` (hadolint over the
 `Dockerfile`), `lint:openapi` (vacuum over the generated OpenAPI golden files), `lint:loc` (file
-size, below), and `audit` (cargo audit over `Cargo.lock`: a known vulnerability or warning fails,
+size, below), `docs:lint` (the docs site built, `nimbus-docs lint` over its pages with
+internal links checked, and `vp check` over its own code), and `audit` (cargo audit over `Cargo.lock`: a known vulnerability or warning fails,
 ignores go in `.cargo/audit.toml` with their reason and a revisit date; it fetches the advisory
 database, falling back to a copy updated within three days). `mise run audit:bin <path>` checks a
 built binary's embedded dependency list (cargo auditable); the image workflow runs it as its
@@ -80,7 +85,7 @@ configuration tests; Miri cannot run sockets, files, C libraries or the clock. A
 cannot run under Miri in a covered module gets `#[cfg_attr(miri, ignore = "why")]`; a new pure
 module of core is added to the filter list in the task. A test too slow under Miri builds its
 fixtures once or shrinks its input under `cfg!(miri)`. Run it one run at a time, like the gate.
-**Fuzzing** (cargo fuzz, libFuzzer; design.md, *Testing*). The targets are in `fuzz/` (a
+**Fuzzing** (cargo fuzz, libFuzzer; the docs, *Testing*). The targets are in `fuzz/` (a
 workspace member, so the gate's clippy checks them on stable; only building them for fuzzing
 needs the nightly): `mise run fuzz:build` builds them all, `mise run fuzz:run <target>
 [seconds]` runs one (10 s by default), and `mise run fuzz:all [seconds]` runs every target two
@@ -140,5 +145,7 @@ for any change that touches the serve, fetch or store paths:
 - Docs and examples describe the general case. Never use a particular deployment's names, hosts, numbers or
   history ("the platform's …", "an earlier cache's name") in code, defaults, docs, examples, tests or commits; use
   `example.org`-style names and general guidance. Deployment specifics live in that deployment's own repository.
-- A change in behaviour updates [docs/design.md](docs/design.md) (and the README, where it describes the
-  behaviour) in the same PR.
+- A change in behaviour updates the docs' pages on it in the same PR: the concept page in
+  `docs/src/content/docs/concepts`, the ecosystem's page in `ecosystems/`, the key in
+  `reference/configuration`, a metric in `reference/metrics`, a flag in `reference/cli` (the admin API's
+  reference is generated from its OpenAPI golden file), and the README where it describes the behaviour.

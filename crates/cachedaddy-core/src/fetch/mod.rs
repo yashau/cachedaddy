@@ -1,5 +1,5 @@
 //! The fetcher: the core's [`Handler`]. Given a request and its plan it serves from storage,
-//! revalidates, or fetches upstream, coalescing concurrent misses into one fetch (design.md, *A
+//! revalidates, or fetches upstream, coalescing concurrent misses into one fetch (the docs, *A
 //! request, end to end*, steps 5 to 9).
 //!
 //! - **Look up.** The hot index, then the metadata store. A fresh entry is served from the blob
@@ -1086,7 +1086,7 @@ impl Inner {
     /// How long the hot index serves an entry before reading the metadata store again: a
     /// quarter of the shortest orphan grace, at most a minute. Another replica's eviction reaches this
     /// one's index within it, so no read here starts on a blob orphaned longer ago than this
-    /// (design.md, *Eviction*, *Across replicas*).
+    /// (the docs, *Eviction*, *Across replicas*).
     fn recheck(&self) -> Duration {
         (self.pins.orphan_grace() / 4).min(RECHECK_MAX)
     }

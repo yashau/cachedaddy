@@ -1,0 +1,58 @@
+---
+title: "Blob store"
+description: "Content-addressed storage of every object under its SHA-256, and the blob store contract."
+sidebar:
+  order: 6
+---
+
+Content-addressed: every object is stored once under its SHA-256, whichever caches reference it
+(R30). Keys are `sha256/<2 hex>/<2 hex>/<64 hex>`.
+
+| Operation | Contract |
+|---|---|
+| `put(hash, size, stream)` | Writes the object under its hash. Idempotent: same hash, same bytes, so concurrent puts are safe without conditional writes. |
+| `get(hash, range)` | Streams the object or a byte range; a range starting at the end is empty, one starting past it or ending before its start is invalid. |
+| `head(hash)` | Size, or absent. |
+| `open_local(hash)` | The object as a local file opened for reading, with its size, for a store that keeps its objects as files on this machine; absent (the default) otherwise. The file is the whole object and never changes while open. |
+| `delete(hash)` | Removes it; absent is success. |
+| `list(prefix)` | Digests starting with a prefix of lowercase hex; for startup reconciliation only. |
+| `probe()` | A cheap request that changes nothing and needs the store reachable and its credentials accepted, for `/readyz` (default: answers at once). |
+| `memory()` | The bytes the store keeps for itself (upload buffers), set aside from the memory cap (default none). |
+| `space()` | Its room: the size of what holds it and what it can still write, for the sweep short of room ([*Eviction*](/concepts/eviction/overview)). Default: unknown (S3; `[eviction] capacity` stands in). |
+
+A store checks every body against its size, and an object appears whole or not at all: never
+during a put, nor after one fails or is cancelled. It does not hash the body: the core verified
+the digest once, as the bytes arrived, and calls `put` only with verified bytes (*Verify once*,
+below). A backend that checks the digest for free may refuse a mismatch (S3 checks a single put
+against the payload hash it is signed with, see [*S3 blob store*](/concepts/storage/s3)).
+
+**Verify once.** A cold fill hashes each byte once, in the core while it downloads. The stores
+used to hash again (the filesystem's put, the S3 store's put) and S3's request signing a third
+time (`object_store` signs a body by its SHA-256): SHA-256 was over a third of a cold fill's CPU on
+S3. Now the filesystem store only counts; the S3 store signs a single `PutObject` with the digest
+itself and sends multipart parts over TLS unsigned ([*S3*](/concepts/storage/s3), [*Puts*](/concepts/storage/s3)). Measured with
+[tests/load/s3-fill.sh](https://github.com/yashau/cachedaddy/blob/main/tests/load/s3-fill.sh) (one host, RustFS 1.0.6, four 1 GiB cold fills
+in parts of 16 MiB, three runs each): the process's CPU per GB fell from 4.9 to 5.5 s to 3.6 to
+3.8 s over TLS, where SHA-256 went from 39% of the samples (26% `sha2`, the core's pass and the
+store's; 13% AWS-LC, the signing) to 18% (the core's pass alone), and from 4.7 to 4.9 s to 4.0 s
+over plain HTTP, where the parts are still signed by their hash.
+
+The hash is known only at the end of a download, so every fetch spools to local disk first (the
+spool is also what waiting clients read). Then:
+
+- **Filesystem** (first, `cachedaddy-blob-fs`): objects at `<path>/sha256/ab/cd/<hex>`. A put
+  streams into a file in the store's own temporary directory, `<path>/tmp/<id>/`; checks its
+  size; fsyncs the file; renames it into place, atomic on one filesystem; and fsyncs the
+  directories whose entries changed. A failed, short or long or cancelled put removes its
+  temporary file. Each open store holds an exclusive lock on
+  `<path>/tmp/<id>.lock`; opening a store removes every temporary directory whose lock no process
+  holds, so a crash leaves nothing for long, while a running process's puts (the old process
+  during a binary upgrade) are left alone. `get` seeks to the range's start and streams 64 KiB
+  chunks; `open_local` opens and measures a file in one trip to the blocking pool and keeps the
+  last 1024 opened for 30 s, so a hot object's hit costs no `open` or `fstat` (a sixth of a busy
+  server's time on small files before); `delete` forgets an object's file at once, so its space
+  is freed as soon as the readers that have it are done.
+  Its probe checks that the objects directory is there; its room is the filesystem's
+  (`statvfs`: its size, and what an unprivileged process can still write), so the spool and the
+  metadata store on the same disk count too.
+- **S3-compatible** (`cachedaddy-blob-s3`, `type = "s3"`): see [*S3 blob store*](/concepts/storage/s3).

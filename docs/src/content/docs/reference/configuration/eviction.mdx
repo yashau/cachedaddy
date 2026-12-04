@@ -1,0 +1,51 @@
+---
+title: Eviction keys
+description: The keys of the [eviction] section and the size and age limits the evictor enforces.
+sidebar:
+  order: 6
+---
+
+`[eviction]` sets how the evictor runs. The limits it enforces are elsewhere: `[limits] max_size` (the global budget, see [Server and limits](/reference/configuration/server)) and each cache's `max_size` and `max_idle` (see [cache keys](/reference/configuration/caches)). `[eviction]` needs a restart to change; a cache's own limits apply on a reload.
+
+See [eviction](/concepts/eviction/overview), [disk eviction](/concepts/eviction/disk) and [eviction across replicas](/concepts/eviction/replicas).
+
+## Keys
+
+| Key | Type | Default | Meaning |
+|---|---|---|---|
+| `interval` | duration | `"5m"` | How often every policy runs and the orphan sweep deletes what is past its grace. A commit that may push a size limit over, or a full disk, runs it sooner (at most once a second). At least `1s`. |
+| `low_water` | integer | `95` | Once a size limit is passed, usage is brought down to this percentage of it. From 1 to 100. |
+| `orphan_grace` | duration | `"10m"` | How long an unreferenced blob is kept before it is deleted, while the blob store has room. |
+| `orphan_grace_min` | duration | `"1m"` | The shortest the grace gets while the store is short of room: then the oldest orphans go first, as soon as this old. With replicas it also bounds reads (see below). At least `1s`. An `orphan_grace` shorter than it is the floor instead. |
+| `free_space_low` | percentage or size | `"10%"` | Below this much room in the blob store, orphans are deleted before their grace is out, oldest first. A percentage of the store's size (`"10%"`, from 0 to 50) or a size (`"20GiB"`, less than `capacity`). `"0%"` turns it off; a full disk still sweeps early. |
+| `capacity` | size | none | How much the blob store may hold, orphans included: for a store that cannot report its room (an S3 bucket with a quota), or to keep a filesystem store from filling its disk. More than 0. |
+
+The room is what the filesystem holding the store has left. For a store that cannot tell (S3), it is `capacity` less what is stored. On a filesystem with `capacity` set, it is the lesser of the two.
+
+With replicas, the grace floor (`orphan_grace_min`, or `orphan_grace` if shorter) also bounds reads: a read from the blob store that lasts half of it is leased where every replica's sweep sees it, and the hot index serves an entry for at most a quarter of it (and a minute) before reading the metadata store again.
+
+## Policies and their reasons
+
+The evictor runs these built-in policies. They are not configured by name: each follows from the limits set. `cachedaddy.evictions` counts entries by the policy's name as `reason` (see [metrics](/reference/metrics)).
+
+| Reason | Set by | What it does |
+|---|---|---|
+| `idle-age` | a cache's `max_idle`; an `actions` cache's `idle` | Evicts the cache's entries unused for longer. |
+| `max-size` | a cache's `max_size` | Brings the cache down to `low_water` percent of it once passed. |
+| `repository-size` | an `actions` cache's `max_size_per_repository` | Brings one repository's entries down to `low_water` percent of it once passed. |
+| `budget` | `[limits] max_size` | Brings every cache inside the budget down to `low_water` percent of it once passed, least recently used first. |
+| `disk-full` | a write that found the disk full | Frees room at once. |
+| `missing-blob` | a record whose blob is gone | Drops its entries. |
+
+## Example
+
+```toml
+[limits]
+max_size = "900GiB"
+
+[eviction]
+interval = "2m"
+low_water = 90
+free_space_low = "50GiB"
+capacity = "1TiB"
+```

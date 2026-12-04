@@ -1,6 +1,6 @@
 # Homebrew on one node: its JSON API and its bottles, under one name; filesystem blobs, redb
 # metadata. `cachedaddy check-config --config docs/examples/homebrew.toml` prints it resolved,
-# the preset expanded. The reference is design.md, "Homebrew".
+# the preset expanded. The reference is the docs, "Homebrew".
 #
 # Clients (macOS and Linux alike):
 #   export HOMEBREW_API_DOMAIN=https://homebrew.cache.example.org/api

@@ -1,7 +1,7 @@
 //! Two replicas in one process: each its own fetcher (pins, hot index, spool), server and
 //! evictor, sharing one blob store, one metadata store and one coordinator, as replicas share an
 //! S3 bucket, PostgreSQL and its lease table. One replica's eviction and orphan sweep must not
-//! delete bytes the other is committing, renewing or reading (design.md, *Eviction*, *Across
+//! delete bytes the other is committing, renewing or reading (the docs, *Eviction*, *Across
 //! replicas*). The races are held open with gates, not timed with sleeps.
 
 use std::sync::Arc;

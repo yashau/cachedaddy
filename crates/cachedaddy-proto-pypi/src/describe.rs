@@ -1,4 +1,4 @@
-//! How clients use a `PyPI` cache (design.md, *`PyPI`*).
+//! How clients use a `PyPI` cache (the docs, *`PyPI`*).
 
 use cachedaddy_api::{ApiPath, ClientBase, ClientSetting, Description};
 
@@ -24,7 +24,7 @@ pub(crate) fn describe(base: &ClientBase) -> Description {
     ]);
     Description {
         title: "PyPI index".to_owned(),
-        reference: "pypi",
+        reference: "ecosystems/pypi",
         clients,
         credentials: vec![
             ClientSetting::new(

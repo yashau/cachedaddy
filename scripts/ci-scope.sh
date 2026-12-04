@@ -3,10 +3,11 @@
 # file with what it needs, then `scope=<full|docs|none>` as its last line (for $GITHUB_OUTPUT):
 #
 #   none  every file is documentation nothing builds, tests or lints: Markdown at the top level or
-#         in docs/ or tests/e2e/, and the images in docs/assets/. README.md and docs/design.md
-#         are not among them.
-#   docs  as none, but README.md or docs/design.md too: crates/cachedaddy/tests/docs.rs reads
-#         them (each protocol's documentation must name one of their headings), so that test runs.
+#         in docs/ or tests/e2e/. README.md, the docs site's pages and its images are not among them.
+#   docs  as none, but README.md, a page of the docs site (docs/src/content/docs) or an image in
+#         docs/assets/ too: crates/cachedaddy/tests/docs.rs reads README.md and the pages (each
+#         protocol's documentation must have its page), and the site is built and linted, so
+#         `mise run test:docs` runs.
 #   full  anything else, or a change that cannot be told: the whole gate and the server tests.
 #
 #   scripts/ci-scope.sh <base> [<head>]
@@ -18,9 +19,9 @@ base=${1:-}
 head=${2:-HEAD}
 scope_of() {
   case "$1" in
-    README.md | docs/design.md) echo docs ;;
+    README.md | docs/src/content/docs/* | docs/assets/*) echo docs ;;
     */*.md) case "$1" in docs/*/* | tests/e2e/*/*) echo full ;; docs/* | tests/e2e/*) echo none ;; *) echo full ;; esac ;;
-    *.md | docs/assets/*) echo none ;;
+    *.md) echo none ;;
     *) echo full ;;
   esac
 }

@@ -1,0 +1,60 @@
+---
+title: OCI registry cache keys
+description: The configuration keys of a cache with type "oci", a pull-through cache of container registries.
+---
+
+These are the keys of a `[[cache]]` with `type = "oci"`, besides the [common keys](/reference/configuration/caches). Every key is optional: an empty section fronts five public registries (`docker.io`, `ghcr.io`, `quay.io`, `registry.k8s.io` and `gcr.io`). How to point clients at it is in [OCI registries](/ecosystems/oci).
+
+## Keys
+
+`registries` is a table keyed by registry name, so its keys are written `registries.<name>.<key>` below (in TOML, `[cache.registries."ghcr.io"]`).
+
+| Key | Type | Default | Meaning |
+| --- | --- | --- | --- |
+| `registries` | table | the five well-known registries, each with its defaults | The upstream registries, by name as image references spell it (`docker.io`, `ghcr.io`, `registry.example.org:5000`). A name is a lowercase host name with an optional `:port`. A client names one as the first path segment (`/v2/ghcr.io/<repository>/...`) or with containerd's `ns` query parameter. Setting this replaces the default list; it must name at least one registry. An empty table (`[cache.registries."ghcr.io"]`) takes every default. |
+| `registries.<name>.upstream` | string | `"https://<name>"`; `"https://registry-1.docker.io"` for `docker.io` | The registry's API root: `http://` or `https://`, a host and an optional port, nothing else (no path, query or credentials; the API is at `/v2/`). Lowercased; a trailing `/` is dropped. Two registries may not share an upstream. |
+| `registries.<name>.username` | string | none (anonymous) | The account the cache pulls as. A Docker Hub account raises its pull limit. Sent, with `password`, only to the registry's token endpoint over HTTPS. Goes together with `password`: one without the other is refused. |
+| `registries.<name>.password` | secret | none | The account's password or access token. Also accepted as `password_file`, a path to read it from. See [credentials](/security/credentials). |
+| `registries.<name>.library` | boolean | `true` for `docker.io`, else `false` | Whether a one-component image name means `library/<name>`, as Docker Hub's official images do. |
+| `registries.<name>.redirect_hosts` | array of strings | the registry's storage hosts when its upstream is a well-known registry's, else `[]` | Hosts its redirects may lead to, besides its own and the cache's `fetch.redirect_hosts`: a lowercase host name, or `*.` and one. `[]` turns them off. See *Default redirect hosts* below. |
+| `default_registry` | string | `"docker.io"` when it is configured, else `""` | The registry a request that names none goes to (`/v2/library/alpine/...`, as dockerd's `registry-mirrors` sends). Must be one of `registries`, or `""` for none, which answers such requests 404. |
+| `ttl` | duration | `"10m"` | How long a manifest fetched by tag is fresh before it is revalidated. |
+| `list_ttl` | duration | `"10m"` | How long a tag list or a referrers list is fresh. |
+| `negative_ttl` | duration | `"1m"` | How long an upstream 404 or 410 is remembered. The cache's `fetch.negative_ttl` overrides it; `"0ms"` turns it off. |
+
+## Default redirect hosts
+
+A registry whose upstream is one of these gets these `redirect_hosts` unless it sets its own:
+
+| Upstream | Redirect hosts |
+| --- | --- |
+| `https://registry-1.docker.io` | `production.cloudfront.docker.com` |
+| `https://ghcr.io` | `pkg-containers.githubusercontent.com` |
+| `https://quay.io` | `*.quay.io` |
+| `https://registry.k8s.io` | `*.pkg.dev`, `cdn.registry.k8s.io`, `*.amazonaws.com` |
+
+`gcr.io` and Artifact Registry serve their layers from their own host, so they need none.
+
+## Protocol defaults
+
+Two registries get a [request budget](/concepts/fetcher/slow-down) on what they count as a pull, a manifest `GET` (never a `HEAD`, nor a blob), per source address:
+
+- Docker Hub (upstream `https://registry-1.docker.io`): 100 in 6 hours.
+- Amazon ECR Public (upstream `https://public.ecr.aws`): 1 a second.
+
+A registry the cache pulls from with a `username` gets no budget.
+
+## Example
+
+```toml
+[[cache]]
+name = "oci"
+type = "oci"
+hosts = ["oci.example.org"]
+
+[cache.registries."docker.io"]
+username = "example"
+password_file = "/run/credentials/cachedaddy.service/docker-hub-token"
+
+[cache.registries."ghcr.io"]
+```

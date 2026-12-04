@@ -1,0 +1,24 @@
+---
+title: Dart pub cache keys
+description: The configuration keys of a cache with type "pub", a pull-through cache of a Dart and Flutter package repository.
+---
+
+These are the keys of a `[[cache]]` with `type = "pub"`, besides the [common keys](/reference/configuration/caches). Every key is optional: an empty section caches pub.dev. How to point `dart pub` and `flutter pub` at it is in [pub](/ecosystems/pub).
+
+## Keys
+
+| Key | Type | Default | Meaning |
+| --- | --- | --- | --- |
+| `upstream` | string | `"https://pub.dev"` | The package repository's hosted URL, as `PUB_HOSTED_URL` names it: a package's listing is `<upstream>/api/packages/<package>`. `http://` or `https://` with a host and an optional path; no query, fragment or credentials (put credentials in `fetch.headers`). A trailing `/` is dropped. |
+| `metadata_ttl` | duration | `"10m"` | How long a package's version listing and its advisories are fresh before they are revalidated. A newly published version shows to clients at most this late. |
+| `negative_ttl` | duration | `"1m"` | How long an upstream 404 or 410 is remembered. The cache's `fetch.negative_ttl` overrides it; `"0ms"` turns it off. |
+
+## Example
+
+```toml
+[[cache]]
+name = "pub"
+type = "pub"
+hosts = ["pub.example.org"]
+metadata_ttl = "5m"
+```

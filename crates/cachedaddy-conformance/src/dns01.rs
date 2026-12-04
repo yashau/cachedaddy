@@ -1,5 +1,5 @@
 //! The DNS-01 provider suite: what every [`Dns01Provider`] does against its service, run by
-//! each provider crate against a fake of its service's API (docs/dns-providers.md).
+//! each provider crate against a fake of its service's API (the docs, *Writing a DNS provider*).
 //!
 //! The harness gives a provider talking to a fresh fake service holding one zone, a provider
 //! whose credentials that service refuses, a way to read what the service holds, and a way to

@@ -499,7 +499,7 @@ fn clients_are_told_the_mirror_the_source_and_the_gem_source() {
             "gem sources --add https://cache.example.org/rubygems/ --remove https://rubygems.org/",
         ]
     );
-    assert_eq!(description.reference, "rubygems");
+    assert_eq!(description.reference, "ecosystems/rubygems");
     let gems = gems("");
     for path in &description.paths {
         let concrete = path

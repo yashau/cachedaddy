@@ -1,0 +1,26 @@
+---
+title: "The fetcher"
+description: "How the core decides what is fresh, looks entries up, and what the fetcher settles."
+sidebar:
+  order: 4
+---
+
+`cachedaddy_core::Fetcher` is the `Handler` behind the router (`crates/cachedaddy-core/src/fetch`).
+What it settles:
+
+**By class.** *Immutable* is fresh until evicted; an entry whose digest differs from the plan's
+expected digest is fetched again. *Mutable \{ ttl \}* is fresh while `now < fetched_at + ttl`, then
+revalidated; a plan's `fresh_after` keys (apt's index files name their suite's `InRelease`) add
+that the entry is no older than each of those entries that is cached, that none of them is being
+fetched (a new copy reaches the index only at its commit, after its clients have it), and that at
+least one is cached, else it is revalidated too. *Synthesised* is `Protocol::synthesise`, served whole with its length. *Pass-through*
+is forwarded with the client's (already bounded) body and streamed back with upstream's status,
+never stored or coalesced. *Write* is a client write the core does itself: see [*Client writes*](/concepts/fetcher/client-writes). A cached class
+requested by `POST` (git's `upload-pack`, keyed by its body) sends the body of the request that
+leads the fetch, on a miss and on every revalidation; the key names the body, so every request
+the fetch serves asked the same. Any other cached fetch sends none.
+
+**Look up.** The hot index, then `MetadataStore::get_entry` (the entry then joins the index,
+unless an eviction ran meanwhile). A fresh entry whose blob is gone from the blob store is
+fetched again. A hit is touched in memory, and pinned while it streams, as a fetch pins its key
+and a commit its digest, so eviction leaves them alone (see [*Eviction*](/concepts/eviction/overview)).

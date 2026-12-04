@@ -1,0 +1,48 @@
+---
+title: Terraform cache keys
+description: The configuration keys of a cache with type "terraform", a pull-through cache of Terraform and OpenTofu registries.
+---
+
+These are the keys of a `[[cache]]` with `type = "terraform"`, besides the [common keys](/reference/configuration/caches). Every key is optional: an empty section serves `registry.terraform.io` and `registry.opentofu.org`. How to point Terraform and OpenTofu at it is in [Terraform](/ecosystems/terraform).
+
+## Keys
+
+`registry` is an array of tables (`[[cache.registry]]` in TOML), written `registry[].<key>` below. `git` is a table keyed by host, written `git.<host>`.
+
+| Key | Type | Default | Meaning |
+| --- | --- | --- | --- |
+| `registry` | array of tables | `[]` | Registries to serve besides, or instead of, the two defaults. One with the host of a default replaces it. A host may be configured only once. |
+| `registry[].host` | string | required | The registry's host name as provider and module addresses write it: lowercase letters, digits, `-` and `.`, with an optional `:port`; no scheme or path. |
+| `registry[].providers` | string | `"https://<host>/v1/providers"` | The base URL of its provider registry API (service `providers.v1`). `http://` or `https://` with a host; no query, fragment or credentials (put credentials in `fetch.headers`). A trailing `/` is dropped. |
+| `registry[].modules` | string | `"https://<host>/v1/modules"` | The base URL of its module registry API (service `modules.v1`). Same rules as `providers`. |
+| `registry[].download_hosts` | array of strings | `[]` | Hosts, besides the API's own, that provider packages, checksum files and module archives are fetched from: exact lowercase names, or `*.<domain>` for any name below it; no port. A provider named on any other host is refused; a module there is left pointing at it. |
+| `registry[].credentials` | boolean | `false` | Whether the cache's upstream fields (`fetch.headers`, its credentials) go to this registry's API. One cache serves several registries, so a token for one must not reach the others. They never go to a download host. |
+| `git` | table | `{}` | Where module sources on a git host are pointed, by host: a git cache's URL (`"https://git.example.org/github"`) or a path on this cache's own origin (`"/github"`). The host is one lowercase name, not a pattern. A `git::` source on any other host is left as it is. |
+| `git.<host>` | string | none | The URL (`http://` or `https://`, no query, fragment or credentials) or the path (from `/`, no `?`, `#`, `\`, empty, `.` or `..` segment) for that host. A trailing `/` is dropped. |
+| `index_ttl` | duration | `"10m"` | How long a version listing (a provider's `index.json`, a module's `versions`) is fresh: a newly published version is seen at most this late. |
+| `version_ttl` | duration | `"24h"` | How long a document about one version (a provider version's download documents and `<version>.json`, a module version's download location) is fresh. |
+| `negative_ttl` | duration | `"1m"` | How long an upstream 404 or 410 is remembered. The cache's `fetch.negative_ttl` overrides it; `"0ms"` turns it off. |
+
+## Default registries
+
+| Host | Download hosts |
+| --- | --- |
+| `registry.opentofu.org` | `github.com` |
+| `registry.terraform.io` | `releases.hashicorp.com`, `github.com` |
+
+Each uses `https://<host>/v1/providers` and `https://<host>/v1/modules`, without credentials.
+
+## Example
+
+```toml
+[[cache]]
+name = "terraform"
+type = "terraform"
+hosts = ["terraform.example.org"]
+git = { "github.com" = "https://git.example.org/github" }
+
+[[cache.registry]]
+host = "registry.example.org"
+download_hosts = ["downloads.example.org"]
+credentials = true
+```

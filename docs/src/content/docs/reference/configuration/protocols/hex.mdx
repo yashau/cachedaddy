@@ -1,0 +1,26 @@
+---
+title: Hex cache keys
+description: The configuration keys of a cache with type "hex", which serves a Hex repository such as Hex.pm.
+---
+
+These are the keys of a `[[cache]]` with `type = "hex"`, besides the [common keys](/reference/configuration/caches). Every key is optional: an empty section caches Hex.pm. How to point Mix and rebar3 at it is in [Hex](/ecosystems/hex).
+
+## Keys
+
+| Key | Type | Default | Meaning |
+| --- | --- | --- | --- |
+| `upstream` | string | `"https://repo.hex.pm"` | The repository's URL. Its registry is `<upstream>/packages/<name>`, its tarballs `<upstream>/tarballs/<file>`. Must be `http://` or `https://` with a host and an optional path; no query, fragment or credentials (put credentials in `fetch.headers`). A trailing `/` is dropped. |
+| `builds_upstream` | string | `"https://builds.hex.pm"` | Where `/installs/` paths are fetched from: the Hex and rebar3 builds that `mix local.hex` and `mix local.rebar` install. Same rules as `upstream`. |
+| `package_ttl` | duration | `"1m"` | How long a package's `/packages/<name>` is fresh before it is revalidated. It bounds how late a new release shows. Keep it well below a day: Hex.pm signs, in each answer's `x-hex-freshness`, that a registry file is current for about a day. |
+| `index_ttl` | duration | `"5m"` | How long `/names`, `/versions`, `/keys/*`, `/public_key`, documentation tarballs and `/installs/` lists are fresh before they are revalidated. |
+| `negative_ttl` | duration | `"1m"` | How long an upstream 404 or 410 is remembered. The cache's `fetch.negative_ttl` overrides it. |
+
+## Example
+
+```toml
+[[cache]]
+name = "hex"
+type = "hex"
+hosts = ["hex.example.org"]
+package_ttl = "2m"
+```

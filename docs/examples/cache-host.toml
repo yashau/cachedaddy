@@ -2,7 +2,7 @@
 # one wildcard (*.cache.example.org), one ACME certificate for all of them through a delegated
 # challenge zone, HTTPS everywhere and plain HTTP for apt alone. Filesystem blobs, redb metadata.
 # `cachedaddy check-config --config docs/examples/cache-host.toml` prints it resolved.
-# The reference is design.md; each cache type has its own example beside this one.
+# The reference is the docs; each cache type has its own example beside this one.
 #
 # DNS: one wildcard record, *.cache.example.org, pointing at this host (DNS only, no CDN in
 # front), and the challenge CNAME below. Clients are pointed at the caches by environment
@@ -20,7 +20,7 @@ contact = ["mailto:ops@example.org"]
 
 # One certificate for the apex and every cache's name. The name and its wildcard share one
 # challenge name, _acme-challenge.cache.example.org, which is a CNAME into a separate small zone
-# that holds nothing but challenge records (design.md, "Delegating _acme-challenge"):
+# that holds nothing but challenge records (the docs, "Delegating _acme-challenge"):
 #   _acme-challenge.cache.example.org.  CNAME  cache.challenges.example.net.
 # The core follows the CNAME (`follow_cname`, on by default) and writes the TXT record at the
 # target, so the DNS token below needs that zone alone. A leaked token can at most have a
@@ -63,7 +63,7 @@ allow = ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "127.0.0.0/8", "::1/12
 [[cache]]
 name = "oci"
 type = "oci"
-# A second, shorter name for the same cache (design.md, R16): extra names serve it alike, and
+# A second, shorter name for the same cache (the docs, R16): extra names serve it alike, and
 # documents it rewrites name the host the client used. Also how a cache keeps answering on a
 # name it is moving away from, until the access log shows nobody asks for it.
 hosts = ["oci.cache.example.org", "registry.cache.example.org"]
@@ -195,7 +195,7 @@ upstream = "https://dl-cdn.alpinelinux.org/alpine"
 
 # GitHub Actions' cache (actions/cache, setup-* and BuildKit's type=gha), at the root of its own
 # name, for self-hosted runners patched to read ACTIONS_RESULTS_URL=https://actions.cache.example.org/
-# (design.md, "GitHub Actions cache"). Its data cannot be fetched again, so it has its own size
+# (the docs, "GitHub Actions cache"). Its data cannot be fetched again, so it has its own size
 # outside any global budget. Self-hosted CI writes far more than GitHub's own 10 GB a repository
 # assumes: sized for a few hundred GB written a week, kept 30 days unused.
 [[cache]]
@@ -287,7 +287,7 @@ rules = [
 max_idle = "30d"
 
 # Helm's binaries (get.helm.sh), through mise's URL replacements. Charts are another type
-# (design.md, "Helm chart repositories").
+# (the docs, "Helm chart repositories").
 [[cache]]
 name = "helm"
 type = "http"

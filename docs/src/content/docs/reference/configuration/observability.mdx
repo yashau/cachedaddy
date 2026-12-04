@@ -1,0 +1,135 @@
+---
+title: Observability keys
+description: The keys of [log], [admin], [stats] and the [[exporter]] plugins otlp, loki and sentry.
+sidebar:
+  order: 9
+---
+
+This page covers logs, the admin listener, the stats history and the exporters. What they emit is in the [metrics reference](/reference/metrics). See [observability](/operations/observability), [log levels](/operations/log-levels), [exporters](/operations/exporters) and [stats history](/operations/stats-history).
+
+## log
+
+`[log]`: logs to standard output. A reload applies `level` only; `format` and `access` need a restart.
+
+| Key | Type | Default | Meaning |
+|---|---|---|---|
+| `format` | string | `"json"` | `json` (one JSON object per line) or `pretty` (multi-line, for people). `serve --log-format` overrides it. |
+| `level` | string | `"info"` | A mode: `error`, `warning` (or `warn`), `info`, `debug`, or `trace` for developers; `off` also works. Or, an advanced use, `tracing` filter directives such as `info,cachedaddy::fetch=debug`. `serve --log-level` overrides it, also on a reload. |
+| `access` | boolean | `true` | Whether stdout gets the access lines (target `cachedaddy::access`) the level shows: all at `info`, failed and 4xx requests' at `warning`, failed ones' at `error`. |
+
+## admin
+
+`[admin]`: the listener for health checks, `/metrics` and the stats API, never a client listener. A change needs a restart; a reload rebuilds the schemes `auth` names (so a rotated secret applies). Its API is in the [admin API reference](/reference/admin-api).
+
+| Key | Type | Default | Meaning |
+|---|---|---|---|
+| `address` | address | `"127.0.0.1:9464"` | Where it listens; local only by default. Not a client listener's address. |
+| `allow` | array of address prefixes | `[]` (all) | Client address prefixes allowed. |
+| `auth` | array of names | `[]` | The `[[auth]]` schemes whose principals may read `/metrics` and the stats API. Empty leaves them to `allow` alone. The probes never need credentials. |
+| `auth_failures.max` | integer | `10` | Refused credentials an address may send at once. At least 1. |
+| `auth_failures.per` | duration | `"1m"` | The time in which `max` refusals refill. Longer than 0. |
+
+## stats
+
+`[stats]`: the stats history the admin listener's `/stats` serves. Restart to change.
+
+| Key | Type | Default | Meaning |
+|---|---|---|---|
+| `interval` | duration | `"60s"` | How often the counts kept in memory are added to the metadata store, in one transaction; also at every bucket's end and at shutdown. At least `1s`. |
+| `hourly_retention` | duration | `"7d"` | How long hourly buckets are kept. At least `bucket`. |
+| `daily_retention` | duration | `"90d"` | How long daily buckets are kept. At least `bucket`. |
+| `max_groups` | integer | `1000` | The most stats groups a cache counts on their own in one hourly bucket; the rest count together as `~other`. At least 1. |
+| `clients` | table of arrays of address prefixes | `{}` | Named client address prefixes, each counted on its own: `clients = { ci = ["10.1.0.0/16"] }`. A client in several counts under the longest prefix. Names are 1 to 64 printable characters; each lists at least one prefix. |
+| `bucket` | duration | `"1h"` | The length of an "hour"; a day is 24 of them. Shorter only to watch buckets roll over in a test. It must divide an hour into whole seconds. |
+
+## exporter
+
+`[[exporter]]`: ships telemetry to a collector. Nothing leaves the machine unless one is configured. Restart to change.
+
+### Keys every exporter takes
+
+The core reads these; every other key is the plugin's.
+
+| Key | Type | Default | Meaning |
+|---|---|---|---|
+| `name` | name | the `type` | Unique among exporters. |
+| `type` | string | required | `otlp`, `loki` or `sentry`. |
+| `queue_size` | integer | `2048` | Signals held per signal (logs, spans, metric collections) while they wait to be sent; past it new ones are dropped and counted. At least 1. |
+| `batch_size` | integer | `512` | Signals sent per batch at most. At least 1. |
+| `batch_interval` | duration | `"5s"` | How long a signal may wait for its batch to fill. Longer than 0. |
+| `timeout` | duration | `"10s"` | How long one push may take, from connecting to the end of the answer. Longer than 0. |
+| `ca_file` | path | none | PEM certificates trusted for an `https` endpoint besides the built-in Mozilla roots. An absolute path. |
+| `access` | string | `"errors"` | Which access lines it ships: `errors` (5xx, `client_gone`, a body that did not go out whole, and with `access_slow` the slow ones), `all` (thinned by `access_sample`; errors always go) or `none`. Lines left out are counted in `cachedaddy.exporter.access_filtered`. |
+| `access_sample` | number | `1.0` | With `access = "all"`, the share of requests whose line is shipped, from 0.0 to 1.0, by trace id. |
+| `access_slow` | duration | none | A request taking at least this long counts as an error for `access`. Longer than 0. |
+
+### otlp
+
+`type = "otlp"`: OpenTelemetry traces, metrics and logs.
+
+| Key | Type | Default | Meaning |
+|---|---|---|---|
+| `endpoint` | string | `OTEL_EXPORTER_OTLP_ENDPOINT`, else `http://localhost:4318` (`:4317` for gRPC) | The collector's base URL, `http` or `https`. HTTP appends `/v1/traces`, `/v1/metrics`, `/v1/logs`; gRPC the service paths. |
+| `protocol` | string | `OTEL_EXPORTER_OTLP_PROTOCOL`, else `"http/protobuf"` | `http/protobuf` or `grpc`. |
+| `headers` | table of secrets | `OTEL_EXPORTER_OTLP_HEADERS` | Header fields sent with every push, such as `authorization`; each also as `<name>_file`. |
+| `compression` | string | `"none"` | `none` or `gzip`. |
+| `signals` | array of strings | `["traces", "metrics", "logs"]` | What it ships: any of `traces`, `metrics`, `logs`. |
+| `log_level` | string | `"info"` | Log lines at this level or more severe: `error`, `warn`, `info`, `debug`, `trace`. `[log] level` filters first. |
+| `sample_ratio` | number | `1.0` | The share of traces kept, from 0.0 to 1.0. |
+| `parent_based` | boolean | `true` | A trace the client started follows its `traceparent`'s sampled flag instead of `sample_ratio`. |
+| `metrics_interval` | duration | `"60s"` | How often the metrics are collected and pushed. |
+| `resource` | table of strings | `{}` | Resource attributes, such as `"service.instance.id"`, over the defaults (`service.name` `cachedaddy`, `service.version`, `host.name`). |
+
+### loki
+
+`type = "loki"`: log lines to Grafana Loki.
+
+| Key | Type | Default | Meaning |
+|---|---|---|---|
+| `url` | string | required | Loki's base URL, `http` or `https`, such as `http://loki.example.org:3100`; `/loki/api/v1/push` is appended. |
+| `tenant` | string | none | The tenant, sent as `X-Scope-OrgID`, for a multi-tenant Loki. |
+| `headers` | table of secrets | `{}` | Header fields sent with every push, such as `authorization`; each also as `<name>_file`. |
+| `labels` | table of strings | `{}` | Stream labels besides `service_name` (`cachedaddy` unless given here) and `level`: a few values that never change per line. Names are letters, digits and `_`, not starting with a digit; `level` and `__` names are reserved. |
+| `level` | string | `"info"` | Lines at this level or more severe: `error`, `warn`, `info`, `debug`, `trace`. |
+| `compression` | string | `"none"` | `none` or `gzip`. |
+
+### sentry
+
+`type = "sentry"`: errors and panics to Sentry.
+
+| Key | Type | Default | Meaning |
+|---|---|---|---|
+| `dsn` | secret | required | The project's DSN, `https://<key>@<host>/<project>`; or `dsn_file`. |
+| `environment` | string | none | The environment events are filed under, such as `production`. |
+| `release` | string | `cachedaddy@<version>` | The release. |
+| `server_name` | string | the host's name | The server name. |
+| `level` | string | `"error"` | The least severe lines sent: `error` or `warn`. |
+| `sample_rate` | number | `1.0` | The share of events sent, from 0.0 to 1.0; panics are always sent. |
+
+## Example
+
+```toml
+[log]
+format = "json"
+level = "info"
+
+[admin]
+address = "0.0.0.0:9464"
+allow = ["10.0.0.0/8"]
+
+[stats.clients]
+ci = ["10.1.0.0/16"]
+
+[[exporter]]
+type = "otlp"
+endpoint = "https://otel.example.org:4318"
+signals = ["traces", "metrics"]
+sample_ratio = 0.1
+
+[[exporter]]
+type = "loki"
+url = "https://loki.example.org"
+labels = { env = "prod" }
+access = "all"
+access_sample = 0.05
+```

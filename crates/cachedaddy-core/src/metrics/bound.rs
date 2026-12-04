@@ -3,7 +3,7 @@
 //! OpenTelemetry has no observable histogram, so the durations cannot be tallied per thread and
 //! read at collection like the counts ([`super::tally`]). A plain `record` builds the attributes,
 //! hashes them, takes the histogram's shared read lock and looks the set up, on each request.
-//! A bound handle (opentelemetry's `experimental_metrics_bound_instruments`, design.md, *Metrics
+//! A bound handle (opentelemetry's `experimental_metrics_bound_instruments`, the docs, *Metrics
 //! on the hot path*) has done all of that once; each thread keeps the handles it has used, found
 //! by a key of small values the request already has. Everything bound-specific is in this module,
 //! so a fallback to plain `record` with a cached attribute set changes only it.

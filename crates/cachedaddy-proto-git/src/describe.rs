@@ -1,4 +1,4 @@
-//! How clients use a git cache (design.md, *git*). The setting rewrites the server's URLs to
+//! How clients use a git cache (the docs, *git*). The setting rewrites the server's URLs to
 //! the cache's, so it names the server: the one upstream a client already uses.
 
 use cachedaddy_api::{ApiPath, ClientBase, ClientSetting, Description, Method};
@@ -8,7 +8,7 @@ pub(crate) fn describe(server: &str, base: &ClientBase) -> Description {
     let server = server.trim_end_matches('/');
     Description {
         title: "git server mirror (read-only, with Git LFS)".to_owned(),
-        reference: "git",
+        reference: "ecosystems/git",
         clients: vec![
             ClientSetting::new(
                 "git",

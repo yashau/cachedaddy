@@ -1,6 +1,6 @@
 //! The PostgreSQL metadata store, shared by replicas: `type = "postgres"`.
 //!
-//! The tables (`migrations/`, and docs/design.md) live in one schema of one database: entries,
+//! The tables (`migrations/`, and the docs) live in one schema of one database: entries,
 //! blob records with their reference counts, the per-cache counts behind `cache_size`, sharded
 //! size counters, the coordinator's lease table, state documents (ACME), the stats history and the
 //! request budgets the replicas count together. Each [`MetadataStore`] call is one transaction,

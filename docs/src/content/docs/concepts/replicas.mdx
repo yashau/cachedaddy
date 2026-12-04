@@ -1,0 +1,133 @@
+---
+title: "Coalescing and replicas"
+description: "One fetch per key in a process and across replicas: leases in PostgreSQL, and streaming between replicas."
+sidebar:
+  order: 7
+---
+
+- **In-process, always.** A map from key to the in-flight fetch. The first request starts it;
+  others subscribe and read the spool from the start, following a watermark of bytes written.
+  A failed fetch fails its waiters; none is retried behind the client's back (R17). The
+  cancellation rules are in [*The fetcher*](/concepts/fetcher/overview).
+- **Across replicas.** `[coordination] type = "postgres"` (`cachedaddy-coord-pg`): leases in the
+  metadata schema's `leases` table, one row per key being fetched (and, for eviction across
+  replicas, one per blob being committed or swept, one per long read, and one for the sweep:
+  [*Eviction*](/concepts/eviction/overview), [*Across replicas*](/concepts/eviction/replicas); their rows have the cache `""`, which no cache can be named,
+  and the key `blob/<hex>`, `read/<hex>` with the reader as the part, or `sweep`). A lease table is used rather
+  than advisory locks, because an advisory lock belongs to one session, and a pooled connection is
+  not one fetch's. Every decision is one statement, judged by the database's clock
+  (`clock_timestamp()`), never a replica's:
+  - *acquire* inserts the key's row, or takes over a row whose `expires_at` has passed, with a new
+    fencing token from the `lease_tokens` sequence (so larger than any earlier grant's), the
+    owner other replicas are told (`owner`, default the holder) and the holder (host name,
+    process id, start time); a live row is answered as held, naming its owner;
+  - *renew* moves `expires_at` on for the row with the lease's key **and token**;
+  - *release* deletes the row with the lease's key and token.
+
+  A holder is told how long its lease has left, which it turns into a time on its own clock when
+  the answer arrives, so a replica's clock skew only moves when it renews, never who holds a
+  lease. **Fencing:** once a lapsed lease is taken over the row has a larger token, so the old
+  holder's renewal finds nothing (it learns it lost; its fetch carries on and commits, harmlessly:
+  the same bytes under the same digest) and its release deletes nothing, however stale the lease
+  it names; a lapsed lease nobody took over still has its token and renews. The fetcher keeps the
+  latest renewal and releases it when the fetch ends, also when the fetch is stopped at the end
+  of a shutdown's grace (from a task of its own, which the shutdown waits for up to 5 s), so other
+  replicas never wait for a stopped fetch's lease to lapse. Leases that lapsed more than an hour
+  ago are deleted when a coordinator starts. `lease` (default `30s`, at least `1s`) and `owner`
+  are the section's keys besides the connection's, which are `[metadata] type = "postgres"`'s
+  (normally the same database and schema; they are given again, since each section configures
+  its own plugin). The in-process coordinator (`type = "in-process"`, the default) keeps the same
+  tokens in memory.
+
+  A replica that finds a live lease streams the object from the owner's internal listener while
+  it is in flight, when both run one (*Streaming between replicas*, below). Otherwise, or when
+  that fails before a body starts, the fetch waits: it asks for the
+  lease again (after 50 ms, doubling to 1 s) until the owner releases it (after its commit) or it
+  lapses, then holds it, and if the metadata store has an entry for the key that the plan accepts
+  (and newer than the stale one it would have revalidated) serves that from the shared blob store
+  (result `coalesced`) and releases; otherwise (the owner failed, or died) it fetches itself. So a
+  key is fetched once across replicas and its clients get the same bytes, never a 503 for it; they
+  wait for the whole fetch on the other replica before their first byte (measured: 26.7 s for a
+  512 MiB object at 25 MB/s, the whole download plus the commit's upload). Tested on the test VMs:
+  two instances sharing PostgreSQL and an S3 bucket, 32 clients on each for one cold 256 MiB file,
+  one upstream fetch, 64 identical bodies; before this, the second instance's 32 clients all got
+  503 ("&lt;owner> is fetching this already; try again").
+- **Streaming between replicas** (`[internal]`, off unless configured; refused unless
+  `[coordination] type = "postgres"`). Each replica runs an internal listener, never a client
+  listener, and its fetch leases name it: `[internal]` sets the PostgreSQL coordinator's `owner`
+  to `http://<advertise>` (`https://` with `[internal.tls]`), and `[coordination] owner` is then
+  refused, so there is one source for the address. `advertise` is the `host:port` other replicas
+  dial (default `address` unless that is a wildcard): on Kubernetes the pod IP, or the pod's name
+  under a headless Service (the Helm chart sets either from the downward API). The coordinator
+  is the discovery: no membership list, no DNS lookup of peers; a lease names exactly the replica
+  fetching the key, and only for as long as it does.
+
+  *The waiting side.* On `Held { owner }`, a fetch whose replica runs an internal listener sends
+  `GET /internal/v1/flights/<cache>/<hex of the key>` to the owner, once per owner, and on a
+  `200` streams the answer into a spool and flight of its own, so its own clients coalesce on it
+  in process as on any fetch (one stream per replica per key) and read it as it lands (ranges
+  included). It verifies the body as a fetch from upstream would: the length upstream declared,
+  every digest the plan, the request and upstream's fields name plus the digests the holder
+  verifies against, and the SHA-256 the holder appends after the body; a mismatch aborts every
+  client's body (`cachedaddy.verification_failures`). It never commits: the holder does, and
+  later requests are hits from the shared stores. If the owner names no endpoint (a replica
+  without `[internal]`), cannot be reached (connect or head within the cache's `connect_timeout`
+  plus `response_timeout`), refuses (`401`), or has no body in flight (`404`: none, a 304, a
+  failure, a rewritten document, which commits before serving), the fetch falls back to waiting
+  for the commit as above, counted in `cachedaddy.replica.fallbacks` by `reason`
+  (`no_endpoint`, `unreachable`, `refused`, `not_in_flight`). If the holder dies or its fetch
+  fails mid-stream, the stream breaks off and the waiting clients' bodies are cut, exactly as an
+  in-process waiter's are (R17: no retry behind a client's back, no resume from upstream); the
+  next request finds the lease released (or lapsed within `lease`) and fetches.
+  `cachedaddy.replica.streams` counts streams by `result` (`complete`, `cut`).
+
+  *The holder* answers from the fetch in its in-flight map: it waits until the fetch has an
+  answer, and for a body sends `200` with only what the waiting side needs: the fields an entry
+  stores (`content-type`, `content-encoding` and the rest of *Tee and commit*'s list, the
+  protocol's own, the validators), `x-cachedaddy-length` (upstream's length) and
+  `x-cachedaddy-checksums` (the digests known when the body starts, in hex; those of checksum
+  documents still being read then are checked by the holder alone), then the spool from byte 0,
+  read as an in-process waiter reads it: the last byte goes out only once the holder's own verification passed, so a body it refuses
+  reaches the other replica as a broken stream, never a complete one; then the body's SHA-256
+  (32 bytes). Chunked, HTTP/1.1. No upstream credential (the cache's `fetch.headers`, a token) and
+  nothing of upstream's other fields (a cookie) is sent; the request carries nothing of the
+  client's (no credential, no header), only the cache and the key.
+
+  *Authentication* is a signature with the cluster's shared secret (`secret`, at least 32 bytes,
+  from `secret_file` or `CACHEDADDY_INTERNAL__SECRET`): HMAC-SHA256 over a version tag and,
+  length-prefixed, the method, the path, the holder's advertised address, the cache, the key, the
+  time (Unix seconds) and a 128-bit random nonce, sent as `x-cachedaddy-time`,
+  `x-cachedaddy-nonce` and `x-cachedaddy-signature`. The holder checks the signature (in constant
+  time) with `secret` and with `rotating_secret`, if set (signatures are made with `secret`
+  alone: rotate by setting the new secret as `rotating_secret` everywhere, then swapping the two,
+  then removing it), then the time within `window` (default `30s`) of its own clock, then that it
+  has not seen the nonce within twice the window (at most 100 000 remembered; past that it
+  answers `401 busy`, and the other replica falls back). Signing the holder's address means a
+  captured request cannot be replayed to another replica either. Refusals are `401`, logged with
+  the peer, and counted in `cachedaddy.replica.refusals` by `reason` (`malformed`, `signature`,
+  `expired`, `replayed`, `busy`). The bytes are objects the cache serves to any allowed client, so
+  plain HTTP on the internal network is the default; `[internal.tls]` adds TLS from files (`cert`,
+  `key`), verifying peers by `ca_file` (default the Mozilla roots) and `server_name` (for
+  certificates that do not name pod IPs). `allow` narrows the peers by address, as on any
+  listener. mTLS could be added; it is not built.
+
+  *Shutdown.* The internal listener keeps serving through the drain while this replica's fetches
+  run to their commits, and stops after them, within what is left of `shutdown.grace` (at least a
+  second); a stream still open past that is cut.
+
+  ```toml
+  [internal]
+  address = "0.0.0.0:9465"
+  advertise = "10.0.0.5:9465"      # default: address, unless a wildcard
+  secret_file = "/run/credentials/cachedaddy.service/internal"   # or CACHEDADDY_INTERNAL__SECRET
+  # rotating_secret_file = "..."   # accepted, never signed with
+  # window = "30s"
+  # allow = ["10.0.0.0/24"]
+  # [internal.tls]
+  # cert = "/etc/cachedaddy/internal.pem"
+  # key = "/etc/cachedaddy/internal.key"
+  # ca_file = "/etc/cachedaddy/internal-ca.pem"
+  # server_name = "cachedaddy-internal"
+  ```
+- **Consistent-hash routing** at the load balancer is an optional optimisation: when it sends one
+  key to one replica, the lease is uncontended. Nothing depends on it.

@@ -1,0 +1,27 @@
+---
+title: NuGet cache keys
+description: The configuration keys of a cache with type "nuget", which serves a NuGet v3 feed.
+---
+
+These are the keys of a `[[cache]]` with `type = "nuget"`, besides the [common keys](/reference/configuration/caches). Every key is optional: an empty section caches nuget.org. How to point `dotnet` and `nuget` at it is in [NuGet](/ecosystems/nuget).
+
+## Keys
+
+| Key | Type | Default | Meaning |
+| --- | --- | --- | --- |
+| `upstream` | string | `"https://api.nuget.org/v3/index.json"` | The feed's service index URL, as a `nuget.config` source names it. Must be `http://` or `https://` with a host and a path naming the index (a bare host is refused); no query, fragment or credentials (put credentials in `fetch.headers`). |
+| `resource_hosts` | array of strings | `["*.nuget.org"]` when `upstream` is on `api.nuget.org`, else `[]` | Hosts, besides the service index's own, whose resources the cache serves when the feed's documents name them. Each is an exact host name or `*.<domain>` for any name below it: lowercase letters, digits and `-`, no port, scheme or path. A resource on any other host is left pointing there. |
+| `index_ttl` | duration | `"1h"` | How long the service index is fresh before it is revalidated. |
+| `metadata_ttl` | duration | `"10m"` | How long version lists, registration documents and vulnerability data are fresh. A version published upstream shows at most this late. |
+| `negative_ttl` | duration | `"1m"` | How long an upstream 404 or 410 is remembered. The cache's `fetch.negative_ttl` overrides it. |
+| `verify_blob_sha512` | boolean | `true` | Whether a `.nupkg` is verified against the SHA-512 its answer names in an `x-ms-meta-sha512` field, as nuget.org's package storage sends it. An answer without the field is stored unverified. |
+
+## Example
+
+```toml
+[[cache]]
+name = "nuget"
+type = "nuget"
+hosts = ["nuget.example.org"]
+upstream = "https://api.nuget.org/v3/index.json"
+```

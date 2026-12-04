@@ -1,4 +1,4 @@
-//! Compressible documents (design.md, *Compression*): fetched in whatever coding upstream
+//! Compressible documents (the docs, *Compression*): fetched in whatever coding upstream
 //! chooses, stored as sent, the other codings derived once as variants, and each client served
 //! the best it accepts, or the document decoded as it streams.
 //!

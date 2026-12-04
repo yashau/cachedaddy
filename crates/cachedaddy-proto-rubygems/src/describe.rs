@@ -1,4 +1,4 @@
-//! How clients use a `RubyGems` cache (design.md, *`RubyGems`*).
+//! How clients use a `RubyGems` cache (the docs, *`RubyGems`*).
 
 use cachedaddy_api::{ApiPath, ClientBase, ClientSetting, Description};
 
@@ -6,7 +6,7 @@ pub(crate) fn describe(base: &ClientBase) -> Description {
     let url = format!("{}/", base.url());
     Description {
         title: "RubyGems gem server (compact index)".to_owned(),
-        reference: "rubygems",
+        reference: "ecosystems/rubygems",
         clients: vec![
             ClientSetting::new(
                 "Bundler",

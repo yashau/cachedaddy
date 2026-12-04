@@ -1,4 +1,4 @@
-//! How clients use an apk cache (design.md, *apk*).
+//! How clients use an apk cache (the docs, *apk*).
 
 use cachedaddy_api::{ApiPath, ClientBase, ClientSetting, Description};
 
@@ -32,7 +32,7 @@ pub(crate) fn describe(config: &ApkConfig, base: &ClientBase) -> Description {
     }
     Description {
         title: "Alpine apk repository mirror".to_owned(),
-        reference: "apk",
+        reference: "ecosystems/apk",
         clients,
         credentials: Vec::new(),
         paths,

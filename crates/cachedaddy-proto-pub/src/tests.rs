@@ -323,7 +323,7 @@ fn negative_ttl_and_description_come_from_the_settings() {
     assert_eq!(cache.negative_ttl(), Duration::from_secs(5));
     let base = ClientBase::new("https", "cache.example.org", "/pub");
     let description = cache.describe(&base);
-    assert_eq!(description.reference, "pub");
+    assert_eq!(description.reference, "ecosystems/pub");
     assert!(
         description
             .clients

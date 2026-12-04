@@ -1,4 +1,4 @@
-//! A cache's `fetch.upstreams` entries' request budgets (design.md, *Upstreams that ask the
+//! A cache's `fetch.upstreams` entries' request budgets (the docs, *Upstreams that ask the
 //! cache to slow down*), and the checks of the entries and of `user_agent_suffix`.
 
 use std::time::Duration;
@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{Fetch, UpstreamSettings, prefix_problem};
 
-/// A request budget in a cache's `fetch.upstreams` (design.md, *Upstreams that ask the cache to
+/// A request budget in a cache's `fetch.upstreams` (the docs, *Upstreams that ask the cache to
 /// slow down*).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
