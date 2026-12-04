@@ -571,3 +571,37 @@ fn a_denylist_reads_a_manifests_repository_and_tag_or_digest() {
         "docker.io/library/alpine"
     );
 }
+
+/// brew points bottle downloads at `HOMEBREW_ARTIFACT_DOMAIN`: the cache's URL when ghcr.io is
+/// its default registry, or `<url>/v2/ghcr.io` for a cache at the root of its name (brew then
+/// swaps only `https://ghcr.io/v2` for it). Under a path prefix, ghcr.io only as a named
+/// registry cannot serve brew, so nothing is offered.
+#[test]
+fn homebrew_is_offered_the_artifact_domain_that_reaches_ghcr() {
+    let homebrew = |oci: &Oci, prefix: &str| -> Vec<String> {
+        let base = cachedaddy_api::ClientBase::new("https", "cache.example.org", prefix);
+        oci.describe(&base)
+            .clients
+            .into_iter()
+            .filter(|client| client.client.starts_with("Homebrew"))
+            .map(|client| client.setting)
+            .collect()
+    };
+    let ghcr = cache("default_registry = 'ghcr.io'");
+    assert_eq!(
+        homebrew(&ghcr, "/"),
+        ["HOMEBREW_ARTIFACT_DOMAIN=https://cache.example.org"]
+    );
+    assert_eq!(
+        homebrew(&ghcr, "/homebrew"),
+        ["HOMEBREW_ARTIFACT_DOMAIN=https://cache.example.org/homebrew"]
+    );
+    let hub = cache("");
+    assert_eq!(
+        homebrew(&hub, "/"),
+        ["HOMEBREW_ARTIFACT_DOMAIN=https://cache.example.org/v2/ghcr.io"]
+    );
+    assert_eq!(homebrew(&hub, "/oci"), Vec::<String>::new());
+    let without = cache("[registries.'docker.io']");
+    assert_eq!(homebrew(&without, "/"), Vec::<String>::new());
+}
