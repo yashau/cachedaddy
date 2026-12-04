@@ -18,7 +18,7 @@
 
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
@@ -48,6 +48,9 @@ pub(crate) struct Reservations {
     started: AtomicU64,
     passes: AtomicU64,
     passed: Notify,
+    /// The last pass was short of room and could not free all it lacked: no orphan it may
+    /// delete is left, so waiting for another pass would not help.
+    stuck: AtomicBool,
 }
 
 impl Reservations {
@@ -81,7 +84,13 @@ impl Reservations {
 
     /// The evictor started a pass; it counts every byte reserved before this.
     pub(crate) fn starting(&self) {
+        self.stuck.store(false, Ordering::Release);
         self.started.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// The pass's sweep was short of room and freed less than it lacked.
+    pub(crate) fn set_stuck(&self) {
+        self.stuck.store(true, Ordering::Release);
     }
 
     /// The evictor finished a pass.
@@ -114,6 +123,31 @@ impl Reservations {
             }
         };
         let _ = tokio::time::timeout(limit, wait).await;
+    }
+
+    /// Waits for room as `fits` sees it: while it does not fit, wakes the evictor (`wake`) and
+    /// waits for a pass that started after the check, which counts what the caller reserved,
+    /// then checks again. Other writers reserve while a pass frees room for the ones it counted,
+    /// so one pass may not be enough; `false` once `limit` has passed, or once a pass could not
+    /// free all it lacked (the next would not either).
+    pub(crate) async fn room<F, Fits>(&self, wake: &Notify, limit: Duration, mut fits: F) -> bool
+    where
+        F: FnMut() -> Fits,
+        Fits: Future<Output = bool>,
+    {
+        let deadline = tokio::time::Instant::now() + limit;
+        loop {
+            if fits().await {
+                return true;
+            }
+            let seen = self.started();
+            wake.notify_one();
+            let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+            self.pass_after(seen, left).await;
+            if self.passes() <= seen || self.stuck.load(Ordering::Acquire) {
+                return fits().await;
+            }
+        }
     }
 
     /// Reserves `bytes` on `disk`.
@@ -261,5 +295,53 @@ mod tests {
             .await
             .expect("the next pass's end answers it")
             .unwrap();
+    }
+
+    /// Writers reserve while a pass frees room for those it counted, so a writer still short
+    /// after a pass that freed all it lacked waits for another; once a pass could not, it gives
+    /// up at once rather than at its limit.
+    #[tokio::test]
+    async fn a_writer_waits_for_passes_while_they_free_room_and_not_once_they_cannot() {
+        let reservations = Arc::new(Reservations::default());
+        let fits = Arc::new(AtomicBool::new(false));
+        let writer = |reservations: &Arc<Reservations>, fits: &Arc<AtomicBool>| {
+            let (reservations, fits) = (Arc::clone(reservations), Arc::clone(fits));
+            tokio::spawn(async move {
+                let wake = Notify::new();
+                let check = || std::future::ready(fits.load(Ordering::SeqCst));
+                reservations
+                    .room(&wake, Duration::from_secs(60), check)
+                    .await
+            })
+        };
+        let settle = async || {
+            for _ in 0..10 {
+                tokio::task::yield_now().await;
+            }
+        };
+        let waiting = writer(&reservations, &fits);
+        settle().await;
+        // A pass that freed what it lacked, and still no room: others reserved meanwhile.
+        reservations.starting();
+        reservations.passed();
+        settle().await;
+        assert!(!waiting.is_finished(), "refused after one pass");
+        fits.store(true, Ordering::SeqCst);
+        reservations.starting();
+        reservations.passed();
+        assert!(waiting.await.unwrap(), "room after the second pass");
+
+        fits.store(false, Ordering::SeqCst);
+        let refused = writer(&reservations, &fits);
+        settle().await;
+        reservations.starting();
+        reservations.set_stuck();
+        reservations.passed();
+        let answer = tokio::time::timeout(Duration::from_secs(5), refused).await;
+        assert!(
+            !answer
+                .expect("refused once a pass could not free enough")
+                .unwrap()
+        );
     }
 }

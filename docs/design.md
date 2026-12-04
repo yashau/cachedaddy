@@ -1657,9 +1657,12 @@ the rest when the write ends. With that:
 - **The sweep counts reservations as used.** Its shortfall is `free_space_low` less (free space
   less what is reserved), so short of room it frees orphans for writes still to come.
 - **A write that would leave less than the mark free waits for one pass.** It wakes the evictor and
-  waits (at most 30 s) for a pass that started after it reserved, whose sweep has counted it (a
-  pass already running may have measured the room without it; on a load run, ending such a pass
-  released two writers short by a few megabytes). If there is still not room above the
+  waits for a pass that started after it reserved, whose sweep has counted it (a pass already
+  running may have measured the room without it). Other writers reserve while that pass frees
+  room for the ones it counted, so while passes free all they lack the writer checks and waits
+  again, at most 30 s in all; a pass that could not free all it lacked (no orphan left that it may
+  delete) ends the wait at once. On a load run, refusing after a single pass turned away two
+  writers short by a few megabytes, beside tens of gigabytes of orphans. If there is still not room above the
   mark, the write is refused before its first byte: not stored, logged at WARN, counted in
   `cachedaddy.writes_refused` (by `stage`), and the evictor runs its full-disk round, as a write
   that found the disk full would have had it do. No write fails part-way, and no other write fails

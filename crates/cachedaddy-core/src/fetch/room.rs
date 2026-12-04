@@ -108,20 +108,15 @@ impl Inner {
     ) -> Option<Reservation> {
         let reserved = &self.pins.reserved;
         let held = reserved.reserve(Disk::Blob, size);
-        let room = |space: Option<Space>| {
+        let room = || async {
+            let space = self.blob.space().await.ok().flatten();
             space.is_none_or(|space| fits(space, reserved.blob(), reserved.mark()))
         };
-        if room(self.blob.space().await.ok().flatten()) {
-            return Some(held);
-        }
-        let seen = reserved.started();
-        self.pins.wake.notify_one();
-        reserved.pass_after(seen, ROOM_WAIT).await;
-        let space = self.blob.space().await.ok().flatten();
-        if room(space) {
+        if reserved.room(&self.pins.wake, ROOM_WAIT, room).await {
             return Some(held);
         }
         drop(held);
+        let space = self.blob.space().await.ok().flatten();
         let available = space.map_or(0, |space| space.available);
         self.no_room(route, stage, size, available);
         // As a write that found the disk full would: the next pass runs the full-disk round.

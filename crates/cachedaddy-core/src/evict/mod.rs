@@ -753,6 +753,9 @@ impl Inner {
                 break;
             }
         }
+        if short.is_some_and(|short| short.trigger == "free-space" && swept.freed < short.bytes) {
+            self.pins.reserved.set_stuck();
+        }
         self.record_sweep(now, short, &swept);
         Ok(swept)
     }
