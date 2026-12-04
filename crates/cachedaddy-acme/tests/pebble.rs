@@ -40,7 +40,7 @@ fn pebble_binary() -> Option<PathBuf> {
 }
 
 fn provider() -> Arc<rustls::crypto::CryptoProvider> {
-    Arc::new(rustls::crypto::ring::default_provider())
+    Arc::new(rustls::crypto::aws_lc_rs::default_provider())
 }
 
 /// One Pebble test at a time. Pebble cannot report a port it chose itself, so the harness picks

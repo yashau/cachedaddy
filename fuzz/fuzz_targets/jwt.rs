@@ -14,10 +14,10 @@ use std::sync::LazyLock;
 use std::time::{Duration, UNIX_EPOCH};
 
 use arbitrary::Arbitrary;
+use aws_lc_rs::signature::{Ed25519KeyPair, KeyPair as _};
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use cachedaddy_jwt::jws::{self, Algorithm, Key, Rules};
-use ring::signature::{Ed25519KeyPair, KeyPair as _};
 use serde_json::{Map, Value, json};
 
 const ISSUER: &str = "https://issuer.example.org";
