@@ -1,6 +1,7 @@
 //! Names from configuration, and the cache key a protocol derives from a request.
 
 use std::fmt;
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
@@ -30,12 +31,14 @@ fn check_name(name: &str) -> Result<(), InvalidName> {
     }
 }
 
+/// A name is shared, not copied: a cache's name goes into the key of every entry a request looks
+/// up, so a clone is a count, not an allocation.
 macro_rules! name_type {
     ($(#[$doc:meta])* $ty:ident) => {
         $(#[$doc])*
         #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
         #[serde(try_from = "String", into = "String")]
-        pub struct $ty(String);
+        pub struct $ty(Arc<str>);
 
         impl $ty {
             /// Checks `name` against the naming rule.
@@ -47,7 +50,7 @@ macro_rules! name_type {
             pub fn new(name: impl Into<String>) -> Result<Self, InvalidName> {
                 let name = name.into();
                 check_name(&name)?;
-                Ok(Self(name))
+                Ok(Self(Arc::from(name)))
             }
 
             /// The name as text.
@@ -67,7 +70,7 @@ macro_rules! name_type {
 
         impl From<$ty> for String {
             fn from(name: $ty) -> String {
-                name.0
+                String::from(&*name.0)
             }
         }
 
@@ -122,6 +125,12 @@ impl fmt::Display for CacheKey {
 #[cfg(test)]
 mod tests {
     use super::{CacheName, InstanceName};
+
+    #[test]
+    fn a_cloned_name_shares_its_text() {
+        let name = CacheName::new("npm").unwrap();
+        assert_eq!(name.clone().as_str().as_ptr(), name.as_str().as_ptr());
+    }
 
     #[test]
     fn accepts_lowercase_names_with_digits_and_dashes() {
