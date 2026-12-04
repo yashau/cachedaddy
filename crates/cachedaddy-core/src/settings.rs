@@ -1068,7 +1068,7 @@ impl Default for Fetch {
             revalidate_timeout: None,
             rate_limit_hold: HumanDuration(Duration::from_mins(1)),
             max_hold: HumanDuration(Duration::from_hours(1)),
-            budget_wait: HumanDuration(Duration::from_secs(1)),
+            budget_wait: HumanDuration(Duration::from_secs(2)),
             user_agent_suffix: String::new(),
             headers: BTreeMap::new(),
             trace_context: false,

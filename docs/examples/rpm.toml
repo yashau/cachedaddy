@@ -23,14 +23,17 @@ type = "rpm"
 hosts = ["rpm.cache.example.org"]
 max_size = "300GiB"
 
+# Fedora and EPEL from public mirrors (placeholders here; mirrors.fedoraproject.org lists them).
+# Not dl.fedoraproject.org, which is for mirrors to sync from, and not download.fedoraproject.org,
+# which redirects each file to a mirror on any of many hosts (design.md, "Fedora's mirrors").
 [[cache.repository]]
 path = "/fedora"
 # Mirrors are tried in order on a connect error, a timeout or a 5xx.
-upstream = ["https://dl.fedoraproject.org/pub/fedora/linux", "https://mirror.example.org/fedora/linux"]
+upstream = ["https://mirror.example.org/fedora/linux", "https://mirror.example.net/fedora/linux"]
 
 [[cache.repository]]
 path = "/epel"
-upstream = "https://dl.fedoraproject.org/pub/epel"
+upstream = "https://mirror.example.org/epel"
 
 [[cache.repository]]
 path = "/rocky"
