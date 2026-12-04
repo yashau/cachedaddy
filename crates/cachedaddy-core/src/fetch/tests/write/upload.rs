@@ -204,6 +204,25 @@ async fn an_upload_is_checked_for_size_and_its_upload() {
     w.stop().await;
 }
 
+/// A finalize that read the reservation before a racing one committed the upload, and its
+/// parts after, is told the record was committed, not that the upload is incomplete.
+#[tokio::test]
+async fn a_finalize_overtaken_by_a_commit_is_told_it_was_committed() {
+    let w = Write::new().await;
+    let upload = w.reserve("main", "k").await;
+    assert_eq!(w.upload(&upload, None, b"abc").await.text(), "Stored");
+    let reserved = "r/1/v1/refs%2Fheads%2Fmain/k";
+    let read_before = w.entry(reserved).await;
+    assert_eq!(w.finalize("main", "k", 3).await.status, 200);
+    // The reservation as the overtaken finalize saw it; the parts are gone, as it then finds.
+    w.metadata
+        .put_entry(Write::key(reserved), read_before)
+        .await
+        .unwrap();
+    assert_eq!(w.finalize("main", "k", 3).await.text(), "Gone(Committed)");
+    w.stop().await;
+}
+
 #[tokio::test]
 async fn concurrent_saves_of_one_key_reserve_and_finalize_it_once() {
     let w = Write::new().await;
