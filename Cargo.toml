@@ -51,6 +51,7 @@ cachedaddy-proto-maven = { path = "crates/cachedaddy-proto-maven" }
 cachedaddy-proto-npm = { path = "crates/cachedaddy-proto-npm" }
 cachedaddy-proto-nuget = { path = "crates/cachedaddy-proto-nuget" }
 cachedaddy-proto-oci = { path = "crates/cachedaddy-proto-oci" }
+cachedaddy-proto-pub = { path = "crates/cachedaddy-proto-pub" }
 cachedaddy-proto-pypi = { path = "crates/cachedaddy-proto-pypi" }
 cachedaddy-proto-rpm = { path = "crates/cachedaddy-proto-rpm" }
 cachedaddy-proto-rubygems = { path = "crates/cachedaddy-proto-rubygems" }
