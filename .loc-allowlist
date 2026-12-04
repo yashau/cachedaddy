@@ -9,7 +9,7 @@
 1646 crates/cachedaddy-core/src/evict/tests.rs
 1215 crates/cachedaddy-core/src/fetch/aged.rs
 2978 crates/cachedaddy-core/src/fetch/mod.rs
-4145 crates/cachedaddy-core/src/fetch/tests.rs
+4143 crates/cachedaddy-core/src/fetch/tests.rs
 1192 crates/cachedaddy-core/src/fetch/tests/write.rs
 1546 crates/cachedaddy-core/src/fetch/upstream.rs
 1027 crates/cachedaddy-core/src/router.rs
