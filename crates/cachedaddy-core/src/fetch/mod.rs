@@ -612,6 +612,31 @@ fn stored_headers(headers: &HeaderMap, extra: &[&str]) -> Headers {
     stored
 }
 
+/// An entry's fields once an answer (a `304`, or a `HEAD` that matched) renewed it: each of the
+/// protocol's own fields (`extra`) the answer carries replaces the stored one, as a `304`
+/// updates a stored response (RFC 9111 4.3.4). A Hex repository signs its `x-hex-freshness`
+/// again on every answer, and clients refuse a registry file whose signature has expired. Not
+/// for a rewritten document, whose fields are the rewrite's.
+fn renewed_headers(stored: &Headers, answer: &HeaderMap, extra: &[&str]) -> Headers {
+    let fresh: Vec<&str> = extra
+        .iter()
+        .copied()
+        .filter(|name| answer.contains_key(*name))
+        .collect();
+    let mut headers = Headers::new();
+    for (name, value) in stored.iter() {
+        if !fresh.contains(&name) {
+            headers.append(name, value);
+        }
+    }
+    for (name, value) in stored_headers(answer, &fresh).iter() {
+        if fresh.contains(&name) {
+            headers.append(name, value);
+        }
+    }
+    headers
+}
+
 /// The upstream fields an entry of a plan keeps: [`stored_headers`], without `content-encoding`
 /// unless the plan is a compressible document. The cache asked for no coding, so the bytes are
 /// the object itself, and a client that decoded them by a wrong `Content-Encoding` (a static
@@ -2348,7 +2373,15 @@ impl Inner {
     ) -> Renewal {
         let fresh = validators(headers);
         let now = SystemTime::now();
+        // A rewritten document's fields came out of `Protocol::rewrite` with its body (an API
+        // listing's `Link` pointed at the cache), so they stay as stored.
+        let renewed: &[&str] = if job.plan.rewrite {
+            &[]
+        } else {
+            job.route.protocol.stored_fields()
+        };
         let entry = Entry {
+            headers: renewed_headers(&old.headers, headers, renewed),
             validators: Validators {
                 etag: fresh.etag.or_else(|| old.validators.etag.clone()),
                 last_modified: fresh

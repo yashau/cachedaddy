@@ -44,6 +44,7 @@ cachedaddy-proto-conda = { path = "crates/cachedaddy-proto-conda" }
 cachedaddy-proto-crates = { path = "crates/cachedaddy-proto-crates" }
 cachedaddy-proto-git = { path = "crates/cachedaddy-proto-git" }
 cachedaddy-proto-go = { path = "crates/cachedaddy-proto-go" }
+cachedaddy-proto-hex = { path = "crates/cachedaddy-proto-hex" }
 cachedaddy-proto-helm = { path = "crates/cachedaddy-proto-helm" }
 cachedaddy-proto-http = { path = "crates/cachedaddy-proto-http" }
 cachedaddy-proto-huggingface = { path = "crates/cachedaddy-proto-huggingface" }

@@ -111,6 +111,8 @@ impl Registry {
         registry.protocol.add(cachedaddy_proto_go::Factory);
         #[cfg(feature = "proto-helm")]
         registry.protocol.add(cachedaddy_proto_helm::Factory);
+        #[cfg(feature = "proto-hex")]
+        registry.protocol.add(cachedaddy_proto_hex::Factory);
         #[cfg(feature = "proto-http")]
         registry.protocol.add(cachedaddy_proto_http::Factory);
         #[cfg(feature = "proto-huggingface")]

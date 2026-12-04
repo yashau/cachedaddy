@@ -16,6 +16,7 @@
     feature = "proto-git",
     feature = "proto-go",
     feature = "proto-helm",
+    feature = "proto-hex",
     feature = "proto-http",
     feature = "proto-huggingface",
     feature = "proto-maven",
@@ -116,6 +117,12 @@ type = "conda"
 hosts = ["cache.example.org"]
 path_prefix = "/anaconda"
 upstream = "https://repo.anaconda.com"
+
+[[cache]]
+name = "hex"
+type = "hex"
+hosts = ["cache.example.org"]
+path_prefix = "/hex"
 
 [[cache]]
 name = "terraform"

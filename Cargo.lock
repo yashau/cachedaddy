@@ -388,6 +388,7 @@ dependencies = [
  "cachedaddy-proto-git",
  "cachedaddy-proto-go",
  "cachedaddy-proto-helm",
+ "cachedaddy-proto-hex",
  "cachedaddy-proto-http",
  "cachedaddy-proto-huggingface",
  "cachedaddy-proto-maven",
@@ -758,6 +759,7 @@ dependencies = [
  "cachedaddy-proto-git",
  "cachedaddy-proto-go",
  "cachedaddy-proto-helm",
+ "cachedaddy-proto-hex",
  "cachedaddy-proto-http",
  "cachedaddy-proto-huggingface",
  "cachedaddy-proto-maven",
@@ -934,6 +936,19 @@ dependencies = [
  "saphyr-parser",
  "serde",
  "serde_json",
+ "toml",
+]
+
+[[package]]
+name = "cachedaddy-proto-hex"
+version = "0.0.0"
+dependencies = [
+ "bytes",
+ "cachedaddy-api",
+ "flate2",
+ "http",
+ "serde",
+ "sha2",
  "toml",
 ]
 
