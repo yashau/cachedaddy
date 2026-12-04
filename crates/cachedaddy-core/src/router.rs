@@ -111,7 +111,7 @@ impl Service for Router {
             cachedaddy.complete = Empty,
         );
         let mut record = Record {
-            method: parts.method.as_str().to_owned(),
+            method: parts.method.clone(),
             host,
             path: parts.uri.path().to_owned(),
             status: None,
@@ -224,13 +224,14 @@ async fn serve(
     let Some(method) = method(&parts.method) else {
         return refuse_method(routes, settings.address, &parts, record);
     };
-    let (Some(authority), Some(host)) = (authority, record.host.clone()) else {
+    let Some(authority) = authority else {
         return plain(
             StatusCode::BAD_REQUEST,
             "rejected",
             "bad request: no Host, or one that is not a host and port",
         );
     };
+    let host = authority.host();
     let path = parts.uri.path();
     let listener = settings.address;
     // The documents about this host, where no cache answers the path itself. Only the caches on
@@ -238,11 +239,11 @@ async fn serve(
     if let Some(doc) = crate::docs::Doc::at(path)
         && doc.on(routes.docs())
         && matches!(method, Method::Get | Method::Head)
-        && !routes.on_listener(listener, &host).is_empty()
+        && !routes.on_listener(listener, host).is_empty()
         && !crate::docs::owned(
             routes,
             listener,
-            &host,
+            host,
             path,
             &format!("{scheme}://{authority}"),
         )
@@ -265,7 +266,7 @@ async fn serve(
     }
     // A cache not on this listener is not there: the same 404 as an unknown host or path, so
     // nothing tells a client it exists elsewhere.
-    let Some((route, rest)) = routes.route(listener, &host, path) else {
+    let Some((route, rest)) = routes.route(listener, host, path) else {
         return plain(
             StatusCode::NOT_FOUND,
             "no_route",
@@ -726,7 +727,7 @@ fn version_name(version: Version) -> &'static str {
 /// One request's access line and metric point, written once: when its response body ends, or,
 /// if the client leaves before the response head, when the request is dropped.
 struct Record {
-    method: String,
+    method: http::Method,
     host: Option<String>,
     path: String,
     /// The response's status; `None` while there is no response.
