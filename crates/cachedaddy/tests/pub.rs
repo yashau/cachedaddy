@@ -36,18 +36,35 @@ fn hex(bytes: &[u8]) -> String {
 }
 
 /// `demo`'s listing as the fake repository writes it, its archives on its own host: 1.0.0 and
-/// 1.1.0+1 with their digests, 0.9.0 with a digest its archive does not have.
+/// 1.1.0+1 with their digests, 0.9.0 with a digest its archive does not have. Each is dated by
+/// `published` (pub.dev's own field) but 1.0.0, and 1.1.0+1's date is after any test runs, so a
+/// minimum release age holds it.
 fn listing(upstream: SocketAddr) -> String {
-    let version = |version: &str, file: &str, sha: &str| {
-        format!(
-            r#"{{"version":"{version}","pubspec":{{"name":"demo","version":"{version}"}},"archive_url":"http://{upstream}/up/api/archives/{file}","archive_sha256":"{sha}","published":"2026-01-02T03:04:05.000Z"}}"#
-        )
-    };
-    let latest = version("1.1.0+1", "demo-1.1.0%2B1.tar.gz", &hex(ARCHIVE_PLUS));
+    let latest = version(upstream, "1.1.0+1");
     format!(
         r#"{{"name":"demo","advisoriesUpdated":"2026-01-02T00:00:00.000Z","latest":{latest},"versions":[{},{},{latest}]}}"#,
-        version("0.9.0", "demo-0.9.0.tar.gz", &hex(b"not this")),
-        version("1.0.0", "demo-1.0.0.tar.gz", &hex(ARCHIVE)),
+        version(upstream, "0.9.0"),
+        version(upstream, "1.0.0"),
+    )
+}
+
+/// One version's object, in the listing and as its own (deprecated) document.
+fn version(upstream: SocketAddr, version: &str) -> String {
+    let (file, sha, published) = match version {
+        "0.9.0" => (
+            "demo-0.9.0.tar.gz",
+            hex(b"not this"),
+            r#","published":"2026-01-02T03:04:05.000Z""#,
+        ),
+        "1.0.0" => ("demo-1.0.0.tar.gz", hex(ARCHIVE), ""),
+        _ => (
+            "demo-1.1.0%2B1.tar.gz",
+            hex(ARCHIVE_PLUS),
+            r#","published":"2099-01-02T03:04:05.000Z""#,
+        ),
+    };
+    format!(
+        r#"{{"version":"{version}","pubspec":{{"name":"demo","version":"{version}"}},"archive_url":"http://{upstream}/up/api/archives/{file}","archive_sha256":"{sha}"{published}}}"#
     )
 }
 
@@ -130,6 +147,9 @@ async fn answer(
             reply(200, &json, listing(upstream))
         }
         "/up/api/packages/demo/advisories" => reply(200, &json[..1], ADVISORIES),
+        "/up/api/packages/demo/versions/1.1.0%2B1" => {
+            reply(200, &json[..1], version(upstream, "1.1.0+1"))
+        }
         // The download path redirects to the archive, as pub.dev's does.
         "/up/packages/demo/versions/1.0.0.tar.gz" => reply(
             303,
@@ -190,6 +210,11 @@ struct Cache {
 
 impl Cache {
     async fn start() -> Self {
+        Self::start_with("").await
+    }
+
+    /// A cache with `extra` in its `[[cache]]` table.
+    async fn start_with(extra: &str) -> Self {
         let (upstream, server_state) = start_server().await;
         let scratch = tempfile::tempdir().unwrap();
         let text = format!(
@@ -211,6 +236,7 @@ impl Cache {
             path_prefix = "/pub"
             upstream = "http://{upstream}/up/"
             fetch = {{ headers = {{ authorization = "Bearer upstream-token" }} }}
+            {extra}
 
             [blob]
             type = "fs"
@@ -589,6 +615,81 @@ async fn writes_are_405_and_errors_the_spec_s_json_without_asking_upstream() {
     cache.stop().await;
 }
 
+#[tokio::test]
+async fn a_minimum_release_age_holds_versions_by_their_published_time() {
+    let cache = Cache::start_with(r#"min_age = { age = "3d" }"#).await;
+    // The listing without 1.1.0+1, its `latest` the newest version left; 1.0.0, which has no
+    // `published`, is let through.
+    let listing = cache.get("/api/packages/demo", &[]).await;
+    assert_eq!(listing.status, 200, "{listing:?}");
+    let value = listing.json();
+    let versions: Vec<&str> = value["versions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|version| version["version"].as_str().unwrap())
+        .collect();
+    assert_eq!(versions, ["0.9.0", "1.0.0"]);
+    assert_eq!(value["latest"]["version"], "1.0.0");
+    assert_eq!(
+        served_url(&value, "1.0.0"),
+        format!(
+            "/packages/demo/versions/1.0.0.tar.gz?sha256={}",
+            hex(ARCHIVE)
+        )
+    );
+    // A client's next run asks with the filtered listing's ETag: 304.
+    let etag = listing.header("etag").to_owned();
+    let again = cache
+        .get("/api/packages/demo", &[("if-none-match", &etag)])
+        .await;
+    assert_eq!(again.status, 304, "{again:?}");
+
+    // The held version's archive (by either URL) and document are refused with the spec's
+    // 404, without fetching the archive.
+    for target in [
+        format!(
+            "/packages/demo/versions/1.1.0%2B1.tar.gz?sha256={}",
+            hex(ARCHIVE_PLUS)
+        ),
+        "/packages/demo/versions/1.1.0+1.tar.gz".to_owned(),
+        "/api/packages/demo/versions/1.1.0%2B1".to_owned(),
+    ] {
+        let held = cache.get(&target, &[]).await;
+        assert_eq!(held.status, 404, "{target}: {held:?}");
+        assert_eq!(held.json()["error"]["code"], "NotFound", "{target}");
+        assert!(
+            held.json()["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("min_age"),
+            "{target}: {held:?}"
+        );
+    }
+    assert_eq!(
+        cache
+            .upstream("/packages/demo/versions/1.1.0%2B1.tar.gz")
+            .len(),
+        0
+    );
+    // An undated version's archive is served.
+    let archive = cache
+        .get(
+            &format!(
+                "/packages/demo/versions/1.0.0.tar.gz?sha256={}",
+                hex(ARCHIVE)
+            ),
+            &[],
+        )
+        .await;
+    assert_eq!(
+        (archive.status, archive.body.as_slice()),
+        (200, ARCHIVE),
+        "{archive:?}"
+    );
+    cache.stop().await;
+}
+
 /// The shipped example configuration is valid, and check-config prints every default and no
 /// secret.
 #[test]
@@ -609,6 +710,7 @@ fn check_config_accepts_the_example() {
         r#"upstream = "https://pub.dev""#,
         r#"metadata_ttl = "10m""#,
         r#"negative_ttl = "1m""#,
+        r#"age = "3d""#,
         r#"upstream = "https://pub.internal.example.org/private""#,
         r#"authorization = "<redacted>""#,
     ] {

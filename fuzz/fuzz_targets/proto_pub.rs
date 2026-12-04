@@ -1,4 +1,5 @@
-//! A hosted pub repository: package listings rewritten to point archives at the cache,
+//! A hosted pub repository: package listings rewritten to point archives at the cache and
+//! written again without the versions a minimum release age holds (dated by `published`),
 //! advisories, archives by version and digest, listings read for an archive's SHA-256.
 //!
 //! Input: a request and a document, framed as `cachedaddy_fuzz::protocol` describes.

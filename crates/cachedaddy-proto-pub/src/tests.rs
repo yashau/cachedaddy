@@ -3,8 +3,8 @@
 use std::time::Duration;
 
 use cachedaddy_api::{
-    Bytes, Checksum, ChecksumDocument, Class, ClientBase, Digest, Document, Error, Headers, Method,
-    Plan, Protocol as _, Request,
+    Aged, Artefact, Bytes, Checksum, ChecksumDocument, Class, ClientBase, Digest, Document, Error,
+    Headers, Listing, Method, Plan, Protocol as _, Released, Request, Source,
 };
 
 use crate::{Pub, PubConfig};
@@ -336,4 +336,128 @@ fn negative_ttl_and_description_come_from_the_settings() {
             .setting
             .contains("dart pub token add https://cache.example.org/pub")
     }),);
+}
+
+#[test]
+fn a_minimum_release_age_dates_listings_version_documents_and_archives() {
+    let cache = cache("");
+    let aged = |target: &str| {
+        let request = request(Method::Get, target);
+        let plan = cache.classify(&request).unwrap();
+        cache.aged(&request, &plan)
+    };
+    let listing = Some(Aged::Listing(Listing {
+        package: "path".to_owned(),
+        source: None,
+        view: String::new(),
+    }));
+    assert_eq!(aged("/api/packages/path"), listing);
+    assert_eq!(aged("/api/packages/path/versions/1.4.3%2B1"), listing);
+    assert_eq!(aged("/api/packages/path/advisories"), None);
+    let artefact = Some(Aged::Artefact(Artefact {
+        package: "path".to_owned(),
+        version: "1.4.3+1".to_owned(),
+        released: None,
+        listing: Source::path("/api/packages/path"),
+    }));
+    assert_eq!(
+        aged(&format!(
+            "/packages/path/versions/1.4.3%2B1.tar.gz?sha256={SHA}"
+        )),
+        artefact
+    );
+    assert_eq!(aged("/packages/path/versions/1.4.3+1.tar.gz"), artefact);
+    // The status a held version is refused with is the one every client reads as "no such
+    // version".
+    assert_eq!(
+        cache.withheld_status(&request(Method::Get, "/api/packages/path")),
+        404
+    );
+}
+
+#[test]
+fn a_held_version_leaves_its_listing_and_its_document_is_refused() {
+    let cache = cache("");
+    let listing = br#"{"name":"path","latest":{"version":"2.0.0","published":"2026-12-04T00:00:00Z"},"versions":[{"version":"1.0.0","published":"2026-01-01T00:00:00Z"},{"version":"2.0.0","published":"2026-12-04T00:00:00Z"}]}"#;
+    let document = |body: &[u8]| Document {
+        headers: Headers::new(),
+        body: Bytes::copy_from_slice(body),
+    };
+    let times = cache
+        .release_times(
+            &request(Method::Get, "/api/packages/path"),
+            &document(listing),
+            &[],
+            std::time::UNIX_EPOCH,
+        )
+        .unwrap();
+    assert_eq!(times.versions.len(), 2);
+    assert_eq!(times.more, []);
+    let held = ["2.0.0".to_owned()];
+    let out = cache
+        .withhold(
+            &request(Method::Get, "/api/packages/path"),
+            document(listing),
+            &[],
+            &held,
+        )
+        .unwrap();
+    let value: serde_json::Value = serde_json::from_slice(&out.body).unwrap();
+    assert_eq!(value["latest"]["version"], "1.0.0");
+    assert_eq!(value["versions"].as_array().unwrap().len(), 1);
+    // Nothing held: the listing as it was.
+    let same = cache
+        .withhold(
+            &request(Method::Get, "/api/packages/path"),
+            document(listing),
+            &[],
+            &[],
+        )
+        .unwrap();
+    assert_eq!(same.body.as_ref(), listing.as_slice());
+    // A version document is dated by its own `published`, and refused when it is held.
+    let version = br#"{"version":"2.0.0","published":"2026-12-04T00:00:00Z"}"#;
+    let times = cache
+        .release_times(
+            &request(Method::Get, "/api/packages/path/versions/2.0.0"),
+            &document(version),
+            &[],
+            std::time::UNIX_EPOCH,
+        )
+        .unwrap();
+    assert!(matches!(
+        times.versions.as_slice(),
+        [(name, Released::At(_))] if name == "2.0.0"
+    ));
+    assert!(matches!(
+        cache.withhold(
+            &request(Method::Get, "/api/packages/path/versions/2.0.0"),
+            document(version),
+            &[],
+            &held,
+        ),
+        Err(Error::NotFound)
+    ));
+    // A document naming another version than its path (a fuzzer's find): judged by the version
+    // it names, which is the one its time dates.
+    assert!(matches!(
+        cache.withhold(
+            &request(Method::Get, "/api/packages/path/versions/1.1.0%2B2"),
+            document(version),
+            &[],
+            &held,
+        ),
+        Err(Error::NotFound)
+    ));
+    let older = br#"{"version":"1.0.0","published":"2026-01-01T00:00:00Z"}"#;
+    assert!(
+        cache
+            .withhold(
+                &request(Method::Get, "/api/packages/path/versions/1.0.0"),
+                document(older),
+                &[],
+                &held,
+            )
+            .is_ok()
+    );
 }
