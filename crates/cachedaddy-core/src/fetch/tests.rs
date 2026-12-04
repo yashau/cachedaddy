@@ -2359,6 +2359,8 @@ async fn a_digest_mismatch_commits_nothing_and_aborts_every_waiter() {
         assert_eq!(reply.status, 200);
         assert!(reply.body.is_err(), "an aborted stream, not a complete one");
     }
+    // Once the fetch has left: a commit after the clients' answers would land before then.
+    h.fetcher.idle().await;
     let key = Harness::key(&path);
     assert!(h.metadata.get_entry(key).await.unwrap().is_none());
     assert_eq!(h.blob.head(data_digest(len)).await.unwrap(), None);
@@ -2704,6 +2706,8 @@ async fn a_failed_upstream_body_reaches_every_waiter() {
         );
     }
     assert_eq!(h.upstream.count("/broken"), 1);
+    // Once the fetch has left: a commit after the clients' answers would land before then.
+    h.fetcher.idle().await;
     assert!(
         h.metadata
             .get_entry(Harness::key("/i/broken"))
@@ -2783,15 +2787,9 @@ async fn the_fetch_completes_after_the_last_client_leaves() {
     read_some(&mut body, 1).await;
     drop(body);
     h.upstream.gate.add_permits(1);
-    let key = Harness::key(&path);
-    let mut stored = None;
-    for _ in 0..200 {
-        stored = h.metadata.get_entry(key.clone()).await.unwrap();
-        if stored.is_some() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+    // The fetch leaves the fetcher only after its commit (or without one, if it stopped).
+    h.fetcher.idle().await;
+    let stored = h.metadata.get_entry(Harness::key(&path)).await.unwrap();
     assert_eq!(stored.expect("committed").size, len);
     assert_eq!(h.get(&path).await.body.unwrap(), data(len));
     assert_eq!(h.upstream.count(&format!("/gated/{len}/alone")), 1);
