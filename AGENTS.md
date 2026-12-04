@@ -124,7 +124,8 @@ for any change that touches the serve, fetch or store paths:
 - Branch from the latest `origin/main`, open a PR, merge with a merge commit only when CI is
   green. Never push to `main`; never `--no-verify`.
 - Greenfield: no compatibility shims or deprecation windows until the first release.
-- No model identifiers in commits, PRs or code.
+- No model identifiers in code, docs or PR text; a commit's `Co-Authored-By` trailer is the one place an
+  assistant's name appears.
 - Docs and examples describe the general case. Never use a particular deployment's names, hosts, numbers or
   history ("the platform's …", "an earlier cache's name") in code, defaults, docs, examples, tests or commits; use
   `example.org`-style names and general guidance. Deployment specifics live in that deployment's own repository.
