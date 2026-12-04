@@ -1,5 +1,5 @@
 //! The Cloudflare DNS-01 provider: `[[dns]] type = "cloudflare"`. The reference example of a
-//! provider (docs/dns-providers.md): only the API calls, typed errors, nothing of the core.
+//! provider (the docs, *Writing a DNS provider*): only the API calls, typed errors, nothing of the core.
 //!
 //! Challenge records are TXT records made and removed through Cloudflare's API (v4) with an API
 //! token: `POST /zones/{zone}/dns_records`, `DELETE /zones/{zone}/dns_records/{id}`. The zone is
@@ -9,7 +9,7 @@
 //! zone the record goes in: when `_acme-challenge` is a CNAME into a challenge zone, a token
 //! for that zone alone. Cloudflare's
 //! tokens cannot be narrower than a zone, so a token here can change every record of it; a
-//! delegated challenge zone (design.md, *Delegating `_acme-challenge`*) keeps that credential off
+//! delegated challenge zone (the docs, *Delegating `_acme-challenge`*) keeps that credential off
 //! the cache.
 //!
 //! ```toml

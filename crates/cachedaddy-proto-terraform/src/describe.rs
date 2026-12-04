@@ -1,4 +1,4 @@
-//! How clients use a Terraform and `OpenTofu` registry cache (design.md, `Terraform and
+//! How clients use a Terraform and `OpenTofu` registry cache (the docs, `Terraform and
 //! OpenTofu`). The mirror's URL must be `https`: both CLIs refuse any other.
 
 use cachedaddy_api::{ApiPath, ClientBase, ClientSetting, Description};
@@ -19,7 +19,7 @@ pub(crate) fn describe(base: &ClientBase) -> Description {
     );
     Description {
         title: "Terraform and OpenTofu provider mirror and module registry".to_owned(),
-        reference: "terraform-and-opentofu",
+        reference: "ecosystems/terraform",
         clients: vec![
             ClientSetting::in_file("terraform (providers)", "~/.terraformrc", mirror.clone()),
             ClientSetting::in_file("tofu (providers)", "~/.tofurc", mirror),

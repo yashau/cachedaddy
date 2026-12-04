@@ -1,0 +1,35 @@
+---
+title: Actions cache keys
+description: The configuration keys of a cache with type "actions", a GitHub Actions cache that runners write to.
+---
+
+These are the keys of a `[[cache]]` with `type = "actions"`, besides the [common keys](/reference/configuration/caches). Only `signing_key` is required. The cache also needs a job-token validator, `[cache.job_token]`, a common key: without one it refuses every token. How to set it up and point runners at it is in [GitHub Actions cache](/actions-cache/overview).
+
+## Keys
+
+| Key | Type | Default | Meaning |
+| --- | --- | --- | --- |
+| `signing_key` | secret | required | The key the cache signs its upload and download URLs with. At least 32 bytes, and the same on every replica. Also accepted as `signing_key_file`, a path to read it from. See [credentials](/security/credentials). |
+| `upload_url_ttl` | duration | `"6h"` | How long an upload URL works. An upload of a large cache over a slow link must finish within it. |
+| `download_url_ttl` | duration | `"1h"` | How long a download URL works. A client asks for a new one when one stops working. |
+| `max_entry_size` | size | `"10GiB"` | The largest single cache entry. |
+| `max_size_per_repository` | size | `"10GiB"` | The most one repository's entries may hold. Past it, its least recently used entries are evicted. |
+| `idle` | duration | `"7d"` | Entries unused for longer are evicted, unless the cache's own `max_idle` is set. |
+| `uploads_share` | integer | `50` | The share, in per cent, of the cache's `max_size` and of `max_size_per_repository` that uploads in progress may hold. Eviction leaves an upload in progress alone, so this caps what uploads can hold beyond the limits. Past it a new upload is refused: the client saves nothing and says why. From 1 to 100. |
+| `in_global_budget` | boolean | `false` | Whether the global budget (`[limits] max_size`) may evict this cache too. Its data cannot be fetched again, so by default only its own limits do. |
+| `results_upstream` | string | `"https://results-receiver.actions.githubusercontent.com"` | GitHub's results service, where every other twirp call (artifacts) goes, with the job's runtime token. Must be an `https://` URL on a host ending in `.actions.githubusercontent.com`, the only host the token may be sent to. |
+
+## Example
+
+```toml
+[[cache]]
+name = "actions"
+type = "actions"
+hosts = ["actions.example.org"]
+signing_key_file = "/run/credentials/cachedaddy.service/actions-signing-key"
+max_size = "500GiB"
+
+[cache.job_token]
+type = "github"
+repository_owner_ids = [1234567]
+```

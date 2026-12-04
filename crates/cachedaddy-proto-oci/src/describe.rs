@@ -1,4 +1,4 @@
-//! How clients use an OCI registry cache (design.md, *OCI registries*).
+//! How clients use an OCI registry cache (the docs, *OCI registries*).
 
 use cachedaddy_api::{ApiPath, ClientBase, ClientSetting, Description};
 
@@ -85,7 +85,7 @@ pub(crate) fn describe(config: &OciConfig, base: &ClientBase) -> Description {
     );
     Description {
         title: "OCI registry mirror".to_owned(),
-        reference: "oci-registries",
+        reference: "ecosystems/oci",
         clients,
         credentials: vec![ClientSetting::new(
             "podman, docker, crane, oras",

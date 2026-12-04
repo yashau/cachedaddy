@@ -346,7 +346,7 @@ fn a_listing_drops_xet_hashes_and_names_the_cache_for_its_next_page() {
 #[test]
 fn clients_are_told_their_endpoint() {
     let described = hub().describe(&ClientBase::new("https", "cache.example.org", "/hf"));
-    assert_eq!(described.reference, "hugging-face-hub");
+    assert_eq!(described.reference, "ecosystems/huggingface");
     assert_eq!(
         described.clients[0].setting,
         "HF_ENDPOINT=https://cache.example.org/hf"

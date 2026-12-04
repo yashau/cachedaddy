@@ -1,0 +1,55 @@
+---
+// The admin API's reference at /reference/admin-api, one page per operation, generated from its
+// OpenAPI document (the `admin-api` entry of `api` in astro.config.ts).
+import { getApiStaticPaths, getApiRoute } from "@cloudflare/nimbus-docs/runtime";
+import Header from "@/components/Header.astro";
+import { API_HOME_CHUNK_SIZE, ApiLayout } from "@/components/ui/api-layout";
+import { VersionSwitcher } from "@/components/ui/version-switcher";
+import BaseLayout from "@/layouts/BaseLayout.astro";
+
+export const getStaticPaths = getApiStaticPaths("admin-api", { homeChunkSize: API_HOME_CHUNK_SIZE });
+
+const result = await getApiRoute(Astro, "admin-api", { homeChunkSize: API_HOME_CHUNK_SIZE });
+if (result instanceof Response) return result;
+const { page, nav, collection, version, coordinate, home } = result;
+// A later part of the API home's list: a page of its own, kept out of search.
+const part = home && home.part.number > 1 ? home.part : undefined;
+// The generated per-page card exists for the default version's version-free URL; a non-default
+// query-mode page uses the site's shared social image instead.
+const pagePathname = new URL(page.href, Astro.url).pathname;
+const socialImage = new URL(page.href, Astro.url).search
+  ? undefined
+  : `/og${pagePathname.replace(/\/$/, "")}.png`;
+---
+
+<BaseLayout
+  title={part
+    ? `${page.title}: endpoints ${part.start}–${part.end} · Admin API`
+    : page.kind === "api"
+      ? page.title
+      : `${page.title} · Admin API`}
+  description={page.description}
+  markdownUrl={page.markdownHref}
+  socialImage={socialImage}
+  noindex={part !== undefined}
+  collection={collection}
+  apiVersion={version ?? undefined}
+  coordinate={coordinate}
+>
+  <Header showSidebar collection={collection}>
+    <VersionSwitcher
+      slot="actions"
+      apiCollection={collection}
+      apiVersion={version}
+      coordinate={coordinate}
+    />
+  </Header>
+  <ApiLayout
+    page={page}
+    nav={nav}
+    collection={collection}
+    version={version}
+    coordinate={coordinate}
+    home={home}
+  />
+</BaseLayout>

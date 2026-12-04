@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# ACME end to end (design.md, *ACME*): two replicas on the server sharing PostgreSQL metadata and
+# ACME end to end (the docs, *ACME*): two replicas on the server sharing PostgreSQL metadata and
 # the PostgreSQL coordinator keep one certificate for cache.<zone> and *.cache.<zone> from Pebble,
 # answering its DNS-01 challenges with RFC 2136 updates (TSIG) through the `_acme-challenge`
 # CNAME into a delegated challenge zone, and serve it on their TLS listeners. The ACME host is

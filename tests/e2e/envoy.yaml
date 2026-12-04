@@ -1,5 +1,5 @@
 # Envoy terminating TLS in front of cachedaddy on plain HTTP: the configuration envoy.sh runs
-# and docs/design.md (*Behind a reverse proxy*) quotes. envoy.sh fills the @...@ fields and the
+# and the docs (*Behind a reverse proxy*) quote. envoy.sh fills the @...@ fields and the
 # marked lines:
 #   #@tuned  only with the tuned timeouts; left out for Envoy's defaults (15 s route timeout,
 #            5 min stream idle timeout), which cut long downloads short;

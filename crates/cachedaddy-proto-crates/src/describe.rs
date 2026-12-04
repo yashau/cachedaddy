@@ -1,4 +1,4 @@
-//! How clients use a crates cache (design.md, *crates*).
+//! How clients use a crates cache (the docs, *crates*).
 
 use cachedaddy_api::{ApiPath, ClientBase, ClientSetting, Description};
 
@@ -21,7 +21,7 @@ pub(crate) fn describe(base: &ClientBase, auth_required: bool) -> Description {
     }
     Description {
         title: "crates registry (sparse index)".to_owned(),
-        reference: "crates",
+        reference: "ecosystems/crates",
         clients: vec![ClientSetting::in_file(
             "cargo",
             ".cargo/config.toml",

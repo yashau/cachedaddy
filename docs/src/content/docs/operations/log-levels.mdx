@@ -1,0 +1,74 @@
+---
+title: "Log levels"
+description: "The four log modes, access lines, and changing the level while running."
+sidebar:
+  order: 1
+---
+
+`[log] level` is one of four modes, each emitting its level and the more severe:
+
+| Mode | What it emits |
+|---|---|
+| `error` | failures that lose work or refuse a request: a request that failed (its access line too), a store or upstream that cannot be used, a panic |
+| `warning` (or `warn`) | also what an operator should look at though serving goes on: a refused request's access line (a 4xx), a refused reload, a failed export, a full disk, a changed log level |
+| `info` (default) | also the access line of every request (target `cachedaddy::access`) and the process's life: starting, listening, reloads, draining |
+| `debug` | also detail for finding a problem: connections closed early or refused by an allowlist, fetches streamed between replicas, an admin request allowed |
+
+`trace` adds the libraries' own detail, for developers. `tracing` filter directives are the
+advanced form (`warn,cachedaddy::access=info` keeps the access lines at `warning`); a bare word
+that is not a mode is refused, since it is more often a misspelt mode than a target.
+
+**Access lines follow the level.** They are `info` lines, but against a level below `info` each
+counts at the level its status gives:
+
+| Request | Counts at | Its line at `error` | `warning` | `info`, `debug` |
+|---|---|---|---|---|
+| failed: a 5xx, a client that left before the response head (`client_gone`), a body that did not go out whole (`complete` false), or `result` `error` | `error` | yes | yes | yes |
+| refused: any other 4xx (a 404, a 401 challenge, a 403, a 429) | `warning` | no | yes | yes |
+| anything else (a 2xx, a 304, a 3xx) | `info` | no | no | yes |
+
+"Failed" is defined once, in the core, and is the same test an exporter's `access = "errors"`
+ships by. `[log] access = false` leaves every access line off stdout at every level. Filter
+directives (the advanced form) decide for themselves: `warn,cachedaddy::access=info` keeps every
+access line, `info,cachedaddy::access=warn` none. Exporters see what the process's level passes,
+then weigh each access line the same way against their own `level`, then by their `access` (see
+[*Exporters*](/operations/exporters)): an exporter at `warning` with the default `access = "errors"` ships the failed
+requests' lines. The level filter cannot see a status, so below `info` it passes the access lines'
+call site and one filter shared by stdout and the exporters weighs each line by its fields; at
+`info` and `debug` that costs one comparison per line, with nothing allocated.
+
+**Changing it while running.** `serve --log-level` overrides the configuration, on every reload
+too. A reload (SIGHUP) applies a changed `[log] level`. `POST /log-level?level=debug&for=10m` on the
+admin listener sets a level for a while (`for` at most `24h`, so nobody leaves `debug` on by
+accident) and answers the level in force, the configured one and when it comes back
+(`LogLevel` in the admin API's document); like `/purge` it needs `[admin] auth`, and is refused
+without it. Each change is logged at warn with who asked (the principal and the client) before it
+applies, so a change to `error` is still seen; the return to the configured level is logged once
+it applies. A reload that changes `[log] level` ends a temporary level; one that does not leaves it
+running.
+
+**Cost.** Both filters (stdout's and the exporters') sit behind `tracing-subscriber`'s reload
+layer, and a change rebuilds the call sites' interest, so a level left out still costs nothing at
+its call site (the static max-level check: 0 ns measured per disabled `debug!`). A line that is
+written pays the reload layer's read lock, about 20 to 40 ns on a 1.2 µs JSON access line.
+
+**The JSON lines.** stdout's JSON lines are formatted by the core's own formatter, which writes
+`tracing-subscriber`'s JSON format byte for byte (`timestamp`, `level`, `fields`, `target`, the
+timestamp RFC 3339 in microseconds, its date worked out once a second) into a thread-local
+buffer, without the format's intermediate map; an event inside a span, or one logged while a line
+is being formatted, takes `tracing-subscriber`'s own formatter. Strings are escaped as
+`serde_json` escapes them, checked eight bytes at a time and copied whole when nothing in them
+needs it (nearly always); a callsite's keys (`"name":`) and target are escaped on its first line
+in a thread and copied in every later one (for up to 64 callsites a thread; others escape them
+each time). The access line records its method, path, trace id and client as text, the client
+written without the formatting machinery. The line is then copied into a shared buffer, directly
+rather than through the logging layer's own string (which the layer then writes empty, as
+nothing), that a thread of its own (`log-writer`) writes: the first line into an empty buffer
+wakes it, and it lets more join for up to 10 ms or until 64 KiB wait, then writes them in one
+`write`. Busy, one system call carries hundreds of lines, and a request's thread makes none. The
+buffer and the one the writer swaps it with each hold 64 KiB from the start, so a line is copied
+into room already there rather than into a buffer reallocated as a gather grows (how many times
+depended on how many lines the clock let a gather take). A line reaches stdout at most 10 ms after
+it is logged. The buffer holds at most 1 MiB: when the reader of stdout falls that far behind,
+logging waits for it, as a direct write would. At exit the buffer is written out before the process
+ends; anything logged after that is written directly. Pretty lines are written directly.

@@ -1,0 +1,41 @@
+---
+title: "Workspace layout"
+description: "The crates of the workspace and what each holds, and the order they were built in."
+sidebar:
+  order: 20
+---
+
+| Crate | Holds |
+|---|---|
+| `cachedaddy` | the binary and its library: configuration loading, the plugin registry (one feature-gated line per plugin), logging, signals |
+| `cachedaddy-api` | every plugin trait and the owned types they exchange |
+| `cachedaddy-conformance` | the shared test suite for each trait |
+| `cachedaddy-bench` | the instruction-count benchmarks of the hit and write paths ([*Testing*](/development/testing)) |
+| `cachedaddy-core` | listeners, router, request pipeline, admin endpoints, metrics, the fetcher (coalescer, upstream client, spool, freshness, hot index, memory budget, touches), the pins, the evictor with the built-in policies, the orphan sweep and startup reconciliation, the in-process coordinator, the stats history, and the `Certificates` resolvers listeners take |
+| `cachedaddy-acme` | ACME: the manager (one task per certificate), orders, the DNS lookups around a challenge, its state in the metadata store; in every build, beside the core |
+| `cachedaddy-proto-{http,oci,apt,rpm,apk,npm,pypi,maven,go,crates,composer,rubygems,swift,git,actions,tuf,helm,nuget,terraform}` | protocol plugins, one per ecosystem |
+| `cachedaddy-mirror` | what the mirror-by-path protocols (apt, rpm, apk) share: repository paths, upstream lists, path allowlists, request paths, proxy-mode matching |
+| `cachedaddy-blob-{fs,s3}` | blob stores |
+| `cachedaddy-meta-{redb,pg}` | metadata stores |
+| `cachedaddy-coord-pg` | PostgreSQL leases |
+| `cachedaddy-auth-static`, `cachedaddy-auth-jwt`, `cachedaddy-auth-github` | the `static` and `jwt` auth schemes; the Actions job-token validator |
+| `cachedaddy-jwt` | JWT verification and issuer key sets (discovery, caching, rotation), shared by `cachedaddy-auth-jwt` and `cachedaddy-auth-github` |
+| `cachedaddy-dns-{cloudflare,rfc2136}` | DNS-01 providers |
+| `cachedaddy-export-{otlp,loki,sentry}` | exporters (`/metrics` is in the core) |
+
+Why: plugins depend only on `cachedaddy-api`, a small crate, so they are built in parallel
+without touching each other or the core, and a later loader has one stable surface; heavy
+dependencies (the S3 client, the PostgreSQL driver, Sentry) stay in the crates that need them,
+behind features; conformance suites are one crate every plugin's tests use.
+
+## Build order
+
+1. **Core**, in sequence: `cachedaddy-api` traits and the registry, conformance suites,
+   configuration schema, listeners, router, filesystem blob store, redb, fetcher, coalescer,
+   freshness, eviction, logs and the Prometheus exporter.
+2. **Generic HTTP**, the first protocol: it exercises every core path (allowlists, redirects,
+   ranges and parts, stale on failure).
+3. **In parallel**, one crate each, so they do not collide: oci, apt, npm, pypi, maven, go,
+   crates, composer, git, tuf, actions; and beside them ACME and the DNS providers, the S3 and
+   PostgreSQL backends, auth schemes, OTLP/Loki/Sentry, the stats API.
+4. **Replicas:** leases, inter-replica streaming, the container image and a chart.

@@ -54,7 +54,8 @@ use super::spool::Spool;
 use super::stream::{next, unfold};
 use super::{Inner, spool_body, with_outcome};
 use crate::body::Body;
-use crate::handler::{Response, Verbatim};
+use crate::handler::Response;
+use crate::hashing::HashedKey;
 use crate::route::Route;
 
 /// How long an upload lives unused: each of its requests renews it, so it bounds the time
@@ -275,7 +276,7 @@ impl Inner {
             }
         }
         // Worded by the protocol already: the router's error wording leaves it alone.
-        response.extensions_mut().insert(Verbatim);
+        response.body_mut().note_mut().verbatim = true;
         Ok(with_outcome(response, "write", None))
     }
 
@@ -321,7 +322,7 @@ impl Inner {
             )
             .await?;
         for key in &dropped {
-            self.memory.remove(key);
+            self.memory.remove(&HashedKey::new(key.clone()));
         }
         Ok(())
     }
@@ -663,7 +664,12 @@ impl Inner {
                 return Ok(WriteOutcome::MissingBlock(block.clone()));
             };
             // Held while the blocks are read, so eviction leaves their bytes alone.
-            pins.push(self.pins.pin(Some(&key), Some(entry.digest)).await.0);
+            pins.push(
+                self.pins
+                    .pin(Some(&HashedKey::new(key.clone())), Some(entry.digest))
+                    .await
+                    .0,
+            );
             parts.push((key, entry));
         }
         let whole = Self::key(route, whole_key(&upload.record.repository, &upload.id));
@@ -846,7 +852,7 @@ impl Inner {
 
     async fn exact(&self, route: &Route, record: &Record) -> Result<Option<WriteOutcome>> {
         let at = Self::key(route, committed_key(record));
-        let Some(Cached::Entry(entry)) = self.lookup(&at).await? else {
+        let Some(Cached::Entry(entry)) = self.lookup(&HashedKey::new(at.clone())).await? else {
             return Ok(None);
         };
         self.present(at, record.clone(), &entry).await
@@ -917,10 +923,13 @@ impl Inner {
             fresh_after: Vec::new(),
         };
         loop {
-            let Some(Cached::Entry(entry)) = self.lookup(&at).await? else {
+            let Some(Cached::Entry(entry)) = self.lookup(&HashedKey::new(at.clone())).await? else {
                 return Err(Error::NotFound);
             };
-            let (pin, waited) = self.pins.pin(Some(&at), Some(entry.digest)).await;
+            let (pin, waited) = self
+                .pins
+                .pin(Some(&HashedKey::new(at.clone())), Some(entry.digest))
+                .await;
             if waited {
                 continue;
             }
@@ -929,14 +938,14 @@ impl Inner {
                     route,
                     &request,
                     &plan,
-                    &at,
+                    &HashedKey::new(at.clone()),
                     (&entry, Some(&entry)),
                     None,
                     pin,
                 )
                 .await?
             else {
-                self.memory.remove(&at);
+                self.memory.remove(&HashedKey::new(at.clone()));
                 return Err(Error::NotFound);
             };
             response.headers_mut().insert(

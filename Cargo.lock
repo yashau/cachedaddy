@@ -364,7 +364,7 @@ dependencies = [
 
 [[package]]
 name = "cachedaddy"
-version = "0.0.0"
+version = "0.0.0-dev"
 dependencies = [
  "aws-lc-rs",
  "base64 0.23.1",
@@ -437,7 +437,7 @@ dependencies = [
 
 [[package]]
 name = "cachedaddy-acme"
-version = "0.0.0"
+version = "0.0.0-dev"
 dependencies = [
  "bytes",
  "cachedaddy-api",
@@ -472,7 +472,7 @@ dependencies = [
 
 [[package]]
 name = "cachedaddy-api"
-version = "0.0.0"
+version = "0.0.0-dev"
 dependencies = [
  "base64 0.23.1",
  "bytes",
@@ -484,7 +484,7 @@ dependencies = [
 
 [[package]]
 name = "cachedaddy-auth-github"
-version = "0.0.0"
+version = "0.0.0-dev"
 dependencies = [
  "aws-lc-rs",
  "base64 0.23.1",
@@ -502,7 +502,7 @@ dependencies = [
 
 [[package]]
 name = "cachedaddy-auth-jwt"
-version = "0.0.0"
+version = "0.0.0-dev"
 dependencies = [
  "cachedaddy-api",
  "cachedaddy-jwt",
@@ -516,7 +516,7 @@ dependencies = [
 
 [[package]]
 name = "cachedaddy-auth-static"
-version = "0.0.0"
+version = "0.0.0-dev"
 dependencies = [
  "argon2",
  "bcrypt",
@@ -531,7 +531,7 @@ dependencies = [
 
 [[package]]
 name = "cachedaddy-bench"
-version = "0.0.0"
+version = "0.0.0-dev"
 dependencies = [
  "bytes",
  "cachedaddy",
@@ -547,7 +547,7 @@ dependencies = [
 
 [[package]]
 name = "cachedaddy-blob-fs"
-version = "0.0.0"
+version = "0.0.0-dev"
 dependencies = [
  "cachedaddy-api",
  "cachedaddy-conformance",
@@ -560,7 +560,7 @@ dependencies = [
 
 [[package]]
 name = "cachedaddy-blob-s3"
-version = "0.0.0"
+version = "0.0.0-dev"
 dependencies = [
  "aws-lc-rs",
  "bytes",
@@ -586,7 +586,7 @@ dependencies = [
 
 [[package]]
 name = "cachedaddy-conformance"
-version = "0.0.0"
+version = "0.0.0-dev"
 dependencies = [
  "bytes",
  "cachedaddy-api",
@@ -596,7 +596,7 @@ dependencies = [
 
 [[package]]
 name = "cachedaddy-coord-pg"
-version = "0.0.0"
+version = "0.0.0-dev"
 dependencies = [
  "cachedaddy-api",
  "cachedaddy-conformance",
@@ -609,7 +609,7 @@ dependencies = [
 
 [[package]]
 name = "cachedaddy-core"
-version = "0.0.0"
+version = "0.0.0-dev"
 dependencies = [
  "async-compression",
  "aws-lc-rs",
@@ -619,6 +619,7 @@ dependencies = [
  "cachedaddy-conformance",
  "cachedaddy-meta-redb",
  "cachedaddy-tls",
+ "foldhash",
  "futures-core",
  "http",
  "http-body",
@@ -654,7 +655,7 @@ dependencies = [
 
 [[package]]
 name = "cachedaddy-dns-acmedns"
-version = "0.0.0"
+version = "0.0.0-dev"
 dependencies = [
  "bytes",
  "cachedaddy-api",
@@ -677,7 +678,7 @@ dependencies = [
 
 [[package]]
 name = "cachedaddy-dns-cloudflare"
-version = "0.0.0"
+version = "0.0.0-dev"
 dependencies = [
  "bytes",
  "cachedaddy-api",
@@ -699,7 +700,7 @@ dependencies = [
 
 [[package]]
 name = "cachedaddy-dns-rfc2136"
-version = "0.0.0"
+version = "0.0.0-dev"
 dependencies = [
  "cachedaddy-api",
  "cachedaddy-conformance",
@@ -713,7 +714,7 @@ dependencies = [
 
 [[package]]
 name = "cachedaddy-dns-route53"
-version = "0.0.0"
+version = "0.0.0-dev"
 dependencies = [
  "aws-lc-rs",
  "bytes",
@@ -736,7 +737,7 @@ dependencies = [
 
 [[package]]
 name = "cachedaddy-export-loki"
-version = "0.0.0"
+version = "0.0.0-dev"
 dependencies = [
  "bytes",
  "cachedaddy-api",
@@ -748,7 +749,7 @@ dependencies = [
 
 [[package]]
 name = "cachedaddy-export-otlp"
-version = "0.0.0"
+version = "0.0.0-dev"
 dependencies = [
  "bytes",
  "cachedaddy-api",
@@ -761,7 +762,7 @@ dependencies = [
 
 [[package]]
 name = "cachedaddy-export-sentry"
-version = "0.0.0"
+version = "0.0.0-dev"
 dependencies = [
  "bytes",
  "cachedaddy-api",
@@ -772,7 +773,7 @@ dependencies = [
 
 [[package]]
 name = "cachedaddy-fuzz"
-version = "0.0.0"
+version = "0.0.0-dev"
 dependencies = [
  "arbitrary",
  "aws-lc-rs",
@@ -811,7 +812,7 @@ dependencies = [
 
 [[package]]
 name = "cachedaddy-jwt"
-version = "0.0.0"
+version = "0.0.0-dev"
 dependencies = [
  "aws-lc-rs",
  "base64 0.23.1",
@@ -830,7 +831,7 @@ dependencies = [
 
 [[package]]
 name = "cachedaddy-meta-pg"
-version = "0.0.0"
+version = "0.0.0-dev"
 dependencies = [
  "cachedaddy-api",
  "cachedaddy-conformance",
@@ -847,7 +848,7 @@ dependencies = [
 
 [[package]]
 name = "cachedaddy-meta-redb"
-version = "0.0.0"
+version = "0.0.0-dev"
 dependencies = [
  "cachedaddy-api",
  "cachedaddy-conformance",
@@ -860,7 +861,7 @@ dependencies = [
 
 [[package]]
 name = "cachedaddy-mirror"
-version = "0.0.0"
+version = "0.0.0-dev"
 dependencies = [
  "cachedaddy-api",
  "http",
@@ -870,7 +871,7 @@ dependencies = [
 
 [[package]]
 name = "cachedaddy-proto-actions"
-version = "0.0.0"
+version = "0.0.0-dev"
 dependencies = [
  "base64 0.23.1",
  "cachedaddy-api",
@@ -882,7 +883,7 @@ dependencies = [
 
 [[package]]
 name = "cachedaddy-proto-apk"
-version = "0.0.0"
+version = "0.0.0-dev"
 dependencies = [
  "cachedaddy-api",
  "cachedaddy-mirror",
@@ -892,7 +893,7 @@ dependencies = [
 
 [[package]]
 name = "cachedaddy-proto-apt"
-version = "0.0.0"
+version = "0.0.0-dev"
 dependencies = [
  "cachedaddy-api",
  "cachedaddy-mirror",
@@ -903,7 +904,7 @@ dependencies = [
 
 [[package]]
 name = "cachedaddy-proto-composer"
-version = "0.0.0"
+version = "0.0.0-dev"
 dependencies = [
  "cachedaddy-api",
  "http",
@@ -915,7 +916,7 @@ dependencies = [
 
 [[package]]
 name = "cachedaddy-proto-conda"
-version = "0.0.0"
+version = "0.0.0-dev"
 dependencies = [
  "bytes",
  "bzip2",
@@ -929,7 +930,7 @@ dependencies = [
 
 [[package]]
 name = "cachedaddy-proto-crates"
-version = "0.0.0"
+version = "0.0.0-dev"
 dependencies = [
  "cachedaddy-api",
  "http",
@@ -940,7 +941,7 @@ dependencies = [
 
 [[package]]
 name = "cachedaddy-proto-git"
-version = "0.0.0"
+version = "0.0.0-dev"
 dependencies = [
  "cachedaddy-api",
  "flate2",
@@ -953,7 +954,7 @@ dependencies = [
 
 [[package]]
 name = "cachedaddy-proto-go"
-version = "0.0.0"
+version = "0.0.0-dev"
 dependencies = [
  "bytes",
  "cachedaddy-api",
@@ -965,7 +966,7 @@ dependencies = [
 
 [[package]]
 name = "cachedaddy-proto-helm"
-version = "0.0.0"
+version = "0.0.0-dev"
 dependencies = [
  "cachedaddy-api",
  "saphyr-parser",
@@ -976,7 +977,7 @@ dependencies = [
 
 [[package]]
 name = "cachedaddy-proto-hex"
-version = "0.0.0"
+version = "0.0.0-dev"
 dependencies = [
  "bytes",
  "cachedaddy-api",
@@ -989,7 +990,7 @@ dependencies = [
 
 [[package]]
 name = "cachedaddy-proto-http"
-version = "0.0.0"
+version = "0.0.0-dev"
 dependencies = [
  "cachedaddy-api",
  "http",
@@ -1000,7 +1001,7 @@ dependencies = [
 
 [[package]]
 name = "cachedaddy-proto-huggingface"
-version = "0.0.0"
+version = "0.0.0-dev"
 dependencies = [
  "cachedaddy-api",
  "serde",
@@ -1010,7 +1011,7 @@ dependencies = [
 
 [[package]]
 name = "cachedaddy-proto-maven"
-version = "0.0.0"
+version = "0.0.0-dev"
 dependencies = [
  "cachedaddy-api",
  "http",
@@ -1020,7 +1021,7 @@ dependencies = [
 
 [[package]]
 name = "cachedaddy-proto-npm"
-version = "0.0.0"
+version = "0.0.0-dev"
 dependencies = [
  "cachedaddy-api",
  "http",
@@ -1031,7 +1032,7 @@ dependencies = [
 
 [[package]]
 name = "cachedaddy-proto-nuget"
-version = "0.0.0"
+version = "0.0.0-dev"
 dependencies = [
  "cachedaddy-api",
  "serde",
@@ -1041,7 +1042,7 @@ dependencies = [
 
 [[package]]
 name = "cachedaddy-proto-oci"
-version = "0.0.0"
+version = "0.0.0-dev"
 dependencies = [
  "cachedaddy-api",
  "serde",
@@ -1051,7 +1052,7 @@ dependencies = [
 
 [[package]]
 name = "cachedaddy-proto-pub"
-version = "0.0.0"
+version = "0.0.0-dev"
 dependencies = [
  "cachedaddy-api",
  "http",
@@ -1062,7 +1063,7 @@ dependencies = [
 
 [[package]]
 name = "cachedaddy-proto-pypi"
-version = "0.0.0"
+version = "0.0.0-dev"
 dependencies = [
  "cachedaddy-api",
  "serde",
@@ -1072,7 +1073,7 @@ dependencies = [
 
 [[package]]
 name = "cachedaddy-proto-rpm"
-version = "0.0.0"
+version = "0.0.0-dev"
 dependencies = [
  "cachedaddy-api",
  "cachedaddy-mirror",
@@ -1084,7 +1085,7 @@ dependencies = [
 
 [[package]]
 name = "cachedaddy-proto-rubygems"
-version = "0.0.0"
+version = "0.0.0-dev"
 dependencies = [
  "base64 0.23.1",
  "cachedaddy-api",
@@ -1097,7 +1098,7 @@ dependencies = [
 
 [[package]]
 name = "cachedaddy-proto-swift"
-version = "0.0.0"
+version = "0.0.0-dev"
 dependencies = [
  "base64 0.23.1",
  "cachedaddy-api",
@@ -1109,7 +1110,7 @@ dependencies = [
 
 [[package]]
 name = "cachedaddy-proto-terraform"
-version = "0.0.0"
+version = "0.0.0-dev"
 dependencies = [
  "cachedaddy-api",
  "serde",
@@ -1120,7 +1121,7 @@ dependencies = [
 
 [[package]]
 name = "cachedaddy-proto-tuf"
-version = "0.0.0"
+version = "0.0.0-dev"
 dependencies = [
  "cachedaddy-api",
  "http",
@@ -1131,7 +1132,7 @@ dependencies = [
 
 [[package]]
 name = "cachedaddy-tls"
-version = "0.0.0"
+version = "0.0.0-dev"
 dependencies = [
  "http",
  "hyper-rustls",

@@ -1,4 +1,4 @@
-//! How clients use a `NuGet` v3 feed cache (design.md, *`NuGet`*).
+//! How clients use a `NuGet` v3 feed cache (the docs, *`NuGet`*).
 
 use cachedaddy_api::{ApiPath, ClientBase, ClientSetting, Description};
 
@@ -6,7 +6,7 @@ pub(crate) fn describe(base: &ClientBase) -> Description {
     let source = format!("{}/v3/index.json", base.url());
     Description {
         title: "NuGet v3 feed".to_owned(),
-        reference: "nuget",
+        reference: "ecosystems/nuget",
         clients: vec![
             ClientSetting::in_file(
                 "dotnet, nuget.exe, Visual Studio",

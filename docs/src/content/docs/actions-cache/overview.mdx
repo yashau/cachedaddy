@@ -1,0 +1,166 @@
+---
+title: "GitHub Actions cache"
+description: "The cache service that actions/cache and BuildKit talk to: uploads, downloads, signed URLs, job tokens and matching."
+sidebar:
+  order: 3
+---
+
+`cachedaddy-proto-actions`, `type = "actions"` (R11): the cache service v2 that `actions/cache`,
+the `setup-*` actions' caches, every tool built on `@actions/cache` and BuildKit's `type=gha`
+cache talk to at `ACTIONS_RESULTS_URL`. Its clients write, and its data cannot be refetched
+(R46). The core does the writes (see [*Client writes*](/concepts/fetcher/client-writes)); the plugin speaks the wire formats, signs
+URLs and words answers. Its job tokens are verified by the cache's `[cache.job_token]`
+validator, `cachedaddy-auth-github` (see below), never trusted unverified. Cache service v1
+(`ACTIONS_CACHE_URL`, `_apis/artifactcache`), retired on github.com from 2025-02-01, and GHES
+(whose toolkit still uses v1) are out of scope. [examples/actions.toml](https://github.com/yashau/cachedaddy/blob/main/docs/examples/actions.toml)
+is a complete configuration, checked by `check-config` in the tests.
+
+**The cache answers at the root of its own host.** The toolkit builds its calls with
+`new URL('/twirp/...', ACTIONS_RESULTS_URL)`, which drops any path, so the cache needs its own
+hostname (`path_prefix = "/"`, the default).
+
+| Request | What it is | Answer |
+|---|---|---|
+| `POST /twirp/github.actions.results.api.v1.CacheService/CreateCacheEntry` | reserve a key and version in the token's writable scope | `{"ok":true,"signed_upload_url":...}`; twirp `already_exists` (409) if reserved or committed, as GitHub answers (BuildKit tolerates only that); `permission_denied` (403) `cache write denied: ...` for a read-only token (a low-trust trigger's) |
+| `POST .../FinalizeCacheEntryUpload` | commit the upload, `size_bytes` checked | `{"ok":true,"entry_id":"<n>"}`; `not_found` with the reason when the upload is gone (see [*Client writes*](/concepts/fetcher/client-writes)), `invalid_argument` on a size mismatch, `already_exists` |
+| `POST .../GetCacheEntryDownloadURL` | match the key and restore keys | `{"ok":true,"signed_download_url":...,"matched_key":...}`, or `{"ok":false,...}` for a miss; `permission_denied` `cache read denied: ...` for a write-only token |
+| `POST /twirp/<any other service>/...` | the artifact service and anything else on the results URL | forwarded to `results_upstream` with the job's token (R22's one exception), streamed back; a twirp `unavailable` (502) when GitHub does not answer, and 503 at once for `connect_timeout` after that (see *The artifact calls* below) |
+| `PUT /upload/<payload>?sig=...` | Azure `Put Blob` (no `comp`), `Put Block` (`comp=block&blockid=`), `Put Block List` (`comp=blocklist`, XML) | `201 Created` with `ETag`, `Last-Modified`, `x-ms-request-id`, `x-ms-version`; Azure's XML errors (`InvalidBlockList` for a block never uploaded, `BlobNotFound` with the reason for an upload that is gone: committed, replaced or expired, `RequestBodyTooLarge` past `max_entry_size`, `AuthenticationFailed` for a bad or expired URL) |
+| `GET`/`HEAD /download/<payload>?sig=...` | the committed entry's bytes | `200`, or `206` for `x-ms-range` (preferred, as Azure does: BuildKit resumes with it alone) or `Range` |
+
+Requests are read as both clients send them: protobuf JSON with proto field names (the
+toolkit's protobuf-ts, which also reads lowerCamelCase) and go-actions-cache's snake_case, with
+`size_bytes` as a string or a number, a `null` restore list as empty, and the primary key
+repeated among the restore keys; answers use snake_case and `int64` as strings. Keys and
+versions are 1 to 512 characters, at most 10 keys a lookup (the toolkit's limits). Only JSON is
+taken (both clients send it).
+
+**Uploads.** The toolkit's v2 save always uploads with Azure's SDK, whatever the URL's host:
+`Put Blob` up to 128 MiB, else 64 MiB `Put Block`s eight at once and a `Put Block List`;
+go-actions-cache uses blocks too. Blocks are stored by their id, any order, any replica, and
+joined in the list's order (an id may repeat). Bodies stream; a `Put Block List` is read whole,
+within `max_request_body` (50,000 blocks at most, so `16MiB` is set in the example).
+**Downloads** are plain `GET`s for the toolkit (it uses the Azure SDK only for hosts ending in
+`.blob.core.windows.net`) and the Azure SDK's ranged `GET`s for BuildKit.
+
+**Signed URLs.** `/<upload|download>/<payload>?sig=<signature>`: the payload is the base64url
+JSON of the record (repository, scope, version, key), the upload's id and an expiry; the
+signature the base64url HMAC-SHA256 of the kind and the payload under `signing_key`. The toolkit
+masks `sig` in job logs, as it does an Azure SAS. An upload URL works for `upload_url_ttl`, a
+download URL for `download_url_ttl` (go-actions-cache asks for a new one when one stops
+working). The URLs name the cache by the alias the client used.
+
+| Key | Default | Meaning |
+|---|---|---|
+| `signing_key` | required | at least 32 bytes, the same on every replica; a secret (`signing_key_file`) |
+| `upload_url_ttl` | `6h` | how long an upload URL works |
+| `download_url_ttl` | `1h` | how long a download URL works |
+| `max_entry_size` | `10GiB` | the largest entry |
+| `idle` | `7d` | entries unused for longer go (GitHub's), unless the cache's `max_idle` is set |
+| `max_size_per_repository` | `10GiB` | past it, a repository's least recently used entries go (GitHub's) |
+| `uploads_share` | `50` | the per cent of the cache's size (its `max_size`, or `[limits] max_size` with `in_global_budget`) and of `max_size_per_repository` that uploads in progress may hold; past it a save is refused ([*Client writes*](/concepts/fetcher/client-writes)) |
+| `in_global_budget` | `false` | whether `[limits] max_size` may evict the cache too; by default only its own limits do, since the data cannot be refetched |
+| `results_upstream` | `https://results-receiver.actions.githubusercontent.com` | where the other twirp calls go: `https` on `*.actions.githubusercontent.com` only, the one host the token may reach |
+
+**Job tokens** (`[cache.job_token] type = "github"`). GitHub documents the OIDC ID token a job
+may request (`id-token: write`, [OpenID Connect reference](https://docs.github.com/en/actions/reference/security/oidc):
+issuer `https://token.actions.githubusercontent.com`, discovery at
+`<issuer>/.well-known/openid-configuration`, audience by default the repository owner's URL or
+whatever the job asks for) but not the runtime token (`ACTIONS_RUNTIME_TOKEN`) that the
+toolkit sends to the results service. What a runtime token is, decoded from real runs on
+2026-11-29 (a hosted runner) and 2026-12-04 (a self-hosted one): `RS256` with a `kid`; `iss`
+exactly `https://token.actions.githubusercontent.com` (also for enterprises with a custom OIDC
+issuer), the ID token's issuer, and signed by the same key set (`<issuer>/.well-known/jwks`,
+four keys on 2026-12-04; both tokens of one job verified against it); one token for the whole
+job, never refreshed per step, valid from 5 minutes before it is issued until the job's
+`timeout-minutes` plus 10 minutes after; `aud` `vso:6ffd4cd6-bd3a-44a6-86cc-bded83adaed8` in
+every run seen (jobs, runs and runner kinds apart; GitHub does not say it is fixed); `scp`, a
+space-separated list holding `Actions.Results:<plan>:<job>` (and `Actions.Runner`,
+`Actions.UploadArtifacts`, `generate_id_token`, `Actions.GenericRead`); `repository_id` and
+`repository_owner_id`; and `ac`, a JSON string of
+`[{"Scope":"refs/heads/main","Permission":3}]`, bit 1 read, bit 2 write, in the issuer's order
+(the job's own ref, then its base and default branches; a pull request's own ref is
+`refs/pull/<n>/merge`; a low-trust trigger, `pull_request_target`, `issue_comment` or a fork's
+`workflow_run`, gets the default branch read-only unless the job declares `cache-mode: write`).
+An ID token carries `repository_id`, `repository_owner_id` and any audience its job names
+(`vso:...` included), but never `scp` or `ac`, so the signature and issuer alone do not tell
+the two apart. The validator checks the signature against the key the `kid` names (a token
+without one is refused when the set has several keys; a key published for another `alg` or
+`use` is not used; only `RS256`, `RS384` and `RS512`, never `none`, HMAC or EC), `iss` exactly,
+`exp` and `nbf` with `leeway`, `aud` (a `vso:` audience, or exactly `audience` when set), a
+`scp` holding `Actions.Results:`, then requires `ac` scopes and `repository_id`. GitHub's issuer
+signs runtime tokens for every repository on github.com, so a valid token proves a job of *some*
+repository: a cache names the owners whose jobs may use it, `repository_owner_ids` (numeric:
+`gh api users/<owner> --jq .id`), or the repositories, `repository_ids`; without them any
+repository's job could store up to `max_size_per_repository`. **One of them is required** (a
+configuration error on `cache.<name>.job_token.repository_owner_ids` otherwise) unless the cache
+is reachable only from private addresses: its own `allow`, or the `allow` of every listener it
+answers on, lists only prefixes inside `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16` (RFC
+1918), `100.64.0.0/10` (RFC 6598, carrier NAT), `127.0.0.0/8`, `169.254.0.0/16`, `fc00::/7`
+(RFC 4193), `::1` or `fe80::/10` (an IPv4-mapped `::ffff:` prefix as its IPv4 one). Nothing else
+counts, an empty `allow` (everyone) included. `anonymous_from` does not enter into it: a cache
+with job tokens has no `auth`, and `anonymous_from` needs `auth`. Behind a proxy, `allow` judges
+the client address the trusted proxy forwards. Refusals are `401 unauthenticated` with the reason (`the token is for
+another audience: not an Actions runtime token`, `the token's repository owner is not one this
+cache serves`), never a claim's value.
+Keys come from OIDC discovery (whose `jwks_uri` must be on the issuer's origin), `jwks_url`, or
+a pinned `jwks_file` for a site without internet access, valid until GitHub rotates its keys.
+Fetched keys are refreshed every `refresh`, and fetched again for a token naming a key not seen
+yet, once for any number of such requests and at most once a `cooldown`; meanwhile, and while
+the issuer is unreachable with no keys yet, the answer is `unavailable` (503, which the toolkit
+retries), never acceptance.
+
+**The artifact calls make the cache a hard dependency of `upload-artifact`.** The patched runner
+has one results URL for everything at `ACTIONS_RESULTS_URL`: `@actions/cache` (v2) and
+`@actions/artifact` both read it, and no other variable splits them. So the artifact actions'
+twirp calls (`CreateArtifact`, `FinalizeArtifact`, `ListArtifacts`, `GetSignedArtifactURL`,
+`DeleteArtifact`) reach GitHub only through the cache: **while the cache is down, every
+`upload-artifact` and `download-artifact` of the patched runners fails**, where a cache miss
+alone would only slow a job. `@actions/artifact` gives up at once on a refused or reset
+connection (`ECONNREFUSED`, `ECONNRESET`, `ETIMEDOUT`, `ENOTFOUND`, `EHOSTUNREACH`; no retry),
+and retries 500, 502, 503, 504 and 429 five times, 8 s apart and growing by half each time
+(a 429's `Retry-After` in whole seconds instead). The artifact bytes themselves never pass
+through the cache: `CreateArtifact` and `GetSignedArtifactURL` answer signed Azure Blob URLs
+that the toolkit uploads to and downloads from directly. What the cache does to keep its share
+small:
+- **Forwarded as they come.** Each call is a small JSON request, read whole within
+  `max_request_body`, sent to `results_upstream` with the job's token on GitHub's own origin
+  only, and the answer streamed back without being stored. GitHub's answer, error or not, is
+  the client's as it is, `Retry-After` included; it starts no hold for other jobs ([*Holds*](/concepts/fetcher/slow-down)).
+- **Timeouts** are the cache's `fetch` table's: `connect_timeout`, `response_timeout` and
+  `read_timeout` (10 s, 30 s, 60 s by default; the example sets 5 s to connect, since GitHub
+  either answers quickly or not at all).
+- **Fail fast.** Once GitHub cannot be reached, the forwarded calls after it are answered 503 at
+  once, with a `Retry-After`, for `connect_timeout`, instead of each waiting it out again.
+- **Clear errors.** A call GitHub did not answer gets a twirp error the toolkit reads and shows:
+  `{"code":"unavailable","msg":"bad gateway: ... cannot be reached ..."}` (502), or the fail-fast
+  503 naming the origin and why; both are retried by the toolkit. Checked on 2026-12-04 with a
+  real runner and GitHub's address dropped for the cache's user: `upload-artifact` logged
+  "Attempt 1 of 5 failed with error: Failed request: (502) Bad Gateway: bad gateway: POST
+  https://results-receiver.actions.githubusercontent.com/...CreateArtifact: connect failed: ...
+  no connection within 10000ms", then attempt 2 was answered 503 "could not be reached a moment
+  ago" in 0.1 ms, while `actions/cache/save` in the same job saved as usual.
+- **Metrics.** `cachedaddy.forwarded` counts the calls by `cache` and `result`: `answered` (with
+  GitHub's `status`), `unreachable` and `failed_fast`; the forwarded requests are also in
+  `http.server.request.duration` and `http.client.request.duration` with `result` `pass`.
+  Alert on `unreachable` and `failed_fast`, and on the cache's own availability.
+
+**The forwarder cannot be turned off for some calls and not others.** Answering artifact calls
+with a redirect to GitHub does not work: the toolkit's HTTP client drops `Authorization` on a
+redirect to another host. A cache that refused them would only fail them faster. The choice is
+per runner: patched, its caches and artifacts both go through the cache (availability of the
+cache is availability of artifacts); unpatched, both go to GitHub (no self-hosted cache). Run the
+cache as replicas behind a load balancer where artifacts matter, and keep a runner group
+unpatched as the fallback for jobs that must not depend on it.
+
+**Matching** follows GitHub's: for each readable scope in the token's order, each key in order
+(the primary key, then the restore keys), the exact key, then the newest entry the key prefixes,
+the version always exact and the repository the token's. A pull request finds its own caches,
+then its base branch's and the default branch's; a branch never finds a child's or a sibling's,
+nor another repository's. Entries are immutable: a second save of a key, version and scope is
+`already_exists`.
+
+**Retention.** GitHub's defaults (7 days unused; 10 GB a repository, least recently used first),
+outside the global budget unless `in_global_budget` (see [*Eviction*](/concepts/eviction/overview)). On a single node the data
+lives on its disk: losing it is an accepted loss (R46), only cache misses for the next jobs, with
+no repair. Replicated, it lives in the shared blob store and PostgreSQL.

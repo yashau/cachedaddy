@@ -14,6 +14,7 @@ use hyper_util::rt::TokioIo;
 use super::{Gate, Gated, eventually, harness_evictor, limits, mins, test_cache};
 use crate::evict::{Evictor, Pass};
 use crate::fetch::tests::{Harness, Reply, Setup};
+use crate::hashing::HashedKey;
 
 #[tokio::test]
 async fn an_entry_read_just_before_its_eviction_stays_out_of_the_hot_index() {
@@ -22,7 +23,10 @@ async fn an_entry_read_just_before_its_eviction_stays_out_of_the_hot_index() {
     let k = Harness::key("/i/hello");
     // Out of the index (squeezed out by the memory cap, say), so the next request reads the
     // store; it stops there with the entry read.
-    h.fetcher.eviction_parts().memory.remove(&k);
+    h.fetcher
+        .eviction_parts()
+        .memory
+        .remove(&HashedKey::new(k.clone()));
     gate.at_get.store(true, Ordering::SeqCst);
     let reading = {
         let h_address = h.address;
@@ -49,7 +53,7 @@ async fn an_entry_read_just_before_its_eviction_stays_out_of_the_hot_index() {
     let reply = reading.await.unwrap();
     assert_eq!(reply.status, 200, "served from the bytes the grace keeps");
     assert!(
-        !h.fetcher.indexed(&k),
+        !h.fetcher.indexed(&HashedKey::new(k.clone())),
         "an evicted entry is not put back in the index"
     );
     assert!(h.metadata.get_entry(k).await.unwrap().is_none());

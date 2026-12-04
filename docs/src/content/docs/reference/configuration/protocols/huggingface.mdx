@@ -1,0 +1,33 @@
+---
+title: Hugging Face cache keys
+description: The configuration keys of a cache with type "huggingface", a pull-through cache of the Hugging Face Hub.
+---
+
+These are the keys of a `[[cache]]` with `type = "huggingface"`, besides the [common keys](/reference/configuration/caches). Every key is optional: an empty section caches `huggingface.co`. How to point clients at it is in [Hugging Face Hub](/ecosystems/huggingface).
+
+## Keys
+
+| Key | Type | Default | Meaning |
+| --- | --- | --- | --- |
+| `upstream` | string | `"https://huggingface.co"` | The Hub's URL, as clients' `HF_ENDPOINT` takes it. `http://` or `https://` with a lowercase host name, an optional port and path; no query, fragment or credentials (put a token in `fetch.headers`). A trailing `/` is dropped. |
+| `metadata_ttl` | duration | `"1m"` | How long repository metadata (the `/api/...` documents: a repository's info, a revision's commit, a file listing) is fresh before it is revalidated. A push to a branch, and so which commit a branch or tag names, is seen at most this late. |
+| `negative_ttl` | duration | `"1m"` | How long an upstream 404 or 410, or a refusal (a private, gated or missing repository), is remembered. The cache's `fetch.negative_ttl` overrides it; `"0ms"` turns it off. |
+
+## Protocol defaults
+
+Requests to `https://huggingface.co` get the Hub's anonymous [request budgets](/concepts/fetcher/slow-down), per address over 5-minute windows:
+
+- 3,000 to its resolvers (every URL with a `/resolve/` segment).
+- 500 to its API (`/api/...`).
+
+They apply only when `upstream` is `https://huggingface.co`, and are dropped when the cache's `fetch.headers` (a token) go to it.
+
+## Example
+
+```toml
+[[cache]]
+name = "huggingface"
+type = "huggingface"
+hosts = ["huggingface.example.org"]
+metadata_ttl = "5m"
+```

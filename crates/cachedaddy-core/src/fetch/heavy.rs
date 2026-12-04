@@ -1,4 +1,4 @@
-//! CPU-heavy work on whole documents (design.md, *The fetcher*, *Heavy work*): a rewrite, a
+//! CPU-heavy work on whole documents (the docs, *The fetcher*, *Heavy work*): a rewrite, a
 //! minimum release age's filter, a checksum document's scan, a dependency's resolution, the
 //! digest of a document made in memory and the codings derived from it.
 //!

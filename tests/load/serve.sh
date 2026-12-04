@@ -22,7 +22,7 @@
 # (E2E_CLIENT) curl and openssl. It binds the ports below on the server and writes only its unit's
 # /etc/<unit> and /var/lib/<unit>, and a directory on the client. The CPU is the server's: read
 # where the client is stronger than the server, or the client's own TLS caps what is measured
-# (with no carry-less multiply, OpenSSL decrypts AES-GCM at about 450 MB/s per core). design.md,
+# (with no carry-less multiply, OpenSSL decrypts AES-GCM at about 450 MB/s per core). the docs,
 # *Serving a hit*, has the numbers this was written to produce.
 # Variables: lib.sh's (E2E_SERVER, E2E_CLIENT, E2E_SERVER_ADDR, the run directory) and
 # E2E_BINARY (the cachedaddy binary on the server, relative to the SSH user's home; a release

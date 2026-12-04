@@ -28,7 +28,7 @@ pub const WELL_KNOWN: [&str; 5] = [
 /// The hosts each well-known registry redirects to, by the host of its API root: its blob
 /// storage or CDN, and for registry.k8s.io the regional Artifact Registry its manifests are
 /// served from. Seen on 2026-11-29 (one small blob followed from each, from two networks) and
-/// in each registry's docs; design.md, *OCI registries*, has the evidence. gcr.io and Artifact
+/// in each registry's docs; the docs, *OCI registries*, has the evidence. gcr.io and Artifact
 /// Registry (`<region>-docker.pkg.dev`) send their layers to their own host, so need none.
 pub const DEFAULT_REDIRECT_HOSTS: [(&str, &[&str]); 4] = [
     // Docker's allowlist docs name it for pulls.
@@ -81,7 +81,7 @@ fn redirect_host(name: &str, pattern: &str) -> Result<(), String> {
     }
 }
 
-/// How long a manifest fetched by tag is fresh (design.md, *Protocol modules*).
+/// How long a manifest fetched by tag is fresh (the docs, *Protocol modules*).
 pub const DEFAULT_TTL: Duration = Duration::from_mins(10);
 
 /// How long a tag list or a referrers list is fresh.

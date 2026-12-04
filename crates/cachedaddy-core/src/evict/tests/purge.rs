@@ -11,6 +11,7 @@ use hyper_util::rt::TokioIo;
 use super::{Ops, harness_evictor, limits, metric, mins, name, post_admin, test_cache};
 use crate::evict::Evictor;
 use crate::fetch::tests::{Harness, Setup, read_some};
+use crate::hashing::HashedKey;
 
 /// A harness whose admin listener takes `ops-token`, and an evictor whose purger it has.
 async fn purging() -> (Harness, Evictor) {
@@ -33,7 +34,10 @@ async fn a_purge_drops_a_prefix_its_variants_and_remembered_404s_and_nothing_els
     assert_eq!(h.get("/i/missing").await.status, 404);
     assert_eq!(h.get("/i/missing").await.status, 404);
     assert_eq!(h.upstream.count("/missing"), 1, "remembered");
-    assert!(h.fetcher.indexed(&Harness::key("/i/hello")));
+    assert!(
+        h.fetcher
+            .indexed(&HashedKey::new(Harness::key("/i/hello").clone()))
+    );
 
     let (status, body) = post_admin(&h, "/purge?cache=test&prefix=i/").await;
     assert_eq!(status, 200, "{body}");
@@ -47,7 +51,10 @@ async fn a_purge_drops_a_prefix_its_variants_and_remembered_404s_and_nothing_els
             h.metadata.get_entry(k.clone()).await.unwrap().is_none(),
             "{path}"
         );
-        assert!(!h.fetcher.indexed(&k), "{path} left the hot index");
+        assert!(
+            !h.fetcher.indexed(&HashedKey::new(k.clone())),
+            "{path} left the hot index"
+        );
     }
     assert!(
         h.metadata

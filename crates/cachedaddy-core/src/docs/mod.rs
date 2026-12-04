@@ -1,4 +1,4 @@
-//! The documents a deployment serves about itself (design.md, *Self-description*), generated
+//! The documents a deployment serves about itself (the docs, *Self-description*), generated
 //! from the live configuration on every request, so a reload changes them at once:
 //!
 //! - `/llms.txt` on the client listeners, in the llmstxt.org format: what the host serves, each
@@ -38,6 +38,23 @@ pub use openapi::{admin_openapi, client_openapi};
 
 /// The project's home, linked from the documents.
 pub const REPOSITORY: &str = env!("CARGO_PKG_REPOSITORY");
+
+/// Where the documentation's pages are, and what follows a page's path: the page at `path`
+/// (`ecosystems/npm`) is at `{DOCS_BASE.0}{path}{DOCS_BASE.1}`. For now the pages' sources on
+/// GitHub; once the docs site is served, its URL and `""` (the one line to change).
+pub const DOCS_BASE: (&str, &str) = (
+    concat!(
+        env!("CARGO_PKG_REPOSITORY"),
+        "/blob/main/docs/src/content/docs/"
+    ),
+    ".mdx",
+);
+
+/// The URL of the documentation's page at `path`, as [`DOCS_BASE`] places it.
+#[must_use]
+pub fn docs_page(path: &str) -> String {
+    format!("{}{path}{}", DOCS_BASE.0, DOCS_BASE.1)
+}
 
 /// One of the documents.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -375,7 +392,7 @@ pub(crate) fn document(body: impl Into<Bytes>, content_type: &'static str) -> Re
             HeaderValue::from_static("default-src 'none'; style-src 'unsafe-inline'"),
         );
     }
-    response.extensions_mut().insert(Outcome {
+    response.body_mut().note_mut().outcome = Some(Outcome {
         result: "docs",
         upstream: None,
     });
@@ -396,7 +413,7 @@ fn refusal(status: StatusCode, result: &'static str, message: &'static str) -> R
         header::CONTENT_TYPE,
         HeaderValue::from_static("text/plain; charset=utf-8"),
     );
-    response.extensions_mut().insert(Outcome {
+    response.body_mut().note_mut().outcome = Some(Outcome {
         result,
         upstream: None,
     });

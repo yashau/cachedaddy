@@ -1,0 +1,63 @@
+---
+title: "Version denylist"
+description: "Versions an operator never wants served, whatever their age."
+sidebar:
+  order: 10
+---
+
+Versions an operator never wants served, such as a release found to be malicious, whatever its
+age (`crates/cachedaddy-core/src/deny.rs`). A cache's `deny` lists entries `<package>@<version>`,
+or `<package>@*` for every version of a package; `deny_file` names a file of more, one a line,
+blank lines and `#` comments ignored. Both are read when the configuration is loaded and again on
+every reload (SIGHUP), so an advisory feed compiled outside the cache (a cron job writing the
+file) applies without a restart; a file that cannot be read, or holds a bad entry, rejects the
+reload and the running list stays. The last `@` splits an entry, so npm's scoped names need
+nothing special (`@scope/name@1.0.0`).
+
+```toml
+[[cache]]
+name = "npm"
+type = "npm"
+hosts = ["npm.example.org"]
+deny = ["event-stream@3.3.6", "ua-parser-js@0.7.29", "flatmap-stream@*"]
+deny_file = "/etc/cachedaddy/npm-deny.txt"
+```
+
+It goes through the protocol hooks the minimum release age uses (`Protocol::aged`, `withhold`),
+so where a protocol rewrites listings for `min_age` (npm, PyPI, crates, Go, Composer, pub; not a
+listing of several packages, such as conda's repodata, whose denied files are refused at their
+download alone):
+- *Listings* are served without the denied versions, so a range resolves to another one, and a
+  pointer to a denied version (npm's `latest`) moves to the newest one left. The filtered listing
+  is an entry of its own, keyed by the list's digest (`#deny=<12 hex>`) besides the age, so a
+  changed list makes new ones. A listing request that names a denied version is refused with 403.
+- *Artefacts* of a denied version are refused with 403 (`forbidden: <package> <version> is on this cache's denylist`, worded by the protocol's `error_document`), before any age is judged and
+  without asking upstream: 403 rather than the 404 a held version gets, since a denied version
+  never becomes available, and a client that moves on after a 404 (the go command to `direct`)
+  must not fetch it elsewhere. Which package and version a download is comes from
+  `Protocol::artefact_version`, by default the artefact `Protocol::aged` names.
+- Names are matched as the protocol normalises them (`Protocol::package_name`), versions as it
+  normalises those (`Protocol::version_name`): PyPI's PEP 440 normal form, read out of a file's
+  name where the listing names files (`1.0`, `1.0.0` and `v1.0` are one version; trailing zero
+  release segments, separators and spellings such as `alpha` or `-1` for `.post1` normalised);
+  Go's with its leading `v`; elsewhere a leading `v` or `=` dropped (semver versions are
+  otherwise compared as written: `1.0.0` and `1.0.0+build` differ, as registries list them).
+- The denylist is always enforced; a `min_age` in `report` mode reports the age and still
+  withholds what the denylist names.
+- Counted in `cachedaddy.denied` (`what`: `version` left out of a listing, `artefact` refused,
+  `listing` refused) and logged at INFO with the versions.
+
+**Downloads only**, where listings are signed or name no versions to filter, so they are never
+changed: each protocol names its downloads in `Protocol::artefact_version` alone, and a
+client pinned to a denied version is refused its download (a resolver may still pick it, and
+then fails on it).
+
+| Protocol | What is refused | Package and version |
+|---|---|---|
+| apt | `pool/` files: `.deb`, `.udeb`, `.ddeb`, `.dsc` | `<name>_<version>_<arch>.deb` and `<source>_<version>.dsc` (Debian Policy 4.5.1, dpkg-name); the version without its epoch, which file names leave out, so `jq@1:1.7.1-3` and `jq@1.7.1-3` are one entry |
+| OCI | manifests, by tag or digest (blobs are named by a refused manifest) | `<registry>/<name>` as the stats group names it (`docker.io/library/alpine`), lowercase; the tag as written (`v1.2` and `1.2` are two tags), or `sha256:<hex>` |
+| Maven | a version's files, a release's or a SNAPSHOT's, with their checksums and signatures | `groupId:artifactId` and the base version, compared as Maven's `ComparableVersion` does: case, trailing zeros and a final `final`, `ga` or `release` qualifier ignored (`1.0`, `1.0.0` and `1.0-Final` are one version) |
+| TUF | a consistent snapshot's target files (`targets/<dir>/<hex>.<name>`) | the target `<dir>/<name>` and its digest, lowercase |
+
+Cached copies of a denied version are kept, never served while it is denied; `POST /purge` (see
+[*Eviction*](/concepts/eviction/overview)) drops them if wanted. The generic cache names no versions, so it has no denylist.

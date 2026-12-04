@@ -1,10 +1,10 @@
 # cachedaddy on Kubernetes, with its secrets from a Secret: one as an environment variable
 # (secretKeyRef, a CACHEDADDY_* override), the others as files in a mounted volume (`<key>_file`).
-# The reference is design.md, "Configuration", "Secrets managers". `mise run lint:k8s` checks this
+# The reference is the docs, "Configuration", "Secrets managers". `mise run lint:k8s` checks this
 # file against the Kubernetes schemas; it has not been applied to a cluster.
 #
 # One replica: redb and the filesystem are single-node stores (shared ones are S3 and PostgreSQL,
-# see design.md). This is the plain-manifest form of the secrets routes; the Helm chart in
+# see the docs). This is the plain-manifest form of the secrets routes; the Helm chart in
 # deploy/helm/cachedaddy is the maintained way to deploy (probes, security context, checks). The
 # image is the one the repository's Dockerfile builds, published as ghcr.io/yashau/cachedaddy
 # (replace the tag with a released version).

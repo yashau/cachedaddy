@@ -4,7 +4,7 @@
 use crate::Method;
 
 /// Where clients reach one cache: the scheme, the authority and the path prefix they use, as the
-/// core works out `base_url` for a request (design.md, *A request, end to end*). One per alias.
+/// core works out `base_url` for a request (the docs, *A request, end to end*). One per alias.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClientBase {
     scheme: String,
@@ -75,15 +75,15 @@ impl ClientBase {
 
 /// How clients use one cache: what it is, each client's setting, and the paths it answers.
 ///
-/// Wording follows the project's documentation (README.md and docs/design.md), which stays the
-/// source of truth: the binary's tests check that every setting, given the documentation's own
+/// Wording follows the project's documentation (README.md and the pages under
+/// docs/src/content/docs), which stays the source of truth: the binary's tests check that every setting, given the documentation's own
 /// example URL, reads there as it does here.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Description {
     /// What the cache is, in a few words and without an article: `npm registry`.
     pub title: String,
-    /// The heading of docs/design.md that documents the ecosystem, as its anchor: `npm`,
-    /// `go-modules`.
+    /// The documentation's page on the ecosystem, as its path under docs/src/content/docs without
+    /// the extension: `ecosystems/npm`, `actions-cache/overview`.
     pub reference: &'static str,
     /// Each client's setting to use the cache, its URL filled in.
     pub clients: Vec<ClientSetting>,

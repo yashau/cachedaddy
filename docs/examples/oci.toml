@@ -1,11 +1,11 @@
 # Container registries on one node: one `oci` cache in front of Docker Hub, ghcr.io, quay.io,
 # registry.k8s.io, gcr.io and a private registry; filesystem blobs, redb metadata.
 # `cachedaddy check-config --config docs/examples/oci.toml` prints it resolved.
-# The reference is design.md, "OCI registries".
+# The reference is the docs, "OCI registries".
 #
 # Clients name an image through the cache as <cache>/<registry>/<repository>:<tag>, or set the
 # cache as a mirror:
-#   containerd, nerdctl: /etc/containerd/certs.d/<registry>/hosts.toml (see design.md)
+#   containerd, nerdctl: /etc/containerd/certs.d/<registry>/hosts.toml (see the docs)
 #   dockerd:  {"registry-mirrors": ["https://registry.cache.example.org"]} (Docker Hub only)
 #   podman:   a [[registry.mirror]] with location = "registry.cache.example.org/<registry>"
 #   crane, skopeo, oras: registry.cache.example.org/docker.io/library/alpine:3.20

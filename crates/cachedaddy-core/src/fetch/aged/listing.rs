@@ -17,7 +17,8 @@ use super::{
 use crate::deny::DenyList;
 use crate::fetch::memory::Cached;
 use crate::fetch::{Hot, Inner, Lookup, plain, with_outcome};
-use crate::handler::{Response, Served};
+use crate::handler::Response;
+use crate::hashing::HashedKey;
 use crate::min_age::{self, Mode, Policy};
 use crate::route::Route;
 
@@ -100,7 +101,7 @@ impl Inner {
                 .serve_filtered(route, request, &base_plan, &key, &entry, left, None, now)
                 .await?
             {
-                return Ok(Judged::Answer(response));
+                return Ok(Judged::Answer(Box::new(response)));
             }
         }
         // One derivation per filtered entry at a time; those waiting find its result.
@@ -138,7 +139,7 @@ impl Inner {
                 deriving.remove(&key);
             }
         }
-        answer.map(Judged::Answer)
+        answer.map(|answer| Judged::Answer(Box::new(answer)))
     }
 
     /// The filtered entry and the document's, when the document is fresh, the filtered entry was
@@ -150,7 +151,9 @@ impl Inner {
         key: &EntryKey,
         now: SystemTime,
     ) -> Result<Option<(Entry, Entry)>> {
-        let Some(Cached::Entry(base_entry)) = self.lookup(base_key).await? else {
+        let Some(Cached::Entry(base_entry)) =
+            self.lookup(&HashedKey::new(base_key.clone())).await?
+        else {
             return Ok(None);
         };
         let base_entry = Hot::into_entry(base_entry);
@@ -159,7 +162,7 @@ impl Inner {
         {
             return Ok(None);
         }
-        let Some(Cached::Entry(entry)) = self.lookup(key).await? else {
+        let Some(Cached::Entry(entry)) = self.lookup(&HashedKey::new(key.clone())).await? else {
             return Ok(None);
         };
         let entry = Hot::into_entry(entry);
@@ -216,7 +219,7 @@ impl Inner {
                 Lookup::Client,
             )
             .await?;
-        let served = response.extensions().get::<Served>().cloned();
+        let served_at = response.body().note().served.as_ref().map(|s| s.fetched_at);
         let warning = response.headers().get(header::WARNING).cloned();
         let path = base.path.clone();
         let read = match self.read(&path, response).await {
@@ -233,10 +236,10 @@ impl Inner {
             Err(error) => return Err(error),
         };
         let made_from = self.document_digest(&read.document.body).await?;
-        let fetched_at = match served.and_then(|served| served.fetched_at) {
+        let fetched_at = match served_at.flatten() {
             Some(at) => Some(at),
             // A miss: its entry is committed by now, or soon.
-            None => match self.lookup(&base_key).await? {
+            None => match self.lookup(&HashedKey::new(base_key.clone())).await? {
                 Some(Cached::Entry(entry)) => Some(entry.fetched_at),
                 _ => None,
             },
@@ -249,7 +252,7 @@ impl Inner {
             |at| base_left(base_plan, at, now),
         );
         // The filtered entry of this very document, if it is still good, renewed to this fetch.
-        if let Some(Cached::Entry(entry)) = self.lookup(key).await?
+        if let Some(Cached::Entry(entry)) = self.lookup(&HashedKey::new(key.clone())).await?
             && entry.headers.get(FILTERED_OF) == Some(made_from.to_string().as_str())
             && entry
                 .headers
@@ -425,7 +428,7 @@ impl Inner {
             .get(key)
             .copied()
             .filter(|known| known.until.is_none_or(|until| now < until));
-        if let Some(Cached::Entry(entry)) = self.lookup(base_key).await?
+        if let Some(Cached::Entry(entry)) = self.lookup(&HashedKey::new(base_key.clone())).await?
             && known.is_some_and(|known| known.entry == Some(entry.digest))
         {
             return Ok(());
@@ -445,7 +448,7 @@ impl Inner {
             Err(error) => return Err(error),
         };
         let content = self.document_digest(&read.document.body).await?;
-        let entry = match self.lookup(base_key).await? {
+        let entry = match self.lookup(&HashedKey::new(base_key.clone())).await? {
             Some(Cached::Entry(entry)) => Some(entry.digest),
             _ => None,
         };

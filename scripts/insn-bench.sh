@@ -28,7 +28,7 @@ RUNS=${INSN_RUNS:-1}
 # instructions. A setup's count still varies a little with the kernel's timing (how many
 # readiness events a fill of the entry takes), tens of thousands of instructions in the large
 # hit's, so its long run is a thousand iterations longer too: a hit is cheap beside its setup
-# (ten runs of each on a shared build VM: docs/design.md, Testing). The short run's iterations
+# (ten runs of each on a shared build VM: the docs, Testing). The short run's iterations
 # also warm what the first ones fill (the hot index, the pools).
 PLAN="hit-small 20 1020
 hit-fields 20 1020

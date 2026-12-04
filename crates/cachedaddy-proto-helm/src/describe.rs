@@ -1,4 +1,4 @@
-//! How clients use a Helm chart repository cache (design.md, *Helm chart repositories*).
+//! How clients use a Helm chart repository cache (the docs, *Helm chart repositories*).
 
 use cachedaddy_api::{ApiPath, ClientBase, ClientSetting, Description};
 
@@ -13,7 +13,7 @@ pub(crate) fn describe(base: &ClientBase) -> Description {
         .unwrap_or("cache");
     Description {
         title: "Helm chart repository".to_owned(),
-        reference: "helm-chart-repositories",
+        reference: "ecosystems/helm",
         clients: vec![ClientSetting::new(
             "helm",
             format!("helm repo add {name} {url}"),

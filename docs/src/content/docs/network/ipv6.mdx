@@ -1,0 +1,108 @@
+---
+title: "IPv6"
+description: "Serving, fetching and storing over IPv6, on hosts and clusters with either family alone."
+sidebar:
+  order: 3
+---
+
+cachedaddy serves, fetches and stores over IPv6 as over IPv4, and on hosts and clusters with
+either family alone.
+
+**Listeners.** An address is a socket address, an IPv6 one in brackets: `[::]:443`,
+`[2001:db8::10]:443`. A listener on `[::]` takes both families on one socket: `IPV6_V6ONLY` is
+turned off explicitly, whatever the system's `net.ipv6.bindv6only`, and an IPv4 client arrives as
+`::ffff:a.b.c.d`, which is logged, counted and matched as the IPv4 address. This is the default,
+and the examples' and the chart's. `ipv6_only = true` makes a listener on an IPv6 address take
+IPv6 alone, so a second listener on `0.0.0.0` and the same port can take IPv4 (with its own
+allowlist or certificate):
+
+```toml
+[[listener]]                 # both families (the default)
+address = "[::]:443"
+
+# or one listener per family:
+[[listener]]
+address = "[::]:443"
+ipv6_only = true
+[[listener]]
+address = "0.0.0.0:443"
+```
+
+Listeners that would take each other's connections are refused at load: the same port and
+address, or a wildcard and an address it covers (`[::]` covers IPv4 too, unless `ipv6_only`), so
+`[::]:443` beside `0.0.0.0:443` names the fix. The admin and internal listeners are dual-stack on
+`[::]` the same way. On a host whose kernel has IPv6 turned off (`ipv6.disable=1`), a listener on
+`[::]` that is not `ipv6_only` listens on `0.0.0.0` instead and says so, so one configuration
+serves hosts with and without IPv6. A socket systemd passes (`LISTEN_FDS`, `ListenStream=[::]:443`)
+keeps the `IPV6_V6ONLY` it was bound with, which systemd sets from the unit's `BindIPv6Only=`
+(`default` follows the sysctl): on `[::]`, one that disagrees with the listener's `ipv6_only` is
+refused at start, naming `BindIPv6Only=both` or `ipv6-only` (on a particular IPv6 address the
+kernel makes every socket IPv6-only, so there is nothing to agree on). The handover binds `[::]` with the same
+setting in the new process, so the two share the port. Link-local listener addresses
+(`[fe80::1%eth0]`) cannot be written: a socket address in the configuration has no zone.
+
+**Client addresses.** The access log's `client`, the request span's `client.address`, the
+refused-credential limit (per IPv6 `/64`), the stats history's `[stats] clients` and every
+allowlist see an IPv6 address in its canonical form and an IPv4 address seen through `[::]` as
+IPv4. Prefixes are written `2001:db8::/32`; an IPv4-mapped prefix (`::ffff:10.0.0.0/104`) is
+taken as the IPv4 prefix it maps (`10.0.0.0/8`). `allow`, `anonymous_from`, `trusted_proxies`
+and `fetch.redirect_private` take IPv6 prefixes alike. Behind a proxy, `Forwarded` gives an IPv6
+node quoted and bracketed, with or without a port (`for="[2001:db8::7]:4711"`, RFC 7239), and
+`X-Forwarded-For` bare (`2001:db8::7`) or bracketed with a port; a forwarded host may be an IPv6
+literal (`host="[2001:db8::1]:8443"`).
+
+**Hosts and URLs.** A request's authority may be an IPv6 literal (`Host: [2001:db8::1]:8080`):
+it is normalised to its canonical form, routes to a cache whose `hosts` lists that address
+(written without brackets, `hosts = ["2001:db8::1"]`, any spelling), and makes a `base_url` with
+the brackets (`http://[2001:db8::1]:8080`), so every rewritten document (npm, PyPI, Composer,
+Helm and the rest) links to a valid URL. A literal with a zone, or without brackets, is no
+authority (400). Clients differ: curl, pip and apt take a bracketed literal; npm (9 and 11)
+does not (it looks the bracketed text up as a name), so give an npm registry a name with an AAAA
+record.
+
+**Upstreams.** An upstream URL may name an IPv6 literal (`http://[2001:db8::5]:8080/`), and
+`fetch.upstreams` keys match it, with or without a port. The dialer resolves a name's A and AAAA
+records in the system's order (RFC 6724), leaves out every address of a family this host has no
+route to (so an IPv4-only host never waits on an AAAA record, nor an IPv6-only one on an A), and
+races the families as [*The fetcher*](/concepts/fetcher/overview) describes. A redirect between two spellings of one IPv6
+address stays on the upstream's host; `fetch.redirect_hosts` may list an IPv6 address
+(canonical, without brackets). The redirect guard refuses IPv6 loopback, unspecified, unique
+local, link-local, site-local and multicast addresses, the local-use NAT64 prefix
+`64:ff9b:1::/48` (whose layout only the network knows), and judges an IPv4 address inside IPv6
+(mapped, or translated under `64:ff9b::/96`) as that address: through NAT64 a public IPv4
+upstream is reached and a private one refused. A network's own NAT64 prefix goes in
+`fetch.nat64_prefixes` (RFC 6052's lengths: /32, /40, /48, /56, /64, /96), and addresses under it
+are judged the same way; an IPv4 prefix in `fetch.redirect_private` also allows its addresses
+behind NAT64. Upstream fetches never go through an HTTP proxy.
+
+**Stores and services.** PostgreSQL takes an IPv6 address as `host` (bare) or in a `url`
+(bracketed); S3 an endpoint with an IPv6 literal (`http://[2001:db8::10]:9000`) in path style,
+the default (virtual-hosted style is refused for an IP endpoint, since no bucket name can go in
+front of an address); exporters' endpoints, the Sentry DSN, the ACME directory, the DNS
+providers' APIs and an RFC 2136 `server` (`[2001:db8::53]:53`) likewise. ACME's propagation
+check asks each authoritative nameserver at the addresses this host has a route to, so an
+IPv6-only host waits on the nameservers' AAAA addresses and an IPv4-only one on their A
+addresses. Replicas advertise `[address]:port` (`[internal] advertise`; a bare address takes the
+listener's port), sign that authority, and stream over IPv6 as over IPv4.
+
+**Tests.** In process, on `[::1]` (a test without IPv6 loopback passes, printing `SKIPPED`):
+dual-stack and IPv6-only listeners, sockets passed with either `IPV6_V6ONLY`, IPv6 hosts and
+`base_url`, forwarded IPv6 clients and hosts with v6 allowlists and `anonymous_from`, the
+NAT64 guard, and the configuration checks. Checked on the test VMs, over unique local addresses
+on one network segment (`tests/e2e/ipv6.sh`):
+- Two replicas on `[::]` with PostgreSQL (`hostaddr`, TLS) and S3 (`http://[...]:9000`) reached
+  over IPv6 alone, an upstream bound to an IPv6 address alone: curl (by literal, a second
+  spelling, and IPv4 through the same socket, logged as IPv4), pip and apt by literal, npm by a
+  name with only an AAAA record; an allowlist by IPv6 address admitting and refusing; nginx over
+  IPv6 setting `Forwarded: for="[...]"`, the forwarded client judged by its prefix; a second
+  replica streaming an object in flight from the first over `[...]:9465`, the bytes equal.
+- systemd-socket-activate on `[::]`, served over both families; the same socket with
+  `ipv6_only = true` refused; a handover on `[::]` with 400 requests over both families during
+  it, none failed.
+- k3s 1.34 single-stack IPv6 (pods and Services IPv6 alone, `ipFamilyPolicy: SingleStack`): two
+  pods ready through their probes, the client and admin Services answering an in-cluster client
+  by name, a NodePort from another host, and one pod streaming from the other by its advertised
+  `http://[<pod IP>]:9465`.
+- NAT64 (tayga, a network-specific `/96`): an IPv4-only upstream reached through it; with the
+  prefix in `fetch.nat64_prefixes`, a redirect to a private IPv4 address behind it refused and
+  one to a public address followed; without it, both refused as unique local.

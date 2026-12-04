@@ -44,7 +44,7 @@ FEDORA_UPSTREAM=${E2E_RPM_FEDORA_UPSTREAM:-https://mirrors.kernel.org/fedora}
 ROCKY_UPSTREAM=${E2E_RPM_ROCKY_UPSTREAM:-https://download.rockylinux.org/pub/rocky}
 DOCKER_UPSTREAM=${E2E_RPM_DOCKER_UPSTREAM:-https://download.docker.com/linux}
 # One mirror's tree, not download.opensuse.org, which redirects packages and most metadata to
-# mirrors on many hosts (design.md, *openSUSE's mirrors*); round 3 passed with this one.
+# mirrors on many hosts (the docs, *openSUSE's mirrors*); round 3 passed with this one.
 OPENSUSE_UPSTREAM=${E2E_RPM_OPENSUSE_UPSTREAM:-https://mirror.freedif.org/opensuse}
 # The sets installed, and the images.
 FEDORA_SET=${E2E_RPM_FEDORA_SET:-gcc make git-core jq python3-pip}

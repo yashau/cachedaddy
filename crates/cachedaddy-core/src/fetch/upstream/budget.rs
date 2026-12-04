@@ -1,4 +1,4 @@
-//! Request budgets on upstreams (design.md, *Upstreams that ask the cache to slow down*): at
+//! Request budgets on upstreams (the docs, *Upstreams that ask the cache to slow down*): at
 //! most so many requests in any span of a window, or so many at once, so the cache stops short
 //! of a limit an upstream publishes instead of learning of it from a 429.
 //!

@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use super::{Store, cache, key, limits, mins};
 use crate::evict::{CacheLimits, Pass};
+use crate::hashing::HashedKey;
 
 #[tokio::test]
 async fn idle_age_drops_only_entries_unused_for_longer() {
@@ -301,7 +302,9 @@ async fn size_limits_drain_to_the_low_water_mark_not_just_under_the_limit() {
     // Past it again, with the least recently used entry in use: the pass gets to 900, under the
     // limit but above the mark, and the next pass keeps draining to the mark.
     s.put("a", "k13", 13, 100, mins(47)).await;
-    let (held, _) = pins.pin(Some(&key("a", "k03")), None).await;
+    let (held, _) = pins
+        .pin(Some(&HashedKey::new(key("a", "k03").clone())), None)
+        .await;
     assert_eq!(evictor.pass().await.unwrap().evicted, 2);
     assert_eq!(s.size("a").await, 900);
     assert!(

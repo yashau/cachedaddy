@@ -1,4 +1,4 @@
-//! Compressible documents (design.md, *Compression*): fetched in whatever coding upstream
+//! Compressible documents (the docs, *Compression*): fetched in whatever coding upstream
 //! chooses, stored as sent, the other codings derived once as variants, and each client served
 //! the best it accepts, or the document decoded as it streams.
 //!
@@ -38,6 +38,7 @@ use super::{
 };
 use crate::body::Body;
 use crate::handler::Response;
+use crate::hashing::HashedKey;
 use crate::pins::Pin;
 use crate::route::Route;
 
@@ -142,9 +143,9 @@ enum Choice {
     /// Its bytes as stored, in their coding.
     Stored,
     /// A variant in another coding the client accepts.
-    Variant(Entry, Coding, EntryKey, Pin),
+    Variant(Entry, Coding, HashedKey, Pin),
     /// Decoded on the way out, from the stored bytes or, cheaper to decode, the gzip variant.
-    Decoded(Coding, Option<(Entry, EntryKey, Pin)>),
+    Decoded(Coding, Option<(Entry, HashedKey, Pin)>),
 }
 
 /// Writes `body` to `spool`, hashing it: its digest and length.
@@ -187,7 +188,7 @@ impl Inner {
     ) -> Option<(Entry, EntryKey)> {
         let key = variant_key(key, coding);
         let of = primary.digest.to_string();
-        match self.lookup(&key).await {
+        match self.lookup(&HashedKey::new(key.clone())).await {
             Ok(Some(Cached::Entry(entry)))
                 if entry.headers.get(VARIANT_OF) == Some(of.as_str()) =>
             {
@@ -203,8 +204,9 @@ impl Inner {
         key: &EntryKey,
         coding: Coding,
         primary: &Entry,
-    ) -> Option<(Entry, EntryKey, Pin)> {
+    ) -> Option<(Entry, HashedKey, Pin)> {
         let (entry, key) = self.variant(key, coding, primary).await?;
+        let key = HashedKey::new(key);
         let (pin, waited) = self.pins.pin(Some(&key), Some(entry.digest)).await;
         // An eviction of it just ran: it may be gone.
         (!waited).then_some((entry, key, pin))
@@ -265,7 +267,7 @@ impl Inner {
         route: &Route,
         request: &Request,
         plan: &Plan,
-        key: &EntryKey,
+        key: &HashedKey,
         entry: &Entry,
         warning: Option<&'static str>,
         pin: Pin,

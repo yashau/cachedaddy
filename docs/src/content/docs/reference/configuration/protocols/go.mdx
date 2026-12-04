@@ -1,0 +1,28 @@
+---
+title: Go cache keys
+description: The configuration keys of a cache with type "go", their defaults and the values they accept.
+---
+
+These are the keys of a `[[cache]]` with `type = "go"`, besides the [common keys](/reference/configuration/caches) every cache has. Every key is optional: an empty section caches proxy.golang.org and proxies sum.golang.org. How to point the go command at the cache is in [Go](/ecosystems/go).
+
+Durations are a whole number with a unit: `ms`, `s`, `m`, `h` or `d` (`"30s"`, `"10m"`).
+
+## Keys
+
+| Key | Type | Default | Meaning |
+| --- | --- | --- | --- |
+| `upstream` | string or array of strings | `"https://proxy.golang.org"` | The module proxy, or a list of mirrors of the same proxy, tried in order on a connect error, a timeout or a 5xx. A 404 from the first is the answer, not a reason to ask the next. Each is an `http://` or `https://` URL with a host and an optional path; no query, fragment or credentials (put credentials in `fetch.headers`). A trailing `/` is dropped. A list must name at least one URL. |
+| `metadata_ttl` | duration | `"10m"` | How long `@v/list`, `@latest`, a query's `.info` (a branch, a commit, a version prefix) and a checksum database's `latest` are fresh. |
+| `negative_ttl` | duration | `"1m"` | How long an upstream 404 or 410 is remembered. The cache's `fetch.negative_ttl` overrides it. |
+| `etag_sha256` | boolean | `true` | Whether an answer's strong `ETag` of 64 hex digits is the SHA-256 of its body, which the body must then match. proxy.golang.org and sum.golang.org answer so. Set `false` for an upstream whose 64-digit `ETag` is something else. |
+| `sumdb` | table | `{ "sum.golang.org" = "https://sum.golang.org" }` | The checksum databases proxied under `/sumdb/<name>/`. Each key is a database name as `GOSUMDB` names it, `host[/path]`: a host of letters, digits, `-` and `.`, an optional `:port`, then optional path segments of letters, digits and `-._~`; no scheme and no trailing `/`. Each value is a URL or a list of mirror URLs, with the same rules as `upstream`. `{}` proxies none: `supported` is then 404, and the go command asks the database directly. |
+
+## Example
+
+```toml
+[[cache]]
+name = "go"
+type = "go"
+hosts = ["go.example.org"]
+metadata_ttl = "5m"
+```

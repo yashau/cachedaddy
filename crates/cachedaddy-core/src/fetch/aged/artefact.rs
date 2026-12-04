@@ -13,6 +13,7 @@ use super::{Judged, RELEASED, Read, cacheable, entry_key, from_ms, source_reques
 use crate::fetch::memory::Cached;
 use crate::fetch::{Inner, Lookup, attributes, plain, with_outcome};
 use crate::handler::Response;
+use crate::hashing::HashedKey;
 use crate::min_age::{self, Mode, Policy};
 use crate::route::Route;
 
@@ -32,7 +33,7 @@ impl Inner {
             Some(at) => Some(Released::At(at)),
             None if plan.class == Class::Dependent => None,
             None => match self
-                .lookup(&entry_key(route, plan, &request.base_url))
+                .lookup(&HashedKey::new(entry_key(route, plan, &request.base_url)))
                 .await?
             {
                 Some(Cached::Entry(entry)) => entry
@@ -50,7 +51,7 @@ impl Inner {
                 .await?
             {
                 Ok(released) => released,
-                Err(answer) => return Ok(Judged::Answer(answer)),
+                Err(answer) => return Ok(Judged::Answer(Box::new(answer))),
             },
         };
         if !min_age::held(released, age, now) {
@@ -74,7 +75,7 @@ impl Inner {
         }
         self.count_withheld(route, "artefact", Mode::Enforce, 1);
         info!(cache = %route.name, package = %artefact.package, version = %artefact.version, path = %request.path, "min_age: artefact refused");
-        Ok(Judged::Answer(self.refusal(
+        Ok(Judged::Answer(Box::new(self.refusal(
             route,
             request,
             &format!(
@@ -82,7 +83,7 @@ impl Inner {
                 artefact.package, artefact.version
             ),
             1,
-        )))
+        ))))
     }
 
     /// An artefact's release time from its listing; a version the listing does not name is of

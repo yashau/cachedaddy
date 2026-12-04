@@ -1,0 +1,163 @@
+---
+title: "Testing"
+description: "Unit, conformance, end-to-end and load tests, fuzzing, instruction counts and CI."
+sidebar:
+  order: 1
+---
+
+- **Unit and in-process tests** in every crate, in the gate (`mise run ci`).
+- **Conformance suites** against every plugin on every PR: every protocol plugin in process;
+  blob stores filesystem and S3; metadata stores redb and PostgreSQL; the in-process and
+  PostgreSQL coordinators. CI starts RustFS (local S3-compatible server), pinned through mise's
+  `github:` backend with a locked checksum (`mise run test:s3`, in CI's servers job: one process and one bucket, gone with the job), and PostgreSQL 18 the same way (`mise run test:pg`: theseus-rs's
+  prebuilt PostgreSQL binaries, `initdb` on a scratch directory with a throwaway password, loopback
+  only, without fsync; each test makes and drops a schema of its own). A pinned service container
+  (an image by digest) was the alternative; mise keeps one way of pinning every tool, needs no
+  image pull, and its server is up in about a second. The S3 tests run only where
+  `CACHEDADDY_TEST_S3=1` points them at a server, and the PostgreSQL tests only where
+  `CACHEDADDY_TEST_PG=1` does (with libpq's `PG*` variables; `CACHEDADDY_TEST_PG_TLS` and
+  `CACHEDADDY_TEST_PG_CA_FILE` for TLS): CI and the test VMs. Elsewhere they pass after printing
+  why they skipped (`skip` on the harness). CI's PostgreSQL is plain TCP on loopback; TLS with a
+  private CA (`verify-full`) is covered on the test VMs. Before a release the S3 suite also runs
+  against a Ceph RGW (last on 2026-11-29: every test passed; see [*Blob store*](/concepts/storage/blob-store), [*Ceph RGW*](/concepts/storage/s3-rgw)).
+- **Integration and end-to-end tests** (real clients: docker, apt, npm, pip, mvn, go, cargo,
+  composer, git, the Actions runner) run on dedicated test VMs, never on the development machine.
+  The harness is [tests/e2e](https://github.com/yashau/cachedaddy/blob/main/tests/e2e/README.md): shell scripts run over SSH against a server
+  and a client host: the generic HTTP caches (correctness, real clients, coalescing, freshness,
+  ranges, restarts, eviction, throughput, logs), each ecosystem's real clients, the S3 store, and
+  the PostgreSQL store and coordinator (`meta-pg.sh`: one instance, then two sharing PostgreSQL and
+  S3). It is not part of the gate or CI.
+- **Load tests** in [tests/load](https://github.com/yashau/cachedaddy/tree/main/tests/load), on the same two hosts. `serve.sh` measures a
+  warm hit's cost against nginx on the same server, file and certificate: MB and requests per
+  CPU-second of the server, plain HTTP, TLS with each cipher and HTTP/2, one stream and 32; small
+  files; a small request's latency alone and beside 32 large downloads; and `perf` profiles (with
+  flame graphs where inferno is installed). Its run directory starts with the binary's version
+  and the server's CPU flags, since AES-GCM's cost depends on them. Rerun it after a change to the
+  serving path ([*Serving a hit*](/concepts/performance) has its last numbers). `ci-load.sh` runs the CI-shaped load of
+  the performance targets, `big.sh` multi-gigabyte fills and hits, `profile.sh` a profile of any
+  of them; [tests/README.md](https://github.com/yashau/cachedaddy/blob/main/tests/README.md) indexes every level and `tests/lab` sets up
+  the hosts.
+- **Fuzzing** (`fuzz/`, cargo fuzz on libFuzzer, the nightly in `mise.toml`, AddressSanitizer
+  and debug assertions on) where untrusted bytes meet a parser. Every protocol plugin has a target
+  that drives its whole pure interface with a request and a document: classify, rewrite,
+  release times and `withhold` under a minimum release age (a cutoff the documents' fuzzed
+  times fall on both sides of; a withheld listing reads again and lists no held version),
+  synthesise, write calls, dependencies and their resolution, token answers and checksums. Its
+  input is text-framed, so seeds are real-shaped requests and documents. The core's header parsers
+  (`Range`, `Authorization`, the authority, `Forwarded` and `X-Forwarded-*`, an upstream's
+  rate-limit fields), JWTs and key sets,
+  the metadata dump reader and the configuration with its environment overrides have targets of
+  their own; those with typed inputs use `arbitrary`. Each target checks invariants as well as
+  "no panic": a plan's upstream URLs name only hosts the configuration names; `classify` is pure;
+  a plan has upstreams exactly when its class fetches; a dependency's plan is immutable or
+  mutable; a rewritten document rewrites again, and one served as JSON from JSON is JSON; a
+  satisfiable range lies within the object; Basic and Bearer credentials read back as they were
+  written; an authority a route can name prints and parses back to itself; an untrusted peer's
+  forwarding headers change nothing; a raw token never verifies and a signed one verifies exactly
+  when its claims pass the rules; a dump read without error writes and reads back unchanged;
+  `check-config`'s output is a fixed point; the requests left read from rate-limit fields are
+  never more than a plain `*-remaining` field sent, a hold lasts at most `max_hold` and is never
+  zero, and an answer whose fields leave requests is held only for its status. Allocations over 512 MiB at once, or 2 GiB resident,
+  and inputs slower than 10 s are crashes. Seeds (`fuzz/seeds/`) are written for the purpose, in
+  the shape of real documents, so no third-party data is committed. `fuzz.yml` runs every target
+  for 60 s once a week on main, two at a time, from the committed corpus (`fuzz/corpus.tar.zst`,
+  one deterministic archive of inputs derived from the seeds), and minimises the corpus after; a
+  changed corpus is uploaded, and a maintainer commits a new archive now and then (when coverage
+  grows a lot or a crash is found), not weekly. Longer runs happen on the test VMs. The DNS messages of RFC 2136
+  answers have no target: they are parsed by hickory-proto, which has fuzz targets of its own,
+  and cachedaddy reads only the parsed message's id, response code and signature.
+- **Instruction counts** ([crates/cachedaddy-bench](https://github.com/yashau/cachedaddy/blob/main/crates/cachedaddy-bench/benches/insn.rs),
+  `scripts/insn-bench.sh`, `mise run bench:insn [<base>]`): the performance targets' check against
+  regressions (AGENTS.md, target 4). The bench builds a cache as `serve` does (the configuration
+  through the compiled-in registry, the filesystem and redb stores on a scratch directory on disk,
+  the fetcher, the server, JSON access lines through the log writer thread, the metrics) with a
+  fake upstream inside the process, on one current-thread runtime, and drives it over one kept-alive
+  plain HTTP/1.1 connection on loopback: a warm hit of a 10 KiB entry (its body read onto its head),
+  the same with a typical client's request fields and an entry holding a typical upstream's fields
+  (what costs more with each field: parsing, the router's copy, the response's head; the bare one
+  has none), a warm hit of a 4 MiB entry (`sendfile`, two windows), and a cold fill of a new 1 MiB
+  object, hashed while it streams and committed. Valgrind's Cachegrind counts every instruction of the process, in every
+  thread, on a simulated CPU, so the count does not move with the host's load and needs no hardware
+  counter (GitHub's hosted runners expose none, so `perf stat -e instructions:u`, which
+  `tests/load/pinned.sh` uses on a lab host, cannot run there). Setup is left out by difference:
+  each scenario runs twice, with two iteration counts, in processes that exit without their
+  teardown, and the extra iterations' instructions are divided by their number. Valgrind's client
+  requests would mark the counted window instead, but the crate that makes them generates its
+  bindings with bindgen (libclang) and a C compiler at build time, which every build of the
+  workspace would then need; Callgrind's windows set by function name (`--toggle-collect`,
+  `--zero-before`) count only the thread that enters the function, and the redb writer and the
+  blocking pool do part of a fill's work on threads of their own. Under Cachegrind's
+  CPU, which has no SHA extensions, SHA-256 runs in software and is most of a fill's count, so the
+  fill is also counted beside SHA-256. A scratch directory on tmpfs is refused: it cannot read
+  without waiting, so a hit there is read and written instead of sent with `sendfile`.
+  The difference takes setup out only while the two runs' setups are the same work, and three things
+  made them differ with how the process's threads happened to interleave (each found by comparing
+  the per-function counts of two runs of one binary that counted differently): the blocking pool
+  started a thread whenever a task found none idle, a few hundred thousand instructions each; the C
+  library's allocator kept seven freed blocks of a size in a thread's cache and sent the rest back
+  to an arena, whose bins the next allocations searched at a cost that depended on what the other
+  threads had freed there; and the log writer's buffer grew as a gather took lines, reallocated as
+  many times as the clock let it take. One more thread, a different heap or one more growth in one
+  of the two runs moved a count per iteration by up to 2%, on unchanged code. So the bench's
+  blocking pool has one thread, the script raises the allocator's cache to 65,535 blocks a size
+  (`GLIBC_TUNABLES`), and the log buffers hold a batch from the start
+  ([*The JSON lines*](/operations/log-levels)). Ten runs of each on a 32-CPU build VM shared with
+  other builds, before and after: per small hit 38,911 to 39,266 instructions (0.91% apart), then
+  38,912 to 38,918 (0.02%); with request and answer fields 45,411 to 45,519 (0.24%), then 44,969 to
+  44,976 (0.02%); per large hit 49,795 to 50,080 (0.57%; up to 2.1% in an earlier round), then
+  49,686 to 49,767 (0.16%); per fill 60,473,341 to 60,484,253, then 60,441,549 to 60,451,596 (beside
+  SHA-256, 4,305,285 to 4,316,197, then 4,273,493 to 4,283,531, 0.23%). What is left is the kernel's
+  timing: how many readiness events moving an entry over loopback takes, and the runtime's timer
+  wheel and the `date` field, which follow the clock. The large hit's long run is a thousand
+  iterations longer than its short one, like the small hits', so its setup's share of that (a fill
+  of 4 MiB) weighs less. The 2% threshold is more than eight times the widest spread left. The
+  counts differ between CPUs (the C library picks its copy and string routines by what the CPU
+  offers), which is why the base is counted in the same job as the head, never against numbers from
+  another machine. Valgrind counts a `rep movsb` or `rep stosb` once per byte it moves, where the
+  CPU retires it as one instruction, and the C library's `memcpy` and `memset` use them past a few
+  KiB: a large copy or zeroing weighs far more in this count than in a profile or in time (a 10 KiB
+  zeroing was 10,000 of a small hit's 60,000 here, and one instruction under `perf stat`). Such a
+  count is still worth taking out, as a copy or zeroing that should not happen, but its share of the
+  bench overstates what it costs. A large hit costs what a small one does, as `sendfile` should make
+  it; a fill is 116.6 million, 112.3 million of it SHA-256, since the filesystem store hashes each
+  blob again as it writes it, to check its digest.
+  CI's `insn` job runs it on every pull request that touches a crate the bench links (by `cargo
+  tree`), a lockfile, the toolchain pin or the job: the base (main, as the branch merges into it)
+  is built in a worktree and counted in the same job with the same toolchain, and a count more
+  than 2% above the base's fails the job, with the table in its summary. An intended rise is
+  explained in the pull request and labelled `insn-regression-accepted`.
+- **CI** (GitHub-hosted runners, free for the public repository). `ci.yml` runs the gate and the
+  server-backed suites on every pull request and every push to main, as parallel jobs that each
+  run a group of the gate's tasks (the groups `mise run ci` is composed of): `lint` (`ci:lint`:
+  rustfmt and the linters that build nothing), `audit`, `clippy` (`ci:clippy`: `lint` and
+  `lint:features`) and `test` (`cargo test`), plus `servers` (`ci:servers`: `test:s3`, then
+  `test:pg`, with `test:acme` beside them, each starting its own servers) and `insn`. Clippy and
+  the tests each keep a build cache of their own, which only main saves; `servers` reads the
+  tests' cache. A final job named `ci`, the required check, waits for all of them
+  and passes only when each passed or was skipped because the change does not need it. A change
+  to documentation alone (`scripts/ci-scope.sh`: Markdown at the top level, in `docs/` or
+  `tests/e2e/`) runs none of them but `insn` (which finds nothing to
+  measure), and with `README.md`, a page of these docs or an image in `docs/assets/` among it the
+  test job runs only the test that reads them and the site's build and lint
+  (`mise run test:docs`); `ci` still reports. Only the Rust toolchains `mise.toml` pins stay
+  installed (`scripts/ci-rust-toolchains.sh`), as the build cache's key hashes every installed
+  toolchain and the runner image's own stable moves with each image. `miri.yml` runs `test:miri`
+  once a day on main (a schedule, skipped when main has not moved since a run tested it) and by
+  hand on any branch, never on pull requests: warm, it is minutes of interpretation no cache
+  shortens. GitHub's schedules are best effort (Miri's first one, due 2026-11-30, was never
+  created, with nothing wrong in the workflow or the repository), so on a push to main
+  `housekeeping.yml` (not part of the gate, and the only workflow holding `actions: write`)
+  dispatches each scheduled workflow whose last run on main is older than its period plus a
+  margin. **Releases** (`release.yml`, `RELEASING.md`): a CalVer tag `vYYYY.M.N` pushed by the
+  owner is checked (`scripts/release-version.sh`), the gate runs on it (ci.yml, called), the
+  binaries for x86_64 and aarch64 Linux and the image are built with the version stamped from the
+  tag, and a draft GitHub Release is made with checksums, an SBOM and attestations; by hand, the
+  same as a dry run that publishes nothing.
+  **Failures surface as issues:** a scheduled or dispatched run that
+  fails on main opens an issue with a fixed title per workflow ("Miri failed on main"), labelled
+  `ci-failure` and assigned to the account in the workflow's `FAILURE_ISSUE_ASSIGNEE`, with the
+  run, the commit and the first error lines of the failed steps; a later failure comments on it
+  while it is open, and the next run on main that passes closes it with a link. A separate
+  `report` job does it (`scripts/ci-issue.sh`, with `gh` and the job's token), the only job given
+  `issues: write`; runs on other branches report nothing. `fuzz.yml` (weekly) works the same way
+  ("Fuzzing failed on main"), and housekeeping.yml's dispatch covers it with an eight-day period.

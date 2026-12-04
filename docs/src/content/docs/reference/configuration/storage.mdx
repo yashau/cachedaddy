@@ -1,0 +1,131 @@
+---
+title: Storage keys
+description: The keys of the blob store, the metadata store, the coordinator and the spool, for each plugin type.
+sidebar:
+  order: 5
+---
+
+Every configuration names one blob store (`[blob]`) and one metadata store (`[metadata]`), each with a `type`. `[coordination]` is optional. Every section on this page needs a restart to change.
+
+See [the blob store](/concepts/storage/blob-store), [the S3 store](/concepts/storage/s3), [the metadata store](/concepts/storage/metadata) and [replicas](/concepts/replicas) for how they work.
+
+## Blob store fs
+
+`[blob] type = "fs"`: blobs as files on a local filesystem.
+
+| Key | Type | Default | Meaning |
+|---|---|---|---|
+| `path` | path | required | The directory holding the store; created if absent. |
+
+## Blob store s3
+
+`[blob] type = "s3"`: blobs as objects in an S3-compatible bucket.
+
+| Key | Type | Default | Meaning |
+|---|---|---|---|
+| `endpoint` | string | AWS's endpoint for the region | The store's URL, `https://...` (or `http://...`, sent in the clear), with no path. |
+| `region` | string | the environment, else `us-east-1` | The region requests are signed for. |
+| `bucket` | string | required | The bucket. It must exist. |
+| `prefix` | string | `""` | A key prefix every object is stored under, so a bucket can be shared: path segments, stored with a trailing `/`. |
+| `access_key_id` | secret | none | The access key; give it with `secret_access_key`, or neither. |
+| `secret_access_key` | secret | none | The secret key. |
+| `session_token` | secret | none | A session token for temporary keys. |
+| `url_style` | string | `"path"` | `path` (`https://endpoint/bucket/key`, what self-hosted stores expect) or `virtual-hosted` (`https://bucket.endpoint/key`). |
+| `ca_file` | path | none | A PEM file of CA certificates trusted besides the built-in Mozilla roots. |
+| `part_size` | size | `"16MiB"` | Objects up to this size go up in one `PutObject`; larger ones in parts of this size. 5 MiB to 5 GiB; raised for an object that would need more than 10,000 parts. |
+| `upload_memory` | size | `"64MiB"` | The memory the upload buffers of every put share. At least twice `part_size`. Counted in `[limits] memory`. |
+| `upload_parts` | integer | `4` | The most parts of one multipart put sent at once. From 1 to 16. |
+| `abort_uploads_after` | duration | `"1d"` | Incomplete multipart uploads under the prefix older than this are aborted, hourly, by one replica at a time. At least `1m`; keep it far above the longest put. |
+| `connect_timeout` | duration | `"10s"` | How long opening a connection, TCP and TLS, may take. At least `1s`. |
+| `read_timeout` | duration | `"30s"` | How long a request may go without receiving a byte. At least `1s`. A stalled read is retried from where it stopped. |
+| `hedge_after` | duration | none (off) | A `GetObject` whose answer has not begun within this long is sent once more on another connection; the first answer to begin is read. At least `1ms`, below `read_timeout`. |
+
+## Metadata store redb
+
+`[metadata] type = "redb"`: an embedded database file, for a single node.
+
+| Key | Type | Default | Meaning |
+|---|---|---|---|
+| `path` | path | required | The database file; it and its directory are created if absent. |
+| `cache_size` | size | `"64MiB"` | redb's page cache. |
+
+## Metadata store postgres
+
+`[metadata] type = "postgres"`: a PostgreSQL database, for replicas. Give either `url` or the separate connection keys, not both. Every connection key left out is taken from libpq's environment variables (`PGHOST`, `PGHOSTADDR`, `PGPORT`, `PGUSER`, `PGPASSWORD`, `PGDATABASE`, `PGAPPNAME`), then `~/.pgpass`, then libpq's defaults.
+
+| Key | Type | Default | Meaning |
+|---|---|---|---|
+| `url` | secret | none | The whole connection as `postgres://` or `postgresql://` URL. It must not set `sslmode`: `tls` says that. |
+| `host` | string | environment | The server's name: what is connected to, and what its certificate must name. |
+| `hostaddr` | IP address | none | The server's address, connected to instead of resolving `host` (whose name the certificate is still checked for). |
+| `port` | integer | environment, else `5432` | The server's port. |
+| `user` | string | environment | The role to log in as. |
+| `password` | secret | environment | Its password. |
+| `database` | string | environment | The database. |
+| `schema` | string | `"cachedaddy"` | The schema the tables live in, created if absent. 1 to 63 of `a-z`, `0-9` and `_`, not starting with a digit or `pg_`. |
+| `tls` | string | `"verify-full"` | `verify-full` (certificate and name checked), `verify-ca` (certificate checked, not its name), `require` (encrypted, not authenticated; `verify-ca` with a `ca_file`) or `disable`. |
+| `ca_file` | path | none | A PEM file of CA certificates trusted besides the built-in Mozilla roots. |
+| `pool.max_connections` | integer | `16` | The most connections open at once. At least 1. |
+| `pool.min_connections` | integer | `0` | Connections kept open even when idle. At most `max_connections`. |
+| `pool.acquire_timeout` | duration | `"10s"` | How long a call waits for a connection before it fails. Longer than 0. |
+| `pool.idle_timeout` | duration | `"10m"` | An idle connection is closed after this. Longer than 0. |
+| `pool.max_lifetime` | duration | `"30m"` | A connection is replaced after this, so none outlives a failover or credential rotation for long. Longer than 0. |
+| `pool.statement_timeout` | duration | `"30s"` | The longest any one statement may run. Longer than 0. |
+
+## Coordination
+
+`[coordination]` decides how replicas share fetch leases. Left out, it is `type = "in-process"`: leases within this process, for a single node. `in-process` takes no other keys.
+
+`[coordination] type = "postgres"` coordinates replicas through PostgreSQL. It takes every connection key of the postgres metadata store above (normally the same database and schema), and these:
+
+| Key | Type | Default | Meaning |
+|---|---|---|---|
+| `lease` | duration | `"30s"` | How long a lease lasts unless renewed; a fetch renews it every third of what is left. At least `1s`. |
+| `owner` | string | the host name and process id | What other replicas are told holds a lease, for the logs. With `[internal]` it is set to this replica's internal endpoint, and must be left out. |
+
+## Spool
+
+`[spool]`: where fetched bodies land while they arrive, before they are verified and committed. Each spool file is unlinked as soon as it is created, so a crash leaves nothing behind.
+
+| Key | Type | Default | Meaning |
+|---|---|---|---|
+| `path` | path | `"/var/lib/cachedaddy/spool"` | A directory on local disk (never a RAM-backed one); created if absent. |
+
+## Examples
+
+A single node:
+
+```toml
+[blob]
+type = "fs"
+path = "/var/lib/cachedaddy/blobs"
+
+[metadata]
+type = "redb"
+path = "/var/lib/cachedaddy/metadata.redb"
+```
+
+Replicas, with S3 and PostgreSQL:
+
+```toml
+[blob]
+type = "s3"
+endpoint = "https://s3.example.org"
+bucket = "cachedaddy"
+access_key_id_file = "/run/secrets/s3-access-key"
+secret_access_key_file = "/run/secrets/s3-secret-key"
+
+[metadata]
+type = "postgres"
+host = "db.example.org"
+user = "cachedaddy"
+password_file = "/run/secrets/pg-password"
+database = "cachedaddy"
+
+[coordination]
+type = "postgres"
+host = "db.example.org"
+user = "cachedaddy"
+password_file = "/run/secrets/pg-password"
+database = "cachedaddy"
+```

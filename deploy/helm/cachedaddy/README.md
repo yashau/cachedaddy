@@ -73,7 +73,7 @@ config:
 
 Upstream requests go straight to the upstream: the cache does not use an HTTP proxy
 (`HTTPS_PROXY` is not read for upstream fetches), so an IPv6-only cluster needs NAT64 and DNS64,
-or upstreams that have IPv6 addresses, rather than an egress proxy. See docs/design.md, "IPv6".
+or upstreams that have IPv6 addresses, rather than an egress proxy. See the docs, "IPv6".
 
 ## What the chart checks
 
@@ -99,7 +99,7 @@ filesystem is read-only).
 
 `config` is cachedaddy's configuration file written as YAML: each map becomes a TOML table, each
 list of maps an array of tables (`listener`, `cache`, `exporter`), and whole numbers stay
-integers. The keys are cachedaddy's own (docs/design.md, "Configuration"). Validate the result
+integers. The keys are cachedaddy's own (the docs, "Configuration"). Validate the result
 with the image itself:
 
 ```sh
@@ -110,13 +110,13 @@ helm template cache deploy/helm/cachedaddy --values my-values.yaml \
 The pod restarts when the rendered configuration changes (`rollOnConfigChange`).
 
 `mallocArenaMax` (default `2`) sets `MALLOC_ARENA_MAX`, which bounds the memory glibc's malloc
-keeps after short-lived threads free it (docs/design.md, "Memory cap"); `null` leaves glibc's
+keeps after short-lived threads free it (the docs, "Memory cap"); `null` leaves glibc's
 default.
 
 ## Secrets
 
 Never in `config`: it is a ConfigMap. Two routes, both from existing Secrets
-(docs/design.md, "Secrets managers"):
+(the docs, "Secrets managers"):
 
 - `secretEnv`: an environment variable from a Secret key: a `CACHEDADDY_*` override of a secret
   setting, or `PGPASSWORD`, `AWS_*` and the like.

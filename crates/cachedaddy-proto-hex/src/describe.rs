@@ -1,4 +1,4 @@
-//! How clients use a Hex cache (design.md, *Hex*).
+//! How clients use a Hex cache (the docs, *Hex*).
 
 use cachedaddy_api::{ApiPath, ClientBase, ClientSetting, Description};
 
@@ -6,7 +6,7 @@ pub(crate) fn describe(base: &ClientBase) -> Description {
     let url = base.url();
     Description {
         title: "Hex repository (Elixir and Erlang packages)".to_owned(),
-        reference: "hex",
+        reference: "ecosystems/hex",
         clients: vec![
             ClientSetting::new("Mix", format!("export HEX_MIRROR={url}")),
             ClientSetting::new("Mix", format!("mix hex.config mirror_url {url}")),

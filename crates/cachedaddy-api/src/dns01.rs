@@ -3,8 +3,8 @@
 //! A provider is only the calls to one DNS service: put a TXT record, remove it. Everything
 //! around them is the core's and the same for every provider: following `_acme-challenge`
 //! CNAMEs, finding the zone, waiting for the record to propagate, timeouts, retries with
-//! backoff, cleaning up after a failure, metrics and logs. docs/dns-providers.md is the guide
-//! to writing one; `cachedaddy-conformance`'s `dns01` module is the test kit every provider runs.
+//! backoff, cleaning up after a failure, metrics and logs. The docs' *Writing a DNS provider* is
+//! the guide to writing one; `cachedaddy-conformance`'s `dns01` module is the test kit every provider runs.
 
 use std::fmt::Debug;
 
