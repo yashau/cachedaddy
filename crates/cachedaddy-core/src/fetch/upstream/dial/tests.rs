@@ -1,7 +1,7 @@
 //! The dialer on loopback, with the resolver and the routing table stood in for.
 
 use std::io;
-use std::net::SocketAddr;
+use std::net::{Ipv6Addr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -87,11 +87,30 @@ async fn refused_text(port: u16) -> String {
         .to_string()
 }
 
+/// A port refused on both loopbacks while these live: [`ClosedPort`] holds `127.0.0.1`, and a
+/// socket bound on `[::1]` (never listening, without `SO_REUSEADDR`) holds the IPv6 side, which
+/// the IPv4 bind leaves to any socket. Without IPv6 loopback there is no IPv6 side to hold.
+fn closed_on_both() -> (ClosedPort, Option<tokio::net::TcpSocket>) {
+    for _ in 0..5 {
+        let held = ClosedPort::new();
+        let Ok(v6) = tokio::net::TcpSocket::new_v6() else {
+            return (held, None);
+        };
+        match v6.bind(SocketAddr::from((Ipv6Addr::LOCALHOST, held.port()))) {
+            Ok(()) => return (held, Some(v6)),
+            // Another socket holds the port on IPv6: try another.
+            Err(error) if error.kind() == io::ErrorKind::AddrInUse => {}
+            Err(_) => return (held, None),
+        }
+    }
+    panic!("no port free on both loopbacks in five tries");
+}
+
 #[tokio::test]
 async fn the_first_address_that_answers_is_used_and_a_failing_family_gives_way_at_once() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let open = listener.local_addr().unwrap().port();
-    let held = ClosedPort::new();
+    let (held, _held_v6) = closed_on_both();
     let closed = held.port();
     // IPv6 first, as getaddrinfo puts it on a dual-stack host: its address fails at once (it
     // is refused, or this host has no IPv6 loopback), so IPv4 starts before the 300 ms.

@@ -4,15 +4,17 @@
 //! not hash to it (`XAmzContentSHA256Mismatch`). A blob's SHA-256 is its content address, known
 //! before the put, so the request carries it: nothing here hashes the body, and the store checks
 //! the bytes it received against the blob's address for free, over plain HTTP too. `object_store`
-//! hashes every payload it signs and takes no digest, so this one request is built and signed
-//! here, with its signer, and retried as `object_store` retries its own.
+//! hashes every payload it signs and takes no digest, so this one request is built here and
+//! signed by the store's signer ([`crate::sign`]) with the digest as its [`PayloadHash`], and
+//! retried as `object_store` retries its own.
 
 use std::time::{Duration, Instant};
 
 use cachedaddy_api::{Digest, Error, Result};
 use object_store::PutPayload;
-use object_store::aws::{AmazonS3, AwsAuthorizer};
 use object_store::client::{HttpClient, HttpErrorKind, HttpRequestBody};
+
+use crate::sign::PayloadHash;
 
 /// Retries, as `object_store`'s defaults: up to 10 within 3 minutes, from 100 ms doubling to 15 s.
 const MAX_RETRIES: u32 = 10;
@@ -23,40 +25,29 @@ const MAX_BACKOFF: Duration = Duration::from_secs(15);
 /// How to send a signed `PutObject`.
 #[derive(Debug)]
 pub(crate) struct Direct {
+    /// The store's signing client.
     pub(crate) client: HttpClient,
     /// The bucket's URL: `https://host/bucket` (path style) or `https://bucket.host`.
     pub(crate) bucket_url: String,
-    pub(crate) region: String,
 }
 
 impl Direct {
     /// Puts `payload` at `key` (made of `[A-Za-z0-9._/-]` only, so it needs no encoding), signed
     /// as hashing to `digest`.
-    pub(crate) async fn put(
-        &self,
-        s3: &AmazonS3,
-        key: &str,
-        digest: Digest,
-        payload: PutPayload,
-    ) -> Result<()> {
+    pub(crate) async fn put(&self, key: &str, digest: Digest, payload: PutPayload) -> Result<()> {
         let url = format!("{}/{key}", self.bucket_url);
         let length = payload.content_length();
         let started = Instant::now();
         let mut retries = 0;
         let mut backoff = FIRST_BACKOFF;
         loop {
-            let credential = s3
-                .credentials()
-                .get_credential()
-                .await
-                .map_err(super::backend)?;
             let mut request = http::Request::put(&url)
                 .header(http::header::CONTENT_LENGTH, length)
                 .body(HttpRequestBody::from(payload.clone()))
                 .map_err(|e| Error::Other(Box::new(e)))?;
-            AwsAuthorizer::new(&credential, "s3", &self.region)
-                .try_authorize(&mut request, Some(digest.as_bytes()))
-                .map_err(super::backend)?;
+            request
+                .extensions_mut()
+                .insert(PayloadHash(*digest.as_bytes()));
             let failure = match self.client.execute(request).await {
                 Ok(response) if response.status().is_success() => return Ok(()),
                 Ok(response) => {
