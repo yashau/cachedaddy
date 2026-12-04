@@ -347,3 +347,6 @@ impl Drop for ReadMark {
         drop(read);
     }
 }
+
+#[cfg(test)]
+mod tests;
