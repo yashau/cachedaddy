@@ -199,10 +199,24 @@ impl Default for Access {
 }
 
 impl Access {
-    /// Whether the request went wrong: a 5xx, no response, a body cut short, or an `error`. A
-    /// 4xx did not: a cache answers 404 to probes all day.
+    /// Whether the request failed: a 5xx, no response, a body cut short, or an `error`. A 4xx
+    /// did not: a cache answers 404 to probes all day. The one definition, for the exporters'
+    /// `access = "errors"` and for the line's [`level`](Self::level).
     pub(crate) fn failed(&self) -> bool {
         self.status.is_none_or(|status| status >= 500) || !self.complete || self.error_result
+    }
+
+    /// The level the line counts at against a level below `info`, whether stdout's (the
+    /// process's) or an exporter's: `error` if the request [failed](Self::failed), `warn` for
+    /// another 4xx, else `info`. The line itself stays `info`.
+    pub(crate) fn level(&self) -> Level {
+        if self.failed() {
+            Level::Error
+        } else if self.status.is_some_and(|status| status >= 400) {
+            Level::Warn
+        } else {
+            Level::Info
+        }
     }
 
     fn trace_from(&mut self, text: &str) {
@@ -442,7 +456,13 @@ where
         if meta.is_span() {
             return meta.target() == SPANS && self.hub.takes_spans();
         }
-        self.hub.takes_logs(level(*meta.level()))
+        // An access line counts at its status's level, known only from its fields.
+        let level = if meta.target() == ACCESS {
+            Level::Error
+        } else {
+            level(*meta.level())
+        };
+        self.hub.takes_logs(level)
             && !excluded(meta)
             && Filter::<S>::enabled(&self.events, meta, cx)
     }
@@ -460,6 +480,10 @@ where
         } else {
             Interest::sometimes()
         }
+    }
+
+    fn event_enabled(&self, event: &Event<'_>, cx: &Context<'_, S>) -> bool {
+        Filter::<S>::event_enabled(&self.events, event, cx)
     }
 
     fn max_level_hint(&self) -> Option<LevelFilter> {

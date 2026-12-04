@@ -1003,17 +1003,31 @@ Content-addressed: every object is stored once under its SHA-256, whichever cach
 | `memory()` | The bytes the store keeps for itself (upload buffers), set aside from the memory cap (default none). |
 | `space()` | Its room: the size of what holds it and what it can still write, for the sweep short of room (*Eviction*). Default: unknown (S3; `[eviction] capacity` stands in). |
 
-A store checks every body against its digest and size, and an object appears whole or not at all:
-never during a put, nor after one fails or is cancelled.
+A store checks every body against its size, and an object appears whole or not at all: never
+during a put, nor after one fails or is cancelled. It does not hash the body: the core verified
+the digest once, as the bytes arrived, and calls `put` only with verified bytes (*Verify once*,
+below). A backend that checks the digest for free may refuse a mismatch (S3 checks a single put
+against the payload hash it is signed with, below).
+
+**Verify once.** A cold fill hashes each byte once, in the core while it downloads. The stores
+used to hash again (the filesystem's put, the S3 store's put) and S3's request signing a third
+time (`object_store` signs a body by its SHA-256): SHA-256 was over a third of a cold fill's CPU on
+S3. Now the filesystem store only counts; the S3 store signs a single `PutObject` with the digest
+itself and sends multipart parts over TLS unsigned (*S3*, *Puts*). Measured with
+[tests/load/s3-fill.sh](../tests/load/s3-fill.sh) (one host, RustFS 1.0.6, four 1 GiB cold fills
+in parts of 16 MiB, three runs each): the process's CPU per GB fell from 4.9 to 5.5 s to 3.6 to
+3.8 s over TLS, where SHA-256 went from 39% of the samples (26% `sha2`, the core's pass and the
+store's; 13% AWS-LC, the signing) to 18% (the core's pass alone), and from 4.7 to 4.9 s to 4.0 s
+over plain HTTP, where the parts are still signed by their hash.
 
 The hash is known only at the end of a download, so every fetch spools to local disk first (the
 spool is also what waiting clients read). Then:
 
 - **Filesystem** (first, `cachedaddy-blob-fs`): objects at `<path>/sha256/ab/cd/<hex>`. A put
-  streams into a file in the store's own temporary directory, `<path>/tmp/<id>/`, hashing as it
-  goes; checks size and digest; fsyncs the file; renames it into place, atomic on one
-  filesystem; and fsyncs the directories whose entries changed. A failed, mismatched or
-  cancelled put removes its temporary file. Each open store holds an exclusive lock on
+  streams into a file in the store's own temporary directory, `<path>/tmp/<id>/`; checks its
+  size; fsyncs the file; renames it into place, atomic on one filesystem; and fsyncs the
+  directories whose entries changed. A failed, short or long or cancelled put removes its
+  temporary file. Each open store holds an exclusive lock on
   `<path>/tmp/<id>.lock`; opening a store removes every temporary directory whose lock no process
   holds, so a crash leaves nothing for long, while a running process's puts (the old process
   during a binary upgrade) are left alone. `get` seeks to the range's start and streams 64 KiB
@@ -1041,10 +1055,19 @@ needs:
 - **Puts.** The core calls `put` once the body is in the spool and verified, with a stream that
   reads it back. A put asks `HeadObject` first: an object already there with the same size is a
   no-op, which makes puts idempotent without conditional writes (another size is refused). A
-  body up to `part_size` is read into memory, checked against its size and digest, and sent in
-  one `PutObject`. A larger one is a multipart upload (`WriteMultipart`) in parts of
-  `part_size`, one part sending while the next fills, hashed as it is read; it is completed only
-  once the whole body has the right size and digest, and aborted otherwise. A body longer than
+  body up to `part_size` is read into memory, checked against its size, and sent in one
+  `PutObject` signed with the blob's digest as its payload hash (`x-amz-content-sha256`), built
+  and signed by the store with `object_store`'s signer, since `object_store` hashes every body it
+  signs and takes no digest: nothing hashes it here, and S3 refuses a body that does not hash to
+  it (`XAmzContentSHA256Mismatch`, which RustFS and RGW enforce too), over plain HTTP as well. It
+  is retried as `object_store` retries a put. A larger one is a multipart upload
+  (`WriteMultipart`) in parts of `part_size`, one part sending while the next fills; it is
+  completed only once the whole body has the right size, and aborted otherwise. A part needs its
+  own payload hash to be signed, which no hash of the whole blob gives: over TLS the parts go as
+  `UNSIGNED-PAYLOAD` (S3 allows it; TLS keeps them from being changed on the way, and the core
+  verified the bytes), and over plain HTTP each part is signed by its SHA-256, a second pass over
+  the bytes that is what protects them there. (Per-part hashes taken during the download would be
+  a second pass too, and streaming `aws-chunked` signatures hash every chunk.) A body longer than
   its size is refused at the chunk that makes it so. An object above 10,000 parts' worth gets
   parts of `size / 10000`, rounded up to a MiB. S3 shows an object only once `PutObject` or
   `CompleteMultipartUpload` succeeds, so no partial object is ever visible. A put dropped part
@@ -1203,7 +1226,8 @@ the flexible checksum headers (`x-amz-checksum-crc32`, `-crc64nvme`, `-sha256`,
 `x-amz-checksum-algorithm` on `CreateMultipartUpload`) are neither checked nor stored (a wrong
 CRC32 is accepted, `GetObjectAttributes` returns an empty `Checksum`) on this endpoint; whether
 the proxy or RGW drops them was not settled (user metadata headers do pass through it).
-`object_store` 0.14 sends none of them, and the store's own SHA-256 is what verifies a body.
+`object_store` 0.14 sends none of them; the core's SHA-256 is what verifies a body, and a single
+put's payload hash (the digest) lets the server check it again.
 
 **End to end** ([tests/e2e/s3-rgw.sh](../tests/e2e/README.md), redb metadata, the single-node
 default): `npm install` of the e2e project (365 packages) cold in 183 to 191 s with 612
@@ -6700,7 +6724,7 @@ on one network segment (`tests/e2e/ipv6.sh`):
 
 | Signal | Default | When configured |
 |---|---|---|
-| Logs | JSON (or pretty) to stdout, one access line per request with trace id (`[log] access = false` leaves them out) | OTLP logs; Loki: the server's own lines at the exporter's level, and only failed requests' access lines unless its `access` says more (see *Exporters*) |
+| Logs | JSON (or pretty) to stdout, one access line per request with trace id at `info`, fewer below it (see *Log levels*; `[log] access = false` leaves them out) | OTLP logs; Loki: the server's own lines at the exporter's level, and only failed requests' access lines unless its `access` says more (see *Exporters*) |
 | Metrics | Prometheus `/metrics`; JSON stats API | OTLP metrics |
 | Traces | off | OTLP, sampling configurable; W3C context sent upstream |
 | Errors | logged | Sentry, with module, upstream and trace id; panics caught |
@@ -6822,8 +6846,8 @@ fresh one.
 
 | Mode | What it emits |
 |---|---|
-| `error` | failures that lose work or refuse a request: a request that failed, a store or upstream that cannot be used, a panic |
-| `warning` (or `warn`) | also what an operator should look at though serving goes on: a refused reload, a failed export, a full disk, a changed log level |
+| `error` | failures that lose work or refuse a request: a request that failed (its access line too), a store or upstream that cannot be used, a panic |
+| `warning` (or `warn`) | also what an operator should look at though serving goes on: a refused request's access line (a 4xx), a refused reload, a failed export, a full disk, a changed log level |
 | `info` (default) | also the access line of every request (target `cachedaddy::access`) and the process's life: starting, listening, reloads, draining |
 | `debug` | also detail for finding a problem: connections closed early or refused by an allowlist, fetches streamed between replicas, an admin request allowed |
 
@@ -6831,9 +6855,24 @@ fresh one.
 advanced form (`warn,cachedaddy::access=info` keeps the access lines at `warning`); a bare word
 that is not a mode is refused, since it is more often a misspelt mode than a target.
 
-The access lines are `info`, so `warning` and `error` leave them off stdout; `[log] access = false`
-leaves them off at every level. Exporters see what the process's level passes, then filter by
-their own `level` and `access` (see *Exporters*): at `warning`, no access line reaches them.
+**Access lines follow the level.** They are `info` lines, but against a level below `info` each
+counts at the level its status gives:
+
+| Request | Counts at | Its line at `error` | `warning` | `info`, `debug` |
+|---|---|---|---|---|
+| failed: a 5xx, a client that left before the response head (`client_gone`), a body that did not go out whole (`complete` false), or `result` `error` | `error` | yes | yes | yes |
+| refused: any other 4xx (a 404, a 401 challenge, a 403, a 429) | `warning` | no | yes | yes |
+| anything else (a 2xx, a 304, a 3xx) | `info` | no | no | yes |
+
+"Failed" is defined once, in the core, and is the same test an exporter's `access = "errors"`
+ships by. `[log] access = false` leaves every access line off stdout at every level. Filter
+directives (the advanced form) decide for themselves: `warn,cachedaddy::access=info` keeps every
+access line, `info,cachedaddy::access=warn` none. Exporters see what the process's level passes,
+then weigh each access line the same way against their own `level`, then by their `access` (see
+*Exporters*): an exporter at `warning` with the default `access = "errors"` ships the failed
+requests' lines. The level filter cannot see a status, so below `info` it passes the access lines'
+call site and one filter shared by stdout and the exporters weighs each line by its fields; at
+`info` and `debug` that costs one comparison per line, with nothing allocated.
 
 **Changing it while running.** `serve --log-level` overrides the configuration, on every reload
 too. A reload (SIGHUP) applies a changed `[log] level`. `POST /log-level?level=debug&for=10m` on the
@@ -6870,8 +6909,8 @@ so every exporter runs on one bounded path (R37):
 
 - **Collection.** A `tracing` layer beside the stdout one turns events into log records and the
   core's own spans (target `cachedaddy::span`) into span records; it sees what `[log] level`
-  passes (the access lines too, whatever `[log] access` says: each exporter's own `access`
-  chooses them, below). Spans are never created unless an exporter is configured, and never reach
+  passes (the access lines too, whatever `[log] access` says: each exporter's own `level` and
+  `access` choose them, below). Spans are never created unless an exporter is configured, and never reach
   stdout, whose lines stay as they are. Metrics come from an OpenTelemetry periodic reader per
   exporter that takes them, on the same instruments as `/metrics`, cumulative, at the exporter's
   interval. The layer and the readers only `try_send` into the exporter's queue for that signal;
@@ -6892,8 +6931,10 @@ so every exporter runs on one bounded path (R37):
   id, before it formats a field or allocates a record: a line no exporter ships costs a few
   comparisons. Each line an exporter's `access` leaves out is counted in
   `cachedaddy.exporter.access_filtered` (by `exporter`), so its operators see what they are not
-  shipping. Every other line follows the exporter's level alone; stdout keeps every access line
-  unless `[log] access = false`.
+  shipping. Before its `access`, an exporter's `level` weighs an access line as the process's
+  does (*Log levels*): at `warning` it takes the failed and refused requests' lines, at `error`
+  the failed ones'; a line its level leaves out is not counted. Every other line follows the
+  exporter's level alone.
 - **Sending.** One task per exporter and signal takes up to `batch_size` records, or what has
   arrived after `batch_interval`, has the plugin encode them, and posts each push with the core's
   own HTTP client (rustls, the Mozilla roots plus `ca_file`; HTTP/2 by prior knowledge or ALPN
@@ -7297,7 +7338,7 @@ secrets as `"<redacted>"` (or `"<redacted, read from /path>"`, see *Secrets from
 
 | Section | Keys |
 |---|---|
-| `[log]` | `format`: `json` (default) or `pretty`, overridden by `serve --log-format`; `level`: a mode, `debug`, `info` (default), `warning` (or `warn`) or `error` (`trace` too, for developers), or as an advanced use `tracing` filter directives (`info,cachedaddy::fetch=debug`); overridden by `serve --log-level`, applied by a reload, and changed for a while by `POST /log-level` (see *Log levels*); `access` (default `true`): whether stdout gets the access lines when the level shows them (exporters choose theirs with their own `access`) |
+| `[log]` | `format`: `json` (default) or `pretty`, overridden by `serve --log-format`; `level`: a mode, `debug`, `info` (default), `warning` (or `warn`) or `error` (`trace` too, for developers), or as an advanced use `tracing` filter directives (`info,cachedaddy::fetch=debug`); overridden by `serve --log-level`, applied by a reload, and changed for a while by `POST /log-level` (see *Log levels*); `access` (default `true`): whether stdout gets the access lines the level shows: every one at `info` and `debug`, the failed and refused (4xx) requests' at `warning`, the failed ones' at `error` (see *Log levels*; exporters choose theirs with their own `level` and `access`) |
 | `[limits]` | `memory`: the memory cap (default `1GiB`); `max_size`: the global storage budget (optional) |
 | `[admin]` | `address` (default `127.0.0.1:9464`, local only); `allow`; `auth` (`[[auth]]` names: credentials for all but the probes) and `auth_failures` (as a listener's). Serves `/livez`, `/readyz`, `/startupz`, `/metrics`, `/stats`, `/stats/top`, `/openapi.json`, `/openapi`, and with `auth` `POST /purge` and `POST /log-level`; never a client listener's address |
 | `[docs]` | `llms_txt` (default `true`): `/llms.txt` on the client listeners; `openapi` (default `true`): `/openapi.json` and `/openapi` on the client listeners and the admin listener. See *Self-description* |

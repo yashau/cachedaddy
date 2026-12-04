@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use cachedaddy_core::Telemetry;
 use cachedaddy_core::log_level::{self, LogLevel};
-use cachedaddy_core::telemetry::{ACCESS, SPANS};
+use cachedaddy_core::telemetry::{ACCESS, AccessFloor, SPANS};
 use tracing_subscriber::fmt::MakeWriter;
 use tracing_subscriber::layer::SubscriberExt as _;
 use tracing_subscriber::util::SubscriberInitExt as _;
@@ -23,7 +23,8 @@ use out::Stdout;
 /// Installs the process's log subscriber: `format` to stdout, filtered by `level` (a mode, or
 /// `tracing` filter directives; see [`log_level::filter`]) and, unless `access`, without the
 /// access lines; and `telemetry`'s layer for the exporters, which sees what `level` passes (the
-/// access lines too: each exporter chooses its own). `exporters` says whether any exporter is
+/// access lines too: each exporter chooses its own). Access lines follow the level, each at the
+/// level its status gives ([`AccessFloor`]). `exporters` says whether any exporter is
 /// configured: without one, the core's spans are never created. The spans never reach stdout,
 /// whose lines stay as they are. Panics are logged too, as error lines (target
 /// `cachedaddy::panic`). Returns the level, to change while the process runs, and for JSON
@@ -67,10 +68,13 @@ where
     W: for<'w> MakeWriter<'w> + Send + Sync + 'static,
 {
     let directives = log_level::filter(level)?;
+    let floor = AccessFloor::new();
+    let (stdout, events) = filters(&directives, access, &floor)?;
     // Both filters can be swapped while the process runs; a level left out still costs nothing
     // at its call site, since the swap rebuilds the call sites' interest.
-    let (to_stdout, stdout_handle) = reload::Layer::new(stdout_filter(&directives, access)?);
-    let (events, events_handle) = reload::Layer::new(env_filter(&directives)?);
+    let (to_stdout, stdout_handle) = reload::Layer::new(stdout);
+    let (events, events_handle) = reload::Layer::new(events);
+    let (to_stdout, events) = (floor.filter(to_stdout), floor.filter(events));
     let stdout = match format {
         LogFormat::Json => tracing_subscriber::fmt::layer()
             .json()
@@ -89,8 +93,7 @@ where
         .with(stdout)
         .with(telemetry.layer(events, exporters));
     let apply = move |directives: &str| -> Result<(), String> {
-        let stdout = stdout_filter(directives, access)?;
-        let events = env_filter(directives)?;
+        let (stdout, events) = filters(directives, access, &floor)?;
         stdout_handle
             .reload(stdout)
             .map_err(|error| error.to_string())?;
@@ -103,6 +106,21 @@ where
 
 fn env_filter(directives: &str) -> Result<EnvFilter, String> {
     EnvFilter::try_new(directives).map_err(|error| error.to_string())
+}
+
+/// stdout's filter and the exporters' for `directives`, with `floor` following them: below
+/// `info`, both pass the access lines' call site for `floor` to weigh each line.
+fn filters(
+    directives: &str,
+    access: bool,
+    floor: &AccessFloor,
+) -> Result<(EnvFilter, EnvFilter), String> {
+    let events = match floor.follow(directives) {
+        Some(lines) => format!("{directives},{lines}"),
+        None => directives.to_owned(),
+    };
+    let stdout = stdout_filter(if access { &events } else { directives }, access)?;
+    Ok((stdout, env_filter(&events)?))
 }
 
 /// stdout's filter: `directives`, never the core's spans, and the access lines only if
@@ -233,6 +251,109 @@ mod tests {
         // More specific directives do not bring them back.
         assert!(!written("info,cachedaddy::access=debug", false).contains(&"an access line"));
         assert!(written("debug", false).contains(&"a debug line"));
+    }
+
+    /// One access line per status class, as the router writes them; which stdout wrote.
+    fn access_lines(buffer: &Buffer) -> Vec<&'static str> {
+        let line = |status: Option<u16>, complete: bool, result: &str, message: &str| {
+            tracing::info!(target: ACCESS, status, complete, result, "{message}");
+        };
+        let cases = [
+            (Some(200), true, "hit", "a 200"),
+            (Some(304), true, "revalidated", "a 304"),
+            (Some(404), true, "negative", "a 404"),
+            (Some(401), true, "unauthorized", "a 401"),
+            (Some(500), true, "error", "a 500"),
+            (Some(503), true, "unavailable", "a 503"),
+            (Some(200), false, "miss", "a body cut short"),
+            (None, false, "client_gone", "a client gone"),
+        ];
+        for (status, complete, result, message) in cases {
+            line(status, complete, result, message);
+        }
+        let text = buffer.take();
+        cases
+            .into_iter()
+            .map(|case| case.3)
+            .filter(|message| text.contains(message))
+            .collect()
+    }
+
+    /// The access lines stdout writes at `level`, with `[log] access` as given.
+    fn access_written(level: &str, access: bool) -> Vec<&'static str> {
+        let buffer = Buffer::default();
+        let telemetry = Telemetry::new();
+        let (subscriber, _level) = subscriber(
+            LogFormat::Json,
+            level,
+            access,
+            &telemetry,
+            false,
+            buffer.clone(),
+        )
+        .unwrap();
+        tracing::subscriber::with_default(subscriber, || access_lines(&buffer))
+    }
+
+    /// The failed requests' lines: a 5xx, a body cut short, a client that left.
+    const FAILED: [&str; 4] = ["a 500", "a 503", "a body cut short", "a client gone"];
+
+    #[test]
+    fn access_lines_follow_the_level() {
+        let all = [
+            "a 200",
+            "a 304",
+            "a 404",
+            "a 401",
+            "a 500",
+            "a 503",
+            "a body cut short",
+            "a client gone",
+        ];
+        for level in ["info", "debug", "trace"] {
+            assert_eq!(access_written(level, true), all, "{level}");
+        }
+        let mut refused = vec!["a 404", "a 401"];
+        refused.extend(FAILED);
+        for level in ["warning", "warn"] {
+            assert_eq!(access_written(level, true), refused, "{level}");
+        }
+        assert_eq!(access_written("error", true), FAILED);
+        assert_eq!(access_written("off", true), Vec::<&str>::new());
+        // Directives decide for themselves.
+        assert_eq!(access_written("warn,cachedaddy::access=info", true), all);
+        assert_eq!(
+            access_written("info,cachedaddy::access=warn", true),
+            Vec::<&str>::new()
+        );
+    }
+
+    #[test]
+    fn access_false_leaves_out_every_access_line_at_every_level() {
+        for level in ["error", "warning", "info", "debug"] {
+            assert_eq!(access_written(level, false), Vec::<&str>::new(), "{level}");
+        }
+    }
+
+    #[tokio::test]
+    async fn access_lines_follow_a_level_changed_while_running() {
+        let buffer = Buffer::default();
+        let telemetry = Telemetry::new();
+        let (subscriber, level) = subscriber(
+            LogFormat::Json,
+            "info",
+            true,
+            &telemetry,
+            false,
+            buffer.clone(),
+        )
+        .unwrap();
+        let _guard = tracing::subscriber::set_default(subscriber);
+        assert!(access_lines(&buffer).contains(&"a 200"));
+        assert!(level.configure("error", |_| {}).unwrap());
+        assert_eq!(access_lines(&buffer), FAILED);
+        assert!(level.configure("info", |_| {}).unwrap());
+        assert!(access_lines(&buffer).contains(&"a 200"));
     }
 
     #[tokio::test]

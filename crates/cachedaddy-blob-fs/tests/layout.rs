@@ -251,3 +251,23 @@ async fn its_room_is_the_filesystems() {
         "the objects directory is gone"
     );
 }
+
+/// A put takes the digest it is given: the core verified it as the bytes arrived, and a second
+/// pass over every cold fill would only repeat that. The body is stored under the digest as
+/// given, unhashed; only its size is checked.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_put_does_not_hash_its_body_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = FsBlobStore::open(dir.path().to_owned()).await.unwrap();
+    let object = data(1000, 2);
+    let given = sha256(b"what the core verified");
+    store
+        .put(given, 1000, body_of(&object, 300))
+        .await
+        .expect("the store takes the core's digest");
+    assert_eq!(
+        fs::read(dir.path().join(given.object_key())).unwrap(),
+        object
+    );
+    assert_eq!(store.head(sha256(&object)).await.unwrap(), None);
+}
