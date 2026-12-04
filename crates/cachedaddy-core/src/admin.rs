@@ -1,8 +1,9 @@
 //! The admin listener's endpoints: `/livez`, `/readyz`, `/startupz` (R40), `/metrics`, the
 //! stats API, `/stats` and `/stats/top` (R38; see `crate::stats`), `POST /purge`, which drops
-//! a cache's entries by key prefix, and the admin API's own description, `/openapi.json` and
-//! `/openapi` (see `crate::docs`). With `[admin] auth`, every endpoint but the probes needs a
-//! credential one of those schemes allows (R43); `/purge` is refused without it.
+//! a cache's entries by key prefix, `POST /log-level`, which changes the log level for a while,
+//! and the admin API's own description, `/openapi.json` and `/openapi` (see `crate::docs`). With
+//! `[admin] auth`, every endpoint but the probes needs a credential one of those schemes allows
+//! (R43); `/purge` and `/log-level` are refused without it.
 //!
 //! [`ROUTES`] lists every endpoint once: the listener answers only what it lists, and the
 //! `OpenAPI` document is generated from it.
@@ -11,7 +12,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
 use std::time::Duration;
 
-use cachedaddy_api::{AuthDecision, AuthScheme, BlobStore, BoxFuture, CacheName};
+use cachedaddy_api::{AuthDecision, AuthScheme, BlobStore, BoxFuture, CacheName, HumanDuration};
 use http::{HeaderValue, Method, StatusCode, header};
 use hyper::body::Incoming;
 use tokio::time::Instant;
@@ -21,6 +22,7 @@ use crate::body::Body;
 use crate::evict::{PurgeFailed, Purger};
 use crate::handler::Response;
 use crate::listener::{Conn, Service};
+use crate::log_level::LogLevel;
 use crate::net::allowed;
 use crate::settings::{AuthFailures, Docs};
 
@@ -102,6 +104,8 @@ pub(crate) struct Admin {
     failures: Arc<Failures>,
     /// What `/purge` drops entries with, once the evictor is built.
     purger: OnceLock<Purger>,
+    /// What `/log-level` changes, once logging is up.
+    log_level: OnceLock<Arc<LogLevel>>,
     /// Whether `/openapi.json` and `/openapi` are served (`[docs] openapi`, read at start).
     docs: Docs,
 }
@@ -121,6 +125,7 @@ impl Admin {
             auth_failures,
             failures: Arc::default(),
             purger: OnceLock::new(),
+            log_level: OnceLock::new(),
             docs,
         }
     }
@@ -128,6 +133,11 @@ impl Admin {
     /// Lets `/purge` drop entries with `purger`. Set once; a later call is ignored.
     pub(crate) fn set_purger(&self, purger: Purger) {
         let _ = self.purger.set(purger);
+    }
+
+    /// Lets `/log-level` change `level`. Set once; a later call is ignored.
+    pub(crate) fn set_log_level(&self, level: Arc<LogLevel>) {
+        let _ = self.log_level.set(level);
     }
 
     /// The documents it serves, as `[docs]` was at start.
@@ -257,9 +267,9 @@ impl Service for Admin {
         let route = ROUTES
             .iter()
             .find(|route| route.path == request.uri().path() && route.on(self.docs));
-        // `/purge` is the one endpoint that changes anything, so the one that takes a POST.
-        let purging = route.is_some_and(|route| route.method == AdminMethod::Post);
-        let (method, allow) = if purging {
+        // `/purge` and `/log-level` change things, so they are the ones that take a POST.
+        let posting = route.is_some_and(|route| route.method == AdminMethod::Post);
+        let (method, allow) = if posting {
             (request.method() == Method::POST, "POST")
         } else {
             (
@@ -293,6 +303,7 @@ impl Service for Admin {
         let client = conn.peer.ip();
         let authorization = request.headers().get(header::AUTHORIZATION).cloned();
         let purger = self.purger.get().cloned();
+        let log_level = self.log_level.get().cloned();
         let configured = !schemes.is_empty();
         let (served, docs) = (route.is_some(), self.docs);
         Box::pin(async move {
@@ -303,14 +314,17 @@ impl Service for Admin {
                     Ok(principal) => principal,
                     Err(refusal) => return *refusal,
                 };
-            if purging {
-                // Dropping entries needs to know who asked: never on `allow` alone.
+            if posting {
+                // A change needs to know who asked: never on `allow` alone.
                 let Some(principal) = principal else {
                     return json_error(
                         StatusCode::FORBIDDEN,
-                        "/purge needs [admin] auth: set it to name who may purge",
+                        &format!("{path} needs [admin] auth: set it to name who may use it"),
                     );
                 };
+                if path == "/log-level" {
+                    return set_log_level(log_level.as_ref(), &principal, client, query.as_deref());
+                }
                 return purge(purger.as_ref(), &principal, client, query.as_deref()).await;
             }
             if !served {
@@ -412,6 +426,73 @@ async fn purge(
         }
     }
 }
+
+/// `POST /log-level?level=<mode>&for=<duration>`: the process logs at `level` for `for`, then at
+/// its configured level again, as `principal` asked; logged at warn.
+fn set_log_level(
+    log_level: Option<&Arc<LogLevel>>,
+    principal: &str,
+    client: std::net::IpAddr,
+    query: Option<&str>,
+) -> Response {
+    let Some(log_level) = log_level else {
+        return json_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "the log level cannot be changed in this process",
+        );
+    };
+    let Some(params) = crate::stats::Params::parse(query) else {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "the query string has a broken escape",
+        );
+    };
+    if let Some(name) = params.unknown(&LOG_LEVEL_PARAMS).first() {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            &format!("unknown parameter {name:?}; /log-level takes level and for"),
+        );
+    }
+    let (Some(level), Some(duration)) = (params.get("level"), params.get("for")) else {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "/log-level needs level=<debug|info|warning|error> and for=<a duration, such as 10m>",
+        );
+    };
+    let duration = match duration.parse::<HumanDuration>() {
+        Ok(duration) => duration.0,
+        Err(error) => {
+            return json_error(StatusCode::BAD_REQUEST, &format!("for: {error}"));
+        }
+    };
+    let announce = |was: &str| {
+        tracing::warn!(
+            level,
+            was,
+            r#for = %HumanDuration(duration),
+            principal,
+            %client,
+            "log level changed on request, until its time is up"
+        );
+    };
+    match log_level.set_for(level, duration, announce) {
+        Ok(status) => json(StatusCode::OK, &log_level_json(&status)),
+        Err(error) => json_error(StatusCode::BAD_REQUEST, &error),
+    }
+}
+
+/// A log level's status, as `/log-level` answers it.
+fn log_level_json(status: &crate::log_level::Status) -> serde_json::Value {
+    let until = status.until.map(crate::stats::rfc3339);
+    serde_json::json!({
+        "level": status.level,
+        "configured": status.configured,
+        "until": until,
+    })
+}
+
+/// The parameters `/log-level` takes.
+pub(crate) const LOG_LEVEL_PARAMS: [&str; 2] = ["level", "for"];
 
 /// The parameters `/purge` takes.
 pub(crate) const PURGE_PARAMS: [&str; 2] = ["cache", "prefix"];
@@ -537,7 +618,7 @@ pub(crate) const GUARD_ANSWERS: [(u16, &str, Answer); 3] = [
 ];
 
 /// Every admin endpoint.
-pub(crate) const ROUTES: [AdminRoute; 9] = [
+pub(crate) const ROUTES: [AdminRoute; 10] = [
     AdminRoute {
         path: "/livez",
         method: AdminMethod::Get,
@@ -659,6 +740,37 @@ pub(crate) const ROUTES: [AdminRoute; 9] = [
                 503,
                 "the evictor is not running yet, or the metadata store is unavailable; purge again",
                 Answer::Either("Error", "PurgeStopped"),
+            ),
+        ],
+    },
+    AdminRoute {
+        path: "/log-level",
+        method: AdminMethod::Post,
+        guarded: true,
+        document: false,
+        summary: "Logs at another level for a while, then at the configured one again; needs \
+                  `[admin] auth`, and is logged",
+        parameters: &LOG_LEVEL_PARAMS,
+        answers: &[
+            (
+                200,
+                "the level in force, the configured one, and when it goes back",
+                Answer::Json("LogLevel"),
+            ),
+            (
+                400,
+                "a missing, bad or unknown parameter",
+                Answer::Json("Error"),
+            ),
+            (
+                403,
+                "`[admin] auth` is not set, so nobody may change it",
+                Answer::Json("Error"),
+            ),
+            (
+                503,
+                "the log level cannot be changed in this process",
+                Answer::Json("Error"),
             ),
         ],
     },

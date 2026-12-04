@@ -20,6 +20,7 @@ mod handler;
 mod leases;
 mod linger;
 mod listener;
+pub mod log_level;
 mod metrics;
 pub mod min_age;
 pub mod net;

@@ -382,6 +382,12 @@ impl Server {
         self.admin_service.set_purger(purger);
     }
 
+    /// Lets the admin listener's `/log-level` change `level` (the process's). Until it is set,
+    /// `/log-level` answers 503. Set once; a later call is ignored.
+    pub fn set_log_level(&self, level: Arc<crate::log_level::LogLevel>) {
+        self.admin_service.set_log_level(level);
+    }
+
     /// Applies a reloaded configuration. Everything new is prepared first (certificates read,
     /// new addresses bound); if any of it fails, nothing changes. Then, at once: the route table
     /// is swapped, so every request from then on is routed by the new one; listeners whose

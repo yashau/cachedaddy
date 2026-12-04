@@ -21,7 +21,6 @@ use tracing::field::{Field, Visit};
 use tracing::span::{Attributes as SpanAttributes, Id, Record};
 use tracing::subscriber::Interest;
 use tracing::{Event, Metadata, Subscriber};
-use tracing_subscriber::EnvFilter;
 use tracing_subscriber::filter::LevelFilter;
 use tracing_subscriber::layer::{Context, Filter, Layer};
 use tracing_subscriber::registry::LookupSpan;
@@ -418,16 +417,18 @@ fn excluded(meta: &Metadata<'_>) -> bool {
 /// Which events and spans reach the exporters' layer: events the `[log] level` filter passes,
 /// at a level some exporter takes; the core's spans while some exporter takes spans. Decided per
 /// call, since exporters start after the layer is installed.
-pub(crate) struct Gate {
+pub(crate) struct Gate<F> {
     pub(crate) hub: Arc<Hub>,
-    pub(crate) events: EnvFilter,
+    /// The `[log] level` filter (one that can be reloaded, in the binary).
+    pub(crate) events: F,
     /// Whether any exporter is configured, so spans may be wanted.
     pub(crate) spans_possible: bool,
 }
 
-impl<S> Filter<S> for Gate
+impl<S, F> Filter<S> for Gate<F>
 where
     S: Subscriber + for<'a> LookupSpan<'a>,
+    F: Filter<S>,
 {
     fn enabled(&self, meta: &Metadata<'_>, cx: &Context<'_, S>) -> bool {
         if meta.is_span() {
