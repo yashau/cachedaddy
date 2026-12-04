@@ -141,7 +141,8 @@ pub struct Config {
     /// values that never change per line, such as `env` or `instance`.
     #[serde(default, skip_serializing_if = "is_empty")]
     pub labels: Labels,
-    /// Lines at this level or more severe (default `info`); `[log] level` filters first.
+    /// Lines at this level or more severe (default `info`); `[log] level` filters first, and the
+    /// exporter's `access` (a key the core reads) chooses which access lines go.
     #[serde(default = "info")]
     pub level: LevelName,
     /// `none` (default) or `gzip`.

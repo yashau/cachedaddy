@@ -476,7 +476,13 @@ fn keys_set_beside_a_preset_replace_its_values_whole() {
 
 #[test]
 fn a_printed_preset_reads_back_the_same() {
-    for preset in ["codeload", "mise-versions", "github-releases", "github-api"] {
+    for preset in [
+        "codeload",
+        "mise-versions",
+        "github-releases",
+        "github-api",
+        "homebrew-api",
+    ] {
         let printed = expansion(preset);
         let config: HttpConfig = toml::from_str(&printed).unwrap();
         assert_eq!(toml::to_string(&config).unwrap(), printed, "{preset}");
@@ -776,4 +782,88 @@ fn a_listing_keeps_its_body_and_points_its_link_at_the_cache() {
     let plain = cache(RELEASES);
     assert_eq!(plain.stored_fields(), &[] as &[&str]);
     assert!(!plan(&plain, "/index.json").unwrap().rewrite);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Homebrew's JSON API.
+
+#[test]
+fn homebrew_api_expands_to_the_json_api() {
+    assert_eq!(
+        expansion("homebrew-api"),
+        r#"preset = "homebrew-api"
+upstream = ["https://formulae.brew.sh/api"]
+paths = ["/*.jws.json", "/formula.json", "/cask.json", "/internal/*.json", "/formula/*.json", "/cask/*.json"]
+deny_paths = []
+class = "mutable"
+ttl = "5m"
+negative_ttl = "1m"
+query = "key"
+group = 1
+rewrite_links = false
+rules = []
+"#
+    );
+}
+
+#[test]
+fn homebrew_api_serves_brews_files_untouched_and_nothing_else() {
+    let http = cache("preset = 'homebrew-api'");
+    for (path, group) in [
+        // What brew 7 reads, signed.
+        ("/internal/packages.x86_64_linux.jws.json", "internal"),
+        ("/internal/packages.arm64_tahoe.jws.json", "internal"),
+        // What brew 4 read, signed.
+        ("/formula.jws.json", "formula.jws.json"),
+        ("/cask.jws.json", "cask.jws.json"),
+        (
+            "/formula_tap_migrations.jws.json",
+            "formula_tap_migrations.jws.json",
+        ),
+        (
+            "/cask_tap_migrations.jws.json",
+            "cask_tap_migrations.jws.json",
+        ),
+        // The documented unsigned listings and one package's metadata.
+        ("/formula.json", "formula.json"),
+        ("/cask.json", "cask.json"),
+        ("/formula/jq.json", "formula"),
+        ("/formula/openssl@3.json", "formula"),
+        ("/cask/firefox.json", "cask"),
+    ] {
+        let plan = plan(&http, path).unwrap();
+        assert_eq!(
+            plan.class,
+            Class::Mutable {
+                ttl: Duration::from_mins(5)
+            },
+            "{path}"
+        );
+        assert_eq!(urls(&plan), [format!("https://formulae.brew.sh/api{path}")]);
+        assert_eq!(plan.key.as_str(), path);
+        assert_eq!(plan.group.as_deref(), Some(group), "{path}");
+        // A signed document is served as upstream sent it: no rewrite, no expected digest.
+        assert!(!plan.rewrite, "{path}");
+        assert_eq!(plan.expected_digest, None, "{path}");
+        assert!(
+            plan.upstreams[0].headers.iter().next().is_none(),
+            "{path}: no client field goes upstream"
+        );
+        // JSON, stored and served with a content coding.
+        assert!(http.compressible(&plan), "{path}");
+    }
+    for other in [
+        "/",
+        "/openapi.json",
+        "/analytics/install/30d.json",
+        "/formula/jq.rb",
+        "/internal/packages.x86_64_linux.jws.json/x",
+        "/v2/homebrew/core/jq/manifests/1.8.1",
+    ] {
+        assert!(is_not_found(&plan(&http, other)), "{other} was served");
+    }
+    assert!(matches!(
+        http.classify(&request(Method::Post, "/formula.jws.json")),
+        Err(Error::Unsupported(_))
+    ));
 }
