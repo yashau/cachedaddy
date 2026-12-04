@@ -35,10 +35,10 @@ HOST=${E2E_TF_HOST:-$E2E_SERVER_ADDR}
 BASE="https://$HOST:$PORT"
 DIR=${E2E_TF_CLIENT_DIR:-e2e-terraform} # on the client, under its home
 # The CLIs as mise tool versions: the command each runs is the tool's name, `opentofu` runs `tofu`.
-CLIS=${E2E_TF_CLIS:-terraform@1.14.1 opentofu@1.11.1}
+CLIS=${E2E_TF_CLIS:-terraform@1.17.3 opentofu@1.13.11}
 # Providers as <namespace>/<type>=<version>, and one registry module as
 # <namespace>/<name>/<system>=<version>.
-PROVIDERS=${E2E_TF_PROVIDERS:-hashicorp/aws=6.25.0 hashicorp/random=3.7.2 hashicorp/null=3.2.4}
+PROVIDERS=${E2E_TF_PROVIDERS:-hashicorp/aws=6.75.0 hashicorp/random=3.9.1 hashicorp/null=3.3.2}
 MODULE=${E2E_TF_MODULE:-cloudposse/label/null=0.25.0}
 PARALLEL=${E2E_TF_PARALLEL:-16}
 DATA=/var/lib/$E2E_UNIT
