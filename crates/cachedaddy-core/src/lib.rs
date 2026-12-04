@@ -27,6 +27,7 @@ pub mod min_age;
 pub mod net;
 mod pins;
 mod replica;
+mod reserve;
 mod route;
 mod router;
 mod server;
