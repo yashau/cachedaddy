@@ -388,7 +388,16 @@ callsite's keys and target are written once per thread and copied after, the lin
 into the writer's buffer, and its method, path, trace id and client are recorded as text rather
 than formatted (*The JSON lines*). 7% fewer user-space instructions per request on the build VM
 (rounds at about 3 CPUs; cycles within the same spread), and by instructions per request nginx's
-49,900 are 80% of cachedaddy's 62,500. The kernel's
+49,900 are 80% of cachedaddy's 62,500. The pins and read marks then lost their per-hit work: a
+pin's count stays in its map at zero when its last pin goes (swept once such counts outnumber
+the pinned ones and a floor), so a hot entry's pin looks its key up once and shares the map's
+copy rather than copying and freeing it; and the read-mark watcher lingers rather than starting
+anew for each hit; and the hot index's newest entry keeps its place in an index of any size.
+4,900 fewer instructions per warm 10 KiB hit under Cachegrind (65,700 to 60,800); on the build
+VM, 1.5% fewer user-space instructions per request and about 4% fewer cycles (medians of rounds
+at about 3 CPUs). Striping the pins and read marks by thread then took the lock contention out:
+their share of the server's cycles under `pinned.sh` fell from 5.6% and 5.0% to 1.5% and 1.1%,
+for about 5% fewer cycles per request. The kernel's
 share is now below nginx's (one `recvfrom`, one `preadv2` and one `sendto` per hit, where nginx
 also opens and `sendfile`s); the gap is user space, about 60,000 cycles to nginx's 9,000: the hit
 path's lookups, pins and read marks (about a fifth of it), the access line (about a tenth of the
@@ -1760,7 +1769,10 @@ Before an `evict` the evictor *blocks* its victims under the same lock, leaving 
 one (it is chosen again by a later pass); a pin of something blocked waits for the block to lift
 (one metadata write), and a request that waited looks the key up again. So no entry is evicted
 while its fetch runs or a client streams it, and an entry read from the store just before its
-eviction is not put back in the hot index (a block raises an epoch the lookup checks).
+eviction is not put back in the hot index (a block raises an epoch the lookup checks). The pins
+are striped by thread, as the request counters are: a pin counts in its thread's stripe under
+that stripe's lock alone, so hits on different cores share no lock; every stripe holds every
+block, and a block takes every stripe's lock, so "the same lock" is each pin's stripe.
 
 **The orphan sweep.** Dropping an entry decrements its blob's count; a blob at zero is marked
 orphaned. The sweep, on the replica holding the sweep's lease, lists
@@ -1949,8 +1961,10 @@ without its fix:
    releases it when it ends or its client leaves; the sweep, holding the blob's lease, skips a
    blob any replica has a live read lease of (`Coordinator::reading`). Short reads, nearly all of
    them, cost nothing: a read registers in a slot of a process-wide table (a lock, no task, no
-   allocation once the table has grown), and one watcher task, running only while reads are
-   registered, sleeps until the earliest is due and leases the reads that come due.
+   allocation once the table has grown; one table per thread stripe, so hits on different cores
+   share no lock), and one watcher task per table sleeps until the earliest is due and leases
+   the reads that come due. It runs while reads come, ending only after a read's
+   delay with none registered or started, so hits one after another do not start it anew.
 4. *A read that starts late.* The read lease is taken half a grace in, so it must be in place
    before any sweep may delete: an orphan is deleted no sooner than the shortest grace after it
    was orphaned (`orphan_grace_min` short of room, above; "the grace" in this item), so a read
