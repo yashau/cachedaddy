@@ -49,7 +49,7 @@ pub use futures_core::Stream;
 pub use auth::{
     AuthDecision, AuthScheme, Credential, JobScope, JobTokenValidator, Principal, RefScope,
 };
-pub use blob::{BlobStore, ByteRange, Space};
+pub use blob::{BlobStore, ByteRange, LocalBlob, Space};
 pub use config::{ByteSize, HumanDuration, Secret};
 pub use coordination::{Acquired, Coordinator, Lease, LeaseKey};
 pub use describe::{ApiPath, ClientBase, ClientSetting, Description};

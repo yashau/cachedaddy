@@ -21,7 +21,7 @@ use super::stream::{next, unfold};
 use super::{
     FETCH_BUFFER, Hashes, Inner, Job, attributes, expected_checksums, length, plain, streaming_head,
 };
-use crate::body::Body;
+use crate::body::{Body, RequestBody};
 use crate::handler::Response;
 use crate::listener::{Conn, Service};
 use crate::net::allowed;
@@ -74,7 +74,11 @@ impl Endpoint {
 }
 
 impl Service for Endpoint {
-    fn call(&self, conn: &Conn, request: http::Request<Incoming>) -> BoxFuture<'static, Response> {
+    fn call(
+        &self,
+        conn: &Conn,
+        request: http::Request<RequestBody>,
+    ) -> BoxFuture<'static, Response> {
         let answer = |response| -> BoxFuture<'static, Response> { Box::pin(async { response }) };
         if !allowed(&conn.settings.allow, conn.peer.ip()) {
             return answer(plain(StatusCode::FORBIDDEN, "forbidden"));
