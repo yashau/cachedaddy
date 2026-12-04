@@ -18,6 +18,13 @@ use prometheus::{Encoder as _, TextEncoder};
 
 use crate::stats::Accumulator;
 
+mod bound;
+mod tally;
+
+pub(crate) use bound::{Durations, Point};
+pub use tally::TallySlot;
+pub(crate) use tally::{Count, Tallies};
+
 /// The bucket boundaries of request durations, in seconds: OpenTelemetry's recommended ones for
 /// `http.server.request.duration`, then longer ones for big downloads.
 const DURATION_BUCKETS: [f64; 18] = [
@@ -30,7 +37,7 @@ pub struct Metrics {
     registry: prometheus::Registry,
     provider: SdkMeterProvider,
     meter: Meter,
-    request_duration: Histogram<f64>,
+    request_duration: Durations,
     pub(crate) cache: CacheMetrics,
     pub(crate) eviction: EvictionMetrics,
     /// The stats history's counts (R38), added to where the instruments are (see `stats`).
@@ -64,25 +71,18 @@ pub(crate) struct CacheMetrics {
 /// How requests were answered: from storage, fetched, revalidated, joined.
 #[derive(Debug, Clone)]
 pub(crate) struct RequestMetrics {
-    /// `cachedaddy.hits`: served from storage while fresh.
-    pub(crate) hits: Counter<u64>,
-    /// `cachedaddy.misses`: fetched upstream with nothing usable stored.
-    pub(crate) misses: Counter<u64>,
-    /// `cachedaddy.revalidations`: a stale entry asked upstream again.
-    pub(crate) revalidations: Counter<u64>,
-    /// `cachedaddy.not_modified`: revalidations answered 304, the entry renewed.
-    pub(crate) not_modified: Counter<u64>,
-    /// `cachedaddy.stale`: a stale copy served because upstream failed (R19).
-    pub(crate) stale: Counter<u64>,
-    /// `cachedaddy.revalidate_timeouts`: a stale copy served because its revalidation took
-    /// longer than the cache's `revalidate_timeout` (the revalidation goes on).
-    pub(crate) revalidate_timeouts: Counter<u64>,
-    /// `cachedaddy.coalesced`: requests that joined another request's fetch (R25).
-    pub(crate) coalesced: Counter<u64>,
-    /// `cachedaddy.negative_hits`: answered from a remembered upstream 404 or 410.
-    pub(crate) negative_hits: Counter<u64>,
-    /// `cachedaddy.bytes_served`: response body bytes sent to a cache's clients.
-    pub(crate) bytes_served: Counter<u64>,
+    /// A client request's counts, by [`Count`], per thread (see `tally`):
+    /// - `cachedaddy.hits`: served from storage while fresh.
+    /// - `cachedaddy.misses`: fetched upstream with nothing usable stored.
+    /// - `cachedaddy.revalidations`: a stale entry asked upstream again.
+    /// - `cachedaddy.not_modified`: revalidations answered 304, the entry renewed.
+    /// - `cachedaddy.stale`: a stale copy served because upstream failed (R19).
+    /// - `cachedaddy.revalidate_timeouts`: a stale copy served because its revalidation took
+    ///   longer than the cache's `revalidate_timeout` (the revalidation goes on).
+    /// - `cachedaddy.coalesced`: requests that joined another request's fetch (R25).
+    /// - `cachedaddy.negative_hits`: answered from a remembered upstream 404 or 410.
+    /// - `cachedaddy.bytes_served`: response body bytes sent to a cache's clients.
+    pub(crate) tallies: Arc<Tallies>,
     /// `cachedaddy.lookups`: documents the cache read for another request, by `kind`
     /// (`dependency`, `release_time`, `checksum`) and `result` (`hit`, `miss`, `coalesced`,
     /// `negative`, `stale`, `revalidation`, `not_modified`, `revalidate_timeout`); never in the
@@ -314,51 +314,7 @@ impl CacheMetrics {
 impl RequestMetrics {
     fn new(meter: &Meter) -> Self {
         Self {
-            hits: counter(
-                meter,
-                "cachedaddy.hits",
-                "Requests served from storage while fresh.",
-            ),
-            misses: counter(
-                meter,
-                "cachedaddy.misses",
-                "Requests fetched upstream with nothing usable stored.",
-            ),
-            revalidations: counter(
-                meter,
-                "cachedaddy.revalidations",
-                "Stale entries revalidated upstream.",
-            ),
-            not_modified: counter(
-                meter,
-                "cachedaddy.not_modified",
-                "Revalidations answered 304 Not Modified.",
-            ),
-            stale: counter(
-                meter,
-                "cachedaddy.stale",
-                "Stale copies served because upstream failed.",
-            ),
-            revalidate_timeouts: counter(
-                meter,
-                "cachedaddy.revalidate_timeouts",
-                "Stale copies served because a revalidation took longer than revalidate_timeout.",
-            ),
-            coalesced: counter(
-                meter,
-                "cachedaddy.coalesced",
-                "Requests that joined another request's fetch.",
-            ),
-            negative_hits: counter(
-                meter,
-                "cachedaddy.negative_hits",
-                "Requests answered from a remembered upstream 404 or 410.",
-            ),
-            bytes_served: bytes(
-                meter,
-                "cachedaddy.bytes_served",
-                "Response body bytes sent to clients.",
-            ),
+            tallies: Tallies::new(meter),
             lookups: counter(
                 meter,
                 "cachedaddy.lookups",
@@ -524,12 +480,14 @@ impl Metrics {
             .with_reader(exporter)
             .build();
         let meter = provider.meter("cachedaddy");
-        let request_duration = meter
-            .f64_histogram("http.server.request.duration")
-            .with_unit("s")
-            .with_description("Duration of HTTP server requests.")
-            .with_boundaries(DURATION_BUCKETS.to_vec())
-            .build();
+        let request_duration = Durations::new(
+            meter
+                .f64_histogram("http.server.request.duration")
+                .with_unit("s")
+                .with_description("Duration of HTTP server requests.")
+                .with_boundaries(DURATION_BUCKETS.to_vec())
+                .build(),
+        );
         telemetry.instrument(&meter);
         tls(&meter);
         let stats = Arc::new(Accumulator::default());
@@ -566,8 +524,8 @@ impl Metrics {
     }
 
     /// Records one finished request.
-    pub(crate) fn request(&self, seconds: f64, attributes: &[KeyValue]) {
-        self.request_duration.record(seconds, attributes);
+    pub(crate) fn request(&self, seconds: f64, point: &Point<'_>) {
+        self.request_duration.record(seconds, point);
     }
 
     /// Everything, in the Prometheus text format.
@@ -649,6 +607,9 @@ fn tls(meter: &Meter) {
         })
         .build();
 }
+
+#[cfg(test)]
+mod tests;
 
 impl Drop for Metrics {
     fn drop(&mut self) {

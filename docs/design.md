@@ -6669,6 +6669,30 @@ code, when the client left before the response head) and, for a
 routed request only, `server.address` (the cache host), `cache` and `ecosystem`, so a client
 cannot mint series with made-up hosts.
 
+**Metrics on the hot path.** Every request records a duration and one or two counts, so these
+must cost little next to serving a small hit. A synchronous OpenTelemetry instrument builds its
+attribute list, hashes it, takes the instrument's shared read lock and finds the series, on every
+call; for a 10 KiB hit that was about a tenth of the user-space instructions. So:
+- *The request counts* (`cachedaddy.hits`, `misses`, `revalidations`, `not_modified`, `stale`,
+  `revalidate_timeouts`, `coalesced`, `negative_hits` and `bytes_served`) are observable counters.
+  A request adds a relaxed atomic to its thread's stripe of its cache's counts (16 stripes on cache
+  lines of their own, a thread taking one in turn), found once per route and kept for the process,
+  so a reload counts on; the counters' callbacks sum the stripes at collection. A series is
+  exported once something was added to it, as before.
+- *`http.server.request.duration`* cannot be read that way: OpenTelemetry has no observable
+  histogram. It is recorded through handles bound to each attribute set (opentelemetry's
+  `experimental_metrics_bound_instruments`), which each thread keeps, up to 1,024, by a key of
+  values the request already has (the interned cache and ecosystem, the host's place among the
+  cache's hosts, method, scheme, version and status), so the attributes are built and hashed once
+  per set rather than per request. The feature is experimental: its API may change between
+  releases, so `opentelemetry` and `opentelemetry_sdk` are pinned to exact versions, and its use is
+  confined to one module of the core (`metrics/bound.rs`), whose fallback, a plain `record` with
+  the attribute list kept per set the same way, changes nothing else. Measured with
+  [tests/load/pinned.sh](../tests/load/pinned.sh) (10 KiB hits): bound handles 51,700 user
+  instructions per request, the fallback 54,700, before either 57,000.
+- A test records the same requests from several threads both ways, through these and through the
+  synchronous instruments as they were, and compares every line of the families in `/metrics`.
+
 The access line (target `cachedaddy::access`) has `method`, `host`, `path` (without the query,
 which may hold tokens), `status`, `bytes` sent, `complete` (false when the body failed or the
 client left; a body that sent its whole `Content-Length` is complete, though hyper's HTTP/1 path
