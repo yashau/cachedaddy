@@ -27,6 +27,7 @@
     feature = "proto-pypi",
     feature = "proto-rpm",
     feature = "proto-rubygems",
+    feature = "proto-swift",
     feature = "proto-terraform",
     feature = "proto-tuf",
     feature = "auth-static",
@@ -147,6 +148,13 @@ name = "rubygems"
 type = "rubygems"
 hosts = ["cache.example.org"]
 path_prefix = "/rubygems"
+
+[[cache]]
+name = "swift"
+type = "swift"
+hosts = ["cache.example.org"]
+path_prefix = "/swift"
+upstream = "https://registry.example.org/api/registry/swift"
 
 [[cache]]
 name = "github-releases"

@@ -399,6 +399,7 @@ dependencies = [
  "cachedaddy-proto-pypi",
  "cachedaddy-proto-rpm",
  "cachedaddy-proto-rubygems",
+ "cachedaddy-proto-swift",
  "cachedaddy-proto-terraform",
  "cachedaddy-proto-tuf",
  "cachedaddy-tls",
@@ -769,6 +770,7 @@ dependencies = [
  "cachedaddy-proto-pub",
  "cachedaddy-proto-pypi",
  "cachedaddy-proto-rubygems",
+ "cachedaddy-proto-swift",
  "cachedaddy-proto-terraform",
  "cachedaddy-proto-tuf",
  "http",
@@ -1057,6 +1059,18 @@ dependencies = [
  "md-5",
  "serde",
  "sha2",
+ "toml",
+]
+
+[[package]]
+name = "cachedaddy-proto-swift"
+version = "0.0.0"
+dependencies = [
+ "base64 0.23.1",
+ "cachedaddy-api",
+ "http",
+ "serde",
+ "serde_json",
  "toml",
 ]
 

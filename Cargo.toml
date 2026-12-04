@@ -56,6 +56,7 @@ cachedaddy-proto-pub = { path = "crates/cachedaddy-proto-pub" }
 cachedaddy-proto-pypi = { path = "crates/cachedaddy-proto-pypi" }
 cachedaddy-proto-rpm = { path = "crates/cachedaddy-proto-rpm" }
 cachedaddy-proto-rubygems = { path = "crates/cachedaddy-proto-rubygems" }
+cachedaddy-proto-swift = { path = "crates/cachedaddy-proto-swift" }
 cachedaddy-proto-terraform = { path = "crates/cachedaddy-proto-terraform" }
 cachedaddy-proto-tuf = { path = "crates/cachedaddy-proto-tuf" }
 cachedaddy-tls = { path = "crates/cachedaddy-tls" }

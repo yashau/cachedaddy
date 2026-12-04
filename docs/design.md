@@ -52,7 +52,7 @@ registry line. Nothing in the core changes.
 
 | Trait | Plugins | The core guarantees | A plugin must |
 |---|---|---|---|
-| Protocol | oci, apt, rpm, apk, npm, pypi, maven, go, crates, composer, conda, pub, rubygems, http, git, actions, tuf, helm, nuget, terraform, huggingface | routing, access, storage, coalescing, freshness bookkeeping, revalidation, stale-on-failure, ranges, eviction, stats, metrics; every response streamed | map a request to a cache key, a class (immutable, mutable with TTL, synthesised, pass-through, write) and an upstream request; give expected digests where known; rewrite or synthesise documents (pure, bounded by the memory cap); plan a request from another cached document (`Class::Dependent`: `dependency`, `resolve`, and `unresolved` for a plan without it); parse a client write and word what came of it (`Class::Write`: `write_call`, `write_answer`, `streams_body`); name its stats group; optionally set its negative TTL, name an upstream's redirect hosts (`redirect_hosts`), carry fields of its redirect to another host onto that host's answer (`redirect_fields`), keep a POST through a 301 or 302 (`redirect_keeps_post`), answer an upstream's token challenge (`token_request`, `token`, `token_scope`), revalidate by `HEAD` (`head_validator`), record an object under its digest too (`digest_key`), answer an upstream's final 401 or 403 (`upstream_refused`), keep upstream fields of its own with an entry (`stored_fields`), keep the cache's upstream fields from an upstream they do not belong to (`upstream_credentials`), name the digests (SHA-256, SHA-1, SHA-512) a request, an answer or another document of the cache gives (`request_checksums`, `answer_checksums`, `checksum_documents`, `document_checksums`), word the core's errors (`error_document`), the `Cache-Control` clients get (`cache_control`), which documents may travel coded (`compressible`) and which upstream fields mark an older answer (`kept_headers`, `older`); for a minimum release age, say what a request is (`aged`), read release times (`release_times`), write a listing without held versions (`withhold`), the status a held version is refused with (`withheld_status`), the `ETag` of a listing it wrote, for clients that check one (`written_etag`) and package names' normal form (`package_name`); describe how clients use it, for the documents a deployment serves about itself (`describe`, see *Self-description*); never touch storage or the network directly |
+| Protocol | oci, apt, rpm, apk, npm, pypi, maven, go, crates, composer, conda, pub, rubygems, swift, http, git, actions, tuf, helm, nuget, terraform, huggingface | routing, access, storage, coalescing, freshness bookkeeping, revalidation, stale-on-failure, ranges, eviction, stats, metrics; every response streamed | map a request to a cache key, a class (immutable, mutable with TTL, synthesised, pass-through, write) and an upstream request; give expected digests where known; rewrite or synthesise documents (pure, bounded by the memory cap); plan a request from another cached document (`Class::Dependent`: `dependency`, `resolve`, and `unresolved` for a plan without it); parse a client write and word what came of it (`Class::Write`: `write_call`, `write_answer`, `streams_body`); name its stats group; optionally set its negative TTL, name an upstream's redirect hosts (`redirect_hosts`), carry fields of its redirect to another host onto that host's answer (`redirect_fields`), keep a POST through a 301 or 302 (`redirect_keeps_post`), answer an upstream's token challenge (`token_request`, `token`, `token_scope`), revalidate by `HEAD` (`head_validator`), record an object under its digest too (`digest_key`), answer an upstream's final 401 or 403 (`upstream_refused`), keep upstream fields of its own with an entry (`stored_fields`), keep the cache's upstream fields from an upstream they do not belong to (`upstream_credentials`), name the digests (SHA-256, SHA-1, SHA-512) a request, an answer or another document of the cache gives (`request_checksums`, `answer_checksums`, `checksum_documents`, `document_checksums`), word the core's errors (`error_document`), the `Cache-Control` clients get (`cache_control`), which documents may travel coded (`compressible`) and which upstream fields mark an older answer (`kept_headers`, `older`); for a minimum release age, say what a request is (`aged`), read release times (`release_times`), write a listing without held versions (`withhold`), the status a held version is refused with (`withheld_status`), the `ETag` of a listing it wrote, for clients that check one (`written_etag`) and package names' normal form (`package_name`); describe how clients use it, for the documents a deployment serves about itself (`describe`, see *Self-description*); never touch storage or the network directly |
 | Blob store | fs, s3 | calls `put` only with a verified hash and the exact bytes; never reads an object it has not committed | the five operations in *Blob store*; idempotent `put`; check each body against its digest and size; never show a partial object; ranged reads; durable once `put` returns |
 | Metadata store | redb, postgres | reference-changing writes go through one call each; touches arrive in batches | atomic transactions over entries, blobs and counts; the eviction queries and `evict` returning what it dropped; reconciliation's `known_blobs` and `adopt_orphans`; per cache its entries and per stats group its bytes and entries, kept with the entries (stats, Actions, ACME and export queries join with those features); safe for concurrent callers; report the memory it keeps (`memory`), counted in the cap |
 | Coordination | in-process, postgres | asks for a lease before an upstream fetch, renews it while fetching and releases the latest renewal when the fetch ends (also when it is stopped at shutdown) | grant at most one live lease per key; expire leases of a dead owner, by one clock for every replica; give every grant a fencing token larger than any before it for the key, and renew or release only by key and token; report the owner's address |
@@ -1921,6 +1921,7 @@ grouping for stats (package, image, module...). Defaults below are configurable 
 | crates | crate files, verified by the `cksum` in their path | `config.json`, index files (1 min) | `config.json` rewritten (`dl`, `api`; see *crates*) |
 | composer | dists (GitHub archives by commit, from codeload; others verified by their `shasum`), asked of the cache as the preferred dist mirror and planned from `/p2/` | `packages.json`, `/p2/`, filter lists (10 min); 404s (1 min) | `packages.json`, with the cache as dist mirror (see *Composer*) |
 | rubygems | gems (verified by their info file's `checksum`), gemspecs | `/info/<gem>` (1 min); `/versions`, `/names`, the Marshal indexes (5 min); all served by range, never coded | none (see *RubyGems*) |
+| swift | release manifests, source archives (verified by their release metadata's `checksum`) | release lists and `/identifiers` (10 min), release metadata (1 h); 404s (1 min) | release lists' `url`s and the `Link` field pointed at the cache; `/availability` (see *Swift package registry*) |
 | apk | packages | `APKINDEX.tar.gz` (2 min), ordered upstream failover | none |
 | git | none: a pack for wants and no haves is keyed by its request, mutable (1 h, see *git*) | `info/refs`, v2 `ls-refs` (1 min); clone-shaped packs (1 h); other `upload-pack` requests forwarded | none |
 | actions | committed entries (written by CI, never refetched; see *GitHub Actions cache*) | none | twirp answers and signed URLs; job tokens verified |
@@ -5113,6 +5114,117 @@ source); registry.terraform.io's and registry.opentofu.org's discovery documents
 listings, download documents (releases.hashicorp.com, GitHub releases) and module download steps
 on 2026-12-04.
 
+## Swift package registry
+
+`cachedaddy-proto-swift`, `type = "swift"`: a read-only pull-through cache of a Swift package
+registry as SwiftPM reads it (SE-0292; the Swift Package Registry Service specification, API
+version 1). It caches a registry, never a git host: packages are fetched as the source archives
+the registry publishes. Swift has no registry every client uses by default, so `upstream` is
+required; [examples/swift.toml](examples/swift.toml) is a complete configuration, checked by
+`check-config` in the tests, with a public registry that needs no account (Tuist's, which serves
+the packages the Swift Package Index lists, its archives redirected to its object storage) and a
+private one.
+
+| Key | Default | Meaning |
+|---|---|---|
+| `upstream` | required | the registry, as `swift package-registry set` names it (`http` or `https`, a host, an optional path; no query, fragment or credentials) |
+| `list_ttl` | `10m` | how long a package's release list and an `/identifiers` lookup are fresh: a release is seen at most this late |
+| `release_ttl` | `1h` | how long a release's metadata is fresh: its body does not change once published, but a registry may withdraw a release, and its `Link` field names the latest one |
+| `negative_ttl` | `1m` | how long an upstream 404 or 410 is remembered; the core's `fetch.negative_ttl` overrides it |
+
+A private registry's token goes in the core's `fetch.headers` (`authorization = "Bearer
+<token>"`), sent to the upstream's origin only; a registry that redirects archives to its
+storage needs that host in `fetch.redirect_hosts`.
+
+**Clients.** SwiftPM's own setting, unchanged:
+- `swift package-registry set --global https://<cache>/swift` (without `--global`, for one
+  package), which writes `~/.swiftpm/configuration/registries.json` (`.swiftpm/configuration/`
+  in the package): `{"version": 1, "registries": {"[default]": {"url": "https://<cache>/swift"}}}`.
+  `--scope <scope>` sets it for one scope; a plain `http` URL needs `--allow-insecure-http`.
+- Packages named by identifier, `.package(id: "mona.LinkedList", from: "1.0.0")`, resolve through
+  it. Packages named by their source URL do with
+  `swift package resolve --replace-scm-with-registry` (or `swift build
+  --replace-scm-with-registry`), which asks `/identifiers?url=` for each.
+- With client auth: `machine cache.example.org login ci password $TOKEN` in `~/.netrc`, which
+  SwiftPM reads for registries and sends as `Basic` (a `login` of `token` is sent as `Bearer`).
+  `swift package-registry login` posts to the registry's `/login`, which a read-only cache
+  refuses; write `~/.netrc` instead.
+
+**Requests.** A scope is letters, digits and single inner hyphens (39 at most), a name letters,
+digits and single inner hyphens or underscores (100 at most), a version a semantic version's
+characters (`+` also as `%2B`); anything else is 404, and anything but `GET` and `HEAD` 405
+(publishing, login), never asked upstream. Scopes and names are case-insensitive (3.6): the key
+holds them in lowercase, the upstream request as the client spelled them. Each upstream request
+carries the `Accept` SwiftPM sends for it. A request naming an API version other than 1 in its
+`Accept` is 400.
+
+| Request | Class | Key | Upstream |
+|---|---|---|---|
+| `/<scope>/<name>[.json][?<query>]` | mutable (`list_ttl`), rewritten, compressible; stats group `scope.name` | `/<scope>/<name>`, the query kept (a registry's pages) | `<upstream>/<scope>/<name>[?<query>]` |
+| `/<scope>/<name>/<version>[.json]` | mutable (`release_ttl`), rewritten, compressible | `/<scope>/<name>/<version>` | the same path |
+| `/<scope>/<name>/<version>/Package.swift[?swift-version=<v>]` | immutable, rewritten, compressible | the path, with `swift-version` alone of the query | the same |
+| `/<scope>/<name>/<version>.zip` | immutable, verified | the path | the same, its redirects followed |
+| `/identifiers?url=<url>` | mutable (`list_ttl`), compressible; `url` required (400 without) | the path and `url` as written | the same |
+| `/availability` | synthesised: `200`, `Content-Version: 1` | | none |
+
+**Rewrites.** A registry names its own URLs in a release list's `releases.<version>.url` and in
+the `Link` field of a list (`latest-version`, the pages `next`, `prev`, `first`, `last`), of a
+release (`latest-version`, `successor-version`, `predecessor-version`) and of a manifest (an
+`alternate` for each version-specific manifest), absolute or relative to the document (one
+registry writes them relative to its origin). Each one below the upstream is pointed at the cache
+by the alias the client used; links elsewhere (the source repository, a sponsor page, a mirror)
+stay. A release list keeps every member, release and `problem` in order with its text as
+written, only its white space going; metadata and manifests keep their bodies byte for byte, so
+a release's `signing` (its signature, base64, and format) is served as the registry wrote it.
+SwiftPM follows `next` to the cache, and reads an alternate manifest's `filename` and
+`swift-tools-version`, which stay.
+
+**Integrity.** A source archive is verified against the `checksum` (SHA-256, hex) of the
+`source-archive` resource of its release's metadata (4.4.1), which the core reads beside the
+fetch (`Protocol::checksum_documents`), fetched through the cache when it is not cached
+(SwiftPM reads it before every archive, so it usually is); and against the answer's `Digest`
+field when it has one (`sha-256=`, base64, or hex as the specification's own example writes it).
+An archive that matches neither is never stored, and its client's body is cut short. SwiftPM
+checks the same checksum, and the archive's signature when it is signed, itself.
+
+**Fields.** Each answer keeps the registry's `Content-Version` (SwiftPM refuses a JSON answer or
+an unqualified manifest without `Content-Version: 1`), `Content-Disposition`, `Link`, an
+archive's `Digest` and a signed archive's `X-Swift-Package-Signature-Format` and
+`X-Swift-Package-Signature` (`Protocol::stored_fields`). An archive's `Link` (its `duplicate`
+mirrors) is served as the registry wrote it; SwiftPM does not read it. Errors the cache answers
+itself are problem details (RFC 7807, `application/problem+json`) with `Content-Version: 1`, as
+the specification has a registry answer them; a 404 the registry answered is served as it came,
+and SwiftPM reads it by its status.
+
+**Not done.** Publishing and login: the cache is read-only. A minimum release age: a release's
+`publishedAt` is optional and in its metadata only, one document per version, and the public
+registry above omits it. A denylist matches `scope.name` in lowercase and the version of an
+archive or manifest.
+
+**Checked against:** the Swift Package Registry Service specification
+(`Documentation/PackageRegistry/Registry.md` in swift-package-manager: the endpoints, `Accept`
+and `Content-Version`, scope and name rules, `releases`, `problem`, the `Link` relations,
+`resources[].checksum` and `signing`, the manifest's alternate links and `303`, the archive's
+`Digest`, signature fields and redirects, `/identifiers`); SwiftPM 6.4.3's sources
+(`RegistryClient`: the requests it sends and the `Content-Version` and `Content-Type` it checks,
+the `next` link it follows, the release `url` it does not read, `/availability`; the registry
+command's `set`, `--global`, `--scope`, `--allow-insecure-http`; `registries.json`; `~/.netrc`
+for registries); and a public registry's answers on 2026-12-04 (`tuist.dev/api/registry/swift`:
+links relative to its origin, archives by `303` to its object storage, no `publishedAt`).
+
+**On the test VMs** (`tests/e2e/swift.sh`, 2026-12-04, SwiftPM 6.4.3, Tuist's public registry; a
+project naming swift-argument-parser, swift-log, swift-collections and swift-algorithms by
+identifier, which brings swift-numerics by its source URL): a resolve straight from the registry
+took 14.1 s; through an empty cache 11.6 s (21 requests, 26 upstream: each object once and each
+archive's redirect, 7 MB), warm 2.8 s with nothing fetched upstream. Both wrote the direct run's
+`Package.resolved` (every pin a registry release, no repository cloned) and recorded the same
+checksum for every archive and manifest; the project built and ran. A package named only by its
+source URL resolved through the cache's `/identifiers` as a registry release. 16 resolves at once
+on an empty store took 12.0 s: 336 requests, 21 objects fetched once each (26 upstream requests),
+269 joined a fetch under way, and each run's pins and checksums equal the direct run's. A
+release's checksum through the cache equalled the registry's and its archive's SHA-256 both ways;
+an alternate manifest's `Link` named the cache and the manifest it names equalled the registry's.
+
 ## GitHub Actions cache
 
 `cachedaddy-proto-actions`, `type = "actions"` (R11): the cache service v2 that `actions/cache`,
@@ -6158,6 +6270,7 @@ Composer's `auth.json` and apt's `auth.conf`; curl, pip and uv match the host na
 | composer | Composer | `auth.json` (or `COMPOSER_AUTH`): `{"bearer": {"cache.example.org": "$TOKEN"}}`, or `{"http-basic": {"cache.example.org": {"username": "ci", "password": "$TOKEN"}}}` |
 | rubygems | Bundler | `bundle config set --global cache.example.org ci:$TOKEN` (or `BUNDLE_CACHE__EXAMPLE__ORG=ci:$TOKEN`), which Bundler sends to that host as a source or as a mirror (`Basic`) |
 | rubygems | RubyGems | the user and token in the source's URL: `gem sources --add https://ci:$TOKEN@cache.example.org/rubygems/` |
+| swift | SwiftPM | `~/.netrc`: `machine cache.example.org login ci password $TOKEN` (`Basic`; a `login` of `token` is sent as `Bearer`); not tested |
 | git | git | the user and token in the URL (`https://ci:$TOKEN@cache.example.org/git/...`, or an `insteadOf` base), or a credential helper (`git credential approve`); git answers the challenge |
 | huggingface | huggingface_hub, hf | `HF_TOKEN=$TOKEN`, which `huggingface_hub` sends as `Bearer` |
 | tuf | cosign | `cosign initialize --mirror https://ci:$TOKEN@cache.example.org/tuf` |
@@ -7862,7 +7975,7 @@ removed with a `RequestHeaderModifier` filter (`remove: ["X-Forwarded-Host"]`).
 | `cachedaddy-conformance` | the shared test suite for each trait |
 | `cachedaddy-core` | listeners, router, request pipeline, admin endpoints, metrics, the fetcher (coalescer, upstream client, spool, freshness, hot index, memory budget, touches), the pins, the evictor with the built-in policies, the orphan sweep and startup reconciliation, the in-process coordinator, the stats history, and the `Certificates` resolvers listeners take |
 | `cachedaddy-acme` | ACME: the manager (one task per certificate), orders, the DNS lookups around a challenge, its state in the metadata store; in every build, beside the core |
-| `cachedaddy-proto-{http,oci,apt,rpm,apk,npm,pypi,maven,go,crates,composer,rubygems,git,actions,tuf,helm,nuget,terraform}` | protocol plugins, one per ecosystem |
+| `cachedaddy-proto-{http,oci,apt,rpm,apk,npm,pypi,maven,go,crates,composer,rubygems,swift,git,actions,tuf,helm,nuget,terraform}` | protocol plugins, one per ecosystem |
 | `cachedaddy-mirror` | what the mirror-by-path protocols (apt, rpm, apk) share: repository paths, upstream lists, path allowlists, request paths, proxy-mode matching |
 | `cachedaddy-blob-{fs,s3}` | blob stores |
 | `cachedaddy-meta-{redb,pg}` | metadata stores |

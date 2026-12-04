@@ -655,6 +655,41 @@ tarball byte for byte with Hex.pm's, checks `x-hex-freshness` and a 304, a Hex b
 with Hex.pm's API and expects the young ones' tarballs refused through `/hex-held`, an old one's
 served, and `mix deps.get` of the lock to fail.
 
+## The Swift package registry cache
+
+[swift.sh](swift.sh) runs on its own unit (`cachedaddy-swift`, plain HTTP on port 18202, admin on
+`127.0.0.1:28202`, data in `/var/lib/cachedaddy-swift`): a `swift` cache of a public registry that
+needs no account (`E2E_SWIFT_UPSTREAM`, Tuist's) at `/swift`, following its archives' redirects to
+its storage (`E2E_SWIFT_STORAGE`). `client` installs the Swift toolchain (`E2E_SWIFT_VERSION`,
+6.4.3) from swift.org, its signature checked with swift.org's keys, and writes a project naming
+swift-argument-parser, swift-log, swift-collections and swift-algorithms by registry identifier.
+The variables `E2E_SWIFT_*` at its top change the port, the packages, the releases `extras`
+checks and the parallel run. About 1.1 GB from the internet, nearly all of it the toolchain; the
+packages are a few MB a round:
+
+```sh
+./swift.sh setup client direct fresh cold warm build scm parallel extras stop
+```
+
+Every resolve has its own SwiftPM configuration, security and cache paths (`--config-path`,
+`--security-path`, `--cache-path`): SwiftPM keeps them below the account's home otherwise, whatever
+`HOME` says (it still makes empty `~/.swiftpm` directories, a link to
+`~/.cache/org.swift.swiftpm` and an empty `~/.cache/org.swift.foundation.URLCache` there). Each
+runs with `--replace-scm-with-registry`, so swift-numerics, which
+swift-algorithms names by its source URL, is looked up through `/identifiers` and comes from the
+registry too, and no run clones a repository. `direct` resolves straight from the registry; `cold`
+(no `Package.resolved`) and `warm` (the direct run's) resolve through the cache, set with
+`swift package-registry set --global --allow-insecure-http`, and compare `Package.resolved` and the
+checksums SwiftPM records for each archive and manifest (its fingerprints) with the direct run's;
+the warm run must make no upstream request. `build` builds and runs the warm resolve's project.
+`scm` resolves a package named only by its source URL. `parallel` runs 16 cold resolves at once on
+an empty store and expects each object fetched upstream once (an archive is two requests: the
+registry's redirect, and its storage). `extras` checks the API version, the release URLs and an
+alternate manifest's `Link` naming the cache, a release's checksum against its archive both ways,
+a `swift-version` manifest the registry redirects, another API version (400), a write and a login
+(405), `/availability` and a missing package's remembered 404. `build` and `parallel` hold the
+client lock `E2E_SWIFT_CLIENT_LOCK` (`/tmp/cachedaddy-client.lock`).
+
 ## The Homebrew caches
 
 [homebrew.sh](homebrew.sh) runs on its own unit (`cachedaddy-homebrew`, plain HTTP on port
