@@ -204,6 +204,10 @@ fn check_config(path: &Path) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    // Standard error, so standard output stays the configuration.
+    for warning in &loaded.warnings {
+        eprintln!("warning: {warning}");
+    }
     match config::render(&loaded.config) {
         Ok(text) => {
             print!("{text}");
@@ -425,8 +429,15 @@ async fn run(
     telemetry: Telemetry,
     take_over: bool,
 ) -> ExitCode {
-    let Loaded { config, plugins } = loaded;
+    let Loaded {
+        config,
+        plugins,
+        warnings,
+    } = loaded;
     info!(version = env!("CARGO_PKG_VERSION"), config = %path.display(), "starting");
+    for warning in warnings {
+        warn!(key = warning.key, "{}", warning.message);
+    }
     notifier.status("starting");
     let notifier = Arc::new(notifier);
     if let Some(interval) = notifier.watchdog() {
@@ -902,7 +913,14 @@ fn serving(caches: usize) -> String {
 /// Returns the number of caches if it was applied, `None` (logged) if it was rejected.
 async fn reload(running: &Running<'_>, loaded: Loaded, grace: &mut Duration) -> Option<usize> {
     let server = running.server;
-    let Loaded { config, plugins } = loaded;
+    let Loaded {
+        config,
+        plugins,
+        warnings,
+    } = loaded;
+    for warning in warnings {
+        warn!(key = warning.key, "SIGHUP: {}", warning.message);
+    }
     let protocols = match config::build_caches(plugins.caches).await {
         Ok(protocols) => protocols,
         Err(error) => {

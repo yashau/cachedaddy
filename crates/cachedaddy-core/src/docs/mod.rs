@@ -17,7 +17,7 @@ mod llms;
 mod openapi;
 pub(crate) mod schema;
 
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 
 use bytes::Bytes;
@@ -180,10 +180,16 @@ impl View {
     }
 }
 
-/// Whether a cache on `host` answers `path` itself: its protocol classifies a plain `GET` of it.
-/// The documents are served only where none does.
-pub(crate) fn owned(routes: &RouteTable, host: &str, path: &str, base: &str) -> bool {
-    let Some((route, rest)) = routes.route(host, path) else {
+/// Whether a cache on `host` and the listener configured at `listener` answers `path` itself: its
+/// protocol classifies a plain `GET` of it. The documents are served only where none does.
+pub(crate) fn owned(
+    routes: &RouteTable,
+    listener: SocketAddr,
+    host: &str,
+    path: &str,
+    base: &str,
+) -> bool {
+    let Some((route, rest)) = routes.route(listener, host, path) else {
         return false;
     };
     let request = Request {
@@ -201,6 +207,8 @@ pub(crate) fn owned(routes: &RouteTable, host: &str, path: &str, base: &str) -> 
 pub(crate) struct Asked<'a> {
     pub(crate) doc: Doc,
     pub(crate) routes: &'a RouteTable,
+    /// The listener's configured address: only its caches are described.
+    pub(crate) listener: SocketAddr,
     pub(crate) scheme: &'a str,
     pub(crate) authority: Authority,
     pub(crate) client: IpAddr,
@@ -220,6 +228,7 @@ pub(crate) async fn serve(asked: Asked<'_>) -> Response {
     let Asked {
         doc,
         routes,
+        listener,
         scheme,
         authority,
         client,
@@ -227,8 +236,8 @@ pub(crate) async fn serve(asked: Asked<'_>) -> Response {
         limit: (limit, failures),
     } = asked;
     let reachable: Vec<&Arc<Route>> = routes
-        .on_host(authority.host())
-        .iter()
+        .on_listener(listener, authority.host())
+        .into_iter()
         .filter(|route| allowed(&route.allow, client))
         .collect();
     if reachable.is_empty() {

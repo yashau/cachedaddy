@@ -1168,6 +1168,7 @@ impl Harness {
             ecosystem: "proto".to_owned(),
             hosts: vec![Host::try_from("cache.test".to_owned()).unwrap()],
             path_prefix: PathPrefix::default(),
+            listeners: None,
             allow: Vec::new(),
             max_request_body: 1024,
             protocol: Arc::new(Proto {

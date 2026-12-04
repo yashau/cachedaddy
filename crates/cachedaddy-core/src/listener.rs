@@ -42,6 +42,8 @@ use crate::settings::{self, TlsSource};
 /// accepted after that use them, earlier ones keep theirs.
 #[derive(Clone)]
 pub(crate) struct Settings {
+    /// The listener's configured address, which identifies it to the caches' `listeners`.
+    pub(crate) address: SocketAddr,
     pub(crate) allow: Vec<AddrPrefix>,
     pub(crate) trusted_proxies: Vec<AddrPrefix>,
     pub(crate) forwarded_headers: settings::ForwardedHeaders,
@@ -56,6 +58,7 @@ pub(crate) struct Settings {
 impl std::fmt::Debug for Settings {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Settings")
+            .field("address", &self.address)
             .field("allow", &self.allow)
             .field("trusted_proxies", &self.trusted_proxies)
             .field("forwarded_headers", &self.forwarded_headers)
@@ -120,6 +123,7 @@ impl Settings {
 
     fn with_tls(listener: &settings::Listener, tls: Option<TlsAcceptor>) -> Self {
         Self {
+            address: listener.address,
             allow: listener.allow.clone(),
             trusted_proxies: listener.trusted_proxies.clone(),
             forwarded_headers: listener.forwarded_headers,

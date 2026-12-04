@@ -5,6 +5,7 @@ mod admin;
 mod auth;
 mod docs;
 mod handover;
+mod listeners;
 
 use std::fmt::Write as _;
 use std::net::SocketAddr;
@@ -163,6 +164,7 @@ fn route(name: &str, hosts: &[&str], prefix: &str) -> Route {
             .map(|h| Host::try_from((*h).to_owned()).unwrap())
             .collect(),
         path_prefix: PathPrefix::try_from(prefix.to_owned()).unwrap(),
+        listeners: None,
         allow: Vec::new(),
         max_request_body: 1024,
         protocol: Arc::new(Echo),
