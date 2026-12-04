@@ -331,6 +331,18 @@ pub trait Protocol: Send + Sync + Debug {
         &[]
     }
 
+    /// Response fields of the upstream's own answer that redirects `upstream` to another host,
+    /// carried onto the answer that host gives when it lacks them, so they are stored, served and
+    /// read ([`Protocol::stored_fields`], [`Protocol::answer_checksums`]) as if it had sent them:
+    /// the Hugging Face Hub names a file's commit, LFS digest and size on its redirect to its
+    /// storage CDN, whose answer names none of them. Taken from the last answer on the
+    /// upstream's own origin before the redirect leaves it; an answer from the upstream's own
+    /// origin keeps its own fields alone. Names lowercase. The default carries none.
+    fn redirect_fields(&self, upstream: &UpstreamRequest) -> &'static [&'static str] {
+        let _ = upstream;
+        &[]
+    }
+
     /// Whether a `301` or `302` answering a `POST` to `upstream` is followed with the same
     /// method and body, as the ecosystem's client does: git asks libcurl for that
     /// (`CURLOPT_POSTREDIR`, `CURL_REDIR_POST_ALL`), so a fetch from a renamed repository's

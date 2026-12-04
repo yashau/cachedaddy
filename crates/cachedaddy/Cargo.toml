@@ -10,7 +10,7 @@ publish.workspace = true
 
 # One feature per plugin crate, each gating its registry line; the default build has them all.
 [features]
-default = ["auth-github", "auth-jwt", "auth-static", "blob-fs", "blob-s3", "coord-pg", "dns-acmedns", "dns-cloudflare", "dns-rfc2136", "dns-route53", "export-loki", "export-otlp", "export-sentry", "meta-pg", "meta-redb", "proto-actions", "proto-apk", "proto-apt", "proto-composer", "proto-conda", "proto-crates", "proto-git", "proto-go", "proto-helm", "proto-http", "proto-maven", "proto-npm", "proto-nuget", "proto-oci", "proto-pypi", "proto-rpm", "proto-rubygems", "proto-terraform", "proto-tuf"]
+default = ["auth-github", "auth-jwt", "auth-static", "blob-fs", "blob-s3", "coord-pg", "dns-acmedns", "dns-cloudflare", "dns-rfc2136", "dns-route53", "export-loki", "export-otlp", "export-sentry", "meta-pg", "meta-redb", "proto-actions", "proto-apk", "proto-apt", "proto-composer", "proto-conda", "proto-crates", "proto-git", "proto-go", "proto-helm", "proto-http", "proto-huggingface", "proto-maven", "proto-npm", "proto-nuget", "proto-oci", "proto-pypi", "proto-rpm", "proto-rubygems", "proto-terraform", "proto-tuf"]
 auth-github = ["dep:cachedaddy-auth-github"]
 auth-jwt = ["dep:cachedaddy-auth-jwt"]
 auth-static = ["dep:cachedaddy-auth-static"]
@@ -36,6 +36,7 @@ proto-git = ["dep:cachedaddy-proto-git"]
 proto-go = ["dep:cachedaddy-proto-go"]
 proto-helm = ["dep:cachedaddy-proto-helm"]
 proto-http = ["dep:cachedaddy-proto-http"]
+proto-huggingface = ["dep:cachedaddy-proto-huggingface"]
 proto-maven = ["dep:cachedaddy-proto-maven"]
 proto-npm = ["dep:cachedaddy-proto-npm"]
 proto-nuget = ["dep:cachedaddy-proto-nuget"]
@@ -76,6 +77,7 @@ cachedaddy-proto-git = { workspace = true, optional = true }
 cachedaddy-proto-go = { workspace = true, optional = true }
 cachedaddy-proto-helm = { workspace = true, optional = true }
 cachedaddy-proto-http = { workspace = true, optional = true }
+cachedaddy-proto-huggingface = { workspace = true, optional = true }
 cachedaddy-proto-maven = { workspace = true, optional = true }
 cachedaddy-proto-npm = { workspace = true, optional = true }
 cachedaddy-proto-nuget = { workspace = true, optional = true }
