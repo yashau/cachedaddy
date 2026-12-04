@@ -1870,20 +1870,51 @@ impl Inner {
                 None => return Ok(None),
             }
         } else {
-            match self.blob.get(entry.digest, byte_range).await {
-                Ok(stream) => Body::stream(ByteStream::new(Held {
-                    stream,
-                    _pin: pin,
-                    _read: Some(self.read_mark(entry.digest)),
-                })),
-                Err(Error::NotFound) => return Ok(None),
-                Err(error) => return Err(error),
+            match self.entry_body(entry.digest, size, byte_range, pin).await? {
+                Some(body) => body,
+                None => return Ok(None),
             }
         };
         let mut response = Response::new(body);
         *response.status_mut() = status;
         *response.headers_mut() = headers;
         Ok(Some(response))
+    }
+
+    /// The body of `range` of a stored object of `size` bytes, holding `pin` and a read mark
+    /// while it is sent; `None` if the blob is gone. From the object's local file when the store
+    /// keeps one (see `Body::file`), else streamed from the store.
+    async fn entry_body(
+        &self,
+        digest: Digest,
+        size: u64,
+        range: ByteRange,
+        pin: Pin,
+    ) -> Result<Option<Body>> {
+        match self.blob.open_local(digest).await {
+            Ok(Some(blob)) if blob.size == size => {
+                let end = range.end.unwrap_or(size);
+                let guard = (pin, self.read_mark(digest));
+                Ok(Some(Body::file(
+                    blob.file,
+                    range.start,
+                    end - range.start,
+                    Box::new(guard),
+                )))
+            }
+            // Not the object the entry names: as if it were gone, so it is fetched again.
+            Ok(Some(_)) | Err(Error::NotFound) => Ok(None),
+            Err(error) => Err(error),
+            Ok(None) => match self.blob.get(digest, range).await {
+                Ok(stream) => Ok(Some(Body::stream(ByteStream::new(Held {
+                    stream,
+                    _pin: pin,
+                    _read: Some(self.read_mark(digest)),
+                })))),
+                Err(Error::NotFound) => Ok(None),
+                Err(error) => Err(error),
+            },
+        }
     }
 
     /// Waits until no fetch is in flight.
