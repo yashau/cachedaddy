@@ -22,7 +22,6 @@ pub use cachedaddy_core::settings::{
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use toml::{Table, Value};
-use tracing_subscriber::EnvFilter;
 
 use crate::overrides;
 use crate::registry::{Builder, PrepareError, Registry, Slot};
@@ -158,7 +157,8 @@ pub struct Config {
 /// The suffix of the [`Config::plugin_sections`] entry holding what a section's secret files held.
 const FILES: &str = "#files";
 
-/// The sections a reload does not apply, as [`restart_only_changes`] names them.
+/// The sections a reload does not apply, as [`restart_only_changes`] names them. Of `[log]`,
+/// only `level` applies on a reload.
 pub const RESTART_ONLY: [&str; 15] = [
     "log",
     "limits",
@@ -203,7 +203,7 @@ pub fn restart_only_changes(running: &Config, reloaded: &Config) -> Vec<&'static
             a.name == b.name && a.type_name == b.type_name && a.settings == b.settings
         });
     let changed = [
-        running.log != reloaded.log,
+        running.log.format != reloaded.log.format || running.log.access != reloaded.log.access,
         running.limits != reloaded.limits,
         running.internal != reloaded.internal,
         running.handover != reloaded.handover,
@@ -280,8 +280,9 @@ const MAX_SOCKET_PATH: usize = 96;
 pub struct Log {
     /// `json` (the default) or `pretty`.
     pub format: LogFormat,
-    /// Which events to log: a level (`info`, the default) or `tracing` filter directives
-    /// (`info,cachedaddy=debug`).
+    /// Which events to log: a mode, `debug`, `info` (the default), `warning` (or `warn`),
+    /// `error`, or `trace` for developers; or, an advanced use, `tracing` filter directives
+    /// (`info,cachedaddy::fetch=debug`). `serve --log-level` overrides it; a reload applies it.
     pub level: String,
     /// Whether stdout gets the access lines (target `cachedaddy::access`, one per request).
     /// Exporters choose theirs with their own `access`.
@@ -1363,8 +1364,8 @@ fn check(
     exporters: &[Labelled<(Named, Builder<dyn Exporter>)>],
     p: &mut Problems,
 ) {
-    if let Err(error) = EnvFilter::try_new(&log.level) {
-        p.push("log.level", format!("not a level or filter: {error}"));
+    if let Err(error) = cachedaddy_core::log_level::filter(&log.level) {
+        p.push("log.level", error);
     }
     for (i, (label, listener)) in listeners.iter().enumerate() {
         if listeners[..i]

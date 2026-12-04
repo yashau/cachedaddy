@@ -796,7 +796,7 @@ fn clashes_between_sections_are_caught() {
     );
     let found = problems(&text, &[]);
     let expected = [
-        "log.level: not a level or filter",
+        "log.level: not a level",
         "listener[1].address: [::]:80 is used by an earlier listener",
         "cache.a.name: another cache is named \"a\"",
         "cache.a.hosts: x.example.org/ is also cache \"a\"",
@@ -903,8 +903,17 @@ fn a_reload_names_only_the_restart_only_sections_that_changed() {
         changes(&FULL.replace("max_groups = 500", "max_groups = 600"), &[]),
         ["stats"]
     );
+    // Of `[log]`, a reload applies the level; the format and the access lines need a restart.
     assert_eq!(
         changes(FULL, &[("CACHEDADDY_LOG__LEVEL", "debug")]),
+        Vec::<&str>::new()
+    );
+    assert_eq!(
+        changes(FULL, &[("CACHEDADDY_LOG__FORMAT", "json")]),
+        ["log"]
+    );
+    assert_eq!(
+        changes(FULL, &[("CACHEDADDY_LOG__ACCESS", "false")]),
         ["log"]
     );
     assert_eq!(
@@ -1713,6 +1722,36 @@ fn exporters_take_the_cores_queue_and_send_keys_beside_their_own() {
     ] {
         assert!(found.iter().any(|f| f == want), "no {want:?} in {found:#?}");
     }
+}
+
+#[test]
+fn the_log_level_takes_the_modes_the_alias_and_directives() {
+    for level in ["debug", "info", "warning", "warn", "error", "trace"] {
+        let text = format!("{MINIMAL}\n[log]\nlevel = \"{level}\"\n");
+        assert_eq!(loaded(&text, &[]).config.log.level, level);
+    }
+    let directives = format!("{MINIMAL}\n[log]\nlevel = \"warn,cachedaddy::access=info\"\n");
+    assert_eq!(
+        loaded(&directives, &[]).config.log.level,
+        "warn,cachedaddy::access=info"
+    );
+    // The environment overrides it.
+    let from_env = loaded(MINIMAL, &[("CACHEDADDY_LOG__LEVEL", "warning")]).config;
+    assert_eq!(from_env.log.level, "warning");
+    // A misspelt mode is refused, naming the key and the modes.
+    let found = problems(&format!("{MINIMAL}\n[log]\nlevel = \"debgu\"\n"), &[]);
+    assert_eq!(found.len(), 1, "{found:#?}");
+    assert!(
+        found[0].starts_with("log.level: not a level: \"debgu\"") && found[0].contains("warning"),
+        "{found:#?}"
+    );
+    let found = problems(MINIMAL, &[("CACHEDADDY_LOG__LEVEL", "loud")]);
+    assert!(
+        found
+            .iter()
+            .any(|f| f.starts_with("log.level: not a level")),
+        "{found:#?}"
+    );
 }
 
 #[test]

@@ -5482,7 +5482,7 @@ principal, or `anonymous`): those series are bounded. A name a client sent is ne
 attribute, and neither is one a token names (a JWT's claim), which only the access line carries.
 
 **Admin (R43).** The admin listener (`/livez`, `/readyz`, `/startupz`, `/metrics`, `/stats`,
-`/stats/top`, `POST /purge`, see *Eviction*, and its own `OpenAPI` document, `/openapi.json` and
+`/stats/top`, `POST /purge`, see *Eviction*, `POST /log-level`, see *Log levels*, and its own `OpenAPI` document, `/openapi.json` and
 `/openapi`, see *Self-description*) is local by default and has its own `allow`. `[admin] auth` names `[[auth]]`
 schemes, as a cache does; with it, `/metrics` and the stats API need a credential one of them
 allows, read and checked as above (the same three forms, a `Basic` challenge with realm
@@ -5657,6 +5657,40 @@ minimum release age did: `filtered` or `withheld`, and how many versions it held
 *Minimum release age*), `principal`
 (who a cache's auth schemes allowed, absent otherwise), `client` (the resolved address) and `trace_id`: the incoming W3C `traceparent`'s trace id when valid, else a
 fresh one.
+
+### Log levels
+
+`[log] level` is one of four modes, each emitting its level and the more severe:
+
+| Mode | What it emits |
+|---|---|
+| `error` | failures that lose work or refuse a request: a request that failed, a store or upstream that cannot be used, a panic |
+| `warning` (or `warn`) | also what an operator should look at though serving goes on: a refused reload, a failed export, a full disk, a changed log level |
+| `info` (default) | also the access line of every request (target `cachedaddy::access`) and the process's life: starting, listening, reloads, draining |
+| `debug` | also detail for finding a problem: connections closed early or refused by an allowlist, fetches streamed between replicas, an admin request allowed |
+
+`trace` adds the libraries' own detail, for developers. `tracing` filter directives are the
+advanced form (`warn,cachedaddy::access=info` keeps the access lines at `warning`); a bare word
+that is not a mode is refused, since it is more often a misspelt mode than a target.
+
+The access lines are `info`, so `warning` and `error` leave them off stdout; `[log] access = false`
+leaves them off at every level. Exporters see what the process's level passes, then filter by
+their own `level` and `access` (see *Exporters*): at `warning`, no access line reaches them.
+
+**Changing it while running.** `serve --log-level` overrides the configuration, on every reload
+too. A reload (SIGHUP) applies a changed `[log] level`. `POST /log-level?level=debug&for=10m` on the
+admin listener sets a level for a while (`for` at most `24h`, so nobody leaves `debug` on by
+accident) and answers the level in force, the configured one and when it comes back
+(`LogLevel` in the admin API's document); like `/purge` it needs `[admin] auth`, and is refused
+without it. Each change is logged at warn with who asked (the principal and the client) before it
+applies, so a change to `error` is still seen; the return to the configured level is logged once
+it applies. A reload that changes `[log] level` ends a temporary level; one that does not leaves it
+running.
+
+**Cost.** Both filters (stdout's and the exporters') sit behind `tracing-subscriber`'s reload
+layer, and a change rebuilds the call sites' interest, so a level left out still costs nothing at
+its call site (the static max-level check: 0 ns measured per disabled `debug!`). A line that is
+written pays the reload layer's read lock, about 20 to 40 ns on a 1.2 µs JSON access line.
 
 ### Exporters
 
@@ -6092,9 +6126,9 @@ secrets as `"<redacted>"` (or `"<redacted, read from /path>"`, see *Secrets from
 
 | Section | Keys |
 |---|---|
-| `[log]` | `format`: `json` (default) or `pretty`, overridden by `serve --log-format`; `level`: `info` (default) or `tracing` filter directives; `access` (default `true`): whether stdout gets the access lines (exporters choose theirs with their own `access`) |
+| `[log]` | `format`: `json` (default) or `pretty`, overridden by `serve --log-format`; `level`: a mode, `debug`, `info` (default), `warning` (or `warn`) or `error` (`trace` too, for developers), or as an advanced use `tracing` filter directives (`info,cachedaddy::fetch=debug`); overridden by `serve --log-level`, applied by a reload, and changed for a while by `POST /log-level` (see *Log levels*); `access` (default `true`): whether stdout gets the access lines when the level shows them (exporters choose theirs with their own `access`) |
 | `[limits]` | `memory`: the memory cap (default `1GiB`); `max_size`: the global storage budget (optional) |
-| `[admin]` | `address` (default `127.0.0.1:9464`, local only); `allow`; `auth` (`[[auth]]` names: credentials for all but the probes) and `auth_failures` (as a listener's). Serves `/livez`, `/readyz`, `/startupz`, `/metrics`, `/stats`, `/stats/top`, `/openapi.json`, `/openapi`, and with `auth` `POST /purge`; never a client listener's address |
+| `[admin]` | `address` (default `127.0.0.1:9464`, local only); `allow`; `auth` (`[[auth]]` names: credentials for all but the probes) and `auth_failures` (as a listener's). Serves `/livez`, `/readyz`, `/startupz`, `/metrics`, `/stats`, `/stats/top`, `/openapi.json`, `/openapi`, and with `auth` `POST /purge` and `POST /log-level`; never a client listener's address |
 | `[docs]` | `llms_txt` (default `true`): `/llms.txt` on the client listeners; `openapi` (default `true`): `/openapi.json` and `/openapi` on the client listeners and the admin listener. See *Self-description* |
 | `[internal]` | Streaming between replicas, off when left out; needs `[coordination] type = "postgres"`, whose `owner` it sets. `address`; `advertise` (`host:port`; default `address` unless a wildcard or port 0); `secret` (a secret, at least 32 bytes); `rotating_secret` (a secret, accepted, never signed with); `window` (default `30s`, `1s` to `10m`); `allow`; `tls = { cert, key, ca_file, server_name }`. See *Coalescing*, *Streaming between replicas* |
 | `[shutdown]` | `grace`: how long in-flight requests may run after SIGTERM (default `30s`) |
@@ -6178,8 +6212,10 @@ and open connections and applies its new settings (allowlists, trusted proxies, 
 header size, timeouts) to connections it accepts from then on; new addresses start serving;
 removed ones stop accepting and drain within the grace period in the background; the new
 `shutdown.grace` applies; the caches' `max_size` and `max_idle` apply to the evictor's next pass
-(a size limit's hysteresis starts afresh). A reload cannot change, and logs as needing a
-restart: a kept listener's `max_connections`, `[admin]`, `[internal]`, `[log]`, `[limits]`, `[spool]`,
+(a size limit's hysteresis starts afresh); a changed `[log] level` applies at once (unless
+`serve --log-level` set it), ending a temporary level `POST /log-level` set, and is logged at warn.
+A reload cannot change, and logs as needing a
+restart: a kept listener's `max_connections`, `[admin]`, `[internal]`, `[log]`'s `format` and `access`, `[limits]`, `[spool]`,
 `[touches]`, `[eviction]`, `[stats]`, `[blob]`, `[metadata]`, `[coordination]` and the exporters. It warns only of those that
 differ from the configuration the process started with (the plugin sections compared as written
 too, since their printed form hides secrets), naming each.

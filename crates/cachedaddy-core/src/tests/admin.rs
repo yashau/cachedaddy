@@ -244,3 +244,62 @@ async fn purge_is_a_post_that_needs_admin_auth_and_names_a_cache_and_prefix() {
     let reply = send(address, &post_admin("/purge?cache=npm&prefix=x", good)).await;
     assert_eq!(reply.status, 503, "{reply:?}");
 }
+
+#[tokio::test]
+async fn log_level_is_a_post_that_needs_admin_auth_and_reverts_when_its_time_is_up() {
+    let good = "Authorization: Bearer good\r\n";
+    let set = "/log-level?level=debug&for=1s";
+    // Without `[admin] auth`, nobody may change it.
+    let server = start(admin(), Vec::new()).await;
+    let reply = send(server.admin_address(), &post_admin(set, "")).await;
+    assert_eq!(reply.status, 403, "{reply:?}");
+    assert!(reply.body.contains("needs [admin] auth"), "{reply:?}");
+
+    let server = start(admin(), vec![Arc::new(Token)]).await;
+    let address = server.admin_address();
+    let reply = send(address, &with_headers("localhost", "/log-level", good)).await;
+    assert_eq!(reply.status, 405, "{reply:?}");
+    assert_eq!(send(address, &post_admin(set, "")).await.status, 401);
+    // Logging not wired to this server: 503.
+    assert_eq!(send(address, &post_admin(set, good)).await.status, 503);
+
+    let applied = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let seen = Arc::clone(&applied);
+    let level = crate::log_level::LogLevel::new(
+        "info",
+        Box::new(move |directives| {
+            seen.lock().unwrap().push(directives.to_owned());
+            Ok(())
+        }),
+    );
+    server.set_log_level(Arc::clone(&level));
+    for (path, why) in [
+        ("/log-level?level=debug", "needs level"),
+        ("/log-level?level=loud&for=1m", "not a level"),
+        ("/log-level?level=debug&for=0s", "longer than 0s"),
+        ("/log-level?level=debug&for=25h", "at most 24h"),
+        ("/log-level?level=debug&for=1m&x=1", "unknown parameter"),
+    ] {
+        let reply = send(address, &post_admin(path, good)).await;
+        assert_eq!(reply.status, 400, "{path}: {reply:?}");
+        assert!(reply.body.contains(why), "{path}: {reply:?}");
+    }
+    assert!(applied.lock().unwrap().is_empty());
+
+    let reply = send(address, &post_admin(set, good)).await;
+    assert_eq!(reply.status, 200, "{reply:?}");
+    let body: serde_json::Value = serde_json::from_str(&reply.body).unwrap();
+    assert_eq!(body["level"], "debug");
+    assert_eq!(body["configured"], "info");
+    assert!(body["until"].is_string(), "{body}");
+    crate::docs::schema::check_named(&body, "LogLevel").unwrap();
+    assert_eq!(level.status().level, "debug");
+    // Its time up, the configured level is back.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while level.status().level != "info" {
+        assert!(tokio::time::Instant::now() < deadline, "never reverted");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(level.status().until, None);
+    assert_eq!(*applied.lock().unwrap(), ["debug", "info"]);
+}
