@@ -29,12 +29,11 @@ use tokio::time::{Instant, Sleep};
 use tracing::Instrument as _;
 use tracing::field::Empty;
 
-use self::dial::Dialer;
+use self::dial::{Dialer, Guard};
 use super::hold::{self, Holds};
 use super::hygiene::{USER_AGENT, stripped};
 use super::{Warned, attributes};
 use crate::metrics::CacheMetrics;
-use crate::net::AddrPrefix;
 use crate::route::Route;
 use crate::settings::{KeyExchange, Timeouts, host_matches};
 use crate::telemetry::{self, SPANS};
@@ -271,8 +270,8 @@ pub(crate) struct Client {
 }
 
 /// What a pool's connections are made with: the connect timeout, for redirects to other hosts
-/// the non-public address prefixes they may reach (`None`: any address), and the key exchange.
-type PoolKey = (Duration, Option<Vec<AddrPrefix>>, KeyExchange);
+/// what they may reach (`None`: any address), and the key exchange.
+type PoolKey = (Duration, Option<Guard>, KeyExchange);
 
 #[derive(Clone)]
 struct Pools {
@@ -294,6 +293,14 @@ struct Origin {
     port: u16,
 }
 
+/// A URI's host without the brackets of an IPv6 literal: what `server.address` and the
+/// origin hold.
+fn unbracketed(host: &str) -> &str {
+    host.strip_prefix('[')
+        .and_then(|rest| rest.strip_suffix(']'))
+        .unwrap_or(host)
+}
+
 fn origin(uri: &Uri) -> Option<Origin> {
     let scheme = uri.scheme_str()?.to_ascii_lowercase();
     let default = match scheme.as_str() {
@@ -301,9 +308,13 @@ fn origin(uri: &Uri) -> Option<Origin> {
         "https" => 443,
         _ => return None,
     };
-    let host = uri.host()?.trim_start_matches('[').trim_end_matches(']');
+    let host = unbracketed(uri.host()?);
+    // An IP address in its canonical form, so two spellings of one address are one origin.
+    let host = host
+        .parse::<std::net::IpAddr>()
+        .map_or_else(|_| host.to_ascii_lowercase(), |address| address.to_string());
     Some(Origin {
-        host: host.to_ascii_lowercase(),
+        host,
         port: uri.port_u16().unwrap_or(default),
         scheme,
     })
@@ -568,17 +579,12 @@ impl Client {
         Self { holds, ..self }
     }
 
-    fn pools(
-        &self,
-        connect_timeout: Duration,
-        guard: Option<&[AddrPrefix]>,
-        kx: KeyExchange,
-    ) -> Pools {
+    fn pools(&self, connect_timeout: Duration, guard: Option<Guard>, kx: KeyExchange) -> Pools {
         let mut pools = self.pools.lock().unwrap_or_else(PoisonError::into_inner);
         pools
-            .entry((connect_timeout, guard.map(<[AddrPrefix]>::to_vec), kx))
+            .entry((connect_timeout, guard.clone(), kx))
             .or_insert_with(|| {
-                let http = Dialer::new(connect_timeout, guard.map(Arc::from));
+                let http = Dialer::new(connect_timeout, guard.map(Arc::new));
                 let tls = cachedaddy_tls::client_builder_with(cachedaddy_tls::provider(kx), kx)
                     .with_root_certificates(Arc::clone(&self.roots))
                     .with_no_client_auth();
@@ -954,7 +960,7 @@ impl Client {
             otel.status_message = Empty,
             http.request.method = verb.as_str(),
             url.full = url,
-            server.address = uri.host(),
+            server.address = uri.host().map(unbracketed),
             server.port = uri.port_u16(),
             http.response.status_code = Empty,
             error.type = Empty,
@@ -1026,7 +1032,10 @@ impl Client {
         let mut attributes = vec![
             KeyValue::new("http.request.method", verb.as_str().to_owned()),
             KeyValue::new("url.scheme", uri.scheme_str().unwrap_or("").to_owned()),
-            KeyValue::new("server.address", uri.host().unwrap_or("").to_owned()),
+            KeyValue::new(
+                "server.address",
+                uri.host().map_or("", unbracketed).to_owned(),
+            ),
             KeyValue::new("cache", route.name.as_str().to_owned()),
             KeyValue::new("ecosystem", route.ecosystem.clone()),
         ];
@@ -1036,7 +1045,10 @@ impl Client {
         let fetch = &route.fetch;
         let started = Instant::now();
         let deadline = started + timeouts.response;
-        let guard = guarded.then_some(fetch.redirect_private.as_slice());
+        let guard = guarded.then(|| Guard {
+            allowed: fetch.redirect_private.clone(),
+            nat64: fetch.nat64_prefixes.clone(),
+        });
         let pools = self.pools(timeouts.connect, guard, kx);
         let mut sent = tokio::time::timeout_at(deadline, pools.pooled.request(outgoing)).await;
         if let (Ok(Err(error)), Some(again)) = (&sent, resend)
@@ -1462,6 +1474,25 @@ mod tests {
             .is_ok(),
             "an upgrade"
         );
+    }
+
+    #[test]
+    fn an_ipv6_upstream_is_one_origin_however_its_address_is_spelled() {
+        let base: Uri = "http://[2001:DB8:0::1]:8080/a".parse().unwrap();
+        let home = origin(&base).unwrap();
+        assert_eq!(home.host, "2001:db8::1");
+        let fetch = Fetch {
+            redirect_hosts: vec!["2001:db8::2".to_owned()],
+            ..Fetch::default()
+        };
+        let check = |location: &str| follow(&base, &home, &home, location, &fetch, &[]).is_ok();
+        assert!(check("http://[2001:db8::1]:8080/b"), "the same host");
+        assert!(check("/b"), "a path on the same host");
+        assert!(
+            check("http://[2001:db8:0:0::2]/b"),
+            "a redirect_hosts address"
+        );
+        assert!(!check("http://[2001:db8::3]/b"), "another address");
     }
 
     #[test]

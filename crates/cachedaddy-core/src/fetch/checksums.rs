@@ -1,7 +1,9 @@
 //! Digests a fetch reads from another document of its cache
 //! ([`cachedaddy_api::Protocol::checksum_documents`]): a Maven repository's `.sha512` file,
-//! fetched through the cache like any client request for it, or the packument an npm tarball's
-//! `dist.integrity` is in, read only when it is stored or being fetched already. Each is read whole within the
+//! fetched through the cache like any client request for it, the packument an npm tarball's
+//! `dist.integrity` is in, read only when it is stored or being fetched already, or a document
+//! planned from another one ([`Class::Dependent`]: a conda package's shard, named by its subdir's
+//! shard index, which is fetched as any dependency is). Each is read whole within the
 //! memory cap and handed to [`cachedaddy_api::Protocol::document_checksums`] on a blocking-task
 //! pool. Nothing here fails a fetch: a document not at hand leaves the object unverified by it.
 
@@ -83,6 +85,11 @@ impl Inner {
             body: Bytes::new(),
         };
         let plan = match route.protocol.classify(&request) {
+            // Planned from another document (a conda package's shard, named by its subdir's
+            // shard index): that one is fetched as any request's dependency is.
+            Ok(plan) if plan.class == Class::Dependent => {
+                self.resolved(job, source, &request).await?
+            }
             Ok(plan) if matches!(plan.class, Class::Immutable | Class::Mutable { .. }) => plan,
             Ok(plan) => {
                 warn!(cache = %route.name, path = %source.path, class = ?plan.class, "a checksum document must be a cached document; skipped");
@@ -162,6 +169,35 @@ impl Inner {
             }
         }
         Some(whole.finish(headers))
+    }
+
+    /// The plan of a checksum document classified [`Class::Dependent`], made from its
+    /// dependency (fetched as for a client's request); `None` when that is out of reach, names
+    /// nothing, or plans anything but a cached document.
+    async fn resolved(
+        self: &Arc<Self>,
+        job: &Wanted,
+        source: &ChecksumDocument,
+        request: &Request,
+    ) -> Option<Plan> {
+        let (cache, path) = (job.route.name.as_str(), source.path.as_str());
+        match self.resolve(&job.route, request).await {
+            Ok(Ok(plan)) if matches!(plan.class, Class::Immutable | Class::Mutable { .. }) => {
+                Some(plan)
+            }
+            Ok(Ok(plan)) => {
+                warn!(cache, path, class = ?plan.class, "a checksum document must be a cached document; skipped");
+                None
+            }
+            Ok(Err(answer)) => {
+                debug!(cache, path, status = %answer.status(), "the checksum document's dependency is out of reach");
+                None
+            }
+            Err(error) => {
+                debug!(cache, path, %error, "no checksum document");
+                None
+            }
+        }
     }
 
     /// The stored copy of the document at `key`, fresh or not, read from the blob store; `None`

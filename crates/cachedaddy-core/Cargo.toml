@@ -35,6 +35,7 @@ serde.workspace = true
 serde_json.workspace = true
 sha1.workspace = true
 sha2.workspace = true
+socket2.workspace = true
 tempfile.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "sync", "time"] }
@@ -50,7 +51,7 @@ cachedaddy-blob-fs.workspace = true
 cachedaddy-conformance.workspace = true
 cachedaddy-meta-redb.workspace = true
 rcgen = { workspace = true, features = ["crypto", "pem", "aws_lc_rs"] }
-tokio = { workspace = true, features = ["rt-multi-thread"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "test-util"] }
 tracing-subscriber = { workspace = true, features = ["fmt", "json"] }
 
 [lints]

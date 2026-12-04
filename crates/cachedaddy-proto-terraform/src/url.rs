@@ -32,9 +32,20 @@ fn path_ok(path: &str) -> bool {
             .all(|segment| segment != "." && segment != "..")
 }
 
-/// Whether an authority is a host and an optional port: no credentials, no IP literal in
-/// brackets.
+/// Whether an authority is a host and an optional port: a name (letters, digits, `-`, `.`,
+/// `_`), or an IPv6 literal in brackets (`[2001:db8::1]`, which a cache link carries as it is);
+/// no credentials.
 fn authority_ok(authority: &str) -> bool {
+    if let Some(rest) = authority.strip_prefix('[') {
+        let Some((address, port)) = rest.split_once(']') else {
+            return false;
+        };
+        return address.parse::<std::net::Ipv6Addr>().is_ok()
+            && (port.is_empty()
+                || port.strip_prefix(':').is_some_and(|port| {
+                    !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit())
+                }));
+    }
     !authority.is_empty()
         && !authority.starts_with([':', '.'])
         && authority
@@ -161,6 +172,17 @@ mod tests {
     use super::Url;
 
     #[test]
+    fn an_ipv6_literal_is_fetched_by_its_literal() {
+        let url = Url::parse("http://[2001:db8::5]:8080/v3/index.json").unwrap();
+        assert_eq!(url.authority, "[2001:db8::5]:8080");
+        assert_eq!(url.host(), "[2001:db8::5]");
+        assert_eq!(
+            Url::parse("https://[2001:db8::5]/x").unwrap().host(),
+            "[2001:db8::5]"
+        );
+    }
+
+    #[test]
     fn parses_what_the_cache_fetches_and_refuses_the_rest() {
         let url = Url::parse("https://Registry.Example.org:8443/a/b%20c.zip?x=1#f").unwrap();
         assert_eq!(url.scheme, "https");
@@ -178,7 +200,9 @@ mod tests {
             "https:///x",
             "https://:443/x",
             "https://u:p@h/x",
-            "https://[::1]/x",
+            "https://[::1/x",
+            "https://[::1]x/x",
+            "https://[fe80::1%25eth0]/x",
             "https://h/a/../b",
             "https://h/a b",
             "https://h/a\\b",

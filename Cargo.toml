@@ -40,6 +40,7 @@ cachedaddy-proto-actions = { path = "crates/cachedaddy-proto-actions" }
 cachedaddy-proto-apk = { path = "crates/cachedaddy-proto-apk" }
 cachedaddy-proto-apt = { path = "crates/cachedaddy-proto-apt" }
 cachedaddy-proto-composer = { path = "crates/cachedaddy-proto-composer" }
+cachedaddy-proto-conda = { path = "crates/cachedaddy-proto-conda" }
 cachedaddy-proto-crates = { path = "crates/cachedaddy-proto-crates" }
 cachedaddy-proto-git = { path = "crates/cachedaddy-proto-git" }
 cachedaddy-proto-go = { path = "crates/cachedaddy-proto-go" }
@@ -111,6 +112,8 @@ reqwest = { version = "0.13.5", default-features = false }
 # CLOCK_MONOTONIC for sd_notify's MONOTONIC_USEC, and statvfs for the filesystem blob store's free
 # space, without unsafe code of our own; already in the build through tempfile.
 rustix = { version = "1.1.6", default-features = false }
+# zstd decoding in pure Rust (no C library, so Miri runs it): conda's shard index and shards.
+ruzstd = { version = "0.9.1", default-features = false, features = ["std"] }
 rustls = { version = "0.23.46", default-features = false }
 # The system's trusted roots for reqwest clients given a TLS configuration of our own (the S3
 # store, issuers' keys); already in the build through reqwest.
@@ -122,6 +125,9 @@ serde_json = "1.0.154"
 serde_path_to_error = "0.1.20"
 sha1 = "0.11.0"
 sha2 = "0.11.3"
+# Listening sockets with IPV6_V6ONLY set explicitly (tokio's TcpSocket has no setter); already in
+# the build through tokio.
+socket2 = { version = "0.6.5", features = ["all"] }
 # PostgreSQL for the shared metadata store and the lease table; features are chosen per crate.
 sqlx = { version = "0.9.1", default-features = false }
 subtle = "2.6.1"

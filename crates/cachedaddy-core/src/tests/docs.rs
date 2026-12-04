@@ -98,7 +98,6 @@ async fn start(docs: Docs, failures: Option<AuthFailures>) -> (Server, std::net:
         Arc::new(Metrics::new().unwrap()),
         Inherited::default(),
     )
-    .await
     .unwrap();
     let address = server.addresses().await[0];
     (server, address)
@@ -294,7 +293,6 @@ async fn an_address_no_cache_takes_is_refused() {
         Arc::new(Metrics::new().unwrap()),
         Inherited::default(),
     )
-    .await
     .unwrap();
     let address = server.addresses().await[0];
     let reply = send(address, &from(OUTSIDE, "docs.example.org", "/llms.txt", "")).await;
@@ -446,7 +444,6 @@ async fn a_listener_describes_only_its_own_caches() {
         Arc::new(Metrics::new().unwrap()),
         Inherited::default(),
     )
-    .await
     .unwrap();
     let bound = server.addresses().await;
     let (first, second) = (bound[0], bound[1]);

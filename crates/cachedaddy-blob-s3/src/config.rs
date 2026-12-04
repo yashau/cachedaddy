@@ -116,7 +116,19 @@ impl TryFrom<Raw> for Config {
 
     fn try_from(raw: Raw) -> Result<Self, String> {
         if let Some(endpoint) = &raw.endpoint {
-            endpoint_host(endpoint)?;
+            let (_, host) = endpoint_host(endpoint)?;
+            // A bucket name cannot go in front of an IP address: `c.[2001:db8::1]` names no host.
+            let name = host
+                .rsplit_once(':')
+                .filter(|(_, port)| port.bytes().all(|b| b.is_ascii_digit()))
+                .map_or(host, |(name, _)| name);
+            let literal = name.starts_with('[') || name.parse::<std::net::Ipv4Addr>().is_ok();
+            if literal && raw.url_style == UrlStyle::VirtualHosted {
+                return Err(format!(
+                    "endpoint {endpoint:?} is an IP address, which url_style = \"virtual-hosted\" \
+                     cannot put the bucket in front of: use the default, \"path\""
+                ));
+            }
         }
         if raw.bucket.is_empty()
             || !raw
@@ -361,9 +373,30 @@ mod tests {
                 "bucket = \"c\"\nurl_style = \"dns\"",
                 "unknown variant `dns`",
             ),
+            (
+                "bucket = \"c\"\nendpoint = \"http://[2001:db8::9]:9000\"\nurl_style = \"virtual-hosted\"",
+                "is an IP address",
+            ),
+            (
+                "bucket = \"c\"\nendpoint = \"https://192.0.2.9\"\nurl_style = \"virtual-hosted\"",
+                "is an IP address",
+            ),
         ] {
             let error = parse(table).unwrap_err();
             assert!(error.contains(expected), "{table:?}: {error}");
+        }
+    }
+
+    #[test]
+    fn an_ipv6_endpoint_is_taken_path_style() {
+        for endpoint in [
+            "http://[2001:db8::9]:9000",
+            "https://[2001:db8::9]",
+            "http://[2001:db8::9]:9000/",
+        ] {
+            let config = parse(&format!("bucket = \"c\"\nendpoint = {endpoint:?}")).unwrap();
+            assert_eq!(config.endpoint.as_deref(), Some(endpoint));
+            assert_eq!(config.url_style, UrlStyle::Path);
         }
     }
 

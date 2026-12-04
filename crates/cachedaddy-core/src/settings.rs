@@ -21,8 +21,15 @@ pub struct Listener {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<InstanceName>,
     /// Where it listens, such as `[::]:443`. Unique among listeners, so it is also what
-    /// identifies a listener across a reload.
+    /// identifies a listener across a reload. `[::]` takes IPv4 clients too (as
+    /// `::ffff:a.b.c.d`, matched by their IPv4 prefixes), whatever the system's
+    /// `net.ipv6.bindv6only`, unless `ipv6_only`.
     pub address: SocketAddr,
+    /// For an IPv6 address: take IPv6 clients alone (`IPV6_V6ONLY`), so a separate listener on
+    /// `0.0.0.0` and the same port can take IPv4. Off by default: one `[::]` listener serves
+    /// both families. A change needs a restart.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ipv6_only: bool,
     /// Client address prefixes allowed; empty allows all.
     #[serde(default)]
     pub allow: Vec<AddrPrefix>,
@@ -241,6 +248,7 @@ impl Listener {
         Self {
             name: None,
             address,
+            ipv6_only: false,
             allow: Vec::new(),
             trusted_proxies: Vec::new(),
             forwarded_headers: ForwardedHeaders::default(),
@@ -299,7 +307,10 @@ pub struct Internal {
     /// Where it listens, such as `0.0.0.0:9465`.
     pub address: SocketAddr,
     /// The `host:port` other replicas dial, recorded in the fetch leases this replica holds:
-    /// its pod IP on Kubernetes. Default: `address`, unless that is a wildcard or port 0.
+    /// its pod IP on Kubernetes. An IPv6 address with a port is bracketed
+    /// (`[2001:db8::5]:9465`); a bare IP address of either family (`2001:db8::5`, as the
+    /// downward API gives `status.podIP`) takes `address`'s port. Default: `address`, unless
+    /// that is a wildcard or port 0.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub advertise: Option<String>,
     /// The cluster's shared secret, at least 32 bytes: requests between replicas are signed
@@ -353,7 +364,12 @@ impl Internal {
     #[must_use]
     pub fn advertised(&self) -> Option<String> {
         match &self.advertise {
-            Some(advertise) => Some(advertise.clone()),
+            // A bare IP address (a pod's, from the downward API, of either family) takes the
+            // listener's port, an IPv6 one in brackets.
+            Some(advertise) => Some(advertise.parse::<std::net::IpAddr>().map_or_else(
+                |_| advertise.clone(),
+                |ip| SocketAddr::new(ip, self.address.port()).to_string(),
+            )),
             None if self.address.ip().is_unspecified() || self.address.port() == 0 => None,
             None => Some(self.address.to_string()),
         }
@@ -886,6 +902,12 @@ pub struct Fetch {
     /// fails the fetch, so an upstream cannot point the cache at its own network (SSRF). Empty by
     /// default.
     pub redirect_private: Vec<crate::net::AddrPrefix>,
+    /// The network's NAT64 prefixes besides the well-known `64:ff9b::/96` (RFC 6052 lengths:
+    /// /32, /40, /48, /56, /64 or /96): an address in one, reached by a redirect or token realm
+    /// on another host, is judged as the IPv4 address it translates to, so a public one is
+    /// reached and a private one refused. Empty by default; the local-use prefix
+    /// `64:ff9b:1::/48` is refused as a whole unless the prefix used inside it is listed.
+    pub nat64_prefixes: Vec<crate::net::AddrPrefix>,
     /// How long an upstream 404 or 410 is remembered; `0ms` turns it off. Absent: the protocol's
     /// default.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -973,6 +995,7 @@ impl Default for Fetch {
             max_redirects: 5,
             redirect_hosts: Vec::new(),
             redirect_private: Vec::new(),
+            nat64_prefixes: Vec::new(),
             negative_ttl: None,
             stale_if_error: HumanDuration(Duration::from_hours(24)),
             revalidate_timeout: None,
@@ -1025,24 +1048,7 @@ impl Fetch {
                 format!("must be at most {MAX_REDIRECTS}"),
             ));
         }
-        for (i, pattern) in self.redirect_hosts.iter().enumerate() {
-            let name = pattern.strip_prefix("*.").unwrap_or(pattern);
-            let valid = !name.is_empty()
-                && name.split('.').all(|label| {
-                    !label.is_empty()
-                        && label
-                            .bytes()
-                            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-                });
-            if !valid {
-                problems.push((
-                    format!("redirect_hosts[{i}]"),
-                    format!(
-                        "{pattern:?} is not a lowercase host name, or `*.` and one (`*.example.com`)"
-                    ),
-                ));
-            }
-        }
+        problems.extend(self.redirect_problems());
         for name in self.headers.keys() {
             if http::HeaderName::from_bytes(name.as_bytes()).is_err()
                 || name.bytes().any(|b| b.is_ascii_uppercase())
@@ -1090,6 +1096,47 @@ impl Fetch {
                         "must be longer than 0ms".to_owned(),
                     ));
                 }
+            }
+        }
+        problems
+    }
+
+    /// What is wrong with `nat64_prefixes` and `redirect_hosts`.
+    fn redirect_problems(&self) -> Vec<(String, String)> {
+        let mut problems = Vec::new();
+        for (i, prefix) in self.nat64_prefixes.iter().enumerate() {
+            if !prefix.address.is_ipv6() || !crate::net::NAT64_LENGTHS.contains(&prefix.len) {
+                problems.push((
+                format!("nat64_prefixes[{i}]"),
+                format!(
+                    "{} is not a NAT64 prefix: an IPv6 prefix of length 32, 40, 48, 56, 64 or 96",
+                    String::from(*prefix)
+                ),
+            ));
+            }
+        }
+        for (i, pattern) in self.redirect_hosts.iter().enumerate() {
+            let name = pattern.strip_prefix("*.").unwrap_or(pattern);
+            // An IP address, in its canonical form (as a redirect's host is compared).
+            let address = pattern
+                .parse::<std::net::IpAddr>()
+                .is_ok_and(|address| address.to_string() == *pattern);
+            let valid = address
+                || !name.is_empty()
+                    && name.split('.').all(|label| {
+                        !label.is_empty()
+                            && label
+                                .bytes()
+                                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+                    });
+            if !valid {
+                problems.push((
+                    format!("redirect_hosts[{i}]"),
+                    format!(
+                        "{pattern:?} is not a lowercase host name, `*.` and one (`*.example.com`), \
+                     or an IP address in its canonical form, without brackets (`2001:db8::1`)"
+                    ),
+                ));
             }
         }
         problems
@@ -1145,9 +1192,11 @@ fn prefixes(prefix: &str, url: &str) -> bool {
         return false;
     };
     let rest = &url[rest.len()..];
-    let bare_origin = prefix
-        .split_once("://")
-        .is_some_and(|(_, authority)| !authority.contains(['/', ':']));
+    // A bracketed IPv6 literal's colons are not a port's.
+    let bare_origin = prefix.split_once("://").is_some_and(|(_, authority)| {
+        let host_end = authority.rfind(']').map_or(0, |end| end + 1);
+        !authority.contains('/') && !authority[host_end..].contains(':')
+    });
     prefix.ends_with('/')
         || rest.is_empty()
         || rest.starts_with(['/', '?'])
@@ -1209,6 +1258,70 @@ mod tests {
         assert!(!prefixes("https://a.example/x", "https://a.example/xy"));
         assert!(prefixes("https://a.example/x/", "https://a.example/x/y"));
         assert!(!prefixes("https://a.example/x/y", "https://a.example/x"));
+    }
+
+    #[test]
+    fn an_upstream_prefix_with_an_ipv6_literal_matches_its_ports_and_paths() {
+        assert!(prefixes("http://[2001:db8::1]", "http://[2001:db8::1]/x"));
+        assert!(prefixes(
+            "http://[2001:db8::1]",
+            "http://[2001:db8::1]:8080/x"
+        ));
+        assert!(prefixes(
+            "http://[2001:db8::1]:8080",
+            "http://[2001:db8::1]:8080"
+        ));
+        assert!(!prefixes(
+            "http://[2001:db8::1]:8080",
+            "http://[2001:db8::1]:80800/"
+        ));
+        assert!(!prefixes("http://[2001:db8::1]", "http://[2001:db8::10]/x"));
+        assert!(prefixes(
+            "http://[2001:db8::1]/x",
+            "http://[2001:db8::1]/x/y"
+        ));
+    }
+
+    #[test]
+    fn nat64_prefixes_and_ip_literal_redirect_hosts_are_checked() {
+        let fetch = |nat64: &[&str], hosts: &[&str]| Fetch {
+            nat64_prefixes: nat64
+                .iter()
+                .map(|p| crate::net::AddrPrefix::try_from((*p).to_owned()).unwrap())
+                .collect(),
+            redirect_hosts: hosts.iter().map(|h| (*h).to_owned()).collect(),
+            ..Fetch::default()
+        };
+        assert_eq!(
+            fetch(
+                &["64:ff9b:1::/96", "2001:db8::/32"],
+                &["2001:db8::1", "192.0.2.1"]
+            )
+            .problems(),
+            []
+        );
+        let keys = |fetch: Fetch| {
+            fetch
+                .problems()
+                .into_iter()
+                .map(|(key, _)| key)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            keys(fetch(&["2001:db8::/33", "10.0.0.0/8"], &[])),
+            ["nat64_prefixes[0]", "nat64_prefixes[1]"]
+        );
+        assert_eq!(
+            keys(fetch(
+                &[],
+                &["[2001:db8::1]", "2001:DB8::1", "2001:db8:0::1"]
+            )),
+            [
+                "redirect_hosts[0]",
+                "redirect_hosts[1]",
+                "redirect_hosts[2]"
+            ]
+        );
     }
 
     #[test]
