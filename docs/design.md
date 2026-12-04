@@ -54,7 +54,7 @@ registry line. Nothing in the core changes.
 |---|---|---|---|
 | Protocol | oci, apt, rpm, apk, npm, pypi, maven, go, crates, composer, conda, pub, rubygems, swift, http, git, actions, tuf, helm, nuget, terraform, huggingface | routing, access, storage, coalescing, freshness bookkeeping, revalidation, stale-on-failure, ranges, eviction, stats, metrics; every response streamed | map a request to a cache key, a class (immutable, mutable with TTL, synthesised, pass-through, write) and an upstream request; give expected digests where known; rewrite or synthesise documents (pure, bounded by the memory cap); plan a request from another cached document (`Class::Dependent`: `dependency`, `resolve`, and `unresolved` for a plan without it); parse a client write and word what came of it (`Class::Write`: `write_call`, `write_answer`, `streams_body`); name its stats group; optionally set its negative TTL, name an upstream's redirect hosts (`redirect_hosts`), carry fields of its redirect to another host onto that host's answer (`redirect_fields`), keep a POST through a 301 or 302 (`redirect_keeps_post`), answer an upstream's token challenge (`token_request`, `token`, `token_scope`), revalidate by `HEAD` (`head_validator`), record an object under its digest too (`digest_key`), answer an upstream's final 401 or 403 (`upstream_refused`), keep upstream fields of its own with an entry (`stored_fields`), keep the cache's upstream fields from an upstream they do not belong to (`upstream_credentials`), name the digests (SHA-256, SHA-1, SHA-512) a request, an answer or another document of the cache gives (`request_checksums`, `answer_checksums`, `checksum_documents`, `document_checksums`), word the core's errors (`error_document`), the `Cache-Control` clients get (`cache_control`), which documents may travel coded (`compressible`) and which upstream fields mark an older answer (`kept_headers`, `older`); for a minimum release age, say what a request is (`aged`), read release times (`release_times`), write a listing without held versions (`withhold`), the status a held version is refused with (`withheld_status`), the `ETag` of a listing it wrote, for clients that check one (`written_etag`) and package names' normal form (`package_name`); describe how clients use it, for the documents a deployment serves about itself (`describe`, see *Self-description*); never touch storage or the network directly |
 | Blob store | fs, s3 | calls `put` only with a verified hash and the exact bytes; never reads an object it has not committed | the five operations in *Blob store*; idempotent `put`; check each body against its digest and size; never show a partial object; ranged reads; durable once `put` returns |
-| Metadata store | redb, postgres | reference-changing writes go through one call each; touches arrive in batches | atomic transactions over entries, blobs and counts; the eviction queries and `evict` returning what it dropped; reconciliation's `known_blobs` and `adopt_orphans`; per cache its entries and per stats group its bytes and entries, kept with the entries (stats, Actions, ACME and export queries join with those features); safe for concurrent callers; report the memory it keeps (`memory`), counted in the cap |
+| Metadata store | redb, postgres | reference-changing writes go through one call each; touches arrive in batches | atomic transactions over entries, blobs and counts; the eviction queries and `evict` returning what it dropped; reconciliation's `known_blobs` and `adopt_orphans`; per cache its entries and per stats group its bytes and entries, kept with the entries (stats, Actions, ACME and export queries join with those features); safe for concurrent callers; report the memory it keeps (`memory`), counted in the cap; a shared store counts the request budgets of the replicas (`take_budget`) |
 | Coordination | in-process, postgres | asks for a lease before an upstream fetch, renews it while fetching and releases the latest renewal when the fetch ends (also when it is stopped at shutdown) | grant at most one live lease per key; expire leases of a dead owner, by one clock for every replica; give every grant a fencing token larger than any before it for the key, and renew or release only by key and token; report the owner's address |
 | Auth scheme | static (bearer, basic), jwt (an OIDC issuer's tokens) | runs it after the address allowlist, before the protocol; logs no secret | turn request credentials into allow or deny (and a principal) without upstream calls on the hot path; say in a few words what a client brings (`describe`), never a secret |
 | Job-token validator | GitHub Actions | runs it on every Actions cache call that carries a token; a cache without one refuses every token | verify the token's signature against cached published keys and its expiry, and return its repository id and its refs, each readable, writable or both |
@@ -86,7 +86,7 @@ with no server to run against skips (`skip`), and each case passes after printin
 | Suite | Cases |
 |---|---|
 | Blob store | put, get, head, delete; absent objects; list by every prefix length; ranges at every edge (first and last byte, across chunk boundaries, end clamped, empty, start at the end; start past the end or end before start refused); put idempotent; a body of another digest, or shorter or longer than its size, refused with nothing stored; eight concurrent puts of one digest; no partial object visible during a put, after its body fails, after it is cancelled, or after a short body; a 64 MiB streamed put and read growing resident memory by under a quarter of the object, measured in a child process so no other test disturbs it |
-| Metadata store | entries put, get and replace (exact to the nanosecond, headers in order); renewal keeps one reference; touches in one batch (latest wins in any order, never lowered, missing keys skipped, a blob's last use the latest of its entries'); the eviction views (cache size counts each blob once and in full, total, both LRU orders); listings longer than a page after a burst of concurrent puts and a large touch batch, and one dropped early; evicting entries and blobs (every referring entry, in any cache), idempotently, returning each entry dropped once; the orphaned size through evictions, re-references, replacements and forgets; reconciliation (`known_blobs` per digest, `adopt_orphans` recording only blobs with no record, as orphans counted in both sizes, a commit before or after keeping its reference); a shared blob kept while any cache refers to it; the orphan two-step (`orphans` strictly before a time, then `forget_orphan` only if still unreferenced; a blob referred to again in between is kept); 64 concurrent writers keeping counts; `insert_entry` never replacing, and of 32 concurrent inserts of one key exactly one inserting, its blob alone counted; `entries_with_prefix` listing exactly a cache's keys with the prefix, in byte order, across pages; `blob_caches` naming each cache that refers to a blob once, through replacements and evictions; data kept across a reopen, and a newer schema version refused, naming the version |
+| Metadata store | entries put, get and replace (exact to the nanosecond, headers in order); renewal keeps one reference; touches in one batch (latest wins in any order, never lowered, missing keys skipped, a blob's last use the latest of its entries'); the eviction views (cache size counts each blob once and in full, total, both LRU orders); listings longer than a page after a burst of concurrent puts and a large touch batch, and one dropped early; evicting entries and blobs (every referring entry, in any cache), idempotently, returning each entry dropped once; the orphaned size through evictions, re-references, replacements and forgets; reconciliation (`known_blobs` per digest, `adopt_orphans` recording only blobs with no record, as orphans counted in both sizes, a commit before or after keeping its reference); a shared blob kept while any cache refers to it; the orphan two-step (`orphans` strictly before a time, then `forget_orphan` only if still unreferenced; a blob referred to again in between is kept); 64 concurrent writers keeping counts; `insert_entry` never replacing, and of 32 concurrent inserts of one key exactly one inserting, its blob alone counted; `entries_with_prefix` listing exactly a cache's keys with the prefix, in byte order, across pages; `blob_caches` naming each cache that refers to a blob once, through replacements and evictions; data kept across a reopen, and a newer schema version refused, naming the version; a store that shares request budgets (`take_budget` not `None`) granting at most the limit in its window, as much as is left, with when it has room again, and exactly the limit between two handles taking at once |
 | Coordinator | 48 concurrent acquires of one key from three replicas grant exactly one, every other answer naming its owner; other keys, and other parts of one entry, are independent; a renewal keeps the key and token and moves the expiry on; a token never granted is neither renewed nor released; a lease that lapses is taken over with a larger token, after which its old holder can neither renew it nor release the new holder's; a lapsed lease nobody took over still renews; a release frees the key at once, every later grant's token is larger, and releasing twice or a key never held succeeds |
 
 **In-tree only.** Plugins are Rust crates compiled in, chosen by Cargo features and
@@ -853,8 +853,8 @@ wait for room waits at most `fetch.budget_wait` (default `2s`: a once-a-second b
 back within it), then is answered as if the origin were held: the next upstream, a stale copy,
 or 503 with a `Retry-After` of the wait left (at most 60). Nothing queues unboundedly. Counted in
 `cachedaddy.upstream.budget_spent` (`cache`, `origin`), logged at WARN at most once a minute per cache and
-origin, and the requests left go to the same gauge with `source="budget"`. A budget is not a
-hold: it is not written to the metadata store.
+origin, and the requests left go to the same gauge with `source="budget"` (the fleet's, on a
+shared store). A budget is not a hold: it is not a state document.
 
 A budget comes from the protocol, where the upstream publishes an anonymous per-IP number that
 binds a cache (`Protocol::upstream_budget`), or from configuration:
@@ -883,13 +883,38 @@ its fields; crates.io's once a second is its API's, and the cache reads the spar
 static.crates.io ([RFC 3463](https://rust-lang.github.io/rfcs/3463-crates-io-policy-update.html)). Most other
 registries publish none.
 
-Budgets are counted in each replica, not shared: a shared count would cost a metadata write per
-upstream request (state documents are replaced whole, so concurrent replicas would need a
-compare-and-swap loop on every miss), and a once-a-second budget cannot be shared through the 5 s
-recheck holds use. So with N replicas sharing one egress address, set each budget to 1/N of the
-upstream's figure (the protocol defaults assume one). What the upstream itself says is shared:
-its fields and 429s start holds, which go through the metadata store as above, so an over-budget
-fleet is stopped by the first refusal any replica sees.
+*Budgets across replicas* (`fetch/upstream/budget/shared.rs`). Replicas sharing a metadata store
+count a budget's `requests` per `window` together, so N replicas behind one egress address send
+the upstream's figure between them, not N times it; each budget is configured as the upstream
+publishes it. The store keeps the count (`MetadataStore::take_budget`; PostgreSQL: the
+`budget_slots` table and the `budget_take` function, one statement under an advisory lock of the
+budget's own, slots by the database server's clock, so the replicas' clocks need not agree), in
+the same 32 slots a replica counts in. A replica does not ask it per request: it takes a lease of
+up to 16 requests at once (at most a 64th of the limit; twice what it sent of its last lease once
+that ran out, one to start, so a quiet replica takes one), counted in the store's current slot,
+and sends them before that slot ends. One store round trip per lease, not per request; the
+budget's lease in a replica is asked for by one request at a time, and the others wait for it.
+
+The bound: the fleet never sends more than the limit in any span of the window, as one process
+would not, since each leased request is counted in the slot it is sent in. What batching costs is
+the other way: requests a replica leased and did not send before the slot ended were counted and
+not sent, at most 15 per replica per slot, so a fleet at the edge of its budget may send up to
+R × 15 fewer in a slot than the limit (R replicas), and less when a quiet replica takes small
+leases. Each replica also counts its own requests in its own window as before, which is all a
+single node does: redb (`exclusive`) does not share budgets (`take_budget` answers `None`, the
+default for a store), and they cost no store call.
+
+A store that fails, or does not answer within 1 s, is not asked again for 5 s, and meanwhile each
+replica counts in its own process alone (fail open, warned at most once a minute): a fleet may
+then send up to R times a budget. Holding instead would stop every miss of a budgeted upstream
+because of the store, while the upstream may have room; and a store that does not answer stops
+little else (entries are not recorded either), so the fleet is short-lived there. What the
+upstream itself says stays shared as long as the store answers: its fields and 429s start holds,
+which go through the metadata store as above, and a replica's own hold stops it at once
+regardless. `concurrent` is counted in each replica alone (a request holds its slot for as long
+as its body takes; a shared count would need a release per request and a lease that expires with
+a lost replica): with R replicas, up to R × `concurrent` at once, so set it to the upstream's
+figure divided by R where that matters (Packagist's 10 at once is the one default).
 
 *An identifying `User-Agent`.* Packagist asks for one with contact details
 ([API](https://packagist.org/apidoc)). `fetch.user_agent_suffix` (default

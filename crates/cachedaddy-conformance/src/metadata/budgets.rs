@@ -57,7 +57,7 @@ pub async fn shared_budgets_keep_their_limit<H: MetadataHarness>() {
     let spent = grant(&*store, take("hourly", 10, hour, 1)).await;
     assert_eq!((spent.granted, spent.left), (0, 0));
     assert!(
-        spent.retry > hour - hour / 32 && spent.retry <= hour + hour / 32,
+        spent.retry > hour.saturating_sub(hour / 32) && spent.retry <= hour + hour / 32,
         "{spent:?}"
     );
     // Another key, or the same scope with other figures under another key, is another budget.
