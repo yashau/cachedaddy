@@ -54,7 +54,7 @@ registry line. Nothing in the core changes.
 |---|---|---|---|
 | Protocol | oci, apt, rpm, apk, npm, pypi, maven, go, crates, composer, conda, pub, rubygems, swift, http, git, actions, tuf, helm, nuget, terraform, huggingface | routing, access, storage, coalescing, freshness bookkeeping, revalidation, stale-on-failure, ranges, eviction, stats, metrics; every response streamed | map a request to a cache key, a class (immutable, mutable with TTL, synthesised, pass-through, write) and an upstream request; give expected digests where known; rewrite or synthesise documents (pure, bounded by the memory cap); plan a request from another cached document (`Class::Dependent`: `dependency`, `resolve`, and `unresolved` for a plan without it); parse a client write and word what came of it (`Class::Write`: `write_call`, `write_answer`, `streams_body`); name its stats group; optionally set its negative TTL, name an upstream's redirect hosts (`redirect_hosts`), carry fields of its redirect to another host onto that host's answer (`redirect_fields`), keep a POST through a 301 or 302 (`redirect_keeps_post`), answer an upstream's token challenge (`token_request`, `token`, `token_scope`), revalidate by `HEAD` (`head_validator`), record an object under its digest too (`digest_key`), answer an upstream's final 401 or 403 (`upstream_refused`), keep upstream fields of its own with an entry (`stored_fields`), keep the cache's upstream fields from an upstream they do not belong to (`upstream_credentials`), name the digests (SHA-256, SHA-1, SHA-512) a request, an answer or another document of the cache gives (`request_checksums`, `answer_checksums`, `checksum_documents`, `document_checksums`), word the core's errors (`error_document`), the `Cache-Control` clients get (`cache_control`), which documents may travel coded (`compressible`) and which upstream fields mark an older answer (`kept_headers`, `older`); for a minimum release age, say what a request is (`aged`), read release times (`release_times`), write a listing without held versions (`withhold`), the status a held version is refused with (`withheld_status`), the `ETag` of a listing it wrote, for clients that check one (`written_etag`), package names' normal form (`package_name`), the package of each version of a listing of several packages (`version_package`) and how an artefact its listing does not date is judged (`undated`); describe how clients use it, for the documents a deployment serves about itself (`describe`, see *Self-description*); never touch storage or the network directly |
 | Blob store | fs, s3 | calls `put` only with a verified hash and the exact bytes; never reads an object it has not committed | the five operations in *Blob store*; idempotent `put`; check each body against its digest and size; never show a partial object; ranged reads; durable once `put` returns |
-| Metadata store | redb, postgres | reference-changing writes go through one call each; touches arrive in batches | atomic transactions over entries, blobs and counts; the eviction queries and `evict` returning what it dropped; reconciliation's `known_blobs` and `adopt_orphans`; per cache its entries and per stats group its bytes and entries, kept with the entries (stats, Actions, ACME and export queries join with those features); safe for concurrent callers; report the memory it keeps (`memory`), counted in the cap |
+| Metadata store | redb, postgres | reference-changing writes go through one call each; touches arrive in batches | atomic transactions over entries, blobs and counts; the eviction queries and `evict` returning what it dropped; reconciliation's `known_blobs` and `adopt_orphans`; per cache its entries and per stats group its bytes and entries, kept with the entries (stats, Actions, ACME and export queries join with those features); safe for concurrent callers; report the memory it keeps (`memory`), counted in the cap; a shared store counts the request budgets of the replicas (`take_budget`) |
 | Coordination | in-process, postgres | asks for a lease before an upstream fetch, renews it while fetching and releases the latest renewal when the fetch ends (also when it is stopped at shutdown) | grant at most one live lease per key; expire leases of a dead owner, by one clock for every replica; give every grant a fencing token larger than any before it for the key, and renew or release only by key and token; report the owner's address |
 | Auth scheme | static (bearer, basic), jwt (an OIDC issuer's tokens) | runs it after the address allowlist, before the protocol; logs no secret | turn request credentials into allow or deny (and a principal) without upstream calls on the hot path; say in a few words what a client brings (`describe`), never a secret |
 | Job-token validator | GitHub Actions | runs it on every Actions cache call that carries a token; a cache without one refuses every token | verify the token's signature against cached published keys and its expiry, and return its repository id and its refs, each readable, writable or both |
@@ -86,7 +86,7 @@ with no server to run against skips (`skip`), and each case passes after printin
 | Suite | Cases |
 |---|---|
 | Blob store | put, get, head, delete; absent objects; list by every prefix length; ranges at every edge (first and last byte, across chunk boundaries, end clamped, empty, start at the end; start past the end or end before start refused); put idempotent; a body of another digest, or shorter or longer than its size, refused with nothing stored; eight concurrent puts of one digest; no partial object visible during a put, after its body fails, after it is cancelled, or after a short body; a 64 MiB streamed put and read growing resident memory by under a quarter of the object, measured in a child process so no other test disturbs it |
-| Metadata store | entries put, get and replace (exact to the nanosecond, headers in order); renewal keeps one reference; touches in one batch (latest wins in any order, never lowered, missing keys skipped, a blob's last use the latest of its entries'); the eviction views (cache size counts each blob once and in full, total, both LRU orders); listings longer than a page after a burst of concurrent puts and a large touch batch, and one dropped early; evicting entries and blobs (every referring entry, in any cache), idempotently, returning each entry dropped once; the orphaned size through evictions, re-references, replacements and forgets; reconciliation (`known_blobs` per digest, `adopt_orphans` recording only blobs with no record, as orphans counted in both sizes, a commit before or after keeping its reference); a shared blob kept while any cache refers to it; the orphan two-step (`orphans` strictly before a time, then `forget_orphan` only if still unreferenced; a blob referred to again in between is kept); 64 concurrent writers keeping counts; `insert_entry` never replacing, and of 32 concurrent inserts of one key exactly one inserting, its blob alone counted; `entries_with_prefix` listing exactly a cache's keys with the prefix, in byte order, across pages; `blob_caches` naming each cache that refers to a blob once, through replacements and evictions; data kept across a reopen, and a newer schema version refused, naming the version |
+| Metadata store | entries put, get and replace (exact to the nanosecond, headers in order); renewal keeps one reference; touches in one batch (latest wins in any order, never lowered, missing keys skipped, a blob's last use the latest of its entries'); the eviction views (cache size counts each blob once and in full, total, both LRU orders); listings longer than a page after a burst of concurrent puts and a large touch batch, and one dropped early; evicting entries and blobs (every referring entry, in any cache), idempotently, returning each entry dropped once; the orphaned size through evictions, re-references, replacements and forgets; reconciliation (`known_blobs` per digest, `adopt_orphans` recording only blobs with no record, as orphans counted in both sizes, a commit before or after keeping its reference); a shared blob kept while any cache refers to it; the orphan two-step (`orphans` strictly before a time, then `forget_orphan` only if still unreferenced; a blob referred to again in between is kept); 64 concurrent writers keeping counts; `insert_entry` never replacing, and of 32 concurrent inserts of one key exactly one inserting, its blob alone counted; `entries_with_prefix` listing exactly a cache's keys with the prefix, in byte order, across pages; `blob_caches` naming each cache that refers to a blob once, through replacements and evictions; data kept across a reopen, and a newer schema version refused, naming the version; a store that shares request budgets (`take_budget` not `None`) granting at most the limit in its window, as much as is left, with when it has room again, and exactly the limit between two handles taking at once |
 | Coordinator | 48 concurrent acquires of one key from three replicas grant exactly one, every other answer naming its owner; other keys, and other parts of one entry, are independent; a renewal keeps the key and token and moves the expiry on; a token never granted is neither renewed nor released; a lease that lapses is taken over with a larger token, after which its old holder can neither renew it nor release the new holder's; a lapsed lease nobody took over still renews; a release frees the key at once, every later grant's token is larger, and releasing twice or a key never held succeeds |
 
 **In-tree only.** Plugins are Rust crates compiled in, chosen by Cargo features and
@@ -354,7 +354,9 @@ rounds:
 | nginx | 53,600-56,100 | 9,200-10,400 + 36,400-41,800 | 13,600 + 36,200 |
 | cachedaddy at 4964d4b | 23,500 (44%) | 80,000 + 48,000 | 97,800 + 39,900 |
 | cachedaddy at 0baf138 | 30,800 (57%) | 63,100 + 36,500 | 63,300 + 21,400 |
-| cachedaddy now | 31,400 (56%) | 61,700 + 36,800 | 57,000 + 21,300 |
+| cachedaddy at 01b96ac | 31,400 (56%) | 61,700 + 36,800 | 57,000 + 21,300 |
+| cachedaddy at 18b2e99 | 33,400-35,000 | 42,700-53,700 + 32,800-39,500 | 51,700 + 22,400 |
+| cachedaddy now | 32,300-36,100 | 39,900-53,800 + 35,200-45,600 | 43,800 + 22,700 |
 
 What changed: the access line's JSON is written by a formatter of the core's own into a
 thread-local buffer, byte for byte `tracing-subscriber`'s format, and reaches stdout through a
@@ -367,12 +369,21 @@ attributes share interned strings rather than reference counts every core writes
 matched against patterns without a vector, the `Cache-Control`, `ETag` and base URL are written
 without `format!`, and the lookup shares its entry and skips the reordering of a hot one (above,
 *Hot index*); a tenth fewer instructions per request, within the rounds' spread in requests per
-CPU-second. The kernel's
+CPU-second. Since 18b2e99 (per-thread metric counts, *Metrics on the hot path*, came before it),
+a hit's response fields are made once per entry rather than per request (*Hot index*), the
+plain HTTP/1 path writes its `date` field last from a string made once a second per thread
+and keeps a handler's own `Content-Length` rather than inserting another, and a request head is
+copied once, its target and field values views of that copy rather than an allocation each:
+15% fewer instructions per request. On that build VM the cycles per request and nginx's own
+requests per CPU-second (34,500 to 52,700 within an hour) varied too much from round to round
+to show the change; by instructions per request (user + kernel), nginx's 51,000 are now 77% of
+cachedaddy's 66,500, against 68% before. The kernel's
 share is now below nginx's (one `recvfrom`, one `preadv2` and one `sendto` per hit, where nginx
 also opens and `sendfile`s); the gap is user space, about 60,000 cycles to nginx's 9,000: the hit
-path's lookups, pins and read marks (about a fifth of it), the router and the response's
-`HeaderMap`, the OpenTelemetry measurements (a hash, a map lookup and a lock per instrument per
-request), allocation and the runtime's scheduling. A small
+path's lookups, pins and read marks (about a fifth of it), the access line (about a quarter of
+the user-space instructions: its fields gathered through `tracing`, then the JSON), the router,
+the clone of the entry's response fields and the request's `HeaderMap`, allocation and the
+runtime's scheduling. A small
 request's latency while 32 large downloads ran on the same server was as nginx's (TLS p99 3.9 to
 7.6 ms against 5.2 to 6.9; plain 7.9 to 8.3 against 7.5 to 8.0, both at the link's limit).
 
@@ -853,8 +864,8 @@ wait for room waits at most `fetch.budget_wait` (default `2s`: a once-a-second b
 back within it), then is answered as if the origin were held: the next upstream, a stale copy,
 or 503 with a `Retry-After` of the wait left (at most 60). Nothing queues unboundedly. Counted in
 `cachedaddy.upstream.budget_spent` (`cache`, `origin`), logged at WARN at most once a minute per cache and
-origin, and the requests left go to the same gauge with `source="budget"`. A budget is not a
-hold: it is not written to the metadata store.
+origin, and the requests left go to the same gauge with `source="budget"` (the fleet's, on a
+shared store). A budget is not a hold: it is not a state document.
 
 A budget comes from the protocol, where the upstream publishes an anonymous per-IP number that
 binds a cache (`Protocol::upstream_budget`), or from configuration:
@@ -883,13 +894,38 @@ its fields; crates.io's once a second is its API's, and the cache reads the spar
 static.crates.io ([RFC 3463](https://rust-lang.github.io/rfcs/3463-crates-io-policy-update.html)). Most other
 registries publish none.
 
-Budgets are counted in each replica, not shared: a shared count would cost a metadata write per
-upstream request (state documents are replaced whole, so concurrent replicas would need a
-compare-and-swap loop on every miss), and a once-a-second budget cannot be shared through the 5 s
-recheck holds use. So with N replicas sharing one egress address, set each budget to 1/N of the
-upstream's figure (the protocol defaults assume one). What the upstream itself says is shared:
-its fields and 429s start holds, which go through the metadata store as above, so an over-budget
-fleet is stopped by the first refusal any replica sees.
+*Budgets across replicas* (`fetch/upstream/budget/shared.rs`). Replicas sharing a metadata store
+count a budget's `requests` per `window` together, so N replicas behind one egress address send
+the upstream's figure between them, not N times it; each budget is configured as the upstream
+publishes it. The store keeps the count (`MetadataStore::take_budget`; PostgreSQL: the
+`budget_slots` table and the `budget_take` function, one statement under an advisory lock of the
+budget's own, slots by the database server's clock, so the replicas' clocks need not agree), in
+the same 32 slots a replica counts in. A replica does not ask it per request: it takes a lease of
+up to 16 requests at once (at most a 64th of the limit; twice what it sent of its last lease once
+that ran out, one to start, so a quiet replica takes one), counted in the store's current slot,
+and sends them before that slot ends. One store round trip per lease, not per request; the
+budget's lease in a replica is asked for by one request at a time, and the others wait for it.
+
+The bound: the fleet never sends more than the limit in any span of the window, as one process
+would not, since each leased request is counted in the slot it is sent in. What batching costs is
+the other way: requests a replica leased and did not send before the slot ended were counted and
+not sent, at most 15 per replica per slot, so a fleet at the edge of its budget may send up to
+R × 15 fewer in a slot than the limit (R replicas), and less when a quiet replica takes small
+leases. Each replica also counts its own requests in its own window as before, which is all a
+single node does: redb (`exclusive`) does not share budgets (`take_budget` answers `None`, the
+default for a store), and they cost no store call.
+
+A store that fails, or does not answer within 1 s, is not asked again for 5 s, and meanwhile each
+replica counts in its own process alone (fail open, warned at most once a minute): a fleet may
+then send up to R times a budget. Holding instead would stop every miss of a budgeted upstream
+because of the store, while the upstream may have room; and a store that does not answer stops
+little else (entries are not recorded either), so the fleet is short-lived there. What the
+upstream itself says stays shared as long as the store answers: its fields and 429s start holds,
+which go through the metadata store as above, and a replica's own hold stops it at once
+regardless. `concurrent` is counted in each replica alone (a request holds its slot for as long
+as its body takes; a shared count would need a release per request and a lease that expires with
+a lost replica): with R replicas, up to R × `concurrent` at once, so set it to the upstream's
+figure divided by R where that matters (Packagist's 10 at once is the one default).
 
 *An identifying `User-Agent`.* Packagist asks for one with contact details
 ([API](https://packagist.org/apidoc)). `fetch.user_agent_suffix` (default
@@ -990,17 +1026,31 @@ Content-addressed: every object is stored once under its SHA-256, whichever cach
 | `memory()` | The bytes the store keeps for itself (upload buffers), set aside from the memory cap (default none). |
 | `space()` | Its room: the size of what holds it and what it can still write, for the sweep short of room (*Eviction*). Default: unknown (S3; `[eviction] capacity` stands in). |
 
-A store checks every body against its digest and size, and an object appears whole or not at all:
-never during a put, nor after one fails or is cancelled.
+A store checks every body against its size, and an object appears whole or not at all: never
+during a put, nor after one fails or is cancelled. It does not hash the body: the core verified
+the digest once, as the bytes arrived, and calls `put` only with verified bytes (*Verify once*,
+below). A backend that checks the digest for free may refuse a mismatch (S3 checks a single put
+against the payload hash it is signed with, below).
+
+**Verify once.** A cold fill hashes each byte once, in the core while it downloads. The stores
+used to hash again (the filesystem's put, the S3 store's put) and S3's request signing a third
+time (`object_store` signs a body by its SHA-256): SHA-256 was over a third of a cold fill's CPU on
+S3. Now the filesystem store only counts; the S3 store signs a single `PutObject` with the digest
+itself and sends multipart parts over TLS unsigned (*S3*, *Puts*). Measured with
+[tests/load/s3-fill.sh](../tests/load/s3-fill.sh) (one host, RustFS 1.0.6, four 1 GiB cold fills
+in parts of 16 MiB, three runs each): the process's CPU per GB fell from 4.9 to 5.5 s to 3.6 to
+3.8 s over TLS, where SHA-256 went from 39% of the samples (26% `sha2`, the core's pass and the
+store's; 13% AWS-LC, the signing) to 18% (the core's pass alone), and from 4.7 to 4.9 s to 4.0 s
+over plain HTTP, where the parts are still signed by their hash.
 
 The hash is known only at the end of a download, so every fetch spools to local disk first (the
 spool is also what waiting clients read). Then:
 
 - **Filesystem** (first, `cachedaddy-blob-fs`): objects at `<path>/sha256/ab/cd/<hex>`. A put
-  streams into a file in the store's own temporary directory, `<path>/tmp/<id>/`, hashing as it
-  goes; checks size and digest; fsyncs the file; renames it into place, atomic on one
-  filesystem; and fsyncs the directories whose entries changed. A failed, mismatched or
-  cancelled put removes its temporary file. Each open store holds an exclusive lock on
+  streams into a file in the store's own temporary directory, `<path>/tmp/<id>/`; checks its
+  size; fsyncs the file; renames it into place, atomic on one filesystem; and fsyncs the
+  directories whose entries changed. A failed, short or long or cancelled put removes its
+  temporary file. Each open store holds an exclusive lock on
   `<path>/tmp/<id>.lock`; opening a store removes every temporary directory whose lock no process
   holds, so a crash leaves nothing for long, while a running process's puts (the old process
   during a binary upgrade) are left alone. `get` seeks to the range's start and streams 64 KiB
@@ -1028,10 +1078,19 @@ needs:
 - **Puts.** The core calls `put` once the body is in the spool and verified, with a stream that
   reads it back. A put asks `HeadObject` first: an object already there with the same size is a
   no-op, which makes puts idempotent without conditional writes (another size is refused). A
-  body up to `part_size` is read into memory, checked against its size and digest, and sent in
-  one `PutObject`. A larger one is a multipart upload (`WriteMultipart`) in parts of
-  `part_size`, one part sending while the next fills, hashed as it is read; it is completed only
-  once the whole body has the right size and digest, and aborted otherwise. A body longer than
+  body up to `part_size` is read into memory, checked against its size, and sent in one
+  `PutObject` signed with the blob's digest as its payload hash (`x-amz-content-sha256`), built
+  and signed by the store with `object_store`'s signer, since `object_store` hashes every body it
+  signs and takes no digest: nothing hashes it here, and S3 refuses a body that does not hash to
+  it (`XAmzContentSHA256Mismatch`, which RustFS and RGW enforce too), over plain HTTP as well. It
+  is retried as `object_store` retries a put. A larger one is a multipart upload
+  (`WriteMultipart`) in parts of `part_size`, one part sending while the next fills; it is
+  completed only once the whole body has the right size, and aborted otherwise. A part needs its
+  own payload hash to be signed, which no hash of the whole blob gives: over TLS the parts go as
+  `UNSIGNED-PAYLOAD` (S3 allows it; TLS keeps them from being changed on the way, and the core
+  verified the bytes), and over plain HTTP each part is signed by its SHA-256, a second pass over
+  the bytes that is what protects them there. (Per-part hashes taken during the download would be
+  a second pass too, and streaming `aws-chunked` signatures hash every chunk.) A body longer than
   its size is refused at the chunk that makes it so. An object above 10,000 parts' worth gets
   parts of `size / 10000`, rounded up to a MiB. S3 shows an object only once `PutObject` or
   `CompleteMultipartUpload` succeeds, so no partial object is ever visible. A put dropped part
@@ -1190,7 +1249,8 @@ the flexible checksum headers (`x-amz-checksum-crc32`, `-crc64nvme`, `-sha256`,
 `x-amz-checksum-algorithm` on `CreateMultipartUpload`) are neither checked nor stored (a wrong
 CRC32 is accepted, `GetObjectAttributes` returns an empty `Checksum`) on this endpoint; whether
 the proxy or RGW drops them was not settled (user metadata headers do pass through it).
-`object_store` 0.14 sends none of them, and the store's own SHA-256 is what verifies a body.
+`object_store` 0.14 sends none of them; the core's SHA-256 is what verifies a body, and a single
+put's payload hash (the digest) lets the server check it again.
 
 **End to end** ([tests/e2e/s3-rgw.sh](../tests/e2e/README.md), redb metadata, the single-node
 default): `npm install` of the e2e project (365 packages) cold in 183 to 191 s with 612
@@ -1466,7 +1526,14 @@ touching the store. The store mostly sees misses and periodic flushes. It is an 
 by the memory cap (see *The fetcher*); an entry evicted from it is still in the store. The order is
 approximate: a use of an entry already among the newest quarter of the order leaves it in place,
 so a hot entry costs no reordering, and it can then go before at most that quarter of the index,
-never before the older rest. A hit shares the index's copy of an entry rather than copying it.
+never before the older rest. A hit shares the index's copy of an entry rather than copying it,
+and the response fields its hits send: made on the entry's first hit (the stored fields parsed,
+the core's own taken out, then `ETag`, `Last-Modified`, `Accept-Ranges` and `Content-Length`,
+in the order they always went out), kept with the entry (one copy for a plan that rewrites it,
+whose `ETag` is the digest's, one for a plan that does not), and copied by each hit, which sets
+only what changes with time or with the request: `Cache-Control` (the protocol's, for what is
+left of the entry's freshness), a stale answer's `Warning`, a range's length. The memory cap
+counts an entry's stored fields twice for it.
 
 **Touches.** Last-used times are collected in memory and flushed in one batch every 60 s
 (`[touches] interval`), and at shutdown. A crash loses at most one interval of touches, which
@@ -6678,7 +6745,7 @@ on one network segment (`tests/e2e/ipv6.sh`):
 
 | Signal | Default | When configured |
 |---|---|---|
-| Logs | JSON (or pretty) to stdout, one access line per request with trace id (`[log] access = false` leaves them out) | OTLP logs; Loki: the server's own lines at the exporter's level, and only failed requests' access lines unless its `access` says more (see *Exporters*) |
+| Logs | JSON (or pretty) to stdout, one access line per request with trace id at `info`, fewer below it (see *Log levels*; `[log] access = false` leaves them out) | OTLP logs; Loki: the server's own lines at the exporter's level, and only failed requests' access lines unless its `access` says more (see *Exporters*) |
 | Metrics | Prometheus `/metrics`; JSON stats API | OTLP metrics |
 | Traces | off | OTLP, sampling configurable; W3C context sent upstream |
 | Errors | logged | Sentry, with module, upstream and trace id; panics caught |
@@ -6800,8 +6867,8 @@ fresh one.
 
 | Mode | What it emits |
 |---|---|
-| `error` | failures that lose work or refuse a request: a request that failed, a store or upstream that cannot be used, a panic |
-| `warning` (or `warn`) | also what an operator should look at though serving goes on: a refused reload, a failed export, a full disk, a changed log level |
+| `error` | failures that lose work or refuse a request: a request that failed (its access line too), a store or upstream that cannot be used, a panic |
+| `warning` (or `warn`) | also what an operator should look at though serving goes on: a refused request's access line (a 4xx), a refused reload, a failed export, a full disk, a changed log level |
 | `info` (default) | also the access line of every request (target `cachedaddy::access`) and the process's life: starting, listening, reloads, draining |
 | `debug` | also detail for finding a problem: connections closed early or refused by an allowlist, fetches streamed between replicas, an admin request allowed |
 
@@ -6809,9 +6876,24 @@ fresh one.
 advanced form (`warn,cachedaddy::access=info` keeps the access lines at `warning`); a bare word
 that is not a mode is refused, since it is more often a misspelt mode than a target.
 
-The access lines are `info`, so `warning` and `error` leave them off stdout; `[log] access = false`
-leaves them off at every level. Exporters see what the process's level passes, then filter by
-their own `level` and `access` (see *Exporters*): at `warning`, no access line reaches them.
+**Access lines follow the level.** They are `info` lines, but against a level below `info` each
+counts at the level its status gives:
+
+| Request | Counts at | Its line at `error` | `warning` | `info`, `debug` |
+|---|---|---|---|---|
+| failed: a 5xx, a client that left before the response head (`client_gone`), a body that did not go out whole (`complete` false), or `result` `error` | `error` | yes | yes | yes |
+| refused: any other 4xx (a 404, a 401 challenge, a 403, a 429) | `warning` | no | yes | yes |
+| anything else (a 2xx, a 304, a 3xx) | `info` | no | no | yes |
+
+"Failed" is defined once, in the core, and is the same test an exporter's `access = "errors"`
+ships by. `[log] access = false` leaves every access line off stdout at every level. Filter
+directives (the advanced form) decide for themselves: `warn,cachedaddy::access=info` keeps every
+access line, `info,cachedaddy::access=warn` none. Exporters see what the process's level passes,
+then weigh each access line the same way against their own `level`, then by their `access` (see
+*Exporters*): an exporter at `warning` with the default `access = "errors"` ships the failed
+requests' lines. The level filter cannot see a status, so below `info` it passes the access lines'
+call site and one filter shared by stdout and the exporters weighs each line by its fields; at
+`info` and `debug` that costs one comparison per line, with nothing allocated.
 
 **Changing it while running.** `serve --log-level` overrides the configuration, on every reload
 too. A reload (SIGHUP) applies a changed `[log] level`. `POST /log-level?level=debug&for=10m` on the
@@ -6848,8 +6930,8 @@ so every exporter runs on one bounded path (R37):
 
 - **Collection.** A `tracing` layer beside the stdout one turns events into log records and the
   core's own spans (target `cachedaddy::span`) into span records; it sees what `[log] level`
-  passes (the access lines too, whatever `[log] access` says: each exporter's own `access`
-  chooses them, below). Spans are never created unless an exporter is configured, and never reach
+  passes (the access lines too, whatever `[log] access` says: each exporter's own `level` and
+  `access` choose them, below). Spans are never created unless an exporter is configured, and never reach
   stdout, whose lines stay as they are. Metrics come from an OpenTelemetry periodic reader per
   exporter that takes them, on the same instruments as `/metrics`, cumulative, at the exporter's
   interval. The layer and the readers only `try_send` into the exporter's queue for that signal;
@@ -6870,8 +6952,10 @@ so every exporter runs on one bounded path (R37):
   id, before it formats a field or allocates a record: a line no exporter ships costs a few
   comparisons. Each line an exporter's `access` leaves out is counted in
   `cachedaddy.exporter.access_filtered` (by `exporter`), so its operators see what they are not
-  shipping. Every other line follows the exporter's level alone; stdout keeps every access line
-  unless `[log] access = false`.
+  shipping. Before its `access`, an exporter's `level` weighs an access line as the process's
+  does (*Log levels*): at `warning` it takes the failed and refused requests' lines, at `error`
+  the failed ones'; a line its level leaves out is not counted. Every other line follows the
+  exporter's level alone.
 - **Sending.** One task per exporter and signal takes up to `batch_size` records, or what has
   arrived after `batch_interval`, has the plugin encode them, and posts each push with the core's
   own HTTP client (rustls, the Mozilla roots plus `ca_file`; HTTP/2 by prior knowledge or ALPN
@@ -7275,7 +7359,7 @@ secrets as `"<redacted>"` (or `"<redacted, read from /path>"`, see *Secrets from
 
 | Section | Keys |
 |---|---|
-| `[log]` | `format`: `json` (default) or `pretty`, overridden by `serve --log-format`; `level`: a mode, `debug`, `info` (default), `warning` (or `warn`) or `error` (`trace` too, for developers), or as an advanced use `tracing` filter directives (`info,cachedaddy::fetch=debug`); overridden by `serve --log-level`, applied by a reload, and changed for a while by `POST /log-level` (see *Log levels*); `access` (default `true`): whether stdout gets the access lines when the level shows them (exporters choose theirs with their own `access`) |
+| `[log]` | `format`: `json` (default) or `pretty`, overridden by `serve --log-format`; `level`: a mode, `debug`, `info` (default), `warning` (or `warn`) or `error` (`trace` too, for developers), or as an advanced use `tracing` filter directives (`info,cachedaddy::fetch=debug`); overridden by `serve --log-level`, applied by a reload, and changed for a while by `POST /log-level` (see *Log levels*); `access` (default `true`): whether stdout gets the access lines the level shows: every one at `info` and `debug`, the failed and refused (4xx) requests' at `warning`, the failed ones' at `error` (see *Log levels*; exporters choose theirs with their own `level` and `access`) |
 | `[limits]` | `memory`: the memory cap (default `1GiB`); `max_size`: the global storage budget (optional) |
 | `[admin]` | `address` (default `127.0.0.1:9464`, local only); `allow`; `auth` (`[[auth]]` names: credentials for all but the probes) and `auth_failures` (as a listener's). Serves `/livez`, `/readyz`, `/startupz`, `/metrics`, `/stats`, `/stats/top`, `/openapi.json`, `/openapi`, and with `auth` `POST /purge` and `POST /log-level`; never a client listener's address |
 | `[docs]` | `llms_txt` (default `true`): `/llms.txt` on the client listeners; `openapi` (default `true`): `/openapi.json` and `/openapi` on the client listeners and the admin listener. See *Self-description* |
@@ -8372,8 +8456,10 @@ behind features; conformance suites are one crate every plugin's tests use.
   the fetcher, the server, JSON access lines through the log writer thread, the metrics) with a
   fake upstream inside the process, on one current-thread runtime, and drives it over one kept-alive
   plain HTTP/1.1 connection on loopback: a warm hit of a 10 KiB entry (its body read onto its head),
-  of a 4 MiB one (`sendfile`, two windows), and a cold fill of a new 1 MiB object, hashed while it
-  streams and committed. Valgrind's Cachegrind counts every instruction of the process, in every
+  the same with a typical client's request fields and an entry holding a typical upstream's fields
+  (what costs more with each field: parsing, the router's copy, the response's head; the bare one
+  has none), a warm hit of a 4 MiB entry (`sendfile`, two windows), and a cold fill of a new 1 MiB
+  object, hashed while it streams and committed. Valgrind's Cachegrind counts every instruction of the process, in every
   thread, on a simulated CPU, so the count does not move with the host's load and needs no hardware
   counter (GitHub's hosted runners expose none, so `perf stat -e instructions:u`, which
   `tests/load/pinned.sh` uses on a lab host, cannot run there). Setup is left out by difference:
@@ -8391,7 +8477,9 @@ behind features; conformance suites are one crate every plugin's tests use.
   instructions, per large hit 74,966 to 75,516, per fill 116,610,602 to 116,639,915 (beside
   SHA-256, 4,289,011 to 4,309,440); at most 0.75% apart (what is left varies with the time a run
   takes: the `date` field formatted once a second, the runtime's timer wheel). The 2% threshold is
-  nearly three times that. A large hit costs what a small one does, as `sendfile` should make it;
+  nearly three times that. The counts differ between CPUs (the C library picks its copy and
+  string routines by what the CPU offers), which is why the base is counted in the same job as
+  the head, never against numbers from another machine. A large hit costs what a small one does, as `sendfile` should make it;
   a fill is 116.6 million, 112.3 million of it SHA-256, since the filesystem store hashes each blob
   again as it writes it, to check its digest.
   CI's `insn` job runs it on every pull request that touches a crate the bench links (by `cargo

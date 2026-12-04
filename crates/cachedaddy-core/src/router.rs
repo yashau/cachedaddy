@@ -681,7 +681,11 @@ fn failure(route: &Route, error: &Error, not_found: &'static str, record: &Recor
 
 /// The client's header fields; a value that is not UTF-8 is dropped.
 fn headers(map: &HeaderMap) -> Headers {
-    let mut headers = Headers::new();
+    let bytes = map
+        .iter()
+        .map(|(name, value)| name.as_str().len() + value.len())
+        .sum();
+    let mut headers = Headers::with_capacity(map.len(), bytes);
     for (name, value) in map {
         if let Ok(value) = std::str::from_utf8(value.as_bytes()) {
             headers.append(name.as_str(), value);
@@ -699,9 +703,12 @@ struct TraceContext {
     sampled: Option<bool>,
 }
 
+/// Looked up by name, not by a string parsed into one on each request.
+static TRACEPARENT: http::HeaderName = http::HeaderName::from_static("traceparent");
+
 fn trace_context(headers: &HeaderMap) -> TraceContext {
     let given = headers
-        .get("traceparent")
+        .get(&TRACEPARENT)
         .and_then(|v| v.to_str().ok())
         .and_then(|value| {
             let mut fields = value.split('-');

@@ -898,7 +898,15 @@ impl Inner {
                 continue;
             }
             let Some(mut response) = self
-                .serve_entry(route, &request, &plan, &at, &entry, None, pin)
+                .serve_entry(
+                    route,
+                    &request,
+                    &plan,
+                    &at,
+                    (&entry, Some(&entry)),
+                    None,
+                    pin,
+                )
                 .await?
             else {
                 self.memory.remove(&at);

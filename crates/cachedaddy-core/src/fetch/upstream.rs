@@ -587,10 +587,14 @@ impl Client {
         }
     }
 
-    /// The client, keeping its holds on upstream origins in `holds` (shared through the
-    /// metadata store) rather than in this process alone.
-    pub(crate) fn with_holds(self, holds: Holds) -> Self {
-        Self { holds, ..self }
+    /// The client, sharing its holds on upstream origins and its request budgets with the other
+    /// replicas through `metadata`, rather than keeping them in this process alone.
+    pub(crate) fn shared_through(self, metadata: &Arc<dyn cachedaddy_api::MetadataStore>) -> Self {
+        Self {
+            holds: Holds::new(Some(Arc::clone(metadata))),
+            budgets: Budgets::shared(Arc::clone(metadata)),
+            ..self
+        }
     }
 
     fn pools(&self, connect_timeout: Duration, guard: Option<Guard>, kx: KeyExchange) -> Pools {
