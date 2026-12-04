@@ -10,14 +10,10 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::task::{Context, Poll};
 use std::time::{Duration, SystemTime};
 
-use bytes::{Bytes, BytesMut};
-use cachedaddy_api::{
-    Challenge, Document, Headers, HumanDuration, Method, Protocol, Secret, Stream, Token,
-    UpstreamRequest, Validators,
-};
+use bytes::Bytes;
+use cachedaddy_api::{HumanDuration, Secret, UpstreamRequest, Validators};
 use cachedaddy_tls::Observed;
 use http::{HeaderMap, HeaderName, HeaderValue, StatusCode, Uri, header};
-use http_body::Body as _;
 use http_body_util::Full;
 use hyper::body::Incoming;
 use hyper_rustls::HttpsConnector;
@@ -26,19 +22,19 @@ use hyper_util::client::legacy::connect::{Connected, Connection};
 use hyper_util::rt::{TokioExecutor, TokioTimer};
 use opentelemetry::KeyValue;
 use tokio::sync::OwnedSemaphorePermit;
-use tokio::time::{Instant, Sleep};
+use tokio::time::Instant;
 use tracing::Instrument as _;
 use tracing::field::Empty;
 
 use self::budget::Budgets;
 use self::dial::{Dialer, Guard};
 use self::ratelimit::Signal;
+use super::Warned;
 use super::hold::{self, Holds};
 use super::hygiene::stripped;
-use super::{Warned, attributes};
 use crate::metrics::CacheMetrics;
 use crate::route::Route;
-use crate::settings::{KeyExchange, Timeouts, host_matches};
+use crate::settings::{KeyExchange, Timeouts};
 use crate::telemetry::{self, SPANS};
 
 /// The most of a token endpoint's answer the core reads.
@@ -297,139 +293,6 @@ impl std::fmt::Debug for Client {
     }
 }
 
-/// The origin of a URL: scheme, host and port, compared to decide where credentials go.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct Origin {
-    scheme: String,
-    host: String,
-    port: u16,
-}
-
-/// A URI's host without the brackets of an IPv6 literal: what `server.address` and the
-/// origin hold.
-fn unbracketed(host: &str) -> &str {
-    host.strip_prefix('[')
-        .and_then(|rest| rest.strip_suffix(']'))
-        .unwrap_or(host)
-}
-
-fn origin(uri: &Uri) -> Option<Origin> {
-    let scheme = uri.scheme_str()?.to_ascii_lowercase();
-    let default = match scheme.as_str() {
-        "http" => 80,
-        "https" => 443,
-        _ => return None,
-    };
-    let host = unbracketed(uri.host()?);
-    // An IP address in its canonical form, so two spellings of one address are one origin.
-    let host = host
-        .parse::<std::net::IpAddr>()
-        .map_or_else(|_| host.to_ascii_lowercase(), |address| address.to_string());
-    Some(Origin {
-        host,
-        port: uri.port_u16().unwrap_or(default),
-        scheme,
-    })
-}
-
-/// `location` resolved against `base` (RFC 3986, enough for redirects: absolute, scheme-relative,
-/// absolute-path and relative-path references).
-fn resolve(base: &Uri, location: &str) -> Option<Uri> {
-    if location.contains("://") {
-        return location.parse().ok();
-    }
-    let scheme = base.scheme_str()?;
-    let authority = base.authority()?.as_str();
-    let text = if let Some(rest) = location.strip_prefix("//") {
-        format!("{scheme}://{rest}")
-    } else if location.starts_with('/') {
-        format!("{scheme}://{authority}{location}")
-    } else {
-        let path = base.path();
-        let dir = &path[..=path.rfind('/').unwrap_or(0)];
-        format!("{scheme}://{authority}{dir}{location}")
-    };
-    text.parse().ok()
-}
-
-/// The first challenge of a `WWW-Authenticate` value.
-pub(crate) fn parse_challenge(value: &str) -> Option<Challenge> {
-    let value = value.trim();
-    let (scheme, mut rest) = value.split_once(' ').unwrap_or((value, ""));
-    if scheme.is_empty() {
-        return None;
-    }
-    let mut params = Vec::new();
-    loop {
-        rest = rest.trim_start_matches([' ', ',']);
-        if rest.is_empty() {
-            break;
-        }
-        let (name, after) = rest.split_once('=')?;
-        let name = name.trim().to_ascii_lowercase();
-        let (value, after) = if let Some(quoted) = after.strip_prefix('"') {
-            let mut value = String::new();
-            let mut chars = quoted.char_indices();
-            let mut end = None;
-            while let Some((i, c)) = chars.next() {
-                match c {
-                    '\\' => {
-                        if let Some((_, escaped)) = chars.next() {
-                            value.push(escaped);
-                        }
-                    }
-                    '"' => {
-                        end = Some(i + 1);
-                        break;
-                    }
-                    c => value.push(c),
-                }
-            }
-            (value, &quoted[end?..])
-        } else {
-            let end = after.find(',').unwrap_or(after.len());
-            (after[..end].trim().to_owned(), &after[end..])
-        };
-        // A second challenge starts here (`, Basic realm=...`): only the first is read.
-        if name.contains(' ') {
-            break;
-        }
-        params.push((name, value));
-        rest = after;
-    }
-    Some(Challenge {
-        scheme: scheme.to_ascii_lowercase(),
-        params,
-    })
-}
-
-fn method(method: Method) -> http::Method {
-    match method {
-        Method::Get => http::Method::GET,
-        Method::Head => http::Method::HEAD,
-        Method::Post => http::Method::POST,
-        Method::Put => http::Method::PUT,
-    }
-}
-
-/// The method and body the hop after a redirect of `status` sends: a 303, and a 301 or 302 of a
-/// POST unless the protocol's client keeps it ([`Protocol::redirect_keeps_post`]), continue as
-/// a GET without a body.
-fn as_redirected(call: &Call<'_>, status: StatusCode, verb: &mut http::Method, body: &mut Bytes) {
-    let status = status.as_u16();
-    let historical = matches!(status, 301 | 302)
-        && *verb == http::Method::POST
-        && !call.route.protocol.redirect_keeps_post(call.request);
-    if status == 303 || historical {
-        *verb = http::Method::GET;
-        *body = Bytes::new();
-    }
-}
-
-fn is_redirect(status: StatusCode) -> bool {
-    matches!(status.as_u16(), 301 | 302 | 303 | 307 | 308)
-}
-
 /// The fields of one hop: the protocol's, less what hygiene strips, then the core's own.
 fn outgoing_headers(route: &Route, request: &UpstreamRequest, extra: &Extra<'_>) -> HeaderMap {
     let mut headers = HeaderMap::new();
@@ -500,56 +363,6 @@ fn outgoing_headers(route: &Route, request: &UpstreamRequest, extra: &Extra<'_>)
         headers.insert(header::AUTHORIZATION, value);
     }
     headers
-}
-
-/// Where a redirect from `uri` (of origin `here`, on a request to `home`) to `location` leads,
-/// if it may be followed: an HTTP or HTTPS URL, never from HTTPS to plain HTTP, on the upstream's
-/// own host, one of `fetch.redirect_hosts` or one of the protocol's for this upstream
-/// ([`Protocol::redirect_hosts`]).
-fn follow(
-    uri: &Uri,
-    here: &Origin,
-    home: &Origin,
-    location: &str,
-    fetch: &crate::settings::Fetch,
-    protocol_hosts: &[String],
-) -> Result<Uri, Unfollowed> {
-    let next = resolve(uri, location).ok_or_else(|| {
-        Unfollowed::Refused(format!("a redirect to an unreadable location {location:?}"))
-    })?;
-    let target = origin(&next)
-        .ok_or_else(|| Unfollowed::Refused(format!("a redirect to a non-HTTP URL {location:?}")))?;
-    if here.scheme == "https" && target.scheme != "https" {
-        return Err(Unfollowed::Refused(format!(
-            "a redirect from HTTPS to plain HTTP ({next})"
-        )));
-    }
-    if target.host != home.host
-        && !fetch.redirect_allowed(&target.host)
-        && !host_matches(protocol_hosts, &target.host)
-    {
-        return Err(Unfollowed::Host(target.host));
-    }
-    Ok(next)
-}
-
-/// Why a redirect is not followed.
-#[derive(Debug)]
-enum Unfollowed {
-    /// An unreadable or non-HTTP location, or a downgrade to plain HTTP.
-    Refused(String),
-    /// To a host that is neither the upstream's own, nor in `fetch.redirect_hosts`, nor one of
-    /// the protocol's for the upstream: one the operator may mean to allow.
-    Host(String),
-}
-
-/// The key a token is held under for a [`Protocol::token_scope`]: the cache, the upstream's
-/// origin and the scope.
-fn scope_key(route: &Route, home: &Origin, scope: &str) -> String {
-    format!(
-        "{}\n{}://{}:{}\n{scope}",
-        route.name, home.scheme, home.host, home.port
-    )
 }
 
 /// What a hop sends besides the protocol's fields.
@@ -740,28 +553,6 @@ impl Client {
         answer
     }
 
-    /// A redirect from `from` to `host` was refused for its host: counted, and warned of at
-    /// most once a minute per cache and host, naming the setting that would allow it. The
-    /// client's 502 says it too, but clients rarely show a body (zypper: "temporarily
-    /// unaccessible"), so without this an operator would see nothing on the server.
-    fn redirect_refused(&self, route: &Route, from: &Uri, host: &str) {
-        self.metrics
-            .upstream
-            .redirects_refused
-            .add(1, &attributes(route));
-        let Some(suppressed) = self.refused.due(route.name.as_str(), host) else {
-            return;
-        };
-        tracing::warn!(
-            cache = %route.name,
-            host,
-            from = from.host().unwrap_or_default(),
-            suppressed,
-            "a redirect to a host this cache may not reach was refused (the client got 502); \
-             add the host to the cache's fetch.redirect_hosts to follow it"
-        );
-    }
-
     /// One logical request: redirects followed, a bearer challenge answered once.
     #[expect(
         clippy::too_many_lines,
@@ -913,10 +704,6 @@ impl Client {
             answer.rate = rate;
             return Ok(answer);
         }
-    }
-
-    fn tokens(&self) -> std::sync::MutexGuard<'_, HashMap<String, (Secret, Instant)>> {
-        self.tokens.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Counts an upstream call that failed (no connection, no answer, a 5xx) in the stats
@@ -1124,412 +911,22 @@ impl Client {
             slot: None,
         })
     }
-
-    /// The token for `challenge` to `upstream`, and until when it is held: from the cache of
-    /// tokens (unless `fresh`) or the protocol's token flow; `None` if the protocol does not
-    /// answer this challenge.
-    async fn token(
-        &self,
-        route: &Route,
-        upstream: &UpstreamRequest,
-        challenge: &Challenge,
-        fresh: bool,
-    ) -> Result<Option<(Secret, Option<Instant>)>, Failure> {
-        let protocol: &dyn Protocol = route.protocol.as_ref();
-        let Some(token_request) = protocol.token_request(upstream, challenge) else {
-            return Ok(None);
-        };
-        let key = format!("{}\n{:?}", route.name, challenge.params);
-        if !fresh
-            && let Some((token, until)) = self
-                .tokens
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .get(&key)
-            && *until > Instant::now()
-        {
-            return Ok(Some((token.clone(), Some(*until))));
-        }
-        let request = &token_request.request;
-        let uri: Uri = request.url.parse().map_err(|_| {
-            Failure::Refused(format!("a token URL that is not one: {}", request.url))
-        })?;
-        let Some(realm) = origin(&uri) else {
-            return Err(Failure::Refused(format!(
-                "a token URL that is not http or https: {}",
-                request.url
-            )));
-        };
-        // The realm is the upstream's to choose: one on another host reaches no private
-        // address unless `fetch.redirect_private` allows it, as a redirect would (SSRF).
-        let guarded = upstream
-            .url
-            .parse::<Uri>()
-            .ok()
-            .and_then(|uri| origin(&uri))
-            .is_none_or(|home| home.host != realm.host);
-        let extra = Extra {
-            credentials: token_request.credentials,
-            validators: None,
-            bearer: None,
-            authorization: token_request.authorization.as_ref(),
-            accept_encoding: "identity",
-            range: None,
-            // A token is the cache's, whichever request needed it.
-            group: None,
-        };
-        let answer = self
-            .hop(
-                route,
-                request,
-                &method(request.method),
-                &uri,
-                &Bytes::new(),
-                &extra,
-                guarded,
-            )
-            .await?;
-        if answer.status != StatusCode::OK {
-            return Err(Failure::Refused(format!(
-                "the token endpoint answered {}",
-                answer.status
-            )));
-        }
-        let mut headers = Headers::new();
-        for (name, value) in &answer.headers {
-            if let Ok(value) = value.to_str() {
-                headers.append(name.as_str(), value);
-            }
-        }
-        let body = answer
-            .read_whole(MAX_TOKEN_ANSWER, &self.metrics)
-            .await
-            .map_err(|error| Failure::Unreachable(format!("the token answer: {error}")))?;
-        let Token { value, expires_in } = protocol
-            .token(Document { headers, body })
-            .map_err(|error| Failure::Refused(format!("the token answer: {error}")))?;
-        // Kept until a tenth of its life (at most a minute) before it lapses.
-        let until = expires_in.and_then(|lifetime| {
-            let margin = (lifetime / 10).min(Duration::from_secs(60));
-            Instant::now().checked_add(lifetime.saturating_sub(margin))
-        });
-        if let Some(until) = until {
-            self.tokens
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .insert(key, (value.clone(), until));
-        }
-        Ok(Some((value, until)))
-    }
-
-    /// The token held for a scope key, if it has not lapsed.
-    fn held(&self, key: &str) -> Option<Secret> {
-        let tokens = self.tokens.lock().unwrap_or_else(PoisonError::into_inner);
-        let (token, until) = tokens.get(key)?;
-        (*until > Instant::now()).then(|| token.clone())
-    }
 }
 
-impl Answer {
-    /// The body as a stream of chunks: each must arrive within its upstream's `read_timeout`; received bytes
-    /// are counted; the call's duration is recorded when it ends.
-    pub(crate) fn into_stream(self, metrics: &CacheMetrics) -> Upstream {
-        let read_timeout = self.read_timeout;
-        // The cache, for the stats history: the fourth attribute (see `exchange`).
-        let cache = self
-            .attributes
-            .get(3)
-            .map_or_else(String::new, |kv| kv.value.as_str().into_owned());
-        Upstream {
-            cache,
-            group: self.group,
-            bytes: 0,
-            counted: false,
-            body: self.body,
-            read_timeout,
-            sleep: Box::pin(tokio::time::sleep(read_timeout)),
-            metrics: metrics.clone(),
-            attributes: self.attributes,
-            started: self.started,
-            recorded: self.recorded,
-            done: false,
-            limit: None,
-            slot: self.slot,
-        }
-    }
-
-    /// The whole body, refused past `limit` bytes.
-    pub(crate) async fn read_whole(
-        self,
-        limit: usize,
-        metrics: &CacheMetrics,
-    ) -> io::Result<Bytes> {
-        let mut stream = self.into_stream(metrics);
-        let mut all = BytesMut::new();
-        while let Some(chunk) = std::future::poll_fn(|cx| Pin::new(&mut stream).poll_next(cx)).await
-        {
-            let chunk = chunk?;
-            if all.len() + chunk.len() > limit {
-                return Err(io::Error::other(format!(
-                    "the answer is longer than {limit} bytes"
-                )));
-            }
-            all.extend_from_slice(&chunk);
-        }
-        Ok(all.freeze())
-    }
-}
-
-/// An upstream body as a stream of chunks.
-pub(crate) struct Upstream {
-    /// The cache the body is fetched for.
-    cache: String,
-    /// The stats group of the request whose fetch it is.
-    group: Option<String>,
-    /// The body's bytes so far.
-    bytes: u64,
-    /// The stats history has its bytes.
-    counted: bool,
-    body: Incoming,
-    read_timeout: Duration,
-    sleep: Pin<Box<Sleep>>,
-    metrics: CacheMetrics,
-    attributes: Vec<KeyValue>,
-    started: Instant,
-    recorded: bool,
-    done: bool,
-    /// The bytes the reader takes, if it stops before the body's end ([`Upstream::up_to`]).
-    limit: Option<u64>,
-    /// The concurrent slot of the upstream's request budget, given back at the body's end.
-    slot: Option<OwnedSemaphorePermit>,
-}
-
-impl Upstream {
-    /// The body read only to its first `limit` bytes: a chunk running past them is cut there, the
-    /// bytes past them are not counted as received, and the call ends as a success when they
-    /// are in. For the first answer of a parts fetch, the whole object's `200`, of which only
-    /// the first part is used: the rest is asked by range, so what arrived of it with the
-    /// part's last bytes (up to the HTTP client's read buffer, a few hundred KiB) is dropped.
-    pub(crate) fn up_to(mut self, limit: u64) -> Self {
-        self.limit = Some(limit);
-        if self.bytes >= limit {
-            self.end(None);
-        }
-        self
-    }
-
-    /// The reader has all it asked for: the call ends as a success, though its body may run
-    /// on (a part read to its length before the body's end was polled, or the first answer of
-    /// a parts fetch, which is read only to its part's end). Dropped without this before its
-    /// end, the call counts as cancelled.
-    pub(crate) fn finished(&mut self) {
-        self.end(None);
-    }
-
-    fn end(&mut self, error: Option<&'static str>) {
-        self.done = true;
-        self.slot = None;
-        if !std::mem::replace(&mut self.counted, true) {
-            // A body nobody reads any more is no upstream failure.
-            let failed = error.is_some_and(|kind| kind != "cancelled");
-            self.metrics
-                .stats
-                .upstream(&self.cache, self.group.as_deref(), self.bytes, failed);
-        }
-        if self.recorded {
-            return;
-        }
-        self.recorded = true;
-        if let Some(kind) = error {
-            self.attributes.push(KeyValue::new("error.type", kind));
-        }
-        self.metrics
-            .upstream
-            .client_duration
-            .record(self.started.elapsed().as_secs_f64(), &self.attributes);
-    }
-}
-
-impl Drop for Upstream {
-    fn drop(&mut self) {
-        self.end(Some("cancelled"));
-    }
-}
-
-impl Stream for Upstream {
-    type Item = io::Result<Bytes>;
-
-    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        let this = &mut *self;
-        if this.done {
-            return Poll::Ready(None);
-        }
-        loop {
-            match Pin::new(&mut this.body).poll_frame(cx) {
-                Poll::Ready(Some(Ok(frame))) => {
-                    let Ok(mut data) = frame.into_data() else {
-                        // Trailers carry nothing stored.
-                        continue;
-                    };
-                    let deadline = Instant::now() + this.read_timeout;
-                    this.sleep.as_mut().reset(deadline);
-                    if let Some(limit) = this.limit {
-                        let room = limit.saturating_sub(this.bytes);
-                        if data.len() as u64 > room {
-                            data.truncate(usize::try_from(room).unwrap_or(usize::MAX));
-                        }
-                    }
-                    this.metrics
-                        .upstream
-                        .upstream_bytes
-                        .add(data.len() as u64, &this.attributes[3..5]);
-                    this.bytes += data.len() as u64;
-                    if this.limit.is_some_and(|limit| this.bytes >= limit) {
-                        this.end(None);
-                    }
-                    return Poll::Ready(Some(Ok(data)));
-                }
-                Poll::Ready(Some(Err(error))) => {
-                    this.end(Some("body"));
-                    return Poll::Ready(Some(Err(io::Error::other(format!(
-                        "the upstream body failed: {}",
-                        chain(&error)
-                    )))));
-                }
-                Poll::Ready(None) => {
-                    this.end(None);
-                    return Poll::Ready(None);
-                }
-                Poll::Pending => {
-                    if this.sleep.as_mut().poll(cx).is_ready() {
-                        this.end(Some("timeout"));
-                        return Poll::Ready(Some(Err(io::Error::new(
-                            io::ErrorKind::TimedOut,
-                            format!(
-                                "the upstream body sent nothing for {}s",
-                                this.read_timeout.as_secs_f64()
-                            ),
-                        ))));
-                    }
-                    return Poll::Pending;
-                }
-            }
-        }
-    }
-}
-
+mod body;
 mod budget;
 mod dial;
 mod limits;
 pub(crate) mod ratelimit;
+mod redirect;
+mod token;
+
+use redirect::{
+    Origin, Unfollowed, as_redirected, follow, is_redirect, method, origin, unbracketed,
+};
+use token::{parse_challenge, scope_key};
 
 #[cfg(test)]
 mod kx_tests;
 #[cfg(test)]
 mod reuse_tests;
-
-#[cfg(test)]
-mod tests {
-    use http::Uri;
-
-    use super::{follow, origin, parse_challenge, resolve};
-    use crate::settings::Fetch;
-
-    #[test]
-    fn redirects_stay_on_https_and_on_allowed_hosts() {
-        let fetch = Fetch {
-            redirect_hosts: vec!["*.cdn.example".to_owned()],
-            ..Fetch::default()
-        };
-        let base: Uri = "https://registry.example/a".parse().unwrap();
-        let home = origin(&base).unwrap();
-        let check = |location: &str| {
-            follow(&base, &home, &home, location, &fetch, &[]).map(|u| u.to_string())
-        };
-        assert_eq!(check("/b").unwrap(), "https://registry.example/b");
-        assert_eq!(
-            check("https://x.cdn.example/blob").unwrap(),
-            "https://x.cdn.example/blob"
-        );
-        assert!(check("http://registry.example/b").is_err(), "a downgrade");
-        assert!(
-            check("https://cdn.example/blob").is_err(),
-            "the apex is not below itself"
-        );
-        assert!(check("https://elsewhere.example/").is_err());
-        let protocol = ["blobs.example".to_owned(), "*.storage.example".to_owned()];
-        for (location, allowed) in [
-            ("https://blobs.example/x", true),
-            ("https://eu.storage.example/x", true),
-            ("https://elsewhere.example/", false),
-        ] {
-            assert_eq!(
-                follow(&base, &home, &home, location, &fetch, &protocol).is_ok(),
-                allowed,
-                "{location}: the protocol's hosts are merged with fetch.redirect_hosts"
-            );
-        }
-        assert!(check("ftp://registry.example/b").is_err());
-        let plain: Uri = "http://registry.example/a".parse().unwrap();
-        let here = origin(&plain).unwrap();
-        assert!(
-            follow(
-                &plain,
-                &here,
-                &home,
-                "https://registry.example/b",
-                &fetch,
-                &[]
-            )
-            .is_ok(),
-            "an upgrade"
-        );
-    }
-
-    #[test]
-    fn an_ipv6_upstream_is_one_origin_however_its_address_is_spelled() {
-        let base: Uri = "http://[2001:DB8:0::1]:8080/a".parse().unwrap();
-        let home = origin(&base).unwrap();
-        assert_eq!(home.host, "2001:db8::1");
-        let fetch = Fetch {
-            redirect_hosts: vec!["2001:db8::2".to_owned()],
-            ..Fetch::default()
-        };
-        let check = |location: &str| follow(&base, &home, &home, location, &fetch, &[]).is_ok();
-        assert!(check("http://[2001:db8::1]:8080/b"), "the same host");
-        assert!(check("/b"), "a path on the same host");
-        assert!(
-            check("http://[2001:db8:0:0::2]/b"),
-            "a redirect_hosts address"
-        );
-        assert!(!check("http://[2001:db8::3]/b"), "another address");
-    }
-
-    #[test]
-    fn redirect_locations_resolve() {
-        let base: Uri = "https://a.example/x/y?q=1".parse().unwrap();
-        for (location, expected) in [
-            ("https://b.example/z", "https://b.example/z"),
-            ("//c.example/z", "https://c.example/z"),
-            ("/z?w=2", "https://a.example/z?w=2"),
-            ("z", "https://a.example/x/z"),
-        ] {
-            assert_eq!(resolve(&base, location).unwrap().to_string(), expected);
-        }
-    }
-
-    #[test]
-    fn bearer_challenges_parse() {
-        let challenge = parse_challenge(
-            r#"Bearer realm="https://auth.example/token",service="registry.example",scope="repository:a/b:pull""#,
-        )
-        .unwrap();
-        assert_eq!(challenge.scheme, "bearer");
-        assert_eq!(challenge.param("realm"), Some("https://auth.example/token"));
-        assert_eq!(challenge.param("Scope"), Some("repository:a/b:pull"));
-        let quoted = parse_challenge(r#"Bearer realm="a\"b", error=invalid_token"#).unwrap();
-        assert_eq!(quoted.param("realm"), Some("a\"b"));
-        assert_eq!(quoted.param("error"), Some("invalid_token"));
-        assert!(parse_challenge("").is_none());
-    }
-}
