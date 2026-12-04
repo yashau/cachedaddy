@@ -16,6 +16,7 @@ futures-core.workspace = true
 http.workspace = true
 http-body.workspace = true
 http-body-util.workspace = true
+httparse.workspace = true
 httpdate.workspace = true
 hyper = { workspace = true, features = ["client", "http1", "http2", "server"] }
 hyper-rustls = { workspace = true, features = ["http1", "http2", "ring", "tls12"] }
@@ -26,7 +27,7 @@ opentelemetry-prometheus.workspace = true
 opentelemetry_sdk = { workspace = true, features = ["metrics"] }
 prometheus = { workspace = true, features = ["process"] }
 ring.workspace = true
-rustix.workspace = true
+rustix = { workspace = true, features = ["fs"] }
 rustls = { workspace = true, features = ["ring", "std", "tls12"] }
 serde.workspace = true
 serde_json.workspace = true

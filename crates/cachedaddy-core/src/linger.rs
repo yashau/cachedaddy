@@ -84,6 +84,31 @@ impl Linger {
         }
     }
 
+    /// Sends up to `count` bytes of `file` from `*offset` straight from the page cache
+    /// (`sendfile`), moving `offset` past them, once the socket can take some.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn poll_send_file(
+        &mut self,
+        cx: &mut Context<'_>,
+        file: &std::fs::File,
+        offset: &mut u64,
+        count: usize,
+    ) -> Poll<io::Result<usize>> {
+        loop {
+            ready!(self.stream.poll_write_ready(cx))?;
+            let stream = &self.stream;
+            let sent = stream.try_io(tokio::io::Interest::WRITABLE, || {
+                rustix::fs::sendfile(stream, file, Some(&mut *offset), count)
+                    .map_err(io::Error::from)
+            });
+            match sent {
+                // Readiness was stale: `try_io` cleared it, so the next poll waits.
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+                sent => return self.wrote(Poll::Ready(sent)),
+            }
+        }
+    }
+
     fn wrote<T>(&mut self, result: Poll<io::Result<T>>) -> Poll<io::Result<T>> {
         if let Poll::Ready(Ok(_)) = result {
             self.written = std::time::Instant::now();
