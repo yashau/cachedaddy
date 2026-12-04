@@ -943,8 +943,9 @@ impl Tap for Record {
         }
         // Only routed requests name their host and cache: an unknown Host must not mint series.
         if let Some(route) = &self.cache {
-            if let Some(host) = &self.host {
-                attributes.push(KeyValue::new("server.address", host.clone()));
+            // The record is finished once: its host is not needed again.
+            if let Some(host) = self.host.take() {
+                attributes.push(KeyValue::new("server.address", host));
             }
             attributes.extend(route.labels().iter().cloned());
             let cache = &attributes[attributes.len() - 2..];
