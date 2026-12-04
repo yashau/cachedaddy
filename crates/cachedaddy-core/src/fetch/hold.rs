@@ -2,7 +2,7 @@
 //!
 //! An upstream that answers 429 Too Many Requests, or 503 Service Unavailable with a
 //! `Retry-After` (RFC 9110 15.5.20, 15.6.4, 10.2.3), or whose rate-limit fields say nothing is
-//! left ([`super::ratelimit`]), is held: until the hold ends, no request goes to that origin
+//! left ([`super::upstream::ratelimit`]), is held: until the hold ends, no request goes to that origin
 //! (scheme, host and port) from any cache. Stale copies are served meanwhile,
 //! and misses are answered 503 with the `Retry-After` that is left, rather than sending the
 //! origin more of what it refused.
@@ -222,14 +222,15 @@ mod tests {
         );
     }
 
-    /// The hold an answer without rate-limit fields starts ([`crate::fetch::ratelimit::hold`]).
+    /// The hold an answer without rate-limit fields starts ([`crate::fetch::upstream::ratelimit::hold`]).
     fn hold_for(
         status: StatusCode,
         value: Option<&str>,
         now: SystemTime,
         fetch: &Fetch,
     ) -> Option<Duration> {
-        crate::fetch::ratelimit::hold(status, value, None, now, fetch).map(|(hold, _)| hold)
+        crate::fetch::upstream::ratelimit::hold(status, value, None, now, fetch)
+            .map(|(hold, _)| hold)
     }
 
     #[test]

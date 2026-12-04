@@ -30,11 +30,11 @@ use tokio::time::{Instant, Sleep};
 use tracing::Instrument as _;
 use tracing::field::Empty;
 
+use self::budget::Budgets;
 use self::dial::{Dialer, Guard};
-use super::budget::Budgets;
+use self::ratelimit::Signal;
 use super::hold::{self, Holds};
 use super::hygiene::stripped;
-use super::ratelimit::{self, Signal};
 use super::{Warned, attributes};
 use crate::metrics::CacheMetrics;
 use crate::route::Route;
@@ -269,7 +269,7 @@ pub(crate) struct Client {
     metrics: CacheMetrics,
     /// Upstream origins that asked the cache to slow down (429, or 503 with `Retry-After`).
     holds: Holds,
-    /// The request budgets of upstreams, in this process ([`super::budget`]).
+    /// The request budgets of upstreams, in this process ([`budget`]).
     budgets: Budgets,
     /// Requests refused for a spent budget, warned of per cache and origin.
     spent: Warned,
@@ -1414,8 +1414,10 @@ impl Stream for Upstream {
     }
 }
 
+mod budget;
 mod dial;
 mod limits;
+pub(crate) mod ratelimit;
 
 #[cfg(test)]
 mod kx_tests;

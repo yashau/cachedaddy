@@ -18,7 +18,6 @@
 //!   disk full fails that fetch's commit, is counted, and wakes the evictor.
 
 mod aged;
-mod budget;
 mod checksums;
 mod coded;
 mod coding;
@@ -30,7 +29,6 @@ pub(crate) mod hygiene;
 pub(crate) mod memory;
 mod parts;
 pub(crate) mod range;
-pub(crate) mod ratelimit;
 mod remote;
 mod rewritten;
 mod spool;

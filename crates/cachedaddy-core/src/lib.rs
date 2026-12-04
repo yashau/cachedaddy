@@ -148,7 +148,7 @@ pub mod fuzzing {
     /// What `headers` say of the upstream's rate limit at `now`.
     #[must_use]
     pub fn rate_limit(headers: &http::HeaderMap, now: std::time::SystemTime) -> Option<RateLimit> {
-        crate::fetch::ratelimit::read(headers, now).map(|signal| RateLimit {
+        crate::fetch::upstream::ratelimit::read(headers, now).map(|signal| RateLimit {
             remaining: signal.remaining,
             limit: signal.limit,
             reset: signal.reset,
@@ -165,7 +165,7 @@ pub mod fuzzing {
         headers: &http::HeaderMap,
         now: std::time::SystemTime,
     ) -> Option<(std::time::Duration, bool)> {
-        use crate::fetch::ratelimit::{Cause, hold, read};
+        use crate::fetch::upstream::ratelimit::{Cause, hold, read};
         let retry_after = headers
             .get(http::header::RETRY_AFTER)
             .and_then(|v| v.to_str().ok());

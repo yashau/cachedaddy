@@ -24,7 +24,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use http::{HeaderMap, StatusCode};
 
-use super::hold;
+use crate::fetch::hold;
 use crate::settings::Fetch;
 
 /// The longest field value read; a longer one is ignored.

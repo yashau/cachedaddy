@@ -751,7 +751,7 @@ the two, and is not renewed, so the next request asks again. A lagging CDN so ca
 cache back. PyPI compares pypi.org's `X-PyPI-Last-Serial` (see *PyPI*).
 
 **Upstreams that ask the cache to slow down** (`crates/cachedaddy-core/src/fetch/hold.rs`,
-`ratelimit.rs`). An upstream that answers 429 Too Many Requests, or 503 Service Unavailable with a
+`upstream/ratelimit.rs`). An upstream that answers 429 Too Many Requests, or 503 Service Unavailable with a
 `Retry-After` (RFC 9110 15.5.20, 15.6.4, 10.2.3: delay-seconds or an HTTP-date), puts its origin
 (scheme, host and port) on hold: for the `Retry-After`, or for a 429 without one the reset its
 rate-limit fields give (below), else `fetch.rate_limit_hold` (default `1m`), at most
@@ -790,7 +790,7 @@ replica's clock; skew between replicas moves it by the skew, small beside any `R
 store that cannot be read or written leaves the hold in the process alone. A hold is per origin,
 not per credential: two caches reaching one registry with different accounts share it.
 
-*Rate-limit fields* (`fetch/ratelimit.rs`). Every answer from a plan's upstream's own origin
+*Rate-limit fields* (`fetch/upstream/ratelimit.rs`). Every answer from a plan's upstream's own origin
 (not a redirect's CDN) is read for what it says of the origin's limit: three families, all
 optional.
 - `X-RateLimit-Remaining`, `-Reset`, `-Limit`: GitHub's REST API and Hex, the reset a time in
@@ -822,7 +822,7 @@ request after it asks again (a 429, which holds again, or room). Holding the win
 capped at `max_hold`) would keep the origin closed long after slots came back. Requests forwarded
 with a client's own credential (the Actions cache) are not read: their limit is that client's.
 
-*Request budgets* (`fetch/budget.rs`). Some upstreams publish a per-IP limit they enforce before
+*Request budgets* (`fetch/upstream/budget.rs`). Some upstreams publish a per-IP limit they enforce before
 saying anything in fields, or say nothing at all, and a cache is one IP for all of its clients. A
 budget paces the requests the cache sends to them: `requests` in any `window` (a sliding window,
 counted in 32 slots of the window: never more than `requests` in any span of the window, a slot

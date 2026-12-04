@@ -8,10 +8,10 @@ use http::{HeaderValue, header};
 use opentelemetry::KeyValue;
 use tokio::sync::OwnedSemaphorePermit;
 
+use super::ratelimit::{self, Cause};
 use super::{Answer, Call, Client, Failure};
 use crate::fetch::hold;
 use crate::fetch::hygiene::USER_AGENT;
-use crate::fetch::ratelimit::{self, Cause};
 use crate::route::Route;
 
 /// `cachedaddy/<version>`, then the cache's `fetch.user_agent_suffix` after a space.
