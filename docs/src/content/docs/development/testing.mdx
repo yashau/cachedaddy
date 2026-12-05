@@ -161,7 +161,20 @@ sidebar:
   every shard by hand on any branch (`gh workflow run miri.yml --ref <branch>`). No workflow
   runs on a schedule, so a failure always shows on the pull request or push that caused it, or to
   whoever started a run by hand. On a push to main `housekeeping.yml` (not part of the gate, and
-  the only workflow holding `actions: write`) deletes superseded caches. **Releases** (`release.yml`, `RELEASING.md`): a CalVer tag `vYYYY.M.N` pushed by the
+  the only workflow holding `actions: write`) deletes superseded caches. **Security scanning**
+  is GitHub's own, set in the repository's settings: CodeQL's default setup scans the code on
+  pull requests to main, on pushes to main and weekly, and Dependabot raises alerts for
+  dependencies with known vulnerabilities and opens pull requests that fix them.
+  `.github/dependabot.yml` adds weekly version updates for the Cargo workspace, the Actions and
+  the docs site's npm packages (minor and patch releases in one pull request per ecosystem, each
+  major alone, a release considered only once it is seven days old), and gives every Dependabot
+  pull request, version or security, its assignee and grouping. The Rust toolchain and the tools
+  `mise.toml` pins are moved by hand: the toolchain is pinned in two files that move together.
+  GitHub assigns no alert by itself, so `alerts.yml` assigns every open code scanning alert that
+  has no assignee to the repository variable `ALERTS_ASSIGNEE`, or else the repository's owner
+  (`scripts/assign-alerts.sh`, tested by `test:assign-alerts`), when a CodeQL analysis of main
+  finishes and on each push to main. A workflow's token may read Dependabot alerts but not
+  change them, so those are not assigned. **Releases** (`release.yml`, `RELEASING.md`): a CalVer tag `vYYYY.M.N` pushed by the
   owner is checked (`scripts/release-version.sh`), the gate runs on it (ci.yml, called), the
   binaries for x86_64 and aarch64 Linux and the image are built with the version stamped from the
   tag, and a draft GitHub Release is made with checksums, an SBOM and attestations; by hand, the

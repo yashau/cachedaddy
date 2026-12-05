@@ -23,6 +23,15 @@ Code comments cite the docs by section name: `(the docs, *Compression*)`.
   with build caching on (main saves, pull requests read), superseded runs on a pull request
   cancelled, and one aggregate job named `ci` as the required check (below). Releases are
   `release.yml`, from a CalVer tag only the owner pushes ([RELEASING.md](RELEASING.md)).
+- **Security scanning** is GitHub's, configured in the repository's settings, not in a workflow
+  file: CodeQL's default setup (code scanning on pull requests to main, pushes to main and
+  weekly) and Dependabot alerts and security updates. `.github/dependabot.yml` adds weekly
+  version updates (cargo, Actions, the docs' npm; minor and patch grouped, a seven-day cooldown)
+  and sets what both kinds of Dependabot pull request get: the owner assigned, grouped per
+  ecosystem. `alerts.yml` assigns every open, unassigned code scanning alert to the variable
+  `ALERTS_ASSIGNEE` or else the owner (`scripts/assign-alerts.sh`), after each CodeQL run on
+  main and each push to main; a workflow's token cannot assign Dependabot alerts. The Rust
+  toolchain and mise's tools are not Dependabot's: move them by hand.
 - Scratch files stay out of the repository and out of a RAM-backed `/tmp`. Never `rm -rf`;
   delete by exact path.
 

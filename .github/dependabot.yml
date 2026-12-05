@@ -1,0 +1,100 @@
+# Dependabot: weekly version updates, and the settings its security updates take (the docs,
+# *Testing*). Security updates follow the block for their ecosystem and
+# directory (assignees, commit message, groups with `applies-to: security-updates`); `schedule`,
+# `cooldown` and `open-pull-requests-limit` apply to version updates only, so a fix for a known
+# vulnerability is never held back.
+#
+# Each block: weekly, a seven-day cooldown (a new release waits a week, past the window in which
+# a bad or compromised release is usually pulled; zizmor's dependabot-cooldown wants seven), the
+# minor and patch updates in one pull request, each major in its own, and every pull request
+# assigned to the owner.
+#
+# Not here, on purpose:
+# - The Rust toolchain: pinned in mise.toml and rust-toolchain.toml (and the Dockerfile's build
+#   image), which move together; Dependabot's rust-toolchain updater would move one alone.
+# - The tools mise pins (mise.toml, mise.lock): no Dependabot ecosystem reads them.
+# - The Dockerfile: its base images are ARG defaults (`FROM ${RUNTIME_IMAGE}`), which Dependabot
+#   does not resolve, and the build image is the toolchain above.
+# - The Helm chart (deploy/helm): it has no chart dependencies and its image tag is empty (the
+#   release's own), so Helm's updater has nothing to update.
+# - tests/e2e/npm: a client workload with ranges and no lockfile, resolved fresh on each run on
+#   purpose. tests/load/ci-load gets security updates only (below).
+version: 2
+updates:
+  - package-ecosystem: cargo
+    # The root workspace and its one lockfile, which covers every member, fuzz/ included.
+    directory: /
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    assignees: [yashau]
+    commit-message:
+      prefix: Deps
+    groups:
+      cargo-minor-and-patch:
+        update-types: [minor, patch]
+      cargo-security:
+        applies-to: security-updates
+        patterns: ["*"]
+
+  - package-ecosystem: github-actions
+    # Every workflow in .github/workflows. Actions are pinned to a commit SHA with the version in
+    # a comment on the same line (lint:pinact); Dependabot moves both together.
+    directory: /
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    assignees: [yashau]
+    commit-message:
+      prefix: CI
+    groups:
+      actions-minor-and-patch:
+        update-types: [minor, patch]
+      actions-security:
+        applies-to: security-updates
+        patterns: ["*"]
+
+  - package-ecosystem: npm
+    # The docs site: exact versions in package.json, pnpm-lock.yaml written by the pnpm that
+    # `packageManager` names, the version mise.toml pins, so `pnpm install --frozen-lockfile`
+    # (docs:install) accepts what Dependabot writes. pnpm itself moves with mise.toml, not here.
+    directory: /docs
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    assignees: [yashau]
+    commit-message:
+      prefix: Docs
+    ignore:
+      - dependency-name: pnpm
+    groups:
+      docs-minor-and-patch:
+        update-types: [minor, patch]
+        # An upgrade of Nimbus is a migration (docs/AGENT.md, "Upgrading Nimbus"), so it comes in
+        # a pull request of its own.
+        exclude-patterns: ["@cloudflare/nimbus-docs"]
+      docs-security:
+        applies-to: security-updates
+        patterns: ["*"]
+
+  - package-ecosystem: npm
+    # The load test's npm workload (tests/load/ci-load.sh has `npm ci` install it through the
+    # cache; nothing uses the packages), pinned by its lockfile so that runs compare: security
+    # updates only, grouped and assigned. A limit of 0 turns its version updates off; security
+    # updates have a limit of their own.
+    directory: /tests/load/ci-load
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    open-pull-requests-limit: 0
+    assignees: [yashau]
+    commit-message:
+      prefix: tests/load
+    groups:
+      ci-load-security:
+        applies-to: security-updates
+        patterns: ["*"]
