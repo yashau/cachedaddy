@@ -177,6 +177,15 @@ pub trait Protocol: Send + Sync + Debug {
         None
     }
 
+    /// Whether an upstream's 404 or 410 to `upstream` moves on to the plan's next upstream, as a
+    /// 5xx does, rather than standing: a CRAN source package superseded since the index that
+    /// names it was fetched has moved to the repository's archive, which the plan names next.
+    /// The last upstream's answer stands. The default, `false`, lets a 404 stand.
+    fn missing_tries_next(&self, upstream: &UpstreamRequest) -> bool {
+        let _ = upstream;
+        false
+    }
+
     /// Whether the cache's configured upstream fields (`fetch.headers`, its credentials) go
     /// with `upstream`, to that upstream's own origin. A protocol whose plans reach two services
     /// with one cache may keep a token to the one it belongs to: a GitHub release cache sends its

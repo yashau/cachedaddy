@@ -1,4 +1,4 @@
-//! What the protocols that mirror package repositories by path (apt, rpm, apk) share: a
+//! What the protocols that mirror package repositories by path (apt, rpm, apk, cran) share: a
 //! repository's place below the cache ([`RepoPath`]), its upstream root and ordered mirrors
 //! ([`Upstreams`]), the allowlist of paths below it ([`Pattern`]), the one spelling a request
 //! path is keyed by ([`path`]), and which repository a request is for, by its own path or, for a

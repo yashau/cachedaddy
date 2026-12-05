@@ -445,7 +445,8 @@ impl Client {
     }
 
     /// Sends the plan's upstream requests in order until one answers, moving on when one cannot
-    /// be reached or answers 5xx; the last answer or failure stands.
+    /// be reached or answers 5xx (or 404 or 410, where the protocol says so:
+    /// [`cachedaddy_api::Protocol::missing_tries_next`]); the last answer or failure stands.
     pub(crate) async fn first(
         &self,
         (route, group): (&Route, Option<&str>),
@@ -500,7 +501,11 @@ impl Client {
                 answer.upstream = i;
             }
             let retry = match &answer {
-                Ok(answer) => answer.status.is_server_error(),
+                Ok(answer) => {
+                    answer.status.is_server_error()
+                        || (matches!(answer.status.as_u16(), 404 | 410)
+                            && route.protocol.missing_tries_next(request))
+                }
                 Err(Failure::Unreachable(_) | Failure::Held { .. }) => true,
                 Err(Failure::Refused(_)) => false,
             };
