@@ -24,8 +24,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use cachedaddy_api::{
-    BoxFuture, Budget, Bytes, CacheKey, Checksum, ChecksumDocument, Class, Document, Error,
-    Headers, Method, Plan, Request, Result, UpstreamRequest,
+    BoxFuture, Bytes, CacheKey, Checksum, ChecksumDocument, Class, Document, Error, Headers,
+    Method, Plan, Request, Result, UpstreamRequest, links,
 };
 use cachedaddy_mirror::path;
 
@@ -123,7 +123,7 @@ impl Galaxy {
 /// is one the cache serves. `None` leaves it as the server wrote it.
 fn relink(request: &Request, found: &Found<'_>, link: &str) -> Option<String> {
     let below = found.repository.upstream.0.iter().find_map(|upstream| {
-        if let Some(rest) = Budget::path_on(link, upstream.as_str()) {
+        if let Some(rest) = links::below(link, upstream.as_str()) {
             return Some(rest);
         }
         // A path on the server's host: below the upstream's own path.

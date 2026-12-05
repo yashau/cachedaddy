@@ -7,12 +7,12 @@
 //! Galaxy wrote it would leave a cache served below a path prefix, and a `download_url` would
 //! send the client to Galaxy itself.
 
-use cachedaddy_api::{Algorithm, Checksum, Error, Result};
+use cachedaddy_api::{Algorithm, Checksum, Error, Result, links};
 use serde::Deserialize;
 use serde_json::Value;
 
-/// Whether a member named `key` holds a link: `href`, a paging link, or any `*_url`
-/// (`download_url`, `versions_url`).
+/// Whether a member named `key` holds a link, when its value is a string: `href`, a paging link,
+/// or any `*_url` (`download_url`, `versions_url`).
 fn is_link(key: &str) -> bool {
     matches!(key, "href" | "first" | "previous" | "next" | "last") || key.ends_with("_url")
 }
@@ -23,10 +23,10 @@ fn invalid(error: impl std::fmt::Display) -> Error {
     ))
 }
 
-/// `body` written again with each link `relink` maps replaced by what it returns, every other
-/// member kept. For the API root (`root`), `available_versions` keeps `v3` alone: the cache
-/// serves no other API, so a client asking for roles (`v1`) is told the server lacks it instead
-/// of meeting 404s.
+/// `body` with each link `relink` maps replaced by what it returns, every other byte kept
+/// ([`links::rewrite_values`]). For the API root (`root`), `available_versions` keeps `v3` alone:
+/// the cache serves no other API, so a client asking for roles (`v1`) is told the server lacks it
+/// instead of meeting 404s. The root is small, and written again whole.
 ///
 /// # Errors
 ///
@@ -36,36 +36,18 @@ pub(crate) fn rewrite(
     root: bool,
     relink: &dyn Fn(&str) -> Option<String>,
 ) -> Result<Vec<u8>> {
-    let mut value: Value = serde_json::from_slice(body).map_err(invalid)?;
-    walk(&mut value, relink);
-    if root && let Some(Value::Object(versions)) = value.get_mut("available_versions") {
+    let body = links::rewrite_values(body, |key, value| {
+        key.filter(|key| is_link(key)).and_then(|_| relink(value))
+    })
+    .map_err(invalid)?;
+    if !root {
+        return Ok(body);
+    }
+    let mut value: Value = serde_json::from_slice(&body).map_err(invalid)?;
+    if let Some(Value::Object(versions)) = value.get_mut("available_versions") {
         versions.retain(|version, _| version == "v3");
     }
     serde_json::to_vec(&value).map_err(invalid)
-}
-
-/// Relinks every link below `value`. Its depth is bounded by the parser's recursion limit.
-fn walk(value: &mut Value, relink: &dyn Fn(&str) -> Option<String>) {
-    match value {
-        Value::Object(members) => {
-            for (key, member) in members.iter_mut() {
-                match member {
-                    Value::String(link) if is_link(key) => {
-                        if let Some(new) = relink(link) {
-                            *link = new;
-                        }
-                    }
-                    _ => walk(member, relink),
-                }
-            }
-        }
-        Value::Array(items) => {
-            for item in items {
-                walk(item, relink);
-            }
-        }
-        _ => {}
-    }
 }
 
 #[derive(Deserialize)]
