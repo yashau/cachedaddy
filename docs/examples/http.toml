@@ -77,6 +77,16 @@ hosts = ["cache.example.org"]
 path_prefix = "/julia"
 preset = "julia"
 
+# Playwright's browser builds (cdn.playwright.dev), every one kept:
+# PLAYWRIGHT_DOWNLOAD_HOST=https://playwright.cache.example.org npx playwright install. Chrome for
+# Testing builds redirect to storage.googleapis.com, which the preset follows without
+# `fetch.redirect_hosts`.
+[[cache]]
+name = "playwright"
+type = "http"
+hosts = ["playwright.cache.example.org"]
+preset = "playwright"
+
 # A cache written out in full: HashiCorp's releases, under a path prefix of a shared name.
 [[cache]]
 name = "hashicorp"

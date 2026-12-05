@@ -55,11 +55,11 @@ timings), so a run can use other files or limits.
 
 [config.example.toml](config.example.toml) is the server's configuration: plain HTTP on `:80`,
 TLS on `:443` (a test CA and certificate made by `00-setup.sh`), `[limits] memory = "512MiB"`,
-the presets `github-releases` (with its `redirect_hosts`), `codeload` and `mise-versions`, and
-two caches written out: Playwright's builds (`cdn.playwright.dev`, whose Chrome for Testing
-builds redirect to `storage.googleapis.com` and whose `/dbazure/...` mirror redirects to
-`playwright.download.prss.microsoft.com`) and HashiCorp's releases under a path prefix, with a
-1-minute TTL on its index pages so freshness can be watched.
+the presets `github-releases`, `codeload`, `mise-versions` and `playwright` (whose Chrome for
+Testing builds redirect to `storage.googleapis.com` and whose `/dbazure/...` mirror redirects to
+`playwright.download.prss.microsoft.com`, hosts each preset names itself), and one cache written
+out: HashiCorp's releases under a path prefix, with a 1-minute TTL on its index pages so freshness
+can be watched.
 
 ## Running
 
