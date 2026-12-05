@@ -476,14 +476,14 @@ impl Inner {
         if freed > 0 && freed >= over {
             warn!(
                 freed,
-                "a disk is full: deleting orphaned blobs early freed enough; no entry is evicted"
+                "a write found a disk full or was refused room: deleting orphaned blobs early freed enough; no entry is evicted"
             );
             return Ok(0);
         }
         over -= freed;
         warn!(
             bytes = over,
-            "a disk is full: evicting the least recently used blobs now"
+            "a write found a disk full or was refused room: evicting the least recently used blobs now"
         );
         let mut evicted = 0;
         for _ in 0..MAX_ROUNDS {
