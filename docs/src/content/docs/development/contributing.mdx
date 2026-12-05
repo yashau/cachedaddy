@@ -1,0 +1,94 @@
+---
+title: "Contributing"
+description: "Set up a development checkout, run the gate, and send your first pull request or docs change."
+sidebar:
+  order: 0
+---
+
+Thank you for helping. This page gets you from a fresh checkout to a pull request. The full rules
+are in [CONTRIBUTING.md](https://github.com/yashau/cachedaddy/blob/main/CONTRIBUTING.md); read
+it before your first large change, and the [concepts](/concepts/overview) pages before you change
+the architecture.
+
+## Set up
+
+Every tool, the Rust toolchain included, is pinned by [mise](https://mise.jdx.dev): exact versions
+in `mise.toml`, with checksums in `mise.lock`. Install mise, clone the repository, then:
+
+```sh
+mise install
+mise run ci
+```
+
+`mise install` fetches the pinned tools; `mise run ci` runs the gate. Use only tools listed in
+`mise.toml`: a new one gets an exact version there and `mise lock`. On a small or shared
+machine, limit build jobs with `CARGO_BUILD_JOBS` and run one heavy build at a time.
+
+## The gate
+
+`mise run ci` is what every commit passes and what CI runs on every pull request. It checks
+formatting (rustfmt), clippy over the workspace and each feature set, the tests, the workflow,
+Kubernetes, Dockerfile and OpenAPI linters, the docs site, the file-size rule and a dependency
+audit. Warnings fail it.
+
+Two rules worth knowing early:
+
+- **No `.rs` file over 1000 lines.** Split what you add into a well-named module of its own.
+- **Every new test is seen to fail first.** Break the behaviour on a throwaway branch, watch the
+  test fail, then say in the pull request how it failed.
+
+## Where tests run
+
+Your development machine runs editing, git, the gate and small in-process tests (`mise run test`).
+**Never run the server, Docker or other containers, VMs, or end-to-end, download or load tests
+there.** Those run on disposable test machines set up by `tests/lab`, where nothing else can be
+harmed. [tests/README.md](https://github.com/yashau/cachedaddy/blob/main/tests/README.md) lists
+every level of test, what it proves and how to run it; [testing](/development/testing) explains
+the approach.
+
+Every harness, fake upstream and load script lives in the repository (`tests/e2e`, `tests/load`,
+`tests/lab`), so any run can be reproduced from a checkout.
+
+## Pull requests
+
+- Branch from the latest `main` (from a fork if you cannot push to the repository), and open a
+  pull request. Never push to `main`.
+- Pull requests are merged with a merge commit, and only when CI is green.
+- Until the first release there are no compatibility shims or deprecation windows: change things
+  properly.
+- A change touching the serve, fetch or store paths states its throughput per core before and
+  after. CI counts instructions on the hit and write paths and fails on a rise over 2%.
+- A change in behaviour updates the pages that describe it in the same pull request.
+
+## Releases
+
+Releases use CalVer tags (`v2026.12.0`), which only the owner pushes. The release workflow builds,
+checks and drafts each release; every other build calls itself `0.0.0-dev`.
+[RELEASING.md](https://github.com/yashau/cachedaddy/blob/main/RELEASING.md) has the steps, the
+version rules and the dry run.
+
+## Write docs
+
+This site lives in `docs/`, as Nimbus (Astro) pages in `docs/src/content/docs/`. Serve it locally
+with live reload while you edit:
+
+```sh
+mise run docs:dev
+```
+
+It runs at `http://localhost:4321`. Before you push, check pages and links:
+
+```sh
+mise run docs:lint
+```
+
+[docs/AGENT.md](https://github.com/yashau/cachedaddy/blob/main/docs/AGENT.md) holds the site's
+authoring rules. In short: every page has a `title` and `description`, headings start at `##`,
+every code fence names its language, and internal links are site paths. Describe the general
+case with `example.org`-style names, never a particular deployment's names, hosts or numbers.
+
+## Next
+
+- [Workspace](/development/workspace): how the crates fit together.
+- [Testing](/development/testing): the levels of test and where each runs.
+- [Writing a DNS provider](/development/dns-providers): a small, self-contained first plugin.

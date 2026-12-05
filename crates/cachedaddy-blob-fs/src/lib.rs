@@ -26,7 +26,6 @@
 //! process holds. A directory whose lock is held belongs to a running process (the old process
 //! during a binary upgrade's handover, say) and is left alone.
 
-use std::collections::HashMap;
 use std::fmt;
 use std::fs::{self, File, TryLockError};
 use std::io::{self, SeekFrom};
@@ -38,8 +37,8 @@ use std::task::{Context, Poll};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use cachedaddy_api::{
-    self as api, BlobStore, BoxFuture, BoxStream, ByteRange, ByteStream, Digest, Error, LocalBlob,
-    Result, Space, Stream,
+    self as api, BlobStore, BoxFuture, BoxStream, ByteRange, ByteStream, Digest, DigestMap, Error,
+    LocalBlob, Result, Space, Stream,
 };
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
@@ -89,7 +88,8 @@ pub struct FsBlobStore {
     /// Numbers this store's temporary files.
     next_temp: AtomicU64,
     /// Objects kept open for [`BlobStore::open_local`].
-    open: Mutex<HashMap<Digest, Opened>>,
+    /// Digests: 8 of their bytes.
+    open: Mutex<DigestMap<Opened>>,
 }
 
 /// An object kept open.
@@ -129,7 +129,7 @@ impl FsBlobStore {
                 tmp,
                 lock,
                 next_temp: AtomicU64::new(0),
-                open: Mutex::new(HashMap::new()),
+                open: Mutex::new(DigestMap::default()),
             })
         })
         .await
@@ -213,7 +213,7 @@ impl FsBlobStore {
 }
 
 impl FsBlobStore {
-    fn open_files(&self) -> std::sync::MutexGuard<'_, HashMap<Digest, Opened>> {
+    fn open_files(&self) -> std::sync::MutexGuard<'_, DigestMap<Opened>> {
         self.open
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)

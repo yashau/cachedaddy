@@ -1,0 +1,228 @@
+---
+title: "Quick start"
+description: "Run an npm cache on one machine in about ten minutes, install through it twice, and see the second install served from the cache."
+sidebar:
+  order: 3
+---
+
+In about ten minutes you will have cachedaddy serving an npm cache on your machine, over plain
+HTTP on port 8080. You will install a package through it twice and see the second install come
+from the cache. Adding a PyPI cache beside it is an optional last step.
+
+## Before you start
+
+- The `cachedaddy` binary on your path ([Install cachedaddy](/getting-started/install)).
+- npm, and for the optional step pip.
+- Two terminals: one runs the server, the other runs the clients.
+
+## Steps
+
+1. Make the data directory and give it to your user. cachedaddy keeps its blobs, its metadata
+   database and the spool for downloads in flight here.
+
+   ```sh
+   sudo install -d -o "$USER" -g "$(id -gn)" /var/lib/cachedaddy
+   ```
+
+2. Write `config.toml`. This is one listener, one npm cache under `/npm`, blobs as files on
+   disk and metadata in redb:
+
+   ```toml
+   [[listener]]
+   address = "[::]:8080"
+
+   [[cache]]
+   name = "npm"
+   type = "npm"
+   hosts = ["localhost"]
+   path_prefix = "/npm"
+
+   [blob]
+   type = "fs"
+   path = "/var/lib/cachedaddy/blobs"
+
+   [metadata]
+   type = "redb"
+   path = "/var/lib/cachedaddy/metadata.redb"
+   ```
+
+   `hosts` is the name clients use to reach the cache. Here that is `localhost`; on a server,
+   put the server's name in its place. The cache's upstream is registry.npmjs.org by default.
+
+3. Check the configuration. `check-config` prints it back with every default filled in, or
+   lists each problem at its key and exits 1.
+
+   ```sh
+   cachedaddy check-config --config config.toml
+   ```
+
+4. Start the server in the first terminal. It logs one JSON line per request to standard
+   output; `tee` keeps a copy in a file so you can search it later.
+
+   ```sh
+   cachedaddy serve --config config.toml | tee cachedaddy.log
+   ```
+
+5. In the second terminal, install a package through the cache. A fresh directory and a fresh
+   npm cache make sure npm asks the server rather than its own local cache.
+
+   ```sh
+   mkdir -p ~/cachedaddy-try/first && cd ~/cachedaddy-try/first
+   npm install --registry http://localhost:8080/npm/ --cache ./.npm-cache --no-audit --no-fund lodash
+   ```
+
+   npm reports `added 1 package`. This first install is cold: cachedaddy fetches the package document and the tarball from
+   upstream, checks the tarball against its published digest, and stores it.
+
+6. Install the same package again, from another fresh directory.
+
+   ```sh
+   mkdir -p ~/cachedaddy-try/second && cd ~/cachedaddy-try/second
+   npm install --registry http://localhost:8080/npm/ --cache ./.npm-cache --no-audit --no-fund lodash
+   ```
+
+   This time nothing goes upstream: the package document is still fresh (npm's are kept for 30
+   minutes before they are checked again) and the tarball is kept until it is evicted.
+
+## Check it works
+
+Each request writes an access line whose `result` field says what happened: `miss` when it went
+upstream, `hit` when it came from the cache. Count them in the log:
+
+```sh
+grep -c '"result":"miss"' cachedaddy.log
+grep -c '"result":"hit"' cachedaddy.log
+```
+
+```text
+3
+3
+```
+
+The misses are from the first install, the hits from the second: each install asked for
+lodash's package document and its tarball, and npm's check for a newer npm went through the
+registry too. The tarball's line from the second install:
+
+```json
+{"timestamp":"2026-12-04T19:06:28.332696Z","level":"INFO","fields":{"message":"request","method":"GET","host":"localhost","path":"/npm/lodash/-/lodash-4.18.1.tgz","status":200,"bytes":315640,"complete":true,"duration_ms":0.22046500000000002,"cache":"npm","result":"hit","key":"/lodash/-/lodash-4.18.1.tgz","fetched_at_ms":1796411187855,"client":"::1","trace_id":"e3c42c77427f6da0632c385cb97bf09c"},"target":"cachedaddy::access"}
+```
+
+Every field of the access line is in [Metrics and access lines](/reference/metrics#access-line).
+
+The admin listener, on `127.0.0.1:9464` by default, shows the same in its metrics:
+
+```sh
+curl -s http://127.0.0.1:9464/metrics | grep -E '^cachedaddy_(hits|misses)_total'
+```
+
+```text
+cachedaddy_hits_total{cache="npm",ecosystem="npm",otel_scope_name="cachedaddy"} 3
+cachedaddy_misses_total{cache="npm",ecosystem="npm",otel_scope_name="cachedaddy"} 3
+```
+
+Every series has the labels `cache` and `ecosystem`; `otel_scope_name` names the library that
+recorded it. For a summary per cache over the last day, week and month, ask `/stats`; its counts
+include the current hour, so the installs you just ran are there:
+
+```sh
+curl -s http://127.0.0.1:9464/stats
+```
+
+Each cache has a block per window; the last day's, for `npm`:
+
+```json
+"24h": {
+  "bytes_served": 1336506,
+  "coalesced": 0,
+  "errors": 0,
+  "evictions": 0,
+  "hits": 3,
+  "misses": 3,
+  "negative": 0,
+  "requests": 6,
+  "revalidated": 0,
+  "stale": 0,
+  "upstream_bytes": 689921,
+  "upstream_errors": 0
+},
+```
+
+Finally, the server describes itself. `/llms.txt` on the client listener lists the caches on
+this host, their URLs, and each client's exact setting:
+
+```sh
+curl -s http://localhost:8080/llms.txt
+```
+
+It begins:
+
+```text
+# cachedaddy at localhost:8080
+
+> A read-through caching proxy for CI/CD: one cache of packages, images and downloads on this host, each fetched once from its upstream and then served from the cache's own storage. Point each client's standard setting at a cache's URL below; nothing else changes.
+
+Artefacts are verified against the digests their ecosystem publishes and never altered, so clients still verify end to end; indexes are fresh for a short time, then revalidated. Every cache is read-only but a GitHub Actions cache, which CI writes to. Credentials go to this cache only, never upstream
+
+- **npm**: npm registry, at `http://localhost:8080/npm/`
+  - Credentials: none needed.
+  - npm: `npm config set registry http://localhost:8080/npm/`
+  - pnpm, in `.npmrc`: `registry=http://localhost:8080/npm/`
+```
+
+To make npm use the cache for good, set the registry once:
+
+```sh
+npm config set registry http://localhost:8080/npm/
+```
+
+## Add PyPI too (optional)
+
+1. Add a second cache to `config.toml`, on the same host under `/pypi`:
+
+   ```toml
+   [[cache]]
+   name = "pypi"
+   type = "pypi"
+   hosts = ["localhost"]
+   path_prefix = "/pypi"
+   ```
+
+2. Check the file, then tell the running server to reload it. A reload applies new caches
+   without a restart; a bad file is rejected and the running configuration stays.
+
+   ```sh
+   cachedaddy check-config --config config.toml
+   pkill -HUP -x cachedaddy
+   ```
+
+   The server logs the reload, with the number of caches it now serves:
+
+   ```json
+   {"timestamp":"2026-12-04T19:06:36.724348Z","level":"INFO","fields":{"message":"SIGHUP: configuration applied","caches":2,"added":"[]","removed":"[]","kept":"[[::]:8080]"},"target":"cachedaddy::reload"}
+   ```
+
+   `added`, `removed` and `kept` are the listeners; a new cache on an existing listener leaves
+   them as they were.
+
+3. Point pip at the cache's index and install something.
+
+   ```sh
+   export PIP_INDEX_URL=http://localhost:8080/pypi/simple
+   export PIP_TRUSTED_HOST=localhost    # pip asks for this over plain HTTP
+   pip download --no-cache-dir --dest ./wheels requests
+   ```
+
+   pip ends with `Successfully downloaded requests charset_normalizer idna urllib3 certifi`.
+   Run the `pip download` again, into an empty directory, and the second run's lines in
+   `cachedaddy.log` say `"result":"hit"`.
+
+## Next steps
+
+- [Run cachedaddy with systemd](/guides/systemd): run it as a service that starts at boot.
+- [Add a cache for another ecosystem](/guides/add-a-cache): Go modules, container images and
+  the rest.
+- [Monitor cachedaddy with Prometheus](/guides/monitoring): scrape `/metrics` and graph the hit
+  ratio.
+- [Ecosystems](/ecosystems/overview): each client's settings, for npm, pnpm, Yarn, pip, uv and
+  every other client.
+- [TLS](/network/tls): serve the cache over HTTPS.

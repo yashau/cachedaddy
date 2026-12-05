@@ -7,13 +7,15 @@
 //! reservation or an insert would pass the cap, the least recently used index entries go first.
 //! A buffer that still does not fit is refused, never allocated, so the cap is never passed.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime};
 
 use cachedaddy_api::{EntryKey, Touch};
 use tokio::sync::Notify;
 use tokio::time::Instant;
+
+use crate::hashing::{HashedKey, PrehashedMap};
 
 /// Bookkeeping per index entry and per pending touch, besides its key and fields: the maps'
 /// own slots and the ordering index.
@@ -62,11 +64,13 @@ struct Slot {
 #[derive(Default)]
 struct Inner {
     reserved: u64,
-    index: HashMap<EntryKey, Slot>,
-    order: BTreeMap<u64, EntryKey>,
+    /// Grown by clients' keys: hashed once per key ([`HashedKey`]).
+    index: PrehashedMap<HashedKey, Slot>,
+    order: BTreeMap<u64, HashedKey>,
     tick: u64,
     index_bytes: u64,
-    touches: HashMap<EntryKey, SystemTime>,
+    /// Grown by clients' keys: hashed once per key ([`HashedKey`]).
+    touches: PrehashedMap<HashedKey, SystemTime>,
     touch_bytes: u64,
     evicted: u64,
 }
@@ -193,14 +197,14 @@ impl Memory {
     /// The index's value for `key`, now the most recently used. A remembered status past its
     /// time is forgotten.
     #[cfg(test)]
-    pub(crate) fn get(&self, key: &EntryKey) -> Option<Cached> {
+    pub(crate) fn get(&self, key: &HashedKey) -> Option<Cached> {
         self.get_within(key, Duration::MAX)
     }
 
     /// [`Memory::get`], but `None` for an entry last checked against the metadata store more
     /// than `max_age` ago, so the caller reads the store again: another replica may have evicted
     /// or replaced it since.
-    pub(crate) fn get_within(&self, key: &EntryKey, max_age: Duration) -> Option<Cached> {
+    pub(crate) fn get_within(&self, key: &HashedKey, max_age: Duration) -> Option<Cached> {
         let mut inner = self.lock();
         let inner = &mut *inner;
         let quarter = inner.index.len() as u64 / 4;
@@ -232,7 +236,7 @@ impl Memory {
 
     /// Puts `cached` in the index under `key`, evicting the least recently used entries to make
     /// room. One that cannot fit even alone is not kept.
-    pub(crate) fn insert(&self, key: EntryKey, cached: Cached) {
+    pub(crate) fn insert(&self, key: HashedKey, cached: Cached) {
         let bytes = entry_bytes(&key, &cached);
         let mut inner = self.lock();
         let inner = &mut *inner;
@@ -265,7 +269,7 @@ impl Memory {
     pub(crate) fn remove_prefix(&self, cache: &cachedaddy_api::CacheName, prefix: &str) {
         let mut inner = self.lock();
         let inner = &mut *inner;
-        let gone: Vec<EntryKey> = inner
+        let gone: Vec<HashedKey> = inner
             .index
             .keys()
             .filter(|key| key.cache == *cache && key.key.as_str().starts_with(prefix))
@@ -279,7 +283,7 @@ impl Memory {
         }
     }
 
-    pub(crate) fn remove(&self, key: &EntryKey) {
+    pub(crate) fn remove(&self, key: &HashedKey) {
         let mut inner = self.lock();
         if let Some(slot) = inner.index.remove(key) {
             inner.order.remove(&slot.tick);
@@ -319,7 +323,7 @@ impl Memory {
     }
 
     /// Records that `key` was used at `at`, for the next flush.
-    pub(crate) fn touch(&self, key: &EntryKey, at: SystemTime) {
+    pub(crate) fn touch(&self, key: &HashedKey, at: SystemTime) {
         let mut inner = self.lock();
         let inner = &mut *inner;
         if let Some(last) = inner.touches.get_mut(key) {
@@ -344,7 +348,10 @@ impl Memory {
         inner.touch_bytes = 0;
         std::mem::take(&mut inner.touches)
             .into_iter()
-            .map(|(key, at)| Touch { key, at })
+            .map(|(key, at)| Touch {
+                key: key.into_key(),
+                at,
+            })
             .collect()
     }
 
@@ -365,12 +372,13 @@ mod tests {
 
     use super::super::hot::Hot;
     use super::{Cached, ENTRY_OVERHEAD, Memory, entry_bytes};
+    use crate::hashing::HashedKey;
 
-    fn key(n: usize) -> EntryKey {
-        EntryKey {
+    fn key(n: usize) -> HashedKey {
+        HashedKey::new(EntryKey {
             cache: CacheName::new("c").unwrap(),
             key: CacheKey::new(format!("{n:07}")),
-        }
+        })
     }
 
     fn entry() -> Cached {

@@ -1,0 +1,165 @@
+---
+title: "Use cachedaddy as your GitHub Actions cache"
+description: "Serve actions/cache, the setup-* actions' caches and BuildKit's type=gha cache from your own cachedaddy, for self-hosted runners."
+sidebar:
+  order: 5
+---
+
+At the end of this page your self-hosted runners save and restore `actions/cache` entries (and
+everything built on `@actions/cache`, such as `setup-node`'s cache and BuildKit's `type=gha`)
+on your own cachedaddy instead of GitHub's service, with no change to your workflows. Every
+request carries the job's runtime token, which cachedaddy verifies against GitHub's keys.
+
+You need:
+
+- self-hosted runners (GitHub-hosted runners cannot be pointed elsewhere);
+- a DNS name of its own for the cache, such as `actions-cache.example.org`, served over HTTPS
+  (see [Serve over HTTPS with ACME](/guides/tls-with-acme)). The Actions toolkit drops any path
+  in the URL, so the cache must answer at the root of its host;
+- disk for the entries: see [Sizing](#sizing) below.
+
+## Steps
+
+1. **Make a signing key.** cachedaddy signs the upload and download URLs it hands out. The key
+   is at least 32 bytes, and the same on every replica:
+
+   ```sh
+   install -m 0400 -o cachedaddy -g cachedaddy /dev/null /etc/cachedaddy/actions-signing-key
+   openssl rand -base64 48 > /etc/cachedaddy/actions-signing-key
+   ```
+
+2. **Find your owner's numeric id.** GitHub signs runtime tokens for every repository on
+   github.com, so you name the users or organisations whose jobs may use the cache:
+
+   ```sh
+   gh api users/example-org --jq .id
+   ```
+
+3. **Add the cache** to your configuration:
+
+   ```toml
+   [[listener]]
+   address = "[::]:443"
+   tls = { certificate = "main" }
+
+   [[cache]]
+   name = "actions"
+   type = "actions"
+   hosts = ["actions-cache.example.org"]
+   max_request_body = "16MiB"
+   signing_key_file = "/etc/cachedaddy/actions-signing-key"
+   idle = "7d"
+   max_size_per_repository = "40GiB"
+   max_size = "550GiB"
+
+   [cache.job_token]
+   type = "github"
+   repository_owner_ids = [1234567]
+   ```
+
+   - `max_request_body = "16MiB"` lets a large upload's block list through.
+   - `idle`, `max_size_per_repository` and `max_size` bound what the cache keeps: see
+     [Sizing](#sizing).
+   - `[cache.job_token]` verifies each job's token; `repository_owner_ids` is required on a
+     listener open to any address. Add `repository_ids = [...]` to narrow it to some
+     repositories.
+
+   The listener here takes an ACME certificate named `main`; use your own TLS settings.
+   [examples/actions.toml](https://github.com/yashau/cachedaddy/blob/main/docs/examples/actions.toml)
+   is a complete, commented configuration.
+
+4. **Check and restart** (or reload, if the listener already exists):
+
+   ```sh
+   sudo -u cachedaddy cachedaddy check-config --config /etc/cachedaddy/config.toml > /dev/null
+   systemctl reload cachedaddy
+   ```
+
+5. **Patch each runner.** The stock runner overwrites `ACTIONS_RESULTS_URL` in every step with
+   GitHub's URL, so nothing in a workflow can change it. The repository's
+   [scripts/patch-actions-runner.sh](https://github.com/yashau/cachedaddy/blob/main/scripts/patch-actions-runner.sh)
+   renames that one string in the runner's binary, sets `ACTIONS_RESULTS_URL` in the runner's
+   `.env`, and installs a job started hook so jobs with `container:` and container actions get
+   the URL too. Stop the runner, then:
+
+   ```sh
+   scripts/patch-actions-runner.sh /opt/actions-runner https://actions-cache.example.org/
+   ```
+
+6. **Register the runner with self-update off**, or a self-update would bring back the stock
+   binary and send caches to GitHub again:
+
+   ```sh
+   ./config.sh --disableupdate --url https://github.com/example-org --token <registration token>
+   ```
+
+   Then start the runner. Workflows need no change: `actions/cache@v4`, `setup-node` with
+   `cache: npm` and `docker/build-push-action` with `cache-to: type=gha` all use the cache.
+
+**Tip:** with `--disableupdate`, updating the runner is your job. GitHub stops giving jobs to a
+runner that has not installed a new release within 30 days, quietly: the runner stays online and
+jobs just wait. When actions/runner publishes a release, install it, run the patch script again
+and restart. See [runners](/actions-cache/runners).
+
+## Sizing
+
+GitHub's 10 GiB per repository is a hosted service's ration. If a repository's working set is
+larger, entries are evicted before the jobs that would restore them run, and every job saves
+again. Size it yourself:
+
+- **`max_size_per_repository`**: the entries a repository's jobs restore in a week (each
+  pipeline's keys times their size, for the default branch and the branches active at once),
+  plus half again. BuildKit layers are usually the largest part.
+- **`max_size`**: the sum of every repository's share, plus a tenth. The Actions cache sits
+  outside the global `[limits] max_size` by default, since its entries cannot be fetched again,
+  so set it.
+- **Disk:** `max_size`, plus room for uploads in flight (concurrent saves times their size),
+  plus the other caches' budget.
+
+The [sizing table](/actions-cache/runners) works through an example.
+
+## Check it works
+
+Run a workflow with a cache step twice:
+
+```yaml
+- uses: actions/cache@v4
+  with:
+    path: ~/.npm
+    key: npm-${{ hashFiles('package-lock.json') }}
+```
+
+The first run's post step logs `Cache saved with key: npm-...`, and the second run's cache step
+logs the entry's size (such as `Cache Size: ~3 MB (3001512 B)`), `Cache restored successfully`
+and `Cache restored from key: npm-...`. In a job, `echo "$ACTIONS_RESULTS_URL"` prints your cache's URL, with a trailing `/`. On the cache,
+the access lines for `actions-cache.example.org` show each request:
+
+```sh
+journalctl -u cachedaddy | grep actions-cache.example.org
+```
+
+Counted by method, status, `result` and call, a run that saved four entries and restored them
+looks like this:
+
+```text
+     22 POST 200 write CacheService/GetCacheEntryDownloadURL
+     19 GET 200 hit /download/*
+      7 PUT 201 write /upload/*
+      4 POST 200 write CacheService/FinalizeCacheEntryUpload
+      4 POST 200 write CacheService/CreateCacheEntry
+      3 POST 401 write CacheService/GetCacheEntryDownloadURL
+```
+
+A save is a `CreateCacheEntry`, one or more `PUT`s of the upload (a large one in blocks) and a
+`FinalizeCacheEntryUpload`; a restore is a `GetCacheEntryDownloadURL` and a `GET` of the
+download. The 401s here were tokens the test forged on purpose.
+
+If the save logs "An internal error has occurred in cache backend" in a job with `container:`,
+the job started hook is missing: run the patch script again with the cache URL.
+
+## Next
+
+- [GitHub Actions cache](/actions-cache/overview): the requests, signed URLs, job tokens and artifact calls.
+- [Replicas, sizing and runners](/actions-cache/runners): the patch, container jobs, and sizing in depth.
+- [Actions cache keys](/reference/configuration/protocols/actions): every key of the cache.
+- [Run several replicas](/guides/replicas): the Actions cache across replicas needs no session affinity.

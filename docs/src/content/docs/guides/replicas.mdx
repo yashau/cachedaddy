@@ -1,0 +1,199 @@
+---
+title: "Run several replicas"
+description: "Run cachedaddy as several replicas behind a load balancer, sharing an S3-compatible bucket and a PostgreSQL database."
+sidebar:
+  order: 6
+---
+
+One cachedaddy serves a lot, but you may want more than one: to survive losing a machine, to
+roll upgrades without downtime, or to spread load. On this page you run several replicas of the
+same configuration behind a load balancer. They share their storage, so a file fetched through
+one is a hit on every other, and a cold file many clients ask for at once is still fetched from
+upstream only once.
+
+You need:
+
+- an S3-compatible bucket (AWS S3, Ceph RGW, MinIO, RustFS, Garage and the like) and an access key
+  for it;
+- a PostgreSQL database every replica can reach;
+- two or more machines (or containers) to run cachedaddy, each with local disk for its spool;
+- a load balancer in front of them.
+
+## What is shared and what is local
+
+| Shared by every replica | Kept by each replica |
+|---|---|
+| The blob store: the bytes of every cached object (`[blob] type = "s3"`) | The spool: bodies while they download, before they are verified and stored (`[spool] path`, local disk) |
+| The metadata store: entries, eviction state, stats, ACME certificates (`[metadata] type = "postgres"`) | The hot index and other in-memory caches, within `[limits] memory` |
+| Fetch leases, so one replica fetches a key at a time (`[coordination] type = "postgres"`) | Its internal listener's address (`[internal] advertise`) |
+| The configuration, and every secret in it | |
+
+Filesystem blobs and redb are single-node stores: two processes must never share them.
+
+## Steps
+
+1. **Create the bucket** and an access key that may read, write, list and delete objects in it.
+   cachedaddy does not create the bucket. Save the keys in files only the cache's user can read:
+
+   ```sh
+   install -m 0400 -o cachedaddy -g cachedaddy /dev/null /etc/cachedaddy/s3-access-key
+   install -m 0400 -o cachedaddy -g cachedaddy /dev/null /etc/cachedaddy/s3-secret-key
+   ```
+
+   Then write the access key id and the secret key into them.
+
+2. **Create the database** and a role that owns it. cachedaddy creates its schema (`cachedaddy`)
+   and tables on first start, one replica at a time:
+
+   ```sh
+   psql -h db.example.org -U postgres \
+     -c "CREATE ROLE cachedaddy LOGIN PASSWORD 'choose-a-password'" \
+     -c "CREATE DATABASE cachedaddy OWNER cachedaddy"
+   ```
+
+   Save the password in `/etc/cachedaddy/pg-password`, mode `0400`, as above.
+
+3. **Make the cluster's shared secret.** Replicas sign their requests to each other with it:
+
+   ```sh
+   install -m 0400 -o cachedaddy -g cachedaddy /dev/null /etc/cachedaddy/internal-secret
+   openssl rand -hex 32 > /etc/cachedaddy/internal-secret
+   ```
+
+   Copy the same three secret files to every replica.
+
+4. **Write the configuration**, the same file on every replica:
+
+   ```toml
+   [[listener]]
+   address = "[::]:8080"
+   trusted_proxies = ["192.0.2.10/32"]
+
+   [admin]
+   address = "[::]:9464"
+   allow = ["192.0.2.10/32", "127.0.0.1/32"]
+
+   [[cache]]
+   name = "npm"
+   type = "npm"
+   hosts = ["npm.cache.example.org"]
+
+   [blob]
+   type = "s3"
+   endpoint = "https://s3.example.org"
+   bucket = "cachedaddy"
+   access_key_id_file = "/etc/cachedaddy/s3-access-key"
+   secret_access_key_file = "/etc/cachedaddy/s3-secret-key"
+
+   [metadata]
+   type = "postgres"
+   host = "db.example.org"
+   user = "cachedaddy"
+   password_file = "/etc/cachedaddy/pg-password"
+   database = "cachedaddy"
+
+   [coordination]
+   type = "postgres"
+   host = "db.example.org"
+   user = "cachedaddy"
+   password_file = "/etc/cachedaddy/pg-password"
+   database = "cachedaddy"
+
+   [internal]
+   address = "[::]:9465"
+   secret_file = "/etc/cachedaddy/internal-secret"
+   allow = ["192.0.2.0/24"]
+
+   [spool]
+   path = "/var/lib/cachedaddy/spool"
+   ```
+
+   What each part does:
+   - `[blob]` and `[metadata]`: the shared stores. `[coordination]` takes the same connection
+     keys again, since it configures its own plugin; it is normally the same database.
+   - `[internal]`: a listener other replicas stream an in-flight download from, so a client on
+     replica B starts getting bytes while replica A is still fetching, instead of waiting for
+     A's whole download and upload. `allow` keeps it to your replicas' network.
+   - `trusted_proxies` and `[admin] allow`: the load balancer's address (here `192.0.2.10`), so
+     client addresses come from its forwarded headers and it can reach the health check.
+   - The PostgreSQL connection checks the server's certificate by default
+     (`tls = "verify-full"`); add `ca_file` for a private CA.
+
+5. **Give each replica its own address** for other replicas to dial. `[internal]` listens on a
+   wildcard, so `advertise` is required; set it from the environment, so the file stays the same
+   everywhere. With systemd, in a drop-in (`systemctl edit cachedaddy`):
+
+   ```ini
+   [Service]
+   Environment=CACHEDADDY_INTERNAL__ADVERTISE=192.0.2.21:9465
+   ```
+
+   Use each machine's own address: `192.0.2.21`, `192.0.2.22`, and so on.
+
+6. **Start every replica.** Check the file first as the service's user, with the replica's
+   `advertise` from step 5: without it `check-config` stops at `internal.advertise: missing`,
+   since the drop-in applies only to the service.
+
+   ```sh
+   sudo -u cachedaddy env CACHEDADDY_INTERNAL__ADVERTISE=192.0.2.21:9465 \
+     cachedaddy check-config --config /etc/cachedaddy/config.toml > /dev/null
+   systemctl restart cachedaddy
+   ```
+
+   On its first start a replica creates the schema; the others find it there.
+
+7. **Put the load balancer in front.** Send client traffic to port 8080 on each replica, and
+   health-check `GET /readyz` on the admin port, 9464: it answers 503 while a replica drains or
+   cannot reach its blob store. The load balancer must pass the `Host` the client sent, port
+   included (nginx: `proxy_set_header Host $http_host;`), since caches are routed by host, and
+   set `X-Forwarded-For` and `X-Forwarded-Proto`. No session affinity is needed, not even for
+   the Actions cache's uploads. See [behind a reverse proxy](/deployment/reverse-proxy).
+
+**Tip:** a new replicated deployment starts empty and fills from upstream as clients ask. Moving
+an existing single node's metadata over is possible with `cachedaddy meta export` and
+`meta import`, but its filesystem blobs are not in the bucket, so starting fresh is simpler.
+
+## Check it works
+
+Ask two replicas directly for the same file, naming the cache's host:
+
+```sh
+curl -s -o /dev/null -H 'Host: npm.cache.example.org' http://192.0.2.21:8080/left-pad
+curl -s -o /dev/null -H 'Host: npm.cache.example.org' http://192.0.2.22:8080/left-pad
+```
+
+The first replica's access line has `"result":"miss"` and the second's `"result":"hit"`, served
+from the shared stores:
+
+```sh
+journalctl -u cachedaddy -n 20 --output cat | grep left-pad
+```
+
+```text
+{"timestamp":"2026-12-04T19:18:29.739460Z","level":"INFO","fields":{"message":"request","method":"GET","host":"npm.cache.example.org","path":"/left-pad","status":200,"bytes":22603,"complete":true,"duration_ms":328.346457,"cache":"npm","result":"miss","upstream_ms":277.20867599999997,"key":"/left-pad#base=http://npm.cache.example.org","fetched_at_ms":1796411909692,"client":"127.0.0.1","trace_id":"a4a9fdd8c89eb048d7fe6b1d682ff428"},"target":"cachedaddy::access"}
+{"timestamp":"2026-12-04T19:18:29.748038Z","level":"INFO","fields":{"message":"request","method":"GET","host":"npm.cache.example.org","path":"/left-pad","status":200,"bytes":22603,"complete":true,"duration_ms":1.46221,"cache":"npm","result":"hit","key":"/left-pad#base=http://npm.cache.example.org","fetched_at_ms":1796411909692,"client":"127.0.0.1","trace_id":"a6a815932e065ba19c2fe89f58eaefd6"},"target":"cachedaddy::access"}
+```
+
+The first is replica one's, the second replica two's: the same `fetched_at_ms`, so the same
+stored entry.
+
+Each replica's `/readyz` answers 200:
+
+```sh
+curl -s -o /dev/null -w '%{http_code}\n' http://192.0.2.21:9464/readyz
+```
+
+```text
+200
+```
+
+Under load, `cachedaddy_replica_streams_total` counts downloads streamed from another replica,
+and `cachedaddy_replica_fallbacks_total` the times a replica had to wait for the other's commit
+instead; a growing `reason="unreachable"` means replicas cannot reach each other's internal port.
+
+## Next
+
+- [Coalescing and replicas](/concepts/replicas): leases and streaming between replicas in depth.
+- [Storage keys](/reference/configuration/storage): every key of the S3 store, PostgreSQL and `[coordination]`.
+- [The S3 store](/concepts/storage/s3) and [the metadata store](/concepts/storage/metadata): how each behaves.
+- [Deploy on Kubernetes with Helm](/guides/kubernetes): the same shape on Kubernetes.
