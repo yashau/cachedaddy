@@ -13,14 +13,15 @@ sidebar:
 | `cachedaddy-bench` | the instruction-count benchmarks of the hit and write paths ([*Testing*](/development/testing)) |
 | `cachedaddy-core` | listeners, router, request pipeline, admin endpoints, metrics, the fetcher (coalescer, upstream client, spool, freshness, hot index, memory budget, touches), the pins, the evictor with the built-in policies, the orphan sweep and startup reconciliation, the in-process coordinator, the stats history, and the `Certificates` resolvers listeners take |
 | `cachedaddy-acme` | ACME: the manager (one task per certificate), orders, the DNS lookups around a challenge, its state in the metadata store; in every build, beside the core |
-| `cachedaddy-proto-{http,oci,apt,rpm,apk,arch,freebsd,cran,cpan,chef,galaxy,conan,npm,pypi,maven,go,crates,composer,rubygems,swift,git,actions,tuf,helm,nuget,terraform}` | protocol plugins, one per ecosystem |
+| `cachedaddy-proto-{http,oci,apt,rpm,apk,arch,freebsd,cran,cpan,chef,galaxy,conan,npm,pypi,maven,go,crates,composer,conda,pub,rubygems,hex,swift,git,actions,tuf,helm,nuget,terraform,huggingface}` | protocol plugins, one per ecosystem |
 | `cachedaddy-mirror` | what the mirror-by-path protocols (apt, rpm, apk, arch, freebsd, cran, cpan, galaxy) share: repository paths, upstream lists, path allowlists, request paths, proxy-mode matching |
 | `cachedaddy-blob-{fs,s3}` | blob stores |
 | `cachedaddy-meta-{redb,pg}` | metadata stores |
 | `cachedaddy-coord-pg` | PostgreSQL leases |
 | `cachedaddy-auth-static`, `cachedaddy-auth-jwt`, `cachedaddy-auth-github` | the `static` and `jwt` auth schemes; the Actions job-token validator |
 | `cachedaddy-jwt` | JWT verification and issuer key sets (discovery, caching, rotation), shared by `cachedaddy-auth-jwt` and `cachedaddy-auth-github` |
-| `cachedaddy-dns-{cloudflare,rfc2136}` | DNS-01 providers |
+| `cachedaddy-tls` | TLS for every connection made or accepted: rustls on aws-lc-rs, the post-quantum key exchange, the faster AES-GCM per CPU, handshakes counted |
+| `cachedaddy-dns-{rfc2136,cloudflare,route53,acmedns}` | DNS-01 providers |
 | `cachedaddy-export-{otlp,loki,sentry}` | exporters (`/metrics` is in the core) |
 
 Why: plugins depend only on `cachedaddy-api`, a small crate, so they are built in parallel

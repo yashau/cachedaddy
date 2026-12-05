@@ -548,7 +548,7 @@ default build has them all), and configuration builds any number of instances of
 
 | Plugin kind | In the box |
 |---|---|
-| Protocols | oci, apt, rpm, apk, arch, freebsd, cran, cpan, chef, galaxy, conan, npm, pypi, maven, go, crates, composer, conda, pub, rubygems, hex, swift, git, actions, tuf, helm, terraform, huggingface, http |
+| Protocols | oci, apt, rpm, apk, arch, freebsd, cran, cpan, chef, galaxy, conan, npm, pypi, maven, go, crates, composer, conda, pub, rubygems, hex, nuget, swift, git, actions, tuf, helm, terraform, huggingface, http |
 | Blob stores | fs, s3 |
 | Metadata stores | redb, postgres |
 | Coordination | in-process, postgres |
