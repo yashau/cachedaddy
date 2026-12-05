@@ -10,7 +10,8 @@ name: CI
 #          ├─ clippy   lint + lint:features (its own check-build cache)
 #          ├─ test     cargo test (its build cache, named `test`, saved on main)
 #          ├─ servers  test:s3, test:pg, test:acme against their own servers (test's cache)
-#          └─ miri     test:miri in four parallel shards, when the change can move what it runs
+#          ├─ miri     test:miri in four parallel shards, when the change can move what it runs
+#          └─ fuzz     fuzz:check: corpus replay, then a short fuzz of the targets the change reaches
 #   insn               instruction counts, PR against its base (no scope: it decides for itself)
 #   ci                 needs all of the above; the required check
 
@@ -63,8 +64,8 @@ jobs:
   # (docs/src/content/docs) and images need the test that reads them and the site's build and lint
   # (test:docs); anything else, or a change that cannot be told, every job. Apart from the scope,
   # `miri` says whether the change can move what Miri runs (library code, the manifests, the
-  # toolchain pins). On a pull request the
-  # commit is the merge of the branch into main, so its first parent is main and the difference is
+  # toolchain pins), and `fuzz` which fuzz targets it can reach (`all`, names, or none). On a pull
+  # request the commit is the merge of the branch into main, so its first parent is main and the difference is
   # the branch's own. On a push to main it is the merge just pushed, compared with the commit main
   # was at, when that is its first parent (one merge per push); otherwise, everything. `ci` tells
   # a job skipped for its scope from one that failed, so a documentation change needs no exception
@@ -76,6 +77,7 @@ jobs:
     outputs:
       scope: ${{ steps.scope.outputs.scope }}
       miri: ${{ steps.scope.outputs.miri }}
+      fuzz: ${{ steps.scope.outputs.fuzz }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -95,7 +97,7 @@ jobs:
             base=$BEFORE
           fi
           scripts/ci-scope.sh "$base" | tee "$RUNNER_TEMP/scope.txt"
-          grep -E '^(scope|miri)=' "$RUNNER_TEMP/scope.txt" >> "$GITHUB_OUTPUT"
+          grep -E '^(scope|miri|fuzz)=' "$RUNNER_TEMP/scope.txt" >> "$GITHUB_OUTPUT"
 
   # The gate's checks that build no Rust (`mise run ci:lint`): rustfmt, the workflow linters, the
   # lock, the Kubernetes manifests and chart, the Dockerfile, the OpenAPI golden files and the
@@ -330,6 +332,55 @@ jobs:
         env:
           SHARD: ${{ matrix.shard }}
 
+  # The fuzz targets (AGENTS.md, Fuzzing; `mise run fuzz:check`), when the change can reach one
+  # (scope's `fuzz`: the targets it reaches, or `all`). The targets are built (cargo fuzz on the
+  # pinned nightly, AddressSanitizer), every target replays its committed corpus and seeds adding
+  # no input, a crash being a regression, and then the targets the change reaches are fuzzed
+  # briefly, two at a time: 60 s each, or less when there are many (scripts/fuzz-check.sh; all of
+  # them get about five minutes in all). A crash fails the job and its inputs are uploaded as the
+  # `fuzz-artifacts` artifact. The build cache is the job's own, saved only on main, by a push
+  # that runs this job: what moves its key (the lockfiles, the manifests, the toolchain pins) runs
+  # it with every target, so the push that changes the key saves the new entry. fuzz.yml (long runs
+  # by hand) has the same Cargo environment and reads it.
+  fuzz:
+    name: fuzz
+    needs: scope
+    if: needs.scope.outputs.fuzz != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: jdx/mise-action@d5574b52816a478f9d4e6529a3f6ff17a8a36785 # v5.2.8
+        with:
+          version: ${{ env.PINNED_MISE_VERSION }}
+          # The Rust toolchains (the nightly builds the targets) and cargo-fuzz alone.
+          install_args: rust github:rust-fuzz/cargo-fuzz
+          cache_key: "{{cache_key_prefix}}-{{platform}}{{#if version}}-{{version}}{{/if}}{{#if install_args_hash}}-{{install_args_hash}}{{/if}}{{#if cache_period}}-p{{cache_period}}{{/if}}-${{ hashFiles('mise.lock') }}"
+          cache_save: ${{ github.ref == 'refs/heads/main' }}
+          log_level: debug
+      - run: echo "MISE_LOG_LEVEL=info" >> "$GITHUB_ENV"
+      - run: scripts/ci-rust-toolchains.sh
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: fuzz
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: mise run fuzz:build
+      # The scope's targets, one word each: `all`, or their names.
+      - run: |
+          read -r -a targets <<< "$TARGETS"
+          mise run fuzz:check "${targets[@]}"
+        env:
+          TARGETS: ${{ needs.scope.outputs.fuzz }}
+      - if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fuzz-artifacts
+          path: fuzz/artifacts
+          if-no-files-found: ignore
+          retention-days: 30
+
   # The instruction counts of the hit and write paths (AGENTS.md, Performance, target 4;
   # scripts/insn-bench.sh): a warm small and large hit and a cold 1 MiB fill under Cachegrind,
   # which counts instructions on a simulated CPU, so a shared runner's load does not move them
@@ -423,7 +474,7 @@ jobs:
   # was cancelled: a required check that is skipped would count as passed.
   ci:
     name: ci
-    needs: [scope, lint, audit, clippy, test, servers, miri, insn]
+    needs: [scope, lint, audit, clippy, test, servers, miri, fuzz, insn]
     if: always()
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -434,17 +485,20 @@ jobs:
           NEEDS: ${{ toJSON(needs) }}
         run: |
           scope=$(jq -r '.scope.outputs.scope // ""' <<< "$NEEDS")
-          # The jobs each scope runs (their `if:` above), and miri when the scope job says so;
-          # any other may be skipped. With no scope (the scope job failed), every job is needed,
+          # The jobs each scope runs (their `if:` above), and miri and fuzz when the scope job
+          # says so; any other may be skipped. With no scope (the scope job failed), every job is needed,
           # so the check fails.
           case "$scope" in
             full) runs="lint audit clippy test servers insn" ;;
             docs) runs="test insn" ;;
             none) runs="insn" ;;
-            *) runs="lint audit clippy test servers miri insn" ;;
+            *) runs="lint audit clippy test servers miri fuzz insn" ;;
           esac
           if [ "$(jq -r '.scope.outputs.miri // ""' <<< "$NEEDS")" = true ]; then
             runs="$runs miri"
+          fi
+          if [ -n "$(jq -r '.scope.outputs.fuzz // ""' <<< "$NEEDS")" ]; then
+            runs="$runs fuzz"
           fi
           failed=0
           for job in $(jq -r 'keys[]' <<< "$NEEDS"); do

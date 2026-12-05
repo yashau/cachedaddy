@@ -1,31 +1,20 @@
 name: Fuzz
 
-# The fuzz targets in fuzz/ (cargo fuzz, libFuzzer on the date-pinned nightly in mise.toml), each
+# Every fuzz target in fuzz/ (cargo fuzz, libFuzzer on the date-pinned nightly in mise.toml), each
 # for a fixed time, starting from the committed corpus (fuzz/corpus.tar.zst, unpacked into
 # fuzz/corpus) and the seeds in fuzz/seeds. `mise run fuzz:all <seconds>` is the whole run; a
 # target that crashes fails it, and its crashing inputs are uploaded as the `fuzz-artifacts`
 # artifact. The corpus the run leaves (grown, then minimised) is packed again; when it differs
 # from the committed one it is uploaded as the `fuzz-corpus` artifact, and the run's summary
-# gives the command that commits it. Nobody commits it weekly: a maintainer does now and then
-# (AGENTS.md, "Fuzzing").
+# gives the command that commits it. A maintainer commits it now and then (AGENTS.md, "Fuzzing").
 #
-# The corpus is committed rather than cached: GitHub drops a cache not read for seven days, and a
-# weekly run's cache is read just under seven days later at best, so it would rarely survive. The
-# build's rust-cache entry has the same problem; a cold weekly build (about 14 minutes, run
-# 46456153632) is accepted rather than fuzzing twice a week, and the entry still serves runs by
-# hand within the week.
-#
-# Once a week on main, and by hand (`gh workflow run fuzz.yml --ref <branch> -f seconds=120`);
-# never on pull requests or pushes, for the minutes: about 25 per run with a cold build
-# (seventeen targets at 60 s, two at a time, plus the build), so about 110 a month. ci.yml dispatches it on
-# a push to main when its last run on main is over eight days old, since GitHub may drop a
-# schedule. Longer runs are done on the test VMs (AGENTS.md, "Fuzzing"). A failure on main opens
-# (or comments on) the issue "Fuzzing failed on main"; the next passing run on main closes it.
+# By hand only, to grow the corpus or to fuzz a branch for longer:
+# `gh workflow run fuzz.yml --ref <branch> -f seconds=120` (34 targets, two at a time: about
+# 17 minutes at 60 s each, plus the build). The checks on changes are in ci.yml's `fuzz` job,
+# which replays every target's committed corpus and fuzzes the targets the change reaches
+# briefly, on pull requests and pushes to main; nothing runs on a schedule. Longer runs are done
+# on test machines (AGENTS.md, "Fuzzing"). Whoever starts a run reads its result.
 on:
-  # 03:23 UTC on Mondays: off the hour, and outside 06:00-09:00 Pacific, when scheduled runs
-  # start late.
-  schedule:
-    - cron: "23 3 * * 1"
   workflow_dispatch:
     inputs:
       seconds:
@@ -44,11 +33,13 @@ env:
   # The same pin as ci.yml; see the comment there.
   PINNED_MISE_VERSION: "2026.11.14"
   CARGO_INCREMENTAL: "0"
+  # As in ci.yml, so that rust-cache, which hashes the Cargo environment into its key, gives this
+  # workflow and ci.yml's fuzz job the same build cache.
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
   CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: "1"
   # Only the tools this job installs; see miri.yml.
   MISE_TASK_RUN_AUTO_INSTALL: "false"
-  # The account a failure issue is assigned to.
-  FAILURE_ISSUE_ASSIGNEE: yashau
 
 jobs:
   fuzz:
@@ -74,7 +65,8 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: fuzz
-          # Only main writes the cache; a run by hand on a branch reads it.
+          # Only main writes the cache (ci.yml's fuzz job, and a run by hand on main); a run on
+          # a branch reads it.
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: mise run fuzz:build
       - run: mise run fuzz:all "$SECONDS_PER_TARGET"
@@ -127,32 +119,3 @@ jobs:
           # Already compressed.
           compression-level: 0
           retention-days: 30
-
-  # A failure on main opens or comments on the issue; a pass on main closes it. The only job with
-  # `issues: write`.
-  report:
-    name: report
-    needs: fuzz
-    if: always() && github.ref == 'refs/heads/main' && (needs.fuzz.result == 'failure' || needs.fuzz.result == 'success')
-    runs-on: ubuntu-24.04
-    timeout-minutes: 5
-    permissions:
-      contents: read
-      actions: read # the failed job's log
-      issues: write # the failure issue and its label
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-          sparse-checkout: scripts/ci-issue.sh
-          sparse-checkout-cone-mode: false
-      - run: scripts/ci-issue.sh "$OUTCOME" "Fuzzing failed on main"
-        env:
-          OUTCOME: ${{ needs.fuzz.result }}
-          GH_TOKEN: ${{ github.token }}
-          REPOSITORY: ${{ github.repository }}
-          RUN_ID: ${{ github.run_id }}
-          SHA: ${{ github.sha }}
-          SERVER_URL: ${{ github.server_url }}
-          API_URL: ${{ github.api_url }}
-          FAILED_JOB: fuzz
