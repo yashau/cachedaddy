@@ -265,7 +265,7 @@ async fn govulncheck_reads_the_gzipped_database_through_the_cache() {
         .ask(Method::HEAD, "/govulndb/index/modules.json.gz")
         .await;
     assert_eq!(probe.status, 200, "govulncheck's probe of the database");
-    assert!(probe.body.is_empty());
+    assert_eq!(probe.body, b"", "a HEAD answer has no body");
     let mut asked = Vec::new();
     for round in ["cold", "warm"] {
         for (path, body) in FILES {
