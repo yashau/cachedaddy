@@ -13,13 +13,14 @@ These pages list what cachedaddy accepts and emits, key by key. They are for loo
 | [Protocol keys](/reference/configuration/protocols/overview) | The keys specific to each cache `type`. |
 | [Command line](/reference/cli) | Every subcommand and flag of the `cachedaddy` binary. |
 | [Metrics and access lines](/reference/metrics) | Every metric, with its type, unit and attributes, and the fields of the access line. |
+| [Response headers](/reference/response-headers) | The fields a cache adds to its answers: `Cache-Status` for each kind of answer, and `Warning`. |
 | [Admin API](/reference/admin-api) | The admin listener's endpoints: health, `/metrics`, the stats API and purges. |
 
 ## Configuration sections
 
 - [Listeners](/reference/configuration/listeners): `[[listener]]`.
 - [Caches](/reference/configuration/caches): the common `[[cache]]` keys and `fetch`.
-- [Server and limits](/reference/configuration/server): `[limits]`, `[shutdown]`, `[handover]`, `[docs]`, `[touches]`, `[min_age]`.
+- [Server and limits](/reference/configuration/server): `cache_status`, `[limits]`, `[shutdown]`, `[handover]`, `[docs]`, `[touches]`, `[min_age]`.
 - [Storage](/reference/configuration/storage): `[blob]`, `[metadata]`, `[coordination]`, `[spool]`.
 - [Eviction](/reference/configuration/eviction): `[eviction]`.
 - [TLS and networking](/reference/configuration/tls): `[acme]`, `[[certificate]]`, `[[dns]]`, `[outbound]`, `[internal]`.

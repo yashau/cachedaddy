@@ -13,6 +13,7 @@ Every table rejects keys it does not know. Run `cachedaddy check-config --config
 
 | Section | Required | Reload | Reference |
 |---|---|---|---|
+| `cache_status` (a top-level key) | no | yes | [Server and limits](/reference/configuration/server) |
 | `[log]` | no | `level` only | [Observability](/reference/configuration/observability) |
 | `[limits]` | no | restart | [Server and limits](/reference/configuration/server) |
 | `[admin]` | no | restart (its `auth` schemes are rebuilt on a reload) | [Observability](/reference/configuration/observability) |

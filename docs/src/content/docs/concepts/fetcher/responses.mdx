@@ -29,6 +29,17 @@ from the spool as the bytes land (its last byte after verification); without one
 the whole body. HEAD answers the same head without a body; a HEAD that misses starts (or joins)
 the full fetch and answers at its head, so it fills the cache.
 
+**Cache-Status.** Every answer a cache decides says what the cache did, in one `Cache-Status`
+member (RFC 9211): `cachedaddy; hit` from storage, `cachedaddy; hit; detail=stale` for a stale
+copy, and for an answer that went upstream why (`fwd=uri-miss`, `stale` or `bypass`), what
+upstream last answered (`fwd-status`), and whether it was `stored` or `collapsed` into a fetch
+another request led (here or on another replica). Refusals, errors the cache made without an
+answer from upstream and synthesised documents carry none, nor does anything outside a cache.
+The router sets it on the response head once, from the note the fetcher leaves for the access
+line; an entry's shared head (below) already carries a hit's, so a hit adds no field and
+allocates nothing for it, and nothing is done per chunk. The top-level `cache_status = false` leaves it out. Every value:
+[*Response headers*](/reference/response-headers).
+
 **Cache-Control.** A cached object is served with a `Cache-Control` that is the cache's own view
 of its freshness (R18), worded by `Protocol::cache_control` from the class, the time left and
 the upstream's stored `Cache-Control`. The default keeps the upstream's `public`, `private` and

@@ -77,6 +77,7 @@ const nimbusConfig = defineNimbusConfig({
           group("Configuration", "reference/configuration"),
           "reference/cli",
           "reference/metrics",
+          "reference/response-headers",
         ],
       },
       group("Development", "development"),
