@@ -163,6 +163,16 @@ listeners = ["https"]
 max_size = "50GiB"
 max_idle = "30d"
 
+# The Go vulnerability database (the go-vulndb preset): govulncheck -db https://govulndb.cache.example.org
+# (or GOVULNDB, which gopls passes on).
+[[cache]]
+name = "govulndb"
+type = "http"
+hosts = ["govulndb.cache.example.org"]
+listeners = ["https"]
+preset = "go-vulndb"
+max_idle = "30d"
+
 # Cargo's sparse index and crates.
 [[cache]]
 name = "crates"
@@ -192,6 +202,47 @@ max_idle = "30d"
 [[cache.repository]]
 path = "/alpine"
 upstream = "https://dl-cdn.alpinelinux.org/alpine"
+
+# Arch Linux's packages, for machines and images on it; /etc/pacman.d/mirrorlist names the cache
+# as its only mirror: Server = https://arch.cache.example.org/archlinux/$repo/os/$arch.
+[[cache]]
+name = "arch"
+type = "arch"
+hosts = ["arch.cache.example.org"]
+listeners = ["https"]
+max_size = "50GiB"
+max_idle = "30d"
+[[cache.repository]]
+path = "/archlinux"
+upstream = "https://geo.mirror.pkgbuild.com"
+
+# R packages from CRAN and Bioconductor: options(repos = c(CRAN = "https://cran.cache.example.org/cran"))
+# in Rprofile.site; Bioconductor's by its version, https://cran.cache.example.org/bioc/3.22/bioc.
+[[cache]]
+name = "cran"
+type = "cran"
+hosts = ["cran.cache.example.org"]
+listeners = ["https"]
+max_size = "50GiB"
+max_idle = "30d"
+[[cache.repository]]
+path = "/cran"
+upstream = "https://cloud.r-project.org"
+[[cache.repository]]
+path = "/bioc"
+upstream = "https://bioconductor.org/packages"
+
+# Perl modules from CPAN: cpanm --from https://cpan.cache.example.org/cpan.
+[[cache]]
+name = "cpan"
+type = "cpan"
+hosts = ["cpan.cache.example.org"]
+listeners = ["https"]
+max_size = "20GiB"
+max_idle = "30d"
+[[cache.repository]]
+path = "/cpan"
+upstream = "https://www.cpan.org"
 
 # GitHub Actions' cache (actions/cache, setup-* and BuildKit's type=gha), at the root of its own
 # name, for self-hosted runners patched to read ACTIONS_RESULTS_URL=https://actions.cache.example.org/
