@@ -1,0 +1,108 @@
+---
+title: "CRAN"
+description: "A mirror by path of R package repositories in CRAN's layout (CRAN, Bioconductor), for install.packages."
+sidebar:
+  order: 24
+---
+
+`cachedaddy-proto-cran`, `type = "cran"`: a read-only mirror by path of any number of R package
+repositories in CRAN's layout (CRAN itself, Bioconductor, a company's own), each under its own path
+below the cache with its own upstream mirrors, for R's `install.packages` and every tool that reads
+the repositories R is set to (`getOption("repos")`). It shares with apt the repository paths,
+upstream lists, the path's one spelling and proxy-mode matching (crate `cachedaddy-mirror`; see
+*apt*). Pure configuration and classification; the core does revalidation, stale on failure,
+coalescing and negative caching.
+[examples/cran.toml](https://github.com/yashau/cachedaddy/blob/main/docs/examples/cran.toml) is a
+complete configuration, checked by `check-config` in the tests.
+
+| Key | Default | Meaning |
+|---|---|---|
+| `index_ttl` | `5m` | how long an index (`PACKAGES`, `PACKAGES.gz`, `PACKAGES.rds`, `src/contrib/Meta/*.rds`) is fresh |
+| `binary_ttl` | `1d` | how long a binary package (`.zip`, `.tgz`) is fresh |
+| `negative_ttl` | `1m` | how long an upstream 404 or 410 is remembered; the core's `fetch.negative_ttl` overrides it |
+| `[[cache.repository]]` | at least one | a repository tree: |
+| &nbsp;&nbsp;`path` | required | where it is served below the cache: `/cran`, or `/`; segments of letters, digits and `-._~+` |
+| &nbsp;&nbsp;`upstream` | required | the tree's root, `http` or `https`, no query, fragment or credentials; or a list of mirrors, tried in order on a connect error, a timeout, a 5xx or a 404 |
+| &nbsp;&nbsp;`index_ttl`, `binary_ttl` | the cache's | this tree's |
+| &nbsp;&nbsp;`package_ttl` | unset | how long a source package is fresh, for a repository that rebuilds a version under the same name; unset keeps source packages until evicted |
+
+**The layout.** R finds a repository's packages below its URL (`contrib.url`): sources in
+`src/contrib`, Windows binaries in `bin/windows/contrib/<R major.minor>`, macOS binaries in
+`bin/macosx/big-sur-arm64/contrib/<R major.minor>` (and `big-sur-x86_64`). Each of those
+directories has an index, which `available.packages` reads as `PACKAGES.rds`, then
+`PACKAGES.gz`, then `PACKAGES`, whichever it finds first. A package's file is
+`<name>_<version>.tar.gz` (source), `.zip` (Windows) or `.tgz` (macOS). Once a newer version is
+out, CRAN moves the older source package to `src/contrib/Archive/<name>/`. A tree is any directory
+at or above `src/contrib` and `bin`: Bioconductor's `https://bioconductor.org/packages` holds
+every Bioconductor version and repository (`3.22/bioc`, `3.22/data/annotation`), each in the same
+layout.
+
+| Path below the tree | Class |
+|---|---|
+| `…/src/contrib/PACKAGES{,.gz,.rds}`; `…/bin/…/contrib/<x.y>/PACKAGES{,.gz,.rds}`; `…/src/contrib/Meta/<file>.rds` | mutable, `index_ttl` |
+| `…/src/contrib/<name>_<version>.tar.gz`; `…/src/contrib/Archive/<name>/<name>_<version>.tar.gz` | immutable (one entry for both paths); `package_ttl` when set |
+| `…/bin/…/contrib/<x.y>/<name>_<version>.{zip,tgz,tar.gz}` | mutable, `binary_ttl` |
+| anything else (`web/`, R's own installers, directory listings, `src/contrib` subdirectories) | 404 without asking upstream |
+
+**Requests** are read as apt's (*apt*, Requests): GET and HEAD only (a write is 405), the path in
+one spelling, the longest repository `path` wins, a directory is 404, the query is dropped. The
+key is the tree's `path` plus the path below it, except that a source package is keyed by its
+archive path whichever path asked for it. The stats group is the tree (`cran`), and for a package
+its name (`cran/Rcpp`). No document is rewritten or synthesised.
+
+**A package that moved to the archive.** An index a client holds may be minutes old: the cache's
+own (fresh for `index_ttl`), and R's, which keeps what it read for the session (an hour by
+default). Meanwhile a new version may have moved the one it names to the archive, and the
+repository answers 404 at its old path. So a source package's upstream requests are its path in
+`src/contrib` on each mirror, then its path in the archive on each mirror; every upstream's 404
+moves on to the next one, and only the last one's answer stands. The client gets the very bytes it
+asked for (CRAN moves a file, never rebuilds it), under the same entry as a request for the archived
+path, which asks the archive first and `src/contrib` next. A 404 moves on for every other file too,
+so a mirror that has not synced a new file yet passes it to the next mirror.
+
+**Binaries are revalidated.** A repository may rebuild a binary package under the same name and
+version (CRAN rebuilds Windows binaries for a new toolchain: `bin/windows/contrib/4.5/R6_2.6.1.zip`
+was dated 2026-11-26, its source 2025-02-15), so a binary is fresh for `binary_ttl` and then
+revalidated with its `ETag`, a 304 when it has not changed. A source package never changes:
+a new submission must carry a new version.
+
+**Nothing is verified by the cache.** The indexes name an `MD5sum` for each package, and the cache
+checks no MD5 digest; R does not check it either (`download.packages` and `install.packages` read
+no `MD5sum`). Use HTTPS to the cache and from it to the repository.
+
+**Repositories that rebuild a version.** Some repositories build packages from source control and
+publish a new build under an unchanged version: set that repository's `package_ttl` (`15m`), so a
+source package is revalidated like a binary. A repository that answers one path with a different
+file by the client's `User-Agent` (a source package to one client, a binary to another) cannot be
+cached by path, by this protocol or any other: use the paths it gives each platform.
+
+**Clients**, with only the repository URL changed (the cache at `cache.example.org`):
+
+| Client | Setting |
+|---|---|
+| R, `~/.Rprofile` or `R_HOME/etc/Rprofile.site` | `options(repos = c(CRAN = "https://cache.example.org/cran"))` |
+| R, one command | `install.packages("data.table", repos = "https://cache.example.org/cran")` |
+| `Rscript` in CI | `Rscript -e 'options(repos = c(CRAN = "https://cache.example.org/cran")); install.packages(...)'`, or the line in `Rprofile.site` of the image |
+| renv, pak, remotes | they read `getOption("repos")`; renv records it in `renv.lock`, so set the cache's URL there (or `RENV_CONFIG_REPOS_OVERRIDE=https://cache.example.org/cran`) |
+| Bioconductor | `options(repos = c(BioCsoft = "https://cache.example.org/bioc/3.22/bioc", CRAN = "https://cache.example.org/cran"))`, for a tree at `/bioc` whose upstream is `https://bioconductor.org/packages` |
+| as a proxy | `http_proxy=http://cache.example.org/` with `http://` repository URLs of the configured upstream hosts, listed in the cache's `hosts`: matched against the upstreams' own paths, as apt's proxy mode; `https://` repositories cannot go through it (`CONNECT` is 405) |
+
+R's `available.packages` sends `Pragma: no-cache` for an index (`cacheOK = FALSE`); the cache's
+freshness is its own, so a burst of clients asks upstream once per `index_ttl`.
+
+**Choices.** `index_ttl` defaults to five minutes: CRAN republishes its indexes a few times an
+hour at most, and a moved package is found in the archive whatever the index's age. `binary_ttl`
+defaults to a day. MD5 verification is not offered: it would need the core to hash with MD5, for a
+digest the repository publishes only in its indexes.
+
+**Checked** on 2026-12-05: *R Installation and Administration*, "Setting up a package repository"
+(`src/contrib` and `bin/<os>/…/contrib/<x.y>`, `.zip` and `.tgz` binaries, `PACKAGES`,
+`PACKAGES.gz` and `PACKAGES.rds`); `tools::write_PACKAGES` (writes all three);
+`utils::available.packages` (the `MD5sum` field "reported for use by … package management
+tools"); CRAN's mirror instructions (`src/contrib/Archive/<name>/<name>_<version>.tar.gz`); R 4.5.2
+itself (`contrib.url` for `source`, `win.binary`, `mac.binary.big-sur-arm64` and
+`mac.binary.big-sur-x86_64`; `available.packages` reading `PACKAGES.rds`, then `PACKAGES.gz`,
+then `PACKAGES`, each with `cacheOK = FALSE`; no `MD5sum` check in `download.packages` or
+`install.packages`); cloud.r-project.org's tree (an `ETag` and `Last-Modified` on every index and
+package; `src/contrib/Meta/archive.rds` and `current.rds`; R6 2.5.0 in `Archive/R6/`; a Windows
+binary of R6 2.6.1 rebuilt in 2026 under the same name).
