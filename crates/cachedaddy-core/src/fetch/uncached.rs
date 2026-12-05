@@ -15,15 +15,19 @@ use std::sync::Arc;
 use std::task::{Context, Poll, ready};
 
 use bytes::Bytes;
-use cachedaddy_api::{ByteStream, Checksum, EntryKey, Headers, Plan, Request, Stream};
-use http::HeaderMap;
+use cachedaddy_api::{ByteStream, Checksum, Headers, Plan, Request, Stream};
+use http::{HeaderMap, StatusCode};
 use tokio::task::JoinHandle;
 use tracing::{error, warn};
 
 use super::checksums::Wanted;
-use super::{Counted, Hashes, Inner, Lookup, attributes};
+use super::waits::{entry_key, own_checksum_document};
+use super::{Counted, Hashes, Inner, Lookup, attributes, plain};
 use crate::handler::Response;
 use crate::route::Route;
+
+/// The digests an uncached body's checksum documents name, being read.
+type Later = JoinHandle<std::result::Result<Vec<Checksum>, String>>;
 
 /// Whether a miss for `plan` may be served uncached: served as upstream sends it.
 pub(super) fn passable(plan: &Plan) -> bool {
@@ -34,8 +38,9 @@ pub(super) fn passable(plan: &Plan) -> bool {
 pub(crate) struct Checks {
     /// The digests known before upstream answers: the request's and the plan's.
     expected: Vec<Checksum>,
-    /// The digests its checksum documents name, being read.
-    later: Option<JoinHandle<Vec<Checksum>>>,
+    /// The digests its checksum documents name, being read; why the body fails instead, when
+    /// a document waits on it ([`super::waits`]).
+    later: Option<Later>,
 }
 
 impl Checks {
@@ -79,7 +84,7 @@ struct Verified {
     body: ByteStream,
     hashes: Option<Hashes>,
     expected: Vec<Checksum>,
-    later: Option<JoinHandle<Vec<Checksum>>>,
+    later: Option<Later>,
     held: Option<Bytes>,
     /// The body has ended: what is left is to wait for `later`, then check.
     ended: bool,
@@ -105,7 +110,13 @@ impl Stream for Verified {
         }
         if let Some(later) = &mut self.later {
             let more = match ready!(Pin::new(later).poll(cx)) {
-                Ok(more) => more,
+                Ok(Ok(more)) => more,
+                Ok(Err(why)) => {
+                    self.later = None;
+                    self.hashes = None;
+                    self.held = None;
+                    return Poll::Ready(Some(Err(std::io::Error::other(why))));
+                }
                 Err(error) => {
                     warn!(%error, "reading the checksum documents failed; an uncached body is not verified by them");
                     Vec::new()
@@ -171,23 +182,35 @@ impl Inner {
         request: &Request,
         plan: &Plan,
     ) -> Response {
+        let given = route.protocol.request_checksums(request, plan);
+        let documents = if given.is_empty() && plan.expected_digest.is_none() {
+            route.protocol.checksum_documents(request, plan)
+        } else {
+            Vec::new()
+        };
+        let key = entry_key(route, request, plan);
+        // As a fill is refused ([`super::waits::refused`]): the object would wait on itself.
+        if let Some(document) = own_checksum_document(route, request, &key, &documents) {
+            error!(cache = %route.name, ecosystem = %route.ecosystem, key = %key.key, %document, "the protocol names the object as its own checksum document; refused");
+            return plain(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &format!(
+                    "internal error: the protocol names {document} as this object's checksum \
+                     document, which is the object itself"
+                ),
+            );
+        }
         self.pins.reserved.passed_through();
         self.metrics
             .storage
             .passed_uncached
             .add(1, &attributes(route));
-        let given = route.protocol.request_checksums(request, plan);
-        let later = (given.is_empty()
-            && !route.protocol.checksum_documents(request, plan).is_empty())
-        .then(|| {
+        let later = (!documents.is_empty()).then(|| {
             let object = Wanted {
                 route: Arc::clone(route),
                 request: request.clone(),
                 plan: plan.clone(),
-                key: EntryKey {
-                    cache: route.name.clone(),
-                    key: plan.key.clone(),
-                },
+                key,
             };
             tokio::spawn(Arc::clone(self).document_checksums(object))
         });
