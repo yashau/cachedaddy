@@ -1180,7 +1180,11 @@ token from `cachedaddy new-token`, `alice` with a password hashed by `cachedaddy
 and, behind them through a logging proxy ([auth-logger.py](auth-logger.py), a unit of its own
 that records every request's fields), anonymous caches of the same protocols on a loopback
 listener in front of the real upstreams. So the logger sees exactly what the caches under test
-send upstream. A few tens of MB from the internet:
+send upstream. `setup` also installs on the client the clients the script pins (go, rust, Gradle
+and cosign by mise, `E2E_AUTH_*` at its top; PHP from the distribution and Composer's release,
+checked by SHA-256), so it needs no other script run first. The listener takes classical key
+exchange too (`key_exchange = "pq-first"`), since git and podman offer no post-quantum group.
+A few tens of MB from the internet, plus the clients the first time:
 
 ```sh
 ./auth.sh setup challenge http pypi npm oci apt maven gradle go crates composer git tuf limit upstream metrics stop
@@ -1206,7 +1210,7 @@ files in `~/dex-jwt` there): memory storage, the password grant, HTTPS with a CA
 sharing the secret in `client-secret`, and the static user `ci@example.org` with the password in
 `ci-password`. Caches http, pypi, npm and crates take the scheme (audience `cachedaddy`,
 principal `email`, `email_verified` required); the http cache also admits the server's own
-address anonymously:
+address anonymously. `setup` installs rust on the client by mise (`E2E_JWT_RUST`) for cargo:
 
 ```sh
 E2E_JWT_DEX=admin@idp.example.test ./jwt.sh setup challenge clients issuer logs metrics stop
@@ -1338,8 +1342,10 @@ and an OCI cache whose upstreams are [throttle-proxy.py](throttle-proxy.py) on t
 forwarding proxy to the real registries (npm, PyPI's index, crates.io, the Go proxy on one port,
 ghcr.io on another) that the test tells to answer 429 with `Retry-After`, or to wait before each
 answer (a [Python helper](#python-helpers)). It needs `E2E_SERVER`, `E2E_CLIENT` and the
-binary, plus npm, pip, podman and mise (rust, go) on the client; `E2E_POLICY_*` at its top change the port, the TTLs, the
-`revalidate_timeout`, the `Retry-After`, the delay and the packages. A few MB from the internet:
+binary, plus podman and mise with node and python on the client (tests/lab's); `setup` installs
+go and rust there by mise. `E2E_POLICY_*` at its top change the port, the TTLs, the
+`revalidate_timeout`, the `Retry-After`, the delay, the packages and the go and rust versions. A
+few MB from the internet, plus go and rust the first time:
 
 ```sh
 ./policy.sh setup warm hold slow stop

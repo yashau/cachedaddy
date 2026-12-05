@@ -11,7 +11,9 @@
 # ever appear there (R22).
 #   setup      installs the binary as unit E2E_AUTH_UNIT with its own user, configuration, data
 #              directory and the logger; a token for `ci` (`cachedaddy new-token`) and a hash for
-#              `alice` (`cachedaddy hash-password`); names the hosts on the client.
+#              `alice` (`cachedaddy hash-password`); names the hosts on the client and installs
+#              the clients this script pins there (go, rust, gradle and cosign by mise, PHP from
+#              the distribution, composer.phar checked by SHA-256).
 #   challenge  each cache answers a request without credentials 401 with its Basic challenge, a
 #              wrong token 401, and the token (Bearer, Basic, bare) 200.
 #   <eco>      for http pypi npm oci apt maven gradle go crates composer git tuf: the
@@ -23,9 +25,9 @@
 #   metrics    cachedaddy_auth_total by result and principal.
 #   stop       stops and disables the unit and the logger, deletes their files and the unit's
 #              user, the client's host names and scratch directory.
-# Needs sudo on both hosts; the client has the e2e test CA trusted (00-setup.sh), mise (go,
-# rust, uv, gradle, cosign, crane), podman, pip, npm, maven, git, php (composer.phar in
-# E2E_AUTH_COMPOSER). Usage: auth.sh <step>...
+# Needs sudo on both hosts; the client has the e2e test CA trusted (00-setup.sh), mise with
+# node, python, uv and crane (tests/lab's client), podman, npm, maven, git and a JDK.
+# Usage: auth.sh <step>...
 # Remote snippets are single-quoted on purpose: they expand on the server or the client.
 # shellcheck disable=SC2016
 E2E_UNIT=${E2E_AUTH_UNIT:-cachedaddy-auth}
@@ -45,7 +47,13 @@ OCI_HOST=${E2E_AUTH_OCI_HOST:-oci-auth.$E2E_DOMAIN}
 CERT=${E2E_AUTH_CERT:-/etc/cachedaddy/cert.pem}
 KEY=${E2E_AUTH_KEY:-/etc/cachedaddy/key.pem}
 DIR=${E2E_AUTH_CLIENT_DIR:-e2e-auth} # on the client, under its home
-COMPOSER=${E2E_AUTH_COMPOSER:-e2e-composer/composer.phar} # on the client, under its home
+# The clients setup installs on the client, in DIR/tools: mise's versions, and Composer's release.
+GO=${E2E_AUTH_GO:-1.27.3}
+RUST=${E2E_AUTH_RUST:-1.100.0}
+GRADLE=${E2E_AUTH_GRADLE:-9.8.2}
+COSIGN=${E2E_AUTH_COSIGN:-3.1.4}
+COMPOSER_VERSION=${E2E_AUTH_COMPOSER_VERSION:-2.11.3}
+COMPOSER_SHA256=${E2E_AUTH_COMPOSER_SHA256:-04f8b003da4e3a2459056591fbfebd02b4dc3e5adeb158616b90cf55a65113ec}
 DATA=/var/lib/$E2E_UNIT
 SECRETS=$E2E_OUT/auth-secrets # the test token and password, on the orchestrating machine
 BASE="https://$HOST:$PORT"
@@ -62,19 +70,16 @@ run_client() {
   password) password=$(password) ;;
   wrong) token=wrong-token-0123456789abcdef ;;
   esac
-  on_client "$eco" "$mode" "$token" "$password" "$DIR" "$BASE" "$HOST:$PORT" "$OCI_HOST:$PORT" "$COMPOSER" \
+  on_client "$eco" "$mode" "$token" "$password" "$DIR" "$BASE" "$HOST:$PORT" "$OCI_HOST:$PORT" \
     >"$E2E_OUT/auth-$eco-$mode.log" 2>&1 <<'EOF'
 set -u
-eco=$1 mode=$2 token=$3 password=$4 dir=$HOME/$5 base=$6 authority=$7 oci=$8 composer=$HOME/$9
-host=${authority%:*}
-# Each client's newest mise install, on PATH directly: HOME changes below, and mise's shims
-# would look for their configuration there.
-m=$HOME/.local/share/mise/installs
-newest() { find "$m/$1" -mindepth 1 -maxdepth 1 -name '[0-9]*.*.*' | sort -V | tail -1; }
-export RUSTUP_HOME=$HOME/.rustup RUSTUP_TOOLCHAIN=$(basename "$(newest rust)")
-PATH=$(newest go)/bin:$(newest uv)/uv-x86_64-unknown-linux-gnu:$(newest rust):$(newest node)/bin:$(newest python)/bin:$PATH
-PATH=$(find "$(newest gradle)" -maxdepth 2 -name bin):$(newest aqua-sigstore-cosign):$(newest aqua-google-go-containerregistry):$PATH
-cd "$HOME/$5" || exit 1
+eco=$1 mode=$2 token=$3 password=$4 dir=$HOME/$5 base=$6 authority=$7 oci=$8
+host=${authority%:*} composer=$dir/tools/composer.phar
+# The clients setup pinned in tools/ and the client's own (node, python, uv, crane), on PATH
+# directly: HOME changes below, and mise's shims would look for their configuration there.
+eval "$(cd "$dir/tools" && mise env -s bash)" || exit 1
+export RUSTUP_HOME=$HOME/.rustup
+cd "$dir" || exit 1
 work=$dir/$eco-$mode
 # Go keeps its module cache read-only.
 if [ -e "$work" ]; then chmod -R u+w "$work" && rm -r -- "$work"; fi
@@ -228,7 +233,9 @@ path = "$data/spool"
 
 [[listener]]
 address = "0.0.0.0:$port"
-tls = { cert = "/etc/$unit/cert.pem", key = "/etc/$unit/key.pem" }
+# pq-first, not the default pq-only: git (GnuTLS) and podman offer no X25519MLKEM768, and this
+# test is about credentials (pq-tls.sh tests the key exchange).
+tls = { cert = "/etc/$unit/cert.pem", key = "/etc/$unit/key.pem", key_exchange = "pq-first" }
 # High for the client steps, whose wrong runs retry; `limit` reloads with the default.
 auth_failures = { max = 1000, per = "1m" }
 
@@ -469,6 +476,29 @@ grep -q " $2 $3 # cachedaddy-auth" /etc/hosts || echo "$1 $2 $3 # cachedaddy-aut
 mkdir -p "$HOME/$4"
 EOF
     check $? "auth: the client names the caches"
+    on_client "$DIR" "$GO" "$RUST" "$GRADLE" "$COSIGN" "$COMPOSER_VERSION" "$COMPOSER_SHA256" \
+      >"$E2E_OUT/auth-client.log" 2>&1 <<'EOF'
+set -euo pipefail
+tools=$HOME/$1/tools go=$2 rust=$3 gradle=$4 cosign=$5 version=$6 sha=$7
+mkdir -p "$tools" && cd "$tools"
+# The minimal profile: rustc, cargo and the standard library, no docs.
+printf '[tools]\ngo = "%s"\nrust = { version = "%s", profile = "minimal" }\ngradle = "%s"\n"aqua:sigstore/cosign" = "%s"\n' \
+  "$go" "$rust" "$gradle" "$cosign" >mise.toml
+mise trust -q mise.toml
+mise install -q
+# PHP's CLI with the extensions Composer uses (curl for parallel downloads, zip to unpack).
+sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -q php-cli php-curl php-zip php-mbstring php-xml unzip >/dev/null
+if ! echo "$sha  composer.phar" | sha256sum -c --status >/dev/null 2>&1; then
+  curl -fsSL -o composer.phar "https://getcomposer.org/download/$version/composer.phar"
+  echo "$sha  composer.phar" | sha256sum -c --quiet
+fi
+mise exec -- go version
+mise exec -- cargo --version
+mise exec -- gradle --version | grep '^Gradle'
+mise exec -- cosign version 2>&1 | grep '^GitVersion'
+php composer.phar --version 2>/dev/null
+EOF
+    check $? "auth: the client has its pinned clients (log: $E2E_OUT/auth-client.log)"
     ;;
   challenge)
     on_client "$BASE" "https://$OCI_HOST:$PORT" "$(token)" >"$E2E_OUT/auth-challenge.log" 2>&1 <<'EOF'

@@ -7,7 +7,8 @@
 # 429 or to slow down.
 #   setup    installs the binary as the unit with its own user, configuration and data
 #            directory (metadata TTLs of E2E_POLICY_TTL, revalidate_timeout E2E_POLICY_REVALIDATE);
-#            starts the proxy on the client.
+#            installs go and rust on the client (E2E_POLICY_GO and E2E_POLICY_RUST, by mise) and
+#            starts the proxy there.
 #   warm     each client through the cache into an empty client cache: npm, pip, cargo, go,
 #            podman.
 #   hold     the proxy answers 429 with Retry-After E2E_POLICY_RETRY_AFTER; past the TTLs, the
@@ -20,7 +21,8 @@
 #            revalidations finish behind them.
 #   stop     stops and disables the unit and the proxy, deletes their files and the
 #            unit's user.
-# Needs sudo on the server; npm, pip, podman and mise (rust, go; lib.sh: the proxies) on the client.
+# Needs sudo on the server; podman and mise with node and python (tests/lab's client; lib.sh: the
+# proxies) on the client.
 # Usage: policy.sh <step>...
 # Remote snippets are single-quoted on purpose: they expand on the server or the client.
 # shellcheck disable=SC2016
@@ -38,6 +40,8 @@ CLIENT_ADDR=${E2E_POLICY_CLIENT_ADDR:-${E2E_CLIENT#*@}}
 HOST=$E2E_SERVER_ADDR
 BASE="http://$HOST:$PORT"
 DIR=${E2E_POLICY_CLIENT_DIR:-e2e-policy} # on the client, under its home
+GO=${E2E_POLICY_GO:-1.27.3}     # the clients setup installs on the client, in DIR/tools
+RUST=${E2E_POLICY_RUST:-1.100.0}
 TTL=${E2E_POLICY_TTL:-20s}
 REVALIDATE=${E2E_POLICY_REVALIDATE:-2s}
 RETRY_AFTER=${E2E_POLICY_RETRY_AFTER:-30}
@@ -66,11 +70,11 @@ run_client() {
   on_client "$eco" "$package" "$run" "$DIR" "$BASE" "$HOST:$PORT" >"$E2E_OUT/policy-$eco-$run.log" 2>&1 <<'EOF'
 set -u
 eco=$1 package=$2 run=$3 base=$5 authority=$6
-m=$HOME/.local/share/mise/installs
-newest() { find "$m/$1" -mindepth 1 -maxdepth 1 -name '[0-9]*.*.*' | sort -V | tail -1; }
-# rustup's own cargo: the toolchain comes from RUSTUP_HOME, whatever CARGO_HOME a run sets.
+# go and rust from tools/ (setup), npm and pip3 from the client's own node and python, on PATH
+# directly: HOME changes for each client, and mise's shims would look for their configuration
+# there. rustup's own cargo: the toolchain comes from RUSTUP_HOME, whatever CARGO_HOME a run sets.
+eval "$(cd "$HOME/$4/tools" && mise env -s bash)" || exit 1
 export RUSTUP_HOME=$HOME/.rustup
-PATH=$(newest go)/bin:$HOME/.cargo/bin:$PATH
 work=$HOME/$4/$eco-$run
 if [ -e "$work" ]; then chmod -R u+w "$work" && rm -r -- "$work"; fi
 mkdir -p "$work" && cd "$work" || exit 1
@@ -245,6 +249,15 @@ sudo systemctl restart "$unit"
 EOF
     check $? "policy: $E2E_UNIT installed"
     wait_ready
+    on_client "$DIR" "$GO" "$RUST" >"$E2E_OUT/policy-client.log" 2>&1 <<'EOF'
+set -eu
+mkdir -p "$HOME/$1/tools" && cd "$HOME/$1/tools"
+# The minimal profile: rustc, cargo and the standard library, no docs.
+printf '[tools]\ngo = "%s"\nrust = { version = "%s", profile = "minimal" }\n' "$2" "$3" >mise.toml
+mise trust -q mise.toml && mise install -q
+mise exec -- go version && mise exec -- cargo --version
+EOF
+    check $? "policy: the client has go $GO and rust $RUST (log: $E2E_OUT/policy-client.log)"
     sync_repo "$E2E_CLIENT" # the proxies are the repository's Python (lib.sh)
     on_client "$DIR" "$PROXY_PORT" "$OCI_PROXY_PORT" <<'EOF'
 set -eu
