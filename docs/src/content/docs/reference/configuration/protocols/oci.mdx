@@ -42,7 +42,7 @@ Two registries get a [request budget](/concepts/fetcher/slow-down) on what they 
 - Docker Hub (upstream `https://registry-1.docker.io`): 100 in 6 hours.
 - Amazon ECR Public (upstream `https://public.ecr.aws`): 1 a second.
 
-A registry the cache pulls from with a `username` gets no budget. Docker Hub reports its own count on every manifest answer (`ratelimit-limit: 100;w=3600`, `ratelimit-remaining: 76;w=3600`, the window in seconds); while that reading is fresh (for that window) it decides in place of the 100 in 6 hours, so an address Docker Hub allows more keeps pulling past the default, and one it says has nothing left is held, one manifest `GET` a `fetch.rate_limit_hold` asking again ([*The upstream's fields decide while they are fresh*](/concepts/fetcher/slow-down)). The default applies until the first answer, and again once a reading is older than its window.
+A registry the cache pulls from with a `username` gets no budget. Docker Hub reports its own count on every manifest answer (`ratelimit-limit: 100;w=3600`, `ratelimit-remaining: 76;w=3600`, the window in seconds); while that reading is fresh (for that window) it decides in place of the 100 in 6 hours, so an address Docker Hub allows more keeps pulling past the default, and one it says has nothing left is held, one manifest `GET` a `fetch.rate_limit_hold` asking again ([*The upstream's fields decide while they are fresh*](/concepts/fetcher/slow-down)). The default applies until the first answer, and again once a reading is older than its window. A `fetch.upstreams` `budget` you configure for the registry replaces the default and is a ceiling: Docker Hub's count can hold it but never lift it.
 
 ## Example
 

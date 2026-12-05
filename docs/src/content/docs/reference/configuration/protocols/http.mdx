@@ -52,7 +52,7 @@ A pattern starts with `/`. It has no empty segment but a trailing one, no `.` or
 
 ## Protocol defaults
 
-Requests to `https://api.github.com` (the release JSON `github_api` reads, and the `github-api` preset) get a [request budget](/concepts/fetcher/slow-down) of 60 an hour: GitHub's limit for an address without a token. The budget is dropped when the cache's `fetch.headers` (its token) go to the API. GitHub's `x-ratelimit-remaining` and `x-ratelimit-reset` decide in its place until their reset, so an address GitHub allows more is not held at 60.
+Requests to `https://api.github.com` (the release JSON `github_api` reads, and the `github-api` preset) get a [request budget](/concepts/fetcher/slow-down) of 60 an hour: GitHub's limit for an address without a token. The budget is dropped when the cache's `fetch.headers` (its token) go to the API. GitHub's `x-ratelimit-remaining` and `x-ratelimit-reset` decide in its place until their reset, so an address GitHub allows more is not held at 60. A `fetch.upstreams` `budget` you configure for the API replaces the default and is a ceiling: GitHub's fields can hold it but never lift it.
 
 ## Example
 

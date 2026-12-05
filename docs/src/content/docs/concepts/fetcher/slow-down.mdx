@@ -91,14 +91,14 @@ or 503 with a `Retry-After` of the wait left (at most 60). Nothing queues unboun
 origin, and the requests left go to the same gauge with `source="budget"` (the fleet's, on a
 shared store). A budget is not a hold: it is not a state document.
 
-*The upstream's fields decide while they are fresh* (`fetch/upstream/budget/reading.rs`). A budget's
-figures are what the upstream publishes for an anonymous address; its rate-limit fields (above) say
-what it allows this one, which may be far more (an authenticated or allow-listed address, a paid
-plan: Docker Hub may report far more left than its anonymous 100 in 6 h). So the fields
-read off an answer to a request the budget covers are kept as the budget's *reading*, fresh until
-their reset, or for their window when they name no reset (Docker Hub's `w=`, in seconds); fields
-that name neither are not kept. While a reading is fresh it decides in place of the budget's
-`requests` per `window`, in both directions:
+*The upstream's fields decide while they are fresh* (`fetch/upstream/budget/reading.rs`). A built-in
+budget's figures (the protocol's, in the table below) are what the upstream publishes for an
+anonymous address; its rate-limit fields (above) say what it allows this one, which may be far more
+(an authenticated or allow-listed address, a paid plan: Docker Hub may report far more left than its
+anonymous 100 in 6 h). So the fields read off an answer to a request the budget covers are kept as
+the budget's *reading*, fresh until their reset, or for their window when they name no reset (Docker
+Hub's `w=`, in seconds); fields that name neither are not kept. While a reading is fresh it decides
+in place of a built-in budget's `requests` per `window`, in both directions:
 - it says requests are left: they go, however many the budget would allow, and each one sent counts
   the reading down, so the requests sent before the next answer arrives never exceed what it
   allowed; each answer replaces the reading;
@@ -107,16 +107,26 @@ that name neither are not kept. While a reading is fresh it decides in place of 
   Without a reset (Docker Hub's rolling window) that request is the only way to learn that room came
   back; with one, the reading is stale at the reset.
 
-The budget decides only when no reading is fresh: never heard (an upstream that sends no fields
-keeps the budget as its guard), or past its reset or window. Requests the fields let through do not
-spend the budget, so a reading that goes stale hands over to a budget with room rather than one
-spent while the fields allowed more. `concurrent` is not something the fields report, and still
-applies. A spent reading is answered as a spent budget is: the next upstream, a stale copy within
-`stale_if_error`, or 503 with a `Retry-After` of at most 60. This applies to the protocol's budgets
-and a configured `budget` alike: configure an empty `budget = {}` to turn pacing off entirely, not
-to get past a wrong figure. A reading is kept in each process; with R replicas behind one address
-each counts its own down, so the fleet may send up to R times what the last answer allowed before
-answers update the readings, and a 429 then holds every replica through the store.
+A built-in budget decides only when no reading is fresh: never heard (an upstream that sends no
+fields keeps the budget as its guard), or past its reset or window. Requests the fields let through
+do not spend it, so a reading that goes stale hands over to a budget with room rather than one spent
+while the fields allowed more.
+
+*A configured budget is a ceiling.* A `fetch.upstreams.<prefix>.budget` is a figure the operator
+chose, often below what the upstream allows (to leave room for other users of the same address, or
+to stay well clear of the limit), so the fields may tighten it but never lift it. A request goes only
+if both the budget and a fresh reading allow it: a reading that says plenty is left lets no more
+through than `requests` per `window`, and one that says none is left holds as above, one request
+per `fetch.rate_limit_hold` asking again. Every request sent spends the budget, whatever the
+reading says. A budget that sets the same figures as the protocol's is configured all the same:
+where a table exists it is the operator's, and a ceiling.
+
+`concurrent` is not something the fields report, and applies to both kinds. A spent reading is
+answered as a spent budget is: the next upstream, a stale copy within `stale_if_error`, or 503 with
+a `Retry-After` of at most 60. Configure an empty `budget = {}` to turn pacing off entirely, not to
+get past a wrong figure. A reading is kept in each process; with R replicas behind one address each
+counts its own down, so the fleet may send up to R times what the last answer allowed before answers
+update the readings, and a 429 then holds every replica through the store.
 
 A budget comes from the protocol, where the upstream publishes an anonymous per-IP number that
 binds a cache (`Protocol::upstream_budget`), or from configuration:
