@@ -70,7 +70,7 @@ A `[[cache]]` is one cache: a protocol plugin (its `type`) answering on some hos
 | `budget.window` | duration | none | The span `requests` are counted over, from 1s to 7d. |
 | `budget.concurrent` | integer | none | At most this many requests at once. At least 1. |
 
-A `budget` table replaces the protocol's own budget for that upstream; an empty `budget = {}` sets none.
+A `budget` table replaces the protocol's own budget for that upstream; an empty `budget = {}` sets none. While the upstream's own rate-limit fields, read off a recent answer, are fresh (until their reset or for their window), they decide in place of `requests` per `window`, both lifting a spent budget and holding a budget with room ([*The upstream's fields decide while they are fresh*](/concepts/fetcher/slow-down)); `concurrent` still applies.
 
 ## The min_age table
 

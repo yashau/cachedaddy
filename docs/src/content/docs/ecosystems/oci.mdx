@@ -54,7 +54,10 @@ digest (`Protocol::digest_key`), so containerd's `HEAD` of the tag followed by a
 same digest asks upstream once. Past its ttl a tag is revalidated with a `HEAD`
 (`Protocol::head_validator`, by `Docker-Content-Digest`; quay.io and gcr.io send no `ETag`):
 Docker Hub counts manifest `GET`s against its pull limit, not `HEAD`s, so a warm cache's tags
-cost nothing there. On the test VMs a cold `podman pull` of three Docker Hub images made six
+cost nothing there. Docker Hub's budget (100 manifest `GET`s in 6 h, for an address without
+credentials) gives way to the count Docker Hub reports in `ratelimit-remaining` while that reading
+is fresh, so an address it allows more is not held at 100, and one it says is spent is
+([*Upstreams that ask the cache to slow down*](/concepts/fetcher/slow-down)). On the test VMs a cold `podman pull` of three Docker Hub images made six
 manifest `GET`s (a tag and a platform's manifest each), the revalidations only `HEAD`s.
 
 **Upstream auth.** The bearer flow (`token_request`, `token`): on a `401` from the registry, a

@@ -49,7 +49,7 @@ Each has `cache` and `ecosystem`. These counters count clients' requests only, s
 | `cachedaddy.upstream_bytes` | counter | By | `cache`, `ecosystem` | Body bytes received from upstreams. |
 | `cachedaddy.upstream.holds` | counter | | `cache`, `origin`, `status`, `cause` (`status` for a 429, a 503 with `Retry-After` or a 403 that is a rate limit; `headers` for rate-limit fields that said nothing was left) | Holds started on an upstream origin. |
 | `cachedaddy.upstream.rate_limit.remaining` | gauge | | `cache`, `origin`, `source` (`headers` or `budget`) | The requests an upstream origin has left, by its last answer's rate-limit fields or the cache's request budget. |
-| `cachedaddy.upstream.budget_spent` | counter | | `cache`, `origin` | Requests not sent upstream because the cache's request budget for the origin was spent. |
+| `cachedaddy.upstream.budget_spent` | counter | | `cache`, `origin` | Requests not sent upstream because the request budget for the origin was spent: the cache's figures, or the upstream's own rate-limit fields while they are fresh. |
 | `cachedaddy.held` | counter | | `cache`, `ecosystem` | Requests answered 503 with `Retry-After` because every upstream was held and nothing stale could be served. |
 | `cachedaddy.verification_failures` | counter | | `cache`, `ecosystem` | Fetched bodies refused for a wrong digest or size. |
 | `cachedaddy.upstream.redirects_refused` | counter | | `cache`, `ecosystem` | Upstream redirects refused because their host is not in `fetch.redirect_hosts`. The host is in the warning log line, not an attribute. |
