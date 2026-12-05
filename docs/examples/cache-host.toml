@@ -152,7 +152,7 @@ hosts = ["pytorch.cache.example.org"]
 listeners = ["https"]
 path_prefix = "/whl/cpu"
 upstream = "https://download.pytorch.org/whl/cpu/"
-file_hosts = ["download-r2.pytorch.org"]
+file_hosts = ["download-r2.pytorch.org", "files.pythonhosted.org"]
 max_size = "20GiB"
 max_idle = "30d"
 

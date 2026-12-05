@@ -7,7 +7,7 @@ sidebar:
 
 - **Single node, first class:** one VM, a systemd unit, local disk for blobs, redb for metadata,
   TLS built in. This ships and is tested first.
-- **Replicas, later:** the same binary as a non-root container, blobs in any S3-compatible store,
+- **Replicas:** the same binary as a non-root container, blobs in any S3-compatible store,
   metadata and leases in PostgreSQL, a small scratch volume for spools, probes as in [*Shutdown, restart and health*](/operations/shutdown). Envoy is
   one example front: its ring hash and Maglev load balancers are consistent hashing, keyed by a
   route hash policy (header, cookie, connection properties, query parameter or filter state); a
@@ -109,12 +109,9 @@ artifact attestations.
   gh attestation verify oci://ghcr.io/yashau/cachedaddy:<tag> --owner yashau
   ```
 
-  **Attestations work only once the repository is public.** On GitHub Free, Pro and Team they are
-  available for public repositories only; private ones need Enterprise Cloud. The owner's account
-  is Pro and the repository goes public before the first `v*` tag; until then a run of the
-  workflow is expected to fail at the attestation step, after the image is pushed (not tried:
-  the workflow has not run). A public repository's attestations are signed by Sigstore's
-  public-good instance and logged in its public transparency log (Rekor). The job also holds
+  **Attestations need a public repository** on GitHub Free, Pro and Team (private ones need
+  Enterprise Cloud); this repository is public. A public repository's attestations are signed by
+  Sigstore's public-good instance and logged in its public transparency log (Rekor). The job also holds
   `artifact-metadata: write` for storage records (the linked-artifacts page), as GitHub's example
   does, though `actions/attest` creates them only for organisation-owned repositories and skips
   them here.

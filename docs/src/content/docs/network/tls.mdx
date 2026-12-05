@@ -12,7 +12,8 @@ sidebar:
   hickory-proto's update messages and signed with its TSIG signer (RFC 8945, HMAC-SHA256 by
   default); unsigned updates only when configured explicitly. Cloudflare's API
   (`cachedaddy-dns-cloudflare`) with an API token. Amazon Route 53
-  (`cachedaddy-dns-route53`), signed with Signature Version 4.
+  (`cachedaddy-dns-route53`), signed with Signature Version 4. An acme-dns server
+  (`cachedaddy-dns-acmedns`), for a zone delegated to it by CNAME.
   A renewed certificate is swapped in without a restart.
   TLS uses rustls's `aws-lc-rs` provider, with ALPN offering `h2` and `http/1.1`, and
   post-quantum key exchange everywhere (X25519MLKEM768; see [*Post-quantum key exchange*](/network/post-quantum)).

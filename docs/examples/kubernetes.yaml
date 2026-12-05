@@ -66,10 +66,10 @@ spec:
     spec:
       securityContext:
         runAsNonRoot: true
-        runAsUser: 10001
-        runAsGroup: 10001
+        runAsUser: 65532
+        runAsGroup: 65532
         # The Secret's files are group-owned by this group, so 0440 lets the server read them.
-        fsGroup: 10001
+        fsGroup: 65532
       containers:
         - name: cachedaddy
           image: ghcr.io/yashau/cachedaddy:0.0.0

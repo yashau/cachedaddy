@@ -129,7 +129,8 @@ updates the list without a restart. A file that cannot be read, or holds a bad e
 reload and the running list stays.
 
 Denied versions are left out of listings where the protocol rewrites them (npm, PyPI, crates, Go,
-Composer, pub, NuGet, Ansible Galaxy), and their downloads get 403. apt, OCI, Maven and TUF refuse the downloads alone.
+Composer, pub, NuGet, RubyGems, Ansible Galaxy), and their downloads get 403. apt, OCI, Maven,
+TUF, Hex, conda, Conan, Chef and Swift refuse the downloads alone.
 The denylist is always enforced, even while `min_age` is in report mode. See
 [version denylist](/concepts/denylist) for how each protocol names versions.
 
