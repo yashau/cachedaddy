@@ -197,13 +197,13 @@ repository for that, and let cachedaddy sit in front of the public upstreams.
 ## 📦 Supported ecosystems
 
 Every ecosystem is a protocol plugin, and a deployment runs any number of caches of each type
-(two npm registries, five PyPI indexes, a dozen HTTP upstreams). 30 of them are built, in four
+(two npm registries, five PyPI indexes, a dozen HTTP upstreams). 31 of them are built, in four
 groups:
 
 | Group | Ecosystems |
 |---|---|
 | 🧑‍💻 Language registries | npm · PyPI · Maven · Go · crates · Composer · RubyGems · Hex · NuGet · Conda · pub · Swift · CRAN · CPAN · Julia |
-| 🐧 OS packages | apt · RPM · apk · Arch Linux · Homebrew |
+| 🐧 OS packages | apt · RPM · apk · Arch Linux · FreeBSD pkg · Homebrew |
 | 🏗️ Containers and infra | OCI · Helm · Terraform/OpenTofu · Chef Supermarket |
 | 🧰 CI and tooling | GitHub Actions cache · git and Git LFS · Hugging Face Hub · Sigstore TUF · Go vulnerability database · Generic HTTP |
 
@@ -233,7 +233,7 @@ Expand a group for what is cached and the one client setting that points at it.
 </details>
 
 <details>
-<summary><b>🐧 OS packages</b> (5 ecosystems)</summary>
+<summary><b>🐧 OS packages</b> (6 ecosystems)</summary>
 
 | Ecosystem | What's cached | Point the client at it |
 |---|---|---|
@@ -241,6 +241,7 @@ Expand a group for what is cached and the one client setting that points at it.
 | **RPM** (dnf, yum, zypper) | packages and metadata named by checksum (kept, metadata verified against `repomd.xml`), `repomd.xml` and its signature (2 min), ordered upstream failover | `baseurl=http://rpm.cache.example.org/fedora/updates/$releasever/Everything/$basearch/` in place of `metalink=` |
 | **Arch Linux** (pacman) | packages and their signatures (kept, each verified against its sync database's SHA-256), `<repo>.db` and its signature (2 min), ordered upstream failover | `Server = https://cache.example.org/arch/archlinux/$repo/os/$arch` in `/etc/pacman.d/mirrorlist` |
 | **Alpine apk** | packages (kept), `APKINDEX.tar.gz` (2 min), ordered upstream failover | `http://apk.cache.example.org/alpine/v3.22/main` in `/etc/apk/repositories` |
+| **FreeBSD pkg** | packages named by their hash (kept), `meta.conf` and the signed catalogue (2 min, revalidated together), ordered upstream failover | `FreeBSD: { url: "http://pkg.cache.example.org/freebsd/${ABI}/latest", mirror_type: "none" }` in `/usr/local/etc/pkg/repos/FreeBSD.conf` |
 | **Homebrew** | bottles and their manifests from ghcr.io (kept, verified by digest), the signed JSON API (5 min, served untouched); an `oci` cache and the `homebrew-api` preset under one name | `HOMEBREW_ARTIFACT_DOMAIN=https://homebrew.cache.example.org` and `HOMEBREW_API_DOMAIN=https://homebrew.cache.example.org/api` |
 
 </details>
@@ -281,12 +282,11 @@ Not built yet, so not in the count above. The same plugin shape applies to each:
 feature and one registry line.
 
 <details>
-<summary><b>🔮 3 more ecosystems on the roadmap</b></summary>
+<summary><b>🔮 2 more ecosystems on the roadmap</b></summary>
 
 | Group | Planned |
 |---|---|
 | 🧑‍💻 Language registries | Conan |
-| 🐧 OS packages | FreeBSD pkg |
 | 🏗️ Containers and infra | Ansible Galaxy |
 
 > [!NOTE]
@@ -386,6 +386,7 @@ tested with real clients; each example is a complete, `check-config`-tested conf
 | dnf, yum, zypper | [docs: RPM](docs/src/content/docs/ecosystems/rpm.mdx) | [rpm.toml](docs/examples/rpm.toml) |
 | apk | [docs: apk](docs/src/content/docs/ecosystems/apk.mdx) | [apk.toml](docs/examples/apk.toml) |
 | pacman | [docs: Arch Linux](docs/src/content/docs/ecosystems/arch.mdx) | [arch.toml](docs/examples/arch.toml) |
+| FreeBSD pkg | [docs: FreeBSD pkg](docs/src/content/docs/ecosystems/freebsd.mdx) | [freebsd.toml](docs/examples/freebsd.toml) |
 | npm, pnpm, Yarn, bun | [docs: npm](docs/src/content/docs/ecosystems/npm.mdx) | [npm.toml](docs/examples/npm.toml) |
 | pip, uv, Poetry | [docs: PyPI](docs/src/content/docs/ecosystems/pypi.mdx) | [pypi.toml](docs/examples/pypi.toml) |
 | Maven, Gradle, sbt | [docs: Maven](docs/src/content/docs/ecosystems/maven.mdx) | [maven.toml](docs/examples/maven.toml) |
@@ -553,7 +554,7 @@ default build has them all), and configuration builds any number of instances of
 
 | Plugin kind | In the box |
 |---|---|
-| Protocols | oci, apt, rpm, apk, arch, cran, cpan, chef, npm, pypi, maven, go, crates, composer, conda, pub, rubygems, hex, swift, git, actions, tuf, helm, terraform, huggingface, http |
+| Protocols | oci, apt, rpm, apk, arch, freebsd, cran, cpan, chef, npm, pypi, maven, go, crates, composer, conda, pub, rubygems, hex, swift, git, actions, tuf, helm, terraform, huggingface, http |
 | Blob stores | fs, s3 |
 | Metadata stores | redb, postgres |
 | Coordination | in-process, postgres |

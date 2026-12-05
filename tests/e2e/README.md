@@ -489,6 +489,35 @@ counting upstream fetches against the objects; `stale` refuses the unit's own up
 (an nftables rule on its user) past the database TTL and runs `pacman -Syu` on the last good
 databases; `stop` disables the unit, deletes its data and removes the images it pulled.
 
+## The FreeBSD pkg cache
+
+[freebsd.sh](freebsd.sh) runs on its own unit (`cachedaddy-freebsd`, plain HTTP on port 18257,
+admin on `127.0.0.1:28257`, data in `/var/lib/cachedaddy-freebsd`): one freebsd cache with
+`pkg.FreeBSD.org`'s tree under `/freebsd` (`E2E_FREEBSD_UPSTREAM`), its host as an alias for proxy
+mode, the catalogue fresh for `E2E_FREEBSD_INDEX_TTL` (420 s). The client is the real pkg, built
+for Linux on the client from its release tarball (`E2E_FREEBSD_PKG_VERSION`, 2.9.4, its SHA-256
+checked; pkg is portable C and its own CI builds it on Ubuntu) and run under sudo with the FreeBSD
+ABI named (`-o ABI=FreeBSD:14:amd64`) and fingerprint checking on, so every catalogue's signature
+and every package's digest is checked by pkg itself. No FreeBSD machine is needed. It needs
+`E2E_SERVER`, `E2E_CLIENT` and the binary (`E2E_BINARY`); `E2E_FREEBSD_*` at its top change the
+repositories, the sets and the timings. About 150 MB from the internet:
+
+```sh
+./freebsd.sh setup client install update proxy edges parallel stop
+```
+
+`client` builds pkg once; `install` runs `pkg update` and `pkg fetch -d` of a set from the
+ports `latest` repository of FreeBSD 14 and the base system's `base_latest` of FreeBSD 15 (its
+packages in `Hashed/` at the repository's root), straight from `pkg.FreeBSD.org`, then through the
+cache cold and warm (nothing upstream), the packages identical in all three; `update` runs
+`pkg update` on a current catalogue within the TTL (nothing upstream) and past it (`meta.conf` and
+the catalogue revalidated without a body, pkg answered 304 and up to date); `proxy` reaches the
+same entries through `HTTP_PROXY` with the upstream's own URL (hits, and no miss on a key the cache
+already held: a build upstream published meanwhile brings misses under new names only); `edges` checks `HEAD`,
+`If-Modified-Since` and the refusals with curl; `parallel` empties the store, fetches the
+catalogue once, and runs 16 `pkg fetch` of a cold set at once, counting upstream fetches against
+the objects; `stop` disables and uninstalls the unit and deletes the client's run directories.
+
 ## The OCI registry cache
 
 [oci.sh](oci.sh) runs on its own unit (`cachedaddy-oci`, plain HTTP on port 18103, admin on

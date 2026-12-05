@@ -110,7 +110,15 @@ fn the_compact_index_is_mutable_uncoded_and_asked_for_as_it_is() {
         assert_eq!(plan.expected_digest, None);
         // Served by range from the cache's own copy: never coded.
         assert!(!gems.compressible(&plan), "{path}");
+        // Revalidated by what was appended: the compact index's appended files alone.
+        assert_eq!(
+            gems.append_only(&plan),
+            path == "/versions" || path.starts_with("/info/"),
+            "{path}"
+        );
     }
+    let gem = get(&gems, "/gems/rack-3.1.8.gem").unwrap();
+    assert!(!gems.append_only(&gem));
     // A query changes nothing a gem server answers.
     assert_eq!(
         get(&gems, "/versions?x=1").unwrap().key.as_str(),

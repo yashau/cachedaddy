@@ -80,6 +80,10 @@ struct Seen {
 #[derive(Debug, Default)]
 struct FakeServer {
     seen: Mutex<Vec<Seen>>,
+    /// `/versions` as the test sets it, answering ranges ([`growing`]); `None` for [`versions`].
+    grown: Mutex<Option<String>>,
+    /// The body bytes each answer for `/versions` carried, in order.
+    sent: Mutex<Vec<usize>>,
 }
 
 impl FakeServer {
@@ -135,6 +139,52 @@ fn index_file(headers: &HeaderMap, etag: &str, body: String) -> http::Response<F
     )
 }
 
+/// `/versions` as the test last set it, with an `ETag` of its own and its digest, answering a
+/// `Range: bytes=<n>-` with the rest of it (206), or 416 from past its end; a 304 for its `ETag`.
+fn growing(state: &FakeServer, headers: &HeaderMap, body: &str) -> http::Response<Full<Bytes>> {
+    let etag = format!("\"{}\"", &hex(body.as_bytes())[..16]);
+    if headers.get("if-none-match").is_some_and(|v| *v == *etag) {
+        state.sent.lock().unwrap().push(0);
+        return reply(304, &[("etag", &etag)], "");
+    }
+    let digest = digest_field(body.as_bytes());
+    let fields = [
+        ("etag", etag.as_str()),
+        ("content-type", "text/plain; charset=utf-8"),
+        ("digest", &digest),
+        ("repr-digest", &digest),
+        ("accept-ranges", "bytes"),
+    ];
+    let from = headers
+        .get("range")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("bytes="))
+        .and_then(|v| v.strip_suffix('-'))
+        .and_then(|v| v.parse::<usize>().ok());
+    match from {
+        Some(from) if from >= body.len() => {
+            state.sent.lock().unwrap().push(0);
+            reply(
+                416,
+                &[("content-range", &format!("bytes */{}", body.len()))],
+                "",
+            )
+        }
+        Some(from) => {
+            let tail = body.as_bytes()[from..].to_vec();
+            state.sent.lock().unwrap().push(tail.len());
+            let range = format!("bytes {from}-{}/{}", body.len() - 1, body.len());
+            let mut fields = fields.to_vec();
+            fields.push(("content-range", &range));
+            reply(206, &fields, tail)
+        }
+        None => {
+            state.sent.lock().unwrap().push(body.len());
+            reply(200, &fields, body.to_owned())
+        }
+    }
+}
+
 async fn answer(
     state: Arc<FakeServer>,
     request: http::Request<Incoming>,
@@ -150,6 +200,10 @@ async fn answer(
         headers: headers.clone(),
     });
     let binary = [("content-type", "application/octet-stream")];
+    let grown = state.grown.lock().unwrap().clone();
+    if let (Some(body), "/rg/versions") = (grown, target.as_str()) {
+        return growing(&state, &headers, &body);
+    }
     match target.as_str() {
         "/rg/versions" => index_file(&headers, "\"21aec470\"", versions()),
         "/rg/info/demo" => index_file(&headers, "\"842211a0\"", info_demo()),
@@ -466,6 +520,90 @@ async fn versions_is_served_whole_and_by_range_with_upstream_s_validators() {
     assert_eq!(asked[0].headers["authorization"], "upstream-token");
     assert!(asked[0].headers.get("range").is_none());
     assert!(asked[0].headers.get("x-gemfile-source").is_none());
+    cache.stop().await;
+}
+
+#[tokio::test]
+async fn versions_is_revalidated_by_the_range_appended_to_it() {
+    let cache = Cache::start_with_ttl(TTL).await;
+    let state = Arc::clone(&cache.server_state);
+    let mut body = versions();
+    *state.grown.lock().unwrap() = Some(body.clone());
+    let first = cache.get("/versions", &[]).await;
+    assert_eq!(first.status, 200);
+    assert_eq!(first.body, body.as_bytes());
+    cache.committed("/versions").await;
+    assert_eq!(*state.sent.lock().unwrap(), [body.len()]);
+
+    // Appended to upstream: past the TTL, only what follows the copy's last byte is asked for
+    // and sent, and the copy with it appended is served and kept.
+    let size = body.len();
+    let line = "rails 8.1.0 0123456789abcdef0123456789abcdef\n";
+    body.push_str(line);
+    *state.grown.lock().unwrap() = Some(body.clone());
+    tokio::time::sleep(TTL + Duration::from_millis(300)).await;
+    let appended = cache.get("/versions", &[]).await;
+    assert_eq!(appended.status, 200);
+    assert_eq!(appended.body, body.as_bytes());
+    let asked = cache.upstream("/versions");
+    assert_eq!(asked.len(), 2);
+    assert_eq!(
+        asked[1].headers.get("range").unwrap(),
+        &format!("bytes={}-", size - 1)
+    );
+    assert!(asked[1].headers.get("if-none-match").is_some());
+    // The upstream bytes: the whole file once, then the line and the byte before it.
+    assert_eq!(*state.sent.lock().unwrap(), [size, line.len() + 1]);
+    cache.committed("/versions").await;
+    // A client's range of it is served from the new copy, its digest the whole file's.
+    let warm = cache
+        .get("/versions", &[("range", &format!("bytes={}-", size - 1))])
+        .await;
+    assert_eq!(warm.status, 206);
+    assert_eq!(warm.body, body.as_bytes()[size - 1..]);
+    assert_eq!(warm.header("repr-digest"), digest_field(body.as_bytes()));
+    assert_eq!(cache.upstream("/versions").len(), 2);
+
+    // Unchanged: the same range asked, a 304, nothing sent.
+    tokio::time::sleep(TTL + Duration::from_millis(300)).await;
+    let same = cache.get("/versions", &[]).await;
+    assert_eq!(same.status, 200);
+    assert_eq!(same.body, body.as_bytes());
+    let asked = cache.upstream("/versions");
+    assert_eq!(asked.len(), 3);
+    assert_eq!(
+        asked[2].headers.get("range").unwrap(),
+        &format!("bytes={}-", body.len() - 1)
+    );
+    assert_eq!(*state.sent.lock().unwrap(), [size, line.len() + 1, 0]);
+
+    // Rewritten upstream (the monthly rewrite), longer than the copy: the range does not
+    // append to it, so the file is fetched whole.
+    let rewritten = format!(
+        "created_at: 2027-01-01T00:00:00Z\n---\n{}",
+        "x".repeat(body.len())
+    );
+    *state.grown.lock().unwrap() = Some(rewritten.clone());
+    tokio::time::sleep(TTL + Duration::from_millis(300)).await;
+    let whole = cache.get("/versions", &[]).await;
+    assert_eq!(whole.status, 200);
+    assert_eq!(whole.body, rewritten.as_bytes());
+    let asked = cache.upstream("/versions");
+    assert_eq!(asked.len(), 5);
+    assert!(asked[3].headers.get("range").is_some());
+    assert!(asked[4].headers.get("range").is_none());
+    assert!(asked[4].headers.get("if-none-match").is_none());
+    assert_eq!(state.sent.lock().unwrap()[4], rewritten.len());
+    cache.committed("/versions").await;
+
+    // Shorter than the copy: 416, then the whole file.
+    let short = "created_at: 2027-02-01T00:00:00Z\n---\n".to_owned();
+    *state.grown.lock().unwrap() = Some(short.clone());
+    tokio::time::sleep(TTL + Duration::from_millis(300)).await;
+    let shrunk = cache.get("/versions", &[]).await;
+    assert_eq!(shrunk.status, 200);
+    assert_eq!(shrunk.body, short.as_bytes());
+    assert_eq!(cache.upstream("/versions").len(), 7);
     cache.stop().await;
 }
 
