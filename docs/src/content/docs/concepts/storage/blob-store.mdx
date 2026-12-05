@@ -19,6 +19,9 @@ Content-addressed: every object is stored once under its SHA-256, whichever cach
 | `probe()` | A cheap request that changes nothing and needs the store reachable and its credentials accepted, for `/readyz` (default: answers at once). |
 | `memory()` | The bytes the store keeps for itself (upload buffers), set aside from the memory cap (default none). |
 | `space()` | Its room: the size of what holds it and what it can still write, for the sweep short of room ([*Eviction*](/concepts/eviction/overview)). Default: unknown (S3; `[eviction] capacity` stands in). |
+| `clean()` | Removes what puts a crash interrupted left behind, by the store's own rule (S3: incomplete multipart uploads older than `abort_uploads_after`), called now and then from one replica at a time. Default: removes nothing (the filesystem store cleans its temporary files when it opens). |
+| `open_reads_outlive_delete()` | Whether a read already open keeps its bytes when the object is deleted under it, as an open file outlives its unlink; with a metadata store one process holds, the sweep short of room may then delete orphans of any age nothing in the process uses. Default: no. |
+| `every_read_outlives_delete(silent)` | The same for every process sharing the store, those silent for `silent` taken to be gone (the filesystem store's, below). Default: no. |
 
 A store checks every body against its size, and an object appears whole or not at all: never
 during a put, nor after one fails or is cancelled. It does not hash the body: the core verified

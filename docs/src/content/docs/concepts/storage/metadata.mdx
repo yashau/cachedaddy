@@ -13,6 +13,7 @@ One trait, two backends: **redb** for a single node, **PostgreSQL** for replicas
 | Blobs | hash -> size, reference count, last-used, orphaned-at |
 | Leases | key -> fencing token, owner replica (its internal address), holder, expires-at on the database's clock (PostgreSQL only) |
 | Stats roll-ups | hourly and daily buckets (see [*Stats history*](/operations/stats-history)) |
+| Request budgets | budget -> requests sent per slot of its window, so replicas share an upstream's budget (`take_budget`; PostgreSQL only) |
 | Actions cache | cache records, scopes, upload state |
 | ACME state | small JSON documents by key (`state`, `put_state`): the account, each certificate with its key, its failed orders; so replicas share one certificate (see [*TLS and access*](/network/tls)) |
 
@@ -42,6 +43,7 @@ a count per (cache, blob).
 | `group_sizes` | (cache, group) | bytes of the distinct blobs the group refers to, its entries |
 | `orphans` | (orphaned-at, digest) | none: unreferenced blobs, oldest first |
 | `stats_hourly`, `stats_daily` | (bucket start in seconds, cache, kind (`cache`, `group`, `client`, `type`), name) | the seventeen counts, the storage level (see [*Stats history*](/operations/stats-history)) |
+| `state` | key | a state document's bytes (the ACME account and certificates, keys `acme/...`) |
 
 Times are nanoseconds since the Unix epoch. Every index changes in the transaction that changes
 its rows. Listings read 256 rows a page, each page its own snapshot, so a policy that stops early
@@ -86,6 +88,8 @@ Shared by every replica.
 | `sizes` | shard | bytes of every blob with a record and of the orphaned ones, in 16 shards |
 | `leases` | (cache, key, part) | the coordinator's: fencing token, owner, holder, expires-at (see [*Coalescing*](/concepts/replicas)) |
 | `stats_hourly`, `stats_daily` | (start, cache, kind (`cache`, `group`, `client`, `type`), name) | the seventeen counts and `storage_bytes` (see [*Stats history*](/operations/stats-history)) |
+| `state` | key | a state document's bytes (the ACME account and certificates, keys `acme/...`), shared by every replica |
+| `budget_slots` | (budget, slot) | the requests the replicas sent in one 32nd of a shared request budget's window, taken through `budget_take` under an advisory lock (see [*Upstreams that slow the cache down*](/concepts/fetcher/slow-down)); never dumped |
 
 Indexes: `entries (cache, last_used, key)` for each cache's LRU order, `entries (digest)` to evict a
 blob with every entry referring to it, and two partial indexes on `blobs`: `(last_used, digest)
