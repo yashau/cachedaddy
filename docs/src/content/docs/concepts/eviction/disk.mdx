@@ -129,6 +129,12 @@ clients are always answered:
   the body uncached. A fill in parts stops its parts and asks for the rest in one range, relayed the
   same way. An upload under way gets a 503. Each is logged at WARN and counted in
   `cachedaddy.writes_abandoned`, not as a full disk.
+- **The metadata store's own room** is the store's to keep ([*A full disk under the redb metadata
+  store*](/concepts/eviction/purge)). When it refuses to record a fetch, the fetch's clients have
+  been served already and it is not stored, as above; that is counted in `cachedaddy.disk_full`
+  with `stage` `metadata`. It does not close admission: the store may be on a disk of its own,
+  which nothing here measures, and where it shares the blob store's disk, the watch closes
+  admission well before that disk is full.
 
 `tests/load/disk-churn.sh` runs this end to end: a filesystem of its own, loop-mounted; an origin
 that makes its files on the fly; workers that check every byte of every answer; and an outside
