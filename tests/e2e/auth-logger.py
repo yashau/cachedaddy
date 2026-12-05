@@ -6,6 +6,9 @@ the caches that need credentials and the anonymous caches behind them, so the te
 what a cache sends upstream.
 
 Usage: auth-logger.py LISTEN_PORT TARGET_PORT LOG
+
+A field from the target is passed on with any CR or LF taken out of its name and value, so a
+line break (an obsolete folded field, say) never starts a field of its own in the answer.
 """
 
 import http.client
@@ -15,9 +18,14 @@ import socketserver
 import sys
 import threading
 
-LISTEN, TARGET, LOG = int(sys.argv[1]), int(sys.argv[2]), sys.argv[3]
+TARGET, LOG = None, None  # set from the arguments in main()
 HOP = {"connection", "keep-alive", "transfer-encoding", "te", "trailer", "upgrade"}
 lock = threading.Lock()
+
+
+def one_line(text):
+    """The text with CR and LF removed, so it can be sent as (part of) one field."""
+    return str(text).replace("\r", "").replace("\n", "")
 
 
 class Proxy(http.server.BaseHTTPRequestHandler):
@@ -43,7 +51,7 @@ class Proxy(http.server.BaseHTTPRequestHandler):
         self.send_response_only(answer.status, answer.reason)
         for name, value in answer.getheaders():
             if name.lower() not in HOP and (bodiless or name.lower() != "content-length"):
-                self.send_header(name, value)
+                self.send_header(one_line(name), one_line(value))
         if not bodiless:
             self.send_header("transfer-encoding", "chunked")
         self.end_headers()
@@ -60,4 +68,11 @@ class Server(socketserver.ThreadingMixIn, http.server.HTTPServer):
     daemon_threads = True
 
 
-Server(("127.0.0.1", LISTEN), Proxy).serve_forever()
+def main():
+    global TARGET, LOG
+    listen, TARGET, LOG = int(sys.argv[1]), int(sys.argv[2]), sys.argv[3]
+    Server(("127.0.0.1", listen), Proxy).serve_forever()
+
+
+if __name__ == "__main__":
+    main()
