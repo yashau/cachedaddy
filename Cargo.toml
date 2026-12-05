@@ -50,6 +50,7 @@ cachedaddy-proto-cpan = { path = "crates/cachedaddy-proto-cpan" }
 cachedaddy-proto-crates = { path = "crates/cachedaddy-proto-crates" }
 cachedaddy-proto-cran = { path = "crates/cachedaddy-proto-cran" }
 cachedaddy-proto-freebsd = { path = "crates/cachedaddy-proto-freebsd" }
+cachedaddy-proto-galaxy = { path = "crates/cachedaddy-proto-galaxy" }
 cachedaddy-proto-git = { path = "crates/cachedaddy-proto-git" }
 cachedaddy-proto-go = { path = "crates/cachedaddy-proto-go" }
 cachedaddy-proto-hex = { path = "crates/cachedaddy-proto-hex" }

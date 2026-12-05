@@ -1,0 +1,30 @@
+---
+title: galaxy cache keys
+description: The configuration keys of a cache with type "galaxy", which serves the v3 API of Ansible Galaxy servers.
+---
+
+These are the keys of a `[[cache]]` with `type = "galaxy"`, besides the [common keys](/reference/configuration/caches). One cache serves one or more Galaxy servers, each under its own path, written as `[[cache.repository]]` tables after the `[[cache]]` they belong to. How to point `ansible-galaxy` at it is in [Ansible Galaxy](/ecosystems/galaxy).
+
+## Keys
+
+| Key | Type | Default | Meaning |
+| --- | --- | --- | --- |
+| `index_ttl` | duration | `"5m"` | How long the API root, a collection, and the pages of collections and of a collection's versions are fresh before they are revalidated. A version's document and its artefact are kept until evicted. A repository's own `index_ttl` overrides it. |
+| `negative_ttl` | duration | `"1m"` | How long an upstream 404 or 410 is remembered. The cache's `fetch.negative_ttl` overrides it. |
+| `repository` | array of tables | required | The servers. At least one; no two with the same `path`. |
+| `repository[].path` | string | required | Where the server is served below the cache: `/galaxy`, or `/` for a cache that is one server. Starts with `/`; segments of letters, digits and `-._~+`, none `.` or `..`. A trailing `/` is dropped. A request is matched to the repository with the longest matching path. |
+| `repository[].upstream` | string or array of strings | required | The server's root (the URL its clients name, the directory holding `api/`), such as `https://galaxy.ansible.com`, or a list of mirrors of it tried in order on a connect error, a timeout or a 5xx. Each URL is `http://` or `https://` with a host and an optional path; no query, fragment or credentials (put a token in `fetch.headers`). A request that names an upstream's host (a proxy request, or that name pointed at the cache) is matched against those upstreams' paths. |
+| `repository[].index_ttl` | duration | the cache's `index_ttl` | This server's `index_ttl`. |
+
+## Example
+
+```toml
+[[cache]]
+name = "galaxy"
+type = "galaxy"
+hosts = ["cache.example.org"]
+
+[[cache.repository]]
+path = "/galaxy"
+upstream = "https://galaxy.ansible.com"
+```

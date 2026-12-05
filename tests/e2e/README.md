@@ -847,6 +847,32 @@ asked for) as a hit, since the cache fetched it to verify that author's distribu
 compares the indexes and a `CHECKSUMS` with upstream's byte for byte and checks 404 outside the
 layout and 405 for a write without asking upstream; `stop` uninstalls the unit.
 
+## The Ansible Galaxy cache
+
+[galaxy.sh](galaxy.sh) runs on its own unit (`cachedaddy-galaxy`, plain HTTP on port 18256, admin
+on `127.0.0.1:28256`, data in `/var/lib/cachedaddy-galaxy`): one galaxy cache with
+galaxy.ansible.com (`E2E_GALAXY_UPSTREAM`) under `/galaxy`, every default. It needs `E2E_SERVER`,
+`E2E_CLIENT` and the binary (`E2E_BINARY`); the client installs python3-venv from its
+distribution and ansible-core (`E2E_GALAXY_ANSIBLE`, pinned) from PyPI in a venv. `E2E_GALAXY_*` at
+its top change the collection set, the parallel count and the client lock. About 15 MB from the
+internet (the artefacts are about 2 MB a set):
+
+```sh
+./galaxy.sh setup client direct fresh install parallel extras stop
+```
+
+`direct` installs the set (`E2E_GALAXY_COLLECTIONS`, five collections with a dependency among
+them) with `ansible-galaxy collection install --server` galaxy.ansible.com into an empty
+directory: the sha256 of every installed file is the reference (each collection's `GALAXY.yml`,
+which records the server and `download_url` used, aside). `install` runs the same with `--server`
+at the cache and `--no-cache`, with proxies at a closed port so the client reaches only the cache,
+cold then warm (nothing upstream), the files equal to the direct run's; `parallel` empties the
+store and runs 16 installs at once, each object fetched once; `extras` checks that the API root
+offers `v3` alone and `role install` says so, that `collection download` through the cache gives
+upstream's artefacts byte for byte, that an artefact asked for before its version's document is
+verified against it (then a hit for a client, its `download_url` on the cache), and 404 outside
+the layout and 405 for a write without asking upstream; `stop` uninstalls the unit.
+
 ## The Go vulnerability database cache
 
 [govulndb.sh](govulndb.sh) runs on its own unit (`cachedaddy-govulndb`, plain HTTP on port 18252,

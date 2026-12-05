@@ -163,6 +163,16 @@ listeners = ["https"]
 max_size = "50GiB"
 max_idle = "30d"
 
+# The Go vulnerability database (the go-vulndb preset): govulncheck -db https://govulndb.cache.example.org
+# (or GOVULNDB, which gopls passes on).
+[[cache]]
+name = "govulndb"
+type = "http"
+hosts = ["govulndb.cache.example.org"]
+listeners = ["https"]
+preset = "go-vulndb"
+max_idle = "30d"
+
 # Cargo's sparse index and crates.
 [[cache]]
 name = "crates"
@@ -181,6 +191,82 @@ listeners = ["https"]
 max_size = "30GiB"
 max_idle = "30d"
 
+# Maven Central, for Maven (a <mirror> of central in settings.xml) and Gradle (a maven { url })
+# at https://maven.cache.example.org/.
+[[cache]]
+name = "maven"
+type = "maven"
+hosts = ["maven.cache.example.org"]
+listeners = ["https"]
+max_size = "50GiB"
+max_idle = "30d"
+
+# Dart and Flutter packages: PUB_HOSTED_URL=https://pub.cache.example.org.
+[[cache]]
+name = "pub"
+type = "pub"
+hosts = ["pub.cache.example.org"]
+listeners = ["https"]
+max_size = "20GiB"
+max_idle = "30d"
+
+# Ruby gems: bundle config set --global mirror.https://rubygems.org https://rubygems.cache.example.org/.
+[[cache]]
+name = "rubygems"
+type = "rubygems"
+hosts = ["rubygems.cache.example.org"]
+listeners = ["https"]
+max_size = "20GiB"
+max_idle = "30d"
+
+# Swift packages from a public registry: swift package-registry set --global https://swift.cache.example.org.
+[[cache]]
+name = "swift"
+type = "swift"
+hosts = ["swift.cache.example.org"]
+listeners = ["https"]
+upstream = "https://tuist.dev/api/registry/swift"
+fetch = { redirect_hosts = ["t3.storage.dev"] }
+max_size = "20GiB"
+max_idle = "30d"
+
+# NuGet: the only package source in nuget.config, https://nuget.cache.example.org/v3/index.json.
+[[cache]]
+name = "nuget"
+type = "nuget"
+hosts = ["nuget.cache.example.org"]
+listeners = ["https"]
+max_size = "30GiB"
+max_idle = "30d"
+
+# Hex (Elixir and Erlang): HEX_MIRROR=https://hex.cache.example.org.
+[[cache]]
+name = "hex"
+type = "hex"
+hosts = ["hex.cache.example.org"]
+listeners = ["https"]
+max_size = "10GiB"
+max_idle = "30d"
+
+# Conan 2 packages from ConanCenter: conan remote update conancenter --url https://conan.cache.example.org.
+[[cache]]
+name = "conan"
+type = "conan"
+hosts = ["conan.cache.example.org"]
+listeners = ["https"]
+max_size = "20GiB"
+max_idle = "30d"
+
+# Hugging Face models and datasets: HF_ENDPOINT=https://hf.cache.example.org. A size of its own:
+# one model's weights can be tens of gigabytes.
+[[cache]]
+name = "hf"
+type = "huggingface"
+hosts = ["hf.cache.example.org"]
+listeners = ["https"]
+max_size = "300GiB"
+max_idle = "30d"
+
 # Alpine's packages, for images built on it: https://alpine.cache.example.org/alpine/v3.22/main.
 [[cache]]
 name = "alpine"
@@ -192,6 +278,80 @@ max_idle = "30d"
 [[cache.repository]]
 path = "/alpine"
 upstream = "https://dl-cdn.alpinelinux.org/alpine"
+
+# Arch Linux's packages, for machines and images on it; /etc/pacman.d/mirrorlist names the cache
+# as its only mirror: Server = https://arch.cache.example.org/archlinux/$repo/os/$arch.
+[[cache]]
+name = "arch"
+type = "arch"
+hosts = ["arch.cache.example.org"]
+listeners = ["https"]
+max_size = "50GiB"
+max_idle = "30d"
+[[cache.repository]]
+path = "/archlinux"
+upstream = "https://geo.mirror.pkgbuild.com"
+
+# R packages from CRAN and Bioconductor: options(repos = c(CRAN = "https://cran.cache.example.org/cran"))
+# in Rprofile.site; Bioconductor's by its version, https://cran.cache.example.org/bioc/3.22/bioc.
+[[cache]]
+name = "cran"
+type = "cran"
+hosts = ["cran.cache.example.org"]
+listeners = ["https"]
+max_size = "50GiB"
+max_idle = "30d"
+[[cache.repository]]
+path = "/cran"
+upstream = "https://cloud.r-project.org"
+[[cache.repository]]
+path = "/bioc"
+upstream = "https://bioconductor.org/packages"
+
+# Perl modules from CPAN: cpanm --from https://cpan.cache.example.org/cpan.
+[[cache]]
+name = "cpan"
+type = "cpan"
+hosts = ["cpan.cache.example.org"]
+listeners = ["https"]
+max_size = "20GiB"
+max_idle = "30d"
+[[cache.repository]]
+path = "/cpan"
+upstream = "https://www.cpan.org"
+
+# Fedora, EPEL and Rocky Linux packages: each .repo file's baseurl names the cache, e.g.
+# baseurl=https://rpm.cache.example.org/fedora/updates/$releasever/Everything/$basearch/.
+# Fedora's and EPEL's upstreams are one public mirror each (placeholders here).
+[[cache]]
+name = "rpm"
+type = "rpm"
+hosts = ["rpm.cache.example.org"]
+listeners = ["https"]
+max_size = "50GiB"
+max_idle = "30d"
+[[cache.repository]]
+path = "/fedora"
+upstream = "https://mirror.example.org/fedora/linux"
+[[cache.repository]]
+path = "/epel"
+upstream = "https://mirror.example.org/epel"
+[[cache.repository]]
+path = "/rocky"
+upstream = "https://download.rockylinux.org/pub/rocky"
+
+# FreeBSD's packages: a repository file in /usr/local/etc/pkg/repos/ overrides the default one,
+#   FreeBSD: { url: "https://freebsd.cache.example.org/freebsd/${ABI}/latest", mirror_type: "none" }
+[[cache]]
+name = "freebsd"
+type = "freebsd"
+hosts = ["freebsd.cache.example.org"]
+listeners = ["https"]
+max_size = "30GiB"
+max_idle = "30d"
+[[cache.repository]]
+path = "/freebsd"
+upstream = "https://pkg.FreeBSD.org"
 
 # GitHub Actions' cache (actions/cache, setup-* and BuildKit's type=gha), at the root of its own
 # name, for self-hosted runners patched to read ACTIONS_RESULTS_URL=https://actions.cache.example.org/
@@ -298,21 +458,15 @@ paths = ["/helm-v*"]
 class = "immutable"
 max_idle = "30d"
 
-# conda channels' packages: a package file never changes; repodata does.
+# conda channels (conda-forge, bioconda): conda's channel_alias, or pixi's mirrors,
+# "https://conda.anaconda.org" = ["https://conda.cache.example.org"].
 [[cache]]
 name = "conda"
-type = "http"
+type = "conda"
 hosts = ["conda.cache.example.org"]
 listeners = ["https"]
 upstream = "https://conda.anaconda.org"
-paths = ["/**"]
-class = "mutable"
-ttl = "5m"
-rules = [
-    { path = "/*/*/*.conda", class = "immutable" },
-    { path = "/*/*/*.tar.bz2", class = "immutable" },
-    { path = "/*/*/*.msgpack.zst", class = "immutable" },
-]
+max_size = "50GiB"
 max_idle = "30d"
 
 # PHP extensions from PECL: versioned downloads are immutable, the REST metadata is not.
@@ -326,6 +480,45 @@ paths = ["/get/**", "/rest/**"]
 class = "mutable"
 ttl = "10m"
 rules = [{ path = "/get/*-*.tgz", class = "immutable" }]
+max_idle = "30d"
+
+# Git repositories on GitHub, clones and fetches (Git LFS too):
+#   git config --global url."https://git.cache.example.org/".insteadOf "https://github.com/"
+[[cache]]
+name = "git"
+type = "git"
+hosts = ["git.cache.example.org"]
+listeners = ["https"]
+max_size = "100GiB"
+max_request_body = "8MiB"
+max_idle = "30d"
+
+# Terraform and OpenTofu providers and modules: the CLI's provider_installation names
+# network_mirror { url = "https://terraform.cache.example.org/providers/" }.
+[[cache]]
+name = "terraform"
+type = "terraform"
+hosts = ["terraform.cache.example.org"]
+listeners = ["https"]
+max_size = "30GiB"
+max_idle = "30d"
+
+# Helm charts, one cache per chart repository: helm repo add jetstack https://charts.cache.example.org.
+[[cache]]
+name = "charts"
+type = "helm"
+hosts = ["charts.cache.example.org"]
+listeners = ["https"]
+upstream = "https://charts.jetstack.io"
+max_idle = "30d"
+
+# Sigstore's TUF repository, for cosign's trust root: cosign initialize --mirror https://tuf.cache.example.org.
+[[cache]]
+name = "tuf"
+type = "tuf"
+hosts = ["tuf.cache.example.org"]
+listeners = ["https"]
+max_size = "1GiB"
 max_idle = "30d"
 
 # Counts for a dashboard: the stats API on the admin listener, for the machine that draws it.

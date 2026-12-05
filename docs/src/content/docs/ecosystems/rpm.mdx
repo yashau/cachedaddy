@@ -70,7 +70,8 @@ keeps them (`createrepo_c --retain-old-md`). Files by a plain name are bound to 
 `repomd.xml` (`Plan::fresh_after`, as apt's indexes by name): never older than the `repomd.xml`
 the cache serves. A detached signature is only ever served beside the `repomd.xml` it was fetched
 with: it is planned from the `repomd.xml` the cache serves at that moment and keyed by that
-document's SHA-256, so a new `repomd.xml` means a new entry, and the old signature cannot be
+document's SHA-256 (the digest its entry was stored under: the signature request reads and hashes
+nothing), so a new `repomd.xml` means a new entry, and the old signature cannot be
 served with it, not even stale when upstream fails for the signature alone (the client gets a 502
 and retries). When every upstream fails, the last good `repomd.xml` and its own signature are
 served together (stale on failure), and so are the files it lists. What is left is the race every

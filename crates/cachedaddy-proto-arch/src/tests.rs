@@ -1,8 +1,9 @@
 use std::time::Duration;
 
 use cachedaddy_api::{
-    Bytes, Checksum, Class, Document, Error, Headers, Method, Plan, Protocol, Request,
+    Bytes, Checksum, Class, Digest, Document, Error, Headers, Method, Plan, Protocol, Request,
 };
+use sha2::{Digest as _, Sha256};
 
 use crate::db::tests::{SHA, gzip, tar};
 use crate::{Arch, ArchConfig, Kind, database, kind, package_name};
@@ -126,6 +127,11 @@ fn a_database_signature_is_planned_from_the_database_it_signs() {
         assert_eq!(one.class, TWO_MINUTES);
         assert_ne!(one.key, two.key, "one signature per database");
         assert_eq!(one.key, resolve("database one").key);
+        // Planned from the database's digest alone, as the core asks: the same plan.
+        assert!(arch().resolves_by_digest(&get(&path)));
+        let digest = Digest::from_bytes(Sha256::digest(b"database one").into());
+        assert_eq!(arch().resolve_digest(&get(&path), &digest).unwrap(), one);
+        assert!(one.key.as_str().ends_with(&format!("@sha256:{digest}")));
         assert!(
             one.key
                 .as_str()
