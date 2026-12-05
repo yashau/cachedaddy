@@ -33,11 +33,12 @@ pub struct StatsCounts {
     pub errors: u64,
     /// Response body bytes sent to clients.
     pub bytes_served: u64,
-    /// Body bytes received from upstreams. Counted per cache only: a fetch is made below the
-    /// request that names a group, so group and client rows have none.
+    /// Body bytes received from upstreams, counted for the cache and for the group of the
+    /// request a fetch is for (a coalesced fetch once, for the request that started it). Client
+    /// rows have none: a fetch belongs to no client.
     pub upstream_bytes: u64,
     /// Upstream calls that failed: no connection, no answer in time, a 5xx, a broken body.
-    /// Per cache only, as `upstream_bytes`.
+    /// Counted as `upstream_bytes` is.
     pub upstream_errors: u64,
     /// Entries evicted. Per cache only.
     pub evictions: u64,

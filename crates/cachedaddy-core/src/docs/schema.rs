@@ -98,8 +98,8 @@ pub(crate) fn schemas() -> Map<String, Value> {
         object(
             counts,
             &counts_required,
-            "What a cache, group or client did over a window or in a bucket. `upstream_bytes`, \
-             `upstream_errors`, `evictions` and `storage_bytes` are counted per cache only.",
+            "What a cache, group or client did over a window or in a bucket. `evictions` and \
+             `storage_bytes` are counted per cache only; client rows have no upstream counts.",
         ),
     );
     let mut cache = Map::new();
