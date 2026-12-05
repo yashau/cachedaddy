@@ -1,0 +1,7 @@
+GET /hub/api/galaxy/v3/collections/example/demo/versions/1.0.0/
+--
+
+--
+content-type: application/json
+
+{"version":"1.0.0","href":"/api/galaxy/v3/plugin/ansible/content/rh-certified/collections/index/example/demo/versions/1.0.0/","artifact":{"filename":"example-demo-1.0.0.tar.gz","sha256":"1111111111111111111111111111111111111111111111111111111111111111","size":1234},"collection":{"name":"demo","href":"/api/galaxy/v3/collections/example/demo/"},"download_url":"https://hub.example.org/api/galaxy/v3/plugin/ansible/content/rh-certified/collections/artifacts/example-demo-1.0.0.tar.gz","namespace":{"name":"example"},"signatures":[],"metadata":{"dependencies":{"community.general":">=1.0.0"},"repository":"https://git.example.org/demo"}}

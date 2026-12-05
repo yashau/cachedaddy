@@ -1,6 +1,6 @@
 # cachedaddy at cache.example.org
 
-> A read-through caching proxy for CI/CD: 22 caches of packages, images and downloads on this host, each fetched once from its upstream and then served from the cache's own storage. Point each client's standard setting at a cache's URL below; nothing else changes.
+> A read-through caching proxy for CI/CD: 23 caches of packages, images and downloads on this host, each fetched once from its upstream and then served from the cache's own storage. Point each client's standard setting at a cache's URL below; nothing else changes.
 
 Artefacts are verified against the digests their ecosystem publishes and never altered, so clients still verify end to end; indexes are fresh for a short time, then revalidated. Every cache is read-only but a GitHub Actions cache, which CI writes to. Credentials go to this cache only, never upstream.
 
@@ -67,6 +67,17 @@ Artefacts are verified against the digests their ecosystem publishes and never a
 - **cran**: CRAN repository mirror (R packages), at `https://cache.example.org/cran/`
   - Credentials: none needed.
   - R (install.packages, and every tool reading getOption("repos")), in `~/.Rprofile or R_HOME/etc/Rprofile.site`: `options(repos = c(CRAN = "https://cache.example.org/cran"))`
+
+- **galaxy**: Ansible Galaxy, at `https://cache.example.org/galaxy/`
+  - Credentials: none needed.
+  - ansible-galaxy: `ansible-galaxy collection install --server https://cache.example.org/galaxy/ community.general`
+  - ansible-galaxy, for every run: `ANSIBLE_GALAXY_SERVER=https://cache.example.org/galaxy/`
+  - ansible-galaxy, ansible-playbook, in `ansible.cfg`:
+
+    ```
+    [galaxy]
+    server = https://cache.example.org/galaxy/
+    ```
 
 - **github**: git server mirror (read-only, with Git LFS), at `https://cache.example.org/github/`
   - Credentials: none needed.
@@ -218,6 +229,7 @@ Artefacts are verified against the digests their ecosystem publishes and never a
 - [Arch Linux pacman repository mirror](https://github.com/yashau/cachedaddy/blob/main/docs/src/content/docs/ecosystems/arch.mdx): its layout, freshness and every client's settings
 - [CPAN mirror](https://github.com/yashau/cachedaddy/blob/main/docs/src/content/docs/ecosystems/cpan.mdx): its layout, freshness and every client's settings
 - [CRAN repository mirror (R packages)](https://github.com/yashau/cachedaddy/blob/main/docs/src/content/docs/ecosystems/cran.mdx): its layout, freshness and every client's settings
+- [Ansible Galaxy](https://github.com/yashau/cachedaddy/blob/main/docs/src/content/docs/ecosystems/galaxy.mdx): its layout, freshness and every client's settings
 - [git server mirror (read-only, with Git LFS)](https://github.com/yashau/cachedaddy/blob/main/docs/src/content/docs/ecosystems/git.mdx): its layout, freshness and every client's settings
 - [GitHub release downloads](https://github.com/yashau/cachedaddy/blob/main/docs/src/content/docs/ecosystems/http.mdx): its layout, freshness and every client's settings
 - [Go module proxy](https://github.com/yashau/cachedaddy/blob/main/docs/src/content/docs/ecosystems/go.mdx): its layout, freshness and every client's settings
