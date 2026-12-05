@@ -1,6 +1,6 @@
 [package]
 name = "cachedaddy-mirror"
-description = "What the mirror-by-path protocols of cachedaddy (apt, rpm, apk, arch) share: repository paths, upstream mirrors, path allowlists and request paths"
+description = "What the mirror-by-path protocols of cachedaddy (apt, rpm, apk, arch, cran) share: repository paths, upstream mirrors, path allowlists and request paths"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

@@ -44,6 +44,13 @@ pub enum Preset {
     /// as upstream sent them (a rewrite would break their signatures). Analytics are not served.
     /// Bottles are OCI blobs on ghcr.io, for an `oci` cache (the docs, *Homebrew*).
     HomebrewApi,
+    /// The Go vulnerability database, `vuln.go.dev`: `index/db.json`, `index/modules.json` and
+    /// `index/vulns.json` mutable for 5 minutes; each report, `ID/<id>.json`, mutable for an hour
+    /// (a report is amended in place, and the upstream says each file is fresh for an hour); the
+    /// bulk `vulndb.zip` the same. Each as `.json` and `.json.gz` (govulncheck reads the
+    /// gzipped ones), served as upstream sent them; revalidated with the `ETag`. No query, no
+    /// legacy path (the docs, *Go vulnerability database*).
+    GoVulndb,
 }
 
 fn patterns(texts: &[&str]) -> Vec<Pattern> {
@@ -156,6 +163,28 @@ impl Preset {
                 ..Written::default()
             }
             .upstream(&["https://formulae.brew.sh/api"]),
+            Self::GoVulndb => Written {
+                paths: Some(patterns(&[
+                    "/index/*.json",
+                    "/index/*.json.gz",
+                    "/ID/*.json",
+                    "/ID/*.json.gz",
+                    "/vulndb.zip",
+                ])),
+                rules: Some(vec![
+                    rule("/ID/**", ClassName::Mutable, Some(Duration::from_hours(1))),
+                    rule(
+                        "/vulndb.zip",
+                        ClassName::Mutable,
+                        Some(Duration::from_hours(1)),
+                    ),
+                ]),
+                class: Some(ClassName::Mutable),
+                ttl: Some(HumanDuration(Duration::from_mins(5))),
+                group: Some(1),
+                ..Written::default()
+            }
+            .upstream(&["https://vuln.go.dev"]),
         }
     }
 }

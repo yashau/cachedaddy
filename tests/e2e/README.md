@@ -21,7 +21,11 @@ The scripts run on an orchestrating machine and do all their work over SSH on tw
 The scripts for one ecosystem or feature each run their own unit (`cachedaddy-<name>`, with a
 system user of that name, `/etc/<unit>`, `/usr/local/lib/<unit>` and `/var/lib/<unit>`); their
 `stop` (npm.sh's `cleanup`) removes all of it (`uninstall_unit` in [lib.sh](lib.sh)), so a round
-leaves no stale units behind. The generic tests' `cachedaddy` unit is kept between runs.
+leaves no stale units behind. The generic tests' `cachedaddy` unit is kept between runs. Each unit
+has its own default ports, so scripts run side by side with no variable set: the gate's
+`lint:e2e-ports` ([scripts/e2e-ports.sh](../../scripts/e2e-ports.sh)) fails when two scripts of
+different units default to one port (the clashes that predate it are in
+[ports-allowlist](ports-allowlist), a list that only shrinks). A new script takes a free port.
 
 The orchestrating machine needs bash, ssh (key access, no prompts), scp, jq and coreutils. Both
 hosts need passwordless sudo, curl, jq, bc and nftables; the server also openssl, python3,
@@ -695,6 +699,35 @@ tarball byte for byte with Hex.pm's, checks `x-hex-freshness` and a 304, a Hex b
 with Hex.pm's API and expects the young ones' tarballs refused through `/hex-held`, an old one's
 served, and `mix deps.get` of the lock to fail.
 
+## The CRAN cache
+
+[cran.sh](cran.sh) runs on its own unit (`cachedaddy-cran`, plain HTTP on port 18250, admin on
+`127.0.0.1:28250`, data in `/var/lib/cachedaddy-cran`): a `cran` cache with CRAN
+(`E2E_CRAN_UPSTREAM`, cloud.r-project.org) at `/cran` and Bioconductor
+(`E2E_CRAN_BIOC_UPSTREAM`) at `/bioc`, every default. `client` installs R from the client's
+distribution (`E2E_CRAN_APT`: `r-base-core` and `r-base-dev`, under the client lock). The set is
+`E2E_CRAN_PACKAGES` (jsonlite, R6, glue, digest, yaml, withr, cli, rlang, magrittr) and what they
+need. Its logs and checks go to `$TMPDIR/cachedaddy-e2e-cran` unless `E2E_OUT` is set. About
+40 MB from the internet besides R:
+
+```sh
+./cran.sh setup client direct fresh install parallel binaries archive extras stop
+```
+
+Every R run is `Rscript --vanilla` under the client lock, with its own library and download
+directory, and through the cache `http_proxy` and `https_proxy` point at a closed port (the cache's
+host in `no_proxy`), so R reaches nothing but the cache. `direct` downloads the set's source
+packages straight from CRAN; `install` runs `download.packages` and `install.packages` through the
+cache (compiled and loaded), cold then warm, compares every tarball's sha256 with the direct run's,
+and expects the warm run to fetch nothing upstream. `parallel` runs 16 R processes downloading the
+set at once on an empty store and expects each object fetched upstream once. `binaries` does the
+same as `direct` and through the cache for Windows and macOS (arm64) binaries, and compares them.
+`archive` gives `download.packages` an index naming an archived version (`E2E_CRAN_ARCHIVED`, R6
+2.5.0) as a stale index would, so R asks for it at its old path, where CRAN answers 404: the
+cache fetches it from the archive, R installs it, it equals CRAN's archived file, and its archived
+path is then a hit. `extras` compares indexes and a Bioconductor package byte for byte with
+upstream's, and checks the 404s and the 405 that never reach upstream.
+
 ## The Swift package registry cache
 
 [swift.sh](swift.sh) runs on its own unit (`cachedaddy-swift`, plain HTTP on port 18202, admin on
@@ -758,6 +791,33 @@ the cache (`brew vendor-install ruby`); `tarball` shows that `HOMEBREW_ARTIFACT_
 source archive's URL alone; `bottle-domain` shows that `HOMEBREW_BOTTLE_DOMAIN` asks for bottles
 by file name, which the cache answers 404, so brew falls back to ghcr.io (the docs, *Homebrew*).
 `stop` also empties the client's prefix of formulae.
+
+## The Go vulnerability database cache
+
+[govulndb.sh](govulndb.sh) runs on its own unit (`cachedaddy-govulndb`, plain HTTP on port 18252,
+admin on `127.0.0.1:28252`, data in `/var/lib/cachedaddy-govulndb`): the `go-vulndb` preset of
+`http` at `/govulndb`. `client` installs Go with mise and govulncheck (pinned, `go install
+golang.org/x/vuln/cmd/govulncheck@<version>`) on the client, and writes a small module that calls
+into a version of `golang.org/x/text` with known vulnerabilities. The variables `E2E_GOVULNDB_*`
+at its top change the port, the versions, the module's requirement and the parallel run. A few
+MB from the internet:
+
+```sh
+./govulndb.sh setup client direct fresh cold warm paths revalidate parallel stop
+```
+
+`direct` runs `govulncheck -format json ./...` against vuln.go.dev itself and keeps its findings
+and the reports it read (each report's ID and `modified`); `cold` and `warm` run it with `-db` at
+the cache and compare both with direct, checking that govulncheck's `HEAD` probe of
+`index/modules.json.gz` was answered 200 on an empty store; the warm run must make no upstream
+request. `paths` checks with curl that a report's gzipped form unzips to its plain form, that the
+cache adds no content coding to a `.json.gz` file, that a missing report and a legacy path are
+404 (the legacy path never asked upstream), and that a conditional GET is answered 304 by the
+cache. `revalidate` restarts the unit with every file fresh for 5 seconds (its store kept), runs
+govulncheck again and expects every file revalidated with its `ETag` and answered 304 upstream,
+then restores the preset's freshness. `parallel` runs 16 govulncheck at once on an empty store,
+under the client lock `E2E_CLIENT_LOCK` (`/tmp/cachedaddy-client.lock`), and expects each file
+fetched upstream once.
 
 ## The NuGet feed cache
 
@@ -934,7 +994,8 @@ it from throwaway branches, so every token is a real runtime token. It needs `E2
 `E2E_CLIENT`, the binary, `gh` authenticated as an admin of the repository (to mint the runner's
 registration and removal tokens, push the branches and read the runs) and a clone of it on the
 orchestrating machine (`E2E_ACTIONS_REPO_DIR`, by default the one the script is in), and Docker on
-the client, which the runner's user may use (the container jobs). About 300 MB
+the client for the container jobs (the lab's client role installs it; `runner` fails at once
+without it, and adds the runner's user to the `docker` group). About 300 MB
 of cache traffic on the local network and the runner release (about 200 MB) from GitHub:
 
 ```sh

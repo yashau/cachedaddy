@@ -1,0 +1,20 @@
+[package]
+name = "cachedaddy-proto-cran"
+description = "The CRAN (R package repository) mirror protocol of cachedaddy"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+cachedaddy-api.workspace = true
+cachedaddy-mirror.workspace = true
+serde.workspace = true
+
+[dev-dependencies]
+toml.workspace = true
+
+[lints]
+workspace = true

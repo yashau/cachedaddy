@@ -32,8 +32,9 @@
 #   replicas-check  after a `run`: which replica took each upload's PUTs, block lists and
 #             finalizes, and every request answered without a 5xx.
 #   replicas-stop   stops the replicas and the nginx site, drops the schema, empties the prefix.
-# Needs sudo on both hosts, gh authenticated as an admin of E2E_ACTIONS_REPO and git on the
-# orchestrating machine. Usage: actions.sh <step>...
+# Needs sudo on both hosts, Docker running on the client for the container jobs (tests/lab's
+# client role installs it; `runner` stops at once without it), gh authenticated as an admin of
+# E2E_ACTIONS_REPO and git on the orchestrating machine. Usage: actions.sh <step>...
 # Remote snippets are single-quoted on purpose: they expand on the server or the client.
 # shellcheck disable=SC2016
 E2E_UNIT=${E2E_ACTIONS_UNIT:-cachedaddy-actions}
@@ -229,10 +230,15 @@ EOF
     } | ssh -o BatchMode=yes "$E2E_CLIENT" "bash -c $(printf %q '
 set -eu
 user=$1 version=$2 sha=$3 repo=$4 label=$5 url=$6
+# The workflow runs a container job and a container action: Docker, used by the runner as its user.
+if ! command -v docker >/dev/null || ! sudo docker info >/dev/null 2>&1; then
+  echo "the client has no running Docker, which the container jobs need: run tests/lab/lab.sh client" >&2; exit 1
+fi
 read -r token
 patch=$(mktemp); cat >"$patch"
 home=/home/$user dir=/home/$user/runner
 id "$user" >/dev/null 2>&1 || sudo useradd --create-home --home-dir "$home" --shell /bin/bash "$user"
+sudo usermod -aG docker "$user"
 sudo -u "$user" mkdir -p "$dir"
 tarball=$dir/actions-runner-linux-x64-$version.tar.gz
 if ! sudo test -f "$dir/config.sh"; then

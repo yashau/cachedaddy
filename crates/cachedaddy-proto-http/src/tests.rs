@@ -482,6 +482,7 @@ fn a_printed_preset_reads_back_the_same() {
         "github-releases",
         "github-api",
         "homebrew-api",
+        "go-vulndb",
     ] {
         let printed = expansion(preset);
         let config: HttpConfig = toml::from_str(&printed).unwrap();
@@ -866,6 +867,75 @@ fn homebrew_api_serves_brews_files_untouched_and_nothing_else() {
         http.classify(&request(Method::Post, "/formula.jws.json")),
         Err(Error::Unsupported(_))
     ));
+}
+
+// ---------------------------------------------------------------------------------------------
+// The Go vulnerability database.
+
+#[test]
+fn go_vulndb_expands_to_short_indexes_and_hourly_reports() {
+    assert_eq!(
+        expansion("go-vulndb"),
+        r#"preset = "go-vulndb"
+upstream = ["https://vuln.go.dev"]
+paths = ["/index/*.json", "/index/*.json.gz", "/ID/*.json", "/ID/*.json.gz", "/vulndb.zip"]
+deny_paths = []
+class = "mutable"
+ttl = "5m"
+negative_ttl = "1m"
+query = "key"
+group = 1
+rewrite_links = false
+
+[[rules]]
+path = "/ID/**"
+class = "mutable"
+ttl = "1h"
+
+[[rules]]
+path = "/vulndb.zip"
+class = "mutable"
+ttl = "1h"
+"#
+    );
+}
+
+#[test]
+fn go_vulndb_serves_the_databases_files_as_sent_and_nothing_else() {
+    let http = cache("preset = 'go-vulndb'");
+    let (index, report) = (Duration::from_mins(5), Duration::from_hours(1));
+    for (path, ttl, group, coded) in [
+        // What govulncheck reads over HTTP: the gzipped forms, never re-coded.
+        ("/index/db.json.gz", index, "index", false),
+        ("/index/modules.json.gz", index, "index", false),
+        ("/ID/GO-2022-0191.json.gz", report, "ID", false),
+        // The plain forms the API also documents, and the bulk download.
+        ("/index/db.json", index, "index", true),
+        ("/index/vulns.json", index, "index", true),
+        ("/index/vulns.json.gz", index, "index", false),
+        ("/ID/GO-2022-0191.json", report, "ID", true),
+        ("/vulndb.zip", report, "vulndb.zip", false),
+    ] {
+        for method in [Method::Get, Method::Head] {
+            let plan = http.classify(&request(method, path)).unwrap();
+            assert_eq!(plan.class, Class::Mutable { ttl }, "{path}");
+            assert_eq!(urls(&plan), [format!("https://vuln.go.dev{path}")]);
+            assert_eq!(plan.group.as_deref(), Some(group), "{path}");
+            assert!(!plan.rewrite && plan.expected_digest.is_none(), "{path}");
+            assert_eq!(http.compressible(&plan), coded, "{path}");
+        }
+    }
+    for other in [
+        "/",
+        "/index.json",
+        "/ID/index.json/x",
+        "/ID/GO-2022-0191.yaml",
+        "/golang.org/x/text.json",
+        "/aliases.json",
+        "/index/modules.json.br",
+    ] {
+        assert!(is_not_found(&plan(&http, other)), "{other} was served");
+    }
 }
 
 #[test]

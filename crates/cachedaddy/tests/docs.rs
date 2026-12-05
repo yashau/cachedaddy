@@ -3,7 +3,8 @@
 //! built): the generated `/llms.txt` and both `OpenAPI` documents against golden files, which
 //! `mise run lint:openapi` also validates against the `OpenAPI` 3.1 schema; every protocol
 //! describing itself; and every client setting agreeing with the README and the documentation's
-//! pages (docs/src/content/docs), which stay the source of truth for their wording.
+//! pages (docs/src/content/docs), which stay the source of truth for their wording; and the quick
+//! start's `/llms.txt` excerpt being what its own configuration serves.
 //!
 //! `CACHEDADDY_BLESS=1 cargo test -p cachedaddy --test docs` rewrites the golden files.
 #![cfg(all(
@@ -14,6 +15,7 @@
     feature = "proto-composer",
     feature = "proto-conda",
     feature = "proto-crates",
+    feature = "proto-cran",
     feature = "proto-git",
     feature = "proto-go",
     feature = "proto-helm",
@@ -127,6 +129,16 @@ hosts = ["cache.example.org"]
 path_prefix = "/hex"
 
 [[cache]]
+name = "cran"
+type = "cran"
+hosts = ["cache.example.org"]
+path_prefix = "/cran"
+
+[[cache.repository]]
+path = "/"
+upstream = "https://cloud.r-project.org"
+
+[[cache]]
 name = "terraform"
 type = "terraform"
 hosts = ["cache.example.org"]
@@ -230,6 +242,13 @@ name = "github-api"
 type = "http"
 hosts = ["api.github.cache.example.org"]
 preset = "github-api"
+
+[[cache]]
+name = "govulndb"
+type = "http"
+hosts = ["cache.example.org"]
+path_prefix = "/govulndb"
+preset = "go-vulndb"
 
 [[cache]]
 name = "homebrew-api"
@@ -345,6 +364,54 @@ async fn the_documents_of_a_sample_configuration_match_their_golden_files() {
     for secret in ["9f86d081", "10.20.", "local"] {
         assert!(!crates.contains(secret), "{secret}: {crates}");
     }
+}
+
+/// The fenced block of `lang` that follows `after` on `page`, without its fences.
+fn block_after<'a>(page: &'a str, after: &str, lang: &str) -> &'a str {
+    let rest = &page[page.find(after).unwrap_or_else(|| panic!("no {after:?}"))..];
+    let fence = format!("```{lang}\n");
+    let start = rest.find(&fence).unwrap_or_else(|| panic!("no {fence:?}")) + fence.len();
+    let body = &rest[start..];
+    let end = body.find("```").unwrap();
+    &body[..end]
+}
+
+/// Removes the indentation of a block's first line from each of its lines.
+fn dedent(block: &str) -> String {
+    let indent = block.len() - block.trim_start_matches(' ').len();
+    let mut out = String::new();
+    for line in block.lines() {
+        out.push_str(line.get(indent..).unwrap_or_else(|| line.trim_start()));
+        out.push('\n');
+    }
+    out
+}
+
+#[tokio::test]
+async fn the_quick_start_shows_the_llms_txt_its_configuration_serves() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let page =
+        std::fs::read_to_string(root.join(PAGES).join("getting-started/quick-start.mdx")).unwrap();
+    let scratch = tempfile::tempdir().unwrap();
+    let text = dedent(block_after(&page, "Write `config.toml`", "toml"))
+        .replace("/var/lib/cachedaddy", &scratch.path().display().to_string());
+    let loaded = config::parse(
+        &text,
+        Vec::<(OsString, OsString)>::new(),
+        &Registry::compiled_in(),
+    )
+    .unwrap();
+    let instances = loaded.plugins.build().await.unwrap();
+    let routes = cachedaddy::serve::spec_of(&loaded.config, &instances)
+        .unwrap()
+        .routes;
+    let served = llms_txt(&view(&routes, "http", "localhost:8080"));
+    let shown = dedent(block_after(&page, "It begins:", "text"));
+    assert!(
+        served.starts_with(&shown),
+        "the quick start's /llms.txt is not what its configuration serves\n\
+         --- the page\n{shown}\n--- served\n{served}"
+    );
 }
 
 /// The scheme each sample cache is reached by in the documentation's examples.

@@ -93,7 +93,7 @@ machine.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/perf-dark.svg">
-  <img src="docs/assets/perf-light.svg" alt="Warm hits over plain HTTP, throughput per CPU-second, nginx at 100% and cachedaddy as a share of it: 1000 MB file 82% with 1 stream and 92% with 32; a CI-shaped mix of sizes 85%; 10 KiB files 71% with 1 client and 69% with 32; the target is 80%" width="580">
+  <img src="docs/assets/perf-light.svg" alt="Warm hits over plain HTTP, throughput per CPU-second, nginx at 100% and cachedaddy as a share of it: 1000 MB file 88% with 1 stream and 88% with 32; a CI-shaped mix of sizes 80%; 10 KiB files 73% with 1 client and 72% with 32; the target is 80%" width="580">
 </picture>
 
 Large files and the CI-shaped mix meet the 80% target; small files don't yet.¹ Method and raw
@@ -105,7 +105,7 @@ eviction, and writes a metric point and a JSON access line.</sub>
 
 ## 📈 Built for ops
 
-- 🔍 Debug logging for half an hour without a restart: `POST /log-level?level=debug&for=30m`, then it reverts by itself.
+- 🔍 Need debug logging for just an hour, without a restart? `POST /log-level?level=debug&for=1h`, and it reverts by itself.
 - 🧾 One JSON access line per request, naming the cache entry served and when it was fetched.
 - 🗑️ A bad object, or everything under a prefix, purged at once, safely beside readers and replicas.
 - 🔄 Configuration reloaded on SIGHUP; the binary swapped with `serve --handover`, no connection refused.
@@ -181,7 +181,8 @@ How each is built and kept in step with the code: [Self-description](docs/src/co
 >   virtual repositories to curate;
 > - **no UI:** configuration is one TOML file, and the state is in `/metrics` and `/stats` (the
 >   `/openapi` page documents the API; it is not a console);
-> - **no vulnerability database or scanner:** `min_age` and denylists are guards, not a scanner;
+> - **no vulnerability scanner:** it caches the Go vulnerability database for govulncheck, but
+>   `min_age` and denylists are guards, not a scanner;
 > - **no user and role management** beyond what a cache's access control needs: address
 >   allowlists, tokens, passwords and OIDC per cache.
 >
@@ -196,20 +197,20 @@ repository for that, and let cachedaddy sit in front of the public upstreams.
 ## 📦 Supported ecosystems
 
 Every ecosystem is a protocol plugin, and a deployment runs any number of caches of each type
-(two npm registries, five PyPI indexes, a dozen HTTP upstreams). 24 of them are built, in four
+(two npm registries, five PyPI indexes, a dozen HTTP upstreams). 26 of them are built, in four
 groups:
 
 | Group | Ecosystems |
 |---|---|
-| 🧑‍💻 Language registries | npm · PyPI · Maven · Go · crates · Composer · RubyGems · Hex · NuGet · Conda · pub · Swift |
+| 🧑‍💻 Language registries | npm · PyPI · Maven · Go · crates · Composer · RubyGems · Hex · NuGet · Conda · pub · Swift · CRAN |
 | 🐧 OS packages | apt · RPM · apk · Arch Linux · Homebrew |
 | 🏗️ Containers and infra | OCI · Helm · Terraform/OpenTofu |
-| 🧰 CI and tooling | GitHub Actions cache · git and Git LFS · Hugging Face Hub · Sigstore TUF · Generic HTTP |
+| 🧰 CI and tooling | GitHub Actions cache · git and Git LFS · Hugging Face Hub · Sigstore TUF · Go vulnerability database · Generic HTTP |
 
 Expand a group for what is cached and the one client setting that points at it.
 
 <details>
-<summary><b>🧑‍💻 Language registries</b> (12 ecosystems)</summary>
+<summary><b>🧑‍💻 Language registries</b> (13 ecosystems)</summary>
 
 | Ecosystem | What's cached | Point the client at it |
 |---|---|---|
@@ -225,6 +226,7 @@ Expand a group for what is cached and the one client setting that points at it.
 | **Conda** | packages (kept, verified against their shard's sha256), shards (kept), repodata in every form (10 min), shard indexes (1 min); conda-forge, bioconda, `defaults` | `channel_alias: https://cache.example.org/conda` in `.condarc` (conda, mamba, micromamba); a `[mirrors]` entry for pixi |
 | **pub** (Dart, Flutter) | archives (kept, sha256-verified against the listing), package listings with every `archive_url` pointing at the cache, and advisories (10 min); pub.dev | `export PUB_HOSTED_URL=https://cache.example.org/pub` |
 | **Swift packages** | source archives (kept, sha256-verified against their release metadata) and manifests (kept), release lists and `/identifiers` (10 min), release metadata (1 h); any SE-0292 registry, links pointed at the cache | `swift package-registry set --global https://cache.example.org/swift` |
+| **CRAN** (R) | source packages (kept; one moved to `Archive/` since its index was read is fetched from there), binaries (1 day), `PACKAGES` indexes (5 min); CRAN, Bioconductor | `options(repos = c(CRAN = "https://cache.example.org/cran"))` in `Rprofile.site` |
 
 </details>
 
@@ -253,7 +255,7 @@ Expand a group for what is cached and the one client setting that points at it.
 </details>
 
 <details>
-<summary><b>🧰 CI and tooling</b> (5 ecosystems)</summary>
+<summary><b>🧰 CI and tooling</b> (6 ecosystems)</summary>
 
 | Ecosystem | What's cached | Point the client at it |
 |---|---|---|
@@ -261,7 +263,8 @@ Expand a group for what is cached and the one client setting that points at it.
 | **git** | `info/refs` (1 min), clone-shaped packs (1 h), Git LFS objects (kept, sha256-verified) and batch answers (10 min); read-only | `git config --global url."https://cache.example.org/github/".insteadOf "https://github.com/"` |
 | **Hugging Face Hub** | model, dataset and space files by commit (kept, verified by their LFS sha256), repository metadata and file listings (1 min); the Xet path turned off so downloads stay on the cache | `HF_ENDPOINT=https://cache.example.org/hf` |
 | **Sigstore TUF** | versioned metadata and hashed targets (kept), `timestamp.json` (1 min) | `cosign initialize --mirror https://cache.example.org/tuf` |
-| **Generic HTTP** | any upstream, a path allowlist, freshness per pattern; presets for GitHub releases (assets verified by their release's digest), the GitHub API's release and tag listings, codeload, mise's version lists and Homebrew's JSON API | `MISE_URL_REPLACEMENTS`, `PLAYWRIGHT_DOWNLOAD_HOST`, ... |
+| **Go vulnerability database** | the index (5 min) and each report (1 h), revalidated by `ETag`, gzipped files served as sent; the `go-vulndb` preset | `govulncheck -db https://cache.example.org/govulndb ./...`, or `GOVULNDB=...` for gopls |
+| **Generic HTTP** | any upstream, a path allowlist, freshness per pattern; presets for GitHub releases (assets verified by their release's digest), the GitHub API's release and tag listings, codeload, mise's version lists, Homebrew's JSON API and the Go vulnerability database | `MISE_URL_REPLACEMENTS`, `PLAYWRIGHT_DOWNLOAD_HOST`, ... |
 
 > [!NOTE]
 > Hugging Face repositories cloned over git and Git LFS go through the git cache; the Hub's
@@ -275,14 +278,13 @@ Not built yet, so not in the count above. The same plugin shape applies to each:
 feature and one registry line.
 
 <details>
-<summary><b>🔮 9 more ecosystems on the roadmap</b></summary>
+<summary><b>🔮 7 more ecosystems on the roadmap</b></summary>
 
 | Group | Planned |
 |---|---|
-| 🧑‍💻 Language registries | CRAN · Julia · CPAN · Conan |
+| 🧑‍💻 Language registries | Julia · CPAN · Conan |
 | 🐧 OS packages | pacman · FreeBSD pkg |
 | 🏗️ Containers and infra | Ansible Galaxy · Chef Supermarket |
-| 🧰 CI and tooling | Go vulnerability database |
 
 > [!NOTE]
 > Anything else with a plain HTTP upstream can be cached today with Generic HTTP.
@@ -391,6 +393,7 @@ tested with real clients; each example is a complete, `check-config`-tested conf
 | dart pub, flutter pub | [docs: pub](docs/src/content/docs/ecosystems/pub.mdx) | [pub.toml](docs/examples/pub.toml) |
 | Bundler, RubyGems | [docs: RubyGems](docs/src/content/docs/ecosystems/rubygems.mdx) | [rubygems.toml](docs/examples/rubygems.toml) |
 | Mix, rebar3 | [docs: Hex](docs/src/content/docs/ecosystems/hex.mdx) | [hex.toml](docs/examples/hex.toml) |
+| R (install.packages, renv, pak) | [docs: CRAN](docs/src/content/docs/ecosystems/cran.mdx) | [cran.toml](docs/examples/cran.toml) |
 | SwiftPM | [docs: Swift package registry](docs/src/content/docs/ecosystems/swift.mdx) | [swift.toml](docs/examples/swift.toml) |
 | git, Git LFS | [docs: git](docs/src/content/docs/ecosystems/git.mdx) | [git.toml](docs/examples/git.toml) |
 | GitHub Actions | [docs: GitHub Actions cache](docs/src/content/docs/actions-cache/overview.mdx) | [actions.toml](docs/examples/actions.toml) |
@@ -398,6 +401,7 @@ tested with real clients; each example is a complete, `check-config`-tested conf
 | terraform, tofu | [docs: Terraform and OpenTofu](docs/src/content/docs/ecosystems/terraform.mdx) | [terraform.toml](docs/examples/terraform.toml) |
 | huggingface_hub, hf, transformers | [docs: Hugging Face Hub](docs/src/content/docs/ecosystems/huggingface.mdx) | [huggingface.toml](docs/examples/huggingface.toml) |
 | cosign, sigstore | [docs: TUF repositories](docs/src/content/docs/ecosystems/tuf.mdx) | [tuf.toml](docs/examples/tuf.toml) |
+| govulncheck, gopls | [docs: Go vulnerability database](docs/src/content/docs/ecosystems/govulndb.mdx) | [govulndb.toml](docs/examples/govulndb.toml) |
 | curl, mise, Playwright, GitHub releases and API | [docs: Generic HTTP](docs/src/content/docs/ecosystems/http.mdx) | [http.toml](docs/examples/http.toml) |
 
 With client authentication on, each client's credential setting is in
@@ -543,7 +547,7 @@ default build has them all), and configuration builds any number of instances of
 
 | Plugin kind | In the box |
 |---|---|
-| Protocols | oci, apt, rpm, apk, arch, npm, pypi, maven, go, crates, composer, conda, pub, rubygems, hex, swift, git, actions, tuf, helm, terraform, huggingface, http |
+| Protocols | oci, apt, rpm, apk, arch, cran, npm, pypi, maven, go, crates, composer, conda, pub, rubygems, hex, swift, git, actions, tuf, helm, terraform, huggingface, http |
 | Blob stores | fs, s3 |
 | Metadata stores | redb, postgres |
 | Coordination | in-process, postgres |
