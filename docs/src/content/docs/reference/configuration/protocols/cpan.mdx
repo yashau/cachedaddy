@@ -1,0 +1,30 @@
+---
+title: cpan cache keys
+description: The configuration keys of a cache with type "cpan", which serves CPAN mirrors of Perl modules.
+---
+
+These are the keys of a `[[cache]]` with `type = "cpan"`, besides the [common keys](/reference/configuration/caches). One cache serves one or more upstream trees in CPAN's layout, each under its own path, written as `[[cache.repository]]` tables after the `[[cache]]` they belong to. How to point cpanm and cpm at it is in [CPAN](/ecosystems/cpan).
+
+## Keys
+
+| Key | Type | Default | Meaning |
+| --- | --- | --- | --- |
+| `index_ttl` | duration | `"5m"` | How long indexes (the files of `modules/` and `authors/`, such as `02packages.details.txt.gz`), each author directory's `CHECKSUMS` and the documentation files an author may upload again are fresh before they are revalidated. A repository's own `index_ttl` overrides it. |
+| `negative_ttl` | duration | `"1m"` | How long an upstream 404 or 410 is remembered. The cache's `fetch.negative_ttl` overrides it. |
+| `repository` | array of tables | required | The trees. At least one; no two with the same `path`. |
+| `repository[].path` | string | required | Where the tree is served below the cache: `/cpan`, or `/` for a cache that is one tree. Starts with `/`; segments of letters, digits and `-._~+`, none `.` or `..`. A trailing `/` is dropped. A request is matched to the repository with the longest matching path. |
+| `repository[].upstream` | string or array of strings | required | The tree's root upstream (the directory holding `modules/` and `authors/`), or a list of mirrors of it tried in order on a connect error, a timeout or a 5xx. Each URL is `http://` or `https://` with a host and an optional path; no query, fragment or credentials (put credentials in `fetch.headers`). A list names at least one URL. A request that names an upstream's host (a proxy request, or that name pointed at the cache) is matched against those upstreams' paths. |
+| `repository[].index_ttl` | duration | the cache's `index_ttl` | This tree's `index_ttl`. |
+
+## Example
+
+```toml
+[[cache]]
+name = "cpan"
+type = "cpan"
+hosts = ["cache.example.org"]
+
+[[cache.repository]]
+path = "/cpan"
+upstream = "https://www.cpan.org"
+```

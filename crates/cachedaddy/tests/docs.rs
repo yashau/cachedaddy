@@ -14,6 +14,7 @@
     feature = "proto-arch",
     feature = "proto-composer",
     feature = "proto-conda",
+    feature = "proto-cpan",
     feature = "proto-crates",
     feature = "proto-cran",
     feature = "proto-git",
@@ -127,6 +128,16 @@ name = "hex"
 type = "hex"
 hosts = ["cache.example.org"]
 path_prefix = "/hex"
+
+[[cache]]
+name = "cpan"
+type = "cpan"
+hosts = ["cache.example.org"]
+path_prefix = "/cpan"
+
+[[cache.repository]]
+path = "/"
+upstream = "https://www.cpan.org"
 
 [[cache]]
 name = "cran"

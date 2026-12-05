@@ -1,0 +1,38 @@
+# A CPAN cache (Perl modules) on one node: filesystem blobs, redb metadata.
+# `cachedaddy check-config --config docs/examples/cpan.toml` prints it resolved, defaults filled in.
+# The reference is the docs, "CPAN".
+
+[[listener]]
+address = "[::]:443"
+tls = { cert = "/etc/cachedaddy/cert.pem", key = "/etc/cachedaddy/key.pem" }
+
+# Clients name the tree below the cache as their only mirror:
+#   cpanm --from https://cache.example.org/cpan Plack
+#   cpm install --resolver 02packages,https://cache.example.org/cpan Plack
+# The indexes (modules/02packages.details.txt.gz and the rest) and each author directory's
+# CHECKSUMS are fresh for 5 minutes; distributions are kept until evicted, each verified against
+# the SHA-256 its directory's CHECKSUMS names.
+[[cache]]
+name = "cpan"
+type = "cpan"
+hosts = ["cache.example.org"]
+max_size = "50GiB"
+
+[[cache.repository]]
+path = "/cpan"
+upstream = "https://www.cpan.org"
+
+# A private tree in CPAN's layout (one written by a DarkPAN tool), with its own index TTL.
+# Mirrors are tried in order on a connect error, a timeout or a 5xx.
+[[cache.repository]]
+path = "/darkpan"
+upstream = ["https://darkpan.example.org/pan", "https://darkpan-backup.example.org/pan"]
+index_ttl = "1m"
+
+[blob]
+type = "fs"
+path = "/var/lib/cachedaddy/blobs"
+
+[metadata]
+type = "redb"
+path = "/var/lib/cachedaddy/metadata.redb"
