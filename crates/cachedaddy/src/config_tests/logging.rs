@@ -87,6 +87,24 @@ fn the_log_level_takes_the_modes_the_alias_and_directives() {
 }
 
 #[test]
+fn a_level_tracing_cannot_parse_safely_is_a_problem_not_a_panic() {
+    // The `config` fuzz target's crash, as it was: a comment for the file and one override.
+    let found = problems(
+        "# Python package indexes on one znode.example.or",
+        &[(
+            "CACHEDADDY_LOG__LEVEL",
+            "dLLLLLLLLLfilesystem blobs, tde rbeme reference is design.ECTIONS\u{feff}=10",
+        )],
+    );
+    assert!(
+        found
+            .iter()
+            .any(|f| f.starts_with("log.level: not a level") && f.contains("visible ASCII")),
+        "{found:#?}"
+    );
+}
+
+#[test]
 fn exporters_choose_their_access_lines_and_stdout_its_own() {
     // By default: failed requests' lines only, every one of them; stdout gets all.
     let defaults = loaded(&format!("{MINIMAL}\n[[exporter]]\ntype = \"dummy\"\n"), &[]).config;
