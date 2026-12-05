@@ -7,8 +7,11 @@
 //! whole queue. Each call keeps its own result: if any call in a group fails, the group's
 //! transaction is abandoned, so none of its calls took effect, and each is run again alone.
 //!
-//! A write the file refused (a full disk) fails redb for good; the writer then takes the
-//! database out of service and opens the file again before the next call (`src/handle.rs`).
+//! Before each commit the writer tops up the room kept on the disk (`src/reserve.rs`); when the
+//! disk has none, the calls that record something new are refused at once, changing nothing, and
+//! the rest commit. A write the file refused all the same fails redb for good; the writer then
+//! takes the database out of service and opens the file again before the next call
+//! (`src/handle.rs`).
 
 use std::io;
 use std::sync::Arc;
@@ -19,6 +22,7 @@ use redb::Database;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::handle::{Handle, Recovery, failed};
+use crate::reserve::Class;
 use crate::tables::{Tables, backend};
 
 /// One call's work in a write transaction. Its result is a flag (whether `forget_orphan`
@@ -34,6 +38,7 @@ const QUEUE: usize = 1024;
 
 struct Job {
     op: Op,
+    class: Class,
     reply: oneshot::Sender<Result<bool>>,
 }
 
@@ -55,7 +60,11 @@ impl Writer {
                 let (reply, _) = oneshot::channel();
                 let op: Op = Box::new(|_| Ok(false));
                 // A full queue wakes it anyway.
-                let _ = jobs.try_send(Job { op, reply });
+                let _ = jobs.try_send(Job {
+                    op,
+                    class: Class::Upkeep,
+                    reply,
+                });
             }
         }));
         let thread = thread::Builder::new()
@@ -67,12 +76,15 @@ impl Writer {
         })
     }
 
-    /// Runs `op` in a write transaction and returns its result once committed.
-    pub(crate) async fn write(&self, op: Op) -> Result<bool> {
+    /// Runs `op`, a commit of `class`, in a write transaction and returns its result once
+    /// committed.
+    pub(crate) async fn write(&self, class: Class, op: Op) -> Result<bool> {
         let stopped = || Error::Unavailable("the metadata writer has stopped".to_owned());
         let (reply, result) = oneshot::channel();
         let jobs = self.jobs.as_ref().ok_or_else(stopped)?;
-        jobs.send(Job { op, reply }).await.map_err(|_| stopped())?;
+        jobs.send(Job { op, class, reply })
+            .await
+            .map_err(|_| stopped())?;
         result.await.map_err(|_| stopped())?
     }
 }
@@ -97,8 +109,8 @@ fn run(handle: &Handle, mut queue: mpsc::Receiver<Job>) {
                 Err(_) => break,
             }
         }
-        let db = match recovery.database(handle) {
-            Ok(db) => db,
+        let live = match recovery.database(handle) {
+            Ok(live) => live,
             Err(error) => {
                 let message = error.to_string();
                 for job in group {
@@ -107,6 +119,28 @@ fn run(handle: &Handle, mut queue: mpsc::Receiver<Job>) {
                 continue;
             }
         };
+        let adds = group.iter().any(|job| job.class == Class::Adds);
+        if !adds {
+            // Tops the room up; upkeep runs whatever is left.
+            live.reserve.room(Class::Upkeep);
+        } else if live.reserve.room(Class::Adds) {
+            recovery.room_again(handle);
+        } else {
+            // No room to record anything new: those calls fail now, changing nothing, and
+            // redb never sees them; the upkeep in the group commits.
+            let (refused, upkeep): (Vec<Job>, Vec<Job>) =
+                group.into_iter().partition(|job| job.class == Class::Adds);
+            recovery.refused(handle, u64::try_from(refused.len()).unwrap_or(u64::MAX));
+            for job in refused {
+                let _ = job.reply.send(Err(handle.no_space()));
+            }
+            group = upkeep;
+            if group.is_empty() {
+                continue;
+            }
+        }
+        let db = live.db;
+        drop(live.reserve);
         match commit(&db, &group) {
             Ok(results) => {
                 for (job, result) in group.into_iter().zip(results) {
@@ -177,6 +211,7 @@ mod tests {
 
     use super::{Op, Writer};
     use crate::handle::Handle;
+    use crate::reserve::Class;
     use crate::tables::{META, Tables};
 
     fn set(name: &'static str) -> Op {
@@ -192,15 +227,22 @@ mod tests {
     async fn a_failing_call_does_not_take_its_group_down() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("db.redb");
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&path)
+            .unwrap();
         let handle = Arc::new(Handle::new(
-            Database::create(&path).unwrap(),
+            crate::on_file(&Database::builder(), file).unwrap(),
             path,
             Box::new(|| unreachable!("the store never fails here")),
         ));
         let writer = Arc::new(Writer::start(Arc::clone(&handle)).unwrap());
         let call = |op: Op| {
             let writer = Arc::clone(&writer);
-            tokio::spawn(async move { writer.write(op).await })
+            tokio::spawn(async move { writer.write(Class::Adds, op).await })
         };
 
         let slow = call(Box::new(|tables: &mut Tables<'_>| -> Result<bool> {

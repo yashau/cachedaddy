@@ -31,7 +31,7 @@ const IMPORT_BATCH: usize = 4096;
 /// If the store cannot be opened (missing, open elsewhere, another version: an export needs the
 /// build that wrote the store), or reading or writing fails.
 pub fn export(path: &Path, out: impl Write) -> Result<Counts> {
-    let db = open_database(path, cache_size(), false)?;
+    let db = open_database(path, cache_size(), false)?.db;
     export_from(&db, out)
 }
 
@@ -55,7 +55,7 @@ pub fn import(input: impl BufRead, path: &Path) -> Result<Counts> {
         Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error.into()),
         _ => {}
     }
-    let db = open_database(&partial, cache_size(), true)?;
+    let db = open_database(&partial, cache_size(), true)?.db;
     let counts = match import_into(&db, input) {
         Ok(counts) => counts,
         Err(error) => {

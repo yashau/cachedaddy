@@ -225,6 +225,36 @@ pub trait MetadataStore: EvictionView {
     fn exclusive(&self) -> bool {
         false
     }
+
+    /// How the store is doing, for `/readyz` and `/metrics`: whether it answers calls, and the
+    /// writes its disk refused. Cheap (no I/O): it is read on every probe and scrape. The
+    /// default is a store always in service that never refuses a write.
+    fn condition(&self) -> MetadataCondition {
+        MetadataCondition::default()
+    }
+}
+
+/// How a metadata store is doing ([`MetadataStore::condition`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MetadataCondition {
+    /// Whether it answers calls. `false` while it is out of service: a write failed in a way
+    /// that stops every later one (a local file on a full disk), and it is being opened again.
+    pub in_service: bool,
+    /// Writes refused, since the start, for want of room on the store's disk, each failing
+    /// alone and changing nothing while the store stayed in service.
+    pub writes_refused: u64,
+    /// The times, since the start, the store went out of service after a write failed.
+    pub outages: u64,
+}
+
+impl Default for MetadataCondition {
+    fn default() -> Self {
+        Self {
+            in_service: true,
+            writes_refused: 0,
+            outages: 0,
+        }
+    }
 }
 
 /// The read-only queries eviction policies choose from. A [`MetadataStore`] provides them; a
