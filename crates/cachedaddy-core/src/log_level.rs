@@ -15,7 +15,7 @@ pub const MODES: [&str; 5] = ["error", "warning", "info", "debug", "trace"];
 pub const MAX_FOR: Duration = Duration::from_hours(24);
 
 /// The `tracing` filter for a `[log] level`: a mode (`debug`, `info`, `warning` or its alias
-/// `warn`, `error`, or `trace`), else filter directives (`info,cachedaddy::fetch=debug`, an
+/// `warn`, `error`, or `trace`), else filter directives (`info,cachedaddy_core::fetch=debug`, an
 /// advanced use).
 ///
 /// # Errors
@@ -29,7 +29,7 @@ pub fn filter(level: &str) -> Result<String, String> {
         _ if !level.contains(['=', ',']) => {
             return Err(format!(
                 "not a level: {level:?} is not one of {} (`warn` also works), nor `tracing` filter \
-                 directives such as `info,cachedaddy::fetch=debug`",
+                 directives such as `info,cachedaddy_core::fetch=debug`",
                 MODES.join(", ")
             ));
         }
@@ -221,8 +221,8 @@ mod tests {
             assert_eq!(filter(mode).unwrap(), mode);
         }
         assert_eq!(
-            filter("info,cachedaddy::fetch=debug").unwrap(),
-            "info,cachedaddy::fetch=debug"
+            filter("info,cachedaddy_core::fetch=debug").unwrap(),
+            "info,cachedaddy_core::fetch=debug"
         );
         assert!(filter("").unwrap_err().contains("warning"));
         assert!(filter("debgu").unwrap_err().contains("not a level"));

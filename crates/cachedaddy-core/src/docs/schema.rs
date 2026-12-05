@@ -392,7 +392,7 @@ pub(crate) fn parameter(name: &str) -> Option<(&'static str, Value)> {
         ),
         "level" => (
             "the level: `debug`, `info`, `warning` (or `warn`), `error`, `trace`, or `tracing` \
-             filter directives such as `info,cachedaddy::fetch=debug`",
+             filter directives such as `info,cachedaddy_core::fetch=debug`",
             json!({ "type": "string" }),
         ),
         "for" => (
