@@ -6,10 +6,13 @@
 #               `oci` cache at the root of the listener, the five public registries, tags fresh
 #               for E2E_OCI_TTL) and data directory; plain HTTP on E2E_OCI_PORT; an empty store.
 #   client      pins crane with mise in a client directory (podman and oras are already there).
+#               Every step's client tools keep their state there, apart from any other run's
+#               (see on_run_client).
 #   direct      each image's tag digest, amd64 manifest digest and amd64 config digest,
 #               straight from its registry.
-#   cold        on an empty store, `podman pull` of each image through the cache, timed; the
-#               image's digest and ID must be the direct ones. Upstream requests by host.
+#   cold        on an empty store, and an empty podman store on the client, `podman pull` of
+#               each image through the cache, timed; the image's digest and ID must be the
+#               direct ones. Upstream requests by host.
 #   warm        the same pulls again, and crane and oras through the cache: nothing upstream.
 #   revalidate  past the tags' ttl, the pulls again: upstream sees HEADs only, no GET of a
 #               manifest (Docker Hub counts GETs).
@@ -30,7 +33,8 @@
 #               Docker Hub ignores and the cache applies (`OCI-Filters-Applied`).
 #   ratelimit   Docker Hub's rate-limit headers for this address (a HEAD, which is not counted).
 #   fresh       restarts the unit on an empty store.
-#   stop        stops the unit and uninstalls it: data, configuration, binary, user.
+#   stop        stops the unit and uninstalls it: data, configuration, binary, user; deletes
+#               the client directory.
 # Needs sudo on the server; podman, mise, jq and curl on the client. Usage: oci.sh <step>...
 # Remote snippets are single-quoted on purpose: they expand on the server or the client.
 # shellcheck disable=SC2016
@@ -78,6 +82,29 @@ EOF
   wait_ready
 }
 
+# Runs the script on standard input on the client like on_client, with the client directory as
+# its first argument and the run's own client state: podman with its own store under that
+# directory (`--root`, `--runroot`), and no oras cache. podman skips any layer its store holds,
+# under any image's name, so with the user's shared store another run's images on the client
+# (the same layers under another cache's name) made a cold pull skip blobs, which crane and oras
+# then fetched upstream in the warm step. crane keeps no cache unless asked to.
+CLIENT_PRELUDE='podman_store=$HOME/$1/podman
+podman() { command podman --root "$podman_store/storage" --runroot "$podman_store/run" "$@"; }
+unset ORAS_CACHE
+'
+on_run_client() {
+  { printf '%s' "$CLIENT_PRELUDE"; cat; } | on_client "$DIR" "$@"
+}
+
+# Empties this run's podman store on the client. Its layers' files belong to the user's
+# subordinate IDs, so they are deleted inside podman's user namespace.
+fresh_client_store() {
+  on_run_client <<'EOF'
+set -eu
+if [ -e "$podman_store" ]; then command podman unshare rm -r -- "$podman_store"; fi
+EOF
+}
+
 # Upstream requests since a metrics snapshot, by host, method and status: `host method status n`.
 upstream_by_host() { # <before metrics file> <after metrics file>
   local series='^http_client_request_duration_seconds_count'
@@ -94,7 +121,7 @@ upstream_by_host() { # <before metrics file> <after metrics file>
 
 # Pulls every image with podman through the cache: prints `ref seconds digest id` per image.
 podman_pulls() {
-  on_client "$DIR" "$CACHE" "$IMAGES" <<'EOF'
+  on_run_client "$CACHE" "$IMAGES" <<'EOF'
 set -uo pipefail
 base=$HOME/$1 cache=$2 images=$3
 cd "$base"
@@ -227,7 +254,7 @@ EOF
     ;;
 
   client)
-    on_client "$DIR" "$CRANE" <<'EOF'
+    on_run_client "$CRANE" <<'EOF'
 set -euo pipefail
 base=$HOME/$1 crane=$2
 mkdir -p "$base"
@@ -244,7 +271,7 @@ EOF
 
   direct)
     # HEADs (tag digests) are not counted by Docker Hub; each config read is one manifest GET.
-    on_client "$DIR" "$IMAGES"$'\n'"$EXTRA" <<'EOF' >"$E2E_OUT/oci-direct.txt"
+    on_run_client "$IMAGES"$'\n'"$EXTRA" <<'EOF' >"$E2E_OUT/oci-direct.txt"
 set -euo pipefail
 base=$HOME/$1 images=$2
 cd "$base"
@@ -261,7 +288,11 @@ EOF
     ;;
 
   cold | warm | revalidate)
-    if [ "$step" = cold ]; then fresh_store; fi
+    if [ "$step" = cold ]; then
+      fresh_store
+      fresh_client_store
+      check $? "oci: an empty podman store on the client"
+    fi
     if [ "$step" = revalidate ]; then
       echo "  waiting past the tags' ttl ($TTL)"; sleep "$(( ${TTL%s} + 5 ))"
     fi
@@ -271,7 +302,7 @@ EOF
     same_as_direct "$E2E_OUT/oci-$step.txt"
     check $? "oci: $step pulls have the direct digests and image IDs"
     if [ "$step" = warm ]; then
-      on_client "$DIR" "$CACHE" <<'EOF'
+      on_run_client "$CACHE" <<'EOF'
 set -euo pipefail
 base=$HOME/$1 cache=$2
 cd "$base"
@@ -341,7 +372,7 @@ EOF
 
   mirror)
     since=$(server_now)
-    on_client "$DIR" "$CACHE" <<'EOF'
+    on_run_client "$CACHE" <<'EOF'
 set -euo pipefail
 base=$HOME/$1 cache=$2
 cd "$base"
@@ -380,7 +411,7 @@ EOF
     ;;
 
   push)
-    on_client "$DIR" "$CACHE" <<'EOF'
+    on_run_client "$CACHE" <<'EOF'
 set -uo pipefail
 base=$HOME/$1 cache=$2
 cd "$base"
@@ -408,7 +439,7 @@ EOF
     fresh_store
     since=$(server_now)
     metrics >"$E2E_OUT/oci-before.txt"
-    on_client "$DIR" "$CACHE" "$PARALLEL_IMAGE" "$PARALLEL" <<'EOF'
+    on_run_client "$CACHE" "$PARALLEL_IMAGE" "$PARALLEL" <<'EOF'
 set -euo pipefail
 base=$HOME/$1 cache=$2 ref=$3 n=$4
 cd "$base"
@@ -454,7 +485,7 @@ EOF
     # `oras discover` of each subject, as `subject artifactType digest` lines (sorted), straight
     # from the registry (`direct`) or through the cache, optionally filtered by type.
     discover() { # direct|<cache> [filter]
-      on_client "$DIR" "$1" "$REFERRERS" "${2:-}" <<'EOF'
+      on_run_client "$1" "$REFERRERS" "${2:-}" <<'EOF'
 set -euo pipefail
 base=$HOME/$1 via=$2 subjects=$3 filter=$4
 cd "$base"
@@ -572,6 +603,11 @@ EOF
     check $? "oci: $E2E_UNIT stopped and its data deleted"
     uninstall_unit "$E2E_UNIT"
     check $? "oci: $E2E_UNIT uninstalled (unit file, configuration, binary, data, user)"
+    on_run_client <<'EOF'
+set -eu
+if [ -e "$HOME/$1" ]; then command podman unshare rm -r -- "$HOME/$1"; fi
+EOF
+    check $? "oci: the client directory deleted, podman store included"
     ;;
 
   *)
