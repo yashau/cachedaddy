@@ -12,6 +12,7 @@
     feature = "proto-apk",
     feature = "proto-apt",
     feature = "proto-arch",
+    feature = "proto-chef",
     feature = "proto-composer",
     feature = "proto-conan",
     feature = "proto-conda",
@@ -131,6 +132,12 @@ name = "hex"
 type = "hex"
 hosts = ["cache.example.org"]
 path_prefix = "/hex"
+
+[[cache]]
+name = "chef"
+type = "chef"
+hosts = ["cache.example.org"]
+path_prefix = "/chef"
 
 [[cache]]
 name = "cpan"

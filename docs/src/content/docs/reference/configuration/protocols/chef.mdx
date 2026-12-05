@@ -1,0 +1,26 @@
+---
+title: Chef Supermarket cache keys
+description: The configuration keys of a cache with type "chef", a pull-through cache of a Chef Supermarket's cookbooks.
+---
+
+These are the keys of a `[[cache]]` with `type = "chef"`, besides the [common keys](/reference/configuration/caches). Every key is optional: an empty section caches supermarket.chef.io. How to point Berkshelf, a Policyfile and knife at it is in [Chef Supermarket](/ecosystems/chef).
+
+## Keys
+
+| Key | Type | Default | Meaning |
+| --- | --- | --- | --- |
+| `upstream` | string | `"https://supermarket.chef.io"` | The Supermarket's URL, as a Berksfile's `source` names it: its universe is `<upstream>/universe` and its API `<upstream>/api/v1`. `http://` or `https://` with a host and an optional path; no query, fragment or credentials (put credentials in `fetch.headers`). A trailing `/` is dropped. |
+| `metadata_ttl` | duration | `"10m"` | How long `/universe`, a cookbook's document and a `latest` version are fresh before they are revalidated. A newly published version shows to clients at most this late. |
+| `version_ttl` | duration | `"24h"` | How long one version's document is fresh before it is revalidated. |
+| `negative_ttl` | duration | `"1m"` | How long an upstream 404 or 410 is remembered. The cache's `fetch.negative_ttl` overrides it; `"0ms"` turns it off. |
+
+## Example
+
+```toml
+[[cache]]
+name = "chef"
+type = "chef"
+hosts = ["cache.example.org"]
+path_prefix = "/chef"
+metadata_ttl = "5m"
+```

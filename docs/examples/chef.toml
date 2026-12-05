@@ -1,0 +1,47 @@
+# Chef Supermarket caches (cookbooks) on one node: filesystem blobs, redb metadata.
+# `cachedaddy check-config --config docs/examples/chef.toml` prints it resolved, defaults filled
+# in. The reference is the docs, "Chef Supermarket".
+#
+# Berkshelf, a Policyfile and knife name the cache in place of supermarket.chef.io:
+#   source "https://cache.example.org/chef"                     (Berksfile)
+#   default_source :supermarket, "https://cache.example.org/chef"  (Policyfile.rb)
+#   knife supermarket download <cookbook> --supermarket-site https://cache.example.org/chef
+
+[[listener]]
+address = "[::]:443"
+tls = { cert = "/etc/cachedaddy/cert.pem", key = "/etc/cachedaddy/key.pem" }
+
+[[listener]]
+address = "[::]:8080"
+
+# supermarket.chef.io, every default: /universe and each cookbook's document fresh for 10
+# minutes, each version's document for 24 hours, every link to the Supermarket's API pointed at
+# the cache, archives kept once fetched (through the redirect to the Supermarket's storage).
+[[cache]]
+name = "chef"
+type = "chef"
+hosts = ["cache.example.org"]
+path_prefix = "/chef"
+
+# A private Supermarket, its universe fresher. Its archives' storage host, if its download path
+# redirects elsewhere, goes in fetch.redirect_hosts. The cache is limited to the internal network.
+[[cache]]
+name = "chef-private"
+type = "chef"
+hosts = ["cache.example.org"]
+path_prefix = "/chef-private"
+upstream = "https://supermarket.internal.example.org"
+metadata_ttl = "1m"
+allow = ["10.0.0.0/8"]
+fetch = { redirect_hosts = ["cookbooks.storage.example.org"] }
+
+[limits]
+memory = "1GiB"
+
+[blob]
+type = "fs"
+path = "/var/lib/cachedaddy/blobs"
+
+[metadata]
+type = "redb"
+path = "/var/lib/cachedaddy/metadata.redb"

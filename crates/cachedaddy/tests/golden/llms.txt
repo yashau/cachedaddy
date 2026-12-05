@@ -1,6 +1,6 @@
 # cachedaddy at cache.example.org
 
-> A read-through caching proxy for CI/CD: 24 caches of packages, images and downloads on this host, each fetched once from its upstream and then served from the cache's own storage. Point each client's standard setting at a cache's URL below; nothing else changes.
+> A read-through caching proxy for CI/CD: 25 caches of packages, images and downloads on this host, each fetched once from its upstream and then served from the cache's own storage. Point each client's standard setting at a cache's URL below; nothing else changes.
 
 Artefacts are verified against the digests their ecosystem publishes and never altered, so clients still verify end to end; indexes are fresh for a short time, then revalidated. Every cache is read-only but a GitHub Actions cache, which CI writes to. Credentials go to this cache only, never upstream.
 
@@ -47,6 +47,12 @@ Artefacts are verified against the digests their ecosystem publishes and never a
 - **arch**: Arch Linux pacman repository mirror, at `https://cache.example.org/arch/`
   - Credentials: none needed.
   - pacman, in `/etc/pacman.d/mirrorlist`: `Server = https://cache.example.org/arch/archlinux/$repo/os/$arch`
+
+- **chef**: Chef Supermarket (cookbooks), at `https://cache.example.org/chef/`
+  - Credentials: none needed.
+  - Berkshelf, in `Berksfile`: `source "https://cache.example.org/chef"`
+  - Policyfile (chef install), in `Policyfile.rb`: `default_source :supermarket, "https://cache.example.org/chef"`
+  - knife supermarket: `knife supermarket download <cookbook> --supermarket-site https://cache.example.org/chef`
 
 - **conan**: Conan remote (C and C++ packages), at `https://cache.example.org/conan/`
   - Credentials: none needed.
@@ -232,6 +238,7 @@ Artefacts are verified against the digests their ecosystem publishes and never a
 - [OCI registry mirror](https://github.com/yashau/cachedaddy/blob/main/docs/src/content/docs/ecosystems/oci.mdx): its layout, freshness and every client's settings
 - [conda channels](https://github.com/yashau/cachedaddy/blob/main/docs/src/content/docs/ecosystems/conda.mdx): its layout, freshness and every client's settings
 - [Arch Linux pacman repository mirror](https://github.com/yashau/cachedaddy/blob/main/docs/src/content/docs/ecosystems/arch.mdx): its layout, freshness and every client's settings
+- [Chef Supermarket (cookbooks)](https://github.com/yashau/cachedaddy/blob/main/docs/src/content/docs/ecosystems/chef.mdx): its layout, freshness and every client's settings
 - [Conan remote (C and C++ packages)](https://github.com/yashau/cachedaddy/blob/main/docs/src/content/docs/ecosystems/conan.mdx): its layout, freshness and every client's settings
 - [CPAN mirror](https://github.com/yashau/cachedaddy/blob/main/docs/src/content/docs/ecosystems/cpan.mdx): its layout, freshness and every client's settings
 - [CRAN repository mirror (R packages)](https://github.com/yashau/cachedaddy/blob/main/docs/src/content/docs/ecosystems/cran.mdx): its layout, freshness and every client's settings

@@ -960,6 +960,40 @@ depot and expects `/registries` asked again and the depot holding the registry t
 then restores the preset's freshness. `parallel` runs 8 `Pkg.add` at once on an empty store, each
 in its own depot, under the client lock, and expects each resource fetched upstream once.
 
+## The Chef Supermarket cache
+
+[chef.sh](chef.sh) runs on its own unit (`cachedaddy-chef`, plain HTTP on port 18258, admin on
+`127.0.0.1:28258`, data in `/var/lib/cachedaddy-chef`): one `chef` cache of supermarket.chef.io at
+`/chef`, every default. `client` installs Berkshelf (`E2E_CHEF_BERKSHELF`, 8.1.31 by default),
+knife (`E2E_CHEF_KNIFE`, 19.0.153) and chef-cli (`E2E_CHEF_CLI`, 6.1.42) from rubygems.org into a
+`GEM_HOME` of their own, under the client lock (native extensions build), with the system's Ruby.
+Each run is `berks install` of `E2E_CHEF_COOKBOOKS` (`chef-client`, `apache2`, `jenkins`,
+`postgresql`, `git`, `haproxy` and `apt ~> 7.5.0` by default: 14 cookbooks with their
+dependencies) in an empty Berkshelf (`BERKSHELF_PATH`), and lists the lockfile's graph and a digest
+of each installed cookbook's files. The variables `E2E_CHEF_*` at its top change the port, the
+upstream, the versions, the cookbooks and the parallel run. About 40 MB from the internet, the gems
+included:
+
+```sh
+./chef.sh setup client direct fresh cold warm paths knife policy parallel stop
+```
+
+`direct` runs against supermarket.chef.io itself; `cold` and `warm` run with the Berksfile's
+`source` at the cache and compare the graph and every cookbook's files with direct; the warm run
+must make no upstream request. `paths` checks with curl that every version in the cached
+`/universe` names the cache as its `location_path` and `download_url` and that no link to the
+upstream is left, that every archive the cold run read is upstream's byte for byte (fetched
+directly through its redirect to the storage), that a version's document asked with underscores
+(as Berkshelf asks) is the one asked with dots and links its archive at the cache, and that a
+`HEAD`, a missing cookbook (404), a path outside the API (404, never asked upstream) and a write
+(405) are answered. `knife` runs `knife supermarket download` of `E2E_CHEF_ONE` (`chef-client`)
+with `--supermarket-site` at the cache and compares the archive with the cache's. `policy` runs
+`chef-cli install` of a Policyfile with `default_source :supermarket` at the upstream and then at
+the cache, the run list that cookbook's default recipe, and compares the locks' versions and
+identifiers. `parallel` runs 16 `berks install` at once on an empty store, each in its own
+Berkshelf, under the client lock, and expects each resource fetched upstream once (a version's
+document by either spelling counted once).
+
 ## The NuGet feed cache
 
 [nuget.sh](nuget.sh) runs on its own unit (`cachedaddy-nuget`, plain HTTP on port 18152, admin on

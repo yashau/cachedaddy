@@ -43,6 +43,7 @@ cachedaddy-proto-actions = { path = "crates/cachedaddy-proto-actions" }
 cachedaddy-proto-apk = { path = "crates/cachedaddy-proto-apk" }
 cachedaddy-proto-apt = { path = "crates/cachedaddy-proto-apt" }
 cachedaddy-proto-arch = { path = "crates/cachedaddy-proto-arch" }
+cachedaddy-proto-chef = { path = "crates/cachedaddy-proto-chef" }
 cachedaddy-proto-composer = { path = "crates/cachedaddy-proto-composer" }
 cachedaddy-proto-conda = { path = "crates/cachedaddy-proto-conda" }
 cachedaddy-proto-conan = { path = "crates/cachedaddy-proto-conan" }
