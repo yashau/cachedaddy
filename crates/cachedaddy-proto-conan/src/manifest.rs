@@ -1,4 +1,5 @@
-//! A revision's `conanmanifest.txt` checked against the revision it is served under.
+//! A revision's `conanmanifest.txt` checked against the revision it is served under, and read
+//! for the MD5 it names each file of the revision by.
 //!
 //! The manifest is a line with the time it was made (seconds since the epoch), then one line per
 //! file of the recipe or package, `<path>: <md5 of the file>`. Conan computes a recipe revision
@@ -20,9 +21,20 @@ pub(crate) fn names_manifest(revision: &str) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
-/// The manifest's summary in hex, or why it cannot be read: not UTF-8, or a file line without
-/// `: `.
-pub(crate) fn summary(manifest: &[u8]) -> Result<String, String> {
+/// The MD5 the manifest names `file` by (a path below the revision), if it lists it: the hex as
+/// written, for [`cachedaddy_api::Checksum::md5_from_hex`]. None for a manifest that cannot be
+/// read.
+pub(crate) fn md5_of<'a>(manifest: &'a [u8], file: &str) -> Option<&'a str> {
+    files(manifest)
+        .ok()?
+        .into_iter()
+        .find_map(|(path, md5)| (path == file).then_some(md5))
+}
+
+/// The manifest's files and their MD5s, each path once (a path listed twice: the later line
+/// holds, as when Conan reads it into a dictionary), or why it cannot be read: not UTF-8, or a
+/// file line without `: `.
+fn files(manifest: &[u8]) -> Result<Vec<(&str, &str)>, String> {
     let text = std::str::from_utf8(manifest).map_err(|_| "not UTF-8".to_owned())?;
     let mut lines = text.split('\n');
     // The time line.
@@ -36,12 +48,17 @@ pub(crate) fn summary(manifest: &[u8]) -> Result<String, String> {
         let (path, md5) = line
             .rsplit_once(": ")
             .ok_or_else(|| format!("a line without \": \": {line:?}"))?;
-        // A path listed twice: the later line holds, as when Conan reads it into a dictionary.
         match files.iter_mut().find(|(seen, _)| *seen == path) {
             Some(file) => file.1 = md5,
             None => files.push((path, md5)),
         }
     }
+    Ok(files)
+}
+
+/// The manifest's summary in hex, or why it cannot be read ([`files`]).
+pub(crate) fn summary(manifest: &[u8]) -> Result<String, String> {
+    let mut files = files(manifest)?;
     // Sorted as Python sorts strings, by code point: the byte order of UTF-8.
     files.sort_unstable_by(|a, b| a.0.cmp(b.0));
     let mut hasher = Md5::new();
@@ -77,7 +94,7 @@ pub(crate) fn check(revision: &str, manifest: &[u8]) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{check, names_manifest, summary};
+    use super::{check, md5_of, names_manifest, summary};
 
     /// A recipe's manifest as `ConanCenter` serves it (zlib 1.3.1's revision
     /// cac0f6daea041b0ccf42934163defb20, checked against `md5sum`).
@@ -114,6 +131,32 @@ mod tests {
             summary(b"1765284693\n").unwrap(),
             "d41d8cd98f00b204e9800998ecf8427e"
         );
+    }
+
+    #[test]
+    fn a_manifest_names_each_of_its_files_by_md5() {
+        assert_eq!(
+            md5_of(RECIPE.as_bytes(), "conanfile.py"),
+            Some("373b2b3b570caa67d7fcce21b9d484c1")
+        );
+        assert_eq!(
+            md5_of(
+                RECIPE.as_bytes(),
+                "export_source/patches/1.3.1/0001-fix-cmake.patch"
+            ),
+            Some("258ad7382f40ea5933cd48a5501f843d")
+        );
+        // The time line is no file; an archive is never listed, and neither is a path's prefix.
+        assert_eq!(md5_of(RECIPE.as_bytes(), "1765284693"), None);
+        assert_eq!(md5_of(RECIPE.as_bytes(), "conan_export.tgz"), None);
+        assert_eq!(md5_of(RECIPE.as_bytes(), "conanfile"), None);
+        // A path listed twice: the later line holds.
+        let twice = format!("{RECIPE}conanfile.py: 0123456789abcdef0123456789abcdef\r\n");
+        assert_eq!(
+            md5_of(twice.as_bytes(), "conanfile.py"),
+            Some("0123456789abcdef0123456789abcdef")
+        );
+        assert_eq!(md5_of(b"1\nno separator\n", "conanfile.py"), None);
     }
 
     #[test]

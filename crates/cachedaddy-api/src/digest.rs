@@ -144,6 +144,14 @@ impl FromStr for Digest {
 /// A hash algorithm a [`Checksum`] is in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Algorithm {
+    /// MD5: weak, for integrity only, never for security (anyone can make two bodies with one
+    /// MD5). Only a protocol that lists it in
+    /// [`Protocol::checksum_algorithms`](crate::Protocol::checksum_algorithms) has its MD5
+    /// checksums checked, and only for an ecosystem whose own documents name nothing stronger
+    /// (a Conan revision's `conanmanifest.txt`). Never read from a digest's length
+    /// ([`Checksum::from_hex`]) or a Subresource Integrity value: [`Checksum::md5_from_hex`]
+    /// alone makes one.
+    Md5,
     /// SHA-1: npm's `shasum`, Maven's `.sha1` and `x-checksum-sha1`.
     Sha1,
     /// SHA-256: the content address, and the digest most ecosystems publish.
@@ -153,10 +161,15 @@ pub enum Algorithm {
 }
 
 impl Algorithm {
+    /// The strong algorithms, every one but [`Algorithm::Md5`]: those a protocol's checksums may
+    /// be in unless it says otherwise.
+    pub const STRONG: [Self; 3] = [Self::Sha1, Self::Sha256, Self::Sha512];
+
     /// The length of its output in bytes.
     #[must_use]
     pub const fn output_len(self) -> usize {
         match self {
+            Self::Md5 => 16,
             Self::Sha1 => 20,
             Self::Sha256 => 32,
             Self::Sha512 => 64,
@@ -205,6 +218,11 @@ impl Checksum {
             128 => Algorithm::Sha512,
             _ => return None,
         };
+        Self::in_hex(algorithm, hex)
+    }
+
+    /// `hex`, of an even length, as a digest in `algorithm`.
+    fn in_hex(algorithm: Algorithm, hex: &str) -> Option<Self> {
         let digit = |b: u8| char::from(b).to_digit(16);
         let value = hex
             .as_bytes()
@@ -212,6 +230,17 @@ impl Checksum {
             .map(|pair| u8::try_from(digit(pair[0])? << 4 | digit(pair[1])?).ok())
             .collect::<Option<Vec<u8>>>()?;
         Some(Self { algorithm, value })
+    }
+
+    /// An MD5 in hex (32 digits, either case), for a protocol that lists [`Algorithm::Md5`] in
+    /// its checksum algorithms. Never guessed from a digest's length: 32 hex digits are an MD5
+    /// only where the ecosystem's own document says so.
+    #[must_use]
+    pub fn md5_from_hex(hex: &str) -> Option<Self> {
+        if hex.len() != 32 {
+            return None;
+        }
+        Self::in_hex(Algorithm::Md5, hex)
     }
 
     /// The digests of a Subresource Integrity value (`sha512-<base64>`, several separated by
@@ -322,6 +351,22 @@ mod tests {
         );
         let digest: Digest = EMPTY.parse().unwrap();
         assert_eq!(Checksum::from(digest), Checksum::from_hex(EMPTY).unwrap());
+    }
+
+    #[test]
+    fn an_md5_is_read_only_when_asked_for() {
+        // MD5 of the empty string.
+        let hex = "D41D8CD98F00B204E9800998ECF8427E";
+        let md5 = Checksum::md5_from_hex(hex).unwrap();
+        assert_eq!(md5.algorithm, Algorithm::Md5);
+        assert_eq!(md5.value.len(), Algorithm::Md5.output_len());
+        assert_eq!(md5.value[0], 0xd4);
+        // Never guessed from a length, and never anything but 32 hex digits.
+        assert!(Checksum::from_hex(hex).is_none());
+        assert!(Checksum::md5_from_hex(&hex[1..]).is_none());
+        assert!(Checksum::md5_from_hex(&hex.replace('D', "g")).is_none());
+        assert!(Checksum::md5_from_hex(&"a".repeat(40)).is_none());
+        assert!(!Algorithm::STRONG.contains(&Algorithm::Md5));
     }
 
     /// SHA-256 of the empty string.

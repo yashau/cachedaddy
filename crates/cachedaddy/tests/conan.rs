@@ -26,12 +26,20 @@ use hyper_util::rt::TokioIo;
 use sha2::{Digest as _, Sha256};
 use tokio::net::{TcpListener, TcpStream};
 
-/// zlib 1.3.1's recipe, its revision the summary of its manifest.
+/// zlib 1.3.1's recipe, with a stand-in `conanfile.py`: the manifest names it by its MD5, and the
+/// revision is the manifest's summary.
 const RECIPE: &str = "/v2/conans/zlib/1.3.1/_/_";
-const RREV: &str = "cac0f6daea041b0ccf42934163defb20";
+const RREV: &str = "8c510b6a57e22ec9c8ffee84d2b8b9d0";
 /// A revision the manifest below does not sum to.
 const WRONG_REV: &str = "b8bc2603263cf7eccbd6e17e66b0ed76";
 const MANIFEST: &str = "1765284693\n\
+    conandata.yml: 7388d3b9c983326938e00bcdaadb8533\n\
+    conanfile.py: d8f6b8fddcd38992880dbea5b45427d4\n\
+    export_source/patches/1.3.1/0001-fix-cmake.patch: 258ad7382f40ea5933cd48a5501f843d\n";
+/// zlib 1.3.1's real recipe revision and manifest, which name its real `conanfile.py`, not the
+/// stand-in a remote without digest fields serves under it.
+const REAL_REV: &str = "cac0f6daea041b0ccf42934163defb20";
+const REAL_MANIFEST: &str = "1765284693\n\
     conandata.yml: 7388d3b9c983326938e00bcdaadb8533\n\
     conanfile.py: 373b2b3b570caa67d7fcce21b9d484c1\n\
     export_source/patches/1.3.1/0001-fix-cmake.patch: 258ad7382f40ea5933cd48a5501f843d\n";
@@ -141,6 +149,11 @@ async fn answer(
         file("text/plain", MANIFEST.as_bytes(), None)
     } else if path == format!("{RECIPE}/revisions/{RREV}/files/conanfile.py") {
         file("text/x-python", CONANFILE, None)
+    } else if path == format!("{RECIPE}/revisions/{REAL_REV}/files/conanmanifest.txt") {
+        reply(200, &[("content-type", "text/plain")], REAL_MANIFEST)
+    } else if path == format!("{RECIPE}/revisions/{REAL_REV}/files/conanfile.py") {
+        // As a remote that names no digest serves it: nothing but the manifest to check it by.
+        reply(200, &[("content-type", "text/x-python")], CONANFILE)
     } else if path == format!("{RECIPE}/revisions/{RREV}/files/conan_export.tgz") {
         // A digest the body does not have: corrupted on its way.
         file(
@@ -460,6 +473,22 @@ async fn a_file_unlike_its_named_digest_is_cut_short_and_never_kept() {
     let reply = cache.get(&path).await;
     assert!(reply.aborted || reply.status >= 500, "{reply:?}");
     assert!(!cache.stored(&path).await);
+    cache.stop().await;
+}
+
+#[tokio::test]
+async fn a_file_unlike_its_manifests_md5_is_cut_short_and_never_kept_without_digest_fields() {
+    let cache = Cache::start().await;
+    let path = format!("{RECIPE}/revisions/{REAL_REV}/files/conanfile.py");
+    let reply = cache.get(&path).await;
+    assert!(reply.aborted || reply.status >= 500, "{reply:?}");
+    assert!(!cache.stored(&path).await);
+    // The manifest was fetched beside it, through the cache, and kept: it is the revision's.
+    let manifest = format!("{RECIPE}/revisions/{REAL_REV}/files/conanmanifest.txt");
+    assert_eq!(cache.upstream(&manifest), 1);
+    let kept = cache.get(&manifest).await;
+    assert_eq!(kept.body.as_slice(), REAL_MANIFEST.as_bytes());
+    assert_eq!(cache.upstream(&manifest), 1);
     cache.stop().await;
 }
 

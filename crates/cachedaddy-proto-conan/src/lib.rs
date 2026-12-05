@@ -16,7 +16,10 @@
 //!   `conan_sources.tgz`; `conaninfo.txt`, `conan_package.tgz`) are immutable: a revision is
 //!   named by its content. Each is verified against the digests the remote's answer names
 //!   (`X-Checksum-Sha256`, `X-Checksum-Sha1`, as Artifactory, which serves `ConanCenter`, sends).
-//!   A revision's `conanmanifest.txt` is checked against its revision too ([`manifest`]).
+//!   A revision's `conanmanifest.txt` is checked against its revision too ([`manifest`]), and a
+//!   file it lists (`conanfile.py`, `conaninfo.txt`; not the archives, whose members it lists)
+//!   against the MD5 it names the file by, on any remote: the one place MD5 is used, as a check
+//!   of integrity where nothing stronger ties a file to its revision.
 //! - **Logins**: `/v2/users/authenticate` hands the client back its own token, so a cache with
 //!   client authentication works with `conan remote login`; nothing goes upstream.
 //! - **Writes** (`conan upload`, `conan remove`: anything but `GET` and `HEAD`) are 405, never
@@ -34,8 +37,8 @@ use std::time::Duration;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use cachedaddy_api::{
-    Algorithm, BoxFuture, Bytes, CacheKey, Checksum, Class, Document, Error, Headers, Method, Plan,
-    Request, Result, UpstreamRequest,
+    Algorithm, BoxFuture, Bytes, CacheKey, Checksum, ChecksumDocument, Class, Document, Error,
+    Headers, Method, Plan, Request, Result, UpstreamRequest,
 };
 
 pub use config::ConanConfig;
@@ -71,6 +74,32 @@ pub struct Conan {
 /// Whether the plan's key is one file of a revision (no query, below `files/`).
 fn is_file(key: &str) -> bool {
     path::target(key).is_ok_and(|target| target.file().is_some())
+}
+
+/// Whether a revision's `file` is one its manifest may list by MD5: neither the manifest
+/// itself, nor a `metadata/` file (added after the revision was made), nor one of the archives
+/// (`conan_export`, `conan_sources`, `conan_package`, `.tgz` or another compression), whose
+/// members the manifest lists instead of them.
+fn in_manifest(file: &str) -> bool {
+    let stem = file.split('.').next().unwrap_or_default();
+    file != MANIFEST
+        && !file.starts_with("metadata/")
+        && !matches!(stem, "conan_export" | "conan_sources" | "conan_package")
+}
+
+/// For a file of a revision its manifest may list ([`in_manifest`]): the revision's manifest's
+/// path (a sibling of the file), and the file's name in it.
+fn listed_in(path: &str) -> Option<(String, &str)> {
+    let target = path::target(path).ok()?;
+    let (_, file) = target.file()?;
+    if !in_manifest(file) {
+        return None;
+    }
+    // `.../files/`, and the file below it.
+    let (files, file) = path.split_at_checked(path.len().checked_sub(file.len())?)?;
+    files
+        .ends_with("/files/")
+        .then(|| (format!("{files}{MANIFEST}"), file))
 }
 
 impl Conan {
@@ -256,6 +285,42 @@ impl cachedaddy_api::Protocol for Conan {
             Checksum::from_hex(headers.get(name)?.trim()).filter(|c| c.algorithm == algorithm)
         })
         .collect()
+    }
+
+    /// For a file its revision's manifest may list, MD5 beside the remote's SHA-256 and SHA-1:
+    /// the manifest names it by nothing stronger.
+    fn checksum_algorithms(&self, plan: &Plan) -> &'static [Algorithm] {
+        if listed_in(plan.key.as_str()).is_some() {
+            &[Algorithm::Sha1, Algorithm::Sha256, Algorithm::Md5]
+        } else {
+            &Algorithm::STRONG
+        }
+    }
+
+    /// A file its revision's manifest may list is checked against the MD5 the manifest names it
+    /// by, the manifest fetched through the cache (and so checked against the revision).
+    fn checksum_documents(&self, request: &Request, _plan: &Plan) -> Vec<ChecksumDocument> {
+        listed_in(&request.path)
+            .map(|(manifest, _)| ChecksumDocument {
+                path: manifest,
+                headers: Headers::new(),
+                fetch: true,
+            })
+            .into_iter()
+            .collect()
+    }
+
+    fn document_checksums(
+        &self,
+        request: &Request,
+        _source: &ChecksumDocument,
+        document: Document,
+    ) -> Vec<Checksum> {
+        listed_in(&request.path)
+            .and_then(|(_, file)| manifest::md5_of(&document.body, file))
+            .and_then(Checksum::md5_from_hex)
+            .into_iter()
+            .collect()
     }
 
     /// A revision's file (not its metadata) is one version of its recipe, for a cache's

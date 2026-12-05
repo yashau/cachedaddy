@@ -293,7 +293,7 @@ top change the port, the SDK, the project's dependencies, the parallel run and t
 extras check. Each run of the project fetches about 8 MB of archives:
 
 ```sh
-./pub.sh setup client direct fresh install parallel revalidate extras min-age stop
+./pub.sh setup client direct fresh install parallel revalidate extras min-age flutter-client flutter stop
 ```
 
 - `direct` runs `dart pub get` for a project of `args`, `http`, `shelf`, `intl`, `yaml` and more,
@@ -322,7 +322,19 @@ extras check. Each run of the project fetches about 8 MB of archives:
   newest one left, that `dart pub get` with `<package>: any` resolves that version where pub.dev
   resolves the newest, that a pin of the newest fails to resolve, and that the newest archive is
   refused with 404 and the spec's error object.
-- `stop` disables the unit, deletes its data and removes the client's directory.
+- `flutter-client` installs the Flutter SDK from its release archive (version `E2E_PUB_FLUTTER`,
+  checked against the SHA-256 Flutter's release list gives; about 1.5 GB, 2.6 GB unpacked, held
+  under the client's lock `E2E_PUB_CLIENT_LOCK` while it unpacks) with its own `HOME` below the
+  client's directory, and writes a Flutter app's `pubspec.yaml` (`E2E_PUB_FLUTTER_DEPENDENCIES`):
+  `flutter`, `flutter_localizations` and `flutter_test` from the SDK, and pub.dev packages that
+  depend on them (`provider`, `flutter_riverpod`, `go_router` and federated plugins).
+- `flutter` runs `flutter pub get` for the app straight from pub.dev, then on an empty store
+  through the cache, cold and warm (`--enforce-lockfile`, nothing upstream), each into an empty
+  pub cache, comparing the archives of the app's lock and its `pubspec.lock` as `install` does;
+  the SDK's packages must be `source: sdk` in the lock and never asked of the cache. Flutter also
+  fetches its own tool's packages into a pub cache it has not used before; they are counted, not
+  compared.
+- `stop` disables the unit, deletes its data and removes the client's directory, the SDKs with it.
 
 ## The Composer cache
 

@@ -6,8 +6,9 @@ use std::time::{Duration, SystemTime};
 
 use bytes::Bytes;
 use cachedaddy_api::{
-    CacheKey, Challenge, Checksum, ChecksumDocument, Class, Digest, Document, Error, Headers,
-    Method, Plan, Protocol, Refusal, Request, Result, Secret, Token, TokenRequest, UpstreamRequest,
+    Algorithm, CacheKey, Challenge, Checksum, ChecksumDocument, Class, Digest, Document, Error,
+    Headers, Method, Plan, Protocol, Refusal, Request, Result, Secret, Token, TokenRequest,
+    UpstreamRequest,
 };
 use sha2::{Digest as _, Sha256};
 
@@ -54,7 +55,7 @@ impl Protocol for Proto {
             // ([`Proto::checksum_documents`]); `o`: against one planned from another document;
             // `cs`: against itself, `ca` against `cb` and `cb` against `ca`, and `cx` against one
             // planned from itself: protocol bugs the core refuses rather than wait on forever.
-            "i" | "j" | "q" | "c" | "n" | "o" | "mi" | "cs" | "ca" | "cb" | "cx" => {}
+            "i" | "j" | "q" | "c" | "m5" | "n" | "o" | "mi" | "cs" | "ca" | "cb" | "cx" => {}
             // `k`: the protocol names `localhost` as a redirect host for it; `y`: a POST keeps
             // its method and body through a 301 or 302.
             "k" | "y" => {
@@ -302,8 +303,18 @@ impl Protocol for Proto {
             .collect()
     }
 
+    /// MD5 for `m5`, as an ecosystem whose documents name nothing stronger.
+    fn checksum_algorithms(&self, plan: &Plan) -> &'static [Algorithm] {
+        if plan.key.as_str().starts_with("m5/") {
+            &[Algorithm::Sha256, Algorithm::Md5]
+        } else {
+            &Algorithm::STRONG
+        }
+    }
+
     /// `c/<path>`: checked against `/i/<path>.sha256`, fetched through the cache when it is
-    /// not; `n/<path>`: against `/h/<path>.sum`, only when that is cached.
+    /// not; `m5/<path>`: against `/i/<path>.md5`, the same way; `n/<path>`: against
+    /// `/h/<path>.sum`, only when that is cached.
     fn checksum_documents(&self, request: &Request, _plan: &Plan) -> Vec<ChecksumDocument> {
         let document = |path: String, fetch| ChecksumDocument {
             path,
@@ -312,6 +323,8 @@ impl Protocol for Proto {
         };
         if let Some(rest) = request.path.strip_prefix("/c/") {
             vec![document(format!("/i/{rest}.sha256"), true)]
+        } else if let Some(rest) = request.path.strip_prefix("/m5/") {
+            vec![document(format!("/i/{rest}.md5"), true)]
         } else if let Some(rest) = request.path.strip_prefix("/o/") {
             // Planned from a document naming its path (`x`, `pointer`).
             vec![document(format!("/x/i/pointer/i/{rest}.sha256"), true)]
@@ -340,10 +353,14 @@ impl Protocol for Proto {
         _source: &ChecksumDocument,
         document: Document,
     ) -> Vec<Checksum> {
+        // A digest in hex, or `md5:` and an MD5 in hex.
         std::str::from_utf8(&document.body)
             .ok()
             .and_then(|text| text.split_whitespace().next())
-            .and_then(Checksum::from_hex)
+            .and_then(|digest| match digest.strip_prefix("md5:") {
+                Some(md5) => Checksum::md5_from_hex(md5),
+                None => Checksum::from_hex(digest),
+            })
             .into_iter()
             .collect()
     }

@@ -8,7 +8,7 @@ sidebar:
 `cachedaddy-proto-conan`, `type = "conan"`: a read-only pull-through cache of one Conan 2 remote
 (ConanCenter, or any remote that speaks Conan's REST API with revisions, such as an Artifactory
 Conan repository), for `conan install`, `conan download`, `conan list` and `conan graph`. Pure
-configuration, classification, the canonical searches and the manifest check; the core does
+configuration, classification, the canonical searches, the manifest check and the MD5s it names; the core does
 verification, revalidation, stale on failure, coalescing and negative caching.
 [examples/conan.toml](https://github.com/yashau/cachedaddy/blob/main/docs/examples/conan.toml) is a complete configuration, checked by `check-config` in
 the tests; the keys are in [conan cache keys](/reference/configuration/protocols/conan).
@@ -49,16 +49,27 @@ the cache keeps them until they are evicted. What changes is which revisions exi
 `conan install --update` after that finds it. A revision removed upstream stays served from the
 cache to whoever asks for it by name, but drops out of its lists when they are next revalidated.
 
-**Verification.** ConanCenter (Artifactory) names each file's digests in its answer,
-`X-Checksum-Sha256` and `X-Checksum-Sha1`; the cache checks the bytes against them as they
-stream, and a file that does not match is cut short and never kept. A remote that names no
-digest (conan_server) leaves files unchecked by digest, as they are without the cache. A
-revision's `conanmanifest.txt` is checked against the revision it is served under: its lines
-must sum to it, or the client gets a 502 and nothing is kept (a revision that is not 32 hex
-digits, a recipe's `revision_mode = "scm"` git commit, is not checked). The manifest names each
-of the revision's files by MD5, which Conan itself does not check on download (only a signing
-plugin does); the cache does not check them either, so beyond the remote's digests a file is
-trusted as the remote's, and only the manifest is bound to its revision.
+**Verification.** Three checks, each made once as the bytes stream in; a file that fails one is
+cut short and never kept, and nothing is checked again on a hit:
+
+- **The remote's digests.** ConanCenter (Artifactory) names each file's digests in its answer,
+  `X-Checksum-Sha256` and `X-Checksum-Sha1`, and the file must match both. A remote that names
+  none (conan_server) skips this check.
+- **The manifest against its revision.** A revision's `conanmanifest.txt` must sum to the
+  revision it is served under, or the client gets a 502 and nothing is kept. A revision that is
+  not 32 hex digits, a recipe's `revision_mode = "scm"` git commit, is not checked.
+- **A file against the manifest.** The manifest names each file of the revision by MD5. A file
+  it lists, `conanfile.py` of a recipe and `conaninfo.txt` of a package, must match that MD5 on
+  any remote, digest fields or not. The cache fetches the manifest beside the file, through
+  itself, so the manifest is checked against its revision first. That binds the file to its
+  revision. Conan itself does not check these MD5s on download (only a signing plugin does).
+
+The archives (`conan_export.tgz`, `conan_sources.tgz`, `conan_package.tgz`) are not in the
+manifest, which lists their members instead, so beyond the remote's digests an archive is
+trusted as the remote's. MD5 is a check of integrity, against a damaged or misplaced file,
+never of authenticity: anyone can make two files with one MD5. The cache uses it only here,
+where the manifest names a file by nothing stronger, and on top of the remote's digests where
+the remote sends them.
 
 **Logins.** Conan logs in to a remote with `conan remote login <remote> <user> -p <password>`,
 sending `Basic` to `v2/users/authenticate` and then the token it gets back as `Bearer`. The cache
