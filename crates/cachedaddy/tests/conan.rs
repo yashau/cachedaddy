@@ -472,7 +472,15 @@ async fn a_package_is_fetched_once_for_sixteen_clients() {
     for _ in 0..16 {
         let address = cache.address;
         let target = target.clone();
-        tasks.spawn(async move { send(address, "GET", &target, &[]).await });
+        tasks.spawn(async move {
+            send(
+                address,
+                "GET",
+                &target,
+                &[("accept-encoding", "gzip, zstd")],
+            )
+            .await
+        });
     }
     for reply in tasks.join_all().await {
         assert_eq!((reply.status, reply.body.as_slice()), (200, TGZ));
@@ -481,6 +489,19 @@ async fn a_package_is_fetched_once_for_sixteen_clients() {
         assert_eq!(reply.header("content-encoding"), "");
     }
     assert_eq!(cache.upstream(&path), 1);
+    // Nor asked for coded: the remote's digests name the bytes as they are.
+    let asked: Vec<String> = cache
+        .remote
+        .seen
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(_, headers)| {
+            let value = headers.get("accept-encoding");
+            value.map_or_else(String::new, |v| v.to_str().unwrap_or_default().to_owned())
+        })
+        .collect();
+    assert_eq!(asked, ["identity"]);
     cache.stop().await;
 }
 
