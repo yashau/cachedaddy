@@ -9,7 +9,7 @@ These are the keys of a `[[cache]]` with `type = "http"`, besides the [common ke
 
 | Key | Type | Default | Meaning |
 | --- | --- | --- | --- |
-| `preset` | string | none | A ready set of settings for a well-known upstream: `codeload`, `mise-versions`, `github-releases`, `github-api` or `homebrew-api`. A preset fills every key the cache leaves out. A key set beside it replaces the preset's value for that key whole; lists are not merged. `check-config` prints the expansion. |
+| `preset` | string | none | A ready set of settings for a well-known upstream: `codeload`, `mise-versions`, `github-releases`, `github-api`, `homebrew-api` or `go-vulndb`. A preset fills every key the cache leaves out. A key set beside it replaces the preset's value for that key whole; lists are not merged. `check-config` prints the expansion. |
 | `upstream` | string or array of strings | required, unless a `preset` sets it | The base URL to fetch from, or a list tried in order (on a connect error, a timeout or a 5xx). Each is `http://` or `https://` with a host and an optional path; no query, fragment or credentials (put credentials in `fetch.headers`). A trailing `/` is dropped. A list must name at least one URL. |
 | `paths` | array of strings | required, unless a `preset` sets it | The path patterns the cache serves; any other path is answered 404. Must not be empty; `["/**"]` serves every path. See *Path patterns* below. |
 | `deny_paths` | array of strings | `[]` | Path patterns answered 404 even when `paths` allows them. |
@@ -46,6 +46,7 @@ A pattern starts with `/`. It has no empty segment but a trailing one, no `.` or
 | `github-releases` | `https://github.com` | Release downloads: `/*/*/releases/download/**` immutable and verified through `github_api = "https://api.github.com"`; `/*/*/releases/latest/download/**` mutable for `10m`. Group 2. Downloads redirect to `release-assets.githubusercontent.com`, which the cache follows only when its `fetch.redirect_hosts` names that host. |
 | `github-api` | `https://api.github.com` | Release and tag listings (`/repos/*/*/releases`, `releases/latest`, `releases/tags/*`, `tags`, and the `/repositories/*/...` pages their `Link` fields name): mutable for `5m`, `rewrite_links = true`. Group 3. |
 | `homebrew-api` | `https://formulae.brew.sh/api` | Homebrew's JSON API (`/*.jws.json`, `/formula.json`, `/cask.json`, `/internal/*.json`, `/formula/*.json`, `/cask/*.json`): mutable for `5m`, served as sent. Group 1. |
+| `go-vulndb` | `https://vuln.go.dev` | The Go vulnerability database (`/index/*.json`, `/index/*.json.gz`, `/ID/*.json`, `/ID/*.json.gz`, `/vulndb.zip`): the index mutable for `5m`, each report and `vulndb.zip` for `1h` (`rules`), served as sent. Group 1. |
 
 ## Protocol defaults
 

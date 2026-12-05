@@ -594,6 +594,7 @@ fn check_config_accepts_the_example() {
         r#"github_api = "https://api.github.com""#,
         r#"upstream = ["https://api.github.com"]"#,
         r#"upstream = ["https://formulae.brew.sh/api"]"#,
+        r#"upstream = ["https://vuln.go.dev"]"#,
         "rewrite_links = true",
         r#"redirect_hosts = ["release-assets.githubusercontent.com", "objects.githubusercontent.com"]"#,
     ] {
