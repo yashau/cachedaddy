@@ -246,7 +246,8 @@ pub(crate) struct Call<'a> {
     /// origin (for credentials and the redirect guard): the URL an earlier answer for the same
     /// object came from, after its redirects, for a part of it.
     pub(crate) at: Option<&'a Uri>,
-    /// A part of the object: the `Range` and the `If-Range` sent, to every hop.
+    /// A part of the object: the `Range` and the `If-Range` sent, to every hop (no `If-Range`
+    /// when it is empty).
     pub(crate) range: Option<(&'a str, &'a str)>,
     /// The stats group of the request whose fetch this is ([`cachedaddy_api::Plan::group`]):
     /// the upstream bytes and errors count in it as well as in the cache.
@@ -348,7 +349,9 @@ fn outgoing_headers(route: &Route, request: &UpstreamRequest, extra: &Extra<'_>)
         )
     {
         headers.insert(header::RANGE, range);
-        headers.insert(header::IF_RANGE, if_range);
+        if !if_range.is_empty() {
+            headers.insert(header::IF_RANGE, if_range);
+        }
     }
     if let Some(authorization) = extra.authorization
         && let Ok(mut value) = HeaderValue::from_str(authorization.expose())
@@ -466,6 +469,27 @@ impl Client {
         .await
     }
 
+    /// As [`Client::first`], asking each upstream for `range` (a `Range` value) alone, without
+    /// `If-Range`: the revalidation of an append-only document by what follows its copy.
+    pub(crate) async fn first_range(
+        &self,
+        (route, group): (&Route, Option<&str>),
+        upstreams: &[UpstreamRequest],
+        validators: Option<&Validators>,
+        accept_encoding: &'static str,
+        range: &str,
+    ) -> Result<Answer, Failure> {
+        self.first_with(
+            (route, group),
+            upstreams,
+            validators,
+            &Bytes::new(),
+            accept_encoding,
+            (None, Some(range)),
+        )
+        .await
+    }
+
     /// As [`Client::first`], sending `authorization` (the client's own) to each upstream's own
     /// origin.
     pub(crate) async fn first_as(
@@ -476,6 +500,27 @@ impl Client {
         body: &Bytes,
         accept_encoding: &'static str,
         authorization: Option<&Secret>,
+    ) -> Result<Answer, Failure> {
+        self.first_with(
+            (route, group),
+            upstreams,
+            validators,
+            body,
+            accept_encoding,
+            (authorization, None),
+        )
+        .await
+    }
+
+    /// [`Client::first_as`] and [`Client::first_range`]'s work.
+    async fn first_with(
+        &self,
+        (route, group): (&Route, Option<&str>),
+        upstreams: &[UpstreamRequest],
+        validators: Option<&Validators>,
+        body: &Bytes,
+        accept_encoding: &'static str,
+        (authorization, range): (Option<&Secret>, Option<&str>),
     ) -> Result<Answer, Failure> {
         let mut last = Err(Failure::Refused(
             "the protocol named no upstream for this request".to_owned(),
@@ -489,7 +534,7 @@ impl Client {
                 accept_encoding,
                 authorization,
                 at: None,
-                range: None,
+                range: range.map(|range| (range, "")),
                 group,
             };
             let mut answer = if authorization.is_some() {
