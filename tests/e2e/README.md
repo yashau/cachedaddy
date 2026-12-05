@@ -89,7 +89,7 @@ upstreams low (the 64-client tests hit the cache, which makes one upstream fetch
 | Script | Test |
 |---|---|
 | `01-correctness.sh` | each cache: a real file directly, cold and warm through the cache; equal sha256; Content-Length, ETag, Content-Type, Accept-Ranges |
-| `02-clients.sh` | `mise install` with `MISE_URL_REPLACEMENTS`, `npx playwright install chromium` with `PLAYWRIGHT_DOWNLOAD_HOST`; the warm run must take nothing from upstream |
+| `02-clients.sh` | `mise install` with `MISE_URL_REPLACEMENTS`, `npx playwright install chromium` (or `E2E_PLAYWRIGHT_BROWSERS`, e.g. `chromium firefox webkit`; `E2E_PLAYWRIGHT_VERSION` and, for a release older than the client's OS, `E2E_PLAYWRIGHT_HOST_PLATFORM`) with `PLAYWRIGHT_DOWNLOAD_HOST`; the warm run must take nothing from upstream |
 | `03-coalesce.sh` | 64 clients on one cold file: one upstream fetch, identical bytes; half killed; all killed (the fetch still commits); the warm baseline |
 | `04-freshness.sh` | revalidation past the TTL (304 upstream), stale on error with the upstream blocked by an nftables rule on the server, a remembered 404 |
 | `05-ranges.sh` | single ranges, first and last byte, 416, several ranges; HEAD on a hit and a miss; a range of a file still arriving; `curl -C -` |
