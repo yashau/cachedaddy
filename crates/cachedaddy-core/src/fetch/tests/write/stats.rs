@@ -34,6 +34,7 @@ impl Write {
 }
 
 #[tokio::test]
+#[cfg_attr(miri, ignore = "a store in a scratch directory, and sockets")]
 async fn committed_saves_count_in_the_repositorys_group() {
     let w = Write::new().await;
     let data = bytes(3, 70_000);
