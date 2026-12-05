@@ -107,7 +107,7 @@ type = "http"
 hosts = ["$host"]
 path_prefix = "/github"
 preset = "github-releases"
-fetch = { redirect_hosts = ["release-assets.githubusercontent.com", "objects.githubusercontent.com"]$headers }
+fetch = { connect_timeout = "10s"$headers }
 
 [[cache]]
 name = "github-api"

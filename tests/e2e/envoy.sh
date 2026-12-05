@@ -189,7 +189,6 @@ type = "http"
 hosts = ["$name"]
 path_prefix = "/gh"
 preset = "github-releases"
-fetch = { redirect_hosts = ["release-assets.githubusercontent.com", "objects.githubusercontent.com"] }
 
 [blob]
 type = "fs"

@@ -405,7 +405,6 @@ type = "http"
 hosts = ["github.cache.example.org"]
 listeners = ["https"]
 preset = "github-releases"
-fetch = { redirect_hosts = ["release-assets.githubusercontent.com", "objects.githubusercontent.com"] }
 max_idle = "30d"
 
 # Playwright's browsers: PLAYWRIGHT_DOWNLOAD_HOST=https://playwright.cache.example.org.

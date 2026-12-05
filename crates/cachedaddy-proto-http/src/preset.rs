@@ -30,7 +30,7 @@ pub enum Preset {
     /// (`github_api`), and fetched again when a revalidated JSON names another;
     /// `.../releases/latest/download/<file>` mutable (10 minutes). Each answers with a redirect to
     /// `release-assets.githubusercontent.com` (signed URLs that change every time, keyed by the
-    /// client's URL), which the cache follows only if its `fetch.redirect_hosts` names that host.
+    /// client's URL): the preset's redirect host ([`Preset::redirect_hosts`]).
     GithubReleases,
     /// The GitHub REST API's release and tag listings, `api.github.com/repos/<owner>/<repo>/`
     /// `releases`, `releases/latest`, `releases/tags/<tag>` and `tags` (and the
@@ -222,13 +222,15 @@ impl Preset {
     /// the cache's `fetch.redirect_hosts`: where the preset's upstream is known to send its
     /// answers. pkg.julialang.org answers every request with a 301 to the regional server
     /// nearest the cache (`<region>.pkg.julialang.org`), which answers a tarball with a 302 to
-    /// `storage.julialang.net`.
+    /// `storage.julialang.net`. github.com answers a release download with a 302 to a signed URL
+    /// on `release-assets.githubusercontent.com` (seen on 2026-12-05, for old and new releases,
+    /// by tag and through `latest/download`).
     pub(crate) const fn redirect_hosts(self) -> &'static [&'static str] {
         match self {
             Self::Julia => &["*.pkg.julialang.org", "storage.julialang.net"],
+            Self::GithubReleases => &["release-assets.githubusercontent.com"],
             Self::Codeload
             | Self::MiseVersions
-            | Self::GithubReleases
             | Self::GithubApi
             | Self::HomebrewApi
             | Self::GoVulndb => &[],
