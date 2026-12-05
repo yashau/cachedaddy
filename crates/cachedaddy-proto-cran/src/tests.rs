@@ -1,8 +1,6 @@
 use std::time::Duration;
 
-use cachedaddy_api::{
-    Bytes, ClientBase, Class, Error, Headers, Method, Plan, Protocol, Request,
-};
+use cachedaddy_api::{Bytes, Class, ClientBase, Error, Headers, Method, Plan, Protocol, Request};
 
 use crate::{Cran, CranConfig};
 
@@ -57,7 +55,12 @@ const FIVE_MINUTES: Class = Class::Mutable {
 
 #[test]
 fn indexes_are_mutable_and_never_rewritten() {
-    for file in ["PACKAGES.rds", "PACKAGES.gz", "PACKAGES", "Meta/archive.rds"] {
+    for file in [
+        "PACKAGES.rds",
+        "PACKAGES.gz",
+        "PACKAGES",
+        "Meta/archive.rds",
+    ] {
         let index = plan(&format!("/cran/src/contrib/{file}"));
         assert_eq!(index.key.as_str(), format!("/cran/src/contrib/{file}"));
         assert_eq!(index.class, FIVE_MINUTES, "{file}");
@@ -277,5 +280,10 @@ fn clients_are_told_the_repository_url() {
         prefixed.clients[0].setting,
         r#"options(repos = c(CRAN = "https://cache.example.org/r/cran"))"#
     );
-    assert!(!prefixed.clients.iter().any(|c| c.setting.starts_with("http_proxy")));
+    assert!(
+        !prefixed
+            .clients
+            .iter()
+            .any(|c| c.setting.starts_with("http_proxy"))
+    );
 }

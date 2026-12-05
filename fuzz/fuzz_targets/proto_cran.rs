@@ -22,7 +22,11 @@ static TARGET: LazyLock<Target> = LazyLock::new(|| {
         upstream = "https://bioconductor.org/packages"
         package_ttl = "10m"
         "#,
-        &["cloud.r-project.org", "cran.example.org", "bioconductor.org"],
+        &[
+            "cloud.r-project.org",
+            "cran.example.org",
+            "bioconductor.org",
+        ],
     )
 });
 

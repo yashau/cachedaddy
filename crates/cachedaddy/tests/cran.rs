@@ -374,14 +374,19 @@ async fn the_index_and_packages_are_served_cold_then_warm() {
         tarball(1)
     );
     assert_eq!(
-        cache.get("bin/windows/contrib/4.5/demo_1.0.zip").await.bytes(),
+        cache
+            .get("bin/windows/contrib/4.5/demo_1.0.zip")
+            .await
+            .bytes(),
         ZIP
     );
     cache.committed("src/contrib/PACKAGES").await;
     cache
         .committed("src/contrib/Archive/demo/demo_1.0.tar.gz")
         .await;
-    cache.committed("bin/windows/contrib/4.5/demo_1.0.zip").await;
+    cache
+        .committed("bin/windows/contrib/4.5/demo_1.0.zip")
+        .await;
     let upstream = cache.repository.total();
     assert_eq!(cache.get("src/contrib/PACKAGES").await.text(), index(1));
     assert_eq!(
@@ -397,7 +402,10 @@ async fn the_index_and_packages_are_served_cold_then_warm() {
         tarball(1)
     );
     assert_eq!(
-        cache.get("bin/windows/contrib/4.5/demo_1.0.zip").await.bytes(),
+        cache
+            .get("bin/windows/contrib/4.5/demo_1.0.zip")
+            .await
+            .bytes(),
         ZIP
     );
     assert_eq!(
@@ -429,9 +437,7 @@ async fn a_package_superseded_since_its_index_was_read_is_fetched_from_the_archi
         1
     );
     // The current version asked by its archived path: the archive first, then src/contrib.
-    let current = cache
-        .get("src/contrib/Archive/demo/demo_2.0.tar.gz")
-        .await;
+    let current = cache.get("src/contrib/Archive/demo/demo_2.0.tar.gz").await;
     assert_eq!(current.text(), tarball(2));
     assert_eq!(
         cache.repository.count("/repo/src/contrib/demo_2.0.tar.gz"),
@@ -483,7 +489,9 @@ async fn a_mirror_missing_a_file_passes_to_the_next() {
         tarball(1)
     );
     assert_eq!(
-        cache.repository.count("/lagging/src/contrib/demo_1.0.tar.gz"),
+        cache
+            .repository
+            .count("/lagging/src/contrib/demo_1.0.tar.gz"),
         1
     );
     cache.stop().await;
@@ -505,7 +513,13 @@ async fn writes_and_paths_outside_the_layout_are_refused_without_asking_upstream
     ] {
         assert_eq!(cache.get(path).await.status, 404, "{path}");
     }
-    assert_eq!(cache.send("GET", "/other/src/contrib/PACKAGES").await.status, 404);
+    assert_eq!(
+        cache
+            .send("GET", "/other/src/contrib/PACKAGES")
+            .await
+            .status,
+        404
+    );
     assert_eq!(cache.get("src/contrib/%2e%2e/PACKAGES").await.status, 400);
     assert_eq!(cache.repository.total(), 0);
     cache.stop().await;
