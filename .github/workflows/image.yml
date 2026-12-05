@@ -98,7 +98,7 @@ jobs:
           sbom: false
       # cargo-audit only (mise.toml's pin), not the whole toolchain: the step below needs nothing
       # else. No tool cache, like the image build.
-      - uses: jdx/mise-action@d5574b52816a478f9d4e6529a3f6ff17a8a36785 # v5.2.8
+      - uses: jdx/mise-action@924e7c586e33d7d4bae9c14e26c5d22e2beb6e78 # v5.3.0
         with:
           version: ${{ env.PINNED_MISE_VERSION }}
           install_args: aqua:rustsec/rustsec/cargo-audit
@@ -173,7 +173,7 @@ jobs:
       # Syft is the version pinned by the action's commit, stated here so a bump is visible.
       - name: Generate SBOM
         if: inputs.push
-        uses: anchore/sbom-action@66cbf4bc1f1c0d2edc94016e65bc221b6bb0ad6c # v0.24.3
+        uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
         with:
           path: .
           format: spdx-json
