@@ -126,7 +126,10 @@ fn versioned(
     let etag = format!("\"{name}{build}\"");
     let day = ["Tue", "Wed", "Thu", "Fri"][build - 1];
     let modified = format!("{day}, 0{build} Dec 2026 00:45:00 GMT");
-    let headers = [("etag", etag.as_str()), ("last-modified", modified.as_str())];
+    let headers = [
+        ("etag", etag.as_str()),
+        ("last-modified", modified.as_str()),
+    ];
     if request
         .headers()
         .get("if-none-match")
@@ -457,10 +460,7 @@ async fn revalidating_meta_conf_revalidates_the_catalogue_and_unhashed_packages(
     // Fetched after meta.conf: fresh until a TTL after this.
     tokio::time::sleep(TTL / 2).await;
     assert_eq!(cache.get("data.pkg").await.text(), data(1));
-    assert_eq!(
-        cache.get("All/curl-8.17.0.pkg").await.text(),
-        rebuilt(1)
-    );
+    assert_eq!(cache.get("All/curl-8.17.0.pkg").await.text(), rebuilt(1));
     cache.committed("data.pkg").await;
     cache.committed("All/curl-8.17.0.pkg").await;
     cache.repository.publish();

@@ -21,7 +21,11 @@ path = "/"
 upstream = "https://packages.example.org/poudriere/14amd64-default"
 paths = ["/**"]
 "#,
-        &["pkg.freebsd.org", "mirror.example.org", "packages.example.org"],
+        &[
+            "pkg.freebsd.org",
+            "mirror.example.org",
+            "packages.example.org",
+        ],
     )
 });
 

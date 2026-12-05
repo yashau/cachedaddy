@@ -13,9 +13,7 @@ pub(crate) fn describe(config: &FreebsdConfig, base: &ClientBase) -> Description
         clients.push(ClientSetting::in_file(
             "pkg",
             "/usr/local/etc/pkg/repos/FreeBSD.conf",
-            format!(
-                "FreeBSD: {{ url: \"{url}{path}/${{ABI}}/latest\", mirror_type: \"none\" }}"
-            ),
+            format!("FreeBSD: {{ url: \"{url}{path}/${{ABI}}/latest\", mirror_type: \"none\" }}"),
         ));
         paths.push(ApiPath::read(
             format!("{path}/{{repository}}/meta.conf"),

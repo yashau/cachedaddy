@@ -18,9 +18,8 @@ const CONFIG: &str = r#"
 
 /// The protocol of every test, built once (Miri runs these too).
 fn freebsd() -> &'static Freebsd {
-    static FREEBSD: std::sync::LazyLock<Freebsd> = std::sync::LazyLock::new(|| {
-        Freebsd::new(toml::from_str::<FreebsdConfig>(CONFIG).unwrap())
-    });
+    static FREEBSD: std::sync::LazyLock<Freebsd> =
+        std::sync::LazyLock::new(|| Freebsd::new(toml::from_str::<FreebsdConfig>(CONFIG).unwrap()));
     &FREEBSD
 }
 
@@ -245,7 +244,11 @@ fn writes_and_paths_outside_the_allowlist_are_refused() {
     }
     assert!(
         freebsd()
-            .classify(&request(Method::Head, "http://cache.test", &format!("{REPO}/meta.conf")))
+            .classify(&request(
+                Method::Head,
+                "http://cache.test",
+                &format!("{REPO}/meta.conf")
+            ))
             .is_ok()
     );
 }
