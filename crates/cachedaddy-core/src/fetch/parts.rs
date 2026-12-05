@@ -35,7 +35,7 @@ use super::memory::Reservation;
 use super::spool::Spool;
 use super::stream::next;
 use super::tail::RELAY;
-use super::upstream::{Answer, Call, Failure};
+use super::upstream::{Answer, Call, Failure, Upstream};
 use super::{AbortOnDrop, FETCH_BUFFER, Hashes, Inner, Job};
 use crate::reserve::BelowFloor;
 use crate::settings;
@@ -563,14 +563,134 @@ impl Object<'_> {
         self.span(inner, index, (start, end), first, None).await
     }
 
+    /// Asks for the bytes `from..end` of the object and checks the answer is that range of it:
+    /// the answer, or why not and whether asking again may help.
+    async fn ask(&self, inner: &Inner, from: u64, end: u64) -> Result<Answer, Asked> {
+        let request = self.job.plan.upstreams.get(self.upstream).ok_or_else(|| {
+            Asked::Stop(PartError::Failed(
+                "the upstream is gone from the plan".to_owned(),
+            ))
+        })?;
+        let empty = Bytes::new();
+        let range = format!("bytes={from}-{}", end - 1);
+        let call = Call {
+            route: &self.job.route,
+            request,
+            validators: None,
+            body: &empty,
+            accept_encoding: "identity",
+            authorization: None,
+            at: Some(&self.url),
+            range: Some((&range, self.shape.validator.value())),
+            group: self.job.plan.group.as_deref(),
+        };
+        match inner.client.held_send(call).await {
+            Ok(answer) if answer.status == StatusCode::PARTIAL_CONTENT => {
+                let asked = (from, end - 1, self.shape.size);
+                if content_range(&answer.headers) != Some(asked) {
+                    return Err(Asked::Stop(PartError::Changed(format!(
+                        "a part of {asked:?} was answered with Content-Range {:?}",
+                        text(&answer.headers, header::CONTENT_RANGE)
+                    ))));
+                }
+                if !self.shape.validator.names(&answer.headers) {
+                    return Err(Asked::Stop(PartError::Changed(
+                        "a part was answered with another validator".to_owned(),
+                    )));
+                }
+                Ok(answer)
+            }
+            Ok(answer) if answer.status == StatusCode::OK => {
+                Err(Asked::Stop(PartError::Whole(Box::new(answer))))
+            }
+            Ok(answer) if answer.status.is_server_error() => Err(Asked::Again(format!(
+                "upstream answered {} to a part",
+                answer.status
+            ))),
+            Ok(answer) => Err(Asked::Stop(PartError::Changed(format!(
+                "upstream answered {} to a part",
+                answer.status
+            )))),
+            Err(Failure::Unreachable(reason)) => Err(Asked::Again(reason)),
+            Err(
+                Failure::Refused(reason)
+                | Failure::Held {
+                    message: reason, ..
+                },
+            ) => Err(Asked::Stop(PartError::Failed(reason))),
+        }
+    }
+
+    /// The next chunk of `body`, which carries the bytes `from..end` of part `index`. When it
+    /// sends nothing for the cache's `fetch.part_stall`, the same bytes are asked again beside
+    /// it, at most `hedges` more times, and whichever answer sends a byte first carries on as
+    /// `body`, the other dropped. An upstream that leaves one request hanging (its head, then
+    /// no body, as a CDN may do with a range of an object it is still filling) so holds the
+    /// fetch, and the clients following it, up for that long rather than for the whole
+    /// `read_timeout`, which still ends a body that stays silent. The first answer is hedged
+    /// by range like any part.
+    async fn next_or_hedge(
+        &self,
+        inner: &Inner,
+        index: usize,
+        body: &mut Upstream,
+        (from, end): (u64, u64),
+        hedges: &mut u32,
+    ) -> Option<io::Result<Bytes>> {
+        let route = &self.job.route;
+        let stall = route.fetch.part_stall.0;
+        loop {
+            if stall.is_zero() || *hedges == 0 {
+                return next(body).await;
+            }
+            tokio::select! {
+                chunk = next(body) => return chunk,
+                () = tokio::time::sleep(stall) => {}
+            }
+            *hedges -= 1;
+            info!(cache = %route.name, key = %self.job.key.key, part = index, from, stall = ?stall, "a part sent nothing for a while; asking for the rest of it again beside it");
+            let asking = self.ask(inner, from, end);
+            tokio::pin!(asking);
+            let answer = tokio::select! {
+                chunk = next(body) => return chunk,
+                answer = &mut asking => answer,
+            };
+            let mut beside = match answer {
+                Ok(answer) => answer.into_stream(&inner.metrics).up_to(end - from),
+                Err(asked) => {
+                    let reason = match asked {
+                        Asked::Again(reason)
+                        | Asked::Stop(PartError::Failed(reason) | PartError::Changed(reason)) => {
+                            reason
+                        }
+                        Asked::Stop(PartError::Whole(_)) => "answered whole".to_owned(),
+                        Asked::Stop(PartError::BelowFloor) => BelowFloor.to_string(),
+                    };
+                    info!(cache = %route.name, key = %self.job.key.key, part = index, reason, "asking beside a stalled part brought no range; still waiting on it");
+                    continue;
+                }
+            };
+            tokio::select! {
+                chunk = next(body) => return chunk,
+                chunk = next(&mut beside) => {
+                    if let Some(Ok(_)) = &chunk {
+                        // The new answer is ahead: it carries on, the stalled one is dropped.
+                        std::mem::swap(body, &mut beside);
+                        return chunk;
+                    }
+                    // It failed or ended at once: the stalled one may yet send.
+                }
+                () = tokio::time::sleep(stall) => {
+                    // Neither sent: the newer one is dropped, and asked again while hedges last.
+                }
+            }
+        }
+    }
+
     /// Fetches the bytes `start..end`, reported as part `index`, beginning with `first`:
     /// written to the spool at their offset as they arrive, hashed into `hashes` if given (they
     /// arrive in order), each piece reported, and what is left asked again after a failure or a
-    /// short answer.
-    #[expect(
-        clippy::too_many_lines,
-        reason = "each answer a part may get, and its body"
-    )]
+    /// short answer, and beside it after a stall ([`Object::next_or_hedge`]).
     async fn span(
         &self,
         inner: &Inner,
@@ -581,79 +701,24 @@ impl Object<'_> {
     ) -> Result<(), PartError> {
         let route = &self.job.route;
         let want = end - start;
-        let request =
-            self.job.plan.upstreams.get(self.upstream).ok_or_else(|| {
-                PartError::Failed("the upstream is gone from the plan".to_owned())
-            })?;
-        let empty = Bytes::new();
         let mut got = 0u64;
         let mut attempts = 0;
+        // Requests asked beside a stalled one, over the whole span.
+        let mut hedges = PART_ATTEMPTS - 1;
         loop {
             attempts += 1;
             let answer = if let Some(answer) = first.take() {
                 answer
             } else {
-                {
-                    let range = format!("bytes={}-{}", start + got, end - 1);
-                    let call = Call {
-                        route,
-                        request,
-                        validators: None,
-                        body: &empty,
-                        accept_encoding: "identity",
-                        authorization: None,
-                        at: Some(&self.url),
-                        range: Some((&range, self.shape.validator.value())),
-                        group: self.job.plan.group.as_deref(),
-                    };
-                    match inner.client.held_send(call).await {
-                        Ok(answer) if answer.status == StatusCode::PARTIAL_CONTENT => {
-                            let asked = (start + got, end - 1, self.shape.size);
-                            if content_range(&answer.headers) != Some(asked) {
-                                return Err(PartError::Changed(format!(
-                                    "a part of {asked:?} was answered with Content-Range {:?}",
-                                    text(&answer.headers, header::CONTENT_RANGE)
-                                )));
-                            }
-                            if !self.shape.validator.names(&answer.headers) {
-                                return Err(PartError::Changed(
-                                    "a part was answered with another validator".to_owned(),
-                                ));
-                            }
-                            answer
-                        }
-                        Ok(answer) if answer.status == StatusCode::OK => {
-                            return Err(PartError::Whole(Box::new(answer)));
-                        }
-                        Ok(answer) if answer.status.is_server_error() => {
-                            let reason = format!("upstream answered {} to a part", answer.status);
-                            if attempts >= PART_ATTEMPTS {
-                                return Err(PartError::Failed(reason));
-                            }
-                            info!(cache = %route.name, key = %self.job.key.key, part = index, reason, "asking for the part again");
-                            continue;
-                        }
-                        Ok(answer) => {
-                            return Err(PartError::Changed(format!(
-                                "upstream answered {} to a part",
-                                answer.status
-                            )));
-                        }
-                        Err(Failure::Unreachable(reason)) => {
-                            if attempts >= PART_ATTEMPTS {
-                                return Err(PartError::Failed(reason));
-                            }
-                            info!(cache = %route.name, key = %self.job.key.key, part = index, reason, "asking for the part again");
-                            continue;
-                        }
-                        Err(
-                            Failure::Refused(reason)
-                            | Failure::Held {
-                                message: reason, ..
-                            },
-                        ) => {
+                match self.ask(inner, start + got, end).await {
+                    Ok(answer) => answer,
+                    Err(Asked::Stop(error)) => return Err(error),
+                    Err(Asked::Again(reason)) => {
+                        if attempts >= PART_ATTEMPTS {
                             return Err(PartError::Failed(reason));
                         }
+                        info!(cache = %route.name, key = %self.job.key.key, part = index, reason, "asking for the part again");
+                        continue;
                     }
                 }
             };
@@ -665,7 +730,10 @@ impl Object<'_> {
                     body.finished();
                     break None;
                 }
-                match next(&mut body).await {
+                let chunk = self
+                    .next_or_hedge(inner, index, &mut body, (start + got, end), &mut hedges)
+                    .await;
+                match chunk {
                     Some(Ok(chunk)) => {
                         let take = chunk.len().min(usize::try_from(want - got).unwrap_or(0));
                         let chunk = chunk.slice(..take);
@@ -699,6 +767,14 @@ impl Object<'_> {
             info!(cache = %route.name, key = %self.job.key.key, part = index, reason, "asking for the rest of the part again");
         }
     }
+}
+
+/// Why asking for a range brought none to read.
+enum Asked {
+    /// Unreachable, or a 5xx: asking again may help.
+    Again(String),
+    /// Anything else, which ends the part.
+    Stop(PartError),
 }
 
 #[cfg(test)]

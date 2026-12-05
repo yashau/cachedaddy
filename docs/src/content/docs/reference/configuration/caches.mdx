@@ -53,6 +53,7 @@ A `[[cache]]` is one cache: a protocol plugin (its `type`) answering on some hos
 | `fetch.parts` | integer | `4` | Connections one large object is fetched over in parts. From 1 (whole) to 16. |
 | `fetch.part_size` | size | `"16MiB"` | The size of each part. At least 1 MiB. |
 | `fetch.parts_above` | size | `"64MiB"` | The smallest object fetched in parts. |
+| `fetch.part_stall` | duration | `"10s"` | How long a part may go without a byte before the rest of it is asked again beside it, twice at most per part; the first of the two to send carries on. `0ms` turns it off: a silent part waits out `read_timeout`. |
 | `fetch.upstreams` | table | `{}` | Settings for particular upstreams, by URL prefix; see below. |
 
 ## Per-upstream settings

@@ -1,11 +1,13 @@
 //! Huge objects fetched in parts (R20), from a fake upstream that serves ranges: honoured,
-//! ignored, of an object that changes mid-fetch, short, failing, and validated by date alone.
+//! ignored, of an object that changes mid-fetch, short, stalled, failing, and validated by date
+//! alone.
 
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::time::Duration;
 
 use bytes::Bytes;
-use cachedaddy_api::ByteSize;
+use cachedaddy_api::{ByteSize, HumanDuration};
 use http::HeaderMap;
 
 use super::{Harness, Setup, UpstreamState, data, data_digest, reply};
@@ -60,6 +62,7 @@ fn range(headers: &HeaderMap) -> Option<(u64, u64)> {
 /// - `change`: the object changed after the first answer: its `ETag` is `"r2"`, so `If-Range`
 ///   does not match and the whole new object is answered;
 /// - `short`: the first part asked ends halfway (its length not declared), once;
+/// - `stall`: the first three parts asked by range send their head, then nothing, ever;
 /// - `fail`: every part is answered 503;
 /// - `slowfirst`: the first answer (no `Range`) sends 64 KiB, then waits for the upstream's
 ///   gate before the rest, so the later parts land first and the prefix stays at 64 KiB.
@@ -150,6 +153,18 @@ pub(crate) fn ranged(
         );
     }
     let part_length = part.len().to_string();
+    if mode == "stall" && state.calls.fetch_add(1, Ordering::SeqCst) < 3 {
+        // Its head, then a body that never sends.
+        return reply(
+            206,
+            &[
+                ("content-length", &part_length),
+                ("content-range", &content_range),
+                (validator, value),
+            ],
+            Body::stream(unfold((), |()| std::future::pending())),
+        );
+    }
     reply(
         206,
         &[
@@ -332,6 +347,52 @@ async fn a_short_part_is_asked_again_for_what_it_lacks() {
         ranges.iter().any(|(first, _)| first % mib == mib / 2),
         "resumed halfway through a part: {ranges:?}"
     );
+    let entry = h
+        .metadata
+        .get_entry(Harness::key(&format!("/i{path}")))
+        .await
+        .unwrap()
+        .expect("stored");
+    assert_eq!(entry.digest, data_digest(SIZE));
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn a_stalled_part_is_asked_again_beside_it_long_before_its_read_timeout() {
+    let base = setup();
+    let h = Harness::with(Setup {
+        fetch: Fetch {
+            part_stall: HumanDuration(Duration::from_millis(200)),
+            ..base.fetch
+        },
+        ..base
+    })
+    .await;
+    let path = format!("/ranged/stall/{SIZE}");
+    // Parts 1 to 3 send their head and then nothing: the read timeout (60 s) would end them,
+    // and the client would wait that long with part 0 alone.
+    let reply = tokio::time::timeout(Duration::from_secs(20), h.get(&format!("/i{path}")))
+        .await
+        .expect("the stalled parts are asked again, not waited on");
+    assert!(
+        reply.body.as_ref().unwrap() == &data(SIZE),
+        "the whole body"
+    );
+    let ranges = asked(&h, &path);
+    assert_eq!(
+        ranges.len(),
+        8,
+        "five parts and three asked again: {ranges:?}"
+    );
+    let mib = 1u64 << 20;
+    for i in 1..=3 {
+        let part = (i * mib, (i + 1) * mib - 1);
+        assert_eq!(
+            ranges.iter().filter(|r| **r == part).count(),
+            2,
+            "part {i} asked again whole: {ranges:?}"
+        );
+    }
     let entry = h
         .metadata
         .get_entry(Harness::key(&format!("/i{path}")))

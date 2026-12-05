@@ -78,6 +78,15 @@ no room for at that moment are not used, and with none the object is fetched who
   breaks or ends short is asked again for what it lacks (`Range` from the first missing byte), up
   to three times in all; then the fetch fails. A resumed part is validated like any other, so a
   client cannot tell it from a first try.
+- *Stalls.* An upstream may send a part's head and then nothing: a CDN does this now and then
+  with a range of an object it has not cached yet, while other requests on the same connection
+  flow. Waiting out `read_timeout` (60 s) would hold every client of the object at the end of
+  the prefix that long, longer than many clients wait. So a part, the first answer included,
+  that sends nothing for `fetch.part_stall` (default `10s`) has the rest of its bytes asked again
+  beside it, by range, while it stays open; whichever of the two sends a byte first carries on
+  and the other is dropped. If neither sends within another `part_stall`, the newer one is dropped
+  and asked again. A part is asked beside itself twice at most; past that it waits out
+  `read_timeout` and is retried as above. `0ms` turns this off.
 - *Streaming.* Every part is written to the one spool at its offset; the watermark waiting
   clients follow is the contiguous prefix from byte 0, which grows as part 0 streams and jumps as
   the parts after it, already complete, join up. So clients are served in order, never past a

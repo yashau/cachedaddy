@@ -80,6 +80,10 @@ pub struct Fetch {
     /// The smallest object fetched in parts; smaller ones, and any object whose upstream does
     /// not offer ranges with a strong validator, are fetched whole.
     pub parts_above: ByteSize,
+    /// How long a part of an object fetched in parts may go without a byte before the same
+    /// bytes are asked again beside it (twice at most per part), the first of the two to send
+    /// carrying on; `0ms` never asks beside a part, which then waits out `read_timeout`.
+    pub part_stall: HumanDuration,
     /// Settings for particular upstreams, by URL prefix (`"https://mirror.example.org"`, or with
     /// a path): each key set replaces the table's own (or for `key_exchange`, `[outbound]`'s)
     /// for requests to an upstream whose URL it prefixes (the longest prefix wins), and for that
@@ -146,6 +150,7 @@ impl Default for Fetch {
             parts: 4,
             part_size: ByteSize(16 << 20),
             parts_above: ByteSize(64 << 20),
+            part_stall: HumanDuration(Duration::from_secs(10)),
             upstreams: BTreeMap::new(),
         }
     }
