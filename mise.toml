@@ -255,8 +255,8 @@ mv fuzz/corpus.unpack fuzz/corpus
 description = "Pack fuzz/corpus into fuzz/corpus.tar.zst, the same bytes for the same corpus"
 # Deterministic: names sorted, every time 0, owner and group 0, modes normalised, GNU format (no
 # pax times), zstd at level 19 on one thread. The same corpus gives the same tar, and the same
-# zstd gives the same archive. CI's fuzz run packs its corpus with this; a maintainer commits the
-# archive now and then, not weekly (AGENTS.md, Fuzzing).
+# zstd gives the same archive. fuzz.yml (by hand) packs its corpus with this; a maintainer commits the
+# archive now and then (AGENTS.md, Fuzzing).
 run = """
 set -eu
 if [ ! -d fuzz/corpus ]; then echo "fuzz:corpus:pack: no fuzz/corpus to pack" >&2; exit 1; fi
@@ -291,7 +291,7 @@ cargo fuzz run --debug-assertions --target x86_64-unknown-linux-gnu "$target" "f
 """
 
 [tasks."fuzz:all"]
-description = "Run every built fuzz target for a while each, two at a time (CI's weekly run)"
+description = "Run every built fuzz target for a while each, two at a time (fuzz.yml, by hand)"
 depends = ["fuzz:corpus:unpack"]
 # After fuzz:build. Runs the built binaries directly with fuzz:run's limits, then minimises each
 # corpus (so the corpus does not only grow). Prints each target's coverage and fails if
@@ -337,6 +337,13 @@ if [ -n "$failed" ]; then
   exit 1
 fi
 """
+
+[tasks."fuzz:check"]
+description = "Replay every built fuzz target over the committed corpus, then fuzz the named ones briefly (CI's fuzz job): `mise run fuzz:check proto_npm config`, or `all`"
+depends = ["fuzz:corpus:unpack"]
+# After fuzz:build. scripts/fuzz-check.sh has the times and limits; a crash fails the task, its
+# inputs in fuzz/artifacts/<target>/.
+run = "scripts/fuzz-check.sh"
 
 [tasks."bench:insn"]
 description = "Instructions per hit and per cold fill under Cachegrind; with a base commit, compared with it (a rise over 2% fails)"
