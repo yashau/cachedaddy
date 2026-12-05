@@ -343,6 +343,8 @@ pub(crate) struct Gate {
     put_entries: AtomicUsize,
     /// `put_entry` fails with no space left, as the redb store with its disk full does.
     pub(crate) metadata_full: AtomicBool,
+    /// `touch` fails as unavailable, as a store out of service does.
+    pub(crate) touch_fails: AtomicBool,
 }
 
 impl Gate {
@@ -358,6 +360,7 @@ impl Gate {
             release: Semaphore::new(0),
             put_entries: AtomicUsize::new(0),
             metadata_full: AtomicBool::new(false),
+            touch_fails: AtomicBool::new(false),
         }
     }
 
@@ -505,6 +508,9 @@ impl MetadataStore for Gated {
         self.inner.entries_with_prefix(cache, prefix)
     }
     fn touch(&self, touches: Vec<Touch>) -> BoxFuture<'_, Result<()>> {
+        if self.gate.touch_fails.load(Ordering::SeqCst) {
+            return Box::pin(async { Err(handed_over()) });
+        }
         self.inner.touch(touches)
     }
     fn evict(&self, victims: Victims, now: SystemTime) -> BoxFuture<'_, Result<Vec<EntryKey>>> {
