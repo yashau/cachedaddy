@@ -32,13 +32,12 @@ mod config;
 mod describe;
 mod repomd;
 
-use std::fmt::Write as _;
 use std::sync::Arc;
 use std::time::Duration;
 
 use cachedaddy_api::{
-    BoxFuture, CacheKey, Checksum, ChecksumDocument, Class, Document, Error, Headers, Method, Plan,
-    Request, Result, UpstreamRequest,
+    BoxFuture, CacheKey, Checksum, ChecksumDocument, Class, Digest, Document, Error, Headers,
+    Method, Plan, Request, Result, UpstreamRequest,
 };
 use cachedaddy_mirror::path;
 use sha2::{Digest as _, Sha256};
@@ -177,7 +176,7 @@ impl Rpm {
 
     /// The plan for a target; for a signature, keyed by the SHA-256 of the `repomd.xml` it is
     /// served with.
-    fn plan(&self, target: &Target<'_>, signed: Option<&[u8]>) -> Plan {
+    fn plan(&self, target: &Target<'_>, signed: Option<&Digest>) -> Plan {
         let repository = target.repository;
         let rest = &target.rest;
         let below = rest.join("/");
@@ -194,9 +193,7 @@ impl Rpm {
             (Kind::Signature, None) => (Class::Dependent, key(&below), Vec::new()),
             (Kind::Signature, Some(signed)) => {
                 let mut name = format!("{below}@sha256:");
-                for byte in Sha256::digest(signed) {
-                    let _ = write!(name, "{byte:02x}");
-                }
+                signed.push_hex(&mut name);
                 (mutable, key(&name), Vec::new())
             }
             (Kind::Index | Kind::Other, _) => (mutable, key(&below), Vec::new()),
@@ -274,13 +271,26 @@ impl cachedaddy_api::Protocol for Rpm {
         Ok(index_path(&target.segments))
     }
 
-    /// A signature, keyed by the `repomd.xml` the cache serves now.
+    /// A signature, keyed by the `repomd.xml` the cache serves now: hashed here only when the
+    /// cache holds the index in a coding.
     fn resolve(&self, request: &Request, dependency: Document) -> Result<Plan> {
+        let digest = Digest::from_bytes(Sha256::digest(&dependency.body).into());
+        self.resolve_digest(request, &digest)
+    }
+
+    /// A signature is keyed by its index's digest alone.
+    fn resolves_by_digest(&self, request: &Request) -> bool {
+        let _ = request;
+        true
+    }
+
+    /// A signature, keyed by the digest of the `repomd.xml` the cache serves now.
+    fn resolve_digest(&self, request: &Request, dependency: &Digest) -> Result<Plan> {
         let target = self.target(request)?;
         if target.kind != Kind::Signature {
             return Err(Error::NotFound);
         }
-        Ok(self.plan(&target, Some(&dependency.body)))
+        Ok(self.plan(&target, Some(dependency)))
     }
 
     /// For every `repodata/` file but the index, its signature and key: the `repomd.xml` beside

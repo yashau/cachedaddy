@@ -165,6 +165,32 @@ pub trait Protocol: Send + Sync + Debug {
         Err(Error::NotFound)
     }
 
+    /// Whether `request`, classified [`Class::Dependent`], is planned from its dependency's
+    /// SHA-256 alone ([`Protocol::resolve_digest`]) rather than its bytes: a database's detached
+    /// signature, keyed by the database it signs. The core then reads no byte of the document:
+    /// it takes the digest its entry was stored under, computed once as it was written, so a
+    /// request costs neither a read of the document nor a hash of it. The default, `false`,
+    /// reads it ([`Protocol::resolve`]).
+    fn resolves_by_digest(&self, request: &Request) -> bool {
+        let _ = request;
+        false
+    }
+
+    /// The plan for a request [`Protocol::resolves_by_digest`] names, made from the SHA-256 of
+    /// its dependency's bytes, exactly as a client is served them. Any class but
+    /// [`Class::Dependent`]. Called on the async runtime: it must be cheap. When the core holds
+    /// the document in a form whose digest is not that of the bytes served (a coding, a
+    /// rewrite), it reads the document and calls [`Protocol::resolve`] instead, so both must
+    /// make the same plan for the same bytes.
+    ///
+    /// # Errors
+    ///
+    /// As for [`Protocol::resolve`]. The default refuses.
+    fn resolve_digest(&self, request: &Request, dependency: &Digest) -> Result<Plan> {
+        let _ = (request, dependency);
+        Err(Error::NotFound)
+    }
+
     /// The plan for a request classified [`Class::Dependent`] when its
     /// [`Protocol::dependency`] cannot be had: not found upstream, refused, or failed with
     /// nothing cached to serve. For a protocol whose request can be served without the document,

@@ -256,6 +256,8 @@ struct Inner {
     flights: Mutex<HashMap<EntryKey, Arc<Flight>>>,
     /// Told each time a fetch leaves `flights`.
     left: watch::Sender<()>,
+    /// The documents being read whole for requests planned from them ([`dependent`]).
+    dependencies: dependent::Reads,
     pins: Arc<Pins>,
     /// The reads of blobs going on, marked on the coordinator once they last.
     reads: ReadMarks,
@@ -316,6 +318,7 @@ impl Fetcher {
             memory,
             flights: Mutex::new(HashMap::new()),
             left: watch::Sender::new(()),
+            dependencies: dependent::Reads::default(),
             pins: Pins::new(),
             spool: options.spool,
             metrics: metrics.cache.clone(),

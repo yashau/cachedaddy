@@ -1,41 +1,124 @@
 //! Requests planned from another document of their cache ([`Class::Dependent`]): a Composer
 //! dist mirror's archive, whose origin is in its package's metadata. The document is served to
 //! the fetcher as to any client (looked up, coalesced, revalidated, stale on upstream failure),
-//! read whole within the memory cap, and handed to [`cachedaddy_api::Protocol::resolve`] on a
-//! blocking-task pool; the plan it makes is then served as if the request had been classified so.
-//! A dependency out of reach (not found, refused, failed with nothing cached) answers the client,
-//! unless the protocol has a plan without it ([`cachedaddy_api::Protocol::unresolved`]).
+//! and the plan is made from it on the protocol's side; that plan is then served as if the
+//! request had been classified so. A dependency out of reach (not found, refused, failed with
+//! nothing cached) answers the client, unless the protocol has a plan without it
+//! ([`cachedaddy_api::Protocol::unresolved`]).
+//!
+//! What the plan is made from (the docs, *Client writes and uploads*, *Dependent*):
+//! - **The document's digest**, for a protocol that plans from it alone
+//!   ([`cachedaddy_api::Protocol::resolves_by_digest`]: a database's detached signature, keyed by
+//!   the database it signs): the SHA-256 its entry was stored under, computed once as it was
+//!   written. No byte of it is read and nothing is hashed, however often it is asked for.
+//! - **Its bytes**, read whole within the memory cap and handed to
+//!   [`cachedaddy_api::Protocol::resolve`] on a blocking-task pool. The requests waiting on one
+//!   document at once share one read of it, and one reservation of its room.
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, PoisonError};
 
 use bytes::{Bytes, BytesMut};
-use cachedaddy_api::{Class, Document, Error, Headers, Method, Plan, Request, Result};
-use http::{StatusCode, header};
+use cachedaddy_api::{
+    CacheKey, Class, Digest, Document, EntryKey, Error, Headers, Method, Plan, Request, Result,
+};
+use http::{HeaderValue, StatusCode, header};
 use http_body_util::BodyExt as _;
+use tokio::sync::OnceCell;
 
-use super::memory::Reservation;
+use super::hot::Hot;
+use super::memory::{Cached, Reservation};
 use super::{Inner, Lookup, REWRITE_FACTOR, plain, with_outcome};
 use crate::handler::Response;
+use crate::hashing::HashedKey;
 use crate::route::Route;
 
 /// A plan, or the answer a client gets instead of one.
 type Resolved<T> = Result<std::result::Result<T, Response>>;
+
+/// A dependency read whole, with the reservations that hold its room: shared by the requests
+/// that waited on it at once, its room held until the last of them is done with it.
+type Read = Arc<(Document, Vec<Reservation>)>;
+
+/// The reads of dependencies going on, by the dependency's entry: a request for a document
+/// being read joins its read.
+pub(super) type Reads = std::sync::Mutex<HashMap<EntryKey, Arc<OnceCell<Got<Read>>>>>;
+
+/// A dependency, or why it is out of reach.
+type Got<T> = std::result::Result<T, Unread>;
+
+/// Why a dependency is out of reach: what each request that waited on it answers.
+#[derive(Debug, Clone)]
+pub(super) enum Unread {
+    /// Not found upstream (404, 410): 404, unless the protocol has a plan without it.
+    NotFound,
+    /// The answer the client gets: the dependency failed upstream, was held, or cannot be read.
+    Answer {
+        status: StatusCode,
+        message: Arc<str>,
+        retry_after: Option<HeaderValue>,
+    },
+    /// The lookup itself failed.
+    Failed(Arc<Error>),
+}
+
+impl Unread {
+    /// The 502 for the dependency at `path`, which `why`.
+    fn bad_gateway(path: &str, why: &str) -> Self {
+        Self::Answer {
+            status: StatusCode::BAD_GATEWAY,
+            message: format!("bad gateway: the document this request depends on, {path}, {why}")
+                .into(),
+            retry_after: None,
+        }
+    }
+
+    /// The client's answer, or the error the request fails with.
+    fn answer<T>(self) -> Resolved<T> {
+        match self {
+            Self::NotFound => Err(Error::NotFound),
+            Self::Answer {
+                status,
+                message,
+                retry_after,
+            } => {
+                let mut answer = plain(status, &message);
+                if let Some(retry_after) = retry_after {
+                    answer
+                        .headers_mut()
+                        .insert(header::RETRY_AFTER, retry_after);
+                }
+                Ok(Err(with_outcome(answer, "error", None)))
+            }
+            Self::Failed(error) => Err(again(&error)),
+        }
+    }
+}
+
+/// `error` again, for each request that waited on one lookup.
+fn again(error: &Error) -> Error {
+    match error {
+        Error::NotFound => Error::NotFound,
+        Error::Invalid(why) => Error::Invalid(why.clone()),
+        Error::Unsupported(why) => Error::Unsupported(why.clone()),
+        Error::Unauthenticated(why) => Error::Unauthenticated(why.clone()),
+        Error::Unavailable(why) => Error::Unavailable(why.clone()),
+        Error::Io(error) => Error::Io(std::io::Error::new(error.kind(), error.to_string())),
+        Error::Other(error) => Error::Other(error.to_string().into()),
+    }
+}
 
 /// A protocol broke the contract of [`Class::Dependent`]: answered 500 and logged.
 fn broken(message: String) -> Error {
     Error::Other(message.into())
 }
 
-/// The 502 for the dependency at `path`, which `why`.
-fn bad_gateway(path: &str, why: &str) -> Response {
-    with_outcome(
-        plain(
-            StatusCode::BAD_GATEWAY,
-            &format!("bad gateway: the document this request depends on, {path}, {why}"),
-        ),
-        "error",
-        None,
-    )
+/// What a plan is made from.
+enum Source {
+    /// The SHA-256 of the document's bytes as served.
+    Digest(Digest),
+    /// The document, read whole.
+    Read(Read),
 }
 
 impl Inner {
@@ -66,6 +149,96 @@ impl Inner {
             )));
         }
         let path = dependency.path.clone();
+        let key = HashedKey::new(EntryKey {
+            cache: route.name.clone(),
+            key: if plan.rewrite {
+                CacheKey::new(format!("{}#base={}", plan.key, dependency.base_url))
+            } else {
+                plan.key.clone()
+            },
+        });
+        // A rewritten document is stored as upstream sent it, not as it is served: its bytes
+        // are read.
+        let by_digest = !plan.rewrite && protocol.resolves_by_digest(request);
+        let source = if by_digest {
+            match self
+                .dependency_digest(route, dependency.clone(), plan.clone(), &key)
+                .await
+            {
+                Ok(Some(digest)) => Ok(Source::Digest(digest)),
+                Ok(None) => self
+                    .shared_read(route, dependency, plan, &key)
+                    .await
+                    .map(Source::Read),
+                Err(unread) => Err(unread),
+            }
+        } else {
+            self.shared_read(route, dependency, plan, &key)
+                .await
+                .map(Source::Read)
+        };
+        let source = match source {
+            Ok(source) => source,
+            Err(Unread::Failed(error)) => return Err(again(&error)),
+            // Out of reach: the protocol's plan without it, if it has one.
+            Err(unread) => {
+                let Some(plan) = protocol.unresolved(request) else {
+                    return unread.answer();
+                };
+                if plan.class == Class::Dependent {
+                    return Err(broken(format!(
+                        "the plan made without {path} depends on a document: only one may be \
+                         depended on"
+                    )));
+                }
+                return Ok(Ok(plan));
+            }
+        };
+        let resolved = match source {
+            Source::Digest(digest) => protocol.resolve_digest(request, &digest),
+            Source::Read(read) => {
+                let protocol = Arc::clone(protocol);
+                let original = request.clone();
+                let document = read.0.clone();
+                let size = document.body.len() as u64;
+                let resolved = self
+                    .heavy
+                    .run(size, move || protocol.resolve(&original, document))
+                    .await;
+                drop(read);
+                match resolved {
+                    Ok(resolved) => resolved,
+                    Err(error) => {
+                        return Err(broken(format!("resolving from {path} failed: {error}")));
+                    }
+                }
+            }
+        };
+        match resolved {
+            Ok(plan) if plan.class == Class::Dependent => Err(broken(format!(
+                "the plan made from {path} depends on another document: only one may be \
+                 depended on"
+            ))),
+            Ok(plan) => Ok(Ok(plan)),
+            Err(Error::Invalid(why)) => {
+                Unread::bad_gateway(&path, &format!("cannot be read: {why}")).answer()
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    /// The SHA-256 the dependency's entry was stored under, once it is served (fresh,
+    /// revalidated, or stale on upstream failure); `None` when there is no entry to take it from
+    /// (its fetch stored nothing) or the entry is held in a coding, whose digest is not that of
+    /// the bytes a client is served: then the document is read.
+    async fn dependency_digest(
+        self: &Arc<Self>,
+        route: &Arc<Route>,
+        dependency: Request,
+        plan: Plan,
+        key: &HashedKey,
+    ) -> Got<Option<Digest>> {
+        let path = dependency.path.clone();
         let response = Arc::clone(self)
             .cached(
                 Arc::clone(route),
@@ -73,83 +246,105 @@ impl Inner {
                 plan,
                 Lookup::For("dependency"),
             )
-            .await?;
-        let read = self.read(&path, response).await;
-        // Out of reach: the protocol's plan without it, if it has one.
-        if !matches!(read, Ok(Ok(_)))
-            && let Some(plan) = protocol.unresolved(request)
-        {
-            if plan.class == Class::Dependent {
-                return Err(broken(format!(
-                    "the plan made without {path} depends on a document: only one may be \
-                     depended on"
-                )));
-            }
-            return Ok(Ok(plan));
+            .await
+            .map_err(|error| Unread::Failed(Arc::new(error)))?;
+        answered(&path, &response)?;
+        // Served from its entry; otherwise from a fetch, which leaves once it has committed.
+        let stored = response
+            .body()
+            .note()
+            .served
+            .as_ref()
+            .is_some_and(|served| served.fetched_at.is_some());
+        drop(response);
+        if !stored {
+            self.landed(key).await;
         }
-        let (document, held) = match read? {
-            Ok(read) => read,
-            Err(answer) => return Ok(Err(answer)),
-        };
-        let protocol = Arc::clone(protocol);
-        let original = request.clone();
-        let size = document.body.len() as u64;
-        let resolved = self
-            .heavy
-            .run(size, move || protocol.resolve(&original, document))
-            .await;
-        drop(held);
-        match resolved {
-            Ok(Ok(plan)) if plan.class == Class::Dependent => Err(broken(format!(
-                "the plan made from {path} depends on another document: only one may be \
-                 depended on"
-            ))),
-            Ok(Ok(plan)) => Ok(Ok(plan)),
-            Ok(Err(Error::Invalid(why))) => {
-                Ok(Err(bad_gateway(&path, &format!("cannot be read: {why}"))))
+        match self.lookup(key).await {
+            Ok(Some(Cached::Entry(entry))) if entry.headers.get("content-encoding").is_none() => {
+                Ok(Some(Hot::into_entry(entry).digest))
             }
-            Ok(Err(error)) => Err(error),
-            Err(error) => Err(broken(format!("resolving from {path} failed: {error}"))),
+            Ok(_) => Ok(None),
+            Err(error) => Err(Unread::Failed(Arc::new(error))),
         }
     }
 
-    /// The dependency at `path`, as `response` served it, read whole within the memory cap,
-    /// with the reservations that hold its room; or the answer the client gets instead.
+    /// Waits until no fetch of `key` is in flight: each leaves only after its commit.
+    async fn landed(&self, key: &EntryKey) {
+        let mut left = self.left.subscribe();
+        while self.in_flight(key).is_some() {
+            // The sender lives in `self`: this only waits.
+            let _ = left.changed().await;
+        }
+    }
+
+    /// The dependency read whole: joined, if another request is reading it now.
+    async fn shared_read(
+        self: &Arc<Self>,
+        route: &Arc<Route>,
+        dependency: Request,
+        plan: Plan,
+        key: &EntryKey,
+    ) -> Got<Read> {
+        let cell = Arc::clone(
+            self.dependencies
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .entry(key.clone())
+                .or_default(),
+        );
+        // If the request reading it goes away first, a waiting one reads it instead.
+        let read = cell
+            .get_or_init(|| async {
+                let path = dependency.path.clone();
+                let response = Arc::clone(self)
+                    .cached(
+                        Arc::clone(route),
+                        dependency,
+                        plan,
+                        Lookup::For("dependency"),
+                    )
+                    .await
+                    .map_err(|error| Unread::Failed(Arc::new(error)))?;
+                self.read_whole(&path, response).await.map(Arc::new)
+            })
+            .await
+            .clone();
+        // Done: a request from now on reads the document as it is then.
+        let mut reads = self
+            .dependencies
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if reads
+            .get(key)
+            .is_some_and(|other| Arc::ptr_eq(other, &cell))
+        {
+            reads.remove(key);
+        }
+        read
+    }
+
+    /// The document at `path`, as `response` served it, read whole within the memory cap, with
+    /// the reservations that hold its room; or the answer the client gets instead. A document
+    /// upstream does not have is [`Error::NotFound`].
     pub(super) async fn read(
         &self,
         path: &str,
         response: Response,
     ) -> Resolved<(Document, Vec<Reservation>)> {
-        let status = response.status();
-        if matches!(status, StatusCode::NOT_FOUND | StatusCode::GONE) {
-            return Err(Error::NotFound);
+        match self.read_whole(path, response).await {
+            Ok(read) => Ok(Ok(read)),
+            Err(unread) => unread.answer(),
         }
-        // Its upstream is held: the client is told when to come back, as for the document.
-        if status == StatusCode::SERVICE_UNAVAILABLE
-            && let Some(retry_after) = response.headers().get(header::RETRY_AFTER)
-        {
-            let mut answer = plain(
-                StatusCode::SERVICE_UNAVAILABLE,
-                &format!(
-                    "service unavailable: the document this request depends on, {path}, is \
-                     held upstream; try again later"
-                ),
-            );
-            answer
-                .headers_mut()
-                .insert(header::RETRY_AFTER, retry_after.clone());
-            return Ok(Err(with_outcome(answer, "error", None)));
-        }
-        if status != StatusCode::OK {
-            return Ok(Err(bad_gateway(path, &format!("was answered {status}"))));
-        }
-        if let Some(coding) = response.headers().get(header::CONTENT_ENCODING) {
-            let why = format!(
-                "is held in a coding the cache does not decode ({})",
-                coding.to_str().unwrap_or_default()
-            );
-            return Ok(Err(bad_gateway(path, &why)));
-        }
+    }
+
+    /// [`Inner::read`], saying why the document is out of reach.
+    async fn read_whole(
+        &self,
+        path: &str,
+        response: Response,
+    ) -> Got<(Document, Vec<Reservation>)> {
+        answered(path, &response)?;
         let (parts, mut body) = response.into_parts();
         let mut headers = Headers::new();
         for (name, value) in &parts.headers {
@@ -169,21 +364,21 @@ impl Inner {
                 },
                 Err(error) => {
                     let why = format!("failed as it was read: {error}");
-                    return Ok(Err(bad_gateway(path, &why)));
+                    return Err(Unread::bad_gateway(path, &why));
                 }
             };
             let needed = ((whole.len() + chunk.len()) as u64).saturating_mul(REWRITE_FACTOR);
             if needed > reserved {
                 let Some(reservation) = self.memory.try_reserve(needed - reserved) else {
-                    let message = format!(
-                        "service unavailable: the document this request depends on, {path}, is \
-                         too large to read within the memory cap"
-                    );
-                    return Ok(Err(with_outcome(
-                        plain(StatusCode::SERVICE_UNAVAILABLE, &message),
-                        "error",
-                        None,
-                    )));
+                    return Err(Unread::Answer {
+                        status: StatusCode::SERVICE_UNAVAILABLE,
+                        message: format!(
+                            "service unavailable: the document this request depends on, {path}, \
+                             is too large to read within the memory cap"
+                        )
+                        .into(),
+                        retry_after: None,
+                    });
                 };
                 held.push(reservation);
                 reserved = needed;
@@ -194,6 +389,40 @@ impl Inner {
             headers,
             body: whole.freeze(),
         };
-        Ok(Ok((document, held)))
+        Ok((document, held))
     }
+}
+
+/// Whether `response` served the dependency at `path` whole and uncoded; else why it is out of
+/// reach.
+fn answered(path: &str, response: &Response) -> Got<()> {
+    let status = response.status();
+    if matches!(status, StatusCode::NOT_FOUND | StatusCode::GONE) {
+        return Err(Unread::NotFound);
+    }
+    // Its upstream is held: the client is told when to come back, as for the document.
+    if status == StatusCode::SERVICE_UNAVAILABLE
+        && let Some(retry_after) = response.headers().get(header::RETRY_AFTER)
+    {
+        return Err(Unread::Answer {
+            status: StatusCode::SERVICE_UNAVAILABLE,
+            message: format!(
+                "service unavailable: the document this request depends on, {path}, is held \
+                 upstream; try again later"
+            )
+            .into(),
+            retry_after: Some(retry_after.clone()),
+        });
+    }
+    if status != StatusCode::OK {
+        return Err(Unread::bad_gateway(path, &format!("was answered {status}")));
+    }
+    if let Some(coding) = response.headers().get(header::CONTENT_ENCODING) {
+        let why = format!(
+            "is held in a coding the cache does not decode ({})",
+            coding.to_str().unwrap_or_default()
+        );
+        return Err(Unread::bad_gateway(path, &why));
+    }
+    Ok(())
 }

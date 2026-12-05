@@ -26,13 +26,12 @@ mod config;
 pub mod db;
 mod describe;
 
-use std::fmt::Write as _;
 use std::sync::Arc;
 use std::time::Duration;
 
 use cachedaddy_api::{
-    BoxFuture, CacheKey, Checksum, ChecksumDocument, Class, Document, Error, Headers, Method, Plan,
-    Request, Result, UpstreamRequest,
+    BoxFuture, CacheKey, Checksum, ChecksumDocument, Class, Digest, Document, Error, Headers,
+    Method, Plan, Request, Result, UpstreamRequest,
 };
 use cachedaddy_mirror::path;
 use sha2::{Digest as _, Sha256};
@@ -165,7 +164,7 @@ impl Arch {
 
     /// The plan for a target; for a database signature, keyed by the SHA-256 of the database it
     /// is served with.
-    fn plan(&self, target: &Target<'_>, signed: Option<&[u8]>) -> Plan {
+    fn plan(&self, target: &Target<'_>, signed: Option<&Digest>) -> Plan {
         let repository = target.repository;
         let rest = &target.rest;
         let below = rest.join("/");
@@ -177,9 +176,7 @@ impl Arch {
             (Kind::Signature, None) => (Class::Dependent, key(&below)),
             (Kind::Signature, Some(signed)) => {
                 let mut name = format!("{below}@sha256:");
-                for byte in Sha256::digest(signed) {
-                    let _ = write!(name, "{byte:02x}");
-                }
+                signed.push_hex(&mut name);
                 (mutable, key(&name))
             }
             (Kind::Database | Kind::Other, _) => (mutable, key(&below)),
@@ -259,13 +256,26 @@ impl cachedaddy_api::Protocol for Arch {
         Ok(beside(&target.segments, signed))
     }
 
-    /// A database signature, keyed by the database the cache serves now.
+    /// A database signature, keyed by the database the cache serves now: hashed here only when
+    /// the cache holds the database in a coding.
     fn resolve(&self, request: &Request, dependency: Document) -> Result<Plan> {
+        let digest = Digest::from_bytes(Sha256::digest(&dependency.body).into());
+        self.resolve_digest(request, &digest)
+    }
+
+    /// A database signature is keyed by its database's digest alone.
+    fn resolves_by_digest(&self, request: &Request) -> bool {
+        let _ = request;
+        true
+    }
+
+    /// A database signature, keyed by the digest of the database the cache serves now.
+    fn resolve_digest(&self, request: &Request, dependency: &Digest) -> Result<Plan> {
         let target = self.target(request)?;
         if target.kind != Kind::Signature {
             return Err(Error::NotFound);
         }
-        Ok(self.plan(&target, Some(&dependency.body)))
+        Ok(self.plan(&target, Some(dependency)))
     }
 
     /// For a package, the `<repo>.db` beside it, read only when the cache holds it. pacman asks

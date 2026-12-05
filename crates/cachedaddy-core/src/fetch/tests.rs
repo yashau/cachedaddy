@@ -317,6 +317,8 @@ struct Proto {
     dead: String,
     /// The redirect hosts it names for `k` requests.
     redirect_hosts: Vec<String>,
+    /// How many plans it has made from a document's bytes ([`cachedaddy_api::Protocol::resolve`]).
+    resolved: Arc<AtomicUsize>,
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -336,6 +338,8 @@ pub(crate) struct Harness {
     pub(crate) metrics: Arc<Metrics>,
     /// The internal listener's address, when it runs one.
     pub(crate) internal: Option<SocketAddr>,
+    /// How many plans the test protocol has made from a document's bytes.
+    pub(crate) resolved: Arc<AtomicUsize>,
 }
 
 /// Wraps the stores the harness opens, as a test double does.
@@ -415,11 +419,16 @@ impl Harness {
         Self::with(Setup::default()).await
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "the whole harness put together in one place, in the order it starts"
+    )]
     pub(crate) async fn with(setup: Setup) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let (up, upstream) = start_upstream().await;
         // A port nothing listens on, held for the harness's life.
         let dead = ClosedPort::new();
+        let resolved = Arc::new(AtomicUsize::new(0));
         let blob: Arc<dyn BlobStore> =
             Arc::new(FsBlobStore::open(dir.path().join("blobs")).await.unwrap());
         let metadata: Arc<dyn MetadataStore> = Arc::new(
@@ -468,6 +477,7 @@ impl Harness {
                 upstream: format!("http://{up}"),
                 dead: format!("http://{}", dead.address),
                 redirect_hosts: vec!["localhost".to_owned()],
+                resolved: Arc::clone(&resolved),
             }),
             auth: setup.auth,
             anonymous_from: Vec::new(),
@@ -514,6 +524,7 @@ impl Harness {
             metadata,
             metrics,
             internal,
+            resolved,
         }
     }
 
