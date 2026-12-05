@@ -444,6 +444,20 @@ pub trait Protocol: Send + Sync + Debug {
         matches!(plan.class, Class::Immutable)
     }
 
+    /// Whether the object `plan` fetches is only ever appended to between rewrites (the
+    /// `RubyGems` compact index): a stale copy is then revalidated by asking upstream for what
+    /// follows it, from its last byte on (`Range: bytes=<size - 1>-`, with its validators). A
+    /// `206` that starts with that byte, and whose whole file's SHA-256 (`Repr-Digest`, or the
+    /// older `Digest`) is that of the copy with the rest appended, is stored as the new object, the
+    /// copy's bytes read back from the blob store; one without such a digest, or with another
+    /// (the file was rewritten), and a `416` (it shrank), fetch it whole. A `200` or `304` is taken
+    /// as for any revalidation. Never for a rewritten or coded document. The default, `false`,
+    /// fetches every change whole.
+    fn append_only(&self, plan: &Plan) -> bool {
+        let _ = plan;
+        false
+    }
+
     /// Upstream response fields kept with each entry of `plan`, besides the ones the core keeps
     /// itself, and served with it: what [`Protocol::older`] compares, such as pypi.org's
     /// `X-PyPI-Last-Serial`. Names in lowercase. The default keeps none.
