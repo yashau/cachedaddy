@@ -39,7 +39,6 @@ miri_of() {
     crates/cachedaddy-bench/* | crates/*/tests/* | crates/*/benches/*) echo false ;;
     crates/*) echo true ;;
     Cargo.toml | Cargo.lock | rust-toolchain.toml | mise.toml | mise.lock | .cargo/*) echo true ;;
-    .github/workflows/ci.yml | scripts/ci-scope.sh | scripts/ci-rust-toolchains.sh) echo true ;;
     *) echo false ;;
   esac
 }
