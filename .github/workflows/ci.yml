@@ -10,7 +10,7 @@ name: CI
 #          ├─ clippy   lint + lint:features (its own check-build cache)
 #          ├─ test     cargo test (its build cache, named `test`, saved on main)
 #          ├─ servers  test:s3, test:pg, test:acme against their own servers (test's cache)
-#          └─ miri     test:miri, when the change can move what it runs (scope's `miri`)
+#          └─ miri     test:miri in four parallel shards, when the change can move what it runs
 #   insn               instruction counts, PR against its base (no scope: it decides for itself)
 #   ci                 needs all of the above; the required check
 
@@ -270,18 +270,25 @@ jobs:
 
   # The pure unit tests under Miri (`mise run test:miri`; AGENTS.md, Miri), which reports
   # undefined behaviour, when the change can move what it runs (scope's `miri`: library code, the
-  # manifests, the toolchain pins). About 19 minutes (run 47404759485), of which the build is
-  # two and the rest Miri interpreting the tests, which no cache shortens: the longest job by far,
-  # so it sets a covered pull request's wall time. Its build cache and the Miri sysroot are the
-  # ones miri.yml's daily run on main uses (the same keys, as the two set the same Cargo
-  # environment, which rust-cache hashes), saved only on main by either.
+  # manifests, the toolchain pins). In one job they took about 19 minutes (run 47404759485), two
+  # of them the build and the rest Miri interpreting the tests, which no cache shortens; so they
+  # run as four shards of about equal time (the task's `shard` argument), each a job of its own,
+  # all required through `ci` and all skipped together. Each shard keeps its own build cache
+  # (they build different crates), shared with miri.yml's daily run, which runs the same shards
+  # with the same Cargo environment (rust-cache hashes it into the key); the Miri sysroot is one
+  # for all. Both are saved only on main.
   miri:
-    name: miri
+    name: miri (${{ matrix.shard }})
     needs: scope
     if: needs.scope.outputs.miri == 'true'
     runs-on: ubuntu-24.04
     # A runaway test under Miri would sit on a runner for six hours.
     timeout-minutes: 30
+    strategy:
+      # Each shard's result is worth having when another fails.
+      fail-fast: false
+      matrix:
+        shard: [proto-a, proto-b, core, bin]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -298,10 +305,10 @@ jobs:
       - run: scripts/ci-rust-toolchains.sh
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          shared-key: miri
+          shared-key: miri-${{ matrix.shard }}
           save-if: ${{ github.ref == 'refs/heads/main' }}
       # The Miri sysroot (the standard library built for Miri), which rust-cache does not cover,
-      # keyed on the toolchain pins as in miri.yml.
+      # keyed on the toolchain pins as in miri.yml. One shard saves it, as the four would race.
       - id: sysroot
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -309,12 +316,16 @@ jobs:
           key: miri-sysroot-${{ runner.os }}-${{ hashFiles('mise.lock') }}
       - if: steps.sysroot.outputs.cache-hit != 'true'
         run: mise run miri:setup
-      - if: steps.sysroot.outputs.cache-hit != 'true' && github.ref == 'refs/heads/main'
+      - if: >-
+          steps.sysroot.outputs.cache-hit != 'true' && github.ref == 'refs/heads/main'
+          && matrix.shard == 'core'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/miri
           key: ${{ steps.sysroot.outputs.cache-primary-key }}
-      - run: mise run test:miri
+      - run: mise run test:miri "$SHARD"
+        env:
+          SHARD: ${{ matrix.shard }}
 
   # The instruction counts of the hit and write paths (AGENTS.md, Performance, target 4;
   # scripts/insn-bench.sh): a warm small and large hit and a cold 1 MiB fill under Cachegrind,

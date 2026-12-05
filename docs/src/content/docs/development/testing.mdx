@@ -115,8 +115,9 @@ sidebar:
   run a group of the gate's tasks (the groups `mise run ci` is composed of): `lint` (`ci:lint`:
   rustfmt and the linters that build nothing), `audit`, `clippy` (`ci:clippy`: `lint` and
   `lint:features`) and `test` (`cargo test`), plus `servers` (`ci:servers`: `test:s3`, then
-  `test:pg`, with `test:acme` beside them, each starting its own servers), `miri` (`test:miri`,
-  when the change touches library code, the manifests or the toolchain pins) and `insn`. Clippy and
+  `test:pg`, with `test:acme` beside them, each starting its own servers), `miri` (`test:miri`
+  in four parallel shards, `proto-a`, `proto-b`, `core` and `bin`, when the change touches library
+  code, the manifests or the toolchain pins) and `insn`. Clippy and
   the tests each keep a build cache of their own, which only main saves; `servers` reads the
   tests' cache. A final job named `ci`, the required check, waits for all of them
   and passes only when each passed or was skipped because the change does not need it. A change

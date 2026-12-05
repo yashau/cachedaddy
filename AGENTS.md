@@ -80,9 +80,11 @@ Miri is not part of the gate (it is slow): `mise run test:miri` runs the pure un
 Miri on a date-pinned nightly (`mise.toml`, carrying `miri` and `rust-src`; stable stays the
 default for everything else). CI runs it on every pull request and push that can move what it
 runs (ci.yml's `miri` job, required through `ci`: a covered crate, the manifests and lockfiles,
-the toolchain pins; `scripts/ci-scope.sh` decides), beside the other jobs, as warm it still takes
-minutes of interpretation that no cache shortens. `.github/workflows/miri.yml` also runs it once
-a day on main (skipped when main has not moved since a run on main tested it) and by hand.
+the toolchain pins; `scripts/ci-scope.sh` decides). Interpreting the tests takes about 17
+minutes in all, which no cache shortens, so CI runs the set as four shards of about equal time in
+parallel jobs (`mise run test:miri <shard>`: `proto-a`, `proto-b`, `core`, `bin`; with no shard,
+all four). A new protocol crate joins the lighter protocol shard. `.github/workflows/miri.yml`
+also runs every shard once a day on main (skipped when main has not moved since a run on main tested it) and by hand.
 GitHub may drop a schedule, so `housekeeping.yml`, on a push to main, dispatches each
 scheduled workflow whose last run on main is overdue (a new scheduled workflow is added to its
 list). **Where scheduled failures surface:** a failed run of a scheduled workflow on main opens
