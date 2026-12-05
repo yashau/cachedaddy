@@ -1,0 +1,18 @@
+# CodeQL's configuration for .github/workflows/codeql.yml.
+#
+# Test-only Rust code is left out: its fixtures are made-up passwords and tokens, and its asserts
+# print them, which the hard-coded-credential and cleartext-logging queries report although no
+# such value reaches the binary. Every path below is compiled for tests alone: each crate's
+# integration tests (`tests/`), and the `tests.rs`, `*_tests.rs`, `*_tests/` and `src/**/tests/`
+# modules, each declared under `#[cfg(test)]`. The fuzz targets are harnesses, not shipped code.
+# Rust analysed without a build honours these paths. A test module inside a source file cannot be
+# left out by path: its alerts are dismissed in code scanning as used in tests.
+# The Python helpers under tests/ (the e2e upstreams and proxies) stay in: they serve real clients.
+name: cachedaddy
+
+paths-ignore:
+  - crates/**/tests/**
+  - crates/**/tests.rs
+  - crates/**/*_tests.rs
+  - crates/**/*_tests/**
+  - fuzz/**
