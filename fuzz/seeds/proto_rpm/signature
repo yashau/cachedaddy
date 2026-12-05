@@ -1,0 +1,25 @@
+GET /fedora/updates/43/Everything/x86_64/repodata/repomd.xml.asc
+--
+
+--
+content-type: text/xml
+
+<?xml version="1.0" encoding="UTF-8"?>
+<repomd xmlns="http://linux.duke.edu/metadata/repo" xmlns:rpm="http://linux.duke.edu/metadata/rpm">
+  <revision>1795998459</revision>
+  <data type="primary">
+    <checksum type="sha256">4f91ba38153532356274486d93c1d5c94d6f3781c0a2ef59bc3994f2164a8ba1</checksum>
+    <open-checksum type="sha256">d5160ceb27ecb78dfb8b0389dc09422763c3068b3783463a42e01226199b46e5</open-checksum>
+    <location href="repodata/4f91ba38153532356274486d93c1d5c94d6f3781c0a2ef59bc3994f2164a8ba1-primary.xml.zst"/>
+    <timestamp>1795998450</timestamp>
+    <size>6079653</size>
+  </data>
+  <data type="other">
+    <checksum type="sha">cf5367aadb2f681d5cebe4b32cf91d90934c1a4b</checksum>
+    <location href="repodata/other.xml.gz"/>
+  </data>
+  <data type="filelists">
+    <checksum type="sha512">abababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababab</checksum>
+    <location xml:base="https://elsewhere.example.org/" href="repodata/filelists.xml.gz"/>
+  </data>
+</repomd>
