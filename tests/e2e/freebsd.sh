@@ -52,8 +52,9 @@ FIRST=${REPOS%%;*}
 # The set the parallel runs fetch, cold, from the first repository.
 PARALLEL_SET=${E2E_FREEBSD_PARALLEL_SET:-git rsync}
 PARALLEL=${E2E_FREEBSD_PARALLEL:-16}
-# Long enough that each warm run follows its cold run within it; `update` waits it out.
-INDEX_TTL=${E2E_FREEBSD_INDEX_TTL:-120}
+# Long enough that each warm run follows its cold run within it (pkg 2.9.4 takes about two minutes
+# to load the ports catalogue into its database, on a client of 8 cores); `update` waits it out.
+INDEX_TTL=${E2E_FREEBSD_INDEX_TTL:-420}
 DATA=/var/lib/$E2E_UNIT
 
 upstream_requests() {
@@ -92,12 +93,28 @@ rc=0
 end=$(date +%s.%N)
 printf '  %s: pkg %s: %.1f s, exit %s, %s packages in out/\n' "$run" "$*" "$(echo "$end - $start" | bc)" "$rc" \
   "$(sudo find "$r/out" -name '*.pkg' | wc -l)"
-grep -E -i 'error|warning|mismatch|signature|fingerprint|up to date|unable' "$base/$run.log" | sed 's/^/    /' | head -8 || true
+grep -E '^pkg:|[Ee]rror:|mismatch|[Ss]ignature|[Ff]ingerprint|up to date|[Uu]nable' "$base/$run.log" | sed 's/^/    /' | head -8 || true
 exit "$rc"
 EOF
 }
 
+# Deletes a run directory, so the run starts with no catalogue and no packages.
+clean_run() { # <run>
+  on_client "$DIR" "$1" <<'EOF'
+r=$HOME/$1/runs/$2
+if sudo test -d "$r"; then sudo rm -r --one-file-system -- "$r"; fi
+EOF
+}
+
 # The SHA-256 of every package a run fetched, by its path below out/.
+# The cache keys this cache's access lines named before a time (`@<epoch>`), sorted.
+keys_before() {
+  on_server "$E2E_UNIT" "$1" <<'EOF'
+journalctl -u "$1" --until "$2" -o cat --no-pager | grep '^{' |
+  jq -r 'select(.target? == "cachedaddy::access") | .fields.key // empty' | sort -u || true
+EOF
+}
+
 hashes() { # <run>
   on_client "$DIR" "$1" <<'EOF'
 cd "$HOME/$1/runs/$2/out" && sudo find . -name '*.pkg' -exec sha256sum {} + | sort -k2
@@ -235,6 +252,7 @@ EOF
       for run in direct cold warm; do
         name="install-$branch-$run"
         if [ "$run" = direct ]; then url="$UPSTREAM/\${ABI}/$branch"; else url="$BASE/freebsd/\${ABI}/$branch"; fi
+        clean_run "$name"
         before=$(upstream_requests)
         pkg_run "$name" "$url" "$abi" "$osversion" update
         ok=$?
@@ -244,8 +262,10 @@ EOF
         echo "  upstream requests: $fetched, upstream bytes so far: $(upstream_bytes)"
         check "$ok" "freebsd: pkg update and fetch of $set from $abi/$branch, $run"
         case $run in
-          cold) [ "$fetched" -gt 0 ]; check $? "freebsd: the cold run of $branch went through the cache ($fetched upstream)" ;;
-          warm) [ "$fetched" = 0 ]; check $? "freebsd: the warm run of $branch fetched nothing upstream ($fetched)" ;;
+          cold) if [ "$fetched" -gt 0 ]; then ok=0; else ok=1; fi
+            check "$ok" "freebsd: the cold run of $branch went through the cache ($fetched upstream)" ;;
+          warm) if [ "$fetched" = 0 ]; then ok=0; else ok=1; fi
+            check "$ok" "freebsd: the warm run of $branch fetched nothing upstream ($fetched)" ;;
         esac
       done
       direct=$(hashes "install-$branch-direct")
@@ -269,8 +289,8 @@ grep -q 'up to date' "$HOME/$1/$2.log"
 EOF
     uptodate=$?
     fetched=$(($(upstream_requests) - before))
-    [ "$ok" = 0 ] && [ "$uptodate" = 0 ] && [ "$fetched" = 0 ]
-    check $? "freebsd: pkg update within the TTL: up to date, nothing upstream ($fetched)"
+    if [ "$ok" = 0 ] && [ "$uptodate" = 0 ] && [ "$fetched" = 0 ]; then ok=0; else ok=1; fi
+    check "$ok" "freebsd: pkg update within the TTL: up to date, nothing upstream ($fetched)"
     echo "  waiting ${INDEX_TTL}s + 5s for the catalogue to expire"
     sleep $((INDEX_TTL + 5))
     since=$(server_now)
@@ -293,18 +313,30 @@ EOF
 
   proxy)
     read -r abi osversion branch set <<<"$FIRST"
+    clean_run "proxy-$branch"
+    since=$(server_now)
     before=$(upstream_requests)
-    upstream_http=$(echo "$UPSTREAM" | sed 's#^https://#http://#')
+    bytes=$(upstream_bytes)
+    upstream_http=${UPSTREAM/#https:\/\//http://}
     # shellcheck disable=SC2086 # the set, one argument each
     pkg_run "proxy-$branch" "$upstream_http/\${ABI}/$branch" "$abi" "$osversion" "HTTP_PROXY=$BASE/" update &&
       pkg_run "proxy-$branch" "$upstream_http/\${ABI}/$branch" "$abi" "$osversion" "HTTP_PROXY=$BASE/" \
         fetch -U -d -o @out $set
     ok=$?
     fetched=$(($(upstream_requests) - before))
-    echo "  upstream requests: $fetched"
-    check "$ok" "freebsd: pkg update and fetch through HTTP_PROXY"
-    [ "$fetched" = 0 ] && [ "$(hashes "proxy-$branch")" = "$(hashes "install-$branch-cold")" ]
-    check $? "freebsd: pkg through HTTP_PROXY reached the entries already cached, the same packages ($fetched upstream)"
+    grown=$(($(upstream_bytes) - bytes))
+    lines=$(access_since "$since" | jq -c 'select(.cache == "freebsd")')
+    echo "  access lines by result:"; by_result <<<"$lines" | sed 's/^/    /'
+    # The keys the cache held before this step: a request through the proxy for one of them must
+    # not miss. Upstream may publish a new build meanwhile (meta.conf revalidated with a body);
+    # its new packages are misses under new names, which is right.
+    held=$(keys_before "$since")
+    shared=$(jq -r 'select(.result == "hit") | .key' <<<"$lines" | wc -l)
+    remissed=$(jq -r 'select(.result == "miss") | .key' <<<"$lines" | sort -u | comm -12 - <(echo "$held") | wc -l)
+    echo "  upstream requests: $fetched, bytes: $grown; hits on entries cached through the cache's own URL: $shared; misses on a key already held: $remissed"
+    check "$ok" "freebsd: pkg update and fetch through HTTP_PROXY, packages verified by pkg"
+    [ "$shared" -gt 0 ] && [ "$remissed" = 0 ]
+    check $? "freebsd: pkg through HTTP_PROXY reached the entries already cached ($shared hits, $remissed misses on a held key)"
     ;;
 
   edges)
@@ -352,6 +384,7 @@ EOF
     read -r abi osversion branch _ <<<"$FIRST"
     url="$BASE/freebsd/\${ABI}/$branch"
     # One catalogue, fetched once through the cache, copied to every run.
+    clean_run par-template
     pkg_run par-template "$url" "$abi" "$osversion" update
     check $? "freebsd: the parallel runs' catalogue fetched through the cache"
     since=$(server_now)
@@ -383,7 +416,7 @@ first=$(cd "$base/runs/par-1/out" && sudo find . -name '*.pkg' -exec sha256sum {
 for i in $(seq 1 "$n"); do
   these=$(cd "$base/runs/par-$i/out" && sudo find . -name '*.pkg' -exec sha256sum {} + | sort -k2)
   [ -n "$these" ] && [ "$these" = "$first" ] || { echo "  run $i differs or fetched nothing"; fail=1; }
-  grep -E -i 'error|mismatch|unable' "$base/par-$i.log" | sed "s/^/    run $i: /" | head -3 || true
+  grep -E '^pkg:|mismatch|[Uu]nable' "$base/par-$i.log" | sed "s/^/    run $i: /" | head -3 || true
 done
 echo "  each run: $(echo "$first" | grep -c .) packages, identical"
 exit "$fail"
