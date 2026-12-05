@@ -1,10 +1,12 @@
 #!/usr/bin/env bash
 # The swift cache with a real SwiftPM: a project's registry packages resolved from a public Swift
 # package registry through its own unit on the server, so it can run beside the other e2e caches.
-#   setup     installs the binary as unit E2E_SWIFT_UNIT with its own user, configuration (one
+#   setup     installs the binary as unit E2E_SWIFT_UNIT with its own user, configuration (a
 #             cache of E2E_SWIFT_UPSTREAM at /swift, following its archives' redirects to
-#             E2E_SWIFT_STORAGE) and data directory; plain HTTP on E2E_SWIFT_PORT; starts it on an
-#             empty store.
+#             E2E_SWIFT_STORAGE, and the same at /swift-auth behind an auth scheme whose token is
+#             made for the run, only its digest on the server) and data directory; HTTPS on
+#             E2E_SWIFT_PORT with a test CA, which the client trusts in its system store (SwiftPM
+#             on Linux reads no other, and logs in over HTTPS only); starts it on an empty store.
 #   client    installs the Swift toolchain E2E_SWIFT_VERSION on the client from swift.org, its
 #             signature checked with swift.org's keys, with the packages it needs (apt), and
 #             writes the project: a Package.swift naming packages by registry identifier.
@@ -23,8 +25,13 @@
 #   extras    with curl: the API version, release URLs and an alternate manifest's Link field
 #             naming the cache, another API version refused,
 #             a write refused, a swift-version manifest, a release's checksum equal to its archive
-#             through the cache and directly, availability, a missing package.
-#   stop      stops the unit and uninstalls it: data, configuration, binary, user.
+#             through the cache and directly, availability, a missing package, a login answered.
+#   login     /swift-auth: a resolve without credentials is refused, `swift package-registry
+#             login` with a wrong token fails, with the run's token (Bearer) and as a user and
+#             password (Basic) succeeds and saves it in the run's netrc file, and the resolve then
+#             writes the direct run's pins and checksums.
+#   stop      stops the unit and uninstalls it: data, configuration, binary, user; and removes
+#             the test CA from the client's system store.
 # Every resolve keeps SwiftPM's configuration, security (fingerprints) and cache below its own
 # directory (`--config-path`, `--security-path`, `--cache-path`): SwiftPM keeps them below the
 # account's home otherwise, whatever HOME says. The heavy steps (`build`, `parallel`) hold
@@ -42,7 +49,12 @@ set +e
 E2E_BINARY=${E2E_BINARY:-cachedaddy/target/release/cachedaddy} # on the server, from its home
 PORT=${E2E_SWIFT_PORT:-18202}
 HOST=${E2E_SWIFT_HOST:-$E2E_SERVER_ADDR}
-BASE="http://$HOST:$PORT/swift"
+BASE="https://$HOST:$PORT/swift"
+AUTH_BASE="https://$HOST:$PORT/swift-auth"
+# The token of /swift-auth's principal `ci`, made by `setup` (on the orchestrating machine).
+TOKEN_FILE=$E2E_OUT/swift-token
+# Where the client's system store takes the test CA.
+CLIENT_CA=/usr/local/share/ca-certificates/$E2E_UNIT-e2e.crt
 # A public registry that needs no account, and the host its source archives redirect to.
 UPSTREAM=${E2E_SWIFT_UPSTREAM:-https://tuist.dev/api/registry/swift}
 STORAGE=${E2E_SWIFT_STORAGE:-t3.storage.dev}
@@ -114,11 +126,9 @@ mkdir -p "$work"
 cp -r project "$work/project"
 paths=(--config-path "$work/config" --security-path "$work/security" --cache-path "$work/cache")
 cd "$work/project"
-if [ "$registry" = direct ]; then
-  swift package-registry set --global "${paths[@]}" "$upstream" >/dev/null
-else
-  swift package-registry set --global "${paths[@]}" --allow-insecure-http "$registry" >/dev/null
-fi
+url=$registry
+if [ "$registry" = direct ]; then url=$upstream; fi
+swift package-registry set --global "${paths[@]}" "$url" >/dev/null
 if [ "$mode" = frozen ]; then cp "$base/direct.resolved" Package.resolved; fi
 start=$(date +%s.%N)
 swift package "${paths[@]}" resolve --replace-scm-with-registry >"$base/$run.log" 2>&1 ||
@@ -180,9 +190,12 @@ for step in "$@"; do
   echo "== $step"
   case $step in
   setup)
-    on_server "$E2E_BINARY" "$E2E_UNIT" "$PORT" "$E2E_ADMIN" "$HOST" "$UPSTREAM" "$STORAGE" <<'EOF'
+    # A token for /swift-auth, made for this run; only its digest goes to the server.
+    od -An -N16 -tx1 /dev/urandom | tr -d ' \n' >"$TOKEN_FILE"
+    digest=$(printf '%s' "$(cat "$TOKEN_FILE")" | sha256sum | cut -d' ' -f1)
+    on_server "$E2E_BINARY" "$E2E_UNIT" "$PORT" "$E2E_ADMIN" "$HOST" "$UPSTREAM" "$STORAGE" "$digest" <<'EOF'
 set -eu
-binary=$HOME/$1 unit=$2 port=$3 admin=$4 host=$5 upstream=$6 storage=$7
+binary=$HOME/$1 unit=$2 port=$3 admin=$4 host=$5 upstream=$6 storage=$7 digest=$8
 user=$unit
 # A rerun's own unit holds the port: stopped first, so the port is free for nothing else.
 if systemctl cat "$unit" >/dev/null 2>&1; then sudo systemctl stop "$unit"; fi
@@ -192,6 +205,21 @@ id "$user" >/dev/null 2>&1 ||
 sudo install -d -m 0755 "/usr/local/lib/$unit"
 sudo install -m 0755 "$binary" "/usr/local/lib/$unit/cachedaddy"
 sudo install -d -m 0750 -o root -g "$user" "/etc/$unit"
+# A test CA and the listener's certificate for the address the client uses.
+work=$(mktemp -d -p "$HOME")
+openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj "/CN=cachedaddy e2e swift CA" \
+  -keyout "$work/ca.key" -out "$work/ca.pem" 2>/dev/null
+openssl req -newkey rsa:2048 -nodes -subj "/CN=$host" -keyout "$work/key.pem" \
+  -out "$work/req.pem" 2>/dev/null
+if [[ $host =~ ^[0-9.]+$ ]]; then san="IP:$host"; else san="DNS:$host"; fi
+printf 'subjectAltName=%s\n' "$san" >"$work/ext.cnf"
+openssl x509 -req -in "$work/req.pem" -CA "$work/ca.pem" -CAkey "$work/ca.key" -CAcreateserial \
+  -days 2 -extfile "$work/ext.cnf" -out "$work/cert.pem" 2>/dev/null
+sudo install -m 0644 "$work/ca.pem" "/etc/$unit/ca.pem"
+sudo install -m 0644 "$work/cert.pem" "/etc/$unit/cert.pem"
+sudo install -m 0640 -o root -g "$user" "$work/key.pem" "/etc/$unit/key.pem"
+for f in ca.key ca.pem ca.srl key.pem req.pem ext.cnf cert.pem; do rm -f -- "$work/$f"; done
+rmdir "$work"
 config=$(mktemp -p "$HOME")
 cat >"$config" <<TOML
 [log]
@@ -212,6 +240,12 @@ path = "/var/lib/$unit/spool"
 [[listener]]
 address = "0.0.0.0:$port"
 max_connections = 1024
+tls = { cert = "/etc/$unit/cert.pem", key = "/etc/$unit/key.pem" }
+
+[[auth]]
+name = "local"
+type = "static"
+principals = [{ name = "ci", token_sha256 = "$digest" }]
 
 [[cache]]
 name = "swift"
@@ -220,6 +254,15 @@ hosts = ["$host"]
 path_prefix = "/swift"
 upstream = "$upstream"
 fetch = { redirect_hosts = ["$storage"] }
+
+[[cache]]
+name = "swift-auth"
+type = "swift"
+hosts = ["$host"]
+path_prefix = "/swift-auth"
+upstream = "$upstream"
+fetch = { redirect_hosts = ["$storage"] }
+auth = ["local"]
 
 [blob]
 type = "fs"
@@ -260,8 +303,17 @@ sudo -u "$user" "/usr/local/lib/$unit/cachedaddy" check-config --config "/etc/$u
 sudo systemctl daemon-reload
 sudo systemctl enable -q "$unit"
 EOF
-    [ $? = 0 ] && fresh_store
-    check $? "swift: $E2E_UNIT serves on $BASE"
+    ok=$?
+    # The client trusts the test CA in its system store, the only one SwiftPM on Linux reads.
+    ssh -o BatchMode=yes "$E2E_SERVER" sudo cat "/etc/$E2E_UNIT/ca.pem" >"$E2E_OUT/swift-ca.pem" || ok=1
+    on_client "$(cat "$E2E_OUT/swift-ca.pem")" "$CLIENT_CA" <<'EOF' || ok=1
+set -eu
+ca=$1 path=$2
+printf '%s\n' "$ca" | sudo tee "$path" >/dev/null
+sudo update-ca-certificates >/dev/null
+EOF
+    [ "$ok" = 0 ] && fresh_store
+    check $? "swift: $E2E_UNIT serves on $BASE and $AUTH_BASE, the client trusts its test CA"
     ;;
 
   client)
@@ -382,7 +434,7 @@ let package = Package(
 SWIFT
 echo 'public let e2e = 1' >Sources/Lib/Lib.swift
 paths=(--config-path "$work/config" --security-path "$work/security" --cache-path "$work/cache")
-swift package-registry set --global "${paths[@]}" --allow-insecure-http "$cache" >/dev/null
+swift package-registry set --global "${paths[@]}" "$cache" >/dev/null
 swift package "${paths[@]}" resolve --replace-scm-with-registry >"$base/scm.log" 2>&1 ||
   { tail -30 "$base/scm.log"; exit 1; }
 jq -c '.pins[] | {identity, kind, originalLocation, version: .state.version}' Package.resolved | sed 's/^/  /'
@@ -416,7 +468,7 @@ for i in $(seq 1 "$n"); do
   mkdir -p "$work"
   cp -r project "$work/project"
   (cd "$work/project" && swift package-registry set --global --config-path "$work/config" \
-    --allow-insecure-http "$cache" >/dev/null)
+    "$cache" >/dev/null)
 done
 start=$(date +%s.%N)
 pids=()
@@ -508,14 +560,15 @@ code=$(curl -sS -o manifest -w '%{http_code}' -H 'Accept: application/vnd.swift.
 echo "  Package.swift?swift-version=5.5: $code, $(head -1 manifest)"
 [ "$code" = 200 ] && head -1 manifest | grep -q swift-tools-version || fail=1
 rm -f manifest
-# Another API version, a write, a login: refused as a registry refuses them.
+# Another API version and a write: refused as a registry refuses them.
 code=$(curl -sS -o v2 -w '%{http_code}' -H 'Accept: application/vnd.swift.registry.v2+json' "$cache/$package")
 echo "  API version 2: $code, $(cat v2)"; [ "$code" = 400 ] || fail=1
 rm -f v2
-for request in "PUT /$release" "POST /login"; do
-  code=$(curl -sS -o /dev/null -w '%{http_code}' -X "${request% *}" -H "$json" "$cache${request#* }")
-  echo "  $request: $code"; [ "$code" = 405 ] || fail=1
-done
+code=$(curl -sS -o /dev/null -w '%{http_code}' -X PUT -H "$json" "$cache/$release")
+echo "  PUT /$release: $code"; [ "$code" = 405 ] || fail=1
+# A login, which a cache without auth schemes answers itself: everyone is admitted.
+code=$(curl -sS -o /dev/null -w '%{http_code}' -X POST -H "$json" "$cache/login")
+echo "  POST /login: $code"; [ "$code" = 200 ] || fail=1
 code=$(curl -sS -o /dev/null -w '%{http_code}' "$cache/availability")
 echo "  /availability: $code"; [ "$code" = 200 ] || fail=1
 for _ in 1 2 3; do
@@ -525,12 +578,90 @@ done
 echo "  a missing package: 404 three times"
 exit "$fail"
 EOF
-    check $? "swift: API version and links, checksums through the cache and directly, refusals, a missing package"
+    check $? "swift: API version and links, checksums through the cache and directly, refusals, a login, a missing package"
     after=$(upstream_fetches)
     echo "  upstream requests: $((after - before))"
     ;;
 
+  login)
+    since=$(server_now)
+    on_client "$DIR" "$AUTH_BASE" "$(cat "$TOKEN_FILE")" <<'EOF' >"$E2E_OUT/swift-login.txt"
+set -uo pipefail
+base=$HOME/$1 cache=$2 token=$3
+export PATH=$base/toolchain/usr/bin:$PATH
+work=$base/work-login
+if [ -d "$work" ]; then rm -r -- "$work"; fi
+mkdir -p "$work"
+cp -r "$base/project" "$work/project"
+# Its own SwiftPM paths and netrc file (SwiftPM wants the file to exist).
+paths=(--config-path "$work/config" --security-path "$work/security" --cache-path "$work/cache")
+: >"$work/netrc"
+security=(--netrc-file "$work/netrc")
+cd "$work/project"
+swift package-registry set --global "${paths[@]}" "$cache" >/dev/null
+if swift package "${paths[@]}" "${security[@]}" resolve --replace-scm-with-registry >"$work/anonymous.log" 2>&1; then
+  echo "ANONYMOUS ALLOWED"
+else
+  echo "ANONYMOUS REFUSED: $(grep -m1 -o 'error: .*' "$work/anonymous.log" | cut -c1-200)"
+fi
+host=${cache#https://}; host=${host%%[:/]*}
+# A login succeeded when SwiftPM saved the credentials: SwiftPM 6.4.3 on Linux often aborts
+# as it exits after a successful login (Foundation's "_MultiHandle deallocated with non-zero
+# retain count"), losing its buffered "Login successful.", whatever the server; its exit status
+# is printed, not judged.
+login() { # <name> <netrc user> <secret> <credential arguments>...
+  local name=$1 user=$2 secret=$3 status
+  shift 3
+  swift package-registry login "$cache" "$@" --no-confirm "${paths[@]}" "${security[@]}" \
+    >"$work/$name.log" 2>&1
+  status=$?
+  if grep -q '_MultiHandle deallocated' "$work/$name.log"; then status="$status, aborted at exit"; fi
+  echo "  $name login: exit $status"
+  grep -qxF "machine $host login $user password $secret" "$work/netrc"
+}
+if login wrong token "not-$token" --token "not-$token"; then echo "WRONG TOKEN ACCEPTED"; else
+  echo "WRONG TOKEN REFUSED: $(grep -m1 -o 'failed: .*' "$work/wrong.log" | cut -c1-200)"; fi
+if login basic ci "$token" --username ci --password "$token"; then echo "BASIC LOGGED IN"; else
+  echo "BASIC LOGIN FAILED"; tail -5 "$work/basic.log"; fi
+if login token token "$token" --token "$token"; then echo "TOKEN LOGGED IN"; else
+  echo "TOKEN LOGIN FAILED"; tail -5 "$work/token.log"; fi
+echo "  netrc: $(sed "s/$token/<token>/" "$work/netrc" | tr '\n' ';')"
+echo "  registries.json authentication: $(jq -c '.authentication' "$work/config/registries.json")"
+if swift package "${paths[@]}" "${security[@]}" resolve --replace-scm-with-registry >"$work/resolve.log" 2>&1; then
+  for file in "$work/security/fingerprints"/*.json; do
+    jq -r --arg id "$(basename "$file" .json)" '.versionFingerprints | to_entries[] | .key as $v
+      | .value.registry | to_entries[] | "\($id) \($v) \(.key) \(.value.fingerprint)"' "$file"
+  done | sort >"$work/fingerprints"
+  if cmp -s "$base/direct.resolved" Package.resolved && cmp -s "$base/direct.fingerprints" "$work/fingerprints"; then
+    echo "RESOLVED: $(jq '.pins | length' Package.resolved) pins and their checksums equal the direct run's"
+  else
+    echo "RESOLVED DIFFERENTLY"; diff "$base/direct.resolved" Package.resolved | head
+  fi
+else
+  echo "RESOLVE FAILED"; tail -10 "$work/resolve.log"
+fi
+cd "$base" && rm -r -- "$work"
+EOF
+    sed 's/^/  /' "$E2E_OUT/swift-login.txt"
+    lines=$(access_since "$since" | jq -c 'select(.cache == "swift-auth")')
+    echo "  /swift-auth access lines by method, status and principal:"
+    jq -r '[.method, (.status | tostring), (.principal // "-")] | join(" ")' <<<"$lines" |
+      sort | uniq -c | sed 's/^ */    /'
+    grep -q '^ANONYMOUS REFUSED' "$E2E_OUT/swift-login.txt" &&
+      grep -q '^WRONG TOKEN REFUSED' "$E2E_OUT/swift-login.txt" &&
+      grep -qx 'BASIC LOGGED IN' "$E2E_OUT/swift-login.txt" &&
+      grep -qx 'TOKEN LOGGED IN' "$E2E_OUT/swift-login.txt" &&
+      grep -q '^RESOLVED: ' "$E2E_OUT/swift-login.txt"
+    check $? "swift: /swift-auth refuses SwiftPM without credentials and a wrong token, takes \`swift package-registry login\`, then resolves"
+    ;;
+
   stop)
+    on_client "$CLIENT_CA" <<'EOF'
+set -eu
+if [ -f "$1" ]; then sudo rm -- "$1"; sudo update-ca-certificates --fresh >/dev/null; fi
+echo "  removed the test CA from the client's system store"
+EOF
+    rm -f -- "$TOKEN_FILE" "$E2E_OUT/swift-ca.pem"
     on_server "$E2E_UNIT" "$DATA" <<'EOF'
 set -eu
 unit=$1 data=$2

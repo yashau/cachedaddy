@@ -33,15 +33,21 @@ storage needs that host in `fetch.redirect_hosts`.
   it. Packages named by their source URL do with
   `swift package resolve --replace-scm-with-registry` (or `swift build
   --replace-scm-with-registry`), which asks `/identifiers?url=` for each.
-- With client auth: `machine cache.example.org login ci password $TOKEN` in `~/.netrc`, which
-  SwiftPM reads for registries and sends as `Basic` (a `login` of `token` is sent as `Bearer`).
-  `swift package-registry login` posts to the registry's `/login`, which a read-only cache
-  refuses; write `~/.netrc` instead.
+- With client auth ([*Client authentication*](/security/client-authentication)):
+  `swift package-registry login https://<cache>/swift --token $TOKEN --no-confirm` (sent as
+  `Bearer`; or `--username ci --password $TOKEN`, sent as `Basic`), which posts to the cache with
+  the credentials, saves them in `~/.netrc` once the cache answers 200 (`--no-confirm` skips the
+  question before it does; Linux has no other credential store) and records in `registries.json`
+  that the registry wants them. The cache's auth schemes check the login as they check every request:
+  wrong or missing credentials get 401, good ones 200. SwiftPM logs in over HTTPS only, so the
+  cache needs a TLS listener ([*TLS and access*](/network/tls)). Writing
+  `machine cache.example.org login ci password $TOKEN` in `~/.netrc` does the same without the
+  login (a `login` of `token` is sent as `Bearer`).
 
 **Requests.** A scope is letters, digits and single inner hyphens (39 at most), a name letters,
 digits and single inner hyphens or underscores (100 at most), a version a semantic version's
 characters (`+` also as `%2B`); anything else is 404, and anything but `GET` and `HEAD` 405
-(publishing, login), never asked upstream. Scopes and names are case-insensitive (3.6): the key
+(publishing), never asked upstream, but a login. Scopes and names are case-insensitive (3.6): the key
 holds them in lowercase, the upstream request as the client spelled them. Each upstream request
 carries the `Accept` SwiftPM sends for it. A request naming an API version other than 1 in its
 `Accept` is 400.
@@ -54,6 +60,15 @@ carries the `Accept` SwiftPM sends for it. A request naming an API version other
 | `/<scope>/<name>/<version>.zip` | immutable, verified | the path | the same, its redirects followed |
 | `/identifiers?url=<url>` | mutable (`list_ttl`), compressible; `url` required (400 without) | the path and `url` as written | the same |
 | `/availability` | synthesised: `200`, `Content-Version: 1` | | none |
+| `POST /login`, and `POST` to the cache's root | synthesised: `200`, `Content-Version: 1` | | none |
+
+**Login.** `swift package-registry login <URL>` posts to `<URL>/login` when the URL has no path,
+and to the URL itself when it has one, so with the cache under a path prefix it posts to the
+cache's root (`https://<cache>/swift`); the cache answers both. The core runs a request only once
+the cache's auth schemes allowed its credentials (a refused one is answered 401 before the
+protocol sees it), so a login that reaches the protocol holds good credentials, and the cache
+answers 200 without asking the registry; the credentials never go upstream. A cache without
+`auth` admits everyone, and a login there succeeds too.
 
 **Rewrites.** A registry names its own URLs in a release list's `releases.<version>.url` and in
 the `Link` field of a list (`latest-version`, the pages `next`, `prev`, `first`, `last`), of a
@@ -84,7 +99,7 @@ itself are problem details (RFC 7807, `application/problem+json`) with `Content-
 the specification has a registry answer them; a 404 the registry answered is served as it came,
 and SwiftPM reads it by its status.
 
-**Not done.** Publishing and login: the cache is read-only. A minimum release age: a release's
+**Not done.** Publishing: the cache is read-only. A minimum release age: a release's
 `publishedAt` is optional and in its metadata only, one document per version, and the public
 registry above omits it. A denylist matches `scope.name` in lowercase and the version of an
 archive or manifest.
@@ -112,3 +127,16 @@ on an empty store took 12.0 s: 336 requests, 21 objects fetched once each (26 up
 269 joined a fetch under way, and each run's pins and checksums equal the direct run's. A
 release's checksum through the cache equalled the registry's and its archive's SHA-256 both ways;
 an alternate manifest's `Link` named the cache and the manifest it names equalled the registry's.
+
+**Login on the test VMs** (`tests/e2e/swift.sh`, the `login` step, 2026-12-05, SwiftPM 6.4.3; the
+cache on HTTPS with a test CA in the client's system store, the only one SwiftPM on Linux reads,
+and the same registry at `/swift-auth` behind a `static` scheme): a resolve without credentials
+failed with the cache's 401 ("cache swift-auth needs credentials"); `swift package-registry login
+https://<cache>/swift-auth` with a wrong token failed with 401; with the run's token as `--username
+ci --password` and as `--token` it succeeded (two `POST /swift-auth`, 200, principal `ci`), saved
+both in the run's netrc file and recorded `{"loginAPIPath":"/swift-auth","type":"token"}` in
+`registries.json`; the resolve then wrote the direct run's `Package.resolved` and checksums (21
+requests, all 200 as `ci`). SwiftPM 6.4.3 on Linux often aborts as it exits after a successful
+login (Foundation's `_MultiHandle deallocated with non-zero retain count`, after it has saved the
+credentials), against a plain HTTPS server answering 200 as well; the login has done its work by
+then.
